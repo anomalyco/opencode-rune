@@ -21,6 +21,7 @@ pub(super) struct ServerKeep<'a> {
     sessions_tracked: &'a Tracked<Vec<SessionInfo>>,
     sessions: &'a [SessionInfo],
     catalog: Option<&'a crate::session_catalog::Catalog>,
+    lineage: (u64, u64),
     parents: OnceCell<HashMap<&'a str, Option<&'a str>>>,
 }
 
@@ -31,6 +32,7 @@ impl<'a> ServerKeep<'a> {
         opening: Option<&'a crate::session_pages::Opening>, running: &'a HashSet<String>,
         other_shown: &'a [String], starts: &'a crate::new_session::Starts,
         sessions_tracked: &'a Tracked<Vec<SessionInfo>>, catalog: Option<&'a crate::session_catalog::Catalog>,
+        lineage: (u64, u64),
     ) -> Self {
         let route_id = match route { Route::Session { server, id } if server == srv => Some(id.as_str()), _ => None };
         let open_id = opening.and_then(|o| match &o.from { Route::Session { server, id } if server == srv => Some(id.as_str()), _ => None });
@@ -39,14 +41,14 @@ impl<'a> ServerKeep<'a> {
             .chain(running.iter().map(String::as_str))
             .chain(other_shown.iter().map(String::as_str))
             .collect();
-        Self { shown, starts, sessions_tracked, sessions: Tracked::untracked(sessions_tracked), catalog, parents: OnceCell::new() }
+        Self { shown, starts, sessions_tracked, sessions: Tracked::untracked(sessions_tracked), catalog, lineage, parents: OnceCell::new() }
     }
 
     fn parent_of(&self, id: &str) -> Option<&'a str> {
         if self.sessions.len() < crate::session_catalog::THRESHOLD {
             return self.sessions.iter().find(|s| s.id == id)?.parent.as_deref();
         }
-        if let Some(hit) = self.catalog.and_then(|c| c.lookup_cached_index(self.sessions_tracked, id)) {
+        if let Some(hit) = self.catalog.and_then(|c| c.lookup_cached_index(self.sessions_tracked, id, self.lineage)) {
             return hit.and_then(|i| self.sessions[i].parent.as_deref());
         }
         let map = self.parents.get_or_init(|| {
@@ -77,6 +79,16 @@ impl<'a> ServerKeep<'a> {
         ))
     }
 
+    pub(super) fn push_kept_dirs(&self, out: &mut Vec<&'a str>) {
+        if self.shown.is_empty() && self.starts.is_empty() { return; }
+        for sess in self.sessions {
+            let d = sess.directory.as_str();
+            if !d.is_empty() && self.is_session_kept(sess) && !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+
     pub(super) fn extend_all(&self, kept_ids: &mut HashSet<String>, mut keep_dirs: Option<&mut HashSet<String>>) {
         if self.shown.is_empty() && self.starts.is_empty() { return; }
         for &id in &self.shown {
@@ -98,7 +110,9 @@ pub(super) fn collect_active_candidates(s: &App) -> HashSet<String> {
     let mut out = HashSet::new();
     if let Some(r) = s.kernel.slots.try_untracked(&crate::review::REVIEW) { out.extend(r.sessions.keys().cloned()); }
     if let Some(f) = s.kernel.slots.try_untracked(&files::FILES) {
-        for id in f.sessions.keys() { if !out.contains(id) { out.insert(id.clone()); } }
+        for id in f.sessions.keys().map(String::as_str).chain(files::watch::holder_sessions(&f.watches)) {
+            if !out.contains(id) { out.insert(id.to_owned()); }
+        }
     }
     crate::plugin_host::PluginHostFeature::collect_cache_session_ids(s, &mut out);
     out
@@ -115,6 +129,7 @@ pub(super) fn collect_all_kept(s: &mut App, keys: &[ServerKey], need_dirs: bool)
                 Tracked::untracked(&s.opening).as_ref(), Tracked::untracked(&s.running), &other,
                 Tracked::untracked(&s.queue.starts), &s.sessions,
                 s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
+                crate::session_cost::sessions_lineage_version(s),
             );
             keep.extend_all(&mut kept_ids, need_dirs.then_some(&mut keep_dirs));
         });
@@ -125,8 +140,15 @@ pub(super) fn collect_all_kept(s: &mut App, keys: &[ServerKey], need_dirs: bool)
 pub(super) fn stale_slot_keys(s: &App, kept: &HashSet<String>) -> (Vec<String>, Vec<String>) {
     let review_gone = s.kernel.slots.try_untracked(&crate::review::REVIEW)
         .map_or_else(Vec::new, |r| r.sessions.keys().filter(|id| !kept.contains(*id)).cloned().collect());
-    let files_gone = s.kernel.slots.try_untracked(&files::FILES)
-        .map_or_else(Vec::new, |f| f.sessions.keys().filter(|id| !kept.contains(*id)).cloned().collect());
+    let files_gone = s.kernel.slots.try_untracked(&files::FILES).map_or_else(Vec::new, |f| {
+        let mut gone = Vec::new();
+        for id in f.sessions.keys().map(String::as_str).chain(files::watch::holder_sessions(&f.watches)) {
+            if !kept.contains(id) && !gone.iter().any(|g| g == id) {
+                gone.push(id.to_owned());
+            }
+        }
+        gone
+    });
     (review_gone, files_gone)
 }
 
@@ -168,9 +190,12 @@ fn with_live_user_messages<R>(s: &App, f: impl FnOnce(&HashSet<&str>) -> R) -> R
 /// mentions, comments, inbox payloads) to IDs still held across transcripts, pages, peers, and
 /// active inboxes (`App::on_rest` and `on_tab_closed`).
 pub(super) fn retain_global_user_messages(s: &App) {
-    with_live_user_messages(s, |messages| {
-        opencode_kit::model::retain_user_messages(&|id| messages.contains(id));
+    let evicted = with_live_user_messages(s, |messages| {
+        opencode_kit::model::retain_user_messages_detached(&|id| messages.contains(id))
     });
+    if !evicted.is_empty() {
+        opencode_ui::drop_off_ui(evicted);
+    }
 }
 
 /// Two-sweep grace retention for `USER_FILES` during active 30 s sweeps (single-window only):
@@ -180,9 +205,13 @@ fn retain_global_user_files_grace(s: &App) -> bool {
     if !opencode_kit::model::has_user_files() {
         return false;
     }
-    with_live_user_messages(s, |messages| {
-        opencode_kit::model::retain_user_files_grace(&|id| messages.contains(id))
-    })
+    let (has_graced, evicted) = with_live_user_messages(s, |messages| {
+        opencode_kit::model::retain_user_files_grace_detached(&|id| messages.contains(id))
+    });
+    if !evicted.is_empty() {
+        opencode_ui::drop_off_ui(evicted);
+    }
+    has_graced
 }
 
 /// Pushes FNV-1a fingerprints of every transcript key on `srv` not present in `gone` in O(N + M).

@@ -1,9 +1,10 @@
 //! Selectable sidebar row inventory and selection summary projection
 //! (`packages/app/src/shell/titlebar/sidebar-selection.tsx`, `opencode#69476`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
 
 use opencode_kit::servers::ServerKey;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::App;
 use crate::session_menu::SessionMenuHost as _;
@@ -83,42 +84,62 @@ pub(crate) struct SelectionSummary {
     pub tabs: Vec<String>,
 }
 
-fn tab_item(tab: &crate::tabs::Tab, current: Option<&str>) -> SelectableItem {
-    let uid = tab.uid();
-    SelectableItem {
-        key: format!("tab:{uid}"),
-        active: current == Some(uid.as_str()),
-        server: (!tab.is_draft()).then(|| tab.server.clone()),
-        session_id: (!tab.is_draft()).then(|| tab.id.clone()),
-        tab_uid: Some(uid),
-        archived: None,
-        archivable: true,
-        can_mute: false,
-        pin: None,
-        hide: None,
-        nav_uid: None,
-        inbox_key: None,
-    }
-}
-
-fn pinned_area_items(s: &App, out: &mut Vec<SelectableItem>) {
-    for r in pins::visible_refs(s) {
-        let key = format!("pinned:{}", r.key());
-        out.push(SelectableItem {
+impl SelectableItem {
+    fn base(key: String, active: bool) -> Self {
+        Self {
             key,
-            active: pins::is_current(s, &r),
-            server: Some(r.server.clone()),
-            session_id: Some(r.session_id.clone()),
+            active,
+            server: None,
+            session_id: None,
             tab_uid: None,
             archived: None,
             archivable: true,
-            can_mute: true,
-            pin: Some(SelectablePin { pinned: true, target: PinTarget::Nav(r) }),
+            can_mute: false,
+            pin: None,
             hide: None,
             nav_uid: None,
             inbox_key: None,
+        }
+    }
+}
+
+fn tab_item(tab: &crate::tabs::Tab, current: Option<&str>) -> SelectableItem {
+    let uid = tab.uid();
+    SelectableItem {
+        server: (!tab.is_draft()).then(|| tab.server.clone()),
+        session_id: (!tab.is_draft()).then(|| tab.id.clone()),
+        tab_uid: Some(uid.clone()),
+        ..SelectableItem::base(format!("tab:{uid}"), current == Some(uid.as_str()))
+    }
+}
+
+fn push_pinned_area(s: &App, push: &mut impl FnMut(SelectableItem)) {
+    for r in pins::visible_refs(s) {
+        push(SelectableItem {
+            server: Some(r.server.clone()),
+            session_id: Some(r.session_id.clone()),
+            can_mute: true,
+            pin: Some(SelectablePin { pinned: true, target: PinTarget::Nav(r.clone()) }),
+            ..SelectableItem::base(format!("pinned:{}", r.key()), pins::is_current(s, &r))
         });
     }
+}
+
+fn push_tab_uids(s: &App, uids: impl IntoIterator<Item = String>, current: Option<&str>, push: &mut impl FnMut(SelectableItem)) {
+    for uid in uids {
+        if let Some(tab) = s.tab(&uid) { push(tab_item(tab, current)); }
+    }
+}
+
+fn active_root_id(s: &App, here: &ServerKey) -> Option<String> {
+    match &*s.route {
+        crate::Route::Session { id, server } if *server == *here && !s.settings_open() => Some(s.root_of(id).to_owned()),
+        _ => None,
+    }
+}
+
+fn lookup_session<'a>(s: &'a App, here: &ServerKey, server: &ServerKey, id: &str) -> Option<&'a opencode_kit::model::SessionInfo> {
+    (server == here).then(|| s.session(id).or_else(|| s.inbox_archived().iter().find(|a| a.id == id))).flatten()
 }
 
 /// Collects every currently visible selectable row in the active sidebar layout, in exact
@@ -127,7 +148,7 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
     let surface = s.nav_surface();
     let current_tab = if s.settings_open() { None } else { s.current_tab() };
     let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: FxHashSet<String> = FxHashSet::default();
     let mut push = |item: SelectableItem| {
         if seen.insert(item.key.clone()) {
             out.push(item);
@@ -144,100 +165,53 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
             }
         }
         NavSurface::TabGroups => {
-            let uids = crate::tabs::groups::visible_uids(s).unwrap_or_else(|| {
-                s.tabs.iter().filter(|t| s.tab_in_strip(t)).map(crate::tabs::Tab::uid).collect()
-            });
-            for uid in uids {
-                if let Some(tab) = s.tab(&uid) {
-                    push(tab_item(tab, current_tab.as_deref()));
-                }
-            }
+            let uids = crate::tabs::groups::visible_uids(s)
+                .unwrap_or_else(|| s.tabs.iter().filter(|t| s.tab_in_strip(t)).map(crate::tabs::Tab::uid).collect());
+            push_tab_uids(s, uids, current_tab.as_deref(), &mut push);
         }
         NavSurface::ConsolidatedTabs => {
-            let mut pins_list = Vec::new();
-            pinned_area_items(s, &mut pins_list);
-            for item in pins_list {
-                push(item);
-            }
+            push_pinned_area(s, &mut push);
             let rest_uids: Vec<String> = match crate::tabs::auto_groups::groups(s) {
                 Some(groups) => crate::tabs::auto_groups::visible_uids(&groups, &s.tabs),
-                None => s
-                    .tabs
-                    .iter()
-                    .filter(|t| s.tab_in_strip(t) && !pins::holds(s, t))
-                    .map(crate::tabs::Tab::uid)
-                    .collect(),
+                None => s.tabs.iter().filter(|t| s.tab_in_strip(t) && !pins::holds(s, t)).map(crate::tabs::Tab::uid).collect(),
             };
-            for uid in rest_uids {
-                if let Some(tab) = s.tab(&uid) {
-                    push(tab_item(tab, current_tab.as_deref()));
-                }
-            }
+            push_tab_uids(s, rest_uids, current_tab.as_deref(), &mut push);
         }
         NavSurface::NewNavTabs => {
-            let mut pins_list = Vec::new();
-            pinned_area_items(s, &mut pins_list);
-            for item in pins_list {
-                push(item);
-            }
+            push_pinned_area(s, &mut push);
             for uid in crate::shell::navigation::tabs::visible_uids(s) {
-                if let Some(tab) = s.tab(&uid)
-                    && !pins::holds(s, tab)
-                {
+                if let Some(tab) = s.tab(&uid) && !pins::holds(s, tab) {
                     push(tab_item(tab, current_tab.as_deref()));
                 }
             }
         }
         NavSurface::Customize => {
             for entry in super::super::customized::visible_entries(s) {
-                let server = entry.server;
-                let has_session = entry.session_id.is_some();
                 push(SelectableItem {
-                    key: entry.key,
-                    active: entry.active,
-                    server: has_session.then_some(server),
+                    server: entry.session_id.is_some().then_some(entry.server),
                     session_id: entry.session_id,
                     tab_uid: entry.tab_uid,
-                    archived: None,
-                    archivable: true,
-                    can_mute: false,
-                    pin: None,
-                    hide: None,
-                    nav_uid: None,
-                    inbox_key: None,
+                    archivable: entry.archivable,
+                    ..SelectableItem::base(entry.key, entry.active)
                 });
             }
         }
         NavSurface::Recent => {
             let here = crate::servers::runtime::active(s).clone();
             let (draft_uids, pinned_ids, recent_ids) = super::super::recent::recent_entries(s);
-            let active_id = match &*s.route {
-                crate::Route::Session { id, server } if *server == here && !s.settings_open() => {
-                    Some(s.root_of(id).to_owned())
-                }
-                _ => None,
-            };
-            for uid in draft_uids {
-                if let Some(tab) = s.tab(&uid) {
-                    push(tab_item(tab, current_tab.as_deref()));
-                }
-            }
+            let active_id = active_root_id(s, &here);
+            push_tab_uids(s, draft_uids, current_tab.as_deref(), &mut push);
             for (is_pinned, ids) in [(true, pinned_ids), (false, recent_ids)] {
                 for id in ids {
                     let rkey = super::super::state::key(here.as_str(), &id);
+                    let active = active_id.as_deref() == Some(id.as_str());
                     push(SelectableItem {
-                        key: format!("recent:{rkey}"),
-                        active: active_id.as_deref() == Some(id.as_str()),
                         server: Some(here.clone()),
                         session_id: Some(id.clone()),
-                        tab_uid: None,
-                        archived: None,
-                        archivable: true,
                         can_mute: true,
-                        pin: Some(SelectablePin { pinned: is_pinned, target: PinTarget::Recent(rkey) }),
+                        pin: Some(SelectablePin { pinned: is_pinned, target: PinTarget::Recent(rkey.clone()) }),
                         hide: Some(HideAction::Recent { server: here.clone(), session_id: id }),
-                        nav_uid: None,
-                        inbox_key: None,
+                        ..SelectableItem::base(format!("recent:{rkey}"), active)
                     });
                 }
             }
@@ -245,39 +219,21 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
         NavSurface::ConsolidatedList => {
             let here = crate::servers::runtime::active(s).clone();
             let (draft_uids, recent_ids) = super::super::recent::consolidated_entries(s);
-            let active_id = match &*s.route {
-                crate::Route::Session { id, server } if *server == here && !s.settings_open() => {
-                    Some(s.root_of(id).to_owned())
-                }
-                _ => None,
-            };
-            for uid in draft_uids {
-                if let Some(tab) = s.tab(&uid) {
-                    push(tab_item(tab, current_tab.as_deref()));
-                }
-            }
-            let mut pins_list = Vec::new();
-            pinned_area_items(s, &mut pins_list);
-            for item in pins_list {
-                push(item);
-            }
+            let active_id = active_root_id(s, &here);
+            push_tab_uids(s, draft_uids, current_tab.as_deref(), &mut push);
+            push_pinned_area(s, &mut push);
             for id in recent_ids {
                 let rkey = super::super::state::key(here.as_str(), &id);
                 let pin_ref = PinRef::new(here.clone(), id.clone());
                 let pinned = pins::state(s).doc.is_pinned(&pin_ref);
+                let active = active_id.as_deref() == Some(id.as_str());
                 push(SelectableItem {
-                    key: format!("recent:{rkey}"),
-                    active: active_id.as_deref() == Some(id.as_str()),
                     server: Some(here.clone()),
                     session_id: Some(id.clone()),
-                    tab_uid: None,
-                    archived: None,
-                    archivable: true,
                     can_mute: true,
                     pin: Some(SelectablePin { pinned, target: PinTarget::Nav(pin_ref) }),
                     hide: Some(HideAction::Recent { server: here.clone(), session_id: id }),
-                    nav_uid: None,
-                    inbox_key: None,
+                    ..SelectableItem::base(format!("recent:{rkey}"), active)
                 });
             }
         }
@@ -287,33 +243,20 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
             let folds = Folds::from(ui);
             let order = s.inbox_order();
             let groups = match ui.working_placement {
-                crate::restore::WorkingPlacement::Inline => {
-                    [Group::Current, Group::Needs, Group::Recent, Group::Working, Group::Archived]
-                }
-                crate::restore::WorkingPlacement::Shelf => {
-                    [Group::Current, Group::Needs, Group::Recent, Group::Archived, Group::Working]
-                }
+                crate::restore::WorkingPlacement::Inline => [Group::Current, Group::Needs, Group::Recent, Group::Working, Group::Archived],
+                crate::restore::WorkingPlacement::Shelf => [Group::Current, Group::Needs, Group::Recent, Group::Archived, Group::Working],
             };
             for group in groups {
                 for idx in order.shows(group, folds) {
                     let row = &order.rows[idx];
-                    let Some(entry) = s.inbox_entry_of(&row.server, &row.id) else {
-                        continue;
-                    };
+                    let Some(entry) = s.inbox_entry_of(&row.server, &row.id) else { continue };
                     let ekey = entry.key();
                     push(SelectableItem {
-                        key: format!("inbox:{ekey}"),
-                        active: s.inbox_selected(&entry),
                         server: Some(row.server.clone()),
                         session_id: Some(row.id.clone()),
-                        tab_uid: None,
-                        archived: Some(entry.session.archived.is_some()),
-                        archivable: true,
-                        can_mute: false,
-                        pin: None,
-                        hide: None,
-                        nav_uid: None,
-                        inbox_key: Some(ekey),
+                        archived: Some(entry.session.is_archived()),
+                        inbox_key: Some(ekey.clone()),
+                        ..SelectableItem::base(format!("inbox:{ekey}"), s.inbox_selected(&entry))
                     });
                 }
             }
@@ -322,24 +265,15 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
             use crate::shell::navigation::model::{Row, SectionKind};
             let (_, view) = crate::shell::navigation::cached_view(s);
             let running_at_bottom = s.settings.new_navigation.running_at_bottom;
-            let mut order_sections: Vec<usize> = Vec::with_capacity(view.sections.len());
-            let mut shelf_sections: Vec<usize> = Vec::new();
+            let (mut order_sections, mut shelf_sections) = (Vec::with_capacity(view.sections.len()), Vec::new());
             for (i, sec) in view.sections.iter().enumerate() {
-                if sec.kind == SectionKind::Working && running_at_bottom {
-                    shelf_sections.push(i);
-                } else {
-                    order_sections.push(i);
-                }
+                if sec.kind == SectionKind::Working && running_at_bottom { shelf_sections.push(i); } else { order_sections.push(i); }
             }
             order_sections.extend(shelf_sections);
             for si in order_sections {
-                let sec = &view.sections[si];
-                for r in &sec.rows {
-                    let Row::Session(sr) = r else {
-                        continue;
-                    };
+                for r in &view.sections[si].rows {
+                    let Row::Session(sr) = r else { continue };
                     let away = sr.session.archived || sr.archived;
-                    let can_archive = sr.session.parent_id.is_none() || (sr.archived && !sr.session.archived);
                     let hide = (!away).then(|| HideAction::UntilReply {
                         server: sr.session.server.clone(),
                         session_id: sr.session.id.clone(),
@@ -347,13 +281,10 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
                         activity: sr.session.activity,
                     });
                     push(SelectableItem {
-                        key: format!("nav:{}", sr.session.key),
-                        active: sr.selected,
                         server: Some(sr.session.server.clone()),
                         session_id: Some(sr.session.id.clone()),
-                        tab_uid: None,
                         archived: Some(away),
-                        archivable: can_archive,
+                        archivable: sr.can_archive(),
                         can_mute: true,
                         pin: Some(SelectablePin {
                             pinned: sr.pinned,
@@ -361,7 +292,7 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
                         }),
                         hide,
                         nav_uid: Some(sr.uid().to_owned()),
-                        inbox_key: None,
+                        ..SelectableItem::base(format!("nav:{}", sr.session.key), sr.selected)
                     });
                 }
             }
@@ -375,13 +306,13 @@ pub(crate) fn summarize(s: &App, selected_keys: &[String], items: &[SelectableIt
     if selected_keys.is_empty() {
         return SelectionSummary::default();
     }
-    let by_key: HashMap<&str, &SelectableItem> = items.iter().map(|i| (i.key.as_str(), i)).collect();
+    let by_key: FxHashMap<&str, &SelectableItem> = items.iter().map(|i| (i.key.as_str(), i)).collect();
     let here = crate::servers::runtime::active(s);
 
     let mut sessions: Vec<SelectedSessionTarget> = Vec::new();
-    let mut session_idx: HashMap<(ServerKey, String), usize> = HashMap::new();
+    let mut session_idx: FxHashMap<(ServerKey, String), usize> = FxHashMap::default();
     let mut tabs: Vec<String> = Vec::new();
-    let mut seen_tabs: HashSet<String> = HashSet::new();
+    let mut seen_tabs: FxHashSet<String> = FxHashSet::default();
     let mut hide_items: Vec<HideAction> = Vec::new();
     let mut standalone_tab_count: usize = 0;
 
@@ -404,26 +335,23 @@ pub(crate) fn summarize(s: &App, selected_keys: &[String], items: &[SelectableIt
             continue;
         };
         let sid_key = (server.clone(), session_id.clone());
-        if let Some(&idx) = session_idx.get(&sid_key) {
-            sessions[idx].items.push(item.clone());
-            continue;
+        match session_idx.entry(sid_key) {
+            Entry::Occupied(e) => {
+                sessions[*e.get()].items.push(item.clone());
+            }
+            Entry::Vacant(v) => {
+                let live_archived = lookup_session(s, here, server, session_id).is_some_and(|i| i.is_archived());
+                let archived = item.archived.unwrap_or(live_archived);
+                let idx = sessions.len();
+                v.insert(idx);
+                sessions.push(SelectedSessionTarget {
+                    server: server.clone(),
+                    session_id: session_id.clone(),
+                    archived,
+                    items: vec![item.clone()],
+                });
+            }
         }
-        let live_archived = if server == here {
-            s.session(session_id)
-                .or_else(|| s.inbox_archived().iter().find(|a| a.id == session_id.as_str()))
-                .is_some_and(|i| i.archived.is_some())
-        } else {
-            false
-        };
-        let archived = item.archived.unwrap_or(live_archived);
-        let idx = sessions.len();
-        session_idx.insert(sid_key, idx);
-        sessions.push(SelectedSessionTarget {
-            server: server.clone(),
-            session_id: session_id.clone(),
-            archived,
-            items: vec![item.clone()],
-        });
     }
 
     let archive_targets: Vec<SelectedSessionTarget> = sessions
@@ -437,16 +365,7 @@ pub(crate) fn summarize(s: &App, selected_keys: &[String], items: &[SelectableIt
     let menus = s.kernel.slots.get(&crate::session_menu::MENUS);
     let regenerable: Vec<SelectedSessionTarget> = sessions
         .iter()
-        .filter(|t| {
-            let is_subagent = if &t.server == here {
-                s.session(&t.session_id)
-                    .or_else(|| s.inbox_archived().iter().find(|a| a.id == t.session_id.as_str()))
-                    .is_some_and(|i| i.parent.is_some())
-            } else {
-                false
-            };
-            !is_subagent
-        })
+        .filter(|t| !lookup_session(s, here, &t.server, &t.session_id).is_some_and(|i| i.parent.is_some()))
         .cloned()
         .collect();
     let regenerating_all = !regenerable.is_empty()

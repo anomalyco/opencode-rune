@@ -78,7 +78,6 @@ enum SinkState {
 
 enum SinkEvent {
     Probe { available: bool },
-    Install(Option<Box<dyn Sink>>),
 }
 
 enum SinkEffect {
@@ -99,13 +98,6 @@ fn step_sink(state: &mut SinkState, event: SinkEvent) -> SinkEffect {
                 *state = SinkState::Unavailable;
                 SinkEffect::None
             }
-        }
-        SinkEvent::Install(sink) => {
-            *state = match sink {
-                Some(sink) => SinkState::Ready(sink),
-                None => SinkState::Unavailable,
-            };
-            SinkEffect::None
         }
     }
 }
@@ -174,11 +166,6 @@ impl Notifier {
         matches!(self.state, SinkState::Ready(_))
     }
 
-    /// Replaces the notification sink directly (for custom platform sinks or harnesses).
-    pub fn set_sink(&mut self, sink: Option<Box<dyn Sink>>) {
-        step_sink(&mut self.state, SinkEvent::Install(sink));
-    }
-
     /// A click on a notification, from any thread: it waits for its window's poll.
     fn click(click: rune_notify::Click) {
         CLICKS.lock().unwrap_or_else(|e| e.into_inner()).push(click);
@@ -222,6 +209,11 @@ impl Notifier {
             }
         });
     }
+}
+
+/// O(1) read-only check for whether any browser extension toast or eviction awaits delivery.
+pub fn has_extension_notifications() -> bool {
+    COORDINATOR.with_borrow(|c| !c.ext_shown.is_empty() || !c.ext_evicted.is_empty())
 }
 
 /// Takes every browser-extension toast out of the system's list (Settings > Notifications turned
@@ -584,7 +576,12 @@ impl Sink for System {
             .info("session", &note.session)
             .info("server", server)
             .info("window", &note.window);
-        rune_notify::post(&note.ask.as_ref().map_or(n.clone(), |ask| actions::buttons(n, ask)));
+        // Only an ask decorates the builder, so move it in place instead of cloning it eagerly.
+        let n = match note.ask.as_ref() {
+            Some(ask) => actions::buttons(n, ask),
+            None => n,
+        };
+        rune_notify::post(&n);
     }
 
     fn remove(&mut self, id: &str) {

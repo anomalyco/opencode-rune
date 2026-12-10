@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use rune_core::time::Instant;
 
@@ -16,7 +16,7 @@ use rune_core::time::Instant;
 const KEPT: usize = 2_000;
 /// The longest mark body read (`D;<exit>;aid=...`); longer ones are cut there.
 const BODY_MAX: usize = 64;
-const PREFIX: &[u8] = b"\x1b]133;";
+const PREFIX: [u8; 6] = *b"\x1b]133;";
 
 /// A command that finished: its exit code (when the shell said it) and its run time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,42 +25,143 @@ pub struct CommandMark {
     pub ms: u32,
 }
 
+/// Explicit OSC 133 prompt/command lifecycle: makes `(prompt: None, started: Some(_))`
+/// unrepresentable.
+#[derive(Default)]
+enum PromptState {
+    #[default]
+    Idle,
+    Active {
+        row: u128,
+        started: Option<Instant>,
+    },
+}
+
+enum PromptEvent {
+    PromptStart(Option<u128>),
+    CommandStart(Instant),
+    CommandEnd { exit: Option<i32>, now: Instant },
+}
+
+enum PromptEffect {
+    None,
+    Record { row: u128, mark: CommandMark },
+}
+
+impl PromptState {
+    fn step(&mut self, event: PromptEvent) -> PromptEffect {
+        match (std::mem::take(self), event) {
+            (_, PromptEvent::PromptStart(Some(row))) => {
+                *self = Self::Active { row, started: None };
+                PromptEffect::None
+            }
+            (_, PromptEvent::PromptStart(None)) => {
+                *self = Self::Idle;
+                PromptEffect::None
+            }
+            (Self::Active { row, .. }, PromptEvent::CommandStart(at)) => {
+                *self = Self::Active { row, started: Some(at) };
+                PromptEffect::None
+            }
+            (Self::Idle, PromptEvent::CommandStart(_)) => {
+                *self = Self::Idle;
+                PromptEffect::None
+            }
+            (Self::Active { row, started: Some(at) }, PromptEvent::CommandEnd { exit, now }) => {
+                *self = Self::Idle;
+                let ms = now
+                    .saturating_duration_since(at)
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                PromptEffect::Record { row, mark: CommandMark { exit, ms } }
+            }
+            // A prompt left with no command (Enter alone) ends with no `C`: nothing ran.
+            (Self::Active { .. } | Self::Idle, PromptEvent::CommandEnd { .. }) => {
+                *self = Self::Idle;
+                PromptEffect::None
+            }
+        }
+    }
+
+    #[inline]
+    fn active_row(&self) -> Option<u128> {
+        match self {
+            Self::Active { row, .. } => Some(*row),
+            Self::Idle => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Marks {
     scan: Scan,
-    prompt: Option<u128>,
-    started: Option<Instant>,
-    by_row: HashMap<u128, (CommandMark, Option<u64>)>,
+    prompt: PromptState,
+    by_row: rune_core::HashMap<u128, (CommandMark, Option<u64>)>,
     order: VecDeque<u128>,
 }
 
 impl Marks {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_row.is_empty()
+    }
+
     /// The end of the next OSC 133 sequence in `bytes` (past its terminator) and its body.
     pub(crate) fn next(&mut self, bytes: &[u8]) -> Option<(usize, Vec<u8>)> {
         self.scan.next(bytes)
     }
 
     /// Takes mark `body`; `prompt_row` is the cursor's row id when it's a prompt's start.
-    pub(crate) fn step(&mut self, body: &[u8], prompt_row: Option<u128>) {
-        match body.first() {
-            Some(b'A') => (self.prompt, self.started) = (prompt_row, None),
-            Some(b'C') => self.started = Some(Instant::now()),
+    /// Returns `true` when a finished command mark was recorded.
+    pub(crate) fn step(&mut self, body: &[u8], prompt_row: Option<u128>) -> bool {
+        let event = match body.first() {
+            Some(b'A') => PromptEvent::PromptStart(prompt_row),
+            Some(b'C') => PromptEvent::CommandStart(Instant::now()),
             Some(b'D') => {
-                // A prompt left with no command (Enter alone) ends with no `C`: nothing ran.
-                let (Some(row), Some(at)) = (self.prompt.take(), self.started.take()) else { return };
-                let exit = std::str::from_utf8(body).ok().and_then(|b| b.split(';').nth(1)).and_then(|c| c.trim().parse().ok());
-                let ms = at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                if self.by_row.insert(row, (CommandMark { exit, ms }, None)).is_none() {
-                    self.order.push_back(row);
-                }
-                while self.order.len() > KEPT {
-                    if let Some(old) = self.order.pop_front() {
-                        self.by_row.remove(&old);
-                    }
-                }
+                let exit = std::str::from_utf8(body)
+                    .ok()
+                    .and_then(|b| b.split(';').nth(1))
+                    .and_then(|c| c.trim().parse().ok());
+                PromptEvent::CommandEnd { exit, now: Instant::now() }
             }
-            _ => {}
+            _ => return false,
+        };
+        let PromptEffect::Record { row, mark } = self.prompt.step(event) else {
+            return false;
+        };
+        if self.by_row.insert(row, (mark, None)).is_none() {
+            self.order.push_back(row);
         }
+        while self.order.len() > KEPT {
+            if let Some(old) = self.order.pop_front() {
+                self.by_row.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Drops recorded command marks outside `keep_rows` and shrinks backing tables (used on
+    /// scrollback clear), preserving the active in-flight prompt state and surviving screen rows.
+    pub(crate) fn clear_history(&mut self, keep_rows: &[u128]) {
+        let active_row = self.prompt.active_row();
+        let keep = |id: &u128| active_row == Some(*id) || keep_rows.contains(id);
+        self.by_row.retain(|id, _| keep(id));
+        self.order.retain(keep);
+        self.by_row.shrink_to(self.by_row.len());
+        self.order.shrink_to(self.order.len());
+    }
+
+    /// Approximate Rust-heap bytes retained by OSC 133 command marks and scanner scratch.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let scan_bytes = match &self.scan {
+            Scan::Body { buf, .. } => buf.capacity(),
+            Scan::Idle | Scan::Prefix(_) => 0,
+        };
+        self.by_row
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u128, (CommandMark, Option<u64>))>() + 8)
+            .saturating_add(self.order.capacity().saturating_mul(std::mem::size_of::<u128>()))
+            .saturating_add(scan_bytes)
     }
 
     /// Row `id`'s mark, if it has one and its text (`hash`) is the text it was made on.
@@ -79,47 +180,60 @@ impl Marks {
 
 /// Finds `ESC ] 133 ; <body> (BEL | ESC \)` across chunk boundaries, skipping to each ESC.
 #[derive(Default)]
-struct Scan {
-    matched: usize,
-    body: Option<Vec<u8>>,
-    esc: bool,
+enum Scan {
+    #[default]
+    Idle,
+    /// Matched `1..6` leading bytes of `\x1b]133;`.
+    Prefix(u8),
+    /// Collecting OSC 133 payload bytes; `esc` is true right after seeing `0x1b`.
+    Body { buf: Vec<u8>, esc: bool },
 }
 
 impl Scan {
     fn next(&mut self, bytes: &[u8]) -> Option<(usize, Vec<u8>)> {
-        let mut i = 0;
-        while i < bytes.len() {
-            if self.body.is_none() && self.matched == 0 {
-                i += memchr::memchr(0x1b, &bytes[i..])?;
-            }
-            let b = bytes[i];
-            i += 1;
-            if let Some(body) = &mut self.body {
-                if b == 0x07 || (self.esc && b == b'\\') {
-                    self.esc = false;
-                    return self.body.take().map(|body| (i, body));
+        let total = bytes.len();
+        let mut rest = bytes;
+        loop {
+            match self {
+                Self::Idle => {
+                    let pos = memchr::memchr(0x1b, rest)?;
+                    rest = rest.get(pos + 1..)?;
+                    *self = Self::Prefix(1);
                 }
-                if self.esc {
-                    // ESC then something else: not a terminator, so not a mark.
-                    (self.body, self.esc, self.matched) = (None, false, usize::from(b == 0x1b));
-                    continue;
+                Self::Prefix(matched) => {
+                    let (&b, tail) = rest.split_first()?;
+                    rest = tail;
+                    let idx = usize::from(*matched);
+                    if let Some(&want) = PREFIX.get(idx)
+                        && b == want
+                    {
+                        if idx + 1 == PREFIX.len() {
+                            *self = Self::Body { buf: Vec::new(), esc: false };
+                        } else {
+                            *matched += 1;
+                        }
+                    } else {
+                        *self = if b == 0x1b { Self::Prefix(1) } else { Self::Idle };
+                    }
                 }
-                if b == 0x1b {
-                    self.esc = true;
-                } else if body.len() < BODY_MAX {
-                    body.push(b);
+                Self::Body { buf, esc } => {
+                    let (&b, tail) = rest.split_first()?;
+                    rest = tail;
+                    if b == 0x07 || (*esc && b == b'\\') {
+                        let done = std::mem::take(buf);
+                        *self = Self::Idle;
+                        return Some((total - rest.len(), done));
+                    }
+                    if *esc {
+                        // ESC then something else: not a terminator, so not a mark.
+                        *self = if b == 0x1b { Self::Prefix(1) } else { Self::Idle };
+                    } else if b == 0x1b {
+                        *esc = true;
+                    } else if buf.len() < BODY_MAX {
+                        buf.push(b);
+                    }
                 }
-                continue;
-            }
-            if b == PREFIX[self.matched] {
-                self.matched += 1;
-                if self.matched == PREFIX.len() {
-                    (self.matched, self.body) = (0, Some(Vec::new()));
-                }
-            } else {
-                self.matched = usize::from(b == 0x1b);
             }
         }
-        None
     }
 }

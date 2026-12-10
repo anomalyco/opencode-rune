@@ -28,7 +28,6 @@ struct Panel {
     list: Option<JsFn>,
     on_focus: Option<JsFn>,
     on_close: Option<JsFn>,
-    is_wide: Option<JsFn>,
     tab_title: Option<JsFn>,
     enabled: Option<JsFn>,
     closed_tab: Option<JsFn>,
@@ -86,8 +85,9 @@ pub fn providers(app: &App) -> Vec<PanelRegistration> {
                 return None;
             }
             let order = c.panels.iter().filter_map(|c| c.spec.order).min().unwrap_or(40) as i32;
-            // A transient panel's tabs leave the strip once its `list` no longer names them.
-            let transient = c.panels.iter().any(|c| c.spec.transient == Some(true));
+            // A transient panel's tabs leave the strip once its `list` no longer names them;
+            // a dormant plugin cannot answer `list`, so never mark it transient until it runs.
+            let transient = p.running() && c.panels.iter().any(|c| c.spec.transient == Some(true));
             Some(PanelRegistration::new(intern(&p.manifest.id), order, pane(c.panels.first().and_then(|f| f.spec.pane)), transient))
         })
         .collect()
@@ -158,7 +158,6 @@ fn panels(app: &App, plugin: &str) -> Option<(usize, Vec<Panel>)> {
             list: c.f("list").cloned(),
             on_focus: c.f("onFocus").cloned(),
             on_close: c.f("onClose").cloned(),
-            is_wide: c.f("isWide").cloned(),
             tab_title: c.f("tabTitle").cloned(),
             enabled: c.f("enabled").cloned(),
             closed_tab: c.f("closedTab").cloned(),
@@ -297,7 +296,7 @@ fn instance_tab(plugin: &str, spec: &PanelSpec, group: &'static str, t: &PanelTa
 
 /// What a panel's functions receive about tab `tab` of `session`.
 fn props(app: &App, panel: &Panel, session: &str, tab: &str, active: bool, placement: &str, size: (f32, f32)) -> Data {
-    let directory = app.session(session).map_or("", |s| s.directory.as_str()).to_owned();
+    let directory = app.session_untracked(session).map_or("", |s| s.directory.as_str()).to_owned();
     let instance = if panel.list.is_some() { Data::String(tab.to_owned()) } else { Data::Nil };
     map([
         ("sessionId", Data::String(session.to_owned())),
@@ -476,7 +475,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     let active_panel_w = if !compact && resize_w { w_px as f32 } else { ctx.pane_size.0 };
     let _restore_scale = RestoreScale(&plugins.panel_scale, plugins.panel_scale.replace(ctx.env_scale));
     let _restore_width = RestoreWidth(&plugins.panel_width, plugins.panel_width.replace(active_panel_w));
-    let directory = app.session(ctx.session_id).map_or("", |s| s.directory.as_str());
+    let directory = app.session_untracked(ctx.session_id).map_or("", |s| s.directory.as_str());
     // The nested view it opened in the More drawer (`Layout:OpenDrawerView`).
     let more = &app.layout.narrow.more;
     let nested_data = ctx
@@ -622,7 +621,9 @@ fn asleep_launchers(app: &App, ctx: &PanelSessionCtx) -> Vec<PanelLauncherDesc> 
     let id = p.manifest.id.as_str();
     let fns = |key: &str, name: &str| dormant::recorded_fn(app, id, "panels", key, name);
     let c = p.half.contribs.borrow();
-    if c.panels.iter().any(|q| fns(q.key, "enabled")) || c.menu_items.iter().any(|m| dormant::recorded_fn(app, id, "menu_items", m.key, "when")) {
+    if dormant::launchers_visible(app, ctx.session_id)
+        && (c.panels.iter().any(|q| fns(q.key, "enabled")) || c.menu_items.iter().any(|m| dormant::recorded_fn(app, id, "menu_items", m.key, "when")))
+    {
         dormant::want_now(app, id);
     }
     let mut out: Vec<PanelLauncherDesc> = c

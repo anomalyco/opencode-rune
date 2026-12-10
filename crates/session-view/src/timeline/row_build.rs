@@ -7,16 +7,17 @@
 
 mod pending;
 mod stream_key;
+pub(super) use stream_key::reasoning_scan_and_meta;
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use opencode_kit::model::{self, Message, Part, Transcript};
 use rune::{El, col, text};
 
 use super::group_hash::{
-    self, RowMemoContext, calls_busy, extra_after_for, has_mermaid_fence, steps_from_locs,
-    steps_have_mermaid_fence, steps_may_have_math,
+    self, RowMemoContext, extra_after_for, steps_from_locs, steps_have_mermaid_fence,
+    steps_may_have_math,
 };
 use super::stamp_cache::{self, CacheWrite, TimelineRowCtx};
 use super::row_height::{
@@ -30,9 +31,70 @@ use super::{
 use crate::TimelineHost;
 use crate::detail::Category;
 use crate::palette::Pal;
-use crate::run_state::{LiveActivity, TurnTailState};
 use crate::style::UI;
 use crate::turns::{self, Block, Step};
+
+pub(super) fn scan_may_have_ui(scan: TextScan, streaming: bool, body: &str) -> bool {
+    scan.has(FLAG_UI)
+        || (streaming && scan.has(FLAG_FENCE) && !body.ends_with('\n') && {
+            let tail = body.rfind('\n').map_or(0, |i| i + 1);
+            crate::genui::may_have_ui(&body[tail..], true)
+        })
+}
+
+fn interrupted_divider<S: TimelineHost>(s: &S, p: &Pal, run: crate::compaction::Run) -> El {
+    crate::compaction::divider_of(s, p, text(opencode_i18n::t!("ui.message.interrupted")).key("label").font(UI).color(p.faint), run)
+}
+
+fn with_calls_output_after<'a, R>(
+    script_loc: Option<turns::Loc>,
+    slice: &'a [Message],
+    script_diffs: bool,
+    steps: &[Step<'a>],
+    f: impl FnOnce(&HashMap<String, (&str, String)>) -> R,
+) -> R {
+    let script_step = script_loc.and_then(|sl| sl.step(slice, script_diffs));
+    let out_after = match &script_step {
+        Some(st) => turns::output_after_from_script(st, steps),
+        None => HashMap::new(),
+    };
+    f(&out_after)
+}
+
+pub(super) fn hold_math_if<S: TimelineHost>(s: &S, has_math: bool) {
+    if has_math && let Some(m) = s.math_client() {
+        m.hold();
+    }
+}
+
+fn step_at<'a>(t: &'a Transcript, start: usize, at: turns::Loc, script_diffs: bool) -> (usize, Option<Step<'a>>) {
+    let mi = start + at.entry as usize;
+    (mi, at.step(&t.messages[start..(mi + 1).min(t.messages.len())], script_diffs))
+}
+
+pub(super) fn stack_turn_key<'a>(buf: &'a mut [u8; 160], owned: &'a mut String, session: &str, run: &str) -> &'a str {
+    let total = session.len().saturating_add(1).saturating_add(run.len());
+    if total <= buf.len() {
+        let n = session.len();
+        buf[..n].copy_from_slice(session.as_bytes());
+        buf[n] = 0;
+        buf[n + 1..total].copy_from_slice(run.as_bytes());
+        std::str::from_utf8(&buf[..total]).unwrap_or("")
+    } else {
+        *owned = format!("{session}\u{0}{run}");
+        owned.as_str()
+    }
+}
+
+fn steps_through_last<'a>(
+    t: &'a Transcript,
+    start: usize,
+    group: &[turns::Loc],
+    script_diffs: bool,
+) -> Option<(usize, Vec<Step<'a>>)> {
+    let end = start + group.last()?.entry as usize + 1;
+    steps_from_locs(group, &t.messages[start..end], script_diffs).map(|steps| (end, steps))
+}
 
 /// Virtual-row root modifiers applied inside `rune::memo` so placeholders stay unmodified.
 #[derive(Clone, Copy)]
@@ -81,22 +143,28 @@ impl RowSpec {
     /// (`reply_hover`), the tail being a row of its own under it.
     #[allow(clippy::too_many_arguments)]
     fn text_row<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, mi: usize, part: usize, body: &str, fade: f32, live: bool, pt: f32, footer: bool, scan: Option<TextScan>) -> El {
-        let (message, prompt, full_len) = (t.messages[mi].id(), prompt_dir(t, mi), body.len());
+        let (message, full_len) = (t.messages[mi].id(), body.len());
         let paced = s.line_hold().paced(&t.session, message, part);
-        let body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
+        let shown_body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
         let streaming = live || paced.is_some();
         let proof = streaming.then(|| t.text_append_proof(mi, part)).flatten();
-        let body_scan = text_scan_prefix(scan, (body.len() < full_len).then_some(proof).flatten(), body, full_len);
-        let stream_key = stream_key::for_text_part(s, &t.session, message, part, &self.key, body.len(), full_len, streaming, proof);
+        let body_scan = text_scan_prefix(scan, (shown_body.len() < full_len).then_some(proof).flatten(), shown_body, full_len);
         let reveal = if streaming { fade } else { 0.0 };
-        let trim_bottom = rhythm::prose_bottom_trim(body);
-        let media_skip = if !streaming && s.transcript_media() && body_scan.map_or_else(|| body.contains('`'), |sc| sc.has(FLAG_TICK))
+        self.text_row_shown(s, p, t, mi, part, shown_body, full_len, reveal, live, streaming, pt, footer, body_scan, proof)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_row_shown<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, mi: usize, part: usize, shown_body: &str, full_len: usize, reveal: f32, live: bool, streaming: bool, pt: f32, footer: bool, body_scan: Option<TextScan>, proof: Option<model::TextAppendProof>) -> El {
+        let (message, prompt) = (t.messages[mi].id(), prompt_dir(t, mi));
+        let stream_key = stream_key::for_text_part(s, &t.session, message, part, &self.key, shown_body.len(), full_len, streaming, proof);
+        let trim_bottom = rhythm::prose_bottom_trim(shown_body);
+        let media_skip = if !streaming && s.transcript_media() && body_scan.map_or_else(|| shown_body.contains('`'), |sc| sc.has(FLAG_TICK))
             && crate::media::Config::read(true, s.knobs()).dedupe == crate::media::Dedupe::Tools {
             crate::media::turn::turn_tool_media(&t.messages[crate::media::turn::turn_range(t, mi)], s.timeline_detail())
         } else { Vec::new() };
-        let (md_el, max_w, pl) = super::markdown_view_top(s, p, &self.key, body, reveal, streaming, Some(message), prompt, body_scan, &media_skip, stream_key);
+        let (md_el, max_w, pl) = super::markdown_view_top(s, p, &t.session, &self.key, shown_body, reveal, streaming, Some(message), prompt, body_scan, &media_skip, stream_key);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
-        let row = self.wrap_at(s, max_w, pl, col().w_full().pt(if body.trim().is_empty() { 0.0 } else { pt }).child(md_el));
+        let row = self.wrap_at(s, max_w, pl, col().w_full().pt(if shown_body.trim().is_empty() { 0.0 } else { pt }).child(md_el));
         match reply_hover(t, mi, part, live, footer) {
             Some(group) => row.hover_group_shared(group).hover_motion(crate::style::INSTANT, crate::style::INSTANT),
             None => row,
@@ -131,7 +199,6 @@ impl RowSpec {
             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
             return Self::gap_el(s, *height, *divider);
         }
-        let k = s.knobs();
         let fade = ctx.fade;
         let find_ver = cache.map_or_else(|| s.find_row_version(&self.key), |c| c.find_ver);
         let cx = RowMemoContext { base: ctx.base(&t.session, find_ver, self.streaming) };
@@ -141,75 +208,84 @@ impl RowSpec {
                     if let Message::Assistant(a) = &t.messages[*message]
                         && let Some(Part::Text { text: body }) = a.parts.get(*part)
                     {
-                        let scan = text_scan(a.part_gen(*part), t.text_append_proof(*message, *part), body, *live);
-                        let may_ui = scan.has(FLAG_UI)
-                            || (*live && scan.has(FLAG_FENCE) && !body.ends_with('\n') && {
-                                let tail = body.rfind('\n').map_or(0, |i| i + 1);
-                                crate::genui::may_have_ui(&body[tail..], true)
-                            });
-                        let ui_on = may_ui && s.code_block_lang("ui");
-                        let dw = if ui_on { crate::genui::width(s).to_bits() } else if scan.has(FLAG_MERMAID) { crate::genui::diagram_width(s).to_bits() } else { 0 };
                         let hold = s.line_hold();
                         let paced = (!hold.is_empty()).then(|| hold.paced(&t.session, &a.id, *part)).flatten();
+                        let shown_body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body.as_str(), |n| &body[..n]);
+                        let streaming = *live || paced.is_some();
+                        let proof = t.text_append_proof(*message, *part);
+                        let body_scan = if shown_body.len() < body.len() {
+                            text_scan_prefix(None, proof, shown_body, body.len())
+                                .unwrap_or_else(|| text_scan(None, None, shown_body, false))
+                        } else {
+                            text_scan(a.part_gen(*part), proof, body, *live)
+                        };
+                        let ui_on = scan_may_have_ui(body_scan, streaming, shown_body) && s.code_block_lang("ui");
+                        let dw = if ui_on { crate::genui::width(s).to_bits() } else if body_scan.has(FLAG_MERMAID) { crate::genui::diagram_width(s).to_bits() } else { 0 };
                         let line = (ctx.experiments_ver, paced);
-                        let has_fence = scan.has(FLAG_FENCE);
+                        let has_fence = body_scan.has(FLAG_FENCE);
                         let copied = has_fence.then(|| crate::copied::stamp(s));
                         let wrap = has_fence.then(|| (ctx.wrap_code, group_hash::code_wrap_stamp(s.code_wrap_overrides(), &self.key)));
-                        let has_math = scan.has(FLAG_MATH);
-                        if has_math && let Some(m) = s.math_client() {
-                            m.hold();
-                        }
+                        let has_math = body_scan.has(FLAG_MATH);
+                        hold_math_if(s, has_math);
                         let math_gen = has_math.then(|| rune_kit::math::version(&self.key));
                         let footer = ctx.last_text_part == Some((*message, *part));
-                        let pictures = (scan.has(FLAG_IMG) || scan.has(FLAG_LINK)).then(|| {
+                        let pictures = (body_scan.has(FLAG_IMG) || body_scan.has(FLAG_LINK)).then(|| {
                             let m = s.media_store();
-                            let directory = s.active_session_id().and_then(|id| s.session_directory(id));
+                            let directory = s.session_directory(&t.session);
                             (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), directory)
                         });
                         let own = parts::has_reply_hover(t, *message, *part, *live, footer).then(|| t.messages[*message].id());
-                        let chips = scan.has(FLAG_SES).then(|| crate::session_chips::version(s, body));
-                        let code = (!*live && scan.has(FLAG_TICK)).then(|| s.code_links_version());
-                        let videos = (!*live && scan.has(FLAG_VIDEO)).then(|| {
+                        let chips = body_scan.has(FLAG_SES).then(|| crate::session_chips::version(s, shown_body));
+                        let code = (!streaming && body_scan.has(FLAG_TICK)).then(|| s.code_links_version(&t.session));
+                        let videos = (!streaming && body_scan.has(FLAG_VIDEO)).then(|| {
                             (
                                 s.media_store().videos.version(),
-                                s.active_session_id().and_then(|id| s.session_directory(id)),
+                                s.session_directory(&t.session),
                             )
                         });
-                        let inline_media = (!*live && s.transcript_media() && scan.has(FLAG_TICK))
+                        let inline_media = (!streaming && s.transcript_media() && body_scan.has(FLAG_TICK))
                             .then(|| crate::media::turn::text_media_stamp(s, t, *message, ctx.media_cfg, ctx.detail));
-                        let reveal = if *live || line.1.is_some() { fade } else { 0.0 };
+                        let reveal = if streaming { fade } else { 0.0 };
                         let ver = (
                             cx.base,
-                            (scan.hash, body.len()),
+                            (body_scan.hash, shown_body.len()),
                             [*live, ui_on],
                             [pt.to_bits(), reveal.to_bits()],
                             dw,
-                            scan.has(FLAG_FENCE).then(|| s.diagrams().hidden_in(body)).flatten(),
+                            body_scan.has(FLAG_FENCE).then(|| s.diagrams().hidden_in(shown_body)).flatten(),
                             line,
                             (copied, wrap, math_gen, pictures, chips, own, (code, videos, inline_media)),
                         );
                         let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_TEXT, ver);
-                        if let Some(w) = cache && !*live && !scan.has(FLAG_UI) && !scan.has(FLAG_MERMAID) && !scan.has(FLAG_SES) {
-                            stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, stamp_cache::turn_dep_end(t, *message), has_math, has_math, None, Box::new([]));
+                        if let Some(w) = cache && !streaming && !body_scan.has(FLAG_UI) && !body_scan.has(FLAG_MERMAID) && !body_scan.has(FLAG_SES) {
+                            let turn_end = stamp_cache::turn_dep_end(t, *message);
+                            let dep_end = if turn_end != usize::MAX || (s.transcript_media() && body_scan.has(FLAG_TICK)) {
+                                turn_end
+                            } else {
+                                *message + 1
+                            };
+                            stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, dep_end, has_math, has_math, None, Box::new([]));
                         }
                         return self.memo_row_hashed(p, shell, ver_hash, || {
                             if has_math {
-                                rune_kit::math::collect(&self.key, || self.text_row(s, p, t, *message, *part, body, reveal, *live, *pt, footer, Some(scan)))
+                                rune_kit::math::collect(&self.key, || {
+                                    self.text_row_shown(s, p, t, *message, *part, shown_body, body.len(), reveal, *live, streaming, *pt, footer, Some(body_scan), proof)
+                                })
                             } else {
-                                self.text_row(s, p, t, *message, *part, body, reveal, *live, *pt, footer, Some(scan))
+                                self.text_row_shown(s, p, t, *message, *part, shown_body, body.len(), reveal, *live, streaming, *pt, footer, Some(body_scan), proof)
                             }
                         });
                     }
                 }
                 RowContent::Turn { start, end, pt, detail: row } => {
                     let block = row.block as usize;
-                    let (end, live) = proj.turn_bounds(*start, *end, row.live);
-                    let shimmers = row.shimmers && live;
+                    let (end, turn_live) = proj.turn_bounds(*start, *end, row.live);
+                    let live = turn_live && row.live;
                     let (detail, script_diffs, flatten_cm) = (ctx.detail, ctx.script_diffs, ctx.flatten_cm);
                     let flat_exec = script_diffs && !flatten_cm;
                     let turn_cx = ctx.turn(cx.base);
                     match &row.kind {
-                        TurnRowKind::Group { after_changes, group, .. } if !shimmers => {
+                        TurnRowKind::Group { after_changes, group, .. } => {
                             let disclosure = self.disclosure();
                             let open = crate::disclosure::is_open(s, &disclosure, disclosure.starts_with("r-") && detail.expanded(Category::Thinking));
                             let shutting = !open && crate::disclosure::is_shutting(s, &disclosure);
@@ -228,21 +304,16 @@ impl RowSpec {
                                     Some(steps) => {
                                         let has_math = steps_may_have_math(&steps);
                                         group_has_math = has_math;
-                                        if has_math && let Some(m) = s.math_client() {
-                                            m.hold();
-                                        }
-                                        if calls_busy(&steps, live) {
-                                            can_memo = false;
-                                            None
-                                        } else {
-                                            let async_ver = (
-                                                has_math.then(super::row_height::math_version_tracked),
-                                                steps_have_mermaid_fence(&steps).then(|| s.diagrams().open_id()),
-                                            );
-                                            let aux = (cx.tools_aux(s, Some(&self.key), &steps), async_ver);
-                                            cached_steps = Some(steps);
-                                            Some(aux)
-                                        }
+                                        hold_math_if(s, has_math);
+                                        let has_code_links = steps.iter().any(|st| matches!(st, Step::Text { body } if body.contains('`')));
+                                        let async_ver = (
+                                            has_math.then(super::row_height::math_version_tracked),
+                                            steps_have_mermaid_fence(&steps).then(|| s.diagrams().open_id()),
+                                            has_code_links.then(|| s.code_links_version(&t.session)),
+                                        );
+                                        let aux = (cx.tools_aux(s, Some(&self.key), &steps), async_ver);
+                                        cached_steps = Some(steps);
+                                        Some(aux)
                                     }
                                     None => {
                                         can_memo = false;
@@ -284,8 +355,8 @@ impl RowSpec {
                                         return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, group, *start..range.end, live, fade, &extra_after).pt(*pt));
                                     }
                                     let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-                                    let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
-                                    self.wrap_block(s, &t.session, &blocks, block, live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, live, fade, *pt, flat_exec))
+                                    let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), turn_live, &detail, script_diffs, flatten_cm);
+                                    self.wrap_block(s, &t.session, &blocks, block, turn_live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, turn_live, fade, *pt, flat_exec))
                                 });
                             }
                         }
@@ -313,34 +384,23 @@ impl RowSpec {
                             }
                         }
                         TurnRowKind::Subagent { loc: at } => {
-                            let mi = *start + at.entry as usize;
-                            if let Some(step) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
+                            if let (mi, Some(step)) = step_at(t, *start, *at, script_diffs) {
                                 let sub_ver = group_hash::subagent_row_stamp(s, &t.session, &step);
-                                let ver = (
-                                    turn_cx,
-                                    group_hash::detail_of(s, t, mi..mi + 1, &detail, script_diffs, flatten_cm),
-                                    *at,
-                                    sub_ver,
-                                    pt.to_bits(),
-                                );
+                                let ver = (turn_cx, group_hash::detail_of(s, t, mi..mi + 1, &detail, script_diffs, flatten_cm), *at, sub_ver, pt.to_bits());
                                 return self.memo_row(p, shell, stamp_cache::TAG_SUBAGENT, ver, || {
                                     self.wrap(s, turns::subagent_row(s, p, &t.session, &step, block).pt(*pt))
                                 });
                             }
                         }
                         TurnRowKind::Question { loc: at } => {
-                            let mi = *start + at.entry as usize;
-                            if let Some(Step::Tool { id, status, payload, .. }) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
+                            if let (mi, Some(Step::Tool { id, status, payload, .. })) = step_at(t, *start, *at, script_diffs) {
                                 let expanded = s.expanded();
-                                let qstate = expanded.get_prefixed("question-", id);
-                                let open = qstate.is_none_or(|d| d == crate::disclosure::Disclosure::Open);
-                                let shutting = matches!(qstate, Some(crate::disclosure::Disclosure::Shutting { .. }));
-                                let err_stamp = expanded.stamp_parts("tool:", id, "");
+                                let (open, shutting) = expanded.open_and_shutting_prefixed("question-", id, true);
                                 let ver = (
                                     turn_cx,
                                     group_hash::detail_of(s, t, mi..mi + 1, &detail, script_diffs, flatten_cm),
                                     *at,
-                                    ([open, shutting], err_stamp),
+                                    ([open, shutting], expanded.stamp_parts("tool:", id, "")),
                                     pt.to_bits(),
                                     (s.tool_row_action_version(id), s.session_directory(&t.session), crate::copied::stamp(s)),
                                 );
@@ -354,55 +414,72 @@ impl RowSpec {
                             }
                         }
                         TurnRowKind::Secret { loc: at } => {
-                            let mi = *start + at.entry as usize;
-                            if let Some(Step::Tool { id, status, payload, .. }) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
+                            if let (_, Some(Step::Tool { id, status, payload, .. })) = step_at(t, *start, *at, script_diffs) {
                                 return self.wrap(s, crate::tools::secret::view(s, p, &t.session, id, status, payload).pt(*pt));
                             }
                         }
-                        TurnRowKind::Thought { thinking, group } if !shimmers => {
+                        TurnRowKind::Thought { thinking, group } => {
                             if let Some((first, last)) = group.first().zip(group.last()) {
                                 let range = *start + first.entry as usize..*start + last.entry as usize + 1;
                                 let slice = &t.messages[*start..range.end];
                                 let default_open = detail.expanded(Category::Thinking);
-                                let first_step = first.step(slice, script_diffs);
-                                let (open, shutting) = match first_step {
-                                    Some(Step::Thought { msg, index, .. }) => {
-                                        if s.expanded().none_touched() {
-                                            (default_open, false)
-                                        } else {
-                                            let rkey = format!("r-{msg}-{index}");
-                                            let o = crate::disclosure::is_open(s, &rkey, default_open);
-                                            (o, !o && crate::disclosure::is_shutting(s, &rkey))
+                                if let Some(steps) = steps_from_locs(group, slice, script_diffs)
+                                    && let Some(Step::Thought { msg, index, .. }) = steps.first()
+                                {
+                                    let (msg, index) = (*msg, *index);
+                                    let (open, shutting) = if s.expanded().none_touched() {
+                                        (default_open, false)
+                                    } else {
+                                        let rkey = format!("r-{msg}-{index}");
+                                        let o = crate::disclosure::is_open(s, &rkey, default_open);
+                                        (o, !o && crate::disclosure::is_shutting(s, &rkey))
+                                    };
+                                    let (mut has_math, mut has_mermaid) = (false, false);
+                                    let mut stream_meta = Vec::new();
+                                    let content_hash = if open || shutting {
+                                        let mut h = DefaultHasher::new();
+                                        1u8.hash(&mut h);
+                                        for (i, (st, loc)) in steps.iter().zip(group.iter()).enumerate() {
+                                            if let Step::Thought { msg, index, body, took_ms, started } = st {
+                                                let part_streaming = live && took_ms.is_none();
+                                                if !part_streaming && body.is_settled() {
+                                                    let m = body.may_have_math();
+                                                    let d = body.may_have_mermaid();
+                                                    has_math |= m;
+                                                    has_mermaid |= d;
+                                                    (0u8, msg, index, body.len(), body.content_hash(), m, d, took_ms, started).hash(&mut h);
+                                                } else {
+                                                    let cow = body.as_cow();
+                                                    let (scan, meta) = stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming);
+                                                    has_math |= scan.has(FLAG_MATH);
+                                                    has_mermaid |= scan.has(FLAG_MERMAID);
+                                                    (1u8, msg, index, scan.hash, body.len(), took_ms, started).hash(&mut h);
+                                                    stream_meta.resize(i, crate::style::ThoughtStreamMeta::default());
+                                                    stream_meta.push(meta);
+                                                }
+                                            }
                                         }
-                                    }
-                                    _ => (false, false),
-                                };
-                                let mut cached_steps = None;
-                                let mut has_math = false;
-                                let mut has_mermaid = false;
-                                let mut can_memo = first_step.is_some();
-                                if can_memo && (open || shutting) {
-                                    match steps_from_locs(group, slice, script_diffs) {
-                                        Some(steps) => {
-                                            has_math = steps_may_have_math(&steps);
-                                            if has_math && let Some(m) = s.math_client() { m.hold(); }
-                                            has_mermaid = steps_have_mermaid_fence(&steps);
-                                            cached_steps = Some(steps);
-                                        }
-                                        None => can_memo = false,
-                                    }
-                                }
-                                if can_memo {
+                                        hold_math_if(s, has_math);
+                                        h.finish()
+                                    } else {
+                                        let eff_thinking = live && (*thinking || steps.iter().any(|st| matches!(st, Step::Thought { took_ms: None, .. })));
+                                        let took: Option<i64> = steps.iter().map(|st| match st { Step::Thought { took_ms, .. } => *took_ms, _ => None }).sum();
+                                        let secs = took.filter(|&ms| !eff_thinking && ms >= 1000).map(|ms| (ms as f64 / 1000.0).round() as i64);
+                                        let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.is_blank()));
+                                        let raw_heading = steps.iter().rev().find_map(|st| match st { Step::Thought { body, .. } => body.heading(), _ => None });
+                                        let mut h = DefaultHasher::new();
+                                        (0u8, msg, index, eff_thinking, secs, has_details, raw_heading).hash(&mut h);
+                                        h.finish()
+                                    };
                                     let copied = (open || shutting).then(|| crate::copied::stamp(s));
                                     let async_ver = (has_math.then(|| super::row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| s.diagrams().open_id()));
-                                    let ver = (turn_cx, group_hash::of(s, t, range.clone(), true, &detail, script_diffs, flatten_cm), group.as_ref(), [live, *thinking, open, shutting], [pt.to_bits(), fade.to_bits()], copied, async_ver);
+                                    let ver = (turn_cx, content_hash, group.as_ref(), [live, *thinking, open, shutting], [pt.to_bits(), fade.to_bits()], copied, async_ver);
                                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_THOUGHT, ver);
                                     if let Some(w) = cache && !live {
                                         stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, range.end, has_math, has_math, None, Box::new([]));
                                     }
                                     return self.memo_row_hashed(p, shell, ver_hash, || {
-                                        let Some(steps) = cached_steps.or_else(|| steps_from_locs(group, slice, script_diffs)) else { return self.wrap(s, col()) };
-                                        let build = || self.wrap(s, turns::thought_row(s, p, &steps, live, *thinking, fade, *pt));
+                                        let build = || self.wrap(s, turns::thought_row_with_stream(s, p, &steps, &stream_meta, live, *thinking, fade, *pt));
                                         if has_math { rune_kit::math::collect(&self.key, build) } else { build() }
                                     });
                                 }
@@ -414,9 +491,7 @@ impl RowSpec {
                                 let hi_entry = script_loc.map_or(last.entry, |sl| sl.entry.max(last.entry));
                                 let range = *start + lo_entry as usize..*start + hi_entry as usize + 1;
                                 let slice = &t.messages[*start..range.end];
-                                if let Some(steps) = steps_from_locs(group, slice, script_diffs)
-                                    && !calls_busy(&steps, live)
-                                {
+                                if let Some(steps) = steps_from_locs(group, slice, script_diffs) {
                                     let after = flat_exec && *after_changes;
                                     let eff_script = script_loc.filter(|_| flat_exec);
                                     let aux = cx.tools_aux(s, None, &steps);
@@ -432,15 +507,13 @@ impl RowSpec {
                                     );
                                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_CALLS, ver);
                                     if let Some(w) = cache && !live {
-                                        stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, range.end, false, false, Some(s.shell_output_version()), stamp_cache::collect_action_ids(&steps));
+                                        let dep_end = if s.transcript_media() { stamp_cache::turn_dep_end(t, *start) } else { range.end };
+                                        stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, dep_end, false, false, Some(s.shell_output_version()), stamp_cache::collect_action_ids(&steps));
                                     }
                                     return self.memo_row_hashed(p, shell, ver_hash, || {
-                                        let script_step = eff_script.and_then(|sl| sl.step(slice, script_diffs));
-                                        let out_after = match &script_step {
-                                            Some(st) => turns::output_after_from_script(st, &steps),
-                                            None => HashMap::new(),
-                                        };
-                                        self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, &out_after, *pt))
+                                        with_calls_output_after(eff_script, slice, script_diffs, &steps, |out_after| {
+                                            self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, out_after, *pt))
+                                        })
                                     });
                                 }
                             }
@@ -495,125 +568,17 @@ impl RowSpec {
                 }
                 RowContent::TurnTail { reply, anchor, detail: tail_detail } => {
                     let (reply, anchor) = (reply.map(|i| i as usize), *anchor as usize);
-                    let (run, busy, tail) = (&tail_detail.run, &tail_detail.busy, &tail_detail.tail);
-                    let session = t.session.as_str();
-                    let anchor_msg = &t.messages[anchor];
-                    let has_text = reply.is_some();
-                    let copy_id = t.messages[reply.unwrap_or(anchor)].id();
-                    let is_active = s.active_session_id() == Some(session);
-                    let mut tk_buf = [0u8; 160];
-                    let tk_owned;
-                    let tk: &str = if session.len() < tk_buf.len() && run.len() <= tk_buf.len() - 1 - session.len() {
-                        let n = session.len();
-                        tk_buf[..n].copy_from_slice(session.as_bytes());
-                        tk_buf[n] = 0;
-                        tk_buf[n + 1..n + 1 + run.len()].copy_from_slice(run.as_bytes());
-                        std::str::from_utf8(&tk_buf[..n + 1 + run.len()]).unwrap_or("")
-                    } else {
-                        tk_owned = format!("{session}\u{0}{run}");
-                        tk_owned.as_str()
-                    };
-                    let draining = reply.is_some_and(|i| s.line_hold().is_draining(session, t.messages[i].id()));
-                    let settling = s.working_state().is_settling(session, run);
-                    let raw_busy = *busy || draining;
-                    let run_st = s.run_state(session);
-                    let tail_state = super::tail::tail_state(s, session, run_st, raw_busy, settling, anchor_msg);
-                    let shown = tail_state.status().is_none() && has_text;
-                    let interrupted = matches!(tail_state, TurnTailState::Interrupted);
-                    let detail = ctx.detail;
-                    let compacting = super::tail::live_compaction(t, s.session_revert(session));
-                    let fades_mask = super::tail::sync_fades(s, session, tk, tail_state, &detail, compacting, shown, interrupted, has_text);
-                    let footer_vis = fades_mask.is_some_and(|m| m[2]);
-                    let words = crate::working::status(s, run_st);
-                    let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
-                    let live_thought_ver = (is_thinking
-                        && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped)
-                        .then(|| {
-                            let lt = super::tail::grouped_live_thoughts(s, t, *busy, is_thinking, &detail);
-                            let default_open = detail.expanded(Category::Thinking);
-                            let open = lt.as_ref().is_some_and(|lt| lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open));
-                            let heading = super::tail::thought_heading(s, session, lt.as_ref(), open);
-                            let details = lt.map(|lt| {
-                                let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
-                                let async_ver = (open || closing).then(|| {
-                                    let has_math = lt.parts.iter().any(|pt| rune_kit::math::may_have_math(pt.body));
-                                    if has_math && let Some(m) = s.math_client() { m.hold(); }
-                                    (has_math.then(super::row_height::math_version_tracked), lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(|| s.diagrams().open_id()))
-                                });
-                                let body_hash = (open || closing).then(|| {
-                                    let mut h = std::hash::DefaultHasher::new();
-                                    fade.to_bits().hash(&mut h);
-                                    for part in &lt.parts { (part.body, part.streaming).hash(&mut h); }
-                                    h.finish()
-                                });
-                                (lt.key, lt.has_details, open, closing, body_hash, async_ver)
-                            });
-                            (heading, details)
-                        });
-                    {
-                        let launch_ver = is_active.then(|| {
-                            let f = &s.working_state().fades;
-                            (self.key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)), f.launches())
-                        });
-                        let retry_stamp = matches!(tail_state, TurnTailState::Live(LiveActivity::Retrying))
-                            .then(|| {
-                                crate::run_state::open_retry(t, s.session_revert(session))
-                                    .map(|r| crate::turn_errors::retry_copy_for(s, r))
-                            })
-                            .flatten();
-                        let sources = (ctx.sources_enabled && !interrupted)
-                            .then(|| reply.and_then(|i| parts::sources_of(s, t, i)))
-                            .flatten();
-                        let favicons = (sources.is_some() && ctx.sources_icons)
-                            .then(|| s.media_store().markdown.version());
-                        let last_text = reply.and_then(|i| parts::last_reply_text(&t.messages[i]));
-                        let copy_y = parts::footer_top(last_text, sources.is_some());
-                        let footer = super::tail::lane_footer(last_text, has_text, interrupted, sources.is_some());
-                        let meta = reply.filter(|_| shown || interrupted || footer_vis).map(|i| parts::reply_meta_stamp(s, t, i));
-                        let copied = crate::copied::is_copied_prefixed(s, "copy-", copy_id);
-                        let footer_ver = s.message_footer_version();
-                        let footer_info = (footer_ver != 0)
-                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(anchor), tail_state.status().is_none()))
-                            .flatten();
-                        let tail_geom = (
-                            [
-                                tail.to_bits(),
-                                copy_y.to_bits(),
-                                footer.to_bits(),
-                                crate::knobs::actions_tail(k).duration.to_bits(),
-                            ],
-                            crate::knobs::working_knobs_stamp(k),
-                        );
-                        let working_ver = (
-                            s.working_state().since(session).map(f64::to_bits),
-                            s.working_state().label(),
-                            is_active.then(|| s.working_state().transition_gen()),
-                        );
-                        let turn_media_ver = (shown && !interrupted && s.transcript_media())
-                            .then(|| crate::media::turn::turn_media_stamp(s, t, reply.unwrap_or(anchor), ctx.media_cfg, ctx.detail));
-                        let ver = (
-                            ctx.turn(cx.base),
-                            &**run,
-                            copy_id,
-                            [*busy, draining, settling, has_text, is_active, copied, compacting],
-                            (run_st, tail_state, words, fades_mask, working_ver),
-                            tail_geom,
-                            (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
-                            (s.turn_tail_extra_version(session), footer_ver, footer_info, turn_media_ver),
-                        );
-                        return self.memo_row(p, shell, stamp_cache::TAG_TURN_TAIL, ver, || {
-                            let (el, fold) = turn_tail(s, p, t, &self.key, run, reply, anchor, *busy, *tail, fade);
-                            self.wrap_tail(s, el, fold)
-                        });
-                    }
+                    let ver_hash = stamp_cache::turn_tail_ver_hash(s, t, ctx, cx.base, &self.key, reply, anchor, tail_detail);
+                    return self.memo_row_hashed(p, shell, ver_hash, || {
+                        let (el, fold) = turn_tail(s, p, t, &self.key, &tail_detail.run, reply, anchor, tail_detail.busy, tail_detail.tail, fade);
+                        self.wrap_tail(s, el, fold)
+                    });
                 }
                 RowContent::TurnDiff { from, detail: diff } => {
                     let id = t.messages[diff.idle as usize].id();
                     let state = s.turn_diff(&t.session, from);
                     let expanded = s.expanded();
-                    let show_state = expanded.get_prefixed("turn-diff:", id);
-                    let open = show_state == Some(crate::disclosure::Disclosure::Open);
-                    let shutting = matches!(show_state, Some(crate::disclosure::Disclosure::Shutting { .. }));
+                    let (open, shutting) = expanded.open_and_shutting_prefixed("turn-diff:", id, false);
                     let ver = (
                         cx.base,
                         (id, &**from, &*diff.files, diff.pt.to_bits()),
@@ -627,7 +592,7 @@ impl RowSpec {
                 RowContent::TurnDivider(run) => {
                     let ver = (cx.base, *run, ctx.divider_gap_bits);
                     return self.memo_row(p, shell, stamp_cache::TAG_TURN_DIVIDER, ver, || {
-                        self.wrap(s, crate::compaction::divider_of(s, p, text(opencode_i18n::t!("ui.message.interrupted")).key("label").font(UI).color(p.faint), *run))
+                        self.wrap(s, interrupted_divider(s, p, *run))
                     });
                 }
                 RowContent::Compaction { message, piece, run } => {
@@ -683,12 +648,7 @@ impl RowSpec {
             },
             RowContent::PendingFooter => parts::pending_footer_row(s, p),
             RowContent::CompactionQueued(run) => crate::compaction::queued(s, p, *run),
-            RowContent::TurnDivider(run) => crate::compaction::divider_of(
-                s,
-                p,
-                text(opencode_i18n::t!("ui.message.interrupted")).key("label").font(UI).color(p.faint),
-                *run,
-            ),
+            RowContent::TurnDivider(run) => interrupted_divider(s, p, *run),
             RowContent::TurnDiff { from, detail: diff } => {
                 crate::turn_diff::view(s, p, &t.session, t.messages[diff.idle as usize].id(), from, &diff.files, diff.pt)
             }
@@ -717,17 +677,15 @@ impl RowSpec {
             },
             RowContent::Turn { start, end, pt, detail: row } => {
                 let block = row.block as usize;
-                let (end, live) = proj.turn_bounds(*start, *end, row.live);
+                let (end, turn_live) = proj.turn_bounds(*start, *end, row.live);
+                let live = turn_live && row.live;
                 let detail = s.timeline_detail();
                 let script_diffs = s.full_codemode(&t.session);
                 let flatten_cm = s.flatten_code_mode();
                 let flat_exec = script_diffs && !flatten_cm;
                 match &row.kind {
                     TurnRowKind::Group { after_changes, group, .. } => {
-                        if let Some(last) = group.last()
-                            && let Some(steps) = steps_from_locs(group, &t.messages[*start..*start + last.entry as usize + 1], script_diffs)
-                        {
-                            let grp_end = *start + last.entry as usize + 1;
+                        if let Some((grp_end, steps)) = steps_through_last(t, *start, group, script_diffs) {
                             let extra_after = extra_after_for(&steps, flat_exec && *after_changes);
                             return self.wrap(
                                 s,
@@ -736,9 +694,7 @@ impl RowSpec {
                         }
                     }
                     TurnRowKind::Events { group } => {
-                        if let Some(last) = group.last()
-                            && let Some(steps) = steps_from_locs(group, &t.messages[*start..*start + last.entry as usize + 1], script_diffs)
-                        {
+                        if let Some((_, steps)) = steps_through_last(t, *start, group, script_diffs) {
                             return self.wrap(s, turns::events_row(s, p, &t.session, &self.key, &steps).pt(*pt));
                         }
                     }
@@ -758,10 +714,35 @@ impl RowSpec {
                         }
                     }
                     TurnRowKind::Thought { thinking, group } => {
-                        if let Some(last) = group.last()
-                            && let Some(steps) = steps_from_locs(group, &t.messages[*start..*start + last.entry as usize + 1], script_diffs)
-                        {
-                            return self.wrap(s, turns::thought_row(s, p, &steps, live, *thinking, fade, *pt));
+                        if let Some((_, steps)) = steps_through_last(t, *start, group, script_diffs) {
+                            let default_open = detail.expanded(Category::Thinking);
+                            let needs_body = match steps.first() {
+                                Some(Step::Thought { msg, index, .. }) => {
+                                    let rkey = format!("r-{msg}-{index}");
+                                    crate::disclosure::is_open(s, &rkey, default_open) || crate::disclosure::is_shutting(s, &rkey)
+                                }
+                                _ => false,
+                            };
+                            let stream_meta: Vec<_> = if needs_body {
+                                steps
+                                    .iter()
+                                    .zip(group.iter())
+                                    .filter_map(|(st, loc)| match st {
+                                        Step::Thought { msg, body, took_ms, .. } => {
+                                            let part_streaming = live && took_ms.is_none();
+                                            if !part_streaming && body.is_settled() {
+                                                return Some(crate::style::ThoughtStreamMeta::default());
+                                            }
+                                            let cow = body.as_cow();
+                                            Some(stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming).1)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            return self.wrap(s, turns::thought_row_with_stream(s, p, &steps, &stream_meta, live, *thinking, fade, *pt));
                         }
                     }
                     TurnRowKind::Calls { kind: ckind, after_changes, script_loc, group } => {
@@ -770,25 +751,22 @@ impl RowSpec {
                             let slice = &t.messages[*start..*start + hi_entry as usize + 1];
                             if let Some(steps) = steps_from_locs(group, slice, script_diffs) {
                                 let after = flat_exec && *after_changes;
-                                let script_step = script_loc.filter(|_| flat_exec).and_then(|sl| sl.step(slice, script_diffs));
-                                let out_after = match &script_step {
-                                    Some(st) => turns::output_after_from_script(st, &steps),
-                                    None => HashMap::new(),
-                                };
-                                return self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, &out_after, *pt));
+                                return with_calls_output_after(script_loc.filter(|_| flat_exec), slice, script_diffs, &steps, |out_after| {
+                                    self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, out_after, *pt))
+                                });
                             }
                         }
                     }
                     TurnRowKind::Fallback { .. } => {}
                 }
                 let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-                let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
+                let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), turn_live, &detail, script_diffs, flatten_cm);
                 return match blocks.get(block) {
                     Some(Block::Text { body, live, msg, part, .. }) => {
                         let mi = start + msg;
                         self.text_row(s, p, t, mi, *part, body, fade, *live, *pt, footer_text(t, mi, *part), None)
                     }
-                    _ => self.wrap_block(s, &t.session, &blocks, block, live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, live, fade, *pt, flat_exec)),
+                    _ => self.wrap_block(s, &t.session, &blocks, block, turn_live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, turn_live, fade, *pt, flat_exec)),
                 };
             }
         };

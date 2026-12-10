@@ -9,13 +9,17 @@ use browser_policy::{destination_origin, file_url_within, is_file_scheme};
 use opencode_i18n::t;
 use rune::{PointerPress, Tx};
 
-fn target(app: &App, href: &str) -> Option<(String, Link)> {
+fn resolve_session<'a>(app: &'a App, session: Option<&'a str>) -> Option<&'a str> {
+    session.filter(|s| !s.is_empty()).or_else(|| app.active_session_id())
+}
+
+fn target(app: &App, session: Option<&str>, href: &str) -> Option<(String, Link)> {
     if browser_policy::is_raw_unc_href(href) {
         return None;
     }
     let is_code_link = href.starts_with(opencode_ui::style::CODE_LINK);
     let href = href.strip_prefix(opencode_ui::style::CODE_LINK).unwrap_or(href).trim();
-    let raw_dir = links::link_directory(app, app.active_session_id()?);
+    let raw_dir = links::link_directory(app, resolve_session(app, session)?);
     let pinned = if app.can_reveal_outside() {
         app.pinned_local_root(&raw_dir)
     } else {
@@ -59,10 +63,10 @@ fn web_url(href: &str) -> bool {
     destination_origin(href).is_some()
 }
 
-fn is_remote_session(app: &App) -> bool {
+fn is_remote_session(app: &App, session: Option<&str>) -> bool {
     let non_local = app.live_server().is_some_and(|s| !s.is_local());
     #[cfg(not(target_arch = "wasm32"))]
-    let non_sidecar = !app.browser_server_for_session(app.active_session_id()).is_sidecar();
+    let non_sidecar = !crate::servers::runtime::is_local_sidecar(&app.browser_server_for_session(resolve_session(app, session)));
     #[cfg(target_arch = "wasm32")]
     let non_sidecar = false;
     non_local || non_sidecar
@@ -87,10 +91,10 @@ fn is_playable_media(path: &str, allow_audio: bool) -> bool {
     video::is_video(path) || (allow_audio && is_audio_file(path))
 }
 
-fn media_preview(app: &App, href: &str, allow_audio: bool) -> Option<String> {
+fn media_preview(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Option<String> {
     if !cfg!(any(target_os = "macos", target_os = "windows")) { return None; }
-    let (dir, link) = target(app, href)?;
-    let remote = is_remote_session(app);
+    let (dir, link) = target(app, session, href)?;
+    let remote = is_remote_session(app, session);
     match link {
         // A machine's file streams through the server as a remote session's does.
         Link::Inside { path, .. } | Link::Machine { path, .. } if is_playable_media(&path, allow_audio) => {
@@ -127,16 +131,17 @@ fn media_preview(app: &App, href: &str, allow_audio: bool) -> Option<String> {
 /// outside-workspace), keeping cloned-repo bytes out of in-process OS demuxers/decoders until
 /// clicked. Returns the real sanitized display path shown on the control with zero disk or
 /// network I/O on display. `http(s)` video links stay ordinary links and open in the browser pane.
-pub(crate) fn video(app: &App, href: &str) -> Option<String> {
-    media_preview(app, href, false)
+pub(crate) fn video(app: &App, session: &str, href: &str) -> Option<String> {
+    media_preview(app, Some(session), href, false)
 }
 
 /// Pure lexical pre-check for a video or audio file named in inline code (`opencode#68464`),
 /// trying `folder` and project-lookup candidate paths without touching disk or network.
-pub(crate) fn media_source(app: &App, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
-    let dir = app.active_session_id().map(|id| links::link_directory(app, id));
+pub(crate) fn media_source(app: &App, session: &str, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
+    let sid = resolve_session(app, Some(session));
+    let dir = sid.map(|id| links::link_directory(app, id));
     for cand in session_view::media::parse::candidate_paths(dir.as_deref(), path, folder, lookup) {
-        if let Some(shown) = media_preview(app, &cand, true) {
+        if let Some(shown) = media_preview(app, sid, &cand, true) {
             return Some(shown);
         }
     }
@@ -167,14 +172,14 @@ fn keep_reply_temp_media(temp: opencode_kit::client::TempMediaFile) -> Option<St
 /// - `Link::Outside` (local sessions only): verifies via `browser_policy::verify_local_path`
 ///   (fixed drive / `MNT_LOCAL`, no UNC, mapped/`subst`-to-UNC, symlinks/junctions, or autofs;
 ///   regular file only).
-fn try_load_media(app: &App, href: &str, allow_audio: bool) -> Result<String, String> {
+fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Result<String, String> {
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return Err(t!("rune.files.link.outside").to_owned());
     }
-    let Some((dir, link)) = target(app, href) else {
+    let Some((dir, link)) = target(app, session, href) else {
         return Err(t!("rune.files.link.outside").to_owned());
     };
-    let remote = is_remote_session(app);
+    let remote = is_remote_session(app, session);
     match link {
         Link::Inside { path, .. } | Link::Machine { path, .. } if is_playable_media(&path, allow_audio) => {
             let src = if remote || crate::files::data::is_machine_file(&path) {
@@ -208,9 +213,9 @@ fn try_load_media(app: &App, href: &str, allow_audio: bool) -> Result<String, St
     }
 }
 
-pub(crate) fn load_video(app: &mut App, href: &str) -> Option<String> {
+pub(crate) fn load_video(app: &mut App, session: &str, href: &str) -> Option<String> {
     if !cfg!(any(target_os = "macos", target_os = "windows")) { return None; }
-    match try_load_media(app, href, false) {
+    match try_load_media(app, Some(session), href, false) {
         Ok(src) => Some(src),
         Err(reason) => {
             crate::status_toast::fail(app, t!("rune.openIn.failed"), reason);
@@ -221,12 +226,13 @@ pub(crate) fn load_video(app: &mut App, href: &str) -> Option<String> {
 
 /// Verifies and resolves an inline-code video or audio target strictly on explicit user click
 /// (`opencode#68464`), trying `folder` and project-lookup candidates in order.
-pub(crate) fn load_media(app: &mut App, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
+pub(crate) fn load_media(app: &mut App, session: &str, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
     if !cfg!(any(target_os = "macos", target_os = "windows")) { return None; }
-    let dir = app.active_session_id().map(|id| links::link_directory(app, id));
+    let sid = resolve_session(app, Some(session)).map(str::to_owned);
+    let dir = sid.as_deref().map(|id| links::link_directory(app, id));
     let mut last_err: Option<String> = None;
     for cand in session_view::media::parse::candidate_paths(dir.as_deref(), path, folder, lookup) {
-        match try_load_media(app, &cand, true) {
+        match try_load_media(app, sid.as_deref(), &cand, true) {
             Ok(src) => return Some(src),
             Err(reason) => last_err = Some(reason),
         }
@@ -244,14 +250,14 @@ pub(crate) fn menu(app: &mut App, href: &str, press: PointerPress, tx: &mut Tx) 
         let menu = menu.item(Item::new("external", t!("rune.browser.menu.external")))
             .item(Item::new("copy", t!("rune.browser.menu.copyLink")));
         popup::open(app, menu, press, tx, move |app, id, tx| match id {
-            Some("external") => app.route_web_or_app_link(None, &url, crate::surfaces::browser::links::LinkSource::Chat, Some(true), tx),
+            Some("external") => app.route_web_or_app_link(None, &url, crate::surfaces::browser::links::LinkSource::Chat, crate::surfaces::browser::links::LinkOpen::External, tx),
             Some("copy") => tx.copy(url),
             _ => {}
         });
         return true;
     }
     if !app.can_reveal_outside() { return false; }
-    let Some((dir, link)) = target(app, href) else { return false };
+    let Some((dir, link)) = target(app, None, href) else { return false };
     let (inside, path) = match link {
         // `target` gives the pinned physical root, or the session's own directory where
         // `pinned_local_root` refused it: that pin enforces the browser HTML preview scope
@@ -358,4 +364,52 @@ pub(crate) fn visibility_stamp(app: &App) -> Option<u64> {
     )
         .hash(&mut h);
     Some(h.finish())
+}
+
+/// `true` when non-`file:` tab `plugin:tab_id` (present in `stored.all`) is guaranteed to appear
+/// in `resolve_side_region().strip`, skipping `surfaces_version()`.
+pub(super) fn active_non_file_tab_listed(
+    app: &App, plugins: &crate::plugin_host::PluginHost, other: &crate::plugin_host::Plugin,
+    plugin: &str, tab_id: &str, view_sid: &str, stored: &crate::panels::SessionTabs,
+) -> bool {
+    use std::hash::{Hash, Hasher};
+    use crate::plugin_host::ui::{panel_cache::{ListedKeyRef, deps_may_reenter}, surfaces::stamp_surface_deps};
+    #[cfg(not(target_arch = "wasm32"))]
+    if other.half.is_builtin(crate::surfaces::browser::PLUGIN) && plugins.mcp_calls.borrow().is_empty()
+        && other.adopted_script().is_some()
+        && let Ok(id) = tab_id.parse::<u64>()
+        && rune::Tracked::untracked(&app.workspace_panes.browser).host.tab(id).is_some()
+        && !crate::plugin_host::native::embeds::is_embed_tab(app, id)
+    { return true; }
+    let (mut list_panels, mut list_len, mut open_buf, mut open_len) = ([([0u8; 64], 0usize); 4], 0usize, [""; 32], 0usize);
+    {
+        let c = other.half.contribs.borrow();
+        if c.panels.iter().any(|p| p.spec.id == tab_id && p.f("list").is_none() && p.f("enabled").is_none() && p.spec.enabled != Some(false)) { return true; }
+        if c.panels.iter().any(|p| p.f("list").is_none() && p.spec.id == tab_id) { return false; }
+        for q in c.panels.iter().filter(|q| q.f("list").is_some() && q.f("enabled").is_none() && q.spec.enabled != Some(false)) {
+            let b = q.spec.id.as_bytes();
+            if list_len == list_panels.len() || b.len() > 64 { return false; }
+            list_panels[list_len].0[..b.len()].copy_from_slice(b);
+            list_panels[list_len].1 = b.len();
+            list_len += 1;
+        }
+        if list_len == 0 { return false; }
+        for k in &stored.all {
+            let Some(kid) = k.strip_prefix(plugin).and_then(|r| r.strip_prefix(':')) else { continue };
+            if c.panels.iter().any(|q| q.f("list").is_none() && q.spec.id == kid) { continue; }
+            if open_len == open_buf.len() { return false; }
+            open_buf[open_len] = kid;
+            open_len += 1;
+        }
+    }
+    let Some(script) = other.adopted_script() else { return false };
+    let mut h = std::hash::DefaultHasher::new();
+    (other.half.surface_version(Some(script)), &open_buf[..open_len]).hash(&mut h);
+    let (asked, map) = (h.finish(), plugins.panel_listed.borrow());
+    list_panels[..list_len].iter().any(|(buf, len)| {
+        std::str::from_utf8(&buf[..*len]).ok().and_then(|pid| map.get(&(plugin, pid, view_sid) as &dyn ListedKeyRef)).is_some_and(|e| {
+            e.asked == asked && !deps_may_reenter(&e.reads) && stamp_surface_deps(app, plugins, &e.reads) == e.read
+                && e.tabs.iter().any(|t| t.instance == tab_id)
+        })
+    })
 }

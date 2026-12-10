@@ -205,7 +205,7 @@ impl Built {
         {
             let mut hits = self.query(&Scope::Palette { archived: false }, q, limit);
             hits.extend(self.query(&Scope::Palette { archived: true }, q, limit));
-            hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
             return hits;
         }
         if let (Scope::Palette { archived: false } | Scope::CommandTitles, Some(first), [b]) = (scope, &self.first, q.trim().as_bytes())
@@ -395,6 +395,25 @@ impl SessionSearch {
         (self.generation.get(), self.landed.get())
     }
 
+    /// True when no search index is built, settling, or building.
+    pub fn is_empty(&self) -> bool {
+        matches!(*self.state.borrow(), State::Empty)
+    }
+
+    /// True when a background build is in flight or settling, or a built index has reached
+    /// [`IDLE_POLL`] and needs a poll pass to retire it.
+    pub fn has_pending_work(&self) -> bool {
+        let used = {
+            let state = self.state.borrow();
+            match &*state {
+                State::Empty => return false,
+                State::Building { .. } | State::Settling { .. } => return true,
+                State::Ready { used, .. } => *used,
+            }
+        };
+        Instant::now().duration_since(used) >= IDLE_POLL
+    }
+
     /// Non-blocking export-time estimate of heap bytes held by the built index and cached answers.
     pub fn estimated_bytes(&self) -> usize {
         let built = self.state.try_borrow().ok().and_then(|s| s.built().map(Built::estimated_bytes)).unwrap_or(0);
@@ -462,14 +481,14 @@ fn recent_sessions(host: &dyn SwitcherHost, archived: bool, limit: usize) -> Vec
     let mut rows: Vec<(i64, &str)> = host
         .sessions()
         .iter()
-        .filter(|s| s.parent.is_none() && s.archived.is_some() == archived && !crate::is_automation(&s.title))
+        .filter(|s| s.parent.is_none() && s.is_archived() == archived && !crate::is_automation(&s.title))
         .map(|s| (host.session_active_ms(s), s.id.as_str()))
         .collect();
     if limit < rows.len() {
         rows.select_nth_unstable_by_key(limit, |r| std::cmp::Reverse(r.0));
         rows.truncate(limit);
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     rows.into_iter().map(|(active, id)| (0, active, id.into())).collect()
 }
 
@@ -513,7 +532,7 @@ fn session_snapshot(host: &dyn SwitcherHost) -> Snapshot {
         id_data.push_str(&s.id);
         id_ends.push(id_end);
         ends.push(text_end);
-        rows.push(Row { active_ms: host.session_active_ms(s), archived: s.archived.is_some(), automation: crate::is_automation(&s.title), project: *project });
+        rows.push(Row { active_ms: host.session_active_ms(s), archived: s.is_archived(), automation: crate::is_automation(&s.title), project: *project });
     }
     Snapshot { version: session_version(host), text, id_data, id_ends, ends, rows, projects }
 }
@@ -582,11 +601,14 @@ pub fn find_sessions(host: &dyn SwitcherHost, scope: Scope, q: &str, limit: usiz
         }
     }
     ss.state.borrow_mut().step(Event::Asked { wall: Instant::now() });
-    if let Some((_, _, hits)) = ss.last.borrow().iter().find(|(s, query, _)| *s == scope && query == q) {
-        return hits.clone();
+    let cached = ss.last.borrow().iter().find(|(s, query, _)| *s == scope && query == q).map(|(_, _, hits)| hits.clone());
+    if let Some(hits) = cached {
+        return hits;
     }
-    let hits = match (ss.state.borrow().built(), &scope) {
-        (Some(b), _) => b.query(&scope, q, limit),
+    // The index borrow ends with this statement, so it never spans `recent_sessions`.
+    let indexed = ss.state.borrow().built().map(|b| b.query(&scope, q, limit));
+    let hits = match (indexed, &scope) {
+        (Some(hits), _) => hits,
         (None, Scope::Palette { archived }) if q.trim().is_empty() => recent_sessions(host, *archived, limit),
         (None, Scope::CommandTitles | Scope::Sessions) if q.trim().is_empty() => recent_sessions(host, false, limit),
         (None, _) => Vec::new(),

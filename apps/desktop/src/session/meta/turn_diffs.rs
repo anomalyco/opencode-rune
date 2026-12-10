@@ -8,9 +8,10 @@
 
 use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 use session_view::turn_diff::{State as View, TurnDiffFile};
 
@@ -23,9 +24,11 @@ const READY_CAP: usize = 16;
 const READY_MAX_BYTES: usize = 8 << 20;
 /// Cap on remembered `State::Failed` entries so offline/error runs cannot grow `states` forever.
 const FAILED_CAP: usize = 64;
+/// Target heap-byte ceiling retained across off-tab `State::Ready` entries during active
+/// 30-second and 5-minute maintenance sweeps (active-tab entries keep `READY_MAX_BYTES`).
+const COLD_TRIM_BUDGET: usize = 1 << 20;
 /// Drop evicted or forgotten `Box<[TurnDiffFile]>` slices off the UI thread at or above this size.
-#[cfg(not(target_arch = "wasm32"))]
-const OFF_THREAD_DROP_BYTES: usize = 1 << 20;
+const OFF_THREAD_DROP_BYTES: usize = 256 << 10;
 /// Minimum `HashMap` capacity kept before `shrink_to_fit` runs on `states`.
 const STATES_SHRINK_FLOOR: usize = 16;
 
@@ -113,17 +116,14 @@ fn retire_diffs(evicted: Vec<Box<[TurnDiffFile]>>, bytes: usize) {
     if evicted.is_empty() {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if bytes >= OFF_THREAD_DROP_BYTES {
-        drop(rune::task::spawn("turn-diff-free", move || drop(evicted)));
+        opencode_ui::drop_off_ui(evicted);
         return;
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = bytes;
     drop(evicted);
 }
 
-fn maybe_shrink_states(states: &mut HashMap<Key, State>) {
+fn maybe_shrink_states(states: &mut FxHashMap<Key, State>) {
     if states.is_empty() || states.capacity() > states.len().saturating_mul(4).max(STATES_SHRINK_FLOOR) {
         states.shrink_to_fit();
     }
@@ -132,7 +132,7 @@ fn maybe_shrink_states(states: &mut HashMap<Key, State>) {
 /// By session and first prompt.
 #[derive(Default)]
 pub struct TurnDiffs {
-    states: HashMap<Key, State>,
+    states: FxHashMap<Key, State>,
     seq: Cell<u64>,
     /// Incremented by `poll_turn_diffs` only when at least one `view()` ran since the previous
     /// poll, so idle ticks and async completions never age out still-mounted rows.
@@ -321,6 +321,79 @@ impl TurnDiffs {
     pub fn forget(&mut self, session: &str) {
         self.retain(&|s| s != session);
     }
+
+    /// Fast read-only pre-check for [`Self::trim_cold`] so clean windows never bump `Tracked`.
+    pub fn has_trimmable(&self, active_sid: Option<&str>, full_rest: bool) -> bool {
+        if full_rest {
+            let hot_floor = self.epoch.saturating_sub(1);
+            return self.states.iter().any(|(k, st)| match st {
+                State::Ready { seen_epoch, .. } => {
+                    active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor
+                }
+                _ => false,
+            });
+        }
+        let mut off_tab_bytes = 0usize;
+        for (k, st) in &self.states {
+            if active_sid != Some(&*k.0)
+                && let State::Ready { bytes, .. } = st
+            {
+                off_tab_bytes = off_tab_bytes.saturating_add(*bytes);
+                if off_tab_bytes > COLD_TRIM_BUDGET {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Evicts cold `State::Ready` turn diffs without ever disturbing currently visible active-tab
+    /// cards: on `FullRest`, evicts off-tab and off-epoch entries (clearing everything only when
+    /// `active_sid` is `None`); on `Active` / `Maintenance`, preserves active-tab diffs under
+    /// [`READY_MAX_BYTES`] and trims only off-tab entries down to [`COLD_TRIM_BUDGET`] (`1 MiB`).
+    pub fn trim_cold(&mut self, active_sid: Option<&str>, full_rest: bool) {
+        let mut evicted = Vec::new();
+        let mut evicted_bytes = 0usize;
+        if full_rest {
+            let hot_floor = self.epoch.saturating_sub(1);
+            self.states.retain(|k, st| {
+                if let State::Ready { diffs, bytes, seen_epoch, .. } = st
+                    && (active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor)
+                {
+                    evicted_bytes = evicted_bytes.saturating_add(*bytes);
+                    evicted.push(std::mem::take(diffs));
+                    return false;
+                }
+                true
+            });
+        } else {
+            let mut off_tab_bytes = self.states.iter().fold(0usize, |acc, (k, st)| match st {
+                State::Ready { bytes, .. } if active_sid != Some(&*k.0) => acc.saturating_add(*bytes),
+                _ => acc,
+            });
+            while off_tab_bytes > COLD_TRIM_BUDGET {
+                let oldest_off_tab = self
+                    .states
+                    .iter()
+                    .filter_map(|(k, st)| match st {
+                        State::Ready { seq, .. } if active_sid != Some(&*k.0) => Some((k, seq.get())),
+                        _ => None,
+                    })
+                    .min_by_key(|&(_, seq)| seq)
+                    .map(|(k, _)| k.clone());
+                let Some(k) = oldest_off_tab else { break };
+                if let Some(State::Ready { diffs, bytes, .. }) = self.states.remove(&k) {
+                    off_tab_bytes = off_tab_bytes.saturating_sub(bytes);
+                    evicted_bytes = evicted_bytes.saturating_add(bytes);
+                    evicted.push(diffs);
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            maybe_shrink_states(&mut self.states);
+            retire_diffs(evicted, evicted_bytes);
+        }
+    }
 }
 
 impl App {
@@ -338,16 +411,22 @@ impl App {
         let wanted = std::mem::take(&mut *self.turn_diffs.wanted.borrow_mut());
         let mut changed = false;
         for key in wanted {
-            if self.turn_diffs.states.contains_key(&key) {
+            let Entry::Vacant(v) = self.turn_diffs.states.entry(key) else {
                 continue;
-            }
+            };
             if !matches!(*self.source, crate::Source::Live { .. }) {
+                let key = v.into_key();
                 self.turn_diffs.insert_failed(key);
                 changed = true;
                 continue;
             }
-            self.turn_diffs.states.insert(key.clone(), State::Loading);
-            let path = format!("/api/session/{}/diff?from={}", crate::switcher::encode(&key.0), crate::switcher::encode(&key.1));
+            let path = format!(
+                "/api/session/{}/diff?from={}",
+                crate::switcher::encode(&v.key().0),
+                crate::switcher::encode(&v.key().1),
+            );
+            let key = v.key().clone();
+            v.insert(State::Loading);
             self.job(move |server| {
                 let loaded = match server.get_within(&path, std::time::Duration::from_secs(30)) {
                     Ok(mut v) => v

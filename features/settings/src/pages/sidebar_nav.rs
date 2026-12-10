@@ -11,7 +11,7 @@ use rune_theme_opencode::icons as ic;
 
 use super::select;
 use crate::host::SettingsHost;
-use crate::mode_card::{GAP, Sketch, card};
+use crate::mode_card::{Sketch, card, group};
 use crate::new_navigation::{
     AutoArchive, GroupBy, NavMode, RowAction, RowDetails, SHOW_DAYS_MAX, SHOW_DAYS_MIN, ShowWindow, TabPosition,
     clamp_show_days, toggle_row_action,
@@ -29,8 +29,12 @@ fn nav_sessions(st: &Settings, _: &dyn SettingsHost) -> bool {
     st.new_navigation_enabled() && st.new_navigation.mode == NavMode::Sessions
 }
 
-fn visible_server_count(s: &dyn SettingsHost) -> usize {
-    s.servers_inventory().into_iter().filter(|e| !s.server_is_hidden(&e.key)).count()
+pub(super) fn visible_server_count(s: &dyn SettingsHost) -> usize {
+    let disabled = s.local_server_disabled();
+    s.servers_inventory()
+        .into_iter()
+        .filter(|e| !s.server_is_hidden(&e.key) && !(disabled && e.key.is_sidecar()))
+        .count()
 }
 
 fn group_by_options(s: &dyn SettingsHost) -> Vec<(String, String)> {
@@ -258,7 +262,15 @@ fn row_actions_picker<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> 
     let label = if list.is_empty() {
         t!("navigation.setting.rowActions.none").to_owned()
     } else {
-        list.iter().map(|a| a.label()).collect::<Vec<_>>().join(", ")
+        let cap = list.iter().map(|a| a.label().len()).sum::<usize>() + list.len().saturating_sub(1) * 2;
+        let mut out = String::with_capacity(cap);
+        for (i, a) in list.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(a.label());
+        }
+        out
     };
     let open = s.popup().open_at(ANCHOR);
     row()
@@ -299,14 +311,7 @@ pub(crate) fn rows<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> Vec
     let nav = &s.settings().new_navigation;
     let side = nav.tab_position == TabPosition::Side;
     let cards = NavMode::ALL.into_iter().fold(
-        row()
-            .key("new-navigation-mode")
-            .role("radiogroup")
-            .label_static(t!("navigation.setting.mode.title"))
-            .focus_group()
-            .gap(GAP)
-            .shrink()
-            .min_w(0.0),
+        group("new-navigation-mode", t!("navigation.setting.mode.title")),
         |r, mode| {
             let (key, sketch) = match mode {
                 NavMode::Tabs => ("new-nav-mode-tabs", if side { Sketch::Side } else { Sketch::Top }),

@@ -56,45 +56,28 @@ pub(super) struct TableKnobs {
     fade: TableFade,
     columns: TableColumns,
     user_markdown: bool,
+    reduced_motion: bool,
 }
 
 impl TableKnobs {
-    fn read(k: &rune_knobs::Knobs) -> Self {
-        let look = match k.get(&crate::knobs::TABLE_SURFACE).round() as usize {
-            0 => TableLook::Flat,
-            2 => TableLook::TonalTray,
-            3 => TableLook::Hairline,
-            _ => TableLook::ConsoleV2,
-        };
-        let width = match k.get(&crate::knobs::TABLE_WIDTH).round() as usize {
-            1 => TableWidth::BleedRight,
-            2 => TableWidth::BleedSymmetric,
-            _ => TableWidth::Column,
-        };
-        let hug = k.get(&crate::knobs::TABLE_HUG) > 0.5;
-        let fade = match k.get(&crate::knobs::TABLE_FADE).round() as usize {
-            0 => TableFade::Pt16,
-            1 => TableFade::Pt36,
-            _ => TableFade::Pt56,
-        };
-        let columns = match k.get(&crate::knobs::TABLE_COLUMNS).round() as usize {
-            1 => TableColumns::WidestFirst,
-            _ => TableColumns::Proportional,
-        };
-        let user_markdown = k.get(&crate::knobs::USER_MARKDOWN) > 0.5;
-        Self { look, width, hug, fade, columns, user_markdown }
+    fn read(k: &rune_knobs::Knobs, reduced_motion: bool) -> Self {
+        let idx = |knob| k.get(knob).round() as usize;
+        Self {
+            look: match idx(&crate::knobs::TABLE_SURFACE) { 0 => TableLook::Flat, 2 => TableLook::TonalTray, 3 => TableLook::Hairline, _ => TableLook::ConsoleV2 },
+            width: match idx(&crate::knobs::TABLE_WIDTH) { 1 => TableWidth::BleedRight, 2 => TableWidth::BleedSymmetric, _ => TableWidth::Column },
+            hug: k.get(&crate::knobs::TABLE_HUG) > 0.5,
+            fade: match idx(&crate::knobs::TABLE_FADE) { 0 => TableFade::Pt16, 1 => TableFade::Pt36, _ => TableFade::Pt56 },
+            columns: if idx(&crate::knobs::TABLE_COLUMNS) == 1 { TableColumns::WidestFirst } else { TableColumns::Proportional },
+            user_markdown: k.get(&crate::knobs::USER_MARKDOWN) > 0.5,
+            reduced_motion,
+        }
     }
 
     #[inline]
     pub(super) fn apply(self) {
-        opencode_ui::readability::sync_table_knobs(
-            self.look,
-            self.width,
-            self.hug,
-            self.fade,
-            self.columns,
-        );
+        opencode_ui::readability::sync_table_knobs(self.look, self.width, self.hug, self.fade, self.columns);
         opencode_ui::readability::set_user_markdown(self.user_markdown);
+        opencode_ui::odometer::set_reduced_motion(self.reduced_motion);
     }
 }
 
@@ -110,6 +93,7 @@ pub(super) struct TimelineRowCtx {
     pub(super) fold_bounce_bits: u32,
     pub(super) turn_flags: [bool; 6],
     pub(super) tile_knobs: u16,
+    pub(super) working_shimmer_knobs: u64,
     pub(super) experiments_ver: (bool, u32, u32),
     pub(super) table_knobs: TableKnobs,
     pub(super) fold_user: bool,
@@ -134,106 +118,50 @@ pub(super) struct TimelineRowCtx {
 impl TimelineRowCtx {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new<S: TimelineHost>(
-        s: &S,
-        p: &Pal,
-        session: &str,
-        t: Option<&Transcript>,
-        sticky: f32,
-        layout: u64,
-        fade: f32,
-        latest_copy: Option<usize>,
+        s: &S, p: &Pal, session: &str, t: Option<&Transcript>,
+        sticky: f32, layout: u64, fade: f32, latest_copy: Option<usize>,
     ) -> Self {
         let k = s.knobs();
         let look: LookStamp = (
-            p.theme,
-            p.generation,
-            p.dark,
-            p.forced,
-            p.readable,
-            opencode_ui::readability::stamp(),
-            opencode_i18n::locale().id(),
-            crate::style::hover_none(),
-            s.transcript_source_id(),
+            p.theme, p.generation, p.dark, p.forced, p.readable,
+            opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
+            crate::style::hover_none(), s.transcript_source_id(),
         );
-        let geom = [
-            crate::style::content_w().to_bits(),
-            crate::scroller::device_scale().to_bits(),
-        ];
+        let geom = [crate::style::content_w().to_bits(), crate::scroller::device_scale().to_bits()];
         let detail = s.timeline_detail();
-        let script_diffs = s.full_codemode(session);
-        let flatten_cm = s.flatten_code_mode();
-        let wrap_code = s.wrap_code_blocks();
-        let reduced_motion = s.reduced_motion();
-        let smooth_timeline = s.smooth_timeline();
-        let tiles = s.timeline_tiles();
+        let (script_diffs, flatten_cm, wrap_code) = (s.full_codemode(session), s.flatten_code_mode(), s.wrap_code_blocks());
+        let (reduced_motion, smooth_timeline, tiles) = (s.reduced_motion(), s.smooth_timeline(), s.timeline_tiles());
         let fold_sp = crate::disclosure::fold(k);
-        let fold = [
-            sticky.to_bits(),
-            fold_sp.duration.to_bits(),
-            k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
-        ];
+        let fold = [sticky.to_bits(), fold_sp.duration.to_bits(), k.get(&crate::disclosure::FOLD_FEATHER).to_bits()];
         let fold_bounce_bits = fold_sp.bounce.to_bits();
         let tile_knobs = if tiles { crate::activity::tiles::knobs_stamp(k) } else { 0 };
+        let working_shimmer_knobs = crate::knobs::working_shimmer_knobs(k);
         let turn_flags = [script_diffs, flatten_cm, wrap_code, reduced_motion, smooth_timeline, tiles];
         let experiments_ver = crate::experiments::version_key(k);
-        let table_knobs = TableKnobs::read(k);
-        let fold_user = s.fold_user_messages();
-        let assistive = s.assistive();
-        let springing = crate::disclosure::springing(s);
-        let sources_enabled = k.get(&crate::knobs::SOURCES_ENABLED) > 0.5;
-        let sources_icons = k.get(&crate::knobs::SOURCES_ICONS) > 0.5;
+        let table_knobs = TableKnobs::read(k, reduced_motion);
+        let (fold_user, assistive, springing) = (s.fold_user_messages(), s.assistive(), crate::disclosure::springing(s));
+        let (sources_enabled, sources_icons) = (k.get(&crate::knobs::SOURCES_ENABLED) > 0.5, k.get(&crate::knobs::SOURCES_ICONS) > 0.5);
         let media_cfg = crate::media::Config::read(s.transcript_media(), k).stamp();
-        let narrow = crate::style::narrow();
-        let divider_gap_bits = k.get(&crate::compaction::DIVIDER_GAP).to_bits();
-        let last_text_part = t.and_then(super::parts::last_text_part);
-        let highlighted_row = s.timeline_highlighted_row(session).map(Box::from);
+        let (narrow, divider_gap_bits) = (crate::style::narrow(), k.get(&crate::compaction::DIVIDER_GAP).to_bits());
         let has_more_above = s.more_above(session);
         let dynamic_hash = compute_dynamic_hash(s, session);
+        // Omit `latest_copy` and `last_text_part` from `ctx_hash`: they are validated per-row
+        // inside `spec_sig` (`TurnFooter` / `TurnText`) so opening or finishing a new assistant
+        // text part during multi-step streaming never clears all cached historical rows.
         let mut h = DefaultHasher::new();
         (
-            look,
-            geom,
-            layout,
-            detail,
-            fold,
-            fold_bounce_bits,
-            turn_flags,
-            tile_knobs,
-            experiments_ver,
+            look, geom, layout, detail, fold, fold_bounce_bits, turn_flags, (tile_knobs, working_shimmer_knobs), experiments_ver,
             [fold_user, assistive, springing, sources_enabled, sources_icons, narrow, has_more_above],
-            [divider_gap_bits, fade.to_bits()],
-            (latest_copy, last_text_part, dynamic_hash, media_cfg),
-        )
-            .hash(&mut h);
+            [divider_gap_bits, fade.to_bits()], (dynamic_hash, media_cfg),
+        ).hash(&mut h);
         Self {
-            look,
-            geom,
-            detail,
-            script_diffs,
-            flatten_cm,
-            fold,
-            fold_bounce_bits,
-            turn_flags,
-            tile_knobs,
-            experiments_ver,
-            table_knobs,
-            fold_user,
-            smooth_timeline,
-            reduced_motion,
-            assistive,
-            wrap_code,
-            springing,
-            sources_enabled,
-            sources_icons,
-            media_cfg,
-            narrow,
-            divider_gap_bits,
-            fade,
-            latest_copy,
-            last_text_part,
-            highlighted_row,
-            has_more_above,
-            ctx_hash: h.finish(),
+            look, geom, detail, script_diffs, flatten_cm, fold, fold_bounce_bits, turn_flags, tile_knobs,
+            working_shimmer_knobs, experiments_ver, table_knobs, fold_user, smooth_timeline, reduced_motion,
+            assistive, wrap_code, springing, sources_enabled, sources_icons, media_cfg, narrow,
+            divider_gap_bits, fade, latest_copy,
+            last_text_part: t.and_then(super::parts::last_text_part),
+            highlighted_row: s.timeline_highlighted_row(session).map(Box::from),
+            has_more_above, ctx_hash: h.finish(),
         }
     }
 
@@ -244,7 +172,7 @@ impl TimelineRowCtx {
 
     #[inline]
     pub(super) fn turn<'a>(&self, base: BaseStamp<'a>) -> TurnStamp<'a> {
-        (base, self.fold, self.detail, self.turn_flags, self.tile_knobs)
+        (base, self.fold, self.detail, self.turn_flags, self.tile_knobs, self.working_shimmer_knobs)
     }
 
     #[inline]
@@ -283,16 +211,9 @@ fn compute_dynamic_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
     )
         .hash(&mut h);
     super::row_height::math_version_tracked().hash(&mut h);
-    let session_dir = s.session_directory(session);
-    session_dir.hash(&mut h);
-    let active_dir = match s.active_session_id() {
-        Some(aid) if aid == session => session_dir,
-        Some(aid) => s.session_directory(aid),
-        None => None,
-    };
-    active_dir.hash(&mut h);
+    s.session_directory(session).hash(&mut h);
     (
-        s.code_links_version(),
+        s.code_links_version(session),
         s.message_footer_version(),
         model::prompt_extras_generation(),
     )
@@ -481,86 +402,56 @@ fn footer_dynamic_sig<S: TimelineHost>(
 /// Computes the fast per-row structural signature for settled-row cache validation.
 /// Returns `None` for row kinds that bypass the settled cache (live rows, subagents, diffs, etc.).
 pub(super) fn spec_sig<S: TimelineHost>(
-    s: &S,
-    t: &Transcript,
-    r: &RowSpec,
-    proj: &Projection,
-    ctx: &TimelineRowCtx,
+    s: &S, t: &Transcript, r: &RowSpec, proj: &Projection, ctx: &TimelineRowCtx,
 ) -> Option<u64> {
     let mut h = DefaultHasher::new();
     match &r.content {
         RowContent::TurnText { message, part, live: false, pt } => {
-            if super::row_height::is_turn_text_settling(s, t, *message) {
-                return None;
-            }
+            if super::row_height::is_turn_text_settling(s, t, *message) { return None; }
             let Message::Assistant(a) = t.messages.get(*message)? else { return None };
             let part_gen: NonZeroU64 = a.part_gen(*part)?;
             let hold = s.line_hold();
-            if !hold.is_empty() && hold.paced(&t.session, &a.id, *part).is_some() {
-                return None;
-            }
-            (TAG_TURN_TEXT, *message, *part, pt.to_bits(), part_gen).hash(&mut h);
-            Some(h.finish())
+            if !hold.is_empty() && hold.paced(&t.session, &a.id, *part).is_some() { return None; }
+            (TAG_TURN_TEXT, *message, *part, pt.to_bits(), part_gen, ctx.last_text_part == Some((*message, *part))).hash(&mut h);
         }
         RowContent::User { message, above, below, top } => {
-            if ctx.assistive {
-                return None;
-            }
+            if ctx.assistive { return None; }
             let Message::User { id, .. } = t.messages.get(*message)? else { return None };
-            if s.user_glow_at(id).is_some()
-                || s.user_menu_open_on(id)
-                || !opencode_kit::mention::user_mentions(id).is_empty()
-            {
+            if s.user_glow_at(id).is_some() || s.user_menu_open_on(id) || !opencode_kit::mention::user_mentions(id).is_empty() {
                 return None;
             }
             (TAG_USER, *message, *above, *below, top.to_bits(), s.user_status_version(id)).hash(&mut h);
-            Some(h.finish())
         }
         RowContent::Turn { start, end, pt, detail: row } => {
-            let (_, live) = proj.turn_bounds(*start, *end, row.live);
-            if live || row.shimmers {
+            let turn_live = proj.turn_bounds(*start, *end, row.live).1;
+            if turn_live && (row.live || row.shimmers) {
                 return None;
             }
             match &row.kind {
-                TurnRowKind::Group { after_changes, group, .. } => {
-                    if group.is_empty() || (ctx.tiles() && r.disclosure().contains(":events:")) {
-                        return None;
-                    }
+                TurnRowKind::Group { after_changes, group, .. } if !group.is_empty() && !(ctx.tiles() && r.disclosure().contains(":events:")) => {
                     (TAG_GROUP, *start, pt.to_bits(), *after_changes, group.as_ref()).hash(&mut h);
-                    Some(h.finish())
                 }
-                TurnRowKind::Thought { thinking, group } => {
-                    if group.is_empty() {
-                        return None;
-                    }
+                TurnRowKind::Thought { thinking, group } if !group.is_empty() => {
                     (TAG_THOUGHT, *start, pt.to_bits(), *thinking, group.as_ref()).hash(&mut h);
-                    Some(h.finish())
                 }
-                TurnRowKind::Calls { kind, after_changes, script_loc, group } => {
-                    if group.is_empty() {
-                        return None;
-                    }
+                TurnRowKind::Calls { kind, after_changes, script_loc, group } if !group.is_empty() => {
                     (TAG_CALLS, *start, pt.to_bits(), *kind, *after_changes, *script_loc, group.as_ref()).hash(&mut h);
-                    Some(h.finish())
                 }
-                TurnRowKind::Question { loc } => {
-                    (TAG_QUESTION, *start, pt.to_bits(), *loc).hash(&mut h);
-                    Some(h.finish())
-                }
+                TurnRowKind::Question { loc } => (TAG_QUESTION, *start, pt.to_bits(), *loc).hash(&mut h),
                 TurnRowKind::Events { group } if !ctx.tiles() && !group.is_empty() => {
                     (TAG_EVENTS, *start, pt.to_bits(), group.as_ref()).hash(&mut h);
-                    Some(h.finish())
                 }
-                _ => None,
+                _ => return None,
             }
         }
         RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
-            (TAG_TURN_FOOTER, *reply, *anchor, *interrupted, *sources).hash(&mut h);
+            let keep_copy = reply.is_some() && ctx.latest_copy == reply.map(|i| i as usize);
+            (TAG_TURN_FOOTER, *reply, *anchor, *interrupted, *sources, keep_copy).hash(&mut h);
             footer_dynamic_sig(s, t, *reply, ctx.narrow, &mut h);
-            Some(h.finish())
         }
-        _ => None,
+        _ => return None,
     }
+    Some(h.finish())
 }
 
 /// Looks up a cached settled row stamp in `O(1)`. Returns `None` on any miss or invalidation.
@@ -645,19 +536,129 @@ pub(super) fn store<S: TimelineHost>(
 
 pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
     CACHE.with(|cell| {
-        let Ok(mut m) = cell.try_borrow_mut() else { return };
-        if kept.is_empty() {
-            m.trim_to(0);
-            return;
-        }
-        m.retain_and_shrink(|k, sc| {
-            let keep = kept.iter().any(|(src, id)| *src == k.0 && id == &k.1);
-            if keep && full_rest {
+        super::lru::trim_kept_sessions(cell, kept, |sc| {
+            if full_rest {
                 sc.rows.trim_to(ROW_REST_CAP);
             }
-            keep
         });
     });
+}
+
+pub(super) fn forget_sessions(ids: &[String]) {
+    CACHE.with(|cell| {
+        if let Ok(mut m) = cell.try_borrow_mut() {
+            m.retain_and_shrink(|k, _| !ids.iter().any(|id| id == &k.1));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn turn_tail_ver_hash<S: TimelineHost>(
+    s: &S,
+    t: &Transcript,
+    ctx: &TimelineRowCtx,
+    base: BaseStamp<'_>,
+    row_key: &str,
+    reply: Option<usize>,
+    anchor: usize,
+    tail_detail: &super::TurnTailDetail,
+) -> u64 {
+    use crate::detail::Category;
+    use crate::run_state::{LiveActivity, TurnTailState};
+    let (run, busy, tail) = (&tail_detail.run, &tail_detail.busy, &tail_detail.tail);
+    let session = t.session.as_str();
+    let anchor_msg = &t.messages[anchor];
+    let has_text = reply.is_some();
+    let copy_id = t.messages[reply.unwrap_or(anchor)].id();
+    let is_active = s.active_session_id() == Some(session);
+    let (mut tk_buf, mut tk_owned) = ([0u8; 160], String::new());
+    let tk = super::row_build::stack_turn_key(&mut tk_buf, &mut tk_owned, session, run);
+    let draining = reply.is_some_and(|i| s.line_hold().is_draining(session, t.messages[i].id()));
+    let settling = s.working_state().is_settling(session, run);
+    let run_st = s.run_state(session);
+    let tail_state = super::tail::tail_state(s, session, run_st, *busy || draining, settling, anchor_msg);
+    let shown = tail_state.status().is_none() && has_text;
+    let interrupted = matches!(tail_state, TurnTailState::Interrupted);
+    let detail = ctx.detail;
+    let compacting = super::tail::live_compaction(t, s.session_revert(session));
+    let fades_mask = super::tail::sync_fades(s, session, tk, tail_state, &detail, compacting, shown, interrupted, has_text);
+    let footer_vis = fades_mask.is_some_and(|m| m[2]);
+    let words = crate::working::status(s, run_st);
+    let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
+    let live_thought_ver = (is_thinking && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped).then(|| {
+        let lt = super::tail::grouped_live_thoughts_indexed(s, t, *busy, is_thinking, &detail);
+        let default_open = detail.expanded(Category::Thinking);
+        let open = lt.as_ref().is_some_and(|it| it.thoughts.has_details && crate::disclosure::is_open(s, &it.thoughts.key, default_open));
+        let heading = super::tail::thought_heading(s, session, lt.as_ref().map(|it| &it.thoughts), open);
+        let details = lt.map(|it| {
+            let (lt, locs) = (it.thoughts, it.locs);
+            let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
+            let (body_hash, async_ver) = if open || closing {
+                let mut h = DefaultHasher::new();
+                ctx.fade.to_bits().hash(&mut h);
+                let (mut has_math, mut has_mermaid) = (false, false);
+                for (part, &(mi, pi, _)) in lt.parts.iter().zip(&locs) {
+                    if !part.streaming && part.body.is_settled() {
+                        let m = part.body.may_have_math();
+                        let d = part.body.may_have_mermaid();
+                        has_math |= m;
+                        has_mermaid |= d;
+                        (0u8, part.body.len(), part.body.content_hash(), m, d).hash(&mut h);
+                    } else {
+                        let part_gen = match t.messages.get(mi) {
+                            Some(Message::Assistant(a)) => a.part_gen(pi),
+                            _ => None,
+                        };
+                        let proof = t.reasoning_append_proof(mi, pi);
+                        let cow = part.body.as_cow();
+                        let scan = super::row_height::text_scan(part_gen, proof, cow.as_ref(), part.streaming);
+                        has_math |= scan.has(super::row_height::FLAG_MATH);
+                        has_mermaid |= scan.has(super::row_height::FLAG_MERMAID);
+                        (1u8, scan.hash, part.body.len(), part.streaming).hash(&mut h);
+                    }
+                }
+                super::row_build::hold_math_if(s, has_math);
+                let async_v = (
+                    has_math.then(super::row_height::math_version_tracked),
+                    has_mermaid.then(|| s.diagrams().open_id()),
+                );
+                (Some(h.finish()), Some(async_v))
+            } else {
+                (None, None)
+            };
+            (lt.key, lt.has_details, open, closing, body_hash, async_ver)
+        });
+        (heading, details)
+    });
+    let launch_ver = is_active.then(|| {
+        let f = &s.working_state().fades;
+        (row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)), f.launches())
+    });
+    let retry_stamp = matches!(tail_state, TurnTailState::Live(LiveActivity::Retrying))
+        .then(|| crate::run_state::open_retry(t, s.session_revert(session)).map(|r| crate::turn_errors::retry_copy_for(s, r)))
+        .flatten();
+    let sources = (ctx.sources_enabled && !interrupted).then(|| reply.and_then(|i| super::parts::sources_of(s, t, i))).flatten();
+    let favicons = (sources.is_some() && ctx.sources_icons).then(|| s.media_store().markdown.version());
+    let last_text = reply.and_then(|i| super::parts::last_reply_text(&t.messages[i]));
+    let copy_y = super::parts::footer_top(last_text, sources.is_some());
+    let footer = super::tail::lane_footer(last_text, has_text, interrupted, sources.is_some());
+    let meta = reply.filter(|_| shown || interrupted || footer_vis).map(|i| super::parts::reply_meta_stamp(s, t, i));
+    let copied = crate::copied::is_copied_prefixed(s, "copy-", copy_id);
+    let footer_ver = s.message_footer_version();
+    let footer_info = (footer_ver != 0).then(|| super::tail::turn_footer_info(t, reply.unwrap_or(anchor), tail_state.status().is_none())).flatten();
+    let k = s.knobs();
+    let tail_geom = ([tail.to_bits(), copy_y.to_bits(), footer.to_bits(), crate::knobs::actions_tail(k).duration.to_bits()], crate::knobs::working_knobs_stamp(k));
+    let working_ver = (s.working_state().since(session).map(f64::to_bits), s.working_state().label(), is_active.then(|| s.working_state().transition_gen()));
+    let turn_media_ver = (shown && !interrupted && s.transcript_media()).then(|| crate::media::turn::turn_media_stamp(s, t, reply.unwrap_or(anchor), ctx.media_cfg, ctx.detail));
+    let ver = (
+        ctx.turn(base), &**run, copy_id,
+        [*busy, draining, settling, has_text, is_active, copied, compacting],
+        (run_st, tail_state, words, fades_mask, working_ver),
+        tail_geom,
+        (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
+        (s.turn_tail_extra_version(session), footer_ver, footer_info, turn_media_ver),
+    );
+    hash_content_ver(TAG_TURN_TAIL, ver)
 }
 
 pub(super) fn cache_bytes() -> usize {

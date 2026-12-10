@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use opencode_kit::model::{Assistant, Message, Part, Transcript};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::App;
@@ -454,7 +455,7 @@ pub(super) struct ChildStampCache {
     /// `(keys_epoch, sessions_stamp)` matches.
     family: Vec<FamilyEntry>,
     /// Bounded LRU of incremental per-child semantic summaries keyed by child session ID.
-    per_child: HashMap<String, ChildSummary>,
+    per_child: FxHashMap<String, ChildSummary>,
     /// Bounded LRU whole-call memo keyed by `shown`, valid while
     /// `(transcripts_stamp, sessions_stamp, running_stamp)` matches.
     last: Vec<LastStampMemo>,
@@ -545,7 +546,7 @@ impl App {
     /// answer — never child text/reasoning token deltas while running).
     pub(crate) fn shown_transcript_stamp(&self, shown: &str) -> (u64, u64, u64) {
         let t_stamp = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
-        let s_stamp = (rune::Tracked::id(&self.sessions), rune::Tracked::version(&self.sessions));
+        let s_stamp = crate::session_cost::sessions_structural_version(self);
         let r_stamp = (rune::Tracked::id(&self.running), rune::Tracked::version(&self.running));
         let mut cache = self.transcript_edits.stamp_cache.borrow_mut();
         let tick = cache.next_tick();
@@ -571,7 +572,7 @@ impl App {
                     .keys()
                     .filter(|cid| {
                         cid.as_str() != shown
-                            && self.session(cid).is_some_and(|info| {
+                            && self.session_untracked(cid).is_some_and(|info| {
                                 info.parent.as_deref() == Some(shown) || self.descends(cid, shown)
                             })
                     })

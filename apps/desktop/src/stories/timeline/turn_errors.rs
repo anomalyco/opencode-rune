@@ -9,8 +9,19 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::stories::{Story, Trigger, emit, replay, sid};
 
-pub const ERROR_VARIANTS: &[(&str, usize)] =
-    &[("Error", 0), ("Provider JSON", 1), ("Free limit", 2), ("Go limit", 3), ("Budget", 4), ("Model budget", 5), ("No reset time", 6)];
+pub const ERROR_VARIANTS: &[(&str, usize)] = &[
+    ("Error", 0),
+    ("Provider JSON", 1),
+    ("Free limit", 2),
+    ("Go limit", 3),
+    ("Budget", 4),
+    ("Model budget", 5),
+    ("No reset time", 6),
+    ("Go ended", 7),
+    ("Go lapsed", 8),
+    ("Go paused", 9),
+    ("Go limit (window)", 10),
+];
 pub const RETRY_VARIANTS: &[(&str, usize)] = &[("Rate limited", 0), ("Gemini", 1), ("Retrying now", 2)];
 pub const NOTICE_VARIANTS: &[(&str, usize)] = &[
     ("All", 0),
@@ -30,21 +41,21 @@ const SILENT_GROUP_KEY: &str = "c-msg_storywake_n1";
 const ERROR_KEYS: &[Trigger] = &[replay(error_open)];
 const RETRY_KEYS: &[Trigger] = &[
     replay(retry_open),
-    Trigger { key: 'n', label: "Schedule the next attempt", run: |s, tx| {
+    Trigger::key('n', "Schedule the next attempt", |s, tx| {
         tx.clear();
         let attempt = s.transcripts.get(&sid(s)).and_then(|t| t.retrying()).map_or(1, |r| r.attempt + 1);
         schedule(s, attempt, 6_000, RATE, tx);
-    } },
-    Trigger { key: 'f', label: "Fail it", run: |s, tx| {
+    }),
+    Trigger::key('f', "Fail it", |s, tx| {
         tx.clear();
         fail(s, json!({ "type": "provider", "message": RATE }), tx);
-    } },
+    }),
 ];
 const NOTICE_KEYS: &[Trigger] = &[
     replay(notice_open),
-    Trigger { key: 'o', label: "Open or shut folded notices", run: |s, tx| {
+    Trigger::key('o', "Open or shut folded notices", |s, tx| {
         crate::disclosure::toggle_group_rows(SILENT_GROUP_KEY.into(), 6.0 * 32.0, 6)(s, tx);
-    } },
+    }),
 ];
 
 const STEP: &str = "msg_storyerrorstep";
@@ -63,15 +74,20 @@ fn error_open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
     tx.after(0.3, |s, tx| {
         prompt(s, "Tidy up the reconnect backoff", tx);
+        let v = *s.fixture_run.variant;
         let resets = "2026-11-01T07:00:00.000Z";
         let body = format!(r#"{{"error":{{"type":"budget_exceeded","message":"Budget reached","metadata":{{"resetsAt":"{resets}"}}}}}}"#);
-        let error = match *s.fixture_run.variant {
+        let error = match v {
             0 => json!({ "type": "provider", "message": "Bad Request: The model `claude-opus-9` does not exist or you do not have access to it." }),
             1 => json!({ "type": "provider", "message": r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"# }),
             2 => json!({ "type": "provider.free-limit", "message": "Free limit reached", "retryAfterMs": 4 * 3_600_000 }),
             3 => json!({ "type": "provider.go-limit", "message": "Go limit reached", "retryAfterMs": 3 * 86_400_000 }),
             4 => json!({ "type": "provider.budget-limit", "message": "Budget reached", "response": { "body": body } }),
             5 => json!({ "type": "provider.model-budget-limit", "message": "Budget reached", "response": { "body": body } }),
+            7 => crate::go_limit::go_access_error("ended", None, None, ("renew", "/go?comeback=1")),
+            8 => crate::go_limit::go_access_error("lapsed", Some("go-teams"), None, ("pay", "/go?pay=next-month")),
+            9 => crate::go_limit::go_access_error("paused", None, Some("2027-01-10T00:00:00.000Z"), ("resume", "/go?resume=1")),
+            10 => crate::go_limit::go_limit_error("5 hour", "Go limit reached", Some(("extra_usage", "/go?use_balance=1")), Some(("upgrade", "/go?upgrade=1"))),
             _ => json!({ "type": "provider.free-limit", "message": "Free limit reached" }),
         };
         tx.after(0.4, move |s, tx| fail(s, error.clone(), tx));
@@ -271,8 +287,7 @@ rune_register::register!(crate::stories::STORY_LIST: Story = [
 rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::scenes::Scene = [
     // The open session waiting to try a step again: the Retry row, a minute on its countdown.
     ("retry", |s| {
-        crate::stories::scenes::open_scene(s);
-        s.finish_stream();
+        crate::stories::scenes::open_settled(s);
         let crate::Route::Session { id, .. } = (*s.route).clone() else { return };
         let at = *s.now_ms + 60_000;
         let event = |ty: &str, mut data: Value| {

@@ -11,6 +11,10 @@ use crate::settings::preferences::{
 };
 use crate::settings::{Choice as _, Organize, Settings};
 
+/// The panel's knobs as agents read and move them (`knobs_list`, `knobs_set`, `knobs_reset`).
+#[cfg(feature = "knobs")]
+pub(crate) mod agent;
+
 #[allow(unused_imports)]
 pub use session_view::dock::knobs::{ARRIVE, ARRIVE_SLIDE, FACE_IN, FACE_RISE, FADE_OUT, MORPH_BOUNCE, MORPH_CURVE, MORPH_DURATION, QUESTION_DOCK, QUESTION_MAX};
 #[allow(unused_imports)]
@@ -265,6 +269,8 @@ const GROUPS: &[Group] = &[
     crate::icons::GROUP,
     crate::view::sidebar::PEEK_KNOBS,
     crate::view::sidebar::tab_groups::look::SIDE_TABS,
+    crate::view::tab_preview::TAB_PREVIEW_KNOBS,
+    crate::panels::PANELS_KNOB_GROUP,
 ];
 
 fn build_groups(legacy_sidebar: bool) -> Vec<Group> {
@@ -292,7 +298,11 @@ fn visible_groups(s: &App) -> &'static [Group] {
 }
 
 fn persists_knob(group: &Group, knob: &Knob) -> bool {
-    group.name != "Global" && knob.name != crate::terminal::TERM_FONT.name && find_mirror(knob.name).is_none()
+    group.name != "Global"
+        && knob.name != crate::terminal::TERM_FONT.name
+        && knob.name != crate::panels::LAUNCHER_POSE_SCROLL.name
+        && knob.name != crate::view::tab_preview::TAB_PREVIEW_SURFACE.name
+        && find_mirror(knob.name).is_none()
 }
 
 fn synced_mark(s: &App) -> (u64, u64) {

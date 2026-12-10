@@ -23,8 +23,12 @@ mod ime_bounds;
 mod keys;
 #[cfg(target_os = "linux")]
 mod linux_gpu;
+#[cfg(target_os = "linux")]
+mod linux_sandbox;
 #[cfg(target_os = "macos")]
 mod mac_app;
+#[cfg(target_os = "macos")]
+mod mach_tx;
 mod agent;
 mod cdp_ledger;
 mod cef_runtime;
@@ -212,6 +216,12 @@ pub fn run_browser(
     };
     step("main");
 
+    // Linux: verify OS sandbox availability via single-threaded `fork()` + `unshare()` strictly
+    // BEFORE `reserve_unix_fds()`, `UnixListener::bind`, or `CdpPipe::create` (which spawns
+    // reader/writer threads when `--extension` is passed).
+    #[cfg(target_os = "linux")]
+    let _ = linux_sandbox::probe();
+
     #[cfg(windows)]
     end_children_with_engine();
     #[cfg(windows)]
@@ -301,6 +311,16 @@ pub fn run_browser(
         .as_ref()
         .and_then(|(p, _, _)| p.io_pipes_switch().map(str::to_owned));
 
+    // Linux: plan Ozone + dmabuf render node and pin Chromium's Vulkan device selection.
+    #[cfg(target_os = "linux")]
+    let linux_node = {
+        let node = linux_gpu::plan(arg("--dmabuf-device").cloned());
+        if let Some(ref render_node) = node {
+            linux_gpu::pin_vulkan_device(render_node);
+        }
+        node
+    };
+
     // Full parallel hardware-accelerated SHA-256 tree verification runs concurrently with
     // `cef::initialize()` (~35-60 ms hidden completely behind CEF's ~135 ms init).
     if !candidates.is_empty() {
@@ -335,13 +355,10 @@ pub fn run_browser(
     // Linux: the app's render node when it imports dmabufs; the EGL context frames are copied
     // with is made beside CEF's start too.
     #[cfg(target_os = "linux")]
-    let gpu = {
-        let node = linux_gpu::plan(arg("--dmabuf-device").cloned());
-        std::thread::Builder::new()
-            .name("engine-gpu".into())
-            .spawn(move || node.map(|node| dmabuf_frames::Gpu::new(&node)))
-            .expect("spawn engine-gpu")
-    };
+    let gpu = std::thread::Builder::new()
+        .name("engine-gpu".into())
+        .spawn(move || linux_node.map(|node| dmabuf_frames::Gpu::new(&node)))
+        .expect("spawn engine-gpu");
     let _cef = CefRuntime::initialize(
         profile,
         adapter_luid,
@@ -706,22 +723,51 @@ fn read_messages(
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn end_children_with_engine() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
     use windows::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: plain Win32 calls on a job this process owns; the handle is kept open on purpose
-    // (closing it is what ends the job's processes), so it's never closed here.
-    unsafe {
-        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return };
+
+    // A static `OnceLock` never drops, keeping the assigned job handle open until process exit
+    // (closing it after assignment would terminate the engine); if configuration or assignment
+    // fails, the local `OwnedHandle` drops and closes the unused handle once.
+    static JOB: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    let _ = JOB.get_or_init(|| {
+        // SAFETY: null security attributes and null name create a new anonymous job object
+        // owned exclusively by this process.
+        let raw = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }.ok()?;
+        if raw.is_invalid() || raw.0.is_null() {
+            return None;
+        }
+        // SAFETY: `CreateJobObjectW` returned a non-null, non-invalid kernel handle with sole
+        // ownership transferred into `OwnedHandle`.
+        let job = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let handle = HANDLE(job.as_raw_handle());
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
-        if set.is_ok() {
-            let _ = AssignProcessToJobObject(job, GetCurrentProcess());
+        // SAFETY: `handle` is a live job object handle owned by `job` and `limits` is valid for
+        // `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()` bytes.
+        let set = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set.is_err() {
+            return None;
         }
-    }
+        // SAFETY: `handle` is the configured job object and `GetCurrentProcess()` returns the
+        // pseudo-handle for this process.
+        let assigned = unsafe { AssignProcessToJobObject(handle, GetCurrentProcess()) };
+        assigned.is_ok().then_some(job)
+    });
 }
 
 #[cfg(target_os = "linux")]

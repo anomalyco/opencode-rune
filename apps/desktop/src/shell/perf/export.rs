@@ -19,14 +19,14 @@ use std::sync::{Arc, Mutex};
 
 use opencode_plugin_runtime::js::{Completer, Data, map};
 use rune::Tx;
+use rune::render::residency::LayerSurfacePools;
 use rune_perf_monitor::{CaptureExport, ExportMeta};
 
 use crate::{App, Route};
 
-#[path = "breakdown.rs"]
-mod breakdown;
+use super::breakdown;
 
-use super::{PERF, PanelMode, WindowPerf, process};
+use super::{PERF, PanelMode, WindowPerf, process, residency};
 
 /// Explicit per-window export job state machine (at most one export in flight per window).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -209,7 +209,56 @@ fn build_meta(app: &App, slot: &WindowPerf) -> ExportMeta {
     }
 }
 
-fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, CaptureExport), String> {
+/// Owned, `Send + Sync + 'static` trace bundle combining `CaptureExport` with separate
+/// privacy-safe app diagnostics (`"diagnostics"` in `rune.perf.v1` JSON).
+struct ExportBundle {
+    capture: CaptureExport,
+    diagnostics: breakdown::ExportDiagnostics,
+    /// Opt-in plugin dep-stamp aggregates (`"pluginDepStamps"`); `None` unless the collector is on.
+    dep_stamps: Option<crate::plugin_host::ui::dep_stamps::Report>,
+    /// `memory.residency.layerPools` from the same `ResidencySample` as `memory.residency`;
+    /// `None` (field left out) when that sample carried no breakdown.
+    layer_pools: Option<LayerSurfacePools>,
+}
+
+fn write_bundle_json(bundle: &ExportBundle, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4_096 + bundle.capture.frame_count().saturating_mul(96));
+    bundle.capture.write_json(&mut buf)?;
+    residency::splice_layer_pools(&mut buf, bundle.layer_pools.as_ref());
+    // `CaptureExport::write_json` closes the root JSON object with `\n}\n`; splice top-level
+    // `"diagnostics"` right before the closing brace without touching `memory.breakdown` sums.
+    let close_idx = buf
+        .iter()
+        .rposition(|&b| !b.is_ascii_whitespace())
+        .filter(|&idx| buf[idx] == b'}');
+    if let Some(close_idx) = close_idx {
+        let mut prefix_end = close_idx;
+        while prefix_end > 0 && buf[prefix_end - 1].is_ascii_whitespace() {
+            prefix_end -= 1;
+        }
+        out.write_all(&buf[..prefix_end])?;
+        out.write_all(b",\n  \"diagnostics\": ")?;
+        bundle.diagnostics.write_json(out)?;
+        if let Some(dep_stamps) = &bundle.dep_stamps {
+            out.write_all(b",\n  \"pluginDepStamps\": ")?;
+            dep_stamps.write_json(out)?;
+        }
+        out.write_all(b"\n}\n")
+    } else {
+        out.write_all(&buf)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn bundle_to_json_string(bundle: &ExportBundle) -> String {
+    let mut buf = Vec::with_capacity(4_096 + bundle.capture.frame_count().saturating_mul(96));
+    if write_bundle_json(bundle, &mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, ExportBundle), String> {
     if crate::headless() {
         return Err("Export is unavailable in headless mode".to_owned());
     }
@@ -234,12 +283,25 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, CaptureExport
     // stay frozen). No frame draws synchronously inside `prepare_capture`, so `memory.residency`
     // attaches the freeze-time snapshot or the window host's latest published snapshot, keeping
     // logical GPU bytes strictly separate from `heapLive`.
-    let capture = capture.with_memory_breakdown(breakdown::collect(app));
-    let capture = match breakdown::collect_residency(app, slot.frozen_residency, slot.state.is_frozen()) {
-        Some(res) => capture.with_residency(res),
+    let has_rune_rewind = capture
+        .memory_breakdown()
+        .iter()
+        .any(|&(name, bytes)| name == "rune.runtime.rewind" && bytes > 0);
+    let mut report = breakdown::collect(app, now, has_rune_rewind);
+    report.diagnostics.pose_scroll = slot.pose_telemetry.snapshot(slot.state.is_frozen());
+    report.diagnostics.timeline_veto = slot.timeline_veto.snapshot(slot.state.is_frozen());
+    let capture = capture.with_memory_breakdown(report.rows);
+    // `memory.residency` owners and `memory.residency.layerPools` come from one captured pair.
+    let sample = breakdown::collect_residency(app, slot.frozen_residency.as_deref(), slot.state.is_frozen());
+    let capture = match sample {
+        Some(res) => capture.with_residency(res.residency()),
         None => capture,
     };
-    Ok((guard, stem, capture))
+    let layer_pools = sample.and_then(|s| s.layer_pools());
+    let (memo_hits, renders) = super::plugin_cache_counts(app);
+    let dep_stamps = crate::plugin_host::ui::dep_stamps::report(renders, memo_hits);
+    let bundle = ExportBundle { capture, diagnostics: report.diagnostics, dep_stamps, layer_pools };
+    Ok((guard, stem, bundle))
 }
 
 /// Starts a per-window JSON trace export for the native `PerfPanel` button (`PerfAction::ExportTrace`).
@@ -256,7 +318,7 @@ pub(super) fn start_native_export(app: &mut App, tx: &mut Tx) {
     #[cfg(target_arch = "wasm32")]
     {
         let filename = format!("{stem}.json");
-        let json = capture.to_json_string();
+        let json = bundle_to_json_string(&capture);
         let saved = if json.is_empty() {
             Err("Could not serialize performance trace".to_owned())
         } else {
@@ -324,7 +386,7 @@ pub fn start_export(app: &App, done: Completer) {
     #[cfg(target_arch = "wasm32")]
     {
         let filename = format!("{stem}.json");
-        let json = capture.to_json_string();
+        let json = bundle_to_json_string(&capture);
         let saved = if json.is_empty() {
             Err("Could not serialize performance trace".to_owned())
         } else {
@@ -402,11 +464,11 @@ fn create_temp_file(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_capture_to_file(file: std::fs::File, capture: &CaptureExport) -> std::io::Result<()> {
+fn write_capture_to_file(file: std::fs::File, bundle: &ExportBundle) -> std::io::Result<()> {
     use std::io::{BufWriter, Write as _};
 
     let mut writer = BufWriter::new(file);
-    capture.write_json(&mut writer)?;
+    write_bundle_json(bundle, &mut writer)?;
     writer.flush()
 }
 
@@ -416,7 +478,7 @@ fn write_capture_to_file(file: std::fs::File, capture: &CaptureExport) -> std::i
 fn write_capture_direct(
     dir: &std::path::Path,
     stem: &str,
-    capture: &CaptureExport,
+    capture: &ExportBundle,
 ) -> Result<String, String> {
     use std::fs::OpenOptions;
     use std::io::ErrorKind;
@@ -445,7 +507,7 @@ fn write_capture_direct(
 fn write_capture_unique(
     dir: &std::path::Path,
     stem: &str,
-    capture: &CaptureExport,
+    capture: &ExportBundle,
 ) -> Result<String, String> {
     use std::io::ErrorKind;
 

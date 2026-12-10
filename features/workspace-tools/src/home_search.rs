@@ -281,6 +281,24 @@ impl Search {
         &self.query
     }
 
+    pub(crate) fn estimated_bytes(
+        &self,
+        seen_bytes: &mut std::collections::HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut std::collections::HashSet<usize>) -> usize,
+    ) -> usize {
+        let status_bytes = match &self.status {
+            Status::Idle => 0,
+            Status::LookingUp { id, .. } => id.capacity(),
+            Status::Found(session) => {
+                size_of::<SessionInfo>().saturating_add(session_bytes(session, seen_bytes))
+            }
+        };
+        self.scope
+            .capacity()
+            .saturating_add(self.query.capacity())
+            .saturating_add(status_bytes)
+    }
+
     /// What tells one status from another.
     fn mark(&self) -> (u8, Option<Attempt>, Option<String>) {
         match &self.status {
@@ -354,6 +372,39 @@ impl HomeSearch {
         self.active.clear();
     }
 
+    /// Approximate heap bytes retained by Home's search state (`search`, `active`, `hovered`,
+    /// `hold`, `loaded`, `project_sessions`, and `remote_search`), deduplicating shared session
+    /// interner handles via `seen_bytes`.
+    pub fn estimated_bytes(
+        &self,
+        seen_bytes: &mut std::collections::HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut std::collections::HashSet<usize>) -> usize,
+    ) -> usize {
+        let mut total = self
+            .search
+            .estimated_bytes(seen_bytes, session_bytes)
+            .saturating_add(self.hovered.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.loaded.capacity().saturating_mul(size_of::<SessionInfo>()))
+            .saturating_add(self.project_sessions.estimated_bytes(seen_bytes, session_bytes))
+            .saturating_add(self.remote_search.estimated_bytes(seen_bytes, session_bytes));
+        if let Highlight::Chosen { key, .. } = &self.active {
+            total = total.saturating_add(key.capacity());
+        }
+        if let Some(at) = self.hold.at() {
+            total = total.saturating_add(
+                at.capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<(usize, usize)>() + 1),
+            );
+            for key in at.keys() {
+                total = total.saturating_add(key.capacity());
+            }
+        }
+        for s in &self.loaded {
+            total = total.saturating_add(session_bytes(s, seen_bytes));
+        }
+        total
+    }
+
     /// Drops any exact-id search match (or in-flight lookup) matching `ids`.
     pub fn forget_exact(&mut self, ids: &[String]) -> bool {
         let before = self.search.mark();
@@ -409,7 +460,7 @@ fn home_search_step(host: &mut dyn HomeSearchHost, event: Event<'_>, tx: &mut Tx
                 host.home_search_mut().lookup.request(id, move |id| {
                     let found = server.get(&format!("/api/session/{}", percent_encode(&id))).ok().map(|v| model::parse_session(v.get("data").unwrap_or(&v)));
                     // An archived session isn't one Home finds (`lookup`).
-                    (attempt, found.filter(|s| s.archived.is_none()))
+                    (attempt, found.filter(|s| !s.is_archived()))
                 });
             }
             Effect::Abort => host.home_search_mut().lookup.cancel(),
@@ -458,7 +509,7 @@ pub fn home_search_results<'a>(host: &'a dyn HomeSearchHost, selected: Option<&P
         .into_iter()
         .filter(|(score, _, _)| *score >= opencode_search::SUBSTRING)
         .filter_map(|(_, _, id)| host.search_session(&id))
-        .filter(|s| (archived || s.archived.is_none()) && selected.is_none_or(|proj| host.session_in_project(s, proj)))
+        .filter(|s| (archived || !s.is_archived()) && selected.is_none_or(|proj| host.session_in_project(s, proj)))
         .take(50)
         .collect();
     // Merge server title matches (`homeSessionSearchQuery`, `opencode#68892`) through the live
@@ -471,7 +522,7 @@ pub fn home_search_results<'a>(host: &'a dyn HomeSearchHost, selected: Option<&P
         let project_name = host.project_for_session(s).map_or("", |p| p.name.as_str());
         let matches_text = fold.fold(&s.title).contains(&needle)
             || (!project_name.is_empty() && fold.fold(project_name).contains(&needle));
-        if (archived || s.archived.is_none())
+        if (archived || !s.is_archived())
             && !records.iter().any(|r| r.id == s.id)
             && selected.is_none_or(|proj| host.session_in_project(s, proj))
             && matches_text
@@ -485,7 +536,7 @@ pub fn home_search_results<'a>(host: &'a dyn HomeSearchHost, selected: Option<&P
             if records.len() >= 50 {
                 break;
             }
-            if (archived || s.archived.is_none())
+            if (archived || !s.is_archived())
                 && !records.iter().any(|r| r.id == s.id)
                 && host.session_in_project(s, proj)
                 && fold.fold(&s.title).contains(&needle)
@@ -520,7 +571,7 @@ pub fn home_roots<'a>(host: &'a dyn HomeSearchHost, selected: Option<&Project>) 
     let selected = selected.cloned();
     host.merged_roots_with(extra)
         .into_iter()
-        .filter(move |ses| ses.archived.is_none() && selected.as_ref().is_none_or(|proj| host.session_in_project(ses, proj)))
+        .filter(move |ses| !ses.is_archived() && selected.as_ref().is_none_or(|proj| host.session_in_project(ses, proj)))
 }
 
 /// Opens result `id`, closing the search; a session only its messages matched opens with Find

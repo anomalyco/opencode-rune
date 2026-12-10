@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags};
@@ -333,7 +332,7 @@ fn configure(conn: &Connection, wait: bool) -> rusqlite::Result<()> {
 fn read(conn: &Connection, report: &mut BootReport) -> rusqlite::Result<Cache> {
     let tx = conn.unchecked_transaction()?;
     let mut cache = Cache::default();
-    let mut rows: HashMap<String, BTreeMap<String, Arc<str>>> = HashMap::new();
+    let mut rows: HashMap<String, BTreeMap<String, crate::cache::StateVal>> = HashMap::new();
     let mut recent: Vec<String> = Vec::new();
     {
         let mut stmt = tx.prepare_cached(
@@ -349,10 +348,15 @@ fn read(conn: &Connection, report: &mut BootReport) -> rusqlite::Result<Cache> {
             {
                 recent.push(format!("{name}:draft:{k}"));
             }
-            rows.entry(name.to_owned()).or_default().insert(key.to_owned(), value.into());
+            rows.entry(name.to_owned()).or_default().insert(key.to_owned(), crate::cache::StateVal::Present(value.into()));
         }
     }
     {
+        // `document` holds only drafts, undo histories, prompt history, and kept closed-window
+        // drafts (previews, caches, and lazy state namespaces live in separate tables). Hydrating
+        // its key index into `cache.docs` keeps `DocsIndex::Ready` exact for synchronous
+        // `DocumentStore::keys`, absent-doc fast paths in `get`, delete elision in `set_rev`,
+        // and `load_docs`'s `Doc::Stored` guard against resurrecting deleted rows.
         let mut stmt = tx.prepare_cached("SELECT key FROM document")?;
         let mut q = stmt.query([])?;
         while let Some(r) = q.next()? {
@@ -397,6 +401,7 @@ fn read(conn: &Connection, report: &mut BootReport) -> rusqlite::Result<Cache> {
         }
     }
     tx.commit()?;
+    cache.state.reserve(rows.len());
     for (name, rows) in rows {
         cache.state.insert(name, Namespace::Loaded { rows, revision: 1 });
     }

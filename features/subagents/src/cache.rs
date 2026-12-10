@@ -1,10 +1,12 @@
 //! Incremental per-session cache of `task` / `subagent` tool calls and active [`Running`] slices
 //! so the floating subagent capsule never rescans full 2,000+ message transcripts per frame.
 
+use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use opencode_kit::model::{Message, Part};
+use rustc_hash::FxHashMap;
 
 use crate::{Running, SubagentsHost, ancestors, descends, jobs};
 
@@ -19,26 +21,173 @@ struct CachedSubagentCall {
     ran: Option<i64>,
 }
 
-struct SubagentCallSession {
+#[derive(Clone, PartialEq, Eq)]
+struct ScopeKey((u64, u64, u64), String, String);
+
+#[derive(Clone, Copy)]
+struct ScopeKeyRef<'a> {
+    host: (u64, u64, u64),
+    server: &'a str,
+    session: &'a str,
+}
+
+impl From<ScopeKeyRef<'_>> for ScopeKey {
+    fn from(k: ScopeKeyRef<'_>) -> Self {
+        Self(k.host, k.server.to_owned(), k.session.to_owned())
+    }
+}
+
+trait ScopeKeyParts {
+    fn parts(&self) -> ((u64, u64, u64), &str, &str);
+}
+
+impl ScopeKeyParts for ScopeKey {
+    #[inline]
+    fn parts(&self) -> ((u64, u64, u64), &str, &str) {
+        (self.0, self.1.as_str(), self.2.as_str())
+    }
+}
+
+impl ScopeKeyParts for ScopeKeyRef<'_> {
+    #[inline]
+    fn parts(&self) -> ((u64, u64, u64), &str, &str) {
+        (self.host, self.server, self.session)
+    }
+}
+
+impl Hash for ScopeKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn ScopeKeyParts + 'a> for ScopeKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn ScopeKeyParts + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ScopeKeyParts + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn ScopeKeyParts + '_ {}
+
+impl Hash for dyn ScopeKeyParts + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+fn evict_oldest<V>(map: &mut FxHashMap<ScopeKey, V>, key: ScopeKeyRef<'_>, last_used: impl Fn(&V) -> u64) {
+    let lookup: &dyn ScopeKeyParts = &key;
+    if !map.contains_key(lookup)
+        && map.len() >= CALL_CACHE_KEPT
+        && let Some(oldest) = map.iter().min_by_key(|(_, v)| last_used(v)).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+}
+
+struct ScanEntry<T> {
     version: u64,
     first_id: Option<String>,
     len: usize,
-    calls: Vec<CachedSubagentCall>,
+    items: Vec<T>,
     last_used: u64,
+}
+
+/// Bounded 8-entry LRU incremental transcript suffix scanner keyed by `(host, server, session)`.
+pub(crate) struct TranscriptScanCache<T> {
+    map: FxHashMap<ScopeKey, ScanEntry<T>>,
+    tick: u64,
+}
+
+impl<T: Clone> TranscriptScanCache<T> {
+    pub(crate) fn new() -> Self {
+        Self { map: FxHashMap::default(), tick: 0 }
+    }
+
+    pub(crate) fn scan(
+        &mut self,
+        host: &dyn SubagentsHost,
+        id: &str,
+        item_mi: impl Fn(&T) -> usize,
+        scan_from: impl Fn(&[Message], usize, &mut Vec<T>),
+    ) -> Vec<T> {
+        let Some(t) = host.transcript(id) else { return Vec::new() };
+        let Some(version) = host.transcript_version(id) else {
+            let mut out = Vec::new();
+            scan_from(&t.messages, 0, &mut out);
+            return out;
+        };
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let scope_key = ScopeKeyRef { host: host.host_cache_id(), server: host.server_scope(), session: id };
+        let lookup: &dyn ScopeKeyParts = &scope_key;
+        let first_id = t.messages.first().map(Message::id);
+        if let Some(entry) = self.map.get_mut(lookup) {
+            entry.last_used = tick;
+            if entry.version == version && entry.len == t.messages.len() && entry.first_id.as_deref() == first_id {
+                return entry.items.clone();
+            }
+            match host.transcript_changed_from(id, entry.version) {
+                Some(usize::MAX) if entry.len == t.messages.len() && entry.first_id.as_deref() == first_id => {
+                    entry.version = version;
+                    return entry.items.clone();
+                }
+                Some(from) if from > 0 && from <= t.messages.len() && entry.first_id.as_deref() == first_id => {
+                    entry.items.retain(|c| item_mi(c) < from);
+                    scan_from(&t.messages, from, &mut entry.items);
+                    entry.version = version;
+                    entry.len = t.messages.len();
+                    return entry.items.clone();
+                }
+                _ => {
+                    entry.items.clear();
+                    scan_from(&t.messages, 0, &mut entry.items);
+                    entry.version = version;
+                    entry.len = t.messages.len();
+                    if entry.first_id.as_deref() != first_id {
+                        entry.first_id = first_id.map(str::to_owned);
+                    }
+                    return entry.items.clone();
+                }
+            }
+        }
+        evict_oldest(&mut self.map, scope_key, |v| v.last_used);
+        let mut items = Vec::new();
+        scan_from(&t.messages, 0, &mut items);
+        self.map.insert(
+            ScopeKey::from(scope_key),
+            ScanEntry {
+                version,
+                first_id: first_id.map(str::to_owned),
+                len: t.messages.len(),
+                items: items.clone(),
+                last_used: tick,
+            },
+        );
+        items
+    }
 }
 
 #[derive(Clone)]
 struct RunningCacheEntry {
-    key: (u64, u64, u64, u64),
+    key: (u64, u64, (u64, u64), u64),
     items: Vec<(Running, Option<i64>)>,
     last_used: u64,
 }
 
-type SubagentScopeKey = ((u64, u64, u64), String, String);
-
 thread_local! {
-    static SUBAGENT_CALLS: RefCell<HashMap<SubagentScopeKey, SubagentCallSession>> = RefCell::new(HashMap::new());
-    static RUNNING_CACHE: RefCell<HashMap<SubagentScopeKey, RunningCacheEntry>> = RefCell::new(HashMap::new());
+    static SUBAGENT_CALLS: RefCell<TranscriptScanCache<CachedSubagentCall>> = RefCell::new(TranscriptScanCache::new());
+    static RUNNING_CACHE: RefCell<FxHashMap<ScopeKey, RunningCacheEntry>> = RefCell::new(FxHashMap::default());
     static SUBAGENT_LRU_TICK: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -64,56 +213,18 @@ fn scan_subagent_calls(messages: &[Message], from: usize, out: &mut Vec<CachedSu
     }
 }
 
-fn subagent_calls_for(host: &dyn SubagentsHost, id: &str, tick: u64) -> Vec<CachedSubagentCall> {
-    let Some(t) = host.transcript(id) else { return Vec::new() };
-    let Some(version) = host.transcript_version(id) else {
-        let mut out = Vec::new();
-        scan_subagent_calls(&t.messages, 0, &mut out);
-        return out;
-    };
-    let scope_key = (host.host_cache_id(), host.server_scope().to_owned(), id.to_owned());
-    SUBAGENT_CALLS.with_borrow_mut(|map| {
-        if !map.contains_key(&scope_key)
-            && map.len() >= CALL_CACHE_KEPT
-            && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-        let first_id = t.messages.first().map(Message::id);
-        if let Some(entry) = map.get_mut(&scope_key) {
+fn store_running_cache(scope_key: ScopeKeyRef<'_>, key: (u64, u64, (u64, u64), u64), items: Vec<(Running, Option<i64>)>, tick: u64) {
+    RUNNING_CACHE.with_borrow_mut(|map| {
+        let lookup: &dyn ScopeKeyParts = &scope_key;
+        if let Some(entry) = map.get_mut(lookup) {
+            entry.key = key;
+            entry.items = items;
             entry.last_used = tick;
-            if entry.version == version && entry.len == t.messages.len() && entry.first_id.as_deref() == first_id {
-                return entry.calls.clone();
-            }
-            match host.transcript_changed_from(id, entry.version) {
-                Some(usize::MAX) if entry.len == t.messages.len() && entry.first_id.as_deref() == first_id => {
-                    entry.version = version;
-                    return entry.calls.clone();
-                }
-                Some(from) if from > 0 && from <= t.messages.len() && entry.first_id.as_deref() == first_id => {
-                    entry.calls.retain(|c| c.mi < from);
-                    scan_subagent_calls(&t.messages, from, &mut entry.calls);
-                    entry.version = version;
-                    entry.len = t.messages.len();
-                    return entry.calls.clone();
-                }
-                _ => {}
-            }
+            return;
         }
-        let mut calls = Vec::new();
-        scan_subagent_calls(&t.messages, 0, &mut calls);
-        map.insert(
-            scope_key,
-            SubagentCallSession {
-                version,
-                first_id: first_id.map(str::to_owned),
-                len: t.messages.len(),
-                calls: calls.clone(),
-                last_used: tick,
-            },
-        );
-        calls
-    })
+        evict_oldest(map, scope_key, |v| v.last_used);
+        map.insert(ScopeKey::from(scope_key), RunningCacheEntry { key, items, last_used: tick });
+    });
 }
 
 /// The sessions running below `id`, and idle descendants whose tree still runs a background job,
@@ -128,7 +239,7 @@ pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
     }
     let tick = SUBAGENT_LRU_TICK.get().wrapping_add(1);
     SUBAGENT_LRU_TICK.set(tick);
-    let scope_key = (host.host_cache_id(), host.server_scope().to_owned(), id.to_owned());
+    let scope_key = ScopeKeyRef { host: host.host_cache_id(), server: host.server_scope(), session: id };
     let cache_key = host
         .transcript_version(id)
         .zip(host.running_sessions_version())
@@ -137,7 +248,8 @@ pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
         .map(|(((tv, rv), sv), jv)| (tv, rv, sv, jv));
     if let Some(key) = cache_key {
         let hit = RUNNING_CACHE.with_borrow_mut(|map| {
-            let entry = map.get_mut(&scope_key)?;
+            let lookup: &dyn ScopeKeyParts = &scope_key;
+            let entry = map.get_mut(lookup)?;
             if entry.key != key {
                 return None;
             }
@@ -166,19 +278,11 @@ pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
     below.retain(|r| *r != id && descends(host, r, id));
     if below.is_empty() {
         if let Some(key) = cache_key {
-            RUNNING_CACHE.with_borrow_mut(|map| {
-                if !map.contains_key(&scope_key)
-                    && map.len() >= CALL_CACHE_KEPT
-                    && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest);
-                }
-                map.insert(scope_key, RunningCacheEntry { key, items: Vec::new(), last_used: tick });
-            });
+            store_running_cache(scope_key, key, Vec::new(), tick);
         }
         return Vec::new();
     }
-    let calls = subagent_calls_for(host, id, tick);
+    let calls = SUBAGENT_CALLS.with_borrow_mut(|c| c.scan(host, id, |c| c.mi, scan_subagent_calls));
     let mut pairs: Vec<(Running, Option<i64>)> = below
         .into_iter()
         .map(|r| {
@@ -202,15 +306,7 @@ pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
     pairs.sort_by(|(a, _), (b, _)| (a.started, &a.session).cmp(&(b.started, &b.session)));
     let out: Vec<Running> = pairs.iter().map(|(r, _)| r.clone()).collect();
     if let Some(key) = cache_key {
-        RUNNING_CACHE.with_borrow_mut(|map| {
-            if !map.contains_key(&scope_key)
-                && map.len() >= CALL_CACHE_KEPT
-                && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
-            map.insert(scope_key, RunningCacheEntry { key, items: pairs, last_used: tick });
-        });
+        store_running_cache(scope_key, key, pairs, tick);
     }
     out
 }

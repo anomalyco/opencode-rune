@@ -18,6 +18,8 @@ use crate::palette::{Elevate as _, Pal};
 use crate::pickers::PickerHost;
 
 const SPEED_MENU_W: f32 = 320.0;
+/// A level's side padding, in letters of its name, when the levels share their track by length.
+const LEVEL_PAD_CHARS: f32 = 3.0;
 const HINT_TEXT: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0);
 const KBD_TEXT: TextStyle = TextStyle::new(10.0, 600.0).lh(14.0);
 const FOOTNOTE: TextStyle = TextStyle::new(11.0, 440.0).lh(14.0);
@@ -64,8 +66,11 @@ pub(super) fn tune_bar<S: PickerHost>(
             .checked(on)
             .tab_index(-1)
             .preserve_focus_on_press(true)
-            .grow(1.0)
-            .shrink()
+            // Desktop's levels are `flex: 1 1 auto`: "a longer name takes the room a shorter one
+            // doesn't need" (`preset-menu.css`). Rune's grow has no content basis, so each level
+            // takes a share by the length of its name; equal shares cut "Medium" short beside a
+            // speed chip while "Low" and "Max" had room to spare.
+            .grow(label.chars().count() as f32 + LEVEL_PAD_CHARS)
             .min_w(0.0)
             .h(24.0)
             .px(4.0)
@@ -325,7 +330,7 @@ fn hint_item(p: &Pal, keys: &str, label: &str) -> El {
         .child(text(label.to_owned()).font(HINT_TEXT).color(p.faint))
 }
 
-pub(super) fn hints_footer(p: &Pal, view: PresetView, active: Option<&Row<'_>>, has_speeds: bool) -> El {
+pub(super) fn hints_footer(p: &Pal, view: PresetView, single: bool, active: Option<&Row<'_>>, has_speeds: bool) -> El {
     let mut strip = row()
         .key("model-presets-hints")
         .w_full()
@@ -345,15 +350,18 @@ pub(super) fn hints_footer(p: &Pal, view: PresetView, active: Option<&Row<'_>>, 
         ));
     }
 
-    strip = strip.child(hint_item(
-        p,
-        &keys_label(&[mod_label(), "↵"]),
-        if view == PresetView::All {
-            opencode_i18n::t!("model.presets.hint.presets")
-        } else {
-            opencode_i18n::t!("model.presets.hint.all")
-        },
-    ));
+    // The one list has no other view for ⌘↵ to show.
+    if !single {
+        strip = strip.child(hint_item(
+            p,
+            &keys_label(&[mod_label(), "↵"]),
+            if view == PresetView::All {
+                opencode_i18n::t!("model.presets.hint.presets")
+            } else {
+                opencode_i18n::t!("model.presets.hint.all")
+            },
+        ));
+    }
 
     if let Some(row) = active {
         strip = strip.child(hint_item(
@@ -370,7 +378,7 @@ pub(super) fn hints_footer(p: &Pal, view: PresetView, active: Option<&Row<'_>>, 
     strip = strip.child(spacer()).child(hint_item(
         p,
         "↵",
-        if view == PresetView::All {
+        if view == PresetView::All && !single {
             opencode_i18n::t!("model.presets.hint.use")
         } else {
             opencode_i18n::t!("model.presets.hint.done")

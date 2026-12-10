@@ -13,6 +13,38 @@ pub use opencode_search::file_rank::{
     parse_path_and_line,
 };
 
+impl crate::FilesPane {
+    /// True when any file-pane worker, decode, tree load/refresh, watch transition, or video
+    /// surface has pending work that must poll on `PollMode::Quiet` ticks instead of deferring.
+    pub fn has_pending_work(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let loading_auth_video = self.auth_videos.has_loading();
+        #[cfg(target_arch = "wasm32")]
+        let loading_auth_video = false;
+        loading_auth_video
+            || self.pending_dir_batches.get() > 0
+            || self.any_paths_building()
+            || self.reads.has_active()
+            || self.find_fetch.is_pending()
+            || self.shown != self.shown_watched
+            || !self.pending_mounted_images.borrow().is_empty()
+            || self.sessions.values().any(|ws| {
+                ws.videos.values().any(crate::video::FileVideo::has_pending_work)
+                    || ws.images.values().any(crate::image::FileImage::lands)
+                    || matches!(
+                        ws.tree_load,
+                        crate::TreeLoad::Loading { .. } | crate::TreeLoad::RetryWait { .. }
+                    )
+                    || matches!(
+                        ws.tree_refresh,
+                        crate::TreeRefresh::Scheduled { .. }
+                            | crate::TreeRefresh::Running { .. }
+                            | crate::TreeRefresh::RunningStale { .. }
+                    )
+            })
+    }
+}
+
 /// `path` inside `directory`, relative to it; `None` for a path outside it.
 pub fn relative_path(path: &str, directory: &str) -> Option<String> {
     let rel = if opencode_kit::path::is_absolute(path) {
@@ -32,6 +64,10 @@ pub enum FilePayload {
     Binary(usize),
     /// A picture file's bytes (`image::is_image`).
     Image(Vec<u8>),
+    /// A PDF document's bounded bytes (`pdf::is_pdf`).
+    Pdf(Vec<u8>),
+    /// A PDF document exceeding `pdf::MAX_PDF_BYTES`; carries its byte length for fallback UI.
+    PdfTooLarge(usize),
     Missing,
     /// The read failed for another reason (the server away, a sign-in page answering): the raw
     /// error, which the panel says in words and which a reopen reads again. Desktop's
@@ -63,10 +99,20 @@ pub fn is_virtual(path: &str) -> bool {
 }
 
 /// Whether `path` is no file of the session's folder: one outside it by its absolute path, a
-/// skill's virtual file or a machine's. Such a file is in no tree, is not watched and opens in
-/// no app.
+/// skill's virtual file or a machine's. Such a file is in no tree and opens in no external app.
 pub fn is_outside(path: &str) -> bool {
     is_virtual(path) || opencode_kit::path::is_absolute(path)
+}
+
+/// The `directory` argument for reading `path` in `sid` on the active server: an outside absolute
+/// file carries its own parent folder (`""` suffices while `sid`'s folder is still empty), whereas
+/// workspace-relative and virtual skill reads require `sid`'s non-empty session folder.
+pub fn read_directory(host: &dyn crate::FilesHost, sid: &str, path: &str) -> Option<String> {
+    let dir = host.session_directory(sid)?;
+    if !dir.is_empty() {
+        return Some(dir.to_owned());
+    }
+    (!is_virtual(path) && opencode_kit::path::is_absolute(path)).then(String::new)
 }
 
 /// A skill's virtual file (`readBuiltin`, `model.tsx:257-269`, anomalyco/opencode#66201):
@@ -137,6 +183,13 @@ fn payload(path: &str, bytes: Vec<u8>) -> FilePayload {
     if super::image::is_image(path) {
         return FilePayload::Image(bytes);
     }
+    if super::pdf::is_pdf(path) {
+        return if bytes.len() > super::pdf::MAX_PDF_BYTES {
+            FilePayload::PdfTooLarge(bytes.len())
+        } else {
+            FilePayload::Pdf(bytes)
+        };
+    }
     if bytes.contains(&0) {
         return FilePayload::Binary(bytes.len());
     }
@@ -177,11 +230,6 @@ pub fn fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option
             })
             .collect(),
     )
-}
-
-/// Alias for [`fetch_live_dir`]: `None` when the server didn't list it.
-pub fn try_fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option<Vec<(String, bool)>> {
-    fetch_live_dir(server, directory, rel_dir)
 }
 
 /// Searches workspace files via `/api/fs/find`, at most `limit` of them.
@@ -225,7 +273,7 @@ pub fn build_workspace_tree(
     for d in dirs {
         let prefix = format!("{d}/");
         let has_child = files.has_prefix(&prefix)
-            || dirs.iter().any(|other| other.starts_with(&prefix));
+            || opencode_search::path_index::btree_has_prefix(dirs, &prefix);
         if !has_child {
             entries.push((format!("{d}/__placeholder__"), true));
         }

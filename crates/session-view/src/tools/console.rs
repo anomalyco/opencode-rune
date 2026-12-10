@@ -1,6 +1,8 @@
 //! Shell: "Shell" and its command; open, Desktop's console card (`ConsoleOutput`) of the command
 //! over its output, which Execute's output row opens too.
 
+use std::borrow::Cow;
+
 use rune::{Color, El, Tx, col, el, row, text};
 
 use super::plain::one_line;
@@ -20,21 +22,21 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, true);
     let sum = c.summary();
     let command = sum.command().unwrap_or("");
-    let out = current_output(s, c);
+    let out_len = current_output_len(s, c);
     // While open the command shows in the console, so the trigger drops it.
     let writing = command.is_empty() && d.phase == Phase::Pending;
-    let subtitle = match (d.open() && out.len() <= log::INLINE, writing) {
+    let subtitle = match (d.open() && out_len <= log::INLINE, writing) {
         (true, _) => None,
         (false, true) => Some(opencode_i18n::t!("ui.tool.shell.writingCommand").to_owned()),
         (false, false) => Some(one_line(command)),
     };
     let t = Trigger { title: opencode_i18n::t!("ui.tool.shell").into(), compact: true, subtitle, code: !writing, tag: outcome(c), ..Default::default() };
-    if let Excerpt::Ends {first, last, bytes} = Excerpt::new(out) {
+    if out_len > log::INLINE {
         // Size and the recovery action are useful even while shut. Opening this card changes
         // only its two actual excerpts, never mounts another scrolling console or its chrome.
         let truncated = sum.truncated;
         let partial = truncated || d.phase != Phase::Completed;
-        let measure = format!("{}{} B", if partial { "≥ " } else { "" }, opencode_i18n::integer(bytes as i64));
+        let measure = format!("{}{} B", if partial { "≥ " } else { "" }, opencode_i18n::integer(out_len as i64));
         let label = opencode_i18n::t!("rune.scale.tooLarge", size = measure);
         let save = if partial {format!("{} · {}",opencode_i18n::t!("ui.message.copy"),opencode_i18n::t!("plugin.file.view.preview"))} else {opencode_i18n::t!("rune.scale.save").into()};
         let (session,id)=(cx.session.to_owned(),c.id.to_owned());
@@ -44,19 +46,23 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         let summary = row().key("size").w_full().gap(8.0).center_y().child(text(label).font(crate::style::UI).color(p.muted).wrap()).child(action);
         let mut card=col().key("large-output").w_full().padding(12.0).fill(p.bg_base).child(summary);
         if d.mounted() {
-            let head=super::plain::clean(first);
-            let tail=super::plain::clean(last);
-            let excerpt = readable(p,text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
-            // The size and its action stay; only the excerpt folds away, with top padding inside
-            // the slot so a zero-height closing wrapper leaves no flex gap behind.
-            card=card.child(crate::disclosure::body_slot(crate::disclosure::reveal(s.knobs(),excerpt), d.shutting));
+            let out = current_output(s, c);
+            if let Excerpt::Ends { first, last, .. } = Excerpt::new(&out) {
+                let head=super::plain::clean(first);
+                let tail=super::plain::clean(last);
+                let excerpt = readable(p,text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
+                // The size and its action stay; only the excerpt folds away, with top padding inside
+                // the slot so a zero-height closing wrapper leaves no flex gap behind.
+                card=card.child(crate::disclosure::body_slot(crate::disclosure::reveal(s.knobs(),excerpt), d.shutting));
+            }
         }
         return col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(trigger(s,p,cx,c,d,t,Press::Toggle(super::key(c.id)),None)).child(card);
     }
     // Open, the console starts the small gap under the trigger's line, which ends 6 above the
     // trigger's foot (`timeline-next.css:395-402`, `:486-494`).
     disclosure(s, trigger(s, p, cx, c, d, t, Press::Toggle(super::key(c.id)), None), d, || {
-        body(console(s, p, cx.session, c.id, (!command.is_empty()).then_some(command), out), false, crate::timeline::rhythm::S - 6.0)
+        let out = current_output(s, c);
+        body(console(s, p, cx.session, c.id, (!command.is_empty()).then_some(command), &out), false, crate::timeline::rhythm::S - 6.0)
     })
 }
 
@@ -174,7 +180,7 @@ pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command
         // A line break that ends the output opens no empty line, as in a `pre`.
         let words = output_view::<S>(p, session, id, out, true);
         let (sess, cid) = (session.to_owned(), id.to_owned());
-        let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(current_output(s, &c)).into_owned());
+        let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(&current_output(s, &c)).into_owned());
         stack = stack.child(section(s, p, id, Part { name: "result", fill: p.layer1, label: opencode_i18n::t!("ui.message.copyOutput"), rule: command.is_some() }, words, copy));
     }
     console_shell(p, stack)
@@ -239,8 +245,19 @@ pub fn with_call<S: TimelineHost, R>(s: &S, session: &str, id: &str, f: impl FnO
     }).flatten()
 }
 
-pub fn current_output<'a, S: TimelineHost>(s: &'a S, c: &Call<'a>) -> &'a str {
-    follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()).unwrap_or_else(|| output(c))
+pub fn current_output<'a, S: TimelineHost>(s: &'a S, c: &Call<'a>) -> Cow<'a, str> {
+    match follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()) {
+        Some(live) => Cow::Borrowed(live),
+        None => output(c),
+    }
+}
+
+/// O(1) uncompressed byte length of [`current_output`] without decompressing cold payloads.
+pub fn current_output_len<S: TimelineHost>(s: &S, c: &Call<'_>) -> usize {
+    match follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()) {
+        Some(live) => live.len(),
+        None => super::output_len(c),
+    }
 }
 
 pub fn output_view<S: TimelineHost>(p: &Pal, session: &str, id: &str, raw: &str, shell: bool) -> El {
@@ -311,31 +328,11 @@ fn section<S: TimelineHost>(
 ) -> El {
     let copy_key = format!("copy-tool-{id}-{}", part.name);
     let (fill, label) = (part.fill, part.label);
-    let done = crate::copied::is_copied(s, &copy_key);
-    let button = row()
-        .key("copy")
-        .role("button")
-        .label(if done { opencode_i18n::t!("ui.message.copied") } else { label })
-        .help(if done { opencode_i18n::t!("ui.message.copied") } else { label })
-        .help_above()
-        .help_open(done)
-        .size(24.0, 24.0)
-        .center()
-        .radius(6.0)
-        .focus_default(p)
-        .hover(p.hover)
-        .press(p.pressed)
-        .hover_motion(INSTANT, INSTANT)
-        .on_press({
-            let copy_key = copy_key.clone();
-            move |s: &mut S, tx: &mut Tx| {
-                if let Some(copied) = copy(s) {
-                    tx.copy(copied);
-                    crate::copied::mark_copied(s, copy_key.clone(), tx);
-                }
-            }
-        })
-        .child(crate::copied::glyph(s, &copy_key, 14.0, p.icon_muted));
+    let glyph = crate::copied::glyph(s, &copy_key, 14.0, p.icon_muted);
+    let button = crate::copied::icon_button_with::<S>(
+        p, "copy", copy_key.clone(), crate::copied::is_copied(s, &copy_key),
+        label, true, glyph, copy,
+    );
     let rule_h = if part.rule { crate::scroller::border_width(RING) } else { 0.0 };
     let backdrop = el().key("backdrop").absolute(-24.0, -4.0).size(52.0, 36.0).clip_fade_linear(24.0, 8.0, 0.0, 8.0).child(el().w_full().h_full().fill(fill));
     let holder = crate::style::hover_reveal(el().key("copy-holder").size(24.0, 24.0).pin(None, Some(4.0 + rule_h), Some(4.0), None)).child(backdrop).child(button);

@@ -11,9 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod host;
-mod interface_mode;
 mod mode_card;
-mod navigation_mode;
 pub mod new_navigation;
 pub mod row_layout;
 pub mod jobs;
@@ -126,6 +124,10 @@ pub struct Settings {
     pub transcript_media: Option<bool>,
     /// Experimental › Model favorites preset menu (`general.modelPresets`, `opencode#69456`).
     pub model_presets: Option<bool>,
+    /// Experimental › Model favorites in one list (`modelPresetsList`, Rune's own, on by default
+    /// while it is tried): the preset menu lists favorites, recent models and every model in one
+    /// list, with no Favorites and All views (`session_view::pickers::presets::list`).
+    pub model_presets_list: Option<bool>,
     /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›
     /// Roles page for assigning models to subagents and background tasks.
     pub model_roles: Option<bool>,
@@ -138,6 +140,10 @@ pub struct Settings {
     /// The shells the terminal starts with prompt marks ([`TerminalMarkShell::id`]),
     /// each turned on by the user; none by default.
     pub terminal_marks: Vec<String>,
+    /// Optional terminal leader key chord (e.g. `"ctrl+space"`, `"ctrl+x"`). When set, shortcuts
+    /// pass straight to the terminal and pressing the leader key first dispatches OpenCode
+    /// shortcuts; pressing it twice sends the leader keystroke to the terminal.
+    pub terminal_leader_key: Option<String>,
     /// The display language Settings picked (Desktop's `language` store), an `opencode_i18n`
     /// locale id; `None` follows the system's languages.
     pub language: Option<String>,
@@ -160,6 +166,8 @@ pub struct Settings {
     pub keep_service_running: bool,
     /// First-quit background-service notice answered/skipped (`background-notice-machine.ts`).
     pub background_notice_shown: bool,
+    /// Disable the local "This computer" OpenCode server (`rune.settings`: `disableLocalServer`).
+    pub disable_local_server: bool,
     /// The dictionaries a text field's Spellcheck Languages menu chose (Desktop's
     /// `spellcheckLanguages`); none follows the system languages.
     pub spellcheck_languages: Vec<String>,
@@ -230,10 +238,12 @@ impl Default for Settings {
             new_code_mode_timeline: None,
             transcript_media: None,
             model_presets: None,
+            model_presets_list: None,
             model_roles: None,
             timeline_tiles: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
+            terminal_leader_key: None,
             language: None,
             start_in: StartIn::default(),
             worktree: Worktree::default(),
@@ -244,6 +254,7 @@ impl Default for Settings {
             spellcheck: true,
             keep_service_running: true,
             background_notice_shown: false,
+            disable_local_server: false,
             spellcheck_languages: Vec::new(),
             // The Review plugin's store starts wrapping (`gui-plugins/src/review/index.ts:46-48`).
             mobile_diff_wrap: true,
@@ -271,8 +282,9 @@ impl Settings {
         if let Some(m) = v.as_object_mut() {
             m.insert("keepServiceRunning".into(), json!(self.keep_service_running));
             m.insert("backgroundNoticeShown".into(), json!(self.background_notice_shown));
+            m.insert("disableLocalServer".into(), json!(self.disable_local_server));
             if let Some(on) = self.tab_groups { m.insert("tabGroups".into(), json!(on)); }
-        if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
+            if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
             if let Some(on) = self.readability { m.insert("readability".into(), json!(on)); }
@@ -281,6 +293,7 @@ impl Settings {
             if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
             if let Some(on) = self.transcript_media { m.insert("transcriptMedia".into(), json!(on)); }
             if let Some(on) = self.model_presets { m.insert("modelPresets".into(), json!(if on { "group" } else { "off" })); }
+            if let Some(on) = self.model_presets_list { m.insert("modelPresetsList".into(), json!(on)); }
             if let Some(on) = self.model_roles { m.insert("modelRoles".into(), json!(on)); }
             if let Some(on) = self.timeline_tiles { m.insert("timelineTiles".into(), json!(on)); }
         }
@@ -288,14 +301,15 @@ impl Settings {
     }
 
     /// Experimental › Sidebar sections: off unless turned on.
-    pub fn sidebar_sections(&self) -> bool {
-        self.sidebar_sections.unwrap_or(false)
-    }
+    pub fn sidebar_sections(&self) -> bool { self.sidebar_sections.unwrap_or(false) }
 
     /// Experimental › Tab groups (`general.tabGroups`, #64407): opt-in (`false` by default) in
     /// every build while preserving any explicit `Some(true)` / `Some(false)` saved by the user.
-    pub fn tab_groups(&self) -> bool {
-        self.tab_groups.unwrap_or(false)
+    pub fn tab_groups(&self) -> bool { self.tab_groups.unwrap_or(false) }
+
+    /// Configured terminal leader chord, if set and valid (`terminal.leaderKey`).
+    pub fn terminal_leader_key(&self) -> Option<rune::Chord> {
+        self.terminal_leader_key.as_deref().and_then(|s| s.parse::<rune::Chord>().ok())
     }
 
     fn to_json_base(&self) -> Value {
@@ -318,7 +332,7 @@ impl Settings {
             "navigation": self.navigation.name(),
             "tabGrouping": self.tab_grouping.name(),
             "sharedSidePanel": self.shared_side_panel,
-            "terminal": { "optionAsMeta": self.terminal_option_meta, "marks": self.terminal_marks },
+            "terminal": { "optionAsMeta": self.terminal_option_meta, "marks": self.terminal_marks, "leaderKey": self.terminal_leader_key },
             "language": self.language,
             "workspaces": { "startIn": self.start_in.name(), "worktree": self.worktree.name(), "lastUsed": self.last_used },
             "followUpBehavior": self.follow_up.name(),
@@ -346,6 +360,14 @@ impl Settings {
 
     pub fn from_json(v: &Value) -> Settings {
         let d = Settings::default();
+        let ui_font = v["uiFont"].as_str();
+        // Previous versions wrote the old default names into `settings.json` even when
+        // untouched; migrate them to the new default OpenMono (`opencode#64797`).
+        let code_font = v["codeFont"].as_str().filter(|&s| s != "IBM Plex Mono");
+        // Files from before the setting read as Desktop's default; Desktop nests it under
+        // `appearance`, which here is the colour scheme.
+        let appearance_or = |k: &str| v[k].as_str().or_else(|| v["appearance"][k].as_str());
+        let strings = |val: &Value| -> Vec<String> { val.as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
         Settings {
             show_agent: v["showAgentPicker"].as_bool().unwrap_or(true),
             scheme: Scheme::ALL.into_iter().find(|s| Some(s.name()) == v["appearance"].as_str()).unwrap_or_default(),
@@ -353,32 +375,20 @@ impl Settings {
             terminal_placement: DockPlacement::parse(v["terminalPlacement"].as_str()),
             notify: NotifyKinds::from_json(&v["notifications"]),
             auto_accept: v["permissions"]["autoApprove"].as_bool().unwrap_or(false),
-            project_auto_accept: v["permissions"]["projects"]
-                .as_object()
-                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect())
-                .unwrap_or_default(),
+            project_auto_accept: v["permissions"]["projects"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect()).unwrap_or_default(),
             theme: theme_id(v["theme"].as_str().unwrap_or_default()),
             reduce_motion: ReduceMotion::parse(v["reduceMotion"].as_str()),
             text_renderer: TextRenderer::parse(v["textRenderer"].as_str()),
             terminal_font: v["terminalFont"].as_u64().map_or(3, |i| (i as usize).min(TERMINAL_FONTS.len() - 1)),
-            ui_font: font_index(&UI_FONTS, v["uiFont"].as_str()),
-            // Previous versions wrote the old default names into `settings.json` even when
-            // untouched; migrate them to the new default OpenMono (`opencode#64797`).
-            code_font: font_index(&CODE_FONTS, v["codeFont"].as_str().filter(|&s| s != "IBM Plex Mono")),
-            ui_font_name: custom_name(&UI_FONTS, v["uiFont"].as_str()),
-            code_font_name: custom_name(&CODE_FONTS, v["codeFont"].as_str().filter(|&s| s != "IBM Plex Mono")),
-            terminal_font_name: v["terminalFontName"]
-                .as_str()
-                .map(str::trim)
-                .filter(|&s| s != "JetBrainsMono Nerd Font Mono")
-                .unwrap_or("")
-                .to_owned(),
+            ui_font: font_index(&UI_FONTS, ui_font),
+            code_font: font_index(&CODE_FONTS, code_font),
+            ui_font_name: custom_name(&UI_FONTS, ui_font),
+            code_font_name: custom_name(&CODE_FONTS, code_font),
+            terminal_font_name: v["terminalFontName"].as_str().map(str::trim).filter(|&s| s != "JetBrainsMono Nerd Font Mono").unwrap_or("").to_owned(),
             record_glitches: v["developer"]["rewind"].as_bool().unwrap_or(true),
-            // Files from before the setting read as Desktop's default; Desktop nests it under
-            // `appearance`, which here is the colour scheme.
-            tab_layout: TabLayout::parse(v["tabLayout"].as_str().or_else(|| v["appearance"]["tabLayout"].as_str())),
-            navigation: Navigation::parse(v["navigation"].as_str().or_else(|| v["appearance"]["navigation"].as_str())),
-            tab_grouping: TabGrouping::parse(v["tabGrouping"].as_str().or_else(|| v["appearance"]["tabGrouping"].as_str())),
+            tab_layout: TabLayout::parse(appearance_or("tabLayout")),
+            navigation: Navigation::parse(appearance_or("navigation")),
+            tab_grouping: TabGrouping::parse(appearance_or("tabGrouping")),
             shared_side_panel: v["sharedSidePanel"].as_bool().unwrap_or(false),
             question_composer: v["questionComposer"].as_bool(),
             tab_groups: v["tabGroups"].as_bool(),
@@ -390,17 +400,13 @@ impl Settings {
             new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
             transcript_media: v["transcriptMedia"].as_bool(),
             model_presets: v["modelPresets"].as_str().map(|s| s != "off").or_else(|| v["modelPresets"].as_bool()),
+            model_presets_list: v["modelPresetsList"].as_bool(),
             model_roles: v["modelRoles"].as_bool(),
             timeline_tiles: v["timelineTiles"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
-            terminal_marks: v["terminal"]["marks"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default(),
-            language: v["language"]
-                .as_str()
-                .filter(|l| opencode_i18n::locales().iter().any(|locale| locale.id() == *l))
-                .map(str::to_owned),
+            terminal_marks: strings(&v["terminal"]["marks"]),
+            terminal_leader_key: parse_leader_key(v["terminal"]["leaderKey"].as_str()),
+            language: v["language"].as_str().filter(|l| opencode_i18n::locales().iter().any(|locale| locale.id() == *l)).map(str::to_owned),
             start_in: StartIn::parse(v["workspaces"]["startIn"].as_str()),
             worktree: match v["workspaces"]["worktree"].as_str() {
                 Some(name) => Worktree::parse(Some(name)),
@@ -425,19 +431,14 @@ impl Settings {
             spellcheck: v["spellcheck"].as_bool().unwrap_or(d.spellcheck),
             keep_service_running: v["keepServiceRunning"].as_bool().unwrap_or(d.keep_service_running),
             background_notice_shown: v["backgroundNoticeShown"].as_bool().unwrap_or(d.background_notice_shown),
+            disable_local_server: v["disableLocalServer"].as_bool().unwrap_or(d.disable_local_server),
             mobile_diff_wrap: v["mobileDiffWrap"].as_bool().unwrap_or(d.mobile_diff_wrap),
             mobile_titlebar: TitlebarPosition::parse(v["mobileTitlebarPosition"].as_str()),
-            spellcheck_languages: v["spellcheckLanguages"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|l| Some(l.as_str()?.to_owned())).collect())
-                .unwrap_or_default(),
+            spellcheck_languages: strings(&v["spellcheckLanguages"]),
             chatgpt_welcome_seen: v["chatgptPlanWelcomeSeen"].as_bool().unwrap_or(false),
             sidebar_organize: Organize::parse(v["sidebarOrganize"].as_str()),
             sounds: if v["sounds"].is_object() { Sounds::from_json(&v["sounds"]) } else { Sounds::default() },
-            keybinds: v["keybinds"]
-                .as_object()
-                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
-                .unwrap_or_default(),
+            keybinds: v["keybinds"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()).unwrap_or_default(),
             keep_screen_active: v["keepScreenActive"].as_bool().unwrap_or(false),
             timeline_detail: opencode_runtime::detail::Detail::from_json(&v["timelineDetail"]),
             timeline_width: TimelineWidth::parse(v["timelineWidth"].as_str()),
@@ -476,9 +477,7 @@ impl Settings {
     }
 
     /// Whether the New navigation experiment is switched on and offered by this build.
-    pub fn new_navigation_enabled(&self) -> bool {
-        new_navigation::available() && self.new_navigation.enabled
-    }
+    pub fn new_navigation_enabled(&self) -> bool { new_navigation::available() && self.new_navigation.enabled }
 
     /// The shell layout (`tabLayout`, `settings/model.tsx`).
     pub fn effective_tab_layout(&self) -> TabLayout {
@@ -498,19 +497,15 @@ impl Settings {
     }
 
     /// The zoom as a whole percentage, as Appearance › Zoom names it.
-    pub fn zoom_percent(&self, zoom: f32) -> String {
-        format!("{}", (zoom * 100.0).round() as i32)
-    }
+    pub fn zoom_percent(&self, zoom: f32) -> String { format!("{}", (zoom * 100.0).round() as i32) }
 
     /// Formats Desktop's `ScopedKey.from(scope, projectID)` (`scope\0projectID`,
     /// `packages/app/src/runtime/server/scope.ts:11-24`). Returns `None` when either component is
     /// empty or contains an embedded `\0` so a remote-supplied project ID can never select or
     /// overwrite another scope's stored entry.
     pub fn scoped_project_key(scope: &str, project_id: &str) -> Option<String> {
-        if scope.is_empty() || project_id.is_empty() || scope.contains('\0') || project_id.contains('\0') {
-            return None;
-        }
-        Some(format!("{scope}\0{project_id}"))
+        (!scope.is_empty() && !project_id.is_empty() && !scope.contains('\0') && !project_id.contains('\0'))
+            .then(|| format!("{scope}\0{project_id}"))
     }
 
     /// Reads a per-project auto-accept override for `(scope, project_id)`
@@ -537,12 +532,8 @@ impl Settings {
     pub fn set_project_auto_accept_for(&mut self, scope: &str, project_id: &str, on: Option<bool>) {
         let Some(scoped) = Self::scoped_project_key(scope, project_id) else { return };
         match on {
-            Some(v) => {
-                self.project_auto_accept.insert(scoped, v);
-            }
-            None => {
-                self.project_auto_accept.remove(&scoped);
-            }
+            Some(v) => { self.project_auto_accept.insert(scoped, v); }
+            None => { self.project_auto_accept.remove(&scoped); }
         }
         // Only remove a legacy bare `true` grant; preserve a legacy bare `false` denial so
         // editing local overrides never silently unlocks auto-approve on a remote server.
@@ -556,34 +547,23 @@ impl Settings {
     /// falling back to a legacy bare key only on `"local"`.
     pub fn last_used_for(&self, scope: &str, project_id: &str) -> Option<&str> {
         let scoped = Self::scoped_project_key(scope, project_id)?;
-        if let Some(v) = self.last_used.get(&scoped) {
-            return Some(v.as_str());
-        }
-        if scope == "local" {
-            return self.last_used.get(project_id).map(String::as_str);
-        }
-        None
+        self.last_used
+            .get(&scoped)
+            .or_else(|| (scope == "local").then(|| self.last_used.get(project_id)).flatten())
+            .map(String::as_str)
     }
 
     /// Writes `workspaces.lastUsed` under its scoped key, clearing any legacy bare local key.
     pub fn set_last_used_for(&mut self, scope: &str, project_id: &str, place: String) {
         let Some(scoped) = Self::scoped_project_key(scope, project_id) else { return };
         self.last_used.insert(scoped, place);
-        if scope == "local" {
-            self.last_used.remove(project_id);
-        }
+        if scope == "local" { self.last_used.remove(project_id); }
     }
 
     /// Whether the window resolves to dark mode given system contrast window colour and dark flag.
     pub fn is_dark(&self, system_contrast_window: Option<Color>, system_dark: bool) -> bool {
-        if let Some(window) = system_contrast_window {
-            return window.luminance() < 0.5;
-        }
-        match self.scheme {
-            Scheme::System => system_dark,
-            Scheme::Light => false,
-            Scheme::Dark => true,
-        }
+        if let Some(window) = system_contrast_window { return window.luminance() < 0.5; }
+        matches!(self.scheme, Scheme::Dark) || (self.scheme == Scheme::System && system_dark)
     }
 }
 
@@ -591,11 +571,7 @@ impl Settings {
 /// `Tx::set_font_families` take them: a typed family before the default.
 pub fn families(settings: &Settings) -> (String, String) {
     let pick = |custom: &str, chosen: &Font, base: &Font| {
-        if custom.is_empty() {
-            chosen.family.to_owned()
-        } else {
-            format!("{}, {}", css_family(custom), base.family)
-        }
+        if custom.is_empty() { chosen.family.to_owned() } else { format!("{}, {}", css_family(custom), base.family) }
     };
     (
         pick(&settings.ui_font_name, &UI_FONTS[settings.ui_font.min(UI_FONTS.len() - 1)], &UI_FONTS[0]),
@@ -603,36 +579,34 @@ pub fn families(settings: &Settings) -> (String, String) {
     )
 }
 
+fn parse_leader_key(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    s.parse::<rune::Chord>().ok().map(|c| c.to_string())
+}
+
 /// A saved theme id: one of Desktop's, or a plugin's (`<plugin>:<id>`), kept as written since
 /// plugins register their themes after the settings load.
 fn theme_id(id: &str) -> String {
-    if id.contains(':') {
-        return id.to_owned();
-    }
+    if id.contains(':') { return id.to_owned(); }
     let all = opencode_ui::themes::all();
     all.get(opencode_ui::themes::index(id)).map_or_else(|| opencode_ui::themes::DEFAULT.to_owned(), |t| t.id.clone())
 }
 
 /// The preferences, from memory (the boot packet before the first frame): Desktop's
 /// `settings.v3` and `language`, and Rune's own `rune.settings` ([`stored`]).
-pub fn load() -> Settings {
-    stored::load()
-}
+pub fn load() -> Settings { stored::load() }
 
 /// Written behind; an unchanged set writes nothing.
-pub fn save(settings: &Settings) {
-    stored::save(settings);
-}
+pub fn save(settings: &Settings) { stored::save(settings); }
 
 /// Opens Settings on its first page, Preferences.
-pub fn open_settings(host: &mut dyn SettingsHost) {
-    open_settings_at(host, pages::Page::General);
-}
+pub fn open_settings(host: &mut dyn SettingsHost) { open_settings_at(host, pages::Page::General); }
 
 /// Opens Settings on `page`, as Desktop's `layout.settings(tab)` does.
-pub fn open_settings_at(host: &mut dyn SettingsHost, page: pages::Page) {
-    open_settings_inner(host, page, None);
-}
+pub fn open_settings_at(host: &mut dyn SettingsHost, page: pages::Page) { open_settings_inner(host, page, None); }
 
 /// Opens Settings on `page`, capturing the current focus in `tx` for `OverlayStack` return focus.
 pub fn open_settings_tx(host: &mut dyn SettingsHost, page: pages::Page, tx: &mut Tx) {
@@ -670,16 +644,20 @@ pub fn close_settings(host: &mut dyn SettingsHost) {
     host.set_settings_open(false);
     search::clear(host);
     let now = host.clock();
-    host.settings_pages_mut().wordmark.activate(false, now);
-    host.settings_pages_mut().shortcuts.capture = pages::shortcuts::Capture::Idle;
-    host.settings_pages_mut().models_reveal = pages::models::Reveal::Idle;
-    host.settings_pages_mut().console_expanded = false;
-    pages::go_usage::close(host);
-    if was_open && host.settings_pages().page == pages::Page::Appearance {
-        pages::appearance::commit_terminal_font_on_leave(host);
+    {
+        let p = host.settings_pages_mut();
+        p.wordmark.activate(false, now);
+        p.shortcuts.capture = pages::shortcuts::Capture::Idle;
+        p.models_reveal = pages::models::Reveal::Idle;
+        p.console_expanded = false;
     }
-    if was_open && host.settings_pages().page == pages::Page::General {
-        pages::sidebar_nav::commit_show_days_on_leave(host);
+    pages::go_usage::close(host);
+    if was_open {
+        match host.settings_pages().page {
+            pages::Page::Appearance => pages::appearance::commit_terminal_font_on_leave(host),
+            pages::Page::General => pages::sidebar_nav::commit_show_days_on_leave(host),
+            _ => {}
+        }
     }
     pages::theme_picker::dispose(host);
     host.settings_pages_mut().blur_fields();
@@ -708,13 +686,9 @@ pub(crate) fn persist_settings_diff(persists: bool, before: &Value, settings: &S
     save(&Settings::from_json(&saved));
 }
 
-pub fn set_show_agent(host: &mut dyn SettingsHost, on: bool) {
-    change_settings(host, |s| s.show_agent = on);
-}
+pub fn set_show_agent(host: &mut dyn SettingsHost, on: bool) { change_settings(host, |s| s.show_agent = on); }
 
-pub fn set_fold_user(host: &mut dyn SettingsHost, on: bool) {
-    change_settings(host, |s| s.fold_user = on);
-}
+pub fn set_fold_user(host: &mut dyn SettingsHost, on: bool) { change_settings(host, |s| s.fold_user = on); }
 
 pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme, tx: &mut Tx) {
     tx.instant();

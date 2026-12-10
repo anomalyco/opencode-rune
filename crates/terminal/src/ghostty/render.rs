@@ -105,22 +105,22 @@ impl RenderFrame<'_> {
             let _ = ffi::ghostty_render_state_get(
                 state,
                 GHOSTTY_RENDER_STATE_DATA_COLS,
-                (&mut cols as *mut u16).cast(),
+                (&raw mut cols).cast(),
             );
             let _ = ffi::ghostty_render_state_get(
                 state,
                 GHOSTTY_RENDER_STATE_DATA_ROWS,
-                (&mut rows as *mut u16).cast(),
+                (&raw mut rows).cast(),
             );
             let _ = ffi::ghostty_render_state_get(
                 state,
                 GHOSTTY_RENDER_STATE_DATA_COLORS,
-                (&mut colors as *mut GhosttyRenderStateColors).cast(),
+                (&raw mut colors).cast(),
             );
             let _ = ffi::ghostty_render_state_get(
                 state,
                 GHOSTTY_RENDER_STATE_DATA_CURSOR,
-                (&mut cursor as *mut GhosttyRenderStateCursor).cast(),
+                (&raw mut cursor).cast(),
             );
         }
         RenderFrameMeta {
@@ -139,7 +139,7 @@ impl RenderFrame<'_> {
             let _ = ffi::ghostty_render_state_get(
                 self.scratch.state.as_ptr(),
                 GHOSTTY_RENDER_STATE_DATA_CURSOR,
-                (&mut cursor as *mut GhosttyRenderStateCursor).cast(),
+                (&raw mut cursor).cast(),
             );
         }
         cursor
@@ -157,7 +157,7 @@ impl RenderFrame<'_> {
             ffi::ghostty_render_state_get(
                 self.scratch.state.as_ptr(),
                 GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                (&mut iter_ptr as *mut GhosttyRenderStateRowIterator).cast(),
+                (&raw mut iter_ptr).cast(),
             )
         };
         RowCursor {
@@ -221,30 +221,30 @@ impl RowView<'_> {
     #[inline]
     pub(crate) fn id_and_dirty(&self) -> (u128, bool) {
         let mut row_id = GhosttyRenderStateRowId::default();
-        let mut dirty = true;
+        let mut dirty: u8 = 1;
         let iter = self.scratch.row_iter.as_ptr();
         // SAFETY: `RowView` exists only after `ghostty_render_state_row_iterator_next` returned
-        // `true`, and both out-pointers match their keys' C types.
+        // `true`; `dirty` receives C's `bool` byte into `u8` to prevent invalid-`bool` UB.
         #[allow(unsafe_code)]
         unsafe {
             let _ = ffi::ghostty_render_state_row_get(
                 iter,
                 GHOSTTY_RENDER_STATE_ROW_DATA_ID,
-                (&mut row_id as *mut GhosttyRenderStateRowId).cast(),
+                (&raw mut row_id).cast(),
             );
             let _ = ffi::ghostty_render_state_row_get(
                 iter,
                 GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
-                (&mut dirty as *mut bool).cast(),
+                (&raw mut dirty).cast(),
             );
         }
-        (row_id.as_u128(), dirty)
+        (row_id.as_u128(), dirty != 0)
     }
 
     /// Reads row header metadata and opens a lending [`CellCursor`] borrowing this row.
     pub(crate) fn open_cells(&mut self) -> (RowHeader, CellCursor<'_>) {
         let mut raw_row: GhosttyRow = 0;
-        let mut wrapped = false;
+        let mut wrapped: u8 = 0;
         let mut sel_raw = RowSelectionRaw {
             size: std::mem::size_of::<RowSelectionRaw>(),
             start_x: 0,
@@ -255,36 +255,36 @@ impl RowView<'_> {
         let mut cells_ptr = orig_cells;
         // SAFETY: `RowView` guarantees `iter` is positioned on a live row of the active render
         // state, `cells_ptr` is a live pre-allocated handle populated in place by Ghostty,
-        // `sel_raw.size` is initialized, and each out-pointer matches its key's C type.
+        // `sel_raw.size` is initialized, and `wrapped` receives C's `bool` byte into `u8`.
         #[allow(unsafe_code)]
         let (cells_rc, has_sel) = unsafe {
             if ffi::ghostty_render_state_row_get(
                 iter,
                 GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                (&mut raw_row as *mut GhosttyRow).cast(),
+                (&raw mut raw_row).cast(),
             ) == GHOSTTY_SUCCESS
             {
                 let _ = ffi::ghostty_row_get(
                     raw_row,
                     GHOSTTY_ROW_DATA_WRAP,
-                    (&mut wrapped as *mut bool).cast(),
+                    (&raw mut wrapped).cast(),
                 );
             }
             let cells_rc = ffi::ghostty_render_state_row_get(
                 iter,
                 GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-                (&mut cells_ptr as *mut GhosttyRenderStateRowCells).cast(),
+                (&raw mut cells_ptr).cast(),
             );
             let has_sel = ffi::ghostty_render_state_row_get(
                 iter,
                 GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION,
-                (&mut sel_raw as *mut RowSelectionRaw).cast(),
+                (&raw mut sel_raw).cast(),
             ) == GHOSTTY_SUCCESS;
             (cells_rc, has_sel)
         };
         (
             RowHeader {
-                wrapped,
+                wrapped: wrapped != 0,
                 selection: has_sel.then_some((sel_raw.start_x, sel_raw.end_x)),
             },
             CellCursor {
@@ -341,17 +341,64 @@ pub(crate) enum StyleColor {
 /// Safe decoded form of `GhosttyStyle` (never exposes raw C union fields to callers).
 #[derive(Clone, Copy)]
 pub(crate) struct DecodedStyle {
-    pub(crate) bold: bool,
-    pub(crate) italic: bool,
-    pub(crate) faint: bool,
-    pub(crate) blink: bool,
-    pub(crate) inverse: bool,
-    pub(crate) invisible: bool,
-    pub(crate) strikethrough: bool,
-    pub(crate) overline: bool,
     pub(crate) underline: c_int,
     pub(crate) underline_color: StyleColor,
+    pub(crate) flags: u8,
 }
+
+impl DecodedStyle {
+    pub(crate) const BOLD: u8 = 1 << 0;
+    pub(crate) const ITALIC: u8 = 1 << 1;
+    pub(crate) const FAINT: u8 = 1 << 2;
+    pub(crate) const BLINK: u8 = 1 << 3;
+    pub(crate) const INVERSE: u8 = 1 << 4;
+    pub(crate) const INVISIBLE: u8 = 1 << 5;
+    pub(crate) const STRIKETHROUGH: u8 = 1 << 6;
+    pub(crate) const OVERLINE: u8 = 1 << 7;
+
+    #[inline]
+    pub(crate) const fn bold(self) -> bool {
+        self.flags & Self::BOLD != 0
+    }
+
+    #[inline]
+    pub(crate) const fn italic(self) -> bool {
+        self.flags & Self::ITALIC != 0
+    }
+
+    #[inline]
+    pub(crate) const fn faint(self) -> bool {
+        self.flags & Self::FAINT != 0
+    }
+
+    #[inline]
+    pub(crate) const fn blink(self) -> bool {
+        self.flags & Self::BLINK != 0
+    }
+
+    #[inline]
+    pub(crate) const fn inverse(self) -> bool {
+        self.flags & Self::INVERSE != 0
+    }
+
+    #[inline]
+    pub(crate) const fn invisible(self) -> bool {
+        self.flags & Self::INVISIBLE != 0
+    }
+
+    #[inline]
+    pub(crate) const fn strikethrough(self) -> bool {
+        self.flags & Self::STRIKETHROUGH != 0
+    }
+
+    #[inline]
+    pub(crate) const fn overline(self) -> bool {
+        self.flags & Self::OVERLINE != 0
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<DecodedStyle>() <= 12);
 
 /// Borrowed view of the current cell positioned by [`CellCursor::next_cell`].
 pub(crate) struct CellView<'a> {
@@ -363,60 +410,60 @@ impl CellView<'_> {
     pub(crate) fn summary(&self) -> CellRawSummary {
         let mut raw_cell: GhosttyCell = 0;
         let mut wide_tag: c_int = GHOSTTY_CELL_WIDE_NARROW;
-        let mut has_hyperlink = false;
+        let mut has_hyperlink: u8 = 0;
         let mut grapheme_len: u32 = 0;
-        let mut has_styling = false;
+        let mut has_styling: u8 = 0;
         let mut bg_rgb = GhosttyColorRgb::default();
         let mut fg_rgb = GhosttyColorRgb::default();
         let cells = self.cells.as_ptr();
         // SAFETY: `CellView` exists only while `cells` is positioned on a cell (`next` returned
-        // `true`), and every out-pointer matches its key's C type.
+        // `true`); C `bool*` out-parameters write into `u8` slots to prevent invalid-`bool` UB.
         #[allow(unsafe_code)]
         let (has_bg, has_fg) = unsafe {
             if ffi::ghostty_render_state_row_cells_get(
                 cells,
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-                (&mut raw_cell as *mut GhosttyCell).cast(),
+                (&raw mut raw_cell).cast(),
             ) == GHOSTTY_SUCCESS
             {
                 let _ = ffi::ghostty_cell_get(
                     raw_cell,
                     GHOSTTY_CELL_DATA_WIDE,
-                    (&mut wide_tag as *mut c_int).cast(),
+                    (&raw mut wide_tag).cast(),
                 );
                 let _ = ffi::ghostty_cell_get(
                     raw_cell,
                     GHOSTTY_CELL_DATA_HAS_HYPERLINK,
-                    (&mut has_hyperlink as *mut bool).cast(),
+                    (&raw mut has_hyperlink).cast(),
                 );
             }
             let _ = ffi::ghostty_render_state_row_cells_get(
                 cells,
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
-                (&mut grapheme_len as *mut u32).cast(),
+                (&raw mut grapheme_len).cast(),
             );
             let _ = ffi::ghostty_render_state_row_cells_get(
                 cells,
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
-                (&mut has_styling as *mut bool).cast(),
+                (&raw mut has_styling).cast(),
             );
             let hb = ffi::ghostty_render_state_row_cells_get(
                 cells,
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-                (&mut bg_rgb as *mut GhosttyColorRgb).cast(),
+                (&raw mut bg_rgb).cast(),
             ) == GHOSTTY_SUCCESS;
             let hf = ffi::ghostty_render_state_row_cells_get(
                 cells,
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-                (&mut fg_rgb as *mut GhosttyColorRgb).cast(),
+                (&raw mut fg_rgb).cast(),
             ) == GHOSTTY_SUCCESS;
             (hb, hf)
         };
         CellRawSummary {
             wide_tag,
-            has_hyperlink,
+            has_hyperlink: has_hyperlink != 0,
             grapheme_len,
-            has_styling,
+            has_styling: has_styling != 0,
             bg: has_bg.then_some(bg_rgb),
             fg: has_fg.then_some(fg_rgb),
         }
@@ -433,7 +480,7 @@ impl CellView<'_> {
             let _ = ffi::ghostty_render_state_row_cells_get(
                 self.cells.as_ptr(),
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                (&mut style as *mut GhosttyStyle).cast(),
+                (&raw mut style).cast(),
             );
             match style.underline_color.tag {
                 GHOSTTY_STYLE_COLOR_RGB => StyleColor::Rgb(style.underline_color.value.rgb),
@@ -443,17 +490,35 @@ impl CellView<'_> {
                 _ => StyleColor::None,
             }
         };
+        let mut flags = 0u8;
+        if style.bold {
+            flags |= DecodedStyle::BOLD;
+        }
+        if style.italic {
+            flags |= DecodedStyle::ITALIC;
+        }
+        if style.faint {
+            flags |= DecodedStyle::FAINT;
+        }
+        if style.blink {
+            flags |= DecodedStyle::BLINK;
+        }
+        if style.inverse {
+            flags |= DecodedStyle::INVERSE;
+        }
+        if style.invisible {
+            flags |= DecodedStyle::INVISIBLE;
+        }
+        if style.strikethrough {
+            flags |= DecodedStyle::STRIKETHROUGH;
+        }
+        if style.overline {
+            flags |= DecodedStyle::OVERLINE;
+        }
         DecodedStyle {
-            bold: style.bold,
-            italic: style.italic,
-            faint: style.faint,
-            blink: style.blink,
-            inverse: style.inverse,
-            invisible: style.invisible,
-            strikethrough: style.strikethrough,
-            overline: style.overline,
             underline: style.underline,
             underline_color,
+            flags,
         }
     }
 
@@ -495,7 +560,7 @@ impl CellView<'_> {
             ffi::ghostty_render_state_row_cells_get(
                 self.cells.as_ptr(),
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-                (&mut buf as *mut GhosttyBuffer).cast(),
+                (&raw mut buf).cast(),
             )
         };
         (rc, buf.len)

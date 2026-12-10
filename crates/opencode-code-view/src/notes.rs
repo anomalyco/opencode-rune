@@ -101,6 +101,10 @@ pub trait LineNotes<S> {
     fn version(&self, s: &S, path: &str) -> u64;
     /// Whether line `line` on `side` carries a saved comment (`commentedLines`).
     fn commented(&self, s: &S, path: &str, side: Side, line: u32) -> bool;
+    /// Saved comment anchors (`(side, line)`) on `path`, for overview navigator ticks.
+    fn commented_lines(&self, _s: &S, _path: &str) -> Vec<(Side, u32)> { Vec::new() }
+    /// Fingerprint of saved comment anchors on `path` only (ignores drafts and `plus_quiet`).
+    fn saved_comments_version(&self, s: &S, path: &str) -> u64 { self.version(s, path) }
     /// What shows under line `line` on `side`: each annotation's content, in order.
     fn annotations(&self, s: &S, p: &Pal, path: &str, side: Side, line: u32) -> Vec<El>;
     /// The view's selection changed under a gesture, or the gesture ended.
@@ -112,6 +116,13 @@ pub trait LineNotes<S> {
     fn plus_quiet(&self, s: &S) -> bool;
     /// The pointer moved over the view.
     fn pointer_moved(&self, s: &mut S, tx: &mut Tx);
+    /// Whether `path` shows no comment state a `PoseOnly` scroll could replay stale: no saved
+    /// comment, no selected lines, draft or comment editor, and no reveal on its way. A host
+    /// that doesn't say keeps the view off the pose-only scroll path.
+    fn pose_quiet(&self, s: &S, path: &str) -> bool {
+        let _ = (s, path);
+        false
+    }
 }
 
 /// Read both ends from the same selection snapshot. A range crossing files can't be a file comment.
@@ -241,27 +252,4 @@ fn shadow_xs(dark: bool) -> [rune::Shadow; 3] {
 pub fn diff_range(sel: rune_kit::diff::LineRange) -> LineRange {
     let end_side = (sel.end.side != sel.start.side).then_some(sel.end.side);
     LineRange { start: sel.start.line, end: sel.end.line, side: Some(sel.start.side), end_side }
-}
-
-/// Tells `notes` what a gesture did to the selection: a change, and with `ended` its end (with
-/// the line a press on the one selected line's number left, when it did that).
-pub(crate) fn hand_off<S>(
-    notes: &dyn LineNotes<S>,
-    s: &mut S,
-    path: &str,
-    before: Option<rune_kit::diff::LineRange>,
-    after: Option<rune_kit::diff::LineRange>,
-    ended: Option<Option<rune_kit::diff::LineRange>>,
-    tx: &mut Tx,
-) {
-    let after_range = after.map(diff_range);
-    if let Some(Some(line)) = ended {
-        return notes.handoff(s, path, Handoff::Unselected(diff_range(line)), tx);
-    }
-    if before.map(diff_range) != after_range {
-        notes.handoff(s, path, Handoff::Selected(after_range), tx);
-    }
-    if ended.is_some() {
-        notes.handoff(s, path, Handoff::Ended(after_range), tx);
-    }
 }

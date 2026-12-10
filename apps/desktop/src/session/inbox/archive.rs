@@ -18,12 +18,19 @@ impl App {
     pub(crate) fn archive_session_as(&mut self, id: &str, by: crate::undo::By, tx: &mut Tx) {
         let now = *self.now_ms;
         let here = crate::servers::runtime::active(self).clone();
+        // Only root sessions archive; subagents follow their root.
+        if self.session(id).is_none_or(|s| s.parent.is_some()) {
+            return;
+        }
         // Capture the pre-archive inbox row order before marking the session archived (`opencode#66558`).
         self.record_inbox_shown();
         let gone_key = crate::tabs::session_uid(&here, id);
-        let archive_current = self.nav_current().as_deref() == Some(gone_key.as_str());
+        let archive_current = self.nav_current().as_deref() == Some(gone_key.as_str())
+            || matches!(&*self.route, Route::Session { server, id: rid }
+                if !self.settings_open() && *server == here && self.ancestors(rid).any(|a| a == id));
         let Some(info) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
-        info.archived = opencode_kit::model::OptTimestamp::some(info.archived.unwrap_or(now));
+        let at = opencode_kit::model::OptTimestamp::some(info.archived().unwrap_or(now));
+        info.set_archived(at);
         let info = info.clone();
         self.inbox_file(info);
         let tab = self.tabs.iter().find(|t| t.is(&here, id) && !t.is_draft()).map(crate::tabs::Tab::uid);
@@ -77,7 +84,18 @@ impl App {
         let id_owned = info.id.to_string();
         self.hide_home_project_sessions(&here, std::slice::from_ref(&id_owned));
         let filed = &mut self.sidebar_inbox.archives.entry(here).or_default().list;
-        filed.retain(|a| a.id != info.id); filed.insert(0, info);
+        match filed.iter().position(|a| a.id == info.id) {
+            // Filed again: replace it in place and move it first with one shift of its prefix.
+            Some(at) => {
+                if filed[at + 1..].iter().any(|a| a.id == info.id) {
+                    let mut seen = false;
+                    filed.retain(|a| a.id != info.id || !std::mem::replace(&mut seen, true));
+                }
+                filed[at] = info;
+                filed[..=at].rotate_right(1);
+            }
+            None => filed.insert(0, info),
+        }
     }
 
     /// Unarchive (`inbox.unarchive`): beyond Desktop, which waits for the server, it comes back
@@ -88,7 +106,7 @@ impl App {
 
     /// [`Self::unarchive_session`]; whether its write went.
     pub(crate) fn unarchive_session_sent(&mut self, id: &str) -> bool {
-        let was = self.session(id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id)).and_then(|i| i.archived.get());
+        let was = self.session(id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id)).and_then(|i| i.archived().get());
         self.unarchive_session_locally(id);
         let sent = self.write(opencode_kit::client::Write::Unarchive(id.to_owned()));
         if let Some(at) = was {
@@ -104,8 +122,11 @@ impl App {
         let here = crate::servers::runtime::active(self).clone();
         let filed = self.sidebar_inbox.archives.get_mut(&here).and_then(|a| a.list.iter().position(|a| a.id == id).map(|at| a.list.remove(at)));
         match self.sessions.iter_mut().find(|s| s.id == id) {
-            Some(info) => info.archived = opencode_kit::model::OptTimestamp::NONE,
-            None => if let Some(info) = filed { self.sessions.insert(0, SessionInfo { archived: opencode_kit::model::OptTimestamp::NONE, ..info }); },
+            Some(info) => info.set_archived(opencode_kit::model::OptTimestamp::NONE),
+            None => if let Some(mut info) = filed {
+                info.set_archived(opencode_kit::model::OptTimestamp::NONE);
+                self.sessions.insert(0, info);
+            },
         }
         self.invalidate_home_project_sessions(&here);
     }

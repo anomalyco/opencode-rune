@@ -44,11 +44,10 @@ use std::rc::Rc;
 #[allow(unused_imports)]
 pub use opencode_plugin_runtime::js::{
     self, Completer, Data, DirectArgs, HostCtx, JsError, JsFn, JsObj, JsResult, JsVal, Key, Record,
-    Val, arg_bool, arg_bytes, arg_data, arg_decode, arg_f64, arg_fn, arg_i64, arg_obj,
-    arg_opt_bool, arg_opt_bytes, arg_opt_decode, arg_opt_f64, arg_opt_fn, arg_opt_i64,
-    arg_opt_str, arg_opt_u64, arg_str, arg_str_vec, arg_u64, arg_val, async_method, bytes_of,
-    call_fn_val, data_to_val, fire_signal, json_to_data, json_to_val, make_bytes, map, method,
-    record, snapshot, val_to_data,
+    Val, arg_bool, arg_bytes, arg_data, arg_decode, arg_f64, arg_fn, arg_i64, arg_opt_bool,
+    arg_opt_bytes, arg_opt_decode, arg_opt_f64, arg_opt_i64, arg_opt_str, arg_opt_u64, arg_str,
+    arg_str_vec, arg_u64, arg_val, async_method, bytes_of, call_fn_val, data_to_val, json_to_data,
+    json_to_val, make_bytes, map, method, record, snapshot, val_to_data,
 };
 
 use super::cx::{self, Dep};
@@ -116,10 +115,9 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Sessions" | "Models" | "Server" | "Servers" | "Theme" => {
             session::build(ctx, vmx, name, obj)?
         }
-        "Http" => net::build(ctx, obj)?,
+        "Http" => net::build(ctx, vmx, obj)?,
         "Workspace" => {
             workspace::build(ctx, vmx, obj)?;
-            workspace_fs::build(ctx, obj)?;
             super::native::build(ctx, vmx, name, obj)?;
         }
         "Secrets" => secrets::build(ctx, vmx, obj)?,
@@ -173,6 +171,7 @@ pub fn make_signal(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         .ok_or_else(|| JsError::runtime(format!("failed to pin host signal {name}")))?;
     vmx.half.signals.borrow_mut().insert(key, pin);
     vmx.half.note_signal(name);
+    crate::plugin_host::bump_signal_epoch();
     Ok(s)
 }
 
@@ -506,14 +505,21 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
     h.finish()
 }
 
+/// Component tuple backing [`servers_version`] for allocation-free equality checks.
+pub fn servers_version_parts(app: &App) -> (u64, u64, u64, u64, u64) {
+    (
+        super::server_sources::version(),
+        crate::servers::version(),
+        crate::servers::runtime::version(),
+        crate::servers::health::version(),
+        rune::Tracked::untracked(&app.plugins).shared.facts.health_version,
+    )
+}
+
 /// A number that changes with the listed servers and their health.
 pub fn servers_version(app: &App) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    super::server_sources::version().hash(&mut h);
-    crate::servers::version().hash(&mut h);
-    crate::servers::runtime::version().hash(&mut h);
-    crate::servers::health::version().hash(&mut h);
-    rune::Tracked::untracked(&app.plugins).shared.facts.health_version.hash(&mut h);
+    servers_version_parts(app).hash(&mut h);
     h.finish()
 }
 

@@ -5,6 +5,7 @@
 
 mod flat;
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use opencode_code_view::notes::LineNotes;
@@ -19,7 +20,7 @@ use rune_kit::ScrollBar;
 use rune_kit::diff::{FileDiff, FileStatus};
 use rune_theme_opencode::icons as ic;
 
-use crate::data::{ReviewFileMeta, prepare_narrow_paths};
+use crate::data::ReviewFileMeta;
 use crate::{ReviewHost, SessionReview};
 
 /// Total retained diff bytes across a session's open narrow accordions (`8 MiB`). At least one
@@ -38,7 +39,7 @@ fn doc_bytes(d: &DiffDocState) -> usize {
 /// unified diff (`Accordion multiple`).
 #[derive(Default)]
 pub struct NarrowReview {
-    open: Vec<(String, DiffDocState)>,
+    open: VecDeque<(String, DiffDocState)>,
 }
 
 impl NarrowReview {
@@ -47,7 +48,7 @@ impl NarrowReview {
         self.open.iter().map(|(p, _)| p.clone()).collect()
     }
 
-    pub fn open_diffs(&self) -> &[(String, DiffDocState)] {
+    pub fn open_diffs(&self) -> &VecDeque<(String, DiffDocState)> {
         &self.open
     }
 
@@ -57,6 +58,13 @@ impl NarrowReview {
 
     pub(crate) fn retained_bytes(&self) -> usize {
         self.open.iter().fold(0usize, |acc, (p, d)| acc.saturating_add(p.len()).saturating_add(doc_bytes(d)))
+    }
+
+    pub(crate) fn estimated_bytes_dedup(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        self.open.iter().fold(
+            self.open.capacity().saturating_mul(std::mem::size_of::<(String, DiffDocState)>()),
+            |acc, (p, d)| acc.saturating_add(p.capacity()).saturating_add(d.estimated_bytes_dedup(seen)),
+        )
     }
 
     pub(crate) fn has_full_texts(&self) -> bool {
@@ -77,7 +85,7 @@ impl NarrowReview {
         let mut dropped = Vec::new();
         for (_, doc) in &mut self.open {
             if !doc.files().is_empty() || doc.full_text_bytes() > 0 {
-                dropped.push(std::mem::take(doc).into_prepared());
+                dropped.push(std::mem::take(doc).into_send_drop());
             }
         }
         if dropped.is_empty() {
@@ -106,10 +114,12 @@ impl NarrowReview {
     fn evict_over_budget(&mut self) {
         let mut total = self.retained_bytes();
         let mut evicted = Vec::new();
-        while self.open.len() > 1 && total > NARROW_OPEN_MAX_BYTES {
-            let (p, d) = self.open.remove(0);
+        while self.open.len() > 1
+            && total > NARROW_OPEN_MAX_BYTES
+            && let Some((p, d)) = self.open.pop_front()
+        {
             total = total.saturating_sub(p.len().saturating_add(doc_bytes(&d)));
-            evicted.push(d.into_prepared());
+            evicted.push(d.into_send_drop());
         }
         if !evicted.is_empty() {
             drop_off_ui(evicted);
@@ -119,14 +129,15 @@ impl NarrowReview {
 
     /// Opens `path` shut, or shuts it open.
     pub fn toggle(&mut self, files: &[FileDiff], path: &str) {
-        if let Some(pos) = self.open.iter().position(|(p, _)| p == path) {
-            let (_, doc) = self.open.remove(pos);
-            drop_off_ui(doc.into_prepared());
+        if let Some(pos) = self.open.iter().position(|(p, _)| p == path)
+            && let Some((_, doc)) = self.open.remove(pos)
+        {
+            drop_off_ui(doc.into_send_drop());
             self.shrink_slack();
             return;
         }
         if let Some(f) = files.iter().find(|f| f.path() == path) {
-            self.open.push((path.to_owned(), DiffDocState::inline(f.clone())));
+            self.open.push_back((path.to_owned(), DiffDocState::inline(f.clone())));
             self.evict_over_budget();
         }
     }
@@ -136,7 +147,7 @@ impl NarrowReview {
     pub fn toggle_all(&mut self, files: &[FileDiff], meta: &[ReviewFileMeta]) {
         if !self.open.is_empty() {
             let prev = std::mem::take(&mut self.open);
-            drop_off_ui(prev.into_iter().map(|(_, d)| d.into_prepared()).collect::<Vec<_>>());
+            drop_off_ui(prev.into_iter().map(|(_, d)| d.into_send_drop()).collect::<Vec<_>>());
             return;
         }
         let mut listed: Vec<_> = meta.iter().filter(|m| m.additions + m.deletions > 0).collect();
@@ -153,11 +164,11 @@ impl NarrowReview {
             let doc = DiffDocState::inline(f.clone());
             let actual = m.path.len().saturating_add(doc_bytes(&doc));
             if !self.open.is_empty() && used.saturating_add(actual) > NARROW_OPEN_MAX_BYTES {
-                drop_off_ui(doc.into_prepared());
+                drop_off_ui(doc.into_send_drop());
                 continue;
             }
             used = used.saturating_add(actual);
-            self.open.push((m.path.clone(), doc));
+            self.open.push_back((m.path.clone(), doc));
         }
     }
 
@@ -183,10 +194,6 @@ impl NarrowReview {
         out
     }
 
-    pub fn prepare_paths(paths: &[String], files: &[FileDiff]) -> Vec<(String, PreparedDiffDoc)> {
-        prepare_narrow_paths(paths, files)
-    }
-
     pub fn from_prepared(open: Vec<(String, PreparedDiffDoc)>) -> Self {
         let mut out = Self {
             open: open.into_iter().map(|(p, d)| (p, d.into_state())).collect(),
@@ -195,8 +202,8 @@ impl NarrowReview {
         out
     }
 
-    pub fn into_prepared(self) -> Vec<(String, PreparedDiffDoc)> {
-        self.open.into_iter().map(|(p, d)| (p, d.into_prepared())).collect()
+    pub fn into_send_drop(self) -> impl Send + 'static {
+        self.open.into_iter().map(|(p, d)| (p, d.into_send_drop())).collect::<Vec<_>>()
     }
 
     /// Settings › Wrap lines: whether `set_wrap(wrap)` would change an open diff.
@@ -219,34 +226,26 @@ impl NarrowReview {
     }
 }
 
-/// Expands all changed files or collapses all open files in session `sid`'s narrow view.
-pub fn toggle_all(host: &mut dyn ReviewHost, sid: &str, _tx: &mut Tx) {
+fn update_narrow(host: &mut dyn ReviewHost, sid: &str, f: impl FnOnce(&mut SessionReview)) {
     let wrap = host.wrap_lines();
-    let changed = if let Some(sr) = host.review_mut().sessions.get_mut(sid) {
-        sr.narrow.toggle_all(sr.diffs.files(), &sr.meta);
+    let changed = host.review_mut().sessions.get_mut(sid).is_some_and(|sr| {
+        f(sr);
         sr.narrow.set_wrap(wrap);
         true
-    } else {
-        false
-    };
+    });
     if changed {
         host.on_review_changed(sid);
     }
 }
 
+/// Expands all changed files or collapses all open files in session `sid`'s narrow view.
+pub fn toggle_all(host: &mut dyn ReviewHost, sid: &str, _tx: &mut Tx) {
+    update_narrow(host, sid, |sr| sr.narrow.toggle_all(sr.diffs.files(), &sr.meta));
+}
+
 /// Expands or collapses file `path` in session `sid`'s narrow Changes accordion.
 pub fn toggle_file(host: &mut dyn ReviewHost, sid: &str, path: &str, _tx: &mut Tx) {
-    let wrap = host.wrap_lines();
-    let changed = if let Some(sr) = host.review_mut().sessions.get_mut(sid) {
-        sr.narrow.toggle(sr.diffs.files(), path);
-        sr.narrow.set_wrap(wrap);
-        true
-    } else {
-        false
-    };
-    if changed {
-        host.on_review_changed(sid);
-    }
+    update_narrow(host, sid, |sr| sr.narrow.toggle(sr.diffs.files(), path));
 }
 
 /// Opens `path` in the host's Files panel for the active session.

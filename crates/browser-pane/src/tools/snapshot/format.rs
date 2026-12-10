@@ -25,12 +25,7 @@ impl PreparedSnapshot {
             if let Some(p) = previous.get(&id) {
                 return p.clone();
             }
-            if let Some(p) = issued.get(&id) {
-                return p.clone();
-            }
-            let r = next_ref();
-            issued.insert(id, r.clone());
-            r
+            issued.entry(id).or_insert_with(&mut *next_ref).clone()
         };
 
         let mut ordered: Vec<Line> = Vec::new();
@@ -229,7 +224,8 @@ fn build_content(
     refs: &mut BTreeMap<String, i64>,
     resolve_ref: &mut dyn FnMut(i64) -> String,
 ) -> String {
-    rows.sort_by_key(|(idx, _)| *idx);
+    // Each line index is placed at most once (`placed[idx]`), so keys are unique.
+    rows.sort_unstable_by_key(|(idx, _)| *idx);
     let mut out = String::new();
     for (i, (idx, text)) in rows.iter().enumerate() {
         if let Some(id) = ordered[*idx].id {

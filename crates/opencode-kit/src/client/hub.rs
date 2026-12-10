@@ -1,5 +1,6 @@
-//! One event stream for several windows of one app: each window has its own fetch and write
-//! threads, answering only it (`connect_workers`), while `/api/event` is read once per server
+//! One event stream for several windows of one app: each window has its own serial fetch and
+//! write queues (borrowing shared task-pool workers only when active, `connect_workers`), while
+//! `/api/event` is read once per server
 //! and every event, reconnect and stream error reaches whoever subscribed to its hub.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -7,18 +8,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rune_core::Waker;
+use rune_core::task::Queue;
 use rune_core::time::Instant;
 
-use super::worker::{read_events, spawn_workers};
+#[cfg(target_arch = "wasm32")]
+use super::worker::read_events;
+#[cfg(not(target_arch = "wasm32"))]
+use super::worker::start_events;
+use super::worker::spawn_workers;
 use super::{Incoming, Request, Server, Write};
 
-/// The shared event stream of one server. Its stream thread runs until it drops and the stream
-/// next emits a message (SSE heartbeats are filtered before sending; stream errors and reconnects
-/// also deliver through the channel), fanning out directly on delivery with no intermediate
-/// fan-out thread.
+/// The shared event stream of one server. Natively, its stream multiplexes onto the process-wide
+/// `opencode-events-rune` poller and deregisters/closes its socket FD immediately when dropped
+/// (SSE heartbeats are filtered before sending; stream errors and reconnects also deliver through
+/// the channel), fanning out directly on delivery with no intermediate fan-out thread.
 pub struct EventHub {
     base: String,
     fan: Arc<Mutex<Fan>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    stream: Option<Arc<super::streams::Stream>>,
 }
 
 /// Where a hub's stream goes.
@@ -31,7 +39,7 @@ enum Fan {
         #[cfg(not(target_arch = "wasm32"))]
         inbox: Receiver<Incoming>,
     },
-    /// Nowhere: the hub dropped, its inbox closed, and the stream thread ends on its next send.
+    /// Nowhere: the hub dropped, its inbox closed, and its socket closes on the shared poller.
     Closed,
 }
 
@@ -159,20 +167,25 @@ impl EventHub {
             fan
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let fan = {
+        let (fan, stream) = {
             let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new(), inbox }));
             let to = fan.clone();
             let wake: Waker = Arc::new(move || drain_fan(&to));
-            if let Err(e) = std::thread::Builder::new()
-                .name("opencode-events".into())
-                .spawn(move || read_events(&server, idle, &events, &wake))
-            {
-                eprintln!("opencode-kit: couldn't spawn opencode-events thread: {e}");
-                close_fan(&fan);
+            match start_events(&server, idle, &events, &wake) {
+                Ok(stream) => (fan, Some(stream)),
+                Err(e) => {
+                    eprintln!("opencode-kit: couldn't start opencode-events task: {e}");
+                    close_fan(&fan);
+                    (fan, None)
+                }
             }
-            fan
         };
-        EventHub { base, fan }
+        EventHub {
+            base,
+            fan,
+            #[cfg(not(target_arch = "wasm32"))]
+            stream,
+        }
     }
 
     /// The server whose stream this is.
@@ -222,6 +235,11 @@ impl EventHub {
 impl Drop for EventHub {
     fn drop(&mut self) {
         close_fan(&self.fan);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(stream) = self.stream.take() {
+            stream.close();
+            super::sse_reactor::on_stream_closed();
+        }
     }
 }
 
@@ -240,8 +258,7 @@ pub fn heard_at(data: &serde_json::Value) -> Option<Instant> {
 /// Merges adjacent `session.text.delta` or `session.reasoning.delta` events that share the same
 /// non-empty `(sessionID, assistantMessageID)` and exact `(ordinal, partID)`, keeping `prev`'s
 /// `hubAt` timestamp so `stream.paint` latency reflects the oldest unshown delta.
-#[cfg(not(target_arch = "wasm32"))]
-fn try_coalesce_delta(prev: &mut Incoming, next: &Incoming) -> bool {
+pub fn try_coalesce_delta(prev: &mut Incoming, next: &Incoming) -> bool {
     let (
         Incoming::Event { ty: prev_ty, data: prev_data },
         Incoming::Event { ty: next_ty, data: next_data },
@@ -405,9 +422,10 @@ fn fan_one(mut m: Incoming, fan: &Mutex<Fan>) -> std::ops::ControlFlow<()> {
     std::ops::ControlFlow::Continue(())
 }
 
-/// [`super::connect_with_idle`] for one window of several: its own fetch and write threads,
-/// answering into the receiver; the event stream comes from its server's [`EventHub`].
-pub fn connect_workers(server: Server, wake: Waker) -> (Sender<Request>, Sender<Write>, Receiver<Incoming>) {
+/// [`super::connect_with_idle`] for one window of several: its own serial fetch and write queues
+/// (zero dedicated idle threads), answering into the receiver; the event stream comes from its
+/// server's [`EventHub`].
+pub fn connect_workers(server: Server, wake: Waker) -> (Queue<Request>, Queue<Write>, Receiver<Incoming>) {
     let (inbox_tx, inbox) = channel();
     let (req_tx, write_tx) = spawn_workers(&server, &inbox_tx, &wake);
     (req_tx, write_tx, inbox)

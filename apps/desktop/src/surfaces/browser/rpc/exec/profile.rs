@@ -15,7 +15,7 @@ use super::profile_analyze::{
     exec_heap_object, exec_heap_query, exec_heap_summary, exec_trace_analyze, finalize_cpu,
     finalize_trace, gzip_bytes, wire_file_from_capture,
 };
-use super::{ExecPhase, StepOutcome, cdp_err_msg, check_page_guards};
+use super::{ExecPhase, StepOutcome, cdp_err_msg, op_fail, resolve_guarded_tab};
 use crate::App;
 
 pub(super) struct ProfileState {
@@ -46,18 +46,22 @@ impl ProfileState {
             ProfileStage::CpuEnable { .. } | ProfileStage::CpuStart { .. } | ProfileStage::CpuStop { .. } => {
                 att.cpu_started.remove(&self.host_id);
                 if app.workspace_panes.browser.host.tab_open_in_engine(self.host_id) {
-                    let _ = app.workspace_panes.browser.host.send_typed_cdp(self.host_id, "Profiler.stop", json!({}), None);
-                    let _ = app.workspace_panes.browser.host.send_typed_cdp(self.host_id, "Profiler.disable", json!({}), None);
+                    let _ = send_empty_cdp(app, self.host_id, "Profiler.stop");
+                    let _ = send_empty_cdp(app, self.host_id, "Profiler.disable");
                 }
             }
             ProfileStage::HeapEnable { .. } | ProfileStage::HeapTake { .. } => {
                 att.heap_chunks.remove(&self.host_id);
                 if app.workspace_panes.browser.host.tab_open_in_engine(self.host_id) {
-                    let _ = app.workspace_panes.browser.host.send_typed_cdp(self.host_id, "HeapProfiler.disable", json!({}), None);
+                    let _ = send_empty_cdp(app, self.host_id, "HeapProfiler.disable");
                 }
             }
         }
     }
+}
+
+fn send_empty_cdp(app: &mut App, host_id: u64, method: &str) -> Result<u64, String> {
+    app.workspace_panes.browser.host.send_typed_cdp(host_id, method, json!({}), None)
 }
 
 pub(in super::super) fn clear_trace_owner(app: &mut App, host_id: u64) {
@@ -71,7 +75,7 @@ pub(in super::super) fn clear_trace_owner(app: &mut App, host_id: u64) {
 pub(in super::super) fn abort_trace(app: &mut App, host_id: u64) {
     clear_trace_owner(app, host_id);
     if app.workspace_panes.browser.host.tab_open_in_engine(host_id) {
-        let _ = app.workspace_panes.browser.host.send_typed_cdp(host_id, "Tracing.end", json!({}), None);
+        let _ = send_empty_cdp(app, host_id, "Tracing.end");
     }
 }
 
@@ -99,21 +103,15 @@ const NAVIGATED_DURING_STOP_MSG: &str = "The page or its frames navigated while 
 /// Routes navigation URLs, trace data, and heap snapshot chunks from tab CDP events into active
 /// recording buffers (`profiling.ts:221-223, 295`).
 pub(in super::super) fn ingest_cdp_event(att: &mut SessionAttachment, ev: &browser_pane::CdpEvent) {
-    if ev.method == "Page.frameNavigated"
-        && let Some(url) = ev.params.get("frame").and_then(|f| f.get("url")).and_then(Value::as_str)
-    {
-        att.record_recording_url(ev.tab_id, url);
-        return;
-    }
-    if ev.method == "Page.navigatedWithinDocument"
-        && let Some(url) = ev.params.get("url").and_then(Value::as_str)
-    {
-        att.record_recording_url(ev.tab_id, url);
-        return;
-    }
-    if matches!(ev.method.as_str(), "Target.attachedToTarget" | "Target.targetInfoChanged")
-        && let Some(url) = ev.params.get("targetInfo").and_then(|t| t.get("url")).and_then(Value::as_str)
-    {
+    let nav_url = match ev.method.as_str() {
+        "Page.frameNavigated" => ev.params.get("frame").and_then(|f| f.get("url")).and_then(Value::as_str),
+        "Page.navigatedWithinDocument" => ev.params.get("url").and_then(Value::as_str),
+        "Target.attachedToTarget" | "Target.targetInfoChanged" => {
+            ev.params.get("targetInfo").and_then(|t| t.get("url")).and_then(Value::as_str)
+        }
+        _ => None,
+    };
+    if let Some(url) = nav_url {
         att.record_recording_url(ev.tab_id, url);
         return;
     }
@@ -201,7 +199,7 @@ pub(in super::super) fn poll_auto_stops(
         } else if let Some(stop_at) = rec.stop_at {
             if now >= stop_at {
                 rec.stop_at = None;
-                match app.workspace_panes.browser.host.send_typed_cdp(rec.host_id, "Tracing.end", json!({}), None) {
+                match send_empty_cdp(app, rec.host_id, "Tracing.end") {
                     Ok(req) => {
                         let deadline = now + Duration::from_millis(TRACE_STOP_TIMEOUT_MS);
                         rec.auto_stop_req = Some(req);
@@ -261,7 +259,7 @@ pub(in super::super) fn poll_auto_stops(
             }
         }
         if trigger_stop {
-            let res = app.workspace_panes.browser.host.send_typed_cdp(hid, "Profiler.stop", json!({}), None);
+            let res = send_empty_cdp(app, hid, "Profiler.stop");
             if let Some(rec) = att.cpu_started.get_mut(&hid) {
                 match res {
                     Ok(req) => {
@@ -277,7 +275,7 @@ pub(in super::super) fn poll_auto_stops(
         if let Some(resp) = completed
             && let Some(mut rec) = att.cpu_started.remove(&hid)
         {
-            let _ = app.workspace_panes.browser.host.send_typed_cdp(hid, "Profiler.disable", json!({}), None);
+            let _ = send_empty_cdp(app, hid, "Profiler.disable");
             let saved = finalize_cpu(att, app, hid, &mut rec, resp, now);
             rec.auto_stopped = Some(saved);
             att.cpu_started.insert(hid, rec);
@@ -293,13 +291,13 @@ pub(super) fn try_start(
     now: Instant,
 ) -> Option<StepOutcome> {
     match cmd.action_type()? {
-        "trace.start" => Some(start_trace(att, app, cmd, now)),
-        "trace.stop" => Some(stop_trace(att, app, cmd)),
+        "trace.start" => Some(StepOutcome::from_res(start_trace(att, app, cmd, now))),
+        "trace.stop" => Some(StepOutcome::from_res(stop_trace(att, app, cmd))),
         "trace.analyze" => Some(exec_trace_analyze(att, app, cmd)),
-        "cpu.start" => Some(start_cpu(att, app, cmd, now)),
-        "cpu.stop" => Some(stop_cpu(att, app, cmd)),
+        "cpu.start" => Some(StepOutcome::from_res(start_cpu(att, app, cmd, now))),
+        "cpu.stop" => Some(StepOutcome::from_res(stop_cpu(att, app, cmd))),
         "cpu.analyze" => Some(exec_cpu_analyze(att, app, cmd)),
-        "heap.snapshot" => Some(start_heap_snapshot(att, app, cmd)),
+        "heap.snapshot" => Some(StepOutcome::from_res(start_heap_snapshot(att, app, cmd))),
         "heap.summary" => Some(exec_heap_summary(att, app, cmd)),
         "heap.query" => Some(exec_heap_query(att, app, cmd)),
         "heap.object" => Some(exec_heap_object(att, app, cmd)),
@@ -315,304 +313,214 @@ pub(super) fn try_start(
 /// Recording requires BOTH `frame_authority` (engine extensions-active profiling refusal) AND
 /// `trace_isolation` (dedicated capability bit for committed-main-frame renderer PID filtering
 /// and the engine-wide single-trace lock; prevents unfiltered traces on `156.0.26-4`).
-fn require_profiling_engine(app: &App, name: &str) -> Result<(), Outcome> {
-    let host = &app.workspace_panes.browser.host;
-    if !host.engine_frame_authority() || !host.engine_trace_isolation() {
-        return Err(Outcome::fail(
-            failure_code::UNSUPPORTED,
-            format!("browser.{name} requires an updated browser engine."),
-        ));
+fn resolve_profile_tab(
+    att: &SessionAttachment,
+    app: &App,
+    cmd: &Command,
+    name: &str,
+    need_engine: bool,
+) -> Result<u64, Outcome> {
+    let (_, host_id) = resolve_guarded_tab(att, app, cmd, name)?;
+    if need_engine {
+        let host = &app.workspace_panes.browser.host;
+        if !host.engine_frame_authority() || !host.engine_trace_isolation() {
+            return Err(Outcome::fail(
+                failure_code::UNSUPPORTED,
+                format!("browser.{name} requires an updated browser engine."),
+            ));
+        }
     }
-    Ok(())
+    Ok(host_id)
 }
 
-fn start_trace(att: &mut SessionAttachment, app: &mut App, cmd: &Command, now: Instant) -> StepOutcome {
-    let Some(wire_id) = cmd.tab_id() else {
-        return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Missing tabID."));
+fn pending_profile(host_id: u64, stage: ProfileStage) -> Result<StepOutcome, Outcome> {
+    Ok(StepOutcome::Pending(ExecPhase::Profile(ProfileState { host_id, stage })))
+}
+
+fn recording_started_outcome(att: &SessionAttachment, app: &App, host_id: u64) -> Option<Outcome> {
+    let tab = att.wire_tab(app, host_id)?;
+    Some(Outcome::ok(json!({ "tab": tab, "recording": true }), Vec::new()))
+}
+
+fn recording_capture_outcome(
+    att: &SessionAttachment,
+    app: &App,
+    host_id: u64,
+    file_id: &str,
+    duration_ms: f64,
+    incomplete: Option<bool>,
+    fail_on_missing_tab: bool,
+) -> Option<Outcome> {
+    let wf = match wire_file_from_capture(att, host_id, file_id) {
+        Ok(w) => w,
+        Err(e) => return Some(op_fail(e)),
     };
-    let host_id = match att.resolve_tab(app, wire_id) {
-        Ok(id) => id,
-        Err(msg) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, msg)),
+    let Some(tab) = att.wire_tab(app, host_id) else {
+        return fail_on_missing_tab.then(|| op_fail("Tab unavailable."));
     };
-    if let Err(o) = check_page_guards(app, host_id, "trace.start") {
-        return StepOutcome::Done(o);
+    let mut body = json!({ "tab": tab, "durationMs": duration_ms });
+    if let Some(inc) = incomplete {
+        body["incomplete"] = json!(inc);
     }
-    if let Err(o) = require_profiling_engine(app, "trace.start") {
-        return StepOutcome::Done(o);
-    }
+    Some(Outcome::ok(body, vec![wf]))
+}
+
+fn start_trace(
+    att: &mut SessionAttachment,
+    app: &mut App,
+    cmd: &Command,
+    now: Instant,
+) -> Result<StepOutcome, Outcome> {
+    let host_id = resolve_profile_tab(att, app, cmd, "trace.start", true)?;
     if let Some(owner) = app.kernel.slots.get(&super::super::BROWSER_RPC).active_trace_host {
         let msg = if owner == host_id {
             "A performance trace is already active in this tab. Use browser.trace.stop({tabID}) to finish it before starting another."
         } else {
             "Another tab owns the active performance trace. Wait for its owner to finish; do not stop or replace another tab's recording."
         };
-        return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, msg));
+        return Err(op_fail(msg));
     }
     if att.trace_recording.as_ref().is_some_and(|r| r.auto_stopped.is_none()) {
-        return StepOutcome::Done(Outcome::fail(
-            failure_code::OPERATION_FAILED,
-            "A performance trace is already recording. Stop it with browser.trace.stop first.",
-        ));
+        return Err(op_fail("A performance trace is already recording. Stop it with browser.trace.stop first."));
     }
-    let duration_ms = cmd
-        .action
-        .get("durationMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(TRACE_DEFAULT_DURATION_MS)
-        .clamp(1_000, 30_000);
-    let resources = match att.source_urls(app, host_id) {
-        Ok(urls) => urls,
-        Err(e) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-    };
+    let duration_ms = cmd.action.get("durationMs").and_then(Value::as_u64).unwrap_or(TRACE_DEFAULT_DURATION_MS).clamp(1_000, 30_000);
+    let resources = att.source_urls(app, host_id).map_err(op_fail)?;
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
-    match app.workspace_panes.browser.host.send_typed_cdp(
-        host_id,
-        "Tracing.start",
-        json!({
-            "transferMode": "ReportEvents",
-            "traceConfig": {
-                "recordMode": "recordUntilFull",
-                "traceBufferSizeInKb": 8192,
-                "includedCategories": [
-                    "devtools.timeline",
-                    "disabled-by-default-devtools.timeline",
-                    "disabled-by-default-devtools.timeline.stack",
-                    "v8.execute",
-                    "blink.user_timing",
-                    "disabled-by-default-v8.cpu_profiler"
-                ],
-                "excludedCategories": ["*"]
-            }
-        }),
-        None,
-    ) {
-        Ok(cdp_req) => {
-            let owner = att.owner_token();
-            let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
-            st.active_trace_host = Some(host_id);
-            st.router.set_trace_subscriber(host_id, owner);
-            att.trace_recording = Some(TraceRecording {
-                host_id,
-                key: format!("trace:{host_id}:{}", new_file_id()),
-                started_at: now,
-                duration_ms,
-                stop_at: None,
-                renderer_pid: None,
-                events: Vec::new(),
-                resources,
-                resources_overflow: false,
-                complete: false,
-                data_loss: false,
-                auto_stop_req: None,
-                auto_stop_ended: false,
-                auto_stop_deadline: None,
-                auto_stopped: None,
-            });
-            StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-                host_id,
-                stage: ProfileStage::TraceStart { cdp_req },
-            }))
+    let categories = [
+        "devtools.timeline",
+        "disabled-by-default-devtools.timeline",
+        "disabled-by-default-devtools.timeline.stack",
+        "v8.execute",
+        "blink.user_timing",
+        "disabled-by-default-v8.cpu_profiler",
+    ];
+    let params = json!({
+        "transferMode": "ReportEvents",
+        "traceConfig": {
+            "recordMode": "recordUntilFull",
+            "traceBufferSizeInKb": 8192,
+            "includedCategories": categories,
+            "excludedCategories": ["*"]
         }
-        Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-    }
+    });
+    let cdp_req = app
+        .workspace_panes
+        .browser
+        .host
+        .send_typed_cdp(host_id, "Tracing.start", params, None)
+        .map_err(op_fail)?;
+    let owner = att.owner_token();
+    let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
+    st.active_trace_host = Some(host_id);
+    st.router.set_trace_subscriber(host_id, owner);
+    att.trace_recording = Some(TraceRecording {
+        host_id,
+        key: format!("trace:{host_id}:{}", new_file_id()),
+        started_at: now,
+        duration_ms,
+        stop_at: None,
+        renderer_pid: None,
+        events: Vec::new(),
+        resources,
+        resources_overflow: false,
+        complete: false,
+        data_loss: false,
+        auto_stop_req: None,
+        auto_stop_ended: false,
+        auto_stop_deadline: None,
+        auto_stopped: None,
+    });
+    pending_profile(host_id, ProfileStage::TraceStart { cdp_req })
 }
 
-fn stop_trace(att: &mut SessionAttachment, app: &mut App, cmd: &Command) -> StepOutcome {
-    let Some(wire_id) = cmd.tab_id() else {
-        return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Missing tabID."));
-    };
-    let host_id = match att.resolve_tab(app, wire_id) {
-        Ok(id) => id,
-        Err(msg) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, msg)),
-    };
-    if let Err(o) = check_page_guards(app, host_id, "trace.stop") {
-        return StepOutcome::Done(o);
-    }
+fn stop_trace(att: &mut SessionAttachment, app: &mut App, cmd: &Command) -> Result<StepOutcome, Outcome> {
+    let host_id = resolve_profile_tab(att, app, cmd, "trace.stop", false)?;
     if att.trace_recording.as_ref().is_none_or(|r| r.host_id != host_id) {
-        return StepOutcome::Done(Outcome::fail(
-            failure_code::OPERATION_FAILED,
-            "No performance trace is currently recording on this tab.",
-        ));
+        return Err(op_fail("No performance trace is currently recording on this tab."));
     }
     if att.trace_recording.as_ref().is_some_and(|r| r.auto_stopped.is_some()) {
-        let Some(rec) = att.trace_recording.as_ref() else {
-            return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Trace unavailable."));
-        };
+        let rec = att.trace_recording.take().ok_or_else(|| op_fail("Trace unavailable."))?;
         if rec.resources_overflow {
-            att.trace_recording = None;
-            return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, RESOURCES_OVERFLOW_MSG));
+            return Err(op_fail(RESOURCES_OVERFLOW_MSG));
         }
         if !authorized_matches(cmd.target.as_ref(), &rec.key, &rec.resources) {
-            return StepOutcome::Done(Outcome::fail(failure_code::DOCUMENT_CHANGED, NAVIGATED_DURING_STOP_MSG));
+            att.trace_recording = Some(rec);
+            return Err(Outcome::fail(failure_code::DOCUMENT_CHANGED, NAVIGATED_DURING_STOP_MSG));
         }
-        let rec = att.trace_recording.take().unwrap();
-        return match rec.auto_stopped.unwrap() {
-            Ok((file_id, duration_ms, incomplete)) => match wire_file_from_capture(att, host_id, &file_id) {
-                Ok(wf) => match att.wire_tab(app, host_id) {
-                    Some(tab) => StepOutcome::Done(Outcome::ok(json!({ "tab": tab, "durationMs": duration_ms, "incomplete": incomplete }), vec![wf])),
-                    None => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Tab unavailable.")),
-                },
-                Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-            },
-            Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-        };
+        let (file_id, duration_ms, incomplete) = rec.auto_stopped.ok_or_else(|| op_fail("Trace unavailable."))?.map_err(op_fail)?;
+        let out = recording_capture_outcome(att, app, host_id, &file_id, duration_ms, Some(incomplete), true)
+            .unwrap_or_else(|| op_fail("Tab unavailable."));
+        return Ok(StepOutcome::Done(out));
     }
     if let Some(rec) = att.trace_recording.as_mut() {
         rec.stop_at = None;
         rec.auto_stop_deadline = None;
         if let Some(cdp_req) = rec.auto_stop_req.take() {
-            return StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-                host_id,
-                stage: ProfileStage::TraceStop { cdp_req, ended: rec.auto_stop_ended, authorized: cmd.target.clone() },
-            }));
+            return pending_profile(host_id, ProfileStage::TraceStop { cdp_req, ended: rec.auto_stop_ended, authorized: cmd.target.clone() });
         }
     }
-    match app.workspace_panes.browser.host.send_typed_cdp(host_id, "Tracing.end", json!({}), None) {
-        Ok(cdp_req) => StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-            host_id,
-            stage: ProfileStage::TraceStop { cdp_req, ended: false, authorized: cmd.target.clone() },
-        })),
-        Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-    }
+    let cdp_req = send_empty_cdp(app, host_id, "Tracing.end").map_err(op_fail)?;
+    pending_profile(host_id, ProfileStage::TraceStop { cdp_req, ended: false, authorized: cmd.target.clone() })
 }
 
-fn start_cpu(att: &mut SessionAttachment, app: &mut App, cmd: &Command, now: Instant) -> StepOutcome {
-    let Some(wire_id) = cmd.tab_id() else {
-        return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Missing tabID."));
-    };
-    let host_id = match att.resolve_tab(app, wire_id) {
-        Ok(id) => id,
-        Err(msg) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, msg)),
-    };
-    if let Err(o) = check_page_guards(app, host_id, "cpu.start") {
-        return StepOutcome::Done(o);
-    }
-    if let Err(o) = require_profiling_engine(app, "cpu.start") {
-        return StepOutcome::Done(o);
-    }
+fn start_cpu(att: &mut SessionAttachment, app: &mut App, cmd: &Command, now: Instant) -> Result<StepOutcome, Outcome> {
+    let host_id = resolve_profile_tab(att, app, cmd, "cpu.start", true)?;
     if att.cpu_started.get(&host_id).is_some_and(|r| r.auto_stopped.is_none()) {
-        return StepOutcome::Done(Outcome::fail(
-            failure_code::OPERATION_FAILED,
-            "CPU profiling is already active on this tab. Call browser.cpu.stop first.",
-        ));
+        return Err(op_fail("CPU profiling is already active on this tab. Call browser.cpu.stop first."));
     }
-    let resources = match att.source_urls(app, host_id) {
-        Ok(urls) => urls,
-        Err(e) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-    };
+    let resources = att.source_urls(app, host_id).map_err(op_fail)?;
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
     att.cpu_started.insert(host_id, CpuRecording {
         key: format!("cpu:{host_id}:{}", new_file_id()),
-        started_at: now,
-        stop_at: None,
-        resources,
-        resources_overflow: false,
-        auto_stop_req: None,
-        auto_stop_deadline: None,
-        auto_stopped: None,
+        started_at: now, stop_at: None, resources, resources_overflow: false,
+        auto_stop_req: None, auto_stop_deadline: None, auto_stopped: None,
     });
-    match app.workspace_panes.browser.host.send_typed_cdp(host_id, "Profiler.enable", json!({}), None) {
-        Ok(cdp_req) => StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-            host_id,
-            stage: ProfileStage::CpuEnable { cdp_req },
-        })),
-        Err(e) => {
-            att.cpu_started.remove(&host_id);
-            StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e))
-        }
+    match send_empty_cdp(app, host_id, "Profiler.enable") {
+        Ok(cdp_req) => pending_profile(host_id, ProfileStage::CpuEnable { cdp_req }),
+        Err(e) => { att.cpu_started.remove(&host_id); Err(op_fail(e)) }
     }
 }
 
-fn stop_cpu(att: &mut SessionAttachment, app: &mut App, cmd: &Command) -> StepOutcome {
-    let Some(wire_id) = cmd.tab_id() else {
-        return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Missing tabID."));
-    };
-    let host_id = match att.resolve_tab(app, wire_id) {
-        Ok(id) => id,
-        Err(msg) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, msg)),
-    };
-    if let Err(o) = check_page_guards(app, host_id, "cpu.stop") {
-        return StepOutcome::Done(o);
-    }
+fn stop_cpu(att: &mut SessionAttachment, app: &mut App, cmd: &Command) -> Result<StepOutcome, Outcome> {
+    let host_id = resolve_profile_tab(att, app, cmd, "cpu.stop", false)?;
     if !att.cpu_started.contains_key(&host_id) {
-        return StepOutcome::Done(Outcome::fail(
-            failure_code::OPERATION_FAILED,
-            "No CPU profile is recording on this tab.",
-        ));
+        return Err(op_fail("No CPU profile is recording on this tab."));
     }
     if att.cpu_started.get(&host_id).is_some_and(|r| r.auto_stopped.is_some()) {
-        let Some(rec) = att.cpu_started.get(&host_id) else {
-            return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "CPU profile unavailable."));
-        };
+        let rec = att.cpu_started.remove(&host_id).ok_or_else(|| op_fail("CPU profile unavailable."))?;
         if rec.resources_overflow {
-            att.cpu_started.remove(&host_id);
-            return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, RESOURCES_OVERFLOW_MSG));
+            return Err(op_fail(RESOURCES_OVERFLOW_MSG));
         }
         if !authorized_matches(cmd.target.as_ref(), &rec.key, &rec.resources) {
-            return StepOutcome::Done(Outcome::fail(failure_code::DOCUMENT_CHANGED, NAVIGATED_DURING_STOP_MSG));
+            att.cpu_started.insert(host_id, rec);
+            return Err(Outcome::fail(failure_code::DOCUMENT_CHANGED, NAVIGATED_DURING_STOP_MSG));
         }
-        let rec = att.cpu_started.remove(&host_id).unwrap();
-        return match rec.auto_stopped.unwrap() {
-            Ok((file_id, duration_ms)) => match wire_file_from_capture(att, host_id, &file_id) {
-                Ok(wf) => match att.wire_tab(app, host_id) {
-                    Some(tab) => StepOutcome::Done(Outcome::ok(json!({ "tab": tab, "durationMs": duration_ms }), vec![wf])),
-                    None => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Tab unavailable.")),
-                },
-                Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-            },
-            Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-        };
+        let (file_id, duration_ms) = rec.auto_stopped.ok_or_else(|| op_fail("CPU profile unavailable."))?.map_err(op_fail)?;
+        let out = recording_capture_outcome(att, app, host_id, &file_id, duration_ms, None, true)
+            .unwrap_or_else(|| op_fail("Tab unavailable."));
+        return Ok(StepOutcome::Done(out));
     }
     if let Some(rec) = att.cpu_started.get_mut(&host_id) {
         rec.stop_at = None;
         rec.auto_stop_deadline = None;
         if let Some(cdp_req) = rec.auto_stop_req.take() {
-            return StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-                host_id,
-                stage: ProfileStage::CpuStop { cdp_req, authorized: cmd.target.clone() },
-            }));
+            return pending_profile(host_id, ProfileStage::CpuStop { cdp_req, authorized: cmd.target.clone() });
         }
     }
-    match app.workspace_panes.browser.host.send_typed_cdp(host_id, "Profiler.stop", json!({}), None) {
-        Ok(cdp_req) => StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-            host_id,
-            stage: ProfileStage::CpuStop { cdp_req, authorized: cmd.target.clone() },
-        })),
-        Err(e) => StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-    }
+    let cdp_req = send_empty_cdp(app, host_id, "Profiler.stop").map_err(op_fail)?;
+    pending_profile(host_id, ProfileStage::CpuStop { cdp_req, authorized: cmd.target.clone() })
 }
 
-fn start_heap_snapshot(att: &mut SessionAttachment, app: &mut App, cmd: &Command) -> StepOutcome {
-    let Some(wire_id) = cmd.tab_id() else {
-        return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, "Missing tabID."));
-    };
-    let host_id = match att.resolve_tab(app, wire_id) {
-        Ok(id) => id,
-        Err(msg) => return StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, msg)),
-    };
-    if let Err(o) = check_page_guards(app, host_id, "heap.snapshot") {
-        return StepOutcome::Done(o);
-    }
-    if let Err(o) = require_profiling_engine(app, "heap.snapshot") {
-        return StepOutcome::Done(o);
-    }
+fn start_heap_snapshot(att: &mut SessionAttachment, app: &mut App, cmd: &Command) -> Result<StepOutcome, Outcome> {
+    let host_id = resolve_profile_tab(att, app, cmd, "heap.snapshot", true)?;
     if att.heap_chunks.contains_key(&host_id) {
-        return StepOutcome::Done(Outcome::fail(
-            failure_code::OPERATION_FAILED,
-            "A heap snapshot is already being captured in this tab.",
-        ));
+        return Err(op_fail("A heap snapshot is already being captured in this tab."));
     }
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
     att.heap_chunks.insert(host_id, (String::new(), false));
-    match app.workspace_panes.browser.host.send_typed_cdp(host_id, "HeapProfiler.enable", json!({}), None) {
-        Ok(cdp_req) => StepOutcome::Pending(ExecPhase::Profile(ProfileState {
-            host_id,
-            stage: ProfileStage::HeapEnable { cdp_req },
-        })),
-        Err(e) => {
-            att.heap_chunks.remove(&host_id);
-            StepOutcome::Done(Outcome::fail(failure_code::OPERATION_FAILED, e))
-        }
+    match send_empty_cdp(app, host_id, "HeapProfiler.enable") {
+        Ok(cdp_req) => pending_profile(host_id, ProfileStage::HeapEnable { cdp_req }),
+        Err(e) => { att.heap_chunks.remove(&host_id); Err(op_fail(e)) }
     }
 }
 
@@ -633,13 +541,12 @@ pub(super) fn step_profile(
                         rec.started_at = now;
                         rec.stop_at = Some(now + Duration::from_millis(rec.duration_ms));
                     }
-                    let tab = att.wire_tab(app, st.host_id)?;
-                    Some(Outcome::ok(json!({ "tab": tab, "recording": true }), Vec::new()))
+                    recording_started_outcome(att, app, st.host_id)
                 }
                 Err(e) => {
                     att.trace_recording = None;
                     clear_trace_owner(app, st.host_id);
-                    Some(Outcome::fail(failure_code::OPERATION_FAILED, cdp_err_msg(&e)))
+                    Some(op_fail(cdp_err_msg(&e)))
                 }
             }
         }
@@ -649,7 +556,7 @@ pub(super) fn step_profile(
                 if let Err(e) = resp {
                     att.trace_recording = None;
                     clear_trace_owner(app, st.host_id);
-                    return Some(Outcome::fail(failure_code::OPERATION_FAILED, cdp_err_msg(&e)));
+                    return Some(op_fail(cdp_err_msg(&e)));
                 }
                 *ended = true;
             }
@@ -661,7 +568,7 @@ pub(super) fn step_profile(
             let events = std::mem::take(&mut rec.events);
             let saved = finalize_trace(att, app, &mut rec, events, now);
             if rec.resources_overflow {
-                return Some(Outcome::fail(failure_code::OPERATION_FAILED, RESOURCES_OVERFLOW_MSG));
+                return Some(op_fail(RESOURCES_OVERFLOW_MSG));
             }
             match saved {
                 Ok((file_id, duration_ms, incomplete)) => {
@@ -670,31 +577,20 @@ pub(super) fn step_profile(
                         att.trace_recording = Some(rec);
                         return Some(Outcome::fail(failure_code::DOCUMENT_CHANGED, NAVIGATED_DURING_STOP_MSG));
                     }
-                    let wf = match wire_file_from_capture(att, st.host_id, &file_id) {
-                        Ok(w) => w,
-                        Err(e) => return Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-                    };
-                    let tab = att.wire_tab(app, st.host_id)?;
-                    Some(Outcome::ok(json!({ "tab": tab, "durationMs": duration_ms, "incomplete": incomplete }), vec![wf]))
+                    recording_capture_outcome(att, app, st.host_id, &file_id, duration_ms, Some(incomplete), false)
                 }
-                Err(e) => Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
+                Err(e) => Some(op_fail(e)),
             }
         }
         ProfileStage::CpuEnable { cdp_req } => {
             let resp = app.workspace_panes.browser.host.take_cdp_response(*cdp_req)?;
             if let Err(e) = resp {
                 att.cpu_started.remove(&st.host_id);
-                return Some(Outcome::fail(failure_code::OPERATION_FAILED, cdp_err_msg(&e)));
+                return Some(op_fail(cdp_err_msg(&e)));
             }
-            match app.workspace_panes.browser.host.send_typed_cdp(st.host_id, "Profiler.start", json!({}), None) {
-                Ok(req) => {
-                    st.stage = ProfileStage::CpuStart { cdp_req: req };
-                    None
-                }
-                Err(e) => {
-                    att.cpu_started.remove(&st.host_id);
-                    Some(Outcome::fail(failure_code::OPERATION_FAILED, e))
-                }
+            match send_empty_cdp(app, st.host_id, "Profiler.start") {
+                Ok(cdp_req) => { st.stage = ProfileStage::CpuStart { cdp_req }; None }
+                Err(e) => { att.cpu_started.remove(&st.host_id); Some(op_fail(e)) }
             }
         }
         ProfileStage::CpuStart { cdp_req } => {
@@ -705,22 +601,18 @@ pub(super) fn step_profile(
                         rec.started_at = now;
                         rec.stop_at = Some(now + Duration::from_millis(CPU_MAX_DURATION_MS));
                     }
-                    let tab = att.wire_tab(app, st.host_id)?;
-                    Some(Outcome::ok(json!({ "tab": tab, "recording": true }), Vec::new()))
+                    recording_started_outcome(att, app, st.host_id)
                 }
-                Err(e) => {
-                    att.cpu_started.remove(&st.host_id);
-                    Some(Outcome::fail(failure_code::OPERATION_FAILED, cdp_err_msg(&e)))
-                }
+                Err(e) => { att.cpu_started.remove(&st.host_id); Some(op_fail(cdp_err_msg(&e))) }
             }
         }
         ProfileStage::CpuStop { cdp_req, authorized } => {
             let resp = app.workspace_panes.browser.host.take_cdp_response(*cdp_req)?;
             let mut rec = att.cpu_started.remove(&st.host_id)?;
-            let _ = app.workspace_panes.browser.host.send_typed_cdp(st.host_id, "Profiler.disable", json!({}), None);
+            let _ = send_empty_cdp(app, st.host_id, "Profiler.disable");
             let saved = finalize_cpu(att, app, st.host_id, &mut rec, resp, now);
             if rec.resources_overflow {
-                return Some(Outcome::fail(failure_code::OPERATION_FAILED, RESOURCES_OVERFLOW_MSG));
+                return Some(op_fail(RESOURCES_OVERFLOW_MSG));
             }
             match saved {
                 Ok((file_id, duration_ms)) => {
@@ -729,21 +621,16 @@ pub(super) fn step_profile(
                         att.cpu_started.insert(st.host_id, rec);
                         return Some(Outcome::fail(failure_code::DOCUMENT_CHANGED, NAVIGATED_DURING_STOP_MSG));
                     }
-                    let wf = match wire_file_from_capture(att, st.host_id, &file_id) {
-                        Ok(w) => w,
-                        Err(e) => return Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
-                    };
-                    let tab = att.wire_tab(app, st.host_id)?;
-                    Some(Outcome::ok(json!({ "tab": tab, "durationMs": duration_ms }), vec![wf]))
+                    recording_capture_outcome(att, app, st.host_id, &file_id, duration_ms, None, false)
                 }
-                Err(e) => Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
+                Err(e) => Some(op_fail(e)),
             }
         }
         ProfileStage::HeapEnable { cdp_req } => {
             let resp = app.workspace_panes.browser.host.take_cdp_response(*cdp_req)?;
             if let Err(e) = resp {
                 att.heap_chunks.remove(&st.host_id);
-                return Some(Outcome::fail(failure_code::OPERATION_FAILED, cdp_err_msg(&e)));
+                return Some(op_fail(cdp_err_msg(&e)));
             }
             match app.workspace_panes.browser.host.send_typed_cdp(
                 st.host_id,
@@ -757,35 +644,32 @@ pub(super) fn step_profile(
                 }
                 Err(e) => {
                     att.heap_chunks.remove(&st.host_id);
-                    Some(Outcome::fail(failure_code::OPERATION_FAILED, e))
+                    Some(op_fail(e))
                 }
             }
         }
         ProfileStage::HeapTake { cdp_req } => {
             let resp = app.workspace_panes.browser.host.take_cdp_response(*cdp_req)?;
             let (raw, overflowed) = att.heap_chunks.remove(&st.host_id).unwrap_or_default();
-            let _ = app.workspace_panes.browser.host.send_typed_cdp(st.host_id, "HeapProfiler.disable", json!({}), None);
+            let _ = send_empty_cdp(app, st.host_id, "HeapProfiler.disable");
             if let Err(e) = resp {
-                return Some(Outcome::fail(failure_code::OPERATION_FAILED, cdp_err_msg(&e)));
+                return Some(op_fail(cdp_err_msg(&e)));
             }
             if overflowed {
-                return Some(Outcome::fail(
-                    failure_code::OPERATION_FAILED,
-                    "Heap snapshot exceeded the 64 MiB uncompressed size limit.",
-                ));
+                return Some(op_fail("Heap snapshot exceeded the 64 MiB uncompressed size limit."));
             }
             let gz = match gzip_bytes(raw.as_bytes()) {
                 Ok(b) => b,
-                Err(e) => return Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
+                Err(e) => return Some(op_fail(e)),
             };
             let file_id = new_file_id();
             let wf = match WireFile::from_bytes(file_id.clone(), "heap.heapsnapshot.gz".into(), "application/gzip".into(), &gz) {
                 Ok(w) => w,
-                Err(e) => return Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
+                Err(e) => return Some(op_fail(e)),
             };
             let resources = match att.source_urls(app, st.host_id) {
                 Ok(urls) => urls,
-                Err(e) => return Some(Outcome::fail(failure_code::OPERATION_FAILED, e)),
+                Err(e) => return Some(op_fail(e)),
             };
             att.record_capture(st.host_id, CapturedFile { id: file_id, name: "heap.heapsnapshot.gz".into(), mime: "application/gzip".into(), bytes: gz, resources });
             let tab = att.wire_tab(app, st.host_id)?;

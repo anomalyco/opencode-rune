@@ -1,6 +1,6 @@
 //! The servers the app knows, as plain values (`runtime/server/registry.tsx`, `persistence.ts`):
 //! each [`ServerConn`]'s key, endpoint and credentials, which of them is this computer's, the
-//! names lists show, and how the provided and saved lists merge into the ones Home shows.
+//! names lists show, and how saved HTTP servers serialize.
 
 use opencode_kit::servers::key::{ServerKey, normalize_server_url};
 pub use opencode_kit::servers::{HttpBase, loopback_origin};
@@ -66,11 +66,19 @@ impl ServerConn {
         matches!(self, ServerConn::Plugin { managed: true, .. })
     }
 
-    /// `ServerConnection.local(conn, ownUrl)` (`registry.tsx:216-227`): the sidecar, or an HTTP
-    /// server on the same loopback port as the app's own. Other loopback ports may be a WSL
+    /// Whether this connection is the app's own local ("This computer") server: a built-in
+    /// sidecar whose endpoint is empty (fixture) or loopback. False when `--server` or
+    /// `OPENCODE_SERVER_URL` binds the primary slot to a remote host.
+    pub fn is_local_builtin(&self) -> bool {
+        matches!(self, ServerConn::Sidecar { http, .. } if http.url.is_empty() || loopback_origin(&http.url).is_some())
+    }
+
+    /// `ServerConnection.local(conn, ownUrl)` (`registry.tsx:216-227`): the local sidecar, or an
+    /// HTTP server on the same loopback port as the app's own. A primary slot pointed at a remote
+    /// host (`--server`, `OPENCODE_SERVER_URL`) is never local; other loopback ports may be a WSL
     /// server, a tunnel or a container with its own filesystem, so they aren't.
     pub fn local(&self, own_url: Option<&str>) -> bool {
-        if self.builtin() {
+        if self.is_local_builtin() {
             return true;
         }
         let (ServerConn::Http { http, .. }, Some(own)) = (self, own_url) else { return false };
@@ -130,54 +138,6 @@ pub fn server_tag(all: usize, current: bool, label: impl FnOnce() -> String) -> 
 /// (`servers.hint`, `registry.tsx:360-365`).
 pub fn server_hint(current: bool, label: &str, this_computer: &str) -> Option<String> {
     (current && label != this_computer).then(|| this_computer.to_owned())
-}
-
-/// `resolveServerList` (`registry.tsx:101-124`): the provided servers (the sidecar, then the
-/// plugins'), each overlaid by a saved server with its key, then the other saved servers.
-pub fn resolve_server_list(provided: &[ServerConn], stored: &[ServerConn]) -> Vec<ServerConn> {
-    let mut list: Vec<ServerConn> = Vec::new();
-    for conn in provided {
-        match list.iter_mut().find(|c| c.key() == conn.key()) {
-            Some(slot) => *slot = conn.clone(),
-            None => list.push(conn.clone()),
-        }
-    }
-    for conn in stored {
-        match list.iter_mut().find(|c| c.key() == conn.key()) {
-            Some(slot) => *slot = overlay(slot, conn),
-            None => list.push(conn.clone()),
-        }
-    }
-    list
-}
-
-/// `{ ...existing, ...conn, http: { ...http(existing), ...conn.http } }`: the saved server's
-/// fields win, a missing password keeps the provided one.
-fn overlay(existing: &ServerConn, stored: &ServerConn) -> ServerConn {
-    let ServerConn::Http { http, auth_token, display_name, label } = stored else { return stored.clone() };
-    let base = existing.http().cloned().unwrap_or_default();
-    let http = HttpBase { url: http.url.clone(), password: http.password.clone().or(base.password) };
-    let display_name = display_name.clone().or_else(|| existing.display_name().map(str::to_owned));
-    let label = label.clone().or_else(|| existing.label().map(str::to_owned));
-    ServerConn::Http { http, auth_token: *auth_token, display_name, label }
-}
-
-/// `canRemoveServer` (`registry.tsx:126-134`): only a saved HTTP server no source provides.
-pub fn can_remove_server(key: &ServerKey, provided: &[ServerConn], stored: &[ServerConn]) -> bool {
-    if provided.iter().any(|c| c.key() == *key) {
-        return false;
-    }
-    stored.iter().any(|c| matches!(c, ServerConn::Http { http, .. } if http.url == key.as_str()))
-}
-
-/// `resolveVisibleServers` (`registry.tsx:136-149`): the servers not hidden; when every one is,
-/// the built-in (else the first) shows anyway, as Home always lists one.
-pub fn resolve_visible_servers(servers: &[ServerConn], hidden: impl Fn(&ServerKey) -> bool) -> Vec<ServerConn> {
-    let visible: Vec<ServerConn> = servers.iter().filter(|c| !hidden(&c.key())).cloned().collect();
-    if !visible.is_empty() || servers.is_empty() {
-        return visible;
-    }
-    vec![servers.iter().find(|c| c.builtin()).unwrap_or(&servers[0]).clone()]
 }
 
 /// A saved HTTP server as `server.list` keeps it (`ServerHttp`, `persistence.ts:11-30`): a bare

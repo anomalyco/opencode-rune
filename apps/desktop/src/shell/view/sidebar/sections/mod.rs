@@ -35,7 +35,10 @@ pub(super) const GLIDE: Spring = Spring::new(0.26, 0.0);
 
 /// A fold opening or shutting: pops out of layout immediately on collapse so sibling blocks glide
 /// on `GLIDE` without a held phantom box.
-pub(super) fn fold() -> rune::Transition {
+pub(super) fn fold(reduced_motion: bool) -> rune::Transition {
+    if reduced_motion {
+        return rune::Transition::none();
+    }
     let mut t = rune::Transition::reveal(rune::Edge::Top).springs(rune::SpringPair::new(GLIDE, Spring::new(0.22, 0.0)));
     let wipe = Some(rune::Reveal { edge: rune::Edge::Top, feather: 10.0 });
     (t.insertion.reveal, t.removal.reveal) = (wipe, wipe);
@@ -109,7 +112,12 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
                 let use_pill_head = style.pill_header() && !editing_this;
                 let frame_style = if style.pill_header() && !use_pill_head { SectionStyle::SoftTray } else { style };
                 let mut block = look::style_block(
-                    col().key(format!("sec-block-{}", section.id)).w_full().mt(above).motion(GLIDE),
+                    col()
+                        .key(format!("sec-block-{}", section.id))
+                        .w_full()
+                        .mt(above)
+                        .motion(GLIDE)
+                        .transition(block_transition(*s.appearance_state.reduced_motion)),
                     p,
                     frame_style,
                     section.collapsed,
@@ -132,7 +140,7 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
                         .w_full()
                         .children(rows)
                         .motion(GLIDE)
-                        .transition(if created { rune::Transition::none() } else { fold() });
+                        .transition(if created { rune::Transition::none() } else { fold(*s.appearance_state.reduced_motion) });
                     if !use_pill_head {
                         group = group.pt(REACH);
                     }
@@ -240,7 +248,15 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
         .scroll_fade(rune::ScrollFade::feather(FADE))
         .scroll_margin(FADE)
         .drawn_rect_into(&live.scroll_rect)
-        .on_scroll_offset(move |at| scroll_pos.set(at));
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            s.preview_scroll_wheel(tx);
+            false
+        })
+        .on_pointer_move_local(|s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+            s.preview_pointer_moved([p.window_x, p.window_y], tx);
+        })
+        .on_scroll_offset(move |at| scroll_pos.set(at))
+        .chain_scroll_offset(crate::view::tab_preview::watch_scroll(s, crate::view::tab_preview::ScrollSurface::Sections));
     let scroll = session_view::scroller::scroller(sec::SCROLL_KEY)
         .bar(session_view::scroller::Bar::Hidden)
         .build::<App>(p, viewport, col().key("gutter").w_full().pl(GUTTER).child(content));

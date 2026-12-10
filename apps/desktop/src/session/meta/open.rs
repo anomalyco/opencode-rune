@@ -218,6 +218,10 @@ impl App {
     /// Opens a session with explicit [`OpenMode`]: held-key repeats switch the visible route and
     /// timeline immediately while coalescing invisible background HTTP/RPC side effects.
     pub(crate) fn open_mode(&mut self, id: &str, mode: OpenMode, tx: &mut Tx) {
+        crate::tabs::strip_motion::cancel_user_close(
+            self,
+            &crate::tabs::session_uid(crate::servers::runtime::active(self), self.root_of(id)),
+        );
         self.close_settings();
         if self.can_reveal_outside()
             && let Some(dir) = self.session(id).map(|s| s.directory.clone())
@@ -316,7 +320,8 @@ impl App {
     }
 
     fn open_with_mode(&mut self, id: &str, commit: OpenCommit, mode: OpenMode, tx: &mut Tx) {
-        // What the session's screen draws from plugins is there in its first frame.
+        // What the session's screen draws from plugins is there in its first frame
+        // (dormant `goal` wakes after `*self.route` commits `id`, or on `RapidRepeat` settle).
         if *self.route != Route::here(id.to_owned()) {
             crate::plugin_host::dormant::wake_for_route(self, id);
         }
@@ -332,26 +337,30 @@ impl App {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
             self.timeline_fx.ends.reopen(id);
         }
-        if *self.route != Route::here(id.to_owned()) {
-            crate::shell::memory_reclaim::on_tab_switched(self);
-        }
+        let route_changed = *self.route != Route::here(id.to_owned());
         *self.route = Route::here(id.to_owned());
         self.pages.set_active(Some(id));
         crate::narrow::follow_route(self, tx);
         crate::session_state::opened(self, id, tx);
         // Its own draft is in the composer on the first frame.
         let _ = self.show_draft();
+        // Run after `show_draft()` so the incoming tab's composer queue is pinned; skip on
+        // `KeepMotion` (first-message send from a draft whose echo is still being inserted).
+        if route_changed && commit == OpenCommit::Settle {
+            crate::shell::memory_reclaim::on_tab_switched(self, Some(id));
+        }
         // Use `page_tab::root_of` so a restored subagent route keeps its held root tab before its
         // `SessionInfo` lands from `Request::Lookup`, rather than spawning a tab for the child id.
         let root = crate::launch::saved::page_tab::root_of(self, id).to_owned();
         // As in Desktop, you can type straight away, handing focus on from whatever control held it
         // when the session opened (including a titlebar button or side panel via a tab shortcut,
-        // `session/composer/focus.tsx` #64418/#64504). A subagent's page waits for a click into its
-        // composer, so its keys (E in the inbox, Esc) stay with the page, and a story's keys stay
-        // with the storybook.
-        if !crate::auto_focus_composer(tx) {
+        // `session/composer/focus.tsx` #64418/#64504). A subagent's page has no composer
+        // (`SubagentBar` replaces it), so clear any prior composer focus so page keys (like Esc to
+        // return to the parent) stay with the page; a story's keys stay with the storybook.
+        if !crate::auto_focus_composer(tx) || root != id || !self.has_composer() {
             if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
-        } else if root == id && self.fixture_run.stage.is_none() && !self.dock_shown() {
+            if tx.focused() == Some("prompt") { tx.blur(); }
+        } else if self.fixture_run.stage.is_none() && !self.dock_shown() {
             if rune::Tracked::untracked(&self.search).focused { self.search.focused = false; }
             if self.kernel.slots.untracked(&crate::find::FIND).input.focused {
                 self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
@@ -387,6 +396,9 @@ impl App {
             crate::plugin_host::native::diff::prepare_route(self, id);
         }
         if commit == OpenCommit::Settle {
+            if rune::Tracked::untracked(&self.queue.starts).has_launches() {
+                self.queue.starts.clear_launches();
+            }
             session_view::jump::settle(self, tx);
         }
         match (&*self.source, mode) {
@@ -417,6 +429,9 @@ impl App {
             }
             (Source::Live { .. }, _) => {
                 cancel_pending_side_effects(self, tx);
+                if mode == OpenMode::Immediate && crate::plugin_host::dormant::goal_needs_wake(self, id) {
+                    crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
+                }
             }
             (Source::Fixture, _) => {
                 cancel_pending_side_effects(self, tx);
@@ -434,6 +449,9 @@ impl App {
             Source::Live { .. } if self.queue.starts.has(id) => {}
             Source::Live { requests: Some(r), .. } => {
                 r.send(Request::Inbox(id.to_owned())).ok();
+                if crate::plugin_host::dormant::goal_needs_wake(self, id) {
+                    crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
+                }
                 self.list_children(id);
                 self.read_open_requests(id);
                 if let Some(dir) = self.session(id).map(|i| i.directory.clone()) {

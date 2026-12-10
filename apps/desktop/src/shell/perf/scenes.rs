@@ -1,22 +1,69 @@
 //! Deterministic headless `--snap` scenes for native `rune_perf_monitor::ui::PerfPanel`
 //! visual verification across all four docked layouts (zero JS plugins booted).
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use rune::FrameStage;
 use rune_perf_monitor::ui::{
-    BinMetrics, CacheMetrics, FrameDetail, FramePoint, LatencyMetrics, PanelSnapshot, PerfLayout,
+    BinMetrics, CacheMetrics, FrameDetail, FramePoint, PanelSnapshot, PerfLayout,
     ProcessMetrics, StageBreakdown, StageMode, VerdictKind, WindowMetrics, compute_frame_ceil,
 };
 use rune_perf_monitor::{
-    Activity, CacheCounts, Capture, LatencyHistogram, MemorySample, ProcessHistory, Quantile,
-    Readiness, Usage,
+    Activity, CacheCounts, Capture, FastPathsReport, LatencyHistogram, MemorySample,
+    ProcessHistory, Quantile, Readiness, RemountBlockerCounts, RemountFastPathsReport,
+    UploadFastPathsReport, UploadRejectCounts, Usage,
 };
 
 use crate::stories::scenes::open_scene;
 use crate::{App, Route};
 
-use super::install_seeded;
+use rune_psychoscript::Data;
+
+use super::snapshot::latency_from_hist;
+use super::{PERF, PanelMode, process};
+use crate::shell::tick_cadence::PerfPollClock;
+
+/// Installs a deterministic frozen [`PanelSnapshot`], optional [`FastPathsReport`], and layout
+/// (used strictly by `--snap` scenes).
+fn install_seeded(
+    app: &mut App,
+    snap: PanelSnapshot,
+    fast_paths: Option<FastPathsReport>,
+    layout: PerfLayout,
+    stage_mode: StageMode,
+) {
+    let slot = app.kernel.slots.get_or_default(&PERF);
+    slot.mode = PanelMode::Seeded;
+    slot.clear_frozen();
+    slot.poll_clock.set(PerfPollClock::Unpolled);
+    slot.state.set_layout(layout);
+    slot.state.set_stage_mode(stage_mode);
+    process::with_feed(|shared| {
+        slot.state
+            .install_seeded_with_fast_paths(Rc::new(snap), fast_paths);
+        slot.state.set_export_recording(false);
+        shared.sync_lease_state();
+    });
+    *slot.plugin_live.borrow_mut() = None;
+    slot.reset_live_caches(true);
+}
+
+/// Returns the deterministic headless `--snap` view override, or `Data::Nil` during live runs
+/// (retained for `Diagnostics.Get("perf.seed")` compatibility).
+pub fn seed_view_data(app: &App) -> Data {
+    let Some(slot) = app.kernel.slots.try_untracked(&PERF).filter(|s| s.mode == PanelMode::Seeded)
+    else {
+        return Data::Nil;
+    };
+    let layout = slot.state.layout();
+    let edge = if layout.is_right() { "right" } else { "bottom" };
+    crate::plugin_host::services::map([
+        ("edge", Data::String(edge.to_owned())),
+        ("compact", Data::Bool(layout.is_compact())),
+        ("stageMode", Data::String(slot.state.stage_mode().as_str().to_owned())),
+    ])
+}
 
 #[derive(Clone, Copy)]
 enum Preset {
@@ -28,9 +75,82 @@ enum Preset {
     Rest,
 }
 
-#[inline]
-fn dur_ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1_000.0
+/// Seeded `fastPaths` aggregate for the full-layout fast-path strip and `CopySummary`.
+#[derive(Clone, Copy)]
+enum FastPathsSeed {
+    /// No observed sample: `fastPaths` omitted and the strip hidden.
+    Absent,
+    /// GPU window: `LayoutBoundary` remount admission plus `write_instances` prefix diffing.
+    Gpu,
+    /// No-GPU window: remount counters only; `upload` omitted, never a zero object.
+    CpuOnly,
+}
+
+/// 1,184 bounded of 1,327 classified remounts (89.2%) across 260 observed frames.
+fn seeded_remount() -> RemountFastPathsReport {
+    RemountFastPathsReport {
+        observed_samples: 260,
+        interval_resets: 0,
+        bounded: 1_184,
+        blockers: RemountBlockerCounts {
+            multi_or_items: 46,
+            sizing_or_epoch: 21,
+            scrollport: 9,
+            boundary_style: 14,
+            interior_hazard: 32,
+            cross_boundary: 18,
+            post_check: 3,
+        },
+    }
+}
+
+/// `write_calls` = `prefix_hits + prefix_fallbacks + no_candidate_calls + patched_calls`
+/// (2,318 + 74 + 412 + 156); `reject_reasons` sum to `prefix_fallbacks`; 128 B instances.
+fn seeded_upload() -> UploadFastPathsReport {
+    UploadFastPathsReport {
+        observed_samples: 260,
+        interval_resets: 0,
+        write_calls: 2_960,
+        prefix_hits: 2_318,
+        prefix_fallbacks: 74,
+        no_candidate_calls: 412,
+        patched_calls: 156,
+        skipped_prefix_instances: 912_640,
+        skipped_prefix_bytes: 116_817_920,
+        scanned_instances: 286_410,
+        scanned_bytes: 36_660_480,
+        compared_instances: 241_208,
+        proof_compared_instances: 18_544,
+        uploaded_spans: 3_912,
+        uploaded_instances: 52_736,
+        uploaded_bytes: 6_750_208,
+        reject_reasons: UploadRejectCounts {
+            no_shadow_baseline: 12,
+            stream_or_paint_mismatch: 31,
+            device_or_buffer_changed: 0,
+            atlas_epoch_changed: 17,
+            image_epoch_changed: 6,
+            surface_or_env_changed: 4,
+            layer_or_effect_active: 3,
+            guard_mismatch: 1,
+        },
+    }
+}
+
+impl FastPathsSeed {
+    fn report(self) -> Option<FastPathsReport> {
+        match self {
+            Self::Absent => None,
+            Self::Gpu => Some(FastPathsReport {
+                remount: seeded_remount(),
+                upload: Some(seeded_upload()),
+            }),
+            Self::CpuOnly => Some(FastPathsReport {
+                remount: seeded_remount(),
+                upload: None,
+            }),
+        }
+    }
 }
 
 fn stages_from_groups(
@@ -199,20 +319,8 @@ fn build_seeded(preset: Preset) -> PanelSnapshot {
         inputs.get(idx).copied()
     };
 
-    let p995 = hist.quantile(Quantile::P995).map(BinMetrics::from);
-    let latency = LatencyMetrics {
-        count: hist.len(),
-        minimum_samples: 200,
-        budget_ms: dur_ms(hist.budget()),
-        breaches: hist.breaches(),
-        verdict: VerdictKind::from(hist.verdict(200)),
-        p50: hist.quantile(Quantile::P50).map(BinMetrics::from),
-        p95: hist.quantile(Quantile::P95).map(BinMetrics::from),
-        p99: hist.quantile(Quantile::P99).map(BinMetrics::from),
-        p995,
-        mean_ms: hist.mean().map(dur_ms),
-        max_ms: hist.max().map(dur_ms),
-    };
+    let latency = latency_from_hist(&hist, 200, VerdictKind::from(hist.verdict(200)));
+    let p995 = latency.p995;
 
     let (activity, mean_stages, dom_stage, caches) = match preset {
         Preset::Breach => (
@@ -250,26 +358,26 @@ fn build_seeded(preset: Preset) -> PanelSnapshot {
     let origin = rune::time::now();
     let mut ph = ProcessHistory::default();
     let mb = 1024u64 * 1024u64;
+    #[allow(clippy::field_reassign_with_default)]
+    let rss_usage = |r: f64, peak_min: f64, peak_add: f64, commit_ratio: f64| {
+        let mut u = Usage::default();
+        u.resident = Some((r * mb as f64) as u64);
+        u.resident_peak = Some((peak_min.max(r + peak_add) * mb as f64) as u64);
+        u.private_commit = Some((r * commit_ratio * mb as f64) as u64);
+        u
+    };
     for i in 0..24u64 {
         let at = origin + Duration::from_secs(i);
         #[allow(clippy::field_reassign_with_default)]
         let (usage, heap_mb) = match preset {
             Preset::Breach => {
                 let r = 240.0 + (i as f64) * 3.35 + ((i as f64) * 0.5).sin() * 2.1;
-                let mut u = Usage::default();
-                u.resident = Some((r * mb as f64) as u64);
-                u.resident_peak = Some((348.0_f64.max(r + 12.0) * mb as f64) as u64);
-                u.private_commit = Some((r * 0.86 * mb as f64) as u64);
-                (u, r * 0.48)
+                (rss_usage(r, 348.0, 12.0, 0.86), r * 0.48)
             }
             Preset::RuntimeSpike => {
                 let frac = (i as f64) / 23.0;
-                let fp = 562.0
-                    + frac * 41.0
-                    + ((i as f64) * 0.6).sin() * if i == 23 { 0.0 } else { 4.2 };
-                let rss = 728.0
-                    + frac * 47.0
-                    + ((i as f64) * 0.45).cos() * if i == 23 { 0.0 } else { 5.0 };
+                let fp = 562.0 + frac * 41.0 + ((i as f64) * 0.6).sin() * if i == 23 { 0.0 } else { 4.2 };
+                let rss = 728.0 + frac * 47.0 + ((i as f64) * 0.45).cos() * if i == 23 { 0.0 } else { 5.0 };
                 let mut u = Usage::default();
                 u.footprint = Some((fp.round() as u64) * mb);
                 u.footprint_peak = Some(620 * mb);
@@ -277,16 +385,8 @@ fn build_seeded(preset: Preset) -> PanelSnapshot {
                 (u, 248.0)
             }
             Preset::Rest => {
-                let r = if i < 18 {
-                    276.0 + ((i as f64) * 0.35).sin() * 1.4
-                } else {
-                    242.0 + ((i as f64) * 0.25).cos() * 0.6
-                };
-                let mut u = Usage::default();
-                u.resident = Some((r * mb as f64) as u64);
-                u.resident_peak = Some((294.0_f64.max(r + 8.0) * mb as f64) as u64);
-                u.private_commit = Some((r * 0.84 * mb as f64) as u64);
-                (u, r * 0.43)
+                let r = if i < 18 { 276.0 + ((i as f64) * 0.35).sin() * 1.4 } else { 242.0 + ((i as f64) * 0.25).cos() * 0.6 };
+                (rss_usage(r, 294.0, 8.0, 0.84), r * 0.43)
             }
         };
         ph.push(MemorySample {
@@ -330,57 +430,54 @@ fn build_seeded(preset: Preset) -> PanelSnapshot {
     PanelSnapshot { window, process: ProcessMetrics::from_history(&ph, 24) }
 }
 
-fn seed_perf(s: &mut App, preset: Preset, layout: PerfLayout, stage_mode: StageMode) {
-    install_seeded(s, build_seeded(preset), layout, stage_mode);
+fn perf_scene(
+    s: &mut App,
+    preset: Preset,
+    layout: PerfLayout,
+    stage_mode: StageMode,
+    setup: impl FnOnce(&mut App),
+) {
+    perf_scene_with(s, preset, FastPathsSeed::Absent, layout, stage_mode, setup);
+}
+
+fn perf_scene_with(
+    s: &mut App,
+    preset: Preset,
+    fast_paths: FastPathsSeed,
+    layout: PerfLayout,
+    stage_mode: StageMode,
+    setup: impl FnOnce(&mut App),
+) {
+    open_scene(s);
+    s.finish_stream();
+    setup(s);
+    install_seeded(s, build_seeded(preset), fast_paths.report(), layout, stage_mode);
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // 1. Inline Settings page with bottom Full deck (1440x900 dark).
-    ("perf-global-settings-bottom-full", |s| {
-        open_scene(s);
-        s.finish_stream();
-        s.open_settings();
-        seed_perf(s, Preset::Breach, PerfLayout::BottomFull, StageMode::Avg);
-    }),
+    ("perf-global-settings-bottom-full", |s| perf_scene(s, Preset::Breach, PerfLayout::BottomFull, StageMode::Avg, App::open_settings)),
     // 2. Home screen with sidebar + default 46 pt chromeless bottom Tape (1440x900 dark).
-    ("perf-global-home-bottom-tape", |s| {
-        open_scene(s);
-        s.finish_stream();
+    ("perf-global-home-bottom-tape", |s| perf_scene(s, Preset::Breach, PerfLayout::BottomTape, StageMode::Avg, |s| {
         crate::scenes::side_tabs(s);
         *s.sidebar_open = true;
         *s.route = Route::Home;
-        seed_perf(s, Preset::Breach, PerfLayout::BottomTape, StageMode::Avg);
-    }),
+    })),
     // 3. Session + realistic 20.4 ms `Runtime` spike + macOS Footprint 603 / Peak 620 / RSS 775 MB.
-    ("perf-global-runtime-spike", |s| {
-        open_scene(s);
-        s.finish_stream();
-        seed_perf(s, Preset::RuntimeSpike, PerfLayout::BottomFull, StageMode::Spike);
-    }),
+    ("perf-global-runtime-spike", |s| perf_scene(s, Preset::RuntimeSpike, PerfLayout::BottomFull, StageMode::Spike, |_| {})),
     // 4. 52 pt right vertical Tape clear of native titlebar caption buttons (1440x900 dark).
-    ("perf-global-right-tape", |s| {
-        open_scene(s);
-        s.finish_stream();
-        seed_perf(s, Preset::Breach, PerfLayout::RightTape, StageMode::Avg);
-    }),
+    ("perf-global-right-tape", |s| perf_scene(s, Preset::Breach, PerfLayout::RightTape, StageMode::Avg, |_| {})),
     // 5. 340 pt right Full beside Session + side toggle aligned (1440x900 dark).
-    ("perf-global-right-full", |s| {
-        open_scene(s);
-        s.finish_stream();
-        seed_perf(s, Preset::Breach, PerfLayout::RightFull, StageMode::Avg);
-    }),
+    ("perf-global-right-full", |s| perf_scene(s, Preset::Breach, PerfLayout::RightFull, StageMode::Avg, |_| {})),
     // 6. Popped-out `Kind::Settings` window with Light theme parity (1280x800 --theme light).
-    ("perf-global-settings-light", |s| {
-        open_scene(s);
-        s.finish_stream();
+    ("perf-global-settings-light", |s| perf_scene(s, Preset::Breach, PerfLayout::BottomFull, StageMode::Avg, |s| {
         s.window.kind = crate::windows::Kind::Settings;
         s.open_settings();
-        seed_perf(s, Preset::Breach, PerfLayout::BottomFull, StageMode::Avg);
-    }),
+    })),
     // 7. Calm rest reference scene (-34 MB reclaim drop).
-    ("perf-global-bottom-full-rest", |s| {
-        open_scene(s);
-        s.finish_stream();
-        seed_perf(s, Preset::Rest, PerfLayout::BottomFull, StageMode::Avg);
-    }),
+    ("perf-global-bottom-full-rest", |s| perf_scene(s, Preset::Rest, PerfLayout::BottomFull, StageMode::Avg, |_| {})),
+    // 8. Full-height 340 pt right Full with the GPU fast-path strip (remount + upload).
+    ("perf-global-right-full-fast-paths", |s| perf_scene_with(s, Preset::Breach, FastPathsSeed::Gpu, PerfLayout::RightFull, StageMode::Avg, |_| {})),
+    // 9. No-GPU right Full: remount readout only, `upload` omitted rather than zeroed.
+    ("perf-global-right-full-no-gpu", |s| perf_scene_with(s, Preset::Rest, FastPathsSeed::CpuOnly, PerfLayout::RightFull, StageMode::Avg, |_| {})),
 ]);

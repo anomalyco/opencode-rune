@@ -14,19 +14,25 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "install")]
 pub mod crx;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod integrity;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "install", not(target_arch = "wasm32")))]
 pub mod manager;
 pub mod manifest;
+#[cfg(feature = "install")]
 pub mod review;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "install", not(target_arch = "wasm32")))]
 pub mod sources;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "install", not(target_arch = "wasm32")))]
 pub mod zip;
+
+pub use manifest::{
+    constant_time_eq, derive_id_from_key_b64, encode_id, extension_id, is_valid_ext_id,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -225,15 +231,6 @@ pub enum InstallFailure {
     Collision,
     Expired,
     Downgrade,
-}
-
-/// Result of staging or approving an extension install (`profile/ipc.ts:157-177`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InstallResult {
-    Installed { extension: Box<ProfileExtension> },
-    Review(Box<InstallReview>),
-    Failed { reason: InstallFailure, message: Option<String> },
 }
 
 /// Verified startup specification passed to `opencode-browser-engine --extension <id>:<sha256>:<dir>`.

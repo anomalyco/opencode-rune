@@ -296,9 +296,19 @@ fn filtered_theme_ids(query: &str) -> Vec<String> {
         return list.iter().map(|t| t.id.clone()).collect();
     }
     list.iter()
-        .filter(|t| t.name.to_lowercase().contains(&trimmed) || t.id.to_lowercase().contains(&trimmed))
+        .filter(|t| contains_fold(&t.name, &trimmed) || contains_fold(&t.id, &trimmed))
         .map(|t| t.id.clone())
         .collect()
+}
+
+/// `hay.to_lowercase().contains(needle_lower)` for an already-lowercased, non-empty
+/// `needle_lower`: a zero-alloc ASCII byte scan when both are ASCII, the Unicode lowercase otherwise.
+fn contains_fold(hay: &str, needle_lower: &str) -> bool {
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return hay.as_bytes().windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    hay.to_lowercase().contains(needle_lower)
 }
 
 fn option_key(id: &str) -> String {
@@ -357,27 +367,19 @@ pub fn key(host: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let q = query.text.clone();
     let active = active_id.clone();
     let no_mod = !(ev.mods.shift || ev.mods.ctrl || ev.mods.alt || ev.mods.cmd);
+    let nav = match &ev.key {
+        Key::Down if no_mod => Some(NavDir::Next),
+        Key::Up if no_mod => Some(NavDir::Prev),
+        Key::Home if no_mod && q.is_empty() => Some(NavDir::First),
+        Key::End if no_mod && q.is_empty() => Some(NavDir::Last),
+        _ => None,
+    };
+    if let Some(direction) = nav {
+        tx.instant();
+        dispatch(host, Event::KeyboardNav { direction, filtered_ids: filtered_theme_ids(&q) }, tx);
+        return true;
+    }
     match &ev.key {
-        Key::Down if no_mod => {
-            tx.instant();
-            dispatch(host, Event::KeyboardNav { direction: NavDir::Next, filtered_ids: filtered_theme_ids(&q) }, tx);
-            true
-        }
-        Key::Up if no_mod => {
-            tx.instant();
-            dispatch(host, Event::KeyboardNav { direction: NavDir::Prev, filtered_ids: filtered_theme_ids(&q) }, tx);
-            true
-        }
-        Key::Home if no_mod && q.is_empty() => {
-            tx.instant();
-            dispatch(host, Event::KeyboardNav { direction: NavDir::First, filtered_ids: filtered_theme_ids(&q) }, tx);
-            true
-        }
-        Key::End if no_mod && q.is_empty() => {
-            tx.instant();
-            dispatch(host, Event::KeyboardNav { direction: NavDir::Last, filtered_ids: filtered_theme_ids(&q) }, tx);
-            true
-        }
         Key::Enter if no_mod => {
             let flat = filtered_theme_ids(&q);
             if !active.is_empty() && flat.iter().any(|x| x == &active) {
@@ -601,15 +603,10 @@ fn popover_portals<H: SettingsHost + 'static>(s: &H, p: &Pal) -> Option<(El, El)
         })
         .child(inner);
 
-    let scrim = el()
-        .key("settings-theme-picker-scrim")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .focusable(false)
-        .a11y_hidden()
-        .on_press(|s: &mut H, tx: &mut Tx| {
-            tx.instant();
-            dispatch(s, Event::Closed { restore_focus: false }, tx);
-        });
+    let scrim = crate::dismiss_scrim::<H>("settings-theme-picker-scrim", |s: &mut H, tx: &mut Tx| {
+        tx.instant();
+        dispatch(s, Event::Closed { restore_focus: false }, tx);
+    });
 
     let placed = surface
         .anchored_fit(TRIGGER_KEY, Side::Bottom, Align::End, 6.0)

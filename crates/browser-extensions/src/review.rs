@@ -17,11 +17,231 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::crx::constant_time_eq;
-use crate::manifest::{Manifest, compare_versions, covers_pattern, extension_access, review_hosts};
-use crate::{
-    ExtensionAccess, ExtensionSource, InstallFailure, InstallReview, ReviewedGrants, StoredExtension,
+use crate::manifest::{
+    DISALLOWED_REQUIRED_PERMS, Manifest, compare_versions, constant_time_eq, covers_pattern,
 };
+use crate::{
+    CompatibilityLevel, ExtensionAccess, ExtensionCompatibility, ExtensionFeature,
+    ExtensionSource, InstallFailure, InstallReview, ReviewedGrants, StoredExtension,
+    UnsupportedCause,
+};
+
+/// Permissions supported natively in CEF 156 or via our extension host shim (`compatibility.ts:14-33`
+/// minus `management`, `proxy`, `declarativeNetRequestFeedback`, and MV3 `webRequest*`, which are
+/// stripped in C++ so extensions can never observe `Default` agent tabs or bypass Rune guards).
+const SUPPORTED_PERMS: &[&str] = &[
+    "activeTab",
+    "alarms",
+    "background",
+    "clipboardRead",
+    "clipboardWrite",
+    "contextMenus",
+    "cookies",
+    "declarativeNetRequest",
+    "declarativeNetRequestWithHostAccess",
+    "idle",
+    "notifications",
+    "offscreen",
+    "power",
+    "scripting",
+    "storage",
+    "system.display",
+    "tabs",
+    "unlimitedStorage",
+    "webNavigation",
+];
+
+const STARTUP_FATAL_PERMS: &[&str] = &[
+    "readingList",
+    "tabGroups",
+    "gcm",
+    "declarativeContent",
+    "debugger",
+    "ttsEngine",
+];
+
+const FEATURE_ORDER: &[ExtensionFeature] = &[
+    ExtensionFeature::Native,
+    ExtensionFeature::PageSync,
+    ExtensionFeature::Shortcuts,
+    ExtensionFeature::SidePanel,
+    ExtensionFeature::Devtools,
+    ExtensionFeature::Signin,
+    ExtensionFeature::Network,
+    ExtensionFeature::BrowserData,
+    ExtensionFeature::Management,
+    ExtensionFeature::Settings,
+    ExtensionFeature::AddressBar,
+    ExtensionFeature::NewTab,
+    ExtensionFeature::Access,
+    ExtensionFeature::UserScripts,
+    ExtensionFeature::Other,
+];
+
+/// Classifies extension compatibility for Rune Desktop's Chromium 156 engine (`compatibility.ts:93-120`).
+pub fn extension_compatibility(manifest: &Manifest) -> ExtensionCompatibility {
+    let mut declared = HashSet::new();
+    for perm in manifest.permissions.iter().chain(manifest.optional_permissions.iter()) {
+        if let Some(feat) = permission_feature(perm) {
+            declared.insert(feat);
+        }
+    }
+    if manifest.has_commands { declared.insert(ExtensionFeature::Shortcuts); }
+    if manifest.has_devtools_page { declared.insert(ExtensionFeature::Devtools); }
+    if manifest.has_side_panel { declared.insert(ExtensionFeature::SidePanel); }
+    if manifest.has_omnibox { declared.insert(ExtensionFeature::AddressBar); }
+    if manifest.has_oauth2 { declared.insert(ExtensionFeature::Signin); }
+    if manifest.has_url_overrides { declared.insert(ExtensionFeature::NewTab); }
+    if manifest.has_settings_overrides { declared.insert(ExtensionFeature::Settings); }
+    if !manifest.optional_permissions.is_empty() || !manifest.optional_host_permissions.is_empty() {
+        declared.insert(ExtensionFeature::Access);
+    }
+
+    let missing: Vec<ExtensionFeature> = FEATURE_ORDER
+        .iter()
+        .copied()
+        .filter(|f| declared.contains(f))
+        .collect();
+
+    if manifest.manifest_version != 3 {
+        return ExtensionCompatibility {
+            level: CompatibilityLevel::Unsupported,
+            cause: Some(UnsupportedCause::ManifestV2),
+            missing,
+        };
+    }
+    if manifest
+        .permissions
+        .iter()
+        .any(|p| DISALLOWED_REQUIRED_PERMS.contains(&p.as_str()))
+    {
+        return ExtensionCompatibility {
+            level: CompatibilityLevel::Unsupported,
+            cause: Some(UnsupportedCause::DisallowedPermission),
+            missing,
+        };
+    }
+    if manifest.has_background && manifest.permissions.iter().any(|p| STARTUP_FATAL_PERMS.contains(&p.as_str())) {
+        return ExtensionCompatibility {
+            level: CompatibilityLevel::Unsupported,
+            cause: Some(UnsupportedCause::Startup),
+            missing,
+        };
+    }
+    let level = if missing.is_empty() {
+        CompatibilityLevel::Supported
+    } else {
+        CompatibilityLevel::Partial
+    };
+    ExtensionCompatibility { level, cause: None, missing }
+}
+
+fn permission_feature(perm: &str) -> Option<ExtensionFeature> {
+    if SUPPORTED_PERMS.contains(&perm) || perm == "<all_urls>" || perm.contains("://") {
+        return None;
+    }
+    Some(match perm {
+        "webRequest" | "webRequestBlocking" | "webRequestAuthProvider" | "proxy" => ExtensionFeature::Network,
+        "nativeMessaging" => ExtensionFeature::Native,
+        "identity" | "identity.email" => ExtensionFeature::Signin,
+        "sidePanel" => ExtensionFeature::SidePanel,
+        "history"
+        | "bookmarks"
+        | "sessions"
+        | "topSites"
+        | "readingList"
+        | "tabGroups"
+        | "favicon"
+        | "downloads"
+        | "downloads.open"
+        | "downloads.ui"
+        | "downloads.shelf" => ExtensionFeature::BrowserData,
+        "management" => ExtensionFeature::Management,
+        "privacy" | "fontSettings" | "contentSettings" | "browsingData" => ExtensionFeature::Settings,
+        "userScripts" => ExtensionFeature::UserScripts,
+        _ => ExtensionFeature::Other,
+    })
+}
+
+/// Deduplicated, breadth-sorted host patterns from `host_permissions`, `permissions`, and
+/// `content_scripts[].matches` (`compatibility.ts:130-142`).
+pub fn review_hosts(manifest: &Manifest) -> Vec<String> {
+    let mut set = HashSet::new();
+    for item in manifest
+        .host_permissions
+        .iter()
+        .chain(manifest.permissions.iter())
+        .chain(manifest.content_script_matches.iter())
+    {
+        if item == "<all_urls>" || item.contains("://") {
+            set.insert(item.clone());
+        }
+    }
+    let mut list: Vec<String> = set.into_iter().collect();
+    list.sort_unstable_by(|a, b| host_breadth(a).cmp(&host_breadth(b)).then_with(|| a.cmp(b)));
+    list
+}
+
+fn host_breadth(pattern: &str) -> u8 {
+    if is_all_sites_pattern(pattern) {
+        0
+    } else if pattern.contains("://*.") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Matches `<all_urls>`, `*://*/*`, `https://*/*`, AND port-wildcard equivalents like
+/// `https://*:*/*` and `*://*:443/*`.
+pub fn is_all_sites_pattern(pattern: &str) -> bool {
+    if pattern == "<all_urls>" {
+        return true;
+    }
+    let Some((_, rest)) = pattern.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.split_once(':') {
+        Some((h, port)) if port == "*" || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    host == "*"
+}
+
+/// High-level access badges for the extension list & review dialog (`compatibility.ts:144-161`).
+pub fn extension_access(manifest: &Manifest) -> Vec<ExtensionAccess> {
+    let sites = review_hosts(manifest);
+    let has_perm = |names: &[&str]| manifest.permissions.iter().any(|p| names.contains(&p.as_str()));
+    let mut out = Vec::new();
+    if sites.iter().any(|p| is_all_sites_pattern(p)) {
+        out.push(ExtensionAccess::AllSites);
+    } else if !sites.is_empty() || has_perm(&["scripting"]) {
+        out.push(ExtensionAccess::SomeSites);
+    }
+    for (perms, badge) in [
+        (&["cookies"][..], ExtensionAccess::Cookies),
+        (&["proxy"], ExtensionAccess::Proxy),
+        (
+            &["declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback", "webRequest", "webRequestBlocking"],
+            ExtensionAccess::BlockRequests,
+        ),
+        (&["tabs", "webNavigation", "history"], ExtensionAccess::Activity),
+        (&["clipboardRead", "clipboardWrite"], ExtensionAccess::Clipboard),
+    ] {
+        if has_perm(perms) {
+            out.push(badge);
+        }
+    }
+    if !manifest.externally_connectable.is_empty() {
+        out.push(ExtensionAccess::ExternalConnect);
+    }
+    if !manifest.web_accessible_resources.is_empty() {
+        out.push(ExtensionAccess::WebAccessible);
+    }
+    out
+}
 
 /// Default review token lifetime (10 minutes in milliseconds).
 pub const REVIEW_TTL_MS: u64 = 10 * 60 * 1000;
@@ -65,56 +285,36 @@ pub fn review_access(manifest: &Manifest, previous: Option<&ReviewedGrants>) -> 
         }
     }
     let mut sites: Vec<String> = site_set.into_iter().collect();
-    sites.sort();
+    sites.sort_unstable();
 
     let added = previous.and_then(|prev| {
-        let added_access: Vec<ExtensionAccess> = access
-            .iter()
-            .copied()
-            .filter(|&item| {
+        let delta = ReviewedGrants {
+            access: diff_vec(&access, |&item| {
                 !prev.access.contains(&item)
                     && !(item == ExtensionAccess::SomeSites && prev.access.contains(&ExtensionAccess::AllSites))
-            })
-            .collect();
-        let added_hosts: Vec<String> = hosts
-            .iter()
-            .filter(|item| !prev.hosts.iter().any(|g| g == *item || covers_pattern(g, item)))
-            .cloned()
-            .collect();
-        let added_perms: Vec<String> = permissions
-            .iter()
-            .filter(|item| !prev.permissions.contains(item))
-            .cloned()
-            .collect();
-        let added_ext_conn: Vec<String> = externally_connectable
-            .iter()
-            .filter(|item| !prev.externally_connectable.contains(item))
-            .cloned()
-            .collect();
-        let added_war: Vec<String> = web_accessible_resources
-            .iter()
-            .filter(|item| !prev.web_accessible_resources.contains(item))
-            .cloned()
-            .collect();
-        if added_access.is_empty()
-            && added_hosts.is_empty()
-            && added_perms.is_empty()
-            && added_ext_conn.is_empty()
-            && added_war.is_empty()
-        {
-            None
-        } else {
-            Some(ReviewedGrants {
-                access: added_access,
-                hosts: added_hosts,
-                permissions: added_perms,
-                externally_connectable: added_ext_conn,
-                web_accessible_resources: added_war,
-            })
-        }
+            }),
+            hosts: diff_vec(&hosts, |item| !prev.hosts.iter().any(|g| g == item || covers_pattern(g, item))),
+            permissions: diff_vec(&permissions, |item| !prev.permissions.contains(item)),
+            externally_connectable: diff_vec(&externally_connectable, |item| {
+                !prev.externally_connectable.contains(item)
+            }),
+            web_accessible_resources: diff_vec(&web_accessible_resources, |item| {
+                !prev.web_accessible_resources.contains(item)
+            }),
+        };
+        let empty = delta.access.is_empty()
+            && delta.hosts.is_empty()
+            && delta.permissions.is_empty()
+            && delta.externally_connectable.is_empty()
+            && delta.web_accessible_resources.is_empty();
+        (!empty).then_some(delta)
     });
 
     AccessReview { grants, sites, added }
+}
+
+fn diff_vec<T: Clone>(items: &[T], keep: impl Fn(&T) -> bool) -> Vec<T> {
+    items.iter().filter(|x| keep(x)).cloned().collect()
 }
 
 /// Whether `new_version` is strictly older than `previous_version` (or either version is invalid,
@@ -208,14 +408,21 @@ fn is_safe_ascii_host(host: &str) -> bool {
 }
 
 fn cap_site_label(site: &str) -> String {
-    let chars: Vec<char> = site.chars().collect();
-    if chars.len() <= MAX_SITE_CHARS {
+    // Byte length bounds char count, so short ASCII hosts skip the char scan.
+    if site.len() <= MAX_SITE_CHARS || site.chars().count() <= MAX_SITE_CHARS {
         return site.to_owned();
     }
     // Preserve the right-most registrable end on char boundaries, matching `host-display.ts`.
     let tail_len = MAX_SITE_CHARS.saturating_sub(1);
-    let tail: String = chars[chars.len() - tail_len..].iter().collect();
-    format!("…{tail}")
+    let start = tail_len
+        .checked_sub(1)
+        .and_then(|back| site.char_indices().rev().nth(back))
+        .map_or(site.len(), |(i, _)| i);
+    let tail = &site[start..];
+    let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+    out.push('…');
+    out.push_str(tail);
+    out
 }
 
 /// Common two- and three-label public and private hosting suffixes so `*.co.uk`, `*.github.io`,
@@ -263,21 +470,12 @@ fn registrable_domain(host: &str) -> Option<String> {
     if labels.len() < 2 {
         return None;
     }
-    if labels.len() >= 4 {
-        let last_three = format!(
-            "{}.{}.{}",
-            labels[labels.len() - 3],
-            labels[labels.len() - 2],
-            labels[labels.len() - 1]
-        );
-        if MULTI_LABEL_SUFFIXES.contains(&last_three.as_str()) {
-            return Some(format!("{}.{last_three}", labels[labels.len() - 4]));
-        }
-    }
-    if labels.len() >= 3 {
-        let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-        if MULTI_LABEL_SUFFIXES.contains(&last_two.as_str()) {
-            return Some(format!("{}.{last_two}", labels[labels.len() - 3]));
+    for n in [3usize, 2] {
+        if labels.len() > n {
+            let suffix = labels[labels.len() - n..].join(".");
+            if MULTI_LABEL_SUFFIXES.contains(&suffix.as_str()) {
+                return Some(format!("{}.{suffix}", labels[labels.len() - n - 1]));
+            }
         }
     }
     Some(format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]))
@@ -301,7 +499,7 @@ impl InstallMachine {
     }
 
     pub fn step(&mut self, event: InstallEvent, now_ms: u64) -> Vec<InstallEffect> {
-        step_machine(self, event, now_ms)
+        step(self, event, now_ms)
     }
 }
 
@@ -383,104 +581,81 @@ pub enum InstallEffect {
     RejectApproval(InstallFailure),
 }
 
+fn discard_reviewing(state: &mut InstallState, effects: &mut Vec<InstallEffect>) {
+    if let InstallState::Reviewing { staged_dir, .. } = std::mem::take(state) {
+        effects.push(InstallEffect::RemoveStagingDir(staged_dir));
+    }
+}
+
 /// Pure state transition function for the extension install/review flow.
 /// Guarantees illegal states (double-approval, expired/clock-rolled-back/stale-token swap,
 /// non-monotonic generation reuse, preempting an in-flight swap, stale staging hijack, leaked
 /// staging dir) are impossible.
 pub fn step(machine: &mut InstallMachine, event: InstallEvent, now_ms: u64) -> Vec<InstallEffect> {
-    step_machine(machine, event, now_ms)
-}
-
-fn step_machine(machine: &mut InstallMachine, event: InstallEvent, now_ms: u64) -> Vec<InstallEffect> {
     let mut effects = Vec::new();
+    let is_current_stage = |st: &InstallState, g: u64| {
+        matches!(st, InstallState::Staging { generation, .. } if *generation == g)
+    };
     match event {
         InstallEvent::BeginStage { generation, source } => {
-            if matches!(machine.state, InstallState::Swapping { .. }) {
-                return effects;
-            }
-            if generation == 0 || generation <= machine.last_generation {
+            if matches!(machine.state, InstallState::Swapping { .. })
+                || generation == 0
+                || generation <= machine.last_generation
+            {
                 return effects;
             }
             machine.last_generation = generation;
-            if let InstallState::Reviewing { staged_dir, .. } = std::mem::take(&mut machine.state) {
-                effects.push(InstallEffect::RemoveStagingDir(staged_dir));
-            }
+            discard_reviewing(&mut machine.state, &mut effects);
             machine.state = InstallState::Staging { generation, source };
         }
         InstallEvent::Staged { generation, token, staged_dir, record, review } => {
-            if matches!(machine.state, InstallState::Staging { generation: g, .. } if g == generation) {
-                match now_ms.checked_add(REVIEW_TTL_MS) {
-                    Some(expires_at_ms) => {
-                        machine.state = InstallState::Reviewing {
-                            token,
-                            created_at_ms: now_ms,
-                            expires_at_ms,
-                            staged_dir,
-                            record,
-                            review,
-                        };
-                    }
-                    None => {
-                        effects.push(InstallEffect::RemoveStagingDir(staged_dir));
-                        machine.state = InstallState::Failed {
-                            reason: InstallFailure::Expired,
-                            message: None,
-                        };
-                    }
-                }
+            if !is_current_stage(&machine.state, generation) {
+                effects.push(InstallEffect::RemoveStagingDir(staged_dir));
+            } else if let Some(expires_at_ms) = now_ms.checked_add(REVIEW_TTL_MS) {
+                machine.state = InstallState::Reviewing { token, created_at_ms: now_ms, expires_at_ms, staged_dir, record, review };
             } else {
                 effects.push(InstallEffect::RemoveStagingDir(staged_dir));
+                machine.state = InstallState::Failed { reason: InstallFailure::Expired, message: None };
             }
         }
         InstallEvent::StageFailed { generation, reason, message } => {
-            if matches!(machine.state, InstallState::Staging { generation: g, .. } if g == generation) {
+            if is_current_stage(&machine.state, generation) {
                 machine.state = InstallState::Failed { reason, message };
             }
         }
         InstallEvent::Approve { token } => match std::mem::take(&mut machine.state) {
-            InstallState::Reviewing {
-                token: expected,
-                created_at_ms,
-                expires_at_ms,
-                staged_dir,
-                record,
-                review,
-            } => {
-                if matches!(
-                    review.compatibility.cause,
-                    Some(
-                        crate::UnsupportedCause::ManifestV2
-                            | crate::UnsupportedCause::DisallowedPermission
-                    )
-                ) {
-                    effects.push(InstallEffect::RemoveStagingDir(staged_dir));
-                    effects.push(InstallEffect::RejectApproval(InstallFailure::Load));
-                    machine.state = InstallState::Failed {
-                        reason: InstallFailure::Load,
-                        message: Some(if review.compatibility.cause == Some(crate::UnsupportedCause::ManifestV2) {
-                            "Manifest V2 extensions are not supported in Chromium 156.".into()
-                        } else {
-                            "This extension requires a disallowed browser permission.".into()
-                        }),
-                    };
-                } else if now_ms < created_at_ms
-                    || now_ms >= expires_at_ms
-                    || !constant_time_eq(expected.as_bytes(), token.as_bytes())
-                {
-                    effects.push(InstallEffect::RemoveStagingDir(staged_dir));
-                    effects.push(InstallEffect::RejectApproval(InstallFailure::Expired));
-                    machine.state = InstallState::Failed {
-                        reason: InstallFailure::Expired,
-                        message: None,
-                    };
-                } else {
-                    effects.push(InstallEffect::VerifyAndSwap {
-                        token: expected,
-                        staged_dir: staged_dir.clone(),
-                        record: record.clone(),
-                        review,
-                    });
-                    machine.state = InstallState::Swapping { staged_dir, record };
+            InstallState::Reviewing { token: expected, created_at_ms, expires_at_ms, staged_dir, record, review } => {
+                let mut reject = |dir: PathBuf, reason: InstallFailure, message: Option<String>| {
+                    effects.push(InstallEffect::RemoveStagingDir(dir));
+                    effects.push(InstallEffect::RejectApproval(reason));
+                    machine.state = InstallState::Failed { reason, message };
+                };
+                match review.compatibility.cause {
+                    Some(crate::UnsupportedCause::ManifestV2) => reject(
+                        staged_dir,
+                        InstallFailure::Load,
+                        Some("Manifest V2 extensions are not supported in Chromium 156.".into()),
+                    ),
+                    Some(crate::UnsupportedCause::DisallowedPermission) => reject(
+                        staged_dir,
+                        InstallFailure::Load,
+                        Some("This extension requires a disallowed browser permission.".into()),
+                    ),
+                    _ if now_ms < created_at_ms
+                        || now_ms >= expires_at_ms
+                        || !constant_time_eq(expected.as_bytes(), token.as_bytes()) =>
+                    {
+                        reject(staged_dir, InstallFailure::Expired, None);
+                    }
+                    _ => {
+                        effects.push(InstallEffect::VerifyAndSwap {
+                            token: expected,
+                            staged_dir: staged_dir.clone(),
+                            record: record.clone(),
+                            review,
+                        });
+                        machine.state = InstallState::Swapping { staged_dir, record };
+                    }
                 }
             }
             other => {
@@ -500,21 +675,14 @@ fn step_machine(machine: &mut InstallMachine, event: InstallEvent, now_ms: u64) 
             }
         }
         InstallEvent::Cancel => {
-            if matches!(machine.state, InstallState::Swapping { .. }) {
-                return effects;
+            if !matches!(machine.state, InstallState::Swapping { .. }) {
+                discard_reviewing(&mut machine.state, &mut effects);
+                machine.state = InstallState::Idle;
             }
-            if let InstallState::Reviewing { staged_dir, .. } = std::mem::take(&mut machine.state) {
-                effects.push(InstallEffect::RemoveStagingDir(staged_dir));
-            }
-            machine.state = InstallState::Idle;
         }
         InstallEvent::ExtensionRemoved { id } => {
-            if let InstallState::Reviewing { record, .. } = &machine.state
-                && record.id == id
-                && let InstallState::Reviewing { staged_dir, .. } = std::mem::take(&mut machine.state)
-            {
-                effects.push(InstallEffect::RemoveStagingDir(staged_dir));
-                machine.state = InstallState::Idle;
+            if matches!(&machine.state, InstallState::Reviewing { record, .. } if record.id == id) {
+                discard_reviewing(&mut machine.state, &mut effects);
             }
         }
     }

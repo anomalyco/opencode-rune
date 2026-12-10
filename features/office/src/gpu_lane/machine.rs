@@ -2,8 +2,6 @@
 //!
 //! Zero I/O, zero locks, zero globals, zero `unsafe` code.
 
-use std::collections::HashMap;
-
 use office_protocol::gpu::{
     fence_handle_name, frame_byte_size, is_valid_handle_name, is_valid_session_nonce,
     texture_handle_name,
@@ -17,6 +15,7 @@ use office_protocol::{
     GpuLaneStatus, GpuPixelFormat, GpuPoolSlot, GpuTransportKind, MAX_GPU_POOL_BYTES,
 };
 use rune::compose::DeviceKey;
+use rustc_hash::FxHashMap;
 
 /// In-flight host offer awaiting `Response::GpuLane`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,60 +50,96 @@ pub struct SlotWatermark {
     pub last_release_fence_value: u64,
 }
 
-/// Explicit state machine for the optional Office GPU frame lane.
+/// Boxed payload for [`GpuLaneState::Negotiating`].
+#[derive(Clone, Debug)]
+pub struct NegotiatingLane {
+    pub caps: GpuLaneCapabilities,
+    pub pending: Option<PendingOffer>,
+}
+
+/// Boxed payload for [`GpuLaneState::Active`].
+#[derive(Clone, Debug)]
+pub struct ActiveLane {
+    pub caps: GpuLaneCapabilities,
+    pub epoch: u64,
+    pub transport: GpuTransportKind,
+    pub luid: AdapterLuid,
+    pub device: Option<DeviceKey>,
+    pub nonce: String,
+    pub max_slots: u32,
+    pub max_pool_bytes: u64,
+    pub slots: FxHashMap<u32, RegisteredSlot>,
+    pub watermarks: FxHashMap<u32, SlotWatermark>,
+}
+
+/// Boxed payload for [`GpuLaneState::FallbackBytes`].
+#[derive(Clone, Debug)]
+pub struct FallbackLane {
+    pub reason: String,
+    /// Retained when fallback was device/adapter-scoped so a distinct adapter LUID or a
+    /// recreated host GPU device (`DeviceKey`) can renegotiate on a higher epoch.
+    pub caps: Option<GpuLaneCapabilities>,
+    /// `(luid, device)` pair that already declined or failed, preventing retry loops on the
+    /// same broken device while allowing renegotiation after a device reset or GPU switch.
+    pub failed_device: Option<(AdapterLuid, Option<DeviceKey>)>,
+}
+
+/// Explicit state machine for the optional Office GPU frame lane (`16 B` on 64-bit).
 ///
-/// `FallbackBytes` <-> `Negotiating` -> `Active { epoch, luid, device, slots, .. }` -> `FallbackBytes`.
+/// `FallbackBytes` <-> `Negotiating` -> `Active` -> `FallbackBytes`.
 #[derive(Clone, Debug)]
 pub enum GpuLaneState {
     /// Engine advertised compatible GPU capabilities; awaiting host adapter LUID or engine reply.
-    Negotiating {
-        caps: GpuLaneCapabilities,
-        pending: Option<PendingOffer>,
-    },
+    Negotiating(Box<NegotiatingLane>),
     /// Shared GPU frame lane (Windows DX12 shared-fence or macOS `IOSurface` Mach) is active for
     /// `epoch`.
-    Active {
-        caps: GpuLaneCapabilities,
-        epoch: u64,
-        transport: GpuTransportKind,
-        luid: AdapterLuid,
-        device: Option<DeviceKey>,
-        nonce: String,
-        max_slots: u32,
-        max_pool_bytes: u64,
-        slots: HashMap<u32, RegisteredSlot>,
-        watermarks: HashMap<u32, SlotWatermark>,
-    },
+    Active(Box<ActiveLane>),
     /// Standard RGBA8 stdio byte pipe (before `Hello`, old engine, unsupported platform, missing
     /// or mismatched adapter, device loss, validation/import error, or stopped sidecar).
-    FallbackBytes {
-        reason: String,
-        /// Retained when fallback was device/adapter-scoped so a distinct adapter LUID or a
-        /// recreated host GPU device (`DeviceKey`) can renegotiate on a higher epoch.
-        caps: Option<GpuLaneCapabilities>,
-        /// `(luid, device)` pair that already declined or failed, preventing retry loops on the
-        /// same broken device while allowing renegotiation after a device reset or GPU switch.
-        failed_device: Option<(AdapterLuid, Option<DeviceKey>)>,
-    },
+    FallbackBytes(Box<FallbackLane>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GpuLaneState>() == 16);
 
 impl Default for GpuLaneState {
     fn default() -> Self {
-        Self::FallbackBytes {
-            reason: "office engine not started".to_owned(),
-            caps: None,
-            failed_device: None,
-        }
+        Self::hard_fallback("office engine not started")
     }
 }
 
 impl GpuLaneState {
+    fn hard_fallback(reason: impl Into<String>) -> Self {
+        Self::FallbackBytes(Box::new(FallbackLane {
+            reason: reason.into(),
+            caps: None,
+            failed_device: None,
+        }))
+    }
+
+    fn caps(&self) -> Option<&GpuLaneCapabilities> {
+        match self {
+            Self::Negotiating(n) => Some(&n.caps),
+            Self::Active(a) => Some(&a.caps),
+            Self::FallbackBytes(f) => f.caps.as_ref(),
+        }
+    }
+
     /// True when the running engine advertised reusable GPU lane capabilities.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn has_caps(&self) -> bool {
+        self.caps().is_some()
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn bound_luid_device(&self) -> Option<(AdapterLuid, Option<DeviceKey>, bool)> {
         match self {
-            Self::Negotiating { .. } | Self::Active { .. } => true,
-            Self::FallbackBytes { caps, .. } => caps.is_some(),
+            Self::Active(a) => Some((a.luid, a.device, false)),
+            Self::Negotiating(n) => n.pending.as_ref().map(|p| (p.luid, p.device, false)),
+            Self::FallbackBytes(f) => match (&f.failed_device, &f.caps) {
+                (Some((fl, fd)), Some(_)) => Some((*fl, *fd, true)),
+                _ => None,
+            },
         }
     }
 
@@ -116,36 +151,22 @@ impl GpuLaneState {
         luid: Option<AdapterLuid>,
         device_reset: bool,
     ) -> bool {
-        let Some(next) = luid else { return false };
-        if !self.has_caps() {
-            return false;
-        }
+        let Some(next) = luid.filter(|_| self.has_caps()) else { return false };
         if device_reset {
             return true;
         }
-        match self {
-            Self::Active { luid: cur, .. } => *cur != next,
-            Self::Negotiating { pending: Some(p), .. } => p.luid != next,
-            Self::Negotiating { pending: None, .. } => true,
-            Self::FallbackBytes { failed_device: Some((fl, fd)), .. } => {
-                *fl != next || (*fd != Some(device) && fd.is_some())
+        match self.bound_luid_device() {
+            Some((cur, cur_dev, is_failed)) => {
+                cur != next || (is_failed && cur_dev.is_some_and(|d| d != device))
             }
-            Self::FallbackBytes { failed_device: None, caps: Some(_), .. } => true,
-            Self::FallbackBytes { caps: None, .. } => false,
+            None => true,
         }
     }
 
     /// True when the active/pending/failed entry has not yet bound its initial `DeviceKey`.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn needs_device_bind(&self) -> bool {
-        match self {
-            Self::Active { device, .. } => device.is_none(),
-            Self::Negotiating { pending: Some(p), .. } => p.device.is_none(),
-            Self::Negotiating { pending: None, .. } => true,
-            Self::FallbackBytes { failed_device: Some((_, d)), caps: Some(_), .. } => d.is_none(),
-            Self::FallbackBytes { failed_device: None, caps: Some(_), .. } => true,
-            Self::FallbackBytes { caps: None, .. } => false,
-        }
+        self.has_caps() && self.bound_luid_device().is_none_or(|(_, dev, _)| dev.is_none())
     }
 }
 
@@ -200,42 +221,26 @@ pub(crate) enum GpuLaneEffect {
 pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLaneEffect> {
     match event {
         GpuLaneEvent::EngineHello { caps: None, .. } => {
-            *state = GpuLaneState::FallbackBytes {
-                reason: "engine does not advertise GPU frame lane capability".to_owned(),
-                caps: None,
-                failed_device: None,
-            };
+            *state = GpuLaneState::hard_fallback("engine does not advertise GPU frame lane capability");
             vec![GpuLaneEffect::InvalidatePending]
         }
         GpuLaneEvent::EngineHello { enabled: false, .. } => {
-            *state = GpuLaneState::FallbackBytes {
-                reason: "GPU frame lane unavailable or disabled on this host".to_owned(),
-                caps: None,
-                failed_device: None,
-            };
+            *state = GpuLaneState::hard_fallback("GPU frame lane unavailable or disabled on this host");
             vec![GpuLaneEffect::InvalidatePending]
         }
         GpuLaneEvent::EngineHello { caps: Some(caps), host_luid, epoch, nonce, enabled: true } => {
             let Some((transport, max_slots)) = select_transport(&caps) else {
-                *state = GpuLaneState::FallbackBytes {
-                    reason: "incompatible engine GPU frame lane capabilities".to_owned(),
-                    caps: None,
-                    failed_device: None,
-                };
+                *state = GpuLaneState::hard_fallback("incompatible engine GPU frame lane capabilities");
                 return vec![GpuLaneEffect::InvalidatePending];
             };
             match (host_luid, nonce) {
                 (Some(luid), Some(nonce)) if is_valid_session_nonce(&nonce) && epoch > 0 => {
                     let (pending, offer) = build_offer(&caps, transport, max_slots, epoch, luid, None, nonce);
-                    *state = GpuLaneState::Negotiating { caps, pending: Some(pending) };
+                    *state = GpuLaneState::Negotiating(Box::new(NegotiatingLane { caps, pending: Some(pending) }));
                     vec![GpuLaneEffect::InvalidatePending, GpuLaneEffect::SendConfigure(offer)]
                 }
                 (Some(_), _) => {
-                    *state = GpuLaneState::FallbackBytes {
-                        reason: "failed to generate OS CSPRNG GPU lane session nonce".to_owned(),
-                        caps: None,
-                        failed_device: None,
-                    };
+                    *state = GpuLaneState::hard_fallback("failed to generate OS CSPRNG GPU lane session nonce");
                     vec![
                         GpuLaneEffect::LogWarning(
                             "office: OS CSPRNG unavailable for GPU lane nonce; using RGBA8 bytes".to_owned(),
@@ -244,7 +249,7 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
                     ]
                 }
                 (None, _) => {
-                    *state = GpuLaneState::Negotiating { caps, pending: None };
+                    *state = GpuLaneState::Negotiating(Box::new(NegotiatingLane { caps, pending: None }));
                     vec![GpuLaneEffect::InvalidatePending]
                 }
             }
@@ -261,40 +266,37 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
             }
             if !device_reset {
                 match (&mut *state, luid) {
-                    (GpuLaneState::Active { luid: cur, device: cur_dev, .. }, Some(next))
-                        if *cur == next =>
+                    (GpuLaneState::Active(a), Some(next)) if a.luid == next => {
+                        a.device.get_or_insert(device);
+                        return Vec::new();
+                    }
+                    (GpuLaneState::Negotiating(n), Some(next))
+                        if n.pending.as_ref().is_some_and(|p| p.luid == next) =>
                     {
-                        if cur_dev.is_none() {
-                            *cur_dev = Some(device);
+                        if let Some(p) = &mut n.pending {
+                            p.device.get_or_insert(device);
                         }
                         return Vec::new();
                     }
-                    (GpuLaneState::Negotiating { pending: Some(p), .. }, Some(next))
-                        if p.luid == next =>
+                    (GpuLaneState::FallbackBytes(f), Some(next))
+                        if f.failed_device.is_some_and(|(fl, fd)| {
+                            fl == next && (fd == Some(device) || fd.is_none())
+                        }) =>
                     {
-                        if p.device.is_none() {
-                            p.device = Some(device);
+                        if let Some((_, fd)) = &mut f.failed_device {
+                            fd.get_or_insert(device);
                         }
                         return Vec::new();
                     }
-                    (
-                        GpuLaneState::FallbackBytes { failed_device: Some((fl, fd)), .. },
-                        Some(next),
-                    ) if *fl == next && (*fd == Some(device) || fd.is_none()) => {
-                        if fd.is_none() {
-                            *fd = Some(device);
-                        }
-                        return Vec::new();
-                    }
-                    (GpuLaneState::FallbackBytes { caps: None, .. }, _) => return Vec::new(),
+                    (GpuLaneState::FallbackBytes(f), _) if f.caps.is_none() => return Vec::new(),
                     _ => {}
                 }
-            } else if matches!(state, GpuLaneState::FallbackBytes { caps: None, .. }) {
+            } else if !state.has_caps() {
                 return Vec::new();
             }
 
             let old_epoch = active_or_pending_epoch(state);
-            let Some(caps) = take_caps(state) else {
+            let Some(caps) = state.caps().cloned() else {
                 return Vec::new();
             };
             let Some(next) = luid else {
@@ -316,26 +318,18 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
             }
             effects.push(GpuLaneEffect::InvalidatePending);
             let Some(nonce) = nonce.filter(|n| is_valid_session_nonce(n)) else {
-                *state = GpuLaneState::FallbackBytes {
-                    reason: "failed to generate OS CSPRNG GPU lane session nonce".to_owned(),
-                    caps: None,
-                    failed_device: None,
-                };
+                *state = GpuLaneState::hard_fallback("failed to generate OS CSPRNG GPU lane session nonce");
                 effects.push(GpuLaneEffect::LogWarning(
                     "office: OS CSPRNG unavailable for GPU lane nonce; using RGBA8 bytes".to_owned(),
                 ));
                 return effects;
             };
             let Some((transport, max_slots)) = select_transport(&caps).filter(|_| epoch > 0) else {
-                *state = GpuLaneState::FallbackBytes {
-                    reason: "incompatible engine GPU frame lane capabilities".to_owned(),
-                    caps: None,
-                    failed_device: None,
-                };
+                *state = GpuLaneState::hard_fallback("incompatible engine GPU frame lane capabilities");
                 return effects;
             };
             let (pending, offer) = build_offer(&caps, transport, max_slots, epoch, next, Some(device), nonce);
-            *state = GpuLaneState::Negotiating { caps, pending: Some(pending) };
+            *state = GpuLaneState::Negotiating(Box::new(NegotiatingLane { caps, pending: Some(pending) }));
             effects.push(GpuLaneEffect::SendConfigure(offer));
             effects
         }
@@ -349,15 +343,13 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
             max_slots,
             max_pool_bytes,
         }) => {
-            let matches_pending = matches!(
-                &*state,
-                GpuLaneState::Negotiating { pending: Some(p), .. } if p.epoch == epoch
-            );
-            if !matches_pending {
+            if !matches!(&*state, GpuLaneState::Negotiating(n) if n.pending.as_ref().is_some_and(|p| p.epoch == epoch)) {
                 return Vec::new();
             }
-            let prev = std::mem::take(state);
-            let GpuLaneState::Negotiating { caps, pending: Some(p) } = prev else {
+            let GpuLaneState::Negotiating(neg) = std::mem::take(state) else {
+                return Vec::new();
+            };
+            let NegotiatingLane { caps, pending: Some(p) } = *neg else {
                 return Vec::new();
             };
             let valid = transport == p.transport
@@ -365,12 +357,10 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
                 && format == GpuPixelFormat::Bgra8Unorm
                 && color_space == GpuColorSpace::Srgb
                 && alpha == GpuAlphaMode::Straight
-                && max_slots >= 1
-                && max_slots <= p.max_slots
-                && max_pool_bytes >= 4
-                && max_pool_bytes <= p.max_pool_bytes;
+                && (1..=p.max_slots).contains(&max_slots)
+                && (4..=p.max_pool_bytes).contains(&max_pool_bytes);
             if valid {
-                *state = GpuLaneState::Active {
+                *state = GpuLaneState::Active(Box::new(ActiveLane {
                     caps,
                     epoch,
                     transport,
@@ -379,40 +369,40 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
                     nonce: p.nonce,
                     max_slots,
                     max_pool_bytes,
-                    slots: HashMap::new(),
-                    watermarks: HashMap::new(),
-                };
+                    slots: FxHashMap::default(),
+                    watermarks: FxHashMap::default(),
+                }));
                 Vec::new()
             } else {
                 let reason = "engine accepted mismatched GPU lane parameters".to_owned();
-                *state = GpuLaneState::FallbackBytes {
+                *state = GpuLaneState::FallbackBytes(Box::new(FallbackLane {
                     reason: reason.clone(),
                     caps: Some(caps),
                     failed_device: Some((p.luid, p.device)),
-                };
+                }));
                 vec![
                     GpuLaneEffect::SendDisable { epoch, reason },
                     GpuLaneEffect::InvalidatePending,
                 ]
             }
         }
-        GpuLaneEvent::EngineStatus(GpuLaneStatus::FallbackBytes { epoch, reason }) => match &*state {
-            GpuLaneState::Negotiating { pending: Some(p), .. } if p.epoch == epoch => {
-                let failed = (p.luid, p.device);
-                let caps = take_caps(state);
-                *state = GpuLaneState::FallbackBytes { reason, caps, failed_device: Some(failed) };
-                vec![GpuLaneEffect::InvalidatePending]
-            }
-            GpuLaneState::Active { epoch: cur, luid, device, .. } if *cur == epoch => {
-                let failed = (*luid, *device);
-                let caps = take_caps(state);
-                *state = GpuLaneState::FallbackBytes { reason, caps, failed_device: Some(failed) };
-                vec![GpuLaneEffect::InvalidatePending]
-            }
-            _ => Vec::new(),
-        },
+        GpuLaneEvent::EngineStatus(GpuLaneStatus::FallbackBytes { epoch, reason }) => {
+            let Some(failed) = failed_target_for_epoch(state, epoch) else {
+                return Vec::new();
+            };
+            let caps = state.caps().cloned();
+            *state = GpuLaneState::FallbackBytes(Box::new(FallbackLane {
+                reason,
+                caps,
+                failed_device: Some(failed),
+            }));
+            vec![GpuLaneEffect::InvalidatePending]
+        }
         GpuLaneEvent::RegisterSlot(slot) => {
-            let GpuLaneState::Active {
+            let GpuLaneState::Active(act) = state else {
+                return Vec::new();
+            };
+            let ActiveLane {
                 epoch,
                 transport,
                 nonce,
@@ -421,10 +411,7 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
                 slots,
                 watermarks,
                 ..
-            } = state
-            else {
-                return Vec::new();
-            };
+            } = &mut **act;
             if slot.epoch != *epoch {
                 return Vec::new();
             }
@@ -439,8 +426,7 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
                 watermarks,
             ) {
                 Ok(entry) => {
-                    let wm = watermarks.entry(slot.slot_id).or_default();
-                    wm.last_generation = slot.generation;
+                    watermarks.entry(slot.slot_id).or_default().last_generation = slot.generation;
                     slots.insert(slot.slot_id, entry);
                     Vec::new()
                 }
@@ -449,11 +435,7 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
                     let warning = format!(
                         "office: rejected GPU slot registration ({reason}); falling back to RGBA8 bytes"
                     );
-                    *state = GpuLaneState::FallbackBytes {
-                        reason: reason.clone(),
-                        caps: None,
-                        failed_device: None,
-                    };
+                    *state = GpuLaneState::hard_fallback(reason.clone());
                     vec![
                         GpuLaneEffect::LogWarning(warning),
                         GpuLaneEffect::SendDisable { epoch: bad_epoch, reason },
@@ -463,18 +445,14 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
             }
         }
         GpuLaneEvent::RetireSlot { epoch, slot_id, generation } => {
-            if let GpuLaneState::Active { epoch: cur, transport, max_slots, slots, .. } = state
-                && *cur == epoch
+            if let GpuLaneState::Active(act) = state
+                && act.epoch == epoch
             {
-                let removed = if slots.get(&slot_id).is_some_and(|s| s.generation == generation) {
-                    slots.remove(&slot_id);
-                    true
-                } else {
-                    false
-                };
+                let removed = act.slots.get(&slot_id).is_some_and(|s| s.generation == generation)
+                    && act.slots.remove(&slot_id).is_some();
                 if removed
-                    || (*transport == GpuTransportKind::MacosIoSurfaceMach
-                        && slot_id < *max_slots
+                    || (act.transport == GpuTransportKind::MacosIoSurfaceMach
+                        && slot_id < act.max_slots
                         && generation > 0)
                 {
                     return vec![GpuLaneEffect::RetireSurfaceSlot { epoch, slot_id, generation }];
@@ -483,47 +461,43 @@ pub(crate) fn step(state: &mut GpuLaneState, event: GpuLaneEvent) -> Vec<GpuLane
             Vec::new()
         }
         #[cfg(target_os = "macos")]
-        GpuLaneEvent::NegotiationFailed { epoch, reason } => match &*state {
-            GpuLaneState::Negotiating { pending: Some(p), .. } if p.epoch == epoch => {
+        GpuLaneEvent::NegotiationFailed { epoch, reason } => {
+            if matches!(&*state, GpuLaneState::Negotiating(n) if n.pending.as_ref().is_some_and(|p| p.epoch == epoch)) {
                 let warning = format!(
                     "office: could not start macOS Mach IOSurface receiver ({reason}); using RGBA8 bytes"
                 );
-                *state = GpuLaneState::FallbackBytes {
-                    reason,
-                    caps: None,
-                    failed_device: None,
-                };
+                *state = GpuLaneState::hard_fallback(reason);
                 vec![GpuLaneEffect::LogWarning(warning), GpuLaneEffect::InvalidatePending]
+            } else {
+                Vec::new()
             }
-            _ => Vec::new(),
-        },
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        GpuLaneEvent::ImportFailed { epoch, reason } => match &*state {
-            GpuLaneState::Active { epoch: cur, luid, device, .. } if *cur == epoch => {
-                let failed = (*luid, *device);
-                let caps = take_caps(state);
+        GpuLaneEvent::ImportFailed { epoch, reason } => {
+            if let GpuLaneState::Active(act) = &*state
+                && act.epoch == epoch
+            {
+                let failed = (act.luid, act.device);
+                let caps = state.caps().cloned();
                 let warning = format!(
                     "office: GPU frame import failed ({reason}); falling back to RGBA8 bytes"
                 );
-                *state = GpuLaneState::FallbackBytes {
+                *state = GpuLaneState::FallbackBytes(Box::new(FallbackLane {
                     reason: reason.clone(),
                     caps,
                     failed_device: Some(failed),
-                };
+                }));
                 vec![
                     GpuLaneEffect::LogWarning(warning),
                     GpuLaneEffect::SendDisable { epoch, reason },
                     GpuLaneEffect::InvalidatePending,
                 ]
+            } else {
+                Vec::new()
             }
-            _ => Vec::new(),
-        },
+        }
         GpuLaneEvent::EngineStopped => {
-            *state = GpuLaneState::FallbackBytes {
-                reason: "office engine stopped".to_owned(),
-                caps: None,
-                failed_device: None,
-            };
+            *state = GpuLaneState::hard_fallback("office engine stopped");
             vec![GpuLaneEffect::InvalidatePending]
         }
     }
@@ -577,18 +551,26 @@ fn build_offer(
     (pending, offer)
 }
 
-fn take_caps(state: &GpuLaneState) -> Option<GpuLaneCapabilities> {
+fn failed_target_for_epoch(
+    state: &GpuLaneState,
+    epoch: u64,
+) -> Option<(AdapterLuid, Option<DeviceKey>)> {
     match state {
-        GpuLaneState::Negotiating { caps, .. } | GpuLaneState::Active { caps, .. } => Some(caps.clone()),
-        GpuLaneState::FallbackBytes { caps, .. } => caps.clone(),
+        GpuLaneState::Negotiating(n) => n
+            .pending
+            .as_ref()
+            .filter(|p| p.epoch == epoch)
+            .map(|p| (p.luid, p.device)),
+        GpuLaneState::Active(a) if a.epoch == epoch => Some((a.luid, a.device)),
+        _ => None,
     }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn active_or_pending_epoch(state: &GpuLaneState) -> Option<u64> {
     match state {
-        GpuLaneState::Active { epoch, .. } => Some(*epoch),
-        GpuLaneState::Negotiating { pending: Some(p), .. } => Some(p.epoch),
+        GpuLaneState::Active(a) => Some(a.epoch),
+        GpuLaneState::Negotiating(n) => n.pending.as_ref().map(|p| p.epoch),
         _ => None,
     }
 }
@@ -601,7 +583,11 @@ fn disable_active_or_pending(
     failed_device: Option<(AdapterLuid, Option<DeviceKey>)>,
 ) -> Vec<GpuLaneEffect> {
     let old_epoch = active_or_pending_epoch(state);
-    *state = GpuLaneState::FallbackBytes { reason: reason.clone(), caps, failed_device };
+    *state = GpuLaneState::FallbackBytes(Box::new(FallbackLane {
+        reason: reason.clone(),
+        caps,
+        failed_device,
+    }));
     let mut effects = Vec::new();
     if let Some(epoch) = old_epoch {
         effects.push(GpuLaneEffect::SendDisable { epoch, reason });
@@ -618,8 +604,8 @@ fn validate_slot_registration(
     nonce: &str,
     max_slots: u32,
     max_pool_bytes: u64,
-    slots: &HashMap<u32, RegisteredSlot>,
-    watermarks: &HashMap<u32, SlotWatermark>,
+    slots: &FxHashMap<u32, RegisteredSlot>,
+    watermarks: &FxHashMap<u32, SlotWatermark>,
 ) -> Result<RegisteredSlot, String> {
     if slot.slot_id >= max_slots {
         return Err(format!("slot_id {} exceeds max_slots {max_slots}", slot.slot_id));

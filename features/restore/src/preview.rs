@@ -19,6 +19,7 @@ use std::sync::Arc;
 use opencode_kit::model::{CompactionStatus, Message, Part, ToolStatus, Transcript, preview};
 use opencode_kit::servers::ServerKey;
 
+use crate::state::{PreviewDebounceEffect, PreviewDebounceEvent};
 use crate::{RestoreHost, RestoreRoute};
 
 /// A preview stays inside the boot record's first read (64 KiB pages).
@@ -27,6 +28,9 @@ const BYTES: usize = 48 * 1024;
 const PLACE_BYTES: usize = 12 * 1024;
 /// Maximum open session tabs stashed from the boot packet for synchronous Frame-0 tab switches.
 const MAX_BOOT_PREVIEWS: usize = 16;
+/// Post-launch window (seconds) after which unconsumed boot-packet previews are dropped so tabs
+/// opened later fall back to on-demand SQLite copies instead of pinning boot buffers indefinitely.
+pub const BOOT_PREVIEW_TTL_SECS: f64 = 30.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeptOlder {
@@ -131,7 +135,12 @@ pub(crate) fn stash_boot_preview(host: &mut dyn RestoreHost, server: &ServerKey,
 pub(crate) fn take_boot_preview(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) -> bool {
     let key = (server.clone(), id.to_owned());
     let stashed = if host.restore().boot_previews.contains_key(&key) {
-        host.restore_mut().boot_previews.remove(&key)
+        let bp = &mut host.restore_mut().boot_previews;
+        let removed = bp.remove(&key);
+        if bp.is_empty() && bp.capacity() > 0 {
+            bp.shrink_to_fit();
+        }
+        removed
     } else {
         None
     };
@@ -174,8 +183,32 @@ pub fn hydrate_boot_preview(host: &mut dyn RestoreHost, id: &str) -> bool {
 pub fn clear_boot_preview(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
     let key = (server.clone(), id.to_owned());
     if host.restore().boot_previews.contains_key(&key) {
-        host.restore_mut().boot_previews.remove(&key);
+        let bp = &mut host.restore_mut().boot_previews;
+        bp.remove(&key);
+        if bp.is_empty() && bp.capacity() > 0 {
+            bp.shrink_to_fit();
+        }
     }
+}
+
+/// Drops unconsumed boot previews whose owning server is live/online (`can_drop(server)`) and
+/// frees map capacity when empty, preserving offline tabs' sole Frame-0 previews.
+pub fn clear_stale_boot_previews(
+    host: &mut dyn RestoreHost,
+    can_drop: &dyn Fn(&ServerKey) -> bool,
+) -> bool {
+    let bp = &host.restore().boot_previews;
+    let has_any = bp.keys().any(|(srv, _)| can_drop(srv)) || (bp.is_empty() && bp.capacity() > 0);
+    if !has_any {
+        return false;
+    }
+    let bp = &mut host.restore_mut().boot_previews;
+    let before = bp.len();
+    bp.retain(|(srv, _), _| !can_drop(srv));
+    if bp.is_empty() && bp.capacity() > 0 {
+        bp.shrink_to_fit();
+    }
+    bp.len() != before
 }
 
 /// The turn the shown session's place stands in, when it's read up from its end.
@@ -325,6 +358,23 @@ fn flush_open_tab_previews(host: &mut dyn RestoreHost, skip_id: Option<&str>) {
     }
 }
 
+/// Cheap O(1) check whether a live settled session has an unpersisted copy waiting to encode.
+fn live_copy_due(host: &dyn RestoreHost, server: &ServerKey, id: &str) -> bool {
+    if *server != host.active_server() {
+        return false;
+    }
+    let Some(t) = host.transcript(id) else { return false };
+    if t.messages.is_empty() || host.has_pages_gap(id) || is_busy(host, id, &t.messages) {
+        return false;
+    }
+    let cold = host.is_cold_transcript(id) || (t.has_cold() && t.messages.len() < crate::copies::MESSAGES);
+    if cold {
+        return false;
+    }
+    let msg_stamp = stamp(&t.messages, host.transcript_version(id));
+    crate::copies::copy_due(host, server, id, msg_stamp, false)
+}
+
 /// Encodes and stores/queues a live settled session when leaving it on the exact tick it settled
 /// (before a worker populated `deferred`) or when flushing an unlanded worker on close/quit.
 fn flush_live_session_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str, sync: bool) {
@@ -388,18 +438,43 @@ fn active_superseding_deferred<'a>(
 /// buffered bytes directly on tab switch/close, cross-server switch, or `now`.
 pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
     crate::copies::flush_encoded(host, now);
+    let route_ver = host.restore_versions().map(|v| v.route);
+    let clock = host.clock();
+    let mut pd = host.restore().preview_debounce.get();
+    let effect = pd.step(PreviewDebounceEvent::Poll { route_ver, now: clock, force: now });
+    host.restore().preview_debounce.set(pd);
     let current_route = match host.route() {
         RestoreRoute::Session { server, id } => Some((server, id)),
         _ => None,
     };
+    let (defer_incoming, flush_departed_live) = match effect {
+        PreviewDebounceEffect::Run { flush_departed_live } => (false, flush_departed_live),
+        PreviewDebounceEffect::DeferIncoming { flush_departed_live } => (true, flush_departed_live),
+    };
     if let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref()) {
         // Flush any pre-encoded `v7` copy directly (survives tab-close eviction & server swap).
-        crate::copies::flush_deferred_session(host, &prev_server, &prev_id);
+        if host.restore().copies.has_deferred() {
+            crate::copies::flush_deferred_session(host, &prev_server, &prev_id);
+        }
         // Catch a turn that settled on the exact tick of switching away (if transcript is live).
-        flush_live_session_copy(host, &prev_server, &prev_id, now);
+        // During rapid tab switching (`!flush_departed_live`), record dirty departed sessions
+        // without cloning messages so they encode once the route settles or on urgent close/quit.
+        if flush_departed_live {
+            flush_live_session_copy(host, &prev_server, &prev_id, now);
+        } else if live_copy_due(host, &prev_server, &prev_id) {
+            host.restore().copies.note_dirty_departed(prev_server, prev_id);
+        }
     }
     let skip_id = if now { active_superseding_deferred(host, current_route.as_ref()) } else { None };
     crate::copies::flush_due_deferred(host, current_route.as_ref(), now, skip_id);
+    if defer_incoming {
+        return;
+    }
+    for (srv, id) in host.restore().copies.take_dirty_departed() {
+        if current_route.as_ref().is_none_or(|(cs, ci)| *cs != srv || *ci != id) {
+            flush_live_session_copy(host, &srv, &id, now);
+        }
+    }
     if now {
         let active = host.active_session_id().map(str::to_owned);
         if host.restore().copies.has_pending() {

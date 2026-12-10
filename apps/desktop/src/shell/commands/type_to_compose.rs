@@ -128,7 +128,7 @@ fn paste(s: &mut App, content: &ClipboardContent, draft: Option<String>, require
         return;
     }
     if attachments::paste_immediate(s, content) {
-        tx.instant();
+        tx.animated();
         tx.follow_edge();
         return;
     }
@@ -187,7 +187,7 @@ fn read_named_image(
         }
         if let Some(bytes) = data.filter(|b| attachments::valid_image_bytes(mime, b)) {
             if attachments::attach_pasted_image(s, mime, ext, bytes) {
-                tx.instant();
+                tx.animated();
                 tx.follow_edge();
             }
             return;
@@ -204,7 +204,6 @@ fn read_named_image(
 }
 
 fn edited(s: &mut App, tx: &mut Tx) {
-    tx.instant();
     s.composer.mark_edited();
     s.composer_on_change(tx);
 }
@@ -243,14 +242,19 @@ impl App {
             && !self.dock_shown()
     }
 
-    /// Whether the active route renders the composer instead of a server/session cover panel.
+    /// Whether the active route renders the composer instead of a server/session cover panel or
+    /// subagent status bar.
     fn composer_mounted(&self) -> bool {
+        if !self.has_composer() {
+            return false;
+        }
         match &*self.route {
             crate::Route::Draft(id) => self
                 .tab(id)
                 .is_none_or(|t| crate::view::server_unavailable::cover(&t.server).is_none()),
             crate::Route::Session { id, .. } => {
-                crate::session_state::view(self, id) == crate::session_state::View::Session
+                crate::launch::saved::page_tab::root_of(self, id) == id
+                    && crate::session_state::view(self, id) == crate::session_state::View::Session
             }
             crate::Route::Home | crate::Route::Automations => false,
         }

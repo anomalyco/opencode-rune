@@ -10,7 +10,7 @@ use rune_psychoscript::Data;
 
 use super::machine::{self, EMBEDS, EmbedPhase, PendingEmbedCdpKind};
 #[cfg(not(target_arch = "wasm32"))]
-use super::machine::EmbedEvent;
+use super::machine::{EmbedEvent, EngineSyncPayload};
 use super::cancel_pending_for_tab;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{dispatch_html_injection, run_effects};
@@ -19,16 +19,20 @@ use crate::App;
 /// Whether `tab_id` is a plugin-owned embed tab (strictly hidden from the `Browser` service).
 pub fn is_embed_tab(app: &App, tab_id: u64) -> bool {
     app.kernel.slots.get(&EMBEDS).is_embed_tab(tab_id)
+        || crate::surfaces::files::pdf::is_pdf_tab(app, tab_id)
 }
 
 /// Embed tab IDs currently mounted in a visible surface (panel, dialog, popover, slot, or open
 /// auxiliary window) plus embeds currently loading their initial document.
 pub fn active_mounted_tab_ids(app: &App) -> Vec<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut out = crate::surfaces::files::pdf::active_visible_tab_ids(app);
+    #[cfg(target_arch = "wasm32")]
+    let mut out = Vec::new();
     let embeds = app.kernel.slots.get(&EMBEDS);
     if embeds.entries.is_empty() {
-        return Vec::new();
+        return out;
     }
-    let mut out = Vec::new();
     let parent_visible = !app.window.hidden
         && { #[cfg(not(target_arch = "wasm32"))] { !app.workspace_panes.browser.visibility.window.is_hidden() } #[cfg(target_arch = "wasm32")] { true } };
     for entry in embeds.entries.values() {
@@ -68,6 +72,9 @@ pub fn active_mounted_tab_ids(app: &App) -> Vec<u64> {
 
 /// Handles an engine-initiated tab close for a plugin embed tab.
 pub fn on_engine_tab_closed(app: &mut App, tab_id: u64) -> bool {
+    if crate::surfaces::files::pdf::on_engine_tab_closed(app, tab_id) {
+        return true;
+    }
     let Some(embed_id) = app.kernel.slots.get_mut(&EMBEDS).tab_to_embed.remove(&tab_id) else {
         return false;
     };
@@ -150,6 +157,7 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
 
 /// Closes every embed owned by this window (called on window close/quit).
 pub fn close_all(app: &mut App) {
+    crate::surfaces::files::pdf::close_all(app);
     let tabs: Vec<u64> = app.kernel.slots.get(&EMBEDS).tab_to_embed.keys().copied().collect();
     for _tid in tabs {
         #[cfg(not(target_arch = "wasm32"))]
@@ -237,14 +245,14 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 if !entry.phase.matches_engine(&tab.url, &tab.title, tab.loading, tab.can_go_back, tab.can_go_forward, err) {
                     snapshots.push((
                         id.clone(),
-                        EmbedEvent::EngineSync {
+                        EmbedEvent::EngineSync(Box::new(EngineSyncPayload {
                             url: tab.url.clone(),
                             title: tab.title.clone(),
                             loading: tab.loading,
                             can_go_back: tab.can_go_back,
                             can_go_forward: tab.can_go_forward,
                             error: err.map(str::to_owned),
-                        },
+                        })),
                     ));
                 }
             }

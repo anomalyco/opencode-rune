@@ -41,7 +41,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use opencode_plugin_spec::Manifest;
 use rune::Tx;
 use rune_psychoscript::{Data, Script};
 
@@ -55,7 +54,7 @@ pub use contrib::{
 pub(crate) use feature::notify_updater_state_changed;
 pub use flyout::{Flyout, FlyoutEvent, Overlay};
 pub use machines::{Hot, HotEffect, Life, LifeEffect, LifeEvent, Trust, TrustEffect, TrustEvent};
-pub use plugin::Half;
+pub use plugin::{Half, Plugin};
 pub use runtime::boot::{boot_builtin, doze_owed, ensure_plugin_running, first_frame, setup};
 pub use runtime::lifecycle::{dispose_window, drive, fire_named, poll, reload, step_trust, toggle};
 pub use servers::{
@@ -78,6 +77,9 @@ use crate::App;
 
 thread_local! {
     static EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// Bumped whenever a plugin registers/removes a host signal or toggles a plugin editor's focus
+    /// through interior mutability, allowing `PLUGIN_WATCHED_STAMP` to fast-path in O(1).
+    static SIGNAL_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Notes that something every plugin surface may show changed outside a render.
@@ -87,6 +89,16 @@ pub fn bump() {
 
 pub fn epoch() -> u64 {
     EPOCH.get()
+}
+
+/// Notes that a plugin registered/removed a watched signal or mutated plugin-editor focus.
+pub fn bump_signal_epoch() {
+    SIGNAL_EPOCH.set(SIGNAL_EPOCH.get().wrapping_add(1));
+}
+
+/// Current signal/editor-focus registration epoch on the UI thread.
+pub fn signal_epoch() -> u64 {
+    SIGNAL_EPOCH.get()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,12 +127,12 @@ fn plugin_in_scope(c: &plugin::Contribs, scope: SurfaceScope) -> bool {
             !c.titlebar_items.is_empty()
                 || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SidebarHeader | SlotName::SidebarSection))
         }
-        // Keep `SessionHeader` here while `shell/view/session.rs` builds `header(...)` inside
-        // `timeline-fade`'s `region_with`.
+        // `session-header` is hoisted out of `timeline-fade` into a sibling overlay using
+        // `SurfaceScope::Header`, so `timeline-fade` only tracks message-footer and code-block slots.
         SurfaceScope::Session => {
             !c.code_blocks.is_empty()
                 || !c.code_block_actions.is_empty()
-                || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SessionHeader | SlotName::SessionMessageFooter))
+                || c.slots.iter().any(|s| s.spec.at == SlotName::SessionMessageFooter)
         }
         SurfaceScope::Header => c.slots.iter().any(|s| s.spec.at == SlotName::SessionHeader),
         SurfaceScope::Composer => !c.composer_pills.is_empty() || c.commands.iter().any(|cmd| cmd.spec.slash.is_some()),
@@ -135,7 +147,7 @@ fn surface_key_in_scope(key: &str, scope: SurfaceScope) -> bool {
         SurfaceScope::Titlebar => false,
         SurfaceScope::Sidebar => key.starts_with("slot:sidebar."),
         SurfaceScope::Session => {
-            key.starts_with("slot:session.header:") || key.starts_with("slot:session.message.footer:") || key.starts_with("code:")
+            key.starts_with("slot:session.message.footer:") || key.starts_with("code:")
         }
         SurfaceScope::Header => key.starts_with("slot:session.header:"),
         SurfaceScope::Composer => key.starts_with("pill:"),
@@ -253,56 +265,6 @@ pub fn composer_surfaces_version(app: &App) -> u64 {
 }
 
 
-/// One plugin in this window.
-pub struct Plugin {
-    pub manifest: Manifest,
-    pub origin: Origin,
-    pub tier: Tier,
-    pub life: Life,
-    pub trust: Trust,
-    pub hot: Hot,
-    pub half: Rc<Half>,
-    /// Optional precompiled module bundle prepared by batch cold boot (`boot::adopt`), consumed
-    /// once on start and cleared on reload so disk reloads always recompile fresh.
-    pub precompiled: Option<rune_psychoscript::Compiled>,
-}
-
-impl Plugin {
-    pub fn running(&self) -> bool {
-        self.life.running()
-    }
-
-    /// The window half's script, while it has one.
-    pub fn script(&self) -> Option<&Script> {
-        self.life.script()
-    }
-
-    /// Live VM heap usage in bytes split as `(window_half, app_half)`.
-    pub fn memory_bytes_split(&self) -> (usize, usize) {
-        let window = self.script().map_or(0, Script::memory);
-        let app: usize = runtime::app_half::each(|a| {
-            (&*a.half.id == self.manifest.id.as_str()).then(|| a.script.memory())
-        })
-        .into_iter()
-        .sum();
-        (window, app)
-    }
-
-    /// Live VM heap usage in bytes across this plugin's window half and app half (`0` when neither
-    /// half has a running script).
-    pub fn memory_bytes(&self) -> usize {
-        let (window, app) = self.memory_bytes_split();
-        window + app
-    }
-
-    /// The window half's script when `half.contribs` belongs to its current VM, preventing
-    /// cross-VM `JsFn` calls if a VM swap has not been adopted yet.
-    pub fn adopted_script(&self) -> Option<&Script> {
-        let script = self.script()?;
-        (self.half.adopted_vm.get() == script.vm_id()).then_some(script)
-    }
-}
-
 /// The plugin dialog on screen.
 pub struct OpenDialog {
     pub plugin: Rc<str>,
@@ -377,6 +339,9 @@ pub struct PluginHost {
     pub editors: editors::Editors,
     /// The window's waker, for process output and finished work.
     pub waker: Option<rune::Waker>,
+    /// Incremented on every invocation of the wrapped plugin `waker` so `PluginPollState` wakes
+    /// from quiescence in O(1) on background completions, processes, sockets, watchers, and media.
+    pub(crate) wake_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The appearance the last surface rendered in.
     pub dark: Cell<bool>,
     /// The pointer's heading over a popover's flyout rows, and where their open list is.
@@ -431,6 +396,9 @@ pub struct PluginHost {
     pub project_attempt: rune::machine::Attempt,
     /// The poll clock of the last poll.
     clock: Cell<f64>,
+    /// `(clock, Instant)` anchor matching `rune_psychoscript::task::Sched::now()` so timer
+    /// deadlines armed during quiescent spans use real elapsed seconds.
+    pub(crate) clock_anchor: Cell<Option<(f64, rune::time::Instant)>>,
     /// The epoch the registries read off the app's state were last mirrored at.
     synced: Cell<u64>,
     /// Last `services::store::generation()` observed at the end of `lifecycle::poll`.
@@ -441,6 +409,18 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
+    /// Installs `waker` wrapped with an atomic counter bump on `self.wake_seq` and returns the
+    /// wrapped waker for media/watcher subsystems sharing the same window.
+    pub(crate) fn set_waker(&mut self, waker: rune::Waker) -> rune::Waker {
+        let seq = std::sync::Arc::clone(&self.wake_seq);
+        let wrapped: rune::Waker = std::sync::Arc::new(move || {
+            seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+            waker();
+        });
+        self.waker = Some(wrapped.clone());
+        wrapped
+    }
+
     /// Whether a plugin dialog is open.
     pub fn dialog_open(&self) -> bool {
         self.dialog.is_some()
@@ -498,12 +478,9 @@ impl PluginHost {
 
     /// Drops `plugin`'s model badges and Go usage unless they were written by `keep_vm`.
     pub fn clear_model_badges(&mut self, plugin: &str, keep_vm: Option<u64>) {
-        if self.model_badges.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) {
-            self.model_badges.remove(plugin);
-        }
-        if self.go_usage.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) {
-            self.go_usage.remove(plugin);
-        }
+        if self.model_badges.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) { self.model_badges.remove(plugin); }
+        if self.go_usage.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) { self.go_usage.remove(plugin); }
+        if !self.model_badges.contains_key(plugin) && !self.go_usage.contains_key(plugin) { self.dormant.clear_badge_scope(plugin); }
     }
 
     pub fn half(&self, id: &str) -> Option<&Rc<Half>> {
@@ -589,6 +566,7 @@ fn notify_picker_inner(app: &mut App, kind: crate::pickers::Kind, only_new: bool
     } else {
         HashSet::new()
     };
+    dormant::prune_mismatched_badges(app);
     runtime::boot::doze_owed(app);
     runtime::boot::adopt_later_signal(app, SIGNAL);
     dormant::wake_signal(app, SIGNAL);
@@ -628,6 +606,10 @@ pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
     if dormant_hit {
         dormant::buffer_event(app, &srv, ty, data);
     }
+    if ty == "session.execution.succeeded" {
+        dormant::prune_mismatched_badges(app);
+    }
+    dormant::on_server_event(app, &srv, ty, data);
     if !has_prefix_listener {
         return;
     }
@@ -644,6 +626,7 @@ pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
     });
     if wanted {
         app.plugins.events.borrow_mut().push((srv, ty.to_owned(), data.clone()));
+        runtime::poll_state::mark_dirty(app);
     }
 }
 

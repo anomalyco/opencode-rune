@@ -9,9 +9,10 @@ use opencode_kit::servers::ServerKey;
 use rune::{Drag, Phase, PointerButton, Tx};
 
 use super::model::{self, Doc, Drop, Item, Section};
-use super::{FIELD, LIVE, SCROLL_KEY, arrange_tabs, drag, items_window_box, listed_uids, naming, select, shown, state, state_mut, update, visible_uids};
+use super::{FIELD, LIVE, SCROLL_KEY, arrange_tabs, drag, items_window_box, listed_uids, naming, select, shown, state, state_mut, sync_seen, update, visible_uids};
 use crate::App;
-use crate::tabs::Tab;
+use crate::tabs::undo_history::UndoSnapshot;
+use crate::tabs::{ClosedGroup, Tab};
 
 pub fn clear_selection(s: &mut App) {
     if !state(s).selection.is_empty() {
@@ -29,18 +30,29 @@ pub(crate) fn shown_items(s: &App) -> Vec<Item> {
     model::items(&state(s).doc, &order)
 }
 
+fn canonical_items(s: &App) -> Vec<Item> {
+    model::items(&state(s).doc, &super::unpinned_uids(s))
+}
+
 pub fn naming_step(s: &mut App, event: naming::Event<'_>, tx: &mut Tx) {
     match state_mut(s).naming.step(event) {
         naming::Effect::None => {}
         naming::Effect::Focus => tx.focus(FIELD, false),
-        naming::Effect::Save { section, name } => {
+        naming::Effect::Save { section, name, created } => {
             tx.animated();
-            update(s, |d| {
-                let name = d.unique_name(name.trim(), &section);
-                if let Some(sec) = d.get_mut(&section) {
-                    sec.name = name;
-                }
-            });
+            let next = state(s).doc.unique_name(name.trim(), &section);
+            let changed = state(s).doc.get(&section).is_some_and(|sec| sec.name != next);
+            if changed && !created {
+                let before = capture_snapshot(s, false, None);
+                state_mut(s).history.push(before);
+            }
+            if changed {
+                update(s, |d| {
+                    if let Some(sec) = d.get_mut(&section) {
+                        sec.name = next;
+                    }
+                });
+            }
         }
     }
 }
@@ -51,6 +63,16 @@ fn shared_name(s: &App, uids: &[String]) -> Option<String> {
     naming::suggest(&titles.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+fn capture_snapshot(s: &App, created: bool, toast: Option<u64>) -> UndoSnapshot<Doc> {
+    UndoSnapshot {
+        doc: state(s).doc.clone(),
+        order: s.tabs.iter().map(Tab::uid).collect(),
+        at: *s.clock,
+        created,
+        toast,
+    }
+}
+
 /// A new section of `uids` in place where the first of them stands, its name field open on the
 /// name their titles share, or empty (an empty ⏎ keeps "New section").
 pub fn create(s: &mut App, uids: &[String], tx: &mut Tx) {
@@ -58,6 +80,8 @@ pub fn create(s: &mut App, uids: &[String], tx: &mut Tx) {
     if uids.is_empty() {
         return;
     }
+    let before = capture_snapshot(s, true, None);
+    state_mut(s).history.push(before);
     let guess = shared_name(s, &uids);
     let id = crate::windows::store::new_id();
     let name = state(s).doc.unique_name(guess.as_deref().unwrap_or(t!("rune.sections.new")), &id);
@@ -77,30 +101,50 @@ pub fn start_rename(s: &mut App, id: &str, tx: &mut Tx) {
 /// `uids` to the end of section `id`.
 pub fn move_to(s: &mut App, uids: &[String], id: &str) {
     let uids = in_list_order(s, uids);
-    rearrange(s, |items| model::land(items, &uids, &Drop::Into { id: id.to_owned(), prepend: false }));
+    rearrange_undoable(s, false, |items| model::land(items, &uids, &Drop::Into { id: id.to_owned(), prepend: false }));
     clear_selection(s);
 }
 
 /// `uids` out of their sections, each just below the one it left.
 pub fn ungroup(s: &mut App, uids: &[String]) {
-    rearrange(s, |items| model::ungroup(items, uids));
+    rearrange_undoable(s, false, |items| model::ungroup(items, uids));
     clear_selection(s);
 }
 
-/// The list's top level changed by `f`, then saved: the sections, and the tabs in its order
-/// (keeping any pinned tabs ahead of `shown` in their relative order).
-fn rearrange(s: &mut App, f: impl FnOnce(&mut Vec<Item>)) {
-    let mut items = shown_items(s);
-    f(&mut items);
-    let (doc, shown_order) = model::split(items);
+fn full_tab_order(s: &App, unpinned_order: Vec<String>) -> Vec<String> {
     let mut full: Vec<String> = s.tabs.iter().filter(|t| crate::tabs::pins::holds(s, t)).map(Tab::uid).collect();
-    full.extend(shown_order);
+    full.extend(unpinned_order);
+    full
+}
+
+/// The list's top level changed by `f` over all open unpinned tabs (preserving `coming` and
+/// hidden-server tabs), then saved: the sections, and the tabs in canonical order (keeping pinned
+/// tabs ahead in their relative order).
+fn rearrange(s: &mut App, f: impl FnOnce(&mut Vec<Item>)) {
+    let mut items = canonical_items(s);
+    f(&mut items);
+    let (doc, unpinned_order) = model::split(items);
+    let full = full_tab_order(s, unpinned_order);
     update(s, |d| *d = doc);
     arrange_tabs(s, &full, true);
 }
 
+fn rearrange_undoable(s: &mut App, created: bool, f: impl FnOnce(&mut Vec<Item>)) {
+    let before = capture_snapshot(s, created, None);
+    rearrange(s, f);
+    let order_same =
+        s.tabs.len() == before.order.len() && s.tabs.iter().zip(&before.order).all(|(t, u)| t.uid_eq(u));
+    if state(s).doc != before.doc || !order_same {
+        state_mut(s).history.push(before);
+    }
+}
+
 pub fn toggle(s: &mut App, id: &str, tx: &mut Tx) {
+    if state(s).doc.get(id).is_none() {
+        return;
+    }
     tx.animated();
+    state_mut(s).history.clear_redo();
     update(s, |d| {
         if let Some(sec) = d.get_mut(id) {
             sec.collapsed = !sec.collapsed;
@@ -112,16 +156,18 @@ pub fn toggle(s: &mut App, id: &str, tx: &mut Tx) {
 }
 
 /// Section `id` goes, its tabs left where they are, none closed: only its header fades. The
-/// toast's Undo puts it back.
+/// toast's Undo (or ⌘Z) puts it back.
 pub fn remove_section(s: &mut App, id: &str, tx: &mut Tx) {
     let before = state(s).doc.clone();
     if before.get(id).is_none() {
         return;
     }
+    let mut snap = capture_snapshot(s, false, None);
     tx.animated();
     naming_step(s, naming::Event::Gone(id), tx);
     rearrange(s, |items| model::dissolve(items, id));
-    crate::undo::offer(s, t!("rune.sections.removed"), crate::undo::Undoable::Sections(Box::new(before)));
+    snap.toast = crate::undo::offer_tracked(s, t!("rune.sections.removed"), crate::undo::Undoable::Sections(Box::new(before)));
+    state_mut(s).history.push(snap);
 }
 
 /// A press on section `id`'s header (its click): it folds, unless it ended a drag.
@@ -131,14 +177,59 @@ pub fn header_press(s: &mut App, id: &str, tx: &mut Tx) {
     }
 }
 
+fn move_or_up_event(s: &App, d: &Drag, now: f64, reduced_motion: bool, section: bool, tx: &mut Tx) -> drag::Event {
+    match d.phase {
+        Phase::Move => {
+            let active = if section {
+                matches!(state(s).drag, drag::DragState::DraggingSection { .. })
+            } else {
+                matches!(state(s).drag, drag::DragState::Dragging { .. })
+            };
+            if active { auto_scroll(s, d, tx); }
+            let (dy, scroll_y, viewport) = (d.dy, scroll_offset(s), viewport_bounds(s));
+            if section {
+                drag::Event::MoveSection { dy, scroll_y, viewport, reduced_motion }
+            } else {
+                drag::Event::Move { dy, scroll_y, viewport, reduced_motion }
+            }
+        }
+        Phase::Up if d.cancelled() => {
+            reset_auto_scroll(s);
+            drag::Event::Cancel { now, reduced_motion }
+        }
+        Phase::Up | Phase::Down => {
+            reset_auto_scroll(s);
+            drag::Event::Up { on_self: on_element(s, d), now, reduced_motion }
+        }
+    }
+}
+
+fn apply_drag_step(s: &mut App, event: drag::Event, was_active: bool, d: &Drag, tx: &mut Tx) {
+    match drag::step(&mut state_mut(s).drag, event) {
+        drag::Effect::None | drag::Effect::Click => {}
+        drag::Effect::Redraw => {
+            if !was_active && state(s).drag.is_active() { auto_scroll(s, d, tx); }
+            tx.animated();
+        }
+        drag::Effect::Commit { uids, drop } => {
+            tx.animated();
+            land(s, &uids, &drop);
+        }
+        drag::Effect::Reorder { id, to } => {
+            tx.animated();
+            reorder_section(s, &id, to);
+        }
+    }
+}
+
+fn wake_if_landing(s: &App, tx: &mut Tx) {
+    if let Some(until) = state(s).drag.land_due() { tx.wake_at(until); }
+}
+
 /// A drag on section `id`'s header: past 4 points it carries the section to another place.
 pub fn header_drag(s: &mut App, id: &str, d: &mut Drag, tx: &mut Tx) {
-    if tx.button() != PointerButton::Primary {
-        return;
-    }
-    let now = tx.clock();
-    let reduced_motion = *s.appearance_state.reduced_motion;
-    let was_active = state(s).drag.is_active();
+    if tx.button() != PointerButton::Primary { return; }
+    let (now, reduced_motion, was_active) = (tx.clock(), *s.appearance_state.reduced_motion, state(s).drag.is_active());
     let style = crate::view::sidebar::sections::look::section_style(s);
     let event = match d.phase {
         Phase::Down if !style.pill_header() && in_end_slot(d) => drag::Event::Ignore,
@@ -152,42 +243,10 @@ pub fn header_drag(s: &mut App, id: &str, d: &mut Drag, tx: &mut Tx) {
                 touch: session_view::style::touch_controls(),
             }
         }
-        Phase::Move => {
-            if matches!(state(s).drag, drag::DragState::DraggingSection { .. }) {
-                auto_scroll(s, d, tx);
-            }
-            drag::Event::MoveSection {
-                dy: d.dy,
-                scroll_y: scroll_offset(s),
-                viewport: viewport_bounds(s),
-                reduced_motion,
-            }
-        }
-        Phase::Up if d.cancelled() => {
-            reset_auto_scroll(s);
-            drag::Event::Cancel { now, reduced_motion }
-        }
-        Phase::Up => {
-            reset_auto_scroll(s);
-            drag::Event::Up { on_self: on_element(s, d), now, reduced_motion }
-        }
+        Phase::Move | Phase::Up => move_or_up_event(s, d, now, reduced_motion, true, tx),
     };
-    match drag::step(&mut state_mut(s).drag, event) {
-        drag::Effect::None | drag::Effect::Click | drag::Effect::Commit { .. } => {}
-        drag::Effect::Redraw => {
-            if !was_active && state(s).drag.is_active() {
-                auto_scroll(s, d, tx);
-            }
-            tx.animated();
-        }
-        drag::Effect::Reorder { id, to } => {
-            tx.animated();
-            reorder_section(s, &id, to);
-        }
-    }
-    if let Some(until) = state(s).drag.land_due() {
-        tx.wake_at(until);
-    }
+    apply_drag_step(s, event, was_active, d, tx);
+    wake_if_landing(s, tx);
 }
 
 /// Whether a header's press is on its end slot (Remove, under the pointer).
@@ -270,24 +329,210 @@ fn auto_scroll(s: &App, d: &Drag, tx: &mut Tx) {
     }
 }
 
-/// Section `id` moved to index `to` among the list's top-level entries (`0..items.len()`).
-pub fn reorder_section(s: &mut App, id: &str, to: usize) {
-    rearrange(s, |items| model::place_section(items, id, to));
+fn same_entry(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Tab(u1), Item::Tab(u2)) => u1 == u2,
+        (Item::Section(s1), Item::Section(s2)) => s1.id == s2.id,
+        _ => false,
+    }
 }
 
-/// Undo on a removed section's toast: the sections as they were, less tabs closed since.
-pub fn put_back(s: &mut App, mut doc: Doc) {
-    let open: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
+/// Section `id` moved to index `to` among the shown list's top-level entries (`0..shown.len()`),
+/// anchored against its shown neighbours so hidden-server or `coming` tabs are never displaced.
+pub fn reorder_section(s: &mut App, id: &str, to: usize) {
+    let mut shown = shown_items(s);
+    if shown.iter().any(|it| it.is_section(id)) {
+        model::place_section(&mut shown, id, to);
+        let Some(pos) = shown.iter().position(|it| it.is_section(id)) else { return };
+        let after_neighbor = shown.get(pos + 1).cloned();
+        let before_neighbor = pos.checked_sub(1).and_then(|p| shown.get(p)).cloned();
+        rearrange_undoable(s, false, |items| {
+            let Some(from) = items.iter().position(|it| it.is_section(id)) else { return };
+            let sec = items.remove(from);
+            let target = after_neighbor
+                .as_ref()
+                .and_then(|n| items.iter().position(|it| same_entry(it, n)))
+                .or_else(|| {
+                    before_neighbor
+                        .as_ref()
+                        .and_then(|n| items.iter().position(|it| same_entry(it, n)).map(|i| i + 1))
+                })
+                .unwrap_or_else(|| to.min(items.len()));
+            items.insert(target.min(items.len()), sec);
+        });
+    } else {
+        rearrange_undoable(s, false, |items| model::place_section(items, id, to));
+    }
+}
+
+/// Undo on a removed section's toast: the sections as they were, less tabs closed or pinned since.
+pub fn put_back(s: &mut App, mut doc: Doc, toast: u64) {
+    state_mut(s).history.forget_toast(toast);
+    state_mut(s).history.clear_redo();
+    let open = super::unpinned_uids(s);
     doc.retain_open(&open);
     update(s, |d| *d = doc);
     rearrange(s, |_| {});
+    sync_seen(s);
+}
+
+fn resolve_undo_target(s: &App, snap: &UndoSnapshot<Doc>) -> Option<(Doc, Vec<String>)> {
+    let mut unpinned = super::unpinned_uids(s);
+    let mut doc = snap.doc.clone();
+    doc.retain_open(&unpinned);
+    let rank: std::collections::HashMap<&str, usize> =
+        snap.order.iter().enumerate().map(|(i, u)| (u.as_str(), i)).collect();
+    unpinned.sort_by_key(|u| rank.get(u.as_str()).copied().unwrap_or(usize::MAX));
+    let (canonical_doc, unpinned_order) = model::split(model::items(&doc, &unpinned));
+    let full = full_tab_order(s, unpinned_order);
+    let order_same =
+        s.tabs.len() == full.len() && s.tabs.iter().zip(&full).all(|(t, u)| t.uid_eq(u));
+    if canonical_doc == model::split(canonical_items(s)).0 && order_same {
+        None
+    } else {
+        Some((canonical_doc, full))
+    }
+}
+
+/// Clock timestamp of the newest non-noop undoable (or redoable) section edit while active.
+pub fn undo_at(s: &App, redo: bool) -> Option<f64> {
+    if !super::active_surface(s) {
+        return None;
+    }
+    state(s)
+        .history
+        .stack(redo)
+        .iter()
+        .rev()
+        .find(|snap| resolve_undo_target(s, snap).is_some())
+        .map(|snap| snap.at)
+}
+
+/// Runs ⌘Z (`redo = false`) or ⇧⌘Z (`redo = true`) on the sidebar section undo stack.
+pub fn run_undo(s: &mut App, redo: bool, tx: &mut Tx) -> bool {
+    if !super::active_surface(s) {
+        return false;
+    }
+    let current = capture_snapshot(s, false, None);
+    while let Some(snap) = state_mut(s).history.pop(redo) {
+        let Some((target_doc, target_order)) = resolve_undo_target(s, &snap) else {
+            if let Some(toast) = snap.toast {
+                crate::undo::dismiss_offer(s, toast);
+            }
+            continue;
+        };
+        state_mut(s).history.record_opposite(redo, UndoSnapshot { created: snap.created, ..current });
+        if state(s).naming.editing().is_some() {
+            state_mut(s).naming = naming::Naming::Idle;
+            tx.blur();
+        }
+        clear_selection(s);
+        if let Some(toast) = snap.toast {
+            crate::undo::dismiss_offer(s, toast);
+        }
+        update(s, |d| *d = target_doc);
+        arrange_tabs(s, &target_order, true);
+        sync_seen(s);
+        if *s.appearance_state.reduced_motion {
+            tx.instant();
+        } else {
+            tx.animated();
+        }
+        let title = if snap.created && !redo {
+            t!("rune.undo.sectionUndone")
+        } else {
+            t!("rune.undo.sectionRestored")
+        };
+        crate::status_toast::say(s, title, "");
+        return true;
+    }
+    false
+}
+
+/// Captures tab `uid`'s section membership immediately before closing it while sections are active.
+pub fn closed_membership(s: &App, uid: &str) -> Option<ClosedGroup> {
+    if !super::active_surface(s) || s.tab(uid).is_some_and(|t| crate::tabs::pins::holds(s, t)) {
+        return None;
+    }
+    let sec = state(s).doc.section_of(uid)?;
+    let member_index = sec.members.iter().position(|m| m == uid)?;
+    Some(ClosedGroup::Section {
+        id: sec.id.clone(),
+        name: sec.name.clone(),
+        member_index,
+        collapsed: sec.collapsed,
+    })
+}
+
+/// Pulls closed `tab` out of its section immediately when `sidebar_sections` is enabled; does zero
+/// allocations and never dirties `SECTIONS` when the experiment is off.
+pub fn on_tab_closed(s: &mut App, tab: &Tab) {
+    if !s.settings.sidebar_sections() {
+        return;
+    }
+    let uid = tab.uid();
+    if s.kernel.slots.untracked(&super::SECTIONS).doc.section_of(&uid).is_some() {
+        let gone = [uid];
+        update(s, |d| d.pull(&gone));
+    }
+    sync_seen(s);
+}
+
+/// Computes where a reopened section member should be inserted in `s.tabs` so an existing section
+/// stays at its current position instead of jumping back to a stale `fallback_index`.
+pub fn reopen_tab_index(s: &App, section_id: &str, member_index: usize, fallback_index: usize) -> usize {
+    if !super::active_surface(s) {
+        return fallback_index.min(s.tabs.len());
+    }
+    let Some(sec) = state(s).doc.get(section_id) else {
+        return fallback_index.min(s.tabs.len());
+    };
+    let open_indices: Vec<usize> = sec.members.iter().filter_map(|m| s.tab_at(m)).collect();
+    if open_indices.is_empty() {
+        return fallback_index.min(s.tabs.len());
+    }
+    if member_index == 0 {
+        open_indices[0]
+    } else if let Some(&prev) = open_indices.get(member_index - 1) {
+        (prev + 1).min(s.tabs.len())
+    } else {
+        (open_indices.last().copied().unwrap_or(0) + 1).min(s.tabs.len())
+    }
+}
+
+/// Restores reopened tab `uid` back into its original sidebar section (or recreates a 1-tab
+/// section that dissolved when its last tab closed), persisting both `sidebar.sections` and tabs.
+pub fn restore_closed(s: &mut App, uid: &str, id: &str, name: &str, member_index: usize, collapsed: bool, activate: bool) {
+    if !super::active_surface(s) {
+        return;
+    }
+    state_mut(s).history.clear_redo();
+    let uid_owned = uid.to_owned();
+    update(s, |d| {
+        d.pull(std::slice::from_ref(&uid_owned));
+        if let Some(sec) = d.get_mut(id) {
+            let at = member_index.min(sec.members.len());
+            sec.members.insert(at, uid_owned.clone());
+            if activate {
+                sec.collapsed = false;
+            }
+        } else {
+            let unique = d.unique_name(name, id);
+            d.sections.push(Section {
+                id: id.to_owned(),
+                name: unique,
+                collapsed: if activate { false } else { collapsed },
+                members: vec![uid_owned.clone()],
+            });
+        }
+    });
+    rearrange(s, |_| {});
+    sync_seen(s);
 }
 
 pub fn close_tabs(s: &mut App, uids: &[String], tx: &mut Tx) {
     clear_selection(s);
-    for uid in uids {
-        s.close_tab(uid, tx);
-    }
+    s.close_tabs_bulk(uids, tx);
 }
 
 /// The sessions behind `uids` (drafts have none): server and id.
@@ -415,9 +660,7 @@ pub fn tab_drag(s: &mut App, uid: &str, index: usize, d: &mut Drag, tx: &mut Tx)
             } else {
                 drag::DragState::Idle
             };
-            if let Some(until) = state(s).drag.land_due() {
-                tx.wake_at(until);
-            }
+            wake_if_landing(s, tx);
         } else if crate::tabs::groups::torn_out(s) && drag::step(&mut state_mut(s).drag, drag::Event::Park) == drag::Effect::Redraw {
             reset_auto_scroll(s);
             tx.animated();
@@ -426,7 +669,7 @@ pub fn tab_drag(s: &mut App, uid: &str, index: usize, d: &mut Drag, tx: &mut Tx)
     }
     let pending_horizontal_tap = d.phase == Phase::Up
         && !d.cancelled()
-        && matches!(&state(s).drag, drag::DragState::Pending { lead, .. } if lead == uid)
+        && matches!(&state(s).drag, drag::DragState::Pending { spec, .. } if spec.lead == uid)
         && on_element(s, d)
         && d.dx.abs() > 4.0;
     let was_active = state(s).drag.is_active();
@@ -439,62 +682,25 @@ pub fn tab_drag(s: &mut App, uid: &str, index: usize, d: &mut Drag, tx: &mut Tx)
             let end = crate::view::sidebar::sections::look::section_style(s);
             let grab_y = model::measure(&items, end).tab(uid).map_or(d.start_y, |r| r.pill[0] + d.start_y);
             drag::Event::Down {
-                lead: uid.to_owned(),
-                uids,
-                items,
-                end,
-                grab_y,
-                start_scroll: scroll_offset(s),
+                spec: drag::TabDragSpec { lead: uid.to_owned(), uids, items, end, grab_y, start_scroll: scroll_offset(s) },
                 touch: session_view::style::touch_controls(),
             }
         }
-        Phase::Move => {
-            if matches!(state(s).drag, drag::DragState::Dragging { .. }) {
-                auto_scroll(s, d, tx);
-            }
-            drag::Event::Move {
-                dy: d.dy,
-                scroll_y: scroll_offset(s),
-                viewport: viewport_bounds(s),
-                reduced_motion,
-            }
-        }
-        Phase::Up if d.cancelled() => {
-            reset_auto_scroll(s);
-            drag::Event::Cancel { now, reduced_motion }
-        }
-        Phase::Up => {
-            reset_auto_scroll(s);
-            drag::Event::Up { on_self: on_element(s, d), now, reduced_motion }
-        }
+        Phase::Move | Phase::Up => move_or_up_event(s, d, now, reduced_motion, false, tx),
     };
-    match drag::step(&mut state_mut(s).drag, event) {
-        drag::Effect::None | drag::Effect::Click | drag::Effect::Reorder { .. } => {}
-        drag::Effect::Redraw => {
-            if !was_active && state(s).drag.is_active() {
-                auto_scroll(s, d, tx);
-            }
-            tx.animated();
-        }
-        drag::Effect::Commit { uids, drop } => {
-            tx.animated();
-            land(s, &uids, &drop);
-        }
-    }
+    apply_drag_step(s, event, was_active, d, tx);
     if pending_horizontal_tap {
         tx.instant();
         clear_selection(s);
         open_tab(s, uid, tx);
         state_mut(s).drag = drag::DragState::Dropped { source: uid.to_owned(), settling: None, until: now };
     }
-    if let Some(until) = state(s).drag.land_due() {
-        tx.wake_at(until);
-    }
+    wake_if_landing(s, tx);
 }
 
 /// `uids` land at `drop`: in a section, or anywhere in the list out of one.
 pub fn land(s: &mut App, uids: &[String], drop: &Drop) {
-    rearrange(s, |items| model::land(items, uids, drop));
+    rearrange_undoable(s, false, |items| model::land(items, uids, drop));
     if let Some(shown) = visible_uids(s) {
         state_mut(s).selection.step(select::Event::Retain(&shown));
     }

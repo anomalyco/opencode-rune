@@ -2,13 +2,12 @@
 //! separators and ASCII case, then `path::same` checks candidates: Unix case sensitivity,
 //! Windows/UNC spelling, whitespace and root/trailing-separator rules stay unchanged.
 
-use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 
 #[derive(Default)]
 pub struct Directories {
     paths: Vec<String>,
-    buckets: HashMap<u64, Vec<usize>>,
+    buckets: rune_core::HashMap<u64, Vec<usize>>,
 }
 
 fn trimmed(path: &str) -> &str { super::trim(path.trim()) }
@@ -23,7 +22,7 @@ fn bucket(path: &str) -> u64 {
 
 impl From<Vec<String>> for Directories {
     fn from(paths: Vec<String>) -> Self {
-        let mut list = Self { paths, buckets: HashMap::new() };
+        let mut list = Self { paths, buckets: rune_core::HashMap::default() };
         for (i, path) in list.paths.iter().enumerate() {
             list.buckets.entry(bucket(trimmed(path))).or_default().push(i);
         }
@@ -49,5 +48,24 @@ impl Directories {
     pub fn push(&mut self, path: String) {
         self.buckets.entry(bucket(trimmed(&path))).or_default().push(self.paths.len());
         self.paths.push(path);
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .paths
+            .capacity()
+            .saturating_mul(size_of::<String>())
+            .saturating_add(
+                self.buckets
+                    .capacity()
+                    .saturating_mul(size_of::<u64>() + size_of::<Vec<usize>>() + 1),
+            );
+        for p in &self.paths {
+            total = total.saturating_add(p.capacity());
+        }
+        for indices in self.buckets.values() {
+            total = total.saturating_add(indices.capacity().saturating_mul(size_of::<usize>()));
+        }
+        total
     }
 }

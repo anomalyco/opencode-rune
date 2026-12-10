@@ -23,7 +23,7 @@ impl AgentRowsHost for App {
     }
 
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        App::session(self, id)
+        App::session_untracked(self, id)
     }
 
     fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -32,6 +32,10 @@ impl AgentRowsHost for App {
 
     fn running_sessions(&self) -> &HashSet<String> {
         &self.running
+    }
+
+    fn session_view_visible(&self) -> bool {
+        !self.settings_open()
     }
 }
 

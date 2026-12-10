@@ -3,7 +3,7 @@
 //! its health (`/api/info`, as Desktop's health check reads it). They join the app's registry of
 //! servers beside the plugins' sources (`plugin_host::servers::all`), keyed by address as Desktop
 //! keys them, one list every window shares: a server is added to the app, not switched to by a
-//! window. Add server and Edit server are [`dialog`], over [`machine`].
+//! window. Add server and Edit server are [`dialog`], over [`machine`]; Remove… asks in [`remove`].
 
 pub mod dialog;
 mod half;
@@ -12,6 +12,7 @@ pub mod indicator;
 pub mod machine;
 pub mod pairing;
 pub mod registry;
+pub mod remove;
 pub mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sidecar;
@@ -26,6 +27,136 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::jobs::Apply;
+
+/// Whether launch targeted an explicit server (`--server` or `OPENCODE_SERVER_URL`).
+pub fn has_explicit_server() -> bool {
+    if crate::arg("--server").is_some() {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var_os("OPENCODE_SERVER_URL")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const NO_LOCAL_SERVER_MARKER: &str = "no-local-server";
+
+static LOCAL_SERVER_DISABLED_SETTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOCAL_SERVER_VERSION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
+static LOCAL_SERVER_BOOT_INIT: std::sync::Once = std::sync::Once::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_truthy_env(val: &str) -> bool {
+    let v = val.trim();
+    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn boot_marker_path() -> Option<std::path::PathBuf> {
+    crate::dirs::data().map(|d| d.join(NO_LOCAL_SERVER_MARKER))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn init_boot_marker() {
+    LOCAL_SERVER_BOOT_INIT.call_once(|| {
+        if boot_marker_path().is_some_and(|p| p.is_file()) {
+            LOCAL_SERVER_DISABLED_SETTING.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+/// Whether this run uses the controllable local "This computer" server slot (native desktop
+/// without an explicit `--server` / `OPENCODE_SERVER_URL`, `--fixture`, or `--demo`).
+pub fn has_local_server_slot() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        !(has_explicit_server() || crate::arg("--fixture").is_some() || crate::demo::requested())
+    }
+}
+
+/// Whether `--no-local-server` or `OPENCODE_NO_LOCAL_SERVER` forces remote-only mode for this
+/// session without mutating saved settings.
+pub fn no_local_server_override() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::flag("--no-local-server")
+            || std::env::var_os("OPENCODE_NO_LOCAL_SERVER")
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|v| is_truthy_env(&v))
+    }
+}
+
+/// Whether the local "This computer" server is forced disabled for this session via CLI or env.
+pub fn local_server_forced_disabled() -> bool {
+    has_local_server_slot() && no_local_server_override()
+}
+
+/// Whether the local "This computer" server is currently disabled (by CLI/env override, persisted
+/// `Settings::disable_local_server`, or the synchronized boot marker before SQLite loads).
+pub fn local_server_disabled() -> bool {
+    if !has_local_server_slot() {
+        return false;
+    }
+    if no_local_server_override() {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    init_boot_marker();
+    LOCAL_SERVER_DISABLED_SETTING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Monotonic counter bumped whenever the local-server disabled setting changes.
+pub fn local_server_version() -> u64 {
+    LOCAL_SERVER_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Synchronizes the process-wide cache and on-disk boot marker with `Settings::disable_local_server`.
+/// Returns `true` when the cached setting changed.
+pub fn sync_local_server_disabled(disabled: bool, persists: bool) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    init_boot_marker();
+    let prev = LOCAL_SERVER_DISABLED_SETTING.swap(disabled, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(not(target_arch = "wasm32"))]
+    if persists && let Some(path) = boot_marker_path() {
+        if disabled {
+            if !path.is_file() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, b"1");
+            }
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = persists;
+    if prev != disabled {
+        LOCAL_SERVER_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        changed();
+        true
+    } else {
+        false
+    }
+}
 
 /// A server added by address.
 #[derive(Clone, PartialEq, Eq)]
@@ -101,11 +232,6 @@ pub fn version() -> u64 {
 /// The servers added by address, in the order added.
 pub fn list() -> Vec<Server> {
     with(|r| r.list.clone())
-}
-
-/// Server `url`'s last check; None while it has none.
-pub fn health(url: &str) -> Option<Health> {
-    with(|r| r.health.get(url).copied())
 }
 
 /// Borrows the saved server at `url` and its last health without cloning every server's credentials.

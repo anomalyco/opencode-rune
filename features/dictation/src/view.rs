@@ -5,7 +5,7 @@
 
 use opencode_ui::focus::FocusExt;
 use hex_client::Fix;
-use rune::{El, Icon, MotionIntent, Spring, Tx, el, icon, row, spacer, text};
+use rune::{El, Icon, MotionIntent, Spring, Transition, Tx, el, icon, row, spacer, text};
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI_SMALL, activity_ring_sized};
 
@@ -38,6 +38,8 @@ fn toolbar_button(host: &dyn DictationHost, p: &Pal) -> Option<(El, bool)> {
     let still = Spring::NONE;
     let mut b = el()
         .key("mic")
+        // The mic, stop and spinner swap in one frame; only the outer slot rides the toolbar spring.
+        .instant_changes()
         .role("button")
         .size(28.0, 28.0)
         .radius(6.0)
@@ -80,7 +82,7 @@ pub fn toolbar<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
         b = b.hover(p.hover).press(p.pressed).on_press(|s: &mut H, tx: &mut Tx| toggle(s, tx));
     }
     // Its slot rides the composer's edge on the panel's spring; the button's own swap lands at once.
-    Some(el().key("mic-slot").size(28.0, 28.0).mr(4.0).child(b))
+    Some(el().key("mic-slot").size(28.0, 28.0).mr(4.0).transition(Transition::none()).child(b))
 }
 
 struct StatusView {
@@ -90,7 +92,18 @@ struct StatusView {
 }
 
 fn status_view(host: &dyn DictationHost, p: &Pal) -> Option<StatusView> {
-    let line = row().key("dictation-status").px(16.0).pb(12.0).gap(8.0).center_y();
+    // The status line collapses into the composer's shrinking edge as it lands; it must not fade
+    // in place for 180 ms under Reduce Motion and overlap the toolbar beneath it.
+    let line = row()
+        .key("dictation-status")
+        .transition(Transition::none())
+        // Phase swaps cut over: no exit ghosts, and None -> Some mounts whole under Reduce Motion.
+        .child_exit(Transition::none())
+        .instant_entrances()
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
+        .center_y();
     match &host.dictation().phase {
         Phase::Starting { slow: true, .. } => Some(StatusView {
             line: line
@@ -128,7 +141,6 @@ pub fn status<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
             .child(spacer().min_w(0.0))
             .child(dismiss.on_press(|s: &mut H, tx: &mut Tx| {
                 if dismiss_error(s) {
-                    tx.instant();
                     tx.follow_edge();
                 }
             }));

@@ -14,16 +14,15 @@ use opencode_i18n::t;
 use opencode_kit::servers::ServerKey;
 use opencode_servers::ServerConn;
 use opencode_servers::health::{Health, Indicator, indicator, is_unauthorized};
-use opencode_ui::popup::{self, Item, Menu, MenuButton as _, PopupHost};
+use opencode_ui::palette::{Pal, kit};
+use opencode_ui::popup::{self, Item, Menu, PopupHost};
 use opencode_ui::widgets::{self, BODY_MED};
 use rune::{Align, El, Tx, col, el, icon, row, rule, text};
 use rune_kit::ButtonVariant;
 use rune_theme_opencode::icons as ic;
 use serde_json::Value;
-use opencode_ui::focus::FocusExt;
-use opencode_ui::palette::{Pal, kit};
 
-use super::{ghost_menu_button, header_with, page_with};
+use super::{ghost_menu_button, header_with, page_with, select_cb};
 use crate::host::{HttpServer, SettingsHost};
 use crate::jobs::{SettingsJob, SettingsRequest};
 use crate::{list, setting};
@@ -206,38 +205,8 @@ fn shell_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server: &Ser
     let st = s.settings_pages().servers.shells.get(&server.key).cloned().unwrap_or_default();
     let key = server.key.clone();
     let anchor = format!("settings-shell-select-{}", server.key);
-    let control = select_for(s, p, &anchor, t!("settings.general.row.shell.title"), options(&st), &st.current, move |s, value| set_shell(s, &key, value));
+    let control = select_cb(s, p, &anchor, t!("settings.general.row.shell.title"), options(&st), &st.current, move |s, value, _| set_shell(s, &key, value));
     super::rows(s, p, 20.0, vec![(target, setting(p, target, t!("settings.general.row.shell.title"), t!("settings.general.row.shell.description"), control))])
-}
-
-fn select_for<H: SettingsHost + PopupHost + 'static>(
-    s: &H,
-    p: &Pal,
-    key: &str,
-    label: &str,
-    options: Vec<(String, String)>,
-    current: &str,
-    pick: impl Fn(&mut dyn SettingsHost, &str) + Clone + 'static,
-) -> El {
-    let shown = options.iter().find(|(id, _)| id == current).map_or_else(String::new, |(_, l)| l.clone());
-    let anchor = format!("{key}-trigger");
-    let (label, current) = (label.to_owned(), current.to_owned());
-    let open = s.popup().open_at(&anchor);
-    rune_kit::Select::new(key.to_owned(), &[shown.as_str()])
-        .current(Some(&shown))
-        .label(label.clone())
-        .open(open)
-        .trigger(&kit(p))
-        .menu_button(anchor.clone(), move |s: &mut H, tx: &mut Tx| {
-            let menu = Menu::picker(label.clone(), options.clone(), &current).gap(6.0);
-            let pick = pick.clone();
-            popup::open(s, menu, anchor.clone(), tx, move |s: &mut H, picked, tx| {
-                if let Some(id) = picked {
-                    tx.instant();
-                    pick(s, id);
-                }
-            });
-        })
 }
 
 fn card(p: &Pal, rows: Vec<El>) -> El {
@@ -248,16 +217,16 @@ fn card(p: &Pal, rows: Vec<El>) -> El {
     )
 }
 
-fn hidden_badge(p: &Pal) -> El {
+fn status_badge(p: &Pal, key: &'static str, label: &'static str) -> El {
     row()
-        .key("settings-server-hidden-badge")
+        .key(key)
         .h(18.0)
         .px(5.0)
         .center()
         .radius(4.0)
         .fill(p.layer2)
         .box_shadow(Pal::ring_in(p.border))
-        .child(text(t!("settings.servers.hidden")).font(HIDDEN_BADGE).color(p.muted))
+        .child(text(label).font(HIDDEN_BADGE).color(p.muted))
 }
 
 fn connection_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server: &Server, shell_menu: bool) -> El {
@@ -301,7 +270,56 @@ fn handle_shell_pick(s: &mut dyn SettingsHost, picked: &str, shell_key: Option<&
     true
 }
 
-fn handle_own_menu_pick(s: &mut dyn SettingsHost, server_key: &ServerKey, shell_key: Option<&ServerKey>, opts: &[(String, String)], picked: Option<&str>, tx: &mut Tx) {
+fn build_server_menu(s: &dyn SettingsHost, server_key: &ServerKey, http_url: Option<&str>, shell_key: Option<&ServerKey>) -> (Menu, Vec<(String, String)>) {
+    let is_own = server_key.is_sidecar();
+    let local_disabled = is_own && s.local_server_disabled();
+    let mut menu = Menu::new(t!("settings.section.server"))
+        .align(Align::End)
+        .gap(6.0)
+        .group(t!("settings.section.server"))
+        .item(Item::new("edit", t!("dialog.server.menu.edit")).enabled(http_url.is_some()));
+    let opts = if let Some(key) = shell_key {
+        let st = s.settings_pages().servers.shells.get(key).cloned().unwrap_or_default();
+        let opts = options(&st);
+        menu = menu.submenu("settings-shell-submenu", t!("settings.general.row.shell.title"), shell_submenu(&opts, &st.current));
+        opts
+    } else {
+        Vec::new()
+    };
+    if !local_disabled {
+        if s.server_is_hidden(server_key) {
+            menu = menu.item(Item::new("show", t!("server.menu.show")));
+        } else if s.server_can_hide(server_key) {
+            menu = menu.item(Item::new("hide", t!("server.menu.hide")));
+        }
+    }
+    if is_own && s.can_toggle_local_server() {
+        if local_disabled {
+            menu = menu.item(Item::new("enable-local", t!("rune.server.menu.enableLocal")).enabled(!s.local_server_forced_disabled()));
+        } else {
+            menu = menu.item(Item::new("disable-local", t!("rune.server.menu.disableLocal")));
+        }
+    }
+    if http_url.is_some() {
+        menu = menu.separator().item(Item::new("remove", format!("{}…", t!("dialog.server.menu.remove"))));
+    }
+    let sign_out = match http_url {
+        Some(url) => s.is_page_server(url),
+        None => s.can_page_sign_out(),
+    };
+    let menu = if sign_out { menu.separator().item(Item::new("sign-out", t!("rune.web.signOut"))) } else { menu };
+    (menu, opts)
+}
+
+fn handle_server_menu_pick(
+    s: &mut dyn SettingsHost,
+    server_key: &ServerKey,
+    http_url: Option<&str>,
+    shell_key: Option<&ServerKey>,
+    opts: &[(String, String)],
+    picked: Option<&str>,
+    tx: &mut Tx,
+) {
     match picked {
         Some(p) if handle_shell_pick(s, p, shell_key, opts, tx) => {}
         Some("show") => {
@@ -312,145 +330,109 @@ fn handle_own_menu_pick(s: &mut dyn SettingsHost, server_key: &ServerKey, shell_
             tx.instant();
             s.set_server_hidden(server_key, true, tx);
         }
+        Some("disable-local") => s.set_disable_local_server(true, tx),
+        Some("enable-local") => s.set_disable_local_server(false, tx),
         Some("sign-out") => s.page_sign_out(),
+        Some("edit") => {
+            if let Some(url) = http_url {
+                s.open_server_dialog(Some(url), tx);
+            }
+        }
+        Some("remove") => {
+            if let Some(url) = http_url {
+                s.ask_remove_http_server(url, tx);
+            }
+        }
         _ => {}
     }
 }
 
-fn build_own_menu(s: &dyn SettingsHost, server_key: &ServerKey, shell_key: Option<&ServerKey>) -> (Menu, Vec<(String, String)>) {
-    let mut menu = Menu::new(t!("settings.section.server"))
-        .align(Align::End)
-        .gap(6.0)
-        .group(t!("settings.section.server"))
-        .item(Item::new("edit", t!("dialog.server.menu.edit")).enabled(false));
-    let opts = if let Some(key) = shell_key {
-        let st = s.settings_pages().servers.shells.get(key).cloned().unwrap_or_default();
-        let opts = options(&st);
-        menu = menu.submenu("settings-shell-submenu", t!("settings.general.row.shell.title"), shell_submenu(&opts, &st.current));
-        opts
-    } else {
-        Vec::new()
-    };
-    if s.server_is_hidden(server_key) {
-        menu = menu.item(Item::new("show", t!("server.menu.show")));
-    } else if s.server_can_hide(server_key) {
-        menu = menu.item(Item::new("hide", t!("server.menu.hide")));
-    }
-    let menu = if s.can_page_sign_out() { menu.separator().item(Item::new("sign-out", t!("rune.web.signOut"))) } else { menu };
-    (menu, opts)
+fn server_dots<H: SettingsHost + PopupHost + 'static>(
+    p: &Pal,
+    anchor: String,
+    server_key: ServerKey,
+    http_url: Option<String>,
+    shell_key: Option<ServerKey>,
+    open: bool,
+) -> El {
+    let anchor_open = anchor.clone();
+    crate::dots_menu_button::<H>(p, anchor, 20.0, open, move |s: &mut H, tx: &mut Tx| {
+        if let Some(key) = &shell_key
+            && !s.settings_pages().servers.shells.contains_key(key)
+        {
+            s.spawn_job(SettingsJob::ForServer {
+                server: key.clone(),
+                request: SettingsRequest::LoadServerShells { key: key.clone() },
+            });
+        }
+        let (menu, opts) = build_server_menu(s, &server_key, http_url.as_deref(), shell_key.as_ref());
+        let (skey, url, key) = (server_key.clone(), http_url.clone(), shell_key.clone());
+        popup::open(s, menu, anchor_open.clone(), tx, move |s: &mut H, picked, tx| {
+            handle_server_menu_pick(s, &skey, url.as_deref(), key.as_ref(), &opts, picked, tx);
+        });
+    })
 }
 
+fn server_lead(p: &Pal, health: Option<&Health>, name: String, url: String, badge: Option<(&'static str, &'static str)>, dimmed: bool) -> El {
+    let lead = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_start()
+        .child(status_indicator(p, health))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .min_w(0.0)
+                        .child(text(name).font(BODY_MED.lh(16.0)).color(p.text).truncate().shrink().min_w(0.0))
+                        .children(badge.map(|(k, label)| status_badge(p, k, label))),
+                )
+                .children((!url.is_empty()).then(|| text(url).font(META).color(p.muted).truncate())),
+        );
+    if dimmed { lead.opacity(0.6) } else { lead }
+}
+
+#[allow(deprecated)]
 fn own_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server: &Server, shell_key: Option<ServerKey>, hidden: bool) -> El {
-    let url = server.address();
-    let server_key = server.key.clone();
+    let disabled = s.local_server_disabled();
+    let forced = s.local_server_forced_disabled();
     let open = s.popup().open_at("settings-server-menu");
-    let dots = row()
-        .key("settings-server-menu")
-        .role("button")
-        .label_static(t!("common.moreOptions"))
-        .expanded(open)
-        .size(20.0, 20.0)
-        .center()
-        .radius(4.0)
-        .focus_default(p);
-    let dots = if open { dots.fill(p.pressed) } else { dots.hover(p.hover) };
-    let dots = dots
-        .press(p.pressed)
-        .menu_button("settings-server-menu", move |s: &mut H, tx: &mut Tx| {
-            if let Some(key) = &shell_key
-                && !s.settings_pages().servers.shells.contains_key(key)
-            {
-                s.spawn_job(SettingsJob::ForServer {
-                    server: key.clone(),
-                    request: SettingsRequest::LoadServerShells { key: key.clone() },
-                });
-            }
-            let (menu, opts) = build_own_menu(s, &server_key, shell_key.as_ref());
-            let skey = server_key.clone();
-            let key = shell_key.clone();
-            popup::open(s, menu, "settings-server-menu", tx, move |s: &mut H, picked, tx| {
-                handle_own_menu_pick(s, &skey, key.as_ref(), &opts, picked, tx);
-            });
-        })
-        .child(icon(&ic::OUTLINE_DOTS, 16.0).color(p.icon_muted));
+    let dots = server_dots::<H>(p, "settings-server-menu".to_owned(), server.key.clone(), None, shell_key, open);
+    let badge = if disabled {
+        Some(("settings-server-disabled-badge", t!("rune.settings.servers.disabled")))
+    } else if hidden {
+        Some(("settings-server-hidden-badge", t!("settings.servers.hidden")))
+    } else {
+        None
+    };
+    let enable = (disabled && s.can_toggle_local_server()).then(|| {
+        let mut btn = widgets::button(t!("rune.server.menu.enableLocal"), ButtonVariant::Neutral)
+            .size(rune_kit::ButtonSize::Small)
+            .disabled(forced)
+            .on_press(|s: &mut H, tx: &mut Tx| s.set_disable_local_server(false, tx))
+            .build(&kit(p))
+            .key("settings-server-enable-local");
+        if forced {
+            btn = btn.help(t!("rune.settings.servers.localForcedDisabled"));
+        }
+        btn
+    });
     row()
         .key("settings-server-local")
         .w_full()
         .py(20.0)
         .gap(16.0)
         .center_y()
-        .child({
-            let lead = row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(10.0)
-                .items_start()
-                .child(status_indicator(p, server.health.as_ref()))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .min_w(0.0)
-                                .child(text(server.name.clone()).font(BODY_MED.lh(16.0)).color(p.text).truncate().shrink().min_w(0.0))
-                                .children(hidden.then(|| hidden_badge(p))),
-                        )
-                        .children((!url.is_empty()).then(|| text(url).font(META).color(p.muted).truncate())),
-                );
-            if hidden { lead.opacity(0.6) } else { lead }
-        })
-        .child(dots)
-}
-
-fn build_http_menu(s: &dyn SettingsHost, server_key: &ServerKey, url: &str, shell_key: Option<&ServerKey>) -> (Menu, Vec<(String, String)>) {
-    let mut menu = Menu::new(t!("settings.section.server"))
-        .align(Align::End)
-        .gap(6.0)
-        .group(t!("settings.section.server"))
-        .item(Item::new("edit", t!("dialog.server.menu.edit")));
-    let opts = if let Some(key) = shell_key {
-        let st = s.settings_pages().servers.shells.get(key).cloned().unwrap_or_default();
-        let opts = options(&st);
-        menu = menu.submenu("settings-shell-submenu", t!("settings.general.row.shell.title"), shell_submenu(&opts, &st.current));
-        opts
-    } else {
-        Vec::new()
-    };
-    if s.server_is_hidden(server_key) {
-        menu = menu.item(Item::new("show", t!("server.menu.show")));
-    } else if s.server_can_hide(server_key) {
-        menu = menu.item(Item::new("hide", t!("server.menu.hide")));
-    }
-    menu = menu.separator().item(Item::new("remove", t!("dialog.server.menu.remove")));
-    let menu = if s.is_page_server(url) { menu.separator().item(Item::new("sign-out", t!("rune.web.signOut"))) } else { menu };
-    (menu, opts)
-}
-
-fn handle_http_menu_pick(s: &mut dyn SettingsHost, server_key: &ServerKey, url: &str, shell_key: Option<&ServerKey>, opts: &[(String, String)], picked: Option<&str>, tx: &mut Tx) {
-    match picked {
-        Some(p) if handle_shell_pick(s, p, shell_key, opts, tx) => {}
-        Some("show") => {
-            tx.instant();
-            s.set_server_hidden(server_key, false, tx);
-        }
-        Some("hide") => {
-            tx.instant();
-            s.set_server_hidden(server_key, true, tx);
-        }
-        Some("sign-out") => s.page_sign_out(),
-        Some("edit") => s.open_server_dialog(Some(url), tx),
-        Some("remove") => {
-            tx.instant();
-            s.remove_http_server(url, tx);
-        }
-        _ => {}
-    }
+        .child(server_lead(p, server.health.as_ref(), server.name.clone(), server.address(), badge, hidden || disabled))
+        .child(row().gap(8.0).center_y().children(enable).child(dots))
 }
 
 fn open_edit_http(s: &mut dyn SettingsHost, url: &str, tx: &mut Tx) {
@@ -466,38 +448,8 @@ pub fn http_row<H: SettingsHost + PopupHost + 'static>(p: &Pal, server: &HttpSer
 #[allow(deprecated)]
 fn http_row_with<H: SettingsHost + PopupHost + 'static>(p: &Pal, server: &HttpServer, health: Option<&Health>, shell_key: Option<ServerKey>, open: bool, hidden: bool) -> El {
     let anchor = format!("settings-server-menu-{}", server.url);
-    let url = server.url.clone();
     let server_key = ServerConn::http_server(&server.url).map_or_else(|| ServerKey::new(&server.url), |c| c.key());
-    let dots = row()
-        .key(anchor.clone())
-        .role("button")
-        .label_static(t!("common.moreOptions"))
-        .expanded(open)
-        .size(20.0, 20.0)
-        .center()
-        .radius(4.0)
-        .focus_default(p);
-    let dots = if open { dots.fill(p.pressed) } else { dots.hover(p.hover) };
-    let dots = dots
-        .press(p.pressed)
-        .menu_button(anchor.clone(), move |s: &mut H, tx: &mut Tx| {
-            if let Some(key) = &shell_key
-                && !s.settings_pages().servers.shells.contains_key(key)
-            {
-                s.spawn_job(SettingsJob::ForServer {
-                    server: key.clone(),
-                    request: SettingsRequest::LoadServerShells { key: key.clone() },
-                });
-            }
-            let (menu, opts) = build_http_menu(s, &server_key, &url, shell_key.as_ref());
-            let skey = server_key.clone();
-            let url = url.clone();
-            let key = shell_key.clone();
-            popup::open(s, menu, anchor.clone(), tx, move |s: &mut H, picked, tx| {
-                handle_http_menu_pick(s, &skey, &url, key.as_ref(), &opts, picked, tx);
-            });
-        })
-        .child(icon(&ic::OUTLINE_DOTS, 16.0).color(p.icon_muted));
+    let dots = server_dots::<H>(p, anchor, server_key, Some(server.url.clone()), shell_key, open);
     let authenticate = is_unauthorized(health).then(|| {
         let url = server.url.clone();
         widgets::button(t!("server.action.authenticate"), ButtonVariant::Neutral)
@@ -506,36 +458,12 @@ fn http_row_with<H: SettingsHost + PopupHost + 'static>(p: &Pal, server: &HttpSe
             .build(&kit(p))
             .key(format!("settings-server-authenticate-{}", server.url))
     });
+    let badge = hidden.then_some(("settings-server-hidden-badge", t!("settings.servers.hidden")));
     row()
         .w_full()
         .gap(16.0)
         .center_y()
-        .child({
-            let lead = row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(10.0)
-                .items_start()
-                .child(status_indicator(p, health))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .min_w(0.0)
-                                .child(text(server.label()).font(BODY_MED.lh(16.0)).color(p.text).truncate().shrink().min_w(0.0))
-                                .children(hidden.then(|| hidden_badge(p))),
-                        )
-                        .child(text(server.url.clone()).font(META).color(p.muted).truncate()),
-                );
-            if hidden { lead.opacity(0.6) } else { lead }
-        })
+        .child(server_lead(p, health, server.label(), server.url.clone(), badge, hidden))
         .child(row().gap(8.0).center_y().children(authenticate).child(dots))
 }
 

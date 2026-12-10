@@ -31,6 +31,8 @@ pub(super) const SMALL_MED: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 const PROMO: TextStyle = TextStyle::new(11.0, 560.0).lh(14.0);
 const PROMO_FREE: TextStyle = TextStyle::new(11.0, 600.0).lh(14.0);
 pub(super) const ROW_TEXT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
+/// A space between two words of [`SMALL`] text laid out as separate elements.
+const NOTE_WORD_GAP: f32 = 3.0;
 
 pub(super) fn mod_label() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }
@@ -50,7 +52,14 @@ pub(super) fn keys_label(parts: &[&str]) -> String {
 
 fn maker_icon(p: &Pal, pk: &crate::pickers::Pickers, model: &Model) -> El {
     let fam = pk.catalog.models.family(&model.key);
+    // Claude Agent lists Claude Code's own ids, an alias ("fable") or a full id
+    // ("claude-fable-5"), and gives no family but Haiku's (`claude-agent/provider.ts`). So only
+    // its full ids named their maker and its aliases fell back to the provider's mark: Fable 5.2
+    // wore Claude's logo beside a Fable 5 wearing Anthropic's. Every model it serves is
+    // Anthropic's. Desktop's `makerOf` has the same gap, which is plainly a bug: the icon is the
+    // maker's "so a model looks the same whichever provider serves it".
     let glyph = maker_of(&model.id, fam)
+        .or_else(|| (model.provider == "claude-agent").then_some("anthropic"))
         .and_then(|maker| opencode_ui::provider_mark::icon_for(maker, None, None))
         .unwrap_or_else(|| opencode_ui::provider_mark::mark(&model.key));
     el().key("preset-icon")
@@ -178,6 +187,8 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
 
     let pk = s.pickers();
     let view = effective_view(pk);
+    // One list (`super::list`): no views to switch between, and every row shows its star.
+    let single = s.picker_presets_single_list();
     let query = pk.search.text.trim();
     let entry_list = entries(s);
     let row_count = entry_list.iter().filter(|e| matches!(e, Entry::Row { .. })).count();
@@ -189,12 +200,12 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .map(|r| pk.speeds_for(&r.model.key))
         .unwrap_or_default();
 
-    let search_bar = search_header::<S>(s, p, view, query, row_count, active.as_ref().map(|r| r.id.as_str()));
-    let list_body = list_section::<S>(s, p, view, query, &entry_list, active.as_ref(), current.as_ref(), scroll_max_h);
+    let search_bar = search_header::<S>(s, p, view, single, query, row_count, active.as_ref().map(|r| r.id.as_str()));
+    let list_body = list_section::<S>(s, p, view, single, query, &entry_list, active.as_ref(), current.as_ref(), scroll_max_h);
     let tune = active
         .as_ref()
         .map(|row| super::tune::tune_bar::<S>(s, p, row, has_any_speeds, &active_speeds));
-    let hints = super::tune::hints_footer(p, view, active.as_ref(), !active_speeds.is_empty());
+    let hints = super::tune::hints_footer(p, view, single, active.as_ref(), !active_speeds.is_empty());
 
     let surface = col()
         .key("model-presets")
@@ -231,11 +242,12 @@ fn search_header<S: PickerHost>(
     s: &S,
     p: &Pal,
     view: PresetView,
+    single: bool,
     query: &str,
     row_count: usize,
     active_id: Option<&str>,
 ) -> El {
-    let placeholder = if view == PresetView::All {
+    let placeholder = if view == PresetView::All && !single {
         opencode_i18n::t!("model.presets.searchAll")
     } else {
         opencode_i18n::t!("dialog.model.search.placeholder")
@@ -303,7 +315,7 @@ fn search_header<S: PickerHost>(
         .preserve_focus_on_press(true)
         .child(field)
         .children(count)
-        .child(views)
+        .children((!single).then_some(views))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,6 +323,7 @@ fn list_section<S: PickerHost>(
     s: &S,
     p: &Pal,
     view: PresetView,
+    single: bool,
     query: &str,
     entry_list: &[Entry<'_>],
     active: Option<&Row<'_>>,
@@ -342,7 +355,7 @@ fn list_section<S: PickerHost>(
                 Entry::Heading { label, count } => {
                     let h = if idx == 0 { 24.0 } else { 30.0 };
                     row()
-                        .key(format!("preset-heading-{idx}"))
+                        .key(heading_key(label))
                         .w_full()
                         .h(h)
                         .px(10.0)
@@ -354,6 +367,7 @@ fn list_section<S: PickerHost>(
                         .children(count.map(|n| text(n.to_string()).font(HEADING).color(p.icon_faint)))
                 }
                 Entry::Moved => {
+                    let note = opencode_i18n::t!("model.presets.speeds.note");
                     let kbd = super::tune::kbd_chip(p, &keys_label(&[alt_label(), "F"]));
                     let dismiss = el()
                         .key("model-presets-dismiss")
@@ -383,20 +397,24 @@ fn list_section<S: PickerHost>(
                         .radius(5.0)
                         .fill(p.hover)
                         .child(icon(&BOLT, 16.0).color(p.icon_muted))
+                        // The note wraps in the room between its icon and its close button, as
+                        // Desktop's does (`min-w-0 flex-1` on a wrapping span): on one line it ran
+                        // under its keycap and pushed the close button out of the menu. Its
+                        // sentence ends in the keycap ("… Pick a model, then ⌥F"), so the keycap
+                        // wraps with the words. A language without spaces is one word here, which
+                        // wraps inside itself.
                         .child(
                             row()
+                                .key("model-presets-moved-words")
+                                .label_static(note)
                                 .grow(1.0)
-                                .shrink()
                                 .min_w(0.0)
-                                .gap(6.0)
+                                .flex_wrap()
+                                .gaps(0.0, NOTE_WORD_GAP)
                                 .center_y()
-                                .child(
-                                    text(opencode_i18n::t!("model.presets.speeds.note"))
-                                        .font(SMALL)
-                                        .color(p.muted)
-                                        .shrink()
-                                        .min_w(0.0),
-                                )
+                                .children(note.split_whitespace().map(|word| {
+                                    text(word.to_owned()).font(SMALL).color(p.muted).wrap().shrink().min_w(0.0)
+                                }))
                                 .child(kbd),
                         )
                         .child(dismiss)
@@ -437,6 +455,7 @@ fn list_section<S: PickerHost>(
                         *number,
                         host.as_deref(),
                         view,
+                        single,
                         is_active,
                         is_cur,
                         highlight_q,
@@ -454,6 +473,12 @@ fn list_section<S: PickerHost>(
     crate::scroller::scroller("model-presets-scroll").hidden(viewport, body)
 }
 
+/// A heading's key, by what it says (a list never says one thing twice), so it is the same
+/// element when rows come and go above it and the list can be held by it (`Tx::keep_on_screen`).
+pub(super) fn heading_key(label: &str) -> String {
+    format!("preset-heading-{label}")
+}
+
 fn note_banner(p: &Pal, key: &'static str, glyph: &'static rune::Icon, msg: String) -> El {
     row()
         .key(key)
@@ -467,7 +492,7 @@ fn note_banner(p: &Pal, key: &'static str, glyph: &'static rune::Icon, msg: Stri
         .radius(5.0)
         .fill(p.hover)
         .child(icon(glyph, 16.0).color(p.icon_muted))
-        .child(text(msg).font(SMALL).color(p.muted).grow(1.0).shrink().min_w(0.0))
+        .child(text(msg).font(SMALL).color(p.muted).wrap().grow(1.0).min_w(0.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -478,6 +503,7 @@ fn preset_row<S: PickerHost>(
     number: Option<usize>,
     host: Option<&str>,
     view: PresetView,
+    single: bool,
     is_active: bool,
     is_cur: bool,
     query: &str,
@@ -494,14 +520,13 @@ fn preset_row<S: PickerHost>(
         .child(text(key_str).font(KEY_SLOT).color(p.faint));
 
     let name_el = matched_name(p, &r.model.name, query);
-    let mut name_group = row()
-        .key("preset-name")
-        .gap(6.0)
-        .center_y()
-        .min_w(0.0)
-        .shrink()
-        .grow(if host.is_some() { 0.0 } else { 1.0 })
-        .child(name_el);
+    // Beside who serves it, the name keeps its own width and the host takes the room left, so the
+    // host shortens first (`preset-menu.css`: the name's `flex-grow: 0`, the host's `flex: 1 1 0`).
+    // Not `.grow(0.0)`: Rune's grow is `flex: g 1 0`, whose zero basis left the name no width.
+    let mut name_group = row().key("preset-name").gap(6.0).center_y().min_w(0.0).shrink().child(name_el);
+    if host.is_none() {
+        name_group = name_group.grow(1.0);
+    }
     if show_effort {
         let eff = match r.preset.variant.as_deref() {
             Some(v) => effort_label(v),
@@ -532,7 +557,7 @@ fn preset_row<S: PickerHost>(
     } else {
         opencode_i18n::t!("model.presets.favorite")
     };
-    let star_visible = is_active || (view == PresetView::All && is_preset);
+    let star_visible = is_active || single || (view == PresetView::All && is_preset);
     let star_id = r.id.clone();
     let star_glyph = if is_preset { &STAR_FILLED } else { &STAR };
     let star_color = if is_preset { p.icon_muted } else { p.icon_faint };
@@ -553,7 +578,7 @@ fn preset_row<S: PickerHost>(
         .child(icon(star_glyph, 14.0).color(star_color))
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
-            toggle_favorite_row(s, &star_id);
+            toggle_favorite_row(s, &star_id, tx);
         });
     if !star_visible {
         star_btn = star_btn.group_opacity(0.0, 1.0);

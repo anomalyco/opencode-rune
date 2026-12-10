@@ -84,6 +84,7 @@ pub struct NavState {
     pub groups: groups::Store,
     pub collapsed: HashSet<String>,
     pub expanded: HashMap<String, usize>,
+    pub expanded_subagents: HashSet<String>,
     pub layout_editor: Option<RowLayout>,
     pub last_auto_archive: f64,
     pub(crate) session_cache: std::cell::RefCell<source::SessionCache>,
@@ -106,6 +107,7 @@ fn focus_in_panes(tx: &rune::Tx) -> bool {
             || f.starts_with("nav-draft-")
             || f.starts_with("nav-sec-hdr-")
             || f.starts_with("nav-more-")
+            || f.starts_with("nav-sub-more-")
     })
 }
 
@@ -195,7 +197,7 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
     ]);
     let stamp = NavCacheStamp {
         source: tracked(&s.source),
-        sessions: tracked(&s.sessions),
+        sessions: crate::session_cost::sessions_structural_version(s),
         projects: tracked(&s.projects),
         running: tracked(&s.running),
         requests: tracked(&s.requests),

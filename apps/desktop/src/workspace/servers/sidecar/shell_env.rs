@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
@@ -78,27 +78,7 @@ fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
         env.insert("XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
     }
 
-    apply_release_flag_overrides(env);
     apply_loopback_no_proxy(env);
-}
-
-/// Flags the bundled CLI turns on by default but a release must not ship. Releases bundle the `dev`
-/// npm CLI (`scripts/fetch-cli.mjs`), whose channel turns every flag on, including the local-only
-/// ones official keeps off in releases (`packages/schema/src/config/flag.ts` `localOnly`).
-const RELEASE_OFF_FLAGS: &[&str] = &["google_ai_plan"];
-
-/// Appends `-<flag>` for each [`RELEASE_OFF_FLAGS`] to `OPENCODE_FLAGS` in packaged builds. The last
-/// entry for a flag wins (`packages/core/src/flag/resolve.ts`), so this holds over the user's own.
-fn apply_release_flag_overrides(env: &mut BTreeMap<String, String>) {
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut entries: Vec<String> = env
-        .get("OPENCODE_FLAGS")
-        .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
-        .unwrap_or_default();
-    entries.extend(RELEASE_OFF_FLAGS.iter().map(|flag| format!("-{flag}")));
-    env.insert("OPENCODE_FLAGS".into(), entries.join(","));
 }
 
 /// Full user environment merged with the cached Unix login-shell environment, for plugin child
@@ -124,20 +104,23 @@ pub(super) fn login_env() -> Option<BTreeMap<String, String>> {
 /// Merges `127.0.0.1,localhost,::1` into both `NO_PROXY` and `no_proxy`
 /// (`packages/desktop/src/main/lifecycle/environment.ts:136-147`).
 fn apply_loopback_no_proxy(env: &mut BTreeMap<String, String>) {
-    let mut seen = HashSet::new();
-    let mut merged = Vec::new();
-    for source in [
-        env.get("NO_PROXY").map(String::as_str).unwrap_or(""),
-        env.get("no_proxy").map(String::as_str).unwrap_or(""),
-        "127.0.0.1,localhost,::1",
-    ] {
-        for entry in source.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if seen.insert(entry.to_owned()) {
-                merged.push(entry.to_owned());
+    // Entries borrow from `env` until the one joined `String` is built: no per-entry copies.
+    let joined = {
+        let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+        let mut merged: Vec<&str> = Vec::new();
+        for source in [
+            env.get("NO_PROXY").map(String::as_str).unwrap_or(""),
+            env.get("no_proxy").map(String::as_str).unwrap_or(""),
+            "127.0.0.1,localhost,::1",
+        ] {
+            for entry in source.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(entry) {
+                    merged.push(entry);
+                }
             }
         }
-    }
-    let joined = merged.join(",");
+        merged.join(",")
+    };
     env.insert("NO_PROXY".into(), joined.clone());
     env.insert("no_proxy".into(), joined);
 }

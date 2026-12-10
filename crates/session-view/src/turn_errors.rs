@@ -5,17 +5,20 @@
 //! An error is a warning mark and its message, or for a spent allowance or budget one muted
 //! line saying when it comes back, with Switch model for a budget. While the server waits to try
 //! a step again, the turn's tail says what failed and counts down to the next attempt in place
-//! (`timeline::tail`, from [`retry_copy`]).
+//! (`timeline::tail`, from [`retry_copy_for`]).
 
-use opencode_kit::model::{Assistant, Notice, NoticeKind, Retry, StepError, capitalize, effort_label, is_default_effort};
+use opencode_kit::model::{
+    Assistant, GoActionKind, GoFundingSource, GoReason, GoWindow, Notice, NoticeKind, Retry,
+    StepError, capitalize, decode_go_refusal, effort_label, has_raw_go_action, is_default_effort,
+};
 use rune::{El, Link, LinkPaint, LocalTime, Span, Tx, col, icon, row, text};
 
 use crate::TimelineHost;
 use crate::palette::Pal;
 use crate::style::{UI, UI_MED, readable};
 
-/// Desktop drops a provider's wait past a week as bogus.
-const MAX_RETRY_AFTER_MS: i64 = 7 * 86_400_000;
+/// Desktop drops a provider's wait past 45 days as bogus (`packages/session-ui/src/timeline-next/errors.ts:34`).
+const MAX_RETRY_AFTER_MS: i64 = 45 * 86_400_000;
 
 /// A spent allowance or budget, which reads as a notice rather than an error.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,9 +99,20 @@ pub fn date_time(t: LocalTime) -> String {
     opencode_i18n::date::format(opencode_i18n::date::Style::DateTime, moment(t))
 }
 
+/// `Nov 3`, `3. Nov.`: `Intl`'s `{ month: "short", day: "numeric" }` in the locale.
+pub fn month_day(t: LocalTime) -> String {
+    opencode_i18n::date::format(opencode_i18n::date::Style::MonthDay, moment(t))
+}
+
 /// `Nov 1, 12:00 AM GMT-7`: a month, day, time and `shortOffset` zone.
 pub fn budget_time(t: LocalTime) -> String {
     opencode_i18n::date::format(opencode_i18n::date::Style::MonthDayTimeZone, moment(t))
+}
+
+fn reset_time(at: i64, now: i64) -> String {
+    let (t, today) = (LocalTime::at(at), LocalTime::at(now));
+    let same_day = (t.year, t.month, t.day) == (today.year, today.month, today.day) && at - now < 86_400_000;
+    if same_day { short_time(t) } else { date_time(t) }
 }
 
 /// What a limit's row says, at `now` (epoch ms), with its action for a budget.
@@ -109,9 +123,7 @@ pub fn limit_copy(kind: Limit, at: Option<i64>, now: i64) -> (String, Option<&'s
             let go = kind == Limit::Go;
             let title = if go { t!("ui.sessionTurn.goLimit.title") } else { t!("ui.sessionTurn.freeLimit.title") };
             let Some(at) = at else { return (title.to_owned(), None) };
-            let (t, today) = (LocalTime::at(at), LocalTime::at(now));
-            let same_day = (t.year, t.month, t.day) == (today.year, today.month, today.day) && at - now < 86_400_000;
-            let time = if same_day { short_time(t) } else { date_time(t) };
+            let time = reset_time(at, now);
             (if go { t!("ui.sessionTurn.goLimit.lineReset", time = time) } else { t!("ui.sessionTurn.freeLimit.lineReset", time = time) }, None)
         }
         Limit::Budget => (
@@ -177,30 +189,266 @@ fn mark(p: &Pal) -> El {
     icon(&rune_theme_opencode::icons::OUTLINE_HEXAGONAL_WARNING, 16.0).key("mark").color(p.danger)
 }
 
-/// The turn's error row: a limit's notice, or the warning mark and the error.
+const SWITCH_MODEL_HREF: &str = "switch-model";
+
+/// A Go subscription or empty-balance refusal that turns into a muted status line
+/// (`packages/session-ui/src/timeline/go-access.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoAccessKind {
+    Ended,
+    Lapsed,
+    Paused,
+    GoBalance,
+    Balance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoStepKind {
+    Renew,
+    Pay,
+    UpdatePayment,
+    Resume,
+    AddBalance,
+}
+
+struct GoLimitMeta {
+    window: Option<GoWindow>,
+    upgrade: Option<String>,
+    go_teams: bool,
+}
+
+struct GoAccessMeta {
+    kind: GoAccessKind,
+    reset_at: Option<i64>,
+    go_teams: bool,
+    action: Option<(GoStepKind, String)>,
+}
+
+/// A Go usage limit's window and, on the Go plan, the Go Plus upgrade Console offered
+/// (`goLimit`, `packages/session-ui/src/timeline/go-access.ts:38-45`).
+fn go_limit_meta(body: Option<&str>) -> GoLimitMeta {
+    let refusal = decode_go_refusal(body);
+    let window = refusal.as_ref().and_then(|r| r.limit_name.as_deref()).and_then(GoWindow::from_limit_name);
+    let upgrade = refusal.as_ref().and_then(|r| {
+        [r.action.as_ref(), r.secondary.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|a| a.kind == GoActionKind::Upgrade)
+            .map(|a| a.url.clone())
+    });
+    let go_teams = refusal.as_ref().is_some_and(|r| r.product.as_deref() == Some("go-teams"));
+    GoLimitMeta { window, upgrade, go_teams }
+}
+
+/// OpenCode Console refusing for an empty balance (402), behind Go's Use balance or for OpenCode
+/// API billing, with the Add balance step it offered (`goBalance`,
+/// `packages/session-ui/src/timeline/go-access.ts:60-75`). Without one the line says who can take
+/// it, unless Console sent a step this client doesn't know.
+fn go_balance_meta(body: Option<&str>) -> Option<GoAccessMeta> {
+    let refusal = decode_go_refusal(body)?;
+    let kind = match refusal.source? {
+        GoFundingSource::GoBalance => GoAccessKind::GoBalance,
+        GoFundingSource::Balance => GoAccessKind::Balance,
+    };
+    let action = [refusal.action, refusal.secondary]
+        .into_iter()
+        .flatten()
+        .find(|a| a.kind == GoActionKind::AddBalance)
+        .map(|a| (GoStepKind::AddBalance, a.url));
+    if action.is_some() {
+        return Some(GoAccessMeta { kind, reset_at: None, go_teams: false, action });
+    }
+    if refusal.workspace.is_none() || has_raw_go_action(body) {
+        return None;
+    }
+    Some(GoAccessMeta { kind, reset_at: None, go_teams: false, action: None })
+}
+
+/// OpenCode Go refusing for its subscription's standing when Console offers a step, or an empty
+/// balance (402) (`goAccess`, `packages/session-ui/src/timeline/go-access.ts:12-43`). Anything
+/// else stays a plain error.
+fn go_access_meta(a: &Assistant) -> Option<GoAccessMeta> {
+    let e = a.failure()?;
+    if e.kind == "provider.go-limit" {
+        return None;
+    }
+    if e.status == Some(402) {
+        return go_balance_meta(e.body.as_deref());
+    }
+    if e.kind != "provider.go-access" {
+        return None;
+    }
+    let refusal = decode_go_refusal(e.body.as_deref())?;
+    let action = [refusal.action, refusal.secondary].into_iter().flatten().find_map(|a| {
+        let step_kind = match a.kind {
+            GoActionKind::Renew => GoStepKind::Renew,
+            GoActionKind::Pay => GoStepKind::Pay,
+            GoActionKind::UpdatePayment => GoStepKind::UpdatePayment,
+            GoActionKind::Resume => GoStepKind::Resume,
+            GoActionKind::ExtraUsage | GoActionKind::Upgrade | GoActionKind::AddBalance => return None,
+        };
+        Some((step_kind, a.url))
+    })?;
+    let kind = match refusal.reason? {
+        GoReason::Ended => GoAccessKind::Ended,
+        GoReason::Lapsed => GoAccessKind::Lapsed,
+        GoReason::Paused => GoAccessKind::Paused,
+        GoReason::None | GoReason::Upcoming => return None,
+    };
+    Some(GoAccessMeta {
+        kind,
+        reset_at: (kind == GoAccessKind::Paused).then_some(refusal.resumes_at).flatten(),
+        go_teams: refusal.product.as_deref() == Some("go-teams"),
+        action: Some(action),
+    })
+}
+
+fn go_product_name(go_teams: bool) -> &'static str {
+    if go_teams { "OpenCode Go Teams" } else { "OpenCode Go" }
+}
+
+fn go_window_label(window: GoWindow) -> &'static str {
+    match window {
+        GoWindow::FiveHour => opencode_i18n::t!("ui.sessionTurn.goLimit.window.fiveHour"),
+        GoWindow::Weekly => opencode_i18n::t!("ui.sessionTurn.goLimit.window.weekly"),
+        GoWindow::Monthly => opencode_i18n::t!("ui.sessionTurn.goLimit.window.monthly"),
+    }
+}
+
+fn go_action_label(kind: GoStepKind, go_teams: bool) -> String {
+    let product = if go_teams { "Go Teams" } else { "Go" };
+    match kind {
+        GoStepKind::Renew => opencode_i18n::t!("ui.sessionTurn.goAction.renew", product = product),
+        GoStepKind::Pay => opencode_i18n::t!("ui.sessionTurn.goAction.pay").to_owned(),
+        GoStepKind::UpdatePayment => opencode_i18n::t!("ui.sessionTurn.goAction.updatePayment").to_owned(),
+        GoStepKind::Resume => opencode_i18n::t!("ui.sessionTurn.goAction.resume", product = product),
+        GoStepKind::AddBalance => opencode_i18n::t!("ui.sessionTurn.goAction.addBalance").to_owned(),
+    }
+}
+
+fn go_access_line(meta: &GoAccessMeta) -> String {
+    let product = go_product_name(meta.go_teams);
+    match meta.kind {
+        GoAccessKind::GoBalance | GoAccessKind::Balance => {
+            let title = if meta.kind == GoAccessKind::GoBalance {
+                format!(
+                    "{} {}",
+                    opencode_i18n::t!("ui.sessionTurn.goBalance.goTitle"),
+                    opencode_i18n::t!("ui.sessionTurn.goBalance.empty"),
+                )
+            } else {
+                opencode_i18n::t!("ui.sessionTurn.goBalance.title").to_owned()
+            };
+            if meta.action.is_some() {
+                title
+            } else {
+                format!("{title} {}", opencode_i18n::t!("ui.sessionTurn.goBalance.ownerOrAdmin"))
+            }
+        }
+        GoAccessKind::Ended => opencode_i18n::t!("ui.sessionTurn.goAccess.ended", product = product),
+        GoAccessKind::Lapsed => opencode_i18n::t!("ui.sessionTurn.goAccess.lapsed", product = product),
+        GoAccessKind::Paused => match meta.reset_at {
+            Some(at) => opencode_i18n::t!(
+                "ui.sessionTurn.goAccess.paused",
+                product = product,
+                date = month_day(LocalTime::at(at))
+            ),
+            None => opencode_i18n::t!("ui.sessionTurn.goAccess.pausedUndated", product = product),
+        },
+    }
+}
+
+enum InlineAction {
+    SwitchModel(String),
+    External { label: String, url: String },
+}
+
+fn status_line<S: TimelineHost>(p: &Pal, words: String, action: Option<InlineAction>) -> El {
+    let line = match action {
+        Some(action) => {
+            let (label, href, role) = match action {
+                InlineAction::SwitchModel(label) => (label, SWITCH_MODEL_HREF.to_owned(), "button"),
+                InlineAction::External { label, url } => (label, url, "link"),
+            };
+            // The action flows on in the same paragraph, as Desktop's inline button/link does.
+            let full = format!("{words} · {label}");
+            let at = full.len() - label.len();
+            let end = full_len(&words, &label);
+            text(full)
+                .key("words")
+                .font(UI)
+                .color(p.muted)
+                .wrap()
+                .w_full()
+                .spans(vec![Span::new(at, end).weight(530.0).color(p.text)])
+                .link(Link::new(at..end, href).role(role).label(label).hover(LinkPaint::new().underline(p.text)))
+                // A plain `<button>` or `<a>` (`timeline-next/row.tsx:1536,1720`, `base.css:84`): the arrow.
+                .cursor(rune::Cursor::Default)
+                .on_link(|s: &mut S, href: &str, tx: &mut Tx| {
+                    if href == SWITCH_MODEL_HREF {
+                        // A button: a middle click on it does nothing.
+                        if tx.button() == rune::PointerButton::Middle {
+                            return;
+                        }
+                        tx.instant();
+                        s.switch_model(tx);
+                    } else {
+                        tx.instant();
+                        s.open_external(href, tx);
+                    }
+                })
+        }
+        None => text(words.clone()).key("words").font(UI).color(p.muted).wrap().w_full(),
+    };
+    row().key("limit").w_full().role("status").label(words).child(readable(p, line))
+}
+
+/// The turn's error row: a limit or Go access notice, or the warning mark and the error.
 pub fn error<S: TimelineHost>(s: &S, p: &Pal, a: &Assistant) -> El {
     if let Some((kind, at)) = limit(a) {
-        let (words, action) = limit_copy(kind, at, s.now_minute_ms());
-        let mut line = text(words.clone()).key("words").font(UI).color(p.muted).wrap().w_full();
-        if let Some(action) = action.filter(|_| s.can_switch_model()) {
-            // The action flows on in the same paragraph, as Desktop's inline button does.
-            let full = format!("{words} · {action}");
-            let at = full.len() - action.len();
-            line = text(full).key("words").font(UI).color(p.muted).wrap().w_full()
-                .spans(vec![Span::new(at, full_len(&words, action)).weight(530.0).color(p.text)])
-                .link(Link::new(at..full_len(&words, action), "switch-model").role("button").label(action).hover(LinkPaint::new().underline(p.text)))
-                // A plain `<button>` (`timeline-next/row.tsx:1536`): the arrow.
-                .cursor(rune::Cursor::Default)
-                .on_link(|s: &mut S, _: &str, tx: &mut Tx| {
-                    // A button: a middle click on it does nothing.
-                    if tx.button() == rune::PointerButton::Middle {
-                        return;
+        if kind == Limit::Go {
+            let meta = go_limit_meta(a.failure().and_then(|f| f.body.as_deref()));
+            let words = match meta.window {
+                Some(window) => {
+                    let product = go_product_name(meta.go_teams);
+                    let window = go_window_label(window);
+                    match at {
+                        Some(at) => opencode_i18n::t!(
+                            "ui.sessionTurn.goLimit.lineWindowReset",
+                            window = window,
+                            time = reset_time(at, s.now_minute_ms()),
+                            product = product
+                        ),
+                        None => opencode_i18n::t!(
+                            "ui.sessionTurn.goLimit.titleWindow",
+                            window = window,
+                            product = product
+                        ),
                     }
-                    tx.instant();
-                    s.switch_model(tx);
-                });
+                }
+                None => limit_copy(kind, at, s.now_minute_ms()).0,
+            };
+            let action = meta.upgrade.map(|url| InlineAction::External {
+                label: opencode_i18n::t!("ui.sessionTurn.goLimit.upgrade").to_owned(),
+                url,
+            });
+            return status_line::<S>(p, words, action);
         }
-        return row().key("limit").w_full().role("status").label(words).child(readable(p, line));
+        let (words, action) = limit_copy(kind, at, s.now_minute_ms());
+        let action = action
+            .filter(|_| s.can_switch_model())
+            .map(|label| InlineAction::SwitchModel(label.to_owned()));
+        return status_line::<S>(p, words, action);
+    }
+    if a.failure().is_some_and(|f| f.kind == "provider.go-access" || f.status == Some(402))
+        && let Some(meta) = go_access_meta(a)
+    {
+        let words = go_access_line(&meta);
+        let action = meta.action.map(|(kind, url)| InlineAction::External {
+            label: go_action_label(kind, meta.go_teams),
+            url,
+        });
+        return status_line::<S>(p, words, action);
     }
     let message = unwrap_error(a.failure().map_or(a.error().unwrap_or(""), |f| f.message.as_str()));
     row().key("error").w_full().gap(8.0).role("alert").label(message.clone()).child(mark(p)).child(titled(p, &message))
@@ -220,12 +468,7 @@ fn retry_copy_secs(r: &Retry, secs: i64) -> (String, String) {
     (message, info)
 }
 
-/// The Retry row's lines: what failed, and the attempt with its countdown at `now`.
-pub fn retry_copy(r: &Retry, now: i64) -> (String, String) {
-    retry_copy_secs(r, countdown(r, now))
-}
-
-/// [`retry_copy`] driven by `Working::retry_shown` and an untracked millisecond fallback so
+/// Retry lines driven by `Working::retry_shown` and an untracked millisecond fallback so
 /// countdowns tick on exact `.5s` rounding boundaries without subscribing regions to 60 Hz `now_ms`.
 pub fn retry_copy_for<S: TimelineHost>(s: &S, r: &Retry) -> (String, String) {
     let secs = s

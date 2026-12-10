@@ -145,7 +145,7 @@ pub fn scan(tier: Tier, dir: &Path) -> Vec<Found> {
         .map(|e| e.path())
         .filter(|p| p.join("plugin.toml").is_file())
         .collect();
-    dirs.sort();
+    dirs.sort_unstable();
     dirs.iter().filter_map(|d| read(tier, d)).collect()
 }
 
@@ -311,18 +311,19 @@ impl Origin {
 pub fn read_files(dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     walk(dir, dir, &mut out);
-    out.sort();
+    out.sort_unstable();
     out
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
-    for path in std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-    {
-        if path.is_dir() {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // The entry's type comes with the directory read (no `stat` per entry); only a symlink
+        // still follows its target, so a linked folder is walked as `path.is_dir()` did.
+        let is_dir = entry
+            .file_type()
+            .map_or_else(|_| path.is_dir(), |t| t.is_dir() || (t.is_symlink() && path.is_dir()));
+        if is_dir {
             walk(root, &path, out);
             continue;
         }
@@ -337,13 +338,15 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
 
 /// `path` under plugin folder `root`, `/`-separated.
 pub fn relative(root: &Path, path: &Path) -> Option<String> {
-    let rel: Vec<String> = path
-        .strip_prefix(root)
-        .ok()?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    Some(rel.join("/"))
+    let rel = path.strip_prefix(root).ok()?;
+    let mut out = String::with_capacity(rel.as_os_str().len());
+    for (i, c) in rel.components().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&c.as_os_str().to_string_lossy());
+    }
+    Some(out)
 }
 
 /// Whether `path` is a runnable JavaScript, JSX, TypeScript, or TSX module (skipping `.d.ts`

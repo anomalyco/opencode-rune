@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod cache_budget;
+mod sweep;
 pub mod code_paths;
 pub mod content;
 pub mod data;
@@ -21,6 +22,7 @@ mod mermaid;
 pub mod narrow;
 pub mod ops;
 pub mod path_index;
+pub mod pdf;
 pub mod poll;
 mod table_view;
 pub mod trace;
@@ -29,7 +31,7 @@ pub mod view;
 pub mod viewer;
 pub mod watch;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use opencode_code_view::CodeDocState;
@@ -39,6 +41,7 @@ use rune_kit::{FileNode, TreeModel};
 
 use data::build_workspace_tree;
 
+pub use sweep::{FilesSweepMode, hibernate_sessions, sweep_files};
 pub use code_paths::{
     CodePaths, PathCheck, check_code_paths, open_code_path, open_file_picker, reply_code_links,
 };
@@ -56,9 +59,9 @@ pub use ops::{
     apply_reply, ensure_file_loaded, ensure_workspace_files, execute_job, filtered_files,
     filtered_sidebar_files, on_tree_shown, open_workspace_file, open_workspace_file_at,
     open_workspace_file_for_session, open_workspace_file_source, open_workspace_file_viewer,
-    prepare_preview_reload, read_file, refresh_workspace_tree, relist_workspace_dir,
-    request_file_search, request_sidebar_file_search, retry_workspace_files, start_read,
-    submit_files_filter, toggle_workspace_dir,
+    prepare_preview_reload, read_file, refresh_workspace_tree, request_file_search,
+    request_sidebar_file_search, retry_workspace_files, start_read, submit_files_filter,
+    toggle_workspace_dir,
 };
 pub use poll::{key_files, poll_files, poll_reply_links};
 
@@ -72,7 +75,8 @@ pub struct SessionFiles {
     pub expanded_dirs: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
     pub tree: TreeModel<FileNode<bool>>,
-    pub recent: Vec<String>,
+    /// Recently opened paths, oldest first (at most 30; the oldest drops off the front in O(1)).
+    pub recent: VecDeque<String>,
     pub highlighted_filter_path: Option<String>,
     /// The server's search for the filter's query.
     pub search: Search,
@@ -104,6 +108,8 @@ pub struct SessionFiles {
     pub(crate) tab_opened: HashSet<String>,
     /// Video files, each with its player and controls.
     pub videos: HashMap<String, video::FileVideo>,
+    /// Loaded PDF metadata and bounded bytes for inline browser-pane PDF preview.
+    pub pdfs: HashMap<String, pdf::FilePdf>,
     /// Root workspace directory listing lifecycle (`packages/app/src/workspaces/files/tree-machine.ts`).
     pub tree_load: TreeLoad,
     /// Throttled refresh lifecycle for an already-loaded workspace tree.
@@ -269,59 +275,45 @@ pub enum TreeRefreshEffect {
 
 impl TreeRefresh {
     pub fn step(&mut self, event: TreeRefreshEvent) -> TreeRefreshEffect {
+        use TreeRefreshEvent as Ev;
         match (*self, event) {
-            (Self::Idle | Self::Stale, TreeRefreshEvent::Request(now)) => {
+            (Self::Idle | Self::Stale, Ev::Request(now))
+            | (Self::Idle | Self::Cooldown { .. } | Self::Scheduled { .. } | Self::Stale, Ev::Force(now)) => {
                 *self = Self::Running { started: now };
                 TreeRefreshEffect::Run
             }
-            (Self::Cooldown { until }, TreeRefreshEvent::Request(now)) if now >= until => {
+            (Self::Cooldown { until: t } | Self::Scheduled { due: t }, Ev::Request(now)) if now >= t => {
                 *self = Self::Running { started: now };
                 TreeRefreshEffect::Run
             }
-            (Self::Cooldown { until }, TreeRefreshEvent::Request(now)) => {
+            (Self::Cooldown { until }, Ev::Request(now)) => {
                 *self = Self::Scheduled { due: until };
                 TreeRefreshEffect::WakeAfter(until - now)
             }
-            (Self::Scheduled { due }, TreeRefreshEvent::Request(now)) if now >= due => {
-                *self = Self::Running { started: now };
-                TreeRefreshEffect::Run
-            }
-            (Self::Running { started }, TreeRefreshEvent::Request(_) | TreeRefreshEvent::Force(_) | TreeRefreshEvent::MarkStale) => {
+            (Self::Running { started }, Ev::Request(_) | Ev::Force(_) | Ev::MarkStale) => {
                 *self = Self::RunningStale { started };
                 TreeRefreshEffect::None
             }
-            (Self::Idle | Self::Cooldown { .. } | Self::Scheduled { .. } | Self::Stale, TreeRefreshEvent::Force(now)) => {
-                *self = Self::Running { started: now };
-                TreeRefreshEffect::Run
-            }
-            (Self::Idle | Self::Cooldown { .. } | Self::Scheduled { .. } | Self::Stale, TreeRefreshEvent::MarkStale) => {
+            (Self::Idle | Self::Cooldown { .. } | Self::Scheduled { .. } | Self::Stale, Ev::MarkStale)
+            | (Self::Running { .. } | Self::RunningStale { .. }, Ev::Cancel) => {
                 *self = Self::Stale;
                 TreeRefreshEffect::None
             }
-            (Self::Running { .. }, TreeRefreshEvent::Finished(now)) => {
+            (Self::Running { .. }, Ev::Finished(now))
+            | (Self::Stale | Self::Idle | Self::Cooldown { .. }, Ev::Synced(now)) => {
                 *self = Self::Cooldown { until: now + TREE_REFRESH_THROTTLE };
                 TreeRefreshEffect::None
             }
-            (Self::RunningStale { .. }, TreeRefreshEvent::Finished(now)) => {
+            (Self::RunningStale { .. }, Ev::Finished(now)) => {
                 *self = Self::Scheduled { due: now + TREE_REFRESH_THROTTLE };
                 TreeRefreshEffect::WakeAfter(TREE_REFRESH_THROTTLE)
             }
-            (Self::Running { .. } | Self::RunningStale { .. }, TreeRefreshEvent::Cancel) => {
-                *self = Self::Stale;
-                TreeRefreshEffect::None
-            }
-            (Self::Stale | Self::Idle | Self::Cooldown { .. }, TreeRefreshEvent::Synced(now)) => {
-                *self = Self::Cooldown { until: now + TREE_REFRESH_THROTTLE };
-                TreeRefreshEffect::None
-            }
-            (Self::Scheduled { due }, TreeRefreshEvent::Poll(now)) if now < due => {
-                TreeRefreshEffect::WakeAfter(due - now)
-            }
-            (Self::Scheduled { .. }, TreeRefreshEvent::Poll(now)) => {
+            (Self::Scheduled { due }, Ev::Poll(now)) if now < due => TreeRefreshEffect::WakeAfter(due - now),
+            (Self::Scheduled { .. }, Ev::Poll(now)) => {
                 *self = Self::Running { started: now };
                 TreeRefreshEffect::Run
             }
-            (Self::Cooldown { until }, TreeRefreshEvent::Poll(now)) if now >= until => {
+            (Self::Cooldown { until }, Ev::Poll(now)) if now >= until => {
                 *self = Self::Idle;
                 TreeRefreshEffect::None
             }
@@ -396,7 +388,7 @@ impl Default for SessionFiles {
             expanded_dirs: BTreeSet::new(),
             listed_dirs: BTreeSet::new(),
             tree: TreeModel::new().key("files-tree"),
-            recent: Vec::new(),
+            recent: VecDeque::new(),
             highlighted_filter_path: None,
             search: Search::Idle,
             pending_jump: HashMap::new(),
@@ -416,6 +408,7 @@ impl Default for SessionFiles {
             doc_last_used: HashMap::new(),
             tab_opened: HashSet::new(),
             videos: HashMap::new(),
+            pdfs: HashMap::new(),
             tree_load: TreeLoad::Idle,
             tree_refresh: TreeRefresh::Idle,
             tree_load_gen: 0,
@@ -427,17 +420,11 @@ impl Default for SessionFiles {
 }
 
 impl SessionFiles {
-    /// A reread starts with no rendered document. Drop the projection at the same time as the
-    /// source: two revisions with the same path, dimensions and query can have different hits.
-    pub fn invalidate_document(&mut self, path: &str) {
-        self.close_preview(path);
-        if let Some(mut doc) = self.docs.remove(path) {
-            doc.release_buffers_off_ui();
-        }
-        self.evicted_previews.remove(path);
-        self.evicted_docs.remove(path);
-        self.doc_last_used.remove(path);
-        self.code_paths.remove(path);
+    pub(crate) fn is_forced_source(&self, path: &str) -> bool {
+        self.md.get(path).is_some_and(|v| v.mode.is_forced_source())
+    }
+
+    pub(crate) fn clear_derived_previews(&mut self, path: &str) {
         if let Some(previous) = self.tables.remove(path) {
             self.table_find.forget(&previous);
             opencode_code_view::drop_off_ui(previous);
@@ -446,20 +433,32 @@ impl SessionFiles {
             self.html_find.forget(&previous);
             opencode_code_view::drop_off_ui(previous);
         }
+    }
+
+    /// A reread starts with no rendered document. Drop the projection at the same time as the
+    /// source: two revisions with the same path, dimensions and query can have different hits.
+    pub fn invalidate_document(&mut self, path: &str) -> bool {
+        self.close_preview(path);
+        if let Some(mut doc) = self.docs.remove(path) {
+            doc.release_buffers_off_ui();
+        }
+        self.evicted_previews.remove(path);
+        self.evicted_docs.remove(path);
+        self.doc_last_used.remove(path);
+        self.code_paths.remove(path);
+        let had_pdf = self.pdfs.remove(path).is_some();
+        self.clear_derived_previews(path);
         self.md.remove(path);
+        had_pdf || pdf::is_pdf(path)
     }
 
     /// Only a loaded, shown table is a Find target. A table in the source view keeps CodeViewer's
     /// ordinary selection, scroll and match ranges.
     pub(crate) fn shown_table(&self, path: &str) -> Option<&std::sync::Arc<delimited::Table>> {
-        if self.md.get(path).is_some_and(|v| v.mode.is_forced_source()) {
+        if self.is_forced_source(path) {
             return None;
         }
-        self.tables.get(path).filter(|_| {
-            self.docs
-                .get(path)
-                .is_some_and(|d| d.content().is_text())
-        })
+        self.tables.get(path).filter(|_| self.docs.get(path).is_some_and(|d| d.content().is_text()))
     }
 
     /// (Active index, count) for both the visible bar and its polite announcement.
@@ -501,51 +500,30 @@ impl SessionFiles {
     /// Releases all buffers (code, decoded images, video players, tables, HTML, code-path checks,
     /// pending jumps/link opens) when a file side tab closes or a preview tab is displaced.
     pub fn close_file(&mut self, path: &str) {
-        self.close_preview(path);
-        if let Some(t) = self.tables.remove(path) { opencode_code_view::drop_off_ui(t); }
-        if let Some(h) = self.html.remove(path) { opencode_code_view::drop_off_ui(h); }
+        self.invalidate_document(path);
         self.remove_image(path);
         self.tab_opened.remove(path);
         self.videos.remove(path);
-        self.code_paths.remove(path);
         self.pending_jump.remove(path);
         self.link_opens.remove(path);
-        self.evicted_previews.remove(path);
-        self.evicted_docs.remove(path);
-        self.doc_last_used.remove(path);
-        if let Some(mut doc) = self.docs.remove(path) {
-            doc.release_buffers_off_ui();
+        macro_rules! shrink_empty {
+            ($($c:expr),+ $(,)?) => {
+                $(if $c.is_empty() && $c.capacity() > 8 { $c.shrink_to_fit(); })+
+            };
         }
-        shrink_if_empty(&mut self.docs);
-        shrink_if_empty(&mut self.images);
-        shrink_if_empty(&mut self.evicted_images);
-        shrink_if_empty(&mut self.evicted_previews);
-        shrink_if_empty(&mut self.doc_last_used);
-        shrink_if_empty(&mut self.tables);
-        shrink_if_empty(&mut self.html);
-        shrink_if_empty(&mut self.videos);
-        shrink_if_empty(&mut self.code_paths);
-        shrink_if_empty(&mut self.md);
-        if self.evicted_docs.is_empty() && self.evicted_docs.capacity() > 8 {
-            self.evicted_docs.shrink_to_fit();
-        }
-        if self.tab_opened.is_empty() && self.tab_opened.capacity() > 8 {
-            self.tab_opened.shrink_to_fit();
-        }
+        shrink_empty!(
+            self.docs, self.images, self.evicted_images, self.evicted_previews,
+            self.doc_last_used, self.tables, self.html, self.videos, self.pdfs,
+            self.code_paths, self.md, self.evicted_docs, self.tab_opened,
+        );
     }
 
     pub(crate) fn shown_diagram(&self, path: &str) -> Option<std::rc::Rc<mermaid::Diagram>> {
-        if self.md.get(path).is_some_and(|v| v.mode.is_forced_source()) {
-            return None;
-        }
-        self.diagram.current(self.docs.get(path)?)
+        (!self.is_forced_source(path)).then(|| self.diagram.current(self.docs.get(path)?)).flatten()
     }
 
-    pub(crate) fn shown_html(&self, path: &str) -> Option<&std::sync::Arc<html::Page>> {
-        if !markdown::shows_rendered(self, path) {
-            return None;
-        }
-        self.html.get(path)
+    pub fn shown_html(&self, path: &str) -> Option<&std::sync::Arc<html::Page>> {
+        markdown::shows_rendered(self, path).then(|| self.html.get(path)).flatten()
     }
 
     pub(crate) fn previewable(&self, path: &str) -> bool {
@@ -566,22 +544,18 @@ impl SessionFiles {
 
     /// The known files changed: their index builds again, off the UI thread.
     pub fn reindex(&mut self, waker: Option<&Waker>) {
+        let packed = std::sync::Arc::clone(&self.known_files);
         match &mut self.dir_binding {
             path_index::DirBinding::Unbound(paths) => {
-                if let Some(w) = waker {
-                    paths.set_waker(w.clone());
-                }
-                paths.changed_packed(std::sync::Arc::clone(&self.known_files));
+                if let Some(w) = waker { paths.set_waker(w.clone()); }
+                paths.changed_packed(packed);
             }
             path_index::DirBinding::Shared(dir) => {
                 let mut shared = dir.borrow_mut();
-                if !std::sync::Arc::ptr_eq(&shared.known_files, &self.known_files) {
-                    shared.known_files = std::sync::Arc::clone(&self.known_files);
+                if !std::sync::Arc::ptr_eq(&shared.known_files, &packed) {
+                    shared.known_files = std::sync::Arc::clone(&packed);
                 }
-                if let Some(w) = waker {
-                    shared.paths.set_waker(w.clone());
-                }
-                let packed = std::sync::Arc::clone(&shared.known_files);
+                if let Some(w) = waker { shared.paths.set_waker(w.clone()); }
                 shared.paths.changed_packed(packed);
             }
         }
@@ -593,12 +567,7 @@ impl SessionFiles {
         let mut first = true;
         for id in selected {
             if self.tree.contains(&id) {
-                if first {
-                    self.tree.select(&id);
-                    first = false;
-                } else {
-                    self.tree.set_selected(&id, true);
-                }
+                if first { self.tree.select(&id); first = false; } else { self.tree.set_selected(&id, true); }
             }
         }
         self.tree_rev = self.tree_rev.wrapping_add(1);
@@ -606,9 +575,9 @@ impl SessionFiles {
 
     pub fn push_recent(&mut self, path: &str) {
         self.recent.retain(|p| p != path);
-        self.recent.push(path.to_owned());
+        self.recent.push_back(path.to_owned());
         if self.recent.len() > 30 {
-            self.recent.remove(0);
+            self.recent.pop_front();
         }
     }
 }
@@ -664,6 +633,8 @@ pub struct FilesPane {
         std::sync::mpsc::Sender<DirBatch>,
         std::sync::mpsc::Receiver<DirBatch>,
     ),
+    /// In-flight `spawn_dir_batch` workers not yet drained from `dir_results` (1:1 via `DirBatchGuard`).
+    pub(crate) pending_dir_batches: std::cell::Cell<usize>,
     pub(crate) find_fetch: Latest<(String, String, Vec<String>)>,
     /// Shared image decoder cache, created lazily and cleared once zero live images remain.
     pub(crate) images: Option<std::sync::Arc<rune::ImageCache>>,
@@ -671,8 +642,9 @@ pub struct FilesPane {
     pub(crate) image_seq: u64,
     /// Monotonic MRU counter assigned to `SessionFiles::doc_last_used`.
     pub(crate) doc_seq: u64,
-    /// Non-tab plugin `ui.codeView` images pinned while the side panel stays open.
-    pub(crate) mounted_image_pins: Vec<(String, String)>,
+    /// Non-tab plugin `ui.codeView` images pinned while the side panel stays open, oldest first
+    /// (at most 4; the oldest drops off the front in O(1)).
+    pub(crate) mounted_image_pins: VecDeque<(String, String)>,
     /// Evicted images rendered by a live pane and queued for reload on the next `poll_files`.
     pub(crate) pending_mounted_images: std::cell::RefCell<Vec<(String, String)>>,
     pub(crate) waker: Option<Waker>,
@@ -710,11 +682,12 @@ impl Default for FilesPane {
             shown_session: None,
             shown_tree: None,
             dir_results: std::sync::mpsc::channel(),
+            pending_dir_batches: std::cell::Cell::new(0),
             find_fetch: Latest::default().debounce(Duration::from_millis(100)),
             images: None,
             image_seq: 0,
             doc_seq: 0,
-            mounted_image_pins: Vec::new(),
+            mounted_image_pins: VecDeque::new(),
             pending_mounted_images: Default::default(),
             waker: None,
             spare_zoom: rune_kit::StageZoom::default(),
@@ -733,56 +706,27 @@ impl FilesPane {
         self.replies.retain(keep);
     }
 
-    pub fn video_loading(&self, sid: &str, path: &str) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.auth_videos.is_loading(sid, path)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (sid, path);
-            false
-        }
-    }
-
-    pub(crate) fn video_auth_failed(&self, sid: &str, path: &str) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.auth_videos.has_failed(sid, path)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (sid, path);
-            false
-        }
-    }
-
-    pub fn forget_video_auth(&mut self, sid: &str, path: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.auth_videos.clear(sid, path);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (sid, path);
-        }
-    }
-
-    pub(crate) fn forget_video_auth_session(&mut self, sid: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.auth_videos.forget_session(sid);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = sid;
-        }
-    }
-
     pub fn set_waker(&mut self, waker: Waker) {
         opencode_code_view::register_syntax_waker(waker.clone());
         self.reads.set_waker(waker.clone());
         self.find_fetch.set_waker(waker.clone());
         self.waker = Some(waker);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FilesPane {
+    pub fn video_loading(&self, sid: &str, path: &str) -> bool { self.auth_videos.is_loading(sid, path) }
+    pub(crate) fn video_auth_failed(&self, sid: &str, path: &str) -> bool { self.auth_videos.has_failed(sid, path) }
+    pub fn forget_video_auth(&mut self, sid: &str, path: &str) { self.auth_videos.clear(sid, path); }
+    pub(crate) fn forget_video_auth_session(&mut self, sid: &str) { self.auth_videos.forget_session(sid); }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(unused_variables)]
+impl FilesPane {
+    pub fn video_loading(&self, sid: &str, path: &str) -> bool { false }
+    pub(crate) fn video_auth_failed(&self, sid: &str, path: &str) -> bool { false }
+    pub fn forget_video_auth(&mut self, sid: &str, path: &str) {}
+    pub(crate) fn forget_video_auth_session(&mut self, sid: &str) {}
 }

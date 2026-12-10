@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use opencode_kit::model::OptParentId;
 use opencode_kit::servers::ServerKey;
 
 use super::groups::{GroupsDoc, NavGroup};
@@ -26,19 +27,19 @@ pub struct FamilyRequest {
 
 #[derive(Clone, Debug)]
 pub struct NavSession {
-    pub key: String,
-    pub uid: String,
-    pub vkey: String,
+    pub key: Box<str>,
+    pub uid: Box<str>,
+    pub vkey: Box<str>,
     pub server: ServerKey,
     pub id: String,
-    pub parent_id: Option<String>,
-    pub title: String,
-    pub directory: String,
-    pub project_id: Option<String>,
-    pub project_name: String,
-    pub branch: Option<String>,
+    pub parent_id: OptParentId,
+    pub title: Box<str>,
+    pub directory: Box<str>,
+    pub project_id: Option<Box<str>>,
+    pub project_name: Box<str>,
+    pub branch: Option<Box<str>>,
     pub detached: bool,
-    pub worktree: Option<String>,
+    pub worktree: Option<Box<str>>,
     pub running_children: usize,
     pub status: Status,
     pub request_since: Option<i64>,
@@ -49,16 +50,22 @@ pub struct NavSession {
     pub hidden_at: Option<i64>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NavSession>() <= 264);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavDraft {
-    pub key: String,
-    pub uid: String,
-    pub id: String,
+    pub key: Box<str>,
+    pub uid: Box<str>,
+    pub id: Box<str>,
     pub server: ServerKey,
-    pub project_id: Option<String>,
-    pub preview: String,
+    pub project_id: Option<Box<str>>,
+    pub preview: Box<str>,
     pub updated: i64,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NavDraft>() <= 104);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavServer {
@@ -69,9 +76,12 @@ pub struct NavServer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavProject {
     pub server: ServerKey,
-    pub id: String,
-    pub name: String,
+    pub id: Box<str>,
+    pub name: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NavProject>() <= 48);
 
 pub struct ViewInput {
     pub sessions: Vec<Rc<NavSession>>,
@@ -84,6 +94,7 @@ pub struct ViewInput {
     pub projects: Rc<[NavProject]>,
     pub collapsed: HashSet<String>,
     pub expanded: HashMap<String, usize>,
+    pub expanded_subagents: HashSet<String>,
 }
 
 impl ViewInput {
@@ -99,6 +110,7 @@ impl ViewInput {
             && self.servers == other.servers
             && self.collapsed == other.collapsed
             && self.expanded == other.expanded
+            && self.expanded_subagents == other.expanded_subagents
             && self.groups == other.groups
             && self.sessions.iter().zip(&other.sessions).all(|(a, b)| Rc::ptr_eq(a, b))
     }
@@ -140,17 +152,25 @@ pub enum HiddenMark {
 }
 
 /// Most subagents a parent shows directly in the list (`SUBAGENT_LIMIT`, `opencode#68891`).
-/// Ones that need you or are selected still show past the limit; `View all` opens the parent.
+/// Ones that need you or are selected still show past the limit; `View all` expands every child
+/// inline (and toggles back via `Show less`).
 pub const SUBAGENT_LIMIT: usize = 3;
 
-/// A `View all N` link rendered below the last kept subagent of a parent with more than
-/// `SUBAGENT_LIMIT` children (`SessionRow.more`, `opencode#68891`).
+/// A `View all N` / `Show less` toggle rendered below the last shown subagent of a parent whose
+/// children would otherwise be capped or filtered (`SessionRow.more`, `opencode#68891`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentMore {
-    pub parent_server: ServerKey,
-    pub parent_id: String,
+    pub parent_key: String,
+    pub parent_uid: String,
     pub count: usize,
     pub depth: usize,
+    pub expanded: bool,
+}
+
+impl SubagentMore {
+    pub fn element_key(&self) -> String {
+        format!("nav-sub-more-{}-{}", self.parent_uid, self.depth)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +188,18 @@ pub struct SessionRow {
 impl SessionRow {
     pub fn uid(&self) -> &str {
         &self.session.uid
+    }
+
+    /// Whether this row supports archive/restore actions: root sessions always do; subagents only
+    /// when locally hidden (never archived independently of their root).
+    pub fn can_archive(&self) -> bool {
+        if self.session.parent_id.is_none() {
+            return true;
+        }
+        self.archived
+            && self.depth == 0
+            && !self.session.archived
+            && (self.hidden_until_reply || self.session.hidden)
     }
 }
 

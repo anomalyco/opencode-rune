@@ -46,12 +46,13 @@ pub struct BootReport {
 
 type StateKey = (String, String);
 type Value = Option<Arc<str>>;
+type StateValue = (Value, u64);
 
 pub(crate) struct Web {
     ls: Option<web_sys::Storage>,
     pub(crate) idb: Idb,
     seq: Seq,
-    state: WriteBehindState<StateKey, Value>,
+    state: WriteBehindState<StateKey, StateValue>,
     gc: DraftGcState,
     /// When this session last touched each blob (a blob put or referenced).
     pub(crate) touched: HashMap<String, i64>,
@@ -76,9 +77,7 @@ unsafe impl Send for Backend {}
 #[allow(unsafe_code)]
 unsafe impl Sync for Backend {}
 
-pub(crate) fn now_ms() -> i64 {
-    js_sys::Date::now() as i64
-}
+pub(crate) fn now_ms() -> i64 { js_sys::Date::now() as i64 }
 
 impl Storage {
     /// Opens the browser's stores: `localStorage` read into memory now, IndexedDB opening behind.
@@ -87,7 +86,7 @@ impl Storage {
         let mut report = BootReport::default();
         let ls = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
         let mut cache = crate::cache::Cache { complete: true, docs_index: DocsIndex::Loading, ..Default::default() };
-        let mut rows: BTreeMap<String, BTreeMap<String, Arc<str>>> = BTreeMap::new();
+        let mut rows: BTreeMap<String, BTreeMap<String, crate::cache::StateVal>> = BTreeMap::new();
         if let Some(ls) = &ls {
             for i in 0..ls.length().unwrap_or(0) {
                 let Some(full) = ls.key(i).ok().flatten() else { continue };
@@ -103,19 +102,17 @@ impl Storage {
                             cache.windows.insert(key.to_owned(), f);
                         }
                     }
-                    PLUGINS => {
-                        cache.plugins.insert(key.to_owned(), value == "1");
-                    }
-                    TRUST => {
-                        cache.trust.insert(key.to_owned(), value);
-                    }
-                    _ => {
-                        rows.entry(name.to_owned()).or_default().insert(key.to_owned(), value.into());
-                    }
+                    PLUGINS => { cache.plugins.insert(key.to_owned(), value == "1"); }
+                    TRUST => { cache.trust.insert(key.to_owned(), value); }
+                    _ => { rows.entry(name.to_owned()).or_default().insert(key.to_owned(), crate::cache::StateVal::Present(value.into())); }
                 }
             }
         }
         for (name, rows) in rows {
+            if crate::is_lazy_plugin_namespace(&name) && !rows.is_empty() {
+                cache.pin_state_load(&name, crate::cache::PostLoadGuard::AwaitingItems);
+                cache.finish_state_load(&name);
+            }
             cache.state.insert(name, crate::cache::Namespace::Loaded { rows, revision: 1 });
         }
         let cache = Arc::new(std::sync::Mutex::new(cache));
@@ -130,9 +127,7 @@ impl Storage {
 }
 
 impl Backend {
-    pub(crate) fn memory() -> Backend {
-        Backend { web: None }
-    }
+    pub(crate) fn memory() -> Backend { Backend { web: None } }
 
     pub(crate) fn send(&self, cmd: Cmd) {
         match &self.web {
@@ -142,38 +137,32 @@ impl Backend {
     }
 
     pub(crate) fn flush(&self, _reason: FlushReason, _deadline: std::time::Duration) -> FlushReport {
-        let Some(web) = &self.web else { return FlushReport { clean: true, ..FlushReport::default() } };
-        if !wb::has_pending(&web.borrow().state) {
-            return FlushReport { clean: true, ..FlushReport::default() };
-        }
+        let Some(web) = self.web.as_ref().filter(|w| wb::has_pending(&w.borrow().state)) else { return FlushReport { clean: true, ..FlushReport::default() } };
         let rows = state_event(web, WriteBehindEvent::FlushRequested);
         // IndexedDB writes were issued as they came; the browser finishes them on its own.
         FlushReport { clean: false, rows, ..FlushReport::default() }
     }
 
-    pub(crate) fn first_frame(&self, done: Option<crate::Loaded>) {
-        if let Some(done) = done {
-            done();
+    pub(crate) fn first_frame(&self, done: Option<crate::Loaded>) { if let Some(done) = done { done(); } }
+    pub(crate) fn close(&self) -> FlushReport { self.flush(FlushReason::Quit, std::time::Duration::ZERO) }
+    pub(crate) fn evictable_docs(&self) -> bool { self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_))) }
+    pub(crate) fn evictable_state(&self) -> bool { self.web.as_ref().is_some_and(|w| w.borrow().ls.is_some()) }
+    pub(crate) fn tracks_dirty_docs(&self) -> bool { self.web.as_ref().is_some_and(|w| !matches!(w.borrow().idb, Idb::Failed)) }
+    pub(crate) fn tracks_dirty_state(&self) -> bool { self.evictable_state() }
+
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> crate::ColdRead {
+        let Some(web) = self.web.as_ref() else { return crate::ColdRead::Unavailable };
+        let w = web.borrow();
+        let Some(ls) = w.ls.as_ref() else { return crate::ColdRead::Unavailable };
+        match ls.get_item(&format!("{name}:{key}")) {
+            Ok(Some(v)) => crate::ColdRead::Present(Arc::from(v)),
+            Ok(None) => crate::ColdRead::Absent,
+            Err(_) => crate::ColdRead::Unavailable,
         }
     }
 
-    pub(crate) fn close(&self) -> FlushReport {
-        self.flush(FlushReason::Quit, std::time::Duration::ZERO)
-    }
-
-    pub(crate) fn evictable(&self) -> bool {
-        self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_)))
-    }
-
-    pub(crate) fn tracks_dirty_docs(&self) -> bool {
-        self.web.as_ref().is_some_and(|w| !matches!(w.borrow().idb, Idb::Failed))
-    }
-
     pub(crate) fn shrink_memory(&self) {}
-
-    pub(crate) fn sqlite_memory_bytes(&self) -> usize {
-        0
-    }
+    pub(crate) fn sqlite_memory_bytes(&self) -> usize { 0 }
 }
 
 fn offline(cmd: Cmd) {
@@ -192,45 +181,72 @@ fn offline(cmd: Cmd) {
 fn ls_set(web: &Rc<RefCell<Web>>, key: &str, value: Option<&str>) -> Result<(), String> {
     let w = web.borrow();
     let Some(ls) = &w.ls else { return Ok(()) };
-    match value {
-        Some(v) => ls.set_item(key, v),
-        None => ls.remove_item(key),
-    }
-    .map_err(|e| format!("{e:?}"))
+    value.map_or_else(|| ls.remove_item(key), |v| ls.set_item(key, v)).map_err(|e| format!("{e:?}"))
 }
 
 fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
     match cmd {
-        Cmd::State { name, key, value } => {
-            state_event(web, WriteBehindEvent::Set { key: (name, key), value });
+        Cmd::State { name, key, value, seq } => {
+            state_event(web, WriteBehindEvent::Set { key: (name, key), value: (value, seq) });
         }
         Cmd::ClearState { name } => {
             let n = name.clone();
-            state_event(web, WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &Value| k.0 == n)));
+            state_event(web, WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &StateValue| k.0 == n)));
             let prefix = format!("{name}:");
             let keys: Vec<String> = {
                 let w = web.borrow();
                 let Some(ls) = &w.ls else { return };
                 (0..ls.length().unwrap_or(0)).filter_map(|i| ls.key(i).ok().flatten()).filter(|k| k.starts_with(&prefix)).collect()
             };
-            for k in keys {
-                ls_set(web, &k, None).ok();
-            }
+            for k in keys { ls_set(web, &k, None).ok(); }
         }
         Cmd::Window { id, frame } => {
             ls_set(web, &format!("{FRAMES}:{id}"), frame.map(|f| f.to_json().to_string()).as_deref()).ok();
         }
         Cmd::PluginRecord { id, record, done } => {
             let r = ls_set(web, &format!("{PLUGINS}:{id}"), record.enabled.map(|on| if on { "1" } else { "0" })).and_then(|()| ls_set(web, &format!("{TRUST}:{id}"), record.trusted.as_deref()));
-            if let Some(done) = done {
-                done(r.map_err(crate::StorageError));
-            }
+            if let Some(done) = done { done(r.map_err(crate::StorageError)); }
         }
-        // Every namespace was read at open.
+        // Every namespace was read at open; rehydrate any evicted lazy plugin rows from localStorage.
         Cmd::LoadState { names, done } => {
-            drop(names);
-            if let Some(done) = done {
-                done();
+            use crate::cache::PostLoadGuard;
+            let (ls, cache) = { let w = web.borrow(); (w.ls.clone(), w.cache.clone()) };
+            let has_done = done.is_some();
+            let mut pinned = Vec::new();
+            {
+                let mut c = lock_cache(&cache);
+                for name in names {
+                    c.loading_state.remove(&name);
+                    let keys = c.evicted_state_keys(&name);
+                    if keys.is_empty() {
+                        if has_done && crate::is_lazy_plugin_namespace(&name) {
+                            c.pin_state_load(&name, PostLoadGuard::None);
+                            pinned.push(name);
+                        }
+                        continue;
+                    }
+                    if let Some(ls) = &ls {
+                        let mut found = BTreeMap::new();
+                        let mut absent = Vec::new();
+                        for key in keys {
+                            match ls.get_item(&format!("{name}:{key}")) {
+                                Ok(Some(v)) => { found.insert(key, Arc::<str>::from(v)); }
+                                Ok(None) => absent.push(key),
+                                Err(_) => {}
+                            }
+                        }
+                        c.rehydrate_web(&name, found, &absent);
+                        if crate::is_lazy_plugin_namespace(&name) {
+                            c.pin_state_load(&name, PostLoadGuard::JustLoaded);
+                            pinned.push(name);
+                        }
+                    }
+                }
+            }
+            if let Some(done) = done { done(); }
+            if !pinned.is_empty() {
+                let mut c = lock_cache(&cache);
+                for name in &pinned { c.finish_state_load(name); }
             }
         }
         other => idb(web, other),
@@ -238,7 +254,7 @@ fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
 }
 
 /// Steps the state buffer; a batch is written to `localStorage` at once. Returns rows written.
-fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, Value>) -> usize {
+fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, StateValue>) -> usize {
     let effects: Vec<_> = {
         let mut w = web.borrow_mut();
         let Web { seq, state, .. } = &mut *w;
@@ -249,12 +265,15 @@ fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, Value>)
         match effect {
             WriteBehindEffect::ArmTimer { attempt, delay_ms } => {
                 let again = web.clone();
-                later(delay_ms, move || {
-                    state_event(&again, WriteBehindEvent::TimerFired { attempt });
-                });
+                later(delay_ms, move || { state_event(&again, WriteBehindEvent::TimerFired { attempt }); });
             }
             WriteBehindEffect::WriteBatch { attempt, batch } => {
                 let result = write_state(web, &batch);
+                if result.is_ok() {
+                    let cache = web.borrow().cache.clone();
+                    let mut guard = lock_cache(&cache);
+                    for ((name, key), (_, seq)) in &batch { if *seq > 0 { guard.clear_state_dirty(name, key, *seq); } }
+                }
                 written += batch.len();
                 let event = match result {
                     Ok(()) => WriteBehindEvent::WriteSucceeded { attempt },
@@ -269,8 +288,8 @@ fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, Value>)
     written
 }
 
-fn write_state(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, Value>) -> Result<(), String> {
-    for ((name, key), value) in batch {
+fn write_state(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, StateValue>) -> Result<(), String> {
+    for ((name, key), (value, _)) in batch {
         ls_set(web, &format!("{name}:{key}"), value.as_deref())?;
     }
     Ok(())
@@ -290,11 +309,8 @@ pub(crate) fn on_success(req: &IdbRequest, f: impl FnOnce(JsValue) + 'static) {
 }
 
 fn open_idb(web: &Rc<RefCell<Web>>) {
-    let Some(factory) = web_sys::window().and_then(|w| w.indexed_db().ok().flatten()) else {
-        web.borrow_mut().idb = Idb::Failed;
-        return;
-    };
-    let Ok(req) = factory.open_with_u32(DB, 1) else {
+    let opening = web_sys::window().and_then(|w| w.indexed_db().ok().flatten()).and_then(|factory| factory.open_with_u32(DB, 1).ok());
+    let Some(req) = opening else {
         web.borrow_mut().idb = Idb::Failed;
         return;
     };
@@ -311,9 +327,7 @@ fn open_idb(web: &Rc<RefCell<Web>>) {
     let failed = web.clone();
     let on_error = Closure::once_into_js(move || {
         let queued = std::mem::replace(&mut failed.borrow_mut().idb, Idb::Failed);
-        if let Idb::Opening(cmds) = queued {
-            cmds.into_iter().for_each(offline);
-        }
+        if let Idb::Opening(cmds) = queued { cmds.into_iter().for_each(offline); }
     });
     req.set_onerror(Some(on_error.unchecked_ref()));
     let opened = web.clone();
@@ -321,11 +335,7 @@ fn open_idb(web: &Rc<RefCell<Web>>) {
         let Ok(db) = result.dyn_into::<IdbDatabase>() else { return };
         let queued = std::mem::replace(&mut opened.borrow_mut().idb, Idb::Open(db));
         index_documents(&opened);
-        if let Idb::Opening(cmds) = queued {
-            for cmd in cmds {
-                idb(&opened, cmd);
-            }
-        }
+        if let Idb::Opening(cmds) = queued { cmds.into_iter().for_each(|cmd| idb(&opened, cmd)); }
     });
 }
 
@@ -335,12 +345,28 @@ fn index_documents(web: &Rc<RefCell<Web>>) {
     let Ok(req) = store.get_all_keys() else { return };
     let cache = web.borrow().cache.clone();
     on_success(&req, move |keys| {
-        let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut c = lock_cache(&cache);
         for k in js_sys::Array::from(&keys).iter().filter_map(|k| k.as_string()) {
             c.docs.entry(k).or_insert(Doc::Stored);
         }
         c.docs_index = DocsIndex::Ready;
     });
+}
+
+fn lock_cache(cache: &Arc<std::sync::Mutex<crate::cache::Cache>>) -> std::sync::MutexGuard<'_, crate::cache::Cache> {
+    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn pack_tagged(tag: i64, data: &[u8]) -> JsValue {
+    let mut b = tag.to_le_bytes().to_vec();
+    b.extend_from_slice(data);
+    JsValue::from(js_sys::Uint8Array::from(&b[..]))
+}
+
+fn unpack_tagged(v: &JsValue) -> Option<(i64, Vec<u8>)> {
+    let b = bytes(v)?;
+    if b.len() < 8 { return None; }
+    Some((i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])), b[8..].to_vec()))
 }
 
 fn store(web: &Rc<RefCell<Web>>, name: &str, mode: IdbTransactionMode) -> Option<web_sys::IdbObjectStore> {
@@ -353,9 +379,7 @@ fn put(web: &Rc<RefCell<Web>>, name: &str, key: &str, value: Option<&JsValue>, d
     let tx = {
         let w = web.borrow();
         let Idb::Open(db) = &w.idb else {
-            if let Some(done) = done {
-                done(Err(crate::StorageError("IndexedDB is unavailable".into())));
-            }
+            if let Some(done) = done { done(Err(crate::StorageError("IndexedDB is unavailable".into()))); }
             return;
         };
         db.transaction_with_str_and_mode(name, IdbTransactionMode::Readwrite).ok()
@@ -370,28 +394,17 @@ fn put(web: &Rc<RefCell<Web>>, name: &str, key: &str, value: Option<&JsValue>, d
     });
     match (started, done) {
         (Some((tx, _req)), Some(done)) => {
-            let slot = std::rc::Rc::new(RefCell::new(Some(done)));
-            let ok = slot.clone();
-            let on_complete = Closure::once_into_js(move || {
-                if let Some(done) = ok.borrow_mut().take() {
-                    done(Ok(()));
-                }
-            });
+            let slot = Rc::new(RefCell::new(Some(done)));
+            let finish = |slot: Rc<RefCell<Option<crate::Done>>>, res: Result<(), crate::StorageError>| {
+                Closure::once_into_js(move || {
+                    if let Some(done) = slot.borrow_mut().take() { done(res); }
+                })
+            };
+            let on_complete = finish(slot.clone(), Ok(()));
+            let on_error = finish(slot.clone(), Err(crate::StorageError(format!("IndexedDB {name} write failed"))));
+            let on_abort = finish(slot, Err(crate::StorageError(format!("IndexedDB {name} write aborted"))));
             tx.set_oncomplete(Some(on_complete.unchecked_ref()));
-            let err_slot = slot.clone();
-            let err_name = name.to_owned();
-            let on_error = Closure::once_into_js(move || {
-                if let Some(done) = err_slot.borrow_mut().take() {
-                    done(Err(crate::StorageError(format!("IndexedDB {err_name} write failed"))));
-                }
-            });
             tx.set_onerror(Some(on_error.unchecked_ref()));
-            let abort_name = name.to_owned();
-            let on_abort = Closure::once_into_js(move || {
-                if let Some(done) = slot.borrow_mut().take() {
-                    done(Err(crate::StorageError(format!("IndexedDB {abort_name} write aborted"))));
-                }
-            });
             tx.set_onabort(Some(on_abort.unchecked_ref()));
         }
         (None, Some(done)) => done(Err(crate::StorageError("IndexedDB is unavailable".into()))),
@@ -426,45 +439,24 @@ fn idb(web: &Rc<RefCell<Web>>, cmd: Cmd) {
                 let cache = web.borrow().cache.clone();
                 let k = key.clone();
                 Box::new(move |r| {
-                    if r.is_ok() {
-                        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_doc_dirty(&k, seq);
-                    }
+                    if r.is_ok() { lock_cache(&cache).clear_doc_dirty(&k, seq); }
                 })
             });
             put(web, "documents", &key, value.map(|v| JsValue::from_str(&v)).as_ref(), done);
-            let effects = {
-                let mut w = web.borrow_mut();
-                let Web { seq, gc, .. } = &mut *w;
-                draft_gc::step(seq, gc, DraftGcEvent::DocumentsWritten { at_ms: now })
-            };
-            gc_run(web, effects.into_iter().collect());
+            gc_event(web, DraftGcEvent::DocumentsWritten { at_ms: now });
         }
         Cmd::Blob { id, data } => {
             put(web, "blobs", &id, Some(&js_sys::Uint8Array::from(&*data).into()), None);
             web.borrow_mut().touched.insert(id, now);
-            let effects = {
-                let mut w = web.borrow_mut();
-                let Web { seq, gc, .. } = &mut *w;
-                draft_gc::step(seq, gc, DraftGcEvent::BlobUploaded { at_ms: now })
-            };
-            gc_run(web, effects.into_iter().collect());
+            gc_event(web, DraftGcEvent::BlobUploaded { at_ms: now });
         }
         Cmd::Outbox { op, done } => crate::outbox::web::handle(web, op, done),
         Cmd::Preview { server, session, value } => {
-            let key = format!("{server}\n{session}");
-            let v = value.map(|(at, data)| {
-                let mut b = at.to_le_bytes().to_vec();
-                b.extend_from_slice(&data);
-                JsValue::from(js_sys::Uint8Array::from(&b[..]))
-            });
-            put(web, "previews", &key, v.as_ref(), None);
+            let v = value.map(|(at, data)| pack_tagged(at, &data));
+            put(web, "previews", &format!("{server}\n{session}"), v.as_ref(), None);
         }
         Cmd::Cache { key, value } => {
-            let v = value.map(|(version, data)| {
-                let mut b = version.to_le_bytes().to_vec();
-                b.extend_from_slice(&data);
-                JsValue::from(js_sys::Uint8Array::from(&b[..]))
-            });
+            let v = value.map(|(version, data)| pack_tagged(version, &data));
             put(web, "caches", &key, v.as_ref(), None);
         }
         Cmd::LoadDocs { keys, done } => {
@@ -480,7 +472,7 @@ fn idb(web: &Rc<RefCell<Web>>, cmd: Cmd) {
                 get(web, "documents", &key, move |v| {
                     let mut pinned = false;
                     if let Some(text) = v.as_string() {
-                        let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut c = lock_cache(&cache);
                         // Match native: only hydrate keys still in Doc::Stored so deletes cannot resurrect.
                         if matches!(c.docs.get(&k), Some(Doc::Stored)) {
                             c.pin_doc_load(&k);
@@ -490,20 +482,14 @@ fn idb(web: &Rc<RefCell<Web>>, cmd: Cmd) {
                     }
                     let (finished_done, finished_pins) = {
                         let mut l = left.borrow_mut();
-                        if pinned {
-                            l.1.push(k);
-                        }
+                        if pinned { l.1.push(k); }
                         l.0 -= 1;
                         if l.0 == 0 { (l.2.take(), std::mem::take(&mut l.1)) } else { (None, Vec::new()) }
                     };
-                    if let Some(done) = finished_done {
-                        done();
-                    }
+                    if let Some(done) = finished_done { done(); }
                     if !finished_pins.is_empty() {
-                        let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for key in &finished_pins {
-                            c.finish_doc_load(key);
-                        }
+                        let mut c = lock_cache(&cache);
+                        for key in &finished_pins { c.finish_doc_load(key); }
                     }
                 });
             }
@@ -519,14 +505,10 @@ fn idb(web: &Rc<RefCell<Web>>, cmd: Cmd) {
                     }
                 }
                 rows.values_mut().for_each(|l| l.sort_by_key(|r| r.seq));
-                let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if matches!(c.outbox, OutboxCache::Unloaded) {
-                    c.outbox = OutboxCache::Loaded(rows);
-                }
+                let mut c = lock_cache(&cache);
+                if matches!(c.outbox, OutboxCache::Unloaded) { c.outbox = OutboxCache::Loaded(rows); }
                 drop(c);
-                if let Some(done) = done {
-                    done();
-                }
+                if let Some(done) = done { done(); }
             };
             match req {
                 Some(req) => on_success(&req, finish),
@@ -534,11 +516,9 @@ fn idb(web: &Rc<RefCell<Web>>, cmd: Cmd) {
             }
         }
         Cmd::GetBlob { id, done } => get(web, "blobs", &id, move |v| done(bytes(&v))),
-        Cmd::GetPreview { server, session, done } => get(web, "previews", &format!("{server}\n{session}"), move |v| {
-            done(bytes(&v).filter(|b| b.len() >= 8).map(|b| (i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])), b[8..].to_vec())))
-        }),
+        Cmd::GetPreview { server, session, done } => get(web, "previews", &format!("{server}\n{session}"), move |v| done(unpack_tagged(&v))),
         Cmd::GetCache { key, min_version, max_version, done } => get(web, "caches", &key, move |v| {
-            done(bytes(&v).filter(|b| b.len() >= 8 && (min_version..=max_version).contains(&i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])))).map(|b| b[8..].to_vec()))
+            done(unpack_tagged(&v).filter(|(ver, _)| (min_version..=max_version).contains(ver)).map(|(_, data)| data))
         }),
         other => offline(other),
     }
@@ -557,24 +537,24 @@ pub(crate) fn outbox_json(row: &OutboxRow) -> String {
 pub(crate) fn outbox_from(text: &str) -> Option<OutboxRow> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+    let opt = |k: &str| v[k].as_str().map(str::to_owned);
+    let flag = |k: &str, default: bool| v[k].as_bool().unwrap_or(default);
     Some(OutboxRow {
-        server: s("server"),
-        id: s("id"),
-        seq: v["seq"].as_i64().unwrap_or(0),
-        session: s("session"),
-        state: s("state"),
-        operation_json: s("operation_json"),
-        draft_json: s("draft_json"),
-        prompt_json: v["prompt_json"].as_str().map(str::to_owned),
-        attachments: serde_json::from_value(v["attachments"].clone()).unwrap_or_default(),
-        paths_json: s("paths_json"),
-        inbox: v["inbox"].as_bool().unwrap_or(false),
-        why: s("why"),
-        after_check: v["after_check"].as_str().map(str::to_owned),
-        restored: v["restored"].as_bool().unwrap_or(false),
-        durable: v["durable"].as_bool().unwrap_or(true),
-        legacy_json: v["legacy_json"].as_str().map(str::to_owned),
+        server: s("server"), id: s("id"), seq: v["seq"].as_i64().unwrap_or(0), session: s("session"), state: s("state"),
+        operation_json: s("operation_json"), draft_json: s("draft_json"), prompt_json: opt("prompt_json"),
+        attachments: serde_json::from_value(v["attachments"].clone()).unwrap_or_default(), paths_json: s("paths_json"),
+        inbox: flag("inbox", false), why: s("why"), after_check: opt("after_check"), restored: flag("restored", false),
+        durable: flag("durable", true), legacy_json: opt("legacy_json"),
     })
+}
+
+fn gc_event(web: &Rc<RefCell<Web>>, event: DraftGcEvent) {
+    let effects: Vec<_> = {
+        let mut w = web.borrow_mut();
+        let Web { seq, gc, .. } = &mut *w;
+        draft_gc::step(seq, gc, event).into_iter().collect()
+    };
+    gc_run(web, effects);
 }
 
 /// Carries out the blob sweep's effects. A sweep deletes the blobs no document or outbox row
@@ -584,14 +564,7 @@ fn gc_run(web: &Rc<RefCell<Web>>, effects: Vec<DraftGcEffect>) {
         match effect {
             DraftGcEffect::ArmTimer { attempt, delay_ms } => {
                 let again = web.clone();
-                later(u64::try_from(delay_ms).unwrap_or(0), move || {
-                    let effects = {
-                        let mut w = again.borrow_mut();
-                        let Web { seq, gc, .. } = &mut *w;
-                        draft_gc::step(seq, gc, DraftGcEvent::TimerFired { attempt, at_ms: now_ms() })
-                    };
-                    gc_run(&again, effects.into_iter().collect());
-                });
+                later(u64::try_from(delay_ms).unwrap_or(0), move || gc_event(&again, DraftGcEvent::TimerFired { attempt, at_ms: now_ms() }));
             }
             DraftGcEffect::Collect { attempt, at_ms, before_ms } => collect(web, attempt, at_ms, before_ms),
             DraftGcEffect::ReportError(e) => web_sys::console::warn_1(&format!("opencode-storage: blob sweep failed: {e}").into()),
@@ -607,18 +580,14 @@ fn collect(web: &Rc<RefCell<Web>>, attempt: rune_core::machine::Attempt, at_ms: 
         store(web, "blobs", IdbTransactionMode::Readonly).and_then(|s| s.get_all_keys().ok()),
     );
     let (Some(docs), Some(outbox), Some(blobs)) = reqs else {
-        let effects = {
-            let mut w = web.borrow_mut();
-            let Web { seq, gc, .. } = &mut *w;
-            draft_gc::step(seq, gc, DraftGcEvent::CollectFailed { attempt, at_ms, error: "IndexedDB is unavailable".into() })
-        };
-        gc_run(web, effects.into_iter().collect());
+        gc_event(web, DraftGcEvent::CollectFailed { attempt, at_ms, error: "IndexedDB is unavailable".into() });
         return;
     };
     let text = Rc::new(RefCell::new(String::new()));
-    let (t1, t2) = (text.clone(), text.clone());
-    on_success(&docs, move |all| js_sys::Array::from(&all).iter().filter_map(|v| v.as_string()).for_each(|s| t1.borrow_mut().push_str(&s)));
-    on_success(&outbox, move |all| js_sys::Array::from(&all).iter().filter_map(|v| v.as_string()).for_each(|s| t2.borrow_mut().push_str(&s)));
+    for req in [&docs, &outbox] {
+        let dst = text.clone();
+        on_success(req, move |all| js_sys::Array::from(&all).iter().filter_map(|v| v.as_string()).for_each(|s| dst.borrow_mut().push_str(&s)));
+    }
     let web = web.clone();
     // IndexedDB answers requests in the order they were made, so the keys come last.
     on_success(&blobs, move |keys| {
@@ -640,16 +609,9 @@ fn collect(web: &Rc<RefCell<Web>>, attempt: rune_core::machine::Attempt, at_ms: 
                 .collect();
             (stale, oldest)
         };
-        for id in &stale {
-            put(&web, "blobs", id, None, None);
-        }
-        let effects = {
-            let mut w = web.borrow_mut();
-            w.touched.retain(|_, t| *t >= at_ms - BLOB_GRACE_MS);
-            let Web { seq, gc, .. } = &mut *w;
-            draft_gc::step(seq, gc, DraftGcEvent::CollectSucceeded { attempt, at_ms, oldest_orphan_ms: oldest })
-        };
-        gc_run(&web, effects.into_iter().collect());
+        for id in &stale { put(&web, "blobs", id, None, None); }
+        web.borrow_mut().touched.retain(|_, t| *t >= at_ms - BLOB_GRACE_MS);
+        gc_event(&web, DraftGcEvent::CollectSucceeded { attempt, at_ms, oldest_orphan_ms: oldest });
     });
 }
 
@@ -659,25 +621,15 @@ pub struct StorageConfig(());
 impl StorageConfig {
     /// The app's storage ([`crate::AppStorage`]): in the browser, its own stores; the folders
     /// and the import mean nothing here.
-    pub fn app(_app: crate::AppStorage) -> Option<StorageConfig> {
-        Some(StorageConfig(()))
-    }
-
+    pub fn app(_app: crate::AppStorage) -> Option<StorageConfig> { Some(StorageConfig(())) }
     /// The native open's packet hook: here the packet is ready at once.
-    pub fn on_packet(self, _sent: fn()) -> StorageConfig {
-        self
-    }
-
+    pub fn on_packet(self, _sent: fn()) -> StorageConfig { self }
     /// The native open's wait for the single-instance claim: one tab, nothing to wait for.
-    pub fn after_claim(self) -> StorageConfig {
-        self
-    }
+    pub fn after_claim(self) -> StorageConfig { self }
 
     /// The native open's early cache read; the browser keeps no cache rows yet, so nothing is
     /// offered.
-    pub fn early_cache(self, _key: &'static str, _version: i64, _offer: impl FnOnce(&[u8]) + Send + 'static) -> StorageConfig {
-        self
-    }
+    pub fn early_cache(self, _key: &'static str, _version: i64, _offer: impl FnOnce(&[u8]) + Send + 'static) -> StorageConfig { self }
 }
 
 /// The open, as the native backend stages it: here it's done at once (the state is read from
@@ -688,14 +640,8 @@ pub struct Opening {
 }
 
 impl Opening {
-    pub fn boot(&self) -> crate::BootPacket {
-        self.boot.clone()
-    }
-
-    pub fn try_storage(&mut self) -> Option<(Storage, BootReport)> {
-        self.ready.take()
-    }
-
+    pub fn boot(&self) -> crate::BootPacket { self.boot.clone() }
+    pub fn try_storage(&mut self) -> Option<(Storage, BootReport)> { self.ready.take() }
     pub fn proceed(&self) {}
 
     pub fn storage(mut self) -> (Storage, BootReport) {
@@ -713,6 +659,4 @@ impl Storage {
 }
 
 /// Desktop's databases aren't reachable from a browser.
-pub fn desktop_recent_tabs(_dirs: &[std::path::PathBuf]) -> Option<(serde_json::Value, serde_json::Value)> {
-    None
-}
+pub fn desktop_recent_tabs(_dirs: &[std::path::PathBuf]) -> Option<(serde_json::Value, serde_json::Value)> { None }

@@ -36,45 +36,32 @@ pub trait PickerHost: ComposerHost {
     /// Where picks are kept: the open session's id, a new session's draft's own id, or "draft".
     fn picker_scope(&self) -> String;
     /// A new session, which starts with what the toolbar shows.
-    fn picker_draft(&self) -> bool {
-        false
-    }
+    fn picker_draft(&self) -> bool { false }
     /// What the server last said the open session runs with (either part may be empty).
     fn picker_running(&self) -> Option<Selection>;
     /// Whether the open session has a staged revert (`packages/app/src/composer/submit.ts`
     /// `applySelection`: committing a revert can move the session's model, so it must be re-applied).
-    fn picker_reverted(&self) -> bool {
-        false
-    }
+    fn picker_reverted(&self) -> bool { false }
     /// The model when neither the session nor its agent names one.
-    fn picker_fallback_model(&self) -> Option<ModelRef> {
-        None
-    }
+    fn picker_fallback_model(&self) -> Option<ModelRef> { None }
     /// On a subagent's page: its session id and what it runs with. A reply to it always names
     /// its agent and model, so it carries on as itself.
-    fn picker_subagent(&self) -> Option<(String, Selection)> {
-        None
-    }
+    fn picker_subagent(&self) -> Option<(String, Selection)> { None }
     /// The picks kept for `scope` changed: a host that keeps them across a relaunch writes
     /// them (`selection-machine.ts` `persist.write`).
     fn picker_changed(&mut self, _scope: &str) {}
-    /// Whether switching agents is enabled by host settings (even while `Build` is hidden).
-    fn picker_agent_enabled(&self) -> bool {
-        true
-    }
-    /// Whether the toolbar shows the agent's picker.
+    /// Whether switching agents is enabled by host settings (`general.showCustomAgents`).
+    fn picker_agent_enabled(&self) -> bool { true }
+    /// Whether the toolbar shows the agent's picker (`packages/app/src/composer/model.ts`
+    /// `agentOptions`, `packages/app/src/composer/editor/editor.tsx`): shown whenever agent
+    /// switching is enabled and selectable agents are present (including `Build`), on a subagent
+    /// page, or while the agent menu is already open.
     fn picker_show_agent(&self) -> bool {
         self.picker_subagent().is_some()
-            || (self.picker_agent_enabled()
-                && self.pickers().should_show_agent(
-                    &self.picker_scope(),
-                    self.picker_running().as_ref().map(|i| i.agent.as_str()),
-                ))
+            || (self.picker_agent_enabled() && (!self.pickers().catalog.agents.is_empty() || self.pickers().open() == Some(Kind::Agent)))
     }
     /// A key the model search field doesn't use, for the host's own shortcuts.
-    fn picker_search_key(&mut self, _ev: &KeyEvent, _tx: &mut Tx) -> bool {
-        false
-    }
+    fn picker_search_key(&mut self, _ev: &KeyEvent, _tx: &mut Tx) -> bool { false }
 
     /// Lets a live host refresh a partial list or notify plugins without delaying the dialog or its input.
     fn picker_model_opening(&mut self, _tx: &mut Tx) {}
@@ -83,37 +70,23 @@ pub trait PickerHost: ComposerHost {
 
     /// The buttons beside the model search, in order: Manage models opens here; a host that can
     /// connect a provider puts Connect first.
-    fn picker_model_actions(&self) -> Vec<ModelAction> {
-        vec![ModelAction::Manage]
-    }
+    fn picker_model_actions(&self) -> Vec<ModelAction> { vec![ModelAction::Manage] }
     /// Connect was pressed; the list has closed.
     fn picker_model_action(&mut self, _action: ModelAction, _tx: &mut Tx) {}
     /// Opens the unpaid free-model dialog (`DialogSelectModelUnpaid`, `#64927`) when no paid
     /// provider is connected; returns `true` when the host handled the open.
-    fn picker_open_unpaid(&mut self, _tx: &mut Tx) -> bool {
-        false
-    }
+    fn picker_open_unpaid(&mut self, _tx: &mut Tx) -> bool { false }
     /// Whether the experimental model preset menu stands in for the model dialog (`opencode#69456`).
-    fn picker_model_presets(&self) -> bool {
-        false
-    }
-
+    fn picker_model_presets(&self) -> bool { false }
+    /// Whether the preset menu is one list (`presets::list`), with no Favorites and All views.
+    fn picker_presets_single_list(&self) -> bool { false }
     /// A provider's mark beside its name in the narrow window's model drawer.
-    fn picker_provider_mark(&self, _p: &Pal, _provider: &str) -> Option<El> {
-        None
-    }
-
+    fn picker_provider_mark(&self, _p: &Pal, _provider: &str) -> Option<El> { None }
     /// The project picker's rows (a host without one lists none).
-    fn picker_projects(&self) -> Vec<Item> {
-        Vec::new()
-    }
-    fn picker_project_current(&self) -> String {
-        String::new()
-    }
+    fn picker_projects(&self) -> Vec<Item> { Vec::new() }
+    fn picker_project_current(&self) -> String { String::new() }
     fn picker_choose_project(&mut self, _key: &str, _tx: &mut Tx) {}
-    fn picker_project_lead(&self, _p: &Pal, _key: &str, _label: &str) -> Option<El> {
-        None
-    }
+    fn picker_project_lead(&self, _p: &Pal, _key: &str, _label: &str) -> Option<El> { None }
 
     /// What the session runs with now: the agent and model the server last said, or for a new
     /// session the first agent with its configured model. A model the server did not name
@@ -239,11 +212,8 @@ pub trait PickerHost: ComposerHost {
 
     /// Stars or unstars a model (⌘F on the highlighted row, or Favorite in its flyout).
     fn toggle_favorite(&mut self, key: &str, by_pointer: bool) {
-        let std_key = self.pickers().standard_key(key);
-        let norm_map: std::collections::HashMap<String, String> = self.pickers().prefs.favorites.iter()
-            .map(|k| (k.clone(), self.pickers().standard_key(k))).collect();
         let pk = self.pickers_mut();
-        pk.prefs.toggle_favorite_standard(&std_key, |k| norm_map.get(k).cloned().unwrap_or_else(|| k.to_owned()));
+        pk.toggle_favorite_key(key);
         // The row moves between groups; the highlight goes with it, and typing still searches.
         // From the keys the list follows the row to its new place; a press in the flyout
         // leaves the list where it is, as a row the pointer lit is not scrolled to when the
@@ -299,9 +269,7 @@ pub trait PickerHost: ComposerHost {
             }
             menu::Effect::Focus { key, ring, scroll_option } => {
                 self.composer_edit_mut().focused = false;
-                if let Some(opt) = scroll_option {
-                    tx.scroll_into_view_in("picker-scroll", format!("option-{opt}"));
-                }
+                if let Some(opt) = scroll_option { tx.scroll_into_view_in("picker-scroll", format!("option-{opt}")); }
                 tx.focus(key, ring);
             }
             menu::Effect::ReturnTrigger { key, ring } => {
@@ -312,12 +280,8 @@ pub trait PickerHost: ComposerHost {
                     tx.return_focus(key, ring);
                 }
             }
-            menu::Effect::FocusComposer => {
-                self.composer_edit_mut().focused = true;
-            }
-            menu::Effect::LeaveFocus => {
-                self.composer_edit_mut().focused = false;
-            }
+            menu::Effect::FocusComposer => self.composer_edit_mut().focused = true,
+            menu::Effect::LeaveFocus => self.composer_edit_mut().focused = false,
         }
     }
 
@@ -359,9 +323,7 @@ pub trait PickerHost: ComposerHost {
         }
     }
 
-    fn open_picker(&mut self, kind: Kind) {
-        self.open_picker_with(kind, menu::Gesture::Keyboard(menu::EntryFocus::First), &mut Tx::default());
-    }
+    fn open_picker(&mut self, kind: Kind) { self.open_picker_with(kind, menu::Gesture::Keyboard(menu::EntryFocus::First), &mut Tx::default()); }
 
     fn close_picker_with(&mut self, reason: menu::CloseReason, tx: &mut Tx) {
         let pk = self.pickers_mut();
@@ -375,8 +337,7 @@ pub trait PickerHost: ComposerHost {
     }
 
     fn close_picker(&mut self, restore: bool) {
-        let reason = if restore { menu::CloseReason::Escape } else { menu::CloseReason::Replaced };
-        self.close_picker_with(reason, &mut Tx::default());
+        self.close_picker_with(if restore { menu::CloseReason::Escape } else { menu::CloseReason::Replaced }, &mut Tx::default());
     }
 
     fn hover_picker_option(&mut self, key: String, tx: &mut Tx) {
@@ -493,9 +454,7 @@ pub trait PickerHost: ComposerHost {
         self.picker_changed(&session);
     }
 
-    fn choose_picker(&mut self, key: &str) {
-        self.choose_picker_tx(key, &mut Tx::default());
-    }
+    fn choose_picker(&mut self, key: &str) { self.choose_picker_tx(key, &mut Tx::default()); }
 
     fn choose_picker_tx(&mut self, key: &str, tx: &mut Tx) {
         let Some(kind) = self.pickers().open() else { return };
@@ -543,7 +502,7 @@ pub trait PickerHost: ComposerHost {
 }
 
 /// Groups `models` by provider id in the order each provider first appears.
-fn group_by_provider<'a>(models: Vec<&'a Model>) -> Vec<(String, Vec<&'a Model>)> {
+fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(String, Vec<&'a Model>)> {
     let mut out: Vec<(String, Vec<&'a Model>)> = Vec::new();
     for m in models {
         match out.iter_mut().find(|(p, _)| *p == m.provider) {
@@ -584,9 +543,13 @@ fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
                 let fields = [m.name.as_str(), m.group.as_ref(), m.provider.as_str(), m.id.as_str()];
                 search::score(&pk.search.text, &fields).map(|score| (score, m))
             });
-        let mut kept = collapse_aliases(hits, current, &pk.prefs);
-        kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(a.1, b.1)));
-        (Vec::new(), Vec::new(), group_by_provider(kept.into_iter().map(|(_, m)| m).collect()))
+        let mut kept: Vec<(usize, i64, &Model)> = collapse_aliases(hits, current, &pk.prefs)
+            .into_iter()
+            .enumerate()
+            .map(|(seq, (score, m))| (seq, score, m))
+            .collect();
+        kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| newest_first(a.2, b.2)).then_with(|| a.0.cmp(&b.0)));
+        (Vec::new(), Vec::new(), group_by_provider(kept.into_iter().map(|(_, _, m)| m)))
     } else {
         let prefs = &pk.prefs;
         let find = |k: &str| {
@@ -603,48 +566,36 @@ fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
             current,
             prefs,
         );
-        let mut rest = dedup_aliases(
+        let mut rest: Vec<(usize, &Model)> = dedup_aliases(
             pk.catalog.models.iter()
                 .filter(|m| !m.is_speed && pk.visible(m) && !favorites.iter().chain(&recent).any(|x| same_name(m, x))),
             current,
             prefs,
-        );
-        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| newest_first(a, b)));
-        (favorites, recent, group_by_provider(rest))
+        )
+        .into_iter()
+        .enumerate()
+        .collect();
+        rest.sort_unstable_by(|&(ia, a), &(ib, b)| cmp_provider_rank(a, b).then_with(|| newest_first(a, b)).then_with(|| ia.cmp(&ib)));
+        (favorites, recent, group_by_provider(rest.into_iter().map(|(_, m)| m)))
     };
 
     let split = opencode_kit::model::split_free_models(raw_groups);
     let managed = pk.console_provider_ids();
     let first_managed = split.groups.iter().position(|g| managed.contains(&g.category));
 
-    let mut out: Vec<Item> = Vec::new();
-    for m in &favorites {
-        out.push(item(m, FAVORITES, opencode_i18n::t!("dialog.model.favorites"), true));
-    }
-    for m in &recent {
-        out.push(item(m, RECENT, opencode_i18n::t!("dialog.model.recent"), true));
-    }
+    let mut out: Vec<Item> = favorites.iter().map(|m| item(m, FAVORITES, opencode_i18n::t!("dialog.model.favorites"), true))
+        .chain(recent.iter().map(|m| item(m, RECENT, opencode_i18n::t!("dialog.model.recent"), true)))
+        .collect();
+    let mut push_group = |g: &opencode_kit::model::ModelGroup<'_>| {
+        out.extend(g.items.iter().map(|m| item(m, &m.provider, &m.group, false)));
+    };
     for (idx, group) in split.groups.iter().enumerate() {
-        if !managed.contains(&group.category) {
-            for m in &group.items {
-                out.push(item(m, &m.provider, &m.group, false));
-            }
-            continue;
-        }
-        if Some(idx) != first_managed {
-            continue;
-        }
-        for mg in split.groups.iter().filter(|g| managed.contains(&g.category)) {
-            for m in &mg.items {
-                out.push(item(m, &m.provider, &m.group, false));
-            }
-        }
+        if !managed.contains(&group.category) { push_group(group); }
+        else if Some(idx) == first_managed { split.groups.iter().filter(|g| managed.contains(&g.category)).for_each(&mut push_group); }
     }
     if let Some(free) = split.free {
         let heading = opencode_i18n::t!("dialog.model.group.free");
-        for m in free.items {
-            out.push(item(m, FREE, heading, false));
-        }
+        out.extend(free.items.into_iter().map(|m| item(m, FREE, heading, false)));
     }
     super::workspace::apply_workspace_grouping(pk, out)
 }
@@ -652,6 +603,19 @@ fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
 /// Desktop's `popularProviders` (`providers/catalog/order.ts`), which lead the list in this order.
 // `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
 const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+
+fn cmp_fold(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.as_bytes().iter().map(u8::to_ascii_lowercase).cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+fn cmp_provider_rank(a: &Model, b: &Model) -> std::cmp::Ordering {
+    let pa = POPULAR.iter().position(|p| *p == a.provider).unwrap_or(POPULAR.len());
+    let pb = POPULAR.iter().position(|p| *p == b.provider).unwrap_or(POPULAR.len());
+    pa.cmp(&pb).then_with(|| if pa == POPULAR.len() { cmp_fold(&a.group, &b.group) } else { std::cmp::Ordering::Equal })
+}
 
 /// Where a model's provider goes: a popular one by its place, the rest after them by name.
 pub(super) fn provider_rank(m: &Model) -> (usize, String) {
@@ -693,9 +657,10 @@ fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            Some(Nav::Choose) => {
-                if s.pickers().search.preedit().is_none() && let Some(key) = s.picker_active() { s.choose_picker_tx(&key, tx); }
+            Some(Nav::Choose) if s.pickers().search.preedit().is_none() => {
+                if let Some(key) = s.picker_active() { s.choose_picker_tx(&key, tx); }
             }
+            Some(Nav::Choose) => {}
             None if is_space && open != Kind::Model => {
                 if let Some(key) = s.picker_active() { s.choose_picker_tx(&key, tx); }
             }

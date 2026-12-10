@@ -10,12 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opencode_plugin_spec as spec;
-use rune_psychoscript::bridge::{HostCtx, Key, Val};
+use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Completer, Data, JsError, JsFn, JsResult, JsVal};
 
 use super::{Control, Encoding, End, Event, Spec, launch};
-use crate::bindings::{TypedCompleter, services::process as binding};
-use crate::js::{arg_opt_bool, arg_str, arg_val, async_method, call_fn_val, map, method};
+use crate::bindings::{
+    HostHandle, TypedCompleter, records::process_handle as handle_keys, services::process as binding,
+};
+use crate::js::{arg_opt_bool, arg_str, async_method, call_fn_val, map, method};
 
 /// Upper bound on plugin-supplied process timeouts (~24.85 days; fits in `i32` ms and
 /// avoids `Instant` addition overflow or leaking near-immortal timeout threads).
@@ -71,42 +73,48 @@ impl Procs {
         if !self.has_pending.load(Ordering::Acquire) {
             return (Vec::new(), false);
         }
-        let (events, has_more) = match self.inbox.lock() {
-            Ok(mut q) => {
-                if q.is_empty() {
+        let (events, has_more, retired, discarded) = {
+            let Ok(mut q) = self.inbox.lock() else {
+                return (Vec::new(), false);
+            };
+            if q.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return (Vec::new(), false);
+            }
+            match limit {
+                None => {
+                    let all = std::mem::take(&mut *q);
                     self.has_pending.store(false, Ordering::Release);
-                    return (Vec::new(), false);
+                    (all, false, Vec::new(), Vec::new())
                 }
-                match limit {
-                    None => {
-                        let all = std::mem::take(&mut *q);
-                        self.has_pending.store(false, Ordering::Release);
-                        (all, false)
-                    }
-                    Some(cap) => {
-                        let procs = self.procs.borrow();
-                        let mut popped = Vec::with_capacity(cap.min(q.len()));
-                        let mut kept = Vec::new();
-                        let mut remaining_for_vm = false;
-                        for (id, event) in std::mem::take(&mut *q) {
-                            let Some(p) = procs.get(&id) else { continue };
-                            if p.vm != vm {
-                                kept.push((id, event));
-                            } else if popped.len() < cap {
-                                popped.push((id, event));
-                            } else {
-                                remaining_for_vm = true;
-                                kept.push((id, event));
-                            }
+                Some(cap) => {
+                    let procs = self.procs.borrow();
+                    let mut popped = Vec::with_capacity(cap.min(q.len()));
+                    let mut kept = Vec::new();
+                    let mut discarded = Vec::new();
+                    let mut remaining_for_vm = false;
+                    let mut old = std::mem::take(&mut *q);
+                    for (id, event) in old.drain(..) {
+                        let Some(p) = procs.get(&id) else {
+                            discarded.push((id, event));
+                            continue;
+                        };
+                        if p.vm != vm {
+                            kept.push((id, event));
+                        } else if popped.len() < cap {
+                            popped.push((id, event));
+                        } else {
+                            remaining_for_vm = true;
+                            kept.push((id, event));
                         }
-                        *q = kept;
-                        self.has_pending.store(!q.is_empty(), Ordering::Release);
-                        (popped, remaining_for_vm)
                     }
+                    *q = kept;
+                    self.has_pending.store(!q.is_empty(), Ordering::Release);
+                    (popped, remaining_for_vm, old, discarded)
                 }
             }
-            Err(_) => return (Vec::new(), false),
         };
+        drop((retired, discarded));
         let mut out = Vec::new();
         let mut procs = self.procs.borrow_mut();
         for (id, event) in events {
@@ -171,18 +179,30 @@ impl Procs {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 struct ProcessHost {
-    owner: Weak<Procs>,
+    procs: Rc<Procs>,
     get_vm: Rc<dyn Fn() -> u64>,
+    script_signal: JsFn,
+    get_waker: fn() -> Option<rune::Waker>,
 }
 
 impl binding::Service for ProcessHost {
+    fn spawn(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        spec: spec::ProcessSpec,
+    ) -> JsResult<HostHandle<spec::ProcessHandle>> {
+        spawn(ctx, &self.procs, (self.get_vm)(), &self.script_signal, self.get_waker, spec)
+            .map(HostHandle::new)
+    }
+
     fn run_async(
         &self,
         _ctx: &mut HostCtx<'_>,
         spec: spec::ProcessSpec,
         done: TypedCompleter<spec::ProcessOutput>,
     ) -> JsResult<()> {
-        run(spec, done, &self.owner, (self.get_vm)());
+        let owner = Rc::downgrade(&self.procs);
+        run(spec, done, &owner, (self.get_vm)());
         Ok(())
     }
 }
@@ -198,20 +218,12 @@ pub fn build(
     get_waker: fn() -> Option<rune::Waker>,
 ) -> JsResult<()> {
     let get_vm: Rc<dyn Fn() -> u64> = Rc::new(get_vm);
-    let owner = Rc::downgrade(&procs);
-    binding::register(ctx, obj, half, Rc::new(ProcessHost { owner, get_vm: get_vm.clone() }))?;
-    method(ctx, obj, binding::KEY_SPAWN.as_str(), move |ctx, args| {
-        let spec_val = arg_val(args, 0);
-        spawn(ctx, &procs, get_vm(), &script_signal, get_waker, spec_val)
-    });
-    Ok(())
-}
-
-fn decode(ctx: &HostCtx<'_>, spec_val: Val, for_run: bool) -> JsResult<Spec> {
-    let s: spec::ProcessSpec = Data::from_val(ctx, spec_val)
-        .decode()
-        .map_err(|e| JsError::runtime(format!("ProcessSpec: {e}")))?;
-    Ok(spec_from_contract(s, for_run))
+    binding::register(
+        ctx,
+        obj,
+        half,
+        Rc::new(ProcessHost { procs, get_vm, script_signal, get_waker }),
+    )
 }
 
 fn spec_from_contract(s: spec::ProcessSpec, for_run: bool) -> Spec {
@@ -252,18 +264,21 @@ fn spawn(
     vm: u64,
     script_signal: &JsFn,
     get_waker: fn() -> Option<rune::Waker>,
-    spec_val: Val,
+    raw_spec: spec::ProcessSpec,
 ) -> JsResult<Val> {
-    let spec = decode(ctx, spec_val, false)?;
+    let spec = spec_from_contract(raw_spec, false);
     let detached = spec.detached;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let inbox = procs.inbox.clone();
     let has_pending = procs.has_pending.clone();
     let waker = get_waker();
     let control = launch(spec, move |event| {
-        if let Ok(mut q) = inbox.lock() {
-            q.push((id, event));
-            has_pending.store(true, Ordering::Release);
+        {
+            let lock = inbox.lock();
+            if let Ok(mut q) = lock {
+                q.push((id, event));
+                has_pending.store(true, Ordering::Release);
+            }
         }
         if let Some(w) = &waker {
             w();
@@ -288,27 +303,24 @@ fn spawn(
         },
     );
     let h = ctx.new_object(7);
-    const KEY_ID: Key = Key::new("Id");
-    const KEY_OUTPUT: Key = Key::new("Output");
-    const KEY_EXITED: Key = Key::new("Exited");
-    ctx.obj_set(h, KEY_ID, Val::num(id as f64));
-    ctx.obj_set(h, KEY_OUTPUT, output_val);
-    ctx.obj_set(h, KEY_EXITED, exited_val);
+    ctx.obj_set(h, handle_keys::KEY_ID, Val::num(id as f64));
+    ctx.obj_set(h, handle_keys::KEY_OUTPUT, output_val);
+    ctx.obj_set(h, handle_keys::KEY_EXITED, exited_val);
     let c = control.clone();
-    method(ctx, h, "Running", move |_, _| Ok(Val::bool(c.running())));
+    method(ctx, h, handle_keys::KEY_RUNNING.as_str(), move |_, _| Ok(Val::bool(c.running())));
     let c = control.clone();
-    method(ctx, h, "Write", move |ctx, args| {
+    method(ctx, h, handle_keys::KEY_WRITE.as_str(), move |ctx, args| {
         let text = arg_str(ctx, args, 0)?;
         let close = arg_opt_bool(args, 1)?.unwrap_or(false);
         Ok(Val::bool(c.write(text.as_bytes(), close)))
     });
     let c = control;
-    method(ctx, h, "Kill", move |_, _| {
+    method(ctx, h, handle_keys::KEY_KILL.as_str(), move |_, _| {
         c.kill();
         Ok(Val::UNDEFINED)
     });
     let owner = Rc::downgrade(procs);
-    async_method(ctx, h, "WaitAsync", move |_, _, done| {
+    async_method(ctx, h, handle_keys::KEY_WAIT_ASYNC.as_str(), move |_, _, done| {
         // A process that already exited drops done, which resolves the Promise with null.
         if let Some(h) = owner.upgrade()
             && let Some(p) = h.procs.borrow_mut().get_mut(&id)
@@ -333,31 +345,45 @@ fn run(
     let out: RunOutput = Arc::new(Mutex::new((String::new(), String::new(), Some(done))));
     let control: Arc<Mutex<Option<Control>>> = Arc::default();
     let held = control.clone();
-    let launched = launch(spec, move |event| {
-        let Ok(mut o) = out.lock() else { return };
-        match event {
-            Event::Output { stream: 2, text } => o.1.push_str(&text),
-            Event::Output { text, .. } => o.0.push_str(&text),
-            Event::Exit { code, error } => {
-                let (timed_out, _) =
-                    stopped(held.lock().ok().as_ref().and_then(|c| c.as_ref()));
-                let (stdout, stderr) = (std::mem::take(&mut o.0), std::mem::take(&mut o.1));
-                if let Some(done) = o.2.take() {
-                    done.resolve(spec::ProcessOutput {
-                        ok: code == Some(0) && error.is_empty(),
-                        code,
-                        stdout,
-                        stderr,
-                        error: (!error.is_empty()).then_some(error),
-                        timed_out,
-                    });
+    let launched = launch(spec, move |event| match event {
+        Event::Output { stream: 2, text } => {
+            {
+                let lock = out.lock();
+                if let Ok(mut o) = lock {
+                    o.1.push_str(&text);
                 }
+            }
+            drop(text);
+        }
+        Event::Output { text, .. } => {
+            {
+                let lock = out.lock();
+                if let Ok(mut o) = lock {
+                    o.0.push_str(&text);
+                }
+            }
+            drop(text);
+        }
+        Event::Exit { code, error } => {
+            let (stdout, stderr, done) = {
+                let Ok(mut o) = out.lock() else { return };
+                (std::mem::take(&mut o.0), std::mem::take(&mut o.1), o.2.take())
+            };
+            if let Some(done) = done {
+                let (timed_out, _) = held.lock().ok().map_or((false, false), |c| stopped(c.as_ref()));
+                done.resolve(spec::ProcessOutput {
+                    ok: code == Some(0) && error.is_empty(),
+                    code,
+                    stdout,
+                    stderr,
+                    error: (!error.is_empty()).then_some(error),
+                    timed_out,
+                });
             }
         }
     });
-    if let Ok(mut c) = control.lock() {
-        *c = Some(launched.clone());
-    }
+    let prev_control = control.lock().ok().and_then(|mut c| c.replace(launched.clone()));
+    drop(prev_control);
     if let Some(procs) = owner.upgrade() {
         let mut runs = procs.runs.borrow_mut();
         runs.retain(|(_, _, c)| c.running());

@@ -158,9 +158,9 @@ impl ProjectSwitcherHost for App {
                 continue;
             }
             let kind = match &e.conn {
-                ServerConn::Sidecar { .. } => ServerKind::Current,
+                conn if conn.is_local_builtin() => ServerKind::Current,
                 ServerConn::Plugin { .. } => ServerKind::Plugin,
-                ServerConn::Http { .. } => ServerKind::Remote,
+                ServerConn::Sidecar { .. } | ServerConn::Http { .. } => ServerKind::Remote,
             };
             let drilled = drilled.clone();
             let read = move |s: &mut App| {
@@ -250,7 +250,7 @@ impl ProjectSwitcherHost for App {
     }
 
     fn after_project_switcher_close(&mut self, restore_composer: bool) {
-        if restore_composer && self.fixture_run.stage.is_none() {
+        if restore_composer && self.has_composer() && self.fixture_run.stage.is_none() {
             self.composer.focused = true;
         }
     }
@@ -269,14 +269,6 @@ impl ProjectSwitcherHost for App {
 }
 
 impl App {
-    pub fn project_switcher_rows(&self) -> Vec<SwitcherRow> {
-        rows(self)
-    }
-
-    pub fn project_switcher_active(&self, list: &[SwitcherRow]) -> Option<String> {
-        active(self, list)
-    }
-
     pub fn toggle_project_switcher(&mut self, tx: &mut Tx) {
         toggle(self, tx);
     }
@@ -295,14 +287,6 @@ impl App {
 
     pub fn drill_project_worktrees(&mut self, project_id: &str, tx: &mut Tx) {
         drill_worktrees(self, project_id, tx);
-    }
-
-    pub fn project_switcher_back(&mut self, tx: &mut Tx) {
-        back(self, tx);
-    }
-
-    pub fn project_switcher_choose(&mut self, key: &str, tx: &mut Tx) {
-        choose(self, key, tx);
     }
 
     pub fn project_switcher_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {

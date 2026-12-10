@@ -57,9 +57,10 @@ struct Head {
     name: String,
 }
 
+static DESKTOP: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
+
 fn desktop() -> &'static [Arc<Info>] {
-    static ALL: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
-    ALL.get_or_init(|| {
+    DESKTOP.get_or_init(|| {
         // Each element's own text, so one theme can be read alone later.
         let mut rest = THEMES.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("themes.json: not a list"));
         let mut list: Vec<(Head, &'static str)> = Vec::new();
@@ -93,8 +94,9 @@ static LIST: RwLock<Option<Arc<[Arc<Info>]>>> = RwLock::new(None);
 /// Every theme in Desktop's picker order (OpenCode, then the rest by id), then the host's own
 /// (system contrast and plugins, registered at run time).
 pub fn all() -> Arc<[Arc<Info>]> {
-    if let Some(list) = LIST.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return Arc::clone(list);
+    let cached = LIST.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
+    if let Some(list) = cached {
+        return list;
     }
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
     Arc::clone(guard.get_or_insert_with(|| Arc::from(desktop().to_vec().into_boxed_slice())))
@@ -142,35 +144,38 @@ pub type PluginThemeEntry = (String, String, [Map<String, Value>; 2]);
 /// Reconciles all plugin-owned themes against `entries`, adding/updating present themes and
 /// removing any whose plugin was disabled, unloaded, or withdrew its contribution. Moves
 /// [`generation`] only when the resolved set changes.
-pub fn sync_plugin_themes(entries: Vec<PluginThemeEntry>) {
+pub fn sync_plugin_themes(mut entries: Vec<PluginThemeEntry>) {
     if entries.is_empty() {
         let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_none_or(|list| !list.iter().any(|t| t.plugin_owned)) {
             return;
         }
     }
-    let resolved: Vec<PluginThemeEntry> = entries
-        .into_iter()
-        .map(|(id, name, tokens)| (id, name, overlay_tokens(tokens)))
-        .collect();
+    for (_, _, tokens) in &mut entries {
+        *tokens = overlay_tokens(std::mem::take(tokens));
+    }
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
-    let current: Vec<Arc<Info>> = guard
-        .as_ref()
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| desktop().to_vec());
-    let existing_plugins: Vec<&Arc<Info>> = current.iter().filter(|t| t.plugin_owned).collect();
-    let unchanged = existing_plugins.len() == resolved.len()
-        && existing_plugins
-            .iter()
-            .zip(resolved.iter())
-            .all(|(old, (id, name, toks))| old.id == *id && old.name == *name && *old.tokens() == *toks);
+    let slice: &[Arc<Info>] = match guard.as_deref() {
+        Some(s) => s,
+        None => desktop(),
+    };
+    let mut existing = slice.iter().filter(|t| t.plugin_owned);
+    let unchanged = entries.iter().all(|(id, name, toks)| {
+        existing
+            .next()
+            .is_some_and(|old| old.id == *id && old.name == *name && *old.tokens() == *toks)
+    }) && existing.next().is_none();
     if unchanged {
         return;
     }
-    let mut next: Vec<Arc<Info>> = current.into_iter().filter(|t| !t.plugin_owned).collect();
-    for (id, name, toks) in resolved {
-        next.push(Arc::new(Info { id, name, plugin_owned: true, tokens: Tokens::Given(toks) }));
-    }
+    let non_plugin = slice.iter().filter(|t| !t.plugin_owned).count();
+    let mut next: Vec<Arc<Info>> = Vec::with_capacity(non_plugin + entries.len());
+    next.extend(slice.iter().filter(|t| !t.plugin_owned).cloned());
+    next.extend(
+        entries
+            .into_iter()
+            .map(|(id, name, toks)| Arc::new(Info { id, name, plugin_owned: true, tokens: Tokens::Given(toks) })),
+    );
     *guard = Some(Arc::from(next.into_boxed_slice()));
     GENERATION.fetch_add(1, Ordering::Release);
     drop(guard);
@@ -179,17 +184,20 @@ pub fn sync_plugin_themes(entries: Vec<PluginThemeEntry>) {
 
 /// Removes all plugin-owned themes contributed by `plugin_id` (keyed `"<plugin_id>:*"`).
 pub fn unregister_plugin(plugin_id: &str) {
-    let prefix = format!("{plugin_id}:");
+    let matches_plugin = |t: &Arc<Info>| {
+        t.plugin_owned
+            && t.id
+                .strip_prefix(plugin_id)
+                .is_some_and(|rest| rest.starts_with(':'))
+    };
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
     let Some(current) = guard.as_ref() else { return };
-    if !current.iter().any(|t| t.plugin_owned && t.id.starts_with(&prefix)) {
+    let remove_count = current.iter().filter(|t| matches_plugin(t)).count();
+    if remove_count == 0 {
         return;
     }
-    let next: Vec<Arc<Info>> = current
-        .iter()
-        .filter(|t| !(t.plugin_owned && t.id.starts_with(&prefix)))
-        .cloned()
-        .collect();
+    let mut next: Vec<Arc<Info>> = Vec::with_capacity(current.len() - remove_count);
+    next.extend(current.iter().filter(|t| !matches_plugin(t)).cloned());
     *guard = Some(Arc::from(next.into_boxed_slice()));
     GENERATION.fetch_add(1, Ordering::Release);
     drop(guard);
@@ -273,7 +281,7 @@ pub fn contrast(c: &rune::SystemContrast) -> &'static str {
     let src = json(0, crate::palette::THEME).unwrap_or_else(|| crate::palette::THEME.to_owned());
     let base: Value = serde_json::from_str(&src).unwrap_or_default();
     let mut names: Vec<String> = ["light", "dark", "palette"].iter().filter_map(|k| base[*k].as_object()).flat_map(|m| m.keys().cloned()).collect();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     let mode = |dark: bool| -> Map<String, Value> {
         let Ok(t) = rune::Theme::from_json(&src, dark) else { return Map::new() };
@@ -301,4 +309,104 @@ fn forced(name: &str, col: rune::Color, bg: rune::Color, fg: rune::Color, c: &ru
     };
     // Borders draw solid: a contrast theme's lines are what separates its surfaces.
     rune::Color { a: if name.starts_with("border") { 1.0 } else { col.a }, ..pick }
+}
+
+fn token_map_bytes(map: &Map<String, Value>) -> usize {
+    let mut total = map.len().saturating_mul(size_of::<(String, Value)>());
+    for (k, v) in map {
+        total = total
+            .saturating_add(k.capacity())
+            .saturating_add(opencode_kit::json::value_heap_bytes(v));
+    }
+    total
+}
+
+fn info_bytes(info: &Arc<Info>, seen: &mut std::collections::HashSet<usize>) -> usize {
+    if !seen.insert(Arc::as_ptr(info).addr()) {
+        return 0;
+    }
+    let tokens = match &info.tokens {
+        Tokens::Asset { read, .. } => read
+            .get()
+            .map_or(0, |maps| token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1]))),
+        Tokens::Given(maps) => token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1])),
+    };
+    size_of::<Info>()
+        .saturating_add(info.id.capacity())
+        .saturating_add(info.name.capacity())
+        .saturating_add(tokens)
+}
+
+/// Approximate heap bytes retained by parsed theme tables and cached palettes/kits.
+/// Read-only and lock-safe: never parses uninitialized theme entries.
+pub fn estimated_bytes() -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    if let Some(all) = DESKTOP.get() {
+        total = total.saturating_add(all.capacity().saturating_mul(size_of::<Arc<Info>>()));
+        for info in all {
+            total = total.saturating_add(info_bytes(info, &mut seen));
+        }
+    }
+    {
+        let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.as_ref() {
+            total = total.saturating_add(list.len().saturating_mul(size_of::<Arc<Info>>()));
+            for info in list.iter() {
+                total = total.saturating_add(info_bytes(info, &mut seen));
+            }
+        }
+    }
+    total.saturating_add(palette_cache_bytes())
+}
+
+fn palette_cache_bytes() -> usize {
+    use crate::palette::{DEFAULT_KITS, KITS, KitKey, PALS, Pal, PalKey, THEMED, THEMES, ThemeKey};
+    use rune::Theme;
+    use rune_kit::Kit;
+
+    let mut total = PALS
+        .iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .filter(|s| s.get().is_some())
+        .count()
+        .saturating_mul(size_of::<Pal>())
+        .saturating_add(
+            DEFAULT_KITS
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|s| s.get().is_some())
+                .count()
+                .saturating_mul(size_of::<Kit>()),
+        );
+    if let Some(lock) = THEMED.get() {
+        let m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        total = total
+            .saturating_add(m.capacity().saturating_mul(size_of::<PalKey>() + size_of::<Arc<Pal>>() + 1))
+            .saturating_add(m.len().saturating_mul(size_of::<Pal>()));
+    }
+    if let Some(lock) = KITS.get() {
+        let m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        total = total
+            .saturating_add(m.capacity().saturating_mul(size_of::<KitKey>() + size_of::<Arc<Kit>>() + 1))
+            .saturating_add(m.len().saturating_mul(size_of::<Kit>()));
+    }
+    // `rune::Theme` keeps its `colors` / `numbers` maps private; ~16 KiB approximates the ~230
+    // parsed tokens in `assets/theme.json` per cached thread-local `Theme`.
+    const THEME_MAPS_ESTIMATE: usize = 16 * 1024;
+    THEMES
+        .with(|c| {
+            c.try_borrow().map_or(0, |g| {
+                g.1.capacity()
+                    .saturating_mul(size_of::<ThemeKey>() + size_of::<Theme>() + 1)
+                    .saturating_add(
+                        g.1.values()
+                            .fold(0usize, |a, t| a.saturating_add(t.name.capacity()).saturating_add(THEME_MAPS_ESTIMATE)),
+                    )
+            })
+        })
+        .saturating_add(total)
 }

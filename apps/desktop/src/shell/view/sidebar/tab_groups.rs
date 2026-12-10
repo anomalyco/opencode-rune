@@ -11,43 +11,44 @@ use crate::tabs::groups::{self as tg, Color as Hue, Group, Kind, Mode, RenameEve
 use opencode_i18n::t;
 
 pub(crate) mod look;
+pub(crate) mod preview;
 use look::{color_label, tint};
 
-const CHIP: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.04);
-const COUNT: TextStyle = TextStyle::new(11.0, 400.0).lh(16.0);
+pub(super) const CHIP: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.04);
+pub(super) const COUNT: TextStyle = TextStyle::new(11.0, 400.0).lh(16.0);
 const MENU_TRIGGER: &str = "tab-groups-menu";
 /// The list's edge feather and scroll padding (`titlebar.css`: `--vertical-tabs-fade-*`, `scroll-padding-block: 16px`).
 const FADE: f32 = 16.0;
+const GLIDE: Spring = Spring::new(0.22, 0.0);
+
+fn clear_filter(s: &mut App) {
+    let filter = &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter;
+    *filter = rune::TextEdit::new("");
+    filter.focused = true;
+}
+
+fn hide_for_overlay(node: El) -> El {
+    node.opacity(0.0).opacity_motion(Spring::NONE).offset(0.0, 0.0).offset_motion(rune::Anim::INSTANT).motion_intent(rune::MotionIntent::CUT)
+}
+
+fn record_rect(s: &App, key: &str, r: [f32; 4], tx: &mut Tx) {
+    tx.live_only();
+    s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(key.to_owned(), r);
+}
 
 /// Filter field and automatic grouping menu above the side tabs (`VerticalTabGroupsControls`).
 pub(super) fn controls(s: &App, p: &Pal) -> El {
     let st = tg::state(s);
     let placeholder = t!("tabs.groups.filter.placeholder");
     let input = session_view::style::field(&st.filter, UI)
-        .key("tab-groups-filter-input")
-        .label(placeholder)
-        .spellcheck(false)
-        .single_line()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .color(p.text)
-        .placeholder(placeholder, p.faint)
-        .caret(p.text, p.selection)
-        .selection_style(p.field_selection)
+        .key("tab-groups-filter-input").label(placeholder).spellcheck(false).single_line()
+        .grow(1.0).shrink().min_w(0.0).color(p.text).placeholder(placeholder, p.faint)
+        .caret(p.text, p.selection).selection_style(p.field_selection)
         .on_edit(|s: &mut App| &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter)
         .on_input_key(|s: &mut App, ev, tx| {
-            if ev.key != Key::Escape {
-                return false;
-            }
+            if ev.key != Key::Escape { return false; }
             tx.instant();
-            let filter = &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter;
-            if filter.text.is_empty() {
-                tx.blur();
-            } else {
-                *filter = rune::TextEdit::new("");
-                filter.focused = true;
-            }
+            if tg::state(s).filter.text.is_empty() { tx.blur(); } else { clear_filter(s); }
             true
         });
     let mut tail = Vec::with_capacity(2);
@@ -55,9 +56,7 @@ pub(super) fn controls(s: &App, p: &Pal) -> El {
         tail.push(
             super::super::home::projects::icon_button(p, "tab-groups-filter-clear", t!("common.clear"), &ic::CLOSE, false).on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
-                let filter = &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter;
-                *filter = rune::TextEdit::new("");
-                filter.focused = true;
+                clear_filter(s);
                 tx.focus("tab-groups-filter-input", false);
             }),
         );
@@ -115,15 +114,15 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
         Some(groups) => {
             // Share the exact visible-order helper with `App::nav_order()` without recomputing `metas`
             // and `groups` a second time.
-            let shortcuts = tg::visible_uids_from(s, &groups);
+            let shortcuts = crate::tabs::strip_motion::without_closing(s, tg::visible_uids_from(s, &groups));
             let show_hints = crate::tab_hints::shown(s);
             let st = tg::state(s);
             let mut sections = col()
                 .key("tab-groups")
                 .w_full()
+                .motion(GLIDE)
                 .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-                    tx.live_only();
-                    s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert("list".into(), r);
+                    record_rect(s, "list", r, tx);
                     s.strip_laid_out(r);
                 });
             for (n, g) in groups.iter().enumerate() {
@@ -144,7 +143,21 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
             }
             // `titlebar.css`'s vertical tabs: a linear mask feathers each edge by what's hidden under it,
             // up to 16px, so an edge with nothing past it stays hard; keyboard reveals stop clear of it.
-            let viewport = col().grow(1.0).shrink().min_h(0.0).focus_inset(p).scroll_fade(rune::ScrollFade::feather(FADE)).scroll_margin(FADE);
+            let viewport = col()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .focus_inset(p)
+                .scroll_fade(rune::ScrollFade::feather(FADE))
+                .scroll_margin(FADE)
+                .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+                    s.preview_scroll_wheel(tx);
+                    false
+                })
+                .on_pointer_move_local(|s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+                    s.preview_pointer_moved([p.window_x, p.window_y], tx);
+                })
+                .on_scroll_offset(crate::view::tab_preview::watch_scroll(s, crate::view::tab_preview::ScrollSurface::TabGroups));
             session_view::scroller::scroller("tab-groups-scroll").build::<App>(p, viewport, sections)
         }
     };
@@ -159,10 +172,9 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
         .key(format!("tg-{key}"))
         .w_full()
         .gap(2.0)
-        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(layout_key.clone(), r);
-        });
+        .motion(GLIDE)
+        .transition(block_transition(*s.appearance_state.reduced_motion))
+        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| record_rect(s, &layout_key, r, tx));
     if grouped {
         c = c.role("group").label(g.name.clone());
     }
@@ -178,7 +190,8 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
             .role("tablist")
             .label(if grouped { g.name.clone() } else { t!("settings.general.row.interfaceMode.side").to_owned() })
             .w_full()
-            .gap(2.0);
+            .gap(2.0)
+            .motion(GLIDE);
         for &idx in &g.visible {
             if let Some(tab) = s.tabs.get(idx) {
                 rows = rows.child(tab_row(s, p, g, tab, idx, nav_order, show_hints));
@@ -193,14 +206,14 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
                 .radius(1.0)
                 .fill(look::label(s, p, g).rail)
                 .a11y_hidden();
-            c.child(col().key("items").w_full().pl(16.0).child(rail).child(rows))
+            c.child(col().key("items").w_full().pl(16.0).motion(GLIDE).child(rail).child(rows))
         } else {
             c.child(rows)
         };
     }
     let drag_st = &tg::state(s).drag;
     if let Some(dy) = drag_st.dragging_group(&key) {
-        return c.raise().opacity(0.9).offset(0.0, dy).offset_motion(rune::Anim::INSTANT);
+        return if preview::has_overlay_box(s) { hide_for_overlay(c) } else { c.raise().opacity(0.9).offset(0.0, dy).offset_motion(rune::Anim::INSTANT) };
     }
     let shift = drag_st.group_shift(&key);
     if shift != 0.0 {
@@ -281,10 +294,7 @@ fn header(s: &App, p: &Pal, g: &Group) -> El {
         .center_y()
         .radius(6.0)
         .hover_group()
-        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(layout_key.clone(), r);
-        })
+        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| record_rect(s, &layout_key, r, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_group_menu(s, &ctx_key, press.into(), tx))
         .children(look::rule(&look, !g.collapsed && !g.visible.is_empty()))
         .child(toggle)
@@ -357,37 +367,14 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
     };
     let tail = (!is_editing).then(|| {
         let close_uid = uid.clone();
-        let close_btn = row()
-            .key(format!("tg-close-{uid}"))
-            .role("button")
-            .label_static(t!("common.closeTab"))
-            .focusable(true)
-            .absolute(0.0, 0.0)
-            .size(20.0, 20.0)
-            .center()
-            .radius(4.0)
-            .focus_inset(p)
-            .hover(p.hover)
-            .press(p.pressed)
-            .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab(&close_uid, tx))
+        let close_btn = row().key(format!("tg-close-{uid}")).role("button").label_static(t!("common.closeTab")).focusable(true)
+            .absolute(0.0, 0.0).size(20.0, 20.0).center().radius(4.0).focus_inset(p).hover(p.hover).press(p.pressed)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&close_uid, tx))
             .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
         // Status mark and close button share the same out-of-flow 20×20 slot pinned 4 pt from
         // the row's end (matching `sections/row.rs`) so idle titles lose zero width.
-        let mark_el = status_el.map(|m| {
-            row()
-                .key("mark")
-                .absolute(0.0, 0.0)
-                .size(20.0, 20.0)
-                .center()
-                .a11y_hidden()
-                .group_opacity(1.0, 0.0)
-                .child(m)
-        });
-        el().key("tail")
-            .pin(None, Some(4.0), Some(4.0), None)
-            .size(20.0, 20.0)
-            .children(mark_el)
-            .child(session_view::style::hover_reveal(close_btn))
+        let mark_el = status_el.map(|m| row().key("mark").absolute(0.0, 0.0).size(20.0, 20.0).center().a11y_hidden().group_opacity(1.0, 0.0).child(m));
+        el().key("tail").pin(None, Some(4.0), Some(4.0), None).size(20.0, 20.0).children(mark_el).child(session_view::style::hover_reveal(close_btn))
     });
 
     let press_uid = uid.clone();
@@ -423,21 +410,23 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         .hover(if highlighted || dragging.is_some() || marked { Color::TRANSPARENT } else { p.hover })
         .hover_group()
         .hover_motion(INSTANT, INSTANT)
+        .motion(GLIDE)
+        .transition(tab_transition(*s.appearance_state.reduced_motion))
         .matched(format!("{}-{uid}", crate::view::tab_strip::MATCHED))
-        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(layout_key.clone(), r);
-        })
+        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| record_rect(s, &layout_key, r, tx))
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if super::selection::handle_press(s, &sel_press, tx) {
                 return;
             }
             tg::tab_press(s, &press_uid, tx);
         })
-        .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab(&middle_uid, tx))
+        .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&middle_uid, tx))
         .on_double_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.begin_rename(&dbl_target);
+        })
+        .on_pointer_move_local(|s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+            s.preview_pointer_moved([p.window_x, p.window_y], tx);
         })
         .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
             s.hover_prefetch(&hover_uid, inside, tx);
@@ -455,12 +444,17 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         slot = slot.fill(c.bg).box_shadow(Pal::ring_in(c.rail));
     }
     if let Some((dy, lane)) = dragging {
-        let dx = match lane {
-            Some(drag::LaneShift::In) => 16.0,
-            Some(drag::LaneShift::Out) => -16.0,
-            None => 0.0,
+        slot = if preview::has_overlay_box(s) {
+            hide_for_overlay(slot)
+        } else {
+            let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+            let dx = match lane {
+                Some(drag::LaneShift::In) => if rtl { -16.0 } else { 16.0 },
+                Some(drag::LaneShift::Out) => if rtl { 16.0 } else { -16.0 },
+                None => 0.0,
+            };
+            slot.raise().opacity(0.92).offset(dx, dy).offset_motion(rune::Anim::INSTANT)
         };
-        slot = slot.raise().opacity(0.92).offset(dx, dy).offset_motion(rune::Anim::INSTANT);
     } else {
         let shift = drag_st.tab_shift(&tkey);
         if shift != 0.0 {
@@ -544,17 +538,11 @@ fn current_list_top(s: &App) -> Option<f32> {
     s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow().get("list").map(|r| r[1])
 }
 
-fn header_drag(s: &mut App, key: &str, d: &mut Drag, tx: &mut Tx) {
-    if !tg::state(s).filter.text.trim().is_empty() {
-        return;
-    }
+fn dispatch_drag(s: &mut App, d: &Drag, down_source: impl FnOnce() -> drag::Source, tx: &mut Tx) {
+    if !tg::state(s).filter.text.trim().is_empty() { return; }
     let now = *s.clock;
     let event = match d.phase {
-        Phase::Down => drag::Event::Down {
-            source: drag::Source::Group { group_key: key.to_owned() },
-            touch: session_view::style::touch_controls(),
-            list_top: current_list_top(s),
-        },
+        Phase::Down => drag::Event::Down { source: down_source(), touch: session_view::style::touch_controls(), list_top: current_list_top(s) },
         Phase::Move => drag_move(s, d, now),
         Phase::Up if d.cancelled() => drag::Event::Cancel,
         Phase::Up => drag::Event::Up,
@@ -562,17 +550,12 @@ fn header_drag(s: &mut App, key: &str, d: &mut Drag, tx: &mut Tx) {
     tg::drag_step(s, event, tx);
 }
 
+fn header_drag(s: &mut App, key: &str, d: &mut Drag, tx: &mut Tx) {
+    dispatch_drag(s, d, || drag::Source::Group { group_key: key.to_owned() }, tx);
+}
+
 #[allow(clippy::too_many_arguments)]
-fn tab_drag(
-    s: &mut App,
-    tkey: &str,
-    uid: &str,
-    tab_index: usize,
-    group_key: Option<String>,
-    manual_id: Option<String>,
-    d: &mut Drag,
-    tx: &mut Tx,
-) {
+fn tab_drag(s: &mut App, tkey: &str, uid: &str, tab_index: usize, group_key: Option<String>, manual_id: Option<String>, d: &mut Drag, tx: &mut Tx) {
     if d.phase == Phase::Down && super::selection::enabled(s) && super::selection::is_modifier(tx.mods()) {
         return;
     }
@@ -583,21 +566,7 @@ fn tab_drag(
     if tg::handle_tab_tear(s, uid, tab_index, d, tx) {
         return;
     }
-    if !tg::state(s).filter.text.trim().is_empty() {
-        return;
-    }
-    let now = *s.clock;
-    let event = match d.phase {
-        Phase::Down => drag::Event::Down {
-            source: drag::Source::Tab { tab_key: tkey.to_owned(), group_key, manual_id },
-            touch: session_view::style::touch_controls(),
-            list_top: current_list_top(s),
-        },
-        Phase::Move => drag_move(s, d, now),
-        Phase::Up if d.cancelled() => drag::Event::Cancel,
-        Phase::Up => drag::Event::Up,
-    };
-    tg::drag_step(s, event, tx);
+    dispatch_drag(s, d, || drag::Source::Tab { tab_key: tkey.to_owned(), group_key, manual_id }, tx);
 }
 
 fn measure_geometry(s: &App) -> Option<drag::Geometry> {
@@ -608,10 +577,27 @@ fn measure_geometry(s: &App) -> Option<drag::Geometry> {
     let top = list_rect[1];
     let mut blocks = Vec::new();
     let mut rows = Vec::new();
+    let mut probe = String::new();
+    let lookup_rect = |probe: &mut String, prefix: &str, id: &str| -> Option<[f32; 4]> {
+        let len = prefix.len().saturating_add(id.len());
+        if len <= 128 {
+            let mut buf = [0u8; 128];
+            buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            buf[prefix.len()..len].copy_from_slice(id.as_bytes());
+            if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+                return rects.get(key).copied();
+            }
+        }
+        probe.clear();
+        probe.reserve(len);
+        probe.push_str(prefix);
+        probe.push_str(id);
+        rects.get(probe.as_str()).copied()
+    };
     for g in &groups {
         let grouped = g.kind != Kind::Ungrouped;
         let mid = g.manual_id().map(str::to_owned);
-        if let Some(sr) = rects.get(&format!("section:{}", g.key)) {
+        if let Some(sr) = lookup_rect(&mut probe, "section:", &g.key) {
             if grouped {
                 blocks.push(drag::Block::Group {
                     key: g.key.clone(),
@@ -623,14 +609,14 @@ fn measure_geometry(s: &App) -> Option<drag::Geometry> {
             } else {
                 for &i in &g.visible {
                     let tk = &items[i].key;
-                    if let Some(tr) = rects.get(&format!("tab:{tk}")) {
+                    if let Some(tr) = lookup_rect(&mut probe, "tab:", tk) {
                         blocks.push(drag::Block::Tab { key: tk.clone(), top: tr[1] - top, bottom: tr[1] - top + tr[3] });
                     }
                 }
             }
         }
         if grouped
-            && let Some(hr) = rects.get(&format!("header:{}", g.key))
+            && let Some(hr) = lookup_rect(&mut probe, "header:", &g.key)
         {
             rows.push(drag::StripRow::Header {
                 group_key: g.key.clone(),
@@ -646,7 +632,7 @@ fn measure_geometry(s: &App) -> Option<drag::Geometry> {
         let vis_len = g.visible.len();
         for (pos, &i) in g.visible.iter().enumerate() {
             let tk = &items[i].key;
-            if let Some(tr) = rects.get(&format!("tab:{tk}")) {
+            if let Some(tr) = lookup_rect(&mut probe, "tab:", tk) {
                 rows.push(drag::StripRow::Tab {
                     tab_key: tk.clone(),
                     group_key: grouped.then(|| g.key.clone()),
@@ -663,6 +649,8 @@ fn measure_geometry(s: &App) -> Option<drag::Geometry> {
     Some(drag::Geometry {
         list_left: list_rect[0],
         list_top: top,
+        list_width: list_rect[2],
+        rtl: opencode_i18n::direction() == opencode_i18n::Direction::Rtl,
         freeform: tg::effective_mode(s) == Mode::None,
         next_color: Some(next_color),
         blocks,
@@ -670,23 +658,23 @@ fn measure_geometry(s: &App) -> Option<drag::Geometry> {
     })
 }
 
+fn seed_tab_groups_scene(s: &mut App) {
+    crate::scenes::open_scene(s);
+    s.finish_stream();
+    crate::scenes::side_tabs(s);
+    s.settings.sidebar_organize = crate::settings::Organize::List;
+    s.settings.tab_groups = Some(true);
+}
+
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // Experimental Tab groups: side tabs grouped by project.
     ("sidebar-tab-groups-project", |s| {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        crate::scenes::side_tabs(s);
-        s.settings.sidebar_organize = crate::settings::Organize::List;
-        s.settings.tab_groups = Some(true);
+        seed_tab_groups_scene(s);
         tg::set_mode(s, Mode::Project);
     }),
     // Experimental Tab groups: side tabs with two colored manual groups + ungrouped tabs.
     ("sidebar-tab-groups-manual", |s| {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        crate::scenes::side_tabs(s);
-        s.settings.sidebar_organize = crate::settings::Organize::List;
-        s.settings.tab_groups = Some(true);
+        seed_tab_groups_scene(s);
         let keys: Vec<String> = s.tabs.iter().map(tg::tab_key).collect();
         tg::update(s, |d| {
             d.mode = Mode::None;
@@ -694,10 +682,9 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
                 tg::ManualGroup { id: "mg1".into(), name: "Frontend".into(), color: Hue::Blue },
                 tg::ManualGroup { id: "mg2".into(), name: "Backend".into(), color: Hue::Green },
             ];
-            if let Some(k) = keys.first() { d.manual_assignments.insert(k.clone(), "mg1".into()); }
-            if let Some(k) = keys.get(1) { d.manual_assignments.insert(k.clone(), "mg1".into()); }
-            if let Some(k) = keys.get(2) { d.manual_assignments.insert(k.clone(), "mg2".into()); }
-            if let Some(k) = keys.get(3) { d.manual_assignments.insert(k.clone(), "mg2".into()); }
+            for (k, gid) in keys.iter().zip(["mg1", "mg1", "mg2", "mg2"]) {
+                d.manual_assignments.insert(k.clone(), gid.into());
+            }
         });
     }),
 ]);

@@ -27,7 +27,7 @@ mod native {
     /// Seconds between two looks at what the list would show.
     const EVERY: f64 = 2.0;
 
-    type JumpStamp = (bool, u64, u64, u64, u64, u64);
+    type JumpStamp = (bool, (u64, u64), u64, u64, u64, u64);
 
     /// When the jump list was last looked at and the input versions last emitted (stored in `App::kernel.slots`).
     #[derive(Default)]
@@ -44,10 +44,10 @@ mod native {
         if !s.live() || !s.persists() || !matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready) || now - last < EVERY {
             return;
         }
-        let is_sidecar = crate::servers::runtime::active(s).is_sidecar();
+        let is_sidecar = crate::servers::runtime::is_local_sidecar(crate::servers::runtime::active(s));
         let stamp: JumpStamp = (
             is_sidecar,
-            rune::Tracked::version(&s.sessions),
+            crate::session_cost::sessions_structural_version(s),
             rune::Tracked::version(&s.projects),
             rune::Tracked::version(&s.project_state.used),
             rune::Tracked::version(&s.recent_page),
@@ -93,7 +93,7 @@ mod native {
             .task(JumpItem::new(opencode_i18n::t!("desktop.menu.newSession"), link("new-session")))
             .task(JumpItem::new(opencode_i18n::t!("desktop.menu.newWindow"), link("new-window")));
         // Only the app's own server's: a link opens there.
-        if !crate::servers::runtime::active(s).is_sidecar() {
+        if !crate::servers::runtime::is_local_sidecar(crate::servers::runtime::active(s)) {
             return list;
         }
         let projects = s
@@ -103,7 +103,7 @@ mod native {
             .map(|p| JumpItem::new(if p.name.is_empty() { crate::projects::folder_name(&p.directory) } else { p.name.clone() }, link(&format!("open?project={}", percent(&p.directory)))).description(p.directory.clone()))
             .collect();
         let mut top: Vec<(&opencode_kit::model::SessionInfo, i64)> = Vec::with_capacity(RECENT);
-        for info in s.sessions.iter().filter(|i| i.parent.is_none() && i.archived.is_none() && !i.title.is_empty()) {
+        for info in s.sessions.iter().filter(|i| i.parent.is_none() && !i.is_archived() && !i.title.is_empty()) {
             let ms = s.recent_page.active_ms(info);
             if top.len() == RECENT && ms <= top[RECENT - 1].1 {
                 continue;

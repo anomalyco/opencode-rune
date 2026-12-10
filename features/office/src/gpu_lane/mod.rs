@@ -27,7 +27,10 @@ use office_protocol::{
     AdapterLuid, GpuFrame, GpuLaneCapabilities, GpuLaneStatus, GpuPoolSlot, GpuSlotRelease, Request,
 };
 
-pub use machine::{GpuLaneState, PendingOffer, RegisteredSlot, SlotWatermark};
+pub use machine::{
+    ActiveLane, FallbackLane, GpuLaneState, NegotiatingLane, PendingOffer, RegisteredSlot,
+    SlotWatermark,
+};
 use machine::{GpuLaneEffect, GpuLaneEvent, select_transport, step};
 
 /// Explicit lifecycle state machine for one accepted [`GpuFrameLease`].
@@ -195,9 +198,9 @@ fn clear_slot_in_flight(epoch: u64, slot_id: u32, generation: u64) {
         return;
     }
     let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
-    if let GpuLaneState::Active { epoch: cur, slots, .. } = &mut guard.state
-        && *cur == epoch
-        && let Some(slot) = slots.get_mut(&slot_id)
+    if let GpuLaneState::Active(act) = &mut guard.state
+        && act.epoch == epoch
+        && let Some(slot) = act.slots.get_mut(&slot_id)
         && slot.generation == generation
     {
         slot.in_flight = false;
@@ -253,7 +256,7 @@ fn controller() -> &'static Mutex<Controller> {
 
 fn mirror_state(state: &GpuLaneState) {
     let ep = match state {
-        GpuLaneState::Active { epoch, .. } => *epoch,
+        GpuLaneState::Active(a) => a.epoch,
         _ => 0,
     };
     ACTIVE_EPOCH.store(ep, Ordering::Release);
@@ -265,7 +268,7 @@ fn mirror_state(state: &GpuLaneState) {
     #[cfg(target_os = "macos")]
     {
         let max_slots = match state {
-            GpuLaneState::Active { max_slots, .. } => *max_slots,
+            GpuLaneState::Active(a) => a.max_slots,
             _ => 0,
         };
         ACTIVE_MAX_SLOTS.store(max_slots, Ordering::Release);
@@ -324,11 +327,6 @@ pub(crate) fn slot_retire_gen(slot_id: u32) -> u64 {
         .map_or(0, |c| c.load(Ordering::Acquire))
 }
 
-/// Returns a snapshot of the host GPU lane state machine (useful for diagnostics).
-pub fn state_snapshot() -> GpuLaneState {
-    controller().lock().unwrap_or_else(|e| e.into_inner()).state.clone()
-}
-
 /// Returns the presenting window's adapter identifier (Windows DXGI LUID via Rune's safe
 /// `NativeSurface` API, or `AdapterLuid::MACOS_ANY` on macOS where `IOSurface` sharing is
 /// kernel-managed across same-host Metal devices).
@@ -382,10 +380,11 @@ fn generate_session_nonce() -> Option<String> {
 fn step_locked(guard: &mut Controller, event: GpuLaneEvent) -> (Vec<GpuLaneEffect>, bool, Option<u32>) {
     let effects = step(&mut guard.state, event);
     mirror_state(&guard.state);
-    let keep_mach = matches!(
-        guard.state,
-        GpuLaneState::Negotiating { pending: Some(_), .. } | GpuLaneState::Active { .. }
-    );
+    let keep_mach = match &guard.state {
+        GpuLaneState::Negotiating(n) => n.pending.is_some(),
+        GpuLaneState::Active(_) => true,
+        GpuLaneState::FallbackBytes(_) => false,
+    };
     #[cfg(target_os = "macos")]
     let pid = guard.child_pid;
     #[cfg(not(target_os = "macos"))]
@@ -397,14 +396,6 @@ fn dispatch(build: impl FnOnce(&mut Controller) -> GpuLaneEvent) -> bool {
     let initial = {
         let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
         let event = build(&mut guard);
-        step_locked(&mut guard, event)
-    };
-    dispatch_effects(initial)
-}
-
-fn dispatch_event(event: GpuLaneEvent) -> bool {
-    let initial = {
-        let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
         step_locked(&mut guard, event)
     };
     dispatch_effects(initial)
@@ -555,20 +546,20 @@ fn pack_luid(luid: Option<AdapterLuid>) -> u64 {
 }
 
 pub(crate) fn on_engine_status(status: GpuLaneStatus) -> bool {
-    dispatch_event(GpuLaneEvent::EngineStatus(status))
+    dispatch(|_| GpuLaneEvent::EngineStatus(status))
 }
 
 pub(crate) fn on_slot_registered(slot: GpuPoolSlot) -> bool {
-    dispatch_event(GpuLaneEvent::RegisterSlot(slot))
+    dispatch(|_| GpuLaneEvent::RegisterSlot(slot))
 }
 
 pub(crate) fn on_slot_retired(epoch: u64, slot_id: u32, generation: u64) -> bool {
-    dispatch_event(GpuLaneEvent::RetireSlot { epoch, slot_id, generation })
+    dispatch(|_| GpuLaneEvent::RetireSlot { epoch, slot_id, generation })
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn report_import_failed(epoch: u64, reason: String) -> bool {
-    dispatch_event(GpuLaneEvent::ImportFailed { epoch, reason })
+    dispatch(|_| GpuLaneEvent::ImportFailed { epoch, reason })
 }
 
 pub(crate) fn on_engine_stopped() -> bool {
@@ -607,9 +598,10 @@ pub(crate) fn discard_unaccepted_frame(frame: &GpuFrame) {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, FrameReject> {
     let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
-    let GpuLaneState::Active { epoch, slots, watermarks, .. } = &mut guard.state else {
+    let GpuLaneState::Active(act) = &mut guard.state else {
         return Err(FrameReject::StaleEpoch);
     };
+    let ActiveLane { epoch, slots, watermarks, .. } = &mut **act;
     if frame.epoch != *epoch {
         return Err(FrameReject::StaleEpoch);
     }

@@ -2,7 +2,8 @@
 //! isolation, per-tab element refs (with OOPIF session tracking), diagnostics, bounded captures,
 //! and shared-pool ordered FIFO outbound dispatch.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,6 +14,7 @@ use opencode_kit::browser_rpc::{
 use opencode_kit::client::Server;
 use opencode_kit::servers::ServerKey;
 use rune::time::Instant;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use super::exec::ActiveCommand;
@@ -30,7 +32,13 @@ static NEXT_ATTACHMENT_GEN: AtomicU64 = AtomicU64::new(1);
 mod captures;
 mod outbound;
 mod refs;
-pub(super) use captures::{MAX_GLOBAL_IDLE_CAPTURE_BYTES, is_idle_evictable, prune_idle_captures};
+pub(crate) use captures::trim_cold_captures;
+pub(super) use captures::{
+    MAX_GLOBAL_IDLE_CAPTURE_BYTES, PreservedSessionCaptures, captures_estimated_bytes,
+    drop_server_from_preserved, drop_tab_from_preserved, has_stale_preserved, is_idle_evictable,
+    offload_all_preserved, offload_files, offload_preserved, payload_bytes, prune_idle_captures,
+    prune_preserved, stash_preserved,
+};
 pub(super) use outbound::outbound_results_version;
 use outbound::{OutboundMsg, OutboundWorker};
 pub(super) use refs::TabRefs;
@@ -103,25 +111,28 @@ pub(super) struct SessionAttachment {
     pub attach_abort: Option<(u64, AbortHandle)>,
     pub outbound: Option<OutboundWorker>,
     pub waker: Option<rune::Waker>,
-    pub fetch_aborts: HashMap<String, AbortHandle>,
+    pub fetch_aborts: FxHashMap<String, AbortHandle>,
     pub wire_to_host: BTreeMap<String, u64>,
     pub host_to_wire: BTreeMap<u64, String>,
-    pub generations: HashMap<u64, u64>,
-    pub last_urls: HashMap<u64, String>,
-    pub refs: HashMap<u64, TabRefs>,
-    pub frames: HashMap<u64, TabFrameState>,
-    pub cdp_bootstrapped: HashSet<u64>,
+    /// Preserved `host_id -> tab_<uuid>` IDs restored from `BrowserRpcState::preserved_wire_tabs`
+    /// and consumed on the first `sync_tabs` pass so lazy re-attach keeps identical wire tab IDs.
+    pub restored_wire_tabs: BTreeMap<u64, String>,
+    pub generations: FxHashMap<u64, u64>,
+    pub last_urls: FxHashMap<u64, String>,
+    pub refs: FxHashMap<u64, TabRefs>,
+    pub frames: FxHashMap<u64, TabFrameState>,
+    pub cdp_bootstrapped: FxHashSet<u64>,
     pub bootstrap_frame_reqs: Vec<(u64, u64, Option<String>)>,
-    pub diagnostics: HashMap<u64, TabDiagnostics>,
-    pub captures: HashMap<u64, Vec<CapturedFile>>,
+    pub diagnostics: FxHashMap<u64, TabDiagnostics>,
+    pub captures: FxHashMap<u64, Vec<CapturedFile>>,
     pub capture_lru: VecDeque<(u64, String)>,
     pub last_activity: Instant,
     pub idle: std::cell::Cell<super::idle_prune::IdleResidency>,
-    pub download_wire_ids: HashMap<(u64, String), String>,
+    pub download_wire_ids: FxHashMap<(u64, String), String>,
     pub trace_recording: Option<TraceRecording>,
-    pub cpu_started: HashMap<u64, CpuRecording>,
-    pub heap_chunks: HashMap<u64, (String, bool)>,
-    pub download_origins: HashMap<(u64, String), Vec<String>>,
+    pub cpu_started: FxHashMap<u64, CpuRecording>,
+    pub heap_chunks: FxHashMap<u64, (String, bool)>,
+    pub download_origins: FxHashMap<(u64, String), Vec<String>>,
     pub pending_close_tabs: Vec<u64>,
     pub pending_previews: super::pending_previews::PendingPreviews,
     pub agent_tab_id: Option<String>,
@@ -149,25 +160,26 @@ impl SessionAttachment {
             attach_abort: None,
             outbound: None,
             waker,
-            fetch_aborts: HashMap::new(),
+            fetch_aborts: FxHashMap::default(),
             wire_to_host: BTreeMap::new(),
             host_to_wire: BTreeMap::new(),
-            generations: HashMap::new(),
-            last_urls: HashMap::new(),
-            refs: HashMap::new(),
-            frames: HashMap::new(),
-            cdp_bootstrapped: HashSet::new(),
+            restored_wire_tabs: BTreeMap::new(),
+            generations: FxHashMap::default(),
+            last_urls: FxHashMap::default(),
+            refs: FxHashMap::default(),
+            frames: FxHashMap::default(),
+            cdp_bootstrapped: FxHashSet::default(),
             bootstrap_frame_reqs: Vec::new(),
-            diagnostics: HashMap::new(),
-            captures: HashMap::new(),
+            diagnostics: FxHashMap::default(),
+            captures: FxHashMap::default(),
             capture_lru: VecDeque::new(),
             last_activity: Instant::now(),
             idle: std::cell::Cell::new(super::idle_prune::IdleResidency::Active),
-            download_wire_ids: HashMap::new(),
+            download_wire_ids: FxHashMap::default(),
             trace_recording: None,
-            cpu_started: HashMap::new(),
-            heap_chunks: HashMap::new(),
-            download_origins: HashMap::new(),
+            cpu_started: FxHashMap::default(),
+            heap_chunks: FxHashMap::default(),
+            download_origins: FxHashMap::default(),
             pending_close_tabs: Vec::new(),
             pending_previews: super::pending_previews::PendingPreviews::default(),
             agent_tab_id: None,
@@ -175,6 +187,15 @@ impl SessionAttachment {
             hold_touched: Vec::new(),
             diag_scope_seed,
         }
+    }
+
+    pub(super) fn seed_preserved_wire_tabs(&mut self, preserved: BTreeMap<u64, String>) {
+        self.restored_wire_tabs = preserved;
+    }
+
+    pub(super) fn seed_preserved_captures(&mut self, preserved: PreservedSessionCaptures) {
+        self.captures = preserved.captures;
+        self.capture_lru = preserved.capture_lru;
     }
 
     #[inline]
@@ -218,6 +239,8 @@ impl SessionAttachment {
                 let _ = app.workspace_panes.browser.host.send_typed_cdp(hid, "HeapProfiler.disable", serde_json::json!({}), None);
             }
         }
+        captures::offload_map(std::mem::take(&mut self.captures));
+        self.capture_lru.clear();
         self.stop_outbound();
         if let Some((_, abort)) = self.attach_abort.take() {
             abort.abort();
@@ -467,7 +490,9 @@ impl SessionAttachment {
             self.cdp_bootstrapped.remove(&host_id);
             self.bootstrap_frame_reqs.retain(|(h, _, _)| *h != host_id);
             self.diagnostics.remove(&host_id);
-            self.captures.remove(&host_id);
+            if let Some(dropped) = self.captures.remove(&host_id) {
+                captures::offload_files(dropped);
+            }
             self.capture_lru.retain(|(h, _)| *h != host_id);
             self.download_wire_ids.retain(|(hid, _), _| *hid != host_id);
             if let Some(rec) = self.cpu_started.remove(&host_id)
@@ -487,6 +512,30 @@ impl SessionAttachment {
             super::exec::files::cleanup_tab_uploads(app, host_id);
             self.download_origins.retain(|(hid, _), _| *hid != host_id);
         }
+        // Also prune any captures (for example restored from `preserved_captures`) whose tab
+        // closed or turned private before `host_to_wire` registered it.
+        if !self.captures.is_empty() {
+            let stale_cap_tabs: Vec<u64> = self
+                .captures
+                .keys()
+                .copied()
+                .filter(|id| !host_ids.contains(id))
+                .collect();
+            if !stale_cap_tabs.is_empty() {
+                let mut dropped = Vec::new();
+                for hid in stale_cap_tabs {
+                    if let Some(files) = self.captures.remove(&hid) {
+                        dropped.extend(files);
+                    }
+                    self.capture_lru.retain(|(h, _)| *h != hid);
+                }
+                captures::offload_files(dropped);
+                if self.captures.is_empty() {
+                    self.captures.shrink_to_fit();
+                    self.capture_lru.shrink_to_fit();
+                }
+            }
+        }
 
         let mut added_ids: Vec<u64> = Vec::new();
         let mut tabs = Vec::with_capacity(host_ids.len());
@@ -496,22 +545,28 @@ impl SessionAttachment {
                 .entry(*host_id)
                 .or_insert_with(|| {
                     added_ids.push(*host_id);
-                    let wid = new_tab_id();
+                    let wid = self.restored_wire_tabs.remove(host_id).unwrap_or_else(new_tab_id);
                     self.wire_to_host.insert(wid.clone(), *host_id);
                     wid
                 })
                 .clone();
             let Some(tab) = app.workspace_panes.browser.host.tab(*host_id) else { continue };
-            let url_changed = self
-                .last_urls
-                .get(host_id)
-                .is_some_and(|prev| prev != &tab.url && !tab.url.is_empty());
+            let url_changed = match self.last_urls.entry(*host_id) {
+                Entry::Occupied(mut e) => {
+                    let changed = e.get() != &tab.url && !tab.url.is_empty();
+                    if changed {
+                        e.insert(tab.url.clone());
+                    }
+                    changed
+                }
+                Entry::Vacant(v) => {
+                    v.insert(tab.url.clone());
+                    false
+                }
+            };
             if url_changed {
                 self.bump_generation(*host_id);
                 self.record_recording_url(*host_id, &tab.url);
-            }
-            if !self.last_urls.contains_key(host_id) || url_changed {
-                self.last_urls.insert(*host_id, tab.url.clone());
             }
             let generation = *self.generations.entry(*host_id).or_insert(1);
             self.diagnostics
@@ -521,7 +576,7 @@ impl SessionAttachment {
             for f in &tab.files {
                 let key = (*host_id, f.id.clone());
                 self.download_wire_ids.entry(key.clone()).or_insert_with(new_file_id);
-                if !self.download_origins.contains_key(&key) {
+                self.download_origins.entry(key).or_insert_with(|| {
                     let mut origins = if let Some(src) = f.source_url.as_ref().filter(|u| !u.is_empty()) {
                         vec![src.clone()]
                     } else {
@@ -532,10 +587,13 @@ impl SessionAttachment {
                     };
                     origins.sort();
                     origins.dedup();
-                    self.download_origins.insert(key, origins);
-                }
+                    origins
+                });
             }
             tabs.push(build_wire_tab(&wire_id, tab, generation));
+        }
+        if !self.restored_wire_tabs.is_empty() {
+            self.restored_wire_tabs.clear();
         }
 
         let active_wire = app
@@ -608,22 +666,22 @@ impl SessionAttachment {
         self.capture_lru.push_back((host_id, keep_id.clone()));
         let list = self.captures.entry(host_id).or_default();
         list.push(file);
-        while list.len() > 16 {
-            let evicted = list.remove(0);
+        let mut evicted_files = Vec::new();
+        // One batched front drain (a single shift) instead of a `remove(0)` shift per capture.
+        let excess = list.len().saturating_sub(16);
+        for evicted in list.drain(..excess) {
             self.capture_lru.retain(|(h, id)| !(*h == host_id && id == &evicted.id));
+            evicted_files.push(evicted);
         }
-        let mut total: usize = self
-            .captures
-            .values()
-            .flat_map(|v| v.iter())
-            .map(|c| c.bytes.len())
-            .sum();
+        let mut total = captures::payload_bytes(&self.captures);
         while total > MAX_SESSION_CAPTURE_BYTES {
             let Some(evicted) = captures::evict_oldest_capture_except(self, Some((host_id, &keep_id))) else {
                 break;
             };
-            total = total.saturating_sub(evicted);
+            total = total.saturating_sub(evicted.bytes.len());
+            evicted_files.push(evicted);
         }
+        captures::offload_files(evicted_files);
     }
 }
 

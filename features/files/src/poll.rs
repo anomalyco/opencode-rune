@@ -5,9 +5,8 @@ use rune::time::Instant;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::{
-    FilesHost, FilesKeyMatch, TreeLoad, TreeLoadEvent, TreeRefresh, TreeRefreshEffect,
-    TreeRefreshEvent, cache_budget, code_paths, content, image, links, markdown, ops, path_index,
-    trace, video, watch,
+    FilesHost, FilesKeyMatch, TreeLoad, TreeLoadEvent, TreeRefresh, TreeRefreshEvent, cache_budget,
+    code_paths, content, image, links, markdown, ops, path_index, trace, video, watch,
 };
 
 /// Landing a positive path check changes a visible reply's plain code to a link.
@@ -30,6 +29,8 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         changed |= host.files_mut().poll_paths();
     }
     while let Ok(batch) = host.files().dir_results.1.try_recv() {
+        let batches = &host.files().pending_dir_batches;
+        batches.set(batches.get().saturating_sub(1));
         changed |= path_index::apply_dir_batch(host, batch, tx);
     }
     changed |= poll_tree_timers(host, tx);
@@ -69,7 +70,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         if host.active_session_id() != host.files().shown_session.as_deref() {
             let session = host.active_session_id().map(str::to_owned);
             let pane = host.files_mut();
-            pane.shown_session = session.clone();
+            pane.shown_session.clone_from(&session);
             pane.mounted_image_pins.clear();
             for (sid, ws) in pane.sessions.iter_mut() {
                 if session.as_deref() != Some(sid.as_str()) && ws.diagram.has_any() {
@@ -87,22 +88,13 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         // When the Files tree becomes visible again, retry failed loads or run a throttled refresh.
         let side_open = host.side_open();
         let active_tab = host.active_file_tab();
-        let tree_owned = if side_open {
-            match &active_tab {
-                Some((_, Some(_))) => host.files_tree_shown_session(),
-                _ => None,
-            }
-        } else {
-            host.files_tree_shown_session()
-        };
-        let tree_shown: Option<&str> = if side_open {
-            match &active_tab {
-                None => None,
-                Some((sid, None)) => Some(sid.as_str()),
-                Some((_, Some(_))) => tree_owned.as_deref(),
-            }
-        } else {
-            tree_owned.as_deref()
+        let tree_owned = (!side_open || matches!(&active_tab, Some((_, Some(_)))))
+            .then(|| host.files_tree_shown_session())
+            .flatten();
+        let tree_shown: Option<&str> = match (side_open, &active_tab) {
+            (true, None) => None,
+            (true, Some((sid, None))) => Some(sid.as_str()),
+            _ => tree_owned.as_deref(),
         };
         let tree_changed = match (tree_shown, host.files().shown_tree.as_ref()) {
             (None, None) => false,
@@ -163,52 +155,39 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         let active_file = active_tab.and_then(|(sid, path)| Some((sid, path?)));
         if active_file != host.files().shown {
             let prev_shown = host.files().shown.clone();
-            host.files_mut().shown = active_file.clone();
+            host.files_mut().shown.clone_from(&active_file);
             if let Some((prev_sid, _)) = prev_shown {
                 let keep = active_file.as_ref().filter(|(s, _)| *s == prev_sid).map(|(_, p)| p.as_str());
                 ops::prune_closed_tabs(host, &prev_sid, keep);
             }
             if let Some((sid, path)) = active_file.as_ref() {
-                if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
-                    && let Some(ws) = host.files_mut().sessions.get_mut(sid)
-                {
-                    ws.tab_opened.insert(path.clone());
-                }
-                changed |= cache_budget::touch_or_restore_doc(host, sid, path);
-                changed |= touch_or_restore_image(host, sid, path);
+                changed |= touch_visible_file(host, sid, path);
             }
             should_trim_images = true;
             should_trim_caches = true;
         }
         if active_file != host.files().shown_watched {
-            let settled = match active_file.as_ref() {
-                None => true,
-                Some((_, path)) if !host.is_live() || crate::data::is_outside(path) => true,
-                Some((sid, path)) => {
-                    host.session_directory(sid).is_some_and(|d| !d.is_empty())
-                        && watch::watch(host, sid, path)
-                }
-            };
-            if settled { host.files_mut().shown_watched = active_file.clone(); }
+            let prev = host.files().shown_watched.clone();
+            let settled = active_file
+                .as_ref()
+                .is_none_or(|(sid, path)| watch::watch_shown(host, prev.as_ref(), sid, path));
+            if settled { host.files_mut().shown_watched.clone_from(&active_file); }
         }
         let track_visible = host.files().has_tracked_files();
         let visible_files = if track_visible { host.visible_file_tabs() } else { Vec::new() };
         if track_visible && visible_files != host.files().shown_visible {
             {
                 let pane = host.files_mut();
-                pane.shown_visible = visible_files.clone();
+                pane.shown_visible.clone_from(&visible_files);
+                if pane.shown_visible.capacity() > 64 && pane.shown_visible.len() < 16 {
+                    pane.shown_visible.shrink_to(16);
+                }
                 pane.mounted_image_pins.retain(|(s, p)| {
                     side_open && pane.sessions.get(s).is_some_and(|ws| !ws.tab_opened.contains(p))
                 });
             }
             for (sid, path) in &visible_files {
-                if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
-                    && let Some(ws) = host.files_mut().sessions.get_mut(sid)
-                {
-                    ws.tab_opened.insert(path.clone());
-                }
-                changed |= cache_budget::touch_or_restore_doc(host, sid, path);
-                changed |= touch_or_restore_image(host, sid, path);
+                changed |= touch_visible_file(host, sid, path);
             }
             should_trim_images = true;
             should_trim_caches = true;
@@ -216,7 +195,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         if !host.files().pending_mounted_images.borrow().is_empty() {
             let reqs: Vec<(String, String)> = host.files().pending_mounted_images.borrow_mut().drain(..).collect();
             for (sid, path) in reqs {
-                if host.session_directory(&sid).is_none_or(str::is_empty) { continue; }
+                if crate::data::read_directory(host, &sid, &path).is_none() { continue; }
                 let is_vis = visible_files.iter().any(|(s, p)| s == &sid && p == &path);
                 let is_tab = host.files().sessions.get(&sid).is_some_and(|w| w.tab_opened.contains(&path));
                 if !is_vis && (!side_open || is_tab) { continue; }
@@ -241,34 +220,23 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             host.files().sessions.get(sid).and_then(|ws| ws.docs.get(path)).is_some_and(|doc| doc.find_open())
         })
         .cloned();
-    if let Some((sid, path)) = active_find
-    {
-        let sync_doc = host
-            .files()
-            .sessions
-            .get(&sid)
-            .and_then(|ws| {
-                let doc = ws.docs.get(&path)?;
-                Some(
-                    (!ws.html.contains_key(&path)
+    let announcement = if let Some((sid, path)) = active_find {
+        let sync_doc = host.files().sessions.get(&sid).is_some_and(|ws| {
+            ws.docs.get(&path).is_some_and(|doc| {
+                ws.is_forced_source(&path)
+                    || (!ws.html.contains_key(&path)
                         && !ws.tables.contains_key(&path)
                         && !ws.evicted_previews.contains_key(&path)
                         && ws.diagram.current(doc).is_none())
-                        || ws.md.get(&path).is_some_and(|v| v.mode.is_forced_source()),
-                )
             })
-            .unwrap_or(false);
+        });
         if sync_doc
-            && let Some(doc) = host
-                .files_mut()
-                .sessions
-                .get_mut(&sid)
-                .and_then(|ws| ws.docs.get_mut(&path))
+            && let Some(doc) = host.files_mut().sessions.get_mut(&sid).and_then(|ws| ws.docs.get_mut(&path))
         {
             changed |= doc.sync_find_query();
         }
         changed |= markdown::sync_rendered_find(host, &sid, &path, tx);
-        let announcement = host.files().sessions.get(&sid).and_then(|ws| {
+        host.files().sessions.get(&sid).and_then(|ws| {
             let doc = ws.docs.get(&path)?;
             if tx.assistive_technology() && !doc.find_input.text.is_empty() {
                 let (at, count) = ws.file_matches(&path, doc);
@@ -276,20 +244,20 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             } else {
                 None
             }
-        });
-        if let Some(result) = announcement {
-            if host.files().spoken_match.as_ref() != Some(&result) {
-                let (at, count) = (result.2, result.3);
-                let words = if count == 0 {
-                    opencode_i18n::t!("session.search.noResults").to_owned()
-                } else {
-                    opencode_i18n::t!("rune.a11y.find.match", at = at + 1, count = count)
-                };
-                tx.announce(words, rune::LiveRegion::Polite);
-                host.files_mut().spoken_match = Some(result);
-            }
-        } else if host.files().spoken_match.is_some() {
-            host.files_mut().spoken_match = None;
+        })
+    } else {
+        None
+    };
+    if let Some(result) = announcement {
+        if host.files().spoken_match.as_ref() != Some(&result) {
+            let (at, count) = (result.2, result.3);
+            let words = if count == 0 {
+                opencode_i18n::t!("session.search.noResults").to_owned()
+            } else {
+                opencode_i18n::t!("rune.a11y.find.match", at = at + 1, count = count)
+            };
+            tx.announce(words, rune::LiveRegion::Polite);
+            host.files_mut().spoken_match = Some(result);
         }
     } else if host.files().spoken_match.is_some() {
         host.files_mut().spoken_match = None;
@@ -322,6 +290,15 @@ fn poll_syntax_highlights(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     updated
 }
 
+fn wake_or_due(now: Instant, at: Instant, tx: &mut Tx) -> bool {
+    if now < at {
+        tx.wake_after(at - now);
+        false
+    } else {
+        true
+    }
+}
+
 /// Fires due scheduled trailing refreshes and automatic root-load retries without mutating
 /// tracked state or requesting wakes while idle.
 fn poll_tree_timers(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
@@ -337,74 +314,39 @@ fn poll_tree_timers(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     let mut due_retry = None;
     let mut shown_tree: Option<Option<String>> = None;
     for (sid, ws) in host.files().sessions.iter() {
-        if let TreeRefresh::Scheduled { due } = ws.tree_refresh {
-            if now < due {
-                tx.wake_after(due - now);
-            } else {
-                due_refreshes.push(sid.clone());
-            }
+        if let TreeRefresh::Scheduled { due } = ws.tree_refresh
+            && wake_or_due(now, due, tx)
+        {
+            due_refreshes.push(sid.clone());
         }
-        if let TreeLoad::RetryWait { retry_at, .. } = ws.tree_load {
-            let shown = shown_tree.get_or_insert_with(|| host.files_tree_shown_session());
-            if shown.as_deref() == Some(sid.as_str()) {
-                if now < retry_at {
-                    tx.wake_after(retry_at - now);
-                } else {
-                    due_retry = Some(sid.clone());
-                }
-            }
+        if let TreeLoad::RetryWait { retry_at, .. } = ws.tree_load
+            && shown_tree.get_or_insert_with(|| host.files_tree_shown_session()).as_deref() == Some(sid.as_str())
+            && wake_or_due(now, retry_at, tx)
+        {
+            due_retry = Some(sid.clone());
         }
     }
     let mut changed = false;
     for sid in due_refreshes {
-        let Some(srv) = host.live_server().cloned() else { break };
-        let Some(directory) = host
-            .session_directory(&sid)
-            .filter(|d| !d.is_empty())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if host
-            .files()
-            .sessions
-            .get(&sid)
-            .is_some_and(|w| !w.matches_live_dir(&srv.base, &directory))
-        {
+        if host.live_server().is_none() {
+            break;
+        }
+        let Some((srv, directory)) = ops::live_server_and_dir(host, &sid) else { continue };
+        if host.files().sessions.get(&sid).is_some_and(|w| !w.matches_live_dir(&srv.base, &directory)) {
             ops::ensure_workspace_files(host, &sid);
             tx.instant();
             changed = true;
             continue;
         }
-        let (dirs, batch_gen) = {
-            let Some(ws) = host.files_mut().sessions.get_mut(&sid) else { continue };
-            if ws.tree_refresh.step(TreeRefreshEvent::Poll(now)) != TreeRefreshEffect::Run {
-                continue;
-            }
-            ws.tree_refresh_gen = ws.tree_refresh_gen.wrapping_add(1).max(1);
-            (ops::collect_refresh_dirs(&ws.expanded_dirs), ws.tree_refresh_gen)
-        };
-        ops::spawn_dir_batch(host, srv, sid, directory, dirs, true, batch_gen);
+        ops::step_and_spawn_refresh(host, srv, &sid, directory, TreeRefreshEvent::Poll(now));
     }
     if let Some(sid) = due_retry
-        && let Some(srv) = host.live_server().cloned()
-        && let Some(directory) = host
-            .session_directory(&sid)
-            .filter(|d| !d.is_empty())
-            .map(str::to_owned)
+        && let Some((srv, directory)) = ops::live_server_and_dir(host, &sid)
+        && !ops::spawn_root_load(host, srv, &sid, directory, TreeLoadEvent::Poll(now))
+        && host.files().sessions.get(&sid).is_some_and(|w| w.tree_load.is_ready())
     {
-        if let Some(batch_gen) = path_index::prepare_root_load(
-            host.files_mut(),
-            &sid,
-            &srv.base,
-            &directory,
-            TreeLoadEvent::Poll(now),
-        ) {
-            ops::spawn_dir_batch(host, srv, sid, directory, vec![String::new()], false, batch_gen);
-        } else if host.files().sessions.get(&sid).is_some_and(|w| w.tree_load.is_ready()) {
-            tx.instant();
-            changed = true;
-        }
+        tx.instant();
+        changed = true;
     }
     changed
 }
@@ -458,7 +400,7 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
         }
         _ => None,
     };
-    let link = {
+    let (link, pdf_sync) = {
         let pane = host.files_mut();
         let wrap = pane.wrap;
         let seq = pane.next_image_seq();
@@ -488,47 +430,55 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
         }
         if matches!(body, content::Body::Missing) {
             ws.md.remove(&path);
+            ws.code_paths.remove(&path);
         } else if let Some(view) = ws.md.get_mut(&path) {
             view.clear_find();
         }
-        if let Some(previous) = ws.tables.remove(&path) {
-            ws.table_find.forget(&previous);
-            opencode_code_view::drop_off_ui(previous);
-        }
-        if let Some(previous) = ws.html.remove(&path) {
-            ws.html_find.forget(&previous);
-            opencode_code_view::drop_off_ui(previous);
-        }
+        ws.clear_derived_previews(&path);
         ws.evicted_previews.remove(&path);
         ws.evicted_docs.remove(&path);
         ws.doc_last_used.insert(path.clone(), dseq);
         let doc = ws.docs.entry(path.clone()).or_insert_with(|| wrap.doc(&path, ""));
-        match body {
-            content::Body::Text(text) | content::Body::Svg { text, .. } => doc.refresh(text),
-            content::Body::Html(text, document) => {
-                doc.refresh(text);
-                ws.html.insert(path.clone(), document);
-            }
-            content::Body::Table(text, document) => {
-                doc.refresh(text);
-                ws.tables.insert(path.clone(), document);
-            }
-            content::Body::Binary(sz) | content::Body::Image { len: sz, .. } => doc.set_binary(sz),
-            content::Body::Missing => doc.set_missing(),
-            content::Body::Failed(_) => {
-                if let Some((what, words)) = failed_msg {
-                    doc.set_failed(what, words);
+        let pdf_sync = if let content::Body::Pdf { len, data } = body {
+            doc.set_binary(len);
+            ws.pdfs.insert(path.clone(), crate::pdf::FilePdf { size: len, bytes: data.clone() });
+            Some(data)
+        } else {
+            let cleared = ws.pdfs.remove(&path).is_some().then_some(None);
+            match body {
+                content::Body::Text(text) | content::Body::Svg { text, .. } => doc.refresh(text),
+                content::Body::Html(text, document) => {
+                    doc.refresh(text);
+                    ws.html.insert(path.clone(), document);
                 }
+                content::Body::Table(text, document) => {
+                    doc.refresh(text);
+                    ws.tables.insert(path.clone(), document);
+                }
+                content::Body::Binary(sz) | content::Body::Image { len: sz, .. } => doc.set_binary(sz),
+                content::Body::Missing => doc.set_missing(),
+                content::Body::Failed(_) => {
+                    if let Some((what, words)) = failed_msg {
+                        doc.set_failed(what, words);
+                    }
+                }
+                content::Body::Pdf { .. } => unreachable!(),
             }
-        }
+            cleared
+        };
         if let Some((start, end)) = ws.pending_jump.remove(&path) {
             let scroll_key = format!("file-code-{sid}-{path}-scroll");
             doc.scroll_to_lines(&scroll_key, start, end, tx);
         }
         let link = ws.link_opens.remove(&path);
         pane.maybe_drop_image_cache();
-        link
+        (link, pdf_sync)
     };
+    match pdf_sync {
+        Some(Some(bytes)) => host.sync_pdf_preview(&sid, &path, bytes),
+        Some(None) => host.close_pdf_preview(&sid, &path),
+        None => {}
+    }
     if let Some(link) = link {
         links::finish_file_link(host, &sid, &path, link, tx);
     }
@@ -586,7 +536,11 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         None => 0,
                     };
                     if let Some(ws) = host.files_mut().sessions.get_mut(&sid) {
-                        ws.highlighted_filter_path = Some(filtered[next_idx].clone());
+                        if let Some(buf) = &mut ws.highlighted_filter_path {
+                            buf.clone_from(&filtered[next_idx]);
+                        } else {
+                            ws.highlighted_filter_path = Some(filtered[next_idx].clone());
+                        }
                     }
                     return true;
                 }
@@ -625,12 +579,22 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         if let Some(ws) = host.files_mut().sessions.get_mut(&sid)
+            && !ws.pdfs.contains_key(&path)
             && let Some(doc) = ws.docs.get_mut(&path)
         {
             return doc.handle_key(&scroll_key, ev, tx, &FilesKeyMatch);
         }
     }
     false
+}
+
+fn touch_visible_file(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
+    if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
+        && let Some(ws) = host.files_mut().sessions.get_mut(sid)
+    {
+        ws.tab_opened.insert(path.to_owned());
+    }
+    cache_budget::touch_or_restore_doc(host, sid, path) | touch_or_restore_image(host, sid, path)
 }
 
 /// Updates MRU order for a visible loaded image (skipping `files_mut()` when already newest), or
@@ -663,7 +627,7 @@ fn restore_evicted_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> boo
     let Some(svg_bytes) = host.files().sessions.get(sid).and_then(|ws| {
         let ev = ws.evicted_images.get(path)?;
         if ev.svg {
-            if ws.md.get(path).is_some_and(|m| m.mode.is_forced_source()) {
+            if ws.is_forced_source(path) {
                 return None;
             }
             if let Some(doc) = ws.docs.get(path).filter(|d| d.content().is_text()) {
@@ -697,7 +661,7 @@ fn restore_evicted_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> boo
         return false;
     }
     if host.files().reads.running(sid, path)
-        || host.session_directory(sid).is_none_or(str::is_empty)
+        || crate::data::read_directory(host, sid, path).is_none()
     {
         return false;
     }

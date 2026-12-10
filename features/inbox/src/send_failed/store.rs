@@ -152,7 +152,7 @@ pub(super) enum Forward {
     Gate { gate: std::sync::mpsc::SyncSender<bool>, handoff: u32 },
     /// It goes to `writer` once the row is durable (a page has one thread: the lane can't wait).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    After { writer: std::sync::mpsc::Sender<Write>, write: Box<Write>, handoff: u32 },
+    After { writer: rune::task::Queue<Write>, write: Box<Write>, handoff: u32 },
 }
 
 impl Forward {
@@ -226,6 +226,15 @@ fn post(server: &str, mail: Mail) {
 #[inline]
 pub(super) fn has_mail() -> bool {
     HAS_MAIL.load(Ordering::Acquire)
+}
+
+/// Returns `true` when `server` specifically has undrained outbox mail waiting (O(1) atomic fast
+/// path when the global mailbox is empty so orphaned foreign-server mail never wakes this server).
+pub(super) fn has_mail_for(server: &str) -> bool {
+    if !has_mail() {
+        return false;
+    }
+    mailbox().mail.iter().any(|(s, _)| s == server)
 }
 
 /// Window `waker` polls `server`'s outbox: it's woken when mail for it comes.

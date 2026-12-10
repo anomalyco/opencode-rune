@@ -43,7 +43,7 @@ fn gather(s: &App, show_subagents: bool) -> (Vec<Row>, Vec<Item<'_>>) {
         }
         let uid = t.uid();
         let face = crate::view::tab_strip::face(s, t);
-        let session = (t.server == here && !t.is_draft()).then(|| s.session(&t.id)).flatten();
+        let session = (t.server == here && !t.is_draft()).then(|| s.session_untracked(&t.id)).flatten();
         let key = if t.is_draft() { uid.clone() } else { super::state::key(t.server.as_str(), &t.id) };
         rows.push(Row {
             key,
@@ -63,7 +63,7 @@ fn gather(s: &App, show_subagents: bool) -> (Vec<Row>, Vec<Item<'_>>) {
     if crate::servers::registry::is_hidden(s, &here) {
         return (rows, items);
     }
-    for info in s.sessions.iter().filter(|i| i.archived.is_none() && !crate::view::is_automation(&i.title)) {
+    for info in rune::Tracked::untracked(&s.sessions).iter().filter(|i| !i.is_archived() && !crate::view::is_automation(&i.title)) {
         if info.parent.is_some() && !show_subagents {
             continue;
         }
@@ -73,6 +73,12 @@ fn gather(s: &App, show_subagents: bool) -> (Vec<Row>, Vec<Item<'_>>) {
         }
         let project = s.project_for_session(info);
         let active = !s.settings_open() && *s.route == Route::here(info.id.to_string());
+        if info.parent.is_some()
+            && !active
+            && s.ancestors(&info.id).skip(1).any(|a| s.session_untracked(a).is_some_and(|p| p.is_archived()))
+        {
+            continue;
+        }
         // A closed project's recent sessions stay out of the list until used again (`opencode#69108`).
         if project.is_some_and(|p| s.is_project_closed(&p.id)) && !active {
             continue;
@@ -206,6 +212,7 @@ pub(super) struct VisibleEntry {
     pub session_id: Option<String>,
     pub tab_uid: Option<String>,
     pub active: bool,
+    pub archivable: bool,
 }
 
 /// Visible entries for `Organize::Customize` in exact top-to-bottom rendered order.
@@ -225,6 +232,7 @@ pub(super) fn visible_entries(s: &App) -> Vec<VisibleEntry> {
                 session_id: Some(info.id.to_string()),
                 tab_uid: None,
                 active: rows[i].active,
+                archivable: info.parent.is_none(),
             });
         }
     };
@@ -238,6 +246,7 @@ pub(super) fn visible_entries(s: &App) -> Vec<VisibleEntry> {
                     session_id: (!tab.is_draft()).then(|| tab.id.clone()),
                     active: current.as_deref() == Some(uid.as_str()),
                     tab_uid: Some(uid),
+                    archivable: !tab.is_draft(),
                 });
             }
         }
@@ -330,7 +339,15 @@ pub(crate) fn customized(s: &App, p: &Pal) -> El {
     let unread: Vec<String> = listed.iter().filter_map(|&i| items[i].session.filter(|ses| items[i].server == here && (ses.unread() || crate::session_menu::unread::manual(s, &here, &ses.id))).map(|ses| ses.id.to_string())).collect();
 
     let header = header(s, p, server_opts, projects, unread);
-    let viewport = col().grow(1.0).shrink().min_h(0.0);
+    let viewport = col()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            s.preview_scroll_wheel(tx);
+            false
+        })
+        .on_scroll_offset(crate::view::tab_preview::watch_scroll(s, crate::view::tab_preview::ScrollSurface::Customize));
     let scroll = session_view::scroller::scroller("customize-scroll").build::<App>(p, viewport, list);
     col().key("customize").w_full().grow(1.0).shrink().min_h(0.0).child(header).child(scroll)
 }

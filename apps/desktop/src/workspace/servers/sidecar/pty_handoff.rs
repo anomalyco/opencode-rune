@@ -17,12 +17,19 @@ use super::service::{Info, auth_header, normalize_origin};
 /// regular request (`packages/client/src/pty-handoff.ts`).
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct Source {
-    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     pid: u32,
     url: String,
+}
+
+#[derive(Serialize)]
+struct SourceRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    pid: u32,
+    url: &'a str,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,11 +42,19 @@ struct Handoff {
     expires_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Sidecar {
     source: Source,
     handoff: Option<Handoff>,
+    expires_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarRef<'a> {
+    source: SourceRef<'a>,
+    handoff: Option<&'a Handoff>,
     expires_at: i64,
 }
 
@@ -54,8 +69,8 @@ fn same_source(source: &Source, info: &Info) -> bool {
 }
 
 fn read(file: &Path) -> Option<Sidecar> {
-    let text = std::fs::read_to_string(handoff_path(file)).ok()?;
-    serde_json::from_str::<Sidecar>(&text).ok()
+    let reader = std::io::BufReader::new(std::fs::File::open(handoff_path(file)).ok()?);
+    serde_json::from_reader::<_, Sidecar>(reader).ok()
 }
 
 fn now_ms() -> i64 {
@@ -72,7 +87,9 @@ fn post_pty(info: &Info, path: &str, timeout: Duration) -> Result<Value, String>
             .proxy(None)
             .build(),
     );
-    let mut req = agent.post(format!("{base}{path}")).header("Content-Type", "application/json");
+    let mut url = base;
+    url.push_str(path);
+    let mut req = agent.post(url).header("Content-Type", "application/json");
     if let Some(auth) = auth_header(info.password.as_deref()) {
         req = req.header("Authorization", &auth);
     }
@@ -94,7 +111,7 @@ fn parse_handoff(body: &Value) -> Result<Option<Handoff>, String> {
     if val.is_null() {
         return Ok(None);
     }
-    let handoff: Handoff = serde_json::from_value(val.clone()).map_err(|_| "Invalid persistent terminal handoff".to_owned())?;
+    let handoff = Handoff::deserialize(val).map_err(|_| "Invalid persistent terminal handoff".to_owned())?;
     if handoff.expires_at <= now_ms() {
         return Err("Expired persistent terminal handoff".into());
     }
@@ -102,19 +119,25 @@ fn parse_handoff(body: &Value) -> Result<Option<Handoff>, String> {
 }
 
 fn publish(file: &Path, info: &Info, handoff: Option<Handoff>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).ok();
-    let tag: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let mut suffix = *b".pty-handoff.0000000000000000.tmp";
+    for (i, &b) in nonce.iter().enumerate() {
+        suffix[13 + i * 2] = HEX[(b >> 4) as usize];
+        suffix[13 + i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
     let mut tmp_name = file.as_os_str().to_os_string();
-    tmp_name.push(format!(".pty-handoff.{tag}.tmp"));
+    if let Ok(s) = std::str::from_utf8(&suffix) {
+        tmp_name.push(s);
+    }
     let tmp = PathBuf::from(tmp_name);
     let expires_at = handoff.as_ref().map_or_else(|| now_ms() + 30_000, |h| h.expires_at);
-    let sidecar = Sidecar {
-        source: Source { id: info.id.clone(), pid: info.pid, url: info.url.clone() },
-        handoff,
+    let sidecar = SidecarRef {
+        source: SourceRef { id: info.id.as_deref(), pid: info.pid, url: &info.url },
+        handoff: handoff.as_ref(),
         expires_at,
     };
-    let Ok(bytes) = serde_json::to_vec(&sidecar) else { return };
     if let Some(parent) = tmp.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -125,8 +148,13 @@ fn publish(file: &Path, info: &Info, handoff: Option<Handoff>) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let wrote = opts.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)).is_ok();
-    if wrote && std::fs::rename(&tmp, handoff_path(file)).is_err() {
+    let Ok(file_handle) = opts.open(&tmp) else { return };
+    let write_ok = {
+        let mut writer = std::io::BufWriter::new(file_handle);
+        serde_json::to_writer(&mut writer, &sidecar).is_ok()
+            && std::io::Write::flush(&mut writer).is_ok()
+    };
+    if !write_ok || std::fs::rename(&tmp, handoff_path(file)).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -165,7 +193,9 @@ pub(super) fn environment(file: &Path, base_env: &BTreeMap<String, String>) -> B
         env.remove("OPENCODE_PTY_HANDOFF");
         return env;
     };
-    let current = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Info>(&t).ok());
+    let current = std::fs::File::open(file)
+        .ok()
+        .and_then(|f| serde_json::from_reader::<_, Info>(std::io::BufReader::new(f)).ok());
     let valid = record.expires_at > now_ms() && current.as_ref().is_none_or(|c| same_source(&record.source, c));
     if valid && let Some(handoff) = &record.handoff && let Ok(json) = serde_json::to_string(handoff) {
         env.insert("OPENCODE_PTY_HANDOFF".into(), json);

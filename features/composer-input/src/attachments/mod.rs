@@ -423,12 +423,12 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
             !stop.load(Ordering::Relaxed)
         };
         let copied = std::fs::File::open(&path)
-            .map_err(|e| UploadError::Failed(format!("{name}: {e}")))
+            .map_err(|e| UploadError::failed(format!("{name}: {e}")))
             .and_then(|mut file| server.upload(&directory, &name, &mut file, size, &mut sent));
         let done = match copied {
             Ok(at) => Ok(PathAttachment { name, mime, path: at, mentions: Vec::new() }),
             Err(UploadError::Aborted) => Err(None),
-            Err(UploadError::Failed(error)) => Err(Some(Failed { error })),
+            Err(UploadError::Failed(error)) => Err(Some(Failed { error: error.into_string() })),
         };
         out.send(Copied::Done(attempt, done)).ok();
         woke();
@@ -482,9 +482,6 @@ pub fn poll_uploads(host: &mut dyn AttachmentsHost, tx: &mut Tx) -> bool {
         changed |= !effects.is_empty();
         upload_effects(host, effects, None, tx);
     }
-    if changed {
-        tx.follow_edge();
-    }
     changed
 }
 
@@ -508,6 +505,10 @@ fn upload_effects(
                 if let Some(Ok(r)) = done.take() {
                     host.land_upload(draft.as_deref(), r);
                 }
+                // The upload card gives way to the landed chip: only this commit, not the
+                // 20 Hz progress ticks above, needs the composer's grow and the lane's lift.
+                tx.animated();
+                tx.follow_edge();
             }
             uploads::Effect::Reject(attempt, why) => {
                 host.attach_mut().runner.runs.remove(&attempt);
@@ -521,6 +522,8 @@ fn upload_effects(
                 };
                 // Desktop's `onUploadError` toast: no action, gone after the region's 5 s.
                 host.toast_say(opencode_i18n::t!("prompt.toast.uploadFailed.title").into(), line);
+                tx.animated();
+                tx.follow_edge();
             }
         }
     }
@@ -555,7 +558,7 @@ pub fn pick_attachment_options(host: &dyn AttachmentsHost) -> rune::FileDialogOp
 pub fn handle_picked_attachment(host: &mut dyn AttachmentsHost, result: Result<Option<PathBuf>, String>, tx: &mut Tx) {
     match result {
         Ok(Some(path)) => {
-            tx.instant();
+            tx.animated();
             tx.follow_edge();
             attach_path(host, &path);
             if host.auto_focus_composer(tx) {

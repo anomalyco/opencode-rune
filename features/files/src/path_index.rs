@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use opencode_search::path_index::{direct_dir_children, remove_dir_subtree};
 pub use opencode_search::path_index::{LivePaths, PackedPaths, PathIndex};
 use rune::time::Instant;
 use rune::{Tx, Waker};
@@ -165,30 +166,38 @@ impl DirBinding {
     }
 }
 
+fn pack_or_empty(paths: PackedPaths) -> Arc<PackedPaths> {
+    if paths.is_empty() { PackedPaths::empty_arc() } else { Arc::new(paths) }
+}
+
 fn parent_of(p: &str) -> &str {
     p.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-fn children_differ<'a>(
-    existing: impl Iterator<Item = &'a str>,
-    rel_dir: &str,
-    listed: &BTreeSet<&str>,
-) -> bool {
-    let mut count = 0usize;
-    for p in existing {
-        if parent_of(p) == rel_dir {
-            if !listed.contains(p) {
-                return true;
-            }
-            count += 1;
+fn merge_ok_batches(
+    known_files: &mut Arc<PackedPaths>,
+    known_dirs: &mut Arc<BTreeSet<String>>,
+    listed_dirs: &mut BTreeSet<String>,
+    ok_batches: Vec<(String, Vec<(String, bool)>)>,
+    record_listed: bool,
+) -> (bool, bool, Vec<String>) {
+    let (mut d_chg, mut f_chg, mut removed) = (false, false, Vec::new());
+    for (rel_dir, entries) in ok_batches {
+        if record_listed {
+            listed_dirs.insert(rel_dir.clone());
         }
+        let (dc, fc, rem) = merge_into_sets(known_files, known_dirs, listed_dirs, &rel_dir, entries);
+        d_chg |= dc;
+        f_chg |= fc;
+        removed.extend(rem);
     }
-    count != listed.len()
+    (d_chg, f_chg, removed)
 }
 
 /// Merges one successfully listed directory's direct children into `(files, dirs, listed)`,
 /// rebuilding `known_files` / mutating `known_dirs` only when their entries actually differ.
-/// Returns `(dirs_changed, files_changed, removed_dirs)`.
+/// Compares direct children in ascending UTF-8 order by seeking past nested subtrees rather than
+/// scanning the full catalog. Returns `(dirs_changed, files_changed, removed_dirs)`.
 fn merge_into_sets(
     known_files: &mut Arc<PackedPaths>,
     known_dirs: &mut Arc<BTreeSet<String>>,
@@ -205,8 +214,8 @@ fn merge_into_sets(
             listed_files.insert(path.as_str());
         }
     }
-    let files_diff = children_differ(known_files.iter(), rel_dir, &listed_files);
-    let dirs_diff = children_differ(known_dirs.iter().map(String::as_str), rel_dir, &listed_dirs);
+    let files_diff = known_files.direct_children(rel_dir).ne(listed_files.iter().copied());
+    let dirs_diff = direct_dir_children(known_dirs, rel_dir).ne(listed_dirs.iter().copied());
     if !files_diff && !dirs_diff {
         return (false, false, Vec::new());
     }
@@ -215,19 +224,14 @@ fn merge_into_sets(
     if dirs_diff {
         let dirs_mut = Arc::make_mut(known_dirs);
         removed_dirs.extend(
-            dirs_mut
-                .iter()
-                .filter(|d| parent_of(d) == rel_dir && !listed_dirs.contains(d.as_str()))
-                .cloned(),
+            direct_dir_children(dirs_mut, rel_dir)
+                .filter(|d| !listed_dirs.contains(d))
+                .map(str::to_owned),
         );
-        let before_dirs = dirs_mut.len();
-        dirs_mut.retain(|d| parent_of(d) != rel_dir || listed_dirs.contains(d.as_str()));
         for dead in &removed_dirs {
-            let prefix = format!("{dead}/");
-            dirs_mut.retain(|d| d != dead && !d.starts_with(&prefix));
-            listed_dirs_set.retain(|d| d != dead && !d.starts_with(&prefix));
+            dirs_changed |= remove_dir_subtree(dirs_mut, dead);
+            remove_dir_subtree(listed_dirs_set, dead);
         }
-        dirs_changed = dirs_mut.len() != before_dirs;
         for path in &listed_dirs {
             if !dirs_mut.contains(*path) {
                 dirs_changed |= dirs_mut.insert((*path).to_owned());
@@ -243,7 +247,7 @@ fn merge_into_sets(
                     && !dead_prefixes.iter().any(|p| f.starts_with(p))
             };
             if let Some(next) = known_files.merge_sorted(keep, listed_files.iter().copied()) {
-                *known_files = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
+                *known_files = pack_or_empty(next);
                 files_changed = true;
             }
         }
@@ -252,13 +256,12 @@ fn merge_into_sets(
 }
 
 fn prune_removed_from_session(ws: &mut SessionFiles, removed_dirs: &[String]) -> bool {
-    let before = ws.expanded_dirs.len();
+    let mut expanded_changed = false;
     for dead in removed_dirs {
-        let prefix = format!("{dead}/");
-        ws.listed_dirs.retain(|d| d != dead && !d.starts_with(&prefix));
-        ws.expanded_dirs.retain(|d| d != dead && !d.starts_with(&prefix));
+        remove_dir_subtree(&mut ws.listed_dirs, dead);
+        expanded_changed |= remove_dir_subtree(&mut ws.expanded_dirs, dead);
     }
-    ws.expanded_dirs.len() != before
+    expanded_changed
 }
 
 /// RAII guard restoring every sibling session's `known_files`/`known_dirs` `Arc` clones even if
@@ -377,7 +380,7 @@ impl FilesPane {
         let dirs = Arc::clone(&ws.known_dirs);
         let mut shared = SharedDir::new(key.clone(), files, dirs);
         if !ws.listed_dirs.is_empty() {
-            shared.listed_dirs = ws.listed_dirs.clone();
+            shared.listed_dirs.clone_from(&ws.listed_dirs);
         }
         if !shared.known_files.is_empty() {
             shared.reindex(self.waker.as_ref());
@@ -399,84 +402,56 @@ impl FilesPane {
         }
     }
 
+    fn mutate_session_known_files(
+        &mut self,
+        sid: &str,
+        mark_root_listed: bool,
+        next_for: impl FnOnce(&PackedPaths, bool) -> Option<Arc<PackedPaths>>,
+    ) -> bool {
+        let waker = self.waker.clone();
+        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
+            let next = {
+                let d = rc.borrow();
+                next_for(&d.known_files, d.listed_dirs.contains(""))
+            };
+            let Some(next) = next else { return false };
+            let (siblings, ()) = mutate_shared_sets(self, &rc, |d| {
+                d.known_files = next;
+                if mark_root_listed {
+                    d.listed_dirs.insert(String::new());
+                }
+                d.reindex(waker.as_ref());
+            });
+            self.rebuild_sibling_trees(sid, siblings);
+            return true;
+        }
+        if let Some(ws) = self.sessions.get_mut(sid)
+            && let Some(next) = next_for(&ws.known_files, false)
+        {
+            ws.known_files = next;
+            ws.reindex(waker.as_ref());
+            return true;
+        }
+        false
+    }
+
     /// Replaces `known_files` for `sid` (and any sibling tab sharing its directory, e.g. fixture
     /// mode) and rebuilds the shared [`PathIndex`] once.
     pub(crate) fn replace_known_files(&mut self, sid: &str, files: BTreeSet<String>) {
-        let new_arc = if files.is_empty() {
-            PackedPaths::empty_arc()
-        } else {
-            Arc::new(PackedPaths::from_btree(&files))
-        };
-        let waker = self.waker.clone();
-        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
-            let (siblings, changed) = mutate_shared_sets(self, &rc, |d| {
-                if *d.known_files == *new_arc && d.listed_dirs.contains("") {
-                    return false;
-                }
-                d.known_files = new_arc;
-                d.listed_dirs.insert(String::new());
-                d.reindex(waker.as_ref());
-                true
-            });
-            if changed {
-                self.rebuild_sibling_trees(sid, siblings);
-            }
-            return;
-        }
-        if let Some(ws) = self.sessions.get_mut(sid) {
-            ws.known_files = new_arc;
-            ws.reindex(waker.as_ref());
-        }
+        let new_arc = if files.is_empty() { PackedPaths::empty_arc() } else { Arc::new(PackedPaths::from_btree(&files)) };
+        self.mutate_session_known_files(sid, true, |cur, root_listed| {
+            (!root_listed || *cur != *new_arc).then_some(new_arc)
+        });
     }
 
     /// Inserts `path` into `sid`'s (shared) `known_files`, reindexing once on change.
     pub(crate) fn insert_known_file(&mut self, sid: &str, path: String) -> bool {
-        let waker = self.waker.clone();
-        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
-            let Some(next) = rc.borrow().known_files.with_inserted(&path) else {
-                return false;
-            };
-            let next = Arc::new(next);
-            let (siblings, ()) = mutate_shared_sets(self, &rc, |d| {
-                d.known_files = next;
-                d.reindex(waker.as_ref());
-            });
-            self.rebuild_sibling_trees(sid, siblings);
-            return true;
-        }
-        if let Some(ws) = self.sessions.get_mut(sid)
-            && let Some(next) = ws.known_files.with_inserted(&path)
-        {
-            ws.known_files = Arc::new(next);
-            ws.reindex(waker.as_ref());
-            return true;
-        }
-        false
+        self.mutate_session_known_files(sid, false, |cur, _| cur.with_inserted(&path).map(Arc::new))
     }
 
     /// Removes `path` from `sid`'s (shared) `known_files`, reindexing once on change.
     pub(crate) fn remove_known_file(&mut self, sid: &str, path: &str) -> bool {
-        let waker = self.waker.clone();
-        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
-            let Some(next) = rc.borrow().known_files.with_removed(path) else {
-                return false;
-            };
-            let next = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
-            let (siblings, ()) = mutate_shared_sets(self, &rc, |d| {
-                d.known_files = next;
-                d.reindex(waker.as_ref());
-            });
-            self.rebuild_sibling_trees(sid, siblings);
-            return true;
-        }
-        if let Some(ws) = self.sessions.get_mut(sid)
-            && let Some(next) = ws.known_files.with_removed(path)
-        {
-            ws.known_files = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
-            ws.reindex(waker.as_ref());
-            return true;
-        }
-        false
+        self.mutate_session_known_files(sid, false, |cur, _| cur.with_removed(path).map(pack_or_empty))
     }
 
     /// Read-only check so `poll_files` skips `files_mut()` when no worker build is in flight.
@@ -630,50 +605,19 @@ pub(crate) fn apply_dir_batch(host: &mut dyn FilesHost, batch: DirBatch, tx: &mu
             HashSet::new()
         };
         let (siblings, (d_chg, f_chg, removed)) = mutate_shared_sets(pane, &rc, |d| {
-            let mut d_chg = false;
-            let mut f_chg = false;
-            let mut removed = Vec::new();
-            for (rel_dir, entries) in ok_batches {
-                d.listed_dirs.insert(rel_dir.clone());
-                let (dc, fc, rem) = merge_into_sets(
-                    &mut d.known_files,
-                    &mut d.known_dirs,
-                    &mut d.listed_dirs,
-                    &rel_dir,
-                    entries,
-                );
-                d_chg |= dc;
-                f_chg |= fc;
-                removed.extend(rem);
-            }
+            let out = merge_ok_batches(&mut d.known_files, &mut d.known_dirs, &mut d.listed_dirs, ok_batches, true);
             if batch.is_refresh && root_succeeded {
                 d.listed_dirs.retain(|dir| dir.is_empty() || union_expanded.contains(dir));
             }
-            if f_chg {
+            if out.1 {
                 d.reindex(waker.as_ref());
             }
-            (d_chg, f_chg, removed)
+            out
         });
         (siblings, d_chg, f_chg, removed)
     } else {
-        let Some(ws) = pane.sessions.get_mut(&batch.session_id) else {
-            return false;
-        };
-        let mut d_chg = false;
-        let mut f_chg = false;
-        let mut removed = Vec::new();
-        for (rel_dir, entries) in ok_batches {
-            let (dc, fc, rem) = merge_into_sets(
-                &mut ws.known_files,
-                &mut ws.known_dirs,
-                &mut ws.listed_dirs,
-                &rel_dir,
-                entries,
-            );
-            d_chg |= dc;
-            f_chg |= fc;
-            removed.extend(rem);
-        }
+        let Some(ws) = pane.sessions.get_mut(&batch.session_id) else { return false };
+        let (d_chg, f_chg, removed) = merge_ok_batches(&mut ws.known_files, &mut ws.known_dirs, &mut ws.listed_dirs, ok_batches, false);
         if f_chg {
             ws.reindex(waker.as_ref());
         }

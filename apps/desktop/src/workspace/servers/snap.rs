@@ -12,7 +12,7 @@ use rune::Tracked;
 use crate::layout_state::TabLayout;
 use crate::{App, TabStatus};
 
-pub(super) type CellVer = (u64, u64);
+pub(crate) type CellVer = (u64, u64);
 
 /// What a tab of a server the window isn't checked out on shows, as of its last checkout.
 #[derive(Clone, Debug, Default)]
@@ -22,6 +22,9 @@ pub(super) struct Snap {
     pub(super) project: Option<Project>,
     /// Its server has its session.
     pub(super) known: bool,
+    /// Whether this tab's session family was actively busy (running, inbox pending, or permission)
+    /// once `active_sync` settled, independent of foreground badge hiding (`status_here`).
+    pub(super) busy: bool,
 }
 
 fn same_project(a: &Project, b: &Project) -> bool {
@@ -35,6 +38,7 @@ impl PartialEq for Snap {
         self.read_menu == other.read_menu
             && self.status == other.status
             && self.known == other.known
+            && self.busy == other.busy
             && match (&self.project, &other.project) {
                 (Some(a), Some(b)) => same_project(a, b),
                 (None, None) => true,
@@ -43,11 +47,9 @@ impl PartialEq for Snap {
     }
 }
 
-/// Exact version stamp of every input read by [`snap_tabs`] for one checked-out server.
+/// Core per-server cell version stamp shared by tab and Inbox snapshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TabSnapStamp {
-    tabs: CellVer,
-    route: CellVer,
+pub(crate) struct CoreServerStamp {
     sessions: CellVer,
     projects: CellVer,
     running: CellVer,
@@ -62,6 +64,34 @@ pub(super) struct TabSnapStamp {
     unread_gen: u64,
 }
 
+impl CoreServerStamp {
+    pub(crate) fn capture(s: &App) -> Self {
+        Self {
+            sessions: cell(&s.sessions),
+            projects: cell(&s.projects),
+            running: cell(&s.running),
+            requests: cell(&s.requests),
+            pending: cell(&s.pending),
+            inboxes: cell(&s.inboxes),
+            settings: cell(&s.settings),
+            new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
+            permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
+            menus: slot(s, &crate::session_menu::MENUS),
+            project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
+            unread_gen: crate::session_menu::unread::current_generation(),
+        }
+    }
+}
+
+/// Exact version stamp of every input read by [`snap_tabs`] for one checked-out server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabSnapStamp {
+    tabs: CellVer,
+    route: CellVer,
+    core: CoreServerStamp,
+    synced: bool,
+}
+
 /// Input stamp for deciding whether `background` needs to refresh `inbox_model::snap` on `key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InboxSnapStamp {
@@ -70,6 +100,17 @@ struct InboxSnapStamp {
     servers_ver: u64,
     branches: (u64, u64),
     asked_len: usize,
+    asked_hash: u64,
+}
+
+fn hash_asked(asked: &HashMap<String, i64>) -> u64 {
+    if asked.is_empty() { return 0; }
+    use std::hash::{Hash, Hasher};
+    asked.iter().fold(0u64, |acc, (k, v)| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (k, v).hash(&mut h);
+        acc ^ h.finish()
+    })
 }
 
 /// Memoized per-server snapshot input stamps stored in `RefCell`s so cache hits/updates never
@@ -88,9 +129,7 @@ impl Stamps {
 }
 
 #[inline]
-pub(super) fn cell<T>(t: &Tracked<T>) -> CellVer {
-    (Tracked::id(t), Tracked::version(t))
-}
+pub(crate) fn cell<T>(t: &Tracked<T>) -> CellVer { (Tracked::id(t), Tracked::version(t)) }
 
 #[inline]
 fn slot<T: 'static>(s: &App, id: &'static opencode_kernel::Slot<T>) -> CellVer {
@@ -101,18 +140,8 @@ pub(super) fn tab_stamp(s: &App) -> TabSnapStamp {
     TabSnapStamp {
         tabs: cell(&s.tabs),
         route: cell(&s.route),
-        sessions: cell(&s.sessions),
-        projects: cell(&s.projects),
-        running: cell(&s.running),
-        requests: cell(&s.requests),
-        pending: cell(&s.pending),
-        inboxes: cell(&s.inboxes),
-        settings: cell(&s.settings),
-        new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
-        permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
-        menus: slot(s, &crate::session_menu::MENUS),
-        project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
-        unread_gen: crate::session_menu::unread::current_generation(),
+        core: CoreServerStamp::capture(s),
+        synced: Tracked::untracked(&s.stops).active_sync.synced(),
     }
 }
 
@@ -124,18 +153,69 @@ fn inbox_stamp(s: &App, tab: TabSnapStamp) -> InboxSnapStamp {
         servers_ver: super::runtime::version(),
         branches: Tracked::untracked(&s.sidebar_inbox.branches).version(),
         asked_len: inbox.asked.len(),
+        asked_hash: hash_asked(&inbox.asked),
+    }
+}
+
+fn clear_inbox_stamp(s: &App, key: &ServerKey) {
+    let mut map = s.checkout.state_untracked().snap_stamps.inbox.borrow_mut();
+    if !map.is_empty() {
+        map.remove(key);
     }
 }
 
 fn record_inbox_snap(s: &App, key: &ServerKey, tab: TabSnapStamp) {
-    let stamps = &s.checkout.state_untracked().snap_stamps.inbox;
     if s.tab_layout() == TabLayout::Inbox {
-        stamps.borrow_mut().insert(key.clone(), inbox_stamp(s, tab));
+        s.checkout.state_untracked().snap_stamps.inbox.borrow_mut().insert(key.clone(), inbox_stamp(s, tab));
     } else {
-        let mut map = stamps.borrow_mut();
-        if !map.is_empty() {
-            map.remove(key);
-        }
+        clear_inbox_stamp(s, key);
+    }
+}
+
+/// Non-swapping O(1) staleness check matching [`snap_background`]: true when this parked server
+/// needs a tab or inbox snapshot refresh.
+pub(super) fn is_parked_stale(
+    s: &App,
+    key: &ServerKey,
+    half: &super::half::Half,
+    cells: &crate::windows::peer::ParkedVaultCells,
+) -> bool {
+    let tab = TabSnapStamp {
+        tabs: cell(&s.tabs),
+        route: cell(&s.route),
+        core: CoreServerStamp {
+            sessions: cells.sessions,
+            projects: cells.projects,
+            running: cells.running,
+            requests: cells.requests,
+            pending: cells.pending,
+            inboxes: cells.inboxes,
+            settings: cell(&s.settings),
+            new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
+            permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
+            menus: slot(s, &crate::session_menu::MENUS),
+            project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
+            unread_gen: crate::session_menu::unread::current_generation(),
+        },
+        synced: cells.synced,
+    };
+    let stamps = &s.checkout.state_untracked().snap_stamps;
+    if stamps.tabs.borrow().get(key) != Some(&tab) {
+        return true;
+    }
+    if s.tab_layout() == TabLayout::Inbox {
+        let asked = &s.sidebar_inbox.state_untracked().asked;
+        let cur_inbox = InboxSnapStamp {
+            tab,
+            recent_page: cells.recent_page,
+            servers_ver: super::runtime::version(),
+            branches: Tracked::untracked(&half.branches).version(),
+            asked_len: asked.len(),
+            asked_hash: hash_asked(asked),
+        };
+        stamps.inbox.borrow().get(key) != Some(&cur_inbox)
+    } else {
+        stamps.inbox.borrow().contains_key(key)
     }
 }
 
@@ -164,17 +244,14 @@ pub(super) fn snap_background(
     if s.tab_layout() == TabLayout::Inbox {
         let cur_inbox = inbox_stamp(s, cur_tab);
         let after_inbox = (cell(s.sidebar_inbox.state_tracked()), cell(&s.sidebar_inbox.branches));
-        let inbox_stale = cur_inbox.asked_len != 0
-            || s.checkout.state_untracked().snap_stamps.inbox.borrow().get(key) != Some(&cur_inbox);
+        let inbox_stale =
+            s.checkout.state_untracked().snap_stamps.inbox.borrow().get(key) != Some(&cur_inbox);
         if redraw || tabs_stale || before_tab != after_tab || before_inbox != after_inbox || inbox_stale {
             crate::inbox_model::snap(s);
             record_inbox_snap(s, key, cur_tab);
         }
     } else {
-        let mut map = s.checkout.state_untracked().snap_stamps.inbox.borrow_mut();
-        if !map.is_empty() {
-            map.remove(key);
-        }
+        clear_inbox_stamp(s, key);
     }
     tabs_changed
 }
@@ -191,6 +268,7 @@ fn refresh_tabs(s: &mut App, key: &ServerKey, stamp: TabSnapStamp) -> (bool, boo
 
 fn snap_tabs(s: &mut App, key: &ServerKey) -> bool {
     let mut changed = false;
+    let synced = Tracked::untracked(&s.stops).active_sync.synced();
     let ids: Vec<String> = Tracked::untracked(&s.tabs)
         .iter()
         .filter(|t| !t.is_draft() && t.server == *key)
@@ -213,11 +291,13 @@ fn snap_tabs(s: &mut App, key: &ServerKey) -> bool {
             .find(|t| t.id == id && t.server == *key)
             .map(|t| t.directory.clone())
             .unwrap_or_default();
-        let project = s.session(&id).and_then(|i| s.project_for_session(i)).or_else(|| s.project_at(&dir)).cloned();
-        let known = s.session(&id).is_some();
+        let info = s.session(&id);
+        let project = info.and_then(|i| s.project_for_session(i)).or_else(|| s.project_at(&dir)).cloned();
+        let (known, was_idle) = (info.is_some(), info.is_some_and(|i| i.idle.is_some()));
         let marks = s.marks(s.root_of(&id));
-        let read_menu = (!marks.attention && !marks.busy && (marks.unread || s.session(&id).is_some_and(|i| i.idle.is_some()))).then_some(marks.unread);
-        changed |= upsert_snap(s, key, id, Snap { status, project, known, read_menu });
+        let busy = synced && s.family_busy(&id);
+        let read_menu = (!marks.attention && !marks.busy && (marks.unread || was_idle)).then_some(marks.unread);
+        changed |= upsert_snap(s, key, id, Snap { status, project, known, read_menu, busy });
     }
     // A draft's project is its folder's on its own server (official
     // `packages/app/src/shell/titlebar/auto-tab-sections.tsx:39-42`): kept too, so its tab stays

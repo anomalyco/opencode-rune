@@ -6,14 +6,116 @@
 
 use std::sync::Arc;
 
-use opencode_kit::client::{Inline, Prompt};
+use opencode_kit::client::{FileInput, Inline, Prompt};
 use opencode_kit::model::Attachment;
 use opencode_storage::chunk::blob_id;
 use opencode_storage::{OutboxAttachment, OutboxEntry, OutboxPut, OutboxRow, OutboxUpdate};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::machine::Phase;
 use super::{AfterCheck, Sent, State};
+
+fn push_key(out: &mut Vec<u8>, first: &mut bool, key: &str) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.push(b'"');
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+}
+
+/// Serializes `p` directly to compact JSON bytes, substituting inline attachments with
+/// `blob:<id>` + `blobPrefix` without building an intermediate `serde_json::Value` DOM.
+fn serialize_prompt_with_blobs(
+    p: &Prompt,
+    blob: &mut impl FnMut(&Arc<[u8]>) -> String,
+) -> serde_json::Result<String> {
+    // Destructure exhaustively so adding a field to `Prompt` requires updating this serializer.
+    let Prompt {
+        id,
+        text,
+        files,
+        delivery,
+        agents,
+        skills,
+        display_text,
+        attachments,
+        command,
+        comments,
+        agent,
+        model,
+        secrets,
+    } = p;
+    let mut out = Vec::with_capacity(text.len().saturating_add(256));
+    out.push(b'{');
+    let mut first = true;
+    push_key(&mut out, &mut first, "id");
+    serde_json::to_writer(&mut out, id)?;
+    push_key(&mut out, &mut first, "text");
+    serde_json::to_writer(&mut out, text)?;
+    push_key(&mut out, &mut first, "files");
+    out.push(b'[');
+    let mut scratch = String::new();
+    for (idx, file) in files.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        match &file.inline {
+            None => serde_json::to_writer(&mut out, file)?,
+            Some(inline) => {
+                // Destructure exhaustively so adding a field to `FileInput` updates this path.
+                let FileInput { uri: _, name, mime, mention, inline: _ } = file;
+                let blob_hash = blob(&inline.bytes);
+                let mut f_first = true;
+                out.push(b'{');
+                push_key(&mut out, &mut f_first, "uri");
+                scratch.clear();
+                scratch.push_str("blob:");
+                scratch.push_str(&blob_hash);
+                serde_json::to_writer(&mut out, &scratch)?;
+                push_key(&mut out, &mut f_first, "name");
+                serde_json::to_writer(&mut out, name)?;
+                push_key(&mut out, &mut f_first, "mime");
+                serde_json::to_writer(&mut out, mime)?;
+                push_key(&mut out, &mut f_first, "mention");
+                serde_json::to_writer(&mut out, mention)?;
+                push_key(&mut out, &mut f_first, "blobPrefix");
+                scratch.clear();
+                scratch.push_str("data:");
+                scratch.push_str(&inline.mime);
+                scratch.push_str(";base64,");
+                serde_json::to_writer(&mut out, &scratch)?;
+                out.push(b'}');
+            }
+        }
+    }
+    out.push(b']');
+    push_key(&mut out, &mut first, "delivery");
+    serde_json::to_writer(&mut out, delivery)?;
+    push_key(&mut out, &mut first, "agents");
+    serde_json::to_writer(&mut out, agents)?;
+    push_key(&mut out, &mut first, "skills");
+    serde_json::to_writer(&mut out, skills)?;
+    push_key(&mut out, &mut first, "display_text");
+    serde_json::to_writer(&mut out, display_text)?;
+    push_key(&mut out, &mut first, "attachments");
+    serde_json::to_writer(&mut out, attachments)?;
+    push_key(&mut out, &mut first, "command");
+    serde_json::to_writer(&mut out, command)?;
+    push_key(&mut out, &mut first, "comments");
+    serde_json::to_writer(&mut out, comments)?;
+    push_key(&mut out, &mut first, "agent");
+    serde_json::to_writer(&mut out, agent)?;
+    push_key(&mut out, &mut first, "model");
+    serde_json::to_writer(&mut out, model)?;
+    if !secrets.is_empty() {
+        push_key(&mut out, &mut first, "secrets");
+        serde_json::to_writer(&mut out, secrets)?;
+    }
+    out.push(b'}');
+    Ok(String::from_utf8(out).unwrap_or_else(|_| "null".into()))
+}
 
 /// The prompt's first row and its blobs. `s` is the outbox's copy, its bytes shared.
 pub fn build(server: String, s: Sent) -> OutboxPut {
@@ -40,14 +142,10 @@ pub fn build(server: String, s: Sent) -> OutboxPut {
         })
         .collect();
     let prompt_json = s.prompt.as_ref().map(|p| {
-        let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
-        for (file, input) in v["files"].as_array_mut().into_iter().flatten().zip(&p.files) {
-            if let Some(inline) = &input.inline {
-                file["uri"] = json!(format!("blob:{}", blob(&inline.bytes)));
-                file["blobPrefix"] = json!(format!("data:{};base64,", inline.mime));
-            }
+        if !p.files.iter().any(|f| f.inline.is_some()) {
+            return serde_json::to_string(p).unwrap_or_else(|_| "null".into());
         }
-        v.to_string()
+        serialize_prompt_with_blobs(p, &mut blob).unwrap_or_else(|_| "null".into())
     });
     let text = |v: Result<String, serde_json::Error>| v.unwrap_or_else(|_| "null".into());
     let state = update(&s);
@@ -116,14 +214,18 @@ pub fn sent(entry: OutboxEntry) -> Sent {
             Attachment { mime: a.mime.clone(), name: a.name.clone(), bytes: data.unwrap_or_else(|| Arc::from([])), media: a.media.clone() }
         })
         .collect();
-    let prompt = row.prompt_json.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|mut v| {
+    let prompt = row.prompt_json.as_deref().and_then(|t| {
+        if !t.contains("blob:") {
+            return serde_json::from_str::<Prompt>(t).ok();
+        }
+        let mut v = serde_json::from_str::<Value>(t).ok()?;
         let mut inline: Vec<Option<Inline>> = Vec::new();
         for file in v["files"].as_array_mut().into_iter().flatten() {
             let id = file["uri"].as_str().and_then(|u| u.strip_prefix("blob:")).map(str::to_owned);
             let mime = file["blobPrefix"].as_str().and_then(|p| p.strip_prefix("data:")).and_then(|p| p.strip_suffix(";base64,")).map(str::to_owned);
             inline.push(match (id, mime) {
                 (Some(id), Some(mime)) => {
-                    file["uri"] = json!("");
+                    file["uri"] = Value::String(String::new());
                     match bytes(&id) {
                         Some(bytes) => Some(Inline { mime, bytes }),
                         None => {

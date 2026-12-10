@@ -5,6 +5,8 @@
 //! All springs use Kit's Motion.dev `{ visualDuration: 0.30, bounce: 0.0 }`
 //! (`Spring::from_motion(0.30, 0.0)` = `Spring::new(0.36, 0.0)`, critically damped, zero bounce).
 
+use std::collections::HashMap;
+
 use rune::Spring;
 
 /// Vertical roll spring for digit wheels, status words, headings, verbs, and nouns:
@@ -15,9 +17,6 @@ pub const ROLL: Spring = Spring::new(0.36, 0.0);
 /// Under `El::width_leads`, X runs at `0.78x` (`0.28 s`, Motion `visualDuration: 0.23 s`) so
 /// width leads the vertical roll on the same frame.
 pub const SLIDE: Spring = Spring::new(0.36, 0.0);
-
-/// Clause reveal wipe spring, matched to `SLIDE` under `width_leads`.
-pub const WIPE: Spring = Spring::new(0.36 * 0.78, 0.0);
 
 /// The feather above and below a word drum's 16 pt line box: rolling words fade out through the
 /// top and in from the bottom over this many points, as web's `TextReveal` does
@@ -31,9 +30,6 @@ pub const WORD_PAD: f32 = 8.0;
 /// sits inside the fade zone while shrinking or growing text wipes cleanly at the trailing edge.
 pub const EDGE_X: f32 = 12.0;
 
-/// Leading-edge reveal feather for newly inserted activity clauses (matches the 6 pt clause gap).
-pub const WIPE_FEATHER: f32 = 6.0;
-
 /// Entrance hold (seconds) before a newly inserted clause uncovers while its neighbours glide
 /// aside to open room.
 pub const ENTER_HOLD: f32 = 0.07;
@@ -43,3 +39,66 @@ pub const HEADING_STAGGER: f32 = 0.03;
 
 /// Crossfade (seconds) when a clause's leading separator swaps in place (`·` <-> `,`).
 pub const SEPARATOR_SWAP: f32 = 0.12;
+
+/// Maximum per-thread roll slot entries before 3/4 LRU eviction kicks in.
+const MAX_ROLL_SLOTS: usize = 512;
+
+/// Bounded per-thread LRU slot store shared by [`crate::drum::Drum`] and
+/// [`crate::inline::InlineSwap`], snapshotting each slot through `rune::memo::snapshot`.
+pub(crate) struct RollStore<M> {
+    entries: HashMap<String, (u64, M)>,
+    tick: u64,
+}
+
+impl<M> Default for RollStore<M> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), tick: 0 }
+    }
+}
+
+impl<M: Clone + Default + 'static> RollStore<M> {
+    pub(crate) fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    pub(crate) fn update<R>(&mut self, key: &str, f: impl FnOnce(&mut M) -> R) -> R {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self.entries.entry(key.to_owned()).or_insert_with(|| (tick, M::default()));
+        entry.0 = tick;
+        let previous = rune::memo::snapshot(key, &entry.1);
+        let mut next = (*previous).clone();
+        let out = f(&mut next);
+        entry.1 = next;
+        self.evict(key);
+        out
+    }
+
+    fn evict(&mut self, keep: &str) {
+        if self.entries.len() <= MAX_ROLL_SLOTS {
+            return;
+        }
+        let mut order: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .map(|(k, (used, _))| (*used, k.clone()))
+            .collect();
+        order.sort_unstable();
+        let target = MAX_ROLL_SLOTS * 3 / 4;
+        for (_, k) in order {
+            if self.entries.len() <= target {
+                break;
+            }
+            self.entries.remove(&k);
+        }
+    }
+}
+
+/// True when `old` and `new` share a non-empty prefix relation (e.g. `" file"` <-> `" files"`,
+/// `" search"` <-> `" searches"`, `"a.rs"` -> `"a.rs, b.rs"`) so the face updates in place
+/// and the trailing edge uncovers/covers the added letters instead of rolling the whole word.
+pub(crate) fn prefix_related(old: &str, new: &str) -> bool {
+    let (a, b) = (old.trim(), new.trim());
+    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
+}

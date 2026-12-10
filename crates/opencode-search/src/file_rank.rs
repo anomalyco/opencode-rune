@@ -129,17 +129,44 @@ pub fn rank_file_query_with(
     if needle.is_empty() {
         return paths.to_vec();
     }
-    let mut scored: Vec<(i32, &String)> = paths
+    let mut scored: Vec<(i32, usize, &String)> = paths
         .iter()
-        .filter_map(|p| score_path(p, &needle).map(|sc| (sc, p)))
+        .enumerate()
+        .filter_map(|(idx, p)| score_path(p, &needle).map(|sc| (sc, idx, p)))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| tie_break(a.1, b.1)));
-    scored.into_iter().map(|(_, p)| p.clone()).collect()
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| tie_break(a.2, b.2)).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, p)| p.clone()).collect()
+}
+
+fn contains_ascii_lower(hay: &[u8], needle_lower: &[u8]) -> bool {
+    needle_lower.is_empty() || hay.windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 /// Scores `path` against a pre-lowercased `needle_lower`: exact basename match > basename prefix >
 /// basename substring > full-path substring > ordered subsequence across path characters.
 pub fn score_path(path: &str, needle_lower: &str) -> Option<i32> {
+    if path.is_ascii() && needle_lower.is_ascii() && !needle_lower.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        let base = basename(path);
+        let nb = needle_lower.as_bytes();
+        if base.eq_ignore_ascii_case(needle_lower) {
+            return Some(1000 - path.len() as i32);
+        }
+        if base.as_bytes().get(..nb.len()).is_some_and(|p| p.eq_ignore_ascii_case(nb)) {
+            return Some(850 - path.len() as i32);
+        }
+        if contains_ascii_lower(base.as_bytes(), nb) {
+            return Some(700 - path.len() as i32);
+        }
+        if contains_ascii_lower(path.as_bytes(), nb) {
+            return Some(500 - path.len() as i32);
+        }
+        // Ordered subsequence match across path characters.
+        let mut bytes = path.bytes();
+        for &nc in nb {
+            bytes.find(|&hc| hc.to_ascii_lowercase() == nc)?;
+        }
+        return Some(200 - path.len() as i32);
+    }
     let hay = path.to_lowercase();
     let base = basename(&hay);
     if base == needle_lower {
@@ -162,15 +189,16 @@ pub fn score_path(path: &str, needle_lower: &str) -> Option<i32> {
     Some(200 - path.len() as i32)
 }
 
-/// Case-insensitive ASCII substring filter over review file paths.
+/// Case-insensitive ASCII substring filter over review file paths (`opencode-code-view` re-exports it).
 pub fn filter_review_files(paths: &[String], query: &str) -> Vec<String> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return paths.to_vec();
     }
+    let qb = q.as_bytes();
     paths
         .iter()
-        .filter(|p| p.to_ascii_lowercase().contains(&q))
+        .filter(|p| contains_ascii_lower(p.as_bytes(), qb))
         .cloned()
         .collect()
 }
@@ -186,50 +214,67 @@ pub fn sort_review_paths_with(
     paths: &[String],
     mut compare: impl FnMut(&str, &str) -> Ordering,
 ) -> Vec<String> {
-    #[derive(Clone)]
+    /// One tree entry. Its name is the path's last segment, borrowed when compared; only a file
+    /// keeps the path it was given (`original`), the one written out.
     struct Node {
-        name: String,
         path: String,
         is_file: bool,
         original: String,
     }
-    let mut nodes: HashMap<String, Node> = HashMap::new();
+    impl Node {
+        fn name(&self) -> &str {
+            self.path
+                .rfind('/')
+                .map_or(self.path.as_str(), |i| &self.path[i + 1..])
+        }
+    }
+    // Each path's `(is_file, original)`, keyed by the path itself (the first spelling wins).
+    let mut nodes: HashMap<String, (bool, String)> = HashMap::new();
     for raw in paths {
         let norm = normalize_path(raw);
         if norm.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = norm.split('/').collect();
-        for (idx, name) in parts.iter().enumerate() {
-            let p = parts[..=idx].join("/");
-            if nodes.contains_key(&p) {
-                continue;
+        // `normalize_path` leaves no leading, trailing or repeated `/`, so every prefix is a slice
+        // of `norm` ending at a `/` or at its end: no per-segment `Vec` or `join`, and a prefix
+        // already seen allocates nothing.
+        let mut start = 0;
+        loop {
+            let end = norm[start..].find('/').map_or(norm.len(), |i| start + i);
+            let leaf = end == norm.len();
+            let p = &norm[..end];
+            if !nodes.contains_key(p) {
+                nodes.insert(
+                    p.to_owned(),
+                    (leaf, if leaf { raw.clone() } else { String::new() }),
+                );
             }
-            let leaf = idx + 1 == parts.len();
-            nodes.insert(
-                p.clone(),
-                Node {
-                    name: (*name).to_owned(),
-                    path: p.clone(),
-                    is_file: leaf,
-                    original: if leaf { raw.clone() } else { p },
-                },
-            );
+            if leaf {
+                break;
+            }
+            start = end + 1;
         }
     }
     let mut children: HashMap<String, Vec<Node>> = HashMap::new();
-    for node in nodes.into_values() {
-        let parent = match node.path.rfind('/') {
-            Some(i) => node.path[..i].to_owned(),
-            None => String::new(),
+    for (path, (is_file, original)) in nodes {
+        let node = Node {
+            path,
+            is_file,
+            original,
         };
-        children.entry(parent).or_default().push(node);
+        let parent = node.path.rfind('/').map_or("", |i| &node.path[..i]);
+        if let Some(list) = children.get_mut(parent) {
+            list.push(node);
+        } else {
+            let parent = parent.to_owned();
+            children.insert(parent, vec![node]);
+        }
     }
     for list in children.values_mut() {
-        list.sort_by(|a, b| match (a.is_file, b.is_file) {
+        list.sort_unstable_by(|a, b| match (a.is_file, b.is_file) {
             (false, true) => Ordering::Less,
             (true, false) => Ordering::Greater,
-            _ => compare(&a.name, &b.name),
+            _ => compare(a.name(), b.name()).then_with(|| a.name().cmp(b.name())),
         });
     }
     let mut out = Vec::with_capacity(paths.len());
@@ -242,8 +287,10 @@ pub fn sort_review_paths_with(
     while let Some(node) = stack.pop() {
         if node.is_file {
             out.push(node.original);
-        } else if let Some(kids) = children.get(&node.path) {
-            stack.extend(kids.iter().rev().cloned());
+        } else if let Some(kids) = children.remove(&node.path) {
+            // Each folder is reached once (paths are unique), so its children move onto the
+            // stack instead of being cloned.
+            stack.extend(kids.into_iter().rev());
         }
     }
     out
@@ -255,38 +302,49 @@ pub fn compare_names_natural(a: &str, b: &str) -> Ordering {
     natural(a, b).then_with(|| a.cmp(b))
 }
 
+/// Zero-allocation: digit runs compare as borrowed slices (ASCII digits are single bytes) and an
+/// ASCII pair compares by its ASCII lowercase, which is what `char::to_lowercase` yields for it.
 fn natural(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    let (mut i, mut j) = (0, 0);
     loop {
-        match (x.peek().copied(), y.peek().copied()) {
+        let (c, d) = match (a[i..].chars().next(), b[j..].chars().next()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let run = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-                    let mut s = String::new();
-                    while let Some(ch) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(ch);
-                        it.next();
-                    }
-                    s.trim_start_matches('0').to_owned()
-                };
-                let (m, n) = (run(&mut x), run(&mut y));
-                let by_value = m.len().cmp(&n.len()).then_with(|| m.cmp(&n));
-                if by_value != Ordering::Equal {
-                    return by_value;
-                }
+            (Some(c), Some(d)) => (c, d),
+        };
+        if c.is_ascii_digit() && d.is_ascii_digit() {
+            let (ie, je) = (digit_run_end(a, i), digit_run_end(b, j));
+            let (m, n) = (
+                a[i..ie].trim_start_matches('0'),
+                b[j..je].trim_start_matches('0'),
+            );
+            let by_value = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
+            if by_value != Ordering::Equal {
+                return by_value;
             }
-            (Some(c), Some(d)) => {
-                let by_char = c.to_lowercase().cmp(d.to_lowercase());
-                if by_char != Ordering::Equal {
-                    return by_char;
-                }
-                x.next();
-                y.next();
+            (i, j) = (ie, je);
+        } else {
+            let by_char = if c.is_ascii() && d.is_ascii() {
+                c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase())
+            } else {
+                c.to_lowercase().cmp(d.to_lowercase())
+            };
+            if by_char != Ordering::Equal {
+                return by_char;
             }
+            (i, j) = (i + c.len_utf8(), j + d.len_utf8());
         }
     }
+}
+
+/// The byte index where the ASCII digit run starting at `from` ends.
+#[inline]
+fn digit_run_end(s: &str, from: usize) -> usize {
+    from + s.as_bytes()[from..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count()
 }
 
 const SEPARATORS: [char; 2] = ['/', '\\'];

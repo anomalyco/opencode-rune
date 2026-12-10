@@ -37,7 +37,7 @@ use serde_json::Value;
 use opencode_runtime::composer_mode::Mode;
 
 pub use copies::{Copies, ask_copy, poll_copies};
-pub use doc::{load_window_raw, read_window, read_window_json, save_window_draft, save_window_key, window_drafts};
+pub use doc::{load_window_raw, read_window, save_window_draft, save_window_key, window_drafts};
 pub use draft_doc::{Blobs, Decoded, Parts, decode as decode_draft, encode as encode_draft, poll_draft_files};
 pub use host::RestoreHost;
 pub use parked::{
@@ -47,8 +47,8 @@ pub use parked::{
 pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced, poll_restore_now};
 pub use places::{Kept as KeptPlaces, flush_places, land_place, poll_places, restore_places};
 pub use preview::{
-    Previews, clear_boot_preview, encode as encode_preview, hydrate_boot_preview, poll_preview, preview_place,
-    stamp as preview_stamp,
+    BOOT_PREVIEW_TTL_SECS, Previews, clear_boot_preview, clear_stale_boot_previews, encode as encode_preview,
+    hydrate_boot_preview, poll_preview, preview_place, stamp as preview_stamp,
 };
 pub use state::{
     Hydration, InboxUi, OrganizeState, Restore, RestoreRoute, RestoreTab, RestoreVersions, StorageNotice, WorkingPlacement, draft_key,
@@ -362,11 +362,50 @@ pub fn hydrated(host: &dyn RestoreHost) -> bool {
     host.restore().hydrated()
 }
 
+/// Flushes and drops off-route/expired `Copies::deferred` buffers (or all deferred buffers when
+/// `force_deferred` is true), shrinking empty map capacity, and drops stale `boot_previews` for
+/// live/online servers approved by `can_drop_boot_preview` once initial hydration is complete and
+/// [`BOOT_PREVIEW_TTL_SECS`] has elapsed since launch. Callers should guard with
+/// [`Restore::has_trimmable`] via an untracked read so clean windows never bump `RESTORE`.
+pub fn trim_restore(
+    host: &mut dyn RestoreHost,
+    force_deferred: bool,
+    can_drop_boot_preview: Option<&dyn Fn(&ServerKey) -> bool>,
+) {
+    let current_route = match host.route() {
+        RestoreRoute::Session { server, id } => Some((server, id)),
+        _ => None,
+    };
+    copies::flush_due_deferred(host, current_route.as_ref(), force_deferred, None);
+    let clock = host.clock();
+    if let Some(can_drop) = can_drop_boot_preview
+        && host.restore().hydrated()
+        && clock.is_finite()
+        && clock >= preview::BOOT_PREVIEW_TTL_SECS
+    {
+        let _ = preview::clear_stale_boot_previews(host, can_drop);
+    }
+}
+
 /// Settings reopened on its page loads what the page reads, once the server is the source.
 pub fn resume_settings_page(host: &mut dyn RestoreHost) {
     if host.settings_open() {
         host.reopen_settings_page(&mut rune::Tx::default());
     }
+}
+
+fn flush_persisted(host: &mut dyn RestoreHost) {
+    if !host.persists() {
+        return;
+    }
+    host.leave_queue_edits();
+    let _ = show_draft(host);
+    hydrate_restore(host);
+    poll_restore_now(host);
+    places::flush_places(host);
+    undo::flush_undo(host);
+    preview::poll_preview(host, true);
+    host.flush_persisted_terminals();
 }
 
 /// When the window closes: the newest draft goes out to the storage, which lands it at once.
@@ -375,16 +414,7 @@ pub fn save_on_close(host: &mut dyn RestoreHost) {
     host.before_close();
     // A delete waiting on this window's toast goes now: the toast goes with the window.
     host.commit_pending_undos();
-    if host.persists() {
-        host.leave_queue_edits();
-        let _ = show_draft(host);
-        hydrate_restore(host);
-        poll_restore_now(host);
-        places::flush_places(host);
-        undo::flush_undo(host);
-        preview::poll_preview(host, true);
-        host.flush_persisted_terminals();
-    }
+    flush_persisted(host);
     host.after_close();
     host.storage_flush(FlushReason::Close, false);
 }
@@ -395,16 +425,7 @@ pub fn save_on_close(host: &mut dyn RestoreHost) {
 pub fn save_on_quit(host: &mut dyn RestoreHost) {
     // A delete waiting on this window's toast goes now.
     host.commit_pending_undos();
-    if host.persists() {
-        host.leave_queue_edits();
-        let _ = show_draft(host);
-        hydrate_restore(host);
-        poll_restore_now(host);
-        places::flush_places(host);
-        undo::flush_undo(host);
-        preview::poll_preview(host, true);
-        host.flush_persisted_terminals();
-    }
+    flush_persisted(host);
     host.notify_quitting();
     host.after_quit();
 }

@@ -82,8 +82,8 @@ struct Runtime {
     /// `retry` callers whose every probe answered, until they ask ([`resolved`]).
     resolved: HashSet<u64>,
     version: u64,
-    /// Last `(servers::version, server_sources::version, runtime::sidecar_stamp, source_ver)` synced.
-    registry_stamp: Option<(u64, u64, u64, u64)>,
+    /// Last `(servers::version, server_sources::version, runtime::sidecar_stamp, source_ver, local_server_version)` synced.
+    registry_stamp: Option<(u64, u64, u64, u64, u64)>,
 }
 
 impl Default for Runtime {
@@ -190,6 +190,7 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
         crate::plugin_host::server_sources::version(),
         super::runtime::sidecar_stamp(),
         rune::Tracked::version(&s.source),
+        super::local_server_version(),
     );
     let synced = if HEALTH.with_borrow(|h| h.registry_stamp == Some(reg_stamp)) {
         None
@@ -203,7 +204,10 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
             }
             h.conns = entries.into_iter().map(|e| (e.key(), e.conn)).collect();
             let prev = shown(h);
-            h.inputs = inputs.clone();
+            h.inputs.clone_from(&inputs);
+            if h.inputs.capacity() > 64 && h.inputs.len() < 16 {
+                h.inputs.shrink_to(16);
+            }
             Some((prev, health::step(&mut h.state, Event::ServersSynced(inputs))))
         })
     };
@@ -214,6 +218,9 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
     for a in answers {
         let (key, attempt, result, discovered) = match a {
             Answer::Home { key, home } => {
+                if key.is_sidecar() && super::local_server_disabled() {
+                    continue;
+                }
                 HEALTH.with_borrow_mut(|h| {
                     h.homes.insert(key, home);
                     h.version += 1;
@@ -222,6 +229,9 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
             }
             Answer::Probe { key, attempt, result, discovered } => (key, attempt, result, discovered),
         };
+        if key.is_sidecar() && super::local_server_disabled() {
+            continue;
+        }
         if let Some(actual) = discovered
             && crate::servers::runtime::own_server()
                 .as_ref()
@@ -233,12 +243,16 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
             let (prev, fx) = HEALTH.with_borrow_mut(|h| {
                 let prev = shown(h);
                 h.conns = entries.into_iter().map(|e| (e.key(), e.conn)).collect();
-                h.inputs = inputs.clone();
+                h.inputs.clone_from(&inputs);
+                if h.inputs.capacity() > 64 && h.inputs.len() < 16 {
+                    h.inputs.shrink_to(16);
+                }
                 h.registry_stamp = Some((
                     super::version(),
                     crate::plugin_host::server_sources::version(),
                     super::runtime::sidecar_stamp(),
                     rune::Tracked::version(&s.source),
+                    super::local_server_version(),
                 ));
                 (prev, health::step(&mut h.state, Event::ServersSynced(inputs)))
             });
@@ -374,9 +388,12 @@ fn probe_http(server: &opencode_kit::client::Server, conn: &ServerConn) -> Probe
 /// Runs `checkServerHealth` on a worker thread and fetches `/api/location` once on first healthy
 /// answer to infer the server's home folder (`loadPathQuery`).
 fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
+    if key.is_sidecar() && super::local_server_disabled() {
+        return None;
+    }
     let conn = HEALTH.with_borrow(|h| h.conns.get(key).cloned())?;
     let server = super::registry::server_for(&conn)?;
-    let discover_sidecar = key.is_sidecar() && crate::arg("--server").is_none();
+    let discover_sidecar = key.is_sidecar() && !super::has_explicit_server() && !super::local_server_disabled();
     let wake = s.launch.inbox_wake.clone().or_else(|| (*s.waker).clone());
     let ask_home = HEALTH.with_borrow(|h| !h.homes.contains_key(key));
     let send = HEALTH.with_borrow(|h| h.answers.0.clone());

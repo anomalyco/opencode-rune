@@ -8,6 +8,7 @@
 //! (`sortGroupsBy`). A query with a space lists only sessions. A frame asking for the same rows
 //! again gets the list it built.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use opencode_kit::model::SessionInfo;
@@ -98,7 +99,7 @@ pub fn merged_roots<'a>(sessions: &'a [SessionInfo], extra: &'a [SessionInfo]) -
     let mut all: Vec<&SessionInfo> = by_id.into_values().collect();
     // `compareSessionTime` (`shell/layout/helpers.ts`): newest `updated ?? created` first,
     // then by id, a code unit at a time.
-    all.sort_by(|a, b| b.active_ms().cmp(&a.active_ms()).then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16())));
+    all.sort_unstable_by(|a, b| b.active_ms().cmp(&a.active_ms()).then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16())));
     all
 }
 
@@ -111,7 +112,7 @@ pub fn mention_sessions(host: &dyn MentionsHost) -> Vec<&SessionInfo> {
         .into_iter()
         .filter(|s| Some(s.id.as_str()) != current && session_id_ok(&s.id))
         .collect();
-    all.sort_by(|a, b| {
+    all.sort_unstable_by(|a, b| {
         host.session_active_ms(b)
             .cmp(&host.session_active_ms(a))
             .then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16()))
@@ -265,7 +266,7 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
         key: format!("skill:{}", s.id),
         kind: Kind::Skill,
         label: format!("@{}", s.id),
-        description: s.description.split_whitespace().collect::<Vec<_>>().join(" "),
+        description: collapse_whitespace(&s.description),
         content: format!("@{}", s.id),
         recent: false,
     });
@@ -306,6 +307,18 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
     items
 }
 
+fn top_k_unstable_by<T>(items: &mut Vec<T>, keep: usize, mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    if keep == 0 {
+        items.clear();
+        return;
+    }
+    if items.len() > keep {
+        items.select_nth_unstable_by(keep - 1, &mut cmp);
+        items.truncate(keep);
+    }
+    items.sort_unstable_by(cmp);
+}
+
 /// `searchSessions`: not the open session; a bare `@` offers this project's, a query any whose
 /// title words it starts (or whose id matches an exact session-ID query); this project's first,
 /// then the closer match, those in a tab, the newest; at most 5.
@@ -323,10 +336,16 @@ fn search_sessions(rows: &[Session], query: &str) -> Vec<Item> {
             Some((s, rank))
         })
         .collect();
-    found.sort_by(|(a, x), (b, y)| b.local.cmp(&a.local).then(x.cmp(y)).then(b.open.cmp(&a.open)).then(b.updated.cmp(&a.updated)));
+    top_k_unstable_by(&mut found, SESSIONS, |(a, x), (b, y)| {
+        b.local
+            .cmp(&a.local)
+            .then(x.cmp(y))
+            .then(b.open.cmp(&a.open))
+            .then(b.updated.cmp(&a.updated))
+            .then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16()))
+    });
     found
         .into_iter()
-        .take(SESSIONS)
         .map(|(s, _)| Item {
             key: format!("session:{}", s.id),
             kind: Kind::Session,
@@ -354,6 +373,20 @@ fn attached_entries(host: &dyn MentionsHost) -> Vec<(String, String, String)> {
         .collect()
 }
 
+fn collapse_whitespace(s: &str) -> String {
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(first);
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    out
+}
+
 fn attachment_item(id: &str, label: &str, detail: &str) -> Item {
     Item {
         key: format!("attachment:{id}"),
@@ -363,4 +396,58 @@ fn attachment_item(id: &str, label: &str, detail: &str) -> Item {
         content: format!("@{label}"),
         recent: false,
     }
+}
+
+impl Cache {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if let Some(s) = &self.sessions {
+            total = total
+                .saturating_add(sessions_key_bytes(&s.key))
+                .saturating_add(s.rows.capacity().saturating_mul(size_of::<Session>()));
+            for row in &s.rows {
+                total = total
+                    .saturating_add(row.id.capacity())
+                    .saturating_add(row.title.capacity())
+                    .saturating_add(row.description.capacity());
+            }
+        }
+        if let Some((key, items)) = &self.items {
+            total = total
+                .saturating_add(key.query.capacity())
+                .saturating_add(sessions_key_bytes(&key.sessions))
+                .saturating_add(key.files.0.capacity())
+                .saturating_add(key.recent.capacity().saturating_mul(size_of::<String>()))
+                .saturating_add(
+                    key.attachments
+                        .capacity()
+                        .saturating_mul(size_of::<(String, String, String)>()),
+                )
+                .saturating_add(items.capacity().saturating_mul(size_of::<Item>()));
+            for r in &key.recent {
+                total = total.saturating_add(r.capacity());
+            }
+            for (a, b, c) in &key.attachments {
+                total = total
+                    .saturating_add(a.capacity())
+                    .saturating_add(b.capacity())
+                    .saturating_add(c.capacity());
+            }
+            for item in items {
+                total = total
+                    .saturating_add(item.key.capacity())
+                    .saturating_add(item.label.capacity())
+                    .saturating_add(item.description.capacity())
+                    .saturating_add(item.content.capacity());
+            }
+        }
+        total
+    }
+}
+
+fn sessions_key_bytes(key: &SessionsKey) -> usize {
+    key.route
+        .as_ref()
+        .map_or(0, String::capacity)
+        .saturating_add(key.directory.capacity())
 }

@@ -26,7 +26,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::browser_rpc::{
-    AttachEffect, AttachEvent, AttachOutcome, Command, Outcome, RpcCallError, decode_control,
+    AttachEffect, AttachEvent, AttachOutcome, Command, Outcome, RpcCallError, RpcCallErrorKind,
+    decode_control,
     failure_code,
 };
 use opencode_kit::client::Server;
@@ -35,9 +36,10 @@ use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
 pub use self::comes_back::{on_location_shutdown, person_came};
-pub use self::exec::wake::{is_tab_or_session_busy, on_tab_hibernated};
+pub use self::exec::wake::{is_tab_or_session_busy, on_tab_closed, on_tab_hibernated};
 use self::reconcile::{reconcile_sessions, resolve_server, same_handle, session_running_on};
 pub use self::reconcile::{dispose_all, on_server_replaced};
+pub(crate) use self::session::trim_cold_captures;
 use self::session::SessionAttachment;
 pub use self::tunnel::grant_remote_navigation;
 pub use self::start_gate::hold_start_gate;
@@ -106,6 +108,12 @@ pub(super) enum ServerRpcVerdict {
 
 pub struct BrowserRpcState {
     sessions: BTreeMap<(ServerKey, String), SessionAttachment>,
+    /// Cold stash of `host_id -> tab_<uuid>` wire tab IDs preserved when an offscreen idle
+    /// session owning only hibernated tabs is pruned; cleaned on tab/session close.
+    preserved_wire_tabs: BTreeMap<(ServerKey, String), BTreeMap<u64, String>>,
+    /// Cold stash of desktop-owned captures preserved across idle pruning so offscreen captures
+    /// never pin a `browser-rpc-attach` OS thread; restored on lazy re-attach and trimmed on rest.
+    preserved_captures: BTreeMap<(ServerKey, String), session::PreservedSessionCaptures>,
     /// Sessions that attach while they stay open: the ones the person routed into on this window,
     /// and the ones that ran in a tab nobody had opened (`comes_back::unopened`).
     routed_sessions: BTreeSet<(ServerKey, String)>,
@@ -141,38 +149,26 @@ pub struct BrowserRpcState {
     session_summary: std::cell::Cell<Option<(u64, stamp::SessionSummary)>>,
     live_tabs_cache: std::cell::Cell<Option<((u64, u64), (u64, u32))>>,
     holds_quiet_cache: std::cell::Cell<Option<(stamp::HoldsQuietStamp, Option<Instant>)>>,
+    holds_busy_cache: std::cell::Cell<Option<stamp::HoldsBusyCache>>,
 }
 
 impl Default for BrowserRpcState {
     fn default() -> Self {
         let (worker_tx, worker_rx) = mpsc::channel();
         Self {
-            sessions: BTreeMap::new(),
-            routed_sessions: BTreeSet::new(),
-            on_screen: None,
-            created_starts: BTreeSet::new(),
-            start_waiters: Vec::new(),
-            sse_connected: BTreeMap::new(),
-            server_verdicts: BTreeMap::new(),
-            probe_gen: 0,
-            mcp_suppressed: BTreeMap::new(),
-            tunnels: tunnel::RemoteTunnelManager::default(),
-            worker_tx,
-            worker_rx,
-            held_worker_msg: None,
-            waker: None,
-            next_diag_scope: 1,
-            ref_counter: 0,
-            active_trace_host: None,
-            router: router::EventRouter::default(),
-            holds: hold::RpcHoldManager::default(),
+            sessions: BTreeMap::new(), preserved_wire_tabs: BTreeMap::new(),
+            preserved_captures: BTreeMap::new(),
+            routed_sessions: BTreeSet::new(), on_screen: None,
+            created_starts: BTreeSet::new(), start_waiters: Vec::new(), sse_connected: BTreeMap::new(),
+            server_verdicts: BTreeMap::new(), probe_gen: 0, mcp_suppressed: BTreeMap::new(),
+            tunnels: Default::default(), worker_tx, worker_rx, held_worker_msg: None, waker: None,
+            next_diag_scope: 1, ref_counter: 0, active_trace_host: None,
+            router: Default::default(), holds: Default::default(),
             wake: std::cell::Cell::new(hold::RpcWake::Idle),
             idle_sweep: std::cell::Cell::new(idle_prune::IdleSweepState::Idle),
-            reconcile_stamp: std::cell::Cell::new(None),
-            tabs_sync_stamp: std::cell::Cell::new(None),
-            session_summary: std::cell::Cell::new(None),
-            live_tabs_cache: std::cell::Cell::new(None),
-            holds_quiet_cache: std::cell::Cell::new(None),
+            reconcile_stamp: Default::default(), tabs_sync_stamp: Default::default(),
+            session_summary: Default::default(), live_tabs_cache: Default::default(),
+            holds_quiet_cache: Default::default(), holds_busy_cache: Default::default(),
         }
     }
 }
@@ -203,16 +199,6 @@ pub fn server_for_session(app: &App, session_id: &str) -> Option<ServerKey> {
         .map(|(k, _)| k.clone())
 }
 
-/// Whether `session_id` on `server_key` has settled its attachment attempt for `BuiltinPromptGate`.
-#[allow(dead_code)]
-pub fn session_prompt_gate_settled(app: &App, server_key: &ServerKey, session_id: &str) -> bool {
-    app.kernel
-        .slots
-        .get(&BROWSER_RPC)
-        .sessions
-        .get(&(server_key.clone(), session_id.to_owned()))
-        .is_none_or(|att| att.attach.prompt_gate_settled())
-}
 
 use self::workers::{clear_base_connected, is_base_connected, mark_base_connected};
 
@@ -234,6 +220,30 @@ pub fn on_sse_disconnected(app: &mut App, server_key: &ServerKey) {
     drain_start_waiters(app);
 }
 
+fn collect_and_apply_session_effects(
+    app: &mut App,
+    server_key: &ServerKey,
+    pred: impl Fn(&SessionAttachment) -> bool,
+    make_event: impl Fn() -> AttachEvent,
+) {
+    let now = Instant::now();
+    let mut pending_effects = Vec::new();
+    {
+        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+        for ((k, sid), att) in &mut st.sessions {
+            if k == server_key && pred(att) {
+                let effs = att.attach.step(make_event(), now);
+                if !effs.is_empty() {
+                    pending_effects.push(((k.clone(), sid.clone()), effs));
+                }
+            }
+        }
+    }
+    apply_batch_effects(app, pending_effects, None);
+    maybe_start_capability_probe(app);
+    sync_mcp_suppression(app);
+}
+
 /// Called when `/api/event` opens or reconnects (`Incoming::Opened` / `Incoming::Reconnected`).
 pub fn on_sse_connected(app: &mut App, server_key: &ServerKey) {
     let srv = resolve_server(app, server_key);
@@ -243,8 +253,6 @@ pub fn on_sse_connected(app: &mut App, server_key: &ServerKey) {
     if app.kernel.slots.untracked(&BROWSER_RPC).sse_connected.contains_key(server_key) {
         comes_back::prune_offscreen(app, server_key);
     }
-    let now = Instant::now();
-    let mut pending_effects = Vec::new();
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let was_connected = st.sse_connected.insert(server_key.clone(), true).is_some();
@@ -257,44 +265,25 @@ pub fn on_sse_connected(app: &mut App, server_key: &ServerKey) {
             st.probe_gen = st.probe_gen.saturating_add(1);
             st.server_verdicts.remove(server_key);
         }
-        for ((k, sid), att) in &mut st.sessions {
-            if k == server_key
-                && srv.as_ref().is_none_or(|s| same_handle(&att.server, s))
-            {
-                let effs = att.attach.step(AttachEvent::ServerConnected, now);
-                if !effs.is_empty() {
-                    pending_effects.push(((k.clone(), sid.clone()), effs));
-                }
-            }
-        }
     }
-    apply_batch_effects(app, pending_effects, None);
-    maybe_start_capability_probe(app);
-    sync_mcp_suppression(app);
+    collect_and_apply_session_effects(
+        app,
+        server_key,
+        |att| srv.as_ref().is_none_or(|s| same_handle(&att.server, s)),
+        || AttachEvent::ServerConnected,
+    );
 }
 
 /// Called when the server emits `plugin.updated` (`PRE-08` `#63500`): clears any cached server
 /// capability verdict and immediately re-probes `Unavailable` / `Unsupported` / `Backoff`
 /// attachments (or the server itself when no session is open) on `server_key`.
 pub fn on_plugin_updated(app: &mut App, server_key: &ServerKey) {
-    let now = Instant::now();
-    let mut pending_effects = Vec::new();
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         st.probe_gen = st.probe_gen.saturating_add(1);
         st.server_verdicts.remove(server_key);
-        for ((k, sid), att) in &mut st.sessions {
-            if k == server_key {
-                let effs = att.attach.step(AttachEvent::PluginUpdated, now);
-                if !effs.is_empty() {
-                    pending_effects.push(((k.clone(), sid.clone()), effs));
-                }
-            }
-        }
     }
-    apply_batch_effects(app, pending_effects, None);
-    maybe_start_capability_probe(app);
-    sync_mcp_suppression(app);
+    collect_and_apply_session_effects(app, server_key, |_| true, || AttachEvent::PluginUpdated);
 }
 
 /// Routes an SSE `rpc.experimental.browser.control` frame to the owning attachment in O(1) via `EventRouter`.
@@ -344,6 +333,22 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
         _ => return,
     };
     let key = (server_key.clone(), session_id.to_owned());
+    if ty == "session.deleted" {
+        let has_cold = {
+            let st = app.kernel.slots.untracked(&BROWSER_RPC);
+            st.preserved_wire_tabs.contains_key(&key)
+                || st.preserved_captures.contains_key(&key)
+                || st.routed_sessions.contains(&key)
+        };
+        if has_cold {
+            let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+            st.routed_sessions.remove(&key);
+            st.preserved_wire_tabs.remove(&key);
+            if let Some(old) = st.preserved_captures.remove(&key) {
+                session::offload_preserved(old);
+            }
+        }
+    }
     if !app.kernel.slots.untracked(&BROWSER_RPC).sessions.contains_key(&key) {
         return;
     }
@@ -360,6 +365,10 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
         let removed = {
             let st = app.kernel.slots.get_mut(&BROWSER_RPC);
             st.routed_sessions.remove(&key);
+            st.preserved_wire_tabs.remove(&key);
+            if let Some(old) = st.preserved_captures.remove(&key) {
+                session::offload_preserved(old);
+            }
             st.remove_session(&key)
         };
         if let Some(mut att) = removed {
@@ -368,18 +377,35 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
     }
 }
 
-/// Re-arms the existing browser message waker (or RPC waker) once when bounded queues yield.
-fn rearm_rpc_wake_once(app: &App) {
-    let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
-    if host.message_waker().is_some() {
-        host.rearm_message_waker();
-    } else if let Some(w) = app.kernel.slots.untracked(&BROWSER_RPC).waker.as_ref() {
-        w();
+fn min_wake(cur: &mut Option<Instant>, next: Instant) {
+    *cur = Some((*cur).map_or(next, |c| c.min(next)));
+}
+
+fn finish_poll_wake(app: &App, st: &BrowserRpcState, now: Instant, earliest: Option<Instant>, needs_rearm_wake: bool, tx: &mut Tx) {
+    let combined = match (earliest, idle_prune::next_wake(st)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let mut wake = st.wake.get();
+    if let Some(delay) = wake.step(now, combined) {
+        tx.wake_after(delay);
+    }
+    st.wake.set(wake);
+    if needs_rearm_wake {
+        let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+        if host.message_waker().is_some() {
+            host.rearm_message_waker();
+        } else if let Some(w) = st.waker.as_ref() {
+            w();
+        }
     }
 }
 
 /// Main per-frame poll wired into `stage::REACT_PANELS` right after `browser.poll`.
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
+    if stamp::is_dormant_poll(app) {
+        return false;
+    }
     let started = Instant::now();
     let now = started;
     let mut changed = false;
@@ -412,7 +438,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
     }
 
-    // 3b. Periodic idle pruning of offscreen, text-only attachments (60 s sweep, >= 5 min idle).
+    // 3b. Periodic idle pruning of offscreen, text-only attachments (15 s sweep, >= 30 s idle, cap 2).
     changed |= idle_prune::poll(app, now);
 
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
@@ -422,24 +448,16 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     if fetched_commands.is_empty() {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
         if let Some(earliest) = stamp::step4_quiet(app, st, now, pre.rpc_ver, tabs_stamp) {
-            let earliest = match (earliest, idle_prune::next_wake(st)) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            let mut wake = st.wake.get();
-            if let Some(delay) = wake.step(now, earliest) { tx.wake_after(delay); }
-            st.wake.set(wake);
-            if needs_rearm_wake {
-                rearm_rpc_wake_once(app);
-            }
+            finish_poll_wake(app, st, now, earliest, needs_rearm_wake, tx);
             return changed;
         }
     }
     let mut step4_mutated_state = !fetched_commands.is_empty();
-    let (mut sessions, mut holds, mut dirty_sync, mut ref_counter, waker) = {
+    let (mut sessions, mut preserved_captures, mut holds, mut dirty_sync, mut ref_counter, waker) = {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         (
             std::mem::take(&mut st.sessions),
+            std::mem::take(&mut st.preserved_captures),
             std::mem::take(&mut st.holds),
             std::mem::take(&mut st.router.dirty_sync_sessions),
             st.ref_counter,
@@ -450,37 +468,38 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let mut released_pin = false;
     for (key, conn_id, req_id, res) in fetched_commands {
         if let Some(att) = sessions.get_mut(&key) {
-            let was_pinned = comes_back::has_attachment_pin(att);
+            let was_pinned = comes_back::has_attachment_pin(app, att);
             att.fetch_aborts.remove(&req_id);
             match res {
                 Ok(cmd) => exec::start_command(att, app, conn_id, req_id, cmd, now, waker.clone(), tx),
-                Err(RpcCallError::InvalidInput(msg)) => {
-                    if att.attach.is_request_in_flight(&conn_id, &req_id) {
-                        att.enqueue_result(
-                            &conn_id,
-                            req_id.clone(),
-                            Outcome::fail(failure_code::UNSUPPORTED, msg),
-                        );
+                Err(err) => match err.into_kind() {
+                    RpcCallErrorKind::InvalidInput(msg) => {
+                        if att.attach.is_request_in_flight(&conn_id, &req_id) {
+                            att.enqueue_result(
+                                &conn_id,
+                                req_id.clone(),
+                                Outcome::fail(failure_code::UNSUPPORTED, msg),
+                            );
+                            let _ = att.attach.step(AttachEvent::CommandFinished { request_id: req_id }, now);
+                        }
+                    }
+                    _ => {
                         let _ = att.attach.step(AttachEvent::CommandFinished { request_id: req_id }, now);
                     }
-                }
-                Err(_) => {
-                    let _ = att.attach.step(AttachEvent::CommandFinished { request_id: req_id }, now);
-                }
+                },
             }
             dirty_sync.insert(key);
-            if was_pinned && !comes_back::has_attachment_pin(att) { released_pin = true; }
+            if was_pinned && !comes_back::has_attachment_pin(app, att) { released_pin = true; }
         }
     }
 
     let mut tick_effects = Vec::new();
     let mut earliest_wake: Option<Instant> = None;
     for (key, att) in &mut sessions {
-        let was_pinned = comes_back::has_attachment_pin(att);
+        let was_pinned = comes_back::has_attachment_pin(app, att);
         let mut att_mutated = dirty_sync.contains(key);
         if !att.bootstrap_frame_reqs.is_empty() && att.drain_bootstrap_frames(app) {
-            let retry_at = now + std::time::Duration::from_millis(25);
-            earliest_wake = Some(earliest_wake.map_or(retry_at, |cur| cur.min(retry_at)));
+            min_wake(&mut earliest_wake, now + std::time::Duration::from_millis(25));
         }
         // Cleanly close any cancelled `close_on_fail` tabs queued during SSE `on_control_event`
         // (eliminating ghost tabs in `session_tabs` and side-panel UI).
@@ -494,7 +513,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             let (cmd_changed, cmd_wake) = exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
             changed |= cmd_changed;
             att_mutated = true;
-            if let Some(w) = cmd_wake { earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w))); }
+            if let Some(w) = cmd_wake { min_wake(&mut earliest_wake, w); }
         }
         if att.pending_previews.has_queued() {
             let prev_changed = pending_previews::flush(att, app, tx);
@@ -504,7 +523,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         if (att.trace_recording.is_some() || !att.cpu_started.is_empty())
             && let Some(w) = exec::profile::poll_auto_stops(att, app, now)
         {
-            earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
+            min_wake(&mut earliest_wake, w);
         }
         step4_mutated_state |= att_mutated;
         // Sync tab inventory changes ONLY when global tab/strip inputs changed or THIS session mutated.
@@ -528,35 +547,34 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 let effs = att.attach.step(AttachEvent::Tick, now);
                 if !effs.is_empty() { tick_effects.push((key.clone(), effs)); changed = true; }
             } else {
-                earliest_wake = Some(earliest_wake.map_or(deadline, |cur| cur.min(deadline)));
+                min_wake(&mut earliest_wake, deadline);
             }
         }
-        if was_pinned && !comes_back::has_attachment_pin(att) {
+        if was_pinned && !comes_back::has_attachment_pin(app, att) {
             step4_mutated_state = true;
             released_pin = true;
         }
     }
 
-    let had_capture_owners = sessions.values().filter(|a| !a.captures.is_empty()).count();
-    if had_capture_owners > 0 {
+    let has_captures = sessions.values().any(|a| !a.captures.is_empty()) || !preserved_captures.is_empty();
+    if has_captures {
         let active_server = crate::servers::runtime::active(app).clone();
         let active_root = app.active_session_id().map(|sid| app.panel_root(sid).to_owned());
-        session::prune_idle_captures(&mut sessions, |srv, sid| {
+        if session::prune_idle_captures(&mut sessions, &mut preserved_captures, |srv, sid| {
             if *srv == active_server {
                 active_root.as_deref() == Some(app.panel_root(sid)) || app.session_busy(sid) || app.subtree_busy(sid)
             } else {
                 session_running_on(app, srv, sid)
             }
-        });
-        if sessions.values().filter(|a| !a.captures.is_empty()).count() < had_capture_owners {
+        }) {
             step4_mutated_state = true;
-            released_pin = true;
         }
     }
-    if let Some(w) = holds.sync(app, &mut sessions, now) { earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w))); }
+    if let Some(w) = holds.sync(app, &mut sessions, now) { min_wake(&mut earliest_wake, w); }
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         st.sessions = sessions;
+        st.preserved_captures = preserved_captures;
         st.holds = holds;
         st.ref_counter = ref_counter;
     }
@@ -567,16 +585,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         changed |= reconcile_sessions(app, now);
     }
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
-    let earliest_wake = match (earliest_wake, idle_prune::next_wake(st)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    let mut wake = st.wake.get();
-    if let Some(delay) = wake.step(now, earliest_wake) { tx.wake_after(delay); }
-    st.wake.set(wake);
-    if needs_rearm_wake {
-        rearm_rpc_wake_once(app);
-    }
+    finish_poll_wake(app, st, now, earliest_wake, needs_rearm_wake, tx);
     changed
 }
 
@@ -623,16 +632,9 @@ fn apply_batch_effects(
                     for id in &request_ids {
                         att.mark_cancelled(id);
                     }
-                    let cmds = std::mem::take(&mut att.active_commands);
-                    let mut cancelled = Vec::new();
-                    let mut kept = Vec::with_capacity(cmds.len());
-                    for cmd in cmds {
-                        if request_ids.iter().any(|id| id == &cmd.request_id) {
-                            cancelled.push(cmd);
-                        } else {
-                            kept.push(cmd);
-                        }
-                    }
+                    let (cancelled, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut att.active_commands)
+                        .into_iter()
+                        .partition(|cmd| request_ids.iter().any(|id| id == &cmd.request_id));
                     att.active_commands = kept;
                     for mut cmd in cancelled {
                         cmd.cancel_cleanup(att, app, tx_opt.as_deref_mut());
@@ -674,26 +676,18 @@ impl BrowserRpcState {
         Some(old)
     }
 
-    /// Approximate `(captures, diagnostics)` heap bytes retained across all attached sessions.
+    /// Approximate `(captures, diagnostics)` heap bytes retained across all live and preserved sessions.
     pub(crate) fn estimated_bytes(&self) -> (usize, usize) {
         let mut captures = 0usize;
         let mut diagnostics = 0usize;
         for att in self.sessions.values() {
-            for list in att.captures.values() {
-                for c in list {
-                    captures = captures
-                        .saturating_add(std::mem::size_of_val(c))
-                        .saturating_add(c.id.capacity())
-                        .saturating_add(c.name.capacity())
-                        .saturating_add(c.mime.capacity())
-                        .saturating_add(c.bytes.capacity())
-                        .saturating_add(c.resources.capacity().saturating_mul(std::mem::size_of::<String>()))
-                        .saturating_add(c.resources.iter().fold(0usize, |a, r| a.saturating_add(r.capacity())));
-                }
-            }
+            captures = captures.saturating_add(session::captures_estimated_bytes(&att.captures));
             for diag in att.diagnostics.values() {
                 diagnostics = diagnostics.saturating_add(diag.estimated_bytes());
             }
+        }
+        for preserved in self.preserved_captures.values() {
+            captures = captures.saturating_add(session::captures_estimated_bytes(&preserved.captures));
         }
         (captures, diagnostics)
     }

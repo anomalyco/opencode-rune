@@ -9,7 +9,16 @@ use crate::tabs::{SessionTabs, panel_key, session_tab_pane};
 use crate::width::side_wide;
 use crate::{PanelSessionCtx, SessionPane};
 
-use super::{ResolvedEntry, ResolvedRegion, all_panels};
+use super::{ResolvedEntry, ResolvedRegion, SideState, all_panels};
+
+/// Returns the last cached `ResolvedRegion` stored on `side` without re-entering providers or
+/// subscribing the caller to `Tracked` reads (`None` before the first build or while borrowed).
+pub fn peek_resolved_side_region(side: &SideState) -> Option<Rc<ResolvedRegion>> {
+    side.resolved
+        .try_borrow()
+        .ok()
+        .and_then(|c| c.as_ref().and_then(|(_, _, r)| r.clone()))
+}
 
 /// The routed session's side region: its tabs from every panel's provider, in strip order.
 ///
@@ -19,7 +28,24 @@ use super::{ResolvedEntry, ResolvedRegion, all_panels};
 /// a region's would. A region that asks gets those reads either way.
 pub fn resolve_side_region(host: &dyn PanelsHost) -> Option<Rc<ResolvedRegion>> {
     let mut h = DefaultHasher::new();
-    (host.plugin_surfaces_version(), opencode_i18n::locale().id(), host.narrow()).hash(&mut h);
+    let root_sid = host.panel_session_id();
+    let view_sid = host.active_session_id();
+    let view_dir = view_sid.and_then(|id| host.session_directory(id));
+    let root_dir = if root_sid == view_sid { view_dir } else { root_sid.and_then(|id| host.session_directory(id)) };
+    let view_proj = view_sid.map(|id| host.session_project_id(id));
+    let root_proj = if root_sid == view_sid { None } else { root_sid.map(|id| host.session_project_id(id)) };
+    (
+        host.plugin_surfaces_version(),
+        opencode_i18n::locale().id(),
+        host.narrow(),
+        root_sid,
+        view_sid,
+        view_dir,
+        root_dir,
+        view_proj,
+        root_proj,
+    )
+        .hash(&mut h);
     let key = h.finish();
     {
         let cache = host.side().resolved.borrow();
@@ -69,11 +95,10 @@ fn resolve_side_region_now(host: &dyn PanelsHost) -> Option<ResolvedRegion> {
     let mut launchers = Vec::new();
 
     for p in providers {
-        let prefix = format!("{}:", p.plugin);
         let open_ids: Vec<String> = stored
             .all
             .iter()
-            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+            .filter_map(|k| k.strip_prefix(p.plugin).and_then(|rest| rest.strip_prefix(':')).map(str::to_owned))
             .collect();
         let ctx = PanelSessionCtx {
             plugin: p.plugin,
@@ -89,7 +114,12 @@ fn resolve_side_region_now(host: &dyn PanelsHost) -> Option<ResolvedRegion> {
                 SessionPane::Side
             } else if stored.all.contains(&key) {
                 session_tab_pane(stored, &key)
-            } else if let Some(sib) = stored.all.iter().rev().find(|k| k.starts_with(&prefix)) {
+            } else if let Some(sib) = stored
+                .all
+                .iter()
+                .rev()
+                .find(|k| k.strip_prefix(p.plugin).is_some_and(|rest| rest.starts_with(':')))
+            {
                 session_tab_pane(stored, sib)
             } else {
                 p.default_pane
@@ -100,36 +130,49 @@ fn resolve_side_region_now(host: &dyn PanelsHost) -> Option<ResolvedRegion> {
     launchers.sort_by_key(|(_, d, _)| d.order);
 
     // Strip order: pinned first, then stored `first` tabs, then regular stored tabs.
-    let mut strip: Vec<ResolvedEntry> = entries.iter().filter(|e| e.tab.pinned).cloned().collect();
-    let mut first_stored = Vec::new();
-    let mut rest_stored = Vec::new();
-    for key in &stored.all {
-        if let Some(entry) = entries.iter().find(|e| e.key == *key && !e.tab.pinned) {
-            if entry.tab.first {
-                first_stored.push(entry.clone());
-            } else {
-                rest_stored.push(entry.clone());
+    let mut strip: Vec<ResolvedEntry> = Vec::with_capacity(entries.len());
+    strip.extend(entries.iter().filter(|e| e.tab.pinned).cloned());
+    for want_first in [true, false] {
+        for key in &stored.all {
+            if let Some(entry) = entries.iter().find(|e| e.key == *key && !e.tab.pinned)
+                && entry.tab.first == want_first
+            {
+                strip.push(entry.clone());
             }
         }
     }
-    strip.extend(first_stored);
-    strip.extend(rest_stored);
 
-    let side_strip: Vec<&ResolvedEntry> = strip.iter().filter(|e| e.pane != SessionPane::Bottom).collect();
     let active = if let Some(act) = stored.active.as_deref()
         && strip.iter().any(|e| e.key == act)
     {
         Some(act.to_owned())
     } else {
-        let eligible: Vec<&&ResolvedEntry> =
-            side_strip.iter().filter(|e| e.pane == SessionPane::Side && e.tab.fallback).collect();
-        eligible
-            .iter()
-            .find(|e| !e.tab.pinned && !e.tab.first)
-            .or_else(|| eligible.iter().find(|e| !e.tab.pinned && e.tab.first))
-            .or_else(|| eligible.iter().find(|e| e.tab.pinned))
+        let mut first_side = None;
+        let mut unpinned_normal = None;
+        let mut unpinned_first = None;
+        let mut pinned = None;
+        for e in strip.iter().filter(|e| e.pane != SessionPane::Bottom) {
+            if first_side.is_none() {
+                first_side = Some(e);
+            }
+            if e.pane != SessionPane::Side || !e.tab.fallback {
+                continue;
+            }
+            if !e.tab.pinned && !e.tab.first {
+                unpinned_normal = Some(e);
+                break;
+            }
+            if !e.tab.pinned && unpinned_first.is_none() {
+                unpinned_first = Some(e);
+            } else if e.tab.pinned && pinned.is_none() {
+                pinned = Some(e);
+            }
+        }
+        unpinned_normal
+            .or(unpinned_first)
+            .or(pinned)
+            .or(first_side)
             .map(|e| e.key.clone())
-            .or_else(|| side_strip.first().map(|e| e.key.clone()))
     };
 
     let active_pane = active

@@ -2,7 +2,7 @@
 //! `spd-say`/`espeak-ng`) and Linux audio clip playback (`pw-play`, `paplay`, `ffplay`, `aplay`).
 
 #[cfg(target_os = "windows")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -59,16 +59,23 @@ pub(super) fn list_os_voices() -> Vec<VoiceInfo> {
     voices
 }
 
+/// Windows PowerShell under `%SystemRoot%`, resolved once for every voice list and TTS call.
+#[cfg(target_os = "windows")]
+fn powershell_exe() -> &'static Path {
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    })
+}
+
 /// Lists installed OS text-to-speech voices on Windows via `System.Speech`.
 #[cfg(target_os = "windows")]
 pub(super) fn list_os_voices() -> Vec<VoiceInfo> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let exe = sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = std::process::Command::new(powershell_exe());
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args([
         "-NoProfile",
@@ -186,7 +193,8 @@ impl ProcCancel {
     }
 
     pub(super) fn complete(&self, ok: bool) {
-        if let Some(c) = self.done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(c) = done {
             c.complete(Data::Bool(ok));
         }
     }
@@ -194,12 +202,15 @@ impl ProcCancel {
     fn attach(&self, child: std::process::Child) -> bool {
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
+            drop(guard);
             let mut child = child;
             child.kill().ok();
             child.wait().ok();
             return false;
         }
-        *guard = Some(child);
+        let prev = guard.replace(child);
+        drop(guard);
+        drop(prev);
         true
     }
 
@@ -208,29 +219,25 @@ impl ProcCancel {
     fn wait(&self) -> bool {
         loop {
             if self.is_cancelled() {
-                if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let taken = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(mut child) = taken {
                     child.kill().ok();
                     child.wait().ok();
                 }
                 return false;
             }
-            let status = {
+            let (status, exited) = {
                 let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(child) = guard.as_mut() else {
                     return false;
                 };
                 match child.try_wait() {
-                    Ok(Some(st)) => {
-                        *guard = None;
-                        Some(st.success())
-                    }
-                    Ok(None) => None,
-                    Err(_) => {
-                        *guard = None;
-                        Some(false)
-                    }
+                    Ok(Some(st)) => (Some(st.success()), guard.take()),
+                    Ok(None) => (None, None),
+                    Err(_) => (Some(false), guard.take()),
                 }
             };
+            drop(exited);
             if let Some(ok) = status {
                 return ok && !self.is_cancelled();
             }
@@ -240,7 +247,8 @@ impl ProcCancel {
 
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let taken = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = taken {
             child.kill().ok();
             child.wait().ok();
         }
@@ -305,11 +313,7 @@ pub(super) fn run_os_tts(text: &str, voice: Option<&str>, rate: Option<f64>, can
 
 #[cfg(target_os = "windows")]
 pub(super) fn run_os_tts(text: &str, voice: Option<&str>, rate: Option<f64>, cancel: &ProcCancel) -> bool {
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let exe = sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = std::process::Command::new(powershell_exe());
     cmd.args([
         "-NoProfile",
         "-NonInteractive",

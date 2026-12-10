@@ -18,6 +18,7 @@ pub mod codemode;
 mod console;
 mod details;
 mod diff;
+mod diff_cache;
 pub mod error;
 mod execute;
 mod files;
@@ -28,6 +29,7 @@ pub mod secret;
 pub(crate) mod plain;
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use opencode_kit::model::{ToolPayload, ToolStatus, ToolSummary};
@@ -38,18 +40,21 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 use crate::style::{HOVER_FADE, INSTANT, TOOL_CODE, UI, arrow, readable};
 
-pub(crate) use console::script_console;
+pub(crate) use console::{MAX_H as CONSOLE_MAX_H, current_output, current_output_len, script_console};
 pub use console::{console_open, follow as shell_follow};
 pub use details::{is_open as details_open, on_key as details_key, overlay as details_overlay};
-pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files, shut_group};
+pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files};
+pub(crate) use execute::{flat_output_prefix, has_error as execute_has_error, has_script_output, is_output_open as is_execute_output_open, shown_calls};
 pub use execute::script_output_text;
+pub(crate) use log::INLINE as LOG_INLINE;
 
 /// Approximate UI-thread heap bytes retained in tool-view TLS caches
-/// (`FLAT_CALLS_CACHE` + `OPEN_DIFFS` + `EDIT_COUNTS`/`CHAINED_COUNTS` + `VIEWABLE` +
-/// `turns::codemode::cache::CACHE`).
+/// (`FLAT_CALLS_CACHE` + `OPEN_DIFFS` + `DIFF_PREP_CACHE` + `EDIT_COUNTS`/`CHAINED_COUNTS` +
+/// `VIEWABLE` + `turns::codemode::cache::CACHE`).
 pub fn tls_cache_bytes() -> usize {
     execute::flat_calls_cache_bytes()
         .saturating_add(files::open_diffs_cache_bytes())
+        .saturating_add(diff_cache::cache_bytes())
         .saturating_add(files::counts_cache_bytes())
         .saturating_add(execute::viewable_cache_bytes())
         .saturating_add(crate::turns::codemode::cache_bytes())
@@ -59,6 +64,7 @@ pub(crate) fn rest_trim(keep_sessions: Option<&[&str]>, full_rest: bool) {
     execute::viewable_rest_trim(keep_sessions);
     execute::rest_trim(full_rest);
     files::rest_trim(full_rest);
+    diff_cache::rest_trim(full_rest);
     crate::turns::codemode::rest_trim(full_rest);
 }
 pub(crate) use lists::{column_below, column_min};
@@ -68,7 +74,7 @@ pub use plain::strip_ansi;
 pub(crate) fn preview_words<S: TimelineHost>(p:&Pal, head:&str)->El {log::visible::<S>(p,head,TOOL_CODE,p.muted,true,20.0)}
 
 pub(crate) fn raw_output<S: TimelineHost>(s: &S, session: &str, id: &str) -> Option<String> {
-    console::with_call(s, session, id, |c| console::current_output(s, &c).to_owned())
+    console::with_call(s, session, id, |c| console::current_output(s, &c).into_owned())
 }
 
 /// Unchanged lines around each change in a diff of two texts: jsdiff's default, which Desktop's
@@ -213,13 +219,8 @@ pub fn sub_key(id: &str, part: impl std::fmt::Display) -> String {
 }
 
 /// Whether call `c` shows a body below its 28 pt trigger line (so its visual foot sits at its
-/// box's bottom rather than 6 pt inside the trigger).
-pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
-    shows_body_with(s, cx, c, false)
-}
-
-/// Like [`shows_body`], with `after_changes` indicating whether a flat `execute` call's Output
-/// row moved after its script file changes (`opencode#66509`).
+/// box's bottom rather than 6 pt inside the trigger), with `after_changes` indicating whether a
+/// flat `execute` call's Output row moved after its script file changes (`opencode#66509`).
 pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes: bool) -> bool {
     let is_shell_msg = c.summary().shell_message;
     let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
@@ -232,22 +233,17 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             let (st, exit) = (c.summary().meta_status(), c.summary().exit());
             let has_err = matches!(st, Some("timeout" | "killed"))
                 || (st == Some("exited") && exit.is_some_and(|e| e != 0));
-            has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
+            has_err || console::current_output_len(s, c) > log::INLINE || Display::of(s, cx, c, true).open()
         }
-        "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
+        "shell" | "bash" => console::current_output_len(s, c) > log::INLINE || Display::of(s, cx, c, true).open(),
         "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
-            let call = if c.is_stopped() {
-                Call { status: &ToolStatus::Completed, ..*c }
-            } else {
-                *c
-            };
-            execute::shows_flat_body(&call, after_changes)
+            execute::shows_flat_body(&as_flat_execute(c), after_changes)
         }
         "execute" => false,
         "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::draws_card(c),
         "websearch" => {
-            let out = output(c);
-            let opens = !busy(c.status, cx.live) && (out.len() > 8192 || !plain::urls(out).is_empty());
+            let opens = !busy(c.status, cx.live)
+                && (output_len(c) > 8192 || websearch_has_urls(c));
             Display::of(s, cx, c, opens).open()
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
@@ -260,8 +256,8 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
 }
 
 /// The row of call `c` inside its group, with what it shows open under it, built again only
-/// when what it shows changes. A shimmering title isn't cached, so its sweep keeps the run's
-/// rhythm.
+/// when what it shows changes. Shimmering titles stay cached because `working::shimmer` uses
+/// clock-free `LoopSpec::slide`, preserving smooth `LoopTrack` animation on memo hits.
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     view_with(s, p, cx, c, false)
 }
@@ -286,12 +282,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             // Under `full_codemode`, keep scripts as one flat Execute block (`tool-display.tsx:84,102`,
             // `opencode#67434`); a stopped flat script draws as completed rather than failed.
             "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
-                if c.is_stopped() {
-                    let call = Call { status: &ToolStatus::Completed, ..*c };
-                    execute::execute(s, p, cx, &call, after_changes)
-                } else {
-                    execute::execute(s, p, cx, c, after_changes)
-                }
+                execute::execute(s, p, cx, &as_flat_execute(c), after_changes)
             }
             "execute" => codemode::script_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
@@ -348,12 +339,10 @@ pub(super) fn cached_tag<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call
 
 fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_changes: bool, tag: u8, build: impl FnOnce() -> El) -> El {
     let Some(first) = calls.first() else { return col() };
-    // Busy tool shimmers stay animated under reduced motion (`opencode#67976`).
-    if calls.iter().any(|c| busy(c.status, cx.live)) {
-        return build();
-    }
     let mut h = std::hash::DefaultHasher::new();
+    let shimmer_knobs = cx.live.then(|| crate::knobs::working_shimmer_knobs(s.knobs()));
     (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none(), s.reduced_motion(), s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
+    shimmer_knobs.hash(&mut h);
     let flatten = s.flatten_code_mode();
     let flat = s.full_codemode(cx.session) && !flatten;
     (s.full_codemode(cx.session), flatten, after_changes, tag).hash(&mut h);
@@ -482,13 +471,19 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     let actions: Vec<El> = action.into_iter().chain(code_act).chain(host).collect();
     // Snap trigger layout when a shell or execute drops its inline command on open so the
     // chevron lands beside "Shell" at once instead of gliding across the width of the row.
-    let line = row().key("line").w_full().h(28.0).gap(2.0).center_y();
+    action_line(row().key("line").w_full().h(28.0).gap(2.0).center_y(), button, actions)
+}
+
+pub(crate) fn as_flat_execute<'a>(c: &'a Call<'a>) -> Call<'a> {
+    if c.is_stopped() { Call { status: &ToolStatus::Completed, ..*c } } else { *c }
+}
+
+pub(super) fn action_line(line: El, button: El, actions: Vec<El>) -> El {
     if actions.is_empty() {
-        return line.child(button.grow(1.0));
+        line.child(button.grow(1.0))
+    } else {
+        line.justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
     }
-    // The buttons' glyphs rest hidden (`group_opacity`), the buttons themselves still pressable,
-    // as Desktop's `basic-tool-action` is, pinned to the trailing edge (`timeline-next.css`).
-    line.justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
 }
 
 fn title<S: TimelineHost>(s: &S, p: &Pal, t: &str, font: rune::TextStyle, d: Display) -> El {
@@ -540,8 +535,30 @@ pub fn disclosure<S: TimelineHost>(s: &S, line: El, d: Display, content: impl Fn
 }
 
 /// The call's text result: what it streams while running, else what it returned.
-pub fn output<'a>(c: &Call<'a>) -> &'a str {
-    c.payload.output(c.status).unwrap_or("")
+pub fn output<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
+    c.payload.output(c.status).unwrap_or(std::borrow::Cow::Borrowed(""))
+}
+
+/// Bounded UTF-8 prefix of [`output`] (at most `max_bytes` bytes), streaming only the leading
+/// bytes when compressed instead of inflating multi-MB payloads.
+pub fn output_prefix<'a>(c: &Call<'a>, max_bytes: usize) -> std::borrow::Cow<'a, str> {
+    c.payload.output_prefix(c.status, max_bytes).unwrap_or(std::borrow::Cow::Borrowed(""))
+}
+
+/// Uncompressed byte length of [`output`] in O(1) without decompressing.
+#[inline]
+pub fn output_len(c: &Call<'_>) -> usize {
+    c.payload.output_len(c.status)
+}
+
+/// Whether a `websearch` call's `<= 8192 B` output contains any URL, using the precomputed
+/// summary bit for settled payloads so collapsed/offscreen rows decompress 0 bytes.
+pub(super) fn websearch_has_urls(c: &Call) -> bool {
+    if *c.status == ToolStatus::Running {
+        !plain::urls(&output(c)).is_empty()
+    } else {
+        c.summary().output_has_urls()
+    }
 }
 
 /// The last part of a path.
@@ -604,7 +621,7 @@ pub fn directory<S: TimelineHost>(s: &S, session: &str, path: &str) -> Option<St
 
 /// Bounded thread-local FIFO lookup helper shared across small on-demand diff and `toolCalls` caches.
 pub(crate) fn fifo_cache<K, V: Clone>(
-    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(K, V)>>>,
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<VecDeque<(K, V)>>>,
     cap: usize,
     matches: impl Fn(&K) -> bool,
     make: impl FnOnce() -> (K, V),
@@ -615,14 +632,14 @@ pub(crate) fn fifo_cache<K, V: Clone>(
         }
         let (k, v) = make();
         if cache.len() >= cap {
-            cache.remove(0);
+            cache.pop_front();
         }
-        cache.push((k, v.clone()));
+        cache.push_back((k, v.clone()));
         v
     })
 }
 
-pub(crate) type ByteLruSlot<K, V> = std::thread::LocalKey<std::cell::RefCell<Vec<(K, usize, V)>>>;
+pub(crate) type ByteLruSlot<K, V> = std::thread::LocalKey<std::cell::RefCell<VecDeque<(K, usize, V)>>>;
 
 /// Bounded thread-local LRU lookup helper with both entry-count and byte budgets.
 /// Always preserves the single newest entry even when it alone exceeds `max_bytes`.
@@ -642,20 +659,60 @@ pub(crate) fn byte_lru_cache<K, V: Clone>(
         }
     });
     slot.with_borrow_mut(|cache| {
-        if let Some(pos) = cache.iter().position(|(k, _, _)| matches(k)) {
-            let entry = cache.remove(pos);
+        if let Some(pos) = cache.iter().position(|(k, _, _)| matches(k))
+            && let Some(entry) = cache.remove(pos)
+        {
             let out = entry.2.clone();
-            cache.push(entry);
+            cache.push_back(entry);
             return out;
         }
         let (k, bytes, v) = make();
         let mut total: usize = cache.iter().map(|(_, b, _)| *b).fold(0, usize::saturating_add);
-        while !cache.is_empty() && (cache.len() >= cap || total.saturating_add(bytes) > max_bytes) {
-            let (_, old_b, _) = cache.remove(0);
+        while (cache.len() >= cap || total.saturating_add(bytes) > max_bytes)
+            && let Some((_, old_b, _)) = cache.pop_front()
+        {
             total = total.saturating_sub(old_b);
         }
-        cache.push((k, bytes, v.clone()));
+        cache.push_back((k, bytes, v.clone()));
         v
+    })
+}
+
+pub(super) fn byte_lru_rest_trim<K, V>(
+    slot: &'static ByteLruSlot<K, V>,
+    full_rest: bool,
+    maint_cap: usize,
+    maint_bytes: usize,
+) {
+    slot.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if full_rest {
+            cache.clear();
+            cache.shrink_to_fit();
+            return;
+        }
+        let mut total: usize = cache.iter().map(|(_, b, _)| *b).fold(0, usize::saturating_add);
+        while (cache.len() > maint_cap || (cache.len() > 1 && total > maint_bytes))
+            && let Some((_, old_b, _)) = cache.pop_front()
+        {
+            total = total.saturating_sub(old_b);
+        }
+        if cache.is_empty() {
+            cache.shrink_to_fit();
+        } else if cache.capacity() > cache.len().max(2).saturating_mul(2) {
+            let len = cache.len();
+            cache.shrink_to(len);
+        }
+    });
+}
+
+pub(super) fn byte_lru_cache_bytes<K, V>(slot: &'static ByteLruSlot<K, V>) -> usize {
+    slot.with(|cell| {
+        cell.try_borrow().map_or(0, |v| {
+            v.capacity()
+                .saturating_mul(std::mem::size_of::<(K, usize, V)>())
+                .saturating_add(v.iter().fold(0usize, |a, (_, b, _)| a.saturating_add(*b)))
+        })
     })
 }
 

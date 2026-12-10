@@ -87,12 +87,6 @@ pub fn expand_folder(host: &mut dyn ReviewHost, sid: &str, path: &str, open: boo
     });
 }
 
-/// Toggles folder `path` in session `sid`'s change tree.
-pub fn toggle_folder(host: &mut dyn ReviewHost, sid: &str, path: &str) {
-    let Some(open) = host.review().sessions.get(sid).map(|sr| !sr.tree.is_expanded(path)) else { return };
-    expand_folder(host, sid, path, open);
-}
-
 pub(crate) fn apply_loaded(
     host: &mut dyn ReviewHost,
     sid: &str,
@@ -103,7 +97,7 @@ pub(crate) fn apply_loaded(
     tx: &mut Tx,
 ) {
     let wrap = host.wrap_lines();
-    let changed = {
+    {
         let review = host.review_mut();
         let (diff_mode, expand_mode) = (review.diff_mode, review.expand_mode);
         let Some(sr) = review.sessions.get_mut(sid) else { return };
@@ -144,10 +138,7 @@ pub(crate) fn apply_loaded(
             }
         }
         sr.stamp += 1;
-        true
-    };
-    if changed {
-        host.on_review_changed(sid);
-        tx.instant();
     }
+    host.on_review_changed(sid);
+    tx.instant();
 }

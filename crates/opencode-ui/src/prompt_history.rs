@@ -13,6 +13,7 @@
 //! - Both ↑ and ↓ place the caret at the end, and ↓ past the newest restores the earlier draft.
 //! - Editing recalled text, switching scope/session, or toggling shell mode ends the walk.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -88,25 +89,30 @@ fn hash_entry(entry: &Entry) -> NonZeroU64 {
     NonZeroU64::new(h).unwrap_or(NonZeroU64::MIN)
 }
 
-/// Reserves byte budget for pills fitting inside the capped text prefix before cutting `text` on a
-/// UTF-8 char boundary, returning `(text_cut, pill_used)`. Calls `visit` once per pill in order
-/// with `true` when that pill fits.
-fn plan_entry_cap(text: &str, pills: &[(Range<usize>, String)], mut visit: impl FnMut(bool)) -> usize {
-    let mut pill_used = 0usize;
-    let mut max_kept_end = 0usize;
-    for (r, id) in pills {
-        let next_pill = pill_used.saturating_add(pill_bytes(id));
-        let next_end = max_kept_end.max(r.end);
+/// Tracks pill byte budget while capping an oversized entry on a UTF-8 char boundary.
+#[derive(Default)]
+struct PillBudget {
+    used: usize,
+    max_end: usize,
+}
+
+impl PillBudget {
+    fn take(&mut self, text: &str, r: &Range<usize>, id: &str) -> bool {
+        let next_pill = self.used.saturating_add(pill_bytes(id));
+        let next_end = self.max_end.max(r.end);
         let fits = next_pill <= MAX_ENTRY_BYTES
             && r.end <= text.len()
             && next_end <= floor_char_boundary(text, MAX_ENTRY_BYTES - next_pill);
         if fits {
-            pill_used = next_pill;
-            max_kept_end = next_end;
+            self.used = next_pill;
+            self.max_end = next_end;
         }
-        visit(fits);
+        fits
     }
-    floor_char_boundary(text, MAX_ENTRY_BYTES - pill_used)
+
+    fn cut(&self, text: &str) -> usize {
+        floor_char_boundary(text, MAX_ENTRY_BYTES - self.used)
+    }
 }
 
 fn cap_entry_tracked(mut entry: Entry) -> (Entry, bool) {
@@ -114,26 +120,14 @@ fn cap_entry_tracked(mut entry: Entry) -> (Entry, bool) {
         return (entry, false);
     }
     let before_pills = entry.pills.len();
-    let mut pill_used = 0usize;
-    let mut max_kept_end = 0usize;
+    let mut budget = PillBudget::default();
     let text_ref = &entry.text;
-    entry.pills.retain(|(r, id)| {
-        let next_pill = pill_used.saturating_add(pill_bytes(id));
-        let next_end = max_kept_end.max(r.end);
-        let fits = next_pill <= MAX_ENTRY_BYTES
-            && r.end <= text_ref.len()
-            && next_end <= floor_char_boundary(text_ref, MAX_ENTRY_BYTES - next_pill);
-        if fits {
-            pill_used = next_pill;
-            max_kept_end = next_end;
-        }
-        fits
-    });
+    entry.pills.retain(|(r, id)| budget.take(text_ref, r, id));
     let mut trimmed = entry.pills.len() != before_pills;
     if trimmed {
         entry.pills.shrink_to_fit();
     }
-    let cut = floor_char_boundary(&entry.text, MAX_ENTRY_BYTES - pill_used);
+    let cut = budget.cut(&entry.text);
     if cut < entry.text.len() {
         entry.text.truncate(cut);
         entry.text.shrink_to_fit();
@@ -152,39 +146,55 @@ fn entry_matches(stored: &Entry, stored_hash: Option<NonZeroU64>, raw: &Entry, r
         return false;
     }
     let mut stored_iter = stored.pills.iter();
-    let mut raw_iter = raw.pills.iter();
-    let mut pills_match = true;
-    let cut = plan_entry_cap(&raw.text, &raw.pills, |keep| {
-        let raw_pill = raw_iter.next();
-        if keep && pills_match {
-            pills_match = stored_iter.next() == raw_pill;
+    let mut budget = PillBudget::default();
+    for pill @ (r, id) in &raw.pills {
+        if budget.take(&raw.text, r, id) && stored_iter.next() != Some(pill) {
+            return false;
         }
-    });
-    pills_match && stored_iter.next().is_none() && stored.text == raw.text[..cut]
+    }
+    let cut = budget.cut(&raw.text);
+    stored_iter.next().is_none() && stored.text == raw.text[..cut]
+}
+
+fn valid_pill_range(text: &str, s: usize, e: usize) -> bool {
+    s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e)
+}
+
+fn try_push_capped(list: &mut Vec<Entry>, used: &mut usize, raw: Entry, max_bytes: usize, trimmed: &mut bool) -> bool {
+    let (entry, entry_trimmed) = cap_entry_tracked(raw);
+    *trimmed |= entry_trimmed;
+    let size = entry.byte_len();
+    if !list.is_empty() && used.saturating_add(size) > max_bytes {
+        *trimmed = true;
+        return false;
+    }
+    *used = used.saturating_add(size);
+    list.push(entry);
+    true
 }
 
 /// Newest-first history entries paired with lockstep in-memory full hashes for truncated entries.
 #[derive(Clone, Debug, Default)]
 struct HistoryList {
-    entries: Vec<Entry>,
+    entries: VecDeque<Entry>,
     /// Pre-truncation 64-bit digest for entries truncated during this session (`None` when
     /// untruncated or hydrated from disk). Never serialized.
-    full_hashes: Vec<Option<NonZeroU64>>,
+    full_hashes: VecDeque<Option<NonZeroU64>>,
 }
 
 impl HistoryList {
     fn from_entries(entries: Vec<Entry>) -> Self {
-        let full_hashes = vec![None; entries.len()];
-        Self { entries, full_hashes }
+        let full_hashes = VecDeque::from(vec![None; entries.len()]);
+        Self { entries: entries.into(), full_hashes }
     }
 
     fn is_duplicate_head(&self, entry: &Entry, full_hash: Option<NonZeroU64>) -> bool {
-        self.entries.first() == Some(entry) && self.full_hashes.first().copied().flatten() == full_hash
+        self.entries.front() == Some(entry) && self.full_hashes.front().copied().flatten() == full_hash
     }
 
     fn push_front_trimmed(&mut self, entry: Entry, full_hash: Option<NonZeroU64>, max_bytes: usize) {
-        self.entries.insert(0, entry);
-        self.full_hashes.insert(0, full_hash);
+        self.entries.push_front(entry);
+        self.full_hashes.push_front(full_hash);
         self.entries.truncate(MAX);
         let mut used = 0usize;
         let mut keep = 0usize;
@@ -199,8 +209,9 @@ impl HistoryList {
         self.entries.truncate(keep);
         self.full_hashes.truncate(keep);
         if self.entries.capacity() > self.entries.len().saturating_mul(2).max(16) {
-            self.entries.shrink_to_fit();
-            self.full_hashes.shrink_to_fit();
+            let len = self.entries.len();
+            self.entries.shrink_to(len);
+            self.full_hashes.shrink_to(len);
         }
     }
 
@@ -269,8 +280,7 @@ impl Entry {
             .flatten()
             .filter_map(|p| {
                 let (s, e) = (p[0].as_u64()? as usize, p[1].as_u64()? as usize);
-                (s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e))
-                    .then(|| (s..e, p[2].as_str().unwrap_or_default().to_owned()))
+                valid_pill_range(&text, s, e).then(|| (s..e, p[2].as_str().unwrap_or_default().to_owned()))
             })
             .collect();
         Some(Entry { text, pills })
@@ -301,9 +311,9 @@ impl Serialize for EntryWire<'_> {
     }
 }
 
-struct EntrySliceWire<'a>(&'a [Entry]);
+struct EntryDequeWire<'a>(&'a VecDeque<Entry>);
 
-impl Serialize for EntrySliceWire<'_> {
+impl Serialize for EntryDequeWire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for entry in self.0 {
@@ -328,8 +338,7 @@ impl WireEntry {
             .into_iter()
             .filter_map(|(s, e, id)| {
                 let (s, e) = (usize::try_from(s).ok()?, usize::try_from(e).ok()?);
-                (s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e))
-                    .then(|| (s..e, id.unwrap_or_default()))
+                valid_pill_range(&text, s, e).then(|| (s..e, id.unwrap_or_default()))
             })
             .collect();
         Entry { text, pills }
@@ -369,19 +378,8 @@ impl<'de> DeserializeSeed<'de> for CappedListSeed {
                     let Some(raw) = seq.next_element::<WireEntry>()? else {
                         break;
                     };
-                    let (entry, entry_trimmed) = cap_entry_tracked(raw.into_entry());
-                    trimmed |= entry_trimmed;
-                    let size = entry.byte_len();
-                    if !list.is_empty() && used.saturating_add(size) > self.0 {
-                        full = true;
-                        trimmed = true;
-                        continue;
-                    }
-                    used = used.saturating_add(size);
-                    list.push(entry);
-                    // Short-circuit immediately after #MAX so element #201+ skips via `IgnoredAny`
-                    // without allocating a `WireEntry` (while keeping `trimmed = false` at exact MAX).
-                    if list.len() >= MAX {
+                    if !try_push_capped(&mut list, &mut used, raw.into_entry(), self.0, &mut trimmed) || list.len() >= MAX {
+                        // Short-circuit after #MAX or byte budget so trailing items skip via `IgnoredAny`.
                         full = true;
                     }
                 }
@@ -500,15 +498,9 @@ impl<Scope: Clone + PartialEq> PromptHistory<Scope> {
                     trimmed = true;
                     break;
                 }
-                let (entry, entry_trimmed) = cap_entry_tracked(raw);
-                trimmed |= entry_trimmed;
-                let size = entry.byte_len();
-                if !list.is_empty() && used.saturating_add(size) > max_bytes {
-                    trimmed = true;
+                if !try_push_capped(&mut list, &mut used, raw, max_bytes, &mut trimmed) {
                     break;
                 }
-                used = used.saturating_add(size);
-                list.push(entry);
             }
             HistoryList::from_entries(list)
         };
@@ -549,17 +541,21 @@ impl<Scope: Clone + PartialEq> PromptHistory<Scope> {
     pub fn to_json_string(&self) -> String {
         #[derive(Serialize)]
         struct Wire<'a> {
-            normal: EntrySliceWire<'a>,
-            shell: EntrySliceWire<'a>,
+            normal: EntryDequeWire<'a>,
+            shell: EntryDequeWire<'a>,
         }
         serde_json::to_string(&Wire {
-            normal: EntrySliceWire(&self.normal.entries),
-            shell: EntrySliceWire(&self.shell.entries),
+            normal: EntryDequeWire(&self.normal.entries),
+            shell: EntryDequeWire(&self.shell.entries),
         })
         .unwrap_or_else(|_| r#"{"normal":[],"shell":[]}"#.to_owned())
     }
 
-    pub fn entries(&self, shell: bool) -> &[Entry] {
+    fn list_mut(&mut self, shell: bool) -> &mut HistoryList {
+        if shell { &mut self.shell } else { &mut self.normal }
+    }
+
+    pub fn entries(&self, shell: bool) -> &VecDeque<Entry> {
         if shell { &self.shell.entries } else { &self.normal.entries }
     }
 
@@ -575,20 +571,18 @@ impl<Scope: Clone + PartialEq> PromptHistory<Scope> {
         if entry.text.trim().is_empty() {
             return false;
         }
-        let max_bytes = max_bytes_for(shell);
-        let list = if shell { &mut self.shell } else { &mut self.normal };
+        let list = self.list_mut(shell);
         if list.is_duplicate_head(&entry, full_hash) {
             return false;
         }
-        list.push_front_trimmed(entry, full_hash, max_bytes);
+        list.push_front_trimmed(entry, full_hash, max_bytes_for(shell));
         true
     }
 
     /// Removes entries matching `entry` (`removeHistoryEntry`, `entry.ts:67-76`), used when a
     /// failed send restores its draft back into the composer. Returns `true` if the list changed.
     pub fn remove(&mut self, entry: &Entry, shell: bool) -> bool {
-        let list = if shell { &mut self.shell } else { &mut self.normal };
-        let changed = list.remove_matching(entry);
+        let changed = self.list_mut(shell).remove_matching(entry);
         if changed {
             self.recall = Recall::Idle;
         }

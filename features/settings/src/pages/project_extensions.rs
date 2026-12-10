@@ -10,12 +10,11 @@ use opencode_kit::integration::{McpServer, McpStatus};
 use opencode_kit::model::{ConsoleMcp, Project, SkillInfo};
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
-use opencode_ui::widgets;
 use rune::{El, Icon, TextStyle, Tx, col, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use serde_json::Value;
 
-use super::console_link::{ConsoleSources, console_connect_button, console_name, console_replaced, console_signed_in, load_failed};
+use super::console_link::{ConsoleSources, console_signed_in, load_failed, mcp_row_parts, skill_name, skills_link};
 use super::{Page, catalog, header, page};
 use crate::host::SettingsHost;
 use crate::jobs::{SettingsJob, SettingsRequest};
@@ -25,7 +24,6 @@ const HEAD: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
 const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 const NAME: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
 const STATUS: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
-const COUNT: TextStyle = TextStyle::new(11.0, 530.0).lh(16.0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -160,88 +158,30 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal, x: &Project) -> El {
     let signed_in = console_signed_in(s, Some(&x.directory));
     let body = match st.tab {
         Tab::Mcps => {
-            let shared: Vec<String> = names(s.mcp_servers("").unwrap_or_default().iter().map(|m| m.name.clone()).collect());
-            let own: Vec<String> = names(
-                s.mcp_servers(&x.directory)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|m| m.name.clone())
-                    .filter(|n| !shared.contains(n))
-                    .collect(),
-            );
-            let make_rows = |list: &[String], key: &str| {
-                let rows = list.iter().map(|name| mcp_row::<H>(s, p, &x.directory, &st.sources, key, name)).collect();
-                catalog(p, key, rows)
-            };
-            section_with::<H>(
-                s,
-                p,
-                "mcps",
-                manage(p),
-                own.is_empty(),
-                None,
-                (!own.is_empty()).then(|| make_rows(&own, "settings-project-mcps")),
-                shared.len(),
-                (!shared.is_empty()).then(|| make_rows(&shared, "settings-project-shared-mcps")),
-                st.sources.failed(),
-            )
+            let shared = names(s.mcp_servers("").unwrap_or_default().iter().map(|m| m.name.clone()).collect());
+            let own = names(s.mcp_servers(&x.directory).unwrap_or_default().iter().map(|m| m.name.clone()).filter(|n| !shared.contains(n)).collect());
+            let make_rows = |list: &[String], key: &str| catalog(p, key, list.iter().map(|name| mcp_row::<H>(s, p, &x.directory, &st.sources, key, name)).collect());
+            section_with::<H>(s, p, "mcps", manage(p), own.is_empty(), None, split("mcps", &own, &shared, make_rows), st.sources.failed())
         }
         Tab::Plugins => {
             let loaded = st.plugins.as_ref().and_then(|r| r.as_ref().ok());
             let (shared, own_raw) = loaded.cloned().unwrap_or_default();
             let own: Vec<String> = own_raw.into_iter().filter(|n| !shared.contains(n)).collect();
-            let make_rows = |list: &[String], key: &str| {
-                catalog(p, key, list.iter().map(|n| plain_row(p, &format!("{key}-{n}"), &ic::CUBE, n)).collect())
-            };
+            let make_rows = |list: &[String], key: &str| catalog(p, key, list.iter().map(|n| plain_row(p, &format!("{key}-{n}"), &ic::CUBE, n)).collect());
             let status = match &st.plugins {
                 None => Some(text(t!("common.loading")).font(BODY).color(p.muted)),
-                Some(Err(())) => Some(load_failed::<H>(
-                    p,
-                    "project-plugins-failed",
-                    t!("settings.extensions.plugins.loadFailed"),
-                    t!("common.retry"),
-                    retry_project,
-                )),
+                Some(Err(())) => Some(load_failed::<H>(p, "project-plugins-failed", t!("settings.extensions.plugins.loadFailed"), t!("common.retry"), retry_project)),
                 Some(Ok(_)) => None,
             };
-            section_with::<H>(
-                s,
-                p,
-                "plugins",
-                manage(p),
-                loaded.is_some() && own.is_empty(),
-                status,
-                (!own.is_empty()).then(|| make_rows(&own, "settings-project-plugins")),
-                shared.len(),
-                (!shared.is_empty()).then(|| make_rows(&shared, "settings-project-shared-plugins")),
-                false,
-            )
+            section_with::<H>(s, p, "plugins", manage(p), loaded.is_some() && own.is_empty(), status, split("plugins", &own, &shared, make_rows), false)
         }
         Tab::Skills => {
             let (shared, own_raw) = st.skills.clone().unwrap_or_default();
-            let own: Vec<SkillInfo> = own_raw
-                .into_iter()
-                .filter(|sk| !shared.iter().any(|sh| sh.name == sk.name && sh.path == sk.path))
-                .collect();
+            let own: Vec<SkillInfo> = own_raw.into_iter().filter(|sk| !shared.iter().any(|sh| sh.name == sk.name && sh.path == sk.path)).collect();
             let make_rows = |list: &[SkillInfo], key: &str| {
-                let rows = list
-                    .iter()
-                    .map(|sk| skill_row::<H>(p, &st.sources, signed_in, &format!("{key}-{}", sk.name), sk))
-                    .collect();
-                catalog(p, key, rows)
+                catalog(p, key, list.iter().map(|sk| skill_row::<H>(p, &st.sources, signed_in, &format!("{key}-{}", sk.name), sk)).collect())
             };
-            section_with::<H>(
-                s,
-                p,
-                "skills",
-                skills_link::<H>(p),
-                own.is_empty(),
-                None,
-                (!own.is_empty()).then(|| make_rows(&own, "settings-project-skills")),
-                shared.len(),
-                (!shared.is_empty()).then(|| make_rows(&shared, "settings-project-shared-skills")),
-                st.sources.failed(),
-            )
+            section_with::<H>(s, p, "skills", skills_link::<H>(p, BODY), own.is_empty(), None, split("skills", &own, &shared, make_rows), st.sources.failed())
         }
         Tab::Lsps => lsps::<H>(p, st.lsps.as_ref()),
     };
@@ -259,86 +199,32 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal, x: &Project) -> El {
     )
 }
 
-fn mcp_row<H: SettingsHost + 'static>(
-    s: &H,
-    p: &Pal,
-    dir: &str,
-    sources: &ConsoleSources,
-    prefix: &str,
-    name: &str,
-) -> El {
-    let server = s
-        .mcp_servers(dir)
-        .and_then(|l| l.iter().find(|m| m.name == name))
-        .or_else(|| s.mcp_servers("").and_then(|l| l.iter().find(|m| m.name == name)))
-        .cloned()
-        .unwrap_or(McpServer {
-            name: name.to_owned(),
-            status: McpStatus::Pending,
-            integration: None,
-        });
-    let disabled = server.status == McpStatus::Disabled;
-    let managed = sources.managed(name);
-    let links = sources.links(name);
-    let dot_status = if managed.is_some_and(|c| c.needs_connection) && server.status == McpStatus::Connected {
-        "needs_auth"
-    } else {
-        server.status.name()
-    };
-    let name_el = match (managed, &links) {
-        (Some(_), Some(l)) => console_name::<H>(p, format!("{prefix}-console-{name}"), name, l.manage.clone(), disabled),
-        _ => text(name.to_owned()).font(NAME).color(if disabled { p.muted } else { p.text }).truncate().help_when_truncated(name.to_owned()).help_above().shrink().min_w(0.0),
-    };
-    let badge = sources
-        .mcp(name)
-        .filter(|c| c.overridden)
-        .and(links.as_ref())
-        .map(|l| console_replaced::<H>(p, format!("{prefix}-replaced-{name}"), name, l.manage.clone()));
-    let trailing = match sources.connect(name) {
-        Some(connect_url) => console_connect_button::<H>(p, format!("{prefix}-connect-{name}"), name, connect_url),
-        None => s.mcp_row_trailing(p, dir, &server),
-    };
-    row()
-        .key(format!("{prefix}-{name}"))
-        .w_full()
-        .min_h(56.0)
-        .py(16.0)
-        .gap(16.0)
-        .center_y()
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(widgets::status_dot(p, dot_status))
-                .child(name_el)
-                .children(badge),
-        )
-        .child(trailing)
+fn mcp_row<H: SettingsHost + 'static>(s: &H, p: &Pal, dir: &str, sources: &ConsoleSources, prefix: &str, name: &str) -> El {
+    let find = |dir: &str| s.mcp_servers(dir).and_then(|l| l.iter().find(|m| m.name == name));
+    let pending = || McpServer { name: name.to_owned(), status: McpStatus::Pending, integration: None };
+    let server = find(dir).or_else(|| find("")).cloned().unwrap_or_else(pending);
+    let (dot, name_el, badge, trailing) = mcp_row_parts(s, p, dir, sources, prefix, &server, NAME, false);
+    let lead = row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(dot).child(name_el).children(badge);
+    line(format!("{prefix}-{name}"), 16.0).child(lead).child(trailing)
 }
 
-fn skill_row<H: SettingsHost + 'static>(
-    p: &Pal,
-    sources: &ConsoleSources,
-    signed_in: bool,
-    key: &str,
-    skill: &SkillInfo,
-) -> El {
-    let name_el = match sources.skill(skill, signed_in) {
-        Some(href) => console_name::<H>(p, format!("{key}-console"), &skill.name, href, false),
-        None => text(skill.name.clone()).font(NAME).color(p.text).truncate().help_when_truncated(skill.name.clone()).help_above().shrink().min_w(0.0),
-    };
-    row()
-        .key(key.to_owned())
-        .w_full()
-        .min_h(56.0)
-        .py(16.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&ic::POST_SKILL, 16.0).color(p.icon_muted))
-        .child(name_el)
+fn skill_row<H: SettingsHost + 'static>(p: &Pal, sources: &ConsoleSources, signed_in: bool, key: &str, skill: &SkillInfo) -> El {
+    let name_el = skill_name::<H>(p, sources, signed_in, format!("{key}-console"), skill, NAME);
+    line(key.to_owned(), 8.0).child(icon(&ic::POST_SKILL, 16.0).color(p.icon_muted)).child(name_el)
+}
+
+/// A catalog row, 56 tall at least, with its items centred.
+fn line(key: String, gap: f32) -> El {
+    row().key(key).w_full().min_h(56.0).py(16.0).gap(gap).center_y()
+}
+
+/// A tab's own card, how many the server shares, and their card, each keyed
+/// `settings-project-{kind}` and `settings-project-shared-{kind}` and absent when empty.
+type Cards = (Option<El>, usize, Option<El>);
+
+fn split<T>(kind: &str, own: &[T], shared: &[T], make_rows: impl Fn(&[T], &str) -> El) -> Cards {
+    let card = |list: &[T], infix: &str| (!list.is_empty()).then(|| make_rows(list, &format!("settings-project-{infix}{kind}")));
+    (card(own, ""), shared.len(), card(shared, "shared-"))
 }
 
 fn names(mut v: Vec<String>) -> Vec<String> {
@@ -375,106 +261,43 @@ fn tabs<H: SettingsHost + 'static>(p: &Pal, on: Tab) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn section_with<H: SettingsHost + 'static>(
-    s: &H,
-    p: &Pal,
-    kind: &str,
-    action: El,
-    empty: bool,
-    status: Option<El>,
-    own_card: Option<El>,
-    shared_count: usize,
-    shared_card: Option<El>,
-    sources_failed: bool,
-) -> El {
+fn section_with<H: SettingsHost + 'static>(s: &H, p: &Pal, kind: &str, action: El, empty: bool, status: Option<El>, cards: Cards, sources_failed: bool) -> El {
+    let (own_card, shared_count, shared_card) = cards;
     let (none, none_about) = match kind {
         "mcps" => (t!("project.settings.extensions.empty.mcps.title"), t!("project.settings.extensions.empty.mcps.description")),
         "plugins" => (t!("project.settings.extensions.empty.plugins.title"), t!("project.settings.extensions.empty.plugins.description")),
         _ => (t!("project.settings.extensions.empty.skills.title"), t!("project.settings.extensions.empty.skills.description")),
     };
     let title = if empty { none } else { t!("project.settings.extensions.added") };
+    let head = section_header(p, title, empty.then_some(none_about), action).key("project-settings-extension-section-header");
+    let mut c = col().key(format!("project-settings-extension-{kind}")).w_full().gap(16.0).child(head).children(status).children(own_card);
+    if shared_count > 0 {
+        let open = s.settings_pages().project.extensions.shared;
+        let trigger = crate::count_fold_trigger::<H>(p, "project-settings-shared-trigger", t!("project.settings.extensions.shared"), shared_count, open, toggle_shared);
+        c = c.child(col().w_full().gap(12.0).mt(16.0).child(trigger).children(open.then_some(shared_card).flatten()));
+    }
+    let failed = || load_failed::<H>(p, "project-settings-sources-failed", t!("settings.extensions.sources.loadFailed"), t!("common.retry"), retry_project);
+    c.children(sources_failed.then(failed))
+}
+
+fn section_header(p: &Pal, title: &'static str, about: Option<&'static str>, action: El) -> El {
     let copy = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .gap(6.0)
         .child(text(title).font(HEAD).color(p.text).wrap())
-        .children(empty.then(|| text(none_about).font(BODY).color(p.muted).wrap()));
-    let head = row().key("project-settings-extension-section-header").w_full().gap(16.0).items_start().child(copy).child(action);
-    let mut c = col().key(format!("project-settings-extension-{kind}")).w_full().gap(16.0).child(head).children(status);
-    if let Some(card) = own_card {
-        c = c.child(card);
-    }
-    if shared_count > 0 {
-        let open = s.settings_pages().project.extensions.shared;
-        let trigger = row()
-            .key("project-settings-shared-trigger")
-            .role("button")
-            .label_static(t!("project.settings.extensions.shared"))
-            .expanded(open)
-            .h(28.0)
-            .pl(4.0)
-            .pr(8.0)
-            .gap(4.0)
-            .center_y()
-            .radius(4.0)
-            .self_start()
-            .focus_default(p)
-            .hover(p.layer2)
-            .on_press(|s: &mut H, tx: &mut Tx| toggle_shared(s, tx))
-            .child(
-                rune::el()
-                    .size(20.0, 20.0)
-                    .center()
-                    .child(icon(&ic::FILL_TRIANGLE_DOWN, 16.0).color(p.icon_muted).rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(text(t!("project.settings.extensions.shared")).font(HEAD).color(p.text))
-                    .child(row().h(16.0).min_w(16.0).px(4.0).center().radius(3.0).fill(p.layer2).child(text(shared_count.to_string()).font(COUNT).color(p.muted))),
-            );
-        c = c.child(col().w_full().gap(12.0).mt(16.0).child(trigger).children(open.then_some(shared_card).flatten()));
-    }
-    if sources_failed {
-        c = c.child(load_failed::<H>(
-            p,
-            "project-settings-sources-failed",
-            t!("settings.extensions.sources.loadFailed"),
-            t!("common.retry"),
-            retry_project,
-        ));
-    }
-    c
+        .children(about.map(|a| text(a).font(BODY).color(p.muted).wrap()));
+    row().w_full().gap(16.0).items_start().child(copy).child(action)
 }
 
 fn plain_row(p: &Pal, key: &str, glyph: &'static Icon, name: &str) -> El {
-    row()
-        .key(key.to_owned())
-        .w_full()
-        .min_h(56.0)
-        .py(16.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(glyph, 16.0).color(p.icon_muted))
-        .child(text(name.to_owned()).font(NAME).color(p.text).truncate().help_when_truncated(name.to_owned()).help_above().shrink().min_w(0.0))
+    let label = text(name.to_owned()).font(NAME).color(p.text).truncate().help_when_truncated(name.to_owned()).help_above().shrink().min_w(0.0);
+    line(key.to_owned(), 8.0).child(icon(glyph, 16.0).color(p.icon_muted)).child(label)
 }
 
 fn manage(p: &Pal) -> El {
     text(t!("settings.extensions.manageConfig")).font(BODY).color(p.muted)
-}
-
-fn skills_link<H: SettingsHost + 'static>(p: &Pal) -> El {
-    let words = t!("settings.extensions.addSkills");
-    const URL: &str = "https://opencode.ai/docs/skills";
-    text(words)
-        .key("settings-extension-link")
-        .font(BODY)
-        .color(p.accent)
-        .spans(vec![rune::Span::new(0, words.len()).underline(p.accent)])
-        .link(rune::Link::new(0..words.len(), URL).role("link").label(words).hover(rune::LinkPaint::new().color(p.accent_hover).underline(p.accent_hover)))
-        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
 }
 
 fn lsps<H: SettingsHost + 'static>(p: &Pal, read: Option<&Result<(bool, Vec<Lsp>), ()>>) -> El {
@@ -488,25 +311,13 @@ fn lsps<H: SettingsHost + 'static>(p: &Pal, read: Option<&Result<(bool, Vec<Lsp>
         (true, false) => (t!("project.settings.extensions.lsp.empty.title"), Some(t!("project.settings.extensions.lsp.empty.description"))),
         _ => (t!("project.settings.extensions.lsp.configured"), None),
     };
-    let copy = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(6.0)
-        .child(text(title).font(HEAD).color(p.text).wrap())
-        .children(about.map(|a| text(a).font(BODY).color(p.muted).wrap()));
-    let head = row().w_full().gap(16.0).items_start().child(copy).child(text(t!("project.settings.extensions.lsp.description")).font(BODY).color(p.muted));
+    let head = section_header(p, title, about, text(t!("project.settings.extensions.lsp.description")).font(BODY).color(p.muted));
     let mut c = col().key("project-settings-extension-lsps").w_full().gap(16.0).child(head);
     match read {
         None => c = c.child(text(t!("common.loading")).font(BODY).color(p.muted)),
         Some(Err(())) => {
-            c = c.child(load_failed::<H>(
-                p,
-                "project-lsp-failed",
-                t!("project.settings.extensions.lsp.loadFailed"),
-                t!("project.settings.extensions.lsp.retry"),
-                retry_project,
-            ));
+            let (failed, retry) = (t!("project.settings.extensions.lsp.loadFailed"), t!("project.settings.extensions.lsp.retry"));
+            c = c.child(load_failed::<H>(p, "project-lsp-failed", failed, retry, retry_project));
         }
         Some(Ok(_)) if !empty => {
             let rows = servers
@@ -519,20 +330,10 @@ fn lsps<H: SettingsHost + 'static>(p: &Pal, read: Option<&Result<(bool, Vec<Lsp>
                         .gap(4.0)
                         .child(text(l.name.clone()).font(NAME).color(p.text).truncate().help_when_truncated(l.name.clone()).help_above())
                         .children((!l.extensions.is_empty()).then(|| text(l.extensions.join(", ")).font(BODY).color(p.muted).wrap()));
-                    row()
-                        .key(format!("settings-project-lsp-{}", l.name))
-                        .w_full()
-                        .min_h(56.0)
-                        .py(16.0)
-                        .gap(16.0)
-                        .center_y()
+                    let status = if l.disabled { t!("project.settings.extensions.lsp.status.disabled") } else { t!("project.settings.extensions.lsp.status.enabled") };
+                    line(format!("settings-project-lsp-{}", l.name), 16.0)
                         .child(row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(icon(&ic::CODE, 16.0).color(p.icon_muted)).child(copy))
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(text(if l.disabled { t!("project.settings.extensions.lsp.status.disabled") } else { t!("project.settings.extensions.lsp.status.enabled") }).font(STATUS).color(p.muted)),
-                        )
+                        .child(row().gap(6.0).center_y().child(text(status).font(STATUS).color(p.muted)))
                 })
                 .collect();
             c = c.child(catalog(p, "settings-project-lsps", rows));

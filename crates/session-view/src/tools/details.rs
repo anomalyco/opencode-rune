@@ -38,6 +38,45 @@ const MAX_JSON_FORMAT_BYTES: usize = 256 * 1024;
 const MAX_SYNTAX_BYTES: usize = 64 * 1024;
 const MAX_SHAPED_LINE_BYTES: usize = 4096;
 const VIRTUAL_LINES: usize = 120;
+const STATIC_LINE_KEYS: usize = 2048;
+/// Fixed-stride 6-byte ASCII slots covering `"l-0"`..`"l-2047"` (max 6 bytes each).
+const LINE_KEY_STRIDE: usize = 6;
+const LINE_KEY_DATA: ([u8; STATIC_LINE_KEYS * LINE_KEY_STRIDE], [u8; STATIC_LINE_KEYS]) = {
+    let (mut bytes, mut lens, mut i) = ([0u8; STATIC_LINE_KEYS * LINE_KEY_STRIDE], [0u8; STATIC_LINE_KEYS], 0usize);
+    while i < STATIC_LINE_KEYS {
+        let (base, mut digits, mut count, mut n) = (i * LINE_KEY_STRIDE, [0u8; 4], 0usize, i);
+        bytes[base] = b'l';
+        bytes[base + 1] = b'-';
+        loop {
+            digits[count] = b'0' + (n % 10) as u8;
+            count += 1;
+            n /= 10;
+            if n == 0 { break; }
+        }
+        let mut d = 0usize;
+        while d < count {
+            bytes[base + 2 + d] = digits[count - 1 - d];
+            d += 1;
+        }
+        lens[i] = (2 + count) as u8;
+        i += 1;
+    }
+    (bytes, lens)
+};
+const LINE_KEY_BYTES: &[u8] = &LINE_KEY_DATA.0;
+static LINE_KEY_STR: &str = match std::str::from_utf8(LINE_KEY_BYTES) { Ok(s) => s, Err(_) => "" };
+static LINE_KEY_LENS: [u8; STATIC_LINE_KEYS] = LINE_KEY_DATA.1;
+
+#[inline]
+fn line_key(idx: usize) -> Cow<'static, str> {
+    let table: &'static str = LINE_KEY_STR;
+    if let Some(&len) = LINE_KEY_LENS.get(idx)
+        && let Some(s) = table.get(idx * LINE_KEY_STRIDE..idx * LINE_KEY_STRIDE + usize::from(len))
+    {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(format!("l-{idx}"))
+}
 
 const TITLE_FONT: TextStyle = TextStyle::new(13.5, 530.0).lh(18.0).tracking(-0.08);
 const STATUS_FONT: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0);
@@ -263,7 +302,11 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
                 copy_text: &d.code, copy_label: opencode_i18n::t!("ui.tool.execute.copyCode"),
                 lead_glyph: None, is_error: false,
             },
-            ZoneContent::Text { raw: &d.code, lang: (d.code.len() <= MAX_SYNTAX_BYTES).then_some(("js", d.code.len())), ink: None },
+            if d.code.len() <= MAX_SYNTAX_BYTES {
+                ZoneContent::Syntax { raw: &d.code, lang: "js", limit: d.code.len() }
+            } else {
+                ZoneContent::Plain(&d.code)
+            },
         ));
 
     if let Some((err, nat_h)) = d.error.as_ref().zip(second_natural) {
@@ -277,18 +320,26 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
                 copy_text: err, copy_label: opencode_i18n::t!("ui.toolErrorCard.copyError"),
                 lead_glyph: Some("!"), is_error: true,
             },
-            ZoneContent::Text { raw: err, lang: None, ink: Some(p.danger) },
+            ZoneContent::Ink { raw: err, color: p.danger },
         ));
     } else if let Some(nat_h) = second_natural {
         let content = match Excerpt::new(shown_out) {
             Excerpt::Whole(whole) => {
-                let short_scalar = json_bytes.is_none() && second_phys <= 2 && whole.len() <= 64;
-                let lang = json_bytes.filter(|&n| n <= MAX_SYNTAX_BYTES).map(|n| ("json", n));
-                ZoneContent::Text { raw: whole, lang, ink: short_scalar.then_some(p.term_fg) }
+                if let Some(limit) = json_bytes.filter(|&n| n <= MAX_SYNTAX_BYTES) {
+                    ZoneContent::Syntax { raw: whole, lang: "json", limit }
+                } else if json_bytes.is_none() && second_phys <= 2 && whole.len() <= 64 {
+                    ZoneContent::Ink { raw: whole, color: p.term_fg }
+                } else {
+                    ZoneContent::Plain(whole)
+                }
             }
-            Excerpt::Ends { first, last, bytes } => ZoneContent::Oversized {
-                session: session.to_owned(), call_id: id.to_owned(), first: first.to_owned(), last: last.to_owned(), bytes,
-            },
+            Excerpt::Ends { first, last, bytes } => ZoneContent::Oversized(Box::new(OversizedZone {
+                session: session.to_owned(),
+                call_id: id.to_owned(),
+                first: first.to_owned(),
+                last: last.to_owned(),
+                bytes,
+            })),
         };
         body = body.child(el().key("zone-rule").w_full().h(hairline).fill(p.border)).child(zone(
             s,
@@ -376,10 +427,23 @@ struct ZoneSpec<'a> {
     is_error: bool,
 }
 
-enum ZoneContent<'a> {
-    Text { raw: &'a str, lang: Option<(&'static str, usize)>, ink: Option<Color> },
-    Oversized { session: String, call_id: String, first: String, last: String, bytes: usize },
+struct OversizedZone {
+    session: String,
+    call_id: String,
+    first: String,
+    last: String,
+    bytes: usize,
 }
+
+enum ZoneContent<'a> {
+    Plain(&'a str),
+    Syntax { raw: &'a str, lang: &'static str, limit: usize },
+    Ink { raw: &'a str, color: Color },
+    Oversized(Box<OversizedZone>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ZoneContent<'_>>() == 48);
 
 fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, content: ZoneContent<'_>) -> El {
     let band_bg = if spec.is_error { sp.err_bg } else { sp.bg };
@@ -397,20 +461,27 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
 
     let copy_key = format!("copy-execute-{}-{}", spec.id, spec.part);
     let done = crate::copied::is_copied(s, &copy_key);
-    let tip = if done { opencode_i18n::t!("ui.message.copied") } else { spec.copy_label };
 
     let rail_underlay = el()
         .key("rail-bg").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(spec.gutter_w).fill(rail_bg).inert()
         .child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(spec.hairline).fill(rail_rule).inert());
 
     let (top_banner, scroll_body, viewport_max_h, overflows_x, allow_triple) = match content {
-        ZoneContent::Text { raw, lang, ink } => {
-            let (rows, min_w) = build_lines::<S>(p, raw, lang, ink, layout);
+        ZoneContent::Plain(raw) => {
+            let (rows, min_w) = build_lines::<S>(p, raw, None, None, layout);
             (None, rows, spec.max_h, min_w - spec.dialog_w > 0.5, true)
         }
-        ZoneContent::Oversized { session, call_id, first, last, bytes } => {
-            let banner = oversized_banner::<S>(p, &session, &call_id, bytes, layout);
-            let (rows, min_w) = build_oversized_preview(p, &first, &last, layout);
+        ZoneContent::Syntax { raw, lang, limit } => {
+            let (rows, min_w) = build_lines::<S>(p, raw, Some((lang, limit)), None, layout);
+            (None, rows, spec.max_h, min_w - spec.dialog_w > 0.5, true)
+        }
+        ZoneContent::Ink { raw, color } => {
+            let (rows, min_w) = build_lines::<S>(p, raw, None, Some(color), layout);
+            (None, rows, spec.max_h, min_w - spec.dialog_w > 0.5, true)
+        }
+        ZoneContent::Oversized(ov) => {
+            let banner = oversized_banner::<S>(p, &ov.session, &ov.call_id, ov.bytes, layout);
+            let (rows, min_w) = build_oversized_preview(p, &ov.first, &ov.last, layout);
             let vp_h = (spec.max_h - OVERSIZED_BANNER_H).max(LINE_H + 2.0 * PAD_Y);
             (Some(banner), rows, vp_h, min_w - spec.dialog_w > 0.5, false)
         }
@@ -442,19 +513,11 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
         .bar(Bar::Styled(native_bar(p)))
         .build::<S>(p, viewport, scroll_body);
 
-    let copied = spec.copy_text.to_owned();
-    let button = row()
-        .key("copy").role("button").label(tip).help(tip).help_above().help_open(done)
-        .size(24.0, 24.0).center().radius(6.0)
-        .focus_default(p).hover_group_focus().hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
-        .on_press({
-            let copy_key = copy_key.clone();
-            move |s: &mut S, tx: &mut Tx| {
-                tx.copy(copied.clone());
-                crate::copied::mark_copied(s, copy_key.clone(), tx);
-            }
-        })
-        .child(crate::copied::glyph(s, &copy_key, 14.0, if done { p.success } else { p.icon_muted }));
+    let glyph = crate::copied::glyph(s, &copy_key, 14.0, if done { p.success } else { p.icon_muted });
+    let button = crate::copied::icon_button::<S>(
+        p, "copy", copy_key, done, spec.copy_label, true, glyph, spec.copy_text.to_owned(),
+    )
+    .hover_group_focus();
 
     let backdrop = el()
         .key("copy-bg").pin(Some(-28.0), Some(-6.0), Some(bg_right), Some(-6.0))
@@ -566,7 +629,7 @@ fn shape_visual_row(
     let (shown, spans) = expand_tabs(slice, spans);
     let base_ink = ink.unwrap_or(p.syntax.parameter);
     row()
-        .key(format!("l-{idx}")).w_full().h(LINE_H).items_start()
+        .key(line_key(idx).into_owned()).w_full().h(LINE_H).items_start()
         .child(gutter_cell(layout, vrow.mark))
         .child(row().key("c").h(LINE_H).pl(CODE_PL).pr(CODE_PR).center_y().child(readable(p, text(shown).font(CODE_FONT).color(base_ink).spans(spans).nowrap())))
 }
@@ -604,7 +667,7 @@ fn build_lines<S: TimelineHost>(
     let version = (raw.len(), count, pal.theme, pal.generation, pal.dark, ink.is_some(), layout.sticky_gutter);
     let el = list
         .growth(GrowthSpec::default())
-        .virtual_rows(count, LINE_H, move |_: &S, idx| Cow::Owned(format!("l-{idx}")), move |_: &S, idx| {
+        .virtual_rows(count, LINE_H, move |_: &S, idx| line_key(idx), move |_: &S, idx| {
             let paint_ref = paint.as_ref().map(|(side, limit)| (side, &theme, *limit));
             shape_visual_row(&pal, &raw_rc, vrows[idx], paint_ref, ink, layout, idx)
         })
@@ -711,7 +774,7 @@ fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
             let output = if *status != ToolStatus::Completed || error.is_some() {
                 String::new()
             } else {
-                let t = norm(&super::plain::clean(super::output(&c))).trim_end().to_owned();
+                let t = norm(&super::plain::clean(&super::output(&c))).trim_end().to_owned();
                 if t.is_empty() || t == "undefined" { String::new() } else { t }
             };
             let inp = payload.input();

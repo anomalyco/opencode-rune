@@ -1,7 +1,7 @@
 //! Deterministic sorted tree SHA-256 digest, safe directory copy, and manifest key pinning.
 //!
-//! Produces byte-for-byte identical digests to `apps/browser-engine/src/extensions/integrity.rs`
-//! and upstream `packages/gui-plugins/src/browser/profile/integrity.ts`:
+//! Shared across `browser-extensions` and `opencode-browser-engine` (`--extension <id>:<sha256>:<dir>`),
+//! matching upstream `packages/gui-plugins/src/browser/profile/integrity.ts`:
 //! - Strips `_metadata` (Chromium's compiled DNR rules cache) before hashing, refusing if
 //!   `_metadata` is a symlink.
 //! - Walks recursively (`depth <= 64`, `<= 10,000` entries, `<= 64 MiB` per file, `<= 256 MiB`
@@ -19,13 +19,13 @@ use base64::Engine as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::crx::{constant_time_eq, extension_id, is_valid_ext_id};
+use super::manifest::{constant_time_eq, derive_id_from_key_b64, is_valid_ext_id};
 
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 struct FileJob {
     rel: String,
@@ -36,7 +36,7 @@ struct FileJob {
 
 /// Returns `true` if `meta` refers to a symlink (all platforms) or any Windows reparse point
 /// (symlinks, NTFS junctions, mount points, `AppExecLink`).
-pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -51,17 +51,28 @@ pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
 }
 
 /// Returns `true` if `path` exists as a regular directory and is NOT a symlink or reparse point.
-pub(crate) fn is_real_dir(path: &Path) -> bool {
+pub fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_reparse_or_symlink(&m))
 }
 
 /// Opens a regular non-symlink file for reading (`O_NOFOLLOW` + `lstat`/`fstat` `(dev, ino)` match
 /// on Unix; `FILE_FLAG_OPEN_REPARSE_POINT` + post-open `FILE_ATTRIBUTE_REPARSE_POINT` rejection on
 /// Windows), returning the handle and its observed byte size.
-pub(crate) fn open_regular_no_follow(path: &Path) -> Option<(File, u64)> {
-    let lmeta = std::fs::symlink_metadata(path).ok()?;
-    if !lmeta.is_file() || is_reparse_or_symlink(&lmeta) {
-        return None;
+pub fn open_regular_no_follow(path: &Path) -> Option<(File, u64)> {
+    #[cfg(unix)]
+    let lmeta = {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return None;
+        }
+        meta
+    };
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return None;
+        }
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -93,7 +104,7 @@ pub(crate) fn open_regular_no_follow(path: &Path) -> Option<(File, u64)> {
 
 /// Reads a regular non-symlink file with a hard byte cap (`Read::take(max_bytes + 1)`), eliminating
 /// `stat`-then-`read` TOCTOU races.
-pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let (file, size) = open_regular_no_follow(path)?;
     if size > max_bytes {
         return None;
@@ -107,7 +118,7 @@ pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<V
 }
 
 /// Creates a brand-new directory with user-only (`0o700` on Unix) permissions.
-pub(crate) fn create_dir_user_only(path: &Path) -> io::Result<()> {
+pub fn create_dir_user_only(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -122,7 +133,7 @@ pub(crate) fn create_dir_user_only(path: &Path) -> io::Result<()> {
 /// Ensures `dir` exists as a regular non-symlink/non-reparse directory with user-only permissions
 /// on Unix (created atomically with `0o700`, and tightened via `fchmod` on an `O_NOFOLLOW |
 /// O_DIRECTORY` handle so `chmod` never follows a symlink).
-pub(crate) fn ensure_dir_no_symlink_user_only(dir: &Path) -> Result<(), String> {
+pub fn ensure_dir_no_symlink_user_only(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if !meta.is_dir() || is_reparse_or_symlink(&meta) {
@@ -130,16 +141,22 @@ pub(crate) fn ensure_dir_no_symlink_user_only(dir: &Path) -> Result<(), String> 
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.exists()
-            {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Could not create parent directory: {e}"))?;
-            }
             match create_dir_user_only(dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = dir.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Could not create parent directory: {e}"))?;
+                    }
+                    match create_dir_user_only(dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(format!("Could not create directory: {e}")),
+                    }
+                }
                 Err(e) => return Err(format!("Could not create directory: {e}")),
             }
             let meta = std::fs::symlink_metadata(dir)
@@ -184,31 +201,45 @@ pub fn extension_tree_digest(root: &Path) -> Option<String> {
     extension_tree_digest_and_manifest(root).map(|(digest, _)| digest)
 }
 
-/// Verifies `dir` against `expected_id` (derived from the exact hashed `manifest.json` `key`) and
-/// `expected_sha256`, stripping `_metadata` first.
+/// Verifies `dir` against `expected_id` and `expected_sha256`, stripping `_metadata` first.
 pub fn verify_extension_dir(dir: &Path, expected_id: &str, expected_sha256: &str) -> bool {
-    if !is_valid_ext_id(expected_id) || !is_hex_sha256(expected_sha256) {
-        return false;
+    verify_extension_dir_bytes(dir, expected_id, expected_sha256).is_some()
+}
+
+/// Verifies `dir` against `expected_id` (derived from the exact hashed `manifest.json` `key`) and
+/// `expected_sha256`, stripping `_metadata` first and returning the exact hashed `manifest.json` bytes.
+pub fn verify_extension_dir_bytes(
+    dir: &Path,
+    expected_id: &str,
+    expected_sha256: &str,
+) -> Option<Vec<u8>> {
+    if !is_valid_ext_id(expected_id) || !is_hex_sha256(expected_sha256) || !is_real_dir(dir) {
+        return None;
     }
-    let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if !root_meta.is_dir() || is_reparse_or_symlink(&root_meta) || !strip_metadata_dir(dir) {
-        return false;
+    if !strip_metadata_dir(dir) {
+        return None;
     }
-    let Some((actual_digest, Some(manifest_bytes))) = extension_tree_digest_and_manifest(dir) else {
-        return false;
+    let (actual_digest, Some(manifest_bytes)) = extension_tree_digest_and_manifest_inner(dir, false)? else {
+        return None;
     };
     if !constant_time_eq(actual_digest.as_bytes(), expected_sha256.to_ascii_lowercase().as_bytes()) {
-        return false;
+        return None;
     }
-    derive_id_from_manifest_bytes(&manifest_bytes).as_deref() == Some(expected_id)
+    (derive_id_from_manifest_bytes(&manifest_bytes).as_deref() == Some(expected_id))
+        .then_some(manifest_bytes)
 }
 
 /// Computes `(digest_hex, root_manifest_bytes)` using parallel hardware-accelerated SHA-256.
 /// Fails closed if any entry is a symlink/non-regular file, exceeds caps, changes mid-read, or
 /// if any worker thread panics.
 pub fn extension_tree_digest_and_manifest(root: &Path) -> Option<(String, Option<Vec<u8>>)> {
+    extension_tree_digest_and_manifest_inner(root, true)
+}
+
+fn extension_tree_digest_and_manifest_inner(root: &Path, check_root: bool) -> Option<(String, Option<Vec<u8>>)> {
+    if check_root && !is_real_dir(root) {
+        return None;
+    }
     let mut dir_records: Vec<String> = Vec::new();
     let mut file_jobs: Vec<FileJob> = Vec::new();
     let mut count: usize = 0;
@@ -226,12 +257,6 @@ pub fn extension_tree_digest_and_manifest(root: &Path) -> Option<(String, Option
         if depth > MAX_DEPTH {
             return false;
         }
-        let Ok(meta) = std::fs::symlink_metadata(folder) else {
-            return false;
-        };
-        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-            return false;
-        }
         let Ok(entries) = std::fs::read_dir(folder) else {
             return false;
         };
@@ -245,28 +270,53 @@ pub fn extension_tree_digest_and_manifest(root: &Path) -> Option<(String, Option
                 return false;
             };
             let rel = format!("{prefix}{file_name}");
-            let target = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                return false;
-            };
-            if ft.is_symlink() {
-                return false;
-            }
-            if ft.is_dir() {
-                dir_records.push(serde_json::json!([rel]).to_string());
-                if !collect(&target, &format!("{rel}/"), depth + 1, dir_records, file_jobs, count, total_bytes) {
+            #[cfg(not(windows))]
+            let info = {
+                let Ok(ft) = entry.file_type() else {
+                    return false;
+                };
+                if ft.is_symlink() {
                     return false;
                 }
-                continue;
-            }
-            if !ft.is_file() {
-                return false;
-            }
-            let Ok(info) = std::fs::symlink_metadata(&target) else {
-                return false;
+                if ft.is_dir() {
+                    dir_records.push(serde_json::json!([rel]).to_string());
+                    let target = entry.path();
+                    if !collect(&target, &format!("{rel}/"), depth + 1, dir_records, file_jobs, count, total_bytes) {
+                        return false;
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    return false;
+                }
+                let Ok(info) = entry.metadata() else {
+                    return false;
+                };
+                info
             };
+            #[cfg(windows)]
+            let info = {
+                let Ok(info) = entry.metadata() else {
+                    return false;
+                };
+                if is_reparse_or_symlink(&info) {
+                    return false;
+                }
+                if info.is_dir() {
+                    dir_records.push(serde_json::json!([rel]).to_string());
+                    let target = entry.path();
+                    if !collect(&target, &format!("{rel}/"), depth + 1, dir_records, file_jobs, count, total_bytes) {
+                        return false;
+                    }
+                    continue;
+                }
+                info
+            };
+            if is_reparse_or_symlink(&info) {
+                return false;
+            }
             let size = info.len();
-            if !info.is_file() || is_reparse_or_symlink(&info) || size > MAX_FILE_BYTES {
+            if !info.is_file() || size > MAX_FILE_BYTES {
                 return false;
             }
             *total_bytes = total_bytes.saturating_add(size);
@@ -274,7 +324,7 @@ pub fn extension_tree_digest_and_manifest(root: &Path) -> Option<(String, Option
                 return false;
             }
             let is_root_manifest = depth == 0 && file_name == "manifest.json";
-            file_jobs.push(FileJob { rel, path: target, size, is_root_manifest });
+            file_jobs.push(FileJob { rel, path: entry.path(), size, is_root_manifest });
         }
         true
     }
@@ -401,7 +451,6 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
         return Err("Extension source is not a directory.".into());
     }
     ensure_dir_no_symlink_user_only(dst)?;
-    // Refuse copying an ancestor of `dst` into `dst` (prevents recursive self-copy).
     if let (Ok(canon_src), Ok(canon_dst)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst))
         && (canon_dst == canon_src || canon_dst.starts_with(&canon_src))
     {
@@ -409,6 +458,7 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
     }
     let mut count: usize = 0;
     let mut total_bytes: u64 = 0;
+    let mut copy_buf = vec![0u8; 64 * 1024];
 
     fn walk_copy(
         src: &Path,
@@ -416,6 +466,7 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
         depth: usize,
         count: &mut usize,
         total_bytes: &mut u64,
+        copy_buf: &mut [u8],
     ) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err("Extension folder exceeds maximum nesting depth.".into());
@@ -428,7 +479,7 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("Could not read directory entry: {e}"))?;
             let name = entry.file_name();
-            if name == "_metadata" {
+            if depth == 0 && name == "_metadata" {
                 continue;
             }
             let Ok(name_str) = name.into_string() else {
@@ -462,7 +513,7 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
             let to = dst.join(&name_str);
             if ft.is_dir() {
                 create_dir_user_only(&to).map_err(|e| format!("Could not create directory: {e}"))?;
-                walk_copy(&from, &to, depth + 1, count, total_bytes)?;
+                walk_copy(&from, &to, depth + 1, count, total_bytes, copy_buf)?;
             } else if ft.is_file() {
                 let Some((src_file, open_size)) = open_regular_no_follow(&from) else {
                     return Err("Refusing to copy symbolic link or non-regular file.".into());
@@ -482,7 +533,7 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
                 let mut dst_file = dst_opts
                     .open(&to)
                     .map_err(|e| format!("Could not create destination file: {e}"))?;
-                let copied = io::copy(&mut (&src_file).take(cap.saturating_add(1)), &mut dst_file)
+                let copied = copy_bounded(&src_file, &mut dst_file, cap, copy_buf)
                     .map_err(|e| format!("Could not copy extension file: {e}"))?;
                 if copied > cap || copied != open_size {
                     return Err("Extension file changed size or exceeded cap during copy.".into());
@@ -496,7 +547,23 @@ pub fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
         Ok(())
     }
 
-    walk_copy(src, dst, 0, &mut count, &mut total_bytes)
+    walk_copy(src, dst, 0, &mut count, &mut total_bytes, &mut copy_buf)
+}
+
+fn copy_bounded(src: &File, dst: &mut File, cap: u64, buf: &mut [u8]) -> io::Result<u64> {
+    let mut reader = src.take(cap.saturating_add(1));
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                dst.write_all(&buf[..n])?;
+                total = total.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Pins the base64-encoded SPKI public key into `dir/manifest.json` (`extensions.ts:481-491`).
@@ -526,7 +593,6 @@ pub fn pin_manifest_key(dir: &Path, spki_der: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): opens the link itself without following.
         opts.custom_flags(0x0020_0000);
     }
     let mut out = opts.open(&file).map_err(|e| format!("Could not open manifest.json: {e}"))?;
@@ -545,12 +611,10 @@ pub fn pin_manifest_key(dir: &Path, spki_der: &[u8]) -> Result<(), String> {
 pub fn derive_id_from_manifest_bytes(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     let val: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    let key_b64 = val.get("key")?.as_str()?;
-    let der = base64::engine::general_purpose::STANDARD.decode(key_b64.trim()).ok()?;
-    Some(extension_id(&der))
+    derive_id_from_key_b64(val.get("key")?.as_str()?)
 }
 
-fn is_hex_sha256(s: &str) -> bool {
+pub fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

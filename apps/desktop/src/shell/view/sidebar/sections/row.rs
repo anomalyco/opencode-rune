@@ -79,79 +79,37 @@ fn build_pill(
     let is_editing = editing.is_some();
     let font = TextStyle { weight: UI_MED.weight, tracking: 0.0, ..UI };
     let ink = if active { p.text } else if picked { p.muted } else { p.faint };
+    let make_label = || text(face.title.clone()).font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
     let title = match editing {
         Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).child(field),
         None if active || status.is_some() || drag_count.is_some() || session_view::style::hover_none() => {
-            let label = text(face.title.clone()).font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
-            row()
-                .key("title")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .center_y()
-                .mr(END_CLEAR)
-                .clip_fade_x_linear(0.0, TITLE_FADE)
-                .child(label.truncate_fade_width(0.0).mr(-END_CLEAR))
+            row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y().mr(END_CLEAR)
+                .clip_fade_x_linear(0.0, TITLE_FADE).child(make_label().truncate_fade_width(0.0).mr(-END_CLEAR))
         }
         None if preview_only => {
-            let label = text(face.title.clone()).font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
-            row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y().child(label.truncate_fade_width(TITLE_FADE / font.size))
+            row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y().child(make_label().truncate_fade_width(TITLE_FADE / font.size))
         }
         None => {
-            let make = || text(face.title.clone()).font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
-            let rest = row().key("rest").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center_y().child(make().truncate_fade_width(TITLE_FADE / font.size)).group_opacity(1.0, 0.0);
-            let hov = row()
-                .key("emph")
-                .pin(Some(0.0), Some(0.0), Some(END_CLEAR), Some(0.0))
-                .center_y()
-                .clip_fade_x_linear(0.0, TITLE_FADE)
-                .child(make().truncate_fade_width(0.0).mr(-END_CLEAR))
-                .group_opacity(0.0, 1.0);
+            let rest = row().key("rest").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center_y()
+                .child(make_label().truncate_fade_width(TITLE_FADE / font.size)).group_opacity(1.0, 0.0);
+            let hov = row().key("emph").pin(Some(0.0), Some(0.0), Some(END_CLEAR), Some(0.0)).center_y()
+                .clip_fade_x_linear(0.0, TITLE_FADE).child(make_label().truncate_fade_width(0.0).mr(-END_CLEAR)).group_opacity(0.0, 1.0);
             el().key("title").grow(1.0).shrink().min_w(0.0).h_full().child(rest).child(hov)
         }
     };
     let cut = |e: El| e.transition(rune::Transition::none()).motion_intent(rune::MotionIntent::CUT);
+    let tail_box = || el().key("tail").pin(None, Some((super::ROW_H - SLOT) * 0.5), Some(SLOT_END), None).size(SLOT, SLOT);
     let tail = (!is_editing).then(|| match drag_count {
-        Some(n) => Some(cut(row()
-            .key("drag-count")
-            .pin(None, Some(5.0), Some(SLOT_END), None)
-            .h(18.0)
-            .min_w(18.0)
-            .px(5.0)
-            .center()
-            .radius(9.0)
-            .fill(p.bg_accent)
-            .a11y_hidden()
-            .child(text(n.to_string()).font(BADGE_FONT).color(Color::WHITE)))),
-        None if preview_only => status.map(|m| {
-            cut(el()
-                .key("tail")
-                .pin(None, Some((super::ROW_H - SLOT) * 0.5), Some(SLOT_END), None)
-                .size(SLOT, SLOT)
-                .child(in_slot(m)))
-        }),
+        Some(n) => Some(cut(row().key("drag-count").pin(None, Some(5.0), Some(SLOT_END), None).h(18.0).min_w(18.0).px(5.0)
+            .center().radius(9.0).fill(p.bg_accent).a11y_hidden().child(text(n.to_string()).font(BADGE_FONT).color(Color::WHITE)))),
+        None if preview_only => status.map(|m| cut(tail_box().child(in_slot(m)))),
         None => {
             let close_uid = uid.clone();
-            let close = row()
-                .key(format!("sec-close-{uid}"))
-                .role("button")
-                .label_static(t!("common.closeTab"))
-                .focusable(true)
-                .absolute(0.0, 0.0)
-                .size(SLOT, SLOT)
-                .center()
-                .radius(4.0)
-                .focus_inset(p)
-                .hover(p.hover)
-                .press(p.pressed)
-                .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab(&close_uid, tx))
+            let close = row().key(format!("sec-close-{uid}")).role("button").label_static(t!("common.closeTab")).focusable(true)
+                .absolute(0.0, 0.0).size(SLOT, SLOT).center().radius(4.0).focus_inset(p).hover(p.hover).press(p.pressed)
+                .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&close_uid, tx))
                 .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
-            Some(cut(el().key("tail")
-                .pin(None, Some((super::ROW_H - SLOT) * 0.5), Some(SLOT_END), None)
-                .size(SLOT, SLOT)
-                .children(status.map(|m| in_slot(m).group_opacity(1.0, 0.0)))
-                .child(session_view::style::hover_reveal(close).instant_changes())))
+            Some(cut(tail_box().children(status.map(|m| in_slot(m).group_opacity(1.0, 0.0))).child(session_view::style::hover_reveal(close).instant_changes())))
         }
     }).flatten();
     let fill = if active || lifted {
@@ -262,10 +220,13 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
     if !built.is_editing {
         r = r
             .on_press(move |s: &mut App, tx: &mut Tx| sec::press(s, &press_uid, tx))
-            .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab(&middle_uid, tx))
+            .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&middle_uid, tx))
             .on_double_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.begin_rename(&target);
+            })
+            .on_pointer_move_local(|s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+                s.preview_pointer_moved([p.window_x, p.window_y], tx);
             })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 s.hover_prefetch(&hover_uid, inside, tx);
@@ -280,6 +241,7 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
         .h(super::SLOT_H)
         .py(super::REACH)
         .motion(super::GLIDE)
+        .transition(super::tab_transition(*s.appearance_state.reduced_motion))
         .matched(format!("{}-{uid}", crate::view::tab_strip::MATCHED))
         .child(r);
     if built.muted {

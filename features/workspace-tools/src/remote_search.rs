@@ -90,6 +90,35 @@ impl RemoteSearch {
             && (q != self.dispatched || self.in_flight.is_some())
     }
 
+    /// Approximate heap bytes retained by Home's remote title-search cache (`target`, query
+    /// buffers, `results_key`, and `results` capacity), deduplicating shared session interner
+    /// handles via `seen_bytes`.
+    pub fn estimated_bytes(
+        &self,
+        seen_bytes: &mut HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut HashSet<usize>) -> usize,
+    ) -> usize {
+        let mut total = self
+            .query
+            .capacity()
+            .saturating_add(self.dispatched.capacity())
+            .saturating_add(self.results_key.as_ref().map_or(0, |(s, _)| s.capacity()))
+            .saturating_add(self.results.capacity().saturating_mul(size_of::<SessionInfo>()));
+        if let Some(target) = &self.target {
+            total = total.saturating_add(target.scope.capacity());
+            if let Some(dirs) = &target.directories {
+                total = total.saturating_add(dirs.capacity().saturating_mul(size_of::<String>()));
+                for dir in dirs {
+                    total = total.saturating_add(dir.capacity());
+                }
+            }
+        }
+        for s in &self.results {
+            total = total.saturating_add(session_bytes(s, seen_bytes));
+        }
+        total
+    }
+
     /// Server title matches for `(scope, archived)`, kept across keystrokes on the same scope
     /// until replacement matches arrive.
     pub fn results_for(&self, scope: &str, archived: bool) -> &[SessionInfo] {
@@ -145,7 +174,13 @@ impl RemoteSearch {
             self.worker.cancel();
         }
         self.query.clear();
+        if self.query.capacity() > 4096 {
+            self.query.shrink_to(512);
+        }
         self.dispatched.clear();
+        if self.dispatched.capacity() > 4096 {
+            self.dispatched.shrink_to(512);
+        }
         self.due = None;
         self.results.clear();
         self.results_key = None;
@@ -205,7 +240,10 @@ impl RemoteSearch {
 
         self.target = Some(target.clone());
         self.connected = connected;
-        self.query = query.to_owned();
+        query.clone_into(&mut self.query);
+        if self.query.capacity() > 4096 && self.query.len() < 512 {
+            self.query.shrink_to(512);
+        }
 
         if !same_placeholder && (!self.results.is_empty() || self.results_key.is_some()) {
             self.results.clear();
@@ -246,7 +284,10 @@ impl RemoteSearch {
                 && self.query != self.dispatched
             {
                 let attempt = self.seq.next();
-                self.dispatched = self.query.clone();
+                self.dispatched.clone_from(&self.query);
+                if self.dispatched.capacity() > 4096 && self.dispatched.len() < 512 {
+                    self.dispatched.shrink_to(512);
+                }
                 self.in_flight = Some(attempt);
                 let req = (self.query.clone(), target.directories, target.archived);
                 self.worker.request(req, move |(q, dirs, archived)| {

@@ -12,7 +12,6 @@ use std::rc::Rc;
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, Slot};
 use opencode_ui::keymap::{Bind, Chord};
 use rune::{Drag, El, Ime, KeyEvent, Tx};
-use rune_knobs::Knobs;
 use session_view::palette::Pal;
 
 use crate::{App, Route};
@@ -34,20 +33,48 @@ thread_local! {
 }
 
 impl PanelsHost for App {
-    fn side(&self) -> &SideState {
-        self.kernel.slots.get(&SIDE)
+    crate::kernel::impl_app_slot_methods!(SIDE => get: side, untracked: side_untracked, mut: side_mut -> SideState);
+    crate::kernel::delegate_app_host_methods!(
+        settings_open, narrow, stage_active,
+        knobs, composer_focused, set_composer_focused,
+    );
+    crate::kernel::forward_app_methods! {
+        fn sidebar_shown_w(&self) -> f32;
+        fn place_narrow(&mut self, session_id: &str, key: &str, was: (Visibility, bool)) -> bool;
+        fn browser_tab_external_url(&self, id: u64) -> Option<String>;
+        fn open_browser_tab_externally(&mut self, id: u64, tx: &mut Tx);
     }
-
-    fn side_mut(&mut self) -> &mut SideState {
-        self.kernel.slots.get_mut(&SIDE)
-    }
+    crate::kernel::forward_self_to!(crate::keymap =>
+        fn command_chord(&self, id: &str) -> Option<Chord> = command_chord;
+        fn command_strokes(&self, id: &str) -> Vec<Chord> = command_strokes;
+    );
+    crate::kernel::forward_self_to!(crate::plugin_host::panels =>
+        fn panel_providers(&self) -> Vec<PanelRegistration> = providers;
+        fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> = list;
+        fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> El = render;
+        fn panel_is_wide(&self, plugin: &str) -> bool = wide;
+        fn panel_launchers(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelLauncherDesc> = launchers;
+        fn open_panel_entry(&mut self, plugin: &str, id: &str, pane: SessionPane, tx: &mut Tx) = open_entry;
+        fn hover_panel_entry(&mut self, plugin: &str, id: &str, tx: &mut Tx) = hover_entry;
+        fn panel_focused(&mut self, plugin: &str, session: &str, tab: &str, restored: bool) = focused;
+        fn panel_closed(&mut self, plugin: &str, session: &str, tab: &str, tx: &mut Tx) = closed;
+        fn panel_closed_info(&self, plugin: &str, session: &str, tab: &PanelTabDesc) -> ClosedTabInfo = closed_info;
+        fn panel_restore(&mut self, plugin: &str, session: &str, tab: &str, data: Option<&str>, tx: &mut Tx) -> bool = restore;
+        fn panel_tab_lead(&self, p: &Pal, plugin: &str, tab: &PanelTabDesc, selected: bool) -> Option<El> = tab_lead;
+        fn panel_tab_lead_stamp(&self, p: &Pal, plugin: &str, tab: &PanelTabDesc, selected: bool) -> Option<u64> = tab_lead_stamp;
+        fn panel_home_pane(&self, plugin: &str) -> Option<SessionPane> = home_pane;
+    );
+    crate::kernel::forward_self_to!(crate::plugin_host::native =>
+        fn handle_panel_ime(&mut self, ime: &Ime) -> bool = on_ime;
+        fn handle_panel_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool = on_key;
+    );
 
     fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
+        self.session_untracked(sid).map(|s| s.directory.as_str())
     }
 
     fn session_project_id(&self, sid: &str) -> String {
-        match self.session(sid) {
+        match self.session_untracked(sid) {
             Some(info) => self
                 .project_for_session(info)
                 .map(|p| p.id.clone())
@@ -59,22 +86,6 @@ impl PanelsHost for App {
 
     fn session_has_header(&self, sid: &str) -> bool {
         crate::session_state::view(self, sid) == crate::session_state::View::Session
-    }
-
-    fn settings_open(&self) -> bool {
-        App::settings_open(self)
-    }
-
-    fn narrow(&self) -> bool {
-        App::narrow(self)
-    }
-
-    fn stage_active(&self) -> bool {
-        self.fixture_run.stage.is_some()
-    }
-
-    fn sidebar_shown_w(&self) -> f32 {
-        App::sidebar_shown_w(self)
     }
 
     fn sidebar_resizing(&self) -> bool {
@@ -117,20 +128,8 @@ impl PanelsHost for App {
         PanelChrome { top: c.top(), foot: c.foot(), stamp: h.finish() }
     }
 
-    fn knobs(&self) -> &Knobs {
-        &self.diag.knobs
-    }
-
-    fn composer_focused(&self) -> bool {
-        self.composer.focused
-    }
-
     fn composer_focused_untracked(&self) -> bool {
         rune::Tracked::untracked(&self.composer).focused
-    }
-
-    fn set_composer_focused(&mut self, focused: bool) {
-        self.composer.focused = focused;
     }
 
     fn popup_holds_focus(&self) -> bool {
@@ -143,14 +142,6 @@ impl PanelsHost for App {
 
     fn blur_panel_fields(&mut self) {
         crate::plugin_host::blur_fields(self);
-    }
-
-    fn command_chord(&self, id: &str) -> Option<Chord> {
-        crate::keymap::command_chord(self, id)
-    }
-
-    fn command_strokes(&self, id: &str) -> Vec<Chord> {
-        crate::keymap::command_strokes(self, id)
     }
 
     fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> rune::IconSource {
@@ -186,13 +177,14 @@ impl PanelsHost for App {
                 || t.selected.values().any(|k| m(k)) || t.panes.keys().any(|k| m(k)) || ts.preview.as_deref().is_some_and(m)
         };
         let has_transient = !unlisted && st.is_some_and(|st| plugins.listed().any(|(_, p)| {
-            owns_key(&st.tab_state, &p.manifest.id) && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
+            p.running() && owns_key(&st.tab_state, &p.manifest.id) && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
         }));
-        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
+        let sid_meta = |sid: Option<&str>| sid.and_then(|id| self.session_untracked(id)).map(|i| (i.directory.as_str(), i.project.as_str()));
+        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, (sid_meta(active_sid), sid_meta(panel_sid)), side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
         for (_, p) in plugins.listed() {
             let c = p.half.contribs.borrow();
             if !c.panels.is_empty() || c.menu_items.iter().any(|m| m.spec.menu == opencode_plugin_spec::MenuName::SessionPanel) {
-                (p.manifest.id.as_str(), p.running(), p.half.adopted_vm.get(), c.panels.iter().any(|q| q.spec.transient == Some(true))).hash(&mut h);
+                (p.manifest.id.as_str(), p.running(), p.half.adopted_vm.get(), p.half.epoch.get(), c.panels.iter().any(|q| q.spec.transient == Some(true))).hash(&mut h);
             }
         }
         if !has_transient { return h.finish(); }
@@ -265,31 +257,8 @@ impl PanelsHost for App {
         h.finish()
     }
 
-    fn panel_providers(&self) -> Vec<PanelRegistration> { crate::plugin_host::panels::providers(self) }
-    fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> { crate::plugin_host::panels::list(self, ctx) }
-    fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> El { crate::plugin_host::panels::render(self, p, ctx) }
-    fn panel_is_wide(&self, plugin: &str) -> bool { crate::plugin_host::panels::wide(self, plugin) }
-    fn panel_launchers(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelLauncherDesc> { crate::plugin_host::panels::launchers(self, ctx) }
-    fn open_panel_entry(&mut self, plugin: &str, id: &str, pane: SessionPane, tx: &mut Tx) { crate::plugin_host::panels::open_entry(self, plugin, id, pane, tx); }
-    fn ensure_panel_plugin(&mut self, plugin: &str) { crate::plugin_host::ensure_plugin_running(self, plugin); }
-    fn hover_panel_entry(&mut self, plugin: &str, id: &str, tx: &mut Tx) { crate::plugin_host::panels::hover_entry(self, plugin, id, tx); }
-    fn panel_focused(&mut self, plugin: &str, session: &str, tab: &str, restored: bool) { crate::plugin_host::panels::focused(self, plugin, session, tab, restored); }
-    fn panel_closed(&mut self, plugin: &str, session: &str, tab: &str, tx: &mut Tx) { crate::plugin_host::panels::closed(self, plugin, session, tab, tx); }
-
-    fn panel_closed_info(&self, plugin: &str, session: &str, tab: &PanelTabDesc) -> ClosedTabInfo {
-        crate::plugin_host::panels::closed_info(self, plugin, session, tab)
-    }
-
-    fn panel_restore(&mut self, plugin: &str, session: &str, tab: &str, data: Option<&str>, tx: &mut Tx) -> bool {
-        crate::plugin_host::panels::restore(self, plugin, session, tab, data, tx)
-    }
-
-    fn panel_tab_lead(&self, p: &Pal, plugin: &str, tab: &PanelTabDesc, selected: bool) -> Option<El> {
-        crate::plugin_host::panels::tab_lead(self, p, plugin, tab, selected)
-    }
-
-    fn panel_tab_lead_stamp(&self, p: &Pal, plugin: &str, tab: &PanelTabDesc, selected: bool) -> Option<u64> {
-        crate::plugin_host::panels::tab_lead_stamp(self, p, plugin, tab, selected)
+    fn ensure_panel_plugin(&mut self, plugin: &str) {
+        crate::plugin_host::ensure_plugin_running(self, plugin);
     }
 
     fn panel_tab_extra_w(&self, plugin: &str, tab: &PanelTabDesc) -> f32 {
@@ -303,28 +272,16 @@ impl PanelsHost for App {
         0.0
     }
 
-    fn panel_home_pane(&self, plugin: &str) -> Option<SessionPane> {
-        crate::plugin_host::panels::home_pane(self, plugin)
-    }
-
     fn wake_panel_launchers(&mut self) -> bool {
         crate::plugin_host::dormant::wake_launchers(self)
     }
 
-    fn handle_panel_ime(&mut self, ime: &Ime) -> bool {
-        crate::plugin_host::native::on_ime(self, ime)
+    fn wake_pane_plugins(&mut self, session_id: &str, bottom: bool) {
+        crate::plugin_host::dormant::wake_for_pane(self, session_id, bottom);
     }
 
     fn handle_panel_command_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::plugin_host::commands::panel_key(self, ev, tx)
-    }
-
-    fn handle_panel_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        crate::plugin_host::native::on_key(self, ev, tx)
-    }
-
-    fn place_narrow(&mut self, session_id: &str, key: &str, was: (Visibility, bool)) -> bool {
-        App::place_narrow(self, session_id, key, was)
     }
 
     fn on_side_tab_selected(&mut self, key: &str) {
@@ -344,30 +301,57 @@ impl PanelsHost for App {
             if let Some(ws) = files.sessions.get_mut(session_id) {
                 ws.close_file(&path);
             }
+            crate::surfaces::files::pdf::close_preview(self, session_id, &path);
             crate::files::watch::unwatch(self, session_id, &path);
         }
+    }
+
+    fn pose_chrome_stamp(&self) -> u64 {
+        crate::surfaces::files::pose_chrome_stamp(self)
+    }
+
+    fn pane_pose_bottom_corners(
+        &self,
+        session_id: &str,
+        tab_key: &str,
+        pane_w: f32,
+    ) -> Option<[f32; 2]> {
+        crate::surfaces::files::pane_pose_bottom_corners(self, session_id, tab_key, pane_w)
     }
 
     fn on_side_visibility_changed(&mut self) {
         self.sync_visible_browser_tabs();
     }
+}
 
-    fn browser_tab_external_url(&self, id: u64) -> Option<String> {
-        App::browser_tab_external_url(self, id)
-    }
-
-    fn open_browser_tab_externally(&mut self, id: u64, tx: &mut Tx) {
-        App::open_browser_tab_externally(self, id, tx);
-    }
+macro_rules! fwd_panels {
+    () => {};
+    ($vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty; $($rest:tt)*) => {
+        $vis fn $name(&self $(, $arg: $ty)*) -> $ret { $name(self $(, $arg)*) }
+        fwd_panels!($($rest)*);
+    };
+    ($vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty; $($rest:tt)*) => {
+        $vis fn $name(&mut self $(, $arg: $ty)*) -> $ret { $name(self $(, $arg)*) }
+        fwd_panels!($($rest)*);
+    };
+    ($vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)* $(,)?); $($rest:tt)*) => {
+        $vis fn $name(&mut self $(, $arg: $ty)*) { $name(self $(, $arg)*); }
+        fwd_panels!($($rest)*);
+    };
+    ($vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty = $mod:ident; $($rest:tt)*) => {
+        $vis fn $name(&self $(, $arg: $ty)*) -> $ret { $mod::$name(self $(, $arg)*) }
+        fwd_panels!($($rest)*);
+    };
+    ($vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)* $(,)?) = $mod:ident; $($rest:tt)*) => {
+        $vis fn $name(&mut self $(, $arg: $ty)*) { $mod::$name(self $(, $arg)*); }
+        fwd_panels!($($rest)*);
+    };
 }
 
 impl App {
-    pub fn all_panels(&self) -> Vec<PanelRegistration> {
-        all_panels(self)
-    }
-
-    pub fn find_panel(&self, plugin: &str) -> Option<PanelRegistration> {
-        find_panel(self, plugin)
+    fwd_panels! {
+        pub fn all_panels(&self) -> Vec<PanelRegistration>;
+        pub fn find_panel(&self, plugin: &str) -> Option<PanelRegistration>;
     }
 
     pub fn active_session_id(&self) -> Option<&str> {
@@ -403,49 +387,15 @@ impl App {
         opencode_kernel::AppEnv::panel_shows(self, sid)
     }
 
-    pub fn side_open(&self) -> bool {
-        side_open(self)
+    fn open_active_review(&mut self) {
+        if let Some(sid) = self.active_session_id().map(str::to_owned) {
+            crate::plugin_host::native::diff::open_review(self, &sid);
+        }
     }
 
-    pub fn side_stored_open(&self) -> bool {
-        side_stored_open(self)
-    }
-
-    pub fn side_mounted(&self) -> bool {
-        side_mounted(self)
-    }
-
-    pub fn dock_placement(&self) -> DockPlacement {
-        PanelsHost::dock_placement(self)
-    }
-
-    pub fn bottom_open(&self) -> bool {
-        bottom_open(self)
-    }
-
-    pub fn bottom_stored_open(&self) -> bool {
-        bottom_stored_open(self)
-    }
-
-    pub fn show_pane_tab<R>(&mut self, tx: &mut Tx, show: impl FnOnce(&mut Self) -> R) -> R {
-        show_pane_tab(self, tx, show)
-    }
-
-    pub fn session_side(&self, session_id: &str) -> Option<&SessionSideState> {
-        session_side(self, session_id)
-    }
-
-    pub fn session_side_mut(&mut self, session_id: &str) -> &mut SessionSideState {
-        session_side_mut(self, session_id)
-    }
-
-    pub fn resolve_side_region(&self) -> Option<Rc<ResolvedRegion>> {
-        resolve_side_region(self)
-    }
-
-    pub fn shown_new_tab(&self, session_id: &str, pane: SessionPane, pane_active: Option<&str>) -> Option<&NewTabEntry> {
-        shown_new_tab(self, session_id, pane, pane_active)
-    }
+    pub fn dock_placement(&self) -> DockPlacement { PanelsHost::dock_placement(self) }
+    pub fn show_pane_tab<R>(&mut self, tx: &mut Tx, show: impl FnOnce(&mut Self) -> R) -> R { show_pane_tab(self, tx, show) }
+    pub fn keeping_keyboard<R>(&mut self, open: impl FnOnce(&mut Self) -> R) -> R { keeping_keyboard(self, open) }
 
     /// A New tab page is drawn in place of the side region's active tab: the tab is still the
     /// strip's active one, but nothing of it shows, so its own keys have nothing to act on.
@@ -453,123 +403,52 @@ impl App {
         self.resolve_side_region().is_some_and(|reg| self.shown_new_tab(&reg.session_id, reg.active_pane, reg.active.as_deref()).is_some())
     }
 
-    pub fn live_new_tabs<'a>(
-        &'a self,
-        session_id: &str,
-        pane: SessionPane,
-        pane_active: Option<&str>,
-    ) -> Vec<&'a NewTabEntry> {
+    pub fn live_new_tabs<'a>(&'a self, session_id: &str, pane: SessionPane, pane_active: Option<&str>) -> Vec<&'a NewTabEntry> {
         live_new_tabs(self, session_id, pane, pane_active)
-    }
-
-    pub fn open_side_new_tab(&mut self, pane: SessionPane) -> String {
-        open_side_new_tab(self, pane)
-    }
-
-    pub fn dismiss_side_new_tab(&mut self, new_id: &str) {
-        dismiss_side_new_tab(self, new_id);
     }
 
     pub fn toggle_side_region(&mut self, tx: &mut Tx) {
         let was_open = self.side_open();
         toggle_side_region(self, tx);
-        if !was_open
-            && self.side_open()
-            && self.is_review_active()
-            && let Some(sid) = self.active_session_id().map(str::to_owned)
-        {
-            crate::plugin_host::native::diff::open_review(self, &sid);
-        }
-    }
-
-    pub fn toggle_bottom_region(&mut self, tx: &mut Tx) {
-        toggle_bottom_region(self, tx);
-    }
-
-    pub fn open_side_tab_for_session(
-        &mut self,
-        session_id: &str,
-        key: &str,
-        target_pane: Option<SessionPane>,
-        preview: bool,
-        first: bool,
-    ) {
-        open_side_tab_for_session(self, session_id, key, target_pane, preview, first);
-    }
-
-    pub fn tab_state(&self, session: &str, key: &str) -> u64 {
-        tab_state(self, session, key)
-    }
-
-    pub fn pane_shown_tab(&self, pane: SessionPane) -> Option<String> {
-        pane_shown_tab(self, pane)
-    }
-
-    pub fn side_tab_visible(&self, key: &str) -> bool {
-        side_tab_visible(self, key)
-    }
-
-    pub fn hide_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        hide_side_tab(self, key, tx);
-    }
-
-    pub fn keeping_keyboard<R>(&mut self, open: impl FnOnce(&mut Self) -> R) -> R {
-        keeping_keyboard(self, open)
-    }
-
-    pub fn show_side_tab(&mut self, session_id: &str, key: &str, target: Option<SessionPane>) {
-        show_side_tab(self, session_id, key, target);
-    }
-
-    pub fn open_side_tab(
-        &mut self,
-        key: &str,
-        target_pane: Option<SessionPane>,
-        preview: bool,
-        first: bool,
-        tx: &mut Tx,
-    ) {
-        open_side_tab(self, key, target_pane, preview, first, tx);
+        if !was_open && self.side_open() && self.is_review_active() { self.open_active_review(); }
     }
 
     pub fn select_side_tab(&mut self, key: &str, tx: &mut Tx) {
         select_side_tab(self, key, tx);
-        if key == crate::review::REVIEW_KEY
-            && let Some(sid) = self.active_session_id().map(str::to_owned)
-        {
-            crate::plugin_host::native::diff::open_review(self, &sid);
-        }
-    }
-
-    pub fn move_side_tab(&mut self, key: &str, pane: SessionPane, before: Option<&str>, tx: &mut Tx) {
-        move_side_tab(self, key, pane, before, tx);
-    }
-
-    pub fn promote_preview_tab(&mut self, key: &str) {
-        promote_preview_tab(self, key);
-    }
-
-    pub fn close_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        close_side_tab(self, key, tx);
+        if key == crate::review::REVIEW_KEY { self.open_active_review(); }
     }
 
     pub fn reopen_closed_side_tab(&mut self, key: Option<&str>, tx: &mut Tx) -> bool {
         let reopened = reopen_closed_side_tab(self, key, tx);
-        if reopened
-            && self.is_review_active()
-            && let Some(sid) = self.active_session_id().map(str::to_owned)
-        {
-            crate::plugin_host::native::diff::open_review(self, &sid);
-        }
+        if reopened && self.is_review_active() { self.open_active_review(); }
         reopened
     }
 
-    pub fn select_adjacent_side_tab(&mut self, offset: i32, tx: &mut Tx) -> bool {
-        select_adjacent_side_tab(self, offset, tx)
-    }
-
-    pub fn closing_side_entry(&self, reg: &ResolvedRegion, pane: SessionPane) -> Option<&ResolvedEntry> {
-        closing_side_entry(self, reg, pane)
+    fwd_panels! {
+        pub fn side_open(&self) -> bool;
+        pub fn side_stored_open(&self) -> bool;
+        pub fn side_mounted(&self) -> bool;
+        pub fn bottom_open(&self) -> bool;
+        pub fn bottom_stored_open(&self) -> bool;
+        pub fn session_side(&self, session_id: &str) -> Option<&SessionSideState>;
+        pub fn session_side_mut(&mut self, session_id: &str) -> &mut SessionSideState;
+        pub fn resolve_side_region(&self) -> Option<Rc<ResolvedRegion>>;
+        pub fn shown_new_tab(&self, session_id: &str, pane: SessionPane, pane_active: Option<&str>) -> Option<&NewTabEntry>;
+        pub fn open_side_new_tab(&mut self, pane: SessionPane) -> String;
+        pub fn dismiss_side_new_tab(&mut self, new_id: &str);
+        pub fn toggle_bottom_region(&mut self, tx: &mut Tx);
+        pub fn open_side_tab_for_session(&mut self, session_id: &str, key: &str, target_pane: Option<SessionPane>, preview: bool, first: bool);
+        pub fn tab_state(&self, session: &str, key: &str) -> u64;
+        pub fn pane_shown_tab(&self, pane: SessionPane) -> Option<String>;
+        pub fn side_tab_visible(&self, key: &str) -> bool;
+        pub fn hide_side_tab(&mut self, key: &str, tx: &mut Tx);
+        pub fn show_side_tab(&mut self, session_id: &str, key: &str, target: Option<SessionPane>);
+        pub fn open_side_tab(&mut self, key: &str, target_pane: Option<SessionPane>, preview: bool, first: bool, tx: &mut Tx);
+        pub fn move_side_tab(&mut self, key: &str, pane: SessionPane, before: Option<&str>, tx: &mut Tx);
+        pub fn promote_preview_tab(&mut self, key: &str);
+        pub fn close_side_tab(&mut self, key: &str, tx: &mut Tx);
+        pub fn select_adjacent_side_tab(&mut self, offset: i32, tx: &mut Tx) -> bool;
+        pub fn closing_side_entry(&self, reg: &ResolvedRegion, pane: SessionPane) -> Option<&ResolvedEntry>;
     }
 
     pub fn poll_panels(&mut self, tx: &mut Tx) -> bool {
@@ -580,83 +459,165 @@ impl App {
     }
 
     pub(crate) fn poll_plugins(&mut self, tx: &mut Tx) -> bool {
-        let stamp = (
-            plugin_watched_stamp(self),
-            (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts)),
-        );
-        let (watched_changed, transcript_changed) = {
+        let has_running_vm = rune::Tracked::untracked(&self.plugins)
+            .list
+            .iter()
+            .any(|p| p.half.adopted_vm.get().is_some() || p.script().and_then(rune_psychoscript::Script::vm_id).is_some());
+        let (watched_stamp, transcript_stamp, watched_changed, transcript_changed) = if has_running_vm {
+            let transcript = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
             let seen = &self.kernel.slots.untracked(&PLUGIN_WATCHED_STAMP).0;
-            let prev = seen.replace(Some(stamp));
-            prev.map_or((true, true), |(w, t)| (w != stamp.0, t != stamp.1))
+            let prev = seen.get();
+            if let Some(prev) = prev
+                && capture_watched_fast_key(self, prev.signal_mask) == prev.fast_key
+            {
+                let transcript_changed = prev.transcript != transcript;
+                if transcript_changed {
+                    seen.set(Some(CachedWatchedStamp { transcript, ..prev }));
+                }
+                (prev.base, transcript, false, transcript_changed)
+            } else {
+                let (base, signal_mask) = plugin_watched_stamp(self);
+                let fast_key = capture_watched_fast_key(self, signal_mask);
+                seen.set(Some(CachedWatchedStamp { fast_key, signal_mask, base, transcript }));
+                let (w_ch, t_ch) = prev.map_or((true, true), |p| (p.base != base, p.transcript != transcript));
+                (base, transcript, w_ch, t_ch)
+            }
+        } else {
+            self.kernel.slots.untracked(&PLUGIN_WATCHED_STAMP).0.set(None);
+            (0, (0, 0), false, false)
         };
-        crate::plugin_host::poll(self, watched_changed, transcript_changed, tx)
+        crate::plugin_host::poll(self, watched_changed, transcript_changed, watched_stamp, transcript_stamp, tx)
     }
 
-    pub fn panels_ime(&mut self, ime: &Ime) -> bool {
-        panels_ime(self, ime)
-    }
-
-    pub fn panels_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        panels_key(self, ev, tx)
-    }
-
-    pub(crate) fn bottom_has_candidate(&self) -> bool {
-        dock::bottom_has_candidate(self)
-    }
-
-    pub fn choose_side_new_tab(&mut self, pane: SessionPane, id: &str, tx: &mut Tx) {
-        drag::choose_side_new_tab(self, pane, id, tx);
-    }
-
-    pub fn side_new_tab_gesture(&mut self, pane: SessionPane, id: &str, shown: bool, d: &Drag, tx: &mut Tx) {
-        drag::side_new_tab_gesture(self, pane, id, shown, d, tx);
-    }
-
-    pub fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, d: &Drag, tx: &mut Tx) {
-        drag::side_tab_gesture(self, key, title, draggable, shown, d, tx);
-    }
-
-    pub fn session_row_available(&self, zoomed_w: f32) -> f32 {
-        width::session_row_available(self, zoomed_w)
-    }
-
-    pub fn side_wide(&self) -> bool {
-        width::side_wide(self)
-    }
-
-    pub fn chat_width(&self, zoomed_w: f32) -> f32 {
-        width::chat_width(self, zoomed_w)
-    }
-
-    pub fn side_width(&self, zoomed_w: f32) -> f32 {
-        width::side_width(self, zoomed_w)
-    }
-
-    pub fn chat_width_max(&self, zoomed_w: f32) -> f32 {
-        width::chat_width_max(self, zoomed_w)
-    }
-
-    pub fn split_ratio(&self) -> f32 {
-        width::split_ratio(self)
-    }
-
-    pub fn bottom_height(&self) -> f32 {
-        width::bottom_height(self)
+    fwd_panels! {
+        pub fn panels_ime(&mut self, ime: &Ime) -> bool;
+        pub fn panels_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
+        pub(crate) fn bottom_has_candidate(&self) -> bool = dock;
+        pub fn choose_side_new_tab(&mut self, pane: SessionPane, id: &str, tx: &mut Tx) = drag;
+        pub fn side_new_tab_gesture(&mut self, pane: SessionPane, id: &str, shown: bool, d: &Drag, tx: &mut Tx) = drag;
+        pub fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, d: &Drag, tx: &mut Tx) = drag;
+        pub fn session_row_available(&self, zoomed_w: f32) -> f32 = width;
+        pub fn side_wide(&self) -> bool = width;
+        pub fn chat_width(&self, zoomed_w: f32) -> f32 = width;
+        pub fn side_width(&self, zoomed_w: f32) -> f32 = width;
+        pub fn chat_width_max(&self, zoomed_w: f32) -> f32 = width;
+        pub fn split_ratio(&self) -> f32 = width;
+        pub fn bottom_height(&self) -> f32 = width;
     }
 }
 
-/// Last observed `(base_stamp, transcript_stamp)` read by `plugin_host::services::watch::fire_watched`.
+/// Allocation-free, zero-hash O(1) guard key covering every input hashed by
+/// [`plugin_watched_stamp`] so steady frames bypass hashing and `RefCell` borrows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchedFastKey {
+    checkout: (u64, u64),
+    cells: [(u64, u64); 18],
+    theme_active: usize,
+    theme_gen: u64,
+    locale: usize,
+    servers: (u64, u64, u64, u64, u64),
+    updater_rev: u64,
+    plugin_epoch: u64,
+    store_gen: u64,
+    signal_epoch: u64,
+    composer: (u64, u64),
+    line_comments: (u64, u64),
+    timeline_anchor: u64,
+    custom_diff: u64,
+    flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct CachedWatchedStamp {
+    fast_key: WatchedFastKey,
+    signal_mask: u8,
+    base: u64,
+    transcript: (u64, u64),
+}
+
+/// Last observed `(base_stamp, transcript_stamp)` and fast-path guard read by
+/// `plugin_host::services::watch::fire_watched`.
 #[derive(Default)]
-struct PluginWatchedStamp(std::cell::Cell<Option<(u64, (u64, u64))>>);
+struct PluginWatchedStamp(std::cell::Cell<Option<CachedWatchedStamp>>);
 
 static PLUGIN_WATCHED_STAMP: Slot<PluginWatchedStamp> = Slot::new();
+
+fn capture_watched_fast_key(app: &App, signal_mask: u8) -> WatchedFastKey {
+    use crate::plugin_host::Half;
+    use rune::Tracked;
+    let stamp = |id: u64, ver: u64| (id, ver);
+    let slots = &app.kernel.slots;
+    let plugins = Tracked::untracked(&app.plugins);
+    let watch_focus = signal_mask & Half::SIG_COMPOSER_FOCUS != 0;
+    let composer = if signal_mask & (Half::SIG_COMPOSER_TEXT | Half::SIG_COMPOSER_FOCUS) != 0 {
+        stamp(Tracked::id(&app.composer), Tracked::version(&app.composer))
+    } else {
+        (0, 0)
+    };
+    let line_comments = if signal_mask & Half::SIG_COMMENTS != 0 {
+        stamp(slots.cell_id(&crate::line_comments::LINE_COMMENTS), slots.version(&crate::line_comments::LINE_COMMENTS))
+    } else {
+        (0, 0)
+    };
+    let timeline_anchor = if signal_mask & Half::SIG_TIMELINE_ACTIVE != 0 {
+        crate::plugin_host::services::timeline::active_anchor_stamp(app)
+    } else {
+        0
+    };
+    let custom_diff = if signal_mask & Half::SIG_CUSTOM_DIFF != 0 {
+        crate::plugin_host::native::custom_diff::watched_stamp(app)
+    } else {
+        0
+    };
+    let flags = u8::from(plugins.dark.get())
+        | (u8::from(plugins.window_blurred.get()) << 1)
+        | (u8::from(app.settings_open()) << 2)
+        | (u8::from(watch_focus && app.has_composer()) << 3)
+        | (u8::from(watch_focus && Tracked::untracked(&app.composer).focused) << 4);
+    WatchedFastKey {
+        checkout: (Tracked::id(app.checkout.tracked()), app.checkout.version()),
+        cells: [
+            stamp(Tracked::id(&app.sessions), Tracked::version(&app.sessions)),
+            stamp(Tracked::id(&app.projects), Tracked::version(&app.projects)),
+            stamp(Tracked::id(&app.running), Tracked::version(&app.running)),
+            stamp(Tracked::id(&app.inboxes), Tracked::version(&app.inboxes)),
+            stamp(Tracked::id(&app.context_windows), Tracked::version(&app.context_windows)),
+            stamp(Tracked::id(&app.route), Tracked::version(&app.route)),
+            stamp(Tracked::id(&app.tabs), Tracked::version(&app.tabs)),
+            stamp(Tracked::id(&app.workspace_panes.browser), Tracked::version(&app.workspace_panes.browser)),
+            stamp(slots.cell_id(&crate::review::REVIEW), slots.version(&crate::review::REVIEW)),
+            stamp(Tracked::id(&app.services.server_links), Tracked::version(&app.services.server_links)),
+            stamp(Tracked::id(&app.plugins), Tracked::version(&app.plugins)),
+            stamp(Tracked::id(&app.appearance_state.reduced_motion), Tracked::version(&app.appearance_state.reduced_motion)),
+            stamp(Tracked::id(&app.requests), Tracked::version(&app.requests)),
+            stamp(Tracked::id(&app.pending), Tracked::version(&app.pending)),
+            stamp(slots.cell_id(&crate::permission::PERMISSION_SENT), slots.version(&crate::permission::PERMISSION_SENT)),
+            stamp(slots.cell_id(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY), slots.version(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY)),
+            stamp(Tracked::id(&app.composer_ext.pickers.catalog), Tracked::version(&app.composer_ext.pickers.catalog)),
+            stamp(Tracked::id(&app.source), Tracked::version(&app.source)),
+        ],
+        theme_active: crate::themes::active(),
+        theme_gen: crate::themes::generation(),
+        locale: opencode_i18n::I18N.locale_untracked(),
+        servers: crate::plugin_host::services::servers_version_parts(app),
+        updater_rev: crate::updater::revision_untracked(app),
+        plugin_epoch: crate::plugin_host::epoch(),
+        store_gen: crate::plugin_host::services::store::generation(),
+        signal_epoch: crate::plugin_host::signal_epoch(),
+        composer,
+        line_comments,
+        timeline_anchor,
+        custom_diff,
+        flags,
+    }
+}
 
 /// Stamp of every host input watched by plugin signals (`plugin_host::services::watch`):
 /// `Sessions.Changed`, `Sessions.RoutedChanged`, `Browser.Changed`, `Models.Changed`,
 /// `Theme.Changed`, `I18n.Changed`, `App.LocaleChanged`, `Server.Connected`, `Servers.Changed`,
 /// `ctx.FocusChanged`, `Updater.StateChanged`, `editor.*.{Changed,FocusChanged}`,
 /// `Store.*.Changed`, `Diff.*.Changed`, and `Contracts.*.Changed`.
-fn plugin_watched_stamp(app: &App) -> u64 {
+fn plugin_watched_stamp(app: &App) -> (u64, u8) {
     use rune::Tracked;
     let stamp = |cell_id: u64, cell_ver: u64| (cell_id, cell_ver);
     let slots = &app.kernel.slots;
@@ -738,7 +699,7 @@ fn plugin_watched_stamp(app: &App) -> u64 {
     if mask & Half::SIG_CUSTOM_DIFF != 0 {
         crate::plugin_host::native::custom_diff::watched_stamp(app).hash(&mut h);
     }
-    h.finish()
+    (h.finish(), mask)
 }
 
 /// Kernel feature registration for the session side, split, and bottom panels engine.

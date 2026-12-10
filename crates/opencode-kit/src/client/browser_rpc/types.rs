@@ -125,23 +125,6 @@ pub fn new_connection_id() -> String {
     uuid_v4()
 }
 
-/// Allocates `n` cryptographically random bytes encoded as lowercase hex.
-pub fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    fill_random(&mut buf);
-    let mut out = String::with_capacity(bytes * 2);
-    for b in buf {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-/// Whether `id` matches `Browser.TabID` (`^tab_[a-f0-9-]{36}$`).
-pub fn is_valid_tab_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("tab_") else { return false };
-    rest.len() == 36 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-}
-
 /// Whether `id` matches `Browser.FileID` (`^file_[a-f0-9-]{36}$`).
 pub fn is_valid_file_id(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("file_") else { return false };
@@ -470,19 +453,77 @@ pub enum AttachOutcome {
     Transport(String),
 }
 
-/// Typed error for one `experimental.browser/*` RPC call.
+/// Thin-boxed typed error for one `experimental.browser/*` RPC call (`8 B` on 64-bit).
 #[derive(Clone, Debug)]
-pub enum RpcCallError {
-    Unavailable(String),
-    Unsupported(String),
-    Missing(String),
-    InvalidInput(String),
-    Internal(String),
+pub struct RpcCallError(Box<RpcCallErrorKind>);
+
+/// Classification payload carried inside [`RpcCallError`].
+#[derive(Clone, Debug)]
+pub enum RpcCallErrorKind {
+    Unavailable(Box<str>),
+    Unsupported(Box<str>),
+    Missing(Box<str>),
+    InvalidInput(Box<str>),
+    Internal(Box<str>),
     Transport(WireError),
     Aborted,
 }
 
-impl std::fmt::Display for RpcCallError {
+impl RpcCallError {
+    #[cold]
+    #[inline(never)]
+    pub fn unavailable(m: impl Into<Box<str>>) -> Self {
+        Self(Box::new(RpcCallErrorKind::Unavailable(m.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn unsupported(m: impl Into<Box<str>>) -> Self {
+        Self(Box::new(RpcCallErrorKind::Unsupported(m.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn missing(m: impl Into<Box<str>>) -> Self {
+        Self(Box::new(RpcCallErrorKind::Missing(m.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn invalid_input(m: impl Into<Box<str>>) -> Self {
+        Self(Box::new(RpcCallErrorKind::InvalidInput(m.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn internal(m: impl Into<Box<str>>) -> Self {
+        Self(Box::new(RpcCallErrorKind::Internal(m.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn transport(e: WireError) -> Self {
+        Self(Box::new(RpcCallErrorKind::Transport(e)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn aborted() -> Self {
+        Self(Box::new(RpcCallErrorKind::Aborted))
+    }
+
+    #[inline]
+    pub fn kind(&self) -> &RpcCallErrorKind {
+        &self.0
+    }
+
+    #[inline]
+    pub fn into_kind(self) -> RpcCallErrorKind {
+        *self.0
+    }
+}
+
+impl std::fmt::Display for RpcCallErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable(m)
@@ -495,3 +536,18 @@ impl std::fmt::Display for RpcCallError {
         }
     }
 }
+
+impl std::fmt::Display for RpcCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for RpcCallError {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<RpcCallError>() == 8);
+    assert!(std::mem::size_of::<Result<(), RpcCallError>>() == 8);
+    assert!(std::mem::size_of::<Result<u64, RpcCallError>>() == 16);
+};

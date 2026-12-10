@@ -32,7 +32,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
     let mut out = Vec::new();
     let k = &kit(p);
 
-    if let Some(reason) = tab.prompts.blocked_guard_notice.as_ref()
+    if let Some(reason) = tab.prompts.blocked_guard.reason()
         && (tab.prompts.agent_driven || matches!(reason, browser_pane::BlockedGuardReason::Passkey { .. }))
     {
         let plugin_name = match tab.prompts.driver.as_ref() {
@@ -136,26 +136,15 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
             app.workspace_panes.browser.host.dismiss_blocked_guard_notice(tab_id);
         });
         actions = actions.child(close_btn);
-        out.push(
-            col()
-                .key("browser-controlled-bar")
-                .w_full()
-                .child(
-                    row()
-                        .role("status")
-                        .w_full()
-                        .min_h(36.0)
-                        .px(12.0)
-                        .py(8.0)
-                        .gap(12.0)
-                        .center_y()
-                        .fill(p.layer1)
-                        .child(icon(&ic::WARNING, 14.0).color(p.icon_muted))
-                        .child(text(notice).font(UI_SMALL).color(p.text).grow(1.0).shrink().min_w(0.0).wrap())
-                        .child(actions),
-                )
-                .child(el().w_full().h(0.5).fill(p.border_muted)),
-        );
+        out.push(bar_wrap(
+            "browser-controlled-bar",
+            p,
+            row()
+                .role("status").w_full().min_h(36.0).px(12.0).py(8.0).gap(12.0).center_y().fill(p.layer1)
+                .child(icon(&ic::WARNING, 14.0).color(p.icon_muted))
+                .child(text(notice).font(UI_SMALL).color(p.text).grow(1.0).shrink().min_w(0.0).wrap())
+                .child(actions),
+        ));
     }
 
     if let Some((url, count, _armed)) = tab.prompts.popup.blocked() {
@@ -199,29 +188,21 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
             .min_w(0.0)
             .child(text(opener).font(NOTICE).color(p.text).wrap_anywhere())
             .child(text(msg).font(NOTICE).color(p.text).wrap_anywhere());
-        out.push(
+        out.push(bar_wrap(
+            "browser-popup-bar",
+            p,
             col()
-                .key("browser-popup-bar")
-                .w_full()
-                .child(
-                    col()
-                        .role("status")
-                        .w_full()
-                        .px(12.0)
-                        .py(8.0)
-                        .fill(p.layer1)
-                        .child(row().w_full().gap(12.0).center_y().child(lines).child(open_btn).child(close_btn))
-                        .children(target),
-                )
-                .child(el().w_full().h(0.5).fill(p.border_muted)),
-        );
+                .role("status").w_full().px(12.0).py(8.0).fill(p.layer1)
+                .child(row().w_full().gap(12.0).center_y().child(lines).child(open_btn).child(close_btn))
+                .children(target),
+        ));
     }
 
     if let Some(queued) = tab.prompts.permission.active() {
         let req_id = queued.request.id;
         let agent = queued.agent_driven;
         let trustworthy = browser_pane::prompts::trustworthy_origin(&queued.request.origin)
-            && !queued.request.origin.to_ascii_lowercase().starts_with("oc-preview:");
+            && !starts_with_ascii_icase(&queued.request.origin, "oc-preview:");
         // Official `site-permissions.ts:116-120` & `prompts.tsx:522-555`:
         // - `Default` profile (non-agent, non-preview, trustworthy): persistent "Never allow" / "Always allow"
         // - `RemoteServer` (non-agent, non-preview, trustworthy): RAM-only "Block" / "Allow until you quit OpenCode"
@@ -255,13 +236,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                     .wrap(),
             );
         }
-        if waiting > 0 {
-            msg_col = msg_col.child(
-                text(t!("rune.browser.prompt.waiting", count = waiting))
-                    .font(UI_SMALL)
-                    .color(p.muted),
-            );
-        }
+        msg_col = msg_col.children(waiting_badge(p, waiting));
 
         #[allow(deprecated)]
         let mut actions = row().gap(4.0).center_y();
@@ -280,32 +255,20 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                 .child(perm_btn(k, t!("rune.browser.prompt.block"), ButtonVariant::Ghost, "browser-perm-block", tab_id, req_id, PermissionDecision::BlockOnce))
                 .child(perm_btn(k, t!("rune.browser.prompt.allowOnce"), ButtonVariant::Contrast, "browser-perm-allow-once", tab_id, req_id, PermissionDecision::AllowOnce));
         }
-        let close_btn = dismiss_icon_btn(p, "browser-perm-dismiss", t!("rune.browser.prompt.dismiss"), move |app: &mut App| {
+        actions = actions.child(dismiss_icon_btn(p, "browser-perm-dismiss", t!("rune.browser.prompt.dismiss"), move |app: &mut App| {
             app.workspace_panes.browser.host.answer_permission(tab_id, req_id, PermissionDecision::Dismiss);
-        });
-        actions = actions.child(close_btn);
+        }));
 
-        out.push(
-            col()
-                .key("browser-perm-bar")
-                .w_full()
-                .child(
-                    row()
-                        .role("alertdialog")
-                        .label_static(t!("rune.browser.prompt.perm.label"))
-                        .w_full()
-                        .min_h(40.0)
-                        .px(12.0)
-                        .py(8.0)
-                        .gap(12.0)
-                        .center_y()
-                        .fill(p.layer1)
-                        .child(icon(&ic::GLOBE, 16.0).color(p.icon_muted))
-                        .child(msg_col)
-                        .child(actions),
-                )
-                .child(el().w_full().h(0.5).fill(p.border_muted)),
-        );
+        out.push(bar_wrap(
+            "browser-perm-bar",
+            p,
+            row()
+                .role("alertdialog").label_static(t!("rune.browser.prompt.perm.label"))
+                .w_full().min_h(40.0).px(12.0).py(8.0).gap(12.0).center_y().fill(p.layer1)
+                .child(icon(&ic::GLOBE, 16.0).color(p.icon_muted))
+                .child(msg_col)
+                .child(actions),
+        ));
     }
 
     out
@@ -355,45 +318,26 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
             }
         }
         if kind == DialogKind::Prompt {
-            let field = TextInput::new(&ui.prompt_input)
-                .large()
-                .width(None)
-                .placeholder(t!("rune.browser.prompt.value").to_owned())
-                .label(t!("rune.browser.prompt.value").to_owned())
-                .on_edit(|app: &mut App| &mut app.kernel.slots.get_mut(&BROWSER_PROMPTS).prompt_input)
-                .on_submit(move |app: &mut App, _tx: &mut Tx| {
-                    if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.dialog.armed()) {
-                        let st = app.kernel.slots.get(&BROWSER_PROMPTS);
-                        let val = st.prompt_input.text.clone();
-                        let stop = st.stop_dialogs;
-                        app.workspace_panes.browser.host.answer_dialog(tab_id, dialog_id, true, val, stop);
-                    }
-                })
-                .build(k)
-                .key(PROMPT_INPUT_KEY);
-            body = body.child(field);
+            body = body.child(prompt_input(
+                &ui.prompt_input, t!("rune.browser.prompt.value"), false,
+                |app: &mut App| &mut app.kernel.slots.get_mut(&BROWSER_PROMPTS).prompt_input,
+                move |app: &mut App, _: &mut Tx| answer_dialog_if_armed(app, tab_id, dialog_id, true, true),
+                k, PROMPT_INPUT_KEY,
+            ));
         }
 
         let mut start = row().gap(8.0).center_y().grow(1.0).shrink().min_w(0.0);
         if *repeat && !leave {
             let checked = ui.stop_dialogs;
             let toggle = row()
-                .key(PROMPT_STOP_KEY)
-                .role("checkbox")
-                .focusable(true)
-                .focus_default(p)
-                .radius(4.0)
-                .label_static(t!("rune.browser.prompt.stop"))
-                .gap(8.0)
-                .center_y()
+                .key(PROMPT_STOP_KEY).role("checkbox").focusable(true).focus_default(p)
+                .radius(4.0).label_static(t!("rune.browser.prompt.stop")).gap(8.0).center_y()
                 .on_press(|app: &mut App| {
                     let st = app.kernel.slots.get_mut(&BROWSER_PROMPTS);
                     st.stop_dialogs = !st.stop_dialogs;
                 })
                 .child(
-                    el().w(14.0)
-                        .h(14.0)
-                        .radius(3.0)
+                    el().w(14.0).h(14.0).radius(3.0)
                         .border(1.0, if checked { p.q.submit } else { p.border })
                         .fill(if checked { p.q.submit } else { p.bg_base })
                         .center()
@@ -402,25 +346,14 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
                 .child(text(t!("rune.browser.prompt.stop")).font(UI_SMALL).color(p.muted).wrap().grow(1.0).shrink().min_w(0.0));
             start = start.child(toggle);
         }
-        if waiting > 0 {
-            start = start.child(
-                text(t!("rune.browser.prompt.waiting", count = waiting))
-                    .font(UI_SMALL)
-                    .color(p.muted),
-            );
-        }
+        start = start.children(waiting_badge(p, waiting));
 
         let mut footer = row().w_full().gap(8.0).pt(4.0).center_y().child(start);
         if kind != DialogKind::Alert {
             let cancel_label = if leave { t!("rune.browser.prompt.leave.stay") } else { t!("rune.browser.prompt.cancel") };
             footer = footer.child(
                 crate::widgets::button(cancel_label, ButtonVariant::Ghost)
-                    .on_press(move |app: &mut App| {
-                        if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.dialog.armed()) {
-                            let stop = app.kernel.slots.get(&BROWSER_PROMPTS).stop_dialogs;
-                            app.workspace_panes.browser.host.answer_dialog(tab_id, dialog_id, false, String::new(), stop);
-                        }
-                    })
+                    .on_press(move |app: &mut App| answer_dialog_if_armed(app, tab_id, dialog_id, false, false))
                     .build(k)
                     .key(PROMPT_CANCEL_KEY),
             );
@@ -428,14 +361,7 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
         let ok_label = if leave { t!("rune.browser.prompt.leave.leave") } else { t!("rune.browser.prompt.ok") };
         footer = footer.child(
             crate::widgets::button(ok_label, ButtonVariant::Contrast)
-                .on_press(move |app: &mut App| {
-                    if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.dialog.armed()) {
-                        let st = app.kernel.slots.get(&BROWSER_PROMPTS);
-                        let val = if kind == DialogKind::Prompt { st.prompt_input.text.clone() } else { String::new() };
-                        let stop = st.stop_dialogs;
-                        app.workspace_panes.browser.host.answer_dialog(tab_id, dialog_id, true, val, stop);
-                    }
-                })
+                .on_press(move |app: &mut App| answer_dialog_if_armed(app, tab_id, dialog_id, true, kind == DialogKind::Prompt))
                 .build(k)
                 .key(PROMPT_OK_KEY),
         );
@@ -482,68 +408,31 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
                     .wrap_anywhere(),
             );
         }
-        let user_field = TextInput::new(&ui.auth_user)
-            .large()
-            .width(None)
-            .placeholder(t!("rune.browser.prompt.auth.username").to_owned())
-            .label(t!("rune.browser.prompt.auth.username").to_owned())
-            .on_edit(|app: &mut App| &mut app.kernel.slots.get_mut(&BROWSER_PROMPTS).auth_user)
-            .on_submit(|_app: &mut App, tx: &mut Tx| tx.focus(AUTH_PASS_KEY, true))
-            .build(k)
-            .key(AUTH_USER_KEY);
-        let pass_field = TextInput::new(&ui.auth_pass)
-            .large()
-            .secure()
-            .width(None)
-            .placeholder(t!("rune.browser.prompt.auth.password").to_owned())
-            .label(t!("rune.browser.prompt.auth.password").to_owned())
-            .on_edit(|app: &mut App| &mut app.kernel.slots.get_mut(&BROWSER_PROMPTS).auth_pass)
-            .on_submit(move |app: &mut App, _tx: &mut Tx| {
-                if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.auth.armed()) {
-                    let st = app.kernel.slots.get(&BROWSER_PROMPTS);
-                    let creds = (st.auth_user.text.clone(), st.auth_pass.text.clone());
-                    clear_auth_fields(app);
-                    app.workspace_panes.browser.host.answer_auth(tab_id, auth_id, Some(creds));
-                }
-            })
-            .build(k)
-            .key(AUTH_PASS_KEY);
-
-        let mut start = row().gap(8.0).center_y().grow(1.0).shrink().min_w(0.0);
-        if waiting > 0 {
-            start = start.child(
-                text(t!("rune.browser.prompt.waiting", count = waiting))
-                    .font(UI_SMALL)
-                    .color(p.muted),
-            );
-        }
+        let user_field = prompt_input(
+            &ui.auth_user, t!("rune.browser.prompt.auth.username"), false,
+            |app: &mut App| &mut app.kernel.slots.get_mut(&BROWSER_PROMPTS).auth_user,
+            |_: &mut App, tx: &mut Tx| tx.focus(AUTH_PASS_KEY, true),
+            k, AUTH_USER_KEY,
+        );
+        let pass_field = prompt_input(
+            &ui.auth_pass, t!("rune.browser.prompt.auth.password"), true,
+            |app: &mut App| &mut app.kernel.slots.get_mut(&BROWSER_PROMPTS).auth_pass,
+            move |app: &mut App, _: &mut Tx| answer_auth_if_armed(app, tab_id, auth_id, true),
+            k, AUTH_PASS_KEY,
+        );
+        let start = row().gap(8.0).center_y().grow(1.0).shrink().min_w(0.0).children(waiting_badge(p, waiting));
         let footer = row()
-            .w_full()
-            .gap(8.0)
-            .pt(4.0)
-            .center_y()
+            .w_full().gap(8.0).pt(4.0).center_y()
             .child(start)
             .child(
                 crate::widgets::button(t!("rune.browser.prompt.cancel"), ButtonVariant::Ghost)
-                    .on_press(move |app: &mut App| {
-                        if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.auth.armed()) {
-                            clear_auth_fields(app);
-                            app.workspace_panes.browser.host.answer_auth(tab_id, auth_id, None);
-                        }
-                    })
+                    .on_press(move |app: &mut App| answer_auth_if_armed(app, tab_id, auth_id, false))
                     .build(k)
                     .key(AUTH_CANCEL_KEY),
             )
             .child(
                 crate::widgets::button(t!("rune.browser.prompt.auth.signIn"), ButtonVariant::Contrast)
-                    .on_press(move |app: &mut App| {
-                        if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.auth.armed()) {
-                            let st = app.kernel.slots.get(&BROWSER_PROMPTS);
-                            let creds = (st.auth_user.text.clone(), st.auth_pass.text.clone());
-                            clear_auth_fields(app);
-                            app.workspace_panes.browser.host.answer_auth(tab_id, auth_id, Some(creds));
-                        }
-                    })
+                    .on_press(move |app: &mut App| answer_auth_if_armed(app, tab_id, auth_id, true))
                     .build(k)
                     .key(AUTH_SUBMIT_KEY),
             );
@@ -553,6 +442,48 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
     }
 
     None
+}
+
+fn bar_wrap(key: &'static str, p: &Pal, inner: El) -> El {
+    col().key(key).w_full().child(inner).child(el().w_full().h(0.5).fill(p.border_muted))
+}
+
+fn waiting_badge(p: &Pal, waiting: usize) -> Option<El> {
+    (waiting > 0).then(|| text(t!("rune.browser.prompt.waiting", count = waiting)).font(UI_SMALL).color(p.muted))
+}
+
+fn prompt_input(
+    edit: &rune::TextEdit,
+    label: &str,
+    secure: bool,
+    on_edit: impl Fn(&mut App) -> &mut rune::TextEdit + 'static,
+    on_submit: impl Fn(&mut App, &mut Tx) + 'static,
+    k: &rune_kit::Kit,
+    key: &'static str,
+) -> El {
+    let input = TextInput::new(edit).large().width(None).placeholder(label.to_owned()).label(label.to_owned());
+    let input = if secure { input.secure() } else { input };
+    input.on_edit(on_edit).on_submit(on_submit).build(k).key(key)
+}
+
+fn answer_dialog_if_armed(app: &mut App, tab_id: u64, dialog_id: u64, accept: bool, read_input: bool) {
+    if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.dialog.armed()) {
+        let st = app.kernel.slots.get(&BROWSER_PROMPTS);
+        let val = if read_input { st.prompt_input.text.clone() } else { String::new() };
+        let stop = st.stop_dialogs;
+        app.workspace_panes.browser.host.answer_dialog(tab_id, dialog_id, accept, val, stop);
+    }
+}
+
+fn answer_auth_if_armed(app: &mut App, tab_id: u64, auth_id: u64, submit: bool) {
+    if app.workspace_panes.browser.host.tab(tab_id).is_some_and(|t| t.prompts.auth.armed()) {
+        let creds = submit.then(|| {
+            let st = app.kernel.slots.get(&BROWSER_PROMPTS);
+            (st.auth_user.text.clone(), st.auth_pass.text.clone())
+        });
+        clear_auth_fields(app);
+        app.workspace_panes.browser.host.answer_auth(tab_id, auth_id, creds);
+    }
 }
 
 #[allow(deprecated)]
@@ -593,12 +524,19 @@ fn dismiss_icon_btn(p: &Pal, key: &'static str, label: &'static str, on_press: i
         .child(icon(&ic::XMARK_SMALL, 16.0).color(p.icon_muted))
 }
 
+#[inline]
+fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// The blocked pop-up's destination row: a web address's host whole, then the rest cut short
 /// (`refusal-bar.tsx`'s `hostDisplay`); an isolated tab's or another scheme's address in full
 /// (bounded), so the scheme is never hidden.
 fn popup_target(p: &Pal, url: &str, isolated: bool) -> Option<El> {
-    let lower = url.to_ascii_lowercase();
-    let web = !isolated && (lower.starts_with("http://") || lower.starts_with("https://"));
+    let web = !isolated
+        && (starts_with_ascii_icase(url, "http://") || starts_with_ascii_icase(url, "https://"));
     let row = row().w_full().min_w(0.0).dir(rune::Direction::Ltr);
     if !web {
         let shown = bounded_origin_url(url);
@@ -658,38 +596,51 @@ fn modal_frame(
 /// Full-origin + bounded path display (max 96 chars) for blocked pop-ups from isolated/preview
 /// tabs so the user sees the complete scheme, host, and port before clicking Open.
 fn bounded_origin_url(url: &str) -> String {
-    let origin = browser_pane::policy::destination_origin(url);
-    let shown = origin.as_deref().unwrap_or(url);
-    let tail = origin
-        .as_deref()
-        .and_then(|o| url.get(o.len()..))
-        .unwrap_or("");
-    let full = if tail.is_empty() || tail == "/" {
-        shown.to_owned()
-    } else {
-        format!("{shown}{tail}")
+    let mut full = match browser_pane::policy::destination_origin(url) {
+        Some(mut o) => {
+            let tail = url.get(o.len()..).unwrap_or("");
+            if !tail.is_empty() && tail != "/" {
+                o.push_str(tail);
+            }
+            o
+        }
+        None => url.to_owned(),
     };
-    if full.chars().count() > 96 {
-        let head: String = full.chars().take(95).collect();
-        format!("{head}…")
-    } else {
-        full
+    if full.len() > 96 {
+        let mut ci = full.char_indices();
+        if let Some((idx95, _)) = ci.nth(95)
+            && ci.next().is_some()
+        {
+            full.truncate(idx95);
+            full.push('…');
+        }
     }
+    full
 }
 
 /// UTF-8 safe left-elided authority display (up to 64 characters, keeping the registrable tail),
 /// with bidi overrides and control characters stripped.
 fn short_host(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |i| &rest[..i]);
     let clean = browser_pane::prompts::sanitize_single_line_prompt(authority, 256);
-    let count = clean.chars().count();
-    if count > 64 {
-        let tail: String = clean.chars().skip(count - 63).collect();
-        format!("…{tail}")
-    } else {
-        clean
+    if clean.len() <= 64 {
+        return clean;
     }
+    let tail_start = if clean.is_ascii() {
+        Some(clean.len() - 63)
+    } else {
+        let mut rci = clean.char_indices().rev();
+        rci.nth(62).and_then(|(idx, _)| rci.nth(1).map(|_| idx))
+    };
+    let Some(tail_start) = tail_start else {
+        return clean;
+    };
+    let tail = &clean[tail_start..];
+    let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+    out.push('…');
+    out.push_str(tail);
+    out
 }
 
 /// The site (registrable domain) of the page at `url`, which the passkey notice's import opens on
@@ -706,6 +657,9 @@ fn page_site(url: &str) -> Option<String> {
 }
 
 fn prompt_site(origin: &str, top_url: &str) -> String {
+    if starts_with_ascii_icase(origin, "file:") || starts_with_ascii_icase(origin, "oc-preview:") {
+        return t!("rune.browser.prompt.site.file").to_owned();
+    }
     let orig = browser_pane::destination_origin(origin);
     let top = browser_pane::destination_origin(top_url);
     let embedded = if orig.is_some() {
@@ -715,10 +669,6 @@ fn prompt_site(origin: &str, top_url: &str) -> String {
         // embedded/sandboxed frame rather than the top-level site (`review-rd-engine.md`).
         top.is_some() || (!origin.is_empty() && origin != top_url)
     };
-    let lower = origin.to_ascii_lowercase();
-    if lower.starts_with("file:") || lower.starts_with("oc-preview:") {
-        return t!("rune.browser.prompt.site.file").to_owned();
-    }
     if let Some(o) = orig {
         let host = short_host(&o);
         return if embedded {
@@ -735,42 +685,31 @@ fn prompt_site(origin: &str, top_url: &str) -> String {
 }
 
 fn permission_sentence(origin: &str, kinds: &[PermissionKind]) -> String {
-    let is_file = origin.to_ascii_lowercase().starts_with("oc-preview:");
-    let host = short_host(origin);
+    let is_file = starts_with_ascii_icase(origin, "oc-preview:");
     let has_cam = kinds.contains(&PermissionKind::Camera);
     let has_mic = kinds.contains(&PermissionKind::Microphone);
+    if is_file {
+        if has_cam && has_mic {
+            return t!("rune.browser.prompt.perm.file.cameraMicrophone").to_owned();
+        }
+        return match kinds.first().copied().unwrap_or(PermissionKind::Camera) {
+            PermissionKind::Camera => t!("rune.browser.prompt.perm.file.camera"),
+            PermissionKind::Microphone => t!("rune.browser.prompt.perm.file.microphone"),
+            PermissionKind::Location => t!("rune.browser.prompt.perm.file.location"),
+            PermissionKind::Notifications => t!("rune.browser.prompt.perm.file.notifications"),
+            PermissionKind::ClipboardRead => t!("rune.browser.prompt.perm.file.clipboard"),
+        }
+        .to_owned();
+    }
+    let host = short_host(origin);
     if has_cam && has_mic {
-        return if is_file {
-            t!("rune.browser.prompt.perm.file.cameraMicrophone").to_owned()
-        } else {
-            t!("rune.browser.prompt.perm.web.cameraMicrophone", host = host)
-        };
+        return t!("rune.browser.prompt.perm.web.cameraMicrophone", host = host);
     }
     match kinds.first().copied().unwrap_or(PermissionKind::Camera) {
-        PermissionKind::Camera => if is_file {
-            t!("rune.browser.prompt.perm.file.camera").to_owned()
-        } else {
-            t!("rune.browser.prompt.perm.web.camera", host = host)
-        },
-        PermissionKind::Microphone => if is_file {
-            t!("rune.browser.prompt.perm.file.microphone").to_owned()
-        } else {
-            t!("rune.browser.prompt.perm.web.microphone", host = host)
-        },
-        PermissionKind::Location => if is_file {
-            t!("rune.browser.prompt.perm.file.location").to_owned()
-        } else {
-            t!("rune.browser.prompt.perm.web.location", host = host)
-        },
-        PermissionKind::Notifications => if is_file {
-            t!("rune.browser.prompt.perm.file.notifications").to_owned()
-        } else {
-            t!("rune.browser.prompt.perm.web.notifications", host = host)
-        },
-        PermissionKind::ClipboardRead => if is_file {
-            t!("rune.browser.prompt.perm.file.clipboard").to_owned()
-        } else {
-            t!("rune.browser.prompt.perm.web.clipboard", host = host)
-        },
+        PermissionKind::Camera => t!("rune.browser.prompt.perm.web.camera", host = host),
+        PermissionKind::Microphone => t!("rune.browser.prompt.perm.web.microphone", host = host),
+        PermissionKind::Location => t!("rune.browser.prompt.perm.web.location", host = host),
+        PermissionKind::Notifications => t!("rune.browser.prompt.perm.web.notifications", host = host),
+        PermissionKind::ClipboardRead => t!("rune.browser.prompt.perm.web.clipboard", host = host),
     }
 }

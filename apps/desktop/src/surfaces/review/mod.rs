@@ -6,30 +6,24 @@ mod stories;
 
 use opencode_code_view::ExpandMode;
 use opencode_kernel::{Feature, KernelBuilder, Slot};
-use opencode_kit::client::Server;
-use opencode_kit::wire_error::WireError;
 use rune::time::Instant;
 use rune::Tx;
 use rune_kit::diff::DiffMode;
 use serde_json::Value;
 
-use crate::jobs::Apply;
-use crate::{App, Route, Source};
+use crate::{App, Route};
 
 pub(crate) static REVIEW: Slot<ReviewPane> = Slot::new();
 
 impl ReviewHost for App {
-    fn review(&self) -> &ReviewPane {
-        self.kernel.slots.get(&REVIEW)
+    crate::kernel::impl_app_slot_methods!(REVIEW => get: review, mut: review_mut -> ReviewPane);
+    crate::kernel::delegate_app_host_methods!(
+        session_directory, live_server_ref, server_label_active, format_wire_error_user,
+    );
+    crate::kernel::forward_app_methods! {
+        fn review_shown(&self) -> bool;
     }
-
-    fn review_mut(&mut self) -> &mut ReviewPane {
-        self.kernel.slots.get_mut(&REVIEW)
-    }
-
-    fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
-    }
+    crate::kernel::impl_app_spawn_reply_job!(ReviewJob, execute_job, apply_reply);
 
     fn session_project_root(&self, sid: &str) -> Option<String> {
         let info = self.session(sid)?;
@@ -56,13 +50,6 @@ impl ReviewHost for App {
         Some(info.directory.clone())
     }
 
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
-        }
-    }
-
     fn fixture_root(&self) -> Option<&Value> {
         Some(&self.fixture_run.fixture)
     }
@@ -71,25 +58,12 @@ impl ReviewHost for App {
         crate::plugin_host::native::diff::stored_review_mode(self, sid)
     }
 
-    fn review_shown(&self) -> bool {
-        App::review_shown(self)
-    }
-
     fn should_refresh_on_poll(&self) -> bool {
         App::review_shown(self) || self.fixture_run.stage.is_some()
     }
 
     fn wrap_lines(&self) -> bool {
         self.settings.mobile_diff_wrap
-    }
-
-    fn server_label(&self) -> String {
-        crate::servers::runtime::label(crate::servers::runtime::active(self))
-    }
-
-    fn format_wire_error(&self, what: &str, error: &WireError) -> String {
-        let server = self.server_label();
-        crate::errors::UserError::from_wire(what, &server, error).description()
     }
 
     fn show_review_tab(&mut self, sid: &str, focus_panel: bool, tx: &mut Tx) {
@@ -114,13 +88,6 @@ impl ReviewHost for App {
         self.open_link(sid, None, path, tx);
     }
 
-    fn spawn_job(&mut self, job: ReviewJob) {
-        self.job(move |srv| {
-            let reply = execute_job(srv, job);
-            Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply
-        });
-    }
-
     fn trace_review_asked(&self, sid: &str, revision: u64) {
         crate::files::trace::review_asked(sid, revision);
     }
@@ -140,6 +107,21 @@ impl App {
     /// The changes show somewhere: the side region open, or a narrow window's Changes view.
     pub fn review_shown(&self) -> bool {
         self.side_open() || (self.narrow() && self.narrow_view().starts_with("review"))
+    }
+
+    /// Review-specific visibility: true when the built-in Review tab is open in a wide pane,
+    /// narrow Changes (or its More drawer view) is shown, or any currently visible plugin surface
+    /// renders `ui.diffView` over a session `DiffDocument`.
+    pub fn review_surface_visible(&self) -> bool {
+        (!self.narrow() && (self.side_tab_visible(REVIEW_KEY) || (self.side_open() && self.is_review_active())))
+            || (self.narrow()
+                && (self.narrow_view().starts_with("review")
+                    || rune::Tracked::untracked(&self.layout)
+                        .narrow
+                        .more
+                        .drawn_view()
+                        .is_some_and(|v| v.starts_with("review"))))
+            || crate::plugin_host::native::diff::has_visible_diff_view(self)
     }
 
     pub fn is_review_active(&self) -> bool {
@@ -231,7 +213,24 @@ impl Feature<App> for ReviewFeature {
         });
         // Precaution: `panels.poll` reconciles side tabs before native panel polls run.
         builder
-            .schedule(crate::tick::stage::REACT_PANELS, "review.poll", |s, _, tx| poll(s, tx))
+            .schedule(crate::tick::stage::REACT_PANELS, "review.poll", |s, _, tx| {
+                let mut changed = poll(s, tx);
+                let has_reclaimed_loading = s.kernel.slots.try_untracked(&REVIEW).is_some_and(|r| {
+                    !r.diff_fetch_pending()
+                        && r.sessions.values().any(|sr| matches!(sr.load, Load::Loading { .. }))
+                });
+                if has_reclaimed_loading {
+                    if s.review_surface_visible()
+                        && let Some(sid) = s.active_session_id().map(str::to_owned)
+                    {
+                        changed |= rehydrate_if_reclaimed(s, &sid, tx);
+                    }
+                    for sid in crate::plugin_host::native::diff::visible_diff_session_ids(s) {
+                        changed |= rehydrate_if_reclaimed(s, &sid, tx);
+                    }
+                }
+                changed
+            })
             .after("panels.poll");
     }
 }

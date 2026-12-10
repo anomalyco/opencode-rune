@@ -11,7 +11,7 @@ use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::{Elevate as _, Pal};
 use opencode_ui::scroller::scroller;
 use opencode_ui::widgets::{self, DialogSize, Fit, dialog_window};
-use rune::{Cursor, Cx, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, row, rule, text};
+use rune::{Cursor, Cx, El, Link, LinkPaint, Span, TextStyle, Tx, col, row, rule, text};
 
 use crate::ABOUT_NOTICES_OVERLAY_ID;
 use crate::host::SettingsHost;
@@ -72,23 +72,30 @@ struct Section {
     blocks: Vec<Block>,
 }
 
+struct NoticeEntry {
+    name: String,
+    url: Option<String>,
+    version: Option<String>,
+    license: Option<String>,
+    notes: Vec<String>,
+}
+
+struct NoticeDisclosure {
+    id: usize,
+    title: String,
+    text: String,
+}
+
 enum Block {
     Subheading(String),
     Paragraph(String),
-    Entry {
-        name: String,
-        url: Option<String>,
-        version: Option<String>,
-        license: Option<String>,
-        notes: Vec<String>,
-    },
+    Entry(Box<NoticeEntry>),
     Pre(String),
-    Disclosure {
-        id: usize,
-        title: String,
-        text: String,
-    },
+    Disclosure(Box<NoticeDisclosure>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Block>() == 32);
 
 fn sections() -> &'static [Section] {
     static PARSED: OnceLock<Vec<Section>> = OnceLock::new();
@@ -129,7 +136,7 @@ pub fn dialog<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> 
                 .child(text(title).font(TITLE).color(p.text).wrap().w_full())
                 .child(text(t!("settings.about.notices.description")).font(DESC).color(p.muted).wrap().w_full()),
         )
-        .child(close_button::<H>(p));
+        .child(crate::dialog_close_button::<H>(p, "about-notices-close", |s: &mut H, tx: &mut Tx| close_tx(s, tx)));
     let inner = col().w_full().grow(1.0).shrink().min_h(0.0).clip_rounded(12.0).child(header).child(scroll);
     let card = col()
         .key("about-notices-card")
@@ -143,22 +150,6 @@ pub fn dialog<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> 
     widgets::sized_modal("about-notices", p, DialogSize::XLarge, Fit::Fixed, dialog_window(cx, s.zoom()), card)
 }
 
-fn close_button<H: SettingsHost + 'static>(p: &Pal) -> El {
-    el().key("about-notices-close")
-        .role("button")
-        .label_static(t!("common.close"))
-        .size(20.0, 20.0)
-        .mt(-2.0)
-        .mr(-2.0)
-        .radius(4.0)
-        .center()
-        .focus_default(p)
-        .hover(p.hover)
-        .press(p.pressed)
-        .on_press(|s: &mut H, tx: &mut Tx| close_tx(s, tx))
-        .child(rune::icon(&widgets::DIALOG_CLOSE, 16.0).color(p.icon_muted))
-}
-
 fn render_section<H: SettingsHost + 'static>(p: &Pal, idx: usize, sec: &Section, expanded: &BTreeSet<usize>) -> El {
     let mut out = col().key(format!("notice-sec-{idx}")).w_full().gap(8.0);
     out = out.child(text(sec.title.clone()).font(HEADING).color(p.text).wrap().w_full());
@@ -166,9 +157,9 @@ fn render_section<H: SettingsHost + 'static>(p: &Pal, idx: usize, sec: &Section,
         let el_block = match block {
             Block::Subheading(h) => text(h.clone()).font(HEADING).color(p.text).wrap().w_full().mt(6.0),
             Block::Paragraph(body) => text(body.clone()).font(BODY).color(p.muted).wrap().w_full(),
-            Block::Entry { name, url, version, license, notes } => render_entry::<H>(p, idx, bi, name, url.as_deref(), version.as_deref(), license.as_deref(), notes),
+            Block::Entry(e) => render_entry::<H>(p, idx, bi, &e.name, e.url.as_deref(), e.version.as_deref(), e.license.as_deref(), &e.notes),
             Block::Pre(body) => text(body.clone()).font(PRE).color(p.muted).wrap_anywhere().w_full(),
-            Block::Disclosure { id, title, text: license_text } => render_disclosure::<H>(p, *id, title, license_text, expanded.contains(id)),
+            Block::Disclosure(d) => render_disclosure::<H>(p, d.id, &d.title, &d.text, expanded.contains(&d.id)),
         };
         out = out.child(el_block);
     }
@@ -295,21 +286,13 @@ fn parse_notices(raw: &str) -> Vec<Section> {
             continue;
         }
         if trimmed.starts_with("```") {
-            let mut body_lines = Vec::new();
-            i += 1;
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                body_lines.push(lines[i]);
-                i += 1;
-            }
-            if i < lines.len() {
-                i += 1;
-            }
+            let body_lines = read_fenced_block(&lines, &mut i);
             let dedented = dedent(&body_lines);
             if body_lines.len() <= 12 && pending_heading.is_none() {
                 sec.blocks.push(Block::Pre(dedented));
             } else {
                 let title = pending_heading.take().unwrap_or_else(|| t!("settings.about.notices.license").to_owned());
-                sec.blocks.push(Block::Disclosure { id: disclosure_id, title, text: dedented });
+                sec.blocks.push(Block::Disclosure(Box::new(NoticeDisclosure { id: disclosure_id, title, text: dedented })));
                 disclosure_id += 1;
             }
             continue;
@@ -323,13 +306,13 @@ fn parse_notices(raw: &str) -> Vec<Section> {
                 let name = clean_inline(cells[0]);
                 let version = clean_inline(cells[1]);
                 let url = extract_url(cells[2]);
-                sec.blocks.push(Block::Entry {
+                sec.blocks.push(Block::Entry(Box::new(NoticeEntry {
                     name,
                     url,
                     version: Some(version),
                     license: Some("MPL-2.0".to_owned()),
                     notes: Vec::new(),
-                });
+                })));
             }
             i += 1;
             continue;
@@ -353,15 +336,7 @@ fn parse_notices(raw: &str) -> Vec<Section> {
                     break;
                 }
                 if st.starts_with("```") {
-                    let mut body_lines = Vec::new();
-                    i += 1;
-                    while i < lines.len() && !lines[i].trim().starts_with("```") {
-                        body_lines.push(lines[i]);
-                        i += 1;
-                    }
-                    if i < lines.len() {
-                        i += 1;
-                    }
+                    let body_lines = read_fenced_block(&lines, &mut i);
                     nested_blocks.push(Block::Pre(dedent(&body_lines)));
                     continue;
                 }
@@ -375,7 +350,7 @@ fn parse_notices(raw: &str) -> Vec<Section> {
                 }
                 i += 1;
             }
-            sec.blocks.push(Block::Entry { name, url, version: None, license, notes });
+            sec.blocks.push(Block::Entry(Box::new(NoticeEntry { name, url, version: None, license, notes })));
             sec.blocks.extend(nested_blocks);
             continue;
         }
@@ -391,28 +366,33 @@ fn parse_notices(raw: &str) -> Vec<Section> {
     sections
 }
 
-fn strip_leading_number(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let mut k = 0;
-    while k < bytes.len() && bytes[k].is_ascii_digit() {
-        k += 1;
+fn read_fenced_block<'a>(lines: &[&'a str], i: &mut usize) -> Vec<&'a str> {
+    let mut body = Vec::new();
+    *i += 1;
+    while *i < lines.len() && !lines[*i].trim().starts_with("```") {
+        body.push(lines[*i]);
+        *i += 1;
     }
-    if k > 0 && s[k..].starts_with(". ") { &s[k + 2..] } else { s }
+    if *i < lines.len() {
+        *i += 1;
+    }
+    body
+}
+
+fn strip_numbered_prefix(s: &str) -> Option<&str> {
+    let k = s.bytes().take_while(u8::is_ascii_digit).count();
+    (k > 0).then(|| s[k..].strip_prefix(". ")).flatten()
+}
+
+fn strip_leading_number(s: &str) -> &str {
+    strip_numbered_prefix(s).unwrap_or(s)
 }
 
 fn strip_top_list_marker(line: &str) -> Option<&str> {
-    if line.starts_with(' ') || line.starts_with('\t') {
+    if line.starts_with([' ', '\t']) {
         return None;
     }
-    if let Some(rest) = line.strip_prefix("- ") {
-        return Some(rest);
-    }
-    let bytes = line.as_bytes();
-    let mut k = 0;
-    while k < bytes.len() && bytes[k].is_ascii_digit() {
-        k += 1;
-    }
-    if k > 0 && line[k..].starts_with(". ") { Some(&line[k + 2..]) } else { None }
+    line.strip_prefix("- ").or_else(|| strip_numbered_prefix(line))
 }
 
 fn parse_entry_head(s: &str) -> (String, Option<String>, Option<String>, Option<String>) {

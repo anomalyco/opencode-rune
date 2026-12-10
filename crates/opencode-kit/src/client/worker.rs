@@ -1,14 +1,13 @@
-//! The connection's threads: the fetch worker answering `Request`s, the writer running
-//! `Write`s and the event stream, each waking the window when something lands.
+//! The connection's workers: the serial fetch queue answering `Request`s, the serial write queue
+//! running `Write`s, and the shared event stream reactor, each waking the window when data lands.
 
 use std::ops::ControlFlow;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::PoisonError;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use rune_core::Waker;
 use rune_core::machine::Effects;
+use rune_core::task::Queue;
 
 use super::{Incoming, Request, Server, Write, encode_component, list};
 use crate::model;
@@ -124,23 +123,16 @@ pub(super) fn stream_step(state: &mut StreamState, event: StreamEvent) -> Effect
             *state = StreamState::Open { connected_at, attempt };
             Effects::one(StreamEffect::DeliverFrame)
         }
-        (StreamState::Open { connected_at, attempt }, StreamEvent::Failed { error, loopback, now }) => {
-            // Reset attempt counter only when the stream stayed connected >= reconnectDelay
-            // (`packages/client/src/solid/connection.ts:158-159`).
-            let base = if now.duration_since(connected_at) >= Duration::from_millis(RECONNECT_DELAY_MS) { 0 } else { attempt };
+        (prev @ (StreamState::Open { .. } | StreamState::Initial | StreamState::Reconnecting { .. }), StreamEvent::Failed { error, loopback, now }) => {
+            let (base, wake) = match prev {
+                // Reset attempt counter only when the stream stayed connected >= reconnectDelay
+                // (`packages/client/src/solid/connection.ts:158-159`).
+                StreamState::Open { connected_at, attempt } => (if now.duration_since(connected_at) >= Duration::from_millis(RECONNECT_DELAY_MS) { 0 } else { attempt }, true),
+                StreamState::Initial => (0, true),
+                StreamState::Reconnecting { attempt, last_error } => (attempt, last_error.as_ref() != Some(&error)),
+                _ => unreachable!(),
+            };
             let next_attempt = base.saturating_add(1);
-            let delay_ms = reconnect_delay_ms(loopback, next_attempt, &error);
-            *state = StreamState::Waiting { attempt: next_attempt, last_error: error.clone() };
-            Effects::two(StreamEffect::ReportDown { error, wake: true }, StreamEffect::Wait { delay_ms })
-        }
-        (StreamState::Initial, StreamEvent::Failed { error, loopback, .. }) => {
-            let delay_ms = reconnect_delay_ms(loopback, 1, &error);
-            *state = StreamState::Waiting { attempt: 1, last_error: error.clone() };
-            Effects::two(StreamEffect::ReportDown { error, wake: true }, StreamEffect::Wait { delay_ms })
-        }
-        (StreamState::Reconnecting { attempt, last_error }, StreamEvent::Failed { error, loopback, .. }) => {
-            let wake = last_error.as_ref() != Some(&error);
-            let next_attempt = attempt.saturating_add(1);
             let delay_ms = reconnect_delay_ms(loopback, next_attempt, &error);
             *state = StreamState::Waiting { attempt: next_attempt, last_error: error.clone() };
             Effects::two(StreamEffect::ReportDown { error, wake }, StreamEffect::Wait { delay_ms })
@@ -177,14 +169,49 @@ fn reconnect_delay_ms(loopback: bool, attempt: u32, error: &WireError) -> u64 {
 }
 
 fn handshake_error() -> WireError {
-    WireError::new(
-        "GET",
-        "/api/event",
-        WireKind::NotOpenCode {
-            status: 200,
-            what: "an event stream that didn't start with server.connected".into(),
-        },
-    )
+    WireError::new("GET", "/api/event", WireKind::NotOpenCode {
+        status: 200,
+        what: "an event stream that didn't start with server.connected".into(),
+    })
+}
+
+pub(super) enum FrameDelivery {
+    Delivered(bool),
+    InboxClosed,
+}
+
+pub(super) fn deliver_frame_effects(
+    state: &mut StreamState,
+    frame: Incoming,
+    inbox: &Sender<Incoming>,
+    mut on_handshake: impl FnMut(),
+) -> Result<FrameDelivery, WireError> {
+    let connected = matches!(&frame, Incoming::Event { ty, .. } if ty == "server.connected");
+    let mut pending = Some(frame);
+    let mut sent = false;
+    for effect in stream_step(state, StreamEvent::Frame { connected, now: rune_core::time::Instant::now() }) {
+        match effect {
+            StreamEffect::DeliverHandshake(h) => {
+                on_handshake();
+                let msg = match h { Handshake::Opened => Incoming::Opened, Handshake::Reconnected => Incoming::Reconnected };
+                if inbox.send(msg).is_err() {
+                    stream_step(state, StreamEvent::Closed);
+                    return Ok(FrameDelivery::InboxClosed);
+                }
+                sent = true;
+            }
+            StreamEffect::DeliverFrame => if let Some(msg) = pending.take() {
+                if inbox.send(msg).is_err() {
+                    stream_step(state, StreamEvent::Closed);
+                    return Ok(FrameDelivery::InboxClosed);
+                }
+                sent = true;
+            },
+            StreamEffect::RejectHandshake(err) => return Err(err),
+            StreamEffect::ReportDown { .. } | StreamEffect::Wait { .. } => {}
+        }
+    }
+    Ok(FrameDelivery::Delivered(sent))
 }
 
 /// How long the event stream may stay silent before it's dropped and reopened, as Desktop's
@@ -193,97 +220,30 @@ fn handshake_error() -> WireError {
 /// no resync, and sessions that finished meanwhile stay running.
 const EVENTS_IDLE: Duration = Duration::from_secs(45);
 
-#[cfg(not(target_arch = "wasm32"))]
-static RETRY: (std::sync::Mutex<u64>, std::sync::Condvar) = (std::sync::Mutex::new(0),std::sync::Condvar::new());
 #[cfg(target_arch = "wasm32")]
 pub(super) use super::web::{read_events, wake_reconnects};
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn wake_reconnects() {
-    *RETRY.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-    RETRY.1.notify_all();
-}
+pub(super) use super::sse_reactor::{start_events, wake_reconnects};
 
-/// Starts the worker, writer and event threads (the first loads already happened). Returns the
-/// request and write senders and the inbox.
-pub fn connect(server: Server, wake: Waker) -> (Sender<Request>, Sender<Write>, Receiver<Incoming>) {
+/// Starts the event stream and serial fetch/write queues (the first loads already happened).
+/// Returns the request and write queues and the inbox.
+pub fn connect(server: Server, wake: Waker) -> (Queue<Request>, Queue<Write>, Receiver<Incoming>) {
     connect_with_idle(server, wake, EVENTS_IDLE)
 }
 
 /// [`connect`], dropping and reopening the event stream once it has been silent for `idle`
 /// (heartbeats included) instead of [`EVENTS_IDLE`]: a slow or dead link (a tunnel that still
 /// accepts but never answers) is noticed sooner.
-pub fn connect_with_idle(server: Server, wake: Waker, idle: Duration) -> (Sender<Request>, Sender<Write>, Receiver<Incoming>) {
+pub fn connect_with_idle(server: Server, wake: Waker, idle: Duration) -> (Queue<Request>, Queue<Write>, Receiver<Incoming>) {
     let (inbox_tx, inbox) = channel();
     let (req_tx, write_tx) = spawn_workers(&server, &inbox_tx, &wake);
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(e) = std::thread::Builder::new()
-        .name("opencode-events".into())
-        .spawn(move || read_events(&server, idle, &inbox_tx, &wake))
-    {
-        eprintln!("opencode-kit: couldn't spawn opencode-events thread: {e}");
+    if let Err(e) = start_events(&server, idle, &inbox_tx, &wake) {
+        eprintln!("opencode-kit: couldn't start opencode-events task: {e}");
     }
     #[cfg(target_arch = "wasm32")]
     read_events(&server, idle, &inbox_tx, &wake);
     (req_tx, write_tx, inbox)
-}
-
-/// The event stream, reopened with backoff after each drop, until `inbox` closes (or, after a
-/// network change or a wake, until a fresh thread takes it over: `streams::verify`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Incoming>, wake: &Waker) {
-    let stream = super::streams::Stream::new(server.clone(), idle, inbox_tx.clone(), wake.clone());
-    run_stream(&stream, stream.epoch(), false);
-}
-
-/// Reads `stream` as `epoch` for as long as that's the thread that speaks for it; `resumed` when
-/// it takes over from an earlier read (its first open is a reconnect, and resyncs).
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn run_stream(stream: &super::streams::Stream, epoch: u64, resumed: bool) {
-    let (server, inbox_tx, wake) = (&stream.server, &stream.inbox, &stream.wake);
-    let mut state = if resumed {
-        StreamState::Reconnecting { attempt: 1, last_error: None }
-    } else {
-        StreamState::Initial
-    };
-    while !matches!(state, StreamState::Closed) {
-        let generation = *RETRY.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = server.events(stream, epoch, &mut state);
-        if matches!(state, StreamState::Closed) {
-            return;
-        }
-        if !stream.live(epoch) {
-            stream_step(&mut state, StreamEvent::Closed);
-            return;
-        }
-        let Err(e) = result else {
-            stream_step(&mut state, StreamEvent::Closed);
-            return;
-        };
-        let loopback = super::http::loopback(&server.base);
-        for effect in stream_step(&mut state, StreamEvent::Failed { error: e, loopback, now: rune_core::time::Instant::now() }) {
-            match effect {
-                StreamEffect::ReportDown { error, wake: _ } => {
-                    // Sent and woken on every retry: `EventHub` drains `inbox` inside `wake`, so
-                    // skipping `wake` on identical retries would buffer `StreamDown` while offline
-                    // and delay the second `StreamDown` transitioning `Online -> Reopening -> Offline`.
-                    if inbox_tx.send(Incoming::StreamDown(error)).is_err() {
-                        stream_step(&mut state, StreamEvent::Closed);
-                        return;
-                    }
-                    wake();
-                }
-                StreamEffect::Wait { delay_ms } => {
-                    let wait = Duration::from_millis(delay_ms);
-                    let _wait = RETRY
-                        .1
-                        .wait_timeout_while(RETRY.0.lock().unwrap_or_else(PoisonError::into_inner), wait, |g| *g == generation)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    stream_step(&mut state, StreamEvent::WaitElapsed);
-                }
-                StreamEffect::DeliverHandshake(_) | StreamEffect::DeliverFrame | StreamEffect::RejectHandshake(_) => {}
-            }
-        }
-    }
 }
 /// Fail-open new-session prompt gate on the owning `Server`'s write thread (`<= 1 s` hard ceiling).
 ///
@@ -315,26 +275,18 @@ fn released(gate: &mut Option<std::sync::mpsc::Receiver<bool>>) -> bool {
     gate.take().is_none_or(|g| g.recv().unwrap_or(false))
 }
 
+fn fail_msg(prompt_id: Option<(String, String)>, error: WireError) -> Incoming {
+    match prompt_id {
+        Some((session, id)) => Incoming::SendFailed { session, id, error },
+        None => Incoming::Failed(error),
+    }
+}
+
 /// Delivers the settlement of a handed-off `/shell` or `/command` execution POST to the inbox.
-fn deliver_exec_result(
-    result: Result<(), WireError>,
-    prompt_id: Option<(String, String)>,
-    inbox_tx: &Sender<Incoming>,
-    wake: &Waker,
-) {
+fn deliver_exec_result(result: Result<(), WireError>, prompt_id: Option<(String, String)>, inbox_tx: &Sender<Incoming>, wake: &Waker) {
     match result {
-        Ok(()) => {
-            if let Some((session, id)) = prompt_id {
-                inbox_tx.send(Incoming::PromptAccepted { session, id }).ok();
-            }
-        }
-        Err(e) => {
-            let msg = match prompt_id {
-                Some((session, id)) => Incoming::SendFailed { session, id, error: e },
-                None => Incoming::Failed(e),
-            };
-            inbox_tx.send(msg).ok();
-        }
+        Ok(()) => if let Some((session, id)) = prompt_id { inbox_tx.send(Incoming::PromptAccepted { session, id }).ok(); },
+        Err(e) => { inbox_tx.send(fail_msg(prompt_id, e)).ok(); }
     }
     wake();
 }
@@ -360,9 +312,9 @@ fn handoff_exec(
     #[cfg(not(target_arch = "wasm32"))]
     let (done_tx, done_rx) = channel::<()>();
     let spawned = rune_core::task::spawn("opencode-write-exec", move || {
-        let Some(run) = task_slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let res = run();
-        deliver_exec_result(res, task_pid, &task_inbox, &task_wake);
+        let run = task_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(run) = run else { return };
+        deliver_exec_result(run(), task_pid, &task_inbox, &task_wake);
         #[cfg(not(target_arch = "wasm32"))]
         let _ = done_tx.send(());
     });
@@ -375,12 +327,10 @@ fn handoff_exec(
     None
 }
 
-/// The fetch and write threads, answering into `inbox_tx`.
-pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: &Waker) -> (Sender<Request>, Sender<Write>) {
-    let (req_tx, req_rx) = channel::<Request>();
-    let (write_tx, write_rx) = channel::<Write>();
-
-    {
+/// The serial fetch and write queues, answering into `inbox_tx` while borrowing shared task-pool
+/// workers only when active (zero dedicated idle OS threads per server).
+pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: &Waker) -> (Queue<Request>, Queue<Write>) {
+    let write_tx = {
         let server = server.clone();
         let inbox_tx = inbox_tx.clone();
         let wake = wake.clone();
@@ -465,20 +415,10 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                                 return ControlFlow::Continue(());
                             }
                             if prompt.command.is_some() && ticket.is_none() {
-                                if let Err(e) = server.apply_choice(&session, &prompt) {
-                                    Err(e)
-                                } else {
-                                    let srv = server.clone();
-                                    match handoff_exec(
-                                        move || srv.post_prepared(&session, &prompt, request).map(|_| ()),
-                                        prompt_id.clone(),
-                                        &inbox_tx,
-                                        &wake,
-                                    ) {
-                                        None => return ControlFlow::Continue(()),
-                                        Some(res) => res,
-                                    }
-                                }
+                                let applied = server.apply_choice(&session, &prompt);
+                                let srv = server.clone();
+                                let Some(res) = applied.map_or_else(|e| Some(Err(e)), |()| handoff_exec(move || srv.post_prepared(&session, &prompt, request).map(|_| ()), prompt_id.clone(), &inbox_tx, &wake)) else { return ControlFlow::Continue(()); };
+                                res
                             } else {
                                 server.send_prepared(&session, &prompt, request).map(|_| ())
                             }
@@ -500,21 +440,10 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                                 wake();
                                 if prompt.command.is_some() && ticket.is_none() {
                                     let request = server.prepare(&info.id, &prompt);
-                                    if let Err(e) = server.apply_choice(&info.id, &prompt) {
-                                        Err(e)
-                                    } else {
-                                        let srv = server.clone();
-                                        let sid = info.id;
-                                        match handoff_exec(
-                                            move || srv.post_prepared(&sid, &prompt, request).map(|_| ()),
-                                            prompt_id.clone(),
-                                            &inbox_tx,
-                                            &wake,
-                                        ) {
-                                            None => return ControlFlow::Continue(()),
-                                            Some(res) => res,
-                                        }
-                                    }
+                                    let applied = server.apply_choice(&info.id, &prompt);
+                                    let (srv, sid) = (server.clone(), info.id);
+                                    let Some(res) = applied.map_or_else(|e| Some(Err(e)), |()| handoff_exec(move || srv.post_prepared(&sid, &prompt, request).map(|_| ()), prompt_id.clone(), &inbox_tx, &wake)) else { return ControlFlow::Continue(()); };
+                                    res
                                 } else {
                                     server.send(&info.id, &prompt).map(|_| ())
                                 }
@@ -526,36 +455,18 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                                 inbox_tx.send(Incoming::Created(info)).ok();
                             }),
                         Write::StartInNewWorktree { session, project, from, branch, prompt } => {
-                            let made = || {
-                                inbox_tx.send(Incoming::WorktreeCreated { project: project.clone() }).ok();
-                            };
-                            server
-                                .start_in_new_worktree(
-                                    &session,
-                                    &project,
-                                    &from,
-                                    branch.as_deref(),
-                                    &prompt,
-                                    made,
-                                    |info| wait_after_create(&inbox_tx, &wake, info),
-                                )
-                                .map(|info| {
-                                    inbox_tx.send(Incoming::Created(info)).ok();
-                                })
+                            let made = || { inbox_tx.send(Incoming::WorktreeCreated { project: project.clone() }).ok(); };
+                            server.start_in_new_worktree(&session, &project, &from, branch.as_deref(), &prompt, made, |info| wait_after_create(&inbox_tx, &wake, info))
+                                .map(|info| { inbox_tx.send(Incoming::Created(info)).ok(); })
                         }
                         Write::Cancel { session, item } => server.cancel_inbox(&session, &item),
                         Write::Deliver { session, item, delivery } => server.set_delivery(&session, &item, delivery),
                         Write::Shell { session, id, command } if ticket.is_none() => {
                             let srv = server.clone();
-                            match handoff_exec(
-                                move || srv.shell(&session, id.as_deref(), &command),
-                                prompt_id.clone(),
-                                &inbox_tx,
-                                &wake,
-                            ) {
-                                None => return ControlFlow::Continue(()),
-                                Some(res) => res,
-                            }
+                            let Some(res) = handoff_exec(move || srv.shell(&session, id.as_deref(), &command), prompt_id.clone(), &inbox_tx, &wake) else {
+                                return ControlFlow::Continue(());
+                            };
+                            res
                         }
                         Write::Shell { session, id, command } => server.shell(&session, id.as_deref(), &command),
                         Write::Rename { session, title } => server.rename_session(&session, &title),
@@ -583,20 +494,10 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                         Write::TakeBack { session, message } => server.take_back(&session, &message),
                         Write::SendFromRevert { session, prompt } if prompt.command.is_some() && ticket.is_none() => {
                             let body = prompt.command_body().to_string().into_bytes();
-                            if let Err(e) = server.prepare_from_revert(&session, &prompt) {
-                                Err(e)
-                            } else {
-                                let srv = server.clone();
-                                match handoff_exec(
-                                    move || srv.write_bytes(&format!("/api/session/{session}/command"), body, super::Expect::Command).map(|_| ()),
-                                    prompt_id.clone(),
-                                    &inbox_tx,
-                                    &wake,
-                                ) {
-                                    None => return ControlFlow::Continue(()),
-                                    Some(res) => res,
-                                }
-                            }
+                            let applied = server.prepare_from_revert(&session, &prompt);
+                            let srv = server.clone();
+                            let Some(res) = applied.map_or_else(|e| Some(Err(e)), |()| handoff_exec(move || srv.write_bytes(&format!("/api/session/{session}/command"), body, super::Expect::Command).map(|_| ()), prompt_id.clone(), &inbox_tx, &wake)) else { return ControlFlow::Continue(()); };
+                            res
                         }
                         Write::SendFromRevert { session, prompt } => server.send_from_revert(&session, &prompt).map(|_| ()),
                         Write::Fork { session, before } => server.fork_session(&session, before.as_deref()).map(|session| forked = Some(session)),
@@ -604,42 +505,25 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                         #[cfg(not(target_arch = "wasm32"))]
                         Write::Gated { .. } => Err("a gated write can't hold another".into()),
                     };
+                    let finish = |msg: Incoming| if inbox_tx.send(msg).is_err() { ControlFlow::Break(()) } else { wake(); ControlFlow::Continue(()) };
                     if let Some(ticket) = ticket {
-                        if inbox_tx.send(Incoming::Settled { ticket, result: result.map(|()| forked) }).is_err() {
-                            return ControlFlow::Break(());
-                        }
-                        wake();
-                        return ControlFlow::Continue(());
+                        return finish(Incoming::Settled { ticket, result: result.map(|()| forked) });
                     }
                     if let Some((form, name)) = secret_form {
-                        if inbox_tx.send(Incoming::SecretFormSettled { form, name, error: result.err() }).is_err() {
-                            return ControlFlow::Break(());
+                        return finish(Incoming::SecretFormSettled { form, name, error: result.err() });
+                    }
+                    if result.is_ok() {
+                        if let Some(id) = &request_id { inbox_tx.send(Incoming::RequestReplied(id.clone())).ok(); }
+                        if let Some((session, id)) = &prompt_id {
+                            inbox_tx.send(Incoming::PromptAccepted { session: session.clone(), id: id.clone() }).ok();
                         }
-                        wake();
-                        return ControlFlow::Continue(());
-                    }
-                    if result.is_ok() && let Some(id) = &request_id {
-                        inbox_tx.send(Incoming::RequestReplied(id.clone())).ok();
-                    }
-                    if result.is_ok() && let Some((session,id)) = &prompt_id {
-                        inbox_tx.send(Incoming::PromptAccepted { session: session.clone(), id: id.clone() }).ok();
                     }
                     if let Some(mut data) = session_write {
                         data["ok"] = serde_json::json!(result.is_ok());
-                        if inbox_tx.send(Incoming::SessionWrite { data, error: result.err() }).is_err() {
-                            return ControlFlow::Break(());
-                        }
-                        wake();
-                        return ControlFlow::Continue(());
+                        return finish(Incoming::SessionWrite { data, error: result.err() });
                     }
                     if let Err(e) = result {
-                        let told = match prompt_id {
-                            Some((session, id)) => inbox_tx.send(Incoming::SendFailed { session, id, error: e }),
-                            None => inbox_tx.send(Incoming::Failed(e)),
-                        };
-                        if told.is_err() {
-                            return ControlFlow::Break(());
-                        }
+                        return finish(fail_msg(prompt_id, e));
                     }
                     wake();
                     ControlFlow::Continue(())
@@ -655,7 +539,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
             active: std::sync::Arc<()>,
         }
         let mut lanes: std::collections::HashMap<_, WriteLaneEntry> = std::collections::HashMap::new();
-        if let Err(e) = rune_core::task::serve("opencode-write", write_rx, move |w| {
+        rune_core::task::queue("opencode-write", move |w: Write| {
             let key = w.lane();
             if lanes.len() > 1 || (lanes.len() == 1 && !lanes.contains_key(&key)) {
                 lanes.retain(|k, entry| *k == key || std::sync::Arc::get_mut(&mut entry.active).is_none());
@@ -687,60 +571,33 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                 return handle(item);
             }
             ControlFlow::Continue(())
-        }) {
-            eprintln!("opencode-kit: couldn't spawn opencode-write thread: {e}");
-        }
-    }
+        })
+    };
 
-    {
+    let req_tx = {
         let server = server.clone();
         let inbox_tx = inbox_tx.clone();
         let wake = wake.clone();
-        let send = move |m: Incoming| {
-            let ok = inbox_tx.send(m).is_ok();
-            wake();
-            ok
-        };
-        let sessions = |server: &Server| server.get(SESSION_INDEX_PATH).map(|v| model::parse_sessions(&v));
-        if let Err(e) = rune_core::task::serve("opencode-fetch", req_rx, move |r| {
+        let send = move |m: Incoming| { let ok = inbox_tx.send(m).is_ok(); wake(); ok };
+        rune_core::task::queue("opencode-fetch", move |r: Request| {
+                    let send_res = |res: Result<Incoming, WireError>| send(res.unwrap_or_else(Incoming::Failed));
                     let ok = match r {
-                        Request::Session(id) => match server.read_message_page(&format!("/api/session/{id}/message?limit=80&order=desc"), true, false) {
-                            Ok((page, _)) => send(Incoming::Messages { session: id, messages: page.messages }),
-                            Err(e) => send(Incoming::Failed(e)),
-                        },
-                        Request::Sessions => match sessions(&server) {
-                            Ok(list) => send(Incoming::Sessions(list)),
-                            Err(e) => send(Incoming::Failed(e)),
-                        },
-                        Request::Projects => match server.projects() {
-                            Ok(list) => send(Incoming::Projects(list)),
-                            Err(e) => send(Incoming::Failed(e)),
-                        },
-                        Request::DefaultDirectory => match server.get("/api/location").ok().as_ref().and_then(model::parse_location) {
-                            Some(location) => send(Incoming::DefaultDirectory(location.directory)),
-                            None => true,
-                        },
-                        Request::Flags { directory, req } => {
-                            let outcome = server.flags(directory.as_deref());
-                            send(Incoming::Flags { directory, req, outcome })
-                        }
-                        Request::Info(id) => match server.get(&format!("/api/session/{}", encode_component(&id))) {
-                            Ok(v) => send(Incoming::Info(model::parse_session(v.get("data").unwrap_or(&v)))),
-                            Err(e) => send(Incoming::Failed(e)),
-                        },
+                        Request::Session(id) => send_res(server.read_message_page(&format!("/api/session/{id}/message?limit=80&order=desc"), true, false).map(|(page, _)| Incoming::Messages { session: id, messages: page.messages })),
+                        Request::Sessions => send_res(server.get(SESSION_INDEX_PATH).map(|v| Incoming::Sessions(model::parse_sessions(&v)))),
+                        Request::Projects => send_res(server.projects().map(Incoming::Projects)),
+                        Request::DefaultDirectory => server.get("/api/location").ok().as_ref().and_then(model::parse_location).is_none_or(|loc| send(Incoming::DefaultDirectory(loc.directory))),
+                        Request::Flags { directory, req } => { let outcome = server.flags(directory.as_deref()); send(Incoming::Flags { directory, req, outcome }) }
+                        Request::Info(id) => send_res(server.get(&format!("/api/session/{}", encode_component(&id))).map(|v| Incoming::Info(model::parse_session(v.get("data").unwrap_or(&v))))),
                         // A 404 miss (deleted, another server's) says so quietly; transient failures stay silent.
                         Request::Lookup(id) => match server.get(&format!("/api/session/{}", encode_component(&id))) {
                             Ok(v) => send(Incoming::Info(model::parse_session(v.get("data").unwrap_or(&v)))),
                             Err(e) if e.status() == Some(404) => send(Incoming::LookupMissing(id)),
                             Err(_) => true,
                         },
-                        Request::Active => match server.get("/api/session/active") {
-                            Ok(v) => {
-                                let map = v.get("data").unwrap_or(&v);
-                                send(Incoming::Active(map.as_object().into_iter().flatten().map(|(k, _)| k.clone()).collect()))
-                            }
-                            Err(e) => send(Incoming::ActiveFailed(e)),
-                        },
+                        Request::Active => send(match server.get("/api/session/active") {
+                            Ok(v) => Incoming::Active(v.get("data").unwrap_or(&v).as_object().into_iter().flatten().map(|(k, _)| k.clone()).collect()),
+                            Err(e) => Incoming::ActiveFailed(e),
+                        }),
                         Request::Pending { session, directory, epoch } => {
                             let (permissions, forms) = if session == "global" {
                                 (Ok(Vec::new()), server.pending_global_forms(directory.as_deref()))
@@ -749,35 +606,20 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                             };
                             send(Incoming::Pending { session, directory, epoch, permissions, forms })
                         }
-                        Request::Worktrees { project, root } => match server.get(&format!("/api/worktree?projectID={}", encode_component(&project))) {
-                            Ok(v) => send(Incoming::Worktrees { project, directories: model::parse_worktrees(&v, &root), managed: model::parse_managed_worktrees(&v, &root) }),
-                            Err(e) => send(Incoming::Failed(e)),
-                        },
-                        Request::Branches { directory, search } => {
-                            let result = server.branches(&directory, &search);
-                            send(Incoming::Branches { directory, search, result })
-                        }
-                        Request::Inbox(id) => match server.read_media_refs(&format!("/api/session/{id}/inbox")) {
-                            Ok(v) => send(Incoming::Inbox { session: id, items: list(&v) }),
-                            Err(e) => send(Incoming::Failed(e)),
-                        },
+                        Request::Worktrees { project, root } => send_res(server.get(&format!("/api/worktree?projectID={}", encode_component(&project))).map(|v| Incoming::Worktrees { project, directories: model::parse_worktrees(&v, &root), managed: model::parse_managed_worktrees(&v, &root) })),
+                        Request::Branches { directory, search } => { let result = server.branches(&directory, &search); send(Incoming::Branches { directory, search, result }) }
+                        Request::Inbox(id) => send_res(server.read_media_refs(&format!("/api/session/{id}/inbox")).map(|v| Incoming::Inbox { session: id, items: list(&v) })),
                         // As Desktop's family sync, a failed read leaves the family as it was.
-                        Request::Children(id) => match server.children(&id) {
-                            Ok(sessions) => send(Incoming::Children { parent: id, sessions }),
-                            Err(_) => true,
-                        },
+                        Request::Children(id) => server.children(&id).map_or(true, |sessions| send(Incoming::Children { parent: id, sessions })),
                     };
                     if !ok {
                         return ControlFlow::Break(());
                     }
-                    // The channel blocks when idle. User-requested reads should drain without
-                    // a timer between them: opening a session queues several reads together.
+                    // The queue releases its pool worker once drained. User-requested reads drain
+                    // back-to-back without a timer: opening a session queues several reads together.
                     ControlFlow::Continue(())
-            })
-        {
-            eprintln!("opencode-kit: couldn't spawn opencode-fetch thread: {e}");
-        }
-    }
+        })
+    };
 
     (req_tx, write_tx)
 }

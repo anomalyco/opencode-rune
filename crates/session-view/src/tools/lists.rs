@@ -15,27 +15,30 @@ const LINKS: usize = 10;
 /// Whether session `session`'s clamped timeline column is strictly narrower than `threshold`.
 /// Compares inside `layout_with` so row/tool memos invalidate only on the single pixel where
 /// overflow flips instead of on every 1 px drag step below `content_w + sides`.
-pub fn column_below<S: TimelineHost>(s: &S, session: &str, threshold: f32) -> bool {
+fn column_layout<S: TimelineHost, R: Copy + PartialEq + 'static>(
+    s: &S,
+    session: &str,
+    map: impl Fn(f32) -> R + 'static,
+) -> (f32, Option<R>) {
     let max_w = crate::style::content_w().max(0.0);
     let sides = crate::style::sides();
-    let pred = move |r: [f32; 4]| (r[2] - sides).clamp(0.0, max_w) < threshold;
+    let pred = move |r: [f32; 4]| map((r[2] - sides).clamp(0.0, max_w));
     let hit = match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, pred),
         None => rune::memo::layout_with(&format!("scroll-{session}"), pred),
     };
+    (max_w, hit)
+}
+
+pub fn column_below<S: TimelineHost>(s: &S, session: &str, threshold: f32) -> bool {
+    let (max_w, hit) = column_layout(s, session, move |w| w < threshold);
     hit.unwrap_or(max_w < threshold)
 }
 
 /// Session `session`'s clamped timeline column capped at `cap` inside `layout_with`, so wide
 /// drags above `cap` produce zero memo invalidations.
 pub fn column_min<S: TimelineHost>(s: &S, session: &str, cap: f32) -> f32 {
-    let max_w = crate::style::content_w().max(0.0);
-    let sides = crate::style::sides();
-    let clamp_bits = move |r: [f32; 4]| (r[2] - sides).clamp(0.0, max_w).min(cap).to_bits();
-    let bits = match s.timeline_frame() {
-        Some(frame) => rune::memo::layout_with(frame, clamp_bits),
-        None => rune::memo::layout_with(&format!("scroll-{session}"), clamp_bits),
-    };
+    let (max_w, bits) = column_layout(s, session, move |w| w.min(cap).to_bits());
     bits.map_or_else(|| max_w.min(cap), f32::from_bits)
 }
 
@@ -229,21 +232,22 @@ fn link<S: TimelineHost>(p: &Pal, url: &str) -> El {
 /// A web search: "{Provider} Web Search" and its query; open, the links it found. It opens once
 /// it has finished.
 pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
-    let out = output(c);
+    let out_len = super::output_len(c);
     // Very large search reports use the same virtual result reader as a shell, with links
     // recognised on mounted lines only. Never scan or allocate their URLs in a shut row.
-    let large = out.len() > 8192;
-    let opens = !busy(c.status, cx.live) && (large || !super::plain::urls(out).is_empty());
+    let large = out_len > 8192;
+    let opens = !busy(c.status, cx.live) && (large || super::websearch_has_urls(c));
     let d = Display::of(s, cx, c, opens);
     // Named by what it did rather than the provider (`WebSearchTool`).
     let t = Trigger { title: opencode_i18n::t!("ui.tool.searchWeb").into(), subtitle: c.summary().query().map(str::to_owned), ..Default::default() };
     let press = if opens { Press::Toggle(super::key(c.id)) } else { Press::None };
     disclosure(s, trigger(s, p, cx, c, d, t, press, None), d, || {
+        let out = output(c);
         if large {
-            return body(super::console::capped(super::console::output_view::<S>(p,cx.session,c.id,out,true)),true,4.0);
+            return body(super::console::capped(super::console::output_view::<S>(p,cx.session,c.id,&out,true)),true,4.0);
         }
         let mut links: Vec<&str> = Vec::new();
-        for r in super::plain::urls(out) {
+        for r in super::plain::urls(&out) {
             if !links.contains(&&out[r.clone()]) {
                 links.push(&out[r]);
             }

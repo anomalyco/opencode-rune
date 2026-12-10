@@ -121,7 +121,7 @@ impl App {
         let alternate = mode == SubmitMode::Alternate;
         // Held, not dropped, while the session still opens (`submit.rs`).
         if self.hold_submit(mode) { return; }
-        if crate::dictation::submit_mode(self, mode) { return; }
+        if crate::dictation::submit_mode(self, mode, tx) { return; }
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             return self.submit_shell(alternate, tx);
         }
@@ -374,6 +374,9 @@ impl App {
             session_view::composer::land_in_place(self, &id, &local, &from, tx);
         } else {
             session_view::composer::land(self, &id, &local, &from, tx);
+        }
+        if starting && !session_view::TimelineHost::smooth_timeline(self) {
+            tx.settle();
         }
         self.composer.clear();
         crate::plugin_host::services::composer_state::on_composer_edit(self);

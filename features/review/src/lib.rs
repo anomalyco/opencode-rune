@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use opencode_code_view::data::review::{FetchedDiffs, FetchedVcs, PreparedReview, ReviewFileMeta, build_change_tree, collapsed_folders};
-use opencode_code_view::diff::state::{SharedFileDiffs, SharedSoleSides};
+use opencode_code_view::SharedFileDiffs;
 use opencode_code_view::prepared::{drop_off_ui, into_send_files};
 use opencode_code_view::{DiffDocState, ExpandMode};
 use opencode_kit::client::Server;
@@ -32,13 +32,15 @@ use serde_json::Value;
 
 pub use engine::{
     apply_reply, ensure_session, execute_job, note_branch_updated, note_event, open_for_session, poll,
-    prefetch_vcs, refresh, refresh_on_open, request_file_text, set_diff_mode, set_expand_mode, set_mode,
-    set_session_mode, show, sync_narrow_wrap,
+    prefetch_vcs, refresh, refresh_on_open, rehydrate_if_reclaimed, request_file_text,
+    request_missing_file_texts, set_diff_mode, set_expand_mode, set_mode, set_session_mode, show,
+    sync_narrow_wrap,
 };
 pub use focus::{Anchor, Located, focus_change, locate};
-pub use folders::{expand_folder, toggle_folder};
+pub use folders::expand_folder;
 pub use opencode_code_view::data::review as data;
 pub use opencode_code_view::data::review::ChangeMode;
+pub use reclaim::{ReviewSweepMode, SharedSlice};
 
 /// The review panel's one tab (Desktop's `review:changes`).
 pub const REVIEW_KEY: &str = "review:changes";
@@ -60,26 +62,12 @@ pub enum Load {
 
 impl Load {
     /// The changes landed: what's listed is what there is.
-    pub fn ready(&self) -> bool {
-        matches!(self, Load::Ready { .. } | Load::NoVcs { .. })
-    }
-
+    pub fn ready(&self) -> bool { matches!(self, Load::Ready { .. } | Load::NoVcs { .. }) }
     /// Why the last read failed, when it did.
-    pub fn failed(&self) -> Option<&str> {
-        match self {
-            Load::Failed { why, .. } => Some(why),
-            _ => None,
-        }
-    }
-
+    pub fn failed(&self) -> Option<&str> { match self { Load::Failed { why, .. } => Some(why), _ => None } }
     /// The last read failed for want of the server.
-    pub fn offline(&self) -> bool {
-        matches!(self, Load::Failed { offline: true, .. })
-    }
-
-    pub fn no_git(&self) -> bool {
-        matches!(self, Load::NoVcs { .. })
-    }
+    pub fn offline(&self) -> bool { matches!(self, Load::Failed { offline: true, .. }) }
+    pub fn no_git(&self) -> bool { matches!(self, Load::NoVcs { .. }) }
 
     /// The mode and revision whose changes landed.
     pub fn loaded_revision(&self) -> Option<(ChangeMode, u64)> {
@@ -102,22 +90,19 @@ impl Load {
     pub(crate) fn failed_with(&mut self, mode: ChangeMode, revision: u64, why: String, offline: bool) {
         *self = Load::Failed { mode, revision, why, offline };
     }
-
     /// Another mode: its changes load from scratch.
-    pub(crate) fn restart(&mut self) {
-        *self = Load::Loading { focus: None };
-    }
+    pub(crate) fn restart(&mut self) { *self = Load::Loading { focus: None }; }
 }
 
 pub struct SessionReview {
     pub mode: ChangeMode,
     pub diffs: DiffDocState,
-    pub meta: Vec<ReviewFileMeta>,
+    pub meta: SharedSlice<ReviewFileMeta>,
     pub root_count: usize,
     pub(crate) generation: u64,
     pub(crate) folders: HashMap<String, folders::Listing>,
     /// The changed files as the server listed them, newest change first.
-    pub listed: Vec<String>,
+    pub listed: SharedSlice<String>,
     pub tree: TreeModel<FileNode<ReviewFileMeta>>,
     /// The file the preview shows: the one picked, else the server's first.
     pub active_path: Option<String>,
@@ -139,8 +124,8 @@ pub struct SessionReview {
 impl Default for SessionReview {
     fn default() -> Self {
         Self {
-            mode: ChangeMode::Git, diffs: DiffDocState::default(), meta: Vec::new(),
-            root_count: 0, generation: 0, folders: HashMap::new(), listed: Vec::new(),
+            mode: ChangeMode::Git, diffs: DiffDocState::default(), meta: SharedSlice::default(),
+            root_count: 0, generation: 0, folders: HashMap::new(), listed: SharedSlice::default(),
             tree: TreeModel::new().key("review-tree"), active_path: None,
             highlighted_filter_path: None, load: Load::Loading { focus: None },
             pending_focus: None, branch_current: None, branch_default: None,
@@ -149,20 +134,20 @@ impl Default for SessionReview {
     }
 }
 
-impl SessionReview {
-    pub fn available_modes(&self) -> Vec<ChangeMode> {
-        let mut out = vec![ChangeMode::Git];
-        if let (Some(cur), Some(def)) = (&self.branch_current, &self.branch_default)
-            && !cur.is_empty()
-            && !def.is_empty()
-            && cur != def
-        {
-            out.push(ChangeMode::Branch);
-        }
-        out.push(ChangeMode::Turn);
-        out
+fn drop_review_parts_off_ui(
+    diffs: DiffDocState,
+    meta: SharedSlice<ReviewFileMeta>,
+    listed: SharedSlice<String>,
+    tree: TreeModel<FileNode<ReviewFileMeta>>,
+    folders: HashMap<String, folders::Listing>,
+    narrow: mobile::NarrowReview,
+) {
+    if !diffs.files().is_empty() || !meta.is_empty() {
+        drop_off_ui((diffs.into_send_drop(), meta, listed, tree, folders, narrow.into_send_drop()));
     }
+}
 
+impl SessionReview {
     pub fn totals(&self) -> (u32, u32) {
         self.meta.iter().fold((0, 0), |(a, d), m| (a + m.additions, d + m.deletions))
     }
@@ -193,23 +178,20 @@ impl SessionReview {
     }
 
     pub(crate) fn drop_heavy_off_ui(self) {
-        if !self.diffs.files().is_empty() || !self.meta.is_empty() {
-            drop_off_ui((self.diffs.into_send_drop(), self.meta, self.listed, self.tree, self.folders, self.narrow.into_prepared()));
-        }
+        drop_review_parts_off_ui(self.diffs, self.meta, self.listed, self.tree, self.folders, self.narrow);
     }
 
     /// Resets a session's diff state when switching to an uncached mode so the previous mode's
     /// rows do not linger while the new mode loads.
     pub(crate) fn clear_for_mode_switch(&mut self) {
-        let old_meta = std::mem::take(&mut self.meta);
-        let old_listed = std::mem::take(&mut self.listed);
-        let old_folders = std::mem::take(&mut self.folders);
-        let old_tree = std::mem::replace(&mut self.tree, TreeModel::new().key("review-tree"));
-        let old_diffs = std::mem::take(&mut self.diffs);
-        let old_narrow = std::mem::take(&mut self.narrow);
-        if !old_diffs.files().is_empty() || !old_meta.is_empty() {
-            drop_off_ui((old_diffs.into_send_drop(), old_meta, old_listed, old_tree, old_folders, old_narrow.into_prepared()));
-        }
+        drop_review_parts_off_ui(
+            std::mem::take(&mut self.diffs),
+            std::mem::take(&mut self.meta),
+            std::mem::take(&mut self.listed),
+            std::mem::replace(&mut self.tree, TreeModel::new().key("review-tree")),
+            std::mem::take(&mut self.folders),
+            std::mem::take(&mut self.narrow),
+        );
         self.root_count = 0;
         self.active_path = None;
         self.highlighted_filter_path = None;
@@ -238,8 +220,8 @@ impl SessionReview {
             let load_focus = self.load.landed(mode, revision, no_git);
             let focus = self.pending_focus.take().or(load_focus);
             let cache = (within_budget && !skip_unchanged_cache).then(|| CachedReview {
-                files: self.diffs.shared_files(), sole_sides: self.diffs.shared_sole_sides(),
-                meta: std::mem::take(&mut prepared.meta), listed: std::mem::take(&mut prepared.listed),
+                files: self.diffs.shared_files(),
+                meta: self.meta.clone(), listed: self.listed.clone(),
                 folders: std::mem::take(&mut prepared.folders),
                 count: prepared.count, bytes, no_git, branch_current, branch_default, seq: 0,
             });
@@ -250,12 +232,10 @@ impl SessionReview {
         self.branch_default = branch_default.clone();
         let reopen: Vec<String> = prepared.folders.iter().filter(|p| self.tree.is_expanded(p)).cloned().collect();
         self.generation += 1;
-        let mut next_diffs = prepared.diffs.into_state_reusing(existing_cache.map(|c| (&c.files, &c.sole_sides)));
-        next_diffs.carry_scroll_from(&self.diffs);
+        let mut next_diffs = prepared.diffs.into_state_reusing(existing_cache.map(|c| &c.files));
         next_diffs.carry_find_from(&self.diffs);
         next_diffs.set_mode(diff_mode);
         next_diffs.set_expand_mode(expand_mode);
-        next_diffs.keep_keys_rev(&self.diffs);
         let bytes = if lines_ok { diff_bytes(next_diffs.files()) } else { usize::MAX };
         let within_budget = lines_ok && bytes <= REVIEW_CACHE_MAX_BYTES;
         let folders_list = if within_budget { prepared.folders.clone() } else { Vec::new() };
@@ -264,8 +244,8 @@ impl SessionReview {
             prepared.folders.into_iter().map(|p| (p, folders::Listing::default())).collect(),
         );
         self.root_count = prepared.count;
-        let old_meta = std::mem::replace(&mut self.meta, prepared.meta);
-        let old_listed = std::mem::replace(&mut self.listed, prepared.listed);
+        let old_meta = std::mem::replace(&mut self.meta, SharedSlice::from(prepared.meta));
+        let old_listed = std::mem::replace(&mut self.listed, SharedSlice::from(prepared.listed));
         let old_tree = std::mem::replace(&mut self.tree, prepared.tree);
         let old_diffs = std::mem::replace(&mut self.diffs, next_diffs);
         let mut next_narrow = mobile::NarrowReview::from_prepared(prepared.narrow);
@@ -274,13 +254,11 @@ impl SessionReview {
         self.active_path = prepared.active_path;
         self.stamp += 1;
         let cache = within_budget.then(|| CachedReview {
-            files: self.diffs.shared_files(), sole_sides: self.diffs.shared_sole_sides(),
+            files: self.diffs.shared_files(),
             meta: self.meta.clone(), listed: self.listed.clone(), folders: folders_list,
             count: prepared.count, bytes, no_git, branch_current, branch_default, seq: 0,
         });
-        if !old_diffs.files().is_empty() || !old_meta.is_empty() {
-            drop_off_ui((old_diffs.into_send_drop(), old_meta, old_listed, old_tree, old_folders, old_narrow.into_prepared()));
-        }
+        drop_review_parts_off_ui(old_diffs, old_meta, old_listed, old_tree, old_folders, old_narrow);
         let load_focus = self.load.landed(mode, revision, no_git);
         let focus = self.pending_focus.take().or(load_focus);
         AppliedPrepared { changed: true, within_budget, reopen, cache, focus }
@@ -308,8 +286,8 @@ impl SessionReview {
             && self.root_count == prepared.count
             && self.active_path == prepared.active_path
             && !self.narrow.wraps_otherwise(view.2)
-            && self.meta == prepared.meta
-            && self.listed == prepared.listed
+            && self.meta.as_ref() == prepared.meta.as_slice()
+            && self.listed.as_ref() == prepared.listed.as_slice()
             && self.folders.len() == prepared.folders.len()
             && prepared.folders.iter().all(|p| {
                 matches!(self.folders.get(p), Some(folders::Listing::Unopened))
@@ -337,7 +315,7 @@ impl SessionReview {
             .or_else(|| cached.branch_default.clone());
         self.root_count = cached.count;
         self.folders = cached.folders.iter().map(|p| (p.clone(), folders::Listing::default())).collect();
-        self.land_shared(Rc::clone(&cached.files), Some(Rc::clone(&cached.sole_sides)), cached.meta.clone(), cached.listed.clone(), diff_mode, expand_mode, wrap);
+        self.land_shared(Rc::clone(&cached.files), cached.meta.clone(), cached.listed.clone(), diff_mode, expand_mode, wrap);
         let no_git = vcs.map_or(cached.no_git, |v| v.lacks_provider && cached.count == 0);
         // Revision 0 marks the hydrated state ready to paint immediately while keeping it older
         // than `ReviewPane.revision` (>= 1) so `ensure_session` still refreshes in the background.
@@ -346,13 +324,13 @@ impl SessionReview {
 
     /// Takes a new list of changes: the tree keeps the folders the user closed, the preview keeps
     /// its file while it still changed, else shows the server's first (Desktop's `activeFile`).
-    pub(crate) fn land(&mut self, mut files: Vec<FileDiff>, meta: Vec<ReviewFileMeta>, listed: Vec<String>, diff_mode: DiffMode, expand_mode: ExpandMode, wrap: bool) {
+    pub(crate) fn land(&mut self, mut files: Vec<FileDiff>, meta: impl Into<SharedSlice<ReviewFileMeta>>, listed: Vec<String>, diff_mode: DiffMode, expand_mode: ExpandMode, wrap: bool) {
         files.shrink_to_fit();
-        self.land_shared(Rc::new(files), None, meta, listed, diff_mode, expand_mode, wrap);
+        self.land_shared(Rc::new(files), meta.into(), SharedSlice::from(listed), diff_mode, expand_mode, wrap);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn land_shared(&mut self, files: SharedFileDiffs, sole_sides: Option<SharedSoleSides>, meta: Vec<ReviewFileMeta>, listed: Vec<String>, diff_mode: DiffMode, expand_mode: ExpandMode, wrap: bool) {
+    fn land_shared(&mut self, files: SharedFileDiffs, meta: SharedSlice<ReviewFileMeta>, listed: SharedSlice<String>, diff_mode: DiffMode, expand_mode: ExpandMode, wrap: bool) {
         let prev = self.active_path.take();
         let old_meta = std::mem::replace(&mut self.meta, meta);
         let next_tree = build_change_tree(&self.meta, &collapsed_folders(&self.tree));
@@ -360,13 +338,13 @@ impl SessionReview {
         self.add_folder_nodes();
         self.diffs.set_mode(diff_mode);
         let next_narrow = mobile::NarrowReview::from_paths(&self.narrow.open_paths(), &files);
-        self.diffs.set_shared_files(files, sole_sides);
+        self.diffs.set_shared_files(files);
         let old_narrow = std::mem::replace(&mut self.narrow, next_narrow);
         self.narrow.set_wrap(wrap);
         self.diffs.set_expand_mode(expand_mode);
         let old_listed = std::mem::replace(&mut self.listed, listed);
         if !old_meta.is_empty() || !old_listed.is_empty() || !old_narrow.open_diffs().is_empty() {
-            drop_off_ui((old_meta, old_listed, old_tree, old_narrow.into_prepared()));
+            drop_off_ui((old_meta, old_listed, old_tree, old_narrow.into_send_drop()));
         }
         let next = prev
             .filter(|p| self.tree.get(p).is_some_and(|n| !n.dir))
@@ -474,11 +452,14 @@ impl ReviewCacheKey {
     pub fn for_target(server_base: &str, directory: &str, session_id: &str, mode: ChangeMode) -> Self {
         match mode {
             ChangeMode::Turn => Self::Turn { server_base: server_base.to_owned(), session_id: session_id.to_owned() },
-            ChangeMode::Git | ChangeMode::Branch => Self::Vcs {
-                server_base: server_base.to_owned(),
-                directory: dir_key(directory),
-                mode,
-            },
+            ChangeMode::Git | ChangeMode::Branch => Self::Vcs { server_base: server_base.to_owned(), directory: dir_key(directory), mode },
+        }
+    }
+
+    fn is_prunable(&self, keep_sessions: &HashSet<&str>, keep_dirs: &HashSet<String>) -> bool {
+        match self {
+            Self::Turn { session_id, .. } => !keep_sessions.contains(session_id.as_str()),
+            Self::Vcs { directory, .. } => !keep_dirs.contains(directory),
         }
     }
 }
@@ -496,9 +477,8 @@ pub(crate) struct AppliedPrepared {
 #[derive(Clone)]
 pub struct CachedReview {
     pub files: SharedFileDiffs,
-    pub sole_sides: SharedSoleSides,
-    pub meta: Vec<ReviewFileMeta>,
-    pub listed: Vec<String>,
+    pub meta: SharedSlice<ReviewFileMeta>,
+    pub listed: SharedSlice<String>,
     pub folders: Vec<String>,
     pub count: usize,
     pub bytes: usize,
@@ -531,15 +511,7 @@ fn meta_lines(meta: &[ReviewFileMeta]) -> usize {
     meta.iter().fold(0usize, |acc, m| acc.saturating_add(m.additions as usize).saturating_add(m.deletions as usize))
 }
 
-pub(crate) fn diff_bytes(files: &[FileDiff]) -> usize {
-    files.iter().fold(0usize, |acc, f| {
-        let h = f.hunks.iter().fold(0usize, |a, hk| {
-            let base = a.saturating_add(std::mem::size_of_val(hk)).saturating_add(hk.section.len());
-            hk.lines.iter().fold(base, |b, l| b.saturating_add(std::mem::size_of_val(l)).saturating_add(l.text.len()))
-        });
-        acc.saturating_add(std::mem::size_of_val(f)).saturating_add(h).saturating_add(f.old_path.as_ref().map_or(0, String::len)).saturating_add(f.new_path.as_ref().map_or(0, String::len)).saturating_add(f.source_bytes())
-    })
-}
+pub(crate) fn diff_bytes(files: &[FileDiff]) -> usize { opencode_code_view::diff::state::files_bytes(files) }
 
 pub struct ReviewPane {
     pub sessions: HashMap<String, SessionReview>,
@@ -571,24 +543,12 @@ pub struct ReviewPane {
 impl Default for ReviewPane {
     fn default() -> Self {
         Self {
-            sessions: HashMap::new(),
-            empty_diffs: DiffDocState::default(),
-            // Desktop's `review.diffStyle` starts split.
-            diff_mode: DiffMode::Split,
-            expand_mode: ExpandMode::Collapse,
-            refresh: Refresh::Idle,
-            revision: 1,
-            // Opening the panel asks at once, while `filesystem.changed` waits out
-            // `FILESYSTEM_DEBOUNCE` in `Refresh` (`packages/gui-plugins/src/review/model.ts:403`).
-            diff_fetch: Latest::default(),
-            vcs_fetch: Latest::default(),
-            file_fetch: Latest::default(),
-            file_fetch_session: None,
-            asked: None,
-            waiting: HashSet::new(),
-            vcs_asked: None,
-            vcs_cache: HashMap::new(),
-            cache: HashMap::new(), cache_seq: 0, session_seq: 0,
+            sessions: HashMap::new(), empty_diffs: DiffDocState::default(),
+            // Desktop's `review.diffStyle` starts split; `FILESYSTEM_DEBOUNCE` runs in `Refresh`.
+            diff_mode: DiffMode::Split, expand_mode: ExpandMode::Collapse, refresh: Refresh::Idle, revision: 1,
+            diff_fetch: Latest::default(), vcs_fetch: Latest::default(), file_fetch: Latest::default(),
+            file_fetch_session: None, asked: None, waiting: HashSet::new(), vcs_asked: None,
+            vcs_cache: HashMap::new(), cache: HashMap::new(), cache_seq: 0, session_seq: 0,
             wake_due: std::cell::Cell::new(None),
         }
     }
@@ -607,15 +567,9 @@ impl ReviewPane {
     /// Session `sid`'s changes were wanted before the server listed it: what was said about it
     /// then (its source) was a default, and the engine reads its saved one once it's listed
     /// ([`ensure_session`]).
-    pub fn wait_for_listing(&mut self, sid: &str) {
-        self.waiting.insert(sid.to_owned());
-    }
-
-    /// Whether session `sid` waits for the server to list it (Desktop's `waiting`): nothing is
-    /// known about it yet, its saved source included.
-    pub fn waits(&self, sid: &str) -> bool {
-        self.waiting.contains(sid)
-    }
+    pub fn wait_for_listing(&mut self, sid: &str) { self.waiting.insert(sid.to_owned()); }
+    /// Whether session `sid` waits for the server to list it (Desktop's `waiting`).
+    pub fn waits(&self, sid: &str) -> bool { self.waiting.contains(sid) }
 
     pub fn set_waker(&mut self, waker: Waker) {
         self.diff_fetch.set_waker(waker.clone());
@@ -625,6 +579,13 @@ impl ReviewPane {
 
     pub(crate) fn touch_cache(&mut self, key: &ReviewCacheKey) {
         if let Some(entry) = self.cache.get_mut(key) { self.cache_seq += 1; entry.seq = self.cache_seq; }
+    }
+
+    /// Removes session `id` and drops its heavy diff buffers off the UI thread.
+    pub fn remove_session(&mut self, id: &str) {
+        self.waiting.remove(id);
+        if self.asked.as_ref().is_some_and(|(sid, ..)| sid == id) { self.asked = None; }
+        if let Some(evicted) = self.sessions.remove(id) { evicted.drop_heavy_off_ui(); }
     }
 
     pub(crate) fn evict_inactive_sessions(&mut self, keep: &str, active: Option<&str>) {
@@ -659,10 +620,8 @@ impl ReviewPane {
 
     /// Whether `prune_cache` would remove any cached diff, VCS record, orphaned `waiting` key, or cold `full_texts`.
     pub fn has_prunable_cache(&self, keep_sessions: &HashSet<&str>, keep_dirs: &HashSet<String>) -> bool {
-        self.cache.keys().any(|k| match k {
-            ReviewCacheKey::Turn { session_id, .. } => !keep_sessions.contains(session_id.as_str()),
-            ReviewCacheKey::Vcs { directory, .. } => !keep_dirs.contains(directory),
-        }) || self.vcs_cache.keys().any(|(_, dir)| !keep_dirs.contains(dir))
+        self.cache.keys().any(|k| k.is_prunable(keep_sessions, keep_dirs))
+            || self.vcs_cache.keys().any(|(_, dir)| !keep_dirs.contains(dir))
             || self.waiting.iter().any(|sid| !self.sessions.contains_key(sid))
             || self.sessions.iter().any(|(sid, sr)| !keep_sessions.contains(sid.as_str()) && sr.has_full_texts())
     }
@@ -670,10 +629,7 @@ impl ReviewPane {
     /// Drops cached diffs, VCS records, and cold full texts for sessions/directories outside the
     /// active/warm set (`App::rest`), keeping memory bounded when windows rest.
     pub fn prune_cache(&mut self, keep_sessions: &HashSet<&str>, keep_dirs: &HashSet<String>) {
-        let drop_keys: Vec<ReviewCacheKey> = self.cache.keys().filter(|k| match k {
-            ReviewCacheKey::Turn { session_id, .. } => !keep_sessions.contains(session_id.as_str()),
-            ReviewCacheKey::Vcs { directory, .. } => !keep_dirs.contains(directory),
-        }).cloned().collect();
+        let drop_keys: Vec<ReviewCacheKey> = self.cache.keys().filter(|k| k.is_prunable(keep_sessions, keep_dirs)).cloned().collect();
         let evicted: Vec<_> = drop_keys.into_iter().filter_map(|k| self.cache.remove(&k).map(CachedReview::into_send)).collect();
         if !evicted.is_empty() { drop_off_ui(evicted); }
         self.vcs_cache.retain(|(_, dir), _| keep_dirs.contains(dir));
@@ -691,101 +647,39 @@ impl ReviewPane {
 #[derive(Clone, Debug)]
 pub enum ReviewJob {
     /// Lists an untracked folder's entries from `/api/vcs/diff?...&untracked=folders`.
-    /// Execute with [`execute_job`] against the live [`Server`] and deliver with [`apply_reply`].
-    ReadFolder {
-        session_id: String,
-        path: String,
-        mode: ChangeMode,
-        generation: u64,
-        url: String,
-    },
+    ReadFolder { session_id: String, path: String, mode: ChangeMode, generation: u64, url: String },
 }
 
 /// Result of a [`ReviewJob`], applied back on the UI thread via [`apply_reply`].
 #[derive(Debug)]
 pub enum ReviewReply {
-    FolderLoaded {
-        session_id: String,
-        path: String,
-        mode: ChangeMode,
-        generation: u64,
-        result: Result<Value, String>,
-    },
+    FolderLoaded { session_id: String, path: String, mode: ChangeMode, generation: u64, result: Result<Value, String> },
 }
 
 /// Object-safe host boundary for the Review changes engine, untracked folder loader,
 /// and narrow Changes view.
 pub trait ReviewHost: opencode_kernel::AppEnv {
-    /// Review pane state (tracked read).
     fn review(&self) -> &ReviewPane;
-    /// Review pane state (tracked write — callers only invoke when mutating).
     fn review_mut(&mut self) -> &mut ReviewPane;
 
-    /// Working directory of session `sid`, if loaded.
     fn session_directory(&self, sid: &str) -> Option<&str>;
-    /// Active worktree or project root directory for session `sid` used to resolve untracked
-    /// folder paths. Defaults to [`Self::session_directory`].
-    fn session_project_root(&self, sid: &str) -> Option<String> {
-        self.session_directory(sid).map(str::to_owned)
-    }
-
-    /// Live OpenCode server handle when connected, or `None` in fixture mode.
+    fn session_project_root(&self, sid: &str) -> Option<String> { self.session_directory(sid).map(str::to_owned) }
     fn live_server(&self) -> Option<&Server>;
-    /// Fixture JSON root used when [`Self::live_server`] is `None`.
     fn fixture_root(&self) -> Option<&Value> { None }
-    /// The source session `sid` last chose, where the host keeps one (Desktop's stored review
-    /// state). Asked when a session the engine waited for is listed: it's kept under the
-    /// session's folder, which nothing knew before.
+    /// The source session `sid` last chose, where the host keeps one (Desktop's stored review state).
     fn saved_mode(&self, _sid: &str) -> Option<ChangeMode> { None }
-    /// Whether the changes surface is currently visible (side panel open or narrow Changes view).
     fn review_shown(&self) -> bool;
-    /// Whether a due refresh on [`poll`] should fetch changes (defaults to [`Self::review_shown`];
-    /// desktop also refreshes while a Storybook stage is active).
     fn should_refresh_on_poll(&self) -> bool { self.review_shown() }
-    /// Whether narrow-window diffs wrap long lines (`Settings › Wrap lines`).
     fn wrap_lines(&self) -> bool { true }
-    /// Human-readable label of the active server for error descriptions.
     fn server_label(&self) -> String { String::new() }
-    /// Formats a failed review diff read into a user-facing description.
     fn format_wire_error(&self, what: &str, error: &WireError) -> String {
         let server = self.server_label();
-        if server.is_empty() {
-            format!("{what}: {}", error.kind)
-        } else {
-            format!("{what} ({server}): {}", error.kind)
-        }
+        if server.is_empty() { format!("{what}: {}", error.kind) } else { format!("{what} ({server}): {}", error.kind) }
     }
-
-    /// Opens the review side tab for session `sid`. When `focus_panel` is `true` ([`show`]),
-    /// focus moves into the side panel; when `false` ([`open_for_session`]), existing composer
-    /// and side focus is preserved.
-    fn show_review_tab(&mut self, sid: &str, focus_panel: bool, tx: &mut Tx) {
-        let _ = (sid, focus_panel, tx);
-    }
-
-    /// Opens workspace file `path` from the narrow Changes view's "Open file" button.
-    fn open_file_in_files_panel(&mut self, sid: &str, path: &str, tx: &mut Tx) {
-        let _ = (sid, path, tx);
-    }
-
-    /// Schedules an off-thread [`ReviewJob`] against the live server; execute with [`execute_job`]
-    /// and deliver the result on the UI thread with [`apply_reply`].
-    fn spawn_job(&mut self, job: ReviewJob) {
-        let _ = job;
-    }
-
-    /// Optional instrumentation hook called when a live diff read is dispatched.
-    fn trace_review_asked(&self, sid: &str, revision: u64) {
-        let _ = (sid, revision);
-    }
-
-    /// Optional instrumentation hook called when a live diff read lands on the UI thread.
-    fn trace_review_landed(&self, sid: &str, revision: u64, swap: Instant, files: usize) {
-        let _ = (sid, revision, swap, files);
-    }
-
-    /// Notification hook called after review state changes for `sid`.
-    fn on_review_changed(&mut self, sid: &str) {
-        let _ = sid;
-    }
+    fn show_review_tab(&mut self, _sid: &str, _focus_panel: bool, _tx: &mut Tx) {}
+    fn open_file_in_files_panel(&mut self, _sid: &str, _path: &str, _tx: &mut Tx) {}
+    fn spawn_job(&mut self, _job: ReviewJob) {}
+    fn trace_review_asked(&self, _sid: &str, _revision: u64) {}
+    fn trace_review_landed(&self, _sid: &str, _revision: u64, _swap: Instant, _files: usize) {}
+    fn on_review_changed(&mut self, _sid: &str) {}
 }

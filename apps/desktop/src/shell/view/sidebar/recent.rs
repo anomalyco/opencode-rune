@@ -39,10 +39,12 @@ thread_local! {
     static CONSOLIDATED_CACHE: std::cell::RefCell<Option<ConsolidatedCached>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Touches every `Tracked` dependency up front so cache hits keep enclosing regions subscribed.
+/// Touches non-cost `Tracked` dependencies up front so cache hits keep enclosing regions subscribed
+/// while ignoring pure `SessionInfo.cost` updates (structural session changes enter via
+/// `sessions_structural_version` in `sidebar::region_inputs`).
 fn stamp_key(s: &App) -> StampKey {
-    let _ = (&*s.sessions, &*s.recent_page, &s.project_state.recent);
-    ((rune::Tracked::id(&s.sessions), rune::Tracked::version(&s.sessions)), (rune::Tracked::id(&s.recent_page), rune::Tracked::version(&s.recent_page)),
+    let _ = (&*s.recent_page, &s.project_state.recent);
+    (crate::session_cost::sessions_structural_version(s), (rune::Tracked::id(&s.recent_page), rune::Tracked::version(&s.recent_page)),
         (s.project_state.state_id(), s.project_state.state_version()), preferences::current_generation(), s.now_minute_ms())
 }
 
@@ -62,7 +64,7 @@ fn partition(s: &App) -> (Vec<&SessionInfo>, Vec<&SessionInfo>, bool) {
         return (Vec::new(), Vec::new(), false);
     }
     let stamp = stamp_key(s);
-    let sessions: &[SessionInfo] = &s.sessions;
+    let sessions: &[SessionInfo] = rune::Tracked::untracked(&s.sessions);
     PARTITION_CACHE.with_borrow_mut(|slot| {
         if !slot.as_ref().is_some_and(|c| c.key == stamp && c.server == here.as_str()) {
             let shown = |i: &SessionInfo| !preferences::hidden(here, &i.id);
@@ -70,12 +72,12 @@ fn partition(s: &App) -> (Vec<&SessionInfo>, Vec<&SessionInfo>, bool) {
                 .filter_map(|k| super::state::split(k))
                 .filter(|(server, _)| *server == here.as_str())
                 .filter_map(|(_, id)| if sessions.len() >= crate::session_catalog::THRESHOLD {
-                    s.kernel.slots.untracked(&crate::session_catalog::CATALOG).lookup(&s.sessions, id).map(|(i, _)| i)
+                    s.kernel.slots.untracked(&crate::session_catalog::CATALOG).lookup_index_untracked(&s.sessions, id, crate::session_cost::sessions_catalog_epochs(s))
                 } else { sessions.iter().position(|x| x.id == id) })
-                .filter(|&i| sessions[i].archived.is_none() && shown(&sessions[i]))
+                .filter(|&i| !sessions[i].is_archived() && shown(&sessions[i]))
                 .collect();
             let mut visible: Vec<usize> = sessions.iter().enumerate()
-                .filter(|(_, i)| i.parent.is_none() && i.archived.is_none() && !crate::view::is_automation(&i.title)
+                .filter(|(_, i)| i.parent.is_none() && !i.is_archived() && !crate::view::is_automation(&i.title)
                     && !pinned.iter().any(|&p| sessions[p].id == i.id) && shown(i))
                 .map(|(idx, _)| idx)
                 .collect();
@@ -168,6 +170,15 @@ pub(crate) fn recent(s: &App, p: &Pal) -> El {
 /// so only hovering the heading button brightens the label (`recent-sessions.tsx:1201`, `opencode#66265`).
 pub(crate) static HOVERED_HEADER: opencode_kernel::Slot<Option<String>> = opencode_kernel::Slot::new();
 
+/// Explicit hover-header transition: returns `Some(next)` only when `HOVERED_HEADER` changes.
+fn next_hovered_header(cur: Option<&str>, key: &str, inside: bool) -> Option<Option<String>> {
+    match (inside, cur == Some(key)) {
+        (true, false) => Some(Some(key.to_owned())),
+        (false, true) => Some(None),
+        _ => None,
+    }
+}
+
 /// Visible UIDs for Consolidated List in exact top-to-bottom order
 /// (Drafts -> PinnedArea -> Recent groups), shared between `recent_consolidated()` and `App::nav_order()`.
 fn consolidated_uids_from(s: &App, drafts: &[&crate::tabs::Tab], groups: &[ViewGroup<&SessionInfo>]) -> Vec<String> {
@@ -236,11 +247,11 @@ fn consolidated_groups(s: &App) -> (Vec<ViewGroup<&SessionInfo>>, bool) {
         let _ = s.kernel.slots.get(&crate::tabs::pins::PINS);
         (s.kernel.slots.cell_id(&crate::tabs::pins::PINS), s.kernel.slots.version(&crate::tabs::pins::PINS))
     });
-    let sessions: &[SessionInfo] = &s.sessions;
+    let sessions: &[SessionInfo] = rune::Tracked::untracked(&s.sessions);
     let (visible, more) = CONSOLIDATED_CACHE.with_borrow_mut(|slot| {
         if !slot.as_ref().is_some_and(|c| c.key == stamp && c.pins == pins && c.server == here.as_str()) {
             let mut all: Vec<usize> = sessions.iter().enumerate()
-                .filter(|(_, i)| i.parent.is_none() && i.archived.is_none() && !crate::view::is_automation(&i.title)
+                .filter(|(_, i)| i.parent.is_none() && !i.is_archived() && !crate::view::is_automation(&i.title)
                     && !preferences::hidden(here, &i.id) && !crate::tabs::pins::holds_session(s, here, &i.id))
                 .map(|(idx, _)| idx)
                 .collect();
@@ -409,12 +420,12 @@ fn group_header(s: &App, p: &Pal, group_key: &str, g: &GroupHeader) -> El {
             .on_hover_change({
                 let key = button_key.clone();
                 move |s: &mut App, inside: bool, tx: &mut Tx| {
-                    tx.instant();
-                    let slot = s.kernel.slots.get_mut(&HOVERED_HEADER);
-                    if inside {
-                        *slot = Some(key.clone());
-                    } else if slot.as_deref() == Some(key.as_str()) {
-                        *slot = None;
+                    let next = next_hovered_header(s.kernel.slots.untracked(&HOVERED_HEADER).as_deref(), &key, inside);
+                    if let Some(next) = next {
+                        *s.kernel.slots.get_mut(&HOVERED_HEADER) = next;
+                        tx.instant();
+                    } else {
+                        tx.live_only();
                     }
                 }
             })
@@ -524,7 +535,7 @@ fn session_row(
     consolidated: bool,
     hide_avatars: bool,
 ) -> El {
-    let Some(info) = s.session(id) else {
+    let Some(info) = s.session_untracked(id) else {
         return el().key(format!("t-{id}")).w_full().h(ROW_H);
     };
     let target = Target::on(here, id, Spot::Row);
@@ -533,26 +544,59 @@ fn session_row(
     let subtitle = (consolidated && !muted)
         .then(|| recent_view::meta_label(view, recent_status(s, here, id), info.created, s.recent_page.time(info), s.now_minute_ms()))
         .flatten();
-    let row_data = super::rows::RecentTabRow {
-        info,
-        pos,
-        size,
-        shortcut,
-        active: is_selected_session(s, id),
-        marked: s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target),
-        muted,
-        raw_mark: status(s, id, false),
-        mark: status(s, id, muted),
-        subtitle,
-        editor: crate::session_menu_view::field(s, p, &target, UI_MED),
-        hide_avatar: hide_avatars,
-        show_hints: crate::tab_hints::shown(s),
-        selection_key: format!("recent:{}", key(here.as_str(), id)),
+    let active = is_selected_session(s, id);
+    let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
+    let raw_mark = status(s, id, false);
+    let mark = status(s, id, muted);
+    let editor = crate::session_menu_view::field(s, p, &target, UI_MED);
+    let show_hints = crate::tab_hints::shown(s);
+    let selection_key = format!("recent:{}", key(here.as_str(), id));
+    let build = |editor: Option<El>, subtitle: Option<String>, selection_key: String| {
+        let row_data = super::rows::RecentTabRow {
+            info,
+            pos,
+            size,
+            shortcut,
+            active,
+            marked,
+            muted,
+            raw_mark,
+            mark,
+            subtitle,
+            editor,
+            hide_avatar: hide_avatars,
+            show_hints,
+            selection_key,
+        };
+        let (server, menu_id) = (here.clone(), id.to_owned());
+        super::rows::recent_tab_row(s, p, row_data, move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+            open_menu(s, &server, &menu_id, None, consolidated, press, tx)
+        })
     };
-    let (server, menu_id) = (here.clone(), id.to_owned());
-    super::rows::recent_tab_row(s, p, row_data, move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-        open_menu(s, &server, &menu_id, None, consolidated, press, tx)
-    })
+    if editor.is_some() {
+        return build(editor, subtitle, selection_key);
+    }
+    let _ = &*s.appearance_state.icons;
+    let multi_selected = super::selection::is_selected(s, &selection_key);
+    let project_key = s.project_for_session(info).map(|pr| {
+        (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str())
+    });
+    let row_ver = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (
+            (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+            opencode_i18n::locale().id(),
+            session_view::scroller::device_scale().to_bits(),
+            (crate::icons::finish(s), rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons)),
+            (here.as_str(), id, &*info.title, project_key, subtitle.as_deref()),
+            (pos, size, shortcut, active, marked, multi_selected),
+            (muted, raw_mark, mark, hide_avatars, show_hints, consolidated),
+        )
+            .hash(&mut h);
+        h.finish()
+    };
+    rune::memo(format!("t-{id}"), row_ver, || build(None, subtitle, selection_key))
 }
 
 /// Reorderable pinned rows in `Organize::Recent` (`TabStrip` handles drag reorder).

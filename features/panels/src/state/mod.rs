@@ -12,6 +12,7 @@ pub use width_hold::{MouseClose, StripScroll, StripWidthHold, WidthHoldEvent, re
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::closing;
@@ -27,7 +28,7 @@ pub use actions::{
     press_side_toggle, promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab,
     sync_empty_side, toggle_bottom_region, toggle_side_region,
 };
-pub use resolve::resolve_side_region;
+pub use resolve::{peek_resolved_side_region, resolve_side_region};
 
 /// `PANE_HEIGHT_MIN` (`side-region.tsx`): each pane of a split side region keeps this much.
 pub const SPLIT_MIN_H: f32 = 120.0;
@@ -335,7 +336,24 @@ impl BackgroundOpen {
 
 pub(crate) type ResolvedCache = (u64, rune::Reads, Option<Rc<ResolvedRegion>>);
 
+static NEXT_WINDOW_ID: AtomicU32 = AtomicU32::new(1);
+
+fn alloc_window_id() -> u32 {
+    loop {
+        let cur = NEXT_WINDOW_ID.load(Ordering::Relaxed);
+        let next = cur.wrapping_add(1).max(1);
+        if NEXT_WINDOW_ID
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur.max(1);
+        }
+    }
+}
+
 pub struct SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    pub(crate) window_id: u32,
     /// The chat/side divider's gesture, over the chat panel's width.
     pub chat_resize: Resize,
     /// The split divider's gesture, over the lower pane's height.
@@ -405,6 +423,12 @@ pub struct SideState {
 }
 
 impl SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    #[inline]
+    pub fn window_id(&self) -> u32 {
+        self.window_id
+    }
+
     /// Whether the last resolved strip for `sid` contains a visible (including pinned) tab in `pane`.
     pub fn cached_pane_has_tab(&self, sid: &str, pane: SessionPane) -> bool {
         self.resolved.borrow().as_ref().and_then(|(_, _, r)| r.as_ref()).is_some_and(|r| {
@@ -416,6 +440,7 @@ impl SideState {
 impl Default for SideState {
     fn default() -> Self {
         Self {
+            window_id: alloc_window_id(),
             chat_resize: Default::default(), split_resize: Default::default(),
             bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(), live_size: Default::default(),
             empty_span: EmptySpan::Outside,
@@ -474,28 +499,40 @@ impl ResolvedRegion {
     }
 
     pub fn pane_active(&self, pane: SessionPane, stored: &SessionTabs) -> Option<String> {
-        let members: Vec<&ResolvedEntry> = self.strip.iter().filter(|e| e.pane == pane).collect();
+        let members = || self.strip.iter().filter(|e| e.pane == pane);
         if let Some(act) = self.active.as_deref()
-            && members.iter().any(|e| e.key == act)
+            && members().any(|e| e.key == act)
         {
             return Some(act.to_owned());
         }
         if let Some(shown) = stored.selected.get(&pane)
-            && members.iter().any(|e| e.key == *shown)
+            && members().any(|e| e.key == *shown)
         {
             return Some(shown.clone());
         }
         if pane != SessionPane::Side {
-            return members.first().map(|e| e.key.clone());
+            return members().next().map(|e| e.key.clone());
         }
-        let eligible: Vec<&&ResolvedEntry> = members.iter().filter(|e| e.tab.fallback).collect();
-        eligible
-            .iter()
-            .find(|e| !e.tab.pinned && !e.tab.first)
-            .or_else(|| eligible.iter().find(|e| !e.tab.pinned && e.tab.first))
-            .or_else(|| eligible.iter().find(|e| e.tab.pinned))
-            .map(|e| e.key.clone())
-            .or_else(|| members.first().map(|e| e.key.clone()))
+        let mut first_member = None;
+        let mut unpinned_first = None;
+        let mut pinned = None;
+        for e in members() {
+            if first_member.is_none() {
+                first_member = Some(e);
+            }
+            if !e.tab.fallback {
+                continue;
+            }
+            if !e.tab.pinned && !e.tab.first {
+                return Some(e.key.clone());
+            }
+            if !e.tab.pinned && unpinned_first.is_none() {
+                unpinned_first = Some(e);
+            } else if e.tab.pinned && pinned.is_none() {
+                pinned = Some(e);
+            }
+        }
+        unpinned_first.or(pinned).or(first_member).map(|e| e.key.clone())
     }
 
     pub fn entry(&self, key: &str) -> Option<&ResolvedEntry> {
@@ -506,7 +543,8 @@ impl ResolvedRegion {
 /// The panel providers: each running plugin that adds panels, sorted by `(order, plugin)`.
 pub fn all_panels(host: &dyn PanelsHost) -> Vec<PanelRegistration> {
     let mut out = host.panel_providers();
-    out.sort_by_key(|p| (p.order, p.plugin));
+    // One registration per plugin id, so `(order, plugin)` keys are unique.
+    out.sort_unstable_by_key(|p| (p.order, p.plugin));
     out
 }
 
@@ -560,7 +598,8 @@ pub fn bottom_stored_open(host: &dyn PanelsHost) -> bool {
 /// open with no tab in it, which draws nothing: its first tab opens it.
 pub fn panes_shown(host: &dyn PanelsHost) -> (bool, bool) {
     let bottom = bottom_open(host)
-        && resolve_side_region(host).is_some_and(|r| !r.pane_entries(SessionPane::Bottom).is_empty());
+        && resolve_side_region(host)
+            .is_some_and(|r| r.strip.iter().any(|e| e.pane == SessionPane::Bottom && !e.tab.hidden));
     (side_open(host), bottom)
 }
 
@@ -581,17 +620,15 @@ pub fn shown_new_tab<'a>(
     pane_active: Option<&str>,
 ) -> Option<&'a NewTabEntry> {
     let side = host.side();
-    let live: Vec<&NewTabEntry> = side
-        .adding
-        .iter()
-        .filter(|n| n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active)
-        .collect();
+    let is_live = |n: &NewTabEntry| {
+        n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active
+    };
     if let Some(chosen) = side.chosen_new_tab.get(&pane)
-        && let Some(found) = live.iter().copied().find(|n| n.id == *chosen)
+        && let Some(found) = side.adding.iter().find(|n| is_live(n) && n.id == *chosen)
     {
         return Some(found);
     }
-    live.last().copied()
+    side.adding.iter().rev().find(|n| is_live(n))
 }
 
 pub fn live_new_tabs<'a>(

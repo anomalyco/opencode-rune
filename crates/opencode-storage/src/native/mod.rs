@@ -25,7 +25,7 @@ pub use boot::{BootReport, Opening};
 pub use import::{ImportConfig, ImportGroup};
 pub use schema::SCHEMA_VERSION;
 
-use crate::{BootPacket, Cmd, FlushReason, FlushReport, Loaded, Storage};
+use crate::{Cmd, FlushReason, FlushReport, Loaded, Storage};
 
 /// Where the database is and what the open needs. Only this type names paths.
 pub struct StorageConfig {
@@ -120,10 +120,6 @@ impl Storage {
         (storage, report)
     }
 
-    /// [`Storage::open`] with the boot packet stage A read.
-    pub fn open_with_boot(config: StorageConfig) -> (Storage, BootReport, BootPacket) {
-        boot::open(config)
-    }
 
     /// The open on its own thread, started at once: call it first thing in `main`, take
     /// [`Opening::boot`] where the first frame is built and [`Opening::storage`] after it.
@@ -189,8 +185,34 @@ impl Backend {
         self.backing.load(Ordering::Acquire)
     }
 
+    pub(crate) fn evictable_docs(&self) -> bool {
+        self.evictable()
+    }
+
+    pub(crate) fn evictable_state(&self) -> bool {
+        self.evictable()
+    }
+
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
         self.evictable()
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.evictable()
+    }
+
+    /// Reads one cold state row synchronously through the storage thread (never call on the UI
+    /// thread). Returns [`crate::ColdRead::Unavailable`] when offline or on a 2 s timeout.
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> crate::ColdRead {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::GetState {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            done: Box::new(move |value| {
+                tx.send(value).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::ColdRead::Unavailable)
     }
 
     /// Asynchronously asks a running storage thread to release SQLite idle page-cache memory
@@ -343,6 +365,7 @@ fn answer_offline(cmd: Cmd) {
         Cmd::PluginRecord { done: Some(done), .. } => done(Ok(())),
         Cmd::Outbox { op, done } => crate::outbox::offline(op, done),
         Cmd::LoadState { done: Some(done), .. } | Cmd::LoadDocs { done: Some(done), .. } | Cmd::LoadOutbox { done: Some(done) } => done(),
+        Cmd::GetState { done, .. } => done(crate::ColdRead::Unavailable),
         Cmd::GetBlob { done, .. } => done(None),
         Cmd::GetPreview { done, .. } => done(None),
         Cmd::GetCache { done, .. } => done(None),

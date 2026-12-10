@@ -15,10 +15,18 @@ use opencode_ui::palette::{Pal, kit};
 use super::inventory::{self, Kind};
 use crate::host::SettingsHost;
 
-/// The trigger; nothing with one server.
+fn active_servers(s: &dyn SettingsHost) -> Vec<inventory::Server> {
+    let disabled = s.local_server_disabled();
+    inventory::list(s)
+        .into_iter()
+        .filter(|x| !(disabled && x.key.is_sidecar()))
+        .collect()
+}
+
+/// The trigger; nothing with one active server.
 #[allow(deprecated)]
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> Option<El> {
-    if inventory::list(s).len() < 2 {
+    if active_servers(s).len() < 2 {
         return None;
     }
     let selected = inventory::selected(s);
@@ -60,12 +68,13 @@ fn popup_indicator(ind: Indicator) -> PopupIndicator {
 }
 
 fn build_switcher_menu(s: &dyn SettingsHost) -> Menu {
-    let servers = inventory::list(s);
+    let servers = active_servers(s);
     let current = inventory::selected(s).key;
     let this_computer = t!("server.thisComputer");
     let items = servers.iter().map(|x| {
         let item = Item::new(x.key.as_str(), x.name.clone()).status(popup_indicator(indicator(x.availability.health().as_ref()))).checked(x.key == current);
-        let item = if matches!(x.kind, Kind::Own { .. }) && x.name != this_computer { item.hint(this_computer) } else { item };
+        let is_local_own = matches!(x.kind, Kind::Own { .. }) && x.connection.as_ref().is_none_or(|c| c.is_local_builtin());
+        let item = if is_local_own && x.name != this_computer { item.hint(this_computer) } else { item };
         if x.availability.unreachable() { item.note(t!("settings.server.switcher.unreachable")) } else { item }
     });
     Menu::new(t!("settings.server.switcher.label"))

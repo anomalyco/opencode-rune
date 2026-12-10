@@ -111,7 +111,7 @@ impl session_view::TimelineHost for App {
         let Route::Session { id, .. } = rune::Tracked::untracked(&self.route) else {
             return false;
         };
-        if self.session(id).is_some_and(|i| i.parent.is_some())
+        if self.session_untracked(id).is_some_and(|i| i.parent.is_some())
             || crate::location_missing::replaces_composer(self)
             || session_view::dock::bare(self)
         {
@@ -122,6 +122,7 @@ impl session_view::TimelineHost for App {
             .is_some_and(|i| i.queued().next().is_some());
         let has_ops = self.kernel.slots.untracked(&crate::queue::QUEUE_OPS).contains_key(id);
         !((has_queued || has_ops) && !crate::queue::rows(self, id).is_empty())
+            && !crate::go_limit::shown_for(self, id)
     }
     fn content_width(&self) -> f32 {
         narrow::content_width(self).unwrap_or_else(|| self.settings.timeline_width.width().content())
@@ -151,7 +152,7 @@ impl session_view::TimelineHost for App {
         rune::Tracked::id(&self.transcripts)
     }
     fn session_directory(&self, session: &str) -> Option<&str> {
-        self.session(session).map(|i| i.directory.as_str())
+        self.session_untracked(session).map(|i| i.directory.as_str())
     }
     fn session_title(&self, session: &str) -> Option<String> {
         self.mention_title(session)
@@ -200,7 +201,7 @@ impl session_view::TimelineHost for App {
         if self.session_busy(session) { 0 } else { self.running_subagents(session).len() }
     }
     fn session_revert(&self, session: &str) -> Option<&str> {
-        self.session(session).and_then(opencode_kit::model::SessionInfo::revert)
+        self.session_untracked(session).and_then(opencode_kit::model::SessionInfo::revert)
     }
     fn for_each_tracked_session(&self, mut f: impl FnMut(&str)) {
         for id in self.transcripts.keys().chain(self.running.iter()) {
@@ -262,6 +263,9 @@ impl session_view::TimelineHost for App {
         };
         crate::files::click_reply_link(self, url, click, tx);
     }
+    fn open_external(&mut self, url: &str, tx: &mut Tx) {
+        crate::open_in::open_external(tx, url);
+    }
     fn open_file(&mut self, path: std::path::PathBuf) {
         crate::open_in::reveal_abs(self, path.to_string_lossy().into_owned());
     }
@@ -278,26 +282,27 @@ impl session_view::TimelineHost for App {
     fn transcript_media(&self) -> bool {
         self.settings.transcript_media()
     }
-    fn reply_video_source(&self, url: &str) -> Option<String> {
-        crate::files::reply::video(self, url)
+    fn reply_video_source(&self, session: &str, url: &str) -> Option<String> {
+        crate::files::reply::video(self, session, url)
     }
-    fn load_reply_video(&mut self, url: &str, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_video(self, url)
+    fn load_reply_video(&mut self, session: &str, url: &str, _tx: &mut Tx) -> Option<String> {
+        crate::files::reply::load_video(self, session, url)
     }
-    fn reply_media_source(&self, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
-        crate::files::reply::media_source(self, path, folder, lookup)
+    fn reply_media_source(&self, session: &str, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
+        crate::files::reply::media_source(self, session, path, folder, lookup)
     }
-    fn load_reply_media(&mut self, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_media(self, path, folder, lookup)
+    fn load_reply_media(&mut self, session: &str, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
+        crate::files::reply::load_media(self, session, path, folder, lookup)
     }
     fn context_menu(&mut self, at: session_view::images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
         popup::context::open(self, at, press, tx);
     }
-    fn code_links(&self, body: &str, live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
-        self.reply_code_links(body, live)
+    fn code_links(&self, session: &str, body: &str, live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        self.reply_code_links(session, body, live)
     }
-    fn code_links_version(&self) -> u64 {
-        self.active_session_id().map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
+    fn code_links_version(&self, session: &str) -> u64 {
+        let sid = if session.is_empty() { self.active_session_id() } else { Some(session) };
+        sid.map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
     }
     fn reply_link_help(url: &str) -> Option<String> {
         crate::files::link_tip::tip(url, "")

@@ -10,11 +10,9 @@ use opencode_kernel::{Feature, KernelBuilder, OverlayRegistration, Slot};
 use opencode_kit::client::Server;
 use opencode_kit::persistent_pty::PersistentPtyInfo;
 use rune::{Drag, KeyEvent, PointerPress, Tx, Waker};
-use rune_knobs::Knobs;
 use serde_json::Value;
 use terminal::{RestoreState, TerminalConfig, TerminalTheme};
 
-use crate::jobs::Apply;
 use crate::panels::{DockPlacement, SessionPane};
 use crate::{App, Source};
 
@@ -38,12 +36,17 @@ fn write_terminal_storage_batch(
     namespace: &'static str,
     prefix: String,
     rows: Vec<(String, persist::BatchRow)>,
+    prune_omitted: bool,
 ) {
     crate::storage::with_storage(move |s| {
-        // Evicted workspaces (past the 20 kept) leave with the save that dropped them.
-        for (key, _) in s.state().items(namespace).unwrap_or_default() {
-            if key.starts_with(&prefix) && !rows.iter().any(|(k, _)| *k == key) {
-                s.state().delete(namespace, &key);
+        // Evicted workspaces (past the 20 kept) leave with the save that dropped them without
+        // reading or cloning 2,000-row VT values (resident keys stay intact across `trim_cold`),
+        // but only once stored workspaces have been taken in (`Saved::Taken`).
+        if prune_omitted {
+            for key in s.state().keys(namespace).unwrap_or_default() {
+                if key.starts_with(&prefix) && !rows.iter().any(|(k, _)| *k == key) {
+                    s.state().delete(namespace, &key);
+                }
             }
         }
         for (key, value) in rows {
@@ -68,24 +71,49 @@ pub(crate) fn invalidate_terminal_shell(s: &App, base: Option<&str>) {
 }
 
 impl TerminalSurfaceHost for App {
-    fn terminal(&self) -> &TerminalPane {
-        self.kernel.slots.get(&TERMINAL)
+    crate::kernel::impl_app_slot_methods!(TERMINAL => get: terminal, untracked: terminal_untracked, mut: terminal_mut -> TerminalPane);
+    crate::kernel::delegate_app_host_methods!(
+        session_directory, draft_directory, is_story_stage, live_server_ref,
+        is_composer_focused, narrow_width, knobs, read_write_json,
+        is_side_focused, close_side_tab,
+    );
+    crate::kernel::forward_app_methods! {
+        fn side_tab_visible(&self, key: &str) -> bool;
+        fn hide_side_tab(&mut self, key: &str, tx: &mut Tx);
+        fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, drag: &Drag, tx: &mut Tx);
     }
+    crate::kernel::impl_app_spawn_reply_job!(TerminalJob, execute_job, apply_reply);
 
-    fn terminal_mut(&mut self) -> &mut TerminalPane {
-        self.kernel.slots.get_mut(&TERMINAL)
-    }
-
-    fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
-    }
-
-    fn draft_directory(&self) -> &str {
-        self.draft_dir()
-    }
-
-    fn is_story_stage(&self) -> bool {
-        self.fixture_run.stage.is_some()
+    fn terminal_palette(
+        &self,
+        system_dark: bool,
+        system_contrast: Option<rune::SystemContrast>,
+        increased_contrast: bool,
+    ) -> std::sync::Arc<opencode_ui::palette::Pal> {
+        let settings = rune::Tracked::untracked(&self.settings);
+        let settings_open = self
+            .kernel
+            .slots
+            .try_untracked(&crate::settings::SETTINGS_SCREEN)
+            .is_some_and(|screen| screen.is_open());
+        let theme_id = if settings_open
+            && let Some(preview) = self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_PAGES)
+                .and_then(|pages| pages.theme_picker.preview_id())
+        {
+            preview
+        } else {
+            settings.theme.as_str()
+        };
+        match system_contrast {
+            Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
+            None => crate::themes::set_active(theme_id),
+        }
+        crate::themes::set_raised_contrast(increased_contrast);
+        let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
+        crate::palette::pal(dark)
     }
 
     fn poll_story_variant(&mut self) -> bool {
@@ -98,13 +126,6 @@ impl TerminalSurfaceHost for App {
         false
     }
 
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
-        }
-    }
-
     fn allows_terminal_input(&self) -> bool {
         match &*self.source {
             Source::Live { allow_send, .. } => *allow_send,
@@ -113,19 +134,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn is_window_blurred(&self) -> bool {
-        self.plugins.window_blurred.get()
-    }
-
-    fn is_composer_focused(&self) -> bool {
-        self.composer.focused
-    }
-
-    fn narrow_width(&self) -> f32 {
-        self.layout.narrow.width()
-    }
-
-    fn knobs(&self) -> &Knobs {
-        &self.diag.knobs
+        rune::Tracked::untracked(&self.plugins).window_blurred.get()
     }
 
     fn terminal_font(&self) -> (usize, &str) {
@@ -144,6 +153,14 @@ impl TerminalSurfaceHost for App {
         self.settings.terminal_option_meta
     }
 
+    fn terminal_leader_key(&self) -> Option<rune::Chord> {
+        self.settings.terminal_leader_key()
+    }
+
+    fn intercept_terminal_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> TerminalKeyIntercept {
+        crate::key_sequence::terminal_key(self, ev, tx)
+    }
+
     fn terminal_marks(&self) -> &[String] {
         &self.settings.terminal_marks
     }
@@ -159,22 +176,28 @@ impl TerminalSurfaceHost for App {
         }
     }
 
-    fn read_json(&self, ns: &str, key: &str) -> Option<Value> {
-        crate::storage::json(ns, key)
-    }
-
-    fn write_json(&self, ns: &str, key: &str, value: &Value) {
-        crate::storage::set_json(ns, key, value);
-    }
-
     fn load_storage_namespace(&self, ns: &str) {
+        if crate::storage::is_loading_state(ns) {
+            return;
+        }
         let ns = ns.to_owned();
-        crate::storage::with_storage(move |s| s.state().load(&[ns.as_str()], None));
+        crate::storage::with_storage(move |s| {
+            s.state().load(&[ns.as_str()], Some(Box::new(crate::storage::wake_all)));
+        });
     }
 
     fn storage_items(&self, ns: &str) -> Option<Vec<(String, String)>> {
-        crate::storage::items(ns)
-            .map(|rows| rows.into_iter().map(|(k, v)| (k, (*v).to_owned())).collect())
+        if let Some(rows) = crate::storage::items(ns) {
+            return Some(rows.into_iter().map(|(k, v)| (k, (*v).to_owned())).collect());
+        }
+        if crate::storage::has_evicted_state(ns) {
+            self.load_storage_namespace(ns);
+        }
+        None
+    }
+
+    fn storage_namespace_pending(&self, ns: &str) -> bool {
+        crate::storage::has_evicted_state(ns) || crate::storage::is_loading_state(ns)
     }
 
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
@@ -182,7 +205,11 @@ impl TerminalSurfaceHost for App {
     }
 
     fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
-        Some(|ns, key| crate::storage::json(ns, key))
+        Some(|ns, key| match crate::storage::json_cold(ns, key) {
+            crate::storage::ColdJson::Present(v) => persist::StorageRowRead::Present(v),
+            crate::storage::ColdJson::Absent => persist::StorageRowRead::Absent,
+            crate::storage::ColdJson::Unavailable => persist::StorageRowRead::Unavailable,
+        })
     }
 
     fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {
@@ -194,7 +221,7 @@ impl TerminalSurfaceHost for App {
             Some(sid),
             href,
             crate::surfaces::browser::links::LinkSource::Terminal,
-            Some(shift),
+            crate::surfaces::browser::links::LinkOpen::Shift(shift),
             tx,
         );
     }
@@ -253,18 +280,10 @@ impl TerminalSurfaceHost for App {
         crate::plugin_host::commands::takes_chord(self, ev, tx)
     }
 
-    fn is_side_focused(&self) -> bool {
-        self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
-    }
-
     fn focused_pane_shown_tab(&self) -> Option<String> {
         let pane = self.kernel.slots.get(&crate::panels::SIDE).active_pane_focus;
         let visible = if pane == SessionPane::Bottom { self.bottom_open() } else { self.side_open() };
         visible.then(|| self.pane_shown_tab(pane)).flatten()
-    }
-
-    fn side_tab_visible(&self, key: &str) -> bool {
-        App::side_tab_visible(self, key)
     }
 
     fn session_has_terminal_tabs(&self, sid: &str) -> bool {
@@ -308,150 +327,65 @@ impl TerminalSurfaceHost for App {
         App::show_pane_tab(self, tx, |s| s.show_side_tab(sid, key, pane));
     }
 
-    fn hide_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        App::hide_side_tab(self, key, tx);
-    }
+}
 
-    fn close_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        App::close_side_tab(self, key, tx);
-    }
-
-    fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, drag: &Drag, tx: &mut Tx) {
-        App::side_tab_gesture(self, key, title, draggable, shown, drag, tx);
-    }
-
-    fn spawn_job(&mut self, job: TerminalJob) {
-        self.job(move |srv| {
-            let reply = execute_job(srv, job);
-            Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply
-        });
-    }
+/// Expands `App` methods forwarding 1:1 to this feature's free `$name(self, ...)` functions.
+macro_rules! forward_to_feature {
+    (@fn ($($sig:tt)*) ($call:expr) -> $ret:ty) => { $($sig)* -> $ret { $call } };
+    (@fn ($($sig:tt)*) ($call:expr)) => { $($sig)* { $call; } };
+    () => {};
+    ($(#[$m:meta])* $vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) $(-> $ret:ty)?; $($rest:tt)*) => {
+        forward_to_feature!(@fn ($(#[$m])* $vis fn $name(&self $(, $arg: $ty)*)) ($name(self $(, $arg)*)) $(-> $ret)?);
+        forward_to_feature!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)* $(,)?) $(-> $ret:ty)?; $($rest:tt)*) => {
+        forward_to_feature!(@fn ($(#[$m])* $vis fn $name(&mut self $(, $arg: $ty)*)) ($name(self $(, $arg)*)) $(-> $ret)?);
+        forward_to_feature!($($rest)*);
+    };
 }
 
 impl App {
-    pub(crate) fn select_session_terminal(&mut self, sid: &str, id: &str, focus: bool) {
-        select_session_terminal(self, sid, id, focus);
-    }
-
-    pub(crate) fn live_terminals(&self) -> Option<(Server, bool)> {
-        live_terminals(self)
-    }
-
-    pub(crate) fn terminal_dark(&self) -> bool {
-        terminal_dark(self)
-    }
-
-    pub fn terminal_waker(&self) -> Waker {
-        terminal_waker(self)
-    }
-
-    pub fn terminal_workspace_key_for_session(&self, session_id: &str) -> String {
-        terminal_workspace_key_for_session(self, session_id)
-    }
-
-    pub fn active_terminal_workspace_key(&self) -> Option<String> {
-        active_terminal_workspace_key(self)
+    forward_to_feature! {
+        pub(crate) fn select_session_terminal(&mut self, sid: &str, id: &str, focus: bool);
+        pub(crate) fn live_terminals(&self) -> Option<(Server, bool)>;
+        pub(crate) fn terminal_dark(&self) -> bool;
+        pub fn terminal_waker(&self) -> Waker;
+        pub fn terminal_workspace_key_for_session(&self, session_id: &str) -> String;
+        pub fn active_terminal_workspace_key(&self) -> Option<String>;
+        pub fn open_terminal_for_session(&mut self, sid: &str, new_tab: bool) -> Option<String>;
+        pub fn focus_terminal_surface(&mut self);
+        pub fn terminal_tab_mut(&mut self, ws_key: &str, tab_id: &str) -> Option<&mut TerminalTab>;
+        pub fn select_terminal_tab(&mut self, ws_key: &str, tab_id: &str);
+        pub fn select_adjacent_terminal_tab(&mut self, ws_key: &str, offset: i32, tx: &mut Tx) -> bool;
+        pub fn close_terminal_tab(&mut self, ws_key: &str, tab_id: &str, tx: &mut Tx);
+        pub(crate) fn start_terminal(&self, sid: &str, title: Option<String>, cwd: Option<String>, command: Option<String>, args: Vec<String>) -> Result<PersistentPtyInfo, String>;
+        pub(crate) fn adopt_terminal(&mut self, sid: &str, info: PersistentPtyInfo);
+        #[allow(clippy::too_many_arguments)]
+        pub fn insert_stream_terminal(&mut self, ws_key: &str, id: &str, title: &str, title_number: usize, config: TerminalConfig, restore: Option<RestoreState>, initial_bytes: &[u8]) -> Option<String>;
+        pub fn poll_terminal(&mut self, tx: &mut Tx) -> bool;
+        pub(crate) fn terminal_focus(&self) -> Option<(String, String)>;
+        pub(crate) fn toggle_terminal(&mut self, tx: &mut Tx);
+        pub fn apply_pty_event(&mut self, ty: &str, data: &Value) -> bool;
+        pub fn load_persisted_terminals(&mut self, server_base: &str);
+        pub fn queue_terminal_save(&mut self);
+        pub fn ensure_terminal_workspace_hydrated(&mut self, ws_key: &str) -> bool;
+        pub(crate) fn paste_into_terminal(&mut self, ws: &str, tab: &str, text: String, tx: &mut Tx);
     }
 
     pub fn ensure_workspace_ready(&mut self, ws_key: &str) {
         ensure_workspace_ready(self, ws_key, calls::After::Nothing);
     }
 
-    pub fn open_terminal_for_session(&mut self, sid: &str, new_tab: bool) -> Option<String> {
-        open_terminal_for_session(self, sid, new_tab)
-    }
-
-    pub fn focus_terminal_surface(&mut self) {
-        focus_terminal_surface(self);
-    }
-
-    pub fn terminal_tab_mut(&mut self, ws_key: &str, tab_id: &str) -> Option<&mut TerminalTab> {
-        terminal_tab_mut(self, ws_key, tab_id)
-    }
-
-    pub fn select_terminal_tab(&mut self, ws_key: &str, tab_id: &str) {
-        select_terminal_tab(self, ws_key, tab_id);
-    }
-
-    pub fn select_adjacent_terminal_tab(&mut self, ws_key: &str, offset: i32, tx: &mut Tx) -> bool {
-        select_adjacent_terminal_tab(self, ws_key, offset, tx)
-    }
-
-    pub fn close_terminal_tab(&mut self, ws_key: &str, tab_id: &str, tx: &mut Tx) {
-        close_terminal_tab(self, ws_key, tab_id, tx);
-    }
-
     pub fn new_terminal_in(&mut self, ws_key: &str) -> Option<String> {
         new_terminal_in(self, ws_key, calls::After::Nothing)
-    }
-
-    pub(crate) fn start_terminal(
-        &self,
-        sid: &str,
-        title: Option<String>,
-        cwd: Option<String>,
-        command: Option<String>,
-        args: Vec<String>,
-    ) -> Result<PersistentPtyInfo, String> {
-        start_terminal(self, sid, title, cwd, command, args)
-    }
-
-    pub(crate) fn adopt_terminal(&mut self, sid: &str, info: PersistentPtyInfo) {
-        adopt_terminal(self, sid, info);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_stream_terminal(
-        &mut self,
-        ws_key: &str,
-        id: &str,
-        title: &str,
-        title_number: usize,
-        config: TerminalConfig,
-        restore: Option<RestoreState>,
-        initial_bytes: &[u8],
-    ) -> Option<String> {
-        insert_stream_terminal(self, ws_key, id, title, title_number, config, restore, initial_bytes)
-    }
-
-    pub fn poll_terminal(&mut self, tx: &mut Tx) -> bool {
-        poll_terminal(self, tx)
-    }
-
-    pub(crate) fn terminal_focus(&self) -> Option<(String, String)> {
-        terminal_focus(self)
     }
 
     pub(crate) fn create_terminal_tab(&mut self, pane: Option<SessionPane>, tx: &mut Tx) {
         create_terminal_tab(self, pane.map(from_session_pane), tx);
     }
 
-    pub(crate) fn toggle_terminal(&mut self, tx: &mut Tx) {
-        toggle_terminal(self, tx);
-    }
-
     pub(crate) fn first_terminal(&mut self, tx: &mut Tx) {
         side_ops::first_terminal(self, tx);
-    }
-
-    pub fn apply_pty_event(&mut self, ty: &str, data: &Value) -> bool {
-        apply_pty_event(self, ty, data)
-    }
-
-    pub fn load_persisted_terminals(&mut self, server_base: &str) {
-        load_persisted_terminals(self, server_base);
-    }
-
-    pub fn queue_terminal_save(&mut self) {
-        queue_terminal_save(self);
-    }
-
-    pub fn ensure_terminal_workspace_hydrated(&mut self, ws_key: &str) -> bool {
-        ensure_terminal_workspace_hydrated(self, ws_key)
-    }
-
-    pub(crate) fn paste_into_terminal(&mut self, ws: &str, tab: &str, text: String, tx: &mut Tx) {
-        paste_into_terminal(self, ws, tab, text, tx);
     }
 }
 

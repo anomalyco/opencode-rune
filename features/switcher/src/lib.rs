@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod band;
+mod bytes;
 mod entries;
 mod order;
 pub mod poll;
@@ -128,16 +129,12 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn sessions(&self) -> &[SessionInfo];
     fn session(&self, id: &str) -> Option<&SessionInfo>;
     /// Effective recency timestamp for ordering/bucketing `session` (`recent_page.active_ms`).
-    fn session_active_ms(&self, session: &SessionInfo) -> i64 {
-        session.active_ms()
-    }
+    fn session_active_ms(&self, session: &SessionInfo) -> i64 { session.active_ms() }
     fn push_session(&mut self, session: SessionInfo);
     fn project(&self, id: &str) -> Option<&Project>;
     fn project_for_session(&self, session: &SessionInfo) -> Option<&Project>;
     /// This client's used projects, most recently active first, and the server's others.
-    fn listed_projects(&self) -> (Vec<&Project>, Vec<&Project>) {
-        (Vec::new(), Vec::new())
-    }
+    fn listed_projects(&self) -> (Vec<&Project>, Vec<&Project>) { (Vec::new(), Vec::new()) }
     /// Tracked `(id, version)` pair for the host's sessions list.
     fn sessions_version(&self) -> (u64, u64);
     /// Tracked `(id, version)` pair for the host's projects list.
@@ -149,41 +146,21 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn is_session_open(&self, id: &str) -> bool;
     /// Whether `id` is open as a tab (`server == None` checks the active server).
     fn is_tab_open(&self, server: Option<&ServerKey>, id: &str) -> bool;
-    fn settings_open(&self) -> bool {
-        false
-    }
-    fn is_stage(&self) -> bool {
-        false
-    }
-    fn home_search_active(&self) -> bool {
-        false
-    }
-    fn view_runs(&self) -> u64 {
-        2
-    }
+    fn settings_open(&self) -> bool { false }
+    fn is_stage(&self) -> bool { false }
+    fn home_search_active(&self) -> bool { false }
+    fn view_runs(&self) -> u64 { 2 }
     /// Shared peer waker for multi-window session index builds (defaults to [`opencode_kernel::AppEnv::waker`]).
-    fn peer_waker(&self) -> Option<Waker> {
-        self.waker()
-    }
-    fn narrow_width(&self) -> f32 {
-        0.0
-    }
+    fn peer_waker(&self) -> Option<Waker> { self.waker() }
+    fn narrow_width(&self) -> f32 { 0.0 }
 
     // Live server & multi-server
     fn live_server(&self) -> Option<Server>;
-    fn active_server(&self) -> ServerKey {
-        ServerKey::sidecar()
-    }
-    fn server_label(&self, key: &ServerKey) -> String {
-        key.as_str().to_owned()
-    }
-    fn server_health_failed(&self, _key: &ServerKey) -> bool {
-        false
-    }
+    fn active_server(&self) -> ServerKey { ServerKey::sidecar() }
+    fn server_label(&self, key: &ServerKey) -> String { key.as_str().to_owned() }
+    fn server_health_failed(&self, _key: &ServerKey) -> bool { false }
     /// Snapshots of other visible servers when opening cross-server Sessions or Archived search.
-    fn remote_server_seeds(&mut self, _archived: bool) -> Vec<RemoteSeed> {
-        Vec::new()
-    }
+    fn remote_server_seeds(&mut self, _archived: bool) -> Vec<RemoteSeed> { Vec::new() }
     fn switch_server(&mut self, _server: &ServerKey) {}
     /// Dispatches an unarchive write for `id`; returns `true` when sent to a live server.
     fn unarchive_session(&mut self, _id: String) -> bool { false }
@@ -193,46 +170,30 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn unarchive_session_locally(&mut self, _id: &str) {}
 
     // Commands & settings
-    fn palette_commands(&self) -> Vec<PaletteCommand> {
-        Vec::new()
-    }
+    fn palette_commands(&self) -> Vec<PaletteCommand> { Vec::new() }
     fn run_command(&mut self, id: &'static str, tx: &mut Tx);
     /// Non-entity, non-shortcut settings search entries matching `query`.
-    fn palette_settings(&self, _query: &str) -> Vec<PaletteSetting> {
-        Vec::new()
-    }
+    fn palette_settings(&self, _query: &str) -> Vec<PaletteSetting> { Vec::new() }
     fn reveal_setting(&mut self, _id: &str, _tx: &mut Tx) {}
 
     // Workspace files
     /// Active tab key and all open side-panel tab keys for `session_id`.
-    fn side_tab_keys(&self, _session_id: &str) -> Option<(Option<&str>, &[String])> {
-        None
-    }
-    fn local_workspace_files(&self, _session_id: &str, _query: &str, _limit: usize) -> Vec<String> {
-        Vec::new()
-    }
+    fn side_tab_keys(&self, _session_id: &str) -> Option<(Option<&str>, &[String])> { None }
+    fn local_workspace_files(&self, _session_id: &str, _query: &str, _limit: usize) -> Vec<String> { Vec::new() }
     /// Fixture-mode extra files (`find_files`) and optional simulated latency in ms (`find_ms`).
-    fn fixture_find(&self) -> Option<(Vec<String>, Option<f64>)> {
-        None
-    }
+    fn fixture_find(&self) -> Option<(Vec<String>, Option<f64>)> { None }
     fn ensure_workspace_files(&mut self, _session_id: &str) {}
     fn open_workspace_file(&mut self, _path: &str, _preview: bool, _line: Option<u32>, _tx: &mut Tx) {}
 
     // Full-text search
-    fn palette_fulltext_rows(&self) -> Vec<FullTextRow> {
-        Vec::new()
-    }
-    fn palette_indexing_history(&self) -> bool {
-        false
-    }
+    fn palette_fulltext_rows(&self) -> Vec<FullTextRow> { Vec::new() }
+    fn palette_indexing_history(&self) -> bool { false }
 
     // Lifecycle, overlays, focus & actions
     /// Prepares the shell before opening the switcher (wakes dormant command plugins, closes
     /// conflicting pickers/menus/project switcher, blurs inputs) and returns whether composer
     /// focus should be restored when dismissed.
-    fn before_switcher_open(&mut self) -> bool {
-        false
-    }
+    fn before_switcher_open(&mut self) -> bool { false }
     /// Restores (or clears) composer focus after closing the switcher.
     fn after_switcher_close(&mut self, _restore_composer: bool) {}
     fn prefetch_session(&self, _id: &str) {}
@@ -241,34 +202,30 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     /// Starts a new session draft in `directory` on `server`, touching the project as used.
     fn open_project(&mut self, _server: &ServerKey, _directory: &str, _tx: &mut Tx) {}
     /// Opens a restored archived session via the Inbox path.
-    fn open_inbox_session(&mut self, id: &str, tx: &mut Tx) {
-        self.open_session(id, None, tx);
-    }
-    fn handle_shortcut(&mut self, _ev: &KeyEvent, _tx: &mut Tx) -> bool {
-        false
-    }
-    fn is_session_hidden(&self, _server: &ServerKey, _id: &str) -> bool {
-        false
-    }
+    fn open_inbox_session(&mut self, id: &str, tx: &mut Tx) { self.open_session(id, None, tx); }
+    fn handle_shortcut(&mut self, _ev: &KeyEvent, _tx: &mut Tx) -> bool { false }
+    fn is_session_hidden(&self, _server: &ServerKey, _id: &str) -> bool { false }
     fn unhide_session(&mut self, _server: &ServerKey, _id: &str) {}
 
     // Session row visuals
-    fn session_marks(&self, _id: &str) -> SessionMarks {
-        SessionMarks::default()
-    }
+    fn session_marks(&self, _id: &str) -> SessionMarks { SessionMarks::default() }
     fn session_avatar(&self, p: &Pal, project: Option<&Project>, name: &str, open: bool, unread: bool) -> El;
     /// Memo invalidation token for session avatars (icon finish, icon cache version, projects version).
-    fn avatar_memo_version(&self) -> u64 {
-        0
-    }
+    fn avatar_memo_version(&self) -> u64 { 0 }
 }
 
 /// The session search's pick (`SessionSearchState`): an archived session restores before it opens.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) enum Restore {
     #[default]
     Idle,
-    Restoring { session: String, due: f64 },
+    /// Waiting for the server to unarchive `session` before opening it, carrying any fallback
+    /// `SessionInfo` fetched into `loaded` so closing/shrinking `loaded` never loses it.
+    Restoring { session: String, due: f64, fallback: Option<Box<SessionInfo>> },
+    /// Dialog closed or timed out while an unarchive request for `session` was still in flight;
+    /// retains only that single fallback `SessionInfo` until `restore_replied` lands without
+    /// keeping `Switcher::needs_poll()` active.
+    Detached { session: String, fallback: Box<SessionInfo> },
 }
 
 /// A source's answer to the request that carried `attempt`; `Err` when it failed.
@@ -298,6 +255,7 @@ pub enum SwitcherPhase {
     },
 }
 
+#[derive(Default)]
 pub struct Switcher {
     pub phase: SwitcherPhase,
     pub mode: SwitcherMode,
@@ -329,33 +287,16 @@ pub struct Switcher {
     pub(crate) prefetched: RefCell<Option<String>>,
 }
 
-impl Default for Switcher {
-    fn default() -> Self {
-        Switcher {
-            phase: SwitcherPhase::Closed,
-            mode: SwitcherMode::All,
-            search: TextEdit::new(""),
-            active: Highlight::default(),
-            loaded: Vec::new(),
-            band: Default::default(),
-            order: Default::default(),
-            seq: Seq::default(),
-            sessions: search::Source::default(),
-            files: search::Source::default(),
-            fetch: Latest::default(),
-            files_fetch: Latest::default(),
-            fixture_find: None,
-            shown: shown::Shown::default(),
-            restore: Restore::Idle,
-            remotes: Vec::new(),
-            prefetched: RefCell::default(),
-        }
-    }
-}
-
 impl Switcher {
     pub fn is_open(&self) -> bool {
         matches!(self.phase, SwitcherPhase::Open { .. })
+    }
+
+    /// True when the switcher is open or has a pending fixture find or active archive-restore timer.
+    pub fn needs_poll(&self) -> bool {
+        self.is_open()
+            || self.fixture_find.is_some()
+            || matches!(self.restore, Restore::Restoring { .. })
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
@@ -405,6 +346,19 @@ impl Switcher {
     /// The typed query's session search failed (`selectPaletteSearchFailed`).
     pub(crate) fn failed_now(&self) -> bool {
         self.sessions.failed() && self.sessions.query() == Some(self.query())
+    }
+
+    fn reset_searches(&mut self) {
+        self.fetch.cancel();
+        self.files_fetch.cancel();
+        self.fixture_find = None;
+        self.sessions = search::Source::default();
+        self.files = search::Source::default();
+        self.restore = match std::mem::take(&mut self.restore) {
+            Restore::Restoring { session, fallback: Some(fallback), .. }
+            | Restore::Detached { session, fallback } => Restore::Detached { session, fallback },
+            Restore::Idle | Restore::Restoring { fallback: None, .. } => Restore::Idle,
+        };
     }
 }
 
@@ -471,12 +425,7 @@ pub fn open_mode(host: &mut dyn SwitcherHost, mode: SwitcherMode, return_focus: 
         sw.search.focused = true;
         sw.active.clear();
         sw.loaded.clear();
-        sw.fetch.cancel();
-        sw.files_fetch.cancel();
-        sw.fixture_find = None;
-        sw.sessions = search::Source::default();
-        sw.files = search::Source::default();
-        sw.restore = Restore::Idle;
+        sw.reset_searches();
         *sw.prefetched.get_mut() = None;
     }
     let remotes = servers::open(host);
@@ -501,13 +450,15 @@ pub fn close(host: &mut dyn SwitcherHost, restore: bool) {
         sw.phase = SwitcherPhase::Closed;
         sw.search.focused = false;
         sw.search.cancel_composition();
-        sw.fetch.cancel();
-        sw.files_fetch.cancel();
-        sw.fixture_find = None;
-        sw.sessions = search::Source::default();
-        sw.files = search::Source::default();
-        sw.restore = Restore::Idle;
+        sw.active.clear();
+        sw.loaded.clear();
+        sw.loaded.shrink_to_fit();
+        *sw.order.get_mut() = order::Order::Fresh;
+        sw.shown = shown::Shown::default();
+        *sw.prefetched.get_mut() = None;
+        sw.reset_searches();
         sw.remotes.clear();
+        sw.remotes.shrink_to_fit();
     }
     host.after_switcher_close(restore && restore_composer);
     host.on_overlay_closed(OVERLAY_ID);
@@ -539,7 +490,8 @@ pub fn run_action(host: &mut dyn SwitcherHost, action: Action, tx: &mut Tx) {
     // (`session-search-machine.ts`): the dialog waits for it.
     if let (true, Action::Session(id)) = (restore, &action) {
         let due = tx.clock() + RESTORE_TIMEOUT;
-        host.switcher_mut().restore = Restore::Restoring { session: id.clone(), due };
+        let fallback = host.switcher().loaded.iter().find(|s| s.id == *id).cloned().map(Box::new);
+        host.switcher_mut().restore = Restore::Restoring { session: id.clone(), due, fallback };
         tx.wake_at(due);
         let stage = host.is_stage();
         if !host.unarchive_session(id.clone()) || stage {
@@ -554,12 +506,16 @@ pub fn run_action(host: &mut dyn SwitcherHost, action: Action, tx: &mut Tx) {
         Action::Session(id) => found_message(host, id, &q),
         _ => None,
     };
-    close(host, false);
-    if let Action::Session(id) = &action
+    let pending_session = if let Action::Session(id) = &action
         && !restore
         && host.session(id).is_none()
-        && let Some(s) = host.switcher().loaded.iter().find(|s| s.id == *id).cloned()
     {
+        host.switcher().loaded.iter().find(|s| s.id == *id).cloned()
+    } else {
+        None
+    };
+    close(host, false);
+    if let Some(s) = pending_session {
         host.push_session(s);
     }
     match action {
@@ -643,16 +599,7 @@ pub fn nav(host: &mut dyn SwitcherHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(mv) = move_for(ev) {
         let rows = entries(host);
         let lit = active(host, &rows);
-        let from = rows.iter().position(|e| Some(&e.key) == lit.as_ref()).unwrap_or(0);
-        let sections: Vec<&str> = rows.iter().map(|e| e.group).collect();
-        if let Some(i) = target(&sections, from, mv) {
-            let key = rows[i].key.clone();
-            tx.instant();
-            if i == 0 {
-                tx.scroll_to_y("switcher-scroll", 0.0);
-            } else {
-                tx.scroll_into_view_in("switcher-scroll", format!("sw-{key}"));
-            }
+        if let Some((i, key)) = step_list_nav(&rows, lit.as_deref(), mv, "switcher-scroll", "sw-", |e| &e.key, |e| e.group, tx) {
             host.switcher_mut().activate(key);
             if let Action::Session(id) = &rows[i].action {
                 prefetch(host, id);
@@ -770,6 +717,30 @@ pub(crate) fn folder_name(dir: &str) -> String {
 
 pub(crate) fn is_automation(title: &str) -> bool {
     title.starts_with("flow:")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_list_nav<T>(
+    rows: &[T],
+    lit: Option<&str>,
+    mv: Move,
+    scroll_id: &str,
+    row_prefix: &str,
+    key_of: impl Fn(&T) -> &str,
+    section_of: impl Fn(&T) -> &str,
+    tx: &mut Tx,
+) -> Option<(usize, String)> {
+    let from = rows.iter().position(|r| Some(key_of(r)) == lit).unwrap_or(0);
+    let sections: Vec<&str> = rows.iter().map(section_of).collect();
+    let i = target(&sections, from, mv)?;
+    let key = key_of(&rows[i]).to_owned();
+    tx.instant();
+    if i == 0 {
+        tx.scroll_to_y(scroll_id, 0.0);
+    } else {
+        tx.scroll_into_view_in(scroll_id, format!("{row_prefix}{key}"));
+    }
+    Some((i, key))
 }
 
 pub(crate) fn search_fold() -> rune_kit::search::Fold {

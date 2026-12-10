@@ -11,7 +11,6 @@ pub mod data;
 pub mod diff;
 pub mod file;
 pub mod find_bar;
-pub mod fold;
 pub mod highlight;
 pub mod notes;
 pub mod prepared;
@@ -26,13 +25,12 @@ use rune::{Color, KeyEvent, Keybind, Span, TextStyle, Tx};
 use rune_kit::syntax::{Paint, Syntax, SyntaxTheme};
 use opencode_ui::palette::{Pal, kit};
 
-pub use diff::{DiffDocState, DiffFind, DiffViewer, PreparedDiffDoc, default_file_header};
+pub use diff::{DiffDocState, DiffFind, DiffViewer, ExpandMode, PreparedDiffDoc, SharedFileDiffs, default_file_header};
 pub use file::{
     CodeDocState, CodeViewer, Content, ContentEffect, ContentEvent, DocFind, DocFindEvent,
     FileLineSelection,
 };
 pub use find_bar::{FindBar, find_bar, over};
-pub use fold::{ExpandMode, Fold, FoldEffect, FoldEvent, GapFacts, Reveal};
 #[cfg(target_arch = "wasm32")]
 pub use highlight::step_wasm_slice;
 pub use highlight::{
@@ -73,14 +71,6 @@ pub(crate) fn shrink_vec_slack<T>(v: &mut Vec<T>, min_slack: usize) {
     let slack = v.capacity().saturating_sub(v.len());
     if slack >= min_slack && slack > v.len() / 4 {
         v.shrink_to_fit();
-    }
-}
-
-/// Shrinks `s` once immutable if its slack exceeds 25% of `len` (and at least `min_slack` bytes).
-pub(crate) fn shrink_string_slack(s: &mut String, min_slack: usize) {
-    let slack = s.capacity().saturating_sub(s.len());
-    if slack >= min_slack && slack > s.len() / 4 {
-        s.shrink_to_fit();
     }
 }
 
@@ -164,7 +154,7 @@ pub fn scroll_gutter(bar: &rune_kit::ScrollBarStyle, viewport: &str, rows: &str)
 /// Replaces raw `memo::layout_with` height/width reads so continuous `El::live_width` /
 /// `El::live_height` pane drags stay `Tx::live_only()` on every pixel except the exact crossing
 /// pixel where vertical scrollbar overflow (`pad_r`) or unwrapped horizontal overflow (`sticky_x`)
-/// flips. `live_view_w` drives unwrapped diff header/gap/note widths in place at 1 px.
+/// flips.
 #[derive(Clone)]
 pub(crate) struct ScrollMetrics {
     view_w: std::cell::Cell<f32>,
@@ -175,7 +165,6 @@ pub(crate) struct ScrollMetrics {
     pad_r: std::cell::Cell<f32>,
     built_v_over: std::cell::Cell<bool>,
     built_h_over: std::cell::Cell<bool>,
-    pub(crate) live_view_w: rune::Live<f32>,
 }
 
 impl Default for ScrollMetrics {
@@ -189,25 +178,11 @@ impl Default for ScrollMetrics {
             pad_r: std::cell::Cell::new(0.0),
             built_v_over: std::cell::Cell::new(false),
             built_h_over: std::cell::Cell::new(true),
-            live_view_w: rune::Live::new(0.0),
         }
     }
 }
 
 impl ScrollMetrics {
-    #[inline]
-    pub(crate) fn view_w(&self) -> f32 {
-        self.view_w.get()
-    }
-
-    #[inline]
-    pub(crate) fn seed_view_w(&self, w: f32) {
-        if w.is_finite() && w > 0.0 {
-            self.view_w.set(w);
-            self.live_view_w.snap(w);
-        }
-    }
-
     #[inline]
     pub(crate) fn needs_seed(&self) -> bool {
         self.view_h.get() <= 0.0
@@ -228,9 +203,6 @@ impl ScrollMetrics {
             let vw = if vw.is_finite() && vw > 0.0 { vw } else { 0.0 };
             self.view_w.set(vw);
             self.view_h.set(vh);
-            if vw > 0.0 {
-                self.live_view_w.snap(vw);
-            }
         }
         if let Some([_, _, rw, rh]) = rune::memo::layout_with(rows, |r| r) {
             if rw.is_finite() && rw > 0.0 {
@@ -271,9 +243,6 @@ impl ScrollMetrics {
         let prev_vw = self.view_w.get();
         self.view_w.set(w);
         self.view_h.set(h);
-        if w > 0.0 {
-            self.live_view_w.snap(w);
-        }
         // Parent `scroll` reports `on_layout_tx` before child `rows` in pre-order traversal. When
         // shrinking a fitted `w_full()` list, clamp stale `rows_w` to `w.max(content_w)` until
         // `rows`'s own `on_layout_tx` fires in the same frame so shrinking never false-flips.
@@ -422,11 +391,45 @@ impl CodeLook {
     /// heading in Desktop's bold mono (its highlight theme's `title`, weight 700). A changed
     /// word (`word`, its fill and text colour) takes that colour over its syntax colour, as
     /// session-ui's `[data-diff-span] { color: … !important }` does (`index.ts:148-157`).
-    pub fn spans(&self, len: usize, highlights: &[(Range<usize>, Paint)], bgs: &[(Range<usize>, Color)], word: Option<(Color, Color)>) -> Vec<Span> {
-        let syntax: Vec<(Range<usize>, Color)> = highlights.iter().map(|(r, p)| (r.clone(), self.syntax.paint(*p))).collect();
-        let mut spans = layer_spans(len, &syntax, bgs);
-        for (r, _) in highlights.iter().filter(|(_, p)| *p == Paint::Kind(Syntax::Heading)) {
-            for sp in spans.iter_mut().filter(|sp| r.start <= sp.start as usize && sp.end as usize <= r.end) {
+    pub fn spans(
+        &self,
+        len: usize,
+        highlights: &[(Range<usize>, Paint)],
+        bgs: &[(Range<usize>, Color)],
+        word: Option<(Color, Color)>,
+    ) -> Vec<Span> {
+        if highlights.is_empty() && bgs.is_empty() {
+            return Vec::new();
+        }
+        if is_ordered_disjoint_in_bounds(len, highlights) && is_ordered_disjoint_in_bounds(len, bgs)
+        {
+            return sweep_ordered_disjoint(highlights, bgs, |a, b, paint, bg| {
+                let color = match word {
+                    Some((fill, ink)) if bg == Some(fill) => Some(ink),
+                    _ => paint.map(|p| self.syntax.paint(p)),
+                };
+                let weight = (paint == Some(Paint::Kind(Syntax::Heading))).then_some(700.0);
+                Span {
+                    color,
+                    bg,
+                    weight,
+                    ..Span::new(a, b)
+                }
+            });
+        }
+        let syntax: Vec<(Range<usize>, Color)> = highlights
+            .iter()
+            .map(|(r, p)| (r.clone(), self.syntax.paint(*p)))
+            .collect();
+        let mut spans = layer_spans_general(len, &syntax, bgs);
+        for (r, _) in highlights
+            .iter()
+            .filter(|(_, p)| *p == Paint::Kind(Syntax::Heading))
+        {
+            for sp in spans
+                .iter_mut()
+                .filter(|sp| r.start <= sp.start as usize && sp.end as usize <= r.end)
+            {
                 sp.weight = Some(700.0);
             }
         }
@@ -449,7 +452,7 @@ pub fn lang_for_path(path: &str) -> Option<&'static str> {
 #[derive(Clone, Debug, Default)]
 pub struct SourceLines {
     // Shared, not copied, with the worker that folds them for Find (`file::state::Slab`).
-    text: std::sync::Arc<String>,
+    text: std::sync::Arc<str>,
     /// Byte start offset of each 1-based line inside `text`; line ends are derived from the next
     /// start (or `text.len()`) with trailing `\n` / `\r\n` stripped on lookup (`4 B/line`).
     starts: std::sync::Arc<[u32]>,
@@ -458,32 +461,35 @@ pub struct SourceLines {
 
 impl SourceLines {
     pub fn new(src: &str) -> Self {
-        Self::from_string(src.to_owned())
+        Self::from_arc(std::sync::Arc::from(src))
     }
 
-    /// `new` for text read on a worker, kept rather than copied.
-    pub fn from_string(mut src: String) -> Self {
-        debug_assert!(src.len() <= u32::MAX as usize, "SourceLines text exceeds u32 byte index");
-        shrink_string_slack(&mut src, 1024);
+    /// `new` for text read on a worker, packed into a single-allocation `Arc<str>`.
+    pub fn from_string(src: String) -> Self {
+        Self::from_arc(std::sync::Arc::from(src))
+    }
+
+    fn from_arc(text: std::sync::Arc<str>) -> Self {
+        debug_assert!(text.len() <= u32::MAX as usize, "SourceLines text exceeds u32 byte index");
         let mut starts = Vec::new();
         let mut max_cols = 0u32;
         let mut start = 0usize;
-        for (i, _) in src.match_indices('\n') {
+        for (i, _) in text.match_indices('\n') {
             let Ok(start_u32) = u32::try_from(start) else { break };
-            let end = if src[..i].ends_with('\r') { i - 1 } else { i };
-            max_cols = max_cols.max(visual_columns(&src[start..end]));
+            let end = if text[..i].ends_with('\r') { i - 1 } else { i };
+            max_cols = max_cols.max(visual_columns(&text[start..end]));
             starts.push(start_u32);
             start = i + 1;
         }
-        if start < src.len()
+        if start < text.len()
             && let Ok(start_u32) = u32::try_from(start)
         {
-            let end = if src.ends_with('\r') { src.len() - 1 } else { src.len() };
-            max_cols = max_cols.max(visual_columns(&src[start..end]));
+            let end = if text.ends_with('\r') { text.len() - 1 } else { text.len() };
+            max_cols = max_cols.max(visual_columns(&text[start..end]));
             starts.push(start_u32);
         }
         Self {
-            text: std::sync::Arc::new(src),
+            text,
             starts: starts.into(),
             columns: max_cols,
         }
@@ -512,7 +518,7 @@ impl SourceLines {
             .saturating_add(self.starts.len().saturating_mul(std::mem::size_of::<u32>()))
     }
 
-    pub(crate) fn text_arc(&self) -> std::sync::Arc<String> {
+    pub(crate) fn text_arc(&self) -> std::sync::Arc<str> {
         std::sync::Arc::clone(&self.text)
     }
 
@@ -604,10 +610,102 @@ pub fn layer_spans(
     if syntax.is_empty() && bgs.is_empty() {
         return Vec::new();
     }
+    if is_ordered_disjoint_in_bounds(len, syntax) && is_ordered_disjoint_in_bounds(len, bgs) {
+        return sweep_ordered_disjoint(syntax, bgs, |a, b, color, bg| Span {
+            color,
+            bg,
+            ..Span::new(a, b)
+        });
+    }
+    layer_spans_general(len, syntax, bgs)
+}
+
+#[inline]
+fn is_ordered_disjoint_in_bounds<T>(len: usize, items: &[(Range<usize>, T)]) -> bool {
+    if u32::try_from(len).is_err() {
+        return false;
+    }
+    let mut prev_end = 0usize;
+    for (r, _) in items {
+        if r.start < prev_end || r.start >= r.end || r.end > len {
+            return false;
+        }
+        prev_end = r.end;
+    }
+    true
+}
+
+/// Linear merge sweep over two individually nonempty, sorted, non-overlapping, in-bounds streams,
+/// retaining every distinct cut boundary without auxiliary endpoint sorting or per-interval scans.
+fn sweep_ordered_disjoint<A: Copy>(
+    fg_runs: &[(Range<usize>, A)],
+    bgs: &[(Range<usize>, Color)],
+    mut make_span: impl FnMut(usize, usize, Option<A>, Option<Color>) -> Span,
+) -> Vec<Span> {
+    if bgs.is_empty() {
+        return fg_runs
+            .iter()
+            .map(|(r, fg)| make_span(r.start, r.end, Some(*fg), None))
+            .collect();
+    }
+    if fg_runs.is_empty() {
+        return bgs
+            .iter()
+            .map(|(r, bg)| make_span(r.start, r.end, None, Some(*bg)))
+            .collect();
+    }
+    let (Some((first_fg, _)), Some((first_bg, _))) = (fg_runs.first(), bgs.first()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(fg_runs.len().saturating_add(bgs.len()));
+    let (mut si, mut bi) = (0usize, 0usize);
+    let mut pos = first_fg.start.min(first_bg.start);
+    while si < fg_runs.len() || bi < bgs.len() {
+        let (active_fg, next_fg) = match fg_runs.get(si) {
+            Some((r, fg)) if r.start <= pos => (Some(*fg), Some(r.end)),
+            Some((r, _)) => (None, Some(r.start)),
+            None => (None, None),
+        };
+        let (active_bg, next_bg) = match bgs.get(bi) {
+            Some((r, bg)) if r.start <= pos => (Some(*bg), Some(r.end)),
+            Some((r, _)) => (None, Some(r.start)),
+            None => (None, None),
+        };
+        let next_pos = match (next_fg, next_bg) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        if active_fg.is_some() || active_bg.is_some() {
+            out.push(make_span(pos, next_pos, active_fg, active_bg));
+        }
+        pos = next_pos;
+        if fg_runs.get(si).is_some_and(|(r, _)| r.end <= pos) {
+            si += 1;
+        }
+        if bgs.get(bi).is_some_and(|(r, _)| r.end <= pos) {
+            bi += 1;
+        }
+    }
+    out
+}
+
+fn layer_spans_general(
+    len: usize,
+    syntax: &[(Range<usize>, Color)],
+    bgs: &[(Range<usize>, Color)],
+) -> Vec<Span> {
+    if syntax.is_empty() && bgs.is_empty() {
+        return Vec::new();
+    }
     let mut cuts: Vec<usize> = syntax
         .iter()
         .flat_map(|(r, _)| [r.start.min(len), r.end.min(len)])
-        .chain(bgs.iter().flat_map(|(r, _)| [r.start.min(len), r.end.min(len)]))
+        .chain(
+            bgs.iter()
+                .flat_map(|(r, _)| [r.start.min(len), r.end.min(len)]),
+        )
         .collect();
     cuts.sort_unstable();
     cuts.dedup();

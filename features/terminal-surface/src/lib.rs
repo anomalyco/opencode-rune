@@ -12,6 +12,7 @@ pub mod idle_detach;
 pub mod input;
 pub mod integration;
 pub mod links;
+pub mod machines;
 pub mod memory;
 pub mod menu;
 pub mod mount;
@@ -22,15 +23,15 @@ pub mod paste;
 pub mod persist;
 pub mod poll;
 pub mod rename;
+pub mod retained;
 pub mod side_ops;
 pub mod streams;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::persistent_pty::{PersistentPtyInfo, TerminalCreate};
@@ -43,6 +44,11 @@ use terminal::{StreamHandle, TerminalTheme};
 
 pub use grid::set_custom_font;
 pub use idle_detach::{DetachedSession, IDLE_DETACH_SECS, MAX_MOUNTED_BG_WORKSPACES, TabSession};
+pub use machines::{
+    BLINK_IDLE_SECS, Bell, BellEffect, BellEvent, BlinkEffect, BlinkEvent, CursorBlink, FocusClaim,
+    FocusClaimEffect, FocusClaimEvent, StoryStage, StoryStageEvent,
+};
+pub use retained::{OuterShellStamp, outer_shell_stamp};
 pub use ops::{
     active_terminal_workspace_key, adopt_terminal, apply_reply, close_terminal_tab,
     ensure_workspace_ready, execute_job, focus_terminal_surface, insert_stream_terminal,
@@ -55,8 +61,8 @@ pub use persist::{ensure_terminal_workspace_hydrated, load_persisted_terminals, 
 pub use poll::poll_terminal;
 pub use rename::stamp as rename_stamp;
 pub use side_ops::{
-    PLUGIN, apply_pty_event, create_terminal_tab, ime_terminal, key_terminal, on_focus, poll_panel,
-    surface, tab_label, terminal_focus, toggle_terminal,
+    PLUGIN, apply_pty_event, create_terminal_tab, dispatch_terminal_leader_chrome, ime_terminal,
+    key_terminal, on_focus, poll_panel, surface, tab_label, terminal_focus, toggle_terminal,
 };
 
 use persist::StoredWorkspace;
@@ -208,175 +214,6 @@ impl TabBackend {
     }
 }
 
-/// Visual bell flash along the top edge of the terminal pane.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Bell {
-    #[default]
-    Quiet,
-    Ringing { until: f64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BellEvent {
-    Rang { now: f64 },
-    Tick { now: f64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BellEffect {
-    Wake(Duration),
-    Expired,
-}
-
-impl Bell {
-    pub fn is_ringing(self, now: f64) -> bool { matches!(self, Self::Ringing { until } if now < until) }
-    pub fn expired(self, now: f64) -> bool { matches!(self, Self::Ringing { until } if now >= until) }
-
-    pub fn step(&mut self, event: BellEvent) -> Effects<BellEffect> {
-        match (*self, event) {
-            (_, BellEvent::Rang { now }) => {
-                *self = Self::Ringing { until: now + 0.14 };
-                Effects::one(BellEffect::Wake(Duration::from_millis(145)))
-            }
-            (Self::Ringing { until }, BellEvent::Tick { now }) if now >= until => {
-                *self = Self::Quiet;
-                Effects::one(BellEffect::Expired)
-            }
-            _ => Effects::none(),
-        }
-    }
-}
-
-/// Seconds of terminal inactivity after which cursor blinking rests solid (matches Rune's `CaretBlink`).
-pub const BLINK_IDLE_SECS: f64 = 60.0;
-/// Phase-locked cursor blink: `epoch` anchors the 0.5 s cadence; the variant records the last
-/// phase observed by polling so each half-period edge triggers one redraw.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CursorBlink {
-    Lit { epoch: f64 },
-    Dim { epoch: f64 },
-}
-
-impl Default for CursorBlink {
-    fn default() -> Self { Self::Lit { epoch: 0.0 } }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BlinkEvent {
-    Reset { now: f64 },
-    Tick { now: f64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlinkEffect {
-    Redraw,
-    Wake(Duration),
-}
-
-impl CursorBlink {
-    pub fn epoch(self) -> f64 {
-        match self { Self::Lit { epoch } | Self::Dim { epoch } => epoch }
-    }
-
-    pub fn is_resting(self, clock: f64) -> bool { (clock - self.epoch()).max(0.0) >= BLINK_IDLE_SECS }
-    pub fn is_lit(self, clock: f64) -> bool { self.is_resting(clock) || ((clock - self.epoch()).max(0.0) % 1.0) < 0.5 }
-
-    pub fn next_edge(self, clock: f64) -> Duration {
-        let dt = (clock - self.epoch()).max(0.0);
-        Duration::from_secs_f64((0.5 - (dt % 0.5)).clamp(0.01, 0.5))
-    }
-
-    pub fn flips_at(self, now: f64) -> bool { self.is_lit(now) != matches!(self, Self::Lit { .. }) }
-
-    pub fn step(&mut self, event: BlinkEvent) -> Effects<BlinkEffect> {
-        match event {
-            BlinkEvent::Reset { now } => {
-                *self = Self::Lit { epoch: now };
-                Effects::none()
-            }
-            BlinkEvent::Tick { now } => {
-                let epoch = self.epoch();
-                let resting = self.is_resting(now);
-                let next = if resting || self.is_lit(now) { Self::Lit { epoch } } else { Self::Dim { epoch } };
-                let flipped = next != *self;
-                *self = next;
-                if resting { return if flipped { Effects::one(BlinkEffect::Redraw) } else { Effects::none() }; }
-                let wake = self.next_edge(now);
-                if flipped { Effects::two(BlinkEffect::Redraw, BlinkEffect::Wake(wake)) } else { Effects::one(BlinkEffect::Wake(wake)) }
-            }
-        }
-    }
-}
-
-/// Storybook stage state for `"Terminal/Pane"` (`Inactive` still treats focus as `true` for other stories).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StoryStage {
-    #[default]
-    Inactive,
-    Focused { variant: usize },
-    Blurred { variant: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoryStageEvent {
-    Build { variant: usize },
-    Focus,
-    Blur,
-}
-
-impl StoryStage {
-    pub fn is_focused(self) -> bool { !matches!(self, Self::Blurred { .. }) }
-
-    pub fn needs_rebuild(self, variant: usize) -> bool {
-        matches!(self, Self::Focused { variant: built } | Self::Blurred { variant: built } if built != variant)
-    }
-
-    pub fn step(&mut self, event: StoryStageEvent) {
-        *self = match (*self, event) {
-            (_, StoryStageEvent::Build { variant }) => Self::Focused { variant },
-            (Self::Blurred { variant }, StoryStageEvent::Focus) => Self::Focused { variant },
-            (Self::Focused { variant }, StoryStageEvent::Blur) => Self::Blurred { variant },
-            (same, _) => same,
-        };
-    }
-}
-
-/// Pending keyboard-focus handoff to `grid::SCREEN_KEY` (`gui-plugins/src/terminal/focus-machine.ts`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FocusClaim {
-    #[default]
-    Idle,
-    Pending,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusClaimEvent {
-    Request,
-    Poll,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusClaimEffect {
-    FocusScreen,
-}
-
-impl FocusClaim {
-    pub fn is_pending(self) -> bool { matches!(self, Self::Pending) }
-
-    pub fn step(&mut self, event: FocusClaimEvent) -> Effects<FocusClaimEffect> {
-        match (*self, event) {
-            (_, FocusClaimEvent::Request) => {
-                *self = Self::Pending;
-                Effects::none()
-            }
-            (Self::Pending, FocusClaimEvent::Poll) => {
-                *self = Self::Idle;
-                Effects::one(FocusClaimEffect::FocusScreen)
-            }
-            (Self::Idle, FocusClaimEvent::Poll) => Effects::none(),
-        }
-    }
-}
 
 pub struct TerminalTab {
     pub id: String,
@@ -405,6 +242,8 @@ pub struct TerminalTab {
     pub hover: HoverLink,
     /// Where the quote last taken with its comment editor came from (`grid::quote`).
     pub(crate) quote_source: Cell<Option<grid::QuoteSource>>,
+    /// `RetainedRegion` islands, reactive `Selector`, and IME sync state (`retained.rs`).
+    pub(crate) retained: retained::TabRetained,
 }
 
 impl TerminalTab {
@@ -467,14 +306,20 @@ pub struct TerminalPane {
     pub stored: HashMap<String, StoredWorkspace>,
     /// Whether the saved workspaces were taken in.
     pub saved: persist::Saved,
-    pub lru_order: Vec<String>,
-    pub blink: CursorBlink,
+    /// Workspace keys, oldest first; a ring so evicting the oldest is `O(1)` (`pop_front`).
+    pub lru_order: VecDeque<String>,
+    /// Interior-mutable blink state so 2 Hz blink edges splice via `RetainedRegion` without
+    /// bumping `Tracked<TerminalPane>`.
+    pub blink: Cell<CursorBlink>,
     pub bell: Bell,
     /// The appearance and theme (`Pal::theme`, `themes::generation`) the open terminals were last painted in.
     pub last_theme: Option<PaintedTheme>,
     /// The appearance the window last drew in, resolved from the System setting; state
     /// updates have no `Cx` to ask.
     pub painted_dark: Cell<Option<bool>>,
+    /// Whether the native AccessKit accessibility adapter is active for this window (synced once
+    /// per root view pass via `Cx::a11y_active`, never inside a `RetainedRegion` builder).
+    pub a11y_active: Cell<bool>,
     pub dirty_flag: Arc<AtomicBool>,
     pub story: StoryStage,
     /// The tab whose title is a field (`TerminalTabLabel`'s inline rename).
@@ -503,18 +348,35 @@ pub struct TerminalPane {
 
 impl TerminalPane {
     pub fn cursor_lit(&self, clock: f64) -> bool {
-        self.blink.is_lit(clock)
+        self.blink.get().is_lit(clock)
+    }
+
+    pub fn blink_state(&self) -> CursorBlink {
+        self.blink.get()
     }
 
     pub fn reset_blink(&mut self, clock: f64) {
-        drop(self.blink.step(BlinkEvent::Reset { now: clock }));
+        self.reset_blink_untracked(clock);
+    }
+
+    pub(crate) fn reset_blink_untracked(&self, clock: f64) {
+        let mut b = self.blink.get();
+        drop(b.step(BlinkEvent::Reset { now: clock }));
+        self.blink.set(b);
+    }
+
+    pub(crate) fn step_blink_untracked(&self, clock: f64) -> Effects<BlinkEffect> {
+        let mut b = self.blink.get();
+        let eff = b.step(BlinkEvent::Tick { now: clock });
+        self.blink.set(b);
+        eff
     }
 
     pub(crate) fn touch_lru(&mut self, key: &str) {
         self.lru_order.retain(|k| k != key);
-        self.lru_order.push(key.to_owned());
+        self.lru_order.push_back(key.to_owned());
         while self.lru_order.len() > MAX_TERMINAL_WORKSPACES {
-            let oldest = self.lru_order.remove(0);
+            let Some(oldest) = self.lru_order.pop_front() else { break };
             if let Some(ws) = self.workspaces.remove(&oldest) {
                 for tab in &ws.tabs {
                     grid::evict_tab_rows(&tab.id);
@@ -539,13 +401,46 @@ impl TerminalPane {
     }
 }
 
+/// Result of host-level terminal key interception (leader key and multi-stroke chords).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKeyIntercept {
+    /// Proceed with normal terminal key handling.
+    Pass,
+    /// Consumed by the host (leader arm/cancel/dispatch or multi-stroke chord).
+    Consumed,
+    /// Double-tap `<leader>` `<leader>`: bypass leader/app/chrome interception and send
+    /// this keystroke straight to the terminal PTY.
+    SendToTerminal,
+    /// Skip terminal handling and let the key bubble up to the host shell (used while
+    /// dispatching a leader command or `<leader> F6` focus leave).
+    SkipTerminal,
+}
+
 /// Object-safe host boundary for the terminal surface, workspace tabs, persistence,
 /// inline tab rename, hyperlinks, context menus, paste guard, and narrow mobile view.
 pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + opencode_kernel::AppOverlays {
     /// Terminal pane state (tracked read).
     fn terminal(&self) -> &TerminalPane;
+    /// Terminal pane state without subscribing the enclosing `rune::region` or bumping `Tracked`.
+    fn terminal_untracked(&self) -> &TerminalPane {
+        self.terminal()
+    }
     /// Terminal pane state (tracked write — callers only invoke when mutating).
     fn terminal_mut(&mut self) -> &mut TerminalPane;
+    /// Resolves the active window [`Pal`] inside isolated `RetainedRegion` splices.
+    fn terminal_palette(
+        &self,
+        _system_dark: bool,
+        _system_contrast: Option<rune::SystemContrast>,
+        _increased_contrast: bool,
+    ) -> Arc<Pal> {
+        opencode_ui::palette::pal(
+            self.terminal_untracked()
+                .painted_dark
+                .get()
+                .unwrap_or_else(|| self.terminal_dark_default()),
+        )
+    }
 
     /// Working directory of session `sid`, if loaded.
     fn session_directory(&self, sid: &str) -> Option<&str>;
@@ -604,6 +499,15 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     fn terminal_option_meta(&self) -> bool {
         false
     }
+    /// Configured terminal leader chord (`terminal.leaderKey`), if any.
+    fn terminal_leader_key(&self) -> Option<rune::Chord> {
+        None
+    }
+    /// Host-level terminal key interception for leader key and multi-stroke chords.
+    fn intercept_terminal_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> TerminalKeyIntercept {
+        let _ = (ev, tx);
+        TerminalKeyIntercept::Pass
+    }
     /// Shell IDs (`integration::Shell::id`) enabled for OSC 133 prompt marks.
     fn terminal_marks(&self) -> &[String] {
         &[]
@@ -645,6 +549,11 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     fn storage_items(&self, ns: &str) -> Option<Vec<(String, String)>> {
         let _ = ns;
         None
+    }
+    /// Whether namespace `ns` currently has evicted cold rows or an in-flight load.
+    fn storage_namespace_pending(&self, ns: &str) -> bool {
+        let _ = ns;
+        false
     }
     /// Background-thread batch writer used by debounced terminal persistence (`persist::flush`).
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
@@ -691,10 +600,6 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     /// Notifies assistive speech tracking that a key/IME went to terminal `(ws_key, tab_id)`.
     fn speech_terminal_key(&mut self, ws_key: &str, tab_id: &str) {
         let _ = (ws_key, tab_id);
-    }
-    /// Optional direct assistive speech announcement hook.
-    fn speech_announce(&mut self, text: String) {
-        let _ = text;
     }
 
     /// Whether a registered plugin command claims `ev` before the terminal processes it.
