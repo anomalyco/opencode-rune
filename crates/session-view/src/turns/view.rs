@@ -9,7 +9,7 @@ use super::blocks::{
     has_open_thought, thought_foot, thoughts_in_row,
 };
 use super::labels::{activity_words, used_words};
-use super::{Loc, Step, call, file_like, file_tool, grouped_read, label, named_skill, script_change, source_call_id};
+use super::{Loc, Step, call, file_like, file_tool, grouped_read, label, named_skill, source_call_id};
 use crate::TimelineHost;
 use crate::activity::{event_row, events, label as activity};
 use crate::focus::FocusExt;
@@ -52,7 +52,7 @@ pub fn group<S: TimelineHost>(
     session: &str,
     key: &str,
     steps: &[Step],
-    at: &[Loc],
+    at: impl Into<std::rc::Rc<[Loc]>>,
     turn: std::ops::Range<usize>,
     live: bool,
     fade: f32,
@@ -96,6 +96,7 @@ pub fn group<S: TimelineHost>(
     let words_text = named.as_ref().map_or_else(|| label(steps).text(), activity::Activity::text);
     // Keep the trigger bounded by the timeline width so long multi-tool group labels truncate
     // instead of overflowing (`packages/session-ui/src/components/message-part.css:1431-1434`, `opencode#66821`).
+    let at: std::rc::Rc<[Loc]> = at.into();
     let mut trigger = row()
         .key("trigger")
         .role("button")
@@ -112,15 +113,34 @@ pub fn group<S: TimelineHost>(
         // The arrow fades in under the pointer (`collapsible.css:26-29`).
         .hover_motion(HOVER_FADE, HOVER_FADE)
         .on_press({
-            let (hint, tail) = group_size_hint(s, session, steps, live, !open);
-            crate::disclosure::toggle_group_rows::<S>(key.to_owned(), hint, tail)
+            let press_key = key.to_owned();
+            let press_session = session.to_owned();
+            let press_at = at.clone();
+            let press_turn = turn.clone();
+            let press_extra: Option<Box<[Box<str>]>> = (!extra_after.is_empty())
+                .then(|| extra_after.iter().copied().map(Box::<str>::from).collect());
+            move |s: &mut S, tx: &mut rune::Tx| {
+                crate::disclosure::press_group_lazy(s, tx, &press_key, 0.0, |s, vh| {
+                    super::heights::tail_skip_for_locs(
+                        s,
+                        &press_session,
+                        &press_key,
+                        &press_at,
+                        press_turn.clone(),
+                        live,
+                        press_extra.as_deref(),
+                        vh,
+                    )
+                });
+            }
         });
     if live && s.smooth_timeline() {
         trigger = trigger.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
     }
     // A card of files or an expanded thought in the group holds headers that stick under this one
     // (Desktop's `--sticky-accordion-top`, `message-part.css:1330-1332`, `opencode#65246`).
-    let files = steps.iter().any(|st| file_tool(st) || matches!(st, Step::Change { file, .. } if file.is_card()));
+    let files = (open || shutting)
+        && steps.iter().any(|st| file_tool(st) || matches!(st, Step::Change { file, .. } if file.is_card()));
     let open_thought = (open || shutting) && has_open_thought(s, steps);
     if open || shutting {
         trigger = trigger.fill(p.bg_base).sticky_top(crate::style::sticky_top());
@@ -194,13 +214,12 @@ pub fn group<S: TimelineHost>(
         let output_after: std::rc::Rc<std::collections::HashMap<String, (String, String)>> = std::rc::Rc::new(
             placement.output_after.into_iter().map(|(k, (sid, text))| (k, (sid.to_owned(), text))).collect(),
         );
-        let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(items.iter().map(|&(i, _)| item_key(steps, at, i)).collect());
+        let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(items.iter().map(|&(i, _)| item_key(steps, &at, i)).collect());
         if skip > 0
             && let Some(first_key) = keys.first()
         {
             s.ends().recall.marks(session).set_tail_anchor(key, first_key);
         }
-        let at: std::rc::Rc<[Loc]> = at.into();
         let flatten = s.flatten_code_mode();
         let has_md_media = steps.iter().any(|st| matches!(st, Step::Text { body } if body.contains("![")));
         let has_diagram = steps.iter().any(|st| matches!(st, Step::Text { body } | Step::Thought { body, .. } if crate::timeline::group_hash::has_mermaid_fence(body)));
@@ -278,7 +297,7 @@ pub fn group<S: TimelineHost>(
 
 /// A step that is work running on, in an opened group: a background shell reporting back
 /// (`ContextGroup`'s `WorkRun`). Subagents never join a group.
-fn is_work(st: &Step) -> bool {
+pub(super) fn is_work(st: &Step) -> bool {
     matches!(st, Step::Notice(n) if events::notice_event(n).is_some())
 }
 
@@ -318,136 +337,9 @@ fn next_run(steps: &[Step], i: usize) -> usize {
     }
 }
 
-/// Conservative lower bound on an open group's body height and its planned rows, walked the
-/// same runs as [`plan`]. `heights` asks for each row's own estimate (the closed group's press
-/// needs them to stage its open at the pinned end); without it every row counts at [`ROW_MIN_H`],
-/// which is all a hint for the collapse sweep cap needs.
-fn group_size_hint<S: TimelineHost>(s: &S, session: &str, steps: &[Step], live: bool, heights: bool) -> (f32, crate::disclosure::TailRows) {
-    let (mut h, mut rows) = (0.0, 0usize);
-    let mut i = 0;
-    while i < steps.len() {
-        let n = next_run(steps, i);
-        rows += 1;
-        h += if file_like(&steps[i]) {
-            let changes = steps[i..i + n].iter().filter(|st| script_change(st)).count();
-            (changes + usize::from(changes < n)) as f32 * ROW_MIN_H
-        } else {
-            ROW_MIN_H
-        };
-        i += n;
-    }
-    // A group whose rows fit a viewport even at the 32 pt floor never stages its open, so its
-    // closed trigger pays for no per-row estimate: only a tall group walks its rows again.
-    let vh = s.ends().recall.marks(session).viewport_height().unwrap_or(0.0);
-    if !heights || h <= vh + NO_STAGE_FLOOR {
-        return (h, crate::disclosure::TailRows::from(rows));
-    }
-    let mut plan = Vec::with_capacity(rows);
-    h = 0.0;
-    i = 0;
-    while i < steps.len() {
-        let n = next_run(steps, i);
-        let row = row_height(s, session, &steps[i..i + n], live);
-        plan.push(row);
-        h += row;
-        i += n;
-    }
-    (h, crate::disclosure::TailRows::measured(plan))
-}
-
-/// Matching the disclosure's own `NO_STAGE_BUFFER`: a group this short at the 32 pt floor can
-/// never be staged open, so its rows need no individual estimate.
-const NO_STAGE_FLOOR: f32 = 96.0;
-
-/// Conservative lower bound on what one planned row of an open group draws, from what holds it:
-/// a compact 28 pt trigger for a read, a skill or a shut tool; a file card's 32 pt headers for
-/// edits; the calls and output a Code Mode block or shell console shows; the wrapped lines of
-/// prose or a thought. Only ever under the real height: the pinned-end staged open keeps trailing
-/// rows until their heights cover the viewport, and a kept tail shorter than the viewport would
-/// land with the header short of the top and then jump the rest of the way when the earlier rows
-/// prepend. Rows estimated low only make the rise travel a little further than a viewport.
-fn row_height<S: TimelineHost>(s: &S, session: &str, steps: &[Step], live: bool) -> f32 {
-    let Some(first) = steps.first() else { return ROW_MIN_H };
-    match first {
-        st if is_work(st) => {
-            let events = run_events(steps).iter().filter(|e| e.title.is_some()).count().max(1);
-            events as f32 * ROW_MIN_H
-        }
-        Step::Thought { msg, index, body, .. } => {
-            // A shut thought row is its 28 pt trigger alone.
-            let key = format!("r-{msg}-{index}");
-            let default = s.timeline_detail().expanded(crate::detail::Category::Thinking);
-            if crate::disclosure::is_open(s, &key, default) {
-                ROW_MIN_H + prose_height(body, 88.0, 16.0)
-            } else {
-                ROW_MIN_H
-            }
-        }
-        Step::Notice(_) => 40.0,
-        Step::Text { body } => prose_height(body, 100.0, 16.0),
-        st if grouped_read(st) || named_skill(st) => ROW_MIN_H,
-        _ if file_like(first) => {
-            let changes = steps.iter().filter(|st| script_change(st)).count();
-            let files = (changes + usize::from(changes < steps.len())).max(1) as f32;
-            // An open edit shows its diff under the 32 pt file header.
-            let body = if s.timeline_detail().expanded(crate::detail::Category::Edit) { 160.0 } else { 0.0 };
-            files * (32.0 + body)
-        }
-        st if st.tool_ref().is_some() => {
-            let Some(t) = st.tool_ref() else { return ROW_MIN_H };
-            let c = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
-            let cx = crate::tools::Ctx { session, live, sticky: 0.0 };
-            if crate::tools::shows_body_with(s, cx, &c, false) {
-                ROW_MIN_H + tool_body_height(&c)
-            } else {
-                ROW_MIN_H
-            }
-        }
-        _ => ROW_MIN_H,
-    }
-}
-
-/// Conservative lower bound on what a tool row draws under its trigger when its body shows:
-/// Code Mode's visible calls and output, a shell console's lines, a file card's headers. Under
-/// the real card (`console::MAX_H` caps a console at 240 pt): few points short only lengthens a
-/// staged rise, while too many would let the header land short of the top and jump at settle.
-fn tool_body_height(c: &crate::tools::Call) -> f32 {
-    const LINE_H: f32 = 16.0;
-    const CALL_H: f32 = 20.0;
-    let lines = crate::tools::output(c).lines().count();
-    match c.name {
-        "edit" | "multiedit" | "write" | "patch" | "apply_patch" => {
-            c.summary().files().len().clamp(1, 4) as f32 * 32.0
-        }
-        "execute" => {
-            let calls = c.summary().execute().map_or(0, |e| e.script.total.min(8));
-            calls as f32 * CALL_H + lines.min(12) as f32 * LINE_H
-        }
-        _ => lines.min(10) as f32 * LINE_H,
-    }
-}
-
-/// Conservative lower bound on the height a run of prose wraps to in the timeline column, about
-/// `chars_per_line` characters a line at `line_h`, with a little for the gap between paragraphs.
-fn prose_height(body: &str, chars_per_line: f32, line_h: f32) -> f32 {
-    let mut h = 0.0;
-    for para in body.trim().split("\n\n") {
-        let para = para.trim();
-        if para.is_empty() {
-            continue;
-        }
-        for line in para.lines() {
-            let chars = line.trim().chars().count().max(1) as f32;
-            h += (chars / chars_per_line).ceil() * line_h;
-        }
-        h += 8.0;
-    }
-    h
-}
-
 /// An open group's rows: each the step at its first index and how many steps it draws (plain
 /// reads, file edits, named skills and work running on in a row share one).
-fn plan(steps: &[Step]) -> Vec<(usize, usize)> {
+pub(super) fn plan(steps: &[Step]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < steps.len() {
@@ -480,7 +372,7 @@ fn item_key(steps: &[Step], at: &[Loc], i: usize) -> String {
 }
 
 /// A run of work's key: its first report's.
-fn work_key(st: &Step) -> String {
+pub(super) fn work_key(st: &Step) -> String {
     match st {
         Step::Notice(n) => format!("work-{}", n.id),
         _ => String::from("work-"),
@@ -488,7 +380,7 @@ fn work_key(st: &Step) -> String {
 }
 
 /// Events in a run of work (`ContextGroup`'s `items`): shells reporting back, in order.
-fn run_events(steps: &[Step]) -> Vec<events::Event> {
+pub(super) fn run_events(steps: &[Step]) -> Vec<events::Event> {
     steps.iter().filter_map(activity::step_event).collect()
 }
 

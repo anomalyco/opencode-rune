@@ -25,9 +25,6 @@ const TALL_GROUP: &str = "c-call_tall_00";
 /// A group as long as Kit's capture (64 rows), most a flat Code Mode `execute` drawing its
 /// nested calls and output under the trigger.
 const TALL_TOOLS: usize = 64;
-/// What one flat Execute row draws: a 28 pt trigger, six 20 pt call rows and a dozen 16 pt
-/// output lines, near `turns::view::row_height`'s estimate for the same block.
-const TALL_ROW_H: f32 = 340.0;
 
 const GROUP_VARIANTS: &[(&str, usize)] = &[
     ("Settled (40 tools)", 0),
@@ -167,15 +164,13 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     }
 }
 
-/// Opens or shuts the group, as a press on its header does. The tall variant passes each row's
-/// drawn height, as `turns::view::group_size_hint` does in the app, so the staged open keeps only
-/// the trailing rows that cover the viewport instead of counting all 64 at 32 pt.
+/// Opens or shuts the group, as a press on its header does. The tall variant calls
+/// [`session_view::turns::press_group`] directly so the story exercises the real lazy backward
+/// row-height estimator on the session's transcript.
 fn flip(s: &mut App, tx: &mut Tx) {
     if *s.fixture_run.variant == 3 {
-        let heights: Vec<f32> = (0..TALL_TOOLS).map(|k| if k % 8 == 7 { 32.0 } else { TALL_ROW_H }).collect();
-        let hint = heights.iter().sum();
-        let tail = session_view::disclosure::TailRows::measured(heights);
-        crate::disclosure::toggle_group_rows(TALL_GROUP.into(), hint, tail)(s, tx);
+        let id = sid(s);
+        crate::turns::press_group(s, tx, &id, TALL_GROUP);
         return;
     }
     let count = if *s.fixture_run.variant >= 1 { LIVE_TOOLS } else { TOOLS };
