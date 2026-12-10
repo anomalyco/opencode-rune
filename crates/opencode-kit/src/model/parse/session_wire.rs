@@ -263,11 +263,12 @@ impl<'de> SessionFields<'de> {
         Ok(())
     }
 
-    fn finish(self) -> SessionInfo {
-        let metadata = self
-            .metadata_raw
-            .map_or(SessionMetadata::EMPTY, |raw| SessionMetadata::from_raw_json(raw.get()));
-        self.finish_with_metadata(metadata)
+    fn finish<E: de::Error>(self) -> Result<SessionInfo, E> {
+        let metadata = match self.metadata_raw {
+            None => SessionMetadata::EMPTY,
+            Some(raw) => SessionMetadata::try_from_raw_json(raw.get()).map_err(E::custom)?,
+        };
+        Ok(self.finish_with_metadata(metadata))
     }
 
     fn finish_with_metadata(self, metadata: SessionMetadata) -> SessionInfo {
@@ -302,7 +303,7 @@ map_visitor!('de, WireSessionRaw<'de>, WireSessionRaw(SessionFields::default()),
     Ok(WireSessionRaw(fields))
 });
 
-fn decode_session_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Vec<SessionInfo>, A::Error> {
+fn decode_session_seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Vec<SessionInfo>, A::Error> {
     let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
     let mut last_meta: Option<(&'de str, SessionMetadata)> = None;
     while let Some(WireSessionRaw(fields)) = seq.next_element::<WireSessionRaw<'de>>()? {
@@ -315,7 +316,7 @@ fn decode_session_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Vec<SessionI
                 {
                     prev_meta.clone()
                 } else {
-                    let meta = SessionMetadata::from_raw_json(s);
+                    let meta = SessionMetadata::try_from_raw_json(s).map_err(de::Error::custom)?;
                     if !meta.is_empty() {
                         last_meta = Some((s, meta.clone()));
                     }
@@ -332,7 +333,7 @@ fn decode_session_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Vec<SessionI
 struct WireSessionList(Vec<SessionInfo>);
 
 seq_visitor!('de, WireSessionList, WireSessionList(Vec::new()), |seq| {
-    Ok(WireSessionList(decode_session_seq(seq)?))
+    Ok(WireSessionList(decode_session_seq(&mut seq)?))
 });
 
 struct SessionPageVisitor;
@@ -340,8 +341,8 @@ struct SessionPageVisitor;
 impl<'de> Visitor<'de> for SessionPageVisitor {
     lenient_arms!((Vec<SessionInfo>, Option<String>), (Vec::new(), None));
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        Ok((decode_session_seq(seq)?, None))
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        Ok((decode_session_seq(&mut seq)?, None))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -376,7 +377,7 @@ impl<'de> de::Deserialize<'de> for OptWireSession {
                 while let Some(k) = map.next_key::<KeyStr<'de>>()? {
                     fields.read_field(&k, &mut map)?;
                 }
-                Ok(OptWireSession(Some(fields.finish())))
+                Ok(OptWireSession(Some(fields.finish()?)))
             }
         }
         d.deserialize_any(V)
@@ -407,7 +408,7 @@ impl<'de> Visitor<'de> for SingleSessionVisitor {
                 fields.read_field(&k, &mut map)?;
             }
         }
-        Ok(if has_data { data_session } else { Some(fields.finish()) })
+        Ok(if has_data { data_session } else { Some(fields.finish()?) })
     }
 }
 

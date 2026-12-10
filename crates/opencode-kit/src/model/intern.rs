@@ -384,7 +384,6 @@ impl From<String> for InternedStr {
 #[derive(Debug)]
 struct InternedMeta {
     hash: u64,
-    raw_len: u32,
     body: ColdStr,
 }
 
@@ -418,34 +417,29 @@ impl SessionMetadata {
     }
 
     /// Interns a lone-surrogate-sanitized raw JSON slice (from streaming wire decoding) without
-    /// constructing an intermediate `Value` when it is `null` or `{}`.
-    pub(crate) fn from_raw_json(raw: &str) -> Self {
+    /// constructing an intermediate `Value` when it is `null` or `{}`, propagating parse errors
+    /// (such as out-of-range numbers) to match `Value` decoding.
+    pub(crate) fn try_from_raw_json(raw: &str) -> Result<Self, serde_json::Error> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "null" {
-            return Self(None);
+            return Ok(Self(None));
         }
         if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
             && inner.trim().is_empty()
         {
-            return Self(None);
+            return Ok(Self(None));
         }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(value) => Self::from_ref(&value),
-            Err(_) => Self(None),
-        }
+        let value = serde_json::from_str::<Value>(trimmed)?;
+        Ok(Self::from_ref(&value))
     }
 
     fn intern_canonical(json: &str) -> Self {
         let hash = hash_str(json);
-        let raw_len = u32::try_from(json.len()).unwrap_or(u32::MAX);
         // Check live candidates outside `META_INTERNER` so compressed entries never decompress
         // while holding the interner mutex.
         let (first, extra) = META_INTERNER.candidates(hash);
         let matches_json = |m: &InternedMeta| -> bool {
-            m.raw_len == raw_len
-                && m.hash == hash
-                && m.body.raw_len() == json.len()
-                && &*m.body.as_cow() == json
+            m.hash == hash && m.body.raw_len() == json.len() && &*m.body.as_cow() == json
         };
         if let Some(arc) = first {
             if matches_json(&arc) {
@@ -459,10 +453,10 @@ impl SessionMetadata {
         }
         // Compress outside the interner mutex before inserting.
         let body = ColdStr::from_str_min_len(json, META_COMPRESS_MIN_BYTES);
-        let new_arc = Arc::new(InternedMeta { hash, raw_len, body });
+        let new_arc = Arc::new(InternedMeta { hash, body });
         let arc = META_INTERNER.insert_premade(hash, new_arc, |existing, candidate| {
-            existing.raw_len == candidate.raw_len
-                && existing.hash == candidate.hash
+            existing.hash == candidate.hash
+                && existing.body.raw_len() == candidate.body.raw_len()
                 && existing.body.eq_encoded(&candidate.body)
         });
         Self(Some(arc))
@@ -504,7 +498,9 @@ impl PartialEq for SessionMetadata {
             (None, None) => true,
             (Some(a), Some(b)) => {
                 Arc::ptr_eq(a, b)
-                    || (a.raw_len == b.raw_len && a.hash == b.hash && a.body == b.body)
+                    || (a.hash == b.hash
+                        && a.body.raw_len() == b.body.raw_len()
+                        && a.body == b.body)
             }
             _ => false,
         }
@@ -515,7 +511,7 @@ impl Eq for SessionMetadata {}
 
 impl Hash for SessionMetadata {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_deref().map(|m| (m.raw_len, m.hash)).hash(state);
+        self.0.as_deref().map(|m| (m.body.raw_len(), m.hash)).hash(state);
     }
 }
 
@@ -769,6 +765,7 @@ impl PackedTokens {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
+    assert!(size_of::<InternedMeta>() <= 32);
     assert!(size_of::<InternedStr>() == 8);
     assert!(size_of::<Option<InternedStr>>() == 8);
     assert!(size_of::<OptTimestamp>() == 8);

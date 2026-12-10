@@ -1,6 +1,6 @@
 //! Compact on-demand zstd/deflate string storage for settled [`super::ToolPayload`], [`crate::model::ReasoningText`], [`crate::model::ProseText`], and [`crate::model::SessionMetadata`] fields.
 //!
-//! Settled strings (`>= 2048 B`) that shrink below `7/8` of their raw length are compressed once
+//! Settled strings (`>= 2048 B` by default, or caller threshold via `from_str_min_len`) that shrink below `7/8` of their raw length are compressed once
 //! (`zstd -1` on native via thread-local contexts, `flate2` fast deflate on `wasm32`, matching
 //! [`crate::model::cold_chunks`]) while keeping O(1) `raw_len` reads without decompression.
 //! Unsettled/streaming calls stay `Plain`, so `session.tool.progress` never recompresses per
@@ -21,7 +21,7 @@ const COLD_STR_MIN_BYTES: usize = 2048;
 pub(crate) enum ColdStr {
     Empty,
     Plain(Arc<str>),
-    /// Settled string `>= 2048 B` that did not shrink below `7/8`; kept plain and never retried.
+    /// Settled string meeting the compression threshold that did not shrink below `7/8`; kept plain and never retried.
     Incompressible(Arc<str>),
     Compressed { raw_len: u32, data: Arc<[u8]> },
 }
