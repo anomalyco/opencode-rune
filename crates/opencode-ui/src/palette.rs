@@ -310,6 +310,7 @@ fn is_contrast(theme: usize) -> bool {
 }
 
 fn hex_or(h: &str, fallback: Color) -> Color {
+    if !h.is_ascii() { return fallback; }
     rune::color::hex(h).unwrap_or(fallback)
 }
 
@@ -394,15 +395,29 @@ pub fn token(dark: bool, name: &str) -> Option<Color> {
     })
 }
 
+/// Parses theme JSON via [`Theme::from_value`], rejecting non-ASCII `#...` tokens so older
+/// `rune-core::color::hex` slices on 3-byte UTF-8 sequences can never panic on corrupt themes.
+pub(crate) fn parse_theme_json(src: &str, dark: bool) -> Result<Theme, String> {
+    let v: serde_json::Value = serde_json::from_str(src).map_err(|e| format!("theme: {e}"))?;
+    for section in ["palette", if dark { "dark" } else { "light" }] {
+        if let Some(obj) = v.get(section).and_then(serde_json::Value::as_object)
+            && let Some((k, _)) = obj.iter().find(|(_, val)| val.as_str().is_some_and(|s| s.starts_with('#') && !s.is_ascii()))
+        {
+            return Err(format!("theme: non-ASCII hex value for {section}.{k}"));
+        }
+    }
+    Theme::from_value(&v, dark)
+}
+
 fn default_theme(dark: bool) -> Option<Theme> {
     crate::themes::json(0, THEME)
-        .and_then(|src| Theme::from_json(&src, dark).ok())
-        .or_else(|| Theme::from_json(THEME, dark).ok())
+        .and_then(|src| parse_theme_json(&src, dark).ok())
+        .or_else(|| parse_theme_json(THEME, dark).ok())
 }
 
 fn load_theme(theme: usize, dark: bool) -> Option<(Theme, bool)> {
     if let Some(src) = crate::themes::json(theme, THEME) {
-        match Theme::from_json(&src, dark) {
+        match parse_theme_json(&src, dark) {
             Ok(t) => return Some((t, false)),
             Err(err) => {
                 eprintln!("opencode-ui: warning=malformed_theme_json theme={theme} dark={dark} error={err:?} fallback=default");
@@ -418,7 +433,7 @@ fn fallback_theme(dark: bool) -> Theme {
     default_theme(dark).unwrap_or_else(|| {
         let mode = if dark { "dark" } else { "light" };
         let empty = format!("{{\"name\":\"fallback\",\"{mode}\":{{}}}}");
-        match Theme::from_json(&empty, dark) {
+        match parse_theme_json(&empty, dark) {
             Ok(t) => t,
             Err(err) => unreachable!("empty theme JSON always parses: {err}"),
         }

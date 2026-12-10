@@ -272,9 +272,9 @@ mod imp {
     use std::thread::ThreadId;
 
     use super::os::{
-        EncodedPaths, close_raw, commit_short_and_avail, install_os_hooks, into_raw_fd, open_file,
-        open_raw_emergency, pid_alive, raw_pid, read_raw, reserve_main_stack_guarantee, write_raw,
-        write_skip_sentinel,
+        EncodedPaths, LeaseProbe, close_raw, commit_short_and_avail, install_os_hooks, into_raw_fd,
+        open_file, open_raw_emergency, pid_alive, raw_pid, read_raw, reserve_main_stack_guarantee,
+        try_lock_profile_lease, write_raw, write_skip_sentinel,
     };
     use super::{
         Effect, Event, FLAG_HEAP_ALLOC, FLAG_PANIC, PollPrevious, Previous, RECORD_BYTES,
@@ -374,7 +374,13 @@ mod imp {
         ARMED.call_once(|| {
             MAIN_TID.set(std::thread::current().id()).ok();
             if let Some(dir) = crate::dirs::data() {
-                PATHS.set(EncodedPaths::new(dir.join("last-exit.bin"), dir.join("skip-restore.bin"))).ok();
+                PATHS
+                    .set(EncodedPaths::new(
+                        dir.join("last-exit.bin"),
+                        dir.join("skip-restore.bin"),
+                        dir.join("opencode.sqlite-boot"),
+                    ))
+                    .ok();
             }
             #[cfg(windows)]
             super::place::arm(crate::dirs::logs());
@@ -416,11 +422,26 @@ mod imp {
         if SKIPPED_HASH.load(Ordering::Acquire) == want {
             return true;
         }
-        if is_blocked_by_peer(opencode_storage::holds_profile()) {
+        let holds = opencode_storage::holds_profile();
+        if is_blocked_by_peer(holds) {
             return false;
         }
         let Some(paths) = PATHS.get() else { return false };
         if !paths.skip.exists() {
+            return false;
+        }
+        let lease = if holds.is_none() {
+            match try_lock_profile_lease() {
+                LeaseProbe::Held(guard) => Some(guard),
+                LeaseProbe::Unchecked => None,
+                LeaseProbe::Busy if opencode_storage::holds_profile() != Some(true) => return false,
+                LeaseProbe::Busy => None,
+            }
+        } else {
+            None
+        };
+        if is_blocked_by_peer(opencode_storage::holds_profile()) {
+            drop(lease);
             return false;
         }
         let matched = std::fs::read(&paths.skip).ok().is_some_and(|b| {
@@ -434,6 +455,7 @@ mod imp {
             RESTORE_SETTLED.store(true, Ordering::Release);
             eprintln!("last-exit: skipped restoring session {id} after 2 consecutive closes; opening Home");
         }
+        drop(lease);
         matched
     }
 
@@ -560,10 +582,26 @@ mod imp {
         // A second copy's fault must never clobber the primary instance's crash record: abort when
         // storage confirmed another instance holds the profile (`Some(false)`) or already observed
         // the lease held by another copy while deciding (`None` + `held_by_another_copy()`).
-        // Pre-profile startup crashes (`None` without a detected peer) still record safely below
-        // after verifying `last-exit.bin` does not belong to a live primary PID.
-        let holds = opencode_storage::holds_profile();
+        // When ownership is still undecided (`None`), acquire a non-blocking lock on the profile
+        // lease file before touching `last-exit.bin` so an earlier-starting peer that just claimed
+        // the lease (even before writing `TAG_RUNNING`) can never have its record overwritten.
+        let mut holds = opencode_storage::holds_profile();
         if is_blocked_by_peer(holds) {
+            return;
+        }
+        let lease = if holds.is_none() {
+            match try_lock_profile_lease() {
+                LeaseProbe::Held(guard) => Some(guard),
+                LeaseProbe::Unchecked => None,
+                LeaseProbe::Busy if opencode_storage::holds_profile() != Some(true) => return,
+                LeaseProbe::Busy => None,
+            }
+        } else {
+            None
+        };
+        holds = opencode_storage::holds_profile();
+        if is_blocked_by_peer(holds) {
+            drop(lease);
             return;
         }
 
@@ -631,6 +669,7 @@ mod imp {
         if restoring && session_hash != 0 && consecutive >= 2 {
             write_skip_sentinel(tag, session_hash);
         }
+        drop(lease);
     }
 
     fn install_panic_hook() {

@@ -71,6 +71,7 @@ pub(super) fn try_take(db: &Path) -> Outcome {
     };
     match lock(&file) {
         Ok(()) => {
+            decide(true);
             *HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
             Outcome::Held
         }

@@ -59,8 +59,6 @@ impl Phase {
 enum Effect {
     /// Wait for stage B on a thread of its own, then [`Event::Joined`].
     Join(Opening),
-    /// Wait for stage B here (the app quits before it was joined).
-    JoinNow(Opening),
     /// Hand the writes made while booting to the storage; with why the database didn't open, when
     /// it didn't. Once the first frame is up ([`Frame::Presented`]), tell the storage and wake every
     /// window.
@@ -114,7 +112,10 @@ fn step(phase: Phase, event: Event) -> (Phase, Option<Effect>) {
             }
             (Phase::Booted { boot, opening, queued: Queued::default() }, None)
         }
-        (Phase::Opening { opening }, Event::Quit) => (Phase::Joining { boot: Arc::default(), queued: Queued::default() }, Some(Effect::JoinNow(opening))),
+        (Phase::Opening { mut opening }, Event::Quit) => match opening.try_storage() {
+            Some((storage, report)) => (Phase::Ready(storage.clone()), Some(Effect::Adopt(storage, Queued::default(), Opened::of(report), Frame::Presented))),
+            None => (Phase::Joining { boot: Arc::default(), queued: Queued::default() }, Some(Effect::Join(opening))),
+        },
         (Phase::Booted { boot, mut opening, queued }, Event::Presented) => match opening.try_storage() {
             // Stage B is usually done long before the first frame: no thread to wait on it.
             Some((storage, report)) => (Phase::Ready(storage.clone()), Some(Effect::Adopt(storage, queued, Opened::of(report), Frame::Presented))),
@@ -123,7 +124,10 @@ fn step(phase: Phase, event: Event) -> (Phase, Option<Effect>) {
         // Another process holds the file and the windows show its stand-in: nothing this run
         // changed is saved, so the quit doesn't wait for the open (it may wait out the lock).
         (Phase::Booted { boot, .. } | Phase::Joining { boot, .. }, Event::Quit) if boot.source.held() => (Phase::Memory(Storage::memory()), None),
-        (Phase::Booted { boot, opening, queued }, Event::Quit) => (Phase::Joining { boot, queued }, Some(Effect::JoinNow(opening))),
+        (Phase::Booted { boot, mut opening, queued }, Event::Quit) => match opening.try_storage() {
+            Some((storage, report)) => (Phase::Ready(storage.clone()), Some(Effect::Adopt(storage, queued, Opened::of(report), Frame::Presented))),
+            None => (Phase::Joining { boot, queued }, Some(Effect::Join(opening))),
+        },
         (Phase::Booted { boot, mut opening, queued }, Event::Need) => match opening.try_storage() {
             Some((storage, report)) => (Phase::Early { storage: storage.clone(), boot }, Some(Effect::Adopt(storage, queued, Opened::of(report), Frame::Pending))),
             None => (Phase::Booted { boot, opening, queued }, None),
@@ -179,7 +183,6 @@ fn send(event: Event) {
                 send(Event::JoinFailed(format!("couldn't start the join thread: {e}")));
             }
         }
-        Some(Effect::JoinNow(opening)) => joined(opening),
         Some(Effect::Adopt(storage, queued, _, frame)) => {
             let notify = NotifyReady;
             queued.apply(&storage);
@@ -208,6 +211,7 @@ impl Drop for JoinGuard {
         if !self.delivered {
             eprintln!("opencode-storage: join thread exited before delivering storage");
             send(Event::JoinFailed("storage join failed unexpectedly".to_owned()));
+            READY.notify_all();
         }
     }
 }
@@ -215,8 +219,8 @@ impl Drop for JoinGuard {
 fn joined(opening: Opening) {
     let mut guard = JoinGuard { delivered: false };
     let (storage, report) = opening.storage();
-    guard.delivered = true;
     send(Event::Joined(storage, Opened::of(report)));
+    guard.delivered = true;
 }
 
 /// This process is the app's one instance: the open may take the database's lock now (the
