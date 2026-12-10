@@ -246,6 +246,7 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
         sel_on,
         sel_mod,
     };
+    let nav_ids_for_tabs = std::rc::Rc::clone(&nav_ids);
     let mut strip = TabStrip::new(key, orientation)
         .words(tab_words())
         .lazy_tabs(slots, move |index| {
@@ -257,9 +258,9 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
                 p,
                 key,
                 tabs[index],
-                nav_ids[index].clone(),
+                nav_ids_for_tabs[index].clone(),
                 index,
-                std::rc::Rc::clone(&nav_ids),
+                std::rc::Rc::clone(&nav_ids_for_tabs),
                 hide_avatars || bare.get(index).copied().unwrap_or(false),
                 label,
                 shortcuts[index],
