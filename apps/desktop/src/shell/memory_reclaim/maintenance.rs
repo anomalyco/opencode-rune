@@ -374,7 +374,7 @@ pub(super) fn run_tail_hooks(
             win_optimize::on_sweep(true, input_waiting);
         }
         SweepMode::Active => {
-            storage_cold_trim::on_active_sweep(*Tracked::untracked(&s.clock));
+            storage_cold_trim::on_active_sweep(*s.clock);
             let _ = crate::plugin_host::PluginHostFeature::trim_source_images_active(s);
             let _ = crate::plugin_host::PluginHostFeature::prune_caches(
                 s,
