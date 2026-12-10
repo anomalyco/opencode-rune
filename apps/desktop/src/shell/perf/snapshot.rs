@@ -29,6 +29,7 @@ const MAX_RECENT_BREACHES: usize = 16;
 #[derive(Clone, Debug)]
 pub struct PerfWindow {
     pub observed: bool,
+    pub pose_telemetry: rune::present::PoseTelemetry,
     panel: Rc<PanelSnapshot>,
 }
 
@@ -66,21 +67,30 @@ pub struct PerfSnapshot {
 }
 
 impl PerfSnapshot {
-    /// Wraps an upstream [`PanelSnapshot`] with observation state and optional latest allocator stats.
+    /// Wraps an upstream [`PanelSnapshot`] with observation state, `PoseOnly` scroll telemetry,
+    /// and optional latest allocator stats.
     pub fn from_panel(
         panel: Rc<PanelSnapshot>,
         observed: bool,
+        pose_telemetry: rune::present::PoseTelemetry,
         latest_allocator: Option<AllocatorStats>,
     ) -> Self {
         Self {
-            window: PerfWindow { observed, panel: Rc::clone(&panel) },
+            window: PerfWindow { observed, pose_telemetry, panel: Rc::clone(&panel) },
             process: PerfProcess { panel, latest_allocator },
         }
     }
 
     /// Honest empty snapshot for a window before its first visible publication.
+    #[cold]
+    #[inline(never)]
     pub fn empty() -> Self {
-        Self::from_panel(Rc::new(PanelSnapshot::default()), false, None)
+        Self::from_panel(
+            Rc::new(PanelSnapshot::default()),
+            false,
+            rune::present::PoseTelemetry::default(),
+            None,
+        )
     }
 
     /// Underlying shared [`PanelSnapshot`] for [`rune_perf_monitor::ui::build_shape`].
@@ -520,6 +530,8 @@ fn live_window_js(
     )
 }
 
+#[cold]
+#[inline(never)]
 fn fallback_window_js(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
     let w = &*snap.window;
     let frame_vals: Vec<Val> = w.frames.iter().map(|pt| frame_point_obj(ctx, pt)).collect();
