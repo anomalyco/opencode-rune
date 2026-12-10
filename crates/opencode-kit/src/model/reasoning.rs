@@ -56,9 +56,7 @@ fn may_have_math_str(s: &str) -> bool {
         || s.contains("\\(")
         || s.contains("\\[")
         || (has_fence_marker(s)
-            && (has_ascii_ci(s.as_bytes(), b"math")
-                || has_ascii_ci(s.as_bytes(), b"latex")
-                || has_ascii_ci(s.as_bytes(), b"tex")))
+            && (has_ascii_ci(s.as_bytes(), b"math") || has_ascii_ci(s.as_bytes(), b"latex")))
 }
 
 fn compute_flags(s: &str) -> u8 {
@@ -77,9 +75,7 @@ fn compute_flags(s: &str) -> u8 {
         || s.contains("\\(")
         || s.contains("\\[")
         || (has_fence
-            && (has_ascii_ci(s.as_bytes(), b"math")
-                || has_ascii_ci(s.as_bytes(), b"latex")
-                || has_ascii_ci(s.as_bytes(), b"tex")))
+            && (has_ascii_ci(s.as_bytes(), b"math") || has_ascii_ci(s.as_bytes(), b"latex")))
     {
         flags |= FLAG_MAY_HAVE_MATH;
     }
@@ -101,6 +97,8 @@ struct SettledReasoning {
 enum ReasoningStorage {
     #[default]
     Empty,
+    // Boxed so `ReasoningText` stays 16 B inline and `Part::Reasoning` stays 32 B (`Part <= 40 B`).
+    #[allow(clippy::box_collection)]
     Live(Box<String>),
     Settled(Box<SettledReasoning>),
 }
@@ -156,6 +154,28 @@ impl ReasoningText {
         if let ReasoningStorage::Live(s) = std::mem::take(&mut self.0) {
             *self = Self::settled(&s);
         }
+    }
+
+    /// Restores a `Settled` slot back to `Live` when a reasoning part stays open across a page
+    /// merge, keeping streaming appends and proofs on uncompressed `String`.
+    pub fn ensure_live(&mut self) {
+        if !matches!(self.0, ReasoningStorage::Settled(_)) {
+            return;
+        }
+        if let ReasoningStorage::Settled(sr) = std::mem::take(&mut self.0) {
+            let s = sr.body.as_cow().into_owned();
+            self.0 = if s.is_empty() {
+                ReasoningStorage::Empty
+            } else {
+                ReasoningStorage::Live(Box::new(s))
+            };
+        }
+    }
+
+    /// Whether this slot is settled (`Empty` or `Settled`) with precomputed metadata.
+    #[inline]
+    pub fn is_settled(&self) -> bool {
+        matches!(self.0, ReasoningStorage::Empty | ReasoningStorage::Settled(_))
     }
 
     /// Replaces this slot with settled text (precomputing metadata and compressing `>= 2048 B`).
@@ -306,7 +326,7 @@ impl ReasoningText {
         }
     }
 
-    /// Whether `self` starts with `prefix` without decompressing on empty prefixes or exact matches.
+    /// Whether `self` starts with `prefix` without decompressing on empty prefixes or equal lengths.
     pub fn starts_with_reasoning(&self, prefix: &Self) -> bool {
         if prefix.is_empty() {
             return true;
@@ -314,8 +334,8 @@ impl ReasoningText {
         if self.len() < prefix.len() {
             return false;
         }
-        if self == prefix {
-            return true;
+        if self.len() == prefix.len() {
+            return self == prefix;
         }
         self.as_cow().starts_with(prefix.as_cow().as_ref())
     }

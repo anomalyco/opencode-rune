@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 mod snap;
 
-use self::snap::{next_reveal_offset, snap_stream_slice_with};
+use self::snap::{initial_stream_seed, next_reveal_offset, snap_stream_slice_with};
 use crate::TimelineHost;
 
 /// Eviction FIFO entry for `(session_id, message_id, part_index)`.
@@ -94,10 +94,44 @@ struct DripEffects {
     next_wake: Option<f64>,
 }
 
+/// Explicit turn-structure role cached on each [`Drip`] from the last transcript sync so
+/// sub-delta frames step pending drips in place without rescanning `t.messages`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DripRole {
+    Live,
+    Superseded,
+    #[default]
+    Settled,
+}
+
+impl DripRole {
+    #[inline]
+    fn from_flags(live: bool, superseded: bool) -> Self {
+        if superseded {
+            Self::Superseded
+        } else if live {
+            Self::Live
+        } else {
+            Self::Settled
+        }
+    }
+
+    #[inline]
+    fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    #[inline]
+    fn is_superseded(self) -> bool {
+        matches!(self, Self::Superseded)
+    }
+}
+
 /// Continuous leaky-bucket Adaptive Drip state for one streaming text part.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Drip {
     phase: DripPhase,
+    role: DripRole,
     message: usize,
     cursor: f64,
     rate: f64,
@@ -107,10 +141,6 @@ struct Drip {
     ema_batch_dt: f64,
     last_tick: f64,
     shown: usize,
-    /// Cached turn-structure flags from the last transcript sync so sub-delta frames step
-    /// pending drips in place without rescanning `t.messages`.
-    part_live: bool,
-    superseded: bool,
 }
 
 /// How long a reply's remaining buffer drains once its turn ends: 90 ms, linearly.
@@ -128,33 +158,6 @@ fn drip_step(hz: Option<f64>) -> f64 {
     1.0 / hz
 }
 
-/// Seeds the first displayable word of a freshly mounted live stream so `TurnText` never opens
-/// as a `0`-byte empty top-padding box before glyphs appear.
-fn initial_stream_seed(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    while i < bytes.len() && matches!(bytes[i], b'#' | b'-' | b'*' | b'+' | b'>' | b'0'..=b'9' | b'.' | b')') {
-        i += 1;
-    }
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-    }
-    let cap = (i + 18).min(bytes.len());
-    while i < cap && !bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    while i < bytes.len() && !text.is_char_boundary(i) {
-        i += 1;
-    }
-    snap_stream_slice_with(text, i, false)
-}
-
 impl Drip {
     fn new(text: &str, live: bool, already_seen: bool, reduced: bool, now: f64) -> Self {
         let len = text.len();
@@ -166,6 +169,7 @@ impl Drip {
         let init_rate = ((len as f64) / 0.08).clamp(90.0, 420.0);
         Self {
             phase: if live { DripPhase::Streaming } else { DripPhase::Done },
+            role: if live { DripRole::Live } else { DripRole::Settled },
             message: 0,
             cursor: start as f64,
             rate: init_rate,
@@ -175,8 +179,6 @@ impl Drip {
             ema_batch_dt: 0.065,
             last_tick: now,
             shown: start,
-            part_live: live,
-            superseded: false,
         }
     }
 
@@ -555,8 +557,8 @@ fn poll_watched<S: TimelineHost>(s: &S, now: f64, tx: &mut Tx) -> PollOutcome {
     let mut tail_stepped = false;
     s.with_transcript(sid, |t| {
         // Sub-delta fast path: when transcript version, message count, live, and instant are all
-        // unchanged, turn structure and cached `(part_live, superseded)` flags are invariant. Step
-        // only the 1–2 `(mi, pi)` entries already in `hold.pending` in place with zero allocations.
+        // unchanged, turn structure and cached `DripRole` are invariant. Step only the 1–2
+        // `(mi, pi)` entries already in `hold.pending` in place with zero allocations.
         if let Some((v, prev_len)) = prior
             && Some(v) == version
             && t.messages.len() == prev_len
@@ -577,8 +579,8 @@ fn poll_watched<S: TimelineHost>(s: &S, now: f64, tx: &mut Tx) -> PollOutcome {
                         let was_draining = d.shown < d.last_len;
                         let effects = d.step(DripEvent {
                             text,
-                            live: d.part_live,
-                            superseded: d.superseded,
+                            live: d.role.is_live(),
+                            superseded: d.role.is_superseded(),
                             instant,
                             now,
                             step_dt,
@@ -702,8 +704,7 @@ fn poll_watched<S: TimelineHost>(s: &S, now: f64, tx: &mut Tx) -> PollOutcome {
             };
             let was_draining = d.shown < d.last_len;
             d.message = mi;
-            d.part_live = part_live;
-            d.superseded = superseded;
+            d.role = DripRole::from_flags(part_live, superseded);
             let effects = d.step(DripEvent { text, live: part_live, superseded, instant, now, step_dt });
             tail_stepped |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
             if let Some(w) = effects.next_wake {
@@ -718,12 +719,13 @@ fn poll_watched<S: TimelineHost>(s: &S, now: f64, tx: &mut Tx) -> PollOutcome {
         }
         pending.truncate(keep_len);
         drip.retain(|session, messages| {
-            messages.retain(|_, parts| {
+            messages.retain(|msg_id, parts| {
                 let before = parts.len();
                 parts.retain(|&part, d| {
                     session == sid
-                        && (d.message < from || live_keys.binary_search(&(d.message, part)).is_ok())
                         && !matches!(d.phase, DripPhase::Done)
+                        && t.messages.get(d.message).is_some_and(|m| m.id() == msg_id.as_str())
+                        && (d.message < from || live_keys.binary_search(&(d.message, part)).is_ok())
                 });
                 let removed = parts.len() != before;
                 if session == sid && prior_len.is_some() {

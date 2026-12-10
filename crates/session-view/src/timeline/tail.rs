@@ -408,6 +408,9 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
             .iter()
             .zip(&it.locs)
             .map(|(part, &(mi, pi, msg_id))| {
+                if !part.streaming && part.body.is_settled() {
+                    return crate::style::ThoughtStreamMeta::default();
+                }
                 let cow = part.body.as_cow();
                 super::row_build::reasoning_scan_and_meta(s, t, mi, pi, msg_id, row_key, cow.as_ref(), part.streaming).1
             })

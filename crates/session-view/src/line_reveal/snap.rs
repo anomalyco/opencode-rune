@@ -1,5 +1,32 @@
 //! Markdown-safe word-boundary snapping and next-reveal lookahead for [`super::Hold`].
 
+/// Seeds the first displayable word of a freshly mounted live stream so `TurnText` never opens
+/// as a `0`-byte empty top-padding box before glyphs appear.
+pub(super) fn initial_stream_seed(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b'#' | b'-' | b'*' | b'+' | b'>' | b'0'..=b'9' | b'.' | b')') {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let cap = (i + 18).min(bytes.len());
+    while i < cap && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    snap_stream_slice_with(text, i, false)
+}
+
 #[inline]
 fn is_word_sep(c: u8) -> bool {
     matches!(c, b' ' | b'\n' | b'\t' | b'.' | b',' | b'!' | b'?' | b';' | b':' | b')' | b']')

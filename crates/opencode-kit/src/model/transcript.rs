@@ -208,7 +208,17 @@ impl Transcript {
                                 reasoning_ord += 1;
                                 if let Some(Part::Reasoning { text: o, completed: o_done, .. }) = shown && o.starts_with_reasoning(f) {
                                     if both_open && f_done.is_none() && o_done.is_none() { keep_streaming.push((false, ord)); }
-                                    if o.len() > f.len() { *f = o.clone(); return true; }
+                                    let mut changed = false;
+                                    if f_done.is_none() && o_done.is_some() {
+                                        *f_done = *o_done;
+                                        changed = true;
+                                    }
+                                    if o.len() > f.len() {
+                                        *f = o.clone();
+                                        changed = true;
+                                    }
+                                    if f_done.is_some() { f.settle(); } else { f.ensure_live(); }
+                                    return changed;
                                 }
                                 false
                             }
@@ -529,7 +539,7 @@ impl Transcript {
             }
             "session.text.ended" | "session.reasoning.ended" => {
                 let (msg_at, a) = self.assistant_at(&mid)?;
-                let full = d["text"].as_str().map(str::to_owned);
+                let full = d["text"].as_str();
                 let want_text = ty == "session.text.ended";
                 unmark_streaming(&mid, want_text, stream_ordinal(&a.parts, want_text, ordinal));
                 let idx = slot(&a.parts, want_text, ordinal).or_else(|| slot(&a.parts, want_text, None));
@@ -538,13 +548,16 @@ impl Transcript {
                     let mut final_len = 0usize;
                     a.parts.update(k, |part| match part {
                         Part::Text { text } => {
-                            if let Some(f) = full { *text = f; }
+                            if let Some(f) = full {
+                                text.clear();
+                                text.push_str(f);
+                            }
                             super::shrink_string_slack(text);
                             final_len = text.len();
                         }
                         Part::Reasoning { text, completed, .. } => {
                             if let Some(f) = full {
-                                text.set_settled(&f);
+                                text.set_settled(f);
                             } else {
                                 text.settle();
                             }
@@ -565,7 +578,16 @@ impl Transcript {
                 } else {
                     let f = full?;
                     let idx = a.parts.len();
-                    a.push_part(new_stream_part(want_text, f, now, OptTimestamp::some(now)));
+                    let part = if want_text {
+                        Part::Text { text: f.to_owned() }
+                    } else {
+                        Part::Reasoning {
+                            text: super::ReasoningText::settled(f),
+                            started: now,
+                            completed: OptTimestamp::some(now),
+                        }
+                    };
+                    a.push_part(part);
                     if want_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) {
                         a.set_text_phase(idx, phase);
                     }

@@ -432,16 +432,24 @@ impl RowSpec {
                                     let content_hash = if open || shutting {
                                         let mut h = DefaultHasher::new();
                                         1u8.hash(&mut h);
-                                        stream_meta.reserve(steps.len());
-                                        for (st, loc) in steps.iter().zip(group.iter()) {
+                                        for (i, (st, loc)) in steps.iter().zip(group.iter()).enumerate() {
                                             if let Step::Thought { msg, index, body, took_ms, started } = st {
                                                 let part_streaming = live && took_ms.is_none();
-                                                let cow = body.as_cow();
-                                                let (scan, meta) = stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming);
-                                                has_math |= scan.has(FLAG_MATH);
-                                                has_mermaid |= scan.has(FLAG_MERMAID);
-                                                (msg, index, scan.hash, body.len(), took_ms, started).hash(&mut h);
-                                                stream_meta.push(meta);
+                                                if !part_streaming && body.is_settled() {
+                                                    let m = body.may_have_math();
+                                                    let d = body.may_have_mermaid();
+                                                    has_math |= m;
+                                                    has_mermaid |= d;
+                                                    (0u8, msg, index, body.len(), body.content_hash(), m, d, took_ms, started).hash(&mut h);
+                                                } else {
+                                                    let cow = body.as_cow();
+                                                    let (scan, meta) = stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming);
+                                                    has_math |= scan.has(FLAG_MATH);
+                                                    has_mermaid |= scan.has(FLAG_MERMAID);
+                                                    (1u8, msg, index, scan.hash, body.len(), took_ms, started).hash(&mut h);
+                                                    stream_meta.resize(i, crate::style::ThoughtStreamMeta::default());
+                                                    stream_meta.push(meta);
+                                                }
                                             }
                                         }
                                         hold_math_if(s, has_math);
@@ -712,8 +720,12 @@ impl RowSpec {
                                     .zip(group.iter())
                                     .filter_map(|(st, loc)| match st {
                                         Step::Thought { msg, body, took_ms, .. } => {
+                                            let part_streaming = live && took_ms.is_none();
+                                            if !part_streaming && body.is_settled() {
+                                                return Some(crate::style::ThoughtStreamMeta::default());
+                                            }
                                             let cow = body.as_cow();
-                                            Some(stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), live && took_ms.is_none()).1)
+                                            Some(stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming).1)
                                         }
                                         _ => None,
                                     })
