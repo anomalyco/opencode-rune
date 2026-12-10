@@ -451,9 +451,28 @@ impl TranscriptEdits {
         self.unpacked_at.get(id).copied()
     }
 
-    /// Drains pending per-session unpack timestamps into `cold_pack::Driver`.
-    pub(crate) fn take_unpacked(&mut self) -> FxHashMap<String, Instant> {
-        std::mem::take(&mut self.unpacked_at)
+    /// Drains pending unpack timestamps for sessions present in `transcripts` (pruning expired
+    /// entries older than `max_age` so evicted sessions never linger), preserving other servers'
+    /// pending unpack entries across active and parked `cold_pack` polls.
+    pub(crate) fn take_unpacked_for(
+        &mut self,
+        transcripts: &HashMap<String, Transcript>,
+        now: Instant,
+        max_age: std::time::Duration,
+    ) -> Vec<(String, Instant)> {
+        if self.unpacked_at.is_empty() {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        self.unpacked_at.retain(|id, &mut at| {
+            if transcripts.contains_key(id) {
+                taken.push((id.clone(), at));
+                false
+            } else {
+                now.saturating_duration_since(at) < max_age
+            }
+        });
+        taken
     }
 }
 
