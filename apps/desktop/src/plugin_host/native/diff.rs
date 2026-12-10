@@ -299,6 +299,7 @@ fn document(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, sid: &str) -> JsResult<Val> {
                 sr.show(&path);
                 sr.tree.reveal(&path, tx);
             });
+            crate::review::request_missing_file_texts(s, &id);
         })?;
         Ok(Val::UNDEFINED)
     });
@@ -519,6 +520,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 s.set_review_expand_mode(expand);
                 if let Some(path) = file {
                     with_review_mut(s, &id, |sr| sr.show(&path));
+                    crate::review::request_missing_file_texts(s, &id);
                 }
             }));
         }
@@ -634,6 +636,7 @@ fn step_review_file(app: &mut App, sid: &str, forward: bool, tx: &mut Tx) -> boo
         sr.show(&target);
         sr.tree.reveal(&target, tx);
     });
+    crate::review::request_missing_file_texts(app, sid);
     super::super::bump();
     if matches!(tx.focused(), Some("review-prev-file" | "review-next-file")) {
         tx.focus(if forward { "review-next-file" } else { "review-prev-file" }, false);
@@ -684,4 +687,98 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return step_review_file(app, &sid, t == "]", tx);
     }
     app.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(&sid).is_some_and(|sr| sr.diffs.handle_key(ev, tx, &crate::code_view::DesktopKeys))
+}
+
+/// Whether any currently visible plugin surface (panel, mobile view, dialog, popover, pill,
+/// auxiliary window, or slot) rendered `ui.diffView` over a session `DiffDocument`.
+pub(crate) fn has_visible_diff_view(s: &App) -> bool {
+    let plugins = rune::Tracked::untracked(&s.plugins);
+    let settings_open = s.settings_open();
+    let narrow = s.narrow();
+    let more_view = narrow
+        .then(|| rune::Tracked::untracked(&s.layout).narrow.more.drawn_view())
+        .flatten();
+    let on_home = matches!(rune::Tracked::untracked(&s.route), crate::Route::Home);
+    let on_draft = matches!(rune::Tracked::untracked(&s.route), crate::Route::Draft(_));
+    let popup_open = s.popup.is_open();
+    let active_page = settings_open
+        .then(|| s.kernel.slots.try_untracked(&crate::settings::SETTINGS_PAGES).map(|st| &st.page))
+        .flatten();
+    for p in &plugins.list {
+        let Ok(reads) = p.half.reads.try_borrow() else { continue };
+        let Ok(empty) = p.half.empty.try_borrow() else { continue };
+        let Ok(failed) = p.half.failed.try_borrow() else { continue };
+        for (surface, deps) in reads.iter() {
+            if !deps.iter().any(|d| matches!(d, Dep::Diff(_) | Dep::NarrowReview(_)))
+                || empty.contains(surface.as_str())
+                || failed.contains(surface.as_str())
+            {
+                continue;
+            }
+            let visible = if let Some(win_id) = surface.strip_prefix("window:") {
+                crate::plugin_host::aux_windows::is_open_in(s, &p.half.id, win_id)
+            } else if let Some(dlg_id) = surface.strip_prefix("dialog:") {
+                plugins.dialog.as_ref().is_some_and(|d| d.plugin == p.half.id && d.id == dlg_id)
+            } else if let Some(pop_id) =
+                surface.strip_prefix("popover:").or_else(|| surface.strip_prefix("flyout:"))
+            {
+                plugins.overlay.popover_open(&p.half.id, pop_id)
+            } else if let Some(pill_id) = surface.strip_prefix("pill:") {
+                plugins.overlay.pill_open(&p.half.id, pill_id)
+            } else if let Some(rest) = surface.strip_prefix("panel:") {
+                let (core, is_mobile) = match rest.strip_suffix(":mobile") {
+                    Some(core) => (core, true),
+                    None => (rest, false),
+                };
+                let mut parts = core.splitn(3, ':');
+                let spec_id = parts.next().unwrap_or("");
+                let _sid = parts.next();
+                let instance = parts.next().unwrap_or("");
+                let tab_id = if instance.is_empty() || is_mobile { spec_id } else { instance };
+                let tab_key = crate::panels::panel_key(&p.half.id, tab_id);
+                if is_mobile {
+                    !settings_open
+                        && narrow
+                        && (s.narrow_view() == tab_key || more_view == Some(tab_key.as_str()))
+                } else {
+                    !settings_open && !narrow && s.side_tab_visible(&tab_key)
+                }
+            } else if surface.starts_with("slot:window.bottom:")
+                || surface.starts_with("slot:window.right:")
+                || surface.starts_with("slot:window.overlay:")
+            {
+                true
+            } else if surface.starts_with("slot:sidebar.") || surface.starts_with("slot:session.") {
+                !settings_open
+            } else if surface.starts_with("slot:home.main:") {
+                !settings_open && on_home
+            } else if surface.starts_with("slot:new-session.composer.after:") {
+                !settings_open && on_draft
+            } else if surface.starts_with("slot:session.message.menu:") {
+                popup_open
+            } else if let Some(page_id) =
+                surface.strip_prefix("page:").or_else(|| surface.strip_prefix("page-actions:"))
+            {
+                let Ok(contribs) = p.half.contribs.try_borrow() else { continue };
+                active_page.is_some_and(|page| {
+                    contribs.settings_pages.iter().any(|c| {
+                        c.spec.id == page_id
+                            && match &c.spec.page {
+                                Some(host) => host.as_str() == page.id(),
+                                None => matches!(
+                                    page,
+                                    crate::settings::pages::Page::Plugin(k) if k == c.key
+                                ),
+                            }
+                    })
+                })
+            } else {
+                false
+            };
+            if visible {
+                return true;
+            }
+        }
+    }
+    false
 }

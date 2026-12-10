@@ -67,9 +67,11 @@ impl DiffSyntaxData {
     pub(crate) fn attached_src(&self, f: usize) -> Option<&SharedLines> { self.attached.iter().find(|(i, _)| *i == f).map(|(_, s)| s) }
     pub(crate) fn attached_bytes(&self) -> usize { self.attached.iter().fold(0, |a, (_, s)| a.saturating_add(s.bytes())) }
 
-    pub(crate) fn extract_sources(&mut self, files: &[FileDiff], active: Option<usize>) {
+    /// Extracts shared `Side::New` line tables: when `only == Some(idx)` (single-file Review
+    /// preview), extracts only `idx` instead of eagerly copying and indexing every non-active file.
+    pub(crate) fn extract_sources(&mut self, files: &[FileDiff], only: Option<usize>) {
         let mut total = self.attached_bytes();
-        for f in active.into_iter().chain((0..files.len()).filter(|&f| Some(f) != active)) {
+        for f in only.map_or(0..files.len(), |f| f..f.saturating_add(1).min(files.len())) {
             let Some(text) = files[f].text(Side::New) else { continue };
             let src = SharedLines::new(Arc::from(text));
             let bytes = src.bytes();
@@ -152,9 +154,15 @@ impl DiffSyntax {
         d.has_pending.set(any);
     }
 
-    pub(crate) fn touch_attached(&self, file: usize) {
+    pub(crate) fn touch_attached(&self, file: usize) -> bool {
         let att = &mut self.0.borrow_mut().1.attached;
-        if let Some(pos) = att.iter().position(|(f, _)| *f == file) { let item = att.remove(pos); att.push(item); }
+        if let Some(pos) = att.iter().position(|(f, _)| *f == file) {
+            let item = att.remove(pos);
+            att.push(item);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn attach(&self, file: usize, text: Arc<str>, active: Option<usize>) -> Option<Vec<(usize, SharedLines)>> {
@@ -179,8 +187,13 @@ impl DiffSyntax {
         out
     }
 
-    pub(crate) fn attached_matches(&self, other: &[(usize, SharedLines)]) -> bool {
+    pub(crate) fn attached_matches(&self, other: &[(usize, SharedLines)], only: Option<usize>) -> bool {
         let d = &self.0.borrow().1;
+        if let Some(f) = only
+            && let Some((_, want)) = other.iter().find(|(i, _)| *i == f)
+        {
+            return d.attached_src(f).is_some_and(|c| c.text == want.text);
+        }
         (other.is_empty() || !d.attached.is_empty()) && other.iter().all(|(f, s)| d.attached_src(*f).is_none_or(|c| c.text == s.text))
     }
 

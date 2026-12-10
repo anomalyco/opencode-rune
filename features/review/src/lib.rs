@@ -32,8 +32,8 @@ use serde_json::Value;
 
 pub use engine::{
     apply_reply, ensure_session, execute_job, note_branch_updated, note_event, open_for_session, poll,
-    prefetch_vcs, refresh, refresh_on_open, request_file_text, set_diff_mode, set_expand_mode, set_mode,
-    set_session_mode, show, sync_narrow_wrap,
+    prefetch_vcs, refresh, refresh_on_open, request_file_text, request_missing_file_texts, set_diff_mode,
+    set_expand_mode, set_mode, set_session_mode, show, sync_narrow_wrap,
 };
 pub use focus::{Anchor, Located, focus_change, locate};
 pub use folders::expand_folder;
