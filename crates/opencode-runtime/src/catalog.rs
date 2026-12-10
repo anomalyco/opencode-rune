@@ -329,9 +329,11 @@ impl Catalog {
     }
 
     /// Drops cached snapshots whose `Tracked<Vec<SessionInfo>>` cell ID is not in `keep_cells`
-    /// and shrinks excess outer vector capacity. Returns the number of dropped server snapshots.
-    pub fn prune_inactive(&mut self, keep_cells: &[u64]) -> usize {
-        let slots = self.0.get_mut();
+    /// and shrinks excess outer deque capacity without requiring `&mut self` (so callers holding
+    /// an untracked `Slot<Catalog>` reference never bump its `Tracked` version). Returns the
+    /// number of dropped server snapshots.
+    pub fn prune_inactive(&self, keep_cells: &[u64]) -> usize {
+        let Ok(mut slots) = self.0.try_borrow_mut() else { return 0 };
         let before = slots.len();
         slots.retain(|s| keep_cells.contains(&s.key.0));
         if slots.is_empty() {

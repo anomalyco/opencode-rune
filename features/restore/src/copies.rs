@@ -455,6 +455,9 @@ pub(crate) fn flush_due_deferred(
     skip_id: Option<&str>,
 ) {
     if host.restore().copies.deferred.is_empty() {
+        if host.restore().copies.deferred.capacity() > 0 {
+            host.restore_mut().copies.deferred.shrink_to_fit();
+        }
         return;
     }
     let clock = host.clock();
@@ -474,12 +477,7 @@ pub(crate) fn flush_due_deferred(
             write_to_storage(host, &entry.server, &id, entry.stamp, entry.bytes, entry.sig, clock);
         }
     }
-    shrink_deferred_if_empty(host);
-}
-
-pub(crate) fn shrink_deferred_if_empty(host: &mut dyn RestoreHost) {
-    let deferred = &host.restore().copies.deferred;
-    if deferred.is_empty() && deferred.capacity() > 0 {
+    if host.restore().copies.deferred.is_empty() && host.restore().copies.deferred.capacity() > 0 {
         host.restore_mut().copies.deferred.shrink_to_fit();
     }
 }
@@ -569,9 +567,11 @@ fn enforce_deferred_budget(host: &mut dyn RestoreHost, prefer_keep: &str) {
             if deferred.len() <= MAX_DEFERRED_SESSIONS && total_bytes <= MAX_DEFERRED_BYTES {
                 break;
             }
+            // Never evict the active `prefer_keep` session: a single >1 MiB active session keeps
+            // its 120 s cooldown instead of rewriting to SQLite on every settle.
             deferred
                 .iter()
-                .filter(|(k, _)| deferred.len() == 1 || k.as_str() != prefer_keep)
+                .filter(|(k, _)| k.as_str() != prefer_keep)
                 .min_by(|(_, a), (_, b)| a.until.total_cmp(&b.until))
                 .map(|(k, _)| k.clone())
         };

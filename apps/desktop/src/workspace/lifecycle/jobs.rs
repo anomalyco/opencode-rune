@@ -326,7 +326,7 @@ impl App {
             connect_ver: self.kernel.slots.version(&crate::connect::CONNECT),
             sessions_lineage_ver: crate::session_cost::sessions_lineage_version(self),
             checkout_ver: self.checkout.version(),
-            source_ver: rune::Tracked::version(&self.source),
+            source_ver: (rune::Tracked::id(&self.source), rune::Tracked::version(&self.source)),
             active_server_hash,
             picker_reads_rev: self.jobs.server.picker_reads.rev(),
         }

@@ -449,7 +449,7 @@ pub struct SyncActiveStamp {
     pub connect_ver: u64,
     pub sessions_lineage_ver: (u64, u64),
     pub checkout_ver: u64,
-    pub source_ver: u64,
+    pub source_ver: (u64, u64),
     pub active_server_hash: u64,
     pub picker_reads_rev: u64,
 }
@@ -592,7 +592,7 @@ pub fn first(host: &mut dyn ConnectHost, replies: [Option<Value>; 4]) {
 /// Refreshes all catalogs against the active server immediately (reconnect / one-shot empty-model
 /// boot), including the active directory's location-scoped reads.
 pub fn refresh(host: &mut dyn ConnectHost) {
-    let active_dir = host.agent_directory();
+    let active_dir = host.agent_directory_ref().map(Cow::into_owned);
     for list in PickerList::POLL_ALL {
         step_and_run(host, list, CatalogEvent::Refresh { active_dir: active_dir.as_deref() }, None, None);
     }
@@ -610,7 +610,7 @@ pub fn on_updated(
     now: f64,
     tx: Option<&mut Tx>,
 ) -> bool {
-    let active_dir = host.agent_directory();
+    let active_dir = host.agent_directory_ref().map(Cow::into_owned);
     let effects = step_catalog(
         host.picker_reads_mut().catalog_mut(list),
         CatalogEvent::Updated { loc, active_dir: active_dir.as_deref(), server_dir, now },

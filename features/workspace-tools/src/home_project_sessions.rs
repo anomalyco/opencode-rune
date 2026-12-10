@@ -301,6 +301,14 @@ impl ProjectSessions {
         matches!(self.state, State::Stale { .. })
     }
 
+    /// Owning server of cached `Stale` sessions, if currently in `State::Stale`.
+    pub fn stale_server(&self) -> Option<&ServerKey> {
+        match &self.state {
+            State::Stale { target, .. } => Some(&target.server),
+            _ => None,
+        }
+    }
+
     /// Drains a completed background fetch without requiring `&mut self`.
     pub fn take_ready(&self) -> Option<(Attempt, Option<Vec<SessionInfo>>)> {
         self.fetch.take()

@@ -363,19 +363,27 @@ pub fn hydrated(host: &dyn RestoreHost) -> bool {
 }
 
 /// Flushes and drops off-route/expired `Copies::deferred` buffers (or all deferred buffers when
-/// `force_deferred` is true), shrinks an empty deferred map, and drops stale `boot_previews` once
+/// `force_deferred` is true), shrinking empty map capacity, and drops stale `boot_previews` for
+/// live/online servers approved by `can_drop_boot_preview` once initial hydration is complete and
 /// [`BOOT_PREVIEW_TTL_SECS`] has elapsed since launch. Callers should guard with
 /// [`Restore::has_trimmable`] via an untracked read so clean windows never bump `RESTORE`.
-pub fn trim_restore(host: &mut dyn RestoreHost, force_deferred: bool) {
+pub fn trim_restore(
+    host: &mut dyn RestoreHost,
+    force_deferred: bool,
+    can_drop_boot_preview: Option<&dyn Fn(&ServerKey) -> bool>,
+) {
     let current_route = match host.route() {
         RestoreRoute::Session { server, id } => Some((server, id)),
         _ => None,
     };
     copies::flush_due_deferred(host, current_route.as_ref(), force_deferred, None);
-    copies::shrink_deferred_if_empty(host);
     let clock = host.clock();
-    if clock.is_finite() && clock >= preview::BOOT_PREVIEW_TTL_SECS {
-        let _ = preview::clear_stale_boot_previews(host);
+    if let Some(can_drop) = can_drop_boot_preview
+        && host.restore().hydrated()
+        && clock.is_finite()
+        && clock >= preview::BOOT_PREVIEW_TTL_SECS
+    {
+        let _ = preview::clear_stale_boot_previews(host, can_drop);
     }
 }
 

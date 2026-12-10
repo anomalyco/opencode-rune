@@ -191,18 +191,24 @@ pub fn clear_boot_preview(host: &mut dyn RestoreHost, server: &ServerKey, id: &s
     }
 }
 
-/// Drops all remaining unconsumed boot previews and frees map capacity once the post-launch
-/// window ([`BOOT_PREVIEW_TTL_SECS`]) has elapsed.
-pub fn clear_stale_boot_previews(host: &mut dyn RestoreHost) -> bool {
+/// Drops unconsumed boot previews whose owning server is live/online (`can_drop(server)`) and
+/// frees map capacity when empty, preserving offline tabs' sole Frame-0 previews.
+pub fn clear_stale_boot_previews(
+    host: &mut dyn RestoreHost,
+    can_drop: &dyn Fn(&ServerKey) -> bool,
+) -> bool {
     let bp = &host.restore().boot_previews;
-    if bp.is_empty() && bp.capacity() == 0 {
+    let has_any = bp.keys().any(|(srv, _)| can_drop(srv)) || (bp.is_empty() && bp.capacity() > 0);
+    if !has_any {
         return false;
     }
     let bp = &mut host.restore_mut().boot_previews;
-    let had = !bp.is_empty();
-    bp.clear();
-    bp.shrink_to_fit();
-    had
+    let before = bp.len();
+    bp.retain(|(srv, _), _| !can_drop(srv));
+    if bp.is_empty() && bp.capacity() > 0 {
+        bp.shrink_to_fit();
+    }
+    bp.len() != before
 }
 
 /// The turn the shown session's place stands in, when it's read up from its end.

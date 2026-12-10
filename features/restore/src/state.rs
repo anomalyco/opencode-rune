@@ -598,23 +598,34 @@ impl Restore {
         self.blobs.pending_keys()
     }
 
-    /// Untracked pre-check whether [`crate::trim_restore`] has stale `boot_previews` or
-    /// off-route/expired `copies.deferred` buffers to flush or reclaim (so clean windows never
-    /// bump `RESTORE`).
+    /// Untracked pre-check whether [`crate::trim_restore`] has stale `boot_previews` (only after
+    /// initial hydration completes, [`preview::BOOT_PREVIEW_TTL_SECS`] elapses, and
+    /// `can_drop_boot_preview` approves the owning server) or off-route/expired `copies.deferred`
+    /// buffers to flush or reclaim (so clean windows never bump `RESTORE`).
     pub fn has_trimmable(
         &self,
         current_route: Option<(&ServerKey, &str)>,
         clock: f64,
         force_deferred: bool,
+        can_drop_boot_preview: Option<&dyn Fn(&ServerKey) -> bool>,
     ) -> bool {
-        let stale_boot = (!self.boot_previews.is_empty() || self.boot_previews.capacity() > 0)
-            && clock.is_finite()
-            && clock >= preview::BOOT_PREVIEW_TTL_SECS;
+        let stale_boot = can_drop_boot_preview.is_some_and(|can_drop| {
+            self.hydrated()
+                && clock.is_finite()
+                && clock >= preview::BOOT_PREVIEW_TTL_SECS
+                && (self.boot_previews.keys().any(|(srv, _)| can_drop(srv))
+                    || (self.boot_previews.is_empty() && self.boot_previews.capacity() > 0))
+        });
         stale_boot || self.copies.has_trimmable_deferred(current_route, clock, force_deferred)
     }
 
-    /// Approximate heap bytes retained across `copies.deferred` (and copy maps), `boot_previews`,
-    /// `drafts`, `parked`, `edits`, and `undo`.
+    /// Approximate heap bytes retained across `copies` (including `copies.deferred`),
+    /// `boot_previews`, `drafts`, `parked`, `edits`, and `undo`.
+    ///
+    /// Intentionally excludes small persistence/tracking metadata (`written`, `previews`, `blobs`,
+    /// `unread_tabs`, `unread_closed`, `inbox_server_cutoffs`, `shown`, shared `ServerKey`
+    /// `Arc<str>` payloads, and `Quote::source` JSON values) and approximates private
+    /// `rune::TextEdit` undo/redo step payloads at 64 B per step.
     pub fn estimated_bytes(&self) -> usize {
         let mut total = self
             .copies
