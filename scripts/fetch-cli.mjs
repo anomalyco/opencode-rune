@@ -5,7 +5,8 @@
 //
 // Usage:
 //   node scripts/fetch-cli.mjs --target <target> --dest <dir> [--channel <ch>] [--version <ver>] [--wait-seconds <sec>]
-// For a pinned --version, wait up to <sec> for npm publication (OPENCODE_CLI_WAIT_SECONDS; default: 0).
+// For a pinned version (--version or OPENCODE_CLI_VERSION), wait up to <sec> for npm publication
+// (OPENCODE_CLI_WAIT_SECONDS; default: 0).
 //
 // Plain ESM for Bun or Node >= 18 with zero external packages.
 
@@ -91,29 +92,32 @@ async function fetchRetry(url, attempts = 4) {
   throw lastErr;
 }
 
-function publicationWait(args, pkg) {
-  const raw = args["wait-seconds"] ?? process.env.OPENCODE_CLI_WAIT_SECONDS ?? "0";
+function publicationWait(args, pkg, versionSpec) {
+  const hasFlag = Object.hasOwn(args, "wait-seconds");
+  const envRaw = process.env.OPENCODE_CLI_WAIT_SECONDS;
+  const raw = hasFlag ? args["wait-seconds"] : envRaw && envRaw.trim() ? envRaw : "0";
   const seconds = Number(raw);
   if (!raw.trim() || !Number.isFinite(seconds) || seconds < 0) {
     throw new Error("--wait-seconds (OPENCODE_CLI_WAIT_SECONDS) must be a finite non-negative number");
   }
   // Channel tags can resolve to a different release between requests.
-  const version = args.version?.replace(/^v/, "");
+  const version = versionSpec.replace(/^v/, "");
   const pinned = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
   if (!seconds || !pinned.test(version)) return null;
-  return { seconds, start: performance.now(), label: `${pkg}@${args.version}`, version };
+  return { seconds, start: performance.now(), label: `${pkg}@${version}`, version };
 }
 
 async function fetchForVersion(url, wait, read = (res) => res) {
   if (!wait) return read(await fetchRetry(url));
   const elapsed = () => (performance.now() - wait.start) / 1000;
   const timeout = () => new Error(`Timed out after waiting ${wait.seconds}s for ${wait.label}`);
+  let finalAttempt = false;
   for (;;) {
-    const ms = (wait.seconds - elapsed()) * 1000;
-    if (ms <= 0) throw timeout();
+    const leftBefore = wait.seconds - elapsed();
+    const reqMs = leftBefore > 0 && !finalAttempt ? leftBefore * 1000 : 15_000;
     const controller = new AbortController();
     // Bound a slow registry request too. A successful tarball can stream past the deadline.
-    const timer = ms <= 2 ** 31 - 1 ? setTimeout(() => controller.abort(), ms) : undefined;
+    const timer = reqMs <= 2 ** 31 - 1 ? setTimeout(() => controller.abort(), reqMs) : undefined;
     let reason;
     try {
       return await read(await fetchOnce(url, controller.signal), wait.version);
@@ -125,13 +129,14 @@ async function fetchForVersion(url, wait, read = (res) => res) {
     } finally {
       clearTimeout(timer);
     }
+    if (finalAttempt) throw timeout();
     const spent = elapsed();
     const left = wait.seconds - spent;
     if (left <= 0) throw timeout();
     const delay = Math.min(15, left);
     console.error(`fetch-cli: ${wait.label}: ${reason}; ${spent.toFixed(1)}s elapsed, ${left.toFixed(1)}s remaining; waiting ${delay.toFixed(1)}s`);
     await sleep(delay * 1000);
-    if (delay === left) throw timeout();
+    if (delay === left) finalAttempt = true;
   }
 }
 
@@ -172,23 +177,25 @@ async function main() {
     process.env.OPENCODE_CLI_VERSION ||
     tagForChannel(args.channel || process.env.OPENCODE_RUNE_BUILD_CHANNEL);
 
-  const wait = publicationWait(args, spec.pkg);
-  const metaUrl = `https://registry.npmjs.org/${spec.pkg}/${encodeURIComponent(versionSpec)}`;
-  console.error(`fetch-cli: resolving ${spec.pkg}@${versionSpec}`);
+  const wait = publicationWait(args, spec.pkg, versionSpec);
+  const queryVersion = wait ? wait.version : versionSpec;
+  const metaUrl = `https://registry.npmjs.org/${spec.pkg}/${encodeURIComponent(queryVersion)}`;
+  console.error(`fetch-cli: resolving ${spec.pkg}@${queryVersion}`);
   const meta = await fetchForVersion(metaUrl, wait, readMetadata);
   const version = typeof meta.version === "string" ? meta.version.trim() : "";
   const tarballUrl = meta.dist?.tarball;
   const integrity = meta.dist?.integrity;
-  if (!version || !tarballUrl || (wait && version !== wait.version)) {
-    throw new Error(`Invalid npm metadata for ${spec.pkg}@${versionSpec}`);
+  if (!version || !tarballUrl || (wait && version !== wait.version && version !== wait.version.split("+")[0])) {
+    throw new Error(`Invalid npm metadata for ${spec.pkg}@${queryVersion}`);
   }
+
+  console.error(`fetch-cli: downloading ${spec.pkg}@${version}`);
+  const tgzRes = await fetchForVersion(tarballUrl, wait);
+  if (!tgzRes.body) throw new Error("Empty tarball response");
 
   const work = mkdtempSync(join(tmpdir(), "opencode-cli-"));
   try {
     const tgzPath = join(work, "cli.tgz");
-    console.error(`fetch-cli: downloading ${spec.pkg}@${version}`);
-    const tgzRes = await fetchForVersion(tarballUrl, wait);
-    if (!tgzRes.body) throw new Error("Empty tarball response");
     const hasher = integrity?.startsWith("sha512-") ? createHash("sha512") : null;
     const nodeStream = Readable.fromWeb(tgzRes.body);
     if (hasher) {
