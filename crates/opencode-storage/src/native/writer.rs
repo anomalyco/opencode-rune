@@ -615,7 +615,14 @@ impl Writer {
                 }
             },
             Cmd::LoadState { names, done } => rows::load_state(&self.conn, &self.cache, names, done),
-            Cmd::GetState { name, key, done } => done(sql::read_state_row(&self.conn, &name, &key).ok().flatten()),
+            Cmd::GetState { name, key, done } => {
+                let res = match sql::read_state_row(&self.conn, &name, &key) {
+                    Ok(Some(v)) => crate::ColdRead::Present(v),
+                    Ok(None) => crate::ColdRead::Absent,
+                    Err(_) => crate::ColdRead::Unavailable,
+                };
+                done(res);
+            }
             Cmd::LoadDocs { keys, done } => rows::load_docs(&self.conn, &self.cache, keys, done),
             Cmd::LoadOutbox { done } => {
                 if let Ok(all) = sql::read_outbox(&self.conn) {

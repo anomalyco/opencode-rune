@@ -197,23 +197,39 @@ pub(super) fn clear_committed_dirty(cache: &Mutex<Cache>, batches: &[Batch]) {
 }
 
 /// Hydrates lazy namespaces from SQLite while pinning lazy plugin namespaces against concurrent
-/// `trim_cold` until `done` runs (matching [`load_docs`]).
+/// `trim_cold` until `done` runs (and keeping initial loads resident until `items()` consumes them).
 pub(super) fn load_state(conn: &Connection, cache: &Mutex<Cache>, names: Vec<String>, done: Option<crate::Loaded>) {
+    use crate::cache::PostLoadGuard;
     let mut pinned = Vec::new();
+    let has_done = done.is_some();
     for name in names {
         let needs = {
             let guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.needs_load(&name)
         };
         if !needs {
+            let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.loading_state.remove(&name);
+            if has_done && crate::is_lazy_plugin_namespace(&name) {
+                guard.pin_state_load(&name, PostLoadGuard::None);
+                pinned.push(name);
+            }
             continue;
         }
-        if let Ok(rows) = sql::read_namespace(conn, &name) {
-            let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.hydrate(&name, rows);
-            if crate::is_lazy_plugin_namespace(&name) {
-                guard.pin_state_load(&name);
-                pinned.push(name);
+        match sql::read_namespace(conn, &name) {
+            Ok(rows) => {
+                let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let initial = guard.hydrate(&name, rows);
+                guard.loading_state.remove(&name);
+                if crate::is_lazy_plugin_namespace(&name) {
+                    let after = if initial { PostLoadGuard::AwaitingItems } else { PostLoadGuard::JustLoaded };
+                    guard.pin_state_load(&name, after);
+                    pinned.push(name);
+                }
+            }
+            Err(_) => {
+                let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.loading_state.remove(&name);
             }
         }
     }

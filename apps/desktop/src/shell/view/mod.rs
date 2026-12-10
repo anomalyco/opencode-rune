@@ -76,6 +76,7 @@ pub(crate) fn sync_window_palette(s: &App, cx: &Cx<App>) -> std::sync::Arc<Pal> 
     let dilated = matches!(s.settings.text_renderer.mode(), Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil));
     opencode_ui::readability::set_frame(s.settings.readability(), dilated);
     opencode_ui::odometer::set_reduced_motion(*s.appearance_state.reduced_motion);
+    opencode_ui::style::set_a11y_active(cx.a11y_active());
     pal(s.dark(cx))
 }
 
@@ -86,7 +87,6 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     s.bump_view_runs();
     rune::Tracked::untracked(&s.plugins).shared.images.borrow().sync_frame(s.view_runs());
     let a11y_active = cx.a11y_active();
-    opencode_ui::style::set_a11y_active(a11y_active);
     if let Some(term) = s.kernel.slots.try_untracked(&crate::terminal::TERMINAL) {
         term.a11y_active.set(a11y_active);
     }

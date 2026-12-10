@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::cache::{Doc, Lookup};
+use crate::cache::{ColdRead, Doc, Lookup, PostLoadGuard};
 use crate::{Cmd, Loaded, Storage, WindowFrame};
 
 /// Namespaced key-value state (`state(name, key, value)`), as Desktop's `platform.storage(name)`.
@@ -16,12 +16,7 @@ pub struct StateStore<'a> {
 
 impl StateStore<'_> {
     pub fn get(&self, name: &str, key: &str) -> Lookup {
-        let mut cache = self.storage.cache();
-        let res = cache.get(name, key);
-        if crate::is_lazy_plugin_namespace(name) && matches!(res, Lookup::Ready(Some(_))) {
-            cache.note_state_read(name);
-        }
-        res
+        self.storage.cache().get(name, key)
     }
 
     /// The value as text; none when absent or not loaded yet.
@@ -33,11 +28,12 @@ impl StateStore<'_> {
     }
 
     /// Reads one row's text: from memory when present, or synchronously from backing storage when
-    /// a cold lazy plugin row is [`crate::cache::StateVal::Stored`] (or unloaded). Intended for
-    /// background worker threads (e.g. `terminal-saves`), never the native UI thread.
-    pub fn read_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+    /// a cold lazy plugin row is [`crate::cache::StateVal::Stored`] (or unloaded). Distinguishes
+    /// confirmed absence from writer timeout/offline. Intended for background worker threads.
+    pub fn read_cold(&self, name: &str, key: &str) -> ColdRead {
         match self.get(name, key) {
-            Lookup::Ready(v) => v,
+            Lookup::Ready(Some(v)) => ColdRead::Present(v),
+            Lookup::Ready(None) => ColdRead::Absent,
             Lookup::Pending => self.storage.read_state_cold(name, key),
         }
     }
@@ -88,7 +84,7 @@ impl StateStore<'_> {
         let mut cache = self.storage.cache();
         let res = cache.items(name);
         if res.is_some() && crate::is_lazy_plugin_namespace(name) {
-            cache.note_state_read(name);
+            cache.note_state_items_read(name);
         }
         res
     }
@@ -117,20 +113,61 @@ impl StateStore<'_> {
         self.storage.cache().has_evicted_state(name)
     }
 
+    /// Whether a `LoadState` request for `name` is currently in flight.
+    pub fn is_loading(&self, name: &str) -> bool {
+        self.storage.cache().is_loading_state(name)
+    }
+
     /// Loads lazy namespaces (or rehydrates evicted cold rows) on the storage thread; `done` runs
-    /// there once they're in memory.
+    /// there once they're in memory. Deduplicates in-flight loads and pins requested lazy plugin
+    /// namespaces across `done()` so a concurrent `trim_cold` cannot race with the callback.
     pub fn load(&self, names: &[&str], done: Option<Loaded>) {
-        let names: Vec<String> = {
-            let cache = self.storage.cache();
-            names.iter().filter(|n| cache.needs_load(n)).map(|n| (*n).to_owned()).collect()
-        };
-        if names.is_empty() {
-            if let Some(done) = done {
-                done();
+        let mut to_load = Vec::new();
+        let mut lazy_ready = Vec::new();
+        let mut any_in_flight = false;
+        let has_done = done.is_some();
+        {
+            let mut cache = self.storage.cache();
+            for &n in names {
+                if cache.needs_load(n) {
+                    if cache.is_loading_state(n) {
+                        any_in_flight = true;
+                        if has_done && crate::is_lazy_plugin_namespace(n) {
+                            to_load.push(n.to_owned());
+                        }
+                    } else {
+                        cache.loading_state.insert(n.to_owned());
+                        to_load.push(n.to_owned());
+                    }
+                } else if has_done && crate::is_lazy_plugin_namespace(n) {
+                    lazy_ready.push(n.to_owned());
+                }
+            }
+            if to_load.is_empty() && !any_in_flight {
+                for n in &lazy_ready {
+                    cache.pin_state_load(n, PostLoadGuard::None);
+                }
+            }
+        }
+        if to_load.is_empty() {
+            if !any_in_flight {
+                if let Some(done) = done {
+                    done();
+                }
+                if !lazy_ready.is_empty() {
+                    let mut cache = self.storage.cache();
+                    for n in &lazy_ready {
+                        cache.finish_state_load(n);
+                    }
+                }
+            } else if let Some(done) = done {
+                // Attach callback behind the already-in-flight LoadState on the storage queue.
+                self.storage.send(Cmd::LoadState { names: lazy_ready, done: Some(done) });
             }
             return;
         }
-        self.storage.send(Cmd::LoadState { names, done });
+        to_load.extend(lazy_ready);
+        self.storage.send(Cmd::LoadState { names: to_load, done });
     }
 }
 

@@ -185,6 +185,14 @@ impl Backend {
         self.backing.load(Ordering::Acquire)
     }
 
+    pub(crate) fn evictable_docs(&self) -> bool {
+        self.evictable()
+    }
+
+    pub(crate) fn evictable_state(&self) -> bool {
+        self.evictable()
+    }
+
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
         self.evictable()
     }
@@ -194,8 +202,8 @@ impl Backend {
     }
 
     /// Reads one cold state row synchronously through the storage thread (never call on the UI
-    /// thread). Returns `None` when offline or if the writer does not answer within 2 s.
-    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+    /// thread). Returns [`crate::ColdRead::Unavailable`] when offline or on a 2 s timeout.
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> crate::ColdRead {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Cmd::GetState {
             name: name.to_owned(),
@@ -204,7 +212,7 @@ impl Backend {
                 tx.send(value).ok();
             }),
         });
-        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::ColdRead::Unavailable)
     }
 
     /// Asynchronously asks a running storage thread to release SQLite idle page-cache memory
@@ -357,7 +365,7 @@ fn answer_offline(cmd: Cmd) {
         Cmd::PluginRecord { done: Some(done), .. } => done(Ok(())),
         Cmd::Outbox { op, done } => crate::outbox::offline(op, done),
         Cmd::LoadState { done: Some(done), .. } | Cmd::LoadDocs { done: Some(done), .. } | Cmd::LoadOutbox { done: Some(done) } => done(),
-        Cmd::GetState { done, .. } => done(None),
+        Cmd::GetState { done, .. } => done(crate::ColdRead::Unavailable),
         Cmd::GetBlob { done, .. } => done(None),
         Cmd::GetPreview { done, .. } => done(None),
         Cmd::GetCache { done, .. } => done(None),

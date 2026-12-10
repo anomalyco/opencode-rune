@@ -175,7 +175,8 @@ thread_local! {
     static SAFE_AREA: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     static PERMANENT_CPU_CANVAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STICKY_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
-    static A11Y_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Default true so standalone viewers and wasm32 DOM a11y keep labels until a window sets it.
+    static A11Y_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Settings › Preferences › Timeline width (`timelineWidth`), as `--container-session` less its

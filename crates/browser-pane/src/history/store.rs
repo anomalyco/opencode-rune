@@ -149,8 +149,7 @@ impl HistoryStore {
     }
 
     fn shrink_sqlite(&self) {
-        let _ = self.conn.release_memory();
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory");
+        self.conn.release_memory().ok();
     }
 
     /// Drops the in-memory omnibox search index to reclaim RAM without touching `history.sqlite`.
@@ -418,9 +417,11 @@ impl HistoryStore {
             }
         }
         tx.commit().map_err(|e| format!("commit import tx: {e}"))?;
+        let mut shrank = false;
         let trimmed = match &mut self.index {
             IndexState::Loaded { .. } if updated.len() > MAX_INDEX_PAGES => {
                 self.evict_index();
+                shrank = true;
                 false
             }
             IndexState::Loaded { index, .. } => {
@@ -441,8 +442,11 @@ impl HistoryStore {
         }
         if self.count() > MAX_PAGES {
             self.prune(0);
+            shrank = true;
         }
-        self.shrink_sqlite();
+        if !shrank {
+            self.shrink_sqlite();
+        }
         Ok(imported)
     }
 

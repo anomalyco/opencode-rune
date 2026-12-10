@@ -298,8 +298,8 @@ fn code_col_base(l: &CodeLook, st: &CodeDocState, n: u32) -> El {
     col().grow(1.0).min_w(0.0).px(l.adv).child(code_txt)
 }
 
-/// Fixed-capacity UTF-8 stack buffer (`"cr"` + decimal `u32` <= 12 bytes) so per-row memo key
-/// formatting avoids heap `String` allocations before hitting `memo(...)`.
+/// Fixed-capacity UTF-8 stack buffer (`"cr"` + decimal `u32`, max 12 bytes) so per-row memo key
+/// formatting avoids allocating a temporary `String` before calling `memo(...)`.
 struct StackKey {
     buf: [u8; 24],
     len: usize,
@@ -309,7 +309,7 @@ impl StackKey {
     fn row(lid: u32) -> Self {
         use std::fmt::Write as _;
         let mut key = Self { buf: [0; 24], len: 0 };
-        let _ = write!(key, "cr{lid}");
+        write!(key, "cr{lid}").ok();
         key
     }
 
@@ -321,10 +321,11 @@ impl StackKey {
 impl std::fmt::Write for StackKey {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let bytes = s.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.len);
-        let n = bytes.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-        self.len += n;
+        if bytes.len() > self.buf.len().saturating_sub(self.len) {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
         Ok(())
     }
 }

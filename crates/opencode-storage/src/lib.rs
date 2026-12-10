@@ -55,7 +55,7 @@ pub mod web;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use boot_packet::{BootPacket, BootSource};
-pub use cache::Lookup;
+pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
 pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
@@ -224,7 +224,7 @@ pub(crate) enum Cmd {
     State { name: String, key: String, value: Option<Arc<str>>, seq: u64 },
     ClearState { name: String },
     #[cfg(not(target_arch = "wasm32"))]
-    GetState { name: String, key: String, done: Box<dyn FnOnce(Option<Arc<str>>) + Send> },
+    GetState { name: String, key: String, done: Box<dyn FnOnce(ColdRead) + Send> },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
@@ -349,7 +349,9 @@ impl Storage {
 
     /// Flushes and stops the writer. The database closes; later writes stay in memory only.
     pub fn close(&self) -> FlushReport {
-        self.inner.backend.close()
+        let report = self.inner.backend.close();
+        self.cache().loading_state.clear();
+        report
     }
 
     /// Non-blocking approximate heap bytes held in the in-memory read cache (`0` if contended).
@@ -363,8 +365,9 @@ impl Storage {
     /// running SQLite writer thread to release idle page-cache memory. Never downgrades loaded
     /// state namespaces to `Unloaded` and never blocks on SQLite or cache contention.
     pub fn trim_cold(&self) -> usize {
-        let evict_docs = self.inner.backend.evictable();
-        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs));
+        let evict_docs = self.inner.backend.evictable_docs();
+        let evict_state = self.inner.backend.evictable_state();
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs, evict_state));
         if evict_docs {
             self.inner.backend.shrink_memory();
         }
@@ -379,7 +382,7 @@ impl Storage {
         self.inner.backend.tracks_dirty_state()
     }
 
-    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> ColdRead {
         self.inner.backend.read_state_cold(name, key)
     }
 

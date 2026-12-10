@@ -118,7 +118,7 @@ impl Storage {
         }
         for (name, rows) in rows {
             if crate::is_lazy_plugin_namespace(&name) && !rows.is_empty() {
-                cache.pin_state_load(&name);
+                cache.pin_state_load(&name, crate::cache::PostLoadGuard::AwaitingItems);
                 cache.finish_state_load(&name);
             }
             cache.state.insert(name, crate::cache::Namespace::Loaded { rows, revision: 1 });
@@ -166,11 +166,12 @@ impl Backend {
         self.flush(FlushReason::Quit, std::time::Duration::ZERO)
     }
 
-    pub(crate) fn evictable(&self) -> bool {
-        self.web.as_ref().is_some_and(|w| {
-            let w = w.borrow();
-            matches!(w.idb, Idb::Open(_)) && w.ls.is_some()
-        })
+    pub(crate) fn evictable_docs(&self) -> bool {
+        self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_)))
+    }
+
+    pub(crate) fn evictable_state(&self) -> bool {
+        self.web.as_ref().is_some_and(|w| w.borrow().ls.is_some())
     }
 
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
@@ -178,13 +179,18 @@ impl Backend {
     }
 
     pub(crate) fn tracks_dirty_state(&self) -> bool {
-        self.web.as_ref().is_some_and(|w| w.borrow().ls.is_some())
+        self.evictable_state()
     }
 
-    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
-        let web = self.web.as_ref()?;
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> crate::ColdRead {
+        let Some(web) = self.web.as_ref() else { return crate::ColdRead::Unavailable };
         let w = web.borrow();
-        w.ls.as_ref()?.get_item(&format!("{name}:{key}")).ok().flatten().map(Arc::from)
+        let Some(ls) = w.ls.as_ref() else { return crate::ColdRead::Unavailable };
+        match ls.get_item(&format!("{name}:{key}")) {
+            Ok(Some(v)) => crate::ColdRead::Present(Arc::from(v)),
+            Ok(None) => crate::ColdRead::Absent,
+            Err(_) => crate::ColdRead::Unavailable,
+        }
     }
 
     pub(crate) fn shrink_memory(&self) {}
@@ -246,28 +252,42 @@ fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
         }
         // Every namespace was read at open; rehydrate any evicted lazy plugin rows from localStorage.
         Cmd::LoadState { names, done } => {
+            use crate::cache::PostLoadGuard;
             let (ls, cache) = {
                 let w = web.borrow();
                 (w.ls.clone(), w.cache.clone())
             };
+            let has_done = done.is_some();
             let mut pinned = Vec::new();
-            if let Some(ls) = ls {
+            {
                 let mut c = lock_cache(&cache);
                 for name in names {
+                    c.loading_state.remove(&name);
                     let keys = c.evicted_state_keys(&name);
                     if keys.is_empty() {
+                        if has_done && crate::is_lazy_plugin_namespace(&name) {
+                            c.pin_state_load(&name, PostLoadGuard::None);
+                            pinned.push(name);
+                        }
                         continue;
                     }
-                    let mut rows = BTreeMap::new();
-                    for key in keys {
-                        if let Ok(Some(v)) = ls.get_item(&format!("{name}:{key}")) {
-                            rows.insert(key, Arc::<str>::from(v));
+                    if let Some(ls) = &ls {
+                        let mut found = BTreeMap::new();
+                        let mut absent = Vec::new();
+                        for key in keys {
+                            match ls.get_item(&format!("{name}:{key}")) {
+                                Ok(Some(v)) => {
+                                    found.insert(key, Arc::<str>::from(v));
+                                }
+                                Ok(None) => absent.push(key),
+                                Err(_) => {}
+                            }
                         }
-                    }
-                    c.hydrate(&name, rows);
-                    if crate::is_lazy_plugin_namespace(&name) {
-                        c.pin_state_load(&name);
-                        pinned.push(name);
+                        c.rehydrate_web(&name, found, &absent);
+                        if crate::is_lazy_plugin_namespace(&name) {
+                            c.pin_state_load(&name, PostLoadGuard::JustLoaded);
+                            pinned.push(name);
+                        }
                     }
                 }
             }

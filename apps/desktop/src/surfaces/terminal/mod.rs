@@ -36,13 +36,17 @@ fn write_terminal_storage_batch(
     namespace: &'static str,
     prefix: String,
     rows: Vec<(String, persist::BatchRow)>,
+    prune_omitted: bool,
 ) {
     crate::storage::with_storage(move |s| {
         // Evicted workspaces (past the 20 kept) leave with the save that dropped them without
-        // reading or cloning 2,000-row VT values (resident keys stay intact across `trim_cold`).
-        for key in s.state().keys(namespace).unwrap_or_default() {
-            if key.starts_with(&prefix) && !rows.iter().any(|(k, _)| *k == key) {
-                s.state().delete(namespace, &key);
+        // reading or cloning 2,000-row VT values (resident keys stay intact across `trim_cold`),
+        // but only once stored workspaces have been taken in (`Saved::Taken`).
+        if prune_omitted {
+            for key in s.state().keys(namespace).unwrap_or_default() {
+                if key.starts_with(&prefix) && !rows.iter().any(|(k, _)| *k == key) {
+                    s.state().delete(namespace, &key);
+                }
             }
         }
         for (key, value) in rows {
@@ -173,6 +177,9 @@ impl TerminalSurfaceHost for App {
     }
 
     fn load_storage_namespace(&self, ns: &str) {
+        if crate::storage::is_loading_state(ns) {
+            return;
+        }
         let ns = ns.to_owned();
         crate::storage::with_storage(move |s| {
             s.state().load(&[ns.as_str()], Some(Box::new(crate::storage::wake_all)));
@@ -189,12 +196,20 @@ impl TerminalSurfaceHost for App {
         None
     }
 
+    fn storage_namespace_pending(&self, ns: &str) -> bool {
+        crate::storage::has_evicted_state(ns) || crate::storage::is_loading_state(ns)
+    }
+
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
         Some(write_terminal_storage_batch)
     }
 
     fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
-        Some(|ns, key| crate::storage::json_cold(ns, key))
+        Some(|ns, key| match crate::storage::json_cold(ns, key) {
+            crate::storage::ColdJson::Present(v) => persist::StorageRowRead::Present(v),
+            crate::storage::ColdJson::Absent => persist::StorageRowRead::Absent,
+            crate::storage::ColdJson::Unavailable => persist::StorageRowRead::Unavailable,
+        })
     }
 
     fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {
