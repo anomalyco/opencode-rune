@@ -335,7 +335,7 @@ pub fn active_anchor_stamp(app: &App) -> u64 {
         return h.finish();
     }
     if let Some((row_key, _)) = app.timeline_fx.ends.recall.place(sid) {
-        (2u8, row_key).hash(&mut h);
+        (2u8, &row_key).hash(&mut h);
         // Non-user row keys resolve via projected transcript rows in `active_message`; capture
         // this session's structural summary version (invariant across open-step text/reasoning
         // streaming deltas and other sessions' edits), revert, and queued steers for pending-footer.

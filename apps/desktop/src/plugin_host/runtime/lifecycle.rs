@@ -542,7 +542,7 @@ pub fn poll(
     let changed_before_images = changed;
     let (img_changed, media_changed, post_img_changed, audio_levels, video_changes, embed_messages) =
         spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.media"), || {
-            let (img_c, media_c, audio_lv, video_c) = poll_state::poll_media(rune::Tracked::untracked(&app.plugins));
+            let (img_c, media_c, audio_lv, video_c) = poll_state::poll_media(rune::Tracked::untracked(&app.plugins).as_ref());
             let mut post_c = crate::plugin_host::ui::tooltip::poll(app, tx) | crate::plugin_host::native::embeds::poll(app, tx);
             let embed_m = crate::plugin_host::native::embeds::take_messages(app);
             post_c |= crate::plugin_host::services::timeline::poll(app, tx) | crate::plugin_host::services::composer_state::poll_route(app);
