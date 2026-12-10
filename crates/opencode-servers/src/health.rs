@@ -5,6 +5,7 @@
 
 use opencode_kit::servers::key::ServerKey;
 pub use opencode_kit::servers::probe::ProbeResult;
+use opencode_kit::servers::redact_url_userinfo;
 use rune_core::machine::{Attempt, Effects};
 
 use crate::plugin_server::{PluginStage, PluginStatus};
@@ -150,7 +151,7 @@ pub struct Probe {
 impl std::fmt::Debug for Probe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Probe")
-            .field("key", &self.key)
+            .field("key", &redact_url_userinfo(self.key.as_str()))
             .field("auth", &if self.auth.is_empty() { "" } else { "[REDACTED]" })
             .field("result", &self.result)
             .finish()

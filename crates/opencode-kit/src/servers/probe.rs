@@ -2,10 +2,30 @@
 //! `runtime/server/health.ts:97-143`), plus its plain [`HttpBase`] endpoint and [`ProbeResult`]
 //! value types. Blocking, so off the app's thread only.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use rune_core::time::Instant;
 use serde_json::Value;
+
+/// Masks any `userinfo@` in a `scheme://userinfo@host...` URL as `scheme://[REDACTED]@host...`,
+/// returning the input borrowed unchanged when no scheme or authority userinfo is present.
+pub fn redact_url_userinfo(raw: &str) -> Cow<'_, str> {
+    let Some(scheme_end) = raw.find("://") else {
+        return Cow::Borrowed(raw);
+    };
+    let after_scheme = scheme_end + 3;
+    let rest = &raw[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(after_scheme + "[REDACTED]".len() + (rest.len() - at));
+    out.push_str(&raw[..after_scheme]);
+    out.push_str("[REDACTED]");
+    out.push_str(&rest[at..]);
+    Cow::Owned(out)
+}
 
 /// An endpoint and its optional HTTP Basic credentials (`ServerConnection.HttpBase`, `persistence.ts:6-9`).
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -18,7 +38,7 @@ pub struct HttpBase {
 impl std::fmt::Debug for HttpBase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpBase")
-            .field("url", &self.url)
+            .field("url", &redact_url_userinfo(&self.url))
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .finish()

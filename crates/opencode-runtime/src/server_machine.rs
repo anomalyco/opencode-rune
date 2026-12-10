@@ -54,7 +54,7 @@ pub struct Original {
 impl fmt::Debug for Original {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Original")
-            .field("url", &self.url)
+            .field("url", &opencode_kit::servers::redact_url_userinfo(&self.url))
             .field("name", &self.name)
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password)
@@ -98,7 +98,7 @@ pub struct Http {
 impl fmt::Debug for Http {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Http")
-            .field("url", &self.url)
+            .field("url", &opencode_kit::servers::redact_url_userinfo(&self.url))
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password)
             .finish()
