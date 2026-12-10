@@ -444,6 +444,7 @@ pub(super) fn step_snapshot(
             let resp = app.workspace_panes.browser.host.take_cdp_response(cdp_req)?;
             match step {
                 FieldResolveStep::ResolveNode { id, name, .. } => {
+                    let elem_id = *id;
                     let object_id = resp.ok().and_then(|v| {
                         v.get("object").and_then(|o| o.get("objectId")).and_then(Value::as_str).map(str::to_owned)
                     });
@@ -456,11 +457,11 @@ pub(super) fn step_snapshot(
                             st.cdp_session.clone(),
                         )
                     {
-                        let (elem_id, elem_name) = (*id, std::mem::take(name));
+                        let elem_name = std::mem::take(name);
                         *step = FieldResolveStep::CallDescribe { id: elem_id, name: elem_name, object_id: oid, cdp_req: next_req };
                         return None;
                     }
-                    readable.insert(*id, false);
+                    readable.insert(elem_id, false);
                 }
                 FieldResolveStep::CallDescribe { id, name, object_id, .. } => {
                     let _ = send_rpc_cdp(app, st.host_id, "Runtime.releaseObject", json!({ "objectId": object_id }), st.cdp_session.clone());

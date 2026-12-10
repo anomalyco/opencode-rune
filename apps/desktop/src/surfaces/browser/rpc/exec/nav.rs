@@ -74,7 +74,7 @@ fn ok_wire_tab(att: &SessionAttachment, app: &App, host_id: u64, missing: &str) 
     Ok(StepOutcome::Done(Outcome::ok(serde_json::to_value(tab).unwrap_or(Value::Null), Vec::new())))
 }
 
-fn ok_tabs_state(att: &mut SessionAttachment, app: &App) -> Result<StepOutcome, Outcome> {
+fn ok_tabs_state(att: &mut SessionAttachment, app: &mut App) -> Result<StepOutcome, Outcome> {
     let (state, _) = att.sync_tabs(app);
     Ok(StepOutcome::Done(Outcome::ok(serde_json::to_value(state).unwrap_or(Value::Null), Vec::new())))
 }

@@ -571,8 +571,11 @@ impl App {
         let pane = &mut self.workspace_panes.browser;
         let Some(mut job) = pane.cookies.import.take() else { return false };
         let host = &mut pane.host;
-        if let CookieImportStage::Reading(slot) = &job.stage {
-            let taken = slot.lock().ok().and_then(|mut s| s.take());
+        let reading = match &job.stage {
+            CookieImportStage::Reading(slot) => Some(slot.lock().ok().and_then(|mut s| s.take())),
+            _ => None,
+        };
+        if let Some(taken) = reading {
             match taken {
                 Some(Ok(read)) => {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
