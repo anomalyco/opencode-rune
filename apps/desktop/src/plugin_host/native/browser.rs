@@ -490,6 +490,9 @@ pub fn version(app: &App) -> u64 {
             &t.favicon,
             &t.refusal,
             t.rejected,
+        )
+            .hash(&mut h);
+        (
             browser.openers.is_unnamed(t.id),
             t.cursor as u8,
             host.surface_ime_stamp("browser-surface", t.id),
