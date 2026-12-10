@@ -17,8 +17,9 @@ use super::PickerList;
 use crate::ConnectReply;
 use crate::catalog::ProviderInfo;
 use crate::list_intern::{
-    ArrWriter, INPUT_KINDS, PLUGIN_KEYS, RawConfigObj, RawCost, RawCostEntry, RawModel, StoredList,
-    write_slim_agent_item, write_slim_config_item, write_slim_model_item, write_slim_provider_item,
+    ArrWriter, INPUT_KINDS, PLUGIN_KEYS, RawAgent, RawConfigObj, RawCost, RawCostEntry, RawModel,
+    RawPromotion, RawSpeed, StoredList, write_slim_agent_item, write_slim_config_item,
+    write_slim_model_item,
 };
 
 /// Backoff matching `retryCatalog` (`packages/app/src/providers/catalog/retry.ts:3-5,54`, `opencode#68102`):
@@ -28,8 +29,8 @@ const MAX_RETRY_MS: u64 = 5_000;
 const PICKER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const INTEGRATIONS_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_JSON_DEPTH: usize = 128;
-const STAGED_REPLY_TTL: Duration = Duration::from_secs(60);
-const MAX_STAGED_REPLIES: usize = 64;
+const STAGED_REPLY_TTL: Duration = Duration::from_secs(600);
+const MAX_STAGED_REPLIES: usize = 256;
 
 /// Retry schedule for one picker catalog read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +71,17 @@ pub(crate) struct PreparsedPickerPayload {
     pub fresh: Option<Value>,
 }
 
+/// Result of resolving a `Value` slot that may carry a staged off-UI ticket or raw JSON.
+pub(crate) enum ResolvedStaged {
+    Staged(PreparsedPickerPayload),
+    /// Value was a staged ticket whose entry was expired/evicted; callers must never parse it as
+    /// raw JSON (which would wipe cached catalogs with an empty list).
+    LostTicket,
+    Raw,
+}
+
 struct StagedReply {
+    list: PickerList,
     inserted_at: Instant,
     payload: PreparsedPickerPayload,
 }
@@ -91,30 +102,31 @@ fn sweep_staged(map: &mut FxHashMap<u64, StagedReply>, now: Instant) {
 }
 
 /// Moves `payload` into the bounded off-UI -> UI staging map and returns a zero-allocation
-/// `Value::Number` ticket carrying it across `ConnectReply::PickerRead` / `CatalogRead`.
-pub(crate) fn stash_preparsed(payload: PreparsedPickerPayload) -> Value {
+/// `Value::Number` ticket tagged with `list`.
+pub(crate) fn stash_preparsed(list: PickerList, payload: PreparsedPickerPayload) -> Value {
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
     let now = Instant::now();
     let mut map = pending_replies().lock().unwrap_or_else(PoisonError::into_inner);
     sweep_staged(&mut map, now);
-    map.insert(ticket, StagedReply { inserted_at: now, payload });
+    map.insert(ticket, StagedReply { list, inserted_at: now, payload });
     Value::Number(ticket.into())
 }
 
-/// Claims a previously stashed [`PreparsedPickerPayload`] from a `Value::Number` ticket.
-pub(crate) fn take_preparsed(value: &Value) -> Option<PreparsedPickerPayload> {
-    let ticket = value.as_u64()?;
+/// Claims a staged [`PreparsedPickerPayload`] matching `list`, distinguishing a lost ticket from
+/// a raw JSON payload so callers never fall through to `parse_providers`/`seed` on a lost ticket.
+pub(crate) fn take_preparsed(list: PickerList, value: &Value) -> ResolvedStaged {
+    if !value.is_number() { return ResolvedStaged::Raw; }
+    let Some(ticket) = value.as_u64() else { return ResolvedStaged::LostTicket };
     let now = Instant::now();
     let mut map = pending_replies().lock().unwrap_or_else(PoisonError::into_inner);
-    let removed = map.remove(&ticket).map(|s| s.payload);
+    let matched = map.get(&ticket).is_some_and(|e| e.list == list);
+    let removed = if matched { map.remove(&ticket).map(|s| s.payload) } else { None };
     if map.is_empty() {
-        if map.capacity() > 0 {
-            map.shrink_to_fit();
-        }
+        if map.capacity() > 0 { map.shrink_to_fit(); }
     } else {
         sweep_staged(&mut map, now);
     }
-    removed
+    removed.map_or(ResolvedStaged::LostTicket, ResolvedStaged::Staged)
 }
 
 pub(super) fn extract_list(reply: Option<&Value>) -> Option<&Value> {
@@ -125,10 +137,7 @@ pub(super) fn extract_list(reply: Option<&Value>) -> Option<&Value> {
 pub(super) fn extract_list_owned(reply: Option<Value>) -> Option<(Value, Option<String>)> {
     let v = reply?;
     let canon = canonical_dir(Some(&v)).map(str::to_owned);
-    let list = match v {
-        Value::Object(mut map) => map.remove("data")?,
-        other => other,
-    };
+    let list = match v { Value::Object(mut map) => map.remove("data")?, other => other };
     list.is_array().then_some((list, canon))
 }
 
@@ -137,20 +146,21 @@ pub(crate) fn canonical_dir(reply: Option<&Value>) -> Option<&str> {
 }
 
 /// Resolves a [`PickerReadReply`] value: pops an off-UI preparsed payload in O(1) when staged,
-/// or falls back to legacy raw `Value` extraction for synthetic callers.
+/// treats a lost ticket as a retryable miss, or falls back to legacy raw `Value` extraction.
 pub(super) fn resolve_reply(list: PickerList, value: Option<Value>) -> Option<PreparsedPickerPayload> {
     let v = value?;
-    if let Some(preparsed) = take_preparsed(&v) {
-        return Some(preparsed);
+    match take_preparsed(list, &v) {
+        ResolvedStaged::Staged(preparsed) => return Some(preparsed),
+        ResolvedStaged::LostTicket => return None,
+        ResolvedStaged::Raw => {}
     }
     let (list_val, canon) = extract_list_owned(Some(v))?;
     let stored = StoredList::intern(list, &list_val);
     let catalog = match list {
         PickerList::Providers => PreparsedCatalog::Providers(crate::catalog::parse_providers(&list_val)),
-        PickerList::Integrations => {
-            let parsed = opencode_kit::integration::parse_integrations(&list_val);
-            PreparsedCatalog::Integrations(crate::catalog::intern_integrations(parsed))
-        }
+        PickerList::Integrations => PreparsedCatalog::Integrations(crate::catalog::intern_integrations(
+            opencode_kit::integration::parse_integrations(&list_val),
+        )),
         PickerList::Config | PickerList::Models | PickerList::Agents => PreparsedCatalog::None,
     };
     Some(PreparsedPickerPayload { stored, canon, catalog, fresh: Some(list_val) })
@@ -171,7 +181,7 @@ fn is_retryable_catalog_error(err: &opencode_kit::wire_error::WireError) -> bool
 pub(crate) fn execute(server: &Server, generation: Attempt, list: PickerList, dir: Option<String>, read: PickerRead) -> ConnectReply {
     let path = list.path(dir.as_deref());
     let (value, client_error) = match server.get_json_within_with(&path, PICKER_READ_TIMEOUT, |bytes| decode_picker_bytes(list, bytes)) {
-        Ok(Some(preparsed)) => (Some(stash_preparsed(preparsed)), false),
+        Ok(Some(preparsed)) => (Some(stash_preparsed(list, preparsed)), false),
         Ok(None) => (None, false),
         Err(e) => (None, !is_retryable_catalog_error(&e)),
     };
@@ -179,12 +189,11 @@ pub(crate) fn execute(server: &Server, generation: Attempt, list: PickerList, di
 }
 
 /// Streams a single catalog sync read off the UI thread and stages the pre-interned payload as a
-/// `Value::Number` ticket (or `Value::Null` on a valid non-array 2xx reply) so `CatalogRead` never
-/// moves a raw `serde_json::Value` DOM to the UI thread.
+/// `Value::Number` ticket (or `Value::Null` on a valid non-array 2xx reply).
 pub(crate) fn fetch_staged(server: &Server, list: PickerList, dir: Option<&str>) -> Option<Value> {
     let path = list.path(dir);
     match server.get_json_within_with(&path, PICKER_READ_TIMEOUT, |bytes| decode_picker_bytes(list, bytes)) {
-        Ok(Some(preparsed)) => Some(stash_preparsed(preparsed)),
+        Ok(Some(preparsed)) => Some(stash_preparsed(list, preparsed)),
         Ok(None) => Some(Value::Null),
         Err(_) => None,
     }
@@ -209,28 +218,20 @@ fn decode_picker_bytes(list: PickerList, bytes: &[u8]) -> Result<Option<Preparse
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut sc = JsonScanner::new(text);
     let compact = |slim, canon, catalog| PreparsedPickerPayload {
-        stored: StoredList::intern_preencoded(list, slim),
-        canon,
-        catalog,
-        fresh: None,
+        stored: StoredList::intern_preencoded(list, slim), canon, catalog, fresh: None,
     };
     match list {
-        PickerList::Providers => Ok(sc
-            .read_envelope(|s, d| s.read_providers_array(d))?
-            .map(|((slim, providers), canon)| compact(slim, canon, PreparsedCatalog::Providers(providers)))),
-        PickerList::Models => Ok(sc
-            .read_envelope(|s, d| s.read_models_array(d))?
+        PickerList::Providers => Ok(sc.read_envelope(crate::catalog::read_providers_array)?
+            .map(|((slim, p), canon)| compact(slim, canon, PreparsedCatalog::Providers(p)))),
+        PickerList::Models => Ok(sc.read_envelope(|s, d| s.read_models_array(d))?
             .map(|(slim, canon)| compact(slim, canon, PreparsedCatalog::None))),
-        PickerList::Agents => Ok(sc
-            .read_envelope(|s, d| s.read_agents_array(d))?
+        PickerList::Agents => Ok(sc.read_envelope(|s, d| s.read_agents_array(d))?
             .map(|(slim, canon)| compact(slim, canon, PreparsedCatalog::None))),
-        PickerList::Config => Ok(sc
-            .read_envelope(|s, d| s.read_config_array(d))?
+        PickerList::Config => Ok(sc.read_envelope(|s, d| s.read_config_array(d))?
             .map(|(slim, canon)| compact(slim, canon, PreparsedCatalog::None))),
         PickerList::Integrations => Ok(sc.read_envelope(crate::catalog::read_integrations_array)?.map(|(items, canon)| {
             PreparsedPickerPayload {
-                stored: StoredList::unprojected(),
-                canon,
+                stored: StoredList::unprojected(), canon,
                 catalog: PreparsedCatalog::Integrations(crate::catalog::intern_integrations(items)),
                 fresh: None,
             }
@@ -365,10 +366,7 @@ impl<'a> JsonScanner<'a> {
             Some(b'n') => self.match_literal(b"null"),
             Some(b'[') => {
                 if self.enter_container(b'[', b']')? {
-                    loop {
-                        self.skip_value(depth + 1)?;
-                        if !self.next_delim(b']')? { break; }
-                    }
+                    loop { self.skip_value(depth + 1)?; if !self.next_delim(b']')? { break; } }
                 }
                 Ok(())
             }
@@ -509,36 +507,6 @@ impl<'a> JsonScanner<'a> {
         Ok(out)
     }
 
-    // ── /api/provider ────────────────────────────────────────────────────────────────────────────
-
-    fn read_providers_array(&mut self, depth: usize) -> Result<(Vec<u8>, Vec<ProviderInfo>), String> {
-        let mut out = Vec::with_capacity(256);
-        let mut infos = Vec::new();
-        let mut arr = ArrWriter::start(&mut out);
-        self.read_array(depth, |sc, d| {
-            let (mut id, mut name, mut integration) = (None, None, None);
-            sc.read_opt_object(d, |sc, k, fd| {
-                match k {
-                    "id" => id = sc.read_opt_string(fd)?,
-                    "name" => name = sc.read_opt_string(fd)?,
-                    "integrationID" => integration = sc.read_opt_string(fd)?,
-                    _ => sc.skip_value(fd)?,
-                }
-                Ok(())
-            })?;
-            if let Some(id_s) = id.as_deref() {
-                write_slim_provider_item(&mut arr, id_s, name.as_deref(), integration.as_deref()).map_err(json_err)?;
-            }
-            infos.push(ProviderInfo {
-                id: id.map(Cow::into_owned).unwrap_or_default(),
-                name: name.map(Cow::into_owned).unwrap_or_default(),
-                integration: integration.map(Cow::into_owned),
-            });
-            Ok(())
-        })?;
-        arr.finish();
-        Ok((out, infos))
-    }
 
     // ── /api/agent ───────────────────────────────────────────────────────────────────────────────
 
@@ -572,8 +540,11 @@ impl<'a> JsonScanner<'a> {
                 Ok(())
             })?;
             if mode.as_deref() == Some("subagent") || hidden.unwrap_or(false) { return Ok(()); }
-            write_slim_agent_item(&mut arr, id.as_deref(), name.as_deref(), native, mid.as_deref(), mprov.as_deref(), mvar.as_deref())
-                .map_err(json_err)
+            let agent = RawAgent {
+                id: id.as_deref(), name: name.as_deref(), native,
+                model_id: mid.as_deref(), model_provider: mprov.as_deref(), model_variant: mvar.as_deref(),
+            };
+            write_slim_agent_item(&mut arr, &agent).map_err(json_err)
         })?;
         arr.finish();
         Ok(out)
@@ -639,7 +610,7 @@ impl<'a> JsonScanner<'a> {
                         })?,
                         Some(b'{') => sc.read_object(d, |sc, ik, id| {
                             if let Some(bit) = INPUT_KINDS.iter().position(|&kind| kind == ik) {
-                                if sc.read_opt_bool(id)?.unwrap_or(false) { mask |= 1 << bit; }
+                                if sc.read_opt_bool(id)?.unwrap_or(false) { mask |= 1 << bit; } else { mask &= !(1 << bit); }
                             } else {
                                 sc.skip_value(id)?;
                             }
@@ -655,11 +626,47 @@ impl<'a> JsonScanner<'a> {
         Ok((tools, mask))
     }
 
+    fn read_opt_speed(&mut self, depth: usize) -> Result<Option<Option<RawSpeed<'a>>>, String> {
+        let (mut base, mut id, mut faster) = (None, None, false);
+        if !self.read_opt_object(depth, |sc, k, d| {
+            match k {
+                "base" => base = sc.read_opt_string(d)?,
+                "id" => id = sc.read_opt_string(d)?,
+                "faster" => faster = sc.read_opt_bool(d)?.unwrap_or(false),
+                _ => sc.skip_value(d)?,
+            }
+            Ok(())
+        })? {
+            return Ok(None);
+        }
+        let sp = base.filter(|s| !s.is_empty()).zip(id.filter(|s| !s.is_empty()))
+            .map(|(base, id)| RawSpeed { base, id, faster });
+        Ok(Some(sp))
+    }
+
+    fn read_opt_promotion(&mut self, depth: usize) -> Result<Option<Option<RawPromotion<'a>>>, String> {
+        let (mut factor, mut until) = (None, None);
+        if !self.read_opt_object(depth, |sc, k, d| {
+            match k {
+                "factor" => factor = sc.read_opt_number(d)?,
+                "until" => until = sc.read_opt_string(d)?,
+                _ => sc.skip_value(d)?,
+            }
+            Ok(())
+        })? {
+            return Ok(None);
+        }
+        let pr = factor.filter(|n| n.as_f64().is_some()).zip(until.filter(|s| !s.is_empty()))
+            .map(|(factor, until)| RawPromotion { factor, until });
+        Ok(Some(pr))
+    }
+
     fn read_models_array(&mut self, depth: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(1024);
         let mut arr = ArrWriter::start(&mut out);
         self.read_array(depth, |sc, d| {
             let mut m = RawModel::default();
+            let (mut exp_speed, mut top_speed, mut exp_promo, mut top_promo) = (None, None, None, None);
             sc.read_opt_object(d, |sc, k, fd| {
                 match k {
                     "enabled" => m.enabled = sc.read_opt_bool(fd)?.unwrap_or(true),
@@ -703,10 +710,25 @@ impl<'a> JsonScanner<'a> {
                             Ok(())
                         })?;
                     }
+                    "experimental" => {
+                        (exp_speed, exp_promo) = (None, None);
+                        sc.read_opt_object(fd, |sc, ek, ed| {
+                            match ek {
+                                "speed" => exp_speed = sc.read_opt_speed(ed)?,
+                                "promotion" => exp_promo = sc.read_opt_promotion(ed)?,
+                                _ => sc.skip_value(ed)?,
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    "speed" => top_speed = sc.read_opt_speed(fd)?.flatten(),
+                    "promotion" => top_promo = sc.read_opt_promotion(fd)?.flatten(),
                     _ => sc.skip_value(fd)?,
                 }
                 Ok(())
             })?;
+            m.speed = exp_speed.unwrap_or(top_speed);
+            m.promotion = exp_promo.unwrap_or(top_promo);
             write_slim_model_item(&mut arr, &m).map_err(json_err)
         })?;
         arr.finish();

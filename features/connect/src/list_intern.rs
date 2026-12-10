@@ -10,7 +10,7 @@
 //! trees avoids keeping tens of thousands of pointer-heavy DOM allocations resident after parsing.
 //! `Providers`, `Models`, and `Agents` are additionally slimmed in fixed key order to the exact
 //! field subset read by `crates/session-view/src/pickers/mod.rs` (`parse_providers_parts`,
-//! `parse_model_list`, `accumulate_limits`, `parse_agents_parts`). `Config` keeps only `model`
+//! `parse_model_list`, `accumulate_limits`, `accumulate_extras`, `parse_agents_parts`). `Config` keeps only `model`
 //! (for `parse_config_value`) and `plugin_options`/`pluginOptions`/`plugin`/`plugins` (with
 //! `preserve_order` key order intact for `app_meta::update_from_config`). `Integrations` is never projected onto `Pickers` (it is parsed
 //! directly into `Catalogs`), so it stores only a `content_id` marker with zero retained bytes.
@@ -126,6 +126,13 @@ impl StoredList {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+}
+
 fn hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     tag.hash(&mut h);
@@ -138,14 +145,16 @@ fn candidates_for(
     hash: u64,
     kind: u8,
     raw_len: usize,
+    content_hash: u64,
 ) -> Vec<Arc<InternedBytes>> {
-    let Some(bucket) = table.get_mut(&hash) else {
-        return Vec::new();
-    };
+    let Some(bucket) = table.get_mut(&hash) else { return Vec::new() };
     let mut out = Vec::new();
     bucket.retain(|w| match w.upgrade() {
         Some(entry) => {
-            if entry.kind == kind && entry.payload.len() == raw_len {
+            if entry.kind == kind
+                && entry.payload.len() == raw_len
+                && entry.payload.content_hash() == content_hash
+            {
                 out.push(entry);
             }
             true
@@ -155,37 +164,12 @@ fn candidates_for(
     out
 }
 
-fn intern_bytes(kind: u8, bytes: Vec<u8>) -> Arc<InternedBytes> {
-    let text = String::from_utf8(bytes).unwrap_or_else(|_| "[]".to_owned());
-    let hash = hash_bytes(kind, text.as_bytes());
-    let candidates = {
-        let mut table = global_intern().lock().unwrap_or_else(PoisonError::into_inner);
-        candidates_for(&mut table, hash, kind, text.len())
-    };
-    if let Some(hit) = candidates.into_iter().find(|e| e.payload.as_cow().as_ref() == text.as_str()) {
-        return hit;
-    }
-    // Compress outside the global mutex so concurrent worker reads never serialize on zstd.
-    let payload = ReasoningText::settled(&text);
-    drop(text);
-    let mut table = global_intern().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(bucket) = table.get_mut(&hash) {
-        let mut found = None;
-        bucket.retain(|w| match w.upgrade() {
-            Some(entry) => {
-                if found.is_none() && entry.kind == kind && entry.payload == payload {
-                    found = Some(entry);
-                }
-                true
-            }
-            None => false,
-        });
-        if let Some(hit) = found {
-            drop(table);
-            drop(payload);
-            return hit;
-        }
-    }
+fn insert_interned(
+    table: &mut FxHashMap<u64, Vec<Weak<InternedBytes>>>,
+    hash: u64,
+    kind: u8,
+    payload: ReasoningText,
+) -> Arc<InternedBytes> {
     let entry = Arc::new(InternedBytes { kind, payload, content_id: next_content_id() });
     table.retain(|_, bucket| {
         bucket.retain(|w| w.strong_count() > 0);
@@ -193,6 +177,36 @@ fn intern_bytes(kind: u8, bytes: Vec<u8>) -> Arc<InternedBytes> {
     });
     table.entry(hash).or_default().push(Arc::downgrade(&entry));
     entry
+}
+
+fn intern_bytes(kind: u8, bytes: Vec<u8>) -> Arc<InternedBytes> {
+    let text = String::from_utf8(bytes).unwrap_or_else(|_| "[]".to_owned());
+    let hash = hash_bytes(kind, text.as_bytes());
+    let fnv = fnv1a64(text.as_bytes());
+    // Fast path: match `(hash, kind, raw_len, content_hash)` under lock, verify bytes outside lock.
+    let candidates = {
+        let mut table = global_intern().lock().unwrap_or_else(PoisonError::into_inner);
+        candidates_for(&mut table, hash, kind, text.len(), fnv)
+    };
+    if let Some(hit) = candidates.into_iter().find(|e| e.payload.as_cow().as_ref() == text.as_str()) {
+        return hit;
+    }
+    // Compress outside the global mutex so concurrent worker reads never serialize on zstd.
+    let payload = ReasoningText::settled(&text);
+    // Re-check for concurrent inserts without ever decompressing while holding `GLOBAL_INTERN`.
+    let raced = {
+        let mut table = global_intern().lock().unwrap_or_else(PoisonError::into_inner);
+        let cands = candidates_for(&mut table, hash, kind, payload.len(), fnv);
+        if cands.is_empty() {
+            return insert_interned(&mut table, hash, kind, payload);
+        }
+        cands
+    };
+    if let Some(hit) = raced.into_iter().find(|e| e.payload.as_cow().as_ref() == text.as_str()) {
+        return hit;
+    }
+    let mut table = global_intern().lock().unwrap_or_else(PoisonError::into_inner);
+    insert_interned(&mut table, hash, kind, payload)
 }
 
 pub(crate) const PLUGIN_KEYS: [&str; 4] = ["plugin_options", "pluginOptions", "plugin", "plugins"];
@@ -331,6 +345,19 @@ pub(crate) enum RawCost {
     Object(RawCostEntry),
 }
 
+/// Shared slim-model speed metadata (`experimental.speed` or top-level `speed`).
+pub(crate) struct RawSpeed<'a> {
+    pub(crate) base: Cow<'a, str>,
+    pub(crate) id: Cow<'a, str>,
+    pub(crate) faster: bool,
+}
+
+/// Shared slim-model promotion metadata (`experimental.promotion` or top-level `promotion`).
+pub(crate) struct RawPromotion<'a> {
+    pub(crate) factor: Number,
+    pub(crate) until: Cow<'a, str>,
+}
+
 /// Shared slim-model record written identically from `&Value` and zero-DOM streams.
 pub(crate) struct RawModel<'a> {
     pub(crate) enabled: bool,
@@ -346,26 +373,28 @@ pub(crate) struct RawModel<'a> {
     pub(crate) tools: bool,
     pub(crate) input_mask: u8,
     pub(crate) variants: Vec<Cow<'a, str>>,
+    pub(crate) speed: Option<RawSpeed<'a>>,
+    pub(crate) promotion: Option<RawPromotion<'a>>,
 }
 
 impl Default for RawModel<'_> {
     fn default() -> Self {
         Self {
-            enabled: true,
-            deprecated: false,
-            id: None,
-            provider_id: None,
-            provider: None,
-            name: None,
-            family: None,
-            context: None,
-            released: None,
-            cost: None,
-            tools: false,
-            input_mask: 0,
-            variants: Vec::new(),
+            enabled: true, deprecated: false, id: None, provider_id: None, provider: None,
+            name: None, family: None, context: None, released: None, cost: None,
+            tools: false, input_mask: 0, variants: Vec::new(), speed: None, promotion: None,
         }
     }
+}
+
+/// Shared slim-agent record written identically from `&Value` and zero-DOM streams.
+pub(crate) struct RawAgent<'a> {
+    pub(crate) id: Option<&'a str>,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) native: Option<bool>,
+    pub(crate) model_id: Option<&'a str>,
+    pub(crate) model_provider: Option<&'a str>,
+    pub(crate) model_variant: Option<&'a str>,
 }
 
 /// Shared slim-config entry fields (`model` + `PLUGIN_KEYS` with `preserve_order` intact).
@@ -464,38 +493,21 @@ fn write_slim_providers(raw: &Value, out: &mut Vec<u8>) -> JsonResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_slim_agent_item(
-    arr: &mut ArrWriter<'_>,
-    id: Option<&str>,
-    name: Option<&str>,
-    native: Option<bool>,
-    model_id: Option<&str>,
-    model_provider: Option<&str>,
-    model_variant: Option<&str>,
-) -> JsonResult {
-    let name = id.is_none().then_some(name).flatten();
-    if id.is_none() && name.is_none() && native != Some(false) {
+pub(crate) fn write_slim_agent_item(arr: &mut ArrWriter<'_>, a: &RawAgent<'_>) -> JsonResult {
+    let name = a.id.is_none().then_some(a.name).flatten();
+    if a.id.is_none() && name.is_none() && a.native != Some(false) {
         return Ok(());
     }
-    let mid = model_id.filter(|s| !s.is_empty());
+    let mid = a.model_id.filter(|s| !s.is_empty());
     arr.item(|buf| {
         write_obj(buf, |m| {
-            if let Some(id) = id {
-                m.str("id", id)?;
-            } else {
-                m.opt_str("name", name)?;
-            }
-            if let Some(native) = native {
-                m.bool("native", native);
-            }
-            if (id.is_some() || name.is_some())
-                && let Some(mid) = mid
-            {
+            if let Some(id) = a.id { m.str("id", id)?; } else { m.opt_str("name", name)?; }
+            if let Some(native) = a.native { m.bool("native", native); }
+            if (a.id.is_some() || name.is_some()) && let Some(mid) = mid {
                 m.obj("model", |mm| {
                     mm.str("id", mid)?;
-                    mm.opt_str("providerID", model_provider.filter(|s| !s.is_empty()))?;
-                    mm.opt_str("variant", model_variant.filter(|s| !s.is_empty()))
+                    mm.opt_str("providerID", a.model_provider.filter(|s| !s.is_empty()))?;
+                    mm.opt_str("variant", a.model_variant.filter(|s| !s.is_empty()))
                 })?;
             }
             Ok(())
@@ -514,15 +526,15 @@ fn write_slim_agents(raw: &Value, out: &mut Vec<u8>) -> JsonResult {
             continue;
         }
         let model = &a["model"];
-        write_slim_agent_item(
-            &mut arr,
-            a["id"].as_str(),
-            a["name"].as_str(),
-            a["native"].as_bool(),
-            model["id"].as_str(),
-            model["providerID"].as_str(),
-            model["variant"].as_str(),
-        )?;
+        let agent = RawAgent {
+            id: a["id"].as_str(),
+            name: a["name"].as_str(),
+            native: a["native"].as_bool(),
+            model_id: model["id"].as_str(),
+            model_provider: model["providerID"].as_str(),
+            model_variant: model["variant"].as_str(),
+        };
+        write_slim_agent_item(&mut arr, &agent)?;
     }
     arr.finish();
     Ok(())
@@ -604,24 +616,46 @@ fn write_raw_limit_cost(m: &mut ObjWriter<'_>, context: Option<u64>, cost: Optio
     })
 }
 
+fn write_raw_experimental(m: &mut ObjWriter<'_>, speed: Option<&RawSpeed<'_>>, promo: Option<&RawPromotion<'_>>) -> JsonResult {
+    if speed.is_none() && promo.is_none() {
+        return Ok(());
+    }
+    m.obj("experimental", |em| {
+        if let Some(sp) = speed {
+            em.obj("speed", |sm| {
+                sm.str("base", sp.base.as_ref())?;
+                sm.str("id", sp.id.as_ref())?;
+                if sp.faster { sm.bool("faster", true); }
+                Ok(())
+            })?;
+        }
+        if let Some(pr) = promo {
+            em.obj("promotion", |pm| {
+                pm.number("factor", &pr.factor)?;
+                pm.str("until", pr.until.as_ref())
+            })?;
+        }
+        Ok(())
+    })
+}
+
 /// Writes one slimmed model entry in fixed key order, shared by `&Value` and zero-DOM encoders.
 pub(crate) fn write_slim_model_item(arr: &mut ArrWriter<'_>, raw: &RawModel<'_>) -> JsonResult {
+    let family = raw.family.as_deref().filter(|s| !s.is_empty());
     if !raw.enabled || raw.deprecated {
         let Some(id) = raw.id.as_deref() else { return Ok(()) };
-        if raw.context.is_none() && raw.cost.is_none() {
+        if raw.context.is_none() && raw.cost.is_none() && family.is_none() && raw.speed.is_none() && raw.promotion.is_none() {
             return Ok(());
         }
         return arr.item(|buf| {
             write_obj(buf, |m| {
                 m.str("id", id)?;
                 write_raw_provider(m, raw)?;
-                if !raw.enabled {
-                    m.bool("enabled", false);
-                }
-                if raw.deprecated {
-                    m.str("status", "deprecated")?;
-                }
-                write_raw_limit_cost(m, raw.context, raw.cost.as_ref())
+                m.opt_str("family", family)?;
+                if !raw.enabled { m.bool("enabled", false); }
+                if raw.deprecated { m.str("status", "deprecated")?; }
+                write_raw_limit_cost(m, raw.context, raw.cost.as_ref())?;
+                write_raw_experimental(m, raw.speed.as_ref(), raw.promotion.as_ref())
             })
         });
     }
@@ -630,19 +664,15 @@ pub(crate) fn write_slim_model_item(arr: &mut ArrWriter<'_>, raw: &RawModel<'_>)
             m.opt_str("id", raw.id.as_deref())?;
             write_raw_provider(m, raw)?;
             m.opt_str("name", raw.name.as_deref().filter(|s| !s.is_empty()))?;
-            m.opt_str("family", raw.family.as_deref().filter(|s| !s.is_empty()))?;
+            m.opt_str("family", family)?;
             if let Some(rel) = raw.released.as_ref().filter(|n| n.as_f64().is_some_and(|r| r != 0.0)) {
                 m.obj("time", |tm| tm.number("released", rel))?;
             }
             write_raw_limit_cost(m, raw.context, raw.cost.as_ref())?;
             if raw.tools || raw.input_mask != 0 {
                 m.obj("capabilities", |cm| {
-                    if raw.tools {
-                        cm.bool("tools", true);
-                    }
-                    if raw.input_mask == 0 {
-                        return Ok(());
-                    }
+                    if raw.tools { cm.bool("tools", true); }
+                    if raw.input_mask == 0 { return Ok(()); }
                     cm.field("input", |ibuf| {
                         write_arr(ibuf, |ia| {
                             INPUT_KINDS
@@ -657,14 +687,28 @@ pub(crate) fn write_slim_model_item(arr: &mut ArrWriter<'_>, raw: &RawModel<'_>)
             if !raw.variants.is_empty() {
                 m.field("variants", |vbuf| write_arr(vbuf, |va| raw.variants.iter().try_for_each(|s| va.str(s))))?;
             }
-            Ok(())
+            write_raw_experimental(m, raw.speed.as_ref(), raw.promotion.as_ref())
         })
     })
 }
 
-/// Keeps only the fields read by `parse_model_list`, `accumulate_limits`, `shown_models`,
-/// `is_free`, and `inputs` in `crates/session-view/src/pickers/mod.rs` (fixed key order).
-/// Drops per-variant option blobs, headers, API metadata, descriptions, and unused limits.
+fn speed_from_value(v: &Value) -> Option<RawSpeed<'_>> {
+    let sp = if v["experimental"]["speed"].is_object() { &v["experimental"]["speed"] } else { &v["speed"] };
+    let base = non_empty(&sp["base"])?;
+    let id = non_empty(&sp["id"])?;
+    Some(RawSpeed { base: Cow::Borrowed(base), id: Cow::Borrowed(id), faster: sp["faster"].as_bool().unwrap_or(false) })
+}
+
+fn promotion_from_value(v: &Value) -> Option<RawPromotion<'_>> {
+    let pr = if v["experimental"]["promotion"].is_object() { &v["experimental"]["promotion"] } else { &v["promotion"] };
+    let factor = pr["factor"].as_number().filter(|n| n.as_f64().is_some())?.clone();
+    let until = non_empty(&pr["until"])?;
+    Some(RawPromotion { factor, until: Cow::Borrowed(until) })
+}
+
+/// Keeps only the fields read by `parse_model_list`, `accumulate_limits`, `accumulate_extras`,
+/// `shown_models`, `is_free`, and `inputs` in `crates/session-view/src/pickers/` (fixed key
+/// order). Drops per-variant option blobs, headers, API metadata, descriptions, and unused limits.
 fn write_slim_models(raw: &Value, out: &mut Vec<u8>) -> JsonResult {
     let items = raw.as_array().map_or(&[][..], Vec::as_slice);
     let mut arr = ArrWriter::start(out);
@@ -690,6 +734,8 @@ fn write_slim_models(raw: &Value, out: &mut Vec<u8>) -> JsonResult {
             tools: caps["tools"].as_bool().unwrap_or(false),
             input_mask: input_mask_from_value(caps),
             variants,
+            speed: speed_from_value(v),
+            promotion: promotion_from_value(v),
         };
         write_slim_model_item(&mut arr, &raw_model)?;
     }

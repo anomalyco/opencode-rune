@@ -3,6 +3,7 @@
 //! server's default one under `""`. A sync reads them again with the model list, which the
 //! composer's pickers take too.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ use rune::Tx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
-use crate::picker_reads::{JsonScanner, MAX_LOCATIONS, PreparsedCatalog};
+use crate::list_intern::{ArrWriter, write_slim_provider_item};
+use crate::picker_reads::{JsonScanner, MAX_LOCATIONS, PreparsedCatalog, ResolvedStaged};
 use crate::{ConnectHost, ConnectJob, ConnectRequest, PickerList};
 
 /// A provider the server runs (`/api/provider`).
@@ -480,38 +482,90 @@ pub(crate) fn fetch_read(server: &Server, dir: Option<&str>) -> CatalogRead {
 /// every part answered.
 pub(crate) fn apply_read(host: &mut dyn ConnectHost, dir: Option<&str>, read: CatalogRead, tx: &mut Tx) -> bool {
     let server = host.server_key();
-    let ok = read.integrations.is_some() && read.providers.is_some() && read.models.is_some();
+    let mut providers_ok = false;
+    let mut models_ok = false;
     if let Some(list) = read.integrations {
         let evicted = host.catalogs_mut().store_integrations(&server, dir, None, list);
         crate::picker_reads::drop_evicted(host, PickerList::Integrations, &evicted);
     }
     if let Some(p) = &read.providers {
-        if let Some(preparsed) = crate::picker_reads::take_preparsed(p) {
-            let canon = preparsed.canon.as_deref();
-            if let PreparsedCatalog::Providers(items) = preparsed.catalog {
-                let evicted = host.catalogs_mut().store_providers(&server, dir, canon, items);
-                crate::picker_reads::drop_evicted(host, PickerList::Providers, &evicted);
+        match crate::picker_reads::take_preparsed(PickerList::Providers, p) {
+            ResolvedStaged::Staged(preparsed) => {
+                let canon = preparsed.canon.as_deref();
+                if let PreparsedCatalog::Providers(items) = preparsed.catalog {
+                    let evicted = host.catalogs_mut().store_providers(&server, dir, canon, items);
+                    crate::picker_reads::drop_evicted(host, PickerList::Providers, &evicted);
+                }
+                crate::picker_reads::seed_preparsed(host, PickerList::Providers, dir, preparsed.stored, canon);
+                providers_ok = true;
             }
-            crate::picker_reads::seed_preparsed(host, PickerList::Providers, dir, preparsed.stored, canon);
-        } else {
-            let canon = crate::picker_reads::canonical_dir(Some(p));
-            let evicted = host.catalogs_mut().store_providers(&server, dir, canon, parse_providers(p));
-            crate::picker_reads::drop_evicted(host, PickerList::Providers, &evicted);
-            crate::picker_reads::seed(host, PickerList::Providers, dir, p);
+            // Expired/evicted ticket: never parse the ticket number as raw JSON (would wipe catalogs).
+            ResolvedStaged::LostTicket => {}
+            ResolvedStaged::Raw => {
+                if !p.is_null() {
+                    let canon = crate::picker_reads::canonical_dir(Some(p));
+                    let evicted = host.catalogs_mut().store_providers(&server, dir, canon, parse_providers(p));
+                    crate::picker_reads::drop_evicted(host, PickerList::Providers, &evicted);
+                    crate::picker_reads::seed(host, PickerList::Providers, dir, p);
+                }
+                providers_ok = true;
+            }
         }
     }
     for (list, val) in [(PickerList::Models, &read.models), (PickerList::Agents, &read.agents)] {
         let Some(v) = val else { continue };
-        if let Some(preparsed) = crate::picker_reads::take_preparsed(v) {
-            crate::picker_reads::seed_preparsed(host, list, dir, preparsed.stored, preparsed.canon.as_deref());
-        } else {
-            crate::picker_reads::seed(host, list, dir, v);
+        let resolved = match crate::picker_reads::take_preparsed(list, v) {
+            ResolvedStaged::Staged(preparsed) => {
+                crate::picker_reads::seed_preparsed(host, list, dir, preparsed.stored, preparsed.canon.as_deref());
+                true
+            }
+            ResolvedStaged::LostTicket => false,
+            ResolvedStaged::Raw => {
+                if !v.is_null() {
+                    crate::picker_reads::seed(host, list, dir, v);
+                }
+                true
+            }
+        };
+        if list == PickerList::Models {
+            models_ok = resolved;
         }
     }
     tx.instant();
     crate::catalogs_changed(host, tx);
     host.on_models_changed(tx);
-    ok
+    read.integrations.is_some() && providers_ok && models_ok
+}
+
+/// Zero-DOM streaming parser for `/api/provider` arrays (slim JSON + `Vec<ProviderInfo>` in one pass).
+pub(crate) fn read_providers_array(sc: &mut JsonScanner<'_>, depth: usize) -> Result<(Vec<u8>, Vec<ProviderInfo>), String> {
+    let mut out = Vec::with_capacity(256);
+    let mut infos = Vec::new();
+    let mut arr = ArrWriter::start(&mut out);
+    sc.read_array(depth, |sc, d| {
+        let (mut id, mut name, mut integration) = (None, None, None);
+        sc.read_opt_object(d, |sc, k, fd| {
+            match k {
+                "id" => id = sc.read_opt_string(fd)?,
+                "name" => name = sc.read_opt_string(fd)?,
+                "integrationID" => integration = sc.read_opt_string(fd)?,
+                _ => sc.skip_value(fd)?,
+            }
+            Ok(())
+        })?;
+        if let Some(id_s) = id.as_deref() {
+            write_slim_provider_item(&mut arr, id_s, name.as_deref(), integration.as_deref())
+                .map_err(|e| e.to_string())?;
+        }
+        infos.push(ProviderInfo {
+            id: id.map(Cow::into_owned).unwrap_or_default(),
+            name: name.map(Cow::into_owned).unwrap_or_default(),
+            integration: integration.map(Cow::into_owned),
+        });
+        Ok(())
+    })?;
+    arr.finish();
+    Ok((out, infos))
 }
 
 /// Zero-DOM streaming parser for `/api/integration` arrays, matching `opencode_kit::integration::parse_integrations`.

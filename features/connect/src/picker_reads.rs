@@ -21,8 +21,8 @@ use serde_json::Value;
 
 pub use wire::PickerRead;
 pub(crate) use wire::{
-    JsonScanner, PickerReadReply, PreparsedCatalog, canonical_dir, execute, fetch_integrations,
-    fetch_staged, take_preparsed,
+    JsonScanner, PickerReadReply, PreparsedCatalog, ResolvedStaged, canonical_dir, execute,
+    fetch_integrations, fetch_staged, take_preparsed,
 };
 use wire::{extract_list, extract_list_owned, resolve_reply};
 
