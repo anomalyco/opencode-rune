@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::cache::{ColdRead, Doc, Lookup, PostLoadGuard};
+use crate::cache::{ColdRead, Doc, ItemsLookup, Lookup, PostLoadGuard};
 use crate::{Cmd, Loaded, Storage, WindowFrame};
 
 /// Namespaced key-value state (`state(name, key, value)`), as Desktop's `platform.storage(name)`.
@@ -16,7 +16,19 @@ pub struct StateStore<'a> {
 
 impl StateStore<'_> {
     pub fn get(&self, name: &str, key: &str) -> Lookup {
-        self.storage.cache().get(name, key)
+        let lookup = self.storage.cache().get(name, key);
+        if matches!(lookup, Lookup::Pending) && crate::cache::is_cold_boot_row(name, key) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::thread::current().name() == Some("opencode-storage") {
+                return Lookup::Pending;
+            }
+            return match self.storage.read_state_cold(name, key) {
+                ColdRead::Present(v) => Lookup::Ready(Some(v)),
+                ColdRead::Absent => Lookup::Ready(None),
+                ColdRead::Unavailable => Lookup::Pending,
+            };
+        }
+        lookup
     }
 
     /// The value as text; none when absent or not loaded yet.
@@ -28,10 +40,11 @@ impl StateStore<'_> {
     }
 
     /// Reads one row's text: from memory when present, or synchronously from backing storage when
-    /// a cold lazy plugin row is [`crate::cache::StateVal::Stored`] (or unloaded). Distinguishes
-    /// confirmed absence from writer timeout/offline. Intended for background worker threads.
+    /// a cold row is [`crate::cache::StateVal::Stored`] (or unloaded). Distinguishes confirmed
+    /// absence from writer timeout/offline. Intended for background worker threads.
     pub fn read_cold(&self, name: &str, key: &str) -> ColdRead {
-        match self.get(name, key) {
+        let lookup = self.storage.cache().get(name, key);
+        match lookup {
             Lookup::Ready(Some(v)) => ColdRead::Present(v),
             Lookup::Ready(None) => ColdRead::Absent,
             Lookup::Pending => self.storage.read_state_cold(name, key),
@@ -58,11 +71,15 @@ impl StateStore<'_> {
 
     fn put(&self, name: &str, key: &str, value: Option<Arc<str>>) -> u64 {
         let mut cache = self.storage.cache();
-        if matches!(cache.get(name, key), Lookup::Ready(ref v) if *v == value) {
+        if matches!(cache.get(name, key), Lookup::Ready(ref v) if *v == value)
+            || value.as_deref().is_some_and(|v| cache.is_stored_state_unchanged(name, key, v))
+        {
             return cache.state.get(name).map_or(0, crate::cache::Namespace::revision);
         }
         let revision = cache.set(name, key.to_owned(), value.clone());
-        let seq = if self.storage.tracks_dirty_state() && crate::is_lazy_plugin_namespace(name) {
+        let seq = if self.storage.tracks_dirty_state()
+            && (crate::is_lazy_plugin_namespace(name) || crate::cache::is_cold_boot_row(name, key))
+        {
             cache.mark_state_dirty(name, key)
         } else {
             0
@@ -78,15 +95,38 @@ impl StateStore<'_> {
         self.storage.cache().keys(name)
     }
 
-    /// Every row of `name` when all values are resident; none while unloaded or if cold lazy
-    /// plugin rows were evicted to [`crate::cache::StateVal::Stored`].
+    /// Every row of `name` when all values are resident; transparently reads back evicted cold
+    /// boot rows from backing storage, and returns none while unloaded or if cold lazy plugin rows
+    /// were evicted to [`crate::cache::StateVal::Stored`].
     pub fn items(&self, name: &str) -> Option<Vec<(String, Arc<str>)>> {
-        let mut cache = self.storage.cache();
-        let res = cache.items(name);
-        if res.is_some() && crate::is_lazy_plugin_namespace(name) {
-            cache.note_state_items_read(name);
+        let (mut out, missing_boot) = {
+            let mut cache = self.storage.cache();
+            match cache.items_or_evicted(name) {
+                ItemsLookup::Ready(items) => {
+                    if crate::is_lazy_plugin_namespace(name) {
+                        cache.note_state_items_read(name);
+                    } else if crate::cache::is_window_namespace(name) {
+                        cache.note_window_hydrated(name);
+                    }
+                    return Some(items);
+                }
+                ItemsLookup::EvictedBoot { present, stored } => (present, stored),
+                ItemsLookup::Unavailable => return None,
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::thread::current().name() == Some("opencode-storage") {
+            return None;
         }
-        res
+        for key in missing_boot {
+            match self.storage.read_state_cold(name, &key) {
+                ColdRead::Present(v) => out.push((key, v)),
+                ColdRead::Absent => {}
+                ColdRead::Unavailable => return None,
+            }
+        }
+        out.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        Some(out)
     }
 
     /// Removes every row of `name` (a window closed for good).
