@@ -225,3 +225,4 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     }
     residency::sync_detail(app);
     changed || toast_changed
+}
