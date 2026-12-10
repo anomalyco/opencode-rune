@@ -44,13 +44,10 @@ fn with<R>(f: impl FnOnce(&Editors) -> R) -> Option<R> {
 
 /// Makes field `index` of `plugin` if this window has none yet.
 pub fn ensure(plugin: &str, index: usize, initial: &str) {
-    let inserted = with(|e| {
-        let mut map = e.borrow_mut();
-        let key = (plugin.to_owned(), index);
-        if map.contains_key(&key) {
-            false
-        } else {
-            map.insert(key, TextEdit::new(initial));
+    let inserted = with(|e| match e.borrow_mut().entry((plugin.to_owned(), index)) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(TextEdit::new(initial));
             true
         }
     })

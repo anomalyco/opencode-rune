@@ -689,7 +689,6 @@ pub(super) fn adopt_one(
         hot: Hot::Idle,
         half: Half::new(&id, plugin::Kind::Window, found.tier),
         precompiled,
-        last_allocated_bytes: std::cell::Cell::new(0),
     };
     let i = match replaces {
         Some(i) => {

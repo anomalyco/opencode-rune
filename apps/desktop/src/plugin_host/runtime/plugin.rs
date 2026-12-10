@@ -26,55 +26,139 @@ const TIMER_LATE_GRACE_SECS: f64 = 0.06;
 /// Defensive cap on tracked per-VM deadlines.
 const MAX_TRACKED_TIMERS: usize = 256;
 
-/// Tracks armed JS timer deadlines (`setTimeout`, `setInterval`, `task.delay`, `task.wait`,
-/// `task.defer`, `AbortSignal.timeout`) for one plugin half so `PluginPollState` wakes before
-/// any timer comes due.
+/// Tracked timer entry for one live VM.
+#[derive(Clone, Copy, Debug)]
+struct TimerEntry {
+    vm_id: u64,
+    timer_id: Option<u64>,
+    due: f64,
+}
+
+/// Result of querying a plugin half's earliest armed timer wake time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TimerQuery {
+    None,
+    DueAt(f64),
+    /// Timer tracking failed or overflowed `MAX_TRACKED_TIMERS`: fail closed (disable quiescence).
+    Unknown,
+}
+
+impl TimerQuery {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::DueAt(a), Self::DueAt(b)) => Self::DueAt(a.min(b)),
+        }
+    }
+}
+
+/// Explicit per-half timer tracking state (`Exact` vs fail-closed `Unknown`).
+#[derive(Debug)]
+enum TimerTrack {
+    Exact { entries: Vec<TimerEntry> },
+    /// Fail-closed: `vm_id: None` means tracker setup failed; `Some(vm)` means `vm` exceeded
+    /// `MAX_TRACKED_TIMERS` and stays non-quiescent until the VM reloads or stops.
+    Unknown { vm_id: Option<u64> },
+}
+
+impl Default for TimerTrack {
+    fn default() -> Self {
+        Self::Exact { entries: Vec::new() }
+    }
+}
+
+/// Tracks armed JS timer deadlines (`setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`,
+/// `task.delay`, `task.wait`, `task.defer`, `AbortSignal.timeout`) for one plugin half so
+/// `PluginPollState` wakes before any timer comes due and fails closed on overflow/setup failure.
 #[derive(Default)]
 pub(crate) struct VmTimers {
-    deadlines: Vec<(u64, f64)>,
+    state: TimerTrack,
 }
 
 impl VmTimers {
-    pub(crate) fn note(&mut self, vm_id: u64, now: f64, delay_secs: f64) {
-        if !now.is_finite() || !delay_secs.is_finite() {
+    pub(crate) fn note(&mut self, vm_id: u64, now: f64, delay_secs: f64, timer_id: Option<u64>) {
+        if delay_secs.is_infinite() && delay_secs.is_sign_positive() {
             return;
         }
-        let due = now + delay_secs.max(0.0);
-        if self.deadlines.len() >= MAX_TRACKED_TIMERS {
-            if let Some(min) = self.deadlines.iter_mut().min_by(|a, b| a.1.total_cmp(&b.1))
-                && due < min.1
+        if !now.is_finite() {
+            self.state = TimerTrack::Unknown { vm_id: Some(vm_id) };
+            return;
+        }
+        let delay = if delay_secs.is_finite() && delay_secs > 0.0 { delay_secs } else { 0.0 };
+        let due = now + delay;
+        if let TimerTrack::Exact { entries } = &mut self.state {
+            if let Some(tid) = timer_id
+                && let Some(existing) = entries.iter_mut().find(|e| e.vm_id == vm_id && e.timer_id == Some(tid))
             {
-                *min = (vm_id, due);
+                existing.due = due;
+                return;
             }
-            return;
+            if entries.len() >= MAX_TRACKED_TIMERS {
+                self.state = TimerTrack::Unknown { vm_id: Some(vm_id) };
+                return;
+            }
+            entries.push(TimerEntry { vm_id, timer_id, due });
         }
-        self.deadlines.push((vm_id, due));
+    }
+
+    pub(crate) fn cancel(&mut self, vm_id: u64, timer_id: u64) {
+        if let TimerTrack::Exact { entries } = &mut self.state {
+            entries.retain(|e| !(e.vm_id == vm_id && e.timer_id == Some(timer_id)));
+            if entries.is_empty() && entries.capacity() > 8 {
+                entries.shrink_to_fit();
+            }
+        }
+    }
+
+    pub(crate) fn mark_unknown(&mut self) {
+        self.state = TimerTrack::Unknown { vm_id: None };
     }
 
     pub(crate) fn prune_for_vm(&mut self, active_vm: u64, now: f64) {
-        self.deadlines.retain(|&(vm, due)| vm == active_vm && due + TIMER_LATE_GRACE_SECS > now);
-        if self.deadlines.is_empty() && self.deadlines.capacity() > 8 {
-            self.deadlines.shrink_to_fit();
+        match &mut self.state {
+            TimerTrack::Exact { entries } => {
+                entries.retain(|e| e.vm_id == active_vm && e.due + TIMER_LATE_GRACE_SECS > now);
+                if entries.is_empty() && entries.capacity() > 8 {
+                    entries.shrink_to_fit();
+                }
+            }
+            TimerTrack::Unknown { vm_id: Some(uvm) } if *uvm != active_vm => {
+                self.state = TimerTrack::Exact { entries: Vec::new() };
+            }
+            TimerTrack::Unknown { .. } => {}
         }
     }
 
     pub(crate) fn retain_vm(&mut self, active_vm: u64) {
-        self.deadlines.retain(|&(vm, _)| vm == active_vm);
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.deadlines.clear();
-        if self.deadlines.capacity() > 8 {
-            self.deadlines.shrink_to_fit();
+        match &mut self.state {
+            TimerTrack::Exact { entries } => {
+                entries.retain(|e| e.vm_id == active_vm);
+            }
+            TimerTrack::Unknown { vm_id: Some(uvm) } if *uvm != active_vm => {
+                self.state = TimerTrack::Exact { entries: Vec::new() };
+            }
+            TimerTrack::Unknown { .. } => {}
         }
     }
 
-    pub(crate) fn next_wake_at(&self, active_vm: u64) -> Option<f64> {
-        self.deadlines
-            .iter()
-            .filter(|&&(vm, _)| vm == active_vm)
-            .map(|&(_, due)| (due - TIMER_EARLY_SECS).max(0.0))
-            .min_by(f64::total_cmp)
+    pub(crate) fn clear(&mut self) {
+        self.state = TimerTrack::Exact { entries: Vec::new() };
+    }
+
+    pub(crate) fn next_wake_at(&self, active_vm: u64) -> TimerQuery {
+        match &self.state {
+            TimerTrack::Unknown { .. } => TimerQuery::Unknown,
+            TimerTrack::Exact { entries } => match entries
+                .iter()
+                .filter(|e| e.vm_id == active_vm)
+                .map(|e| (e.due - TIMER_EARLY_SECS).max(0.0))
+                .min_by(f64::total_cmp)
+            {
+                Some(t) => TimerQuery::DueAt(t),
+                None => TimerQuery::None,
+            },
+        }
     }
 }
 
@@ -282,10 +366,6 @@ pub struct Plugin {
     /// Optional precompiled module bundle prepared by batch cold boot (`boot::adopt`), consumed
     /// once on start and cleared on reload so disk reloads always recompile fresh.
     pub precompiled: Option<rune_psychoscript::Compiled>,
-    /// Cached per-VM owned allocated bytes (excluding shared `BootImage`/`Arc<ProtoMeta>`),
-    /// refreshed lazily outside VM borrows so export-time accounting can still attribute a
-    /// currently entered calling VM (such as `perf` inside `Diagnostics.PerfExportAsync`).
-    pub(crate) last_allocated_bytes: Cell<usize>,
 }
 
 impl Plugin {
@@ -314,30 +394,6 @@ impl Plugin {
     pub fn memory_bytes(&self) -> usize {
         let (window, app) = self.memory_bytes_split();
         window + app
-    }
-
-    /// Refreshes [`Self::last_allocated_bytes`] when this window-half VM is currently unborrowed,
-    /// excluding `protos_shared` so export-time fallback never double-counts the shared `BootImage`.
-    pub(crate) fn refresh_allocated_bytes(&self) {
-        if let Some(script) = self.script() {
-            let ab = script.allocated_bytes();
-            let owned = ab.total().saturating_sub(ab.protos_shared);
-            if owned > 0 {
-                self.last_allocated_bytes.set(owned);
-            }
-        } else {
-            self.last_allocated_bytes.set(0);
-        }
-    }
-
-    /// Cached fallback owned VM bytes for export-time memory accounting when this plugin's VM is
-    /// currently mutably entered (e.g. `perf` invoking `Diagnostics.PerfExportAsync`).
-    pub fn fallback_allocated_bytes(&self) -> usize {
-        if self.script().is_some() {
-            self.last_allocated_bytes.get()
-        } else {
-            0
-        }
     }
 
     /// The window half's script when `half.contribs` belongs to its current VM, preventing

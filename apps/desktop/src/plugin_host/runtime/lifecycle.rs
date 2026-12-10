@@ -265,7 +265,6 @@ fn stop(app: &mut App, i: usize, script: Script, sleeping: bool) {
     drop(script);
     half.adopted_vm.set(None);
     half.timers.borrow_mut().clear();
-    app.plugins.list[i].last_allocated_bytes.set(0);
     half.in_flight_async.borrow_mut().clear();
     *half.contribs.borrow_mut() = plugin::Contribs::default();
     crate::plugin_host::contrib::bump();
@@ -485,6 +484,10 @@ pub fn poll(
     }
     servers::poll_actions(app, tx);
     let now = *app.clock;
+    if now.is_finite() {
+        rune::Tracked::untracked(&app.plugins).clock_anchor.set(Some((now, rune::time::Instant::now())));
+        app_half::note_clock(now);
+    }
     maybe_mark_metrics(app, now);
     // Set and taken through a cell: a hover or visible-rows entry that asked for nothing writes
     // no host state, so the regions showing plugin surfaces keep (the poll that carries out what
@@ -513,7 +516,7 @@ pub fn poll(
             rune::Tracked::touch(&app.plugins);
         }
         app.plugins.clock.set(now);
-        return ui_changed || asked;
+        return ui_changed;
     }
     let perf_spans = crate::shell::perf::active_span_handle(app);
     let dormant_woke = dormant::has_work(app)
@@ -670,9 +673,6 @@ pub fn poll(
         ran |= spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_VM, label, || cx::enter(app, || script.poll(now, tx)));
         if let Some(live_vm) = script.vm_id() {
             p.half.timers.borrow_mut().prune_for_vm(live_vm, now);
-        }
-        if perf_spans.is_some() && (ran || p.last_allocated_bytes.get() == 0) {
-            p.refresh_allocated_bytes();
         }
         changed |= p.half.epoch.get() != before || (!p.half.owns_redraw && ran);
     }

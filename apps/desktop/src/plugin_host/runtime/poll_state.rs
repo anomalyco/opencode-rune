@@ -2,16 +2,16 @@
 //!
 //! When all running window and app-half VMs are clean—no pending events, requests, media/embed/
 //! timeline/watcher/process/socket/dormant work, no changed watched/transcript stamps, no waker
-//! or timer-epoch bumps, no script-version bumps, and `now` strictly before both `next_vm_timer_at`
-//! and `next_sleep_check_at`—`lifecycle::poll` skips `script.poll` FFI calls, media polls, and
-//! active-sleep sweeps in O(1).
+//! or timer-epoch bumps, no script-version bumps, no `TimerQuery::Unknown` half, and `now`
+//! strictly before both `next_vm_timer_at` and `next_sleep_check_at`—`lifecycle::poll` skips
+//! `script.poll` FFI calls, media polls, and active-sleep sweeps in O(1).
 
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
 use rune_psychoscript::Script;
 
-use super::plugin::Kind;
+use super::plugin::{Kind, TimerQuery};
 use super::{app_half, dormant, hot};
 use crate::App;
 use crate::plugin_host::{Overlay, PluginHost, epoch, project_request, services};
@@ -43,6 +43,17 @@ pub(crate) fn note_timer_armed(kind: Kind) {
     }
 }
 
+/// Real elapsed clock matching `rune_psychoscript::task::Sched::now()` (`clock + elapsed`), so
+/// timers armed during quiescent spans compute deadlines in the same frame as `Sched::delay`.
+#[inline]
+pub(crate) fn real_clock_now(app: &App) -> f64 {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    match plugins.clock_anchor.get() {
+        Some((clock, at)) => clock + at.elapsed().as_secs_f64(),
+        None => *app.clock,
+    }
+}
+
 /// Explicit per-window quiescent poll state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum PluginPollState {
@@ -62,7 +73,6 @@ pub(crate) enum PluginPollState {
         wake_seq: u64,
         timer_epoch: u64,
         vm_fingerprint: u64,
-        app_half_clean: bool,
     },
 }
 
@@ -128,7 +138,6 @@ pub(crate) fn step(state: &mut PluginPollState, event: PollEvent) -> PollEffect 
                 wake_seq,
                 timer_epoch,
                 vm_fingerprint,
-                app_half_clean: was_app_half_clean,
             },
             PollEvent::Check(p),
         ) => {
@@ -140,7 +149,6 @@ pub(crate) fn step(state: &mut PluginPollState, event: PollEvent) -> PollEffect 
             if clock_ok
                 && p.host_idle_clean
                 && p.app_half_clean
-                && was_app_half_clean
                 && p.watched_stamp == watched_stamp
                 && transcript_ok
                 && p.epoch == epoch
@@ -161,7 +169,6 @@ pub(crate) fn step(state: &mut PluginPollState, event: PollEvent) -> PollEffect 
                         wake_seq,
                         timer_epoch,
                         vm_fingerprint,
-                        app_half_clean: was_app_half_clean,
                     };
                 }
                 PollEffect::SkipQuiescent
@@ -203,7 +210,6 @@ pub(crate) fn step(state: &mut PluginPollState, event: PollEvent) -> PollEffect 
                     wake_seq,
                     timer_epoch,
                     vm_fingerprint,
-                    app_half_clean,
                 };
             } else {
                 *state = PluginPollState::Dirty;
@@ -231,11 +237,17 @@ pub(crate) fn mark_dirty(app: &App) {
     }
 }
 
+#[cfg(feature = "alloc-sites")]
 #[inline]
 fn allow_quiesce() -> bool {
-    // Keep `alloc-sites` live VM publishing and non-realtime virtual-clock headless scripts
-    // running every poll pass unconditionally.
-    !cfg!(feature = "alloc-sites") && (!crate::headless() || crate::realtime())
+    false
+}
+
+#[cfg(not(feature = "alloc-sites"))]
+#[inline]
+fn allow_quiesce() -> bool {
+    // Keep non-realtime virtual-clock headless scripts running every poll pass unconditionally.
+    !crate::headless() || crate::realtime()
 }
 
 /// Single-pass, zero-borrow summary of all window-half VMs in `plugins.list`.
@@ -310,15 +322,13 @@ fn host_queues_clean(app: &App, plugins: &PluginHost, entry_epoch: u64, entry_st
 }
 
 /// Earliest armed VM timer wake time across all running window halves and app halves.
-fn earliest_vm_timer_at(plugins: &PluginHost) -> Option<f64> {
+fn earliest_vm_timer_at(plugins: &PluginHost) -> TimerQuery {
     let mut earliest = app_half::next_timer_at();
     for p in &plugins.list {
         let Some(vm) = p.half.adopted_vm.get().or_else(|| p.script().and_then(Script::vm_id)) else {
             continue;
         };
-        if let Some(due) = p.half.timers.borrow().next_wake_at(vm) {
-            earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
-        }
+        earliest = earliest.merge(p.half.timers.borrow().next_wake_at(vm));
     }
     earliest
 }
@@ -338,8 +348,8 @@ pub(crate) struct PollSnap {
 
 /// Checks whether `lifecycle::poll` can take the O(1) quiescent fast exit on this tick.
 ///
-/// Handles both zero-VM windows (immediate skip when all queues and app halves are idle) and
-/// awake-VM windows governed by the explicit [`PluginPollState`] state machine.
+/// Handles both zero-VM windows (immediate skip only when neither window VMs nor app halves are
+/// running) and awake-VM / awake-app-half windows governed by [`PluginPollState`].
 pub(crate) fn check_quiescent(app: &App, snap: PollSnap) -> bool {
     if !allow_quiesce() {
         return false;
@@ -351,8 +361,9 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap) -> bool {
     let host_idle_clean = scan.queues_clean && host_queues_clean(app, plugins, snap.entry_epoch, snap.entry_store_gen);
     let app_half_clean = host_idle_clean && app_half::is_idle_clean(app, snap.now, snap.entry_epoch, snap.entry_store_gen);
 
-    // Zero running window VMs: skip immediately without waiting for a settle pass or 1 s sleep check.
-    if !scan.has_running_vm {
+    // Truly zero VMs (neither window halves nor process-wide app halves): skip immediately.
+    // When any app half is running, keep the 1 s `PluginPollState` cadence for periodic sweeps.
+    if !scan.has_running_vm && !app_half::has_running() {
         return host_idle_clean && app_half_clean;
     }
 
@@ -382,7 +393,7 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap) -> bool {
 
 /// Records the post-poll state into [`PLUGIN_POLL_STATE`], transitioning to
 /// [`PluginPollState::Quiescent`] only when the full poll settled cleanly with zero concurrent
-/// waker, epoch, store, or timer-registration races.
+/// waker, epoch, store, or timer-registration races and exact timer tracking.
 pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool) {
     let Some(slot) = app.kernel.slots.try_untracked(&PLUGIN_POLL_STATE) else {
         return;
@@ -405,13 +416,21 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool) {
     let cur_closed_seq = services::app_meta::host_window_closed_seq();
     let cur_removed_seq = services::app_meta::workspace_removed_seq();
     let scan = scan_vms(plugins, cur_closed_seq, cur_removed_seq);
-    let host_idle_clean = no_concurrent_wake
-        && scan.has_running_vm
+    let any_live_vm = scan.has_running_vm || app_half::has_running();
+    let mut host_idle_clean = no_concurrent_wake
+        && any_live_vm
         && scan.queues_clean
         && host_queues_clean(app, plugins, exit_epoch, exit_store_gen);
     let app_half_clean = host_idle_clean && app_half::is_idle_clean(app, snap.now, exit_epoch, exit_store_gen);
     let next_vm_timer_at = if host_idle_clean && app_half_clean {
-        earliest_vm_timer_at(plugins)
+        match earliest_vm_timer_at(plugins) {
+            TimerQuery::None => None,
+            TimerQuery::DueAt(t) => Some(t),
+            TimerQuery::Unknown => {
+                host_idle_clean = false;
+                None
+            }
+        }
     } else {
         None
     };
