@@ -40,8 +40,6 @@ pub fn nav_key_in<'a>(buf: &'a mut String, server: &ServerKey, session_id: &str)
     buf
 }
 
-
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavGroup {
     pub id: String,

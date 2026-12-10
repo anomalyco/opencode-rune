@@ -18,7 +18,7 @@ const GROUP_HEAD: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 
 /// Each tab's manual group id (`None` for drafts and unassigned tabs), resolved once per pass
 /// through one reused `nav_key` buffer instead of one `String` per tab per group.
-fn member_gids<'d>(doc: &'d GroupsDoc, tabs: impl Iterator<Item = &Tab>) -> Vec<Option<&'d str>> {
+fn member_gids<'t, 'd>(doc: &'d GroupsDoc, tabs: impl Iterator<Item = &'t Tab>) -> Vec<Option<&'d str>> {
     let mut key = String::new();
     tabs.map(|t| if t.is_draft() { None } else { doc.membership.get(groups::nav_key_in(&mut key, &t.server, &t.id)).map(String::as_str) })
         .collect()
