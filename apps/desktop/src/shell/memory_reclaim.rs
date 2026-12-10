@@ -18,8 +18,8 @@ use self::keep::{
 };
 use self::maintenance::{
     MaintenanceState, SweepMode, commit_phase, drop_transcripts_off_ui as offload_transcripts,
-    prune_review, reset_on_rest, run_tail_hooks, sweep_media_store, take_periodic_mode,
-    take_rested_due, trim_media_after_tab_close,
+    prune_review, reset_on_rest, run_tail_hooks, should_check_review, sweep_media_store,
+    take_periodic_mode, take_rested_due, trim_media_after_tab_close,
 };
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 use self::sweep::{FAST_DROP_DELAY_SECS, PeriodicPurgeEvent, PeriodicPurgeGate, step_periodic_purge};
@@ -690,7 +690,7 @@ fn sweep_all(s: &mut App, mode: SweepMode, input_waiting: bool) {
         });
     }
     let (review_gone, files_gone) = stale_slot_keys(s, &acc.kept_ids);
-    let check_review = mode == SweepMode::Maintenance && s.kernel.slots.try_untracked(&crate::review::REVIEW).is_some();
+    let check_review = should_check_review(s, mode);
     if !full_rest && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || check_review) {
         (acc.kept_ids, acc.keep_dirs) = collect_all_kept(s, &keys, !review_gone.is_empty() || check_review);
     }
@@ -759,11 +759,11 @@ fn sweep_current_server(
         } else {
             keep.extend_all(&mut acc.kept_ids, Some(&mut acc.keep_dirs));
         }
-        if full_rest || !gone.is_empty() {
-            let keep_id = |id: &str| (other_unreported && transcripts.contains_key(id)) || keep.is_kept(id);
-            s.pages.rest(&keep_id);
+        let keep_id = |id: &str| (other_unreported && transcripts.contains_key(id)) || keep.is_kept(id);
+        if full_rest || mode == SweepMode::Maintenance || !gone.is_empty() {
+            s.pages.rest_with(&keep_id, !is_initial);
             s.context_windows.retain(active_server.as_str(), &keep_id);
-        }
+        } else { s.pages.trim_active(&keep_id, !is_initial); }
         (any_tab_here, route_here, draft_route_here, gone)
     };
     acc.removed_any |= !gone.is_empty();

@@ -35,6 +35,19 @@ pub(crate) struct IndexCache {
     sessions: HashMap<(String, String), HashMap<(String, String), u64>>,
 }
 
+impl IndexCache {
+    /// Releases in-memory body hashes once dirty search work drains (`Work::Drained`), keeping
+    /// `tuned` intact so subsequent batches do not re-check FTS5 config pragmas.
+    fn clear_entries(&mut self) {
+        if self.singles.capacity() > 0 {
+            self.singles = HashMap::new();
+        }
+        if self.sessions.capacity() > 0 {
+            self.sessions = HashMap::new();
+        }
+    }
+}
+
 enum CacheUpdate {
     Single(String, Option<u64>),
     Session((String, String), HashMap<(String, String), u64>),
@@ -272,6 +285,7 @@ pub(crate) fn step(c: &mut Connection, urgent: &Arc<AtomicU64>, cache: &mut Inde
         }
         Ok(Outcome::Empty) => {
             cache.yielded_last = false;
+            cache.clear_entries();
             Ok(Step::Empty)
         }
         Ok(Outcome::Yielded) => {

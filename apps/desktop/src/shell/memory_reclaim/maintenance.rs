@@ -182,9 +182,20 @@ pub(super) fn step_maintenance(
     }
 }
 
+/// Fast untracked gate for `collect_all_kept` before `prune_review`: true on `Maintenance` or
+/// closed-panel 30 s `Active` sweeps when `REVIEW` holds retained sessions/snapshots.
+pub(super) fn should_check_review(s: &App, mode: SweepMode) -> bool {
+    s.kernel
+        .slots
+        .try_untracked(&crate::review::REVIEW)
+        .is_some_and(crate::review::ReviewPane::has_retained_state)
+        && (mode == SweepMode::Maintenance || (mode == SweepMode::Active && !s.review_shown()))
+}
+
 /// Removes evicted review sessions and runs `review.prune_cache` + `review.trim_maintenance` on
-/// `FullRest`, when any session became stale (`!review_gone.is_empty()`), or on `Maintenance` when
-/// prunable state exists (checked untracked first so clean windows do not bump the `REVIEW` slot).
+/// `FullRest`, stale sessions (`!review_gone.is_empty()`), `Maintenance`, or closed-panel 30 s
+/// `Active` sweeps when prunable state exists (checked untracked first so clean windows skip
+/// bumping `REVIEW`).
 pub(super) fn prune_review(
     s: &mut App,
     review_gone: &[String],
@@ -193,7 +204,18 @@ pub(super) fn prune_review(
     mode: SweepMode,
 ) {
     let force = mode == SweepMode::FullRest || !review_gone.is_empty();
-    if !force && mode != SweepMode::Maintenance {
+    if !force
+        && !s
+            .kernel
+            .slots
+            .try_untracked(&crate::review::REVIEW)
+            .is_some_and(crate::review::ReviewPane::has_retained_state)
+    {
+        return;
+    }
+    let review_shown = s.review_shown();
+    let active_closed = mode == SweepMode::Active && !review_shown;
+    if !force && mode != SweepMode::Maintenance && !active_closed {
         return;
     }
     let active_session = match Tracked::untracked(&s.route) {
@@ -212,8 +234,7 @@ pub(super) fn prune_review(
                     .map(|t| t.directory.clone())
             })
     });
-    let review_shown = s.review_shown();
-    let trim_inactive = matches!(mode, SweepMode::Maintenance | SweepMode::FullRest);
+    let trim_inactive = matches!(mode, SweepMode::Maintenance | SweepMode::FullRest) || active_closed;
     let shown_refs: HashSet<&str> = kept_ids.iter().map(String::as_str).collect();
     if !force
         && !s.kernel.slots.try_untracked(&crate::review::REVIEW).is_some_and(|r| {
@@ -327,6 +348,7 @@ pub(super) fn run_tail_hooks(
 ) {
     match mode {
         SweepMode::FullRest => {
+            storage_cold_trim::mark_trimmed();
             trim_session_view_tls(s, true);
             let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
             #[cfg(not(target_arch = "wasm32"))]
@@ -352,6 +374,7 @@ pub(super) fn run_tail_hooks(
             win_optimize::on_sweep(true, input_waiting);
         }
         SweepMode::Active => {
+            storage_cold_trim::on_active_sweep(*Tracked::untracked(&s.clock));
             let _ = crate::plugin_host::PluginHostFeature::trim_source_images_active(s);
             let _ = crate::plugin_host::PluginHostFeature::prune_caches(
                 s,
@@ -385,9 +408,43 @@ fn run_quiet_cleanups(s: &mut App) {
         let _ = crate::office::on_rest();
     }
     crate::view::tab_preview::trim_idle(s);
+    opencode_storage::trim_cold();
+    storage_cold_trim::mark_trimmed();
     crate::plugin_host::services::store::rest_parsed_caches();
     let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, false);
     let _ = crate::plugin_host::PluginHostFeature::trim_images_maintenance(s);
+}
+
+/// Process-wide one-shot state machine triggering `opencode_storage::trim_cold()` once on
+/// `SweepMode::Active` after 60 s uptime so boot-hydrated clean documents reclaim without waiting
+/// for `App::on_rest`.
+mod storage_cold_trim {
+    use std::cell::Cell;
+
+    const ACTIVE_TRIM_AFTER_SECS: f64 = 60.0;
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum State { #[default] Pending, Done }
+    enum Event { ActiveSweep { uptime: f64 }, Trimmed }
+
+    fn step(state: &mut State, event: Event) -> bool {
+        match (*state, event) {
+            (State::Pending, Event::ActiveSweep { uptime }) if uptime >= ACTIVE_TRIM_AFTER_SECS => { *state = State::Done; true }
+            (_, Event::Trimmed) => { *state = State::Done; false }
+            _ => false,
+        }
+    }
+
+    thread_local! { static GATE: Cell<State> = const { Cell::new(State::Pending) }; }
+
+    pub(super) fn on_active_sweep(uptime: f64) {
+        let run = GATE.with(|c| { let mut s = c.get(); let r = step(&mut s, Event::ActiveSweep { uptime }); c.set(s); r });
+        if run { opencode_storage::trim_cold(); }
+    }
+
+    pub(super) fn mark_trimmed() {
+        GATE.with(|c| { let mut s = c.get(); let _ = step(&mut s, Event::Trimmed); c.set(s); });
+    }
 }
 
 #[cfg(windows)]
@@ -713,7 +770,9 @@ pub(super) fn sweep_media_store(
         s.composer_ext.attach.store.rest_pixels();
     } else if mode == SweepMode::FullRest || (mode == SweepMode::Maintenance && !is_initial) {
         s.composer_ext.attach.store.rest();
-    } else if mode == SweepMode::Maintenance {
+    } else if mode == SweepMode::Maintenance
+        || Tracked::untracked(&s.composer_ext.attach.store).exceeds_active_ref_ceiling()
+    {
         let active_refs = collect_visible_ref_hashes(s, other_shown);
         let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
         s.composer_ext.attach.store.trim_maintenance(pinned, &active_refs);

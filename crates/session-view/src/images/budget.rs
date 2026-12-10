@@ -14,7 +14,7 @@
 //! Eviction priority rules:
 //! - **Encoded bytes (`ref_bytes`, markdown `bytes`)** are NEVER evicted from `Active` peers
 //!   (memoized `TurnText` rows in another active window skip `get()` on static frames, so
-//!   `is_recent_frame` alone would drop visible Copy/Save/drag/lightbox bytes). The `24 MiB`
+//!   `is_recent_frame` alone would drop visible Copy/Save/drag/lightbox bytes). The `12 MiB`
 //!   encoded-byte cap across simultaneously `Active` windows is therefore a soft target when both
 //!   windows hold live bytes.
 //! - **Rest ceilings** (`GLOBAL_REST_PIXEL_BUDGET`, `GLOBAL_REST_REF_BYTES_BUDGET`,
@@ -48,7 +48,7 @@ pub(super) const GLOBAL_TAB_SWITCH_PIXEL_BUDGET: usize = 8 << 20;
 pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Global encoded `media:` ref byte ceiling while active (hard across `Parked` peers; soft
 /// across simultaneously `Active` windows so another window's live bytes are never dropped).
-pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
+pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 12 << 20;
 /// Global encoded `media:` ref byte ceiling enforced against the caller and `Parked` peers on rest.
 pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 4 << 20;
 /// Global decoded markdown CPU pixel ceiling across all live `MdStore`s while active.
@@ -64,7 +64,7 @@ pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 4 << 20;
 /// Decoded CPU pixel floor for a parked server store (`0`: drop re-decodable RGBA8 tiles while keeping encoded bytes).
 pub(super) const PARKED_PIXEL_BUDGET: usize = 0;
 /// Warm encoded `media:` ref byte floor kept by a parked server store for instant switch-back.
-pub(super) const PARKED_REF_BYTES_BUDGET: usize = 4 << 20;
+pub(super) const PARKED_REF_BYTES_BUDGET: usize = 1 << 20;
 /// Decoded markdown pixel floor for a parked server store (`0`: drop re-decodable RGBA8 tiles while keeping encoded bytes).
 pub(super) const MD_PARKED_PIXEL_BUDGET: usize = 0;
 /// Warm encoded markdown byte floor kept by a parked server store.
@@ -504,7 +504,8 @@ impl StoreSlot {
             }
         }
         drop((state, refs));
-        self.evict_local_and_global_ref_bytes(cache::REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, Pin::None, false, &mut garbage);
+        let ref_budget = if self.is_parked() { PARKED_REF_BYTES_BUDGET } else { cache::REST_REF_BYTES_BUDGET };
+        self.evict_local_and_global_ref_bytes(ref_budget, GLOBAL_REST_REF_BYTES_BUDGET, Pin::None, false, &mut garbage);
         media.prune_orphaned_ready(&self.refs.borrow(), Pin::None, &mut garbage);
         self.markdown.rest();
         self.shrink_tables(0);
@@ -523,6 +524,20 @@ impl StoreSlot {
     pub(super) fn shrink_tables(&self, floor: usize) {
         shrink_store_tables(&mut self.images.borrow_mut(), &mut self.refs.borrow_mut(), &mut self.ref_sizes.borrow_mut(), &mut self.shas.borrow_mut(), floor);
     }
+}
+
+impl super::MediaStore {
+    /// Total retained encoded `media:` ref bytes currently held in this store (`0` if contended).
+    pub fn ref_bytes(&self) -> usize { self.slot.ref_bytes() }
+
+    /// Whether refetchable `ref_bytes` exceed the 30 s active-sweep ceiling (`4 MiB` active / `1 MiB` parked).
+    pub fn exceeds_active_ref_ceiling(&self) -> bool {
+        self.slot.can_refetch.get()
+            && self.slot.ref_bytes() > if self.slot.is_parked() { PARKED_REF_BYTES_BUDGET } else { cache::REST_REF_BYTES_BUDGET }
+    }
+}
+
+impl StoreSlot {
 
     fn evict_peer_pixels(&self, target: usize, garbage: &mut MediaGarbage) -> usize {
         let (Ok(mut images), Ok(mut refs)) = (self.images.try_borrow_mut(), self.refs.try_borrow_mut()) else { return 0 };
