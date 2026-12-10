@@ -4,19 +4,24 @@
 pub use opencode_feature_workspace_tools::rune_mcp::*;
 
 use opencode_kit::client::Server;
-use opencode_kit::client_mcp::McpCall;
+use opencode_kit::client_mcp::{McpCall, McpTool};
 use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
 
 use crate::{App, Route, Source};
 
-/// Binds desktop's plugin MCP tool catalog and generation counter once per process.
+/// The host's own tools (knobs, settings) ahead of the plugins', so a window without a woken
+/// plugin still serves them.
+fn catalog() -> Vec<McpTool> {
+    let mut tools = crate::plugin_host::native::app_control::tools();
+    tools.extend(crate::plugin_host::mcp_tools());
+    tools
+}
+
+/// Binds desktop's MCP tool catalog and generation counter once per process.
 pub fn init() {
-    tools::configure(tools::ToolsProvider {
-        catalog: crate::plugin_host::mcp_tools,
-        generation: crate::plugin_host::mcp_tools_generation,
-    });
+    tools::configure(tools::ToolsProvider { catalog, generation: crate::plugin_host::mcp_tools_generation });
 }
 
 pub(crate) static RUNE_MCP: opencode_kernel::Slot<WindowMcp> = opencode_kernel::Slot::new();
@@ -175,6 +180,8 @@ impl RuneMcpHost for App {
     }
 
     fn dispatch_mcp_call(&mut self, session_id: &str, call: McpCall, tx: &mut Tx) -> Option<McpCall> {
+        // The host's own tools answer before any plugin's, woken or not.
+        let call = crate::plugin_host::native::app_control::call(self, call, tx)?;
         crate::plugin_host::mcp_call(self, session_id, call, tx)
     }
 

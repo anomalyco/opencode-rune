@@ -77,6 +77,16 @@ pub fn load() -> Settings {
     settings
 }
 
+/// Both halves of the preferences as they are stored, `rune.settings` and `settings.v3`, beside
+/// the language: what Settings' inspector and the `settings_get` MCP tool read.
+pub fn halves() -> Value {
+    let mut out = Map::new();
+    for key in [RUNE, V3, LANGUAGE] {
+        out.insert(key.to_owned(), storage::read_json(GLOBAL, key).unwrap_or(Value::Null));
+    }
+    Value::Object(out)
+}
+
 /// Written behind; an unchanged set writes nothing.
 pub fn save(settings: &Settings) {
     let all = settings.to_json();
