@@ -34,19 +34,19 @@ pub static SHIELD_CHECK_O_14: Icon = Icon {
 pub static IMAGE_O_14: Icon = Icon {
     name: "tiles-image-14",
     view: 14.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="9" height="8" rx="1.5"/><circle cx="5.2" cy="5.6" r="0.85"/><path d="M2.5 9.6L5 7.1L7 9.1L8.9 7.2L11.5 9.8"/></g>"#,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="9" height="9" rx="1.5"/><circle cx="4.8" cy="4.8" r="0.75" fill="currentColor" stroke="none"/><path d="M2.5 9.25L4.5 7.25L6 8.75L8.75 6L11.5 8.75"/></g>"#,
 };
 
 pub static VIDEO_O_14: Icon = Icon {
     name: "tiles-video-14",
     view: 14.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4.25" width="7.25" height="5.5" rx="1.5"/><path d="M8.75 6.4L12.05 4.65A0.35 0.35 0 0 1 12.5 4.96L12.5 9.04A0.35 0.35 0 0 1 12.05 9.35L8.75 7.6Z"/></g>"#,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3.5" width="7" height="7" rx="1.5"/><path d="M8.5 6L11.776 4.362A0.5 0.5 0 0 1 12.5 4.809L12.5 9.191A0.5 0.5 0 0 1 11.776 9.638L8.5 8"/></g>"#,
 };
 
 pub static INFO_O_14: Icon = Icon {
     name: "tiles-info-14",
     view: 14.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.75"/><path d="M7 6.5L7 9.6M7 4.55L7 4.65" stroke-width="1.4"/></g>"#,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="5.5"/><path d="M7 6.5L7 9.5"/><circle cx="7" cy="4.5" r="0.5" fill="currentColor" stroke="none"/></g>"#,
 };
 
 pub(super) static RUN_RING: Icon = Icon {

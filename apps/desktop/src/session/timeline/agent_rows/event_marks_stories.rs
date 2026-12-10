@@ -228,20 +228,25 @@ fn notices() -> (Vec<Part>, Vec<NoticeKind>) {
         NoticeKind::Moved { directory: "examples/parser".into(), previous: None },
         NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
         NoticeKind::Restart,
-        NoticeKind::Job { id: "cm_story_done".into(), description: "Script".into(), script: Some(Outcome::Completed), required: false, body: None },
-        NoticeKind::Job { id: "cm_story_fail".into(), description: "Script".into(), script: Some(Outcome::Error), required: true, body: None },
-        NoticeKind::Job { id: "cm_story_stop".into(), description: "Script".into(), script: Some(Outcome::Cancelled), required: false, body: None },
-        NoticeKind::Job { id: "job_story".into(), description: "Background job reported progress".into(), script: None, required: false, body: None },
-        NoticeKind::Job { id: "image_story".into(), description: "Image generation".into(), script: None, required: false, body: None },
-        NoticeKind::Job { id: "video_story".into(), description: "Video generation".into(), script: None, required: false, body: None },
+        job("cm_story_done", Outcome::Completed),
+        job("cm_story_fail", Outcome::Error),
+        job("cm_story_stop", Outcome::Cancelled),
+        job_notice("job_story", "Background job reported progress", false),
+        job_notice("image_story", "Image generation", false),
+        job_notice("image_story_err", "Image generation", true),
+        job_notice("video_story", "Video generation", false),
         NoticeKind::Text("Session notice".into()),
     ];
     (parts, notices)
 }
 
+fn job_notice(id: &str, description: &str, required: bool) -> NoticeKind {
+    NoticeKind::Job { id: id.into(), description: description.into(), script: None, required, body: None }
+}
+
 /// The same notice glyphs inside an open group, as Compact folds them in after the calls that
-/// started them: an image and a video report, instructions, and a plain notice must lead with the
-/// very glyph each shows standing alone (Hex annotation `1796927034837`).
+/// started them: an image (and failed image) and video report, instructions, and a plain notice
+/// must lead with the very glyph and failure state each shows standing alone (Hex annotation `1796927034837`).
 fn notices_grouped(s: &mut App) -> (Vec<Part>, Vec<NoticeKind>) {
     s.timeline_fx.expanded.insert("c-call_story_mark_00".into());
     s.timeline_fx.expanded.insert("c-msg_story_mark_notice_00".into());
@@ -250,8 +255,9 @@ fn notices_grouped(s: &mut App) -> (Vec<Part>, Vec<NoticeKind>) {
         tool(1, "read", ToolStatus::Completed, json!({ "path": "src/timeline/row.rs" }), json!({ "lines": 120 })),
     ];
     let notices = vec![
-        NoticeKind::Job { id: "image_story_grouped".into(), description: "Image generation".into(), script: None, required: false, body: None },
-        NoticeKind::Job { id: "video_story_grouped".into(), description: "Video generation".into(), script: None, required: false, body: None },
+        job_notice("image_story_grouped", "Image generation", false),
+        job_notice("image_story_grouped_err", "Image generation", true),
+        job_notice("video_story_grouped", "Video generation", false),
         NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
         NoticeKind::Text("The release build finished on another machine".into()),
     ];
@@ -365,8 +371,9 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         job_with("cm_tiles_ok", Outcome::Completed, "typecheck passed (0 errors)"),
         job_with("cm_tiles_err", Outcome::Error, "Error: error[E0425]: cannot find value `tok` in this scope"),
         NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
-        NoticeKind::Job { id: "image_story".into(), description: "Image generation".into(), script: None, required: false, body: None },
-        NoticeKind::Job { id: "video_story".into(), description: "Video generation".into(), script: None, required: false, body: None },
+        job_notice("image_story", "Image generation", false),
+        job_notice("image_story_err", "Image generation", true),
+        job_notice("video_story", "Video generation", false),
         NoticeKind::Text("Session notice".into()),
     ];
     (parts, notices)
@@ -375,11 +382,7 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
 fn anchor_now(s: &mut App) -> i64 {
     let min_ms = 240_150;
     let cur = *s.now_ms;
-    let target = if cur < min_ms {
-        min_ms
-    } else {
-        cur.div_euclid(1000) * 1000 + 150
-    };
+    let target = if cur < min_ms { min_ms } else { cur.div_euclid(1000) * 1000 + 150 };
     let shift = target - cur;
     *s.fixture_run.base_ms += shift;
     *s.now_ms = target;
