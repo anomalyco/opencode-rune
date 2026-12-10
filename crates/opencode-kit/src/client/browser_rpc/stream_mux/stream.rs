@@ -207,7 +207,7 @@ impl MuxStream {
             drop(g);
             let _ = self.inner.mux.poller.notify();
             if need_wait {
-                let _ = self.lock_for_write(abort, |s, cfg| s.outbound_bytes <= cfg.stream_outbound_low_water_bytes)?;
+                drop(self.lock_for_write(abort, |s, cfg| s.outbound_bytes <= cfg.stream_outbound_low_water_bytes)?);
             }
             offset = end;
         }
