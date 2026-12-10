@@ -22,7 +22,7 @@ enum Kind {
 }
 
 fn kind(knob: &Knob) -> Kind {
-    match &knob.labels[..] {
+    match knob.labels {
         ["Off", "On"] => Kind::Bool,
         [] => Kind::Number,
         _ => Kind::Choice,
