@@ -117,11 +117,9 @@ winit = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 # Rune's accesskit_windows (0.35.2 as published plus `vendor/accesskit_windows.patch`: headings and
 # landmarks reach UI Automation; a field past 64 KiB keeps its text pattern). At the same rev as `rune`.
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 # Rune's accesskit_macos (0.27.2 as published plus `vendor/accesskit_macos.patch`: headings reach
 # VoiceOver as AppKit's AXHeading with their level; a field past 64 KiB keeps its line ranges). At the same
 # rev as `rune`.
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 # Rune's parley_engine (0.12.0 as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 at a
 # paragraph's end, so Unicode's BidiTest.txt passes whole; segmenters and font metrics made once,
 # not for every text and run). Keep the rev equal to the `rune` rev.
@@ -131,11 +129,9 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "ad96031c4469
 naga = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 # Rune's accesskit_atspi_common (0.21.1 as published plus `vendor/accesskit_atspi_common.patch`: item roles read their
 # own `size_of_set`; rune#1819). Keep the rev equal to the `rune` rev.
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 # Rune's accesskit_unix (0.24.1 as published plus `vendor/accesskit_unix.patch`: serves AT-SPI's
 # `TableCell` interface that patched `accesskit_atspi_common` advertises on Linux, so Orca reads
 # merged table cells instead of seeing an unserved interface). Keep the rev equal to the `rune` rev.
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 
 # Keep dependencies lean in dev with opt-level = 2, not 1: rustc 1.99.1 on aarch64 miscompiles
 # a safe `#[derive(PartialEq)]` comparison at opt-level 1 (rune-media's `video::phases::tests`
@@ -230,3 +226,4 @@ unwrap_used = "warn"
 let_underscore_must_use = "warn"
 disallowed_methods = "warn"
 undocumented_unsafe_blocks = "warn"
+
