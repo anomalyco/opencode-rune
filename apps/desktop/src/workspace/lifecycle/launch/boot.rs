@@ -131,7 +131,7 @@ pub fn unwind_check_if_asked() {
     std::process::exit(if caught && alone && dropped == 34 { 0 } else { 1 });
 }
 
-/// Window title (`"OpenCode (Rune)"` on `main`, `"OpenCode (Rune) · <branch>"` on PR builds).
+/// Window title (`"OpenCode (Rune)"` on `main`, `"OpenCode"` on stable, `"OpenCode (Rune) · <branch>"` on PR builds).
 pub fn window_title() -> &'static str {
     // Stable and beta builds name themselves after their channel (`win_install::default_name`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -192,11 +192,15 @@ pub fn apply_app_icon() { rune::set_app_icon_resource(1); }
 /// of the icon in its exe (1.4 MiB).
 ///
 /// Linux: the desktop finds the app's icon by the window's application id (Wayland `app_id`, X11
-/// `WM_CLASS`), matched to `opencode-rune.desktop`, as Desktop's `StartupWMClass: appId` does.
+/// `WM_CLASS`), matched to `opencode-rune.desktop`, as Desktop's `StartupWMClass: appId` does. A stable
+/// build takes Desktop's own id, which `package-linux.sh` writes as that file's `StartupWMClass`.
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 pub fn apply_app_icon() {
     #[cfg(target_os = "linux")]
-    rune::set_app_id("opencode-rune");
+    rune::set_app_id(match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+        Some("stable") => "ai.opencode.desktop",
+        _ => "opencode-rune",
+    });
     #[cfg(all(target_os = "macos", not(bundle_assets)))]
     {
         let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/icon.icns"))).is_some_and(|icon| icon.is_file());
