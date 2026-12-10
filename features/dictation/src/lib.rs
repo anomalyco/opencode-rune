@@ -311,6 +311,11 @@ fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> (bool
             insert(host, &words);
             if let Some(tx) = tx {
                 if let Some(kind) = send {
+                    // A dictated send is poll-driven, outside the composer's own submit path:
+                    // mark this commit animated and pinned here, before the real send gets to
+                    // override with tx.instant() under Reduce Motion or a still timeline.
+                    tx.animated();
+                    tx.follow_edge();
                     host.submit_prompt(kind, tx);
                     return (took, true);
                 }
@@ -336,12 +341,22 @@ fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> (bool
 
 /// Send or ⏎ (`kind` for ⌘⏎ / Alt+⏎): while it listens, finishes and sends with the words, as the
 /// iOS app's Send does; while the words come, waits for them. True when dictation took it.
-pub fn submit(host: &mut dyn DictationHost, kind: SubmitKind) -> bool {
-    if dismiss_error(host) {
-        return false;
+pub fn submit(host: &mut dyn DictationHost, kind: SubmitKind, tx: &mut Tx) -> bool {
+    // Send collapses an active status line (Preparing… to the finishing one, or a failure
+    // cleared) while the composer itself does not move, so this commit owns the edge: carry
+    // any pinned timeline rows down with it. A real send still overrides with tx.instant().
+    let collapsing = matches!(host.dictation().phase, Phase::Starting { .. } | Phase::Failed { .. });
+    let took = if dismiss_error(host) {
+        false
+    } else {
+        let now = host.clock();
+        run(host, Event::Submit { now, kind }, None).0
+    };
+    if collapsing {
+        tx.animated();
+        tx.follow_edge();
     }
-    let now = host.clock();
-    run(host, Event::Submit { now, kind }, None).0
+    took
 }
 
 /// ⇧⌘M starts or finishes; while a recording is on, Esc throws it away.

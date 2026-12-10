@@ -482,10 +482,6 @@ pub fn poll_uploads(host: &mut dyn AttachmentsHost, tx: &mut Tx) -> bool {
         changed |= !effects.is_empty();
         upload_effects(host, effects, None, tx);
     }
-    if changed {
-        tx.animated();
-        tx.follow_edge();
-    }
     changed
 }
 
@@ -509,6 +505,10 @@ fn upload_effects(
                 if let Some(Ok(r)) = done.take() {
                     host.land_upload(draft.as_deref(), r);
                 }
+                // The upload card gives way to the landed chip: only this commit, not the
+                // 20 Hz progress ticks above, needs the composer's grow and the lane's lift.
+                tx.animated();
+                tx.follow_edge();
             }
             uploads::Effect::Reject(attempt, why) => {
                 host.attach_mut().runner.runs.remove(&attempt);
@@ -522,6 +522,8 @@ fn upload_effects(
                 };
                 // Desktop's `onUploadError` toast: no action, gone after the region's 5 s.
                 host.toast_say(opencode_i18n::t!("prompt.toast.uploadFailed.title").into(), line);
+                tx.animated();
+                tx.follow_edge();
             }
         }
     }

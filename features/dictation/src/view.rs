@@ -5,7 +5,7 @@
 
 use opencode_ui::focus::FocusExt;
 use hex_client::Fix;
-use rune::{El, Icon, MotionIntent, Spring, Tx, el, icon, row, spacer, text};
+use rune::{El, Icon, MotionIntent, Spring, Transition, Tx, el, icon, row, spacer, text};
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI_SMALL, activity_ring_sized};
 
@@ -90,7 +90,15 @@ struct StatusView {
 }
 
 fn status_view(host: &dyn DictationHost, p: &Pal) -> Option<StatusView> {
-    let line = row().key("dictation-status").px(16.0).pb(12.0).gap(8.0).center_y();
+    // The status line collapses into the composer's shrinking edge as it lands; it must not fade
+    // in place for 180 ms under Reduce Motion and overlap the toolbar beneath it.
+    let line = row()
+        .key("dictation-status")
+        .transition(Transition::none())
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
+        .center_y();
     match &host.dictation().phase {
         Phase::Starting { slow: true, .. } => Some(StatusView {
             line: line
