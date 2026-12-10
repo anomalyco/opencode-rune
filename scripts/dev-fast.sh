@@ -48,7 +48,7 @@ if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
           if (!Object.prototype.hasOwnProperty.call(env, k)) return [false, "", true];
           const v = env[k];
           if (typeof v === "string") return [true, v, true];
-          if (v && typeof v === "object" && typeof v.value === "string") return [true, v.value, true];
+          if (v && typeof v === "object" && typeof v.value === "string" && !v.force && !v.relative) return [true, v.value, true];
           return [true, "", false];
         };
         const [hasBd, bd, okBd] = readEnv("SCCACHE_BASEDIRS");
@@ -69,7 +69,7 @@ def read_env(k):
     if k not in env: return (False, "", True)
     v = env[k]
     if isinstance(v, str): return (True, v, True)
-    if isinstance(v, dict) and isinstance(v.get("value"), str): return (True, v["value"], True)
+    if isinstance(v, dict) and isinstance(v.get("value"), str) and not v.get("force") and not v.get("relative"): return (True, v["value"], True)
     return (True, "", False)
 has_bd, bd, ok_bd = read_env("SCCACHE_BASEDIRS")
 has_vb, vb, ok_vb = read_env("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
@@ -106,7 +106,7 @@ if has_vb: print("VERBATIM\t" + vb)
   fi
 
   if [ "$CFG_UNPARSEABLE" = "1" ]; then
-    echo "dev-fast: could not parse user Cargo config (install bun or python3 >= 3.11); skipping OPENCODE_DEV_SCCACHE injection to preserve settings." >&2
+    echo "dev-fast: user Cargo config cannot be safely merged (unsupported/forced [env] entry or missing bun/python3 >= 3.11); skipping OPENCODE_DEV_SCCACHE injection to preserve settings." >&2
   elif [ "$EXPLICIT_EMPTY_BASEDIRS" = "1" ]; then
     echo "dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection." >&2
   else

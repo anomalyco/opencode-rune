@@ -64,7 +64,7 @@ const readEnv = (k) => {
   if (!Object.prototype.hasOwnProperty.call(env, k)) return { has: false, val: "", ok: true };
   const v = env[k];
   if (typeof v === "string") return { has: true, val: v, ok: true };
-  if (v && typeof v === "object" && typeof v.value === "string") return { has: true, val: v.value, ok: true };
+  if (v && typeof v === "object" && typeof v.value === "string" && !v.force && !v.relative) return { has: true, val: v.value, ok: true };
   return { has: true, val: "", ok: false };
 };
 const bd = readEnv("SCCACHE_BASEDIRS");
@@ -92,7 +92,7 @@ def read_env(k):
     v = env[k]
     if isinstance(v, str):
         return (True, v, True)
-    if isinstance(v, dict) and isinstance(v.get("value"), str):
+    if isinstance(v, dict) and isinstance(v.get("value"), str) and not v.get("force") and not v.get("relative"):
         return (True, v["value"], True)
     return (True, "", False)
 bd = read_env("SCCACHE_BASEDIRS")
@@ -136,7 +136,7 @@ try {
     $explicitEmptyBasedirs = ($hadBasedirs -and $prevBasedirs.Length -eq 0) -or
                              (-not $hadBasedirs -and $cfg.HasBasedirs -and $cfg.Basedirs.Length -eq 0)
     if ($cfg.Unparseable) {
-      Write-Warning 'dev-fast: could not parse user Cargo config (install bun or python3 >= 3.11); skipping -Sccache injection to preserve settings.'
+      Write-Warning 'dev-fast: user Cargo config cannot be safely merged (unsupported/forced [env] entry or missing bun/python3 >= 3.11); skipping -Sccache injection to preserve settings.'
     } elseif ($explicitEmptyBasedirs) {
       Write-Warning 'dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection.'
     } else {
