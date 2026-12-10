@@ -128,6 +128,9 @@ pub(crate) fn candidates(root: &Path, name: &str) -> Vec<Cand> {
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 

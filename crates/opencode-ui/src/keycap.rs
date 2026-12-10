@@ -118,11 +118,6 @@ pub fn ink(p: &Pal, tone: Tone) -> Color {
     }
 }
 
-/// Optical `(dx, dy)` shift in points so single-glyph keys (`\``, `⌃`, `~`, `-`, `⏎`, `⇧`, `,`,
-/// `'`, arrows) sit visually centered inside their square cap.
-///
-/// Baseline punctuation (`,`, `.`, `;`) and ceiling quotes (`'`, `"`) clamp their shift so `,`
-/// lifts off the floor without reading as `'`, and `.` lifts without reading as `·`.
 #[inline]
 fn single_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
@@ -141,6 +136,11 @@ fn is_at_most_one_char(s: &str) -> bool {
     }
 }
 
+/// Optical `(dx, dy)` shift in points so single-glyph keys (`\``, `⌃`, `~`, `-`, `⏎`, `⇧`, `,`,
+/// `'`, arrows) sit visually centered inside their square cap.
+///
+/// Baseline punctuation (`,`, `.`, `;`) and ceiling quotes (`'`, `"`) clamp their shift so `,`
+/// lifts off the floor without reading as `'`, and `.` lifts without reading as `·`.
 pub fn optical_offset(upper: &str, style: TextStyle) -> (f32, f32) {
     if single_char(upper).is_none_or(char::is_whitespace) {
         return (0.0, 0.0);
@@ -330,9 +330,11 @@ pub fn split_label(keys: &str) -> Vec<String> {
 
 /// Renders a pre-formatted shortcut label string (`"⇧⌘P"`, `"Ctrl+Shift+P"`) as keycaps.
 pub fn from_label(p: &Pal, keys: &str, size: Size, tone: Tone) -> El {
-    let mut r = row().dir(Direction::Ltr).gap(size.gap()).center_y();
+    let mut r = Some(row().dir(Direction::Ltr).gap(size.gap()).center_y());
     for_each_label_token(keys, |tok| {
-        r = r.child(cap(p, tok, size, tone));
+        if let Some(cur) = r.take() {
+            r = Some(cur.child(cap(p, tok, size, tone)));
+        }
     });
-    r
+    r.unwrap_or_else(row)
 }
