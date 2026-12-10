@@ -260,43 +260,40 @@ pub fn perf_theme(p: &Pal) -> PerfTheme {
     t
 }
 
-/// Per-window live host sub-span snapshot cached strictly once per revision key so rapid encoded
+/// Per-window live host sub-span snapshot keyed on [`residency::CacheKey`] so rapid encoded
 /// frames and process-only ticks never bust the panel's `rune::region_with` memo cache.
 #[derive(Default)]
 pub(super) struct SpanCache {
-    rev_key: u64,
-    populated: bool,
+    key: Option<residency::CacheKey>,
     spans: Vec<PerfSpanEntry<'static>>,
     digest: u64,
 }
 
 impl SpanCache {
     pub(super) fn clear(&mut self) {
-        self.populated = false;
+        self.key = None;
         self.spans.clear();
         self.digest = 0;
     }
 
-    fn refresh(&mut self, rev_key: u64, state: &rune_perf_monitor::ui::PerfPanelState) {
-        if !self.populated || self.rev_key != rev_key {
+    fn refresh(&mut self, key: residency::CacheKey, state: &rune_perf_monitor::ui::PerfPanelState) {
+        if self.key != Some(key) {
             self.spans = state.recent_host_spans();
             self.digest = spans_digest(&self.spans);
-            self.rev_key = rev_key;
-            self.populated = true;
+            self.key = Some(key);
         }
     }
 }
 
 struct CloseHintCache {
     overrides_ver: u64,
-    default_chord: Option<rune::Chord>,
+    locale_id: &'static str,
+    default_spec: &'static str,
     hint: Rc<str>,
 }
 
 thread_local! {
     static CLOSE_HINT_CACHE: RefCell<Option<CloseHintCache>> = const { RefCell::new(None) };
-    static LIVE_ALLOCATOR_CACHE: Cell<Option<(u64, Option<super::process::AllocatorStats>)>> =
-        const { Cell::new(None) };
 }
 
 fn cached_allocator(
@@ -310,13 +307,13 @@ fn cached_allocator(
             if is_frozen {
                 return slot.frozen_allocator;
             }
-            if let Some((cached_rev, stats)) = LIVE_ALLOCATOR_CACHE.get()
+            if let Some((cached_rev, stats)) = slot.cached_allocator.get()
                 && cached_rev == proc_rev
             {
                 return stats;
             }
-            let stats = super::process::latest_allocator();
-            LIVE_ALLOCATOR_CACHE.set(Some((proc_rev, stats)));
+            let (feed_rev, stats) = super::process::latest_allocator_with_rev();
+            slot.cached_allocator.set(Some((feed_rev, stats)));
             stats
         }
     }
@@ -412,17 +409,9 @@ fn render_edge_inner(
     let gauges = (!compact).then(|| {
         let cached_res = (slot.mode != PanelMode::Seeded)
             .then(|| {
-                // Refresh live residency on `proc_rev` (`1 Hz`) instead of `pub_rev` (`4 Hz`) to
-                // avoid 4 Hz `WindowResidency` mutex snapshots and gauge digest churn that bust
-                // `memory_section` memos; bit 0 encodes `is_frozen` so entering freeze refreshes
-                // immediately with `slot.frozen_residency`.
-                let residency_key = if is_frozen {
-                    (pub_rev << 1) | 1
-                } else {
-                    proc_rev << 1
-                };
                 slot.cached_residency.borrow_mut().refresh(
-                    residency_key,
+                    pub_rev,
+                    proc_rev,
                     app,
                     slot.frozen_residency,
                     is_frozen,
@@ -441,7 +430,11 @@ fn render_edge_inner(
     // - `CopySummary` still exports full live `recent_host_spans()` regardless of active layout.
     let show_live_spans = slot.mode != PanelMode::Seeded && effective == PerfLayout::RightFull;
     if show_live_spans {
-        let spans_key = if is_frozen { (pub_rev << 1) | 1 } else { win_rev << 1 };
+        let spans_key = if is_frozen {
+            residency::CacheKey::Frozen(pub_rev)
+        } else {
+            residency::CacheKey::Live(win_rev)
+        };
         slot.cached_spans.borrow_mut().refresh(spans_key, &slot.state);
     }
     let cached_ref = show_live_spans.then(|| slot.cached_spans.borrow());
@@ -449,7 +442,9 @@ fn render_edge_inner(
         cached_ref.as_deref().map_or(&[], |c| c.spans.as_slice());
     let span_dig = cached_ref.as_deref().map_or(0, |c| c.digest);
 
-    let close_hint = close_shortcut_hint(app);
+    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let locale_id = opencode_i18n::locale().id();
+    let close_hint = close_shortcut_hint(app, locale_id);
     let close_hint_str: &str = &close_hint;
     let export_busy = slot.export_gate.is_saving();
     #[cfg(not(target_arch = "wasm32"))]
@@ -464,8 +459,6 @@ fn render_edge_inner(
     });
     #[cfg(target_arch = "wasm32")]
     let live_inspect: Option<(u8, bool)> = None;
-    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
-    let locale_id = opencode_i18n::locale().id();
     let stage_mode = (!compact).then(|| slot.state.stage_mode());
     let inputs = (
         layout,
@@ -577,30 +570,41 @@ fn spans_digest(spans: &[PerfSpanEntry<'_>]) -> u64 {
     h.finish()
 }
 
-fn close_shortcut_hint(app: &App) -> Rc<str> {
+fn close_shortcut_hint(app: &App, locale_id: &'static str) -> Rc<str> {
     let overrides_ver = crate::keymap::overrides::version();
-    let default_chord = app.kernel.commands.get("perf.toggle").and_then(|c| c.chord());
+    let default_spec = app
+        .kernel
+        .commands
+        .get("perf.toggle")
+        .and_then(|c| c.keybind)
+        .unwrap_or("");
     CLOSE_HINT_CACHE.with_borrow_mut(|slot| {
         if let Some(cached) = slot.as_ref()
             && cached.overrides_ver == overrides_ver
-            && cached.default_chord == default_chord
+            && cached.locale_id == locale_id
+            && cached.default_spec == default_spec
         {
             return Rc::clone(&cached.hint);
         }
-        let hint = format_close_shortcut_hint(default_chord);
-        *slot = Some(CloseHintCache { overrides_ver, default_chord, hint: Rc::clone(&hint) });
+        let hint = format_close_shortcut_hint(app);
+        *slot = Some(CloseHintCache {
+            overrides_ver,
+            locale_id,
+            default_spec,
+            hint: Rc::clone(&hint),
+        });
         hint
     })
 }
 
-fn format_close_shortcut_hint(default_chord: Option<rune::Chord>) -> Rc<str> {
+fn format_close_shortcut_hint(app: &App) -> Rc<str> {
     if let Some(kb) = crate::keymap::overrides::bindings("perf.toggle") {
         let text = kb
             .first()
             .map_or_else(String::new, |s| crate::keymap::sequence::label(s.chords()));
         return if text.is_empty() { Rc::from("") } else { Rc::from(text) };
     }
-    if let Some(chord) = default_chord {
+    if let Some(chord) = app.kernel.commands.get("perf.toggle").and_then(|c| c.chord()) {
         let text = crate::keymap::label(chord);
         if !text.is_empty() {
             return Rc::from(text);

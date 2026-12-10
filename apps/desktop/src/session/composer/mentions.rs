@@ -17,94 +17,24 @@ use crate::{App, Route, Source};
 pub(crate) static MENTIONS: Slot<Mentions> = Slot::new();
 static SESSION_REFS: Slot<refs::Lookups> = Slot::new();
 
-/// Approximate heap bytes retained by [`MENTIONS`] (`agents`, `skills`, `references`,
-/// `found_sessions`, active `@` / `/cd` search buffers, and fixture `file_index`),
-/// deduplicating shared session interner handles via `seen_bytes`.
-///
-/// Crate-private caches inside `features/mentions` (`by_server` map buckets, `index::Cache`,
-/// `fixture_paths`, and `SESSION_REFS`'s `asked` set) stay outside this host adapter.
+/// Approximate heap bytes retained by [`MENTIONS`] and [`SESSION_REFS`], deduplicating shared
+/// session interner handles via `seen_bytes`.
 pub(crate) fn estimated_bytes(
     app: &App,
     seen_bytes: &mut HashSet<usize>,
     session_bytes: fn(&SessionInfo, &mut HashSet<usize>) -> usize,
 ) -> usize {
-    let Some(mentions) = app.kernel.slots.try_untracked(&MENTIONS) else {
-        return 0;
-    };
-    let mut total = mention_search_bytes(&mentions.search)
-        .saturating_add(mention_search_bytes(&mentions.directory.search))
-        .saturating_add(mentions.file_index.capacity().saturating_mul(size_of::<String>()));
-    for path in &mentions.file_index {
-        total = total.saturating_add(path.capacity());
-    }
-
-    let mut seen_servers: HashSet<opencode_kit::servers::ServerKey> = HashSet::new();
-    let mut visit_server = |key: &opencode_kit::servers::ServerKey| {
-        if !seen_servers.insert(key.clone()) {
-            return;
-        }
-        let agents = mentions.agents(key);
-        total = total.saturating_add(agents.len().saturating_mul(size_of::<(String, String)>()));
-        for (name, desc) in agents {
-            total = total.saturating_add(name.capacity()).saturating_add(desc.capacity());
-        }
-        let skills = mentions.skills(key);
-        total = total.saturating_add(skills.len().saturating_mul(size_of::<Skill>()));
-        for skill in skills {
-            total = total
-                .saturating_add(skill.id.capacity())
-                .saturating_add(skill.name.capacity())
-                .saturating_add(skill.description.capacity());
-        }
-        let refs = mentions.references(key);
-        total = total.saturating_add(refs.len().saturating_mul(size_of::<Reference>()));
-        for r in refs {
-            total = total
-                .saturating_add(r.name.capacity())
-                .saturating_add(r.path.capacity())
-                .saturating_add(r.description.capacity());
-        }
-        let found = mentions.found_sessions(key);
-        total = total.saturating_add(found.len().saturating_mul(size_of::<SessionInfo>()));
-        for s in found {
-            total = total.saturating_add(session_bytes(s, seen_bytes));
-        }
-    };
-
-    visit_server(&opencode_kit::servers::ServerKey::sidecar());
-    for listed in crate::servers::runtime::listed() {
-        visit_server(&listed.key);
-    }
-    total
-}
-
-fn mention_search_bytes(search: &search::Search) -> usize {
-    let search::Search::Active { query, files, sessions } = search else {
-        return 0;
-    };
-    let mut total = query.capacity();
-    let found = match files {
-        search::Files::Idle => None,
-        search::Files::Debouncing { last, .. } | search::Files::Loading { last, .. } => {
-            last.as_ref()
-        }
-        search::Files::Settled(found) => Some(found),
-    };
-    if let Some(found) = found {
-        total = total
-            .saturating_add(found.query.capacity())
-            .saturating_add(found.paths.capacity().saturating_mul(size_of::<String>()));
-        for path in &found.paths {
-            total = total.saturating_add(path.capacity());
-        }
-    }
-    match sessions {
-        search::Sessions::Disabled => {}
-        search::Sessions::Loading { word, .. } | search::Sessions::Settled { word } => {
-            total = total.saturating_add(word.capacity());
-        }
-    }
-    total
+    let mentions = app
+        .kernel
+        .slots
+        .try_untracked(&MENTIONS)
+        .map_or(0, |m| m.estimated_bytes(seen_bytes, session_bytes));
+    let refs = app
+        .kernel
+        .slots
+        .try_untracked(&SESSION_REFS)
+        .map_or(0, refs::Lookups::estimated_bytes);
+    mentions.saturating_add(refs)
 }
 
 impl MentionsHost for App {

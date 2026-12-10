@@ -68,7 +68,7 @@ pub(super) struct BreakdownReport {
 
 /// Collects disjoint, non-zero `("app.*" | "native.*", bytes)` rows for `CaptureExport::with_memory_breakdown`
 /// alongside separate privacy-safe tool-output attribution and cold-pack diagnostics.
-pub(super) fn collect(app: &App, now: Instant) -> BreakdownReport {
+pub(super) fn collect(app: &App, now: Instant, has_rune_rewind: bool) -> BreakdownReport {
     let mut out = Vec::with_capacity(64);
     let mut push = |key: &'static str, bytes: usize| {
         if bytes > 0 {
@@ -189,7 +189,7 @@ pub(super) fn collect(app: &App, now: Instant) -> BreakdownReport {
         push("app.diag.capture_viewer", viewer.estimated_bytes());
     }
     push("app.tab_preview.popup_host", crate::view::tab_preview::estimated_bytes(app));
-    stores::collect(app, &mut seen_bytes, &mut push);
+    stores::collect(app, has_rune_rewind, &mut seen_bytes, &mut push);
 
     BreakdownReport { rows: out, diagnostics: srv.diagnostics }
 }
