@@ -169,8 +169,9 @@ fn records(c: &Contract, doc: &str, list: &[&TypeDef], exhaustive: bool) -> Resu
             o.line("#[non_exhaustive]");
         }
         o.line(&format!("pub struct {} {{", t.name));
+        let fields = c.fields_of(t);
         let (mut data, mut callbacks, mut handles) = (Vec::new(), Vec::new(), Vec::new());
-        for f in c.fields_of(t) {
+        for f in &fields {
             match types::field(c, &f.ty).map_err(|e| format!("{}.{}: {e}", t.name, f.name))? {
                 RustField::Data(ty) => {
                     o.line(&format!("    /// {}", f.doc));
