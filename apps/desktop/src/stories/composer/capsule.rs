@@ -115,10 +115,9 @@ pub fn run_thirty(s: &mut App) {
     }
 }
 
-/// The capsule jitter Kit hit: a running turn shells out every 400 ms or so, each exit
-/// briefly leaving the script alone and some starts overlapping for a second shell. Without a
-/// hold the pill shrank, unmounted and dropped the timeline at every event; B runs the burst
-/// again.
+/// The capsule jitter Kit hit: a running turn shells out every 400 ms, each 220 ms command
+/// leaving a 180 ms zero-shell gap (first beside a background script, then alone) before the
+/// turn finishes and the capsule settles out in 0.35 s; B runs the burst again cleanly.
 const BURST_KEYS: &[Trigger] = &[replay(burst_open), Trigger { key: 'b', label: "Run the burst again", run: burst }];
 
 fn burst_open(s: &mut App, tx: &mut Play<App>) {
@@ -128,18 +127,21 @@ fn burst_open(s: &mut App, tx: &mut Play<App>) {
 }
 
 fn burst(s: &mut App, tx: &mut Play<App>) {
+    tx.clear();
+    for k in 0..8 {
+        let stale = serde_json::json!({ "id": format!("sh_story_burst_{k}") });
+        crate::subagents::shells::event(s, "shell.exited", &stale);
+    }
     let parent = sid(s);
-    // The turn runs throughout, so a gap between shells is work that may return at once.
     s.running.insert(parent.clone());
-    // One Code Mode script runs throughout, so each gap reads "1 script" between "1 script ·
-    // 1 shell" and "1 script · 2 shells".
     let job = "cm_story_burst";
+    let started = *s.now_ms - 4_000;
     let info = serde_json::json!({
         "id": job,
         "kind": "codemode",
         "status": "running",
         "sessionID": &parent,
-        "time": { "started": *s.now_ms - 4_000 },
+        "time": { "started": started },
     });
     crate::subagents::jobs::event(s, "experimental.job.updated", &serde_json::json!({ "info": info }));
     name_script(s, &parent, job, "await audit(workspace)");
@@ -156,12 +158,33 @@ fn burst(s: &mut App, tx: &mut Play<App>) {
             crate::subagents::shells::event(s, "shell.created", &created);
         });
         let ended = serde_json::json!({ "id": &id });
-        tx.after(at + 0.5, move |s, tx| {
+        // 220 ms shell on a 400 ms cadence drops shells `1 -> 0 -> 1` for 180 ms each cycle.
+        tx.after(at + 0.22, move |s, tx| {
             tx.animated();
             crate::subagents::shells::event(s, "shell.exited", &ended);
         });
-        at += 0.4;
+        at += 0.40;
     }
+    // Finish the script mid-run so the final shells exercise `1 -> 0 -> 1` total-count pill hold,
+    // then mark the turn idle shortly after the last shell exits to exercise the 0.35 s idle clamp.
+    let done_parent = parent.clone();
+    tx.after(1.80, move |s, tx| {
+        tx.animated();
+        let done = serde_json::json!({
+            "info": {
+                "id": job,
+                "kind": "codemode",
+                "status": "completed",
+                "sessionID": done_parent,
+                "time": { "started": started, "completed": *s.now_ms },
+            },
+        });
+        crate::subagents::jobs::event(s, "experimental.job.updated", &done);
+    });
+    let last_exit = (at - 0.40) + 0.22;
+    tx.after(last_exit + 0.06, move |s, _| {
+        s.running.remove(&parent);
+    });
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [

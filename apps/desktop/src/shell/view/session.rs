@@ -18,13 +18,11 @@ pub(crate) fn markdown_tinted(p: &Pal, src: &str, fade: f32, streaming: bool, co
 fn running_shells_stamp(s: &App) -> (bool, u64) {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let on = s.settings.timeline_tiles();
-    let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
-    // The capsule's settled counts move when a held drop expires, with no shell event behind it,
-    // so the page region holding the pill (and the timeline's pill lane) must rebuild then too.
-    let mut sum = shells.capsule_stamp();
     if !on {
-        return (false, sum);
+        return (false, 0);
     }
+    let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
+    let mut sum = 0u64;
     for sh in shells.running() {
         let mut h = DefaultHasher::new();
         sh.id.hash(&mut h);
@@ -155,6 +153,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
     let shells_follow_ver = shells.follow.version();
     let capsule_seen = shells.capsule_seen(id);
+    let capsule_stamp = shells.capsule_stamp();
     let session_chrome_id = session_chrome_stamp(s, id);
     let sessions_struct = crate::session_cost::sessions_structural_version(s);
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
@@ -211,7 +210,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         (content_w.to_bits(), session_view::style::dock_w().to_bits(), device_scale),
         (hover_none, permanent_cpu, speech_listening, session_view::timeline::projection_wanted()),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
-        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, sessions_struct),
+        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, capsule_stamp, sessions_struct),
         (session_chrome_id, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
     );
     let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_chrome_id)));

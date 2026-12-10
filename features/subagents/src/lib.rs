@@ -260,13 +260,16 @@ pub fn child_of<'a>(host: &'a dyn SubagentsHost, parent: &str, named: Option<&'a
     })
 }
 
-/// Toggles the activity capsule popover and notifies the host and popover motion system.
+/// Toggles the activity capsule popover and notifies the host and popover motion system when
+/// open state actually changed.
 pub fn toggle_activity(host: &mut dyn SubagentsHost, tx: &mut Tx) {
-    let next = !host.shells().activity.is_open();
-    shells::set_open(host, next);
+    let was_open = host.shells().activity.is_open();
+    shells::set_open(host, !was_open);
     let open = host.shells().activity.is_open();
-    host.on_activity_toggled(open);
-    session_view::popover::motion::toggled(host.knobs(), tx, open);
+    if open != was_open {
+        host.on_activity_toggled(open);
+        session_view::popover::motion::toggled(host.knobs(), tx, open);
+    }
 }
 
 /// Whether the activity capsule currently has any running work to show for session `id`.
@@ -279,11 +282,15 @@ pub fn has_capsule(host: &dyn SubagentsHost, id: &str) -> bool {
 /// back-to-back shells of a running turn (see `shells::capsule`), or the live ones at once
 /// while its list is open, which always tells the truth.
 pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
-    let live = live_counts(host, id);
-    if host.shells().activity.is_open() {
-        return live;
+    if !host.background_activity_enabled() {
+        return (0, 0, 0);
     }
-    host.shells().capsule_counts(id).unwrap_or(live)
+    if host.shells().activity.is_open() {
+        return live_counts(host, id);
+    }
+    host.shells()
+        .capsule_counts(host.server_scope(), id)
+        .unwrap_or_else(|| live_counts(host, id))
 }
 
 /// The session's counts as the shells, scripts and subagents stand right now.
@@ -355,41 +362,33 @@ fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, traili
     }
     if let Some(sep) = trailing_sep {
         let mut sep_el = text(sep.to_owned()).key("sep").px(8.0).font(UI).color(p.faint);
-        if seen {
-            sep_el = if reduced {
-                sep_el.transition(Transition::opacity())
-            } else {
-                sep_el.transition(
-                    Transition::opacity()
-                        .springs(SpringPair::new(SLIDE, CAPSULE_EXIT))
-                        .hold_layout(),
-                )
-            };
-        }
-        grp = grp.child(sep_el);
-    }
-    if seen {
-        if reduced {
-            grp = grp.transition(Transition::opacity());
-        } else {
-            // Trailing groups fade cleanly behind the pill's clipped right edge on both add and
-            // remove; front/middle groups use a tight 8 pt leading wipe while gliding.
-            let fade = Effect { opacity: 0.0, ..Effect::IDENTITY };
-            let wipe = Effect {
-                reveal: Some(Reveal { edge: Edge::Leading, feather: 8.0 }),
-                ..Effect::IDENTITY
-            };
-            let effect = if is_trailing { fade } else { wipe };
-            // A trailing group fades out on `CAPSULE_EXIT`, well before the pill's width glide
-            // (`SLIDE`) brings its clipped right edge in: at the same speed the clip sliced
-            // "1 script · 1 she" mid-frame while the words were still leaving.
-            let exit = if is_trailing { CAPSULE_EXIT } else { SLIDE };
-            grp = grp.transition(
-                Transition { insertion: effect, removal: effect, ..Transition::identity() }
-                    .springs(SpringPair::new(SLIDE, exit))
+        if seen && !reduced {
+            sep_el = sep_el.transition(
+                Transition::opacity()
+                    .springs(SpringPair::new(SLIDE, CAPSULE_EXIT))
                     .hold_layout(),
             );
         }
+        grp = grp.child(sep_el);
+    }
+    if seen && !reduced {
+        // Trailing groups fade cleanly behind the pill's clipped right edge on both add and
+        // remove; front/middle groups use a tight 8 pt leading wipe while gliding.
+        let fade = Effect { opacity: 0.0, ..Effect::IDENTITY };
+        let wipe = Effect {
+            reveal: Some(Reveal { edge: Edge::Leading, feather: 8.0 }),
+            ..Effect::IDENTITY
+        };
+        let effect = if is_trailing { fade } else { wipe };
+        // A trailing group fades out on `CAPSULE_EXIT`, well before the pill's width glide
+        // (`SLIDE`) brings its clipped right edge in: at the same speed the clip sliced
+        // "1 script · 1 she" mid-frame while the words were still leaving.
+        let exit = if is_trailing { CAPSULE_EXIT } else { SLIDE };
+        grp = grp.transition(
+            Transition { insertion: effect, removal: effect, ..Transition::identity() }
+                .springs(SpringPair::new(SLIDE, exit))
+                .hold_layout(),
+        );
     }
     grp
 }
