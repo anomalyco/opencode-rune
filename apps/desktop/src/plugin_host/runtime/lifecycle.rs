@@ -424,6 +424,51 @@ pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>,
     }
 }
 
+thread_local! {
+    #[cfg(not(feature = "alloc-sites"))]
+    static IDLE_MENUBAR_STAMP: std::cell::Cell<Option<(u64, u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    static BADGE_SCOPE_STAMP: std::cell::Cell<Option<(u64, u64, u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(not(feature = "alloc-sites"))]
+fn no_app_halves_running(app: &App) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if plugins.list.iter().any(|p| p.manifest.app.is_some() && app_half::runs(&p.manifest.id)) { return false; }
+    let mut any = false;
+    let _ = app_half::each(|_| { any = true; None::<()> });
+    !any
+}
+
+#[cfg(not(feature = "alloc-sites"))]
+fn can_fast_exit_idle(app: &App, entry_epoch: u64, entry_store_gen: u64) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if plugins.list.iter().any(|p| p.script().and_then(Script::vm_id).is_some())
+        || entry_epoch != epoch() || plugins.last_store_gen.get() != entry_store_gen
+        || IDLE_MENUBAR_STAMP.get() != Some((entry_epoch, entry_store_gen, crate::updater::revision_untracked(app), crate::updater::shared_enabled()))
+        || !no_app_halves_running(app) || dormant::has_work(app)
+        || !plugins.restarts.due.is_empty() || plugins.dormant.records.is_dirty()
+        || matches!(plugins.project, project_request::State::Waiting { .. })
+        || matches!(&plugins.overlay, Overlay::Popover { flyout, .. } if flyout.due().is_some())
+        || plugins.watcher.is_some() || !plugins.events.borrow().is_empty()
+        || !plugins.pending_requests.borrow().is_empty()
+        || crate::plugin_host::aux_windows::has_open(app)
+        || (plugins.boot.is_started() && plugins.synced.get() != crate::plugin_host::contrib::epoch())
+    {
+        return false;
+    }
+    let slots = &app.kernel.slots;
+    slots.try_untracked(&crate::plugin_host::native::embeds::machine::EMBEDS)
+        .is_none_or(|e| e.entries.is_empty() && e.pending_cdp.is_empty() && e.inbound_messages.is_empty())
+        && !services::timeline::has_render_reader(app)
+        && slots.try_untracked(&services::timeline::TIMELINE_NAV)
+            .is_none_or(|t| matches!(t.state, services::timeline::TimelineNavState::Idle))
+}
+
+fn maybe_mark_metrics(app: &App, now: f64) {
+    static HAS_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *HAS_FLAG.get_or_init(|| crate::arg("--plugin-metrics-from").is_some()) { mark(&app.plugins, now); }
+}
+
 /// Runs what is due in every plugin: finished work, timers, process output, server events,
 /// store and contract changes, saved files, and steps their servers' sign-ins. At rest it enters
 /// no VM.
@@ -434,10 +479,17 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     let entry_store_gen = services::store::generation();
     if fresh {
         dormant::prune_mismatched_badges(app);
+    } else if !rune::Tracked::untracked(&app.plugins).dormant.active.badge_scopes.borrow().is_empty() {
+        let scope = (
+            rune::Tracked::id(&app.route), rune::Tracked::version(&app.route),
+            rune::Tracked::version(&app.default_dir), rune::Tracked::version(&app.source),
+            rune::Tracked::version(&app.sessions),
+        );
+        if BADGE_SCOPE_STAMP.replace(Some(scope)) != Some(scope) { dormant::prune_mismatched_badges(app); }
     }
     servers::poll_actions(app, tx);
     let now = *app.clock;
-    mark(&app.plugins, now);
+    maybe_mark_metrics(app, now);
     // Set and taken through a cell: a hover or visible-rows entry that asked for nothing writes
     // no host state, so the regions showing plugin surfaces keep (the poll that carries out what
     // it asked writes what that changes).
@@ -448,12 +500,24 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
         app.plugins.titlebar_focus = focused_pill.map(str::to_owned);
         changed = true;
     }
+    #[cfg(not(feature = "alloc-sites"))]
+    if !changed && can_fast_exit_idle(app, entry_epoch, entry_store_gen) {
+        let ui_changed = crate::plugin_host::ui::tooltip::poll(app, tx)
+            | crate::plugin_host::services::composer_state::poll_route(app);
+        if ui_changed { rune::Tracked::touch(&app.plugins); }
+        app.plugins.clock.set(now);
+        return ui_changed || asked;
+    }
     let perf_spans = crate::shell::perf::active_span_handle(app);
     let dormant_woke = dormant::has_work(app)
         && spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.dormant"), || dormant::poll(app, tx));
     changed |= dormant_woke | poll_restarts(app, tx);
     if app.plugins.boot.later().is_empty() { dormant::save(app); }
     changed |= spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_VM, Some("plugin:app_half"), || app_half::poll(app, now, tx));
+    #[cfg(not(feature = "alloc-sites"))]
+    IDLE_MENUBAR_STAMP.set(no_app_halves_running(app).then(|| {
+        (epoch(), services::store::generation(), crate::updater::revision_untracked(app), crate::updater::shared_enabled())
+    }));
     #[cfg(feature = "alloc-sites")]
     super::memory::publish_vms(app);
     project_request::poll(app, tx);

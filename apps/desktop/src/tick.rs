@@ -76,8 +76,9 @@ const HIDE_SNAPSHOT_COOLDOWN_SECS: f64 = 180.0;
 use crate::shell::tick_cadence::{
     BG_SRV_WAKE_KEY, BgServerCadence, BgServerEvent, CADENCE_WAKE_KEY, PollCadence,
     PollCadenceDecision, PollCadenceEvent, PollCadenceInput, PollMode, QuietStamp,
-    SKIP_FILES_QUIET, apply_wake, capture_idle_activity, capture_quiet_stamp,
-    files_has_pending_work, step_bg_server_cadence, step_poll_cadence, system_skip_flags,
+    SKIP_FILES_QUIET, SKIP_SLASH_IDLE, SlashPollStamp, apply_wake, capture_idle_activity,
+    capture_quiet_stamp, capture_slash_stamp, files_has_pending_work, step_bg_server_cadence,
+    step_poll_cadence, system_skip_flags,
 };
 
 /// Precomputed per-system deferral bitmasks (`2 B` per system) keyed by resolved `schedule_id`.
@@ -142,6 +143,7 @@ struct TickFrame {
     asked_dock_face: RefCell<DockFaceSnap>,
     cadence: Cell<PollCadence>,
     bg_srv_cadence: Cell<BgServerCadence>,
+    slash_stamp: Cell<Option<SlashPollStamp>>,
     last_hide_save_at: Cell<Option<f64>>,
     skip_plan: Cell<Option<SkipPlan>>,
     span_plan: Cell<Option<SpanPlan>>,
@@ -196,33 +198,37 @@ fn step_cadence(s: &mut App, event: PollCadenceEvent, tx: &mut Tx) -> PollCadenc
     decision
 }
 
-fn select_poll_cadence(s: &mut App, now: f64, tx: &mut Tx) -> (PollCadenceDecision, QuietStamp) {
+fn select_poll_cadence(s: &mut App, now: f64, tx: &mut Tx) -> (PollCadenceDecision, QuietStamp, SlashPollStamp) {
     let stamp = capture_quiet_stamp(s, tx);
+    let (slash_stamp, slash_pending) = capture_slash_stamp(s);
+    let throttle = can_throttle(s);
     let input = PollCadenceInput {
-        now,
-        throttle: can_throttle(s),
-        dragging: is_resize_dragging(s),
+        now, throttle, dragging: is_resize_dragging(s),
         input_active: tx.input_waiting() || tx.is_app_dragging(),
-        activity: capture_idle_activity(s),
-        stamp,
+        activity: capture_idle_activity(s), stamp,
     };
     let mut decision = step_cadence(s, PollCadenceEvent::Begin(input), tx);
+    let skip_slash = throttle && !slash_pending && ensure_tick_frame(s).slash_stamp.get() == Some(slash_stamp);
     if decision.mode == PollMode::Quiet && !files_has_pending_work(s) {
         decision.skip_mask |= SKIP_FILES_QUIET;
     }
-    (decision, stamp)
+    if skip_slash { decision.skip_mask |= SKIP_SLASH_IDLE; }
+    (decision, stamp, slash_stamp)
 }
 
 fn finish_poll_cadence(
-    s: &mut App,
-    now: f64,
-    mode: PollMode,
-    skipped_mask: u16,
-    pre_stamp: QuietStamp,
-    tx: &mut Tx,
+    s: &mut App, now: f64, mode: PollMode, skipped_mask: u16,
+    pre_stamp: QuietStamp, pre_slash: SlashPollStamp, tx: &mut Tx,
 ) {
     let post_stamp = capture_quiet_stamp(s, tx);
-    let post_active_mask = capture_idle_activity(s).active_gate_mask();
+    let mut post_active_mask = capture_idle_activity(s).active_gate_mask();
+    let (post_slash, post_slash_pending) = capture_slash_stamp(s);
+    let tf = ensure_tick_frame(s);
+    if (skipped_mask & SKIP_SLASH_IDLE) == 0 {
+        tf.slash_stamp.set((!post_slash_pending).then_some(post_slash));
+    } else if post_slash_pending || post_slash != pre_slash {
+        post_active_mask |= SKIP_SLASH_IDLE;
+    }
     step_cadence(s, PollCadenceEvent::Finished { now, mode, skipped_mask, pre_stamp, post_stamp, post_active_mask }, tx);
 }
 
@@ -423,10 +429,19 @@ impl<'a> SpanBatch<'a> {
         crate::shell::perf::spans::run_scheduled(self.spans, stage, name, run)
     }
 
-    fn run_tail<R>(&mut self, tail_span: HostSpanId, run: impl FnOnce() -> R) -> R {
-        let _ = self.ensure_open(tail_span);
+    fn run_tail<R>(&mut self, tail_span: HostSpanId, name: &'static str, run: impl FnOnce() -> R) -> R {
+        let start = self.ensure_open(tail_span);
         let out = run();
-        self.finish();
+        if let SpanPhase::Open { token, .. } = std::mem::replace(&mut self.phase, SpanPhase::Inactive)
+            && self.spans.is_enabled()
+        {
+            let end = rune::time::now();
+            self.spans.exit_span_at(token, end);
+            if let Some(start) = start {
+                self.top.record(name, end.saturating_duration_since(start));
+            }
+        }
+        self.flush_top();
         out
     }
 
@@ -613,7 +628,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     demo::poll(s);
     // The morph loop is for watching: the composer it lands on doesn't take the keys.
     if s.fixture_run.stage.is_some_and(|st| st.watch()) { s.composer.focused = false; }
-    let (decision, pre_stamp) = select_poll_cadence(s, now, tx);
+    let (decision, pre_stamp, pre_slash) = select_poll_cadence(s, now, tx);
     let skip_mask = decision.skip_mask;
     let scheduler = s.kernel.scheduler.clone();
     fn is_skipped(plan: Option<&SkipPlan>, idx: usize, mask: u16) -> bool {
@@ -633,7 +648,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 None => run(s, now, tx),
             }
         });
-        let perf_changed = batch.run_tail(crate::shell::perf::spans::POLL_PERSIST_TAIL, || {
+        let perf_changed = batch.run_tail(crate::shell::perf::spans::POLL_PERSIST_TAIL, "perf.poll", || {
             run_poll_tail(s, tx, app_changed)
         });
         if spans.is_enabled() { ensure_tick_frame(s).span_plan.set(Some(span_plan)); }
@@ -651,7 +666,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         (app_changed, run_poll_tail(s, tx, app_changed))
     };
     if let Some(sp) = skip_plan { ensure_tick_frame(s).skip_plan.set(Some(sp)); }
-    finish_poll_cadence(s, now, decision.mode, skip_mask, pre_stamp, tx);
+    finish_poll_cadence(s, now, decision.mode, skip_mask, pre_stamp, pre_slash, tx);
     if app_changed || second_ticked {
         return true;
     }
