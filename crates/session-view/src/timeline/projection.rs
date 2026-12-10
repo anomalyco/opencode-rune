@@ -324,6 +324,11 @@ fn rebuild_projection_miss_cold<S: TimelineHost>(
     rows
 }
 
+const _: () = {
+    assert!(crate::detail::Category::ALL.len() <= 7);
+    assert!(std::mem::size_of::<crate::detail::Detail>() == 14);
+};
+
 fn pack_detail_flags(detail: crate::detail::Detail, inp: &Inputs, fold_user: bool, sources: bool) -> u32 {
     let mut bits = 0u32;
     for (i, act) in detail.0.iter().enumerate() {

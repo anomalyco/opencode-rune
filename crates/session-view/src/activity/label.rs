@@ -389,10 +389,11 @@ pub fn activity_with_work<'s>(steps: &[Step<'s>], work: &[Event], script_steps: 
     if counts.model_calls > 0 {
         used.push(Clause { id: "model-call".to_owned(), count: Some(counts.model_calls as usize), text: plural!("ui.timeline.activity.modelCalls", counts.model_calls as usize) });
     }
+    let unknown_tool = counts.has_flag(Counts::FLAG_UNKNOWN_TOOL);
     for u in counts.used {
         used.push(Clause { id: format!("tool-{u}"), count: None, text: u.to_owned() });
     }
-    if counts.has_flag(Counts::FLAG_UNKNOWN_TOOL) {
+    if unknown_tool {
         let other = t!("ui.timeline.activity.otherTool");
         if counts.seen_used.insert(other) {
             used.push(Clause { id: "tool-other".to_owned(), count: None, text: other.to_owned() });
