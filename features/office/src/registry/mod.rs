@@ -3,10 +3,10 @@
 //! and sheet bitmaps, and the effect-slot marks the compositor uploads them by.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use office_protocol::{Kind, PageInfo, Request, Response, SheetLayout};
+use rustc_hash::FxHashMap;
 
 use super::engine::{self, EngineEvent, EngineStatus};
 use super::sheet::select::{Cell, Selection};
@@ -38,9 +38,9 @@ thread_local! {
 
 #[derive(Default)]
 pub(super) struct Registry {
-    pub(super) docs: HashMap<u64, Doc>,
-    pub(super) marks: HashMap<u32, (u64, Target)>,
-    by_target: HashMap<(u64, Target), u32>,
+    pub(super) docs: FxHashMap<u64, Doc>,
+    pub(super) marks: FxHashMap<u32, (u64, Target)>,
+    by_target: FxHashMap<(u64, Target), u32>,
     next_doc: u64,
     next_mark: u32,
     idle_sweep: bitmaps::IdleSweep,
@@ -81,7 +81,7 @@ fn next_bitmap_seq() -> u64 {
 pub(super) struct Doc {
     kind: Kind,
     /// Original OOXML bytes retained so the document can reopen on engine restart/retry.
-    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) bytes: Arc<[u8]>,
     pub(super) state: State,
     pub(super) version: u64,
     /// Whether the sidecar reported CJK script requirements for this document.
@@ -95,7 +95,7 @@ pub(super) struct Doc {
 }
 
 impl Doc {
-    fn new(kind: Kind, bytes: Arc<Vec<u8>>, state: State, opened_with_cjk: bool) -> Self {
+    fn new(kind: Kind, bytes: Arc<[u8]>, state: State, opened_with_cjk: bool) -> Self {
         Self { kind, bytes, state, version: 1, wants_cjk: false, opened_with_cjk, needs_engine_reopen: false, zoom: 1.0, width: 0.0 }
     }
 }
@@ -138,7 +138,7 @@ pub(super) enum State {
 
 pub(super) struct Open {
     pub(super) pages: Vec<PageInfo>,
-    pub(super) bitmaps: HashMap<usize, PageSlot>,
+    pub(super) bitmaps: FxHashMap<usize, PageSlot>,
     pub(super) page_ticket: u64,
     /// Active page anchored strictly by the latest compositor paint frame; exempt from host-RAM eviction.
     pub(super) anchor_page: Option<usize>,
@@ -160,7 +160,7 @@ impl Open {
     fn new(pages: Vec<PageInfo>, sheets: Vec<String>) -> Self {
         Self {
             pages,
-            bitmaps: HashMap::new(),
+            bitmaps: FxHashMap::default(),
             page_ticket: 0,
             anchor_page: None,
             painted_range: None,
@@ -241,7 +241,7 @@ pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>,
     }
     engine::ensure_started();
     let current_status = engine::status();
-    let bytes = Arc::new(bytes);
+    let bytes: Arc<[u8]> = Arc::from(bytes);
 
     REGISTRY.with_borrow_mut(|r| {
         r.next_doc += 1;
@@ -262,7 +262,7 @@ pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>,
     });
 }
 
-fn send_open(id: u64, kind: Kind, bytes: &Arc<Vec<u8>>) -> bool {
+fn send_open(id: u64, kind: Kind, bytes: &Arc<[u8]>) -> bool {
     let cjk_dir = super::cjk::pack_dir().map(|p| p.to_string_lossy().into_owned());
     let has_cjk = cjk_dir.is_some();
     engine::send(Request::Open { doc_id: id, kind, cjk_dir, now_serial: now_serial() }, Some(Arc::clone(bytes)));
