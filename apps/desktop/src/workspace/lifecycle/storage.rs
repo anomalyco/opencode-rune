@@ -152,7 +152,7 @@ fn send(event: Event) {
         let (next, mut effect) = step(phase, event);
         // Before the lock goes: a window that sees the storage ready sees why it's in memory too.
         if let Some(Effect::Adopt(_, _, opened, _)) = &mut effect {
-            let was_opened = std::mem::replace(opened, Opened::Saving { drafts_replayed: false, dropped_drafts: None });
+            let was_opened = std::mem::replace(opened, Opened::Saving { drafts_replayed: false, dropped_drafts: None, seed_failed: None });
             let held_by_another_copy = matches!(was_opened, Opened::Memory(_)) && opencode_storage::held_by_another_copy();
             told().boot.step(BootNoticeEvent::Adopted { opened: was_opened, held_by_another_copy });
         }

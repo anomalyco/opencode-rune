@@ -278,6 +278,7 @@ impl RestoreHost for App {
             Notice::Saving => StorageNotice::Saving,
             Notice::NotSaving { full, why } => StorageNotice::NotSaving { full, why },
             Notice::SeedDroppedDrafts { count, official_dir } => StorageNotice::SeedDroppedDrafts { count, official_dir },
+            Notice::SeedFailed { why, settled } => StorageNotice::SeedFailed { why, settled },
         })
     }
 
