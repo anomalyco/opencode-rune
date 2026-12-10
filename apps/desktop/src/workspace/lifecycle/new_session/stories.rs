@@ -66,9 +66,7 @@ fn send(s: &mut App, tx: &mut Tx) {
 }
 
 fn send_with_live_acks(s: &mut App, tx: &mut Tx) {
-    if !matches!(*s.route, Route::Draft(_)) {
-        return;
-    }
+    let Route::Draft(draft) = (*s.route).clone() else { return };
     s.send(tx);
     let Route::Session { id, .. } = (*s.route).clone() else { return };
     // Hold playback's automatic fixture events until our explicit +45 ms / +85 ms server waves,
@@ -80,7 +78,7 @@ fn send_with_live_acks(s: &mut App, tx: &mut Tx) {
     let directory = s.session(&id).map(|i| i.directory.to_string()).unwrap_or_else(|| s.draft_dir().to_owned());
     let held = prompt_id.map(|id| super::machine::Held { id });
     let now = *s.clock;
-    let _ = s.queue.starts.step(&id, super::machine::Event::BeginCreating { directory, draft: None, held, now });
+    let _ = s.queue.starts.step(&id, super::machine::Event::BeginCreating { directory, draft: Some(draft), held, now });
 }
 
 fn deliver_sse_promotion(s: &mut App, tx: &mut Tx) {
@@ -108,9 +106,9 @@ fn deliver_worker_created_ack(s: &mut App, tx: &mut Tx) {
         // Mirrors `start_as`: `POST /api/session` returned `SessionInfo` before execution started.
         ..Default::default()
     };
-    let _ = crate::incoming::message(s, Incoming::Created(ack_info), tx);
+    let _ = crate::incoming::reply(s, Incoming::Created(ack_info), tx);
     if !prompt_id.is_empty() {
-        let _ = crate::incoming::message(s, Incoming::PromptAccepted { session: id.clone(), id: prompt_id }, tx);
+        let _ = crate::incoming::reply(s, Incoming::PromptAccepted { session: id.clone(), id: prompt_id }, tx);
     }
     let _ = s.live_event(
         "session.updated".into(),
@@ -124,19 +122,30 @@ fn fail(s: &mut App, tx: &mut Tx) {
     let Route::Session { id, .. } = (*s.route).clone() else { return };
     let Some(Message::User { id: prompt, text }) = s.transcripts.get(&id).and_then(|t| t.messages.iter().find(|m| matches!(m, Message::User { .. }))).cloned() else { return };
     s.fixture_run.playback.retain(|e| e.2["sessionID"] != id.as_str());
-    let directory = s.draft_dir().to_owned();
-    let now = *s.clock;
-    let _ = s.queue.starts.step(
-        &id,
-        super::machine::Event::BeginCreating {
-            directory,
-            draft: None,
-            held: Some(super::machine::Held { id: prompt.clone() }),
-            now,
-        },
-    );
+    if !s.queue.starts.has_rollback(&id) {
+        let directory = s.draft_dir().to_owned();
+        let draft = s.queue.starts.launch_token(&id).map(str::to_owned);
+        let now = *s.clock;
+        let _ = s.queue.starts.step(
+            &id,
+            super::machine::Event::BeginCreating {
+                directory,
+                draft,
+                held: Some(super::machine::Held { id: prompt.clone() }),
+                now,
+            },
+        );
+    }
     s.unsent.note(crate::send_failed::Sent::new(&id, &prompt, crate::prompt_history::Entry::of(&rune::TextEdit::new(&text)), vec![], vec![], false));
-    s.start_failed(&id, &prompt, &opencode_kit::wire_error::WireError::new("POST", "/api/session", opencode_kit::wire_error::WireKind::Unreachable("Connection refused".into())), tx);
+    let _ = crate::incoming::reply(
+        s,
+        Incoming::SendFailed {
+            session: id,
+            id: prompt,
+            error: opencode_kit::wire_error::WireError::new("POST", "/api/session", opencode_kit::wire_error::WireKind::Unreachable("Connection refused".into())),
+        },
+        tx,
+    );
 }
 
 fn view(s: &App, p: &Pal) -> El {
@@ -146,7 +155,7 @@ fn view(s: &App, p: &Pal) -> El {
         Route::Session { id, .. } => crate::view::session_page(s, p, id),
         _ => crate::view::draft_page(s, p, draft_w),
     };
-    let mut stage_frame = frame(p, "story-new-session").h_full().max_h(680.0);
+    let mut stage_frame = crate::view::scope_draft_exit(s, frame(p, "story-new-session").h_full().max_h(680.0));
     if wide {
         stage_frame = stage_frame.max_w(1040.0);
     }

@@ -1,11 +1,11 @@
 //! Explicit state machine for client-chosen new-session starts (`new-session/machine.ts`).
 //!
 //! Models both the pre-server pending phases (`Start::{Worktree, Mcp, Creating}`) and the
-//! post-promotion / post-cancel awaiting-ack window (`AwaitingAck::{Promoted, Cancelled}`) so a
-//! late `Incoming::Created` from `Write::StartAs` / `Write::StartInNewWorktree` after SSE
-//! `session.created` already promoted the session updates metadata cleanly instead of falling
-//! through to `App::open` (`tx.settle()`), and records the originating `Route::Draft` token for
-//! shared-element composer launch motion.
+//! post-promotion / post-cancel awaiting-ack window (`AwaitingAck::{Promoted, Confirmed,
+//! Cancelled}`) so a late `Incoming::Created` from `Write::StartAs` / `Write::StartInNewWorktree`
+//! after SSE `session.created` already promoted the session merges metadata cleanly instead of
+//! falling through to `App::open` (`tx.settle()`), while preserving rollback to `Route::Draft` if
+//! `POST /api/session/{id}/prompt` is rejected or `session.deleted` arrives before `CreateAck`.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -28,17 +28,12 @@ pub const FAILED: &str = "Couldn't start the session";
 /// The prompt a start waits to send: its outbox row (Preparing from Enter, so a kill while the
 /// worktree is made or the MCP servers settle loses nothing; Desktop holds it in memory).
 #[derive(Clone)]
-pub(super) struct Held {
-    pub(super) id: String,
-}
+pub(super) struct Held { pub(super) id: String }
 
 /// Whether a quiet `Request::Lookup` probe is already in flight to reconcile a `Start::Creating`
 /// whose create ack may have been dropped (e.g. during a service restart or reconnect).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reconcile {
-    Idle,
-    Probing,
-}
+pub(super) enum Reconcile { Idle, Probing }
 
 /// A session on screen that the server may not have yet (`NewSessionStartState`). It shows
 /// while its worktree is made (`worktree`), while its folder's MCP toggles settle (`mcp`) and
@@ -56,15 +51,43 @@ pub(super) enum Start {
     Creating { directory: String, draft: Option<String>, created: bool, held: Option<Held>, reconcile: Reconcile, due: f64 },
 }
 
+impl Start {
+    fn due(&self) -> f64 {
+        match *self { Self::Worktree { due, .. } | Self::Mcp { due, .. } | Self::Creating { due, .. } => due }
+    }
+
+    fn into_rollback(self, why: Why) -> Effect {
+        match self {
+            Self::Worktree { draft, held, .. } => Effect::Rollback { directory: String::new(), draft, held: Some(held), worktree: false, why },
+            Self::Mcp { draft, held, directory, created, .. } => Effect::Rollback { directory, draft, held: Some(held), worktree: created, why },
+            Self::Creating { directory, draft, created, held, .. } => Effect::Rollback { directory, draft, held, worktree: created, why },
+        }
+    }
+}
+
+/// Rollback payload retained across pre-ack SSE `session.created` promotion until `CreateAck` or
+/// confirmed server turn/reply activity proves the initial prompt landed.
+#[derive(Clone)]
+struct Rollback {
+    directory: String,
+    draft: Option<String>,
+    created: bool,
+    held: Option<Held>,
+}
+
 /// Post-pending terminal wait for a start whose worker write (`Write::StartAs` /
 /// `Write::StartInNewWorktree`) has not yet delivered its final `Incoming::Created` / `SendFailed`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 enum AwaitingAck {
-    /// Server proof (SSE `session.created`, `PromptAccepted`, snapshot, or outbox) already
-    /// promoted the start; absorb the trailing `Incoming::Created` metadata without settling.
-    Promoted,
+    /// Non-ack server proof (such as SSE `session.created`) promoted `Start::Creating` while
+    /// `POST /api/session/{id}/prompt` is still in flight: retains rollback data until `CreateAck`
+    /// or actual server turn/reply activity arrives, and absorbs trailing `Incoming::Created`.
+    Promoted(Rollback),
+    /// Server turn/reply activity (or `PromptAccepted`) confirmed the prompt landed before the
+    /// trailing `Incoming::Created` arrived: drops rollback data while still absorbing `CreateAck`.
+    Confirmed,
     /// The user cancelled (or a phase timed out / 404'd) while a create write may still have been
-    /// in flight; interrupt any orphaned server run without hijacking the restored draft tab.
+    /// in flight; interrupt or delete any orphaned server session without hijacking the draft tab.
     Cancelled,
 }
 
@@ -84,6 +107,8 @@ pub(super) enum Event {
     McpSettled { directory: String, toggle: Attempt, ok: bool, now: f64 },
     /// Non-ack server proof that the session exists (SSE event, snapshot, or outbox receipt).
     Created,
+    /// Actual server turn/reply activity (or `PromptAccepted`) confirmed the initial prompt landed.
+    TurnStarted,
     /// Worker delivered `Incoming::Created` for a create write.
     CreateAck,
     /// The start failed permanently (server rejection, outbox failure, or `session.deleted`).
@@ -119,8 +144,6 @@ pub(super) enum Effect {
     AbsorbCreated,
     /// Trailing `Incoming::Created` for a cancelled/timed-out start: interrupt orphaned server run.
     CancelCreated,
-    /// Trailing `Incoming::SendFailed` for a cancelled/timed-out start: delete orphaned session.
-    CancelFailed,
     /// Back to the draft tab it replaced, in `directory`, with the words (`held`, when the
     /// outbox still holds them). A worktree this start made becomes the draft's folder.
     Rollback { directory: String, draft: Option<String>, held: Option<Held>, worktree: bool, why: Why },
@@ -143,19 +166,41 @@ impl Starts {
         self.starts.is_empty()
     }
 
-    pub fn is_cancelled(&self, session: &str) -> bool {
-        self.awaiting_ack.iter().any(|(id, state)| id == session && *state == AwaitingAck::Cancelled)
+    /// True while `session` is either still in `starts` or in pre-ack `AwaitingAck::Promoted`
+    /// awaiting prompt confirmation (so `SendFailed`, `session.deleted`, or 404s roll back cleanly
+    /// instead of stranding an empty session or falling through to `session_state::missing`).
+    pub fn has_rollback(&self, session: &str) -> bool {
+        self.starts.contains_key(session) || self.has_promoted_rollback(session)
+    }
+
+    pub(crate) fn has_promoted_rollback(&self, session: &str) -> bool {
+        self.awaiting_ack.iter().any(|(id, k)| id == session && matches!(k, AwaitingAck::Promoted(_)))
+    }
+
+    pub(crate) fn has_any_rollback(&self) -> bool {
+        !self.starts.is_empty() || self.awaiting_ack.iter().any(|(_, k)| matches!(k, AwaitingAck::Promoted(_)))
+    }
+
+    pub(crate) fn has_pending_or_awaiting(&self, session: &str) -> bool {
+        self.starts.contains_key(session) || self.awaiting_ack.iter().any(|(id, _)| id == session)
+    }
+
+    pub(super) fn promoted_rollbacks(&self) -> Vec<(String, Option<String>)> {
+        self.awaiting_ack
+            .iter()
+            .filter_map(|(id, k)| match k {
+                AwaitingAck::Promoted(rb) => Some((id.clone(), rb.held.as_ref().map(|h| h.id.clone()))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Records that `session` launched directly from `Route::Draft(draft)`, scoping shared-element
     /// composer motion strictly to this draft-to-session transition.
     pub(super) fn note_launch(&mut self, session: &str, draft: &str) {
-        self.launches.retain(|(id, _)| id != session);
-        while self.launches.len() >= RING_CAP {
-            self.launches.pop_front();
-        }
+        self.launches.clear();
         self.launches.push_back((session.to_owned(), Box::from(draft)));
-        if self.launches.capacity() > RING_CAP * 2 {
+        if self.launches.capacity() > RING_CAP {
             self.launches.shrink_to(RING_CAP);
         }
     }
@@ -163,6 +208,17 @@ impl Starts {
     pub(super) fn forget_launch(&mut self, session: &str) {
         self.launches.retain(|(id, _)| id != session);
         if self.launches.is_empty() && self.launches.capacity() > RING_CAP {
+            self.launches.shrink_to(RING_CAP);
+        }
+    }
+
+    pub(crate) fn has_launches(&self) -> bool {
+        !self.launches.is_empty()
+    }
+
+    pub(crate) fn clear_launches(&mut self) {
+        self.launches.clear();
+        if self.launches.capacity() > RING_CAP {
             self.launches.shrink_to(RING_CAP);
         }
     }
@@ -193,10 +249,10 @@ impl Starts {
         Some(kind)
     }
 
-    /// Consumes a remembered `AwaitingAck::Cancelled` entry if present (leaving `Promoted` intact
-    /// unless `take_awaiting_ack` consumes it).
+    /// Consumes a remembered `AwaitingAck::Cancelled` entry if present (leaving `Promoted` /
+    /// `Confirmed` intact unless `take_awaiting_ack` consumes them).
     pub(super) fn take_cancelled(&mut self, session: &str) -> bool {
-        let Some(idx) = self.awaiting_ack.iter().position(|(id, k)| id == session && *k == AwaitingAck::Cancelled) else {
+        let Some(idx) = self.awaiting_ack.iter().position(|(id, k)| id == session && matches!(k, AwaitingAck::Cancelled)) else {
             return false;
         };
         self.awaiting_ack.remove(idx);
@@ -224,14 +280,7 @@ impl Starts {
     }
 
     /// When the next phase's time runs out.
-    pub(super) fn due(&self) -> Option<f64> {
-        self.starts
-            .values()
-            .map(|s| match s {
-                Start::Worktree { due, .. } | Start::Mcp { due, .. } | Start::Creating { due, .. } => *due,
-            })
-            .reduce(f64::min)
-    }
+    pub(super) fn due(&self) -> Option<f64> { self.starts.values().map(Start::due).reduce(f64::min) }
 
     pub(super) fn step(&mut self, session: &str, event: Event) -> Vec<Effect> {
         match (self.starts.remove(session), event) {
@@ -276,40 +325,47 @@ impl Starts {
                 }
                 self.create(session, draft, held, directory, created, now)
             }
-            (Some(Start::Creating { .. }), Event::Created) => {
-                self.note_awaiting_ack(session, AwaitingAck::Promoted);
+            (Some(Start::Creating { directory, draft, created, held, .. }), Event::Created) => {
+                self.note_awaiting_ack(session, AwaitingAck::Promoted(Rollback { directory, draft, created, held }));
                 vec![Effect::Promote]
+            }
+            (None, Event::TurnStarted) => {
+                if let Some((_, slot)) = self.awaiting_ack.iter_mut().find(|(id, k)| id == session && matches!(k, AwaitingAck::Promoted(_))) {
+                    *slot = AwaitingAck::Confirmed;
+                }
+                Vec::new()
             }
             (Some(Start::Creating { .. }), Event::CreateAck) => {
                 self.awaiting_ack.retain(|(id, _)| id != session);
                 vec![Effect::Promote]
             }
             (None, Event::CreateAck) => match self.take_awaiting_ack(session) {
-                Some(AwaitingAck::Promoted) => vec![Effect::AbsorbCreated],
+                Some(AwaitingAck::Promoted(_) | AwaitingAck::Confirmed) => vec![Effect::AbsorbCreated],
                 Some(AwaitingAck::Cancelled) => vec![Effect::CancelCreated],
                 None => Vec::new(),
             },
-            (Some(Start::Creating { directory, draft, created, held, .. }), Event::Failed) => {
-                vec![Effect::Rollback { directory, draft, held, worktree: created, why: Why::Quiet }]
-            }
+            (Some(start @ Start::Creating { .. }), Event::Failed) => vec![start.into_rollback(Why::Quiet)],
             (None, Event::Failed) => match self.take_awaiting_ack(session) {
-                Some(AwaitingAck::Cancelled) => vec![Effect::CancelFailed],
-                Some(AwaitingAck::Promoted) | None => Vec::new(),
+                Some(AwaitingAck::Promoted(Rollback { directory, draft, created, held })) => {
+                    vec![Effect::Rollback { directory, draft, held, worktree: created, why: Why::Quiet }]
+                }
+                Some(AwaitingAck::Confirmed | AwaitingAck::Cancelled) | None => Vec::new(),
             },
             (Some(start), Event::Cancel) => {
                 self.note_awaiting_ack(session, AwaitingAck::Cancelled);
-                match start {
-                    Start::Worktree { draft, held, .. } => {
-                        vec![Effect::Rollback { directory: String::new(), draft, held: Some(held), worktree: false, why: Why::Quiet }]
-                    }
-                    Start::Mcp { draft, held, directory, created, .. } => {
-                        vec![Effect::Rollback { directory, draft, held: Some(held), worktree: created, why: Why::Quiet }]
-                    }
-                    Start::Creating { directory, draft, created, held, .. } => {
-                        vec![Effect::Rollback { directory, draft, held, worktree: created, why: Why::Quiet }]
-                    }
-                }
+                vec![start.into_rollback(Why::Quiet)]
             }
+            (None, Event::Cancel) => match self.take_awaiting_ack(session) {
+                Some(AwaitingAck::Promoted(Rollback { directory, draft, created, held })) => {
+                    self.note_awaiting_ack(session, AwaitingAck::Cancelled);
+                    vec![Effect::Rollback { directory, draft, held, worktree: created, why: Why::Quiet }]
+                }
+                Some(other) => {
+                    self.note_awaiting_ack(session, other);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
             (Some(Start::Creating { directory, draft, created, held, reconcile, due }), Event::Probe { force }) => {
                 let should = force || reconcile == Reconcile::Idle;
                 let next = if should { Reconcile::Probing } else { reconcile };
@@ -322,28 +378,19 @@ impl Starts {
                     Vec::new()
                 } else {
                     self.note_awaiting_ack(session, AwaitingAck::Cancelled);
-                    let why = Why::Failed { title: FAILED, message: String::new() };
-                    vec![Effect::Rollback { directory, draft, held, worktree: created, why }]
+                    vec![Effect::Rollback { directory, draft, held, worktree: created, why: Why::Failed { title: FAILED, message: String::new() } }]
                 }
             }
             // A phase's time only ends that phase; a later phase has its own.
-            (Some(Start::Worktree { draft, held, due, .. }), Event::Tick { now }) if now + 1e-9 >= due => {
-                let why = Why::TimedOut { title: opencode_i18n::t!("prompt.toast.worktreeCreateFailed.title") };
-                vec![Effect::Rollback { directory: String::new(), draft, held: Some(held), worktree: false, why }]
+            (Some(start), Event::Tick { now }) if now + 1e-9 >= start.due() => {
+                let title = match &start {
+                    Start::Worktree { .. } => opencode_i18n::t!("prompt.toast.worktreeCreateFailed.title"),
+                    Start::Mcp { .. } => opencode_i18n::t!("session.summary.mcp.prepareFailed"),
+                    Start::Creating { .. } => { self.note_awaiting_ack(session, AwaitingAck::Cancelled); FAILED }
+                };
+                vec![start.into_rollback(Why::TimedOut { title })]
             }
-            (Some(Start::Mcp { draft, held, directory, created, due, .. }), Event::Tick { now }) if now + 1e-9 >= due => {
-                let why = Why::TimedOut { title: opencode_i18n::t!("session.summary.mcp.prepareFailed") };
-                vec![Effect::Rollback { directory, draft, held: Some(held), worktree: created, why }]
-            }
-            (Some(Start::Creating { directory, draft, created, held, due, .. }), Event::Tick { now }) if now + 1e-9 >= due => {
-                self.note_awaiting_ack(session, AwaitingAck::Cancelled);
-                let why = Why::TimedOut { title: FAILED };
-                vec![Effect::Rollback { directory, draft, held, worktree: created, why }]
-            }
-            (Some(start), _) => {
-                self.starts.insert(session.to_owned(), start);
-                Vec::new()
-            }
+            (Some(start), _) => { self.starts.insert(session.to_owned(), start); Vec::new() }
             (None, _) => Vec::new(),
         }
     }

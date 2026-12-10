@@ -252,9 +252,12 @@ impl session_view::dock::DockHost for App {
 
 /// Zero-allocation lookup of the active draft-to-session launch token for `draft_region` and
 /// `composer_dock_hash`, returning `Some(draft_id)` only on `Route::Draft(draft_id)` or a
-/// `Route::Session` promoted directly from `Route::Draft(draft_id)` on this window.
+/// `Route::Session` promoted directly from `Route::Draft(draft_id)` on this window (and
+/// skipping `Direction::Rtl` where `matched_crop` anchors cropped children to physical `x = 0`).
 pub(super) fn composer_launch_token(s: &App) -> Option<&str> {
-    if !session_view::TimelineHost::smooth_timeline(s) {
+    if !session_view::TimelineHost::smooth_timeline(s)
+        || opencode_i18n::direction() == opencode_i18n::Direction::Rtl
+    {
         return None;
     }
     match rune::Tracked::untracked(&s.route) {
@@ -516,6 +519,12 @@ impl ComposerHost for App {
             return session_view::pickers::view::triggers(self, p);
         }
         toolbar::items(self, p, scope, queues)
+    }
+    fn composer_toolbar_trailing(&self, p: &Pal, scope: &str) -> Vec<El> {
+        if scope.is_empty() && self.composer_docked_actions() {
+            return Vec::new();
+        }
+        toolbar::trailing(self, p, scope)
     }
     fn composer_below_toolbar(&self, p: &Pal) -> Option<El> {
         crate::dictation::status(self, p)
