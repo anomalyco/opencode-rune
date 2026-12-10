@@ -21,11 +21,26 @@ pub(crate) struct FallbackSeq {
     field: u64,
 }
 
+impl FallbackSeq {
+    const fn is_active(self) -> bool {
+        self.popup != 0 || self.field != 0
+    }
+}
+
 pub(crate) static FALLBACK_SEQ: opencode_kernel::Slot<FallbackSeq> = opencode_kernel::Slot::new();
+
+/// Dismisses the drawn popup menu only when it is serving an active Rune fallback
+/// (`App::on_popup_menu` or `App::on_field_menu`), leaving ordinary app, toolbar, and sidebar
+/// menus unaffected on window blur.
+pub(crate) fn dismiss_rune_fallback(s: &mut App, tx: &mut rune::Tx) {
+    if s.kernel.slots.untracked(&FALLBACK_SEQ).is_active() {
+        dismiss(s, tx);
+    }
+}
 
 fn menu_from_rune_popup(popup: &PopupMenu, min_width: f32) -> Menu {
     let enriched = with_default_edit_shortcuts(popup);
-    let mut menu = Menu::from_popup_menu(rune::labels::label(rune::Label::ContextMenu), &enriched);
+    let mut menu = Menu::from_popup_menu(opencode_i18n::t!("ui.message.moreActions"), &enriched);
     if min_width > 0.0 {
         menu = menu.min_width(min_width);
     }

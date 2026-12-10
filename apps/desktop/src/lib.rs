@@ -359,7 +359,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             .on_popup_menu(popup::on_rune_popup_menu)
             .on_focus(|s, focused, tx| {
                 if !focused {
-                    popup::dismiss(s, tx);
+                    popup::dismiss_rune_fallback(s, tx);
                 }
             })
             .on_open_url(deep_links::open)
@@ -640,7 +640,7 @@ pub fn run_native() {
         })
         .on_focus(|s, focused, tx| {
             if !focused {
-                popup::dismiss(s, tx);
+                popup::dismiss_rune_fallback(s, tx);
             }
             crate::view::tab_preview::on_window_focus(s, focused, tx);
         })
