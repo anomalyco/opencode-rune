@@ -17,7 +17,7 @@ use opencode_servers::health::{Health, ProbeResult};
 use rune::Tracked;
 use serde_json::{Map, Value, json};
 
-use super::archive::{arch, platform};
+use super::archive::{arch, platform, read_small_file_nofollow};
 use super::perf_export::pacing_str;
 use super::perf_v1::build_perf_pair;
 use super::redact::Redactor;
@@ -49,7 +49,7 @@ pub(super) fn capture(app: &App, iso: &str) -> DiagnosticBundle {
         perf_v1,
         system: build_system_json(app),
         settings: build_settings_json(&app.settings),
-        plugins: build_plugins_json(app),
+        plugins: build_plugins_json(app, iso),
         servers: build_servers_json(app),
         browser: build_browser_json(app),
         previous_exit: last_exit::peek_previous(),
@@ -60,14 +60,18 @@ pub(super) fn capture(app: &App, iso: &str) -> DiagnosticBundle {
 /// [`Redactor::redact_json`]. Returns `(zip_entry_name, pretty_json_bytes)` pairs.
 pub(super) fn finalize(
     mut bundle: DiagnosticBundle,
+    iso: &str,
     data_dir: Option<&Path>,
     logs_dir: Option<&Path>,
     redactor: &Redactor,
 ) -> Vec<(&'static str, Vec<u8>)> {
     if let Some(obj) = bundle.browser.as_object_mut() {
-        obj.insert("installedVersion".into(), json!(installed_browser_version()));
+        obj.insert(
+            "installedVersion".into(),
+            json!(installed_browser_version().as_deref().and_then(sanitize_version_str)),
+        );
     }
-    let crash = build_crash_json(bundle.previous_exit, data_dir, logs_dir);
+    let crash = build_crash_json(bundle.previous_exit, iso, data_dir, logs_dir);
 
     let mut docs: [(&'static str, Value); 8] = [
         ("perf.json", bundle.perf),
@@ -114,6 +118,9 @@ fn build_system_json(app: &App) -> Value {
     let notes = rune::marks::notes();
     let find_note = |key: &str| notes.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     let logical_cpus = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
+    let cli_version =
+        crate::servers::sidecar::cached_cli_version().as_deref().and_then(sanitize_version_str);
+    let theme = sanitize_safe_id(&app.settings.theme, 64).unwrap_or_else(|| "<custom>".to_owned());
 
     json!({
         "schema": "opencode.export.system.v1",
@@ -123,7 +130,7 @@ fn build_system_json(app: &App) -> Value {
             "channel": crate::updater::build_channel(),
             "commit": crate::updater::build_commit(),
             "packaged": !cfg!(debug_assertions),
-            "cliVersion": crate::servers::sidecar::cached_cli_version(),
+            "cliVersion": cli_version,
         },
         "os": {
             "platform": platform(),
@@ -151,33 +158,58 @@ fn build_system_json(app: &App) -> Value {
             "dark": plugins.dark.get(),
             "scheme": app.settings.scheme.name(),
             "reduceMotion": app.settings.reduce_motion.name(),
-            "theme": app.settings.theme,
+            "theme": theme,
         },
-        "env": allowlisted_env(),
+        "runtimeFlags": allowlisted_env(),
     })
 }
 
+/// Strictly typed boolean/enum allowlist of safe runtime environment flags (never arbitrary env text).
 fn allowlisted_env() -> Value {
-    const SAFE_VALUE_KEYS: &[&str] = &[
-        "RUNE_CPU_FIRST",
-        "RUNE_GPU_BACKEND",
+    let mut flags = Map::new();
+    if let Some(v) = env_enum("RUNE_CPU_FIRST", &["0", "1", "true", "false", "on", "off", "only"]) {
+        flags.insert("runeCpuFirst".into(), json!(v));
+    }
+    if let Some(v) =
+        env_enum("RUNE_GPU_BACKEND", &["metal", "wgpu", "vulkan", "dx12", "gl", "auto", "default"])
+    {
+        flags.insert("runeGpuBackend".into(), json!(v));
+    }
+    if let Some(v) = env_enum(
         "WGPU_BACKEND",
+        &["vulkan", "vk", "metal", "dx12", "gl", "gles", "opengl", "browser-webgpu", "primary", "all"],
+    ) {
+        flags.insert("wgpuBackend".into(), json!(v));
+    }
+    if let Some(v) = env_enum(
         "WGPU_POWER_PREF",
-        "OPENCODE_CLIENT",
-        "OPENCODE_NO_LOCAL_SERVER",
-        "OPENCODE_MOTION_LOG",
-        "OPENCODE_BROWSER_DISABLE_DMABUF",
-        "OPENCODE_BROWSER_TUNNEL_TRANSPORT",
-        "XDG_SESSION_TYPE",
-    ];
-    let mut values = Map::new();
-    for &key in SAFE_VALUE_KEYS {
-        if let Some(val) = safe_env_value(key) {
-            values.insert(key.to_owned(), Value::String(val));
-        }
+        &["low", "low_power", "low-power", "high", "high_performance", "high-performance", "none"],
+    ) {
+        flags.insert("wgpuPowerPref".into(), json!(v));
+    }
+    if let Some(v) = env_enum("OPENCODE_CLIENT", &["desktop", "web", "cli", "tui", "app"]) {
+        flags.insert("opencodeClient".into(), json!(v));
+    }
+    if let Some(v) = env_bool("OPENCODE_NO_LOCAL_SERVER") {
+        flags.insert("noLocalServer".into(), json!(v));
+    }
+    if let Some(v) = env_bool("OPENCODE_MOTION_LOG") {
+        flags.insert("motionLog".into(), json!(v));
+    }
+    if let Some(v) = env_bool("OPENCODE_BROWSER_DISABLE_DMABUF") {
+        flags.insert("disableDmabuf".into(), json!(v));
+    }
+    if let Some(v) =
+        env_enum("OPENCODE_BROWSER_TUNNEL_TRANSPORT", &["ws", "legacy", "auto", "tunnel.ws.v1"])
+    {
+        flags.insert("tunnelTransport".into(), json!(v));
+    }
+    if let Some(v) = env_enum("XDG_SESSION_TYPE", &["wayland", "x11", "tty", "mir", "unspecified"])
+    {
+        flags.insert("displayServer".into(), json!(v));
     }
     json!({
-        "flags": values,
+        "flags": flags,
         "waylandDisplaySet": env_present("WAYLAND_DISPLAY"),
         "displaySet": env_present("DISPLAY"),
         "httpProxySet": env_present("HTTP_PROXY") || env_present("http_proxy"),
@@ -190,79 +222,152 @@ fn env_present(key: &str) -> bool {
     std::env::var_os(key).is_some_and(|v| !v.is_empty())
 }
 
-fn safe_env_value(key: &str) -> Option<String> {
+fn env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var_os(key)?.into_string().ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_enum(key: &str, allowed: &[&'static str]) -> Option<&'static str> {
     let raw = std::env::var_os(key)?.into_string().ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let clean: String = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(64)
-        .collect();
-    (!clean.is_empty()).then_some(clean)
+    Some(
+        allowed
+            .iter()
+            .copied()
+            .find(|cand| cand.eq_ignore_ascii_case(trimmed))
+            .unwrap_or("<other>"),
+    )
 }
 
-/// Builds a strictly sanitized copy of [`Settings`] for `settings.json`:
-/// strips project IDs, remote server scopes, custom font strings, and free-form keybind maps.
+/// Builds `settings.json` strictly from an explicit typed allowlist of safe non-PII appearance,
+/// editor, layout, and perf fields (never starting from raw `Settings::to_json()`).
 fn build_settings_json(st: &Settings) -> Value {
-    let mut v = st.to_json();
-    if let Some(m) = v.as_object_mut() {
-        m.insert("tabGroups".into(), json!(st.tab_groups()));
-        m.insert("questionComposer".into(), json!(st.question_composer()));
-        m.insert("sidebarSections".into(), json!(st.sidebar_sections()));
-        m.insert("smoothTimelineV2".into(), json!(st.smooth_timeline()));
-        m.insert("readability".into(), json!(st.readability()));
-        m.insert("styledMenus".into(), json!(st.styled_menus()));
-        m.insert("snoozeTabs".into(), json!(st.snooze_tabs()));
-        m.insert("newCodeModeTimeline".into(), json!(st.new_code_mode_timeline()));
-        m.insert("transcriptMedia".into(), json!(st.transcript_media()));
-        m.insert("modelPresets".into(), json!(st.model_presets()));
-        m.insert("modelPresetsList".into(), json!(st.model_presets_list()));
-        m.insert("modelRoles".into(), json!(st.model_roles()));
-        m.insert("timelineTiles".into(), json!(st.timeline_tiles()));
+    let ui_font = if st.ui_font_name.is_empty() {
+        UI_FONTS[st.ui_font.min(UI_FONTS.len() - 1)].name
+    } else {
+        UI_FONTS
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&st.ui_font_name))
+            .map_or("<custom>", |f| f.name)
+    };
+    let code_font = if st.code_font_name.is_empty() {
+        CODE_FONTS[st.code_font.min(CODE_FONTS.len() - 1)].name
+    } else {
+        CODE_FONTS
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&st.code_font_name))
+            .map_or("<custom>", |f| f.name)
+    };
+    let terminal_font = TERMINAL_FONTS
+        .get(st.terminal_font)
+        .copied()
+        .unwrap_or(TERMINAL_FONTS[0]);
+    let terminal_font_custom = !st.terminal_font_name.is_empty()
+        && !TERMINAL_FONTS
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&st.terminal_font_name));
+    let theme = sanitize_safe_id(&st.theme, 64).unwrap_or_else(|| "<custom>".to_owned());
+    let language = st
+        .language
+        .as_deref()
+        .filter(|l| opencode_i18n::locales().iter().any(|loc| loc.id() == *l));
 
-        if let Some(perms) = m.get_mut("permissions").and_then(Value::as_object_mut) {
-            let count = st.project_auto_accept.len();
-            perms.insert("projects".into(), json!({ "count": count }));
-        }
-        if let Some(ws) = m.get_mut("workspaces").and_then(Value::as_object_mut) {
-            let count = st.last_used.len();
-            ws.insert("lastUsed".into(), json!({ "count": count }));
-        }
-        m.insert("keybinds".into(), json!({ "count": st.keybinds.len() }));
-
-        if !st.ui_font_name.is_empty()
-            && !UI_FONTS.iter().any(|f| f.name.eq_ignore_ascii_case(&st.ui_font_name))
-        {
-            m.insert("uiFont".into(), Value::String("<custom>".into()));
-        }
-        if !st.code_font_name.is_empty()
-            && !CODE_FONTS.iter().any(|f| f.name.eq_ignore_ascii_case(&st.code_font_name))
-        {
-            m.insert("codeFont".into(), Value::String("<custom>".into()));
-        }
-        if !st.terminal_font_name.is_empty()
-            && !TERMINAL_FONTS
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(&st.terminal_font_name))
-        {
-            m.insert("terminalFontName".into(), Value::String("<custom>".into()));
-        }
-        if let Some(term) = m.get_mut("terminal").and_then(Value::as_object_mut)
-            && st.terminal_leader_key().is_none()
-        {
-            term.insert("leaderKey".into(), Value::Null);
-        }
-    }
     json!({
         "schema": "opencode.export.settings.v1",
-        "settings": v,
+        "settings": {
+            "appearance": st.scheme.name(),
+            "theme": theme,
+            "reduceMotion": st.reduce_motion.name(),
+            "textRenderer": st.text_renderer.name(),
+            "uiFont": ui_font,
+            "codeFont": code_font,
+            "terminalFont": terminal_font,
+            "terminalFontCustom": terminal_font_custom,
+            "pinchZoom": st.pinch_zoom,
+            "readability": st.readability(),
+            "smoothTimelineV2": st.smooth_timeline(),
+            "styledMenus": st.styled_menus(),
+            "timelineTiles": st.timeline_tiles(),
+            "tabLayout": st.tab_layout.name(),
+            "effectiveTabLayout": st.effective_tab_layout().name(),
+            "navigation": st.navigation.name(),
+            "tabGrouping": st.tab_grouping.name(),
+            "sharedSidePanel": st.shared_side_panel,
+            "sidebarOrganize": st.sidebar_organize.name(),
+            "mobileDiffWrap": st.mobile_diff_wrap,
+            "mobileTitlebarPosition": st.mobile_titlebar.name(),
+            "tabGroups": st.tab_groups(),
+            "sidebarSections": st.sidebar_sections(),
+            "snoozeTabs": st.snooze_tabs(),
+            "newNavigation": {
+                "enabled": st.new_navigation.enabled,
+                "mode": st.new_navigation.mode.name(),
+                "tabPosition": st.new_navigation.tab_position.name(),
+                "groupBy": st.new_navigation.group_by.name(),
+                "rowDetails": st.new_navigation.row_details.name(),
+                "show": st.new_navigation.show.name(),
+                "showDays": st.new_navigation.show_days,
+                "subagents": st.new_navigation.subagents,
+                "archived": st.new_navigation.archived,
+                "runningAtBottom": st.new_navigation.running_at_bottom,
+                "autoArchive": st.new_navigation.auto_archive.name(),
+            },
+            "showAgentPicker": st.show_agent,
+            "foldUserMessages": st.fold_user,
+            "followUpBehavior": st.follow_up.name(),
+            "questionSubmitKey": st.question_submit.name(),
+            "questionComposer": st.question_composer(),
+            "newCodeModeTimeline": st.new_code_mode_timeline(),
+            "transcriptMedia": st.transcript_media(),
+            "modelPresets": st.model_presets(),
+            "modelPresetsList": st.model_presets_list(),
+            "modelRoles": st.model_roles(),
+            "timelineDetail": st.timeline_detail.to_json(),
+            "timelineWidth": st.timeline_width.name(),
+            "backgroundActivity": st.background_activity.name(),
+            "showTurnDiffs": st.turn_diffs,
+            "wrapCodeBlocks": st.wrap_code_blocks,
+            "scrollToBottomOnSubmit": st.scroll_to_bottom_on_submit,
+            "fileLinks": st.file_links.name(),
+            "spellcheck": st.spellcheck,
+            "spellcheckLanguageCount": st.spellcheck_languages.len(),
+            "language": language,
+            "terminal": {
+                "placement": st.terminal_placement.name(),
+                "optionAsMeta": st.terminal_option_meta,
+                "marksCount": st.terminal_marks.len(),
+                "leaderKeySet": st.terminal_leader_key().is_some(),
+            },
+            "workspaces": {
+                "startIn": st.start_in.name(),
+                "worktree": st.worktree.name(),
+                "lastUsedCount": st.last_used.len(),
+            },
+            "developer": {
+                "rewind": st.record_glitches,
+            },
+            "keepServiceRunning": st.keep_service_running,
+            "disableLocalServer": st.disable_local_server,
+            "keepScreenActive": st.keep_screen_active,
+            "notifications": st.notify.to_json(),
+            "soundsInterfaceEnabled": st.sounds.interface,
+            "permissions": {
+                "autoApprove": st.auto_accept,
+                "projectOverridesCount": st.project_auto_accept.len(),
+            },
+            "customKeybindsCount": st.keybinds.len(),
+        },
     })
 }
 
-fn build_plugins_json(app: &App) -> Value {
+fn build_plugins_json(app: &App, iso: &str) -> Value {
     let plugins = Tracked::untracked(&app.plugins);
     let installed: Vec<Value> = plugins
         .list
@@ -274,36 +379,50 @@ fn build_plugins_json(app: &App) -> Value {
                 Tier::Bundled => "bundled",
                 Tier::User => "installed",
             };
-            let (status, enabled, error) = match &p.life {
-                Life::Discovered => ("discovered", true, None),
-                Life::Refused(why) => ("refused", false, Some(why.as_str())),
-                Life::AwaitingTrust => ("awaiting_trust", false, None),
-                Life::Disabled => ("disabled", false, None),
-                Life::Dormant => ("dormant", true, None),
-                Life::Loading => ("loading", true, None),
-                Life::Running(_) => ("running", true, None),
-                Life::Reloading(_) => ("reloading", true, None),
-                Life::Errored { error, .. } => ("errored", true, Some(error.as_str())),
+            let (status, enabled, has_error) = match &p.life {
+                Life::Discovered => ("discovered", true, false),
+                Life::Refused(_) => ("refused", false, true),
+                Life::AwaitingTrust => ("awaiting_trust", false, false),
+                Life::Disabled => ("disabled", false, false),
+                Life::Dormant => ("dormant", true, false),
+                Life::Loading => ("loading", true, false),
+                Life::Running(_) => ("running", true, false),
+                Life::Reloading(_) => ("reloading", true, false),
+                Life::Errored { .. } => ("errored", true, true),
             };
             json!({
-                "id": p.manifest.id,
-                "version": p.manifest.version,
+                "id": sanitize_safe_id(&p.manifest.id, 64),
+                "version": sanitize_safe_id(&p.manifest.version, 40),
                 "tier": tier,
                 "enabled": enabled,
                 "status": status,
                 "failedSlotsCount": p.half.failed.borrow().len(),
                 "memoryBytes": p.memory_bytes(),
-                "redactedError": error,
+                "hasError": has_error,
             })
         })
         .collect();
 
     let all_lines = crate::plugin_host::console::lines(app);
+    let mut total_error_count = 0i64;
+    let mut total_warn_count = 0i64;
     let filtered: Vec<_> = all_lines
         .into_iter()
-        .filter(|l| matches!(l.level, ConsoleLevel::Error | ConsoleLevel::Warn))
+        .filter(|l| match l.level {
+            ConsoleLevel::Error => {
+                total_error_count = total_error_count.saturating_add(l.count.max(1));
+                true
+            }
+            ConsoleLevel::Warn => {
+                total_warn_count = total_warn_count.saturating_add(l.count.max(1));
+                true
+            }
+            ConsoleLevel::Info => false,
+        })
         .collect();
     let tail_start = filtered.len().saturating_sub(MAX_PLUGIN_CONSOLE_ERRORS);
+    // Omit free-form console message bodies completely; keep only plugin ID, level, count, and
+    // sanitized basename/line coordinates.
     let console_errors: Vec<Value> = filtered[tail_start..]
         .iter()
         .map(|l| {
@@ -312,30 +431,26 @@ fn build_plugins_json(app: &App) -> Value {
                 ConsoleLevel::Warn => "warn",
                 ConsoleLevel::Info => "info",
             };
-            // Keep basename only (`init.js`); omit `href` completely so no local file paths leak.
-            let file = l.file.as_deref().map(basename_only);
             json!({
-                "plugin": l.plugin,
+                "plugin": sanitize_safe_id(&l.plugin, 64),
                 "level": level,
                 "count": l.count,
-                "file": file,
+                "file": l.file.as_deref().and_then(sanitize_basename),
                 "line": l.line,
-                "message": l.message,
             })
         })
         .collect();
 
     json!({
         "schema": "opencode.export.plugins.v1",
+        "capturedAt": iso,
         "count": installed.len(),
         "installed": installed,
+        "totalErrorCount": total_error_count,
+        "totalWarnCount": total_warn_count,
         "consoleErrorsCount": console_errors.len(),
         "consoleErrors": console_errors,
     })
-}
-
-fn basename_only(raw: &str) -> &str {
-    raw.rsplit(['/', '\\']).next().unwrap_or(raw)
 }
 
 fn build_servers_json(app: &App) -> Value {
@@ -361,11 +476,11 @@ fn build_servers_json(app: &App) -> Value {
                 ServerConn::Http { .. } => ("http", None, false),
                 ServerConn::Plugin { plugin, managed, .. } => {
                     plugin_server_count += 1;
-                    ("plugin", Some(plugin.as_str()), *managed)
+                    ("plugin", sanitize_safe_id(plugin, 64), *managed)
                 }
             };
             let signed_out = listed.iter().any(|l| l.key == key && l.signed_out);
-            let (status, server_version) = match crate::servers::health::get(&key) {
+            let (status, raw_version) = match crate::servers::health::get(&key) {
                 Some(Health::Probe(ProbeResult::Healthy { version, .. })) => ("healthy", version),
                 Some(Health::Probe(ProbeResult::Unauthorized)) => ("unauthorized", None),
                 Some(Health::Probe(ProbeResult::Unreachable)) => ("unreachable", None),
@@ -376,6 +491,8 @@ fn build_servers_json(app: &App) -> Value {
                 Some(Health::Stopped) => ("stopped", None),
                 None => ("unknown", None),
             };
+            // Sanitize untrusted server-supplied version strings to strict bounded semver/hash.
+            let server_version = raw_version.as_deref().and_then(sanitize_version_str);
             json!({
                 "index": index,
                 "kind": if is_local { "local" } else { "remote" },
@@ -402,7 +519,8 @@ fn build_servers_json(app: &App) -> Value {
 }
 
 fn build_browser_json(app: &App) -> Value {
-    let host = &app.workspace_panes.browser.host;
+    let browser = Tracked::untracked(&app.workspace_panes.browser);
+    let host = &browser.host;
     let (mut active, mut hidden, mut frozen, mut hibernated, mut waking) = (0usize, 0, 0, 0, 0);
     for tab in host.tabs() {
         match tab.residency() {
@@ -413,6 +531,7 @@ fn build_browser_json(app: &App) -> Value {
             TabResidency::Waking => waking += 1,
         }
     }
+    let pane_count = browser.panel_surfaces.try_borrow().map_or(0, |ps| ps.len());
 
     json!({
         "schema": "opencode.export.browser.v1",
@@ -429,6 +548,8 @@ fn build_browser_json(app: &App) -> Value {
         },
         "liveSidecar": host.has_live_sidecar(),
         "socketOverride": host.has_socket_override(),
+        "paneCount": pane_count,
+        "tabGroupCount": browser.session_tabs.len(),
         "tabs": {
             "total": host.tabs().len(),
             "active": active,
@@ -438,7 +559,8 @@ fn build_browser_json(app: &App) -> Value {
             "waking": waking,
         },
         "gpuFlags": {
-            "disableDmabufEnv": safe_env_value("OPENCODE_BROWSER_DISABLE_DMABUF"),
+            "disableDmabuf": env_bool("OPENCODE_BROWSER_DISABLE_DMABUF").unwrap_or(false),
+            "gpuReady": rune::gpu_ready_instant().is_some(),
         },
     })
 }
@@ -491,7 +613,7 @@ fn fault_json(fault: &Fault) -> Value {
         Fault::Incompatible { expected, served } => json!({
             "kind": "incompatible",
             "expectedRevision": expected,
-            "servedVersion": served.to_string(),
+            "servedVersion": sanitize_version_str(&served.to_string()),
         }),
         Fault::Unreachable { why, .. } => json!({
             "kind": "unreachable",
@@ -524,17 +646,18 @@ fn fault_json(fault: &Fault) -> Value {
         }
         Fault::DiskFull => json!({ "kind": "disk_full" }),
         Fault::NoMemory => json!({ "kind": "no_memory" }),
-        Fault::Write(msg) => json!({ "kind": "write", "detail": msg }),
+        // Omit raw OS/process free-text messages and stderr completely.
+        Fault::Write(_) => json!({ "kind": "write" }),
         Fault::Dirs(what) => json!({ "kind": "dirs", "what": what }),
         Fault::Busy => json!({ "kind": "busy" }),
-        Fault::Launch(msg) => json!({ "kind": "launch", "detail": msg }),
-        Fault::Prevented(msg) => json!({ "kind": "prevented", "detail": msg }),
+        Fault::Launch(_) => json!({ "kind": "launch" }),
+        Fault::Prevented(_) => json!({ "kind": "prevented" }),
         Fault::Damaged(code) => json!({ "kind": "damaged", "code": code }),
         Fault::Exited(code) => json!({ "kind": "exited", "code": code }),
         Fault::Stopped { ended, stderr } => json!({
             "kind": "stopped",
             "ended": ended.map(|e| e.to_string()),
-            "stderr": stderr,
+            "hasStderr": stderr.as_ref().is_some_and(|s| !s.is_empty()),
         }),
         Fault::OutOfMemory => json!({ "kind": "out_of_memory" }),
         Fault::Hung => json!({ "kind": "hung" }),
@@ -543,12 +666,13 @@ fn fault_json(fault: &Fault) -> Value {
 
 fn build_crash_json(
     previous_in_memory: Option<Previous>,
+    iso: &str,
     data_dir: Option<&Path>,
     logs_dir: Option<&Path>,
 ) -> Value {
     let from_disk = || -> Option<Previous> {
         let path = data_dir?.join("last-exit.bin");
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = read_small_file_nofollow(&path, RECORD_BYTES as u64)?;
         let arr: [u8; RECORD_BYTES] = bytes.as_slice().try_into().ok()?;
         last_exit::decode_record(&arr, false).map(|(p, _)| p)
     };
@@ -557,10 +681,11 @@ fn build_crash_json(
         None => ("disk_fallback", from_disk()),
     };
     let last_fault_present = logs_dir.is_some_and(|d| d.join("last-fault.txt").is_file());
+    // Explicitly omit raw PIDs (`pid`) and `session_hash` from exported crash metadata.
     let record = match previous {
         None => json!({ "status": "none" }),
         Some(Previous::Clean) => json!({ "status": "clean" }),
-        Some(Previous::Interrupted { seq, .. }) => json!({
+        Some(Previous::Interrupted { pid: _, seq }) => json!({
             "status": "interrupted",
             "seq": seq,
         }),
@@ -568,12 +693,13 @@ fn build_crash_json(
             reason,
             flags,
             code,
+            pid: _,
             requested_bytes,
             avail_commit_bytes,
             seq,
+            session_hash: _,
             consecutive,
             opened_home,
-            ..
         }) => {
             let reason_str = match reason {
                 Reason::OutOfMemory => "out_of_memory",
@@ -601,8 +727,55 @@ fn build_crash_json(
     };
     json!({
         "schema": "opencode.export.crash.v1",
+        "capturedAt": iso,
+        "version": crate::updater::build_version(),
+        "channel": crate::updater::build_channel(),
+        "commit": crate::updater::build_commit(),
         "source": source,
         "lastFaultLogPresent": last_fault_present,
         "previousExit": record,
     })
+}
+
+/// Validates a bounded semver string (e.g. `1.2.3-beta.1+abc1234`) or 7..=40-char hex commit hash.
+fn sanitize_version_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.len() > 32 || trimmed.contains("..") {
+        return None;
+    }
+    let body = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    let starts_digit = body.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let has_dot = body.contains('.');
+    let valid_chars = body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+    (starts_digit && has_dot && valid_chars).then(|| trimmed.to_owned())
+}
+
+fn sanitize_safe_id(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.contains("..") {
+        return None;
+    }
+    let ok = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    ok.then(|| trimmed.to_owned())
+}
+
+fn sanitize_basename(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    if base.is_empty() || base.len() > 64 || base == "." || base == ".." || base.contains("..") {
+        return None;
+    }
+    let ok = base
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    ok.then(|| base.to_owned())
 }

@@ -20,10 +20,12 @@ pub(super) fn scrub_pem_blocks(input: &str) -> String {
     while let Some(start) = rest.find(BEGIN) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
-        let header_end = after.find('\n').unwrap_or(after.len()).min(128);
+        let header_end =
+            after.floor_char_boundary(after.find('\n').unwrap_or(after.len()).min(128));
         if after[..header_end].contains(PRIV) {
             out.push_str("<REDACTED_PRIVATE_KEY>");
-            let search_end = after.len().min(16 * 1024);
+            let search_end =
+                after.floor_char_boundary(after.len().min(16 * 1024)).max(header_end);
             if let Some(end_pos) = after[header_end..search_end].find(END_PREFIX) {
                 let tail_start = header_end + end_pos;
                 let line_end = after[tail_start..]
@@ -34,7 +36,8 @@ pub(super) fn scrub_pem_blocks(input: &str) -> String {
                             .map(|q| tail_start + p + 10 + q)
                     })
                     .unwrap_or(search_end);
-                rest = &after[line_end.min(after.len())..];
+                let resume = after.floor_char_boundary(line_end.min(after.len()));
+                rest = &after[resume..];
             } else {
                 rest = "";
             }
@@ -59,17 +62,30 @@ pub(super) fn scrub_headers_and_kv(input: &str) -> String {
         ("api-key", false, "<REDACTED>"),
         ("apikey", false, "<REDACTED>"),
         ("access_token", false, "<REDACTED>"),
+        ("access-token", false, "<REDACTED>"),
         ("refresh_token", false, "<REDACTED>"),
+        ("refresh-token", false, "<REDACTED>"),
         ("id_token", false, "<REDACTED>"),
         ("auth_token", false, "<REDACTED>"),
         ("bearer_token", false, "<REDACTED>"),
         ("session_token", false, "<REDACTED>"),
+        ("session_id", false, "<REDACTED>"),
+        ("session-id", false, "<REDACTED>"),
         ("client_secret", false, "<REDACTED>"),
+        ("client-secret", false, "<REDACTED>"),
         ("private_key", false, "<REDACTED>"),
+        ("private-key", false, "<REDACTED>"),
+        ("access_key", false, "<REDACTED>"),
+        ("access-key", false, "<REDACTED>"),
         ("secret_key", false, "<REDACTED>"),
+        ("secret-key", false, "<REDACTED>"),
         ("signing_key", false, "<REDACTED>"),
+        ("credential", false, "<REDACTED>"),
+        ("credentials", false, "<REDACTED>"),
+        ("passphrase", false, "<REDACTED>"),
         ("password", false, "<REDACTED>"),
         ("passwd", false, "<REDACTED>"),
+        ("jwt", false, "<REDACTED>"),
         ("secret", true, "<REDACTED>"),
         ("token", true, "<REDACTED>"),
         ("hostname", false, "<redacted-host>"),
@@ -195,7 +211,7 @@ fn scan_kv_value(bytes: &[u8], after_key: usize, to_eol: bool) -> Option<(usize,
         let mut end = start;
         while end < bytes.len() {
             if bytes[end] == b'\\' && end + 1 < bytes.len() {
-                end += 2;
+                end += 1 + next_char_len(bytes, end + 1);
                 continue;
             }
             if bytes[end] == quote || matches!(bytes[end], b'\r' | b'\n') {
@@ -457,7 +473,21 @@ fn match_private_ipv6(bytes: &[u8], start: usize) -> Option<usize> {
         }
         p += 1;
     }
-    (colons >= 2).then_some(p)
+    if colons < 2 {
+        return None;
+    }
+    if bytes.get(p) == Some(&b'%') && p + 1 < bytes.len() {
+        let mut z = p + 1;
+        while z < bytes.len()
+            && (bytes[z].is_ascii_alphanumeric() || matches!(bytes[z], b'-' | b'_' | b'.'))
+        {
+            z += 1;
+        }
+        if z > p + 1 {
+            p = z;
+        }
+    }
+    Some(p)
 }
 
 fn match_private_domain(bytes: &[u8], start: usize) -> Option<usize> {

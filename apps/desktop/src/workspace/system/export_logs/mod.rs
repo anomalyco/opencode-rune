@@ -13,6 +13,8 @@ mod diagnostics;
 #[cfg(not(target_arch = "wasm32"))]
 mod perf_export;
 #[cfg(not(target_arch = "wasm32"))]
+mod trace_sanitize;
+#[cfg(not(target_arch = "wasm32"))]
 mod perf_v1;
 #[cfg(not(target_arch = "wasm32"))]
 mod redact;

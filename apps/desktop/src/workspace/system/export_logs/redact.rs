@@ -27,6 +27,7 @@ impl Redactor {
             let back_escaped = back.replace('\\', "\\\\");
             push_unique(&mut variants, back_escaped);
             push_unique(&mut variants, back);
+            push_unique(&mut variants, fwd.replace(' ', "%20"));
             push_unique(&mut variants, fwd.clone());
             push_unique(&mut variants, percent_encode_path(&fwd));
             push_unique(&mut variants, percent_encode_path(&trimmed.replace('/', "\\")));
@@ -54,7 +55,8 @@ impl Redactor {
         redact_secrets::scrub_network_and_emails(&s)
     }
 
-    /// Recursively scrubs every string value (and path/URL-like object key) in a JSON tree.
+    /// Recursively scrubs every string value, path/URL-like object key, and sensitive-key value
+    /// at any depth in a JSON tree.
     pub(super) fn redact_json(&self, value: &mut Value) {
         match value {
             Value::String(s) => {
@@ -72,7 +74,11 @@ impl Redactor {
                 let mut rebuilt = Map::with_capacity(map.len());
                 for (k, mut v) in std::mem::take(map) {
                     let clean_key = if key_may_contain_pii(&k) { self.redact_str(&k) } else { k };
-                    self.redact_json(&mut v);
+                    if let Some(placeholder) = sensitive_key_placeholder(&clean_key, &v) {
+                        v = Value::String(placeholder.to_owned());
+                    } else {
+                        self.redact_json(&mut v);
+                    }
                     rebuilt.insert(clean_key, v);
                 }
                 *map = rebuilt;
@@ -125,31 +131,7 @@ impl Redactor {
                 continue;
             }
             if let Ok(mut val) = serde_json::from_str::<Value>(line) {
-                if let Some(obj) = val.as_object_mut() {
-                    if page_log {
-                        if obj.contains_key("origin") {
-                            obj.insert("origin".into(), Value::String("<origin>".into()));
-                        }
-                        for key in ["url", "target", "href"] {
-                            if obj.contains_key(key) {
-                                obj.insert(key.into(), Value::String("<redacted-url>".into()));
-                            }
-                        }
-                        obj.remove("title");
-                        obj.remove("headers");
-                    } else {
-                        for key in ["server", "host", "origin", "target", "url"] {
-                            if let Some(Value::String(v)) = obj.get(key) {
-                                let replacement = if is_loopback_value(v) {
-                                    self.redact_str(v)
-                                } else {
-                                    "<redacted-host>".to_owned()
-                                };
-                                obj.insert(key.into(), Value::String(replacement));
-                            }
-                        }
-                    }
-                }
+                scrub_browser_value(&mut val, page_log);
                 self.redact_json(&mut val);
                 if let Ok(serialized) = serde_json::to_string(&val) {
                     out.push_str(&serialized);
@@ -231,25 +213,203 @@ fn is_browser_tunnel_log(zip_name: &str) -> bool {
     zip_name == "desktop/browser-tunnel.log" || zip_name == "desktop/browser-tunnel.prev.log"
 }
 
-fn is_loopback_value(v: &str) -> bool {
-    let trimmed = v.trim();
-    if trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed == "127.0.0.1"
-        || trimmed == "::1"
-        || trimmed == "[::1]"
-    {
-        return true;
+/// Recursively scrubs browser JSONL records (including nested `data` objects and arrays).
+fn scrub_browser_value(value: &mut Value, page_log: bool) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                scrub_browser_value(item, page_log);
+            }
+        }
+        Value::Object(obj) => {
+            if page_log {
+                obj.retain(|k, _| {
+                    !k.eq_ignore_ascii_case("title") && !k.eq_ignore_ascii_case("headers")
+                });
+                for (k, v) in obj.iter_mut() {
+                    if k.eq_ignore_ascii_case("origin") {
+                        if !v.is_null() {
+                            *v = Value::String("<origin>".into());
+                        }
+                    } else if k.eq_ignore_ascii_case("url")
+                        || k.eq_ignore_ascii_case("target")
+                        || k.eq_ignore_ascii_case("href")
+                    {
+                        if !v.is_null() {
+                            *v = Value::String("<redacted-url>".into());
+                        }
+                    } else {
+                        scrub_browser_value(v, page_log);
+                    }
+                }
+            } else {
+                let is_repeated = obj.get("event").and_then(Value::as_str) == Some("repeated");
+                for (k, v) in obj.iter_mut() {
+                    if is_repeated && k == "key" {
+                        if let Value::String(s) = v {
+                            *s = scrub_tunnel_dedupe_key(s);
+                        }
+                    } else if k.eq_ignore_ascii_case("origin") {
+                        if !v.is_null() {
+                            *v = Value::String("<origin>".into());
+                        }
+                    } else if k.eq_ignore_ascii_case("url") || k.eq_ignore_ascii_case("href") {
+                        if !v.is_null() {
+                            *v = Value::String("<redacted-url>".into());
+                        }
+                    } else if k.eq_ignore_ascii_case("server")
+                        || k.eq_ignore_ascii_case("host")
+                        || k.eq_ignore_ascii_case("hostname")
+                        || k.eq_ignore_ascii_case("target")
+                    {
+                        if !v.is_null() {
+                            *v = Value::String("<redacted-host>".into());
+                        }
+                    } else {
+                        scrub_browser_value(v, page_log);
+                    }
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        return is_loopback_host(extract_bare_host(host_port));
+}
+
+/// Strips the embedded host segment from tunnel dedupe keys (`reject:status:cause:mode:host:port`
+/// and `reset:code:host:port`) while keeping status/cause/mode/port diagnostics.
+fn scrub_tunnel_dedupe_key(key: &str) -> String {
+    let parts: Vec<&str> = key.split(':').collect();
+    if parts.first() == Some(&"reject") && parts.len() >= 6 {
+        let port = *parts.last().unwrap_or(&"");
+        let head = parts[..4].join(":");
+        return format!("{head}:<redacted-host>:{port}");
     }
-    is_loopback_host(extract_bare_host(trimmed))
+    if parts.first() == Some(&"reset") && parts.len() >= 4 {
+        let port = *parts.last().unwrap_or(&"");
+        let head = parts[..2].join(":");
+        return format!("{head}:<redacted-host>:{port}");
+    }
+    key.to_owned()
 }
 
 fn key_may_contain_pii(k: &str) -> bool {
     k.contains('/') || k.contains('\\') || k.contains("://") || k.contains('@')
+}
+
+/// Returns a redaction placeholder when a JSON object key matches a sensitive secret, header,
+/// environment, prompt/content/body, or network/PII pattern (case-insensitive, any nesting depth).
+fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
+    if value.is_null() {
+        return None;
+    }
+    if value.is_number()
+        && (key.starts_with("app.") || key.starts_with("rune.") || key.starts_with("native."))
+    {
+        return None;
+    }
+    let compact: String = key
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let words = split_key_words(key);
+
+    let is_credential_word = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "password"
+                | "passwd"
+                | "passphrase"
+                | "secret"
+                | "secrets"
+                | "token"
+                | "tokens"
+                | "apikey"
+                | "auth"
+                | "authorization"
+                | "cookie"
+                | "cookies"
+                | "session"
+                | "sessions"
+                | "credential"
+                | "credentials"
+                | "refresh"
+                | "bearer"
+                | "jwt"
+        )
+    });
+    if is_credential_word
+        || compact.contains("apikey")
+        || compact.contains("privatekey")
+        || compact.contains("accesskey")
+        || compact.contains("secretkey")
+        || compact.contains("signingkey")
+        || compact.contains("setcookie")
+        || compact.contains("password")
+        || compact.contains("passwd")
+    {
+        return Some("<REDACTED>");
+    }
+
+    if words.iter().any(|w| w == "email") || compact == "emailaddress" {
+        return Some("<email>");
+    }
+
+    let last = words.last().map_or("", String::as_str);
+    match compact.as_str() {
+        "headers" | "header" | "requestheaders" | "responseheaders" | "env" | "environ"
+        | "environment" | "envvars" | "prompt" | "prompts" | "content" | "contents" | "body"
+        | "title" => return Some("<REDACTED>"),
+        "url" | "href" => return Some("<redacted-url>"),
+        "origin" => return Some("<origin>"),
+        "host" | "hostname" => return Some("<redacted-host>"),
+        "ip" | "ipaddress" | "ipaddr" | "address" => return Some("<redacted-ip>"),
+        "user" | "username" | "userid" => return Some("<USER>"),
+        _ => {}
+    }
+
+    match last {
+        "headers" | "header" | "env" | "environ" | "environment" | "prompt" | "prompts"
+        | "content" | "contents" | "body" | "title" => Some("<REDACTED>"),
+        "url" | "href" => Some("<redacted-url>"),
+        "origin" => Some("<origin>"),
+        "host" | "hostname" => Some("<redacted-host>"),
+        "ip" | "ipaddr" | "address" => Some("<redacted-ip>"),
+        "user" | "username" => Some("<USER>"),
+        _ => None,
+    }
+}
+
+/// Splits camelCase, snake_case, kebab-case, and dot-separated keys into lowercase ASCII words.
+fn split_key_words(key: &str) -> Vec<String> {
+    let bytes = key.as_bytes();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let is_upper = b.is_ascii_uppercase();
+        if is_upper && !cur.is_empty() {
+            let prev_lower_or_digit =
+                i > 0 && (bytes[i - 1].is_ascii_lowercase() || bytes[i - 1].is_ascii_digit());
+            let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            if prev_lower_or_digit || next_lower {
+                words.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(b.to_ascii_lowercase() as char);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
 
 #[inline]
@@ -267,12 +427,30 @@ pub(super) fn next_char_len(bytes: &[u8], i: usize) -> usize {
 }
 
 #[inline]
+fn is_percent_delim(bytes: &[u8], at: usize) -> bool {
+    if at + 3 > bytes.len() || bytes[at] != b'%' {
+        return false;
+    }
+    const DELIMS: &[[u8; 2]] = &[
+        *b"2F", // '/'
+        *b"5C", // '\'
+        *b"3F", // '?'
+        *b"23", // '#'
+        *b"22", // '"'
+        *b"27", // '''
+    ];
+    let hex = &bytes[at + 1..at + 3];
+    DELIMS.iter().any(|d| hex.eq_ignore_ascii_case(d))
+}
+
+#[inline]
 fn is_path_end_boundary(bytes: &[u8], at: usize) -> bool {
     match bytes.get(at) {
         None => true,
+        Some(&b'%') => is_percent_delim(bytes, at),
         Some(&b) => matches!(
             b,
-            b'/' | b'\\' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'?' | b'#' | b'%'
+            b'/' | b'\\' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'?' | b'#'
                 | b'<' | b'>' | b' ' | b'\t' | b'\r' | b'\n'
         ),
     }
