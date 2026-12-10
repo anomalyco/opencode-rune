@@ -121,17 +121,18 @@ pub(super) enum DocPlan {
     Virtual(Rc<VirtualDoc>),
 }
 
-impl DocPlan {
-    pub(super) fn headings(&self) -> &[HeadingEntry] {
-        match self {
-            Self::Eager(h) => h,
-            Self::Virtual(v) => &v.headings,
-        }
+/// Resolves a GitHub-disambiguated heading slug directly against `raw_after_frontmatter`
+/// (`&doc.text()[split.rest..]`), returning its byte offset within `raw_after_frontmatter` so
+/// Source-mode jumps never shift when `frontmatter::split` synthesizes an owned YAML fence.
+pub(super) fn source_heading_offset(raw_after_frontmatter: &str, want: &str) -> Option<usize> {
+    if raw_after_frontmatter.is_empty() {
+        return None;
     }
-
-    pub(super) fn heading_by_slug(&self, want: &str) -> Option<&HeadingEntry> {
-        self.headings().iter().find(|h| h.slug.as_ref() == want)
-    }
+    let blocks = parse_cached(raw_after_frontmatter);
+    scan_eager_headings(raw_after_frontmatter, &blocks)
+        .into_iter()
+        .find(|h| h.slug.as_ref() == want)
+        .map(|h| h.body_offset as usize)
 }
 
 /// Immutable per-revision structure index for a virtualized Markdown document.
@@ -357,7 +358,6 @@ fn try_build_virtual(
                 return None;
             }
             let mut sub = parse(raw);
-            let mut used_refs = false;
             if sub.is_empty() {
                 if end_ci == ci {
                     matched = Some((end_ci, 0, false));
@@ -376,12 +376,11 @@ fn try_build_virtual(
                     return None;
                 }
                 sub = parse(&with_refs);
-                used_refs = true;
                 if !sub.is_empty()
                     && bi + sub.len() <= full_blocks.len()
                     && sub.as_slice() == &full_blocks[bi..bi + sub.len()]
                 {
-                    matched = Some((end_ci, sub.len(), used_refs));
+                    matched = Some((end_ci, sub.len(), true));
                     break;
                 }
             }

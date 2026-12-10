@@ -1,8 +1,8 @@
-//! Bounded UI-thread block-index, measured-height, and scroll-recall cache for virtualized Files
-//! Markdown (`C7-10` Phase 1), with active LRU byte/count budgets, `MdView` drop/reload eviction,
-//! `App::on_rest` hook trimming, and export-time `memory.breakdown` byte accounting.
+//! Bounded UI-thread plan, block-index, measured-height, and scroll-recall cache for Files
+//! Markdown (`C7-10` Phase 1), caching both virtualized and eager/fallback plans by
+//! `(keys_rev, doc_rev, raw_len)` with active LRU byte/count budgets, `MdView` drop/reload
+//! eviction, `App::on_rest` hook trimming, and export-time `memory.breakdown` byte accounting.
 
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::Live;
 
-use super::index::{DocPlan, VirtualDoc, build_plan};
+use super::index::{DocPlan, HeadingEntry, VirtualDoc, build_plan};
+use crate::frontmatter::{self, Property};
 
-/// Maximum number of virtualized Markdown documents retained concurrently during active browsing.
-const ACTIVE_MAX_DOCS: usize = 8;
+/// Maximum number of Markdown document plans (eager + virtual) retained during active browsing.
+const ACTIVE_MAX_DOCS: usize = 16;
 /// Maximum total heap bytes retained across `MD_VIRTUAL_CACHE` during active browsing (`2 MiB`).
 const ACTIVE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum per-document `Live<[f32; 4]>` row-rect handles retained for first-visible anchor capture.
@@ -189,7 +190,8 @@ impl DocRecall {
             let mut ticks: Vec<u64> = rows.values().map(|m| m.touched).collect();
             let keep = MAX_ROW_MARKS / 2;
             let pivot = ticks.len().saturating_sub(keep);
-            let (_, &cutoff, _) = ticks.select_nth_unstable(pivot);
+            let (_, cutoff, _) = ticks.select_nth_unstable(pivot);
+            let cutoff = *cutoff;
             rows.retain(|&r, m| (r >= start && r < end) || m.touched >= cutoff);
         }
     }
@@ -336,9 +338,39 @@ fn found_cache_bytes(cache: &FoundCache) -> usize {
     })
 }
 
+fn properties_bytes(props: Option<&Rc<[Property]>>) -> usize {
+    props.map_or(0, |list| {
+        list.len()
+            .saturating_mul(size_of::<Property>())
+            .saturating_add(list.iter().fold(0usize, |a, p| {
+                a.saturating_add(p.key.capacity())
+                    .saturating_add(p.value.capacity())
+            }))
+    })
+}
+
+fn headings_bytes(headings: &[HeadingEntry]) -> usize {
+    headings
+        .len()
+        .saturating_mul(size_of::<HeadingEntry>())
+        .saturating_add(
+            headings
+                .iter()
+                .fold(0usize, |a, h| a.saturating_add(h.slug.len())),
+        )
+}
+
+/// Handle returned to `rendered(...)` for an eager (`< MIN_VIRTUAL_BLOCKS` or fallback) document.
+pub(super) struct EagerSlot {
+    pub slot_id: NonZeroU64,
+    pub properties: Option<Rc<[Property]>>,
+    pub headings: Rc<[HeadingEntry]>,
+}
+
 /// Handle returned to `rendered(...)` for an active virtualized Markdown document.
 pub(super) struct VirtualSlot {
     pub slot_id: NonZeroU64,
+    pub properties: Option<Rc<[Property]>>,
     pub doc: Rc<VirtualDoc>,
     pub heights: Rc<RefCell<HeightTable>>,
     pub recall: Rc<DocRecall>,
@@ -364,56 +396,115 @@ impl VirtualSlot {
     }
 }
 
+enum CachedKind {
+    Eager {
+        headings: Rc<[HeadingEntry]>,
+    },
+    Virtual {
+        doc: Rc<VirtualDoc>,
+        heights: Rc<RefCell<HeightTable>>,
+        recall: Rc<DocRecall>,
+        found: Rc<FoundCache>,
+    },
+}
+
 struct CachedDoc {
     slot_id: NonZeroU64,
-    doc: Rc<VirtualDoc>,
-    heights: Rc<RefCell<HeightTable>>,
-    recall: Rc<DocRecall>,
-    found: Rc<FoundCache>,
+    keys_rev: u64,
+    doc_rev: u64,
+    raw_len: usize,
+    properties: Option<Rc<[Property]>>,
+    kind: CachedKind,
     last_used: u64,
     bytes: usize,
 }
 
 impl CachedDoc {
-    fn new(doc: Rc<VirtualDoc>) -> Self {
+    fn new(
+        keys_rev: u64,
+        doc_rev: u64,
+        raw_len: usize,
+        properties: Option<Rc<[Property]>>,
+        plan: DocPlan,
+    ) -> Self {
         let raw_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
         let slot_id = NonZeroU64::new(raw_id).unwrap_or(NonZeroU64::MIN);
-        let heights = Rc::new(RefCell::new(HeightTable::new(doc.rows.len())));
-        let recall = Rc::new(DocRecall::default());
-        let found = Rc::new(RefCell::new(None));
-        let bytes = doc
-            .estimated_bytes()
-            .saturating_add(heights.borrow().estimated_bytes())
-            .saturating_add(recall.estimated_bytes());
-        Self {
+        let kind = match plan {
+            DocPlan::Eager(headings) => CachedKind::Eager { headings },
+            DocPlan::Virtual(doc) => {
+                let heights = Rc::new(RefCell::new(HeightTable::new(doc.rows.len())));
+                let recall = Rc::new(DocRecall::default());
+                let found = Rc::new(RefCell::new(None));
+                CachedKind::Virtual {
+                    doc,
+                    heights,
+                    recall,
+                    found,
+                }
+            }
+        };
+        let mut out = Self {
             slot_id,
-            doc,
-            heights,
-            recall,
-            found,
+            keys_rev,
+            doc_rev,
+            raw_len,
+            properties,
+            kind,
             last_used: 0,
-            bytes,
+            bytes: 0,
+        };
+        out.refresh_bytes();
+        out
+    }
+
+    fn is_mounted(&self) -> bool {
+        match &self.kind {
+            CachedKind::Eager { .. } => false,
+            CachedKind::Virtual { recall, .. } => recall.is_mounted(),
         }
     }
 
     fn refresh_bytes(&mut self) -> usize {
-        let h_bytes = self.heights.try_borrow().map_or(0, |h| h.estimated_bytes());
-        self.bytes = self
-            .doc
-            .estimated_bytes()
-            .saturating_add(h_bytes)
-            .saturating_add(self.recall.estimated_bytes())
-            .saturating_add(found_cache_bytes(&self.found));
+        let prop_b = properties_bytes(self.properties.as_ref());
+        let kind_b = match &self.kind {
+            CachedKind::Eager { headings } => headings_bytes(headings),
+            CachedKind::Virtual {
+                doc,
+                heights,
+                recall,
+                found,
+            } => {
+                let h_bytes = heights.try_borrow().map_or(0, |h| h.estimated_bytes());
+                doc.estimated_bytes()
+                    .saturating_add(h_bytes)
+                    .saturating_add(recall.estimated_bytes())
+                    .saturating_add(found_cache_bytes(found))
+            }
+        };
+        self.bytes = prop_b.saturating_add(kind_b);
         self.bytes
     }
 
-    fn handle(&self) -> VirtualSlot {
-        VirtualSlot {
-            slot_id: self.slot_id,
-            doc: Rc::clone(&self.doc),
-            heights: Rc::clone(&self.heights),
-            recall: Rc::clone(&self.recall),
-            found: Rc::clone(&self.found),
+    fn prepared(&self) -> PreparedDoc {
+        match &self.kind {
+            CachedKind::Eager { headings } => PreparedDoc::Eager(EagerSlot {
+                slot_id: self.slot_id,
+                properties: self.properties.clone(),
+                headings: Rc::clone(headings),
+            }),
+            CachedKind::Virtual {
+                doc,
+                heights,
+                recall,
+                found,
+            } => PreparedDoc::Virtual(VirtualSlot {
+                slot_id: self.slot_id,
+                properties: self.properties.clone(),
+                doc: Rc::clone(doc),
+                heights: Rc::clone(heights),
+                recall: Rc::clone(recall),
+                found: Rc::clone(found),
+            }),
         }
     }
 }
@@ -456,7 +547,7 @@ impl MdVirtualCache {
                 .map
                 .iter()
                 .filter(|((s, p), _)| Some((s.as_str(), p.as_str())) != pin)
-                .min_by_key(|(_, entry)| (entry.recall.is_mounted(), entry.last_used))
+                .min_by_key(|(_, entry)| (entry.is_mounted(), entry.last_used))
                 .map(|(k, _)| k.clone());
             let Some(key) = victim else {
                 break;
@@ -469,12 +560,15 @@ impl MdVirtualCache {
     }
 
     fn rest_trim(&mut self) {
-        self.map.retain(|_, entry| {
-            let mounted = entry.recall.is_mounted();
-            if mounted {
-                entry.recall.trim_on_rest();
+        self.map.retain(|_, entry| match &entry.kind {
+            CachedKind::Eager { .. } => false,
+            CachedKind::Virtual { recall, .. } => {
+                let mounted = recall.is_mounted();
+                if mounted {
+                    recall.trim_on_rest();
+                }
+                mounted
             }
-            mounted
         });
         self.recompute_total();
         if self.map.is_empty() {
@@ -494,16 +588,26 @@ impl MdVirtualCache {
             .capacity()
             .saturating_mul(size_of::<((String, String), CachedDoc)>() + 1);
         self.map.iter().fold(table, |acc, ((s, p), entry)| {
-            let h_bytes = entry
-                .heights
-                .try_borrow()
-                .map_or(0, |h| h.estimated_bytes());
+            let prop_b = properties_bytes(entry.properties.as_ref());
+            let kind_b = match &entry.kind {
+                CachedKind::Eager { headings } => headings_bytes(headings),
+                CachedKind::Virtual {
+                    doc,
+                    heights,
+                    recall,
+                    found,
+                } => {
+                    let h_bytes = heights.try_borrow().map_or(0, |h| h.estimated_bytes());
+                    doc.estimated_bytes()
+                        .saturating_add(h_bytes)
+                        .saturating_add(recall.estimated_bytes())
+                        .saturating_add(found_cache_bytes(found))
+                }
+            };
             acc.saturating_add(s.capacity())
                 .saturating_add(p.capacity())
-                .saturating_add(entry.doc.estimated_bytes())
-                .saturating_add(h_bytes)
-                .saturating_add(entry.recall.estimated_bytes())
-                .saturating_add(found_cache_bytes(&entry.found))
+                .saturating_add(prop_b)
+                .saturating_add(kind_b)
         })
     }
 }
@@ -533,31 +637,31 @@ fn rest_markdown_cache() {
 }
 
 pub(super) enum PreparedDoc {
-    Eager(DocPlan),
+    Eager(EagerSlot),
     Virtual(VirtualSlot),
 }
 
-/// Resolves or builds the [`PreparedDoc`] for `(sid, path)` at `(keys_rev, doc_rev)`.
-/// Small documents (`< MIN_VIRTUAL_BLOCKS`) never insert into `MD_VIRTUAL_CACHE` (`0` cache bytes).
+/// Resolves or builds the [`PreparedDoc`] for `(sid, path)` at `(keys_rev, doc_rev, raw_text.len())`,
+/// caching both `Virtual` and `Eager`/failed-verification plans so steady frames never re-run
+/// `frontmatter::split`, `parse_cached`, or `try_build_virtual`.
 pub(super) fn prepare_doc(
     sid: &str,
     path: &str,
     keys_rev: u64,
     doc_rev: u64,
-    body_rest: usize,
-    body: &Cow<'_, str>,
+    raw_text: &str,
 ) -> PreparedDoc {
     let key = (sid.to_owned(), path.to_owned());
     let hit = MD_VIRTUAL_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let tick = cache.touch_tick();
         if let Some(entry) = cache.map.get_mut(&key) {
-            if entry.doc.keys_rev == keys_rev
-                && entry.doc.doc_rev == doc_rev
-                && entry.doc.body_len == body.len()
+            if entry.keys_rev == keys_rev
+                && entry.doc_rev == doc_rev
+                && entry.raw_len == raw_text.len()
             {
                 entry.last_used = tick;
-                return Some(entry.handle());
+                return Some(entry.prepared());
             }
             cache.map.remove(&key);
             cache.recompute_total();
@@ -565,42 +669,38 @@ pub(super) fn prepare_doc(
         }
         None
     });
-    if let Some(slot) = hit {
-        return PreparedDoc::Virtual(slot);
+    if let Some(prepared) = hit {
+        return prepared;
     }
 
-    match build_plan(sid, path, keys_rev, doc_rev, body_rest, body) {
-        plan @ DocPlan::Eager(_) => PreparedDoc::Eager(plan),
-        DocPlan::Virtual(vdoc) => {
-            ensure_rest_hook();
-            MD_VIRTUAL_CACHE.with(|cell| {
-                let mut cache = cell.borrow_mut();
-                let tick = cache.touch_tick();
-                let mut entry = CachedDoc::new(vdoc);
-                entry.last_used = tick;
-                let handle = entry.handle();
-                cache.map.insert(key, entry);
-                cache.enforce_active_budget(Some((sid, path)));
-                PreparedDoc::Virtual(handle)
-            })
-        }
-    }
+    let split = frontmatter::split(raw_text);
+    let properties = split.properties.map(Rc::<[Property]>::from);
+    let plan = build_plan(sid, path, keys_rev, doc_rev, split.rest, &split.body);
+    ensure_rest_hook();
+    MD_VIRTUAL_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let tick = cache.touch_tick();
+        let mut entry = CachedDoc::new(keys_rev, doc_rev, raw_text.len(), properties, plan);
+        entry.last_used = tick;
+        let prepared = entry.prepared();
+        cache.map.insert(key, entry);
+        cache.enforce_active_budget(Some((sid, path)));
+        prepared
+    })
 }
 
-/// Peeks a currently cached [`VirtualSlot`] for `(sid, path)` matching `(keys_rev, doc_rev)`, or
-/// builds and caches one on demand if the document qualifies for virtualization.
+/// Resolves the cached [`PreparedDoc`] for rendered Find or heading navigation.
 pub(super) fn resolve_plan_for_nav(
     sid: &str,
     path: &str,
     keys_rev: u64,
     doc_rev: u64,
-    body_rest: usize,
-    body: &Cow<'_, str>,
+    raw_text: &str,
 ) -> PreparedDoc {
-    prepare_doc(sid, path, keys_rev, doc_rev, body_rest, body)
+    prepare_doc(sid, path, keys_rev, doc_rev, raw_text)
 }
 
-/// Evicts a specific cached virtual slot by `slot_id` (invoked on `MdView::clear_find` and `Drop`).
+/// Evicts a specific cached slot by `slot_id` (invoked on `MdView::clear_find` and `Drop`).
 pub(super) fn evict_slot_id(slot_id: NonZeroU64) {
     MD_VIRTUAL_CACHE
         .try_with(|cell| {
@@ -616,7 +716,7 @@ pub(super) fn evict_slot_id(slot_id: NonZeroU64) {
         .ok();
 }
 
-/// Evicts any cached virtual slot for `(sid, path)` (for example when toggling Preview -> Source).
+/// Evicts any cached slot for `(sid, path)` (for example when toggling Preview -> Source).
 pub(super) fn evict_doc(sid: &str, path: &str) {
     MD_VIRTUAL_CACHE
         .try_with(|cell| {

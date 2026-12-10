@@ -106,12 +106,10 @@ pub(super) fn attach_scroll_recall<H: FilesHost + 'static>(
 
 /// Builds the virtualized Markdown body (with optional leading frontmatter properties) inside the
 /// outer reading column.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_body<H: FilesHost + 'static>(
     p: &Pal,
     sid: &str,
     path: &str,
-    properties: Option<&[crate::frontmatter::Property]>,
     shown: PropertiesShown,
     paths: Option<&crate::code_paths::CodePaths>,
     slot: &VirtualSlot,
@@ -140,8 +138,6 @@ pub(super) fn build_body<H: FilesHost + 'static>(
 
     let count = vdoc.rows.len();
     let key_vdoc = Rc::clone(&vdoc);
-    let key_fn =
-        move |_: &H, row_idx: usize| -> Cow<'_, str> { Cow::Owned(key_vdoc.row_key(row_idx)) };
 
     let est_vdoc = Rc::clone(&vdoc);
     let est_heights = Rc::clone(&heights);
@@ -182,7 +178,12 @@ pub(super) fn build_body<H: FilesHost + 'static>(
             vis_recall.note_visible(range);
             false
         })
-        .virtual_rows(count, DEFAULT_BLOCK_ESTIMATE, key_fn, build_fn)
+        .virtual_rows(
+            count,
+            DEFAULT_BLOCK_ESTIMATE,
+            move |_: &H, row_idx| Cow::Owned(key_vdoc.row_key(row_idx)),
+            build_fn,
+        )
         .virtual_rows_version((vdoc.keys_rev, vdoc.doc_rev, vdoc.pane_tag))
         .virtual_overscan(BLOCK_OVERSCAN_VP, BLOCK_EDGE_VP)
         .virtual_row_estimates(estimate_fn)
@@ -201,7 +202,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
         stack = stack.dir(dir);
     }
 
-    match properties {
+    match slot.properties.as_deref() {
         Some(list) => col()
             .w_full()
             .child(crate::frontmatter::view::<H>(p, sid, path, list, shown))
@@ -265,7 +266,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
     let heights_ref = Rc::clone(heights);
     let env_stamp = ctx.env_stamp;
 
-    memo(row_memo_key, memo_stamp, || {
+    let inner = memo(format!("{row_memo_key}-inner"), memo_stamp, || {
         let Some(body) = vdoc.body_str(doc.text()) else {
             return el();
         };
@@ -309,7 +310,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
             .map(|(rel_at, h_slug)| (rel_at, heading_key(h_slug)))
             .collect();
 
-        let inner = build_markdown_slice::<H>(
+        build_markdown_slice::<H>(
             &ctx.pal,
             &ctx.sid,
             &ctx.path,
@@ -322,23 +323,22 @@ fn render_virtual_row<H: FilesHost + 'static>(
                 inherited_dir: row_meta.inherited_dir(),
                 join_outer_selection: true,
             },
-        );
+        )
+    });
 
-        let wrapped = if row_meta.top_margin > 0.0 {
-            col().w_full().pt(row_meta.top_margin).child(inner)
-        } else {
-            col().w_full().child(inner)
-        };
-
-        wrapped
-            .drawn_rect_into(&live_rect)
-            .on_layout_any(move |rect, tx| {
-                if let Ok(mut tbl) = heights_ref.try_borrow_mut() {
-                    tbl.record(env_stamp, rect[2], row_idx, rect[3]);
-                }
-                tx.live_only();
-            })
-    })
+    let shell = if row_meta.top_margin > 0.0 {
+        col().w_full().pt(row_meta.top_margin).child(inner)
+    } else {
+        col().w_full().child(inner)
+    };
+    shell
+        .drawn_rect_into(&live_rect)
+        .on_layout_any(move |rect, tx| {
+            if let Ok(mut tbl) = heights_ref.try_borrow_mut() {
+                tbl.record(env_stamp, rect[2], row_idx, rect[3]);
+            }
+            tx.live_only();
+        })
 }
 
 fn truncated_copy_fallback(vdoc: &VirtualDoc, sel: &TextSelection) -> Option<String> {
@@ -408,11 +408,12 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
                 lists,
                 lead,
             } => {
-                if *idx >= slice.len() {
+                let slice_ref = *slice;
+                if *idx >= slice_ref.len() {
                     stack.pop();
                     continue;
                 }
-                let b = &slice[*idx];
+                let b = &slice_ref[*idx];
                 *idx += 1;
                 let here = lead.take();
                 match b {
@@ -469,12 +470,14 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
                 cols,
                 lists,
             } => {
-                if *idx >= items.len() {
+                let items_ref = *items;
+                if *idx >= items_ref.len() {
                     stack.pop();
                     continue;
                 }
                 let k = *idx;
                 *idx += 1;
+                let item_slice = &items_ref[k];
                 let (marker_str, width) = match *start {
                     Some(n) => {
                         let m = format!("{}. ", n.saturating_add(k as u64));
@@ -487,7 +490,7 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
                 let before = if k == 0 && *lists == 0 { 2 } else { 1 };
                 let (nc, nl) = (*cols + width, *lists + 1);
                 stack.push(Step::Blocks {
-                    slice: &items[k],
+                    slice: item_slice,
                     idx: 0,
                     cols: nc,
                     lists: nl,
@@ -622,14 +625,11 @@ fn top_fade() -> rune::ScrollFade {
 
 /// Seeks the active Find match by block index first (mounting offscreen rows and centring the
 /// real laid-out `"find-active"` highlight rect), or centres `"find-active"` directly in eager mode.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn reveal_rendered_match(
     sid: &str,
     path: &str,
-    keys_rev: u64,
-    doc_rev: u64,
-    body_rest: usize,
-    body: &Cow<'_, str>,
+    (keys_rev, doc_rev): (u64, u64),
+    raw_text: &str,
     matches: &[Vec<Range<usize>>],
     active: usize,
     tx: &mut Tx,
@@ -638,7 +638,7 @@ pub(super) fn reveal_rendered_match(
         return;
     };
     let skey = scroll_key(sid, path);
-    match cache::resolve_plan_for_nav(sid, path, keys_rev, doc_rev, body_rest, body) {
+    match cache::resolve_plan_for_nav(sid, path, keys_rev, doc_rev, raw_text) {
         PreparedDoc::Virtual(slot) => {
             slot.recall.note_explicit_seek();
             if let Some(row_idx) = slot.doc.row_for_match(target_match) {

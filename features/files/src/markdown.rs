@@ -383,39 +383,30 @@ pub fn rendered<H: FilesHost + 'static>(
     page: bool,
 ) -> El {
     let shown = view.map_or_else(PropertiesShown::default, |v| v.properties);
-    let split = crate::frontmatter::split(doc.text());
-    let prepared = cache::prepare_doc(sid, path, doc.keys_rev, doc.rev, split.rest, &split.body);
+    let prepared = cache::prepare_doc(sid, path, doc.keys_rev, doc.rev, doc.text());
 
     let (body, virtual_slot) = match prepared {
         PreparedDoc::Virtual(slot) => {
             if let Some(v) = view {
                 v.bind_slot(slot.slot_id);
             }
-            let body = virtualize::build_body::<H>(
-                p,
-                sid,
-                path,
-                split.properties.as_deref(),
-                shown,
-                paths,
-                &slot,
-            );
+            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot);
             (body, Some(slot))
         }
-        PreparedDoc::Eager(plan) => {
+        PreparedDoc::Eager(eager) => {
+            if let Some(v) = view {
+                v.bind_slot(eager.slot_id);
+            }
             let find = view.filter(|_| doc.find_open());
             let active = find.map(|v| v.active);
             let find_ver = find.map(|v| (v.applied.clone(), v.matches.len(), v.active));
+            let pal_ver = (p.theme, p.generation, p.dark, p.forced, p.readable);
             let body = memo(
                 format!("md-body-{sid}-{path}"),
                 (
                     doc.keys_rev,
                     doc.rev,
-                    p.theme,
-                    p.generation,
-                    p.dark,
-                    p.forced,
-                    p.readable,
+                    pal_ver,
                     opencode_ui::readability::stamp(),
                     opencode_i18n::locale().id(),
                     crate::link_tip::version(),
@@ -424,6 +415,7 @@ pub fn rendered<H: FilesHost + 'static>(
                     shown,
                 ),
                 || {
+                    let split = crate::frontmatter::split(doc.text());
                     let base = Rc::new(opencode_kit::path::parent(path).to_owned());
                     let found: Rc<HashSet<String>> = Rc::new(
                         paths
@@ -440,8 +432,8 @@ pub fn rendered<H: FilesHost + 'static>(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let hkeys = plan
-                        .headings()
+                    let hkeys = eager
+                        .headings
                         .iter()
                         .map(|h| (h.body_offset as usize, heading_key(&h.slug)))
                         .collect();
@@ -460,7 +452,7 @@ pub fn rendered<H: FilesHost + 'static>(
                         },
                     )
                     .key(flat_scope_key(sid, path));
-                    match &split.properties {
+                    match eager.properties.as_deref() {
                         Some(list) => col()
                             .w_full()
                             .child(crate::frontmatter::view::<H>(p, sid, path, list, shown))
@@ -621,10 +613,8 @@ pub fn sync_rendered_find(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &
         virtualize::reveal_rendered_match(
             sid,
             path,
-            doc.keys_rev,
-            doc.rev,
-            split.rest,
-            &split.body,
+            (doc.keys_rev, doc.rev),
+            doc.text(),
             &v.matches,
             0,
             tx,
@@ -664,9 +654,6 @@ pub fn file_find_step(host: &mut dyn FilesHost, sid: &str, path: &str, forward: 
         ws.table_find.reveal(sid, path, tx);
         return;
     }
-    let Some(doc) = ws.docs.get(path) else { return };
-    let (keys_rev, doc_rev) = (doc.keys_rev, doc.rev);
-    let split = crate::frontmatter::split(doc.text());
     let Some(v) = ws.md.get_mut(path) else { return };
     let n = v.matches.len();
     if n == 0 {
@@ -677,15 +664,16 @@ pub fn file_find_step(host: &mut dyn FilesHost, sid: &str, path: &str, forward: 
     } else {
         (v.active + n - 1) % n
     };
+    let active = v.active;
+    let Some(doc) = ws.docs.get(path) else { return };
+    let Some(v) = ws.md.get(path) else { return };
     virtualize::reveal_rendered_match(
         sid,
         path,
-        keys_rev,
-        doc_rev,
-        split.rest,
-        &split.body,
+        (doc.keys_rev, doc.rev),
+        doc.text(),
         &v.matches,
-        v.active,
+        active,
         tx,
     );
 }
@@ -699,51 +687,55 @@ pub fn scroll_to_heading(
     tx: &mut Tx,
 ) {
     let want = slug(anchor);
-    let resolved = host.files().sessions.get(sid).and_then(|ws| {
-        let doc = ws.docs.get(path)?;
-        let rendered = shows_rendered(ws, path);
-        // Past the frontmatter, whose `#` comments aren't headings.
-        let split = crate::frontmatter::split(doc.text());
-        let prepared =
-            cache::resolve_plan_for_nav(sid, path, doc.keys_rev, doc.rev, split.rest, &split.body);
-        match prepared {
-            PreparedDoc::Virtual(slot) => {
-                let h = slot.doc.headings.iter().find(|h| h.slug.as_ref() == want)?;
-                let at = split.rest + h.body_offset as usize;
-                let row_key = slot.doc.row_key(h.row_idx as usize);
-                let h_key = heading_key(&h.slug);
-                Some((
-                    rendered,
-                    at,
-                    Some(slot.recall),
-                    format!("{row_key}/{h_key}"),
-                ))
-            }
-            PreparedDoc::Eager(plan) => {
-                let h = plan.heading_by_slug(&want)?;
-                let at = split.rest + h.body_offset as usize;
-                let scoped = format!("{}/{}", flat_scope_key(sid, path), heading_key(&h.slug));
-                Some((rendered, at, None, scoped))
-            }
-        }
-    });
-    let Some((rendered, at, recall, target)) = resolved else {
-        return;
-    };
-    if rendered {
-        if let Some(r) = recall {
-            r.note_explicit_seek();
-        }
-        // Below the 20 pt top fade, so the heading lands fully drawn.
-        tx.scroll_key_to(target, 24.0);
-    } else if let Some(d) = host
-        .files_mut()
+    let is_rendered = host
+        .files()
         .sessions
-        .get_mut(sid)
-        .and_then(|ws| ws.docs.get_mut(path))
+        .get(sid)
+        .is_some_and(|ws| shows_rendered(ws, path));
+    if is_rendered {
+        let target = host.files().sessions.get(sid).and_then(|ws| {
+            let doc = ws.docs.get(path)?;
+            match cache::resolve_plan_for_nav(sid, path, doc.keys_rev, doc.rev, doc.text()) {
+                PreparedDoc::Virtual(slot) => {
+                    let h = slot.doc.headings.iter().find(|h| h.slug.as_ref() == want)?;
+                    let row_key = slot.doc.row_key(h.row_idx as usize);
+                    let h_key = heading_key(&h.slug);
+                    Some((Some(slot.recall), format!("{row_key}/{h_key}")))
+                }
+                PreparedDoc::Eager(eager) => {
+                    let h = eager.headings.iter().find(|h| h.slug.as_ref() == want)?;
+                    let scoped = format!("{}/{}", flat_scope_key(sid, path), heading_key(&h.slug));
+                    Some((None, scoped))
+                }
+            }
+        });
+        if let Some((recall, key)) = target {
+            if let Some(r) = recall {
+                r.note_explicit_seek();
+            }
+            // Below the 20 pt top fade, so the heading lands fully drawn.
+            tx.scroll_key_to(key, 24.0);
+        }
+        return;
+    }
+
+    let source_line = host.files().sessions.get(sid).and_then(|ws| {
+        let doc = ws.docs.get(path)?;
+        let raw = doc.text();
+        // Past the frontmatter, whose `#` comments aren't headings; resolved directly against
+        // `&raw[rest..]` so synthesized YAML fences in `frontmatter::split` never shift byte offsets.
+        let rest = raw.floor_char_boundary(crate::frontmatter::split(raw).rest.min(raw.len()));
+        let rel = index::source_heading_offset(&raw[rest..], &want)?;
+        let at = raw.floor_char_boundary(rest.saturating_add(rel).min(raw.len()));
+        Some(raw[..at].matches('\n').count() as u32 + 1)
+    });
+    if let Some(line) = source_line
+        && let Some(d) = host
+            .files_mut()
+            .sessions
+            .get_mut(sid)
+            .and_then(|ws| ws.docs.get_mut(path))
     {
-        let clamped = at.min(d.text().len());
-        let line = d.text()[..clamped].matches('\n').count() as u32 + 1;
         d.scroll_to_line(&format!("file-code-{sid}-{path}-scroll"), line, false, tx);
     }
 }
