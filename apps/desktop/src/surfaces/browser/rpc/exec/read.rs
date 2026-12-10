@@ -129,8 +129,11 @@ pub(super) fn compute_target(
         let generation = att.generation_of(host_id);
         if ty == "dialog" {
             let resources = att.source_urls(app, host_id).map_err(op_fail)?;
-            let dlg = tab.prompts.dialog.open().map_or("none", |open| open.id.as_str());
-            TargetMeta { resources, key: format!("dialog:{generation}:{dlg}") }
+            let key = match tab.prompts.dialog.open() {
+                Some(open) => format!("dialog:{generation}:{}", open.id),
+                None => format!("dialog:{generation}:none"),
+            };
+            TargetMeta { resources, key }
         } else if ty == "heap.compare" || str_arg(cmd, "fileID").is_some() {
             let (buf, len) = if ty == "heap.compare" {
                 ([str_arg(cmd, "before").unwrap_or(""), str_arg(cmd, "after").unwrap_or("")], 2)
