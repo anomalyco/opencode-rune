@@ -301,7 +301,8 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
     let vertical = s.tab_layout().has_sidebar();
     let side = if vertical { Side::Right } else { Side::Bottom };
     let project = project_or_dir(face.project, dir);
-    // Paths break after their separators, not inside a folder's name (`<wbr>`).
+    // Paths prefer breaking after separators (`<wbr>`, `tab-popover.tsx:124-128`); a single folder
+    // name wider than the card still breaks mid-word via `wrap_anywhere` (`tab-popover.css:81-82`).
     let detail = breakable(&s.tilde(&tab.server, dir));
     // The server, only while several are listed in the registry and it isn't the app's own (`servers.tag`, `tab-nav.tsx:202-207`).
     let server = crate::servers::registry::tag_of(s, &tab.server);
@@ -325,11 +326,14 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
         .motion(Spring::NONE)
         .child(
             col().key("header").w_full().gap(GAP)
-                .children((!project.is_empty()).then(|| text(project).key("project-name").font(PROJECT).color(p.muted)))
-                .children((!title.is_empty()).then(|| text(title.to_owned()).key("title").font(TITLE).color(p.text).wrap())),
+                // Official `tab-popover.css:55-61` omits `overflow-wrap` on `[data-slot="project"]`,
+                // letting an unbroken folder/worktree name overflow the 256 px card; wrap anywhere instead.
+                .children((!project.is_empty()).then(|| text(project).key("project-name").font(PROJECT).color(p.muted).wrap_anywhere()))
+                // Official `tab-popover.css:63-70` sets `overflow-wrap: anywhere` on `[data-slot="title"]`.
+                .children((!title.is_empty()).then(|| text(title.to_owned()).key("title").font(TITLE).color(p.text).wrap_anywhere())),
         )
         .children((!detail.is_empty()).then(|| {
-            row().key("row").w_full().min_w(0.0).child(text(detail).key("detail").font(PROJECT).color(p.muted).wrap().grow(1.0).shrink().min_w(0.0))
+            row().key("row").w_full().min_w(0.0).child(text(detail).key("detail").font(PROJECT).color(p.muted).wrap_anywhere().grow(1.0).shrink().min_w(0.0))
         }))
         .children(server.map(|name| text(name).key("server").font(SERVER).color(p.muted).w_full().truncate()));
     Some(card)
