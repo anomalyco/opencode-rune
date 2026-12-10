@@ -229,14 +229,15 @@ mod macos {
             return InstallResult::Failed("Invalid install target directory.".into());
         };
         // Pass paths via argv and quote them with AppleScript's built-in `quoted form of` so
-        // no user or bundle path is ever interpolated into script source. Stage a unique temporary
-        // symlink in the target directory and atomically rename it into place, cleaning up `$tmp`
-        // on failure.
+        // no user or bundle path is ever interpolated into script source. Stage the symlink inside
+        // a private `0700` staging directory in the target's parent directory (cleaned up via
+        // `EXIT` trap) so no temporary name is ever unreserved in a shared writable directory, then
+        // atomically rename it into place.
         const SCRIPT: &str = r#"on run argv
   set src to quoted form of (item 1 of argv)
   set dst to quoted form of (item 2 of argv)
   set dir to quoted form of (item 3 of argv)
-  do shell script "src=" & src & "; dest=" & dst & "; dir=" & dir & "; mkdir -p -- \"$dir\" && [ ! -d \"$dest\" ] && tmp=\"$(mktemp \"${dest}.tmp.XXXXXX\")\" && { { rm -f -- \"$tmp\" && ln -s -- \"$src\" \"$tmp\" && mv -f -- \"$tmp\" \"$dest\"; } || { st=$?; rm -f -- \"$tmp\"; exit \"$st\"; }; }" with administrator privileges
+  do shell script "src=" & src & "; dest=" & dst & "; dest_dir=" & dir & "; mkdir -p -- \"$dest_dir\" && [ ! -d \"$dest\" ] && tmp_dir=\"$(mktemp -d \"${dest_dir}/.opencode-cli.XXXXXX\")\" && trap 'rm -rf -- \"$tmp_dir\"' EXIT && chmod 700 -- \"$tmp_dir\" && ln -s -- \"$src\" \"$tmp_dir/opencode\" && mv -f -- \"$tmp_dir/opencode\" \"$dest\"" with administrator privileges
 end run"#;
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", SCRIPT, "--", source, target_str, dir_str])
