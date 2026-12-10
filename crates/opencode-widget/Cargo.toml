@@ -24,15 +24,15 @@ url = { version = "2", optional = true }
 # and a table's number cells (widgets.md, Table).
 ryu-js = "1"
 # PsychoScript's Rust implementation, at parity with the TypeScript reference. Pure Rust (oxc,
-# ICU4X), no platform dependencies, so it builds for iOS and Android too. From crates.io (0.5.0),
+# ICU4X), no platform dependencies, so it builds for iOS and Android too. From crates.io (0.7.0),
 # the one `widget-wire` builds on, so both share one.
-psychoscript = { version = "0.5.0", optional = true }
+psychoscript = { version = "0.7.0", optional = true }
 # GPU canvases' replay (`widgets-gpu.md`): checks and replays a live program's WebGPU batches on wgpu.
 # From crates.io (0.1.2), as `widget-wire` takes it.
 psychoscript-gpu = { version = "0.1.2", optional = true }
 # The `wgsl` shorthand (`widget_wire::shorthand`) and failures' messages (`widget_wire::failure_message`): opencode
-# `widgets` 47d48fd8c's `packages/widgets-rs`.
-widget-wire = { git = "https://github.com/anomalyco/opencode", rev = "47d48fd8c8e2e4ddcf59f7c23407a63cdabc82bd", optional = true }
+# `widgets` 6b55bca8e8's `packages/widgets-rs`.
+widget-wire = { git = "https://github.com/anomalyco/opencode", rev = "6b55bca8e822a765fc8c0fb63bb5bbc78d73bbd0", optional = true }
 wgpu = { version = "30", default-features = false, optional = true }
 # `Device::poll` that returns a lost device as an error (`health::poll`): Rune's wait on the GPU.
 rune-staging = { workspace = true, optional = true }
