@@ -36,10 +36,9 @@ $hadVerbatim = Test-Path Env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS
 $prevVerbatim = if ($hadVerbatim) { $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS } else { $null }
 $touchedEnv = $false
 
-# Parse simple [build] and [env] entries from the user Cargo config file Cargo selects (`config`
-# takes precedence over `config.toml`), supporting bare and quoted TOML keys and stripping trailing
-# comments outside quotes. Inline tables, dotted keys, or unsupported forms mark Unparseable so the
-# launcher skips injection rather than silently dropping user settings.
+# Inspect the user Cargo config file Cargo selects (`config` takes precedence over `config.toml`)
+# using a real TOML 1.0 parser (bun's Bun.TOML.parse or Python 3.11+ tomllib). If a user config
+# exists and cannot be parsed, return Unparseable so we skip injection instead of guessing.
 function Read-CargoUserConfig {
   $res = @{
     HasBuildRustflags = $false
@@ -55,53 +54,77 @@ function Read-CargoUserConfig {
   $cfgPath = if (Test-Path -LiteralPath $legacyPath) { $legacyPath } elseif (Test-Path -LiteralPath $tomlPath) { $tomlPath } else { $null }
   if (-not $cfgPath) { return $res }
 
-  $section = ''
-  foreach ($rawLine in (Get-Content -LiteralPath $cfgPath)) {
-    # Strip comments outside single/double quotes.
-    $inSingle = $false; $inDouble = $false; $escaped = $false
-    $sb = [System.Text.StringBuilder]::new()
-    for ($i = 0; $i -lt $rawLine.Length; $i++) {
-      $ch = $rawLine[$i]
-      if ($escaped) { [void]$sb.Append($ch); $escaped = $false; continue }
-      if ($inDouble -and $ch -eq '\') { [void]$sb.Append($ch); $escaped = $true; continue }
-      if (-not $inSingle -and $ch -eq '"') { $inDouble = -not $inDouble; [void]$sb.Append($ch); continue }
-      if (-not $inDouble -and $ch -eq "'") { $inSingle = -not $inSingle; [void]$sb.Append($ch); continue }
-      if (-not $inSingle -and -not $inDouble -and $ch -eq '#') { break }
-      [void]$sb.Append($ch)
-    }
-    $line = $sb.ToString().Trim()
-    if (-not $line) { continue }
-    if ($line -match '^\[([^\[\]]+)\]$') {
-      $hdr = $Matches[1].Trim()
-      if ($hdr -match '(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|rustflags)') {
-        $res.Unparseable = $true
-      }
-      if ($hdr -match '^["'']?([^"''\.]+)["'']?$') { $section = $Matches[1].Trim() } else { $section = $hdr }
-      continue
-    }
-    if ($section -eq 'build' -and $line -match '^["'']?rustflags["'']?\s*=') {
-      $res.HasBuildRustflags = $true
-    } elseif ($section -eq 'env' -and $line -match '^["'']?(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)["'']?\s*=\s*(.+)$') {
-      $key = $Matches[1]
-      $val = $Matches[2].Trim()
-      $parsed = $null
-      if ($val -match "^'([^']*)'$") {
-        $parsed = $Matches[1]
-      } elseif ($val -match '^"((?:[^"\\]|\\.)*)"$') {
-        try { $parsed = ($val | ConvertFrom-Json) } catch { $res.Unparseable = $true }
-      } else {
-        $res.Unparseable = $true
-      }
-      if ($null -ne $parsed) {
-        if ($key -eq 'SCCACHE_BASEDIRS') {
-          $res.HasBasedirs = $true; $res.Basedirs = [string]$parsed
-        } else {
-          $res.HasVerbatim = $true; $res.Verbatim = [string]$parsed
-        }
-      }
-    } elseif ($line -match '(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|build["'']?\s*\.\s*["'']?rustflags)') {
-      $res.Unparseable = $true
-    }
+  $jsonOut = $null
+  if (Get-Command bun -ErrorAction SilentlyContinue) {
+    $js = @'
+const fs = require("fs");
+const cfg = Bun.TOML.parse(fs.readFileSync(process.argv[1], "utf8"));
+const env = (cfg && typeof cfg.env === "object" && cfg.env !== null) ? cfg.env : {};
+const readEnv = (k) => {
+  if (!Object.prototype.hasOwnProperty.call(env, k)) return { has: false, val: "", ok: true };
+  const v = env[k];
+  if (typeof v === "string") return { has: true, val: v, ok: true };
+  if (v && typeof v === "object" && typeof v.value === "string") return { has: true, val: v.value, ok: true };
+  return { has: true, val: "", ok: false };
+};
+const bd = readEnv("SCCACHE_BASEDIRS");
+const vb = readEnv("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS");
+const hasBuildRf = !!(cfg && typeof cfg.build === "object" && cfg.build !== null && Object.prototype.hasOwnProperty.call(cfg.build, "rustflags"));
+console.log(JSON.stringify({
+  HasBuildRustflags: hasBuildRf,
+  HasBasedirs: bd.has,
+  Basedirs: bd.val,
+  HasVerbatim: vb.has,
+  Verbatim: vb.val,
+  Unparseable: !(bd.ok && vb.ok),
+}));
+'@
+    $jsonOut = & bun -e $js $cfgPath 2>$null
+  } elseif (Get-Command python3 -ErrorAction SilentlyContinue) {
+    $py = @'
+import json, sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    cfg = tomllib.load(f)
+env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+def read_env(k):
+    if k not in env:
+        return (False, "", True)
+    v = env[k]
+    if isinstance(v, str):
+        return (True, v, True)
+    if isinstance(v, dict) and isinstance(v.get("value"), str):
+        return (True, v["value"], True)
+    return (True, "", False)
+bd = read_env("SCCACHE_BASEDIRS")
+vb = read_env("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
+build = cfg.get("build")
+has_brf = isinstance(build, dict) and "rustflags" in build
+print(json.dumps({
+    "HasBuildRustflags": has_brf,
+    "HasBasedirs": bd[0],
+    "Basedirs": bd[1],
+    "HasVerbatim": vb[0],
+    "Verbatim": vb[1],
+    "Unparseable": not (bd[2] and vb[2]),
+}))
+'@
+    $jsonOut = & python3 -c $py $cfgPath 2>$null
+  }
+
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonOut)) {
+    $res.Unparseable = $true
+    return $res
+  }
+  try {
+    $obj = $jsonOut | ConvertFrom-Json
+    $res.HasBuildRustflags = [bool]$obj.HasBuildRustflags
+    $res.HasBasedirs       = [bool]$obj.HasBasedirs
+    $res.Basedirs          = [string]$obj.Basedirs
+    $res.HasVerbatim       = [bool]$obj.HasVerbatim
+    $res.Verbatim          = [string]$obj.Verbatim
+    $res.Unparseable       = [bool]$obj.Unparseable
+  } catch {
+    $res.Unparseable = $true
   }
   return $res
 }
@@ -113,7 +136,7 @@ try {
     $explicitEmptyBasedirs = ($hadBasedirs -and $prevBasedirs.Length -eq 0) -or
                              (-not $hadBasedirs -and $cfg.HasBasedirs -and $cfg.Basedirs.Length -eq 0)
     if ($cfg.Unparseable) {
-      Write-Warning 'dev-fast: user Cargo config uses an inline table or unsupported TOML form for sccache/rustflags; skipping -Sccache injection to preserve settings.'
+      Write-Warning 'dev-fast: could not parse user Cargo config (install bun or python3 >= 3.11); skipping -Sccache injection to preserve settings.'
     } elseif ($explicitEmptyBasedirs) {
       Write-Warning 'dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection.'
     } else {

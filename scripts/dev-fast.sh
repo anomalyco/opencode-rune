@@ -36,83 +36,66 @@ if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
   CFG_UNPARSEABLE="0"
 
   if [ -n "$CARGO_CFG" ]; then
-    # Quote-aware TOML scan for [build].rustflags and [env].SCCACHE_BASEDIRS* (handles bare and
-    # quoted TOML keys, strips # comments outside quotes, and flags inline tables / dotted keys
-    # as unparseable instead of guessing).
-    while IFS=$'\t' read -r k v; do
-      case "$k" in
-        HAS_BUILD_RF) CFG_HAS_BUILD_RF="1" ;;
-        UNPARSEABLE)  CFG_UNPARSEABLE="1" ;;
-        BASEDIRS)     CFG_HAS_BASEDIRS="1"; CFG_BASEDIRS="$v" ;;
-        VERBATIM)     CFG_HAS_VERBATIM="1"; CFG_VERBATIM="$v" ;;
-      esac
-    done < <(awk '
-      function strip_comment(s,    i, c, in_s, in_d, esc, out) {
-        in_s = 0; in_d = 0; esc = 0; out = ""
-        for (i = 1; i <= length(s); i++) {
-          c = substr(s, i, 1)
-          if (esc) { out = out c; esc = 0; continue }
-          if (in_d && c == "\\") { out = out c; esc = 1; continue }
-          if (!in_s && c == "\"") { in_d = !in_d; out = out c; continue }
-          if (!in_d && c == "\x27") { in_s = !in_s; out = out c; continue }
-          if (!in_s && !in_d && c == "#") { break }
-          out = out c
-        }
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
-        return out
-      }
-      function unquote_key(k) {
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
-        if (k ~ /^\x27[^\x27]*\x27$/ || k ~ /^"[^"\\]*"$/) {
-          return substr(k, 2, length(k) - 2)
-        }
-        return k
-      }
-      function parse_toml_str(v,    body) {
-        if (v ~ /^\x27[^\x27]*\x27$/) return substr(v, 2, length(v) - 2)
-        if (v ~ /^"([^"\\]|\\.)*"$/) {
-          body = substr(v, 2, length(v) - 2)
-          gsub(/\\"/, "\"", body)
-          gsub(/\\\\/, "\\", body)
-          return body
-        }
-        return "\x01UNPARSEABLE"
-      }
-      {
-        line = strip_comment($0)
-        if (line == "") next
-        if (line ~ /^\[[^\[\]]+\]$/) {
-          hdr = substr(line, 2, length(line) - 2)
-          if (hdr ~ /(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|rustflags)/) {
-            print "UNPARSEABLE\t1"
-          }
-          sec = unquote_key(hdr)
-          next
-        }
-        eq = index(line, "=")
-        if (eq > 0) {
-          key = unquote_key(substr(line, 1, eq - 1))
-          raw = substr(line, eq + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", raw)
-          if (sec == "build" && key == "rustflags") {
-            print "HAS_BUILD_RF\t1"; next
-          }
-          if (sec == "env" && (key == "SCCACHE_BASEDIRS" || key == "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")) {
-            val = parse_toml_str(raw)
-            if (val == "\x01UNPARSEABLE") {
-              print "UNPARSEABLE\t1"
-            } else if (key == "SCCACHE_BASEDIRS") {
-              print "BASEDIRS\t" val
-            } else {
-              print "VERBATIM\t" val
-            }
-            next
-          }
-        }
-        if (line ~ /(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|build["\x27]?[[:space:]]*\.[[:space:]]*["\x27]?rustflags)/) {
-          print "UNPARSEABLE\t1"
-        }
-      }
-    ' "$CARGO_CFG")
+    # Parse user Cargo config with a spec-compliant TOML 1.0 parser (bun or python3 tomllib);
+    # if neither is available or parsing fails, skip injection rather than dropping user settings.
+    TOML_LINES=""
+    if command -v bun >/dev/null 2>&1; then
+      TOML_LINES="$(bun -e '
+        const fs = require("fs");
+        const cfg = Bun.TOML.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const env = (cfg && typeof cfg.env === "object" && cfg.env !== null) ? cfg.env : {};
+        const readEnv = (k) => {
+          if (!Object.prototype.hasOwnProperty.call(env, k)) return [false, "", true];
+          const v = env[k];
+          if (typeof v === "string") return [true, v, true];
+          if (v && typeof v === "object" && typeof v.value === "string") return [true, v.value, true];
+          return [true, "", false];
+        };
+        const [hasBd, bd, okBd] = readEnv("SCCACHE_BASEDIRS");
+        const [hasVb, vb, okVb] = readEnv("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS");
+        const hasBrf = !!(cfg && typeof cfg.build === "object" && cfg.build !== null && Object.prototype.hasOwnProperty.call(cfg.build, "rustflags"));
+        if (!okBd || !okVb || bd.includes("\n") || vb.includes("\n")) { console.log("UNPARSEABLE\t1"); process.exit(0); }
+        if (hasBrf) console.log("HAS_BUILD_RF\t1");
+        if (hasBd) console.log("BASEDIRS\t" + bd);
+        if (hasVb) console.log("VERBATIM\t" + vb);
+      ' "$CARGO_CFG" 2>/dev/null)" || CFG_UNPARSEABLE="1"
+    elif command -v python3 >/dev/null 2>&1; then
+      TOML_LINES="$(python3 -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    cfg = tomllib.load(f)
+env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+def read_env(k):
+    if k not in env: return (False, "", True)
+    v = env[k]
+    if isinstance(v, str): return (True, v, True)
+    if isinstance(v, dict) and isinstance(v.get("value"), str): return (True, v["value"], True)
+    return (True, "", False)
+has_bd, bd, ok_bd = read_env("SCCACHE_BASEDIRS")
+has_vb, vb, ok_vb = read_env("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
+build = cfg.get("build")
+has_brf = isinstance(build, dict) and "rustflags" in build
+if not ok_bd or not ok_vb or "\n" in bd or "\n" in vb:
+    print("UNPARSEABLE\t1")
+    sys.exit(0)
+if has_brf: print("HAS_BUILD_RF\t1")
+if has_bd: print("BASEDIRS\t" + bd)
+if has_vb: print("VERBATIM\t" + vb)
+' "$CARGO_CFG" 2>/dev/null)" || CFG_UNPARSEABLE="1"
+    else
+      CFG_UNPARSEABLE="1"
+    fi
+
+    if [ "$CFG_UNPARSEABLE" = "0" ] && [ -n "$TOML_LINES" ]; then
+      while IFS=$'\t' read -r k v; do
+        case "$k" in
+          HAS_BUILD_RF) CFG_HAS_BUILD_RF="1" ;;
+          UNPARSEABLE)  CFG_UNPARSEABLE="1" ;;
+          BASEDIRS)     CFG_HAS_BASEDIRS="1"; CFG_BASEDIRS="$v" ;;
+          VERBATIM)     CFG_HAS_VERBATIM="1"; CFG_VERBATIM="$v" ;;
+        esac
+      done <<< "$TOML_LINES"
+    fi
   fi
 
   EXPLICIT_EMPTY_BASEDIRS="0"
@@ -123,7 +106,7 @@ if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
   fi
 
   if [ "$CFG_UNPARSEABLE" = "1" ]; then
-    echo "dev-fast: user Cargo config uses an inline table or unsupported TOML form for sccache/rustflags; skipping OPENCODE_DEV_SCCACHE injection to preserve settings." >&2
+    echo "dev-fast: could not parse user Cargo config (install bun or python3 >= 3.11); skipping OPENCODE_DEV_SCCACHE injection to preserve settings." >&2
   elif [ "$EXPLICIT_EMPTY_BASEDIRS" = "1" ]; then
     echo "dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection." >&2
   else
