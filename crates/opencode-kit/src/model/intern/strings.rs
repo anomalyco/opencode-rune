@@ -391,20 +391,11 @@ impl Hash for OptParentId {
 impl PartialEq<Option<&str>> for OptParentId {
     #[inline] fn eq(&self, other: &Option<&str>) -> bool { self.as_deref() == *other }
 }
-impl PartialEq<OptParentId> for Option<&str> {
-    #[inline] fn eq(&self, other: &OptParentId) -> bool { *self == other.as_deref() }
-}
 impl PartialEq<Option<Box<str>>> for OptParentId {
     #[inline] fn eq(&self, other: &Option<Box<str>>) -> bool { self.as_deref() == other.as_deref() }
 }
-impl PartialEq<OptParentId> for Option<Box<str>> {
-    #[inline] fn eq(&self, other: &OptParentId) -> bool { self.as_deref() == other.as_deref() }
-}
 impl PartialEq<Option<String>> for OptParentId {
     #[inline] fn eq(&self, other: &Option<String>) -> bool { self.as_deref() == other.as_deref() }
-}
-impl PartialEq<OptParentId> for Option<String> {
-    #[inline] fn eq(&self, other: &OptParentId) -> bool { self.as_deref() == other.as_deref() }
 }
 
 impl From<&str> for OptParentId { #[inline] fn from(s: &str) -> Self { intern_parent(s) } }
