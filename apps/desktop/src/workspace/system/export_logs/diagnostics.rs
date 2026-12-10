@@ -10,7 +10,7 @@ use std::path::Path;
 use browser_pane::{
     BrowserHost, Distrust, ENGINE_REVISION, EngineStatus, Fault, Net, PauseReason, TabResidency,
 };
-use opencode_feature_settings::{CODE_FONTS, Settings, TERMINAL_FONTS, UI_FONTS};
+use opencode_feature_settings::{CODE_FONTS, Choice, Settings, TERMINAL_FONTS, UI_FONTS};
 use opencode_plugin_spec::ConsoleLevel;
 use opencode_servers::ServerConn;
 use opencode_servers::health::{Health, ProbeResult};

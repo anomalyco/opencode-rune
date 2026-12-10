@@ -89,6 +89,10 @@ pub(super) fn scrub_headers_and_kv(input: &str) -> String {
         ("secret", true, "<REDACTED>"),
         ("token", true, "<REDACTED>"),
         ("hostname", false, "<redacted-host>"),
+        ("mainpid", false, "<REDACTED>"),
+        ("main_pid", false, "<REDACTED>"),
+        ("main-pid", false, "<REDACTED>"),
+        ("pid", false, "<REDACTED>"),
     ];
 
     let bytes = input.as_bytes();
