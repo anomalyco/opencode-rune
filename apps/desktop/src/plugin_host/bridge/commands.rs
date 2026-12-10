@@ -641,7 +641,9 @@ pub struct MenubarRow {
 
 fn menubar_row(key: &'static str, s: &opencode_plugin_spec::MenubarItemSpec, enabled: bool) -> MenubarRow {
     // Check for Updates… names the updater's discrete phase: Downloading Update…, Restart to Update.
-    let label = (key == "updater.check").then(|| crate::updater::menu_label(&crate::updater::menu_item())).flatten().unwrap_or_else(|| s.label.clone());
+    // Beta keeps its check-only item (`run_menubar`), so its words stay Check for Updates….
+    let phased = key == "updater.check" && services::app::channel() != opencode_plugin_spec::Channel::Beta;
+    let label = phased.then(|| crate::updater::menu_label(&crate::updater::menu_item())).flatten().unwrap_or_else(|| s.label.clone());
     MenubarRow { key, menu: s.menu.as_str().to_owned(), label, order: s.order.unwrap_or(0), enabled, after: s.after.clone(), bind: s.bind.clone() }
 }
 

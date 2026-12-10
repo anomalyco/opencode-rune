@@ -7,7 +7,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode_feature_updater::{
-    BuildInfo, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
+    BuildInfo, Polled, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
     installs_on_quit, poll, poll_owed, shared_enabled,
 };
 
@@ -680,9 +680,13 @@ impl Feature<App> for UpdaterFeature {
                     }
                 });
             }
-            let changed = poll(s, tx);
-            if changed {
+            let polled = poll(s, tx);
+            if polled != Polled::Unchanged {
                 progress::changed(s, tx);
+            }
+            // Only the view or an answer moves what plugins hear: progress stays with the toast,
+            // the pill and Settings › Updates.
+            if polled == Polled::Changed {
                 let state = state_record(s);
                 let mut notice = s.kernel.slots.untracked(&UPDATER_NOTICE).clone();
                 let effect = step_installed_notice(&mut notice, InstalledNoticeEvent::StateChanged(state.as_ref()));
@@ -693,7 +697,7 @@ impl Feature<App> for UpdaterFeature {
                     crate::plugin_host::notify_updater_state_changed(s, tx);
                 }
             }
-            changed
+            polled != Polled::Unchanged
         });
         builder.schedule(crate::tick::stage::PERSIST_FLUSH, "updater.poll_owed", |s, _, _| {
             poll_owed(s);

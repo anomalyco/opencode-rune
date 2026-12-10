@@ -148,12 +148,15 @@ fn dispatch(s: &mut App, event: Event, tx: Option<&mut Tx>) {
     }
 }
 
-/// Whether the service still works on a check or a staging release: once it has settled, its
-/// answer (on its way through `Settled`) says what happened, not `Checking…`.
+/// Whether the service still works on a check or a staging release, a silent refresh behind a
+/// ready update or an offered download included: once it has settled, its answer (on its way
+/// through `Settled`) says what happened, not `Checking…`.
 fn busy(app: &App) -> bool {
     app.kernel.slots.untracked(&UPDATER).service().is_some_and(|service| {
         let service = service.borrow();
-        service.staging_version_now().is_some() || matches!(service.snapshot().state, View::Checking | View::Starting)
+        service.staging_version_now().is_some()
+            || service.is_manual_check_active()
+            || matches!(service.snapshot().state, View::Checking | View::Starting)
     })
 }
 

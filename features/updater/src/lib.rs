@@ -170,19 +170,21 @@ enum Lifecycle {
     Idle,
     /// Its start waits for storage to say whether this copy holds the profile.
     WaitingProfile,
-    /// Attached to the shared updater service; `seen` is the revision and progress revision this
-    /// window last showed.
+    /// Attached to the shared updater service; `seen` is the revision this window last showed and
+    /// `progress_seen` the progress revision, kept in a `Cell` so a progress-only tick never
+    /// writes through the tracked slot.
     Running {
         service: Rc<RefCell<UpdaterService>>,
-        seen: (u64, u64),
+        seen: u64,
+        progress_seen: Cell<u64>,
     },
 }
 
 enum LifecycleEvent {
     StartRequested { allowed: bool, holds_profile: Option<bool> },
     ProfileDecided { allowed: bool, holds_profile: bool },
-    Attached { service: Rc<RefCell<UpdaterService>>, seen: (u64, u64) },
-    RevisionSeen((u64, u64)),
+    Attached { service: Rc<RefCell<UpdaterService>>, seen: u64, progress_seen: u64 },
+    RevisionSeen(u64),
     Closing,
 }
 
@@ -212,12 +214,12 @@ fn step(state: &mut Lifecycle, event: LifecycleEvent) -> LifecycleEffect {
             LifecycleEffect::Attach
         }
         (Lifecycle::WaitingProfile, LifecycleEvent::ProfileDecided { .. }) => LifecycleEffect::None,
-        (Lifecycle::Idle, LifecycleEvent::Attached { service, seen }) => {
-            *state = Lifecycle::Running { service, seen };
+        (Lifecycle::Idle, LifecycleEvent::Attached { service, seen, progress_seen }) => {
+            *state = Lifecycle::Running { service, seen, progress_seen: Cell::new(progress_seen) };
             LifecycleEffect::None
         }
-        (Lifecycle::Running { service, .. }, LifecycleEvent::RevisionSeen(seen)) => {
-            *state = Lifecycle::Running { service, seen };
+        (Lifecycle::Running { service, progress_seen, .. }, LifecycleEvent::RevisionSeen(seen)) => {
+            *state = Lifecycle::Running { service, seen, progress_seen };
             LifecycleEffect::None
         }
         (Lifecycle::Running { service, .. }, LifecycleEvent::Closing) => LifecycleEffect::Detach(service),
@@ -473,14 +475,14 @@ fn attach_service(s: &mut dyn UpdaterHost) {
         }
     };
     WINDOWS.set(WINDOWS.get() + 1);
-    let (version, channel, seen) = {
+    let (version, channel, seen, progress_seen) = {
         let service = service.borrow();
-        (service.snapshot().version.clone(), service.snapshot().channel.clone(), (service.revision(), service.progress_revision()))
+        (service.snapshot().version.clone(), service.snapshot().channel.clone(), service.revision(), service.progress_revision())
     };
     let updater = s.updater_mut();
     updater.version = version;
     updater.channel = channel;
-    step(&mut updater.state, LifecycleEvent::Attached { service, seen });
+    step(&mut updater.state, LifecycleEvent::Attached { service, seen, progress_seen });
 }
 
 /// This build's platform updater, on the updater's worker thread.
@@ -489,22 +491,38 @@ fn make_platform() -> Option<std::sync::Arc<dyn platform::Platform>> {
     platform::make(&exe, build_version(), build_channel(), updates)
 }
 
+/// What [`poll`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polled {
+    Unchanged,
+    /// Only a check someone waits on moved on: its toast, pill and Settings row redraw, and
+    /// nothing tracked changes.
+    Progress,
+    /// The view changed or an answer landed.
+    Changed,
+}
+
 /// Feeds the service's results to this window on the app's thread, and answers the plugins'
 /// checks and installs that settled; zero allocations when idle. An install that handed off
 /// quits the app, which saves every window first (`App::on_quit`), so the update opens each of
 /// them again.
-pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
-    let Lifecycle::Running { service, seen } = &s.updater().state else { return false };
+pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> Polled {
+    let Lifecycle::Running { service, seen, progress_seen } = &s.updater().state else { return Polled::Unchanged };
     let (service, seen) = (service.clone(), *seen);
     let (quit, relaunch, revision, version) = {
         let mut service = service.borrow_mut();
         service.poll();
-        let now = (service.revision(), service.progress_revision());
-        if now == seen && !service.quit_pending() {
-            return false;
+        let progressed = progress_seen.replace(service.progress_revision()) != service.progress_revision();
+        if service.revision() == seen && !service.quit_pending() {
+            if progressed {
+                // Through `&`, untracked: progress wakes no `Dep::Updater` reader.
+                tx.animated();
+                return Polled::Progress;
+            }
+            return Polled::Unchanged;
         }
         // The worker names the running version once it's up (the bundle's, on macOS).
-        (service.take_quit(), service.relaunches(), now, service.snapshot().version.clone())
+        (service.take_quit(), service.relaunches(), service.revision(), service.snapshot().version.clone())
     };
     {
         let updater = s.updater_mut();
@@ -528,7 +546,7 @@ pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
     }
     // Worker progress can share a frame with a dock or toast transition.
     tx.animated();
-    true
+    Polled::Changed
 }
 
 fn answer_waiting(service: &Rc<RefCell<UpdaterService>>) {
@@ -605,7 +623,8 @@ pub fn with_shared_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
 }
 
 /// Checks for updates now and passes the resulting [`StateView`] to `done`; the check's ticket,
-/// for [`forget_check`], while one waits.
+/// for [`forget_check`], while it still waits (`None` when it answered at once: no updater
+/// here, or an installation under way).
 pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 'static) -> Option<Ticket> {
     let Some(service) = s.updater().service_ref() else {
         let view = if is_suppressed() {
@@ -619,7 +638,8 @@ pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 's
     let ticket = service.borrow_mut().check();
     WAITING.with_borrow_mut(|w| w.push(Waiting::Check(ticket, Box::new(done))));
     answer_waiting(service);
-    Some(ticket)
+    let waits = WAITING.with_borrow(|w| w.iter().any(|x| matches!(x, Waiting::Check(t, _) if *t == ticket)));
+    waits.then_some(ticket)
 }
 
 /// Stops waiting on check `ticket` (its window closes): `done` is dropped unanswered, and the
