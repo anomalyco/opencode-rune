@@ -337,7 +337,7 @@ impl App {
             self.timeline_fx.ends.reopen(id);
         }
         if *self.route != Route::here(id.to_owned()) {
-            crate::shell::memory_reclaim::on_tab_switched(self);
+            crate::shell::memory_reclaim::on_tab_switched(self, Some(id));
         }
         *self.route = Route::here(id.to_owned());
         self.pages.set_active(Some(id));

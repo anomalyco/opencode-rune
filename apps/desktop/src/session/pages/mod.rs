@@ -87,9 +87,15 @@ impl State {
     pub fn rest(&mut self, keep: &dyn Fn(&str) -> bool) {
         self.sync.retain(keep);
         let server = self.server().to_owned();
+        let mut dropped = Vec::new();
         if let Some(pool) = &self.pool && let QueueState::Running(q) = &mut *pool.shared.lock().unwrap_or_else(PoisonError::into_inner) {
-            q.ready.retain(|e| keep(&e.page().key.id)); q.taken_pending.retain(|w| w.strong_count() > 0); q.bridge_users.retain(|id, _| keep(id));
+            let mut i = 0;
+            while i < q.ready.len() {
+                if keep(&q.ready[i].page().key.id) { i += 1; } else if let Some(e) = q.ready.remove(i) && e.is_loaded() { dropped.push(e); }
+            }
+            q.taken_pending.retain(|w| w.strong_count() > 0); q.bridge_users.retain(|id, _| keep(id));
         }
+        if !dropped.is_empty() { opencode_ui::drop_off_ui(dropped); }
         self.histories.retain(&server, keep);
         self.gaps.retain(|id, _| keep(id));
         self.bridges.retain(|id, _| keep(id));
@@ -102,9 +108,15 @@ impl State {
     pub fn forget(&mut self, id: &str) {
         self.sync.forget(id);
         let server = self.server().to_owned();
+        let mut dropped = Vec::new();
         if let Some(pool) = &self.pool && let QueueState::Running(q) = &mut *pool.shared.lock().unwrap_or_else(PoisonError::into_inner) {
-            q.ready.retain(|e| e.page().key.id != id); q.bridge_users.remove(id);
+            let mut i = 0;
+            while i < q.ready.len() {
+                if q.ready[i].page().key.id != id { i += 1; } else if let Some(e) = q.ready.remove(i) && e.is_loaded() { dropped.push(e); }
+            }
+            q.bridge_users.remove(id);
         }
+        if !dropped.is_empty() { opencode_ui::drop_off_ui(dropped); }
         self.histories.forget(&server, id);
         self.gaps.remove(id);
         self.bridges.remove(id);
