@@ -122,6 +122,9 @@ impl HistoryStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA secure_delete = ON;
+            PRAGMA cache_size = -256;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 0;
             CREATE TABLE IF NOT EXISTS pages (
                 id INTEGER PRIMARY KEY,
                 key TEXT NOT NULL UNIQUE,
@@ -145,9 +148,15 @@ impl HistoryStore {
         &self.path
     }
 
+    fn shrink_sqlite(&self) {
+        let _ = self.conn.release_memory();
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory");
+    }
+
     /// Drops the in-memory omnibox search index to reclaim RAM without touching `history.sqlite`.
     pub fn evict_index(&mut self) {
         step_index(&mut self.index, IndexEvent::Evict);
+        self.shrink_sqlite();
     }
 
     /// Approximate heap bytes currently held by the loaded omnibox `PageIndex` (`0` when unloaded).
@@ -433,6 +442,7 @@ impl HistoryStore {
         if self.count() > MAX_PAGES {
             self.prune(0);
         }
+        self.shrink_sqlite();
         Ok(imported)
     }
 
@@ -559,6 +569,7 @@ impl HistoryStore {
         }
         idx.shrink_to_fit();
         step_index(&mut self.index, IndexEvent::Load { index: idx, coverage, now });
+        self.shrink_sqlite();
     }
 
     fn prune(&mut self, room: usize) {
@@ -575,6 +586,7 @@ impl HistoryStore {
             }
         }
         if scored.len() <= keep {
+            self.shrink_sqlite();
             return;
         }
         scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
@@ -599,6 +611,7 @@ impl HistoryStore {
             }
             self.reconcile_coverage();
         }
+        self.shrink_sqlite();
     }
 }
 

@@ -46,12 +46,13 @@ pub struct BootReport {
 
 type StateKey = (String, String);
 type Value = Option<Arc<str>>;
+type StateValue = (Value, u64);
 
 pub(crate) struct Web {
     ls: Option<web_sys::Storage>,
     pub(crate) idb: Idb,
     seq: Seq,
-    state: WriteBehindState<StateKey, Value>,
+    state: WriteBehindState<StateKey, StateValue>,
     gc: DraftGcState,
     /// When this session last touched each blob (a blob put or referenced).
     pub(crate) touched: HashMap<String, i64>,
@@ -87,7 +88,7 @@ impl Storage {
         let mut report = BootReport::default();
         let ls = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
         let mut cache = crate::cache::Cache { complete: true, docs_index: DocsIndex::Loading, ..Default::default() };
-        let mut rows: BTreeMap<String, BTreeMap<String, Arc<str>>> = BTreeMap::new();
+        let mut rows: BTreeMap<String, BTreeMap<String, crate::cache::StateVal>> = BTreeMap::new();
         if let Some(ls) = &ls {
             for i in 0..ls.length().unwrap_or(0) {
                 let Some(full) = ls.key(i).ok().flatten() else { continue };
@@ -110,12 +111,16 @@ impl Storage {
                         cache.trust.insert(key.to_owned(), value);
                     }
                     _ => {
-                        rows.entry(name.to_owned()).or_default().insert(key.to_owned(), value.into());
+                        rows.entry(name.to_owned()).or_default().insert(key.to_owned(), crate::cache::StateVal::Present(value.into()));
                     }
                 }
             }
         }
         for (name, rows) in rows {
+            if crate::is_lazy_plugin_namespace(&name) && !rows.is_empty() {
+                cache.pin_state_load(&name);
+                cache.finish_state_load(&name);
+            }
             cache.state.insert(name, crate::cache::Namespace::Loaded { rows, revision: 1 });
         }
         let cache = Arc::new(std::sync::Mutex::new(cache));
@@ -162,11 +167,24 @@ impl Backend {
     }
 
     pub(crate) fn evictable(&self) -> bool {
-        self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_)))
+        self.web.as_ref().is_some_and(|w| {
+            let w = w.borrow();
+            matches!(w.idb, Idb::Open(_)) && w.ls.is_some()
+        })
     }
 
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
         self.web.as_ref().is_some_and(|w| !matches!(w.borrow().idb, Idb::Failed))
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.web.as_ref().is_some_and(|w| w.borrow().ls.is_some())
+    }
+
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+        let web = self.web.as_ref()?;
+        let w = web.borrow();
+        w.ls.as_ref()?.get_item(&format!("{name}:{key}")).ok().flatten().map(Arc::from)
     }
 
     pub(crate) fn shrink_memory(&self) {}
@@ -201,12 +219,12 @@ fn ls_set(web: &Rc<RefCell<Web>>, key: &str, value: Option<&str>) -> Result<(), 
 
 fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
     match cmd {
-        Cmd::State { name, key, value } => {
-            state_event(web, WriteBehindEvent::Set { key: (name, key), value });
+        Cmd::State { name, key, value, seq } => {
+            state_event(web, WriteBehindEvent::Set { key: (name, key), value: (value, seq) });
         }
         Cmd::ClearState { name } => {
             let n = name.clone();
-            state_event(web, WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &Value| k.0 == n)));
+            state_event(web, WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &StateValue| k.0 == n)));
             let prefix = format!("{name}:");
             let keys: Vec<String> = {
                 let w = web.borrow();
@@ -226,11 +244,41 @@ fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
                 done(r.map_err(crate::StorageError));
             }
         }
-        // Every namespace was read at open.
+        // Every namespace was read at open; rehydrate any evicted lazy plugin rows from localStorage.
         Cmd::LoadState { names, done } => {
-            drop(names);
+            let (ls, cache) = {
+                let w = web.borrow();
+                (w.ls.clone(), w.cache.clone())
+            };
+            let mut pinned = Vec::new();
+            if let Some(ls) = ls {
+                let mut c = lock_cache(&cache);
+                for name in names {
+                    let keys = c.evicted_state_keys(&name);
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let mut rows = BTreeMap::new();
+                    for key in keys {
+                        if let Ok(Some(v)) = ls.get_item(&format!("{name}:{key}")) {
+                            rows.insert(key, Arc::<str>::from(v));
+                        }
+                    }
+                    c.hydrate(&name, rows);
+                    if crate::is_lazy_plugin_namespace(&name) {
+                        c.pin_state_load(&name);
+                        pinned.push(name);
+                    }
+                }
+            }
             if let Some(done) = done {
                 done();
+            }
+            if !pinned.is_empty() {
+                let mut c = lock_cache(&cache);
+                for name in &pinned {
+                    c.finish_state_load(name);
+                }
             }
         }
         other => idb(web, other),
@@ -238,7 +286,7 @@ fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
 }
 
 /// Steps the state buffer; a batch is written to `localStorage` at once. Returns rows written.
-fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, Value>) -> usize {
+fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, StateValue>) -> usize {
     let effects: Vec<_> = {
         let mut w = web.borrow_mut();
         let Web { seq, state, .. } = &mut *w;
@@ -255,6 +303,15 @@ fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, Value>)
             }
             WriteBehindEffect::WriteBatch { attempt, batch } => {
                 let result = write_state(web, &batch);
+                if result.is_ok() {
+                    let cache = web.borrow().cache.clone();
+                    let mut guard = lock_cache(&cache);
+                    for ((name, key), (_, seq)) in &batch {
+                        if *seq > 0 {
+                            guard.clear_state_dirty(name, key, *seq);
+                        }
+                    }
+                }
                 written += batch.len();
                 let event = match result {
                     Ok(()) => WriteBehindEvent::WriteSucceeded { attempt },
@@ -269,8 +326,8 @@ fn state_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<StateKey, Value>)
     written
 }
 
-fn write_state(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, Value>) -> Result<(), String> {
-    for ((name, key), value) in batch {
+fn write_state(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, StateValue>) -> Result<(), String> {
+    for ((name, key), (value, _)) in batch {
         ls_set(web, &format!("{name}:{key}"), value.as_deref())?;
     }
     Ok(())

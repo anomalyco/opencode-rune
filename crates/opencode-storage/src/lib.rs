@@ -221,8 +221,10 @@ pub(crate) use outbox::OutboxOp;
 
 /// What the stores send the storage thread (or the web backend).
 pub(crate) enum Cmd {
-    State { name: String, key: String, value: Option<Arc<str>> },
+    State { name: String, key: String, value: Option<Arc<str>>, seq: u64 },
     ClearState { name: String },
+    #[cfg(not(target_arch = "wasm32"))]
+    GetState { name: String, key: String, done: Box<dyn FnOnce(Option<Arc<str>>) + Send> },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
@@ -355,10 +357,11 @@ impl Storage {
         self.inner.cache.try_lock().map_or(0, |c| c.estimated_bytes())
     }
 
-    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored`, drops empty
-    /// forgotten window namespaces, shrinks over-allocated maps, and asynchronously asks a running
-    /// SQLite writer thread to release idle page-cache memory. Never downgrades loaded state
-    /// namespaces and never blocks on SQLite or cache contention.
+    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored` and clean lazy plugin
+    /// `StateVal::Present` entries (e.g. `plugin.terminal`) back to `StateVal::Stored`, drops
+    /// empty forgotten window namespaces, shrinks over-allocated maps, and asynchronously asks a
+    /// running SQLite writer thread to release idle page-cache memory. Never downgrades loaded
+    /// state namespaces to `Unloaded` and never blocks on SQLite or cache contention.
     pub fn trim_cold(&self) -> usize {
         let evict_docs = self.inner.backend.evictable();
         let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs));
@@ -370,6 +373,14 @@ impl Storage {
 
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
         self.inner.backend.tracks_dirty_docs()
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.inner.backend.tracks_dirty_state()
+    }
+
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+        self.inner.backend.read_state_cold(name, key)
     }
 
     /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when

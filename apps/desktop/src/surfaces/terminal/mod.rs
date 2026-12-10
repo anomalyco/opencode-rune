@@ -38,8 +38,9 @@ fn write_terminal_storage_batch(
     rows: Vec<(String, persist::BatchRow)>,
 ) {
     crate::storage::with_storage(move |s| {
-        // Evicted workspaces (past the 20 kept) leave with the save that dropped them.
-        for (key, _) in s.state().items(namespace).unwrap_or_default() {
+        // Evicted workspaces (past the 20 kept) leave with the save that dropped them without
+        // reading or cloning 2,000-row VT values (resident keys stay intact across `trim_cold`).
+        for key in s.state().keys(namespace).unwrap_or_default() {
             if key.starts_with(&prefix) && !rows.iter().any(|(k, _)| *k == key) {
                 s.state().delete(namespace, &key);
             }
@@ -173,12 +174,19 @@ impl TerminalSurfaceHost for App {
 
     fn load_storage_namespace(&self, ns: &str) {
         let ns = ns.to_owned();
-        crate::storage::with_storage(move |s| s.state().load(&[ns.as_str()], None));
+        crate::storage::with_storage(move |s| {
+            s.state().load(&[ns.as_str()], Some(Box::new(crate::storage::wake_all)));
+        });
     }
 
     fn storage_items(&self, ns: &str) -> Option<Vec<(String, String)>> {
-        crate::storage::items(ns)
-            .map(|rows| rows.into_iter().map(|(k, v)| (k, (*v).to_owned())).collect())
+        if let Some(rows) = crate::storage::items(ns) {
+            return Some(rows.into_iter().map(|(k, v)| (k, (*v).to_owned())).collect());
+        }
+        if crate::storage::has_evicted_state(ns) {
+            self.load_storage_namespace(ns);
+        }
+        None
     }
 
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
@@ -186,7 +194,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
-        Some(|ns, key| crate::storage::json(ns, key))
+        Some(|ns, key| crate::storage::json_cold(ns, key))
     }
 
     fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {

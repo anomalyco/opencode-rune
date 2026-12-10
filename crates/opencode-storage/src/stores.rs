@@ -16,7 +16,12 @@ pub struct StateStore<'a> {
 
 impl StateStore<'_> {
     pub fn get(&self, name: &str, key: &str) -> Lookup {
-        self.storage.cache().get(name, key)
+        let mut cache = self.storage.cache();
+        let res = cache.get(name, key);
+        if crate::is_lazy_plugin_namespace(name) && matches!(res, Lookup::Ready(Some(_))) {
+            cache.note_state_read(name);
+        }
+        res
     }
 
     /// The value as text; none when absent or not loaded yet.
@@ -24,6 +29,16 @@ impl StateStore<'_> {
         match self.get(name, key) {
             Lookup::Ready(v) => v,
             Lookup::Pending => None,
+        }
+    }
+
+    /// Reads one row's text: from memory when present, or synchronously from backing storage when
+    /// a cold lazy plugin row is [`crate::cache::StateVal::Stored`] (or unloaded). Intended for
+    /// background worker threads (e.g. `terminal-saves`), never the native UI thread.
+    pub fn read_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+        match self.get(name, key) {
+            Lookup::Ready(v) => v,
+            Lookup::Pending => self.storage.read_state_cold(name, key),
         }
     }
 
@@ -51,14 +66,31 @@ impl StateStore<'_> {
             return cache.state.get(name).map_or(0, crate::cache::Namespace::revision);
         }
         let revision = cache.set(name, key.to_owned(), value.clone());
-        // Enqueue while holding the cache lock so concurrent writers land in cache order.
-        self.storage.send(Cmd::State { name: name.to_owned(), key: key.to_owned(), value });
+        let seq = if self.storage.tracks_dirty_state() && crate::is_lazy_plugin_namespace(name) {
+            cache.mark_state_dirty(name, key)
+        } else {
+            0
+        };
+        // Enqueue while holding the cache lock so concurrent writers' seq and Cmd order match.
+        self.storage.send(Cmd::State { name: name.to_owned(), key: key.to_owned(), value, seq });
         revision
     }
 
-    /// Every row of `name`; none until a lazy namespace is loaded ([`StateStore::load`]).
+    /// Every stored key of `name` (including cold [`crate::cache::StateVal::Stored`] rows) without
+    /// reading or cloning values; none until a lazy namespace is loaded ([`StateStore::load`]).
+    pub fn keys(&self, name: &str) -> Option<Vec<String>> {
+        self.storage.cache().keys(name)
+    }
+
+    /// Every row of `name` when all values are resident; none while unloaded or if cold lazy
+    /// plugin rows were evicted to [`crate::cache::StateVal::Stored`].
     pub fn items(&self, name: &str) -> Option<Vec<(String, Arc<str>)>> {
-        self.storage.cache().items(name)
+        let mut cache = self.storage.cache();
+        let res = cache.items(name);
+        if res.is_some() && crate::is_lazy_plugin_namespace(name) {
+            cache.note_state_read(name);
+        }
+        res
     }
 
     /// Removes every row of `name` (a window closed for good).
@@ -75,14 +107,23 @@ impl StateStore<'_> {
         self.storage.cache().state.get(name).map_or(0, crate::cache::Namespace::revision)
     }
 
-    /// Whether `name` is in memory in full.
+    /// Whether `name`'s key index is in memory in full.
     pub fn is_loaded(&self, name: &str) -> bool {
         self.storage.cache().is_loaded(name)
     }
 
-    /// Loads lazy namespaces on the storage thread; `done` runs there once they're in memory.
+    /// Whether `name` is loaded with one or more cold rows evicted to [`crate::cache::StateVal::Stored`].
+    pub fn has_evicted(&self, name: &str) -> bool {
+        self.storage.cache().has_evicted_state(name)
+    }
+
+    /// Loads lazy namespaces (or rehydrates evicted cold rows) on the storage thread; `done` runs
+    /// there once they're in memory.
     pub fn load(&self, names: &[&str], done: Option<Loaded>) {
-        let names: Vec<String> = { names.iter().filter(|n| !self.is_loaded(n)).map(|n| (*n).to_owned()).collect() };
+        let names: Vec<String> = {
+            let cache = self.storage.cache();
+            names.iter().filter(|n| cache.needs_load(n)).map(|n| (*n).to_owned()).collect()
+        };
         if names.is_empty() {
             if let Some(done) = done {
                 done();

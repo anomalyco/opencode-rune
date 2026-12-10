@@ -481,6 +481,16 @@ pub fn text(name: &str, key: &str) -> Option<Arc<str>> {
 }
 
 pub fn json(name: &str, key: &str) -> Option<Value> { serde_json::from_str(&text(name, key)?).ok() }
+
+/// Reads one state row as JSON, falling back to backing storage when a cold lazy plugin row was
+/// evicted (`StateVal::Stored`). For background worker threads only (`terminal-saves`).
+pub fn json_cold(name: &str, key: &str) -> Option<Value> {
+    let raw = with(
+        |s| s.state().read_cold(name, key),
+        |boot, queued| queued.current_state(boot, name, key),
+    )?;
+    serde_json::from_str(&raw).ok()
+}
 /// Sets `name`/`key` to `value` (JSON text). An unchanged value writes nothing.
 pub fn set(name: &str, key: &str, value: String) { put(name, key, Some(Arc::from(value))); }
 pub fn set_json(name: &str, key: &str, value: &Value) { set(name, key, value.to_string()); }
@@ -587,8 +597,11 @@ pub fn in_memory() -> bool {
     matches!(&*guard, Some(Phase::Memory(_)) | None)
 }
 
-/// Whether every row of namespace `name` is in memory (never before stage B).
+/// Whether every row key of namespace `name` is in memory (never before stage B).
 pub fn is_loaded(name: &str) -> bool { with(|s| s.state().is_loaded(name), |_, _| false) }
+
+/// Whether `name` is loaded with one or more cold rows evicted to `StateVal::Stored`.
+pub fn has_evicted_state(name: &str) -> bool { with(|s| s.state().has_evicted(name), |_, _| false) }
 
 /// A plugin's value (a `plugin.<id>` row): from memory, or before stage B from the boot packet;
 /// `Pending` when neither has it yet (a namespace not loaded, a value too large for the record).

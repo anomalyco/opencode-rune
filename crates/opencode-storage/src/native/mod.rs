@@ -189,6 +189,24 @@ impl Backend {
         self.evictable()
     }
 
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.evictable()
+    }
+
+    /// Reads one cold state row synchronously through the storage thread (never call on the UI
+    /// thread). Returns `None` when offline or if the writer does not answer within 2 s.
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> Option<Arc<str>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::GetState {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            done: Box::new(move |value| {
+                tx.send(value).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
+
     /// Asynchronously asks a running storage thread to release SQLite idle page-cache memory
     /// (never runs SQLite pragmas synchronously on the UI thread and never spawns a parked writer).
     pub(crate) fn shrink_memory(&self) {
@@ -339,6 +357,7 @@ fn answer_offline(cmd: Cmd) {
         Cmd::PluginRecord { done: Some(done), .. } => done(Ok(())),
         Cmd::Outbox { op, done } => crate::outbox::offline(op, done),
         Cmd::LoadState { done: Some(done), .. } | Cmd::LoadDocs { done: Some(done), .. } | Cmd::LoadOutbox { done: Some(done) } => done(),
+        Cmd::GetState { done, .. } => done(None),
         Cmd::GetBlob { done, .. } => done(None),
         Cmd::GetPreview { done, .. } => done(None),
         Cmd::GetCache { done, .. } => done(None),

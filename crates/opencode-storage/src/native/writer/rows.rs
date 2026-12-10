@@ -21,7 +21,7 @@ pub(super) fn apply(tx: &Connection, batch: &Batch, now: i64, touched: &HashMap<
     let mut search_dirty = false;
     match batch {
         Batch::State(_, rows) => {
-            for ((name, key), value) in rows {
+            for ((name, key), (value, _)) in rows {
                 let before = tx.total_changes();
                 sql::put_state(tx, name, key, value.as_deref(), now)?;
                 if tx.total_changes() != before {
@@ -141,6 +141,7 @@ pub(super) fn cmd_name(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::State { .. } => "a state row",
         Cmd::ClearState { .. } => "clearing a namespace",
+        Cmd::GetState { .. } => "reading a state row",
         Cmd::Doc { .. } => "a document",
         Cmd::Blob { .. } => "a blob",
         Cmd::Window { .. } => "a window frame",
@@ -159,25 +160,71 @@ pub(super) fn cmd_name(cmd: &Cmd) -> &'static str {
     }
 }
 
-/// Clears dirty-write pins in `cache` for documents whose latest generation landed in `batches`,
-/// leaving any document superseded by a newer concurrent write pinned.
+/// Clears dirty-write pins in `cache` for documents and lazy plugin state rows whose latest
+/// generation landed in `batches`, leaving any row superseded by a newer concurrent write pinned.
 pub(super) fn clear_committed_dirty(cache: &Mutex<Cache>, batches: &[Batch]) {
     let mut doc_gens: Vec<(&str, u64)> = Vec::new();
+    let mut state_gens: Vec<(&str, &str, u64)> = Vec::new();
     for batch in batches {
-        if let Batch::Docs(_, rows) = batch {
-            for (key, (_, _, seq)) in rows {
-                if *seq > 0 {
-                    doc_gens.push((key.as_str(), *seq));
+        match batch {
+            Batch::Docs(_, rows) => {
+                for (key, (_, _, seq)) in rows {
+                    if *seq > 0 {
+                        doc_gens.push((key.as_str(), *seq));
+                    }
                 }
             }
+            Batch::State(_, rows) => {
+                for ((name, key), (_, seq)) in rows {
+                    if *seq > 0 {
+                        state_gens.push((name.as_str(), key.as_str(), *seq));
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    if doc_gens.is_empty() {
+    if doc_gens.is_empty() && state_gens.is_empty() {
         return;
     }
     let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (key, seq) in doc_gens {
         guard.clear_doc_dirty(key, seq);
+    }
+    for (name, key, seq) in state_gens {
+        guard.clear_state_dirty(name, key, seq);
+    }
+}
+
+/// Hydrates lazy namespaces from SQLite while pinning lazy plugin namespaces against concurrent
+/// `trim_cold` until `done` runs (matching [`load_docs`]).
+pub(super) fn load_state(conn: &Connection, cache: &Mutex<Cache>, names: Vec<String>, done: Option<crate::Loaded>) {
+    let mut pinned = Vec::new();
+    for name in names {
+        let needs = {
+            let guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.needs_load(&name)
+        };
+        if !needs {
+            continue;
+        }
+        if let Ok(rows) = sql::read_namespace(conn, &name) {
+            let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.hydrate(&name, rows);
+            if crate::is_lazy_plugin_namespace(&name) {
+                guard.pin_state_load(&name);
+                pinned.push(name);
+            }
+        }
+    }
+    if let Some(done) = done {
+        done();
+    }
+    if !pinned.is_empty() {
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in &pinned {
+            guard.finish_state_load(name);
+        }
     }
 }
 
