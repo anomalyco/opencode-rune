@@ -76,13 +76,13 @@ pub(crate) fn pilot_root(root_key: String, bg: rune::Color, scroll: El) -> El {
 }
 
 impl CodeDocState {
-    /// Whether this document may be offered to a `PoseOnly` vertical scroll layer: loaded,
-    /// wrapped text whose rows overflow a measured viewport at the extents this build uses, with
-    /// settled syntax colours, Find closed, no selected lines and no press on the line numbers.
+    /// Whether this document's own state allows a `PoseOnly` vertical scroll layer: loaded,
+    /// wrapped text with settled syntax colours, Find closed, no selected lines and no press on
+    /// the line numbers. Hosts certify ownership on this before the view builds; the viewer adds
+    /// the measured overflow (`Self::pose_scroll_eligible`) once the build has committed it.
     ///
     /// Unwrapped text (two-axis scroll, edge fade and a sticky gutter) never is.
-    pub fn pose_scroll_eligible(&self) -> bool {
-        let m = &self.scroll;
+    pub fn pose_scroll_candidate(&self) -> bool {
         self.content.is_text()
             && self.wrap()
             && self.line_count() > 0
@@ -90,15 +90,19 @@ impl CodeDocState {
             && self.selection().is_none()
             && !self.line_gesture_active()
             && !self.has_pending_highlights()
-            && m.view_w.get() > 0.0
-            && m.v_overflows()
-            && m.built_v_over.get()
-            && !m.built_h_over.get()
+    }
+
+    /// [`Self::pose_scroll_candidate`] whose rows overflow the measured viewport now: the live
+    /// `v_overflows` the build commits (`ScrollMetrics::begin_build`), so an unmeasured first
+    /// frame (`view_h == 0`) says no and the first measured overflowing build says yes.
+    pub fn pose_scroll_eligible(&self) -> bool {
+        let m = &self.scroll;
+        self.pose_scroll_candidate() && m.view_w.get() > 0.0 && m.v_overflows()
     }
 
     /// A key that changes whenever this document's rows may draw differently: its text and line
-    /// identities, a settled syntax chunk or selection (`rev`), Find's state, wrap, and the
-    /// viewport width the rows wrap to. O(1): no line, chunk or document scan.
+    /// identities, a settled syntax chunk, selection or overflow flip (`rev`), Find's state, wrap,
+    /// and the viewport width the rows wrap to. O(1): no line, chunk or document scan.
     pub fn pose_scroll_key(&self) -> u64 {
         let m = &self.scroll;
         let mut h = DefaultHasher::new();
@@ -112,7 +116,6 @@ impl CodeDocState {
             self.line_count(),
             self.digits(),
             m.view_w.get().to_bits(),
-            m.pad_r.get().to_bits(),
         )
             .hash(&mut h);
         h.finish()

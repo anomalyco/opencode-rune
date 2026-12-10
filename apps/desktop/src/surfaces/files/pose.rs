@@ -250,9 +250,13 @@ fn narrow_files_selected(app: &App, sid: &str) -> Option<String> {
 }
 
 /// The pose key of the narrow Files view's selected file `path` in `sid`, drawn as source (not
-/// HTML) by a document `CodeDocState::pose_scroll_eligible` certifies, in a window at zoom 1, left
-/// to right, outside Settings and fixtures (`None` otherwise). O(1) in documents and highlight
+/// HTML) by a document `CodeDocState::pose_scroll_candidate` certifies, with quiet line comments,
+/// in a window at zoom 1, left to right, outside Settings and fixtures (`None` otherwise). The
+/// viewer adds the measured overflow after its build commits it. O(1) in documents and highlight
 /// chunks.
+///
+/// Reads `LINE_COMMENTS` tracked: the narrow view caches on `Dep::Files` only, so a comment,
+/// selection, focus or mode change must rebuild it (dropping the layer) through this stamp.
 fn certified_narrow_code(app: &App, sid: &str, path: &str) -> Option<u64> {
     let zoom = *rune::Tracked::untracked(&app.zoom);
     if (zoom - 1.0).abs() > 1e-4
@@ -268,7 +272,12 @@ fn certified_narrow_code(app: &App, sid: &str, path: &str) -> Option<u64> {
         return None;
     }
     let doc = ws.docs.get(path)?;
-    doc.pose_scroll_eligible().then(|| doc.pose_scroll_key())
+    if !doc.pose_scroll_candidate() {
+        return None;
+    }
+    let lc = app.kernel.slots.get(&crate::line_comments::LINE_COMMENTS);
+    let surface = crate::line_comments::Surface::Files;
+    crate::line_comments::host::pose_quiet(lc, sid, surface, path).then(|| doc.pose_scroll_key())
 }
 
 /// Resolves the slot 7 `RetainedLayerId` for the narrow Files view's source file `(sid, path)`
@@ -328,5 +337,16 @@ pub(crate) fn code_pose_stamp(app: &App, sid: &str) -> u64 {
     let Some(path) = narrow_files_selected(app, sid) else {
         return 0;
     };
-    certified_narrow_code(app, sid, &path).map_or(0, |key| key.max(1))
+    let Some(key) = certified_narrow_code(app, sid, &path) else {
+        return 0;
+    };
+    // DPI and locale rotate the layer's `gen32` too (`code_pose_layer_id`).
+    let mut h = DefaultHasher::new();
+    (
+        key,
+        opencode_ui::scroller::device_scale().to_bits(),
+        opencode_i18n::locale().id(),
+    )
+        .hash(&mut h);
+    h.finish().max(1)
 }
