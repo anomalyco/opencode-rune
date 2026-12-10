@@ -336,12 +336,13 @@ impl Catalog {
         let Ok(mut slots) = self.0.try_borrow_mut() else { return 0 };
         let before = slots.len();
         slots.retain(|s| keep_cells.contains(&s.key.0));
-        if slots.is_empty() {
+        let len = slots.len();
+        if len == 0 {
             slots.shrink_to_fit();
-        } else if slots.capacity() > slots.len().saturating_mul(2).max(2) {
-            slots.shrink_to(slots.len().max(2));
+        } else if slots.capacity() > len.saturating_mul(2).max(2) {
+            slots.shrink_to(len.max(2));
         }
-        before.saturating_sub(slots.len())
+        before.saturating_sub(len)
     }
 
     /// Approximate heap bytes retained across all cached server snapshots (excluding shared
