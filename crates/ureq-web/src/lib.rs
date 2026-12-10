@@ -209,6 +209,12 @@ pub trait AsSendBody {
 }
 
 /// `AsSendBody` for in-memory bodies: `$v` is the body, `$bytes` its bytes.
+impl AsSendBody for () {
+    fn into_bytes(self) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+}
+
 macro_rules! send_body {
     ($([$($generics:tt)*] $ty:ty => |$v:ident| $bytes:expr;)*) => {
         $(impl<$($generics)*> AsSendBody for $ty {
@@ -221,7 +227,6 @@ macro_rules! send_body {
 }
 
 send_body! {
-    [] () => |_body| Vec::new();
     [] String => |body| body.into_bytes();
     [] Vec<u8> => |body| body;
     [] &str => |body| body.as_bytes().to_vec();

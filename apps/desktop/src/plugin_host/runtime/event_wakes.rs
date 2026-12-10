@@ -158,7 +158,7 @@ pub(crate) fn goal_epoch(app: &App) -> u64 {
 }
 
 pub(crate) fn bump_goal_epoch(app: &App) {
-    bump_goal_epoch_host(rune::Tracked::untracked(&app.plugins));
+    bump_goal_epoch_host(rune::Tracked::untracked(&app.plugins).as_ref());
 }
 
 fn bump_goal_epoch_host(plugins: &crate::plugin_host::PluginHost) {
@@ -401,7 +401,7 @@ pub(super) fn note_goal_slept(app: &App) {
     };
     let srv = active_server_id(app);
     let event = GoalEvent::NoteEmpty { server_id: &srv, session_id: session, now: *app.clock };
-    goal_step(rune::Tracked::untracked(&app.plugins), event);
+    goal_step(rune::Tracked::untracked(&app.plugins).as_ref(), event);
 }
 
 /// Discards pre-reconnect buffered `rpc.opencode.goal.changed` events for `server`, clears cached
