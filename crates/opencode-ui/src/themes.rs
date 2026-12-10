@@ -154,7 +154,10 @@ pub fn sync_plugin_themes(mut entries: Vec<PluginThemeEntry>) {
         *tokens = overlay_tokens(std::mem::take(tokens));
     }
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
-    let slice: &[Arc<Info>] = guard.as_deref().unwrap_or_else(desktop);
+    let slice: &[Arc<Info>] = match guard.as_deref() {
+        Some(s) => s,
+        None => desktop(),
+    };
     let mut existing = slice.iter().filter(|t| t.plugin_owned);
     let unchanged = entries.iter().all(|(id, name, toks)| {
         existing
