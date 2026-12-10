@@ -265,9 +265,7 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
             label: zoomHint,
             help: zoomHint,
             helpSide: "top",
-            h: 20,
-            px: 5,
-            radius: 4,
+            h: 20, px: 5, radius: 4,
             border: "border-base",
             borderWidth: 0.5,
             fill: "surface-2",
@@ -276,9 +274,7 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
             hoverTransition: "instant",
             align: "center",
             hoverGroup: true,
-            onPress: () => {
-                env.act("zoom", tab, "reset");
-            },
+            onPress: () => env.act("zoom", tab, "reset"),
         }, [ui.text(env.I18n.T("zoom.percent", { percent: zoomPct }), {
             size: 11,
             weight: "medium",
@@ -310,9 +306,7 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
         hoverTransition: "instant",
         // A press on the edited field's own box (its padding, its icon) keeps the keyboard in the input
         // (`panel.tsx:1000-1006`); at rest a press starts the edit.
-        onPress: () => {
-            env.act(bar.editing ? "focus" : "edit", tab);
-        },
+        onPress: () => env.act(bar.editing ? "focus" : "edit", tab),
     };
     if (bar.editing) {
         rowProps.border = "border-focus";

@@ -46,6 +46,9 @@ impl BrowserHost {
         }
         let changed = self.focused_tab != Some(id);
         if changed {
+            if let Some(prev) = self.focused_tab {
+                self.reset_zoom_wheel(prev);
+            }
             self.close_extension_popup_inner(true, false);
             self.rearm_tab_prompts(id);
             self.focused_tab = Some(id);
@@ -62,6 +65,7 @@ impl BrowserHost {
     }
 
     pub fn close_tab(&mut self, id: u64) {
+        self.reset_zoom_wheel(id);
         self.preview_chunk_budget.cancel_tab(id);
         self.detach_tab_tracking(id);
         self.close_dmabuf_pool(id);
@@ -417,9 +421,7 @@ impl BrowserHost {
         zoom: f64,
         emulate: Option<(crate::device::Device, f32)>,
     ) {
-        if (zoom - 1.0).abs() > 0.001 {
-            self.send(HostMsg::SetZoom { tab_id, factor: zoom });
-        }
+        self.send(HostMsg::SetZoom { tab_id, factor: zoom });
         if let Some((device, scale)) = emulate {
             self.send(HostMsg::Emulate { tab_id, device: Some(device), scale });
         }
