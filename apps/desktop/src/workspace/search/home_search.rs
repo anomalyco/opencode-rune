@@ -3,6 +3,8 @@
 
 pub use opencode_feature_workspace_tools::home_search::*;
 
+use std::collections::HashSet;
+
 use opencode_kit::model::{Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use rune::{El, Key, KeyEvent, Play, TextEdit, Tx, col};
@@ -13,6 +15,107 @@ use crate::stories::{Story, Trigger, replay, stage};
 use crate::{App, Route, Source};
 
 pub(crate) static HOME_SEARCH: opencode_kernel::Slot<HomeSearch> = opencode_kernel::Slot::new();
+
+/// Approximate heap bytes retained by [`HOME_SEARCH`] (`search` status/query, `hovered`,
+/// `hold` ordering map, exact-match `loaded` sessions, scoped `project_sessions`, and
+/// `remote_search` results), deduplicating shared session interner handles via `seen_bytes`.
+pub(crate) fn estimated_bytes(
+    app: &App,
+    seen_bytes: &mut HashSet<usize>,
+    session_bytes: fn(&SessionInfo, &mut HashSet<usize>) -> usize,
+) -> usize {
+    let Some(hs) = app.kernel.slots.try_untracked(&HOME_SEARCH) else {
+        return 0;
+    };
+    let mut total = hs
+        .search
+        .query()
+        .len()
+        .saturating_add(hs.hovered.as_ref().map_or(0, String::capacity));
+
+    match &hs.search.status {
+        Status::Idle => {}
+        Status::LookingUp { id, .. } => total = total.saturating_add(id.capacity()),
+        Status::Found(session) => {
+            total = total
+                .saturating_add(size_of::<SessionInfo>())
+                .saturating_add(session_bytes(session, seen_bytes));
+        }
+    }
+
+    if let Some(at) = hs.hold.at() {
+        total = total.saturating_add(
+            at.capacity()
+                .saturating_mul(size_of::<String>() + size_of::<(usize, usize)>() + 1),
+        );
+        for key in at.keys() {
+            total = total.saturating_add(key.capacity());
+        }
+    }
+
+    total = total.saturating_add(hs.loaded.capacity().saturating_mul(size_of::<SessionInfo>()));
+    for s in &hs.loaded {
+        total = total.saturating_add(session_bytes(s, seen_bytes));
+    }
+
+    // Probe candidate `"<server>\0<dir>"` scopes from untracked `HOME_STATE` + listed servers
+    // (at most one `project_sessions` slice and one `remote_search` slice can be populated).
+    let mut found_proj = false;
+    let mut found_remote = false;
+    let mut scope_buf = String::new();
+    let mut probe_scope = |server: &str, dir: &str| {
+        if found_proj && found_remote {
+            return;
+        }
+        scope_buf.clear();
+        scope_buf.push_str(server);
+        scope_buf.push('\0');
+        scope_buf.push_str(dir);
+        if !found_proj {
+            let proj_sessions = hs.project_sessions.sessions_for(&scope_buf);
+            if !proj_sessions.is_empty() {
+                found_proj = true;
+                total = total
+                    .saturating_add(proj_sessions.len().saturating_mul(size_of::<SessionInfo>()));
+                for s in proj_sessions {
+                    total = total.saturating_add(session_bytes(s, seen_bytes));
+                }
+            }
+        }
+        if !found_remote {
+            for archived in [false, true] {
+                let remote = hs.remote_search.results_for(&scope_buf, archived);
+                if !remote.is_empty() {
+                    found_remote = true;
+                    total = total
+                        .saturating_add(remote.len().saturating_mul(size_of::<SessionInfo>()));
+                    for s in remote {
+                        total = total.saturating_add(session_bytes(s, seen_bytes));
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
+    probe_scope("", "");
+    if let Some(home) = app.kernel.slots.try_untracked(&crate::projects::HOME_STATE) {
+        if let Some((srv, dir)) = &home.last_project {
+            probe_scope(srv.as_str(), dir);
+        }
+        for srv in &home.servers {
+            probe_scope(srv.key.as_str(), "");
+            for proj in &srv.projects {
+                probe_scope(srv.key.as_str(), &proj.directory);
+            }
+        }
+    }
+    for listed in crate::servers::runtime::listed() {
+        probe_scope(listed.key.as_str(), "");
+    }
+
+    total
+}
 
 impl HomeSearchHost for App {
     crate::kernel::impl_app_slot_methods!(HOME_SEARCH => get: home_search, mut: home_search_mut -> HomeSearch);
