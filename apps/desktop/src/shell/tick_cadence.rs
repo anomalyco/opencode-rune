@@ -447,28 +447,34 @@ fn step_poll_begin(state: &mut PollCadence, i: PollCadenceInput) -> PollCadenceD
 #[derive(Clone, Copy, Default)]
 pub(crate) enum BgServerCadence {
     #[default]
-    Initial,
-    Active { last_polled_at: f64, wake: CadenceWake },
+    Idle,
+    Throttled { last_polled_at: f64, wake: CadenceWake },
     Dragging { last_polled_at: f64, wake: CadenceWake },
+    /// All parked servers reported `!has_pending_work`: `BG_SRV_WAKE_KEY` is cancelled so zero
+    /// periodic 10 Hz polls fire while idle; `last_polled_at` preserves the 10 Hz throttle cap if
+    /// another stream burst arrives within `100 ms`.
+    Quiescent { last_polled_at: Option<f64> },
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum BgServerEvent { Poll { now: f64, throttle: bool, dragging: bool }, Empty }
+pub(crate) enum BgServerEvent {
+    Poll { now: f64, throttle: bool, dragging: bool, has_pending_work: bool },
+    Empty,
+}
 
-/// Decoupled cadence for parked background server halves: enforces `QUIET_BG_SRV_INTERVAL_SECS`
-/// (`100 ms` / 10 Hz) even on `PollMode::Full` frames so foreground streaming/scrolling never polls
-/// parked servers at display refresh rate, while flushing immediately on drag release or after an
-/// idle gap (`>= 100 ms`) and cancelling `BG_SRV_WAKE_KEY` when zero parked servers remain.
+/// Event-driven cadence for parked background server halves: cancels `BG_SRV_WAKE_KEY` and enters
+/// `Quiescent` when all parked servers report `!has_pending_work`, enforces `100 ms` (10 Hz)
+/// during active stream bursts, and flushes immediately on drag release or after an idle gap.
 pub(crate) fn step_bg_server_cadence(
     state: &mut BgServerCadence,
     event: BgServerEvent,
 ) -> (bool, WakeEffect) {
     let mut armed = match *state {
-        BgServerCadence::Initial => CadenceWake::Idle,
-        BgServerCadence::Active { wake, .. } | BgServerCadence::Dragging { wake, .. } => wake,
+        BgServerCadence::Idle | BgServerCadence::Quiescent { .. } => CadenceWake::Idle,
+        BgServerCadence::Throttled { wake, .. } | BgServerCadence::Dragging { wake, .. } => wake,
     };
-    let BgServerEvent::Poll { now, throttle, dragging } = event else {
-        *state = BgServerCadence::Initial;
+    let BgServerEvent::Poll { now, throttle, dragging, has_pending_work } = event else {
+        *state = BgServerCadence::Idle;
         return (false, want_wake(&mut armed, WakeEffect::Cancel));
     };
     if !throttle {
@@ -476,20 +482,40 @@ pub(crate) fn step_bg_server_cadence(
         *state = if dragging {
             BgServerCadence::Dragging { last_polled_at: now, wake: armed }
         } else {
-            BgServerCadence::Active { last_polled_at: now, wake: armed }
+            BgServerCadence::Throttled { last_polled_at: now, wake: armed }
         };
         return (true, wake);
     }
+    if !has_pending_work {
+        let last_polled_at = match *state {
+            BgServerCadence::Idle => None,
+            BgServerCadence::Quiescent { last_polled_at } => last_polled_at,
+            BgServerCadence::Throttled { last_polled_at, .. }
+            | BgServerCadence::Dragging { last_polled_at, .. } => Some(last_polled_at),
+        };
+        let wake = want_wake(&mut armed, WakeEffect::Cancel);
+        *state = BgServerCadence::Quiescent { last_polled_at };
+        return (false, wake);
+    }
     let (poll_now, want, next_drag, last_polled_at) = match (*state, dragging) {
         (BgServerCadence::Dragging { .. }, false) => (true, WakeEffect::Cancel, false, now),
-        (BgServerCadence::Dragging { last_polled_at, .. } | BgServerCadence::Active { last_polled_at, .. }, true)
-            if within_interval(now, last_polled_at, DRAG_BG_INTERVAL_SECS) =>
-        {
+        (
+            BgServerCadence::Dragging { last_polled_at, .. }
+            | BgServerCadence::Throttled { last_polled_at, .. }
+            | BgServerCadence::Quiescent { last_polled_at: Some(last_polled_at) },
+            true,
+        ) if within_interval(now, last_polled_at, DRAG_BG_INTERVAL_SECS) => {
             (false, WakeEffect::At(last_polled_at + DRAG_BG_INTERVAL_SECS), true, last_polled_at)
         }
         (_, true) => (true, WakeEffect::Cancel, true, now),
-        (BgServerCadence::Initial, false) => (true, WakeEffect::None, false, now),
-        (BgServerCadence::Active { last_polled_at, .. }, false) => {
+        (BgServerCadence::Idle | BgServerCadence::Quiescent { last_polled_at: None }, false) => {
+            (true, WakeEffect::None, false, now)
+        }
+        (
+            BgServerCadence::Throttled { last_polled_at, .. }
+            | BgServerCadence::Quiescent { last_polled_at: Some(last_polled_at) },
+            false,
+        ) => {
             if within_interval(now, last_polled_at, QUIET_BG_SRV_INTERVAL_SECS) {
                 (false, WakeEffect::At(last_polled_at + QUIET_BG_SRV_INTERVAL_SECS), false, last_polled_at)
             } else {
@@ -501,7 +527,7 @@ pub(crate) fn step_bg_server_cadence(
     *state = if next_drag {
         BgServerCadence::Dragging { last_polled_at, wake: armed }
     } else {
-        BgServerCadence::Active { last_polled_at, wake: armed }
+        BgServerCadence::Throttled { last_polled_at, wake: armed }
     };
     (poll_now, wake)
 }

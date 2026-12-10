@@ -132,6 +132,29 @@ impl State {
     }
 
     pub fn has_pool(&self) -> bool { self.pool.is_some() }
+
+    /// Non-swapping O(1) readiness probe for parked servers (`poll_pages`).
+    pub(crate) fn has_pending_parked_work(&self, fp: Option<cold_pack::ParkedFingerprint>) -> bool {
+        if self.pool.as_ref().is_some_and(Pages::has_pending_results) {
+            return true;
+        }
+        let stall_due = match self.stall {
+            Stall::Quiet => self
+                .pool
+                .as_ref()
+                .and_then(Pages::stalled_for)
+                .is_some_and(|d| d >= self.stall_after.unwrap_or(STALL_AFTER)),
+            Stall::Told { .. } => self.pool.as_ref().and_then(Pages::stalled_for).is_none(),
+        };
+        stall_due
+            || self.histories.has_due_parked(self.server())
+            || self.cold_pack.borrow().has_pending_parked_work(fp)
+    }
+
+    /// O(1) parked-server `cold_pack` fingerprint/timer readiness check without re-peeking `pool`.
+    pub(crate) fn has_pending_cold_pack_fp(&self, fp: cold_pack::ParkedFingerprint) -> bool {
+        self.cold_pack.borrow().has_pending_parked_work(Some(fp))
+    }
     pub fn has_loaded(&self, id: &str) -> bool { self.pool.as_ref().is_some_and(|p| p.has_loaded(id)) }
     pub(crate) fn has_pending_or_ready(&self, id: &str) -> bool { self.pool.as_ref().is_some_and(|p| p.has_pending_or_ready(id)) }
     pub(crate) fn is_fetching_newest(&self, id: &str) -> bool { self.pool.as_ref().is_some_and(|p| p.is_fetching_newest(id)) }
@@ -321,6 +344,7 @@ pub struct Pages {
     shared: Shared,
     pool: worker::PoolHandle,
     pub results: Receiver<PageResult>,
+    peeked: std::cell::RefCell<Option<PageResult>>,
     wake: Option<Waker>,
     /// The server it reads (its base URL; empty for a fixture's or a test's).
     server: String,
@@ -351,7 +375,7 @@ impl Pages {
         let (send, results) = channel();
         let mut q = Queue::default();
         q.ready.extend(ready.into_iter().map(|page| ready::ReadyEntry::Loaded { page, loaded_at: Instant::now() }));
-        (Self { shared: SharedQueue::new(QueueState::Running(Box::new(q))), pool: worker::PoolHandle::none(), results, wake: None, server: String::new(), early: None, io: None }, send)
+        (Self { shared: SharedQueue::new(QueueState::Running(Box::new(q))), pool: worker::PoolHandle::none(), results, peeked: std::cell::RefCell::new(None), wake: None, server: String::new(), early: None, io: None }, send)
     }
 
     pub fn live(server: Server, wake: Waker, early: Option<Early>, images: Arc<rune::ImageCache>) -> Self {
@@ -367,7 +391,7 @@ impl Pages {
         let (out, results) = channel();
         let io = (fetch, out, wake.clone(), images);
         let pool = worker::PoolHandle::register(&shared, &io);
-        Self { shared, pool, results, wake: Some(wake), server: String::new(), early: None, io: Some(io) }
+        Self { shared, pool, results, peeked: std::cell::RefCell::new(None), wake: Some(wake), server: String::new(), early: None, io: Some(io) }
     }
 
     /// Updates the currently routed session (`P0`) and cancels unstarted foreground jobs for tabs
@@ -410,6 +434,27 @@ impl Pages {
     pub(crate) fn clear_ready(&self) { self.with_queue_mut((), Queue::bump_epoch); }
     #[inline] pub(crate) fn epoch(&self) -> u64 { self.shared.epoch() }
     #[inline] pub(crate) fn is_stalled(&self) -> bool { self.shared.is_stalled() }
+
+    /// Non-destructive O(1) readiness probe on `self.results` (peeks at most 1 result).
+    pub(crate) fn has_pending_results(&self) -> bool {
+        if self.peeked.borrow().is_some() {
+            return true;
+        }
+        if let Ok(item) = self.results.try_recv() {
+            *self.peeked.borrow_mut() = Some(item);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_recv_result(&self) -> Option<PageResult> {
+        if let Some(item) = self.peeked.borrow_mut().take() {
+            return Some(item);
+        }
+        self.results.try_recv().ok()
+    }
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
     pub fn peek(&self, id: &str) -> Option<Arc<Page>> { self.with_queue_mut(None, |q| ready::peek(&mut q.ready, id)) }
     pub(super) fn adopt(&self, page: &Arc<Page>) { self.with_queue_mut((), |q| ready::adopt_arc(&mut q.ready, page)); }
@@ -658,7 +703,7 @@ impl crate::App {
                 tx.wake_after(Duration::ZERO);
                 break;
             }
-            let Some((epoch, result)) = self.pages.pool.as_ref().and_then(|p| p.results.try_recv().ok()) else { break };
+            let Some((epoch, result)) = self.pages.pool.as_ref().and_then(Pages::try_recv_result) else { break };
             let current_epoch = *cached_epoch.get_or_insert_with(|| self.pages.pool.as_ref().map_or(0, Pages::epoch));
             if bounded && started.is_none() { started = Some(Instant::now()); }
             seen += 1;

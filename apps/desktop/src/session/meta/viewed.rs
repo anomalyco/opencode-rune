@@ -241,6 +241,13 @@ thread_local! {
     static RETRY_WAKE: std::cell::Cell<RetryWake> = const { std::cell::Cell::new(RetryWake::Idle) };
 }
 
+/// Non-swapping O(1) readiness probe for parked servers (`session_viewed::poll_retries`).
+pub(crate) fn has_due_retry(server: &opencode_kit::servers::ServerKey, now_ms: i64) -> bool {
+    REPORTS.with_borrow(|reports| {
+        reports.iter().any(|((k, _), r)| k == server && r.due().is_some_and(|due| due <= now_ms))
+    })
+}
+
 /// Each frame on a checked-out server: sends the reports whose retry is due.
 pub fn poll_retries(s: &mut App, tx: &mut Tx) {
     let server = crate::servers::runtime::active(s);

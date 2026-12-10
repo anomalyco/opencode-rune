@@ -221,6 +221,22 @@ impl Log {
         self.sent.iter().any(|s| s.journaled && matches!(s.phase, Phase::Sending { .. } | Phase::Waiting { .. } | Phase::Unconfirmed { .. }))
     }
 
+    /// Non-mutating O(1) readiness probe for parked server halves (`inbox.sends` + `inbox.outbox`).
+    pub fn has_pending_work(&self, now: f64) -> bool {
+        if store::has_mail() || self.store.has_ready_read() || !self.checks.is_empty() {
+            return true;
+        }
+        if self.sent.is_empty() {
+            return false;
+        }
+        self.slow_writes(now)
+            || (self.waiting_for_link()
+                && match self.retry {
+                    Retry::Ready => true,
+                    Retry::Backoff { until, .. } => now >= until,
+                })
+    }
+
     /// True while the storage thread is still loading this server's persisted outbox rows.
     pub fn is_reading(&self) -> bool {
         matches!(self.store, store::Store::Reading { .. })

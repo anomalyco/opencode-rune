@@ -111,6 +111,27 @@ impl<'a> ColdPackInspector<'a> {
         Tracked::untracked(&self.app.running).contains(sid) || t.busy()
     }
 
+    /// Validates that an off-UI compressed chunk for `sid` is still safe to commit (no revert,
+    /// bridge, history load, rewind/fork, shell/job, or active-tab scroll/modal mutation arrived
+    /// while the worker was compressing).
+    pub(super) fn can_apply_job(&self, sid: &str, is_active: bool) -> bool {
+        if self.blocked_structural(sid) {
+            return false;
+        }
+        if is_active {
+            if self.active_id != Some(sid)
+                || self.modal_open()
+                || crate::windows::any_other_live_window(&Tracked::untracked(&self.app.window).id)
+            {
+                return false;
+            }
+            let ends = Tracked::untracked(&self.app.timeline_fx.ends);
+            ends.at_end(sid) && !ends.due(sid)
+        } else {
+            self.active_id != Some(sid) && !self.other_shown.iter().any(|o| o.as_str() == sid)
+        }
+    }
+
     /// True when `sid` belongs to the active session's parent/child family tree. Busy child
     /// subagents must stay hot because `agent_rows` (`calls.rs:53-85`) reads child `&t.messages`
     /// directly without unpacking cold chunks to compute `Done`/`Steered`, answer, and duration.

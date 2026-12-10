@@ -401,6 +401,31 @@ impl Histories {
         }
     }
 
+    /// O(1)-fast zero-alloc check whether any non-routed history on `server` has a due timeout
+    /// (`Filling` or `Loading`); skips `Instant::now()` when no parked history is active.
+    pub fn has_due_parked(&self, server: &str) -> bool {
+        if self.map.is_empty() {
+            return false;
+        }
+        let mut now: Option<Instant> = None;
+        self.map.iter().any(|((s, _), h)| {
+            if s != server {
+                return false;
+            }
+            match *h {
+                History::Filling { at, .. } => {
+                    let t = *now.get_or_insert_with(Instant::now);
+                    t.saturating_duration_since(at) >= LOAD_TIMEOUT
+                }
+                History::Loading { at, slow, .. } => {
+                    let t = *now.get_or_insert_with(Instant::now);
+                    t.saturating_duration_since(at) >= if slow { LOAD_TIMEOUT } else { HOLD }
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// The sessions whose history waits on a timer, on `server`.
     pub fn timed(&self, server: &str) -> Vec<String> {
         self.map

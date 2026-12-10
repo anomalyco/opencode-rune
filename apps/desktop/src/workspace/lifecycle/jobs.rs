@@ -69,6 +69,21 @@ pub(crate) struct ServerJobs {
     server_pending: RefCell<VecDeque<Apply>>,
 }
 
+impl ServerJobs {
+    /// Non-swapping O(1) readiness probe for parked servers (peeks 1 finished job into
+    /// `server_pending` and checks due catalog debounces).
+    pub(crate) fn has_pending(&self, now: f64) -> bool {
+        if !self.server_pending.borrow().is_empty() {
+            return true;
+        }
+        if let Ok(first) = self.rx.try_recv() {
+            self.server_pending.borrow_mut().push_back(first);
+            return true;
+        }
+        self.picker_reads.has_due_debounce(now)
+    }
+}
+
 impl Default for ServerJobs {
     fn default() -> Self {
         let (tx, rx) = channel();

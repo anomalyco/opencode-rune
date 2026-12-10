@@ -706,6 +706,19 @@ pub(crate) fn retry_failed_archived(s: &mut App) {
 pub(crate) use super::snap::project_heap_bytes;
 pub use super::snap::snap;
 
+/// Non-swapping readiness check for parked-server archived-root fetches (`load_archived`).
+pub(crate) fn has_pending_archived(s: &App, key: &ServerKey, source: &Source, now: f64) -> bool {
+    if !needs_archived(s) {
+        return false;
+    }
+    match s.sidebar_inbox.archives.get(key).map(|a| &a.fetch) {
+        Some(ArchivedFetch::Loading { landed, .. }) => landed.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        Some(ArchivedFetch::Loaded | ArchivedFetch::Failed) => false,
+        Some(ArchivedFetch::Retrying { due, .. }) => *due <= now + 1e-9 && matches!(source, Source::Live { requests: Some(_), .. }),
+        None | Some(ArchivedFetch::Idle) => matches!(source, Source::Live { requests: Some(_), .. }),
+    }
+}
+
 /// `runtime::poll`, for a server the window isn't checked out on: branches and archived roots load.
 pub fn poll_branches(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let archived = needs_archived(s) && load_archived(s, now, tx);

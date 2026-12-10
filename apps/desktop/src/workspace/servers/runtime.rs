@@ -30,7 +30,7 @@ use rune::machine::Attempt;
 use rune::{Tracked, Tx};
 
 use super::half::{Listing, Meta};
-pub use super::half::{Boot, Checkout, Half};
+pub use super::half::{Boot, Checkout, Half, InboxRx};
 use super::snap;
 pub(crate) use super::snap::{CellVer, CoreServerStamp, cell};
 use crate::windows::peer::{self, ServerPeer};
@@ -617,14 +617,35 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if parked_len == 0 {
         crate::tick::cancel_bg_servers_wake(s, tx);
     } else {
-        let poll_bg = crate::tick::should_poll_bg_servers(s, *s.clock, tx);
-        let boot_ready = s.checkout.state_untracked().boot == Boot::Ready;
-        if poll_bg || boot_ready {
+        let now = *s.clock;
+        let now_ms = *s.now_ms;
+        let throttled = crate::tick::can_throttle(s);
+        let mut ready_mask = 0u64;
+        let mut any_pending = !throttled;
+        let mut any_waiting = false;
+        if throttled {
+            for (i, (k, _, half)) in s.checkout.slot.parked.iter().enumerate() {
+                let waiting = is_server_waiting(s, k);
+                any_waiting |= waiting;
+                let ready = waiting || half.has_pending_work_for_app(s, k, now, now_ms);
+                if ready {
+                    any_pending = true;
+                    if i < 64 {
+                        ready_mask |= 1u64 << i;
+                    }
+                }
+            }
+        }
+        let poll_bg = crate::tick::should_poll_bg_servers(s, now, any_pending, tx);
+        if poll_bg || any_waiting {
             for i in 0..parked_len {
                 let (waiting, needs_bg) = {
-                    let Some((k, ..)) = s.checkout.slot.parked.get(i) else { break };
+                    let Some((k, _, half)) = s.checkout.slot.parked.get(i) else { break };
                     let waiting = is_server_waiting(s, k);
-                    (waiting, (poll_bg || waiting) && *k != s.checkout.slot.active)
+                    let ready = !throttled
+                        || waiting
+                        || (if i < 64 { (ready_mask & (1u64 << i)) != 0 } else { half.has_pending_work_for_app(s, k, now, now_ms) });
+                    (waiting, ((poll_bg && ready) || waiting) && *k != s.checkout.slot.active)
                 };
                 if !waiting && !needs_bg { continue; }
                 let Some(key) = s.checkout.slot.parked.get(i).map(|(k, ..)| k.clone()) else { break };

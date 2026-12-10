@@ -162,7 +162,7 @@ pub(crate) fn is_resize_dragging(s: &App) -> bool {
 }
 
 #[inline]
-fn can_throttle(s: &App) -> bool { s.live() && !headless() && s.fixture_run.stage.is_none() }
+pub(crate) fn can_throttle(s: &App) -> bool { s.live() && !headless() && s.fixture_run.stage.is_none() }
 #[inline]
 fn ensure_tick_frame(s: &mut App) -> &TickFrame { s.kernel.slots.get_or_default_untracked(&TICK_FRAME) }
 
@@ -177,8 +177,13 @@ fn step_bg_cadence(tf: &TickFrame, event: BgServerEvent, tx: &mut Tx) -> bool {
 /// Decides whether parked background server halves (`poll.bg_servers`) should swap in and poll
 /// on this tick via [`BgServerCadence`], enforcing `100 ms` (10 Hz) even during active foreground
 /// streaming/scrolling while flushing immediately on drag release or after an idle gap.
-pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let event = BgServerEvent::Poll { now, throttle: can_throttle(s), dragging: is_resize_dragging(s) };
+pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, has_pending_work: bool, tx: &mut Tx) -> bool {
+    let event = BgServerEvent::Poll {
+        now,
+        throttle: can_throttle(s),
+        dragging: is_resize_dragging(s),
+        has_pending_work,
+    };
     step_bg_cadence(ensure_tick_frame(s), event, tx)
 }
 

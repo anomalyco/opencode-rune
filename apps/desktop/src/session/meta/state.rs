@@ -102,6 +102,18 @@ impl States {
 
     /// A tab that closes forgets its session's resolution.
     pub fn forget(&mut self, server: &str, id: &str) { self.0.remove(&(server.to_owned(), id.to_owned())); }
+
+    /// Non-swapping O(1) readiness probe for parked servers (`session_state::poll`).
+    pub(crate) fn has_pending_for(&self, server: &str, now: f64, has_session: impl Fn(&str) -> bool) -> bool {
+        self.0.iter().any(|((k, id), r)| {
+            k == server
+                && match *r {
+                    Resolution::Resolving { since } => now - since >= TIMEOUT || has_session(id),
+                    Resolution::Unreachable => has_session(id),
+                    Resolution::Ready | Resolution::NotFound => false,
+                }
+        })
+    }
 }
 
 fn server(s: &App) -> ServerId { crate::launch::window_server(s).unwrap_or_default() }

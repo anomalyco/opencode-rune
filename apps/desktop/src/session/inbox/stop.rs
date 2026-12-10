@@ -164,6 +164,26 @@ impl Stops {
         self.step(sid, Event::Forgotten);
     }
 
+    /// Non-mutating O(1) readiness probe for parked servers (`stop::poll`).
+    pub(crate) fn has_pending_work(
+        &self,
+        now_ms: i64,
+        running: &std::collections::HashSet<String>,
+        inboxes: &HashMap<String, opencode_kit::model::Inbox>,
+        transcripts: &HashMap<String, opencode_kit::model::Transcript>,
+    ) -> bool {
+        if self.by.is_empty() {
+            return false;
+        }
+        self.by.iter().any(|(sid, stop)| match *stop {
+            Stop::Asked { at, .. } => is_due(at, now_ms),
+            Stop::Confirmed => {
+                let waiting = inboxes.get(sid).is_some_and(resuming);
+                !waiting && (running.contains(sid) || !transcripts.get(sid).is_some_and(opencode_kit::model::Transcript::busy))
+            }
+        })
+    }
+
     /// A fresh active list also confirms sessions that ended while the event stream was away.
     pub fn reconcile(&mut self, active: &[String]) {
         let ended: Vec<String> = self.by.keys().filter(|id| !active.contains(id)).cloned().collect();

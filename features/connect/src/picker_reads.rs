@@ -479,6 +479,15 @@ impl PickerReads {
     }
     fn has_debouncing(&self) -> bool { self.catalogs.iter().any(|c| c.debouncing_count > 0) }
 
+    /// True when any debounced catalog read has reached its deadline at `now`.
+    pub fn has_due_debounce(&self, now: f64) -> bool {
+        if !self.has_debouncing() { return false; }
+        self.catalogs.iter().any(|c| {
+            c.debouncing_count > 0
+                && c.slots.values().any(|s| matches!(s, CatalogSlot::Debouncing { due, .. } if *due <= now + 1e-9))
+        })
+    }
+
     /// Monotonic revision of this server's catalog cache (advances on every catalog mutation).
     pub fn rev(&self) -> u64 { self.rev }
 

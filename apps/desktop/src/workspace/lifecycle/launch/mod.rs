@@ -557,6 +557,27 @@ fn engine_fetch(s: &mut App) {
     }
 }
 
+/// Non-swapping readiness probe for parked servers (`launch::poll`).
+pub(crate) fn has_pending_for(s: &App, key: &opencode_kit::servers::ServerKey, now: f64) -> bool {
+    match rune::Tracked::untracked(&s.launch).phase(key.as_str()) {
+        Some(Phase::Waiting { .. } | Phase::Probing { .. }) => true,
+        Some(Phase::Offline { retry_at, health_version, .. }) => {
+            if !crate::attended() {
+                return false;
+            }
+            if now + 1e-3 >= *retry_at {
+                return true;
+            }
+            *health_version != crate::servers::health::version()
+                && matches!(
+                    crate::servers::health::get(key),
+                    Some(opencode_servers::health::Health::Probe(opencode_servers::health::ProbeResult::Healthy { .. }))
+                )
+        }
+        Some(Phase::Connected | Phase::Unlisted) | None => false,
+    }
+}
+
 /// `poll`: the launch's first reads (`first_reads`), then the browser engine's background fetch
 /// once the launch is over.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {

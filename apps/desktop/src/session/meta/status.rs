@@ -140,6 +140,16 @@ impl RequestReads {
                 && self.sessions.values().any(|s| matches!(s, SessionRead::Queued { .. })))
     }
 
+    /// True when any retry backoff or pacer pause has actually reached its deadline at `now`.
+    pub(crate) fn has_due_timer(&self, now: f64) -> bool {
+        let retry_due = self.sessions.values().any(|s| matches!(s, SessionRead::Retry { at, .. } if *at <= now + 1e-9));
+        if retry_due {
+            return true;
+        }
+        matches!(self.pacer, BgPacer::Pause { until } if until <= now + 1e-9)
+            && self.sessions.values().any(|s| matches!(s, SessionRead::Queued { .. }))
+    }
+
     /// Stamps an SSE `permission.asked` / `form.created` arrival after every already-dispatched
     /// fetch epoch so an in-flight GET cannot prune the live request.
     pub(crate) fn note_sse(&mut self, request_id: &str) {
@@ -543,6 +553,59 @@ fn active_tab_settled(s: &App, open_id: Option<&str>) -> bool {
         !rune::Tracked::untracked(&s.pages).is_fetching_newest(id)
             && rune::Tracked::untracked(&s.request_reads).is_settled(id)
     })
+}
+
+/// Non-swapping O(1) readiness probe for parked servers (`session_status::poll`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parked_has_pending_work(
+    s: &App,
+    key: &opencode_kit::servers::ServerKey,
+    source: &Source,
+    rr: &RequestReads,
+    cells: &crate::windows::peer::ParkedVaultCells,
+    source_cell: (u64, u64),
+    rr_cell: (u64, u64),
+    now: f64,
+) -> bool {
+    if !matches!(source, Source::Live { requests: Some(_), .. }) {
+        return false;
+    }
+    let settled = crate::reconnect::link_of(s, key.as_str()) == opencode_kit::servers::link::Link::Online && cells.synced;
+    if settled && rr.has_due_timer(now) {
+        return true;
+    }
+    let layout = s.tab_layout();
+    let (sessions_id, sessions_ver) =
+        crate::session_cost::sessions_lineage_version_for(s, cells.sessions.0, cells.sessions.1);
+    let flags = u8::from(layout == TabLayout::Inbox) | (u8::from(settled) << 1);
+    let stamp: StatusPollStamp = (
+        [
+            sessions_ver,
+            cells.running.1,
+            cells.requests.1,
+            cells.pending.1,
+            rune::Tracked::version(&s.tabs),
+            rune::Tracked::version(&s.route),
+            source_cell.1,
+            rr_cell.1,
+            rune::Tracked::version(&s.queue.starts),
+            cells.stops.1,
+        ],
+        [
+            sessions_id,
+            cells.running.0,
+            cells.requests.0,
+            cells.pending.0,
+            rune::Tracked::id(&s.tabs),
+            rune::Tracked::id(&s.route),
+            source_cell.0,
+            rr_cell.0,
+            rune::Tracked::id(&s.queue.starts),
+        ],
+        flags,
+        s.settings_open(),
+    );
+    rr.poll_stamp.get() != Some(stamp)
 }
 
 /// Starts the reads the shown tabs and the Inbox's working roots are due. True on a change.

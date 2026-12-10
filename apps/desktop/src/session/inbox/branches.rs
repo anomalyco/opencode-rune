@@ -253,7 +253,7 @@ impl Branches {
 
     /// Read-only check matching [`Self::poll`]: `true` when calling `poll` would mutate nothing,
     /// arm no timer, spawn no worker, and return `false`.
-    pub(super) fn is_quiet(&self, server_key: &ServerKey, s: &Source, now: f64) -> bool {
+    pub(crate) fn is_quiet(&self, server_key: &ServerKey, s: &Source, now: f64) -> bool {
         if !self.landed.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return false;
         }
