@@ -287,6 +287,17 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
     } else {
         glyph_el.transition(Transition::none())
     };
+    mark_frame(word).child(glyph_el)
+}
+
+/// A notice's bare mark: the very glyph its `22 pt` tile leads with, so a notice never changes
+/// icon when it moves inside a tool group.
+pub fn notice_mark(p: &Pal, glyph: &'static Icon, word: &str) -> El {
+    mark_frame(word).child(icon(glyph, GLYPH).key(glyph.name).absolute(0.0, 0.0).color(p.faint).transition(Transition::none()))
+}
+
+/// A bare mark's `14 pt` slot: no box, its `word` the tooltip and the name a screen reader hears.
+fn mark_frame(word: &str) -> El {
     el()
         .key("mark")
         .size(GLYPH, GLYPH)
@@ -294,7 +305,6 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
         .role("img")
         .label(word.to_owned())
         .help(word.to_owned())
-        .child(glyph_el)
 }
 
 /// An interactive event row's hover: a quiet fill that comes and goes at once, 6 past its words

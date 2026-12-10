@@ -31,6 +31,24 @@ pub static SHIELD_CHECK_O_14: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M7.264 1.561L11.035 3.028Q11.5 3.208 11.5 3.707L11.5 6.417Q11.5 10.362 7.299 12.401Q7 12.547 6.701 12.401Q2.5 10.362 2.5 6.417L2.5 3.707Q2.5 3.208 2.965 3.028L6.736 1.561Q7 1.458 7.264 1.561Z"/><path d="M5 7L6.056 7.704A0.729 0.729 0 0 0 6.916 7.667L9 6"/></g>"#,
 };
 
+pub static IMAGE_O_14: Icon = Icon {
+    name: "tiles-image-14",
+    view: 14.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="9" height="8" rx="1.5"/><circle cx="5.2" cy="5.6" r="0.85"/><path d="M2.5 9.6L5 7.1L7 9.1L8.9 7.2L11.5 9.8"/></g>"#,
+};
+
+pub static VIDEO_O_14: Icon = Icon {
+    name: "tiles-video-14",
+    view: 14.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4.25" width="7.25" height="5.5" rx="1.5"/><path d="M8.75 6.4L12.05 4.65A0.35 0.35 0 0 1 12.5 4.96L12.5 9.04A0.35 0.35 0 0 1 12.05 9.35L8.75 7.6Z"/></g>"#,
+};
+
+pub static INFO_O_14: Icon = Icon {
+    name: "tiles-info-14",
+    view: 14.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.75"/><path d="M7 6.5L7 9.6M7 4.55L7 4.65" stroke-width="1.4"/></g>"#,
+};
+
 pub(super) static RUN_RING: Icon = Icon {
     name: "tiles-pip-running-ring",
     view: 8.0,
@@ -139,5 +157,8 @@ pub fn glyph_of(kind: TileKind) -> &'static Icon {
         TileKind::Script => &BOLT_SF_F_14,
         TileKind::Shell => &PROMPT_O_14,
         TileKind::Rule => &SHIELD_CHECK_O_14,
+        TileKind::Image => &IMAGE_O_14,
+        TileKind::Video => &VIDEO_O_14,
+        TileKind::Info => &INFO_O_14,
     }
 }

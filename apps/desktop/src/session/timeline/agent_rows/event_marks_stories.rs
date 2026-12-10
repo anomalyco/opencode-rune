@@ -3,8 +3,12 @@
 //! updated, failed, stopped and one with no session to open, then their reports. Shells: started,
 //! ran, failed, a group with one failure and one where all failed, then their reports, one a
 //! command over three lines. Notices:
-//! instructions, a restart, a job and a plain notice beside the dividers they share a timeline
-//! with. Rows that open something take a rounded fill under the pointer; the rest take none.
+//! instructions, a restart, a job, an image and a video generation report and a plain notice
+//! beside the dividers they share a timeline with. Rows that open something take a rounded fill
+//! under the pointer; the rest take none.
+//!
+//! The tiled variants and `Notices grouped` show the same notices standing alone and folded
+//! into an open tool group: each must lead with the same glyph either way.
 
 use opencode_kit::model::{
     Assistant, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Pending,
@@ -31,6 +35,7 @@ pub const VARIANTS: &[(&str, usize)] = &[
     ("Script expand", 8),
     ("Script completes", 9),
     ("Corner runners", 10),
+    ("Notices grouped", 11),
 ];
 
 /// Every running indicator variation, with `Calm` listed last.
@@ -227,7 +232,28 @@ fn notices() -> (Vec<Part>, Vec<NoticeKind>) {
         NoticeKind::Job { id: "cm_story_fail".into(), description: "Script".into(), script: Some(Outcome::Error), required: true, body: None },
         NoticeKind::Job { id: "cm_story_stop".into(), description: "Script".into(), script: Some(Outcome::Cancelled), required: false, body: None },
         NoticeKind::Job { id: "job_story".into(), description: "Background job reported progress".into(), script: None, required: false, body: None },
+        NoticeKind::Job { id: "image_story".into(), description: "Image generation".into(), script: None, required: false, body: None },
+        NoticeKind::Job { id: "video_story".into(), description: "Video generation".into(), script: None, required: false, body: None },
         NoticeKind::Text("Session notice".into()),
+    ];
+    (parts, notices)
+}
+
+/// The same notice glyphs inside an open group, as Compact folds them in after the calls that
+/// started them: an image and a video report, instructions, and a plain notice must lead with the
+/// very glyph each shows standing alone (Hex annotation `1796927034837`).
+fn notices_grouped(s: &mut App) -> (Vec<Part>, Vec<NoticeKind>) {
+    s.timeline_fx.expanded.insert("c-call_story_mark_00".into());
+    s.timeline_fx.expanded.insert("c-msg_story_mark_notice_00".into());
+    let parts = vec![
+        tool(0, "experimental_image_generate", ToolStatus::Completed, json!({ "prompt": "A seer at a desk of glowing cards", "background": true }), json!({ "jobID": "image_story_grouped" })),
+        tool(1, "read", ToolStatus::Completed, json!({ "path": "src/timeline/row.rs" }), json!({ "lines": 120 })),
+    ];
+    let notices = vec![
+        NoticeKind::Job { id: "image_story_grouped".into(), description: "Image generation".into(), script: None, required: false, body: None },
+        NoticeKind::Job { id: "video_story_grouped".into(), description: "Video generation".into(), script: None, required: false, body: None },
+        NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
+        NoticeKind::Text("The release build finished on another machine".into()),
     ];
     (parts, notices)
 }
@@ -339,6 +365,9 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         job_with("cm_tiles_ok", Outcome::Completed, "typecheck passed (0 errors)"),
         job_with("cm_tiles_err", Outcome::Error, "Error: error[E0425]: cannot find value `tok` in this scope"),
         NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
+        NoticeKind::Job { id: "image_story".into(), description: "Image generation".into(), script: None, required: false, body: None },
+        NoticeKind::Job { id: "video_story".into(), description: "Video generation".into(), script: None, required: false, body: None },
+        NoticeKind::Text("Session notice".into()),
     ];
     (parts, notices)
 }
@@ -636,6 +665,7 @@ fn setup_open(s: &mut App) {
         6 => running_stack(s, &parent),
         8 => script_expand(s, &parent),
         9 => script_completes(),
+        11 => notices_grouped(s),
         _ => notices(),
     };
     let answer = Assistant { id: "msg_story_marks".into(), completed: Some(*s.now_ms).into(), parts: parts.into(), ..Default::default() };
