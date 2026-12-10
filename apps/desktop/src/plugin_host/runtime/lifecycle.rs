@@ -162,7 +162,7 @@ const RESTARTS: u32 = 1;
 /// way (Reload, disable, trust) stops its script, which drops the plugin's pending restart.
 #[derive(Default)]
 pub struct Restarts {
-    due: Vec<(String, f64)>,
+    pub(super) due: Vec<(String, f64)>,
     count: std::collections::BTreeMap<String, u32>,
 }
 
