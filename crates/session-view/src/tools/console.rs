@@ -2,8 +2,10 @@
 //! over its output, which Execute's output row opens too.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-use rune::{Color, El, Tx, col, el, row, text};
+use rune::{Color, El, Span, Tx, col, el, row, text};
 
 use super::plain::one_line;
 use super::log::{self, Excerpt};
@@ -154,14 +156,119 @@ fn console_shell(p: &Pal, stack: El) -> El {
         .child(viewport)
 }
 
-fn highlighted_code<S: TimelineHost>(p: &Pal, raw: &str, lang: &str, limit: usize) -> El {
+const HIGHLIGHT_CACHE_CAP: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HighlightKey {
+    lang: &'static str,
+    len: usize,
+    hash_fx: u64,
+    hash_sip: u64,
+    theme_key: u64,
+}
+
+struct HighlightEntry {
+    key: HighlightKey,
+    spans: Vec<Span>,
+}
+
+thread_local! {
+    static HIGHLIGHT_CACHE: RefCell<Vec<HighlightEntry>> = const { RefCell::new(Vec::new()) };
+    static HIGHLIGHT_REST_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn rest_trim_highlight_cache() {
+    HIGHLIGHT_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+    });
+}
+
+fn ensure_highlight_rest_hook() {
+    HIGHLIGHT_REST_HOOK.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(rest_trim_highlight_cache);
+        }
+    });
+}
+
+#[inline]
+fn hash_color(c: Color, h: &mut impl Hasher) {
+    c.r.to_bits().hash(h);
+    c.g.to_bits().hash(h);
+    c.b.to_bits().hash(h);
+    c.a.to_bits().hash(h);
+}
+
+fn syntax_theme_key(p: &Pal) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    p.dark.hash(&mut h);
+    let s = &p.syntax;
+    for c in [
+        s.comment, s.string, s.keyword, s.primitive, s.property, s.ty, s.constant,
+        s.punctuation, s.variable, s.parameter, s.info, s.operator, s.regexp,
+        p.diff_add, p.diff_del, p.text, p.muted,
+    ] {
+        hash_color(c, &mut h);
+    }
+    h.finish()
+}
+
+fn cached_highlight_spans(p: &Pal, prefix: &str, lang: &'static str) -> Vec<Span> {
+    ensure_highlight_rest_hook();
+    let key = HighlightKey {
+        lang,
+        len: prefix.len(),
+        hash_fx: {
+            let mut h = rustc_hash::FxHasher::default();
+            prefix.hash(&mut h);
+            h.finish()
+        },
+        hash_sip: {
+            let mut h = DefaultHasher::new();
+            prefix.hash(&mut h);
+            h.finish()
+        },
+        theme_key: syntax_theme_key(p),
+    };
+    let hit = HIGHLIGHT_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return None };
+        let idx = cache.iter().position(|e| e.key == key)?;
+        let last = cache.len() - 1;
+        if idx != last {
+            let entry = cache.remove(idx);
+            cache.push(entry);
+        }
+        Some(cache[last].spans.clone())
+    });
+    if let Some(spans) = hit {
+        return spans;
+    }
+    let theme = super::diff::syntax(p);
+    let hl = rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), prefix);
+    let spans = theme.spans(&hl, 0);
+    HIGHLIGHT_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if let Some(idx) = cache.iter().position(|e| e.key == key) {
+            cache.remove(idx);
+        } else if cache.len() >= HIGHLIGHT_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(HighlightEntry { key, spans: spans.clone() });
+    });
+    spans
+}
+
+fn highlighted_code<S: TimelineHost>(p: &Pal, raw: &str, lang: &'static str, limit: usize) -> El {
     if raw.len() > MAX_SYNTAX_BYTES {
         return log::visible::<S>(p, raw, TOOL_CODE, p.text, false, 20.0);
     }
-    let theme = super::diff::syntax(p);
     let prefix = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
-    let hl = rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), prefix);
-    text(raw.to_owned()).font(TOOL_CODE).color(p.text).spans(theme.spans(&hl, 0)).wrap_anywhere()
+    let spans = cached_highlight_spans(p, prefix, lang);
+    text(raw.to_owned()).font(TOOL_CODE).color(p.text).spans(spans).wrap_anywhere()
 }
 
 /// Desktop's console card (`ConsoleOutput`, `message-part.css:801-918`): the command over its

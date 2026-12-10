@@ -119,6 +119,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
         }
     }
     apply_batch_effects(app, pending_effects, None);
+    app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
     if hold {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let still_waiting = st
