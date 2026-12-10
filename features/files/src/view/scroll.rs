@@ -1,7 +1,7 @@
 //! The Files and review trees' scrolling: each tree's high-water width, its scroller and paging.
 
 use opencode_ui::palette::Pal;
-use rune::{El, ScrollPos, Tx};
+use rune::{col, El, ScrollPos, Tx};
 use rustc_hash::FxHashMap;
 
 /// High-water measured width of a virtualized tree's current row set (matching Desktop's

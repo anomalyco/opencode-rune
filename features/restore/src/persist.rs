@@ -87,7 +87,7 @@ fn global_entries() -> [GlobalEntry; 6] {
 
 /// The window's own rows (Desktop's `opencode.window.<id>.dat` keys) as they stand. The side
 /// panels of sessions with a tab open here are `side` (in the boot record, the first frame
-/// draws them); up to [`side::SIDE_REST_MAX_SESSIONS`] other sessions' are `side.rest`, read after
+/// draws them); up to `side::SIDE_REST_MAX_SESSIONS` other sessions' are `side.rest`, read after
 /// it, so neither row grows without bound (3,600 sessions made `side.rest` 1.2 MB).
 fn window_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 6] {
     let tabs = host.tabs();
