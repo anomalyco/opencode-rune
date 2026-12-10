@@ -257,7 +257,12 @@ pub(crate) fn open_document_spec(ctx: &mut HostCtx<'_>, path: String) -> JsResul
             let (id, at) = (sid.clone(), path.clone());
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
-                if script_loaded
+                if s.kernel
+                    .slots
+                    .untracked(&crate::files::FILES)
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|ws| ws.is_script_loaded(&at))
                     && let Some(ws) = s.kernel.slots.get_mut(&crate::files::FILES).sessions.get_mut(&id)
                 {
                     ws.clear_script_loaded(&at);

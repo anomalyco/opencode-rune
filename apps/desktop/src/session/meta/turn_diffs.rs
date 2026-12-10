@@ -496,7 +496,13 @@ fn canonical_diff_path(path: &str, dir: Option<&str>) -> Option<String> {
 }
 
 fn is_windows_path(path: &str) -> bool {
-    opencode_kit::path::windows(path) || path.contains('\\')
+    let p = path.trim();
+    let b = p.as_bytes();
+    (b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b.get(2), Some(b'\\' | b'/')))
+        || p.starts_with("\\\\")
 }
 
 fn same_diff_path(a: &str, b: &str, dir: Option<&str>, raw_a: &str, raw_b: &str) -> bool {

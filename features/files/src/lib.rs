@@ -575,8 +575,9 @@ impl FilesPane {
         pins.push_back((sid.to_owned(), path.to_owned()));
     }
 
-    /// Releases an active script fallback pin (and any queued read) when its row collapses so
-    /// script-only docs become eligible for hidden-tab cache budgets and idle sweeps.
+    /// Releases an active script fallback pin (and any queued read) once no open script disclosure
+    /// in `sid` still references `path`, so script-only docs become eligible for cache budgets and
+    /// idle sweeps.
     pub fn unpin_script_doc(&self, sid: &str, path: &str) {
         let mut pins = self.mounted_script_pins.borrow_mut();
         if !pins.is_empty() {
