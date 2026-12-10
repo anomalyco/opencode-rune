@@ -148,32 +148,27 @@ pub fn load_closed_projects(host: &dyn ProjectsHost, server_base: &str) -> Vec<S
 pub fn init_used_projects(host: &mut dyn ProjectsHost, saved: Option<Vec<String>>) {
     let mut seen = HashSet::new();
     let mut used = Vec::new();
-    let mut push_all = |ids: Vec<String>| {
+    fn push_all(seen: &mut HashSet<String>, used: &mut Vec<String>, ids: impl IntoIterator<Item = String>) {
         for id in ids {
             if !id.is_empty() && seen.insert(id.clone()) {
                 used.push(id);
             }
         }
-    };
+    }
     if let Some(ids) = saved {
-        push_all(ids);
+        push_all(&mut seen, &mut used, ids);
     } else {
         let h: &dyn ProjectsHost = host;
-        let tab_ids = h
-            .tabs()
-            .iter()
-            .filter_map(|t| {
-                h.session(&t.id)
-                    .and_then(|s| project_for_session(h, s))
-                    .or_else(|| project_at(h, &t.directory))
-                    .map(|p| p.id.clone())
-            })
-            .collect();
-        push_all(tab_ids);
-        let ses_ids = h.sessions().iter().filter_map(|s| project_for_session(h, s).map(|p| p.id.clone())).collect();
-        push_all(ses_ids);
+        let tab_ids = h.tabs().into_iter().filter_map(|t| {
+            h.session(&t.id)
+                .and_then(|s| project_for_session(h, s))
+                .or_else(|| project_at(h, &t.directory))
+                .map(|p| p.id.clone())
+        });
+        push_all(&mut seen, &mut used, tab_ids);
+        push_all(&mut seen, &mut used, h.sessions().iter().filter_map(|s| project_for_session(h, s).map(|p| p.id.clone())));
         if used.is_empty() {
-            push_all(h.projects().iter().map(|p| p.id.clone()).collect());
+            push_all(&mut seen, &mut used, h.projects().iter().map(|p| p.id.clone()));
         }
     }
     let closed = host.live_server().map(|s| load_closed_projects(host, &s.base)).unwrap_or_default();
