@@ -56,8 +56,10 @@ pub fn of(t: &Transcript, message: usize) -> Option<Chip> {
             match name.as_str() {
                 "websearch" => {
                     steps += 1;
-                    if matches!(status, ToolStatus::Completed) {
-                        for url in results(payload.output(status).unwrap_or_default()) {
+                    if matches!(status, ToolStatus::Completed)
+                        && let Some(out) = payload.output(status)
+                    {
+                        for url in results(&out) {
                             if let Some(p) = page(url) {
                                 meet_page(p);
                             }
@@ -93,8 +95,10 @@ pub(crate) fn hash_assistant_sources(a: &opencode_kit::model::Assistant, h: &mut
             "websearch" => {
                 1u8.hash(h);
                 std::mem::discriminant(status).hash(h);
-                if matches!(status, ToolStatus::Completed) {
-                    for url in results(payload.output(status).unwrap_or_default()) {
+                if matches!(status, ToolStatus::Completed)
+                    && let Some(out) = payload.output(status)
+                {
+                    for url in results(&out) {
                         match page_parts(url) {
                             Some(parts) => {
                                 true.hash(h);

@@ -174,9 +174,9 @@ fn tool_body_height<S: TimelineHost>(
     }
     match c.name {
         "shell" | "bash" => {
-            let out = crate::tools::current_output(s, c);
+            let out_len = crate::tools::current_output_len(s, c);
             let open = crate::tools::Display::of(s, cx, c, true).open();
-            if out.len() > crate::tools::LOG_INLINE {
+            if out_len > crate::tools::LOG_INLINE {
                 // `Excerpt::Ends` card: 80 pt total while shut (`32 + 48`), ~144 pt when expanded.
                 return if open { 108.0 } else { 48.0 };
             }
@@ -185,9 +185,10 @@ fn tool_body_height<S: TimelineHost>(
                 return 24.0;
             }
             let cmd_h = if c.summary().command().is_some_and(|cmd| !cmd.is_empty()) { 40.0 } else { 0.0 };
-            let out_h = if out.is_empty() {
+            let out_h = if out_len == 0 {
                 0.0
             } else {
+                let out = crate::tools::current_output(s, c);
                 let slice = &out[..out.floor_char_boundary(out.len().min(4096))];
                 20.0 + slice.lines().take(11).count().max(1) as f32 * 20.0
             };
@@ -214,7 +215,7 @@ fn tool_body_height<S: TimelineHost>(
                         s,
                         flat_c.id,
                         &prefix,
-                        crate::tools::output(&flat_c).len(),
+                        crate::tools::output_len(&flat_c),
                     )
                 }
             };
@@ -230,7 +231,7 @@ fn tool_body_height<S: TimelineHost>(
                 return (slice.lines().take(6).count().max(1) as f32 * 20.0).min(116.0);
             }
             let mut seen: Vec<&str> = Vec::new();
-            for r in crate::tools::plain::urls(out) {
+            for r in crate::tools::plain::urls(&out) {
                 let u = &out[r];
                 if !seen.contains(&u) {
                     seen.push(u);

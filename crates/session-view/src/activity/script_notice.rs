@@ -113,7 +113,7 @@ fn script_summary<S: TimelineHost>(s: &S, session: &str, id: &str) -> ScriptSumm
             let has_call_result = !has_code && {
                 let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
                 let has_err = call.summary().error().is_some_and(|e| !e.is_empty()) && *status == ToolStatus::Error;
-                has_err || has_clean_text(Some(crate::tools::output(&call)), id)
+                has_err || has_clean_text(Some(&crate::tools::output(&call)), id)
             };
             ScriptSummary { first_line, has_code, has_call_result }
         })

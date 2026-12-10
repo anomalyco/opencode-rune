@@ -48,7 +48,18 @@ fn script_output_cow<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
     if has_error(c) {
         return std::borrow::Cow::Borrowed("");
     }
-    clean_script_output_cow(output(c))
+    match output(c) {
+        std::borrow::Cow::Borrowed(raw) => clean_script_output_cow(raw),
+        std::borrow::Cow::Owned(raw) => {
+            let cleaned = match clean_script_output_cow(&raw) {
+                std::borrow::Cow::Borrowed("") => return std::borrow::Cow::Borrowed(""),
+                std::borrow::Cow::Borrowed(s) if s.len() == raw.len() => None,
+                std::borrow::Cow::Borrowed(s) => Some(s.to_owned()),
+                std::borrow::Cow::Owned(s) => Some(s),
+            };
+            std::borrow::Cow::Owned(cleaned.unwrap_or(raw))
+        }
+    }
 }
 
 /// What a script returned, shown as its Output row (`scriptOutputText`, `tool-renderer.tsx:1071`).
@@ -57,19 +68,31 @@ pub fn script_output_text(c: &Call) -> String {
     script_output_cow(c).into_owned()
 }
 
-/// Bounded prefix of `c`'s cleaned flat-execute output (empty on error or `"undefined"`),
-/// avoiding scanning multi-MB outputs when estimating staged group open heights.
-pub(crate) fn flat_output_prefix<'a>(c: &Call<'a>, max_bytes: usize) -> std::borrow::Cow<'a, str> {
-    if has_error(c) {
-        return std::borrow::Cow::Borrowed("");
-    }
-    let trimmed = output(c).trim_start();
+fn flat_output_prefix_str(raw: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim_start();
     let slice = &trimmed[..trimmed.floor_char_boundary(trimmed.len().min(max_bytes))];
     let cleaned = clean_script_output_cow(slice);
     if cleaned == "undefined" && trimmed.len() > slice.len() {
         return std::borrow::Cow::Borrowed("undefined…");
     }
     cleaned
+}
+
+/// Bounded prefix of `c`'s cleaned flat-execute output (empty on error or `"undefined"`),
+/// avoiding scanning multi-MB outputs when estimating staged group open heights.
+pub(crate) fn flat_output_prefix<'a>(c: &Call<'a>, max_bytes: usize) -> std::borrow::Cow<'a, str> {
+    if has_error(c) {
+        return std::borrow::Cow::Borrowed("");
+    }
+    match output(c) {
+        std::borrow::Cow::Borrowed(raw) => flat_output_prefix_str(raw, max_bytes),
+        std::borrow::Cow::Owned(raw) => match flat_output_prefix_str(&raw, max_bytes) {
+            std::borrow::Cow::Borrowed("") => std::borrow::Cow::Borrowed(""),
+            std::borrow::Cow::Borrowed("undefined…") => std::borrow::Cow::Borrowed("undefined…"),
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Owned(s.to_owned()),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+        },
+    }
 }
 
 /// Whether a flat `execute` block under `full_codemode` renders rows below its title line.
@@ -260,7 +283,8 @@ fn flat_calls_plan(id: &str, payload: &ToolPayload, limit: usize) -> Rc<FlatCall
         FLAT_CALLS_MAX_BYTES,
         |(cid, h, lim)| *h == hash && *lim == limit && cid.as_ref() == id,
         || {
-            let plan = build_flat_calls_plan(payload.raw_metadata(), limit);
+            let raw_meta = payload.raw_metadata();
+            let plan = build_flat_calls_plan(&raw_meta, limit);
             let bytes = id.len().saturating_add(plan.retained_bytes());
             ((id.into(), hash, limit), bytes, Rc::new(plan))
         },
@@ -311,11 +335,18 @@ fn more_button<S: TimelineHost>(p: &Pal, id: &str, press: usize, hidden: usize) 
 /// A runtime failure's message, without its "Error:" prefix; "Failed" when it says nothing.
 pub fn error(c: &Call) -> Option<String> {
     has_error(c).then(|| {
-        let raw = c
+        let out;
+        let raw = match c
             .summary()
             .error()
             .filter(|e| !e.is_empty() && *c.status == ToolStatus::Error)
-            .unwrap_or(output(c));
+        {
+            Some(e) => e,
+            None => {
+                out = output(c);
+                &out
+            }
+        };
         let text = strip_ansi(raw);
         let text = text.trim_start().strip_prefix("Error:").unwrap_or(&text).trim().to_owned();
         if text.is_empty() { opencode_i18n::t!("ui.toolErrorCard.failed").to_owned() } else { text }
@@ -372,10 +403,8 @@ fn chevron(p: &Pal, open: bool) -> El {
 fn call_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, n: usize, call: Option<&FlatCall>, error: Option<&str>) -> El {
     let id = c.id;
     let failed = call.is_none_or(|fc| fc.failed);
-    let raw_input = call
-        .and_then(|fc| fc.raw_input_range)
-        .and_then(|(start, end)| c.payload.raw_metadata().get(start as usize..end as usize));
-    let opens = raw_input.is_some() || error.is_some();
+    let raw_input_range = call.and_then(|fc| fc.raw_input_range);
+    let opens = raw_input_range.is_some() || error.is_some();
     let k = sub_key(id, format!("call-{n}"));
     let open = opens && s.expanded().contains(&k);
     let warn_icon = || icon(&rune_theme_opencode::icons::OUTLINE_HEXAGONAL_WARNING, 14.0).color(p.danger).offset(0.0, 1.0);
@@ -429,7 +458,9 @@ fn call_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, n: usize, call: 
     if !open {
         return item;
     }
-    if let Some(raw_in) = raw_input
+    let raw_meta = raw_input_range.map(|_| c.payload.raw_metadata());
+    if let Some((start, end)) = raw_input_range
+        && let Some(raw_in) = raw_meta.as_deref().and_then(|m| m.get(start as usize..end as usize))
         && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_in)
         && !obj.is_empty()
     {
