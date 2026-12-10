@@ -186,7 +186,7 @@ settings.create = function (env, refresh) {
             }
         }
 
-        // 3. Open links in OpenCode (`settings-browser-links`)
+        // 3. Open links in (`settings-browser-links`)
         sections.push(ui.settingsList({ key: "settings-browser-links-section" }, [
             ui.settingsRow(
                 {
@@ -194,12 +194,21 @@ settings.create = function (env, refresh) {
                     title: i18n.T("settings.links.title"),
                     description: i18n.T("settings.links.description"),
                 },
-                ui.switch({
-                    key: "settings-browser-links-switch",
+                ui.select({
+                    key: "settings-browser-links-select",
                     label: i18n.T("settings.links.title"),
-                    checked: prefs.links,
+                    value: prefs.links ? "opencode" : "system",
+                    options: [
+                        { value: "opencode", label: i18n.T("settings.links.opencode") },
+                        { value: "system", label: i18n.T("settings.links.system") },
+                    ],
                     onChange: (event) => {
-                        env.updatePreferences({ links: event != null && event.checked === true });
+                        if (event != null && typeof event === "object" && (event.value === "opencode" || event.value === "system")) {
+                            const links = event.value === "opencode";
+                            if (links !== prefs.links) {
+                                env.updatePreferences({ links });
+                            }
+                        }
                     },
                 })
             ),
