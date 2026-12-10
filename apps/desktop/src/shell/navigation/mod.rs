@@ -43,7 +43,7 @@ struct NavCacheStamp {
     route: CellVer,
     settings: CellVer,
     checkout: CellVer,
-    project_state: CellVer,
+    project_closed: CellVer,
     new_nav: CellVer,
     pins: CellVer,
     restore: CellVer,
@@ -192,7 +192,6 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
     let restore_ref = s.kernel.slots.untracked(&crate::restore::RESTORE);
     let now_min = s.now_minute_ms();
     let settings_open = s.settings_open();
-    let _ = &s.project_state.closed;
     let shown_draft = matches!(&*s.route, crate::Route::Draft(_))
         || restore_ref.shown.as_deref().is_some_and(|sh| s.tabs.iter().any(|t| t.is_draft() && t.id == sh));
     let draft_composer = shown_draft.then(|| [
@@ -215,7 +214,7 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
         route: tracked(&s.route),
         settings: tracked(&s.settings),
         checkout: tracked(s.checkout.tracked()),
-        project_state: (s.project_state.state_id(), s.project_state.state_version()),
+        project_closed: tracked(&s.project_state.closed),
         new_nav: slot(s, &NEW_NAV),
         pins: slot(s, &crate::tabs::pins::PINS),
         restore: (s.kernel.slots.cell_id(&crate::restore::RESTORE), s.kernel.slots.version(&crate::restore::RESTORE)),

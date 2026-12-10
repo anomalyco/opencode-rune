@@ -123,7 +123,7 @@ pub(crate) fn recent_visible_uids(s: &App) -> Vec<String> {
 /// Renders the Drafts section while keeping `RESTORE` and `s.composer` untracked (draft
 /// presence/titles enter `sidebar::region_inputs` via `inbox::restore_stamp`).
 fn drafts_section_isolated(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bool, nav_order: &[String]) -> El {
-    let _ = (&*s.source, &*s.route, s.settings_open(), crate::tab_hints::shown(s), recent_view::current(s), super::selection::is_active(s), &*s.projects, &*s.checkout.tracked(), s.kernel.slots.get(&crate::session_menu::MENUS));
+    let _ = (&*s.source, &*s.route, s.settings_open(), crate::tab_hints::shown(s), recent_view::current(s), super::selection::is_active(s), &*s.projects, &**s.checkout.tracked(), s.kernel.slots.get(&crate::session_menu::MENUS));
     let _paused = rune::tracked::Paused::new();
     drafts_section(s, p, drafts, consolidated, nav_order)
 }
