@@ -71,7 +71,10 @@ fn same_face(a: &Row, b: &Row) -> bool {
 fn same_project(a: Option<&Project>, b: Option<&Project>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.id == b.id && a.name == b.name && a.directory == b.directory && a.icon == b.icon,
+        (Some(a), Some(b)) => {
+            let Project { id, name, directory, active: _, icon } = a;
+            *id == b.id && *name == b.name && *directory == b.directory && *icon == b.icon
+        }
         _ => false,
     }
 }
@@ -189,19 +192,19 @@ pub fn snap(s: &mut App) {
             r.branch = branches.get(&key, &r.session.directory).map(str::to_owned);
         }
     }
-    let (existing_idx, face_changed, rows_changed, needs_reorder) = {
+    let (existing_idx, rows_changed, needs_reorder) = {
         let inbox = s.sidebar_inbox.state_untracked();
-        let (existing_idx, face_changed, rows_changed) = match inbox.servers.iter().position(|(k, _)| *k == key) {
+        let (existing_idx, rows_changed) = match inbox.servers.iter().position(|(k, _)| *k == key) {
             Some(pos) => {
                 let list = &inbox.servers[pos].1;
-                let face_changed = list.len() != rows.len() || list.iter().zip(&rows).any(|(a, b)| !same_face(a, b));
-                let rows_changed = face_changed || list.iter().zip(&rows).any(|(a, b)| !same_row_details(a, b));
-                (Some(pos), face_changed, rows_changed)
+                let changed = list.len() != rows.len()
+                    || list.iter().zip(&rows).any(|(a, b)| !same_face(a, b) || !same_row_details(a, b));
+                (Some(pos), changed)
             }
-            None => (None, true, true),
+            None => (None, true),
         };
         let needs_reorder = existing_idx.is_none() || inbox.servers_order_ver.get() != Some(stamp.servers_ver);
-        (existing_idx, face_changed, rows_changed, needs_reorder)
+        (existing_idx, rows_changed, needs_reorder)
     };
     let reorder = if needs_reorder {
         let order: Vec<ServerKey> = crate::servers::runtime::listed().into_iter().map(|l| l.key).collect();
@@ -213,38 +216,31 @@ pub fn snap(s: &mut App) {
     };
     // Mutate `SidebarInboxState` via `DerefMut` only when visible rows or server ordering actually
     // changed; no-op background polls record their stamp untracked without invalidating `sidebar-contents`.
-    let mutate_tracked = rows_changed || reorder.as_ref().is_some_and(|(_, changed)| *changed);
-    if mutate_tracked {
+    let order_changed = reorder.as_ref().is_some_and(|(_, changed)| *changed);
+    if rows_changed || order_changed {
         let inbox = &mut *s.sidebar_inbox;
+        inbox.redraw = true;
         match existing_idx {
             Some(pos) => {
-                inbox.redraw |= face_changed;
                 if rows_changed {
                     inbox.servers[pos].1 = rows;
                 }
             }
             None => {
-                inbox.redraw = true;
                 inbox.servers.push((key.clone(), rows));
             }
         }
-        if let Some((order, order_changed)) = reorder {
-            if order_changed {
-                inbox.servers.retain(|(k, _)| order.contains(k));
-                inbox.servers.sort_unstable_by_key(|(k, _)| order.iter().position(|o| o == k));
-            }
-            inbox.snap_stamps.borrow_mut().retain(|k, _| order.contains(k));
-            inbox.servers_order_ver.set(Some(stamp.servers_ver));
+        if let Some((order, true)) = &reorder {
+            inbox.servers.retain(|(k, _)| order.contains(k));
+            inbox.servers.sort_unstable_by_key(|(k, _)| order.iter().position(|o| o == k));
         }
-        inbox.snap_stamps.borrow_mut().insert(key, stamp);
-    } else {
-        let inbox = s.sidebar_inbox.state_untracked();
-        if let Some((order, _)) = reorder {
-            inbox.snap_stamps.borrow_mut().retain(|k, _| order.contains(k));
-            inbox.servers_order_ver.set(Some(stamp.servers_ver));
-        }
-        inbox.snap_stamps.borrow_mut().insert(key, stamp);
     }
+    let inbox = s.sidebar_inbox.state_untracked();
+    if let Some((order, _)) = reorder {
+        inbox.snap_stamps.borrow_mut().retain(|k, _| order.contains(k));
+        inbox.servers_order_ver.set(Some(stamp.servers_ver));
+    }
+    inbox.snap_stamps.borrow_mut().insert(key, stamp);
 }
 
 /// Approximate heap bytes owned by one [`Project`]'s string and icon buffers

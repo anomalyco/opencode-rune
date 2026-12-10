@@ -299,7 +299,7 @@ pub struct SidebarInboxState {
     /// The rows in order, as last read (`inbox_order`), and the reading whose folders went
     /// to the branch reads.
     pub(crate) order: crate::inbox_order::Kept,
-    enqueued: std::cell::Cell<u64>,
+    enqueued: u64,
     /// A row scrolled to, focused once the scroll has built it (`view::inbox`).
     pub(crate) focus_next: Option<(String, bool)>,
     /// Last visible inbox order for the open non-archived session (`inbox.tsx:214`, `opencode#66558`).
@@ -320,7 +320,19 @@ impl SidebarInboxState {
             server.hash(h);
             rows.len().hash(h);
             for r in rows {
-                (&r.session.id, &r.session.title, r.session.updated, r.session.archived(), r.status, r.since).hash(h);
+                (
+                    &r.session.id,
+                    &r.session.title,
+                    &r.session.directory,
+                    r.session.updated,
+                    r.session.created,
+                    r.session.busy,
+                    r.session.idle,
+                    r.session.archived(),
+                    r.status,
+                    r.since,
+                )
+                    .hash(h);
             }
         }
     }
@@ -424,8 +436,10 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let order = s.inbox_order();
     let working = order.rows.iter().any(|r| r.working);
     // The rows' folders go to the branch reads once per reading of the rows, not every poll.
-    let dirs: Vec<String> = if s.sidebar_inbox.state_untracked().enqueued.get() != order.generation {
-        s.sidebar_inbox.state_untracked().enqueued.set(order.generation);
+    // Check untracked so idle polls never bump `Tracked`, and write through `DerefMut` when
+    // `order.generation` advances so visible row-order changes always invalidate `sidebar-contents`.
+    let dirs: Vec<String> = if s.sidebar_inbox.state_untracked().enqueued != order.generation {
+        s.sidebar_inbox.enqueued = order.generation;
         order.rows.iter().map(|r| r.directory.clone()).collect()
     } else {
         Vec::new()

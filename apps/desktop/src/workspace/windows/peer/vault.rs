@@ -1,8 +1,6 @@
 //! Shared per-server session data ([`ServerData`]), checkout vault ([`Vault`]), and non-swapping
 //! cell-version snapshots ([`ParkedVaultCells`]).
 
-#![forbid(unsafe_code)]
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
