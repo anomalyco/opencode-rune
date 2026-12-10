@@ -337,12 +337,10 @@ fn region_body<H: PanelsHost + 'static>(
     let bottom_dragging = side.bottom_resize.dragging();
     let live_split = split_dragging || bottom_dragging;
     let panes = visible_side_panes(host, reg);
-    let pose_enabled = crate::menus::launcher_pose_scroll(host.knobs());
     let pose_owner = crate::menus::designated_pose_launcher_pane(host, reg, geom_known);
-    let bottom_pane_is_pose_launcher = pose_enabled
-        && panes
-            .last()
-            .is_some_and(|&last| pane_shows_new_tab_view(host, reg, last));
+    let bottom_pane_is_pose_launcher = panes
+        .last()
+        .is_some_and(|&last| pose_owner == Some(last));
     let ratio = split_ratio(host);
     // Split layout height always uses exact `col_h` (never quantized) so dragging the bottom dock
     // scales both panes proportionally with zero `Phase::Down` jump.

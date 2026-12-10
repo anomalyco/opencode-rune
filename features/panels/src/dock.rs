@@ -136,8 +136,7 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
             && scale.is_finite()
             && scale > 0.0;
         let pose_owner = crate::menus::designated_pose_launcher_pane(host, &live_reg, geom_known);
-        let bottom_is_pose_launcher =
-            pose_scroll && crate::view::pane_shows_new_tab_view(host, &live_reg, SessionPane::Bottom);
+        let bottom_is_pose_launcher = pose_owner == Some(SessionPane::Bottom);
         let mut frame = col()
             .key("bottom-body")
             .w_full()

@@ -71,7 +71,9 @@ pub(crate) fn designated_pose_launcher_pane(
         || side.bottom_resize.dragging()
         || host.sidebar_resizing()
         || side.edge_flight.is_flying()
-        || side.pane_drag.dragging()
+        || side.pane_flight.get() != crate::state::flight::PaneFlight::Idle
+        || side.closing.session().is_some()
+        || side.pane_drag.active()
     {
         return None;
     }
@@ -204,6 +206,14 @@ pub(crate) fn new_tab_view_in_pane<H: PanelsHost + 'static>(
     _pane_w: f32,
     pose: LauncherPoseInput,
 ) -> El {
+    let visible_cards = reg.launchers.iter().filter(|(_, d, _)| !d.opened).count();
+    let pose_spec = if pose.pose_enabled && pose.is_owner {
+        build_launcher_pose_spec(host, p, reg, pane, visible_cards, pose.env_scale)
+    } else {
+        None
+    };
+    let retain_pose = pose_spec.is_some();
+
     // `Launchers`: flat card stack, rows 12 apart in a 560 column, 48 from the strip.
     let mut list = col()
         .key("side-launchers")
@@ -212,15 +222,13 @@ pub(crate) fn new_tab_view_in_pane<H: PanelsHost + 'static>(
         .pt(48.0)
         .pb(40.0)
         .gap(12.0);
-    let mut visible_cards = 0usize;
 
     for &(plugin, ref desc, launch) in &reg.launchers {
         if desc.opened {
             continue;
         }
-        visible_cards += 1;
         let id = desc.id;
-        let card = launcher_card_shell(host, p, plugin, desc, pose.pose_enabled)
+        let card = launcher_card_shell(host, p, plugin, desc, retain_pose)
             .on_press(move |s: &mut H, tx: &mut Tx| on_launch_card_press(s, launch, id, pane, tx))
             .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| on_launch_hover(s, launch, id, inside, tx));
         list = list.child(card);
@@ -235,7 +243,7 @@ pub(crate) fn new_tab_view_in_pane<H: PanelsHost + 'static>(
         .scroll(ScrollSpec { stick_bottom: false })
         .child(row().w_full().center().child(list));
 
-    if !pose.pose_enabled {
+    if !pose.pose_enabled || !pose.is_owner {
         return col()
             .key("side-new-tab-view")
             .w_full()
@@ -244,17 +252,17 @@ pub(crate) fn new_tab_view_in_pane<H: PanelsHost + 'static>(
             .child(scroller);
     }
 
-    if pose.is_owner
-        && let Some(spec) = build_launcher_pose_spec(host, p, reg, pane, visible_cards, pose.env_scale)
-    {
+    if let Some(spec) = pose_spec {
         scroller = scroller.retained_layer(spec);
     }
 
     // Narrow the inherited clip box below `tab_bar` on `side-new-tab-view` (`clip_soft(0.0)` =
     // hard rectangular clip) and let `side-new-tab-stage`'s `open_node_layers` run
     // `trim_round_mask` before `build()` evaluates `side-new-tab-scroll`'s `El::retained_layer`,
-    // clearing `side-body` / `bottom-body`'s top rounded corners (`dy >= 36.5 pt > 10 pt`)
-    // without opening an isolating `Kind::Layer`.
+    // clearing `side-body` / `bottom-body`'s top rounded corners (`dy >= 48.5 pt` under the full
+    // tab bar or `dy >= 32.5 pt` under `compact_bar`, both `> 10 pt`) without opening an isolating
+    // `Kind::Layer`; if no tab bar were shown (`dy == 0`), Rune's `detect_subtree_traits` falls
+    // back cleanly via `FallbackReason::NonRectangularClip`.
     col()
         .key("side-new-tab-view")
         .w_full()
@@ -376,7 +384,7 @@ fn launcher_card_shell(
     p: &Pal,
     plugin: &'static str,
     desc: &PanelLauncherDesc,
-    pose_enabled: bool,
+    retain_pose: bool,
 ) -> El {
     let mut left = row()
         .gap(8.0)
@@ -387,7 +395,7 @@ fn launcher_card_shell(
         .child(text(desc.title.clone()).font(UI).color(p.text));
     if let Some(detail) = &desc.description {
         let label = text(detail.clone()).font(UI).color(p.muted);
-        let label = if pose_enabled {
+        let label = if retain_pose {
             label.truncate()
         } else {
             label.truncate_fade()
