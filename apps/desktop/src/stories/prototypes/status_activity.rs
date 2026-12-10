@@ -8,19 +8,92 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::stories::{Story, Trigger, replay, sid};
 
-use super::{Ev, on, play, push_tool, push_turn_done, step_started, think};
+use super::{Ev, on, play, push_tool, push_turn_done, think};
 
 /// Tracks incremental interactive clicks (`1` read, `2` search, `3` command, `4` edit, `W`, `H`).
 pub static LAB: opencode_kernel::Slot<LabState> = opencode_kernel::Slot::new();
 
 #[derive(Default)]
+enum LabPhase {
+    #[default]
+    Working,
+    Thinking,
+    Shell(String),
+    Ended,
+}
+
+#[derive(Default)]
 pub struct LabState {
-    pub step_idx: usize,
-    pub tool_seq: usize,
-    pub heading_idx: usize,
-    pub thinking: bool,
-    pub shell_open: Option<String>,
-    pub ended: bool,
+    step_idx: usize,
+    tool_seq: usize,
+    heading_idx: usize,
+    phase: LabPhase,
+}
+
+enum LabEvent {
+    Reset,
+    OpenTool { cid: String, finish: bool },
+    NextHeading,
+    ToggleThinking,
+    Finish,
+}
+
+enum LabEffect {
+    CloseThinking,
+    CloseShell(String),
+    StartThinking,
+    AppendHeading(usize),
+}
+
+fn step_lab(st: &mut LabState, ev: LabEvent) -> Vec<LabEffect> {
+    let mut fx = Vec::new();
+    match ev {
+        LabEvent::Reset => {
+            st.step_idx += 1;
+            (st.tool_seq, st.heading_idx, st.phase) = (0, 0, LabPhase::Working);
+        }
+        LabEvent::OpenTool { cid, finish } => {
+            match std::mem::replace(&mut st.phase, if finish { LabPhase::Working } else { LabPhase::Shell(cid) }) {
+                LabPhase::Thinking => fx.push(LabEffect::CloseThinking),
+                LabPhase::Shell(prev) => fx.push(LabEffect::CloseShell(prev)),
+                LabPhase::Working | LabPhase::Ended => {}
+            }
+            st.tool_seq += 1;
+        }
+        LabEvent::ToggleThinking => match std::mem::replace(&mut st.phase, LabPhase::Working) {
+            LabPhase::Thinking => fx.push(LabEffect::CloseThinking),
+            prev => {
+                if let LabPhase::Shell(cid) = prev {
+                    fx.push(LabEffect::CloseShell(cid));
+                }
+                st.phase = LabPhase::Thinking;
+                fx.push(LabEffect::StartThinking);
+                fx.push(LabEffect::AppendHeading(st.heading_idx));
+                st.heading_idx += 1;
+            }
+        },
+        LabEvent::NextHeading => {
+            let started = match std::mem::replace(&mut st.phase, LabPhase::Thinking) {
+                LabPhase::Thinking => false,
+                LabPhase::Shell(cid) => {
+                    fx.push(LabEffect::CloseShell(cid));
+                    true
+                }
+                LabPhase::Working | LabPhase::Ended => true,
+            };
+            if started {
+                fx.push(LabEffect::StartThinking);
+            }
+            fx.push(LabEffect::AppendHeading(st.heading_idx));
+            st.heading_idx += 1;
+        }
+        LabEvent::Finish => match std::mem::replace(&mut st.phase, LabPhase::Ended) {
+            LabPhase::Thinking => fx.push(LabEffect::CloseThinking),
+            LabPhase::Shell(cid) => fx.push(LabEffect::CloseShell(cid)),
+            LabPhase::Working | LabPhase::Ended => {}
+        },
+    }
+    fx
 }
 
 const HEADINGS: &[&str] = &[
@@ -52,6 +125,10 @@ fn msg_id(step: usize) -> String {
     format!("msg_zzzzsa_{step}")
 }
 
+fn step_started() -> Value {
+    super::step_started("claude-opus-5-5")
+}
+
 /// Tool call `id` of `name` on `arg` (its file path, grep pattern or shell command).
 fn tool(id: &str, name: &str, arg: &str, output: &str, title: &str) -> Value {
     let key = match name {
@@ -68,8 +145,27 @@ fn emit(s: &mut App, ty: &str, m: &str, data: Value) {
     play(s, &id, now, [(0.0, ty, on(m, data))]);
 }
 
+fn run_effects(s: &mut App, m: &str, fx: Vec<LabEffect>) {
+    let mut started = false;
+    for e in fx {
+        match e {
+            LabEffect::CloseThinking => emit(s, "session.reasoning.ended", m, json!({ "ordinal": 0 })),
+            LabEffect::CloseShell(cid) => emit(s, "session.tool.success", m, tool(&cid, "bash", "cargo test", "ok", "cargo test")),
+            LabEffect::StartThinking => {
+                started = true;
+                emit(s, "session.reasoning.started", m, json!({ "ordinal": 0 }));
+            }
+            LabEffect::AppendHeading(idx) => {
+                let heading = HEADINGS[idx % HEADINGS.len()];
+                let delta = if started { heading.to_owned() } else { format!("\n\n{heading}") };
+                emit(s, "session.reasoning.delta", m, json!({ "ordinal": 0, "delta": delta }));
+            }
+        }
+    }
+}
+
 fn ensure_running(s: &mut App, tx: &mut Play<App>) -> String {
-    if s.kernel.slots.get(&LAB).ended {
+    if matches!(s.kernel.slots.get(&LAB).phase, LabPhase::Ended) {
         reset_clean(s, tx);
     }
     msg_id(s.kernel.slots.get(&LAB).step_idx.max(1))
@@ -80,39 +176,22 @@ fn reset_clean(s: &mut App, _: &mut Play<App>) {
     let id = sid(s);
     let at = *s.clock + 0.02;
     let st = s.kernel.slots.get_mut(&LAB);
-    st.step_idx += 1;
+    debug_assert!(step_lab(st, LabEvent::Reset).is_empty());
     let n = st.step_idx;
-    (st.tool_seq, st.heading_idx, st.thinking, st.shell_open, st.ended) = (0, 0, false, None, false);
     let m = msg_id(n);
     let prompt = json!({ "messageID": format!("msg_zzzzsa_u{n}"), "text": "Interactive status & activity sandbox (press 1/2/3/4/W/H/C)" });
-    let start = [(0.0, "session.prompted", prompt), (0.03, "session.execution.started", on(&m, json!({}))), (0.05, "session.step.started", on(&m, step_started("claude-opus-5-5")))];
+    let start = [(0.0, "session.prompted", prompt), (0.03, "session.execution.started", on(&m, json!({}))), (0.05, "session.step.started", on(&m, step_started()))];
     play(s, &id, at, start);
-}
-
-fn close_thinking_if_open(s: &mut App, m: &str) {
-    if std::mem::take(&mut s.kernel.slots.get_mut(&LAB).thinking) {
-        emit(s, "session.reasoning.ended", m, json!({ "ordinal": 0 }));
-    }
-}
-
-fn close_shell_if_open(s: &mut App, m: &str) {
-    if let Some(cid) = s.kernel.slots.get_mut(&LAB).shell_open.take() {
-        emit(s, "session.tool.success", m, tool(&cid, "bash", "cargo test", "ok", "cargo test"));
-    }
 }
 
 /// The next tool call, built from its id and number; an unfinished one is the open shell.
 fn emit_tool_step(s: &mut App, tx: &mut Play<App>, finish: bool, build: impl FnOnce(&str, usize) -> Value) {
     let m = ensure_running(s, tx);
-    close_thinking_if_open(s, &m);
-    close_shell_if_open(s, &m);
     let st = s.kernel.slots.get_mut(&LAB);
-    st.tool_seq += 1;
-    let seq = st.tool_seq;
+    let seq = st.tool_seq + 1;
     let cid = format!("call_sa_{seq}");
-    if !finish {
-        st.shell_open = Some(cid.clone());
-    }
+    let fx = step_lab(st, LabEvent::OpenTool { cid: cid.clone(), finish });
+    run_effects(s, &m, fx);
     let tool = build(&cid, seq);
     emit(s, "session.tool.input.started", &m, tool.clone());
     emit(s, "session.tool.called", &m, tool.clone());
@@ -123,33 +202,20 @@ fn emit_tool_step(s: &mut App, tx: &mut Play<App>, finish: bool, build: impl FnO
 
 fn toggle_thinking(s: &mut App, tx: &mut Play<App>) {
     let m = ensure_running(s, tx);
-    if s.kernel.slots.get(&LAB).thinking {
-        close_shell_if_open(s, &m);
-        close_thinking_if_open(s, &m);
-    } else {
-        next_heading(s, tx);
-    }
+    let fx = step_lab(s.kernel.slots.get_mut(&LAB), LabEvent::ToggleThinking);
+    run_effects(s, &m, fx);
 }
 
 fn next_heading(s: &mut App, tx: &mut Play<App>) {
     let m = ensure_running(s, tx);
-    close_shell_if_open(s, &m);
-    let st = s.kernel.slots.get_mut(&LAB);
-    let started = !std::mem::replace(&mut st.thinking, true);
-    let heading = HEADINGS[st.heading_idx % HEADINGS.len()];
-    st.heading_idx += 1;
-    if started {
-        emit(s, "session.reasoning.started", &m, json!({ "ordinal": 0 }));
-    }
-    let delta = if started { heading.to_owned() } else { format!("\n\n{heading}") };
-    emit(s, "session.reasoning.delta", &m, json!({ "ordinal": 0, "delta": delta }));
+    let fx = step_lab(s.kernel.slots.get_mut(&LAB), LabEvent::NextHeading);
+    run_effects(s, &m, fx);
 }
 
 fn finish_turn(s: &mut App, tx: &mut Play<App>) {
     let m = ensure_running(s, tx);
-    close_thinking_if_open(s, &m);
-    close_shell_if_open(s, &m);
-    s.kernel.slots.get_mut(&LAB).ended = true;
+    let fx = step_lab(s.kernel.slots.get_mut(&LAB), LabEvent::Finish);
+    run_effects(s, &m, fx);
     emit(s, "session.text.started", &m, json!({ "ordinal": 0 }));
     emit(s, "session.text.delta", &m, json!({ "ordinal": 0, "delta": "All transitions landed cleanly." }));
     emit(s, "session.text.ended", &m, json!({ "ordinal": 0 }));
@@ -172,7 +238,7 @@ fn tools(evs: &mut Vec<Ev>, list: &[(f64, f64, &str, &str, &str, &str, &str)]) {
 /// Step `M1` hands off to tools at `t0`; step `M2` replies with `text` until `end`, then the turn succeeds.
 fn reply(evs: &mut Vec<Ev>, t0: f64, end: f64, text: &str) {
     evs.push((t0, "session.step.ended", on(M1, json!({ "finish": "tool-calls" }))));
-    evs.push((t0 + 0.07, "session.step.started", on(M2, step_started("claude-opus-5-5"))));
+    evs.push((t0 + 0.07, "session.step.started", on(M2, step_started())));
     evs.push((t0 + 0.13, "session.text.started", on(M2, json!({ "ordinal": 0 }))));
     evs.push((t0 + 0.17, "session.text.delta", on(M2, json!({ "ordinal": 0, "delta": text }))));
     evs.push((end, "session.text.ended", on(M2, json!({ "ordinal": 0 }))));
@@ -193,7 +259,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
     let mut evs: Vec<Ev> = vec![
         (0.05, "session.prompted", json!({ "messageID": "msg_zzzzsa_u1", "text": title })),
         (0.10, "session.execution.started", on(M1, json!({}))),
-        (0.12, "session.step.started", on(M1, step_started("claude-opus-5-5"))),
+        (0.12, "session.step.started", on(M1, step_started())),
     ];
     let (h1, h2) = (format!("\n\n{}", HEADINGS[1]), format!("\n\n{}", HEADINGS[2]));
     match v {
@@ -243,7 +309,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         }
     }
     let st = s.kernel.slots.get_mut(&LAB);
-    (st.step_idx, st.tool_seq, st.thinking, st.shell_open, st.ended) = (2, 10, false, None, true);
+    (st.step_idx, st.tool_seq, st.phase) = (2, 10, LabPhase::Ended);
     play(s, &id, at, evs);
 }
 
