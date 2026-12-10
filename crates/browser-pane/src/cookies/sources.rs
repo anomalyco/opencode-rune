@@ -9,7 +9,6 @@
 //! - macOS reads Safe Storage passwords in-process via `security-framework` (`SecItemCopyMatching`).
 //! - Linux invokes `/usr/bin/secret-tool` or `/bin/secret-tool` by absolute path with no shell.
 
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -202,16 +201,22 @@ fn sanitize_profile_name(raw: &str, fallback: &str) -> String {
 /// Lists installed external browsers with at least one profile holding cookies, ordered by most
 /// recently modified cookie database first (`sources.ts::listSources`).
 pub fn list_sources() -> Vec<BrowserSource> {
-    let mut found: Vec<(u128, BrowserSource)> = Vec::new();
-    for def in definitions() {
+    let mut found: Vec<(u128, usize, BrowserSource)> = Vec::new();
+    for (seq, def) in definitions().into_iter().enumerate() {
         let mut profiles = locate_profiles(&def);
         if profiles.is_empty() {
             continue;
         }
-        profiles.sort_by_key(|a| Reverse(a.used_ms));
+        profiles.sort_unstable_by(|a, b| {
+            b.used_ms
+                .cmp(&a.used_ms)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.directory.cmp(&b.directory))
+        });
         let newest = profiles[0].used_ms;
         found.push((
             newest,
+            seq,
             BrowserSource {
                 id: def.id.to_owned(),
                 name: def.name.to_owned(),
@@ -226,8 +231,8 @@ pub fn list_sources() -> Vec<BrowserSource> {
             },
         ));
     }
-    found.sort_by_key(|a| Reverse(a.0));
-    found.into_iter().map(|(_, s)| s).collect()
+    found.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, _, s)| s).collect()
 }
 
 /// Lists the registrable sites a browser profile has cookies for (without reading or decrypting any
