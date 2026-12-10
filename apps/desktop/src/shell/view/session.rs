@@ -92,6 +92,74 @@ pub(super) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
     h.finish()
 }
 
+/// Narrow stamp of descendant subagent `SessionInfo` fields read by `AgentRowsHost::session_info`
+/// (`title`, `outcome_str`, `busy`, `idle`, `created`, `updated`) for `shown`. Caches descendant
+/// indices per `(sessions_lineage_version, shown)` so sessions without subagents return `0` in O(1)
+/// and unrelated background session metadata ticks never rebuild `timeline-area` or `timeline-fade`.
+fn subagent_children_stamp(s: &App, shown: &str, lineage: (u64, u64)) -> u64 {
+    use std::hash::{Hash, Hasher};
+    struct CacheEntry {
+        lineage: (u64, u64),
+        shown: String,
+        indices: Vec<usize>,
+    }
+    const CAP: usize = 4;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<CacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let sessions = rune::Tracked::untracked(&s.sessions);
+    CACHE.with_borrow_mut(|entries| {
+        let pos = entries.iter().position(|e| e.shown == shown);
+        let idx = match pos {
+            Some(i) if entries[i].lineage == lineage => i,
+            existing => {
+                let mut indices = Vec::new();
+                for (i, info) in sessions.iter().enumerate() {
+                    if info.parent.is_some()
+                        && info.id.as_str() != shown
+                        && (info.parent.as_deref() == Some(shown) || s.descends(&info.id, shown))
+                    {
+                        indices.push(i);
+                    }
+                }
+                indices.shrink_to_fit();
+                if let Some(i) = existing {
+                    entries[i].lineage = lineage;
+                    entries[i].indices = indices;
+                    i
+                } else {
+                    if entries.len() >= CAP {
+                        entries.remove(0);
+                    }
+                    entries.push(CacheEntry { lineage, shown: shown.to_owned(), indices });
+                    entries.len() - 1
+                }
+            }
+        };
+        let kids = &entries[idx].indices;
+        if kids.is_empty() {
+            return 0;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        kids.len().hash(&mut h);
+        for &i in kids {
+            if let Some(info) = sessions.get(i) {
+                (
+                    info.id.as_str(),
+                    &*info.title,
+                    info.outcome_str(),
+                    info.busy,
+                    info.idle,
+                    info.created,
+                    info.updated,
+                )
+                    .hash(&mut h);
+            }
+        }
+        h.finish()
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Session
 
@@ -155,7 +223,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let capsule_seen = shells.capsule_seen(id);
     let capsule_stamp = shells.capsule_stamp();
     let session_chrome_id = session_chrome_stamp(s, id);
-    let sessions_struct = crate::session_cost::sessions_structural_version(s);
+    let sessions_lineage = crate::session_cost::sessions_lineage_version(s);
+    let children_stamp = displayed.map(|shown| subagent_children_stamp(s, shown, sessions_lineage));
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
     let shown_extras = displayed.map(|shown| {
         (
@@ -210,7 +279,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         (content_w.to_bits(), session_view::style::dock_w().to_bits(), device_scale),
         (hover_none, permanent_cpu, speech_listening, session_view::timeline::projection_wanted()),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
-        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, capsule_stamp, sessions_struct),
+        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, capsule_stamp, (sessions_lineage, children_stamp)),
         (session_chrome_id, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
     );
     let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_chrome_id)));
@@ -247,7 +316,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                             (has_pills, pill_lift_bits),
                             (loading, opening_err),
                             session_chrome_id,
-                            sessions_struct,
+                            (sessions_lineage, children_stamp),
                         ),
                     );
                     let lane = session_view::jump::lane(has_pills);
@@ -300,10 +369,11 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             // Applied inside `timeline-area` so the region's placeholder stays unmodified for `same_root_el`.
             if opening_inert { area.inert() } else { area }
         });
-        // Mounted as a sibling overlay ahead of `timeline-area` (preserving Tab order) with
-        // `paint_order(1)` so active-family `session.usage.updated` ticks rebuild only
-        // `session-header` / `session-header-context` while `timeline-area`, `timeline-fade`, and
-        // `composer-dock` reuse their cached subtrees whole.
+        // Mounted as a pinned overlay sibling after `timeline-area` so it paints and hit-tests
+        // above the timeline in natural tree order without `.paint_order(1)`, keeping Rune's
+        // versioned-shape splicer eligible while active-family `session.usage.updated` ticks
+        // rebuild only `session-header` / `session-header-context` and `timeline-area`,
+        // `timeline-fade`, and `composer-dock` reuse their cached subtrees whole.
         let header_overlay = with_header.then(|| {
             let t = rune::Tracked::untracked(&s.transcripts).get(header_target).filter(|_| !loading);
             // A session its server hasn't listed yet (a launch offline) is named by what its tab saved.
@@ -330,7 +400,6 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             let mut wrap = col()
                 .key("session-header-overlay")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .paint_order(1)
                 .child(bar);
             if let Some(shown) = displayed {
                 wrap = wrap.scroll_bar_hover(&format!("scroll-{shown}"));
@@ -346,8 +415,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             .shrink()
             .min_h(0.0)
             .w_full()
-            .children(header_overlay)
-            .child(timeline);
+            .child(timeline)
+            .children(header_overlay);
         // In the narrow layout the wide sticky header (which hosts `find-bar`) is hidden, so mount
         // the Find bar as a full-width strip directly above the timeline (#2792).
         let narrow_find = (s.narrow() && !with_header)
