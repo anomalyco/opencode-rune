@@ -492,22 +492,26 @@ impl OfficeCompositor {
                         .filter(|t| t.size == size && matches!(t.backing, TargetBacking::Uploaded(_)));
                     let uploaded = catch(|| {
                         let target = existing.unwrap_or_else(|| Target::new_uploaded(device, blit, size));
-                        if let TargetBacking::Uploaded(texture) = &target.backing {
-                            queue.write_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                rgba,
-                                wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some(bytes_per_row),
-                                    rows_per_image: Some(size[1]),
-                                },
-                                wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                            );
+                        match &target.backing {
+                            TargetBacking::Uploaded(texture) => {
+                                queue.write_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    rgba,
+                                    wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(bytes_per_row),
+                                        rows_per_image: Some(size[1]),
+                                    },
+                                    wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                                );
+                            }
+                            #[cfg(any(target_os = "windows", target_os = "macos"))]
+                            TargetBacking::Imported(_) => {}
                         }
                         Ok(target)
                     });

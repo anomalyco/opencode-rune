@@ -50,20 +50,27 @@ pub struct CellFace {
 
 impl CellFace {
     fn from_blob(blob: Blob<u8>, index: u32, bold: bool, italic: bool) -> Option<Arc<Self>> {
-        let parsed = Face::from_slice(blob.data(), index)?;
-        let em = parsed.units_per_em() as f32;
-        if !em.is_finite() || em <= 0.0 {
-            return None;
-        }
-        let underline = parsed.underline_metrics();
-        let strike = parsed.strikeout_metrics();
+        let (em, ascender, descent, underline, strike) = {
+            let parsed = Face::from_slice(blob.data(), index)?;
+            let em = parsed.units_per_em() as f32;
+            if !em.is_finite() || em <= 0.0 {
+                return None;
+            }
+            (
+                em,
+                parsed.ascender() as f32,
+                -(parsed.descender() as f32),
+                parsed.underline_metrics(),
+                parsed.strikeout_metrics(),
+            )
+        };
         Some(Arc::new(Self {
             font: FontData::new(blob, index),
             bold,
             italic,
             units_per_em: em,
-            ascender: parsed.ascender() as f32,
-            descent: -(parsed.descender() as f32),
+            ascender,
+            descent,
             underline_pos: underline.map(|m| m.position as f32).unwrap_or(-0.1 * em),
             underline_thickness: underline.map(|m| m.thickness as f32).unwrap_or(0.05 * em),
             strike_pos: strike.map(|m| m.position as f32).unwrap_or(0.26 * em),

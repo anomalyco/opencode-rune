@@ -176,7 +176,7 @@ fn sorted_open_candidates(
     let mut candidates: Vec<(usize, usize, usize, u64)> = open
         .bitmaps
         .iter()
-        .filter(|(&page, slot)| accept(page, slot))
+        .filter(|&(&page, slot)| accept(page, slot))
         .map(|(&page, slot)| (page, slot_bitmap_bytes(slot), page.abs_diff(anchor), slot.paint_epoch))
         .collect();
     candidates.sort_unstable_by_key(|&(page, bytes, dist, epoch)| {

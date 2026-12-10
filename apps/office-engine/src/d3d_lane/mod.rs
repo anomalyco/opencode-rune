@@ -260,6 +260,7 @@ mod pool {
         pub bytes: u64,
         pub alloc: Option<A>,
         pub state: SlotState,
+        #[cfg_attr(not(windows), allow(dead_code))]
         pub extra: E,
     }
 

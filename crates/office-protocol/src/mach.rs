@@ -126,10 +126,11 @@ impl SlotSendMsg {
     /// any pseudo-received copyin rights on send failure.
     #[allow(unsafe_code)]
     pub fn send(&mut self, timeout_ms: u32) -> Result<(), KernReturn> {
-        let size = self.header.msgh_size;
+        let size = size_of::<Self>() as u32;
+        self.header.msgh_size = size;
         let ptr = std::ptr::from_mut(self).cast::<MachMsgHeader>();
-        // SAFETY: `SlotSendMsg` is `#[repr(C)]` starting with `header`, `size` equals its exact
-        // 88-byte size, and `COPY_SEND` leaves caller-owned send rights intact on any outcome.
+        // SAFETY: `SlotSendMsg` is `#[repr(C)]` starting with `header`, `size` is pinned to its
+        // exact 88-byte `size_of::<Self>()`, and `COPY_SEND` leaves caller-owned send rights intact.
         let kr = unsafe { mach_msg(ptr, MACH_SEND_MSG | MACH_SEND_TIMEOUT, size, 0, 0, timeout_ms, 0) };
         if kr != 0 {
             // SAFETY: releases any pseudo-received copyin rights on send failure while leaving the

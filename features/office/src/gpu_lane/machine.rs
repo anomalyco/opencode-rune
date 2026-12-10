@@ -615,6 +615,8 @@ fn validate_slot_registration(
             }
         }
         GpuTransportKind::MacosIoSurfaceMach => {
+            // macOS transfers owned Mach port rights strictly out-of-band over the session
+            // bootstrap service; never carry raw port names or global IOSurface IDs in JSON.
             if !slot.texture_name.is_empty() || !slot.release_fence_name.is_empty() {
                 return Err("macOS IOSurface slot registration must leave handle names empty".to_owned());
             }
