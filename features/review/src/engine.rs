@@ -490,7 +490,7 @@ fn apply_fetched_diffs(host: &mut dyn ReviewHost, fetched: FetchedDiffs) -> (boo
         if let Some(key) = cache_key {
             if let Some(entry) = applied.cache { review.store_cache(key, entry); }
             else if !applied.within_budget { if let Some(old) = review.cache.remove(&key) { old.drop_heavy_off_ui(); } }
-            else if skip_unchanged_cache { review.touch_cache(&key); }
+            else if skip_unchanged_cache && !applied.changed { review.touch_cache(&key); }
         }
         review.evict_inactive_sessions(&fetched.session_id, active.as_deref());
         (applied.changed, applied.reopen, file_count, applied.focus)
@@ -513,10 +513,14 @@ pub fn set_mode(host: &mut dyn ReviewHost, mode: ChangeMode) {
 
 /// Switches session `sid`'s change source (`git`, `branch`, or `turn`) and ensures its diffs load.
 pub fn set_session_mode(host: &mut dyn ReviewHost, sid: &str, mode: ChangeMode) {
+    let scope = if host.review_surface_visible() { ReviewFetchScope::Full } else { ReviewFetchScope::SummaryOnly };
+    set_session_mode_with_scope(host, sid, mode, scope);
+}
+
+fn set_session_mode_with_scope(host: &mut dyn ReviewHost, sid: &str, mode: ChangeMode, scope: ReviewFetchScope) {
     let directory = host.session_directory(sid).unwrap_or_default().to_owned();
     let server_base = host.live_server().map(|s| s.base.clone()).unwrap_or_default();
     let wrap = host.wrap_lines();
-    let visible = host.review_surface_visible();
     let changed = {
         let ReviewPane { sessions, cache, vcs_cache, asked, diff_mode, expand_mode, .. } = host.review_mut();
         let (diff_mode, expand_mode) = (*diff_mode, *expand_mode);
@@ -525,8 +529,10 @@ pub fn set_session_mode(host: &mut dyn ReviewHost, sid: &str, mode: ChangeMode) 
             sr.mode = mode;
             if let Some(cached) = cached_review(cache, &server_base, &directory, sid, mode) {
                 let vcs = cached_vcs(vcs_cache, &server_base, &directory);
-                if visible { sr.hydrate_from_cache(cached, vcs, diff_mode, expand_mode, wrap); }
-                else { sr.hydrate_summary_from_cache(cached, vcs); }
+                match scope {
+                    ReviewFetchScope::Full => sr.hydrate_from_cache(cached, vcs, diff_mode, expand_mode, wrap),
+                    ReviewFetchScope::SummaryOnly => sr.hydrate_summary_from_cache(cached, vcs),
+                }
             } else {
                 sr.clear_for_mode_switch();
             }
@@ -537,7 +543,7 @@ pub fn set_session_mode(host: &mut dyn ReviewHost, sid: &str, mode: ChangeMode) 
         }
     };
     if changed { host.on_review_changed(sid); }
-    if visible { ensure_session(host, sid); } else { ensure_session_summary(host, sid); }
+    ensure_session_with_scope(host, sid, scope);
 }
 
 /// Sets the diff layout style (`DiffMode::Unified` or `DiffMode::Split`) across every session.
@@ -654,25 +660,14 @@ pub fn open_for_session(
     }
     host.show_review_tab(sid, false, tx);
     if let Some(m) = mode {
-        set_session_mode(host, sid, m);
-        ensure_session(host, sid);
+        set_session_mode_with_scope(host, sid, m, ReviewFetchScope::Full);
     } else {
         refresh_on_open(host, sid);
     }
     let Some(p) = path else { return };
     let anchor = line.map(|n| Anchor { side: Side::New, text: String::new(), near: Some(n.max(1)) });
     let rev = host.review().revision;
-    let defer = host.review_mut().sessions.get_mut(sid).is_some_and(|sr| match &mut sr.load {
-        Load::Loading { focus } => {
-            *focus = Some((p.to_owned(), anchor.clone()));
-            true
-        }
-        Load::Ready { revision, .. } if !sr.payloads.is_full() || (*revision != rev && !sr.listed.iter().any(|l| l == p)) => {
-            sr.pending_focus = Some((p.to_owned(), anchor.clone()));
-            true
-        }
-        _ => false,
-    });
+    let defer = host.review_mut().sessions.get_mut(sid).is_some_and(|sr| sr.defer_focus(p, anchor.as_ref(), Some(rev)));
     if !defer {
         focus_change(host, sid, p, anchor.as_ref(), tx);
     }

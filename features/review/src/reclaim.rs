@@ -117,10 +117,9 @@ const CLOSED_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 impl SessionReview {
     pub(crate) fn has_heavy_diffs(&self) -> bool {
-        self.payloads.is_full()
-            && (!self.diffs.files().is_empty()
-                || self.diffs.full_text_bytes() > 0
-                || self.narrow.has_heavy_diffs())
+        !self.diffs.files().is_empty()
+            || self.diffs.full_text_bytes() > 0
+            || self.narrow.has_heavy_diffs()
     }
 
     /// Releases heavy `DiffDocState` and narrow diff buffers off the UI thread while preserving
@@ -233,7 +232,7 @@ impl ReviewPane {
     fn active_files_ptr(&self, active_session: Option<&str>) -> Option<usize> {
         active_session
             .and_then(|sid| self.sessions.get(sid))
-            .filter(|sr| sr.payloads.is_full() && !sr.diffs.files().is_empty())
+            .filter(|sr| !sr.diffs.files().is_empty())
             .map(|sr| sr.diffs.files_ptr())
     }
 

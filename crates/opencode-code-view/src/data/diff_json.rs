@@ -102,18 +102,25 @@ impl ChangeListBuilder {
                 if path.is_empty() || self.by_path.contains_key(&path) {
                     return;
                 }
-                let (additions, deletions) = match (row.additions, row.deletions) {
-                    (Some(a), Some(d)) => (a as u32, d as u32),
-                    (a, d) => {
-                        let (pa, pd) = row.patch_raw.map_or((0, 0), count_raw_json_patch_lines);
-                        (a.map_or(pa, |n| n as u32), d.map_or(pd, |n| n as u32))
+                let explicit_status = match row.status.as_deref() {
+                    Some("added") => Some(FileStatus::Added),
+                    Some("deleted") => Some(FileStatus::Deleted),
+                    Some("renamed") => Some(FileStatus::Renamed),
+                    Some("copied") => Some(FileStatus::Copied),
+                    _ => None,
+                };
+                let need_counts = row.additions.is_none() || row.deletions.is_none();
+                let (inferred_status, pa, pd) = match row.patch_raw {
+                    Some(raw) if need_counts || explicit_status.is_none() => {
+                        scan_raw_json_patch(raw, need_counts)
                     }
+                    _ => (None, 0, 0),
                 };
                 let meta = ReviewFileMeta {
                     path: path.clone(),
-                    status: parse_file_status(row.status.as_deref()),
-                    additions,
-                    deletions,
+                    status: explicit_status.or(inferred_status).unwrap_or(FileStatus::Modified),
+                    additions: row.additions.map_or(pa, |n| n as u32),
+                    deletions: row.deletions.map_or(pd, |n| n as u32),
                     listed: self.raw_paths.len(),
                 };
                 self.raw_paths.push(path.clone());
@@ -147,16 +154,6 @@ impl ChangeListBuilder {
     }
 }
 
-fn parse_file_status(status: Option<&str>) -> FileStatus {
-    match status.unwrap_or("modified") {
-        "added" => FileStatus::Added,
-        "deleted" => FileStatus::Deleted,
-        "renamed" => FileStatus::Renamed,
-        "copied" => FileStatus::Copied,
-        _ => FileStatus::Modified,
-    }
-}
-
 /// Zero-allocation byte decoder over an already-validated JSON string interior (`"..."` stripped),
 /// returning ASCII bytes directly and collapsing any non-ASCII byte or `\uXXXX >= 0x80` to `0x80`.
 struct JsonPatchBytes<'a> {
@@ -166,9 +163,7 @@ struct JsonPatchBytes<'a> {
 
 impl<'a> JsonPatchBytes<'a> {
     #[inline]
-    fn new(raw: &'a str) -> Self {
-        Self { bytes: raw.as_bytes(), pos: 0 }
-    }
+    fn new(raw: &'a str) -> Self { Self { bytes: raw.as_bytes(), pos: 0 } }
 
     #[inline]
     fn next_ascii(&mut self) -> Option<u8> {
@@ -180,26 +175,15 @@ impl<'a> JsonPatchBytes<'a> {
         let &esc = self.bytes.get(self.pos + 1)?;
         self.pos += 2;
         Some(match esc {
-            b'"' => b'"',
-            b'\\' => b'\\',
-            b'/' => b'/',
-            b'b' => 0x08,
-            b'f' => 0x0c,
-            b'n' => b'\n',
-            b'r' => b'\r',
-            b't' => b'\t',
+            b'"' => b'"', b'\\' => b'\\', b'/' => b'/', b'b' => 0x08, b'f' => 0x0c,
+            b'n' => b'\n', b'r' => b'\r', b't' => b'\t',
             b'u' => {
                 let hex = self.pos.checked_add(4).and_then(|e| self.bytes.get(self.pos..e))?;
                 self.pos += 4;
                 let mut code = 0u16;
                 for &h in hex {
-                    let digit = match h {
-                        b'0'..=b'9' => h - b'0',
-                        b'a'..=b'f' => h - b'a' + 10,
-                        b'A'..=b'F' => h - b'A' + 10,
-                        _ => return Some(0x80),
-                    };
-                    code = (code << 4) | u16::from(digit);
+                    let d = match h { b'0'..=b'9' => h - b'0', b'a'..=b'f' => h - b'a' + 10, b'A'..=b'F' => h - b'A' + 10, _ => return Some(0x80) };
+                    code = (code << 4) | u16::from(d);
                 }
                 if code < 0x80 { code as u8 } else { 0x80 }
             }
@@ -210,10 +194,85 @@ impl<'a> JsonPatchBytes<'a> {
     #[inline]
     fn skip_to_eol(&mut self) {
         while let Some(b) = self.next_ascii() {
-            if b == b'\n' {
-                break;
+            if b == b'\n' { break; }
+        }
+    }
+
+    /// Matches `prefix` against upcoming decoded bytes, returning `(matched, hit_eol)`.
+    fn match_prefix(&mut self, prefix: &[u8]) -> (bool, bool) {
+        for &want in prefix {
+            match self.next_ascii() {
+                Some(b) if b == want => {}
+                Some(b'\n') | None => return (false, true),
+                Some(_) => return (false, false),
             }
         }
+        (true, false)
+    }
+
+    fn match_prefix_eol(&mut self, prefix: &[u8]) -> bool {
+        let (ok, eol) = self.match_prefix(prefix);
+        if !eol { self.skip_to_eol(); }
+        ok
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderLine {
+    Other,
+    DiffGit,
+    Index,
+    OldFile,
+    OldDevNull,
+    NewDevNull,
+    NewFileMode,
+    DeletedFileMode,
+    RenameFrom,
+    CopyFrom,
+}
+
+fn classify_header_line(first: u8, iter: &mut JsonPatchBytes<'_>) -> HeaderLine {
+    match first {
+        b'd' => match iter.next_ascii() {
+            Some(b'i') => if iter.match_prefix_eol(b"ff --git ") { HeaderLine::DiffGit } else { HeaderLine::Other },
+            Some(b'e') => if iter.match_prefix_eol(b"leted file mode ") { HeaderLine::DeletedFileMode } else { HeaderLine::Other },
+            Some(b'\n') | None => HeaderLine::Other,
+            Some(_) => { iter.skip_to_eol(); HeaderLine::Other }
+        },
+        b'I' => if iter.match_prefix_eol(b"ndex: ") { HeaderLine::Index } else { HeaderLine::Other },
+        b'n' => if iter.match_prefix_eol(b"ew file mode ") { HeaderLine::NewFileMode } else { HeaderLine::Other },
+        b'r' => if iter.match_prefix_eol(b"ename from ") { HeaderLine::RenameFrom } else { HeaderLine::Other },
+        b'c' => if iter.match_prefix_eol(b"opy from ") { HeaderLine::CopyFrom } else { HeaderLine::Other },
+        b'-' => {
+            let (is_old, eol) = iter.match_prefix(b"-- ");
+            if !is_old {
+                if !eol { iter.skip_to_eol(); }
+                return HeaderLine::Other;
+            }
+            let (is_null, eol) = iter.match_prefix(b"/dev/null");
+            if is_null {
+                let term = iter.next_ascii();
+                let ok = matches!(term, None | Some(b'\n' | b'\r' | b'\t' | b' '));
+                if !matches!(term, None | Some(b'\n')) { iter.skip_to_eol(); }
+                if ok { HeaderLine::OldDevNull } else { HeaderLine::OldFile }
+            } else {
+                if !eol { iter.skip_to_eol(); }
+                HeaderLine::OldFile
+            }
+        }
+        b'+' => {
+            let (is_null, eol) = iter.match_prefix(b"++ /dev/null");
+            if is_null {
+                let term = iter.next_ascii();
+                let ok = matches!(term, None | Some(b'\n' | b'\r' | b'\t' | b' '));
+                if !matches!(term, None | Some(b'\n')) { iter.skip_to_eol(); }
+                if ok { HeaderLine::NewDevNull } else { HeaderLine::Other }
+            } else {
+                if !eol { iter.skip_to_eol(); }
+                HeaderLine::Other
+            }
+        }
+        _ => { iter.skip_to_eol(); HeaderLine::Other }
     }
 }
 
@@ -223,8 +282,8 @@ enum HunkScanState {
     Counted { old_rem: u32, new_rem: u32 },
 }
 
-/// Parses the remainder of a unified diff hunk header after the leading `@`, returning
-/// `(Option<(old_count, new_count)>, hit_eol)`.
+/// Parses the remainder of a unified diff hunk header after column-0 `@` (requiring closing
+/// `" @@"` delimiter to match `rune-headless`), returning `(Option<(old_count, new_count)>, hit_eol)`.
 fn parse_hunk_header(iter: &mut JsonPatchBytes<'_>) -> (Option<(u32, u32)>, bool) {
     let read_u32 = |it: &mut JsonPatchBytes<'_>| -> (Option<u32>, Option<u8>) {
         let mut val: Option<u32> = None;
@@ -237,69 +296,54 @@ fn parse_hunk_header(iter: &mut JsonPatchBytes<'_>) -> (Option<(u32, u32)>, bool
         }
         (val, None)
     };
-    let Some(b2) = iter.next_ascii() else { return (None, true) };
-    if b2 != b'@' {
-        return (None, b2 == b'\n');
-    }
-    let Some(b3) = iter.next_ascii() else { return (None, true) };
-    if b3 != b' ' {
-        return (None, b3 == b'\n');
-    }
-    let Some(minus) = iter.next_ascii() else { return (None, true) };
-    if minus != b'-' {
-        return (None, minus == b'\n');
-    }
+    let (ok, eol) = iter.match_prefix(b"@ -");
+    if !ok { return (None, eol); }
     let (old_start, after_old_start) = read_u32(iter);
-    if old_start.is_none() {
-        return (None, after_old_start == Some(b'\n'));
-    }
+    if old_start.is_none() { return (None, matches!(after_old_start, None | Some(b'\n'))); }
     let (old_count, after_old) = match after_old_start {
         Some(b',') => {
             let (c, next) = read_u32(iter);
-            let Some(c) = c else { return (None, next == Some(b'\n')) };
+            let Some(c) = c else { return (None, matches!(next, None | Some(b'\n'))) };
             (c, next)
         }
         other => (1, other),
     };
-    if after_old != Some(b' ') {
-        return (None, after_old == Some(b'\n'));
-    }
+    if after_old != Some(b' ') { return (None, matches!(after_old, None | Some(b'\n'))); }
     let Some(plus) = iter.next_ascii() else { return (None, true) };
-    if plus != b'+' {
-        return (None, plus == b'\n');
-    }
+    if plus != b'+' { return (None, plus == b'\n'); }
     let (new_start, after_new_start) = read_u32(iter);
-    if new_start.is_none() {
-        return (None, after_new_start == Some(b'\n'));
-    }
+    if new_start.is_none() { return (None, matches!(after_new_start, None | Some(b'\n'))); }
     let (new_count, after_new) = match after_new_start {
         Some(b',') => {
             let (c, next) = read_u32(iter);
-            let Some(c) = c else { return (None, next == Some(b'\n')) };
+            let Some(c) = c else { return (None, matches!(next, None | Some(b'\n'))) };
             (c, next)
         }
         other => (1, other),
     };
-    let hit_eol = after_new == Some(b'\n');
-    if !matches!(after_new, Some(b' ' | b'@')) {
-        return (None, hit_eol);
-    }
-    (Some((old_count, new_count)), hit_eol)
+    if after_new != Some(b' ') { return (None, matches!(after_new, None | Some(b'\n'))); }
+    let (closed, eol) = iter.match_prefix(b"@@");
+    if !closed { return (None, eol); }
+    (Some((old_count, new_count)), false)
 }
 
-/// Counts `(additions, deletions)` directly over a raw JSON-escaped `"patch"` slice with zero
-/// heap allocations when a server omits explicit `additions`/`deletions` totals.
-fn count_raw_json_patch_lines(raw: &str) -> (u32, u32) {
+/// Scans a raw JSON-escaped `"patch"` slice with zero heap allocations: infers file status from
+/// the first file's header (`--- /dev/null`, `+++ /dev/null`, `new/deleted file mode`,
+/// `rename/copy from`), and when `count_lines` is true counts `(additions, deletions)` for the
+/// first file's hunks (stopping at any second file header, matching `parse_diff_fields`).
+fn scan_raw_json_patch(raw: &str, count_lines: bool) -> (Option<FileStatus>, u32, u32) {
     let mut iter = JsonPatchBytes::new(raw);
     let mut state = HunkScanState::Header;
-    let mut additions = 0u32;
-    let mut deletions = 0u32;
+    let (mut status, mut additions, mut deletions) = (None, 0u32, 0u32);
+    let (mut seen_diff_git, mut seen_old_file, mut seen_hunk) = (false, false, false);
     while let Some(first) = iter.next_ascii() {
         if first == b'\n' {
             if let HunkScanState::Counted { old_rem, new_rem } = &mut state {
-                *old_rem = old_rem.saturating_sub(1);
-                *new_rem = new_rem.saturating_sub(1);
-                if *old_rem == 0 && *new_rem == 0 {
+                if *old_rem > 0 && *new_rem > 0 {
+                    *old_rem -= 1;
+                    *new_rem -= 1;
+                    if *old_rem == 0 && *new_rem == 0 { state = HunkScanState::Header; }
+                } else {
                     state = HunkScanState::Header;
                 }
             }
@@ -307,63 +351,64 @@ fn count_raw_json_patch_lines(raw: &str) -> (u32, u32) {
         }
         match state {
             HunkScanState::Header => {
-                let mut lead = first;
-                while matches!(lead, b' ' | b'\t') {
-                    match iter.next_ascii() {
-                        Some(b'\n') | None => {
-                            lead = b'\n';
-                            break;
+                if first == b'@' {
+                    let (counts, hit_eol) = parse_hunk_header(&mut iter);
+                    if !hit_eol { iter.skip_to_eol(); }
+                    if let Some((old_rem, new_rem)) = counts {
+                        if !count_lines { break; }
+                        seen_hunk = true;
+                        if old_rem > 0 || new_rem > 0 {
+                            state = HunkScanState::Counted { old_rem, new_rem };
                         }
-                        Some(b) => lead = b,
                     }
-                }
-                if lead == b'\n' {
                     continue;
                 }
-                if lead == b'@' {
-                    let (counts, hit_eol) = parse_hunk_header(&mut iter);
-                    if !hit_eol {
-                        iter.skip_to_eol();
-                    }
-                    if let Some((old_rem, new_rem)) = counts
-                        && (old_rem > 0 || new_rem > 0)
-                    {
-                        state = HunkScanState::Counted { old_rem, new_rem };
-                    }
-                } else {
-                    iter.skip_to_eol();
+                let hdr = classify_header_line(first, &mut iter);
+                let second_file = match hdr {
+                    HeaderLine::DiffGit => seen_hunk || seen_diff_git || seen_old_file,
+                    HeaderLine::OldFile | HeaderLine::OldDevNull => seen_hunk || seen_old_file,
+                    HeaderLine::Index => seen_hunk || seen_old_file || seen_diff_git,
+                    _ => false,
+                };
+                if second_file { break; }
+                match hdr {
+                    HeaderLine::DiffGit => seen_diff_git = true,
+                    HeaderLine::OldFile => seen_old_file = true,
+                    HeaderLine::OldDevNull => { seen_old_file = true; status = Some(FileStatus::Added); }
+                    HeaderLine::NewDevNull => status = Some(FileStatus::Deleted),
+                    HeaderLine::NewFileMode => if status.is_none() { status = Some(FileStatus::Added); },
+                    HeaderLine::DeletedFileMode => if status.is_none() { status = Some(FileStatus::Deleted); },
+                    HeaderLine::RenameFrom => if status.is_none() { status = Some(FileStatus::Renamed); },
+                    HeaderLine::CopyFrom => if status.is_none() { status = Some(FileStatus::Copied); },
+                    HeaderLine::Index | HeaderLine::Other => {}
                 }
             }
             HunkScanState::Counted { mut old_rem, mut new_rem } => {
+                let mut broke_non_hunk = false;
                 match first {
-                    b'+' => {
-                        additions = additions.saturating_add(1);
-                        new_rem = new_rem.saturating_sub(1);
-                        iter.skip_to_eol();
-                    }
-                    b'-' => {
-                        deletions = deletions.saturating_add(1);
-                        old_rem = old_rem.saturating_sub(1);
-                        iter.skip_to_eol();
-                    }
+                    b'+' if new_rem > 0 => { additions = additions.saturating_add(1); new_rem -= 1; iter.skip_to_eol(); }
+                    b'-' if old_rem > 0 => { deletions = deletions.saturating_add(1); old_rem -= 1; iter.skip_to_eol(); }
+                    b' ' if old_rem > 0 && new_rem > 0 => { old_rem -= 1; new_rem -= 1; iter.skip_to_eol(); }
                     b'\\' => iter.skip_to_eol(),
+                    b'\r' => match iter.next_ascii() {
+                        Some(b'\n') if old_rem > 0 && new_rem > 0 => { old_rem -= 1; new_rem -= 1; }
+                        Some(b'\n') | None => broke_non_hunk = true,
+                        Some(_) => { iter.skip_to_eol(); broke_non_hunk = true; }
+                    },
                     b'@' => {
                         let (counts, hit_eol) = parse_hunk_header(&mut iter);
-                        if !hit_eol {
-                            iter.skip_to_eol();
-                        }
-                        if let Some((o, n)) = counts {
-                            old_rem = o;
-                            new_rem = n;
-                        }
+                        if !hit_eol { iter.skip_to_eol(); }
+                        if let Some((o, n)) = counts { old_rem = o; new_rem = n; } else { broke_non_hunk = true; }
                     }
                     _ => {
-                        old_rem = old_rem.saturating_sub(1);
-                        new_rem = new_rem.saturating_sub(1);
-                        iter.skip_to_eol();
+                        broke_non_hunk = true;
+                        let hdr = classify_header_line(first, &mut iter);
+                        if matches!(hdr, HeaderLine::DiffGit | HeaderLine::Index | HeaderLine::OldFile | HeaderLine::OldDevNull) {
+                            break;
+                        }
                     }
                 }
-                state = if old_rem == 0 && new_rem == 0 {
+                state = if broke_non_hunk || (old_rem == 0 && new_rem == 0) {
                     HunkScanState::Header
                 } else {
                     HunkScanState::Counted { old_rem, new_rem }
@@ -371,7 +416,7 @@ fn count_raw_json_patch_lines(raw: &str) -> (u32, u32) {
             }
         }
     }
-    (additions, deletions)
+    (status, additions, deletions)
 }
 
 pub(super) fn read_value_rows(v: &Value) -> ChangeList {

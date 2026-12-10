@@ -88,11 +88,17 @@ pub struct ReviewFetchSpec {
 }
 
 /// Scope of a live review diff fetch: lightweight summary metadata or full diff hunks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReviewFetchScope {
     SummaryOnly,
-    #[default]
     Full,
+}
+
+/// Full worker-prepared diff payload, boxed inside [`PreparedDiffPayloads::Full`] so
+/// `SummaryOnly` payloads do not carry the stack size of [`PreparedDiffDoc`].
+pub struct PreparedFullPayloads {
+    pub diffs: PreparedDiffDoc,
+    pub narrow: Vec<(String, PreparedDiffDoc)>,
 }
 
 /// Whether a worker-prepared review carries only lightweight summary metadata or full diff hunks.
@@ -101,10 +107,7 @@ pub enum PreparedDiffPayloads {
     /// allocations.
     SummaryOnly,
     /// Full diff hydration ready to install onto `SessionReview`.
-    Full {
-        diffs: PreparedDiffDoc,
-        narrow: Vec<(String, PreparedDiffDoc)>,
-    },
+    Full(Box<PreparedFullPayloads>),
 }
 
 pub struct PreparedReview {
@@ -453,7 +456,7 @@ fn fetch_live_review(server: &Server, spec: ReviewFetchSpec, scope: ReviewFetchS
                     spec.find_query,
                     deferred_cap,
                 );
-                PreparedDiffPayloads::Full { diffs, narrow }
+                PreparedDiffPayloads::Full(Box::new(PreparedFullPayloads { diffs, narrow }))
             }
         };
         PreparedReview {

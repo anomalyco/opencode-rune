@@ -256,11 +256,7 @@ fn ensure_loaded_for_summary(app: &App, sid: &str) {
     if app.session(sid).is_some() && session_review(app, sid).is_none() {
         let id = sid.to_owned();
         app.later(Box::new(move |s: &mut App, _: &mut Tx| {
-            if s.review_surface_visible() {
-                s.ensure_session_review(&id);
-            } else {
-                s.ensure_session_review_summary(&id);
-            }
+            s.ensure_session_review(&id);
         }));
     }
 }
