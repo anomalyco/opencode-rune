@@ -393,12 +393,17 @@ pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDi
             tree.select(p);
         }
         let narrow = prepare_narrow_paths(&spec.narrow_open, &parsed.files);
-        let diffs = DiffDocState::prepared(
+        let deferred_cap = match spec.mode {
+            ChangeMode::Git => crate::diff::highlight::MAX_DEFERRED_FULL_TEXT_BYTES,
+            ChangeMode::Branch | ChangeMode::Turn => crate::diff::highlight::MAX_FULL_TEXT_BYTES,
+        };
+        let diffs = DiffDocState::prepared_with_deferred_cap(
             parsed.files,
             spec.diff_mode,
             spec.expand_mode,
             active_path.as_deref(),
             spec.find_query,
+            deferred_cap,
         );
         PreparedReview {
             diffs,

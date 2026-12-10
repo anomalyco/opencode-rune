@@ -24,24 +24,25 @@ pub struct Info {
     tokens: Tokens,
 }
 
+type TokenMaps = [Map<String, Value>; 2];
+
 /// A theme's tokens for light and dark, laid over `assets/theme.json`'s.
 enum Tokens {
     /// One of Desktop's: its object in `themes.json`, parsed lazily when painted or compared and
     /// releasable via [`prune_except`] so previewing themes never pins ~48 KiB maps permanently.
-    Asset { json: &'static str, read: RwLock<Option<Arc<[Map<String, Value>; 2]>>> },
+    Asset { json: &'static str, read: RwLock<Option<Arc<TokenMaps>>> },
     /// A registered theme's own.
-    Given([Map<String, Value>; 2]),
+    Given(TokenMaps),
 }
 
-fn next_json_str(s: &str) -> Option<(&str, &str)> {
-    let after_open = s.split_once('"')?.1;
-    let bytes = after_open.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i = i.saturating_add(2),
-            b'"' => return Some((&after_open[..i], &after_open[i + 1..])),
-            _ => i += 1,
+fn scan_plain_json_str(s: &str) -> Option<(&str, &str)> {
+    let after_open = s.strip_prefix('"')?;
+    for (i, &b) in after_open.as_bytes().iter().enumerate() {
+        if b == b'\\' {
+            return None;
+        }
+        if b == b'"' {
+            return Some((&after_open[..i], &after_open[i + 1..]));
         }
     }
     None
@@ -50,7 +51,7 @@ fn next_json_str(s: &str) -> Option<(&str, &str)> {
 fn asset_token_str(json: &'static str, dark: bool, key: &str) -> Option<&'static str> {
     let mode = if dark { "\"dark\"" } else { "\"light\"" };
     let mut search = json;
-    let body = loop {
+    let mut rest = loop {
         let (_, after) = search.split_once(mode)?;
         if let Some(after_colon) = after.trim_start().strip_prefix(':')
             && let Some(after_brace) = after_colon.trim_start().strip_prefix('{')
@@ -59,16 +60,23 @@ fn asset_token_str(json: &'static str, dark: bool, key: &str) -> Option<&'static
         }
         search = after;
     };
-    let end = body.find('}')?;
-    let mut rest = &body[..end];
-    while let Some((k, after_k)) = next_json_str(rest) {
-        let (v, after_v) = next_json_str(after_k)?;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('}') {
+            return None;
+        }
+        let (k, after_k) = scan_plain_json_str(rest)?;
+        let after_colon = after_k.trim_start().strip_prefix(':')?.trim_start();
+        // Bail cleanly on nested `{`/`[`, non-string values, or `\` escapes instead of misparsing.
+        let (v, after_v) = scan_plain_json_str(after_colon)?;
         if k == key {
             return Some(v);
         }
-        rest = after_v;
+        let Some(next) = after_v.trim_start().strip_prefix(',') else {
+            return None;
+        };
+        rest = next;
     }
-    None
 }
 
 impl Info {
@@ -80,7 +88,7 @@ impl Info {
         }
     }
 
-    fn with_tokens<R>(&self, f: impl FnOnce(&[Map<String, Value>; 2]) -> R) -> R {
+    fn with_tokens<R>(&self, f: impl FnOnce(&TokenMaps) -> R) -> R {
         match &self.tokens {
             Tokens::Given(tokens) => f(tokens),
             Tokens::Asset { json, read } => {
@@ -94,10 +102,18 @@ impl Info {
                 }
                 let t: Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("themes.json: {}: {e}", self.id));
                 let parsed = Arc::new(["light", "dark"].map(|m| t[m].as_object().cloned().unwrap_or_default()));
-                let tokens = {
+                let (tokens, loser) = {
                     let mut guard = read.write().unwrap_or_else(|e| e.into_inner());
-                    Arc::clone(guard.get_or_insert_with(|| parsed))
+                    match guard.as_ref() {
+                        Some(existing) => (Arc::clone(existing), Some(parsed)),
+                        None => {
+                            let out = Arc::clone(&parsed);
+                            *guard = Some(parsed);
+                            (out, None)
+                        }
+                    }
                 };
+                drop(loser);
                 f(&tokens)
             }
         }
@@ -278,7 +294,8 @@ thread_local! {
 
 pub(crate) fn ensure_rest_hook() {
     REST_HOOK.with(|flag| {
-        if !flag.replace(true) {
+        if !flag.get() {
+            flag.set(true);
             rune::register_thread_rest_hook(rest_prune_inactive);
         }
     });
@@ -292,7 +309,7 @@ fn rest_prune_inactive() {
 /// Releases cached parsed JSON token maps for every bundled theme except `active_theme_id`
 /// (re-parsed lazily if that theme is previewed or selected again).
 pub fn prune_except(active_theme_id: &str) {
-    let mut dropped: Vec<Arc<[Map<String, Value>; 2]>> = Vec::new();
+    let mut dropped: Vec<Arc<TokenMaps>> = Vec::new();
     let mut release = |info: &Arc<Info>| {
         if info.id == active_theme_id {
             return;

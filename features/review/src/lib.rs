@@ -41,7 +41,7 @@ pub use focus::{Anchor, Located, focus_change, locate};
 pub use folders::expand_folder;
 pub use opencode_code_view::data::review as data;
 pub use opencode_code_view::data::review::ChangeMode;
-pub use reclaim::{ReviewSweepMode, SharedSlice};
+pub use reclaim::{ReviewSweepContext, ReviewSweepMode, SharedSlice};
 
 /// The review panel's one tab (Desktop's `review:changes`).
 pub const REVIEW_KEY: &str = "review:changes";

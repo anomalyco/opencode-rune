@@ -328,6 +328,15 @@ pub(crate) fn prune_stale() {
     crate::themes::prune_except_active();
 }
 
+fn shrink_map_slack<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        map.shrink_to_fit();
+    } else if map.capacity() > map.len().max(4) * 2 {
+        let len = map.len();
+        map.shrink_to(len);
+    }
+}
+
 /// Drops cached non-active [`Pal`], [`Kit`], and current-thread [`Theme`] entries at rest so
 /// previewing themes in Settings does not pin stale palette/theme tables indefinitely.
 pub(crate) fn prune_inactive_on_rest() {
@@ -336,22 +345,12 @@ pub(crate) fn prune_inactive_on_rest() {
     if let Some(lock) = THEMED.get() {
         let mut map = lock_map(lock);
         map.retain(|k, _| k.0 == active && k.1 == current);
-        if map.is_empty() {
-            map.shrink_to_fit();
-        } else if map.capacity() > map.len().max(4) * 2 {
-            let len = map.len();
-            map.shrink_to(len);
-        }
+        shrink_map_slack(&mut map);
     }
     if let Some(lock) = KITS.get() {
         let mut map = lock_map(lock);
         map.retain(|k, _| k.0 == active && k.1 == current);
-        if map.is_empty() {
-            map.shrink_to_fit();
-        } else if map.capacity() > map.len().max(4) * 2 {
-            let len = map.len();
-            map.shrink_to(len);
-        }
+        shrink_map_slack(&mut map);
     }
     THEMES.with(|cell| {
         if let Ok(mut cache) = cell.try_borrow_mut() {
@@ -361,12 +360,7 @@ pub(crate) fn prune_inactive_on_rest() {
             } else {
                 cache.1.retain(|k, _| k.0 == active);
             }
-            if cache.1.is_empty() {
-                cache.1.shrink_to_fit();
-            } else if cache.1.capacity() > cache.1.len().max(4) * 2 {
-                let len = cache.1.len();
-                cache.1.shrink_to(len);
-            }
+            shrink_map_slack(&mut cache.1);
         }
     });
 }
