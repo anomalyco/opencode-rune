@@ -21,7 +21,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
     const chats = Store.SessionValue("chats", { chats: [] });
     const state = machine.new();
-    // Plugin-scoped redraw signal: avoids Contribution.Refresh()'s global plugin_host::EPOCH bump.
+    // Window-half redraw signal: bumps only this plugin half's epoch without invalidating unrelated plugins.
     const changed = ctx.CreateSignal();
     function refresh() {
         changed.Fire();

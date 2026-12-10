@@ -204,13 +204,25 @@ struct CachedEntries {
     more: bool,
 }
 
+struct CachedOrder {
+    key: (u64, u64),
+    order: Rc<Order>,
+}
+
+struct LocatedSelection {
+    open: Option<usize>,
+    selected_working: Option<usize>,
+    selected_archived: Option<usize>,
+    found: bool,
+}
+
 fn locate_selected(
     rows: &[Shown],
     groups: &[Range<usize>; 5],
     selected: Option<(&ServerKey, &str)>,
-) -> (Option<usize>, Option<usize>, Option<usize>, bool) {
+) -> LocatedSelection {
     let Some((server, root)) = selected else {
-        return (None, None, None, true);
+        return LocatedSelection { open: None, selected_working: None, selected_archived: None, found: true };
     };
     let is_selected = |r: &Shown| &r.server == server && r.id.as_str() == root;
     let find_in = |g: Group| {
@@ -222,14 +234,14 @@ fn locate_selected(
     let open = in_recent.or(selected_archived);
     let selected_working = find_in(Group::Working);
     let found = open.is_some() || selected_working.is_some() || find_in(Group::Needs).is_some();
-    (open, selected_working, selected_archived, found)
+    LocatedSelection { open, selected_working, selected_archived, found }
 }
 
 /// The order last read, and what it was read from.
 
 #[derive(Default)]
 pub struct Kept {
-    order: RefCell<Option<((u64, u64), Rc<Order>)>>,
+    order: RefCell<Option<CachedOrder>>,
     entries: RefCell<Option<CachedEntries>>,
     shown: Cell<Option<ShownInputs>>,
 }
@@ -380,10 +392,10 @@ impl App {
         let entries_key = self.inbox_entries_key();
         let route_ver = Tracked::version(&self.route);
         let key = (entries_key, route_ver);
-        if let Some((k, order)) = &*self.sidebar_inbox.order.order.borrow()
-            && *k == key
+        if let Some(cached) = &*self.sidebar_inbox.order.order.borrow()
+            && cached.key == key
         {
-            return order.clone();
+            return cached.order.clone();
         }
         let derived = {
             let entries = self.sidebar_inbox.order.entries.borrow();
@@ -392,25 +404,24 @@ impl App {
                     crate::Route::Session { id, server } if !self.settings_open() => Some((server, self.root_of(id))),
                     _ => None,
                 };
-                let (open, selected_working, selected_archived, found) =
-                    locate_selected(&c.rows, &c.groups, selected);
-                found.then(|| {
+                let loc = locate_selected(&c.rows, &c.groups, selected);
+                loc.found.then(|| {
                     GENERATION.set(GENERATION.get() + 1);
                     Rc::new(Order {
                         rows: c.rows.clone(),
                         groups: c.groups.clone(),
                         pinned: c.pinned,
                         more: c.more,
-                        open,
-                        selected_working,
-                        selected_archived,
+                        open: loc.open,
+                        selected_working: loc.selected_working,
+                        selected_archived: loc.selected_archived,
                         generation: GENERATION.get(),
                     })
                 })
             })
         };
         if let Some(order) = derived {
-            *self.sidebar_inbox.order.order.borrow_mut() = Some((key, order.clone()));
+            *self.sidebar_inbox.order.order.borrow_mut() = Some(CachedOrder { key, order: order.clone() });
             return order;
         }
         let sections = self.inbox_sections_with(true, true);
@@ -434,7 +445,7 @@ impl App {
                 *entries = None;
             }
         }
-        *self.sidebar_inbox.order.order.borrow_mut() = Some((key, order.clone()));
+        *self.sidebar_inbox.order.order.borrow_mut() = Some(CachedOrder { key, order: order.clone() });
         order
     }
 

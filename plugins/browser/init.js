@@ -371,7 +371,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let nextNoticeId = 0;
     const unseenTabs = {};
     const revealUntil = {};
-    // Plugin-scoped redraw signal: avoids Contribution.Refresh()'s global plugin_host::EPOCH bump.
+    // Window-half redraw signal: bumps only this plugin half's epoch without invalidating unrelated plugins.
     const changed = ctx.CreateSignal();
     let newTabTarget = { sessionId: null, pane: null };
     let lastFocusToken = null;

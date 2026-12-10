@@ -100,15 +100,11 @@ mcp.create = function (ctx, Browser, Layout) {
         if (watchingSessions) {
             return;
         }
-        // Listen for `session.execution.started` instead of `Sessions.Changed` so browser MCP
-        // sessions never subscribe to per-delta session sweeps.
-        ctx.GetService("Server").OnEvent("session.execution.started").Connect((event) => {
-            const payload = event && event.data;
-            const data =
-                payload && typeof payload === "object" && payload.sessionID == null && payload.sessionId == null
-                    ? payload.data
-                    : payload;
-            const sid = data && typeof data === "object" ? (data.sessionID || data.sessionId) : null;
+        // Listen for `session.execution.started` across all servers instead of `Sessions.Changed`
+        // so browser MCP sessions never subscribe to per-delta session sweeps. Re-firing on
+        // steer/compaction is harmless because `Browser.Prepare(30)` is idempotent.
+        ctx.GetService("Server").OnEvent("session.execution.started", { server: "*" }).Connect((event) => {
+            const sid = event && event.data && typeof event.data === "object" ? event.data.sessionID : null;
             if (typeof sid === "string" && used.has(sid) && Browser.Tabs(sid).length === 0) {
                 Browser.Prepare(30);
             }

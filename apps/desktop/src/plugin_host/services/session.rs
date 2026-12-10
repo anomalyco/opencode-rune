@@ -218,7 +218,8 @@ pub(crate) fn last_usage_for<'a>(
                     CachedAt::Found(p) if p < from => CachedAt::Found(p),
                     CachedAt::Compacted(c) if c < from => CachedAt::Compacted(c),
                     CachedAt::Empty => CachedAt::Empty,
-                    _ => scan_usage_range(t, 0, from, held),
+                    _ if from > 0 => scan_usage_range(t, 0, from, held),
+                    _ => CachedAt::Empty,
                 },
                 hit => hit,
             }

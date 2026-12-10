@@ -14,7 +14,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const I18n = ctx.GetService("I18n");
     const Diagnostics = ctx.GetService("Diagnostics");
     const Layout = ctx.GetService("Layout");
-    // Plugin-scoped redraw signal: avoids Contribution.Refresh()'s global plugin_host::EPOCH bump.
+    // Window-half redraw signal: bumps only this plugin half's epoch without invalidating unrelated plugins.
     const changed = ctx.CreateSignal();
     const env = {
         Sessions: ctx.GetService("Sessions"),
