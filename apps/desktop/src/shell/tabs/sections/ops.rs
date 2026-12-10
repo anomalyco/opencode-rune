@@ -111,15 +111,15 @@ pub fn ungroup(s: &mut App, uids: &[String]) {
     clear_selection(s);
 }
 
-/// The list's top level changed by `f` over all open unpinned tabs (preserving `coming` and
-/// hidden-server tabs), then saved: the sections, and the tabs in canonical order (keeping pinned
-/// tabs ahead in their relative order).
 fn full_tab_order(s: &App, unpinned_order: Vec<String>) -> Vec<String> {
     let mut full: Vec<String> = s.tabs.iter().filter(|t| crate::tabs::pins::holds(s, t)).map(Tab::uid).collect();
     full.extend(unpinned_order);
     full
 }
 
+/// The list's top level changed by `f` over all open unpinned tabs (preserving `coming` and
+/// hidden-server tabs), then saved: the sections, and the tabs in canonical order (keeping pinned
+/// tabs ahead in their relative order).
 fn rearrange(s: &mut App, f: impl FnOnce(&mut Vec<Item>)) {
     let mut items = canonical_items(s);
     f(&mut items);

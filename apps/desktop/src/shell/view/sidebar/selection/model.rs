@@ -203,13 +203,14 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
             for (is_pinned, ids) in [(true, pinned_ids), (false, recent_ids)] {
                 for id in ids {
                     let rkey = super::super::state::key(here.as_str(), &id);
+                    let active = active_id.as_deref() == Some(id.as_str());
                     push(SelectableItem {
                         server: Some(here.clone()),
                         session_id: Some(id.clone()),
                         can_mute: true,
                         pin: Some(SelectablePin { pinned: is_pinned, target: PinTarget::Recent(rkey.clone()) }),
                         hide: Some(HideAction::Recent { server: here.clone(), session_id: id }),
-                        ..SelectableItem::base(format!("recent:{rkey}"), active_id.as_deref() == Some(id.as_str()))
+                        ..SelectableItem::base(format!("recent:{rkey}"), active)
                     });
                 }
             }
@@ -224,13 +225,14 @@ pub(crate) fn collect_items(s: &App) -> Vec<SelectableItem> {
                 let rkey = super::super::state::key(here.as_str(), &id);
                 let pin_ref = PinRef::new(here.clone(), id.clone());
                 let pinned = pins::state(s).doc.is_pinned(&pin_ref);
+                let active = active_id.as_deref() == Some(id.as_str());
                 push(SelectableItem {
                     server: Some(here.clone()),
                     session_id: Some(id.clone()),
                     can_mute: true,
                     pin: Some(SelectablePin { pinned, target: PinTarget::Nav(pin_ref) }),
                     hide: Some(HideAction::Recent { server: here.clone(), session_id: id }),
-                    ..SelectableItem::base(format!("recent:{rkey}"), active_id.as_deref() == Some(id.as_str()))
+                    ..SelectableItem::base(format!("recent:{rkey}"), active)
                 });
             }
         }
