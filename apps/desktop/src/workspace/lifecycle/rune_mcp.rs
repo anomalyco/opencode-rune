@@ -54,6 +54,14 @@ fn background_busy_ready(s: &App) -> bool {
     !crate::reconnect::down(s) && rune::Tracked::untracked(&s.stops).active_sync.synced()
 }
 
+fn is_same_machine(s: &App, server_key: &ServerKey) -> bool {
+    server_key.is_sidecar()
+        && match &*s.source {
+            Source::Live { server, .. } => server.is_local(),
+            Source::Fixture => true,
+        }
+}
+
 fn sync_inputs(s: &App) -> SyncInputs {
     use rune::Tracked;
     let slots = &s.kernel.slots;
@@ -162,12 +170,7 @@ impl RuneMcpHost for App {
 
     fn browser_mcp_refusal(&self, session_id: &str) -> Option<&'static str> {
         let server_key = crate::servers::runtime::active(self);
-        let same_machine = server_key.is_sidecar()
-            && match &*self.source {
-                Source::Live { server, .. } => server.is_local(),
-                Source::Fixture => true,
-            };
-        if !same_machine {
+        if !is_same_machine(self, server_key) {
             return Some(REMOTE_BROWSER_MCP_ERROR);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -179,7 +182,18 @@ impl RuneMcpHost for App {
         None
     }
 
+    fn host_control_mcp_refusal(&self) -> Option<&'static str> {
+        let server_key = crate::servers::runtime::active(self);
+        (!is_same_machine(self, server_key)).then_some(REMOTE_HOST_CONTROL_MCP_ERROR)
+    }
+
     fn dispatch_mcp_call(&mut self, session_id: &str, call: McpCall, tx: &mut Tx) -> Option<McpCall> {
+        if is_host_control_tool(&call.name)
+            && let Some(reason) = self.host_control_mcp_refusal()
+        {
+            call.respond(opencode_kit::client_mcp::McpResult::error(reason));
+            return None;
+        }
         // The host's own tools answer before any plugin's, woken or not.
         let call = crate::plugin_host::native::app_control::call(self, call, tx)?;
         crate::plugin_host::mcp_call(self, session_id, call, tx)

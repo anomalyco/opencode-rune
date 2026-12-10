@@ -12,6 +12,7 @@ use crate::settings::preferences::{
 use crate::settings::{Choice as _, Organize, Settings};
 
 /// The panel's knobs as agents read and move them (`knobs_list`, `knobs_set`, `knobs_reset`).
+#[cfg(feature = "knobs")]
 pub(crate) mod agent;
 
 #[allow(unused_imports)]
