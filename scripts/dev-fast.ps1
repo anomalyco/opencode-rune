@@ -3,9 +3,10 @@
   Fast edit-compile-run loop for OpenCode (Rune) on Windows.
 
 .DESCRIPTION
-  Runs `opencode-desktop` with the `dev-fast` profile (debug = 0 on workspace crates, 64 codegen
-  units, `rune` at -O2), skips optional stories and the office feature crate via
-  `--no-default-features --features knobs`, and enables plugin hot reload (`--plugin-hot`).
+  Runs `opencode-desktop` with the `dev-fast` profile (`debug = 0` on workspace crates, 64 codegen
+  units, `rune` at `-O2`; note Windows MSVC still writes a PDB for std/CRT), skips optional stories
+  and the office feature crate via `--no-default-features --features knobs`, and enables plugin hot
+  reload (`--plugin-hot`).
 
   Pass `-Sccache` (or `OPENCODE_DEV_SCCACHE=1`) when using `sccache >= 0.21` across multiple
   git worktrees: remaps the worktree root to `/w` via a Cargo `--config` TOML array (preserving
@@ -35,34 +36,87 @@ $hadVerbatim = Test-Path Env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS
 $prevVerbatim = if ($hadVerbatim) { $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS } else { $null }
 $touchedEnv = $false
 
-# Read an optional simple string value from user ~/.cargo/config.toml so launcher exports never
-# clobber Cargo [env] cache protections or mask [build].rustflags.
-function Get-CargoUserConfigText {
+# Parse simple [build] and [env] entries from a Cargo config.toml while stripping trailing TOML
+# comments outside quotes. If an inspected key uses an inline table or unsupported TOML form, mark
+# Unparseable so the launcher skips injection rather than silently dropping user settings.
+function Read-CargoUserConfig {
+  $res = @{
+    HasBuildRustflags = $false
+    HasBasedirs       = $false
+    Basedirs          = ''
+    HasVerbatim       = $false
+    Verbatim          = ''
+    Unparseable       = $false
+  }
   $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
   $cfgPath = Join-Path $cargoHome 'config.toml'
-  if (Test-Path -LiteralPath $cfgPath) { return Get-Content -LiteralPath $cfgPath -Raw }
-  return ''
+  if (-not (Test-Path -LiteralPath $cfgPath)) { return $res }
+
+  $section = ''
+  foreach ($rawLine in (Get-Content -LiteralPath $cfgPath)) {
+    # Strip comments outside single/double quotes.
+    $inSingle = $false; $inDouble = $false; $escaped = $false
+    $sb = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $rawLine.Length; $i++) {
+      $ch = $rawLine[$i]
+      if ($escaped) { [void]$sb.Append($ch); $escaped = $false; continue }
+      if ($inDouble -and $ch -eq '\') { [void]$sb.Append($ch); $escaped = $true; continue }
+      if (-not $inSingle -and $ch -eq '"') { $inDouble = -not $inDouble; [void]$sb.Append($ch); continue }
+      if (-not $inDouble -and $ch -eq "'") { $inSingle = -not $inSingle; [void]$sb.Append($ch); continue }
+      if (-not $inSingle -and -not $inDouble -and $ch -eq '#') { break }
+      [void]$sb.Append($ch)
+    }
+    $line = $sb.ToString().Trim()
+    if (-not $line) { continue }
+    if ($line -match '^\[([^\[\]]+)\]$') {
+      $section = $Matches[1].Trim()
+      continue
+    }
+    if ($section -eq 'build' -and $line -match '^rustflags\s*=') {
+      $res.HasBuildRustflags = $true
+    } elseif ($section -eq 'env' -and $line -match '^(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)\s*=\s*(.+)$') {
+      $key = $Matches[1]
+      $val = $Matches[2].Trim()
+      $parsed = $null
+      if ($val -match "^'([^']*)'$") {
+        $parsed = $Matches[1]
+      } elseif ($val -match '^"((?:[^"\\]|\\.)*)"$') {
+        try { $parsed = ($val | ConvertFrom-Json) } catch { $res.Unparseable = $true }
+      } else {
+        # Inline table (e.g. { value = "...", force = true }) or multiline string: refuse to guess.
+        $res.Unparseable = $true
+      }
+      if ($null -ne $parsed) {
+        if ($key -eq 'SCCACHE_BASEDIRS') {
+          $res.HasBasedirs = $true; $res.Basedirs = [string]$parsed
+        } else {
+          $res.HasVerbatim = $true; $res.Verbatim = [string]$parsed
+        }
+      }
+    } elseif ($line -match '^env\.(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)\s*=' -or $line -match '^build\.rustflags\s*=') {
+      $res.Unparseable = $true
+    }
+  }
+  return $res
 }
 
 Push-Location $root
 try {
   if ($useSccache) {
-    $touchedEnv = $true
-    $userCfgText = Get-CargoUserConfigText
-
-    # Honor explicit empty SCCACHE_BASEDIRS opt-out (skip both basedir and /w remap).
-    $explicitEmptyBasedirs = $hadBasedirs -and ($prevBasedirs.Length -eq 0)
-    if ($explicitEmptyBasedirs) {
+    $cfg = Read-CargoUserConfig
+    $explicitEmptyBasedirs = ($hadBasedirs -and $prevBasedirs.Length -eq 0) -or
+                             (-not $hadBasedirs -and $cfg.HasBasedirs -and $cfg.Basedirs.Length -eq 0)
+    if ($cfg.Unparseable) {
+      Write-Warning 'dev-fast: user Cargo config uses an inline table or dotted form for sccache/rustflags; skipping -Sccache injection to preserve settings.'
+    } elseif ($explicitEmptyBasedirs) {
       Write-Warning 'dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection.'
     } else {
-      # Merge shell SCCACHE_BASEDIRS with any Cargo [env] SCCACHE_BASEDIRS so configured roots survive.
+      $touchedEnv = $true
       $basedirsList = [System.Collections.Generic.List[string]]::new()
       $basedirsList.Add($root)
       $sources = @()
       if ($hadBasedirs) { $sources += $prevBasedirs }
-      if ($userCfgText -match '(?m)^s*SCCACHE_BASEDIRSs*=s*["'']([^"'']*)["'']') {
-        $sources += $Matches[1]
-      }
+      if ($cfg.HasBasedirs -and $cfg.Basedirs.Length -gt 0) { $sources += $cfg.Basedirs }
       foreach ($src in $sources) {
         foreach ($part in ($src -split ';')) {
           $p = $part.Trim()
@@ -71,13 +125,10 @@ try {
       }
       $env:SCCACHE_BASEDIRS = ($basedirsList -join ';')
 
-      # Merge shell + Cargo [env] verbatim env-deps and ensure CARGO_MANIFEST_DIR/PATH stay verbatim.
       $verbatimList = [System.Collections.Generic.List[string]]::new()
       $vSources = @()
       if ($hadVerbatim) { $vSources += $prevVerbatim }
-      if ($userCfgText -match '(?m)^s*SCCACHE_BASEDIRS_VERBATIM_ENV_DEPSs*=s*["'']([^"'']*)["'']') {
-        $vSources += $Matches[1]
-      }
+      if ($cfg.HasVerbatim -and $cfg.Verbatim.Length -gt 0) { $vSources += $cfg.Verbatim }
       foreach ($src in $vSources) {
         foreach ($item in ($src -split ',')) {
           $t = $item.Trim()
@@ -92,7 +143,7 @@ try {
       $hasGlobalFlags = (Test-Path Env:RUSTFLAGS) -or
                         (Test-Path Env:CARGO_ENCODED_RUSTFLAGS) -or
                         (Test-Path Env:CARGO_BUILD_RUSTFLAGS) -or
-                        ($userCfgText -match '(?ms)^s*[build][^[]*^s*rustflagss*=')
+                        $cfg.HasBuildRustflags
       if ($hasGlobalFlags) {
         Write-Warning 'dev-fast: RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS / build.rustflags is set; skipping --remap-path-prefix injection.'
       } else {

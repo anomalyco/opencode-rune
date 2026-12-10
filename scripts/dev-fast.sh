@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fast edit-compile-run loop for OpenCode (Rune) on macOS/Linux.
-# Uses the `dev-fast` profile (debug = 0 on workspace crates, 64 codegen units, `rune` at -O2),
+# Uses the `dev-fast` profile (`debug = 0` on workspace crates, 64 codegen units, `rune` at `-O2`),
 # skips optional stories and the office feature crate via `--no-default-features --features knobs`,
 # and enables plugin hot reload.
 #
@@ -22,19 +22,89 @@ CARGO_ARGS=(run --profile dev-fast -p opencode-desktop --no-default-features --f
 
 if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
   CARGO_CFG="${CARGO_HOME:-$HOME/.cargo}/config.toml"
+  CFG_HAS_BASEDIRS="0"
   CFG_BASEDIRS=""
+  CFG_HAS_VERBATIM="0"
   CFG_VERBATIM=""
   CFG_HAS_BUILD_RF="0"
+  CFG_UNPARSEABLE="0"
+
   if [ -f "$CARGO_CFG" ]; then
-    CFG_BASEDIRS="$(awk -F= '/^[[:space:]]*\[env\]/{in_e=1;next} /^[[:space:]]*\[/{in_e=0} in_e && $1 ~ /^[[:space:]]*SCCACHE_BASEDIRS[[:space:]]*$/ {v=substr($0,index($0,"=")+1); gsub(/^[[:space:]]*["'\'']|["'\''][[:space:]]*$/,"",v); print v; exit}' "$CARGO_CFG" || true)"
-    CFG_VERBATIM="$(awk -F= '/^[[:space:]]*\[env\]/{in_e=1;next} /^[[:space:]]*\[/{in_e=0} in_e && $1 ~ /^[[:space:]]*SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS[[:space:]]*$/ {v=substr($0,index($0,"=")+1); gsub(/^[[:space:]]*["'\'']|["'\''][[:space:]]*$/,"",v); print v; exit}' "$CARGO_CFG" || true)"
-    if awk '/^[[:space:]]*\[build\]/{in_b=1;next} /^[[:space:]]*\[/{in_b=0} in_b && /^[[:space:]]*rustflags[[:space:]]*=/{found=1} END{exit !found}' "$CARGO_CFG"; then
-      CFG_HAS_BUILD_RF="1"
-    fi
+    # Quote-aware TOML scan for [build].rustflags and [env].SCCACHE_BASEDIRS* (strips # comments
+    # outside quotes and flags inline tables / dotted keys as unparseable instead of guessing).
+    while IFS=$'\t' read -r k v; do
+      case "$k" in
+        HAS_BUILD_RF) CFG_HAS_BUILD_RF="1" ;;
+        UNPARSEABLE)  CFG_UNPARSEABLE="1" ;;
+        BASEDIRS)     CFG_HAS_BASEDIRS="1"; CFG_BASEDIRS="$v" ;;
+        VERBATIM)     CFG_HAS_VERBATIM="1"; CFG_VERBATIM="$v" ;;
+      esac
+    done < <(awk '
+      function strip_comment(s,    i, c, in_s, in_d, esc, out) {
+        in_s = 0; in_d = 0; esc = 0; out = ""
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (esc) { out = out c; esc = 0; continue }
+          if (in_d && c == "\\") { out = out c; esc = 1; continue }
+          if (!in_s && c == "\"") { in_d = !in_d; out = out c; continue }
+          if (!in_d && c == "\x27") { in_s = !in_s; out = out c; continue }
+          if (!in_s && !in_d && c == "#") { break }
+          out = out c
+        }
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+        return out
+      }
+      function parse_toml_str(v,    q, body) {
+        if (v ~ /^\x27[^\x27]*\x27$/) return substr(v, 2, length(v) - 2)
+        if (v ~ /^"([^"\\]|\\.)*"$/) {
+          body = substr(v, 2, length(v) - 2)
+          gsub(/\\"/, "\"", body)
+          gsub(/\\\\/, "\\", body)
+          return body
+        }
+        return "\x01UNPARSEABLE"
+      }
+      {
+        line = strip_comment($0)
+        if (line == "") next
+        if (line ~ /^\[[^\[\]]+\]$/) {
+          sec = substr(line, 2, length(line) - 2)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", sec)
+          next
+        }
+        if (line ~ /^(build\.rustflags|env\.SCCACHE_BASEDIRS|env\.SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)[[:space:]]*=/) {
+          print "UNPARSEABLE\t1"; next
+        }
+        if (sec == "build" && line ~ /^rustflags[[:space:]]*=/) {
+          print "HAS_BUILD_RF\t1"; next
+        }
+        if (sec == "env" && line ~ /^(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)[[:space:]]*=/) {
+          eq = index(line, "=")
+          key = substr(line, 1, eq - 1); gsub(/[[:space:]]+$/, "", key)
+          raw = substr(line, eq + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", raw)
+          val = parse_toml_str(raw)
+          if (val == "\x01UNPARSEABLE") {
+            print "UNPARSEABLE\t1"
+          } else if (key == "SCCACHE_BASEDIRS") {
+            print "BASEDIRS\t" val
+          } else {
+            print "VERBATIM\t" val
+          }
+        }
+      }
+    ' "$CARGO_CFG")
   fi
 
-  # Honor explicit empty SCCACHE_BASEDIRS opt-out (skip both basedir and /w remap).
+  EXPLICIT_EMPTY_BASEDIRS="0"
   if [ -n "${SCCACHE_BASEDIRS+x}" ] && [ -z "$SCCACHE_BASEDIRS" ]; then
+    EXPLICIT_EMPTY_BASEDIRS="1"
+  elif [ -z "${SCCACHE_BASEDIRS+x}" ] && [ "$CFG_HAS_BASEDIRS" = "1" ] && [ -z "$CFG_BASEDIRS" ]; then
+    EXPLICIT_EMPTY_BASEDIRS="1"
+  fi
+
+  if [ "$CFG_UNPARSEABLE" = "1" ]; then
+    echo "dev-fast: user Cargo config uses an inline table or dotted form for sccache/rustflags; skipping OPENCODE_DEV_SCCACHE injection to preserve settings." >&2
+  elif [ "$EXPLICIT_EMPTY_BASEDIRS" = "1" ]; then
     echo "dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection." >&2
   else
     BASEDIRS="$ROOT"
