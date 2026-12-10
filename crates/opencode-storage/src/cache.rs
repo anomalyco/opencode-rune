@@ -205,9 +205,10 @@ impl Cache {
     }
 
     /// Evicts clean, delivered `Doc::Present` entries to `Doc::Stored` (preserving uncommitted
-    /// `dirty_docs`, active `LoadDocs` pins, and one grace pass for `JustLoaded` docs), prunes
-    /// empty forgotten `opencode.window.*` namespaces, and shrinks over-allocated maps.
-    /// Loaded `state` namespaces are never downgraded to `Unloaded`.
+    /// `dirty_docs`, active `LoadDocs` pins, and one grace pass for `JustLoaded` docs), caps
+    /// `preview_sums` and `cache_sums` to `256` entries when `evict_docs` is true, prunes empty
+    /// forgotten `opencode.window.*` namespaces, and shrinks over-allocated maps. Loaded `state`
+    /// namespaces are never downgraded to `Unloaded`.
     pub fn trim_cold(&mut self, evict_docs: bool) -> usize {
         let mut freed = 0usize;
         // Drop empty cleared window namespaces whose window frame was already forgotten.
@@ -242,8 +243,9 @@ impl Cache {
                 }
             }
             shrink_map(&mut self.docs);
-            // Bound monotonic dedup hash tables (SQLite's `WHERE ... != excluded.data` still
-            // skips redundant disk writes if an evicted key is later written unchanged).
+            // Bound monotonic dedup hash tables: on native SQLite, `WHERE ... != excluded.data`
+            // still skips redundant disk writes if an evicted key is later written unchanged; on
+            // `wasm32`, an evicted key falls back to an idempotent IndexedDB `put` on next write.
             if self.preview_sums.len() > MAX_PREVIEW_SUMS {
                 let mut times: Vec<i64> = self.preview_sums.values().map(|(at, _)| *at).collect();
                 let nth = times.len() - MAX_PREVIEW_SUMS;

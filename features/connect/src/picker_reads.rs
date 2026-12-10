@@ -26,9 +26,10 @@ const SETTLE_SECS: f64 = 0.25;
 const MIN_GAP_SECS: f64 = 1.0;
 /// Maximum number of per-directory slots kept per catalog per server.
 pub(crate) const MAX_LOCATIONS: usize = 32;
-/// Maximum number of non-default per-directory slots retained per catalog on a parked server
-/// during [`PickerReads::trim_parked`] (excluding explicitly pinned `keep_dirs` and in-flight
-/// reads).
+/// Target cap on total non-default per-directory slots retained per catalog on a parked server
+/// during [`PickerReads::trim_parked`]. The server-default (`""`) fallback, explicitly pinned
+/// `keep_dirs`, and in-flight reads are never evicted, so more than `MAX_PARKED_LOCATIONS`
+/// non-default slots may remain when protected.
 pub const MAX_PARKED_LOCATIONS: usize = 2;
 
 /// One of the catalogs read per server/location.
@@ -251,8 +252,8 @@ impl LocationCatalog {
 
     fn trim_parked(&mut self, keep_dirs: &[&str]) -> usize {
         let before = self.slots.len();
-        let mut non_default = self.slots.keys().filter(|k| !k.is_empty()).count();
-        while non_default > MAX_PARKED_LOCATIONS {
+        let mut excess = self.slots.keys().filter(|k| !k.is_empty()).count().saturating_sub(MAX_PARKED_LOCATIONS);
+        while excess > 0 {
             let min_rev = self.slots.iter()
                 .filter(|(k, _)| !k.is_empty() && !is_kept_dir(k.as_str(), keep_dirs))
                 .filter_map(|(_, v)| slot_rev(v))
@@ -260,11 +261,13 @@ impl LocationCatalog {
             let Some(min_rev) = min_rev else { break };
             let last_sent = &mut self.last_sent;
             self.slots.retain(|k, v| {
-                let drop_it = !k.is_empty() && !is_kept_dir(k.as_str(), keep_dirs) && slot_rev(v) == Some(min_rev);
-                if drop_it { last_sent.remove(k); }
+                let drop_it = excess > 0 && !k.is_empty() && !is_kept_dir(k.as_str(), keep_dirs) && slot_rev(v) == Some(min_rev);
+                if drop_it {
+                    last_sent.remove(k);
+                    excess -= 1;
+                }
                 !drop_it
             });
-            non_default = self.slots.keys().filter(|k| !k.is_empty()).count();
         }
         self.last_sent.retain(|k, _| self.slots.contains_key(k));
         shrink_map(&mut self.slots);
