@@ -65,7 +65,9 @@ enum DripPhase {
     Streaming,
     /// Superseded mid-turn by later content: commits full length for one frame with `paced` active
     /// so `.reveal(fade)` fades the flushed tail, then retires to [`Self::Done`] on the next wake.
-    SupersededFlush,
+    /// `at` is the flush frame's timestamp, so a same-tick follow-up poll (`dt == 0.0`) cannot
+    /// retire the drip before `commit()` renders the faded tail.
+    SupersededFlush { at: f64 },
     /// Turn ended with buffered bytes still unreleased; drains linearly over [`DRAIN`].
     Draining { started_at: f64, from: usize },
     /// Fully caught up after the turn ended or a superseded flush retired.
@@ -179,15 +181,25 @@ impl Drip {
             self.phase = if live { DripPhase::Streaming } else { DripPhase::Done };
             return DripEffects { shown_changed, next_wake: None };
         }
-        if superseded {
-            let flushing = self.shown < len;
+        if superseded && !instant {
+            let shown_changed = self.shown < len;
+            let hold_flush = matches!(self.phase, DripPhase::SupersededFlush { at } if now <= at);
             self.cursor = len as f64;
             self.shown = len;
             self.last_len = len;
             self.last_arrival = now;
             self.last_tick = now;
-            self.phase = if flushing { DripPhase::SupersededFlush } else { DripPhase::Done };
-            return DripEffects { shown_changed: flushing, next_wake: flushing.then_some(step_dt) };
+            if shown_changed {
+                // Commit the flushed tail for one frame, then retire on the next wake.
+                self.phase = DripPhase::SupersededFlush { at: now };
+                return DripEffects { shown_changed, next_wake: Some(step_dt) };
+            }
+            if hold_flush {
+                // A same-tick follow-up poll before `commit()` rendered: keep the flush alive.
+                return DripEffects { shown_changed, next_wake: Some(step_dt) };
+            }
+            self.phase = DripPhase::Done;
+            return DripEffects { shown_changed, next_wake: None };
         }
         if len > self.last_len {
             let added = (len - self.last_len) as f64;
@@ -238,7 +250,7 @@ impl Drip {
                 self.cursor = c.max(self.cursor).min(len as f64);
                 if done >= 1.0 { len } else { self.cursor.floor() as usize }
             }
-            DripPhase::SupersededFlush | DripPhase::Done => {
+            DripPhase::SupersededFlush { .. } | DripPhase::Done => {
                 self.cursor = len as f64;
                 len
             }
@@ -326,7 +338,7 @@ impl Hold {
         for (session, messages) in drip.drain() {
             for (message, parts) in messages {
                 for (part, d) in parts {
-                    had_unreleased |= d.shown < d.last_len || matches!(d.phase, DripPhase::SupersededFlush);
+                    had_unreleased |= d.shown < d.last_len || matches!(d.phase, DripPhase::SupersededFlush { .. });
                     if d.last_len > 0 {
                         Self::mark_seen(&mut seen, &mut seen_order, &session, &message, part);
                     }
@@ -536,7 +548,7 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                         }
                     }
                     opencode_kit::model::Message::Assistant(a) => {
-                        if last_idle.is_none() && last_content_mi.is_none() && a.parts.iter().any(part_has_content) {
+                        if last_content_mi.is_none() && a.parts.iter().any(part_has_content) {
                             last_content_mi = Some(mi);
                         }
                         if sess_has_drip && let Some(parts) = drip.get(sid).and_then(|sm| sm.get(&a.id)) {
