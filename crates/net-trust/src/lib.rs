@@ -251,20 +251,22 @@ fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
     let started = std::time::Instant::now();
     let system = rustls_native_certs::load_native_certs().certs;
     let count = system.len();
-    let mut seen: std::collections::HashSet<&[u8]> =
-        std::collections::HashSet::with_capacity(webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + count);
-    store.add_parsable_certificates(
-        webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter(|c| seen.insert(c.as_ref()))
-            .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref())),
-    );
-    store.add_parsable_certificates(
-        system
-            .iter()
-            .filter(|c| seen.insert(c.as_ref()))
-            .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref())),
-    );
+    let cap = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + count;
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::with_capacity(cap);
+    let mut unique: Vec<rustls::pki_types::CertificateDer<'_>> = Vec::with_capacity(cap);
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        let der: &[u8] = cert.as_ref();
+        if seen.insert(der) {
+            unique.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+    for cert in &system {
+        let der: &[u8] = cert.as_ref();
+        if seen.insert(der) {
+            unique.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+    store.add_parsable_certificates(unique);
     drop(seen);
     drop(system);
     store.roots.shrink_to_fit();
