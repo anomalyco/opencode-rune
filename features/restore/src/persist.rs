@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use opencode_kit::servers::key::Route as Page;
+use opencode_runtime::composer_mode::Mode;
 use opencode_servers::tabs::ClosedTab;
 use serde_json::{Value, json};
 
@@ -21,10 +22,10 @@ pub(crate) use self::side::hot_side_hash;
 use self::drafts::{drafts_now, sync_active_draft, sync_all_drafts, sync_all_drafts_stamped};
 use self::side::{clear_side_rest_cache, side_rest_json, sync_side_restore};
 use crate::state::{
-    Digest, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent, RouteDraftDebounce,
+    ActiveDraftKey, Digest, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent, RouteDraftDebounce,
     RouteDraftDebounceEffect, RouteDraftDebounceEvent, digest_str, digest_value, organize_expanded_sorted,
 };
-use crate::{GLOBAL, RestoreHost, RestoreRoute, RestoreVersions, doc, draft_doc, hydrated};
+use crate::{GLOBAL, RestoreHost, RestoreRoute, RestoreVersions, doc, draft_doc, hydrated, parked, undo};
 
 /// The page as Desktop's last active URL keeps it (`route-storage.ts`): Settings, while open, is
 /// the page (`/settings?tab=`), whatever it was opened over.
@@ -124,6 +125,7 @@ pub(crate) fn note_written(host: &dyn RestoreHost) {
     clear_side_rest_cache(r);
     r.side_deferred.set(false);
     r.drafts_stamp.set(None);
+    *r.active_draft_key.borrow_mut() = None;
 }
 
 pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
@@ -229,6 +231,71 @@ fn full_drafts_changed(a: RestoreVersions, b: RestoreVersions) -> bool {
     (a.restore, a.tabs, a.route, a.checkout) != (b.restore, b.tabs, b.route, b.checkout)
 }
 
+fn encode_shown_draft(host: &dyn RestoreHost, k: &str) -> Option<String> {
+    let r = host.restore();
+    let pending = r.blobs.pending_for(k);
+    if let Some((stash, context, mode)) = host.active_queue_edit_stash(k) {
+        let parts = parked::stash_parts(&stash, &context);
+        draft_doc::encode(&stash.entry.text, mode == Mode::Shell, parts, &r.blobs, pending)
+    } else {
+        let parts = parked::composer_parts(host);
+        draft_doc::encode(&host.composer().text, host.composer_mode() == Mode::Shell, parts, &r.blobs, pending)
+    }
+}
+
+/// Immediately journals active draft edits using the cached `(shown, TabKey, encoded_key)` while
+/// `(tabs, route, checkout)` and `shown` stay unchanged, avoiding O(tabs) scans and key formatting
+/// on every keystroke.
+fn sync_active_draft_cached(host: &mut dyn RestoreHost, v: RestoreVersions) {
+    let key_ver = (v.tabs, v.route, v.checkout);
+    let hit = {
+        let r = host.restore();
+        let Some(k) = r.shown.as_deref() else { return };
+        r.active_draft_key.borrow().as_ref().is_some_and(|c| c.ver == key_ver && c.shown == k)
+    };
+    if !hit {
+        let Some(k) = host.restore().shown.clone() else { return };
+        let tab = draft_tab_key(host, &k);
+        let encoded = tab.encode();
+        *host.restore().active_draft_key.borrow_mut() = Some(ActiveDraftKey { ver: key_ver, shown: k, tab, encoded });
+        return sync_active_draft(host);
+    }
+    let action = {
+        let r = host.restore();
+        let cache = r.active_draft_key.borrow();
+        let Some(entry) = cache.as_ref() else { return };
+        match encode_shown_draft(host, &entry.shown) {
+            Some(draft) => {
+                let digest = digest_str(&draft);
+                (r.written.borrow().drafts.get(&entry.encoded) != Some(&digest))
+                    .then(|| (entry.tab.clone(), entry.encoded.clone(), Some((draft, digest))))
+            }
+            None => r
+                .written
+                .borrow()
+                .drafts
+                .contains_key(&entry.encoded)
+                .then(|| (entry.tab.clone(), entry.encoded.clone(), None)),
+        }
+    };
+    match action {
+        Some((tab, encoded_key, Some((draft, digest)))) => {
+            doc::save_window_draft(host, &tab, Some(draft));
+            let r = host.restore();
+            r.written.borrow_mut().drafts.insert(encoded_key, digest);
+            r.drafts_stamp.set(None);
+        }
+        Some((tab, encoded_key, None)) => {
+            let r = host.restore();
+            r.written.borrow_mut().drafts.remove(&encoded_key);
+            r.drafts_stamp.set(None);
+            doc::save_window_draft(host, &tab, None);
+            undo::forget_undo(host, &tab);
+        }
+        None => {}
+    }
+}
+
 fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: bool) {
     let prev = host.restore().versions.get();
     let deferred = host.restore().side_deferred.get();
@@ -259,7 +326,7 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: b
     if hydrated_changed || prev.is_none_or(|p| full_drafts_changed(p, v)) {
         sync_all_drafts_stamped(host, hydrated_changed);
     } else if prev.is_some_and(|p| composer_key(p) != composer_key(v)) {
-        sync_active_draft(host);
+        sync_active_draft_cached(host, v);
     }
     // Re-read after our own `written` writes so recording the stamp via `Cell` settles next poll.
     let after = host.restore_versions();
@@ -300,7 +367,7 @@ fn flush_drafts_immediate(
         RouteDraftDebounce::reset(&host.restore().route_draft_debounce);
     }
     let restore_was_clean = prev.restore == v.restore;
-    if full_dirty { sync_all_drafts_stamped(host, false); } else { sync_active_draft(host); }
+    if full_dirty { sync_all_drafts_stamped(host, false); } else { sync_active_draft_cached(host, *v); }
     *v = host.restore_versions().unwrap_or(*v);
     (prev.composer, prev.attach, prev.quote, prev.add_menu) = composer_key(*v);
     if restore_was_clean { prev.restore = v.restore; }

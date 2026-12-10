@@ -29,11 +29,13 @@ mod native {
 
     type JumpStamp = (bool, (u64, u64), u64, u64, u64, u64);
 
-    /// When the jump list was last looked at and the input versions last emitted (stored in `App::kernel.slots`).
+    /// When the jump list was last looked at, the input versions last checked, and the exact
+    /// [`JumpList`] last handed to `rune::set_jump_list` (stored in `App::kernel.slots`).
     #[derive(Default)]
     struct JumpListClock {
         last: std::cell::Cell<f64>,
         stamp: std::cell::Cell<Option<JumpStamp>>,
+        last_list: std::cell::RefCell<Option<JumpList>>,
     }
 
     static JUMP_LIST_CLOCK: opencode_kernel::Slot<JumpListClock> = opencode_kernel::Slot::new();
@@ -68,11 +70,27 @@ mod native {
         // took its own (`--app-id`), and leaves that list alone. Under its own, a pick carries the
         // root back (`--dirs-root`, which only debug builds read) so it reaches this run, not the
         // usual profile; a release build's scratch run has no list.
-        if !crate::dirs::rooted() {
-            return rune::set_jump_list(list(s));
-        }
-        if let Some(lead) = scratch_lead() {
-            rune::set_jump_list(list(s).lead(lead));
+        let next = if !crate::dirs::rooted() {
+            list(s)
+        } else if let Some(lead) = scratch_lead() {
+            list(s).lead(lead)
+        } else {
+            return;
+        };
+        // Skip OS menu/jump-list commits when the rendered top-5 list is identical (prevents 2 s
+        // AppKit `NSMenu` rebuilds on macOS while active sessions stream).
+        let changed = {
+            let cell = s.kernel.slots.untracked(&JUMP_LIST_CLOCK);
+            let mut last_list = cell.last_list.borrow_mut();
+            if last_list.as_ref() == Some(&next) {
+                false
+            } else {
+                *last_list = Some(next.clone());
+                true
+            }
+        };
+        if changed {
+            rune::set_jump_list(next);
         }
     }
 
