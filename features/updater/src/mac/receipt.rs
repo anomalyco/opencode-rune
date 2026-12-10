@@ -2,6 +2,7 @@
 //! `installed-bundle.json` receipt that survives a post-close `apply`.
 
 use std::os::unix::fs::MetadataExt as _;
+use std::process::Command;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
