@@ -287,11 +287,16 @@ fn strip_markdown_links(src: &str) -> String {
 pub struct LiveThoughts<'a> {
     pub key: String,
     pub parts: Vec<crate::style::ThoughtPart<'a>>,
-    /// Parallel `(message_index, part_index, message_id)` for each entry in `parts` so expanded
-    /// live thinking in `TurnTail` can attach `Transcript::reasoning_append_proof` and `text_scan`.
-    pub(crate) locs: Vec<(usize, usize, &'a str)>,
     pub heading: Option<String>,
     pub has_details: bool,
+}
+
+/// Internal [`LiveThoughts`] paired with parallel `(message_index, part_index, message_id)`
+/// locations so expanded live thinking in `TurnTail` can attach verified append proofs and scans
+/// without adding private fields to public [`LiveThoughts`].
+pub(crate) struct IndexedLiveThoughts<'a> {
+    pub(crate) thoughts: LiveThoughts<'a>,
+    pub(crate) locs: Vec<(usize, usize, &'a str)>,
 }
 
 fn walk_trailing_thoughts_indexed<'a>(
@@ -348,8 +353,8 @@ pub(crate) fn walk_trailing_thoughts<'a>(
 }
 
 /// Collects the consecutive trailing reasoning parts of the active unended run at the end of
-/// `messages`, matching `turns::ends_in_thought` and `turns::fold_with_flags`.
-pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &crate::detail::Detail, executing: bool) -> Option<LiveThoughts<'a>> {
+/// `messages` along with parallel `(message_index, part_index, message_id)` locations.
+pub(crate) fn live_thoughts_indexed<'a>(messages: &'a [opencode_kit::model::Message], detail: &crate::detail::Detail, executing: bool) -> Option<IndexedLiveThoughts<'a>> {
     let mut found: Vec<(usize, usize, &'a str, usize, &'a str, bool)> = Vec::new();
     walk_trailing_thoughts_indexed(messages, detail, executing, |mi, pi, msg, ord, body, streaming| {
         found.push((mi, pi, msg, ord, body, streaming));
@@ -370,5 +375,14 @@ pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &
         }
     }
     let heading = parts.iter().rev().find_map(|p| reasoning_heading(p.body));
-    Some(LiveThoughts { key: format!("r-{msg}-{idx}"), parts, locs, heading, has_details })
+    Some(IndexedLiveThoughts {
+        thoughts: LiveThoughts { key: format!("r-{msg}-{idx}"), parts, heading, has_details },
+        locs,
+    })
+}
+
+/// Collects the consecutive trailing reasoning parts of the active unended run at the end of
+/// `messages`, matching `turns::ends_in_thought` and `turns::fold_with_flags`.
+pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &crate::detail::Detail, executing: bool) -> Option<LiveThoughts<'a>> {
+    live_thoughts_indexed(messages, detail, executing).map(|it| it.thoughts)
 }

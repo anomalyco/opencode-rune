@@ -1,16 +1,19 @@
-//! Incremental, single-pass content scanner and streamable SipHash for `Part::Text`.
+//! Incremental, single-pass content scanner and streamable SipHash for `Part::Text` and
+//! `Part::Reasoning`.
 //!
 //! Replaces 9 separate full-body substring passes and full-body `DefaultHasher` re-hashing on
 //! every streamed token with:
 //! - One fused byte pass over `body` for cold/settled rows (cached in a 512-entry LRU keyed by
 //!   `Assistant::part_gen`),
 //! - An explicit `LiveState` machine (`step_live`) that consumes verified `(append_epoch, prev_len)`
-//!   proofs from `opencode_kit::model::Transcript::text_append_proof` to advance strictly over
-//!   `&body[cursor.scanned_len..]` in `O(delta)` with `0 B` prefix copy, zero `starts_with`
-//!   verification, and no `128 KiB` cliff (falling back cleanly to exact prefix comparison / full
-//!   scan whenever no proof is available, an epoch advances, or the text shrinks), and
+//!   proofs from `opencode_kit::model::Transcript::{text,reasoning}_append_proof` to advance
+//!   strictly over `&body[cursor.scanned_len..]` in `O(delta)` with `0 B` prefix copy, zero
+//!   `starts_with` verification, and no `128 KiB` cliff (falling back cleanly to exact prefix
+//!   comparison / full scan whenever no proof is available, an epoch advances, or the text shrinks),
+//!   and
 //! - An explicit `PacedState` machine (`step_paced`) for Adaptive Drip prefixes so paced frames
-//!   retain sound hints without thrashing `LIVE_SCAN` or discarding full-body hints on catch-up.
+//!   compute exact prefix flags and hashes in `O(1)` while held steady and `O(revealed_delta)` on
+//!   advance without thrashing `LIVE_SCAN`.
 
 use std::cell::RefCell;
 use std::hash::DefaultHasher;
@@ -375,6 +378,9 @@ fn step_live(state: &mut LiveState, event: LiveEvent<'_>) -> (Option<TextScan>, 
                     {
                         return (Some(s.cursor.scan), LiveEffect::None);
                     }
+                    // Scan unverified live parts directly rather than replacing `LiveState::Verified`
+                    // with `Unverified`/`Oversized` and wiping active verified streaming slots.
+                    return (Some(compute_full(body)), LiveEffect::None);
                 }
                 LiveState::Unverified {
                     part_gen, cursor, ..
@@ -460,10 +466,11 @@ fn run_live_effect(effect: LiveEffect) {
 }
 
 /// Returns cached content flags and body hash keyed by authoritative `Assistant::part_gen`.
-/// When `proof` carries a verified `Transcript::text_append_proof` epoch, streaming (`live`) and
-/// coalesced settle transitions advance strictly over `&body[scanned_len..]` in `O(delta)` with
-/// `0 B` prefix copy and no `128 KiB` cliff; otherwise falls back to exact prefix compare / full
-/// scan so replacements and same-length middle rewrites never produce stale flags or hashes.
+/// When `proof` carries a verified `Transcript::{text,reasoning}_append_proof` epoch, streaming
+/// (`live`) and coalesced settle transitions advance strictly over `&body[scanned_len..]` in
+/// `O(delta)` with `0 B` prefix copy and no `128 KiB` cliff; otherwise falls back to exact prefix
+/// compare / full scan so replacements and same-length middle rewrites never produce stale flags
+/// or hashes.
 pub(in crate::timeline) fn text_scan(
     part_gen: Option<NonZeroU64>,
     proof: Option<TextAppendProof>,

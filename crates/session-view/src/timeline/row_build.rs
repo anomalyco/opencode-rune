@@ -298,9 +298,11 @@ impl RowSpec {
                                         let has_math = steps_may_have_math(&steps);
                                         group_has_math = has_math;
                                         hold_math_if(s, has_math);
+                                        let has_code_links = steps.iter().any(|st| matches!(st, Step::Text { body } if body.contains('`')));
                                         let async_ver = (
                                             has_math.then(super::row_height::math_version_tracked),
                                             steps_have_mermaid_fence(&steps).then(|| s.diagrams().open_id()),
+                                            has_code_links.then(|| s.code_links_version(&t.session)),
                                         );
                                         let aux = (cx.tools_aux(s, Some(&self.key), &steps), async_ver);
                                         cached_steps = Some(steps);

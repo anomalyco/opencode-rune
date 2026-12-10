@@ -575,17 +575,18 @@ pub(super) fn turn_tail_ver_hash<S: TimelineHost>(
     let words = crate::working::status(s, run_st);
     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
     let live_thought_ver = (is_thinking && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped).then(|| {
-        let lt = super::tail::grouped_live_thoughts(s, t, *busy, is_thinking, &detail);
+        let lt = super::tail::grouped_live_thoughts_indexed(s, t, *busy, is_thinking, &detail);
         let default_open = detail.expanded(Category::Thinking);
-        let open = lt.as_ref().is_some_and(|lt| lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open));
-        let heading = super::tail::thought_heading(s, session, lt.as_ref(), open);
-        let details = lt.map(|lt| {
+        let open = lt.as_ref().is_some_and(|it| it.thoughts.has_details && crate::disclosure::is_open(s, &it.thoughts.key, default_open));
+        let heading = super::tail::thought_heading(s, session, lt.as_ref().map(|it| &it.thoughts), open);
+        let details = lt.map(|it| {
+            let (lt, locs) = (it.thoughts, it.locs);
             let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
             let (body_hash, async_ver) = if open || closing {
                 let mut h = DefaultHasher::new();
                 ctx.fade.to_bits().hash(&mut h);
                 let (mut has_math, mut has_mermaid) = (false, false);
-                for (part, &(mi, pi, _)) in lt.parts.iter().zip(&lt.locs) {
+                for (part, &(mi, pi, _)) in lt.parts.iter().zip(&locs) {
                     let part_gen = match t.messages.get(mi) {
                         Some(Message::Assistant(a)) => a.part_gen(pi),
                         _ => None,
