@@ -484,14 +484,38 @@ fn sanitize_diagnostics(v: &Value) -> Option<Value> {
         }
         if let Some(el) = to.get("eligibility").and_then(Value::as_object) {
             let mut em = Map::new();
-            for (k, val) in el.iter().take(32) {
-                if val.is_number() {
-                    let end = k.floor_char_boundary(k.len().min(64));
-                    em.insert(k[..end].to_owned(), val.clone());
-                }
-            }
-            if let Some(ir) = el.get("ineligibleReasons").and_then(|x| num_map(x, 32)) {
-                em.insert("ineligibleReasons".into(), ir);
+            pick_nums(
+                el,
+                &[
+                    "transcriptsTotal",
+                    "activeServerTranscripts",
+                    "parkedServerTranscripts",
+                    "foreground",
+                    "bgEligibleReady",
+                    "bgEligibleCooling",
+                    "bgIneligible",
+                    "bgPackableMessages",
+                    "bgProtectedTailMessages",
+                ],
+                &mut em,
+            );
+            if let Some(ir) = el.get("ineligibleReasons").and_then(Value::as_object) {
+                let mut im = Map::new();
+                pick_nums(
+                    ir,
+                    &[
+                        "parkedServer",
+                        "belowMinMessages",
+                        "otherWindow",
+                        "blockedLive",
+                        "noAnchor",
+                        "protectedTail",
+                        "singleTurn",
+                        "unsettledWork",
+                    ],
+                    &mut im,
+                );
+                em.insert("ineligibleReasons".into(), Value::Object(im));
             }
             m.insert("eligibility".into(), Value::Object(em));
         }

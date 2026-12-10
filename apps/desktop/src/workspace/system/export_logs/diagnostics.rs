@@ -279,92 +279,99 @@ fn build_settings_json(st: &Settings) -> Value {
         .as_deref()
         .filter(|l| opencode_i18n::locales().iter().any(|loc| loc.id() == *l));
 
-    json!({
-        "schema": "opencode.export.settings.v1",
-        "settings": {
-            "appearance": st.scheme.name(),
-            "theme": theme,
-            "reduceMotion": st.reduce_motion.name(),
-            "textRenderer": st.text_renderer.name(),
-            "uiFont": ui_font,
-            "codeFont": code_font,
-            "terminalFont": terminal_font,
-            "terminalFontCustom": terminal_font_custom,
-            "pinchZoom": st.pinch_zoom,
-            "readability": st.readability(),
-            "smoothTimelineV2": st.smooth_timeline(),
-            "styledMenus": st.styled_menus(),
-            "timelineTiles": st.timeline_tiles(),
-            "tabLayout": st.tab_layout.name(),
-            "effectiveTabLayout": st.effective_tab_layout().name(),
-            "navigation": st.navigation.name(),
-            "tabGrouping": st.tab_grouping.name(),
-            "sharedSidePanel": st.shared_side_panel,
-            "sidebarOrganize": st.sidebar_organize.name(),
-            "mobileDiffWrap": st.mobile_diff_wrap,
-            "mobileTitlebarPosition": st.mobile_titlebar.name(),
-            "tabGroups": st.tab_groups(),
-            "sidebarSections": st.sidebar_sections(),
-            "snoozeTabs": st.snooze_tabs(),
-            "newNavigation": {
-                "enabled": st.new_navigation.enabled,
-                "mode": st.new_navigation.mode.name(),
-                "tabPosition": st.new_navigation.tab_position.name(),
-                "groupBy": st.new_navigation.group_by.name(),
-                "rowDetails": st.new_navigation.row_details.name(),
-                "show": st.new_navigation.show.name(),
-                "showDays": st.new_navigation.show_days,
-                "subagents": st.new_navigation.subagents,
-                "archived": st.new_navigation.archived,
-                "runningAtBottom": st.new_navigation.running_at_bottom,
-                "autoArchive": st.new_navigation.auto_archive.name(),
-            },
-            "showAgentPicker": st.show_agent,
-            "foldUserMessages": st.fold_user,
-            "followUpBehavior": st.follow_up.name(),
-            "questionSubmitKey": st.question_submit.name(),
-            "questionComposer": st.question_composer(),
-            "newCodeModeTimeline": st.new_code_mode_timeline(),
-            "transcriptMedia": st.transcript_media(),
-            "modelPresets": st.model_presets(),
-            "modelPresetsList": st.model_presets_list(),
-            "modelRoles": st.model_roles(),
-            "timelineDetail": st.timeline_detail.to_json(),
-            "timelineWidth": st.timeline_width.name(),
-            "backgroundActivity": st.background_activity.name(),
-            "showTurnDiffs": st.turn_diffs,
-            "wrapCodeBlocks": st.wrap_code_blocks,
-            "scrollToBottomOnSubmit": st.scroll_to_bottom_on_submit,
-            "fileLinks": st.file_links.name(),
-            "spellcheck": st.spellcheck,
-            "spellcheckLanguageCount": st.spellcheck_languages.len(),
-            "language": language,
-            "terminal": {
-                "placement": st.terminal_placement.name(),
-                "optionAsMeta": st.terminal_option_meta,
-                "marksCount": st.terminal_marks.len(),
-                "leaderKeySet": st.terminal_leader_key().is_some(),
-            },
-            "workspaces": {
-                "startIn": st.start_in.name(),
-                "worktree": st.worktree.name(),
-                "lastUsedCount": st.last_used.len(),
-            },
-            "developer": {
-                "rewind": st.record_glitches,
-            },
-            "keepServiceRunning": st.keep_service_running,
-            "disableLocalServer": st.disable_local_server,
-            "keepScreenActive": st.keep_screen_active,
-            "notifications": st.notify.to_json(),
-            "soundsInterfaceEnabled": st.sounds.interface,
-            "permissions": {
-                "autoApprove": st.auto_accept,
-                "projectOverridesCount": st.project_auto_accept.len(),
-            },
-            "customKeybindsCount": st.keybinds.len(),
-        },
-    })
+    let mut s = Map::with_capacity(56);
+    s.insert("appearance".into(), st.scheme.name().into());
+    s.insert("theme".into(), theme.into());
+    s.insert("reduceMotion".into(), st.reduce_motion.name().into());
+    s.insert("textRenderer".into(), st.text_renderer.name().into());
+    s.insert("uiFont".into(), ui_font.into());
+    s.insert("codeFont".into(), code_font.into());
+    s.insert("terminalFont".into(), terminal_font.into());
+    s.insert("terminalFontCustom".into(), terminal_font_custom.into());
+    s.insert("pinchZoom".into(), st.pinch_zoom.into());
+    s.insert("readability".into(), st.readability().into());
+    s.insert("smoothTimelineV2".into(), st.smooth_timeline().into());
+    s.insert("styledMenus".into(), st.styled_menus().into());
+    s.insert("timelineTiles".into(), st.timeline_tiles().into());
+    s.insert("tabLayout".into(), st.tab_layout.name().into());
+    s.insert("effectiveTabLayout".into(), st.effective_tab_layout().name().into());
+    s.insert("navigation".into(), st.navigation.name().into());
+    s.insert("tabGrouping".into(), st.tab_grouping.name().into());
+    s.insert("sharedSidePanel".into(), st.shared_side_panel.into());
+    s.insert("sidebarOrganize".into(), st.sidebar_organize.name().into());
+    s.insert("mobileDiffWrap".into(), st.mobile_diff_wrap.into());
+    s.insert("mobileTitlebarPosition".into(), st.mobile_titlebar.name().into());
+    s.insert("tabGroups".into(), st.tab_groups().into());
+    s.insert("sidebarSections".into(), st.sidebar_sections().into());
+    s.insert("snoozeTabs".into(), st.snooze_tabs().into());
+    s.insert(
+        "newNavigation".into(),
+        json!({
+            "enabled": st.new_navigation.enabled,
+            "mode": st.new_navigation.mode.name(),
+            "tabPosition": st.new_navigation.tab_position.name(),
+            "groupBy": st.new_navigation.group_by.name(),
+            "rowDetails": st.new_navigation.row_details.name(),
+            "show": st.new_navigation.show.name(),
+            "showDays": st.new_navigation.show_days,
+            "subagents": st.new_navigation.subagents,
+            "archived": st.new_navigation.archived,
+            "runningAtBottom": st.new_navigation.running_at_bottom,
+            "autoArchive": st.new_navigation.auto_archive.name(),
+        }),
+    );
+    s.insert("showAgentPicker".into(), st.show_agent.into());
+    s.insert("foldUserMessages".into(), st.fold_user.into());
+    s.insert("followUpBehavior".into(), st.follow_up.name().into());
+    s.insert("questionSubmitKey".into(), st.question_submit.name().into());
+    s.insert("questionComposer".into(), st.question_composer().into());
+    s.insert("newCodeModeTimeline".into(), st.new_code_mode_timeline().into());
+    s.insert("transcriptMedia".into(), st.transcript_media().into());
+    s.insert("modelPresets".into(), st.model_presets().into());
+    s.insert("modelPresetsList".into(), st.model_presets_list().into());
+    s.insert("modelRoles".into(), st.model_roles().into());
+    s.insert("timelineDetail".into(), st.timeline_detail.to_json());
+    s.insert("timelineWidth".into(), st.timeline_width.name().into());
+    s.insert("backgroundActivity".into(), st.background_activity.name().into());
+    s.insert("showTurnDiffs".into(), st.turn_diffs.into());
+    s.insert("wrapCodeBlocks".into(), st.wrap_code_blocks.into());
+    s.insert("scrollToBottomOnSubmit".into(), st.scroll_to_bottom_on_submit.into());
+    s.insert("fileLinks".into(), st.file_links.name().into());
+    s.insert("spellcheck".into(), st.spellcheck.into());
+    s.insert("spellcheckLanguageCount".into(), st.spellcheck_languages.len().into());
+    s.insert("language".into(), language.map_or(Value::Null, Value::from));
+    s.insert(
+        "terminal".into(),
+        json!({
+            "placement": st.terminal_placement.name(),
+            "optionAsMeta": st.terminal_option_meta,
+            "marksCount": st.terminal_marks.len(),
+            "leaderKeySet": st.terminal_leader_key().is_some(),
+        }),
+    );
+    s.insert(
+        "workspaces".into(),
+        json!({
+            "startIn": st.start_in.name(),
+            "worktree": st.worktree.name(),
+            "lastUsedCount": st.last_used.len(),
+        }),
+    );
+    s.insert("developer".into(), json!({ "rewind": st.record_glitches }));
+    s.insert("keepServiceRunning".into(), st.keep_service_running.into());
+    s.insert("disableLocalServer".into(), st.disable_local_server.into());
+    s.insert("keepScreenActive".into(), st.keep_screen_active.into());
+    s.insert("notifications".into(), st.notify.to_json());
+    s.insert("soundsInterfaceEnabled".into(), st.sounds.interface.into());
+    s.insert(
+        "permissions".into(),
+        json!({
+            "autoApprove": st.auto_accept,
+            "projectOverridesCount": st.project_auto_accept.len(),
+        }),
+    );
+    s.insert("customKeybindsCount".into(), st.keybinds.len().into());
+    json!({ "schema": "opencode.export.settings.v1", "settings": Value::Object(s) })
 }
 
 fn build_plugins_json(app: &App, iso: &str) -> Value {

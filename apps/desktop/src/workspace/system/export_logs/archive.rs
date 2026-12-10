@@ -28,7 +28,6 @@ pub(super) struct ExportInputs {
     pub(super) downloads: PathBuf,
     pub(super) data_dir: Option<PathBuf>,
     pub(super) logs_dir: Option<PathBuf>,
-    pub(super) engine_profile: Option<PathBuf>,
     pub(super) home: String,
     pub(super) bundle: DiagnosticBundle,
 }
@@ -105,7 +104,6 @@ fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
         downloads,
         data_dir,
         logs_dir,
-        engine_profile,
         home,
         bundle,
     } = inputs;
@@ -129,16 +127,9 @@ fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
     for (i, dir) in server_logs.iter().enumerate() {
         collect(dir, &format!("server-{}", i + 1), &[], cutoff, &mut files);
     }
-    // Host-side browser engine lifecycle logs only (never Chromium debug.log / engine-stderr.log).
-    if let Some(profile) = engine_profile.as_deref() {
-        collect_named(
-            profile,
-            "browser-engine",
-            &["engine-host.log", "engine-host.prev.log"],
-            cutoff,
-            &mut files,
-        );
-    }
+    // Raw browser engine logs (`engine-host.log`, `engine-stderr.log`, Chromium `debug.log`) are
+    // omitted so browser stderr tails cannot leak page/user content; structured engine status and
+    // faults are already captured in `browser.json`.
     // Newest logs first so the 50 MiB total archive cap always preserves the freshest diagnostics.
     files.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.rel.cmp(&b.rel)));
 
@@ -464,32 +455,6 @@ fn collect_perf_traces(downloads: &Path, cutoff: i64, out: &mut Vec<PerfTraceEnt
     out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.file_name.cmp(&b.file_name)));
 }
 
-fn collect_named(dir: &Path, prefix: &str, names: &[&str], cutoff: i64, out: &mut Vec<Entry>) {
-    if is_reparse_or_symlink(dir) {
-        return;
-    }
-    for &file_name in names {
-        let path = dir.join(file_name);
-        if is_reparse_or_symlink(&path) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let modified_ms = modified_millis(&meta);
-        if modified_ms < cutoff {
-            continue;
-        }
-        out.push(Entry {
-            prefix: prefix.to_owned(),
-            rel: vec![file_name.to_owned()],
-            path,
-            modified_ms,
-        });
-    }
-}
-
 /// Sanitizes a log ZIP entry path into strict safe ASCII (`[A-Za-z0-9._-/]`), scrubbing any
 /// embedded hostnames/usernames/IPs/emails and guaranteeing uniqueness.
 fn sanitize_zip_entry(
@@ -598,6 +563,8 @@ fn should_skip(file_name: &str) -> bool {
         || lower.ends_with(".sqlite-journal")
         || lower == "service.json"
         || lower == "debug.log"
+        || lower == "engine-host.log"
+        || lower == "engine-host.prev.log"
         || lower == "engine-stderr.log"
         || lower == "engine-stderr.prev.log"
 }

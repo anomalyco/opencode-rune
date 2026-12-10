@@ -115,23 +115,27 @@ impl Redactor {
         }
         let text = String::from_utf8_lossy(slice);
         let cleaned = if is_browser_page_log(zip_name) {
-            self.redact_browser_jsonl(&text, true)
+            self.redact_jsonl_lines(&text, Some(true))
         } else if is_browser_tunnel_log(zip_name) {
-            self.redact_browser_jsonl(&text, false)
+            self.redact_jsonl_lines(&text, Some(false))
+        } else if is_jsonl_log(zip_name) {
+            self.redact_jsonl_lines(&text, None)
         } else {
             self.redact_str(&text)
         };
         Some(cleaned.into_bytes())
     }
 
-    fn redact_browser_jsonl(&self, text: &str, page_log: bool) -> String {
+    fn redact_jsonl_lines(&self, text: &str, browser_page_log: Option<bool>) -> String {
         let mut out = String::with_capacity(text.len());
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
             }
             if let Ok(mut val) = serde_json::from_str::<Value>(line) {
-                scrub_browser_value(&mut val, page_log);
+                if let Some(page_log) = browser_page_log {
+                    scrub_browser_value(&mut val, page_log);
+                }
                 self.redact_json(&mut val);
                 if let Ok(serialized) = serde_json::to_string(&val) {
                     out.push_str(&serialized);
@@ -211,6 +215,11 @@ fn is_browser_page_log(zip_name: &str) -> bool {
 
 fn is_browser_tunnel_log(zip_name: &str) -> bool {
     zip_name == "desktop/browser-tunnel.log" || zip_name == "desktop/browser-tunnel.prev.log"
+}
+
+fn is_jsonl_log(zip_name: &str) -> bool {
+    let bytes = zip_name.as_bytes();
+    bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".jsonl")
 }
 
 /// Recursively scrubs browser JSONL records (including nested `data` objects and arrays).
@@ -362,7 +371,7 @@ fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
     match compact.as_str() {
         "headers" | "header" | "requestheaders" | "responseheaders" | "env" | "environ"
         | "environment" | "envvars" | "prompt" | "prompts" | "content" | "contents" | "body"
-        | "title" => return Some("<REDACTED>"),
+        | "title" | "pid" | "mainpid" => return Some("<REDACTED>"),
         "url" | "href" => return Some("<redacted-url>"),
         "origin" => return Some("<origin>"),
         "host" | "hostname" => return Some("<redacted-host>"),
@@ -373,7 +382,7 @@ fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
 
     match last {
         "headers" | "header" | "env" | "environ" | "environment" | "prompt" | "prompts"
-        | "content" | "contents" | "body" | "title" => Some("<REDACTED>"),
+        | "content" | "contents" | "body" | "title" | "pid" => Some("<REDACTED>"),
         "url" | "href" => Some("<redacted-url>"),
         "origin" => Some("<origin>"),
         "host" | "hostname" => Some("<redacted-host>"),
