@@ -168,6 +168,7 @@ impl crate::FilesPane {
         init(&mut doc);
         let ws = self.sessions.entry(sid.to_owned()).or_default();
         ws.docs.insert(path.to_owned(), doc);
+        ws.docs_rev = ws.docs_rev.wrapping_add(1);
         after(ws, waker);
     }
 }
@@ -187,6 +188,7 @@ pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
         let ws = pane.sessions.entry(session_id.to_owned()).or_default();
         ws.expanded_dirs.insert("src".into());
         ws.expanded_dirs.insert("src/net".into());
+        let mut loaded_any = false;
         for (path, text) in contents {
             if let std::collections::hash_map::Entry::Vacant(v) = ws.docs.entry(path) {
                 let path = v.key();
@@ -198,7 +200,11 @@ pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
                 }
                 let doc = wrap.doc(path, &text);
                 v.insert(doc);
+                loaded_any = true;
             }
+        }
+        if loaded_any {
+            ws.docs_rev = ws.docs_rev.wrapping_add(1);
         }
         ws.tree_load.step(TreeLoadEvent::Loaded);
         ws.rebuild_tree();
@@ -392,6 +398,20 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
     read_file(host, session_id, path, false);
 }
 
+/// Reads `path` for an expanded patchless script file row and records it in `script_loaded` so
+/// hidden-tab cache budgets and idle sweeps can evict it once unpinned.
+pub fn read_script_file(host: &mut dyn FilesHost, sid: &str, path: &str, force: bool) {
+    if !host.is_live() {
+        return;
+    }
+    {
+        let pane = host.files_mut();
+        pane.pin_script_doc(sid, path);
+        pane.sessions.entry(sid.to_owned()).or_default().script_loaded.insert(path.to_owned());
+    }
+    read_file(host, sid, path, force);
+}
+
 /// Reads `path` for `sid` unless a read runs already (`content`); `force` reads even when it
 /// has loaded (it changed on disk, or while the server was away). Live servers only.
 pub fn read_file(host: &mut dyn FilesHost, sid: &str, path: &str, force: bool) {
@@ -407,7 +427,10 @@ pub fn read_file(host: &mut dyn FilesHost, sid: &str, path: &str, force: bool) {
 pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64) {
     let Some(server) = host.live_server().cloned() else { return };
     let Some(directory) = crate::data::read_directory(host, sid, path) else {
-        host.files_mut().reads.abandon(sid, path);
+        let pane = host.files_mut();
+        pane.reads.abandon(sid, path);
+        let ws = pane.sessions.entry(sid.to_owned()).or_default();
+        ws.docs_rev = ws.docs_rev.wrapping_add(1);
         return;
     };
     let (find, prior, need_image_cache) = {
@@ -617,6 +640,7 @@ pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: 
             pane.reads.clear(sid, path);
             pane.forget_video_auth(sid, path);
             pane.mounted_image_pins.retain(|(s, p)| !(s == sid && p == path));
+            pane.mounted_script_pins.borrow_mut().retain(|(s, p)| !(s == sid && p == path));
         }
         if let Some(ws) = pane.sessions.get_mut(sid) {
             for path in &stale {

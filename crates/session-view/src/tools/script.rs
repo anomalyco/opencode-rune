@@ -33,21 +33,72 @@ pub(crate) fn estimate_flat_output_row<S: TimelineHost>(
     20.0 + (lines as f32 * 20.0).min(220.0)
 }
 
+struct EstEntry<'a> {
+    disc_id: &'a str,
+    path: &'a str,
+    add: u64,
+    del: u64,
+    chain: bool,
+    lazy_msg: Option<&'a str>,
+}
+
+struct EstItem<'a> {
+    disc_id: &'a str,
+    path: &'a str,
+    patch_add: u64,
+    patch_del: u64,
+    patch_count: usize,
+    all_chain: bool,
+    lazy_add: u64,
+    lazy_del: u64,
+    lazy_msg: Option<&'a str>,
+}
+
 fn estimate_entries_height<'a, S: TimelineHost>(
     s: &S,
     session: &str,
-    entries: impl Iterator<Item = (&'a str, &'a str, u64, u64, bool)>,
+    entries: impl Iterator<Item = EstEntry<'a>>,
 ) -> Option<f32> {
-    let mut items: Vec<(&str, &str, u64, u64, usize, bool)> = Vec::new();
-    for (disc_id, path, add, del, chain) in entries {
-        match items.iter_mut().find(|i| i.1 == path) {
+    let mut items: Vec<EstItem<'a>> = Vec::new();
+    for e in entries {
+        match items.iter_mut().find(|i| i.path == e.path) {
             Some(i) => {
-                i.2 = i.2.saturating_add(add);
-                i.3 = i.3.saturating_add(del);
-                i.4 += 1;
-                i.5 &= chain;
+                if let Some(msg) = e.lazy_msg {
+                    i.lazy_add = i.lazy_add.saturating_add(e.add);
+                    i.lazy_del = i.lazy_del.saturating_add(e.del);
+                    i.lazy_msg = Some(msg);
+                } else {
+                    i.patch_add = i.patch_add.saturating_add(e.add);
+                    i.patch_del = i.patch_del.saturating_add(e.del);
+                    i.patch_count += 1;
+                    i.all_chain &= e.chain;
+                }
             }
-            None => items.push((disc_id, path, add, del, 1, chain)),
+            None => items.push(if let Some(msg) = e.lazy_msg {
+                EstItem {
+                    disc_id: e.disc_id,
+                    path: e.path,
+                    patch_add: 0,
+                    patch_del: 0,
+                    patch_count: 0,
+                    all_chain: true,
+                    lazy_add: e.add,
+                    lazy_del: e.del,
+                    lazy_msg: Some(msg),
+                }
+            } else {
+                EstItem {
+                    disc_id: e.disc_id,
+                    path: e.path,
+                    patch_add: e.add,
+                    patch_del: e.del,
+                    patch_count: 1,
+                    all_chain: e.chain,
+                    lazy_add: 0,
+                    lazy_del: 0,
+                    lazy_msg: None,
+                }
+            }),
         }
     }
     if items.is_empty() {
@@ -55,12 +106,33 @@ fn estimate_entries_height<'a, S: TimelineHost>(
     }
     let default_open = s.timeline_detail().expanded(crate::detail::Category::Edit);
     let mut h = 0.0f32;
-    for (idx, (disc_id, path, add, del, count, all_chain)) in items.into_iter().enumerate() {
+    for (idx, item) in items.into_iter().enumerate() {
         h += if idx == 0 { 32.0 } else { 31.0 };
-        let shown = super::session_relative(s, session, path);
-        if crate::disclosure::is_open(s, &sub_key(disc_id, format!("file:{shown}")), default_open) {
-            let min_lines = if count > 1 && all_chain { add.abs_diff(del) } else { add.saturating_add(del) };
-            h += if min_lines == 0 { 31.0 } else { (min_lines.min(6) as f32 * 24.0 - 1.0).max(0.0) };
+        let shown = super::session_relative(s, session, item.path);
+        if crate::disclosure::is_open(s, &sub_key(item.disc_id, format!("file:{shown}")), default_open) {
+            if item.patch_count > 0 {
+                let min_lines = if item.patch_count > 1 && item.all_chain {
+                    item.patch_add.abs_diff(item.patch_del)
+                } else {
+                    item.patch_add.saturating_add(item.patch_del)
+                };
+                h += if min_lines == 0 { 31.0 } else { (min_lines.min(6) as f32 * 24.0 - 1.0).max(0.0) };
+            }
+            if let Some(msg) = item.lazy_msg {
+                h += match s.script_file_fallback(session, msg, item.path, false) {
+                    crate::ScriptFileFallback::Text(content) if !content.is_empty() => {
+                        let lines = content.lines().take(6).count().max(1);
+                        (lines as f32 * 24.0 - 1.0).max(0.0)
+                    }
+                    crate::ScriptFileFallback::Diff(_) => {
+                        let min_lines = item.lazy_add.saturating_add(item.lazy_del);
+                        if min_lines == 0 { 31.0 } else { (min_lines.min(6) as f32 * 24.0 - 1.0).max(0.0) }
+                    }
+                    // `Loading`, `Unloaded`, empty `Text`, and binary/media/error fallbacks
+                    // render a 32 pt `status_strip`; keep the lower-bound estimate conservative.
+                    _ => 32.0,
+                };
+            }
         }
     }
     Some(h)
@@ -76,7 +148,7 @@ pub(crate) fn estimate_file_calls_height<S: TimelineHost>(s: &S, session: &str, 
         calls
             .iter()
             .flat_map(super::files::raw_entries)
-            .map(|(path, a, d, ch)| (first.id, path, a, d, ch)),
+            .map(|(path, add, del, chain)| EstEntry { disc_id: first.id, path, add, del, chain, lazy_msg: None }),
     )
     .unwrap_or(28.0)
 }
@@ -97,13 +169,14 @@ pub(crate) fn estimate_changes_height<S: TimelineHost>(
         }
         let last = list[block.end - 1];
         let mut diff_ids: Vec<String> = Vec::new();
-        let mut diff_meta: Vec<(&str, u64, u64, bool)> = Vec::new();
+        let mut diff_meta: Vec<(&str, u64, u64, bool, Option<&str>)> = Vec::new();
         let mut count_rows = 0usize;
         for i in block {
             let (m, sc, idx, file, _) = list[i];
             if is_expandable(s, session, m, file) {
                 diff_ids.push(change_id(m, sc, idx));
-                diff_meta.push((&file.file, file.additions, file.deletions, file.is_card() && file.chainable_patch));
+                let lazy_msg = (!file.is_card()).then_some(m);
+                diff_meta.push((&file.file, file.additions, file.deletions, file.is_card() && file.chainable_patch, lazy_msg));
             } else {
                 count_rows += 1;
             }
@@ -111,7 +184,14 @@ pub(crate) fn estimate_changes_height<S: TimelineHost>(
         let diff_h = estimate_entries_height(
             s,
             session,
-            diff_ids.iter().zip(diff_meta).map(|(id, (path, a, d, ch))| (id.as_str(), path, a, d, ch)),
+            diff_ids.iter().zip(diff_meta).map(|(id, (path, add, del, chain, lazy_msg))| EstEntry {
+                disc_id: id.as_str(),
+                path,
+                add,
+                del,
+                chain,
+                lazy_msg,
+            }),
         );
         let mut card_h = diff_h.unwrap_or(0.0);
         if count_rows > 0 {
@@ -180,7 +260,7 @@ pub(crate) fn has_open_fallback<S: TimelineHost>(
         return false;
     }
     let default_open = s.timeline_detail().expanded(crate::detail::Category::Edit);
-    if !default_open && s.expanded().none_touched() {
+    if !default_open && !s.expanded().any_script_file_active() {
         return false;
     }
     for st in steps {
@@ -207,7 +287,7 @@ fn block_has_open_fallback<S: TimelineHost>(
         return false;
     }
     let default_open = s.timeline_detail().expanded(crate::detail::Category::Edit);
-    if !default_open && s.expanded().none_touched() {
+    if !default_open && !s.expanded().any_script_file_active() {
         return false;
     }
     let mut first_by_path: Vec<(&str, usize, bool)> = Vec::new();

@@ -48,10 +48,18 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     if !host.files().pending_script_reads.borrow().is_empty() {
         let reqs: Vec<(String, String)> = host.files().pending_script_reads.borrow_mut().drain(..).collect();
         for (sid, path) in reqs {
+            let prev_rev = host.files().docs_version(&sid);
             if host.is_live() {
-                ops::read_file(host, &sid, &path, false);
+                ops::read_script_file(host, &sid, &path, false);
             } else if host.fixture_root().is_some_and(|v| !v.is_null()) {
+                {
+                    let pane = host.files_mut();
+                    pane.pin_script_doc(&sid, &path);
+                    pane.sessions.entry(sid.clone()).or_default().script_loaded.insert(path.clone());
+                }
                 ops::ensure_file_loaded(host, &sid, &path);
+            }
+            if host.files().docs_version(&sid) != prev_rev {
                 changed = true;
             }
         }
@@ -89,6 +97,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             let pane = host.files_mut();
             pane.shown_session.clone_from(&session);
             pane.mounted_image_pins.clear();
+            pane.mounted_script_pins.borrow_mut().clear();
             for (sid, ws) in pane.sessions.iter_mut() {
                 if session.as_deref() != Some(sid.as_str()) && ws.diagram.has_any() {
                     ws.diagram.clear_all();

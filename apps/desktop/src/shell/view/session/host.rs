@@ -132,12 +132,20 @@ impl session_view::TimelineHost for App {
             && let Some(doc) = ws.docs.get(&key)
         {
             return match doc.content() {
-                Content::Text { .. } => ScriptFileFallback::Text(doc.text()),
+                Content::Text { .. } => {
+                    if request_load {
+                        pane.pin_script_doc(session, &key);
+                    }
+                    ScriptFileFallback::Text(doc.text())
+                }
                 Content::Binary { size } => {
+                    if request_load {
+                        pane.pin_script_doc(session, &key);
+                    }
                     if ws.pdfs.contains_key(&key) {
                         ScriptFileFallback::Pdf
                     } else if ws.images.contains_key(&key)
-                        || ws.evicted_images.contains_key(&key)
+                        || ws.has_evicted_image(&key)
                         || crate::files::image::is_image(&key)
                     {
                         ScriptFileFallback::Image
@@ -148,10 +156,7 @@ impl session_view::TimelineHost for App {
                 Content::Missing => ScriptFileFallback::Missing,
                 Content::Failed { .. } => ScriptFileFallback::Failed,
                 Content::Loading => {
-                    if request_load
-                        && !pane.reads.stale(session, &key)
-                        && can_auto_read_script_file(self, dir, &key)
-                    {
+                    if request_load && can_auto_read_script_file(self, dir, &key) {
                         pane.queue_script_read(session, key);
                         ScriptFileFallback::Loading
                     } else {
@@ -160,18 +165,23 @@ impl session_view::TimelineHost for App {
                 }
             };
         }
-        if request_load
-            && !pane.reads.stale(session, &key)
-            && can_auto_read_script_file(self, dir, &key)
-        {
+        if request_load && can_auto_read_script_file(self, dir, &key) {
             pane.queue_script_read(session, key);
             return ScriptFileFallback::Loading;
         }
         ScriptFileFallback::Unloaded
     }
     fn script_file_version(&self, session: &str) -> u64 {
-        let docs = self.kernel.slots.untracked(&crate::files::FILES).docs_version(session);
-        let diffs = rune::Tracked::version(&self.turn_diffs);
+        let need_docs = rune::Tracked::untracked(&self.settings)
+            .timeline_detail
+            .expanded(session_view::detail::Category::Edit)
+            || rune::Tracked::untracked(&self.timeline_fx.expanded).any_script_file_active();
+        let docs = if need_docs {
+            self.kernel.slots.untracked(&crate::files::FILES).docs_version(session)
+        } else {
+            0
+        };
+        let diffs = rune::Tracked::untracked(&self.turn_diffs).ready_stamp(session);
         docs.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ diffs
     }
     fn load_script_file(&mut self, session: &str, path: &str) {
@@ -186,8 +196,8 @@ impl session_view::TimelineHost for App {
                 .get(session)
                 .and_then(|w| w.docs.get(&key))
                 .is_some_and(|d| d.content().is_missing() || d.content().is_failed());
-            crate::files::read_file(self, session, &key, force);
-        } else if matches!(*rune::Tracked::untracked(&self.source), Source::Fixture) {
+            crate::files::read_script_file(self, session, &key, force);
+        } else {
             self.ensure_file_loaded(session, &key);
         }
     }
@@ -621,9 +631,21 @@ impl session_view::TimelineHost for App {
     }
 }
 
+/// Returns the first user prompt of the run containing `msg` (matching `TurnDiffs`'s storage key
+/// so mid-run steers still resolve the run's ready diff).
 fn turn_prompt_for_msg<'a>(t: &'a Transcript, msg: &str) -> Option<&'a str> {
     let pos = t.messages.iter().position(|m| m.id() == msg)?;
-    t.messages[..pos].iter().rev().find_map(|m| match m {
+    let run_begin = t.messages[..pos]
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m,
+                opencode_kit::model::Message::Notice(n)
+                    if n.kind == opencode_kit::model::NoticeKind::Idle
+            )
+        })
+        .map_or(0, |i| i + 1);
+    t.messages[run_begin..pos].iter().find_map(|m| match m {
         opencode_kit::model::Message::User { id, .. } => Some(id.as_str()),
         _ => None,
     })
@@ -660,6 +682,5 @@ fn can_auto_read_script_file(app: &App, dir: Option<&str>, key: &str) -> bool {
             !d.is_empty() || (!crate::files::data::is_virtual(key) && opencode_kit::path::is_absolute(key))
         }),
         Source::Fixture => !rune::Tracked::untracked(&app.fixture_run.fixture).is_null(),
-        _ => false,
     }
 }
