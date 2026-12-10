@@ -82,7 +82,11 @@ if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
         line = strip_comment($0)
         if (line == "") next
         if (line ~ /^\[[^\[\]]+\]$/) {
-          sec = unquote_key(substr(line, 2, length(line) - 2))
+          hdr = substr(line, 2, length(line) - 2)
+          if (hdr ~ /(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|rustflags)/) {
+            print "UNPARSEABLE\t1"
+          }
+          sec = unquote_key(hdr)
           next
         }
         eq = index(line, "=")

@@ -73,6 +73,9 @@ function Read-CargoUserConfig {
     if (-not $line) { continue }
     if ($line -match '^\[([^\[\]]+)\]$') {
       $hdr = $Matches[1].Trim()
+      if ($hdr -match '(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|rustflags)') {
+        $res.Unparseable = $true
+      }
       if ($hdr -match '^["'']?([^"''\.]+)["'']?$') { $section = $Matches[1].Trim() } else { $section = $hdr }
       continue
     }
