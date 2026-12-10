@@ -473,6 +473,7 @@ fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut Tx) -> Pol
                 Hold::mark_seen(&mut seen, &mut seen_order, sid, &a.id, i);
                 continue;
             }
+            let text_cow = text.as_cow();
             let (d, created_behind) = if let Some(d) = drip_mut(&mut drip, sid, &a.id, i) {
                 (d, false)
             } else {
@@ -481,7 +482,6 @@ fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut Tx) -> Pol
                 let already_seen = prior_len.is_none() || a.completed.is_some() || superseded || Hold::has_seen(&seen, sid, &a.id, i);
                 let sess_map = match drip.get_mut(sid) { Some(m) => m, None => drip.entry(sid.to_owned()).or_default() };
                 let msg_map = match sess_map.get_mut(&a.id) { Some(m) => m, None => sess_map.entry(a.id.clone()).or_default() };
-                let text_cow = text.as_cow();
                 let d = msg_map.entry(i).or_insert_with(|| Drip::new(&text_cow, part_live, already_seen, instant, now));
                 let behind = d.shown < text.len();
                 (d, behind)
@@ -489,7 +489,6 @@ fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut Tx) -> Pol
             let was_draining = d.shown < d.last_len;
             d.message = mi;
             d.role = DripRole::from_flags(part_live, superseded);
-            let text_cow = text.as_cow();
             let effects = d.step(DripEvent { text: &text_cow, live: part_live, superseded, instant, now, step_dt });
             tail_stepped |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
             if let Some(w) = effects.next_wake {

@@ -15,8 +15,8 @@ use super::{ColdStr, PayloadTail, SHELL_MESSAGE, TOOL_ERROR, TOOL_OUTPUT, TOOL_R
 use crate::model::parse::lenient::{Atom, KeyStr, drain_map, drain_seq, hash64, lenient_arms, seq_visitor};
 
 /// Built-in file-mutation and script tools whose wire `metadata` may carry unread `"filediff"`,
-/// top-level `"diff"`, and `files[*].{"before", "after"}` blobs. Custom / MCP tools are excluded so
-/// their metadata remains lossless.
+/// top-level `"diff"`, and `files[*].{"before", "after"}` blobs (top-level or inside Code Mode
+/// `toolCalls[*].metadata`). Custom / MCP tools are excluded so their metadata remains lossless.
 pub(super) fn splices_file_diff_meta(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -549,11 +549,12 @@ pub(crate) fn scan_metadata_with_input(
 }
 
 /// Scans an inner built-in file-mutation/script `toolCalls[*].metadata` JSON object and splices
-/// unread `"filediff"`, `"diff"`, `"output"`, `"opencode-kit.output"`, and
-/// `files[*].{"before","after"}` blobs without building a `Value` tree. Returns both the cleaned
-/// JSON slice and the byte ranges relative to `raw_meta` so the parent `execute` metadata buffer
-/// can splice the exact same inner ranges in its single O(N) pass.
-pub(super) fn splice_inner_file_diff_meta(raw_meta: &str) -> (Cow<'_, str>, Vec<(usize, usize)>) {
+/// unread `"filediff"`, `"diff"`, and `files[*].{"before","after"}` blobs (plus `"output"` and
+/// `"opencode-kit.output"` when `splice_output` is true — strictly for file-mutation tools, never
+/// nested `"execute"` calls whose runtime errors read `output`) without building a `Value` tree.
+/// Returns both the cleaned JSON slice and the byte ranges relative to `raw_meta` so the parent
+/// `execute` metadata buffer can splice the exact same inner ranges in its single O(N) pass.
+pub(super) fn splice_inner_file_diff_meta(raw_meta: &str, splice_output: bool) -> (Cow<'_, str>, Vec<(usize, usize)>) {
     struct InnerFileSeed<'a> {
         raw_src: &'a str,
         members: &'a mut Vec<(usize, usize)>,
@@ -602,14 +603,20 @@ pub(super) fn splice_inner_file_diff_meta(raw_meta: &str) -> (Cow<'_, str>, Vec<
             d.deserialize_any(V { raw_src: self.raw_src, members: self.members })
         }
     }
-    struct V<'a> { raw_src: &'a str, members: &'a mut Vec<(usize, usize)> }
+    struct V<'a> { raw_src: &'a str, splice_output: bool, members: &'a mut Vec<(usize, usize)> }
     impl<'de> Visitor<'de> for V<'_> {
         lenient_arms!((), ());
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> { drain_seq(seq) }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(k) = map.next_key::<KeyStr<'de>>()? {
                 match &*k {
-                    "filediff" | "diff" | "output" | TOOL_OUTPUT => {
+                    "filediff" | "diff" => {
+                        let rv = map.next_value::<&'de RawValue>()?;
+                        if let Some(m) = find_member_range(self.raw_src, rv.get()) {
+                            self.members.push(m);
+                        }
+                    }
+                    "output" | TOOL_OUTPUT if self.splice_output => {
                         let rv = map.next_value::<&'de RawValue>()?;
                         if let Some(m) = find_member_range(self.raw_src, rv.get()) {
                             self.members.push(m);
@@ -626,7 +633,7 @@ pub(super) fn splice_inner_file_diff_meta(raw_meta: &str) -> (Cow<'_, str>, Vec<
     }
     let mut members = Vec::new();
     let mut de = serde_json::Deserializer::from_str(raw_meta);
-    if de.deserialize_any(V { raw_src: raw_meta, members: &mut members }).and_then(|()| de.end()).is_err()
+    if de.deserialize_any(V { raw_src: raw_meta, splice_output, members: &mut members }).and_then(|()| de.end()).is_err()
         || members.is_empty()
     {
         return (Cow::Borrowed(raw_meta), Vec::new());

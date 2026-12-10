@@ -250,8 +250,9 @@ impl<'a> IntoIterator for &'a ModelVariants {
 
 /// One selectable model from `/api/provider` (`64 B` on 64-bit targets).
 ///
-/// Stores `"{provider}:{id}"` once in `key` alongside its `colon` split offset (`u16::MAX` falls
-/// back safely to `split_once(':')`), shares `group` per provider via thin [`ModelGroupName`],
+/// Stores `"{provider}:{id}"` once in `key` alongside its `colon` split offset (`< u16::MAX` is
+/// exact even if `provider` or `id` contains `:`; providers `>= 65_535 B` use `u16::MAX` and
+/// fall back safely to `split_once(':')`), shares `group` per provider via thin [`ModelGroupName`],
 /// and packs all six boolean flags into a single `u8`.
 #[derive(Clone, Debug, Default)]
 pub struct Model {

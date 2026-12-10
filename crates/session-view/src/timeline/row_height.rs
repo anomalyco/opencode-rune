@@ -217,20 +217,26 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
         }
         let open = prompt_state == Some(crate::disclosure::Disclosure::Open);
         let fold_user = s.fold_user_messages();
-        let text_cow = text.as_cow();
+        let user_md = crate::user_markdown::enabled();
+        let quotes = quote_open_stamp(expanded, id)?;
         // `fold::is_past` only selects the click-to-collapse scroll anchor (`fold::toggle`),
         // never rendered height; `row_build` still keys its row memo on it.
-        let viewport = if fold_user && crate::fold::needs_viewport(&text_cow) {
-            crate::fold::viewport_for(s, &t.session, &text_cow)
+        let (viewport, md_shape) = if fold_user || user_md {
+            let text_cow = text.as_cow();
+            let viewport = if fold_user && crate::fold::needs_viewport(&text_cow) {
+                crate::fold::viewport_for(s, &t.session, &text_cow)
+            } else {
+                crate::fold::default_viewport()
+            };
+            let md_shape = (user_md && crate::user_markdown::has_markdown(&text_cow)).then(|| {
+                let math_v = if text.may_have_math() { record_math_read(); rune_kit::math::version(&r.key) } else { 0 };
+                (super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key), s.diagrams().hidden_in(&text_cow), s.media_store().markdown.version(), math_v)
+            });
+            (viewport, md_shape)
         } else {
-            crate::fold::default_viewport()
+            (crate::fold::default_viewport(), None)
         };
-        let quotes = quote_open_stamp(expanded, id)?;
         let mut h = DefaultHasher::new();
-        let md_shape = crate::user_markdown::active_on(&text_cow).then(|| {
-            let math_v = if text.may_have_math() { record_math_read(); rune_kit::math::version(&r.key) } else { 0 };
-            (super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key), s.diagrams().hidden_in(&text_cow), s.media_store().markdown.version(), math_v)
-        });
         (
             layout, &t.session, &r.key, id.as_str(), text,
             [*above, *below, fold_user, open, s.assistive()],

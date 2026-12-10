@@ -118,13 +118,15 @@ impl RowSpec {
         let Message::User { id, text, .. } = &t.messages[message] else {
             return None;
         };
-        if s.user_glow_at(id).is_some() || text.may_have_session_id() {
+        if s.user_glow_at(id).is_some()
+            || s.user_menu_open_on(id)
+            || !model::user_comments(id).is_empty()
+            || !opencode_kit::mention::user_mentions(id).is_empty()
+            || text.may_have_session_id()
+        {
             return None;
         }
         let text_cow = text.as_cow();
-        if !can_memo_prompt(s, id, &text_cow) {
-            return None;
-        }
         let (pf, needs_vp) = memo_prompt_fold(s, ctx, &t.session, id, &text_cow);
         let (md_aux, has_math) = prompt_md_aux(s, &t.session, &self.key, &text_cow);
         let (turn, more) = if ctx.assistive {

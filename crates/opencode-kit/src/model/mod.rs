@@ -57,7 +57,7 @@ pub use parse::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_jso
 pub use pending::{Field, FieldKind, FieldOption, Pending, parse_form, parse_permission};
 pub use secret::{AttachedSecret, EnvSecretScope, EnvSecretSummary, SecretRequestMeta, is_valid_secret_name, normalize_secret_name, parse_attached_secrets, parse_secret_command_name, parse_secret_summaries, parse_secret_summary, set_user_secrets, user_secrets};
 pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInfo, parse_plugin, parse_plugins, parse_skill, parse_skills, plugin_labels};
-pub use prose::ProseText;
+pub use prose::{ProseText, ProseTopKind};
 pub use reasoning::{ReasoningText, reasoning_heading};
 pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallStatus, CollapsedCallSummary, CustomInputSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary, ToolFileSummary, ToolPayload, ToolPayloadBytes, ToolSummary, current_tool_name, is_chainable_patch, normalize_codemode_tool_name, one_line_prefix, release_tls_zstd_contexts, split_tool_namespace, tool_error_metadata};
 pub use transcript::{TextAppendProof, Transcript, UNSEEN};
@@ -647,10 +647,10 @@ impl Parts {
         gens.truncate(write);
     }
 
-    /// Trims excess doubling capacity on a settled step's part vectors and streamed text buffers,
-    /// settles reasoning parts into precomputed/compressed `ColdStr` storage, and compresses
-    /// settled `Completed | Error` tool payloads, without bumping `part_gen` (logical contents
-    /// are unchanged).
+    /// Trims excess doubling capacity on a settled step's part vectors, settles text and reasoning
+    /// parts into precomputed/compressed `ColdStr` storage, and compresses settled
+    /// `Completed | Error` tool payloads, without bumping `part_gen` (logical contents are
+    /// unchanged).
     pub(super) fn shrink_settled(&mut self) {
         for part in &mut self.items {
             match part {

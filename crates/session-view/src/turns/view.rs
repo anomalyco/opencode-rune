@@ -381,7 +381,7 @@ fn step_head(steps: &[Step]) -> f32 {
         st if is_work(st) => TRIGGER_INSET,
         Step::Thought { .. } => TRIGGER_INSET,
         Step::Notice(_) => 0.0,
-        Step::Text { body } => body.with_str(crate::timeline::rhythm::prose_top_inset),
+        Step::Text { body } => crate::timeline::rhythm::prose_top_inset_prose(body),
         st if grouped_read(st) || named_skill(st) => TRIGGER_INSET,
         _ if file_like(first) => if file_run_head_is_card(steps) { 0.0 } else { TRIGGER_INSET },
         st if st.tool_ref().is_some() => TRIGGER_INSET,

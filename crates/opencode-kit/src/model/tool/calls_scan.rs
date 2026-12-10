@@ -433,23 +433,26 @@ impl<'de> de::DeserializeSeed<'de> for CallItemSeed<'_> {
                 }
                 let valid = raw_tool.is_some() && raw_status.as_deref().and_then(inner_status).is_some();
                 let mut cleaned_meta: Option<Cow<'_, str>> = metadata_raw.map(Cow::Borrowed);
-                let mut meta_spliced_empty = false;
                 if keep_raw
                     && valid
                     && self.splice_dead
-                    && raw_tool.as_deref().is_some_and(super::wire_scan::splices_file_diff_meta)
+                    && let Some(tool) = raw_tool.as_deref()
+                    && super::wire_scan::splices_file_diff_meta(tool)
                     && let Some(raw_m) = metadata_raw
                     && raw_m.trim_start().starts_with('{')
                 {
-                    let (cleaned, inner_ranges) = super::wire_scan::splice_inner_file_diff_meta(raw_m);
+                    let splice_output = tool != "execute";
+                    let (cleaned, inner_ranges) =
+                        super::wire_scan::splice_inner_file_diff_meta(raw_m, splice_output);
                     if !inner_ranges.is_empty()
                         && let Some(off) = super::wire_scan::subslice_offset(self.raw_src, raw_m)
                     {
                         self.spliced_members
                             .extend(inner_ranges.into_iter().map(|(s, e)| (off + s, off + e)));
                     }
-                    meta_spliced_empty = cleaned.as_ref() == "{}";
-                    cleaned_meta = (!meta_spliced_empty).then_some(cleaned);
+                    // Keep `Some("{}")` distinct from absent `None` so collapsing consecutive
+                    // identical calls clears stale prior metadata and round-trips losslessly.
+                    cleaned_meta = Some(cleaned);
                 }
                 self.builder.push_call(
                     raw_tool.as_deref(),
@@ -461,13 +464,9 @@ impl<'de> de::DeserializeSeed<'de> for CallItemSeed<'_> {
                 );
                 if let Some(m) = meta_range {
                     let meta_used = valid
-                        && !meta_spliced_empty
                         && self.builder.collapsed.is_some()
                         && !matches!(raw_tool.as_deref(), Some("Bun" | "fetch" | "search" | "agent" | "llm"))
-                        && metadata_raw.is_some_and(|s| {
-                            let trimmed = s.trim();
-                            trimmed.starts_with('{') && trimmed != "{}"
-                        });
+                        && metadata_raw.is_some_and(|s| s.trim().starts_with('{'));
                     if meta_used {
                         self.deferred_meta_ranges.push(m);
                     } else {

@@ -214,7 +214,7 @@ impl RowSpec {
                         let proof = t.text_append_proof(*message, *part);
                         let (shown_len, body_scan, paced_slice) = if let Some(n) = paced {
                             let full = body.as_cow();
-                            let cut = full.is_char_boundary(n).then_some(n).unwrap_or(full.len());
+                            let cut = if full.is_char_boundary(n) { n } else { full.len() };
                             let scan = if cut < body.len() {
                                 text_scan_prefix(None, proof, &full[..cut], body.len())
                                     .unwrap_or_else(|| text_scan(None, None, &full[..cut], false))

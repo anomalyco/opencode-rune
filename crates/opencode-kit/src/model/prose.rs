@@ -103,11 +103,46 @@ fn compute_flags(s: &str) -> u8 {
     flags
 }
 
+/// First-line Markdown classification for top half-leading trim (`rhythm::prose_top_inset`),
+/// cached inside [`SettledProse`] padding so settled prose rhythm runs in O(1) without
+/// decompression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProseTopKind {
+    Fence = 0,
+    Body = 1,
+    H1 = 2,
+    H2 = 3,
+    H3 = 4,
+    H4 = 5,
+}
+
+fn classify_top(s: &str) -> ProseTopKind {
+    let first = s.trim().lines().next().unwrap_or("");
+    if first.starts_with("```") || first.starts_with("~~~") {
+        return ProseTopKind::Fence;
+    }
+    let hashes = first.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &first[hashes..];
+        if rest.is_empty() || rest.starts_with([' ', '\t']) {
+            return match hashes {
+                1 => ProseTopKind::H1,
+                2 => ProseTopKind::H2,
+                3 => ProseTopKind::H3,
+                _ => ProseTopKind::H4,
+            };
+        }
+    }
+    ProseTopKind::Body
+}
+
 #[derive(Clone, Debug)]
 struct SettledProse {
     body: ColdStr,
     hash: u64,
     flags: u8,
+    top_kind: ProseTopKind,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -152,9 +187,10 @@ impl ProseText {
             return Self(ProseStorage::Live(text.to_owned()));
         }
         let flags = compute_flags(text);
+        let top_kind = classify_top(text);
         let hash = fnv1a64(text.as_bytes());
         let body = ColdStr::compress_str(text);
-        Self(ProseStorage::Settled(Box::new(SettledProse { body, hash, flags })))
+        Self(ProseStorage::Settled(Box::new(SettledProse { body, hash, flags, top_kind })))
     }
 
     /// Transitions a `Live` slot to settled storage in place: empty becomes `Empty`, `< 2048 B`
@@ -340,6 +376,16 @@ impl ProseText {
             ProseStorage::Empty => false,
             ProseStorage::Live(s) => s.contains("://"),
             ProseStorage::Settled(sp) => (sp.flags & FLAG_HAS_URL) != 0,
+        }
+    }
+
+    /// Precomputed first-line Markdown kind (`O(1)` when settled, zero decompression).
+    #[inline]
+    pub fn top_kind(&self) -> ProseTopKind {
+        match &self.0 {
+            ProseStorage::Empty => ProseTopKind::Body,
+            ProseStorage::Live(s) => classify_top(s),
+            ProseStorage::Settled(sp) => sp.top_kind,
         }
     }
 

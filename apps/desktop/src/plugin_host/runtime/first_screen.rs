@@ -325,20 +325,28 @@ pub(super) fn messages_have_code_block(messages: &[Message], languages: &[&str],
         languages.iter().any(|lang| fenced(text.as_bytes(), lang))
     };
     let check_prose = |scanned: &mut usize, text: &opencode_kit::model::ProseText| -> bool {
-        if !text.may_have_fence() {
+        if text.is_settled() && !text.may_have_fence() {
             return false;
         }
         if text.len() > budget_bytes.saturating_sub(*scanned) {
             return true;
+        }
+        if !text.may_have_fence() {
+            *scanned += text.len();
+            return false;
         }
         check_str(scanned, &text.as_cow())
     };
     let check_reasoning = |scanned: &mut usize, text: &opencode_kit::model::ReasoningText| -> bool {
-        if !text.may_have_fence() {
+        if text.is_settled() && !text.may_have_fence() {
             return false;
         }
         if text.len() > budget_bytes.saturating_sub(*scanned) {
             return true;
+        }
+        if !text.may_have_fence() {
+            *scanned += text.len();
+            return false;
         }
         check_str(scanned, &text.as_cow())
     };
