@@ -157,12 +157,13 @@ pub fn block_device_permission_guards(ctx: &RequestContext) {
 }
 
 /// Content settings for Chrome services official's Electron does not contain (READER-7's audit,
-/// `notes/review-rd274.md`): FedCM (N2), the anti-abuse Privacy Sandbox setting (N6a), payment
-/// handlers (N7), and the minor locks (window management, idle detection, local fonts). Then what
-/// official's permission check handler denies that Chrome allows without asking (N12: sensors,
-/// background sync, keyboard and pointer lock, fullscreen without a gesture), and the device kinds
-/// the guards above leave out (N9/N10). Default-scope prefs so isolated contexts, where a `None`
-/// origin is a no-op, get them too (`context::lock_chrome_services`).
+/// `notes/review-rd274.md`): FedCM (N2), payment handlers (N7), and the minor locks (window
+/// management, idle detection, local fonts). `ANTI_ABUSE` (Private State Tokens / Auto-verify)
+/// stays at Chromium's default so anti-bot challenges such as Cloudflare Turnstile work (#2430).
+/// Then what official's permission check handler denies that Chrome allows without asking (N12:
+/// sensors, background sync, keyboard and pointer lock, fullscreen without a gesture), and the
+/// device kinds the guards above leave out (N9/N10). Default-scope prefs so isolated contexts,
+/// where a `None` origin is a no-op, get them too (`context::lock_chrome_services`).
 /// Not here, each found by halving the list:
 /// - `PROTOCOL_HANDLERS`: set to `BLOCK`, on `Default` as a content setting or on an isolated
 ///   context as its pref, it leaves every isolated tab never loading in CEF 156;
@@ -170,13 +171,12 @@ pub fn block_device_permission_guards(ctx: &RequestContext) {
 /// - `BACKGROUND_FETCH` and `PERIODIC_BACKGROUND_SYNC`: set to `BLOCK` at the default scope, each
 ///   crashes CEF 156 before `Ready` (access violation in `libcef.dll`, offset `0xa99a84b`); their
 ///   Blink features are off in `cef_runtime.rs` instead.
-const CHROME_SERVICE_SETTINGS: [(sys::cef_content_setting_types_t, &str); 15] = [
+const CHROME_SERVICE_SETTINGS: [(sys::cef_content_setting_types_t, &str); 14] = [
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_FEDERATED_IDENTITY_API, "webid_api"),
     (
         sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_FEDERATED_IDENTITY_AUTO_REAUTHN_PERMISSION,
         "webid_auto_reauthn",
     ),
-    (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_ANTI_ABUSE, "anti_abuse"),
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_PAYMENT_HANDLER, "payment_handler"),
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_WINDOW_MANAGEMENT, "window_placement"),
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_IDLE_DETECTION, "idle_detection"),
@@ -205,6 +205,14 @@ fn block_chrome_service_settings(ctx: &RequestContext) {
     for (ct, _) in CHROME_SERVICE_SETTINGS {
         ctx.set_content_setting(None, None, ct.into(), block.into());
     }
+    // Restore default Private State Tokens / Auto-verify on existing profiles written by
+    // engine revisions <= 46, which persisted `anti_abuse = BLOCK` (#2430).
+    ctx.set_content_setting(
+        None,
+        None,
+        sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_ANTI_ABUSE.into(),
+        sys::cef_content_setting_values_t::CEF_CONTENT_SETTING_VALUE_DEFAULT.into(),
+    );
 }
 
 /// Locks all 7 hardware-device and File System Access guards to `BLOCK` for an explicit `origin`
