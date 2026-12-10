@@ -141,7 +141,7 @@ pub struct BrowserRpcState {
     session_summary: std::cell::Cell<Option<(u64, stamp::SessionSummary)>>,
     live_tabs_cache: std::cell::Cell<Option<((u64, u64), (u64, u32))>>,
     holds_quiet_cache: std::cell::Cell<Option<(stamp::HoldsQuietStamp, Option<Instant>)>>,
-    holds_busy_cache: std::cell::Cell<Option<(stamp::HoldsBusyKey, (u64, u64), (u64, u32))>>,
+    holds_busy_cache: std::cell::Cell<Option<stamp::HoldsBusyCache>>,
 }
 
 impl Default for BrowserRpcState {

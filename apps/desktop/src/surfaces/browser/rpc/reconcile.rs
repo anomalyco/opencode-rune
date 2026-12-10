@@ -210,8 +210,17 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
         && !pending_create(rk, id)
     {
         let key = (rk.clone(), id.clone());
+        let already_active = app
+            .kernel
+            .slots
+            .untracked(&BROWSER_RPC)
+            .sessions
+            .get(&key)
+            .is_some_and(|att| {
+                !matches!(att.attach.state, AttachState::Blocked { reason: BlockReason::Replaced })
+            });
         defer_routed = crate::session::meta::open::is_side_effects_armed(app, rk, id)
-            && !app.kernel.slots.untracked(&BROWSER_RPC).sessions.contains_key(&key)
+            && !already_active
             && !comes_back::has_live_browser_tab(app, id);
         if !defer_routed {
             let dir = session_directory_for(app, rk, id, prev_dir(&key));
@@ -383,30 +392,27 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
             }
         }
     }
-    let had_disposed = !disposed.is_empty();
     for mut old in disposed {
         old.dispose_cleanup(app);
     }
-    let had_effects = !pending_effects.is_empty();
     apply_batch_effects(app, pending_effects, None);
-    let mutated = needs_mut || had_disposed || had_effects;
-    if mutated || prev_stamp.is_none_or(|p| p.probe_inputs_changed(&cur_stamp)) {
+    if needs_mut || prev_stamp.is_none_or(|p| p.probe_inputs_changed(&cur_stamp)) {
         maybe_start_capability_probe(app);
     }
-    if mutated || prev_stamp.is_none_or(|p| p.suppression_inputs_changed(&cur_stamp)) {
+    if needs_mut || prev_stamp.is_none_or(|p| p.suppression_inputs_changed(&cur_stamp)) {
         sync_mcp_suppression(app);
     }
-    if mutated || prev_stamp.is_none_or(|p| p.tunnel_inputs_changed(&cur_stamp)) {
+    if needs_mut || prev_stamp.is_none_or(|p| p.tunnel_inputs_changed(&cur_stamp)) {
         tunnel::sync_remote_tunnels(app);
     }
-    if mutated || !app.kernel.slots.untracked(&BROWSER_RPC).start_waiters.is_empty() {
+    if needs_mut || !app.kernel.slots.untracked(&BROWSER_RPC).start_waiters.is_empty() {
         drain_start_waiters(app);
     }
-    if mutated || prev_stamp.is_none_or(|p| p.idle_prune_inputs_changed(&cur_stamp, defer_routed)) {
+    if needs_mut || prev_stamp.is_none_or(|p| p.idle_prune_inputs_changed(&cur_stamp, defer_routed)) {
         changed |= super::idle_prune::sync_on_reconcile(app, now);
     }
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
-    let next_stamp = if mutated || app.kernel.slots.version(&BROWSER_RPC) != cur_stamp.rpc_ver {
+    let next_stamp = if needs_mut || app.kernel.slots.version(&BROWSER_RPC) != cur_stamp.rpc_ver {
         stamp::reconcile_stamp(app, st)
     } else {
         cur_stamp

@@ -11,6 +11,9 @@ use super::workers::connected_bases_version;
 use super::{BROWSER_RPC, BrowserRpcState};
 use crate::App;
 
+/// Bit in [`ReconcileStamp::flags`] tracking `app.stops.active_sync.synced()`.
+const FLAG_ACTIVE_SYNC: u8 = 1 << 4;
+
 #[inline]
 fn cell<T>(t: &Tracked<T>) -> (u64, u64) {
     (Tracked::id(t), Tracked::version(t))
@@ -179,6 +182,8 @@ impl ReconcileStamp {
         self.rpc_ver != cur.rpc_ver
             || self.checkout != cur.checkout
             || (!defer_routed && self.route != cur.route)
+            || self.tabs != cur.tabs
+            || self.sessions != cur.sessions
             || self.starts != cur.starts
             || self.running != cur.running
             || self.inboxes != cur.inboxes
@@ -188,17 +193,28 @@ impl ReconcileStamp {
             || self.browser_remote_ver != cur.browser_remote_ver
             || self.outbound_results_ver != cur.outbound_results_ver
             || self.parked_stamp != cur.parked_stamp
-            || (self.flags ^ cur.flags) & (1 << 4) != 0
+            || (!defer_routed && self.pending_side_effects_ver != cur.pending_side_effects_ver)
+            || (self.flags ^ cur.flags) & FLAG_ACTIVE_SYNC != 0
     }
 }
 
-/// Exact tracked/flag input snapshot covering `SessionAttachment::sync_tabs`, `ensure_tab_cdp`,
-/// and `AttachEvent::StateChanged` for attached sessions in step 4 of `poll`.
+/// Exact tracked/flag input snapshot covering `SessionAttachment::sync_tabs`,
+/// `active_browser_tab_for_session` (`panel_root`), `ensure_tab_cdp`, and
+/// `AttachEvent::StateChanged` for attached sessions in step 4 of `poll`.
+///
+/// Omits `app.route` (never read by `sync_tabs`) so held-key tab switching never forces step-4
+/// churn, and gates `panel_root` inputs (`checkout`, `tabs`, `sessions`, `launch`) on
+/// `any_wire_tabs` so text-only tabs pay zero `sync_tabs` churn on SSE metadata writes while
+/// sessions with live wire browser tabs keep subagent `focused_tab_id` exact.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TabsSyncStamp {
     rpc_ver: u64,
     browser: (u64, u64),
     side_ver: u64,
+    checkout: (u64, u64),
+    tabs: (u64, u64),
+    sessions: (u64, u64),
+    launch: (u64, u64),
     agent_tools: bool,
 }
 
@@ -214,6 +230,16 @@ pub(super) struct HoldsBusyKey {
     inboxes: (u64, u64),
     starts: (u64, u64),
     unsent: (u64, u64),
+}
+
+/// Cached narrow busy-session summary for `holds_transcript_busy` keyed by [`HoldsBusyKey`] and
+/// `app.transcripts` `(cell_id, version)`.
+#[derive(Clone, Copy)]
+pub(super) struct HoldsBusyCache {
+    pub(super) key: HoldsBusyKey,
+    pub(super) transcripts: (u64, u64),
+    pub(super) has_active_agent: bool,
+    pub(super) busy: (u64, u32),
 }
 
 /// Input snapshot gating `RpcHoldManager::quiet_wake` to O(1) on quiet frames even while an agent
@@ -245,8 +271,9 @@ pub(super) fn step4_pre(app: &App) -> Step4Pre {
 }
 
 /// Advances `reconcile_stamp`, `tabs_sync_stamp`, and (when `pure_cdp` added zero OOPIF
-/// bootstrap requests or dirty sessions) `session_summary` / `holds_quiet_cache` across step 3
-/// CDP ingestion so ordinary console/network traffic stays O(1) on quiet frames.
+/// bootstrap requests or dirty sessions) `session_summary`, `holds_quiet_cache`, and
+/// `holds_busy_cache` across step 3 CDP ingestion so ordinary console/network traffic stays O(1)
+/// on quiet frames.
 pub(super) fn carry_forward_cdp_rpc_ver(
     app: &App,
     pre_rpc_ver: u64,
@@ -281,11 +308,11 @@ pub(super) fn carry_forward_cdp_rpc_ver(
             hs.busy_key.rpc_ver = post_rpc_ver;
             st.holds_quiet_cache.set(Some((hs, wake)));
         }
-        if let Some((mut bk, t_cell, out)) = st.holds_busy_cache.get()
-            && bk.rpc_ver == pre_rpc_ver
+        if let Some(mut cache) = st.holds_busy_cache.get()
+            && cache.key.rpc_ver == pre_rpc_ver
         {
-            bk.rpc_ver = post_rpc_ver;
-            st.holds_busy_cache.set(Some((bk, t_cell, out)));
+            cache.key.rpc_ver = post_rpc_ver;
+            st.holds_busy_cache.set(Some(cache));
         }
     }
 }
@@ -345,7 +372,7 @@ pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState) -> ReconcileStamp
         | (u8::from(host.engine_remote_proxy()) << 1)
         | (u8::from(host.message_waker().is_some()) << 2)
         | (u8::from(app.persists()) << 3)
-        | (u8::from(Tracked::untracked(&app.stops).active_sync.synced()) << 4);
+        | if Tracked::untracked(&app.stops).active_sync.synced() { FLAG_ACTIVE_SYNC } else { 0 };
     ReconcileStamp {
         rpc_ver,
         source: cell(&app.source),
@@ -373,10 +400,25 @@ pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState) -> ReconcileStamp
 }
 
 pub(super) fn tabs_sync_stamp(app: &App, rpc_ver: u64) -> TabsSyncStamp {
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    let (checkout, tabs, sessions, launch) = if session_summary(st, rpc_ver).any_wire_tabs {
+        (
+            cell(app.checkout.tracked()),
+            cell(&app.tabs),
+            crate::session_cost::sessions_structural_version(app),
+            cell(&app.launch),
+        )
+    } else {
+        ((0, 0), (0, 0), (0, 0), (0, 0))
+    };
     TabsSyncStamp {
         rpc_ver,
         browser: super::super::poll_fast::effective_browser_cell(app),
         side_ver: crate::panels::structural_version(app).1,
+        checkout,
+        tabs,
+        sessions,
+        launch,
         agent_tools: Tracked::untracked(&app.workspace_panes.browser).host.engine_agent_tools(),
     }
 }
@@ -395,48 +437,60 @@ fn holds_transcript_busy(
         return (0, 0);
     }
     let transcripts_cell = cell(&app.transcripts);
-    if let Some((prev_key, prev_t, prev_out)) = st.holds_busy_cache.get()
-        && prev_key == busy_key
+    if let Some(prev) = st.holds_busy_cache.get()
+        && prev.key == busy_key
     {
-        if prev_t == transcripts_cell {
-            return prev_out;
+        if prev.transcripts == transcripts_cell {
+            return prev.busy;
         }
-        if prev_t.0 == transcripts_cell.0
+        if !prev.has_active_agent {
+            st.holds_busy_cache.set(Some(HoldsBusyCache { transcripts: transcripts_cell, ..prev }));
+            return prev.busy;
+        }
+        if prev.transcripts.0 == transcripts_cell.0
             && let Some(ids) = app.transcript_edits.edited_sessions(
                 transcripts_cell.0,
-                prev_t.1,
+                prev.transcripts.1,
                 transcripts_cell.1,
             )
         {
             let active_srv = crate::servers::runtime::active(app);
-            let touches_agent = ids.iter().any(|&sid| {
-                st.sessions.iter().any(|((srv, ksid), att)| {
-                    att.agent_tab_id.is_some() && srv == active_srv && ksid.as_str() == sid
-                })
+            let touches_agent = st.sessions.iter().any(|((srv, ksid), att)| {
+                att.agent_tab_id.is_some()
+                    && srv == active_srv
+                    && ids.contains(&ksid.as_str())
             });
             if !touches_agent {
-                st.holds_busy_cache.set(Some((busy_key, transcripts_cell, prev_out)));
-                return prev_out;
+                st.holds_busy_cache.set(Some(HoldsBusyCache { transcripts: transcripts_cell, ..prev }));
+                return prev.busy;
             }
         }
     }
     let active_srv = crate::servers::runtime::active(app);
     let host = &Tracked::untracked(&app.workspace_panes.browser).host;
+    let mut has_active_agent = false;
     let (mut xor, mut cnt) = (0u64, 0u32);
     for ((srv, sid), att) in &st.sessions {
         if srv == active_srv
             && let Some(wid) = att.agent_tab_id.as_deref()
             && let Some(&hid) = att.wire_to_host.get(wid)
             && host.tab(hid).is_some()
-            && app.session_busy(sid)
         {
-            xor ^= hash_str(sid);
-            cnt = cnt.wrapping_add(1);
+            has_active_agent = true;
+            if app.session_busy(sid) {
+                xor ^= hash_str(sid);
+                cnt = cnt.wrapping_add(1);
+            }
         }
     }
-    let out = (xor, cnt);
-    st.holds_busy_cache.set(Some((busy_key, transcripts_cell, out)));
-    out
+    let busy = (xor, cnt);
+    st.holds_busy_cache.set(Some(HoldsBusyCache {
+        key: busy_key,
+        transcripts: transcripts_cell,
+        has_active_agent,
+        busy,
+    }));
+    busy
 }
 
 /// Returns `Some(earliest_wake)` when step 4 of `poll` has zero pending work and can skip taking

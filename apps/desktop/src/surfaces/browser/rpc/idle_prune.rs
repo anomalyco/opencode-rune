@@ -386,32 +386,25 @@ fn observe_sessions(app: &App, st: &BrowserRpcState, now: Instant, allow_prune: 
         } else {
             IdleEvent::KeepActive
         };
+        let mut push_kept = |res: IdleResidency, due: Instant| {
+            let idle_since = match res {
+                IdleResidency::OffscreenIdle { since } => since.max(att.last_activity),
+                // Unreachable after `ObserveOffscreenIdle` (always transitions to `OffscreenIdle`).
+                IdleResidency::Active => att.last_activity,
+            };
+            eligible_kept.push(EligibleKept {
+                key: key.clone(),
+                idle_since,
+                last_activity: att.last_activity,
+                due,
+            });
+        };
         match step_idle(&mut res, ev) {
             IdleEffect::Prune if allow_prune => drop_keys.push(key.clone()),
-            IdleEffect::Prune => {
-                let idle_since = match res {
-                    IdleResidency::OffscreenIdle { since } => since.max(att.last_activity),
-                    IdleResidency::Active => att.last_activity,
-                };
-                eligible_kept.push(EligibleKept {
-                    key: key.clone(),
-                    idle_since,
-                    last_activity: att.last_activity,
-                    due: now,
-                });
-            }
+            IdleEffect::Prune => push_kept(res, now),
             IdleEffect::Keep { due } => {
                 if let Some(d) = due {
-                    let idle_since = match res {
-                        IdleResidency::OffscreenIdle { since } => since,
-                        IdleResidency::Active => att.last_activity,
-                    };
-                    eligible_kept.push(EligibleKept {
-                        key: key.clone(),
-                        idle_since,
-                        last_activity: att.last_activity,
-                        due: d,
-                    });
+                    push_kept(res, d);
                 } else if !ctx.self_visible.contains(key) && !has_live_browser_tab(app, &key.1) {
                     // Offscreen in this window without a browser tab, currently held active by a
                     // non-local or transient guard (e.g. sibling-window visibility or parked activity):
@@ -472,7 +465,8 @@ pub(super) fn sync_on_reconcile(app: &mut App, now: Instant) -> bool {
 }
 
 /// Runs the O(1) cadence check on every `browser_rpc::poll` and, once due, sweeps and prunes
-/// text-only offscreen attachments that have remained idle for at least [`IDLE_PRUNE_AFTER`].
+/// text-only offscreen attachments that have remained idle for at least [`IDLE_PRUNE_AFTER`] or
+/// exceed [`MAX_OFFSCREEN_TEXT_ATTACHMENTS`].
 pub(super) fn poll(app: &mut App, now: Instant) -> bool {
     if !app.live() || app.browser_unsupported() {
         return false;
