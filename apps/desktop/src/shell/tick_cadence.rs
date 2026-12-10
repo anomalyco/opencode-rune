@@ -550,7 +550,7 @@ pub(crate) fn system_skip_flags(name: &'static str) -> u16 {
     match name {
         "windows.persist" | "tab_hibernate.poll" | "annotations.poll_saved"
         | "updater.poll_owed" | "windows.peer.behind" | "reconnect.audit"
-        | "free_limit.poll" | "servers.health" | "launch.trace"
+        | "free_limit.poll" | "servers.health" | "projects.home" | "launch.trace"
         | "appearance.poll" | "text_rendering.poll" | "language.poll" | "diag_capture.poll"
         | "export_logs.poll"
         | "updater.poll" | "office.poll" | "glitch.poll" | "open_in.poll" | "tips.poll"
@@ -567,8 +567,6 @@ pub(crate) fn system_skip_flags(name: &'static str) -> u16 {
         | "review.poll" | "plugin_host.inspector.poll" | "tab_hints.poll" | "tab_preview.poll"
         | "sidebar-sections.poll" | "new_navigation.poll" | "inbox_model.poll"
         | "session_status.poll" | "tab-groups.poll" | "sidebar-selection.poll" => SKIP_QUIET,
-        // `QuietStamp` already escalates to `Full` on `route`, `tabs`, `checkout`, and `sessions_structural_version`.
-        "projects.home" => SKIP_SAME_FRAME | SKIP_QUIET,
         "switcher.poll" => SKIP_SWITCHER_IDLE | SKIP_DRAG,
         "workspace_tools.home_search" | "home_hover.poll" => SKIP_HOME_IDLE | SKIP_DRAG,
         "project_switcher.poll" => SKIP_PROJECT_SWITCHER_IDLE | SKIP_DRAG,

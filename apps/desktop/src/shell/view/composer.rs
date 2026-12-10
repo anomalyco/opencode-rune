@@ -55,13 +55,43 @@ fn pending_requests_stamp(s: &App) -> u64 {
     h.finish()
 }
 
-/// Narrow untracked trigger badge tuple for the currently selected model so `composer-dock`,
-/// `session`, and `draft` stay live on budget badge changes without subscribing to coarse
-/// `Tracked<PluginHost>`.
-pub(super) fn selected_model_badge(s: &App) -> Option<(String, bool)> {
-    (!s.picker_model_presets())
-        .then(|| session_view::pickers::view::model_trigger_badge(s, &s.selection().model.key()))
-        .flatten()
+/// Compact untracked badge stamp `(free, budget_left_bits)` for `(provider, model_id)` via
+/// binary-search `SharedModels::find_key` and stack-buffered `with_colon_key`, avoiding per-frame
+/// linear catalog scans and translated badge `String` formatting.
+pub(super) fn model_badge_stamp_for(s: &App, provider: &str, model_id: &str) -> Option<(bool, Option<u64>)> {
+    if model_id.is_empty() {
+        return None;
+    }
+    super::header::plugins::with_colon_key(provider, model_id, |key| {
+        let model = s.composer_ext.pickers.catalog_untracked().models.find_key(key)?;
+        let left = (!model.free)
+            .then(|| s.model_budget_left(key).map(f64::to_bits))
+            .flatten();
+        Some((model.free, left))
+    })
+}
+
+/// Compact untracked stamp `(model_key_hash, budget_left_bits, free)` for the currently selected
+/// model so `composer-dock`, `session`, and `draft` stay live on budget badge changes without
+/// subscribing to coarse `Tracked<PluginHost>` or formatting translated badge strings per frame.
+pub(super) fn selected_model_badge(s: &App) -> Option<(u64, Option<u64>, bool)> {
+    if s.picker_model_presets() {
+        return None;
+    }
+    let model = s.selection().model;
+    if model.id.is_empty() {
+        return None;
+    }
+    super::header::plugins::with_colon_key(&model.provider, &model.id, |key| {
+        let free = s.composer_ext.pickers.catalog_untracked().models.find_key(key)?.free;
+        let left = (!free)
+            .then(|| s.model_budget_left(key).map(f64::to_bits))
+            .flatten();
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        key.hash(&mut h);
+        Some((h.finish(), left, free))
+    })
 }
 
 /// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page

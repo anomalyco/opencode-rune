@@ -263,7 +263,8 @@ impl<'a> ColdPackInspector<'a> {
         }
 
         let pages = Tracked::untracked(&app.pages);
-        let TabIdle::Active { idle_since, grace_until } = pages.cold_pack.borrow().idle.get(sid).copied()? else {
+        let tab_idle = pages.cold_pack.borrow().idle.get(sid).copied();
+        let Some(TabIdle::Active { idle_since, grace_until }) = tab_idle else {
             return None;
         };
         let mut due = idle_since + ACTIVE_IDLE;

@@ -54,8 +54,11 @@ impl SwitcherHost for App {
     }
 
     fn sessions_version(&self) -> (u64, u64) {
-        let (id, ver) = crate::session_cost::sessions_structural_version(self);
-        (id, ver.wrapping_add(rune::Tracked::version(&self.recent_page)))
+        (
+            rune::Tracked::id(&self.sessions),
+            rune::Tracked::version(&self.sessions)
+                .wrapping_add(rune::Tracked::version(&self.recent_page)),
+        )
     }
 
     fn projects_version(&self) -> (u64, u64) {
