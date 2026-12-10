@@ -3,8 +3,8 @@
 //! Chromium on Linux confines renderer, GPU, and utility subprocesses using either:
 //! 1. Unprivileged user, PID, and network namespaces (`CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`)
 //!    paired with `PR_SET_NO_NEW_PRIVS` and Seccomp-BPF; or
-//! 2. A verified root-owned setuid `chrome-sandbox` helper (`CHROME_DEVEL_SANDBOX` or sibling
-//!    beside `opencode-browser-engine`) on a mount without `ST_NOSUID`.
+//! 2. A verified root-owned setuid `chrome-sandbox` helper (sibling beside
+//!    `opencode-browser-engine`, or `CHROME_DEVEL_SANDBOX`) on a mount without `ST_NOSUID`.
 //!
 //! When neither mechanism is usable (for example, Ubuntu 24.04+ with
 //! `kernel.apparmor_restrict_unprivileged_userns=1` outside the `.deb`/`.rpm` AppArmor profile,
@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 pub enum Mode {
     /// Unprivileged user + PID + network namespaces and `PR_SET_NO_NEW_PRIVS` succeeded in a probe child.
     UserNamespaces,
-    /// Root-owned setuid `chrome-sandbox` helper verified (`CHROME_DEVEL_SANDBOX` or sibling binary).
+    /// Root-owned setuid `chrome-sandbox` helper verified (sibling binary or `CHROME_DEVEL_SANDBOX`).
     SetuidHelper,
     /// Neither mechanism is usable; CEF runs with `no_sandbox: 1` (`--no-sandbox`).
     Disabled(DisableReason),
@@ -95,6 +95,7 @@ pub fn is_enabled() -> bool {
     mode().is_enabled()
 }
 
+const STAGE_OK: u8 = b'K';
 const STAGE_USERNS: u8 = 1;
 const STAGE_SETGROUPS: u8 = 2;
 const STAGE_UID_MAP: u8 = 3;
@@ -184,18 +185,23 @@ fn probe_user_namespaces() -> Result<(), ProbeErr> {
         }
     }
 
-    // SAFETY: parent closes the write end and reads up to 5 bytes from the read end.
+    // SAFETY: parent closes the write end and reads either the 1-byte `STAGE_OK` marker followed
+    // by EOF, or a 5-byte `(stage, errno)` failure record.
     unsafe {
         libc::close(fds[1]);
     }
     let mut buf = [0u8; 5];
     let mut filled = 0usize;
+    let mut read_err = false;
     while filled < buf.len() {
         // SAFETY: `fds[0]` is open; slice bounds are within `buf`.
         let n = unsafe { libc::read(fds[0], buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
         if n > 0 {
             filled += n as usize;
-        } else if n == 0 || last_errno() != libc::EINTR {
+        } else if n == 0 {
+            break;
+        } else if last_errno() != libc::EINTR {
+            read_err = true;
             break;
         }
     }
@@ -205,20 +211,38 @@ fn probe_user_namespaces() -> Result<(), ProbeErr> {
     }
 
     let mut status: libc::c_int = 0;
-    loop {
+    let mut wait_errno: i32 = 0;
+    let wait_rc = loop {
         // SAFETY: `pid` is our direct child; `status` is a valid stack pointer.
         let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if rc >= 0 || last_errno() != libc::EINTR {
-            break;
+        if rc >= 0 {
+            break rc;
         }
-    }
+        let err = last_errno();
+        if err != libc::EINTR {
+            wait_errno = err;
+            break rc;
+        }
+    };
 
-    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+    // Child writes the single-byte `STAGE_OK` marker only after every check succeeds, then closes
+    // the pipe (EOF with zero error bytes). Never trust `status == 0` when `waitpid` fails
+    // (e.g. `ECHILD` under inherited `SIGCHLD = SIG_IGN` or `SA_NOCLDWAIT`).
+    let ok_marker = !read_err && filled == 1 && buf[0] == STAGE_OK;
+    let child_ok = if wait_rc == pid {
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    } else {
+        wait_rc < 0 && wait_errno == libc::ECHILD
+    };
+    if ok_marker && child_ok {
         return Ok(());
     }
-    if filled == buf.len() {
+    if filled == buf.len() && buf[0] != STAGE_OK {
         let errno = i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
         return Err(ProbeErr::Stage { stage: stage_name(buf[0]), errno });
+    }
+    if wait_rc < 0 && wait_errno != libc::ECHILD {
+        return Err(ProbeErr::Stage { stage: "waitpid", errno: wait_errno });
     }
     Err(ProbeErr::Stage { stage: "child_exit", errno: libc::EPERM })
 }
@@ -257,8 +281,18 @@ unsafe fn run_probe_child(pipe_write: libc::c_int, uid_map: &[u8], gid_map: &[u8
         {
             child_fail(pipe_write, STAGE_NO_NEW_PRIVS, last_errno());
         }
+        let ok = [STAGE_OK];
+        let wrote_ok = loop {
+            let n = libc::write(pipe_write, ok.as_ptr().cast(), ok.len());
+            if n == 1 {
+                break true;
+            }
+            if n >= 0 || last_errno() != libc::EINTR {
+                break false;
+            }
+        };
         libc::close(pipe_write);
-        libc::_exit(0);
+        libc::_exit(if wrote_ok { 0 } else { 1 });
     }
 }
 
@@ -287,7 +321,15 @@ unsafe fn child_fail(pipe_write: libc::c_int, stage: u8, errno: i32) -> ! {
     // SAFETY: `pipe_write` is the child's pipe end; `_exit` terminates immediately without
     // flushing stdio or running parent `Drop` handlers.
     unsafe {
-        let _ = libc::write(pipe_write, msg.as_ptr().cast(), msg.len());
+        let mut offset = 0usize;
+        while offset < msg.len() {
+            let n = libc::write(pipe_write, msg[offset..].as_ptr().cast(), msg.len() - offset);
+            if n > 0 {
+                offset += n as usize;
+            } else if n == 0 || last_errno() != libc::EINTR {
+                break;
+            }
+        }
         libc::close(pipe_write);
         libc::_exit(1);
     }
@@ -306,9 +348,10 @@ fn classify_userns_failure(stage: &'static str, errno: i32) -> DisableReason {
     DisableReason::NamespaceProbeFailed { stage, errno }
 }
 
-/// Checks Chromium's setuid sandbox fallback (`CHROME_DEVEL_SANDBOX` when set, otherwise sibling
-/// `chrome-sandbox` beside `opencode-browser-engine`), verifying root ownership, `S_ISUID`,
-/// non-group/world-writable permissions, executability, non-`nosuid` mount, and `NoNewPrivs == 0`.
+/// Checks Chromium's setuid sandbox fallback (sibling `chrome-sandbox` beside
+/// `opencode-browser-engine` first, otherwise non-empty `CHROME_DEVEL_SANDBOX`), verifying root
+/// ownership, `S_ISUID | S_IXOTH`, non-group/world-writable permissions, executability,
+/// non-`nosuid` mount, and `NoNewPrivs == 0`.
 #[allow(unsafe_code)]
 fn has_valid_suid_helper() -> bool {
     // A process already under `NoNewPrivs=1` (e.g. systemd `NoNewPrivileges=yes`, Flatpak, Snap)
@@ -327,12 +370,17 @@ fn has_valid_suid_helper() -> bool {
         return false;
     }
 
-    // Match Chromium's `SetuidSandboxHost::GetSandboxBinaryPath` precedence: a non-empty
-    // `CHROME_DEVEL_SANDBOX` overrides the sibling path and does not fall back when invalid.
-    let candidate = match std::env::var_os("CHROME_DEVEL_SANDBOX").filter(|v| !v.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => match std::env::current_exe().ok() {
-            Some(exe) => exe.with_file_name("chrome-sandbox"),
+    // Match Chromium's `SetuidSandboxHost::GetSandboxBinaryPath` precedence: check sibling
+    // `DIR_EXE/chrome-sandbox` first; only when it does not exist, check non-empty
+    // `CHROME_DEVEL_SANDBOX` (treating `""` as unset).
+    let sibling = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("chrome-sandbox"))
+        .filter(|path| path.exists());
+    let candidate = match sibling {
+        Some(path) => path,
+        None => match std::env::var_os("CHROME_DEVEL_SANDBOX").filter(|v| !v.is_empty()) {
+            Some(path) => PathBuf::from(path),
             None => return false,
         },
     };
@@ -350,8 +398,11 @@ fn has_valid_suid_helper() -> bool {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != 0 {
         return false;
     }
+    // Match Chromium's `SetuidSandboxHost` mode check: require `S_ISUID | S_IXOTH` (`0o4001`)
+    // and disallow group/world write (`0o022`) so e.g. `04750` does not pass preflight and
+    // later abort Chromium.
     let mode = meta.mode();
-    if (mode & 0o4000) == 0 || (mode & 0o022) != 0 || (mode & 0o111) == 0 {
+    if (mode & 0o4001) != 0o4001 || (mode & 0o022) != 0 {
         return false;
     }
 
