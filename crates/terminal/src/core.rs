@@ -173,6 +173,9 @@ impl VtCore {
                 None
             };
             self.marks.step(&body, prompt_row);
+            if body.first() == Some(&b'D') {
+                self.cache_bytes_dirty = true;
+            }
             rest = &rest[end..];
         }
         self.feed_vt(rest);
@@ -280,13 +283,33 @@ impl VtCore {
         self.term.compress_incremental()
     }
 
-    /// Whether off-screen `row_cache` currently holds cached rows or heap capacity.
-    pub(crate) fn has_cached_rows(&self) -> bool {
-        !self.row_cache.is_empty() || !self.row_lru.is_empty()
+    /// Clears scrollback (`ED 3`), resets the high-water byte cap back to the current pane size,
+    /// drops stale OSC 133 command marks, and releases off-screen caches.
+    pub(crate) fn clear_scrollback(&mut self) {
+        self.feed(b"\x1b[3J");
+        let size = self.cb().size;
+        let target = scrollback_max_bytes(self.scrollback_lines, size.columns, size.rows);
+        if target != self.scrollback_max_bytes {
+            self.scrollback_max_bytes = target;
+            self.term.set_scrollback_max_bytes(target);
+        }
+        self.marks.clear_history();
+        self.trim_row_cache();
     }
 
-    /// Releases off-screen cached `TerminalRow`s and shrinks backing tables while keeping
-    /// `last_viewport_rows` intact so tab switches and live redraws stay instant.
+    /// Whether off-screen `row_cache`, an idle search handle, or empty callback scratch queues
+    /// hold reclaimable state.
+    pub(crate) fn has_cached_rows(&self) -> bool {
+        let cb = self.cb();
+        !self.row_cache.is_empty()
+            || !self.row_lru.is_empty()
+            || self.term.has_idle_search()
+            || (cb.pty_writes.is_empty() && cb.pty_writes.capacity() > 0)
+            || (cb.events.is_empty() && cb.events.capacity() > 0)
+    }
+
+    /// Releases off-screen cached `TerminalRow`s, idle `GhosttySearch` handles, and empty scratch
+    /// buffers while keeping `last_viewport_rows` intact so tab switches and live redraws stay instant.
     pub(crate) fn trim_row_cache(&mut self) {
         if !self.row_cache.is_empty() || self.row_cache.capacity() > 0 {
             self.row_cache.clear();
@@ -300,6 +323,11 @@ impl VtCore {
             self.grapheme_overflow.clear();
             self.grapheme_overflow.shrink_to(0);
         }
+        if self.last_viewport_rows.capacity() > self.last_viewport_rows.len().saturating_mul(2) {
+            self.last_viewport_rows.shrink_to_fit();
+        }
+        self.term.release_idle_search();
+        self.cb_mut().trim_idle();
         self.cache_bytes_dirty = true;
     }
 
@@ -315,7 +343,12 @@ impl VtCore {
     /// Approximate off-screen heap bytes held by `VtCore`'s row cache and metadata strings,
     /// excluding rows already shared with `last_viewport_rows` (counted by `TerminalSnapshot`).
     pub(crate) fn cached_row_bytes(&self) -> usize {
-        let mut total = self.title.capacity().saturating_add(self.pwd.capacity());
+        let mut total = self
+            .title
+            .capacity()
+            .saturating_add(self.pwd.capacity())
+            .saturating_add(self.marks.estimated_bytes())
+            .saturating_add(self.cb().estimated_bytes());
         total = total.saturating_add(
             self.row_cache
                 .capacity()

@@ -68,6 +68,29 @@ impl Marks {
         }
     }
 
+    /// Drops recorded command marks and releases their backing tables (used on scrollback clear).
+    pub(crate) fn clear_history(&mut self) {
+        self.prompt = None;
+        self.started = None;
+        self.by_row.clear();
+        self.by_row.shrink_to(0);
+        self.order.clear();
+        self.order.shrink_to(0);
+    }
+
+    /// Approximate Rust-heap bytes retained by OSC 133 command marks and scanner scratch.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let scan_bytes = match &self.scan {
+            Scan::Body { buf, .. } => buf.capacity(),
+            Scan::Idle | Scan::Prefix(_) => 0,
+        };
+        self.by_row
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u128, (CommandMark, Option<u64>))>() + 8)
+            .saturating_add(self.order.capacity().saturating_mul(std::mem::size_of::<u128>()))
+            .saturating_add(scan_bytes)
+    }
+
     /// Row `id`'s mark, if it has one and its text (`hash`) is the text it was made on.
     pub(crate) fn on_row(&mut self, id: u128, hash: u64) -> Option<CommandMark> {
         let (mark, seen) = self.by_row.get_mut(&id)?;

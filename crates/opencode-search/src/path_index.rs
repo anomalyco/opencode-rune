@@ -80,14 +80,11 @@ impl PathIndex {
         Self { storage, arena }
     }
 
-    /// Builds a search index sharing `paths` directly (zero duplicate path-text copy).
+    /// Builds a search index sharing `paths` directly (zero duplicate path-text copy in either
+    /// `PathStorage` or `SearchArena`).
     pub fn from_packed(paths: Arc<PackedPaths>) -> Self {
-        let mut arena = SearchArena::with_capacity(paths.len(), paths.data_len());
-        for p in paths.iter() {
-            arena.push(p);
-        }
+        let mut arena = SearchArena::from_packed(Arc::clone(&paths));
         arena.prepare_first_letters(MOST);
-        arena.compact();
         Self { storage: PathStorage::Shared(paths), arena }
     }
 

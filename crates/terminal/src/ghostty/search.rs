@@ -58,6 +58,7 @@ enum SearchEvent<'a> {
     Clear,
     SetNeedle(&'a str),
     Select { older: bool },
+    ReleaseIdle,
 }
 
 enum SearchEffect<'a> {
@@ -103,6 +104,10 @@ impl SearchState {
             (state @ (Self::Uninit | Self::Idle(_)), SearchEvent::Select { .. }) => {
                 (state, SearchEffect::None)
             }
+            (Self::Idle(_), SearchEvent::ReleaseIdle) => (Self::Uninit, SearchEffect::None),
+            (state @ (Self::Uninit | Self::Active(_)), SearchEvent::ReleaseIdle) => {
+                (state, SearchEffect::None)
+            }
         };
         *self = next;
         effect
@@ -137,6 +142,20 @@ impl OwnedTerminal {
         let stepped = matches!(effect, SearchEffect::StepMatch { .. });
         self.apply_search_effect(effect);
         stepped
+    }
+
+    /// Whether an inactive (`Idle`) `GhosttySearch` handle is retained and can be freed while idle.
+    #[inline]
+    pub(crate) fn has_idle_search(&self) -> bool {
+        matches!(self.search, SearchState::Idle(_))
+    }
+
+    /// Frees an inactive (`Idle`) `GhosttySearch` handle so idle terminals release its C buffers.
+    /// Active searches remain attached.
+    pub(crate) fn release_idle_search(&mut self) {
+        if self.has_idle_search() {
+            let _ = self.search.step(SearchEvent::ReleaseIdle, None);
+        }
     }
 
     fn alloc_search(&self) -> Option<SearchHandle> {
