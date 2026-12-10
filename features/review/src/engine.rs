@@ -175,7 +175,7 @@ pub fn note_event(host: &mut dyn ReviewHost, ty: &str, data: &Value) -> bool {
 
 fn event_matches_active(host: &dyn ReviewHost, data: &Value) -> bool {
     let Some(active_sid) = host.active_session_id() else { return false };
-    let non_empty = |v: &Value| v.as_str().filter(|s| !s.is_empty());
+    fn non_empty(v: &Value) -> Option<&str> { v.as_str().filter(|s| !s.is_empty()) }
     let event_sid = non_empty(&data["sessionID"]);
     if event_sid == Some(active_sid) {
         return true;
