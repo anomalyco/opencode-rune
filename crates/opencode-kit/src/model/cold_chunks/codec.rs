@@ -81,8 +81,8 @@ fn write_message(w: &mut W, m: &Message) {
 fn read_message(r: &mut R<'_>) -> Option<Message> {
     Some(match r.u8()? {
         0 => Message::User { id: r.s()?, text: r.s()? },
-        1 => Message::Assistant(read_assistant_core(r, None)?),
-        2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant_core(r, None)?) },
+        1 => Message::Assistant(read_assistant_core(r, None, true)?),
+        2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant_core(r, None, true)?) },
         3 => Message::Compaction(read_compaction(r, true)?),
         4 => Message::Notice(read_notice_core(r, true)?),
         _ => return None,
@@ -144,10 +144,14 @@ pub(in crate::model) fn write_assistant_core(w: &mut W, a: &Assistant, lossless_
     w.n(changed.len()); for c in changed { w.s(c); }
 }
 
-pub(in crate::model) fn read_assistant_core(r: &mut R<'_>, preview_version: Option<u8>) -> Option<Assistant> {
+pub(in crate::model) fn read_assistant_core(
+    r: &mut R<'_>,
+    preview_version: Option<u8>,
+    compress_settled: bool,
+) -> Option<Assistant> {
     let (id, completed) = (r.s()?, OptTimestamp::from_option(r.oi()?));
-    let mut items = (0..r.n()?).map(|_| read_part_core(r, preview_version)).collect::<Option<Vec<_>>>()?;
-    if completed.is_some() {
+    let mut items = (0..r.n()?).map(|_| read_part_core(r, preview_version, compress_settled)).collect::<Option<Vec<_>>>()?;
+    if compress_settled && completed.is_some() {
         for p in &mut items {
             if let Part::Reasoning { text, .. } = p { text.settle(); }
         }
@@ -208,14 +212,22 @@ fn write_part_core(w: &mut W, p: &Part, lossless_cold: bool) {
     }
 }
 
-fn read_part_core(r: &mut R<'_>, preview_version: Option<u8>) -> Option<Part> {
+fn read_part_core(
+    r: &mut R<'_>,
+    preview_version: Option<u8>,
+    compress_settled: bool,
+) -> Option<Part> {
     Some(match r.u8()? {
         0 => Part::Text { text: r.s()? },
         1 => {
             let raw = r.str_slice()?;
             let started = r.i()?;
             let completed = OptTimestamp::from_option(r.oi()?);
-            let text = if completed.is_some() { ReasoningText::settled(raw) } else { ReasoningText::live(raw.to_owned()) };
+            let text = if compress_settled && completed.is_some() {
+                ReasoningText::settled(raw)
+            } else {
+                ReasoningText::live(raw.to_owned())
+            };
             Part::Reasoning { text, started, completed }
         }
         2 => {
@@ -226,7 +238,7 @@ fn read_part_core(r: &mut R<'_>, preview_version: Option<u8>) -> Option<Part> {
                 _ if preview_version.is_some() => ToolStatus::Error,
                 _ => return None,
             };
-            let settled = matches!(status, ToolStatus::Completed | ToolStatus::Error);
+            let settled = compress_settled && matches!(status, ToolStatus::Completed | ToolStatus::Error);
             if let Some(version) = preview_version {
                 let _title = r.str_slice()?;
                 if version < 6 {

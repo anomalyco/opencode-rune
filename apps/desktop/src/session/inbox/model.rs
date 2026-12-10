@@ -523,6 +523,32 @@ impl SidebarInboxState {
         }
     }
 
+    /// Whether cached snapshots from non-active servers are present for multi-server Inbox.
+    #[inline]
+    pub(crate) fn has_other_servers(&self) -> bool {
+        !self.servers.is_empty()
+    }
+
+    /// Descending `(active_ms, settled_ts)` timestamps of cached non-active-server rows so
+    /// `sidebar::list_stamp` detects whenever an active-server row overtakes a remote row.
+    pub(crate) fn other_server_rank_bounds(&self) -> (Vec<i64>, Vec<i64>) {
+        if self.servers.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let cap: usize = self.servers.iter().map(|(_, rows)| rows.len()).sum();
+        let mut active = Vec::with_capacity(cap);
+        let mut settled = Vec::with_capacity(cap);
+        for (_, rows) in &self.servers {
+            for r in rows {
+                active.push(r.session.updated);
+                settled.push(r.since.unwrap_or(0));
+            }
+        }
+        active.sort_unstable_by(|a, b| b.cmp(a));
+        settled.sort_unstable_by(|a, b| b.cmp(a));
+        (active, settled)
+    }
+
     /// A request arrived live at `at`.
     pub fn asked(&mut self, id: &str, at: i64) { self.asked.entry(id.to_owned()).or_insert(at); }
     /// Whether the inbox still shows its loader.
@@ -708,25 +734,16 @@ pub use super::snap::snap;
 
 /// Non-swapping tri-state readiness check for parked-server archived-root fetches (`load_archived`).
 pub(crate) fn parked_archived_readiness(
-    s: &App,
-    key: &ServerKey,
-    source: &Source,
-    now: f64,
-    now_inst: rune::time::Instant,
+    s: &App, key: &ServerKey, source: &Source, now: f64, now_inst: rune::time::Instant,
 ) -> crate::tick::ParkedReadiness {
-    use crate::tick::ParkedReadiness;
-    if !needs_archived(s) {
-        return ParkedReadiness::Idle;
-    }
+    use crate::tick::ParkedReadiness as R;
+    if !needs_archived(s) { return R::Idle; }
     let live = matches!(source, Source::Live { requests: Some(_), .. });
     match s.sidebar_inbox.archives.get(key).map(|a| &a.fetch) {
-        Some(ArchivedFetch::Loading { landed, .. }) => {
-            if landed.lock().unwrap_or_else(|e| e.into_inner()).is_some() { ParkedReadiness::ReadyNow } else { ParkedReadiness::Idle }
-        }
-        Some(ArchivedFetch::Loaded | ArchivedFetch::Failed) => ParkedReadiness::Idle,
-        Some(ArchivedFetch::Retrying { due, .. }) if live => ParkedReadiness::from_clock_due(*due, now, now_inst),
-        None | Some(ArchivedFetch::Idle) if live => ParkedReadiness::ReadyNow,
-        _ => ParkedReadiness::Idle,
+        Some(ArchivedFetch::Loading { landed, .. }) if landed.lock().unwrap_or_else(|e| e.into_inner()).is_some() => R::ReadyNow,
+        Some(ArchivedFetch::Retrying { due, .. }) if live => R::from_clock_due(*due, now, now_inst),
+        None | Some(ArchivedFetch::Idle) if live => R::ReadyNow,
+        _ => R::Idle,
     }
 }
 

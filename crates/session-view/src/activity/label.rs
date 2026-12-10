@@ -4,7 +4,9 @@
 //! never count: each is a row of its own (anomalyco/opencode#64017). Every count comes from the
 //! steps' parts, never from the rows drawn (`timeline/facts.ts`' `summarize`, #65012).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::events::{self, Event, Kind, Verb};
 use super::rules::{self, Layout, Mode};
@@ -49,22 +51,47 @@ pub struct Activity {
 
 impl Activity {
     /// The whole label, as its button names it.
+    /// Written into one pre-sized `String` (no intermediate head/tail `Vec`s or joins).
     pub fn text(&self) -> String {
-        let mut head_parts: Vec<&str> = Vec::new();
-        if !self.verb.is_empty() { head_parts.push(&self.verb); }
-        for c in &self.chips { head_parts.push(c); }
-        if !self.main.is_empty() { head_parts.push(&self.main); }
-        let head = head_parts.join(" ");
-        let mut tail = self.others.clone();
-        if !self.other_chips.is_empty() {
-            let joined = self.other_chips.join(" ");
-            if let Some(v) = &self.other_chips_verb {
-                tail.push(format!("{v} {joined}"));
-            } else {
-                tail.push(joined);
-            }
+        let words = |v: &[String]| v.iter().map(|s| s.len() + 2).sum::<usize>();
+        let cap = self.verb.len()
+            + self.main.len()
+            + words(&self.chips)
+            + words(&self.others)
+            + words(&self.other_chips)
+            + self.other_chips_verb.as_ref().map_or(0, |v| v.len() + 1)
+            + 6;
+        let mut out = String::with_capacity(cap);
+        let verb = (!self.verb.is_empty()).then_some(self.verb.as_str());
+        let main = (!self.main.is_empty()).then_some(self.main.as_str());
+        let head = verb.into_iter().chain(self.chips.iter().map(String::as_str)).chain(main);
+        push_joined(&mut out, head, " ");
+        if self.others.is_empty() && self.other_chips.is_empty() {
+            return out;
         }
-        if tail.is_empty() { head } else { format!("{head} · {}", tail.join(", ")) }
+        out.push_str(" · ");
+        push_joined(&mut out, self.others.iter().map(String::as_str), ", ");
+        if !self.other_chips.is_empty() {
+            if !self.others.is_empty() {
+                out.push_str(", ");
+            }
+            if let Some(v) = &self.other_chips_verb {
+                out.push_str(v);
+                out.push(' ');
+            }
+            push_joined(&mut out, self.other_chips.iter().map(String::as_str), " ");
+        }
+        out
+    }
+}
+
+/// Appends `parts` to `out` separated by `sep` (`join` without the intermediate `Vec`/`String`).
+fn push_joined<'a>(out: &mut String, parts: impl Iterator<Item = &'a str>, sep: &str) {
+    for (i, part) in parts.enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(part);
     }
 }
 
@@ -85,23 +112,57 @@ pub fn step_event(st: &Step) -> Option<Event> {
 
 /// What each background shell in a group did (`workEvents`): one that reports back in the group
 /// that started it counts once, as how it ended.
+///
+/// Each step's event is built once, and the launch and report indexes borrow their ids from
+/// those events, so no lookup allocates a key. Shell and session ids come from the app's own
+/// server, so `FxHash` is safe here.
 pub fn work_events(steps: &[Step]) -> Vec<Event> {
-    let launch = |st: &Step| st.tool_ref().and_then(|_| step_event(st));
-    let launched: HashSet<(Kind, String)> = steps.iter().filter_map(launch).filter_map(|e| events::work_key(&e).map(|(k, id)| (k, id.to_owned()))).collect();
-    let reports: HashMap<(Kind, String), Event> = steps.iter().filter(|st| matches!(st, Step::Notice(_))).filter_map(step_event)
-        .filter_map(|e| events::work_key(&e).map(|(k, id)| ((k, id.to_owned()), e.clone()))).collect();
-    steps.iter().filter_map(|st| match st {
-        Step::Notice(_) => step_event(st).filter(|e| events::work_key(e).is_none_or(|(k, id)| !launched.contains(&(k, id.to_owned())))),
-        _ if st.tool_ref().is_some() => {
-            let e = launch(st)?;
-            let outcome = events::work_key(&e).and_then(|(k, id)| reports.get(&(k, id.to_owned())));
-            Some(match outcome {
-                Some(o) if e.verb == Verb::Started => Event { verb: o.verb, failed: o.failed, running: false, ..e },
-                _ => e,
+    /// What becomes of a step's event once launches and reports are matched.
+    enum Fate {
+        Drop,
+        Keep,
+        Ended { verb: Verb, failed: bool },
+    }
+    let evs: Vec<Option<Event>> = steps.iter().map(step_event).collect();
+    let fates: Vec<Fate> = {
+        let launched: FxHashSet<(Kind, &str)> = steps
+            .iter()
+            .zip(&evs)
+            .filter(|(st, _)| st.tool_ref().is_some())
+            .filter_map(|(_, e)| events::work_key(e.as_ref()?))
+            .collect();
+        // Like the `collect` into a map it replaces: a later report of the same work wins.
+        let reports: FxHashMap<(Kind, &str), &Event> = steps
+            .iter()
+            .zip(&evs)
+            .filter(|(st, _)| matches!(st, Step::Notice(_)))
+            .filter_map(|(_, e)| e.as_ref())
+            .filter_map(|e| events::work_key(e).map(|key| (key, e)))
+            .collect();
+        steps
+            .iter()
+            .zip(&evs)
+            .map(|(st, e)| match (st, e) {
+                (_, None) => Fate::Drop,
+                (Step::Notice(_), Some(e)) => {
+                    if events::work_key(e).is_none_or(|key| !launched.contains(&key)) { Fate::Keep } else { Fate::Drop }
+                }
+                (st, Some(e)) if st.tool_ref().is_some() => match events::work_key(e).and_then(|key| reports.get(&key)) {
+                    Some(o) if e.verb == Verb::Started => Fate::Ended { verb: o.verb, failed: o.failed },
+                    _ => Fate::Keep,
+                },
+                _ => Fate::Drop,
             })
-        }
-        _ => None,
-    }).collect()
+            .collect()
+    };
+    evs.into_iter()
+        .zip(fates)
+        .filter_map(|(e, fate)| match fate {
+            Fate::Drop => None,
+            Fate::Keep => e,
+            Fate::Ended { verb, failed } => e.map(|e| Event { verb, failed, running: false, ..e }),
+        })
+        .collect()
 }
 
 /// The most consequential work names a group: changing files over running commands, and both
@@ -426,7 +487,8 @@ pub fn activity_with_work<'s>(steps: &[Step<'s>], work: &[Event], script_steps: 
         Mode::Tool => used.clone(),
         Mode::Explore => explore(true),
     };
-    let main = main_clauses.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(", ");
+    let mut main = String::with_capacity(main_clauses.iter().map(|c| c.text.len() + 2).sum());
+    push_joined(&mut main, main_clauses.iter().map(|c| c.text.as_str()), ", ");
     let verb = match mode {
         Mode::Explore => t!("ui.timeline.activity.explored"),
         Mode::Edit => t!("ui.timeline.activity.edited"),
