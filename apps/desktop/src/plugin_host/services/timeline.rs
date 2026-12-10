@@ -336,6 +336,19 @@ pub fn active_anchor_stamp(app: &App) -> u64 {
     }
     if let Some((row_key, _)) = app.timeline_fx.ends.recall.place(sid) {
         (2u8, row_key).hash(&mut h);
+        // Non-user row keys resolve via projected transcript rows in `active_message`; capture
+        // structural transcript version (invariant across intra-step streaming deltas) + revert.
+        if !row_key.starts_with("u-") && !row_key.starts_with("ui-") {
+            (
+                app.transcript_edits.session_signal_version(
+                    rune::Tracked::id(&app.transcripts),
+                    rune::Tracked::version(&app.transcripts),
+                ),
+                app.session_untracked(sid)
+                    .and_then(opencode_kit::model::SessionInfo::revert),
+            )
+                .hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -595,6 +608,18 @@ pub fn has_render_reader(app: &App) -> bool {
         || plugins.pill_answers.borrow().iter().any(|(_, e)| e.deps.contains(&Dep::TimelineActive));
     slot.cached_reader.set(Some((key.0, key.1, hit)));
     hit
+}
+
+/// Returns `(active_render_anchor, synced)` for `PluginPollState` quiescence:
+/// `(0, true)` when no running plugin surface reads `Dep::TimelineActive`, or
+/// `(active_anchor_stamp(app), last_render_anchor == stamp)` otherwise.
+pub(crate) fn render_anchor_state(app: &App) -> (u64, bool) {
+    let Some(slot) = app.kernel.slots.try_untracked(&TIMELINE_NAV) else { return (0, true); };
+    if !has_render_reader(app) {
+        return (0, true);
+    }
+    let anchor = active_anchor_stamp(app);
+    (anchor, slot.last_render_anchor.get() == anchor)
 }
 
 /// Advances opening/paging/placing seeks, expires pulse highlights, and wakes render-only
