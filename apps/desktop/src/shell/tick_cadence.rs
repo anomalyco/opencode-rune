@@ -1,5 +1,5 @@
-//! Explicit per-window poll cadence state machines (`PollCadence`, `SettingsGate`,
-//! `BgServerCadence`) and per-system deferral bitmasks for [`crate::tick`].
+//! Explicit per-window poll cadence state machines (`PollCadence`, `SettingsGate`, `IdleGates`,
+//! `BgServerCadence`, `PerfPollClock`) and per-system deferral bitmasks for [`crate::tick`].
 
 #![forbid(unsafe_code)]
 
@@ -11,13 +11,16 @@ use crate::App;
 pub(crate) const DRAG_BG_INTERVAL_SECS: f64 = 0.10;
 /// Maximum interval (seconds) between full system polls on quiet animation frames.
 pub(crate) const QUIET_FULL_INTERVAL_SECS: f64 = 0.08;
-/// Maximum interval (seconds) between parked background server swaps on quiet animation frames.
+/// Maximum interval (seconds) between parked background server swaps (10 Hz even on `Full` ticks).
 pub(crate) const QUIET_BG_SRV_INTERVAL_SECS: f64 = 0.10;
 /// Trailing single-shot flush delay (seconds) armed when a same-clock follow-up defers work.
 pub(crate) const SAME_FRAME_FLUSH_DELAY_SECS: f64 = 0.016;
+/// Maximum interval (seconds) between live `perf::poll` shared-feed / OS-sample passes (`4 Hz`).
+pub(crate) const PERF_POLL_CADENCE_SECS: f64 = 0.25;
 
 pub(crate) const CADENCE_WAKE_KEY: WakeKey = WakeKey::new(0x5449_434B_504F_4C4C);
 pub(crate) const BG_SRV_WAKE_KEY: WakeKey = WakeKey::new(0x4247_5352_5650_4F4C);
+pub(crate) const PERF_POLL_WAKE_KEY: WakeKey = WakeKey::new(0x5045_5246_504F_4C4C);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PollMode {
@@ -44,6 +47,157 @@ const fn step_settings_gate(prev: SettingsGate, active: bool) -> (SettingsGate, 
         (_, true) => (SettingsGate::Open, false),
         (SettingsGate::Open, false) => (SettingsGate::Closed, false),
         (SettingsGate::Closed, false) => (SettingsGate::Closed, true),
+    }
+}
+
+/// Explicit two-state gate for closed/idle modal pickers, popups, and surfaces: `Open -> Closed`
+/// flushes one cleanup pass, and steady-state `Closed -> Closed` skips even on `PollMode::Full`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Gate {
+    #[default]
+    Closed,
+    Open,
+}
+
+#[inline]
+const fn step_gate(prev: Gate, active: bool) -> (Gate, bool) {
+    match (prev, active) {
+        (_, true) => (Gate::Open, false),
+        (Gate::Open, false) => (Gate::Closed, false),
+        (Gate::Closed, false) => (Gate::Closed, true),
+    }
+}
+
+/// Bundled per-surface explicit gates carried in [`PollCadence`].
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IdleGates {
+    pub(crate) settings: SettingsGate,
+    pub(crate) switcher: Gate,
+    pub(crate) home: Gate,
+    pub(crate) project_switcher: Gate,
+    pub(crate) branch_picker: Gate,
+    pub(crate) mentions: Gate,
+    pub(crate) find: Gate,
+    pub(crate) model_picker: Gate,
+    pub(crate) dictation: Gate,
+    pub(crate) egg: Gate,
+    pub(crate) hover_prefetch: Gate,
+}
+
+/// Untracked, zero-allocation live activity snapshot sampled once per tick to step [`IdleGates`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IdleActivity {
+    pub(crate) settings: bool,
+    pub(crate) switcher: bool,
+    pub(crate) home: bool,
+    pub(crate) project_switcher: bool,
+    pub(crate) branch_picker: bool,
+    pub(crate) mentions: bool,
+    pub(crate) find: bool,
+    pub(crate) model_picker: bool,
+    pub(crate) dictation: bool,
+    pub(crate) egg: bool,
+    pub(crate) hover_prefetch: bool,
+    pub(crate) todos_animating: bool,
+    pub(crate) files_has_videos: bool,
+}
+
+impl IdleGates {
+    fn step(&mut self, a: IdleActivity, throttle: bool) -> u16 {
+        let (settings, skip_settings) = step_settings_gate(self.settings, a.settings);
+        self.settings = settings;
+        let (switcher, skip_switcher) = step_gate(self.switcher, a.switcher);
+        self.switcher = switcher;
+        let (home, skip_home) = step_gate(self.home, a.home);
+        self.home = home;
+        let (project_switcher, skip_project_switcher) =
+            step_gate(self.project_switcher, a.project_switcher);
+        self.project_switcher = project_switcher;
+        let (branch_picker, skip_branch_picker) = step_gate(self.branch_picker, a.branch_picker);
+        self.branch_picker = branch_picker;
+        let (mentions, skip_mentions) = step_gate(self.mentions, a.mentions);
+        self.mentions = mentions;
+        let (find, skip_find) = step_gate(self.find, a.find);
+        self.find = find;
+        let (model_picker, skip_model_picker) = step_gate(self.model_picker, a.model_picker);
+        self.model_picker = model_picker;
+        let (dictation, skip_dictation) = step_gate(self.dictation, a.dictation);
+        self.dictation = dictation;
+        let (egg, skip_egg) = step_gate(self.egg, a.egg);
+        self.egg = egg;
+        let (hover_prefetch, skip_hover_prefetch) =
+            step_gate(self.hover_prefetch, a.hover_prefetch);
+        self.hover_prefetch = hover_prefetch;
+
+        let mut mask = if skip_settings { SKIP_SETTINGS_CLOSED } else { 0 };
+        if !throttle {
+            return mask;
+        }
+        if skip_switcher { mask |= SKIP_SWITCHER_IDLE; }
+        if skip_home { mask |= SKIP_HOME_IDLE; }
+        if skip_project_switcher { mask |= SKIP_PROJECT_SWITCHER_IDLE; }
+        if skip_branch_picker { mask |= SKIP_BRANCH_PICKER_IDLE; }
+        if skip_mentions { mask |= SKIP_MENTIONS_IDLE; }
+        if skip_find { mask |= SKIP_FIND_IDLE; }
+        if skip_model_picker { mask |= SKIP_MODEL_PICKER_IDLE; }
+        if skip_dictation { mask |= SKIP_DICTATION_IDLE; }
+        if skip_egg { mask |= SKIP_EGG_IDLE; }
+        if skip_hover_prefetch { mask |= SKIP_HOVER_PREFETCH_IDLE; }
+        mask
+    }
+}
+
+/// Samples untracked live activity across modals, pickers, and optional surfaces (zero alloc).
+pub(crate) fn capture_idle_activity(s: &App) -> IdleActivity {
+    let sl = &s.kernel.slots;
+    let settings_busy = sl
+        .try_untracked(&crate::settings::SETTINGS_PAGES)
+        .is_some_and(|sp| sp.has_background_work());
+    let on_home = *Tracked::untracked(&s.route) == crate::Route::Home;
+    let switcher = on_home
+        || sl.try_untracked(&crate::switcher::SWITCHER).is_some_and(|sw| sw.needs_poll())
+        || !s.session_search.is_empty()
+        || sl.try_untracked(&crate::fulltext::FULLTEXT).is_some_and(|ft| !ft.is_idle());
+    let home = on_home
+        || sl
+            .try_untracked(&crate::view::home::list::HOME_HOVER)
+            .is_some_and(|hh| hh.is_scrolling());
+    let project_switcher = sl
+        .try_untracked(&crate::project_switcher::PROJECT_SWITCHER)
+        .is_some_and(|ps| ps.is_open());
+    let branch_picker = sl
+        .try_untracked(&crate::new_worktree::NEW_WORKTREE)
+        .is_some_and(|nw| nw.picker.is_open() || nw.picker.typeahead.pending());
+    let mentions = sl
+        .try_untracked(&crate::suggestions::SUGGEST)
+        .is_some_and(|sg| sg.state.context().is_some())
+        || sl.try_untracked(&crate::mentions::MENTIONS).is_some_and(|m| !m.is_idle());
+    let find = sl.try_untracked(&crate::find::FIND).is_some_and(|f| f.is_open());
+    let model_picker = s.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model);
+    let dictation = crate::dictation::needs_poll(s);
+    let egg = sl.try_untracked(&crate::egg::EGG).is_some_and(|e| e.live.is_some())
+        || crate::egg::sound::capturing();
+    let hover_prefetch = sl
+        .try_untracked(&crate::session::pages::HOVER_PREFETCH)
+        .is_some_and(|hp| hp.is_pending());
+    let todos_animating = crate::todos::is_animating(s);
+    let files_has_videos = sl
+        .try_untracked(&crate::files::FILES)
+        .is_some_and(|f| f.sessions.values().any(|ws| !ws.videos.is_empty()));
+    IdleActivity {
+        settings: s.settings_open() || settings_busy,
+        switcher,
+        home,
+        project_switcher,
+        branch_picker,
+        mentions,
+        find,
+        model_picker,
+        dictation,
+        egg,
+        hover_prefetch,
+        todos_animating,
+        files_has_videos,
     }
 }
 
@@ -137,11 +291,11 @@ pub(crate) enum PollCadence {
         last_full_at: f64,
         last_poll_at: f64,
         last_full_stamp: QuietStamp,
-        settings: SettingsGate,
+        gates: IdleGates,
     },
     Dragging {
         last_full_at: f64,
-        settings: SettingsGate,
+        gates: IdleGates,
     },
 }
 
@@ -151,7 +305,7 @@ pub(crate) struct PollCadenceInput {
     pub(crate) throttle: bool,
     pub(crate) dragging: bool,
     pub(crate) input_active: bool,
-    pub(crate) settings_active: bool,
+    pub(crate) activity: IdleActivity,
     pub(crate) stamp: QuietStamp,
 }
 
@@ -164,7 +318,7 @@ pub(crate) enum PollCadenceEvent {
 #[derive(Clone, Copy)]
 pub(crate) struct PollCadenceDecision {
     pub(crate) mode: PollMode,
-    pub(crate) skip_settings: bool,
+    pub(crate) skip_mask: u16,
     pub(crate) wake: WakeEffect,
 }
 
@@ -175,19 +329,15 @@ pub(crate) fn step_poll_cadence(
     match event {
         PollCadenceEvent::Finished { now, mode, pre_stamp, post_stamp } => {
             if mode == PollMode::Full {
-                if let PollCadence::Active { last_full_at, last_poll_at, settings, .. } = *state {
+                if let PollCadence::Active { last_full_at, last_poll_at, gates, .. } = *state {
                     *state = PollCadence::Active {
                         last_full_at,
                         last_poll_at,
                         last_full_stamp: post_stamp,
-                        settings,
+                        gates,
                     };
                 }
-                return PollCadenceDecision {
-                    mode,
-                    skip_settings: false,
-                    wake: WakeEffect::None,
-                };
+                return PollCadenceDecision { mode, skip_mask: 0, wake: WakeEffect::None };
             }
             let wake = if matches!(mode, PollMode::Quiet | PollMode::SameFrame)
                 && post_stamp != pre_stamp
@@ -196,81 +346,73 @@ pub(crate) fn step_poll_cadence(
             } else {
                 WakeEffect::None
             };
-            PollCadenceDecision { mode, skip_settings: false, wake }
+            PollCadenceDecision { mode, skip_mask: 0, wake }
         }
         PollCadenceEvent::Begin(i) => step_poll_begin(state, i),
     }
 }
 
 fn step_poll_begin(state: &mut PollCadence, i: PollCadenceInput) -> PollCadenceDecision {
-    let prev_settings = match *state {
-        PollCadence::Initial => SettingsGate::Closed,
-        PollCadence::Active { settings, .. } | PollCadence::Dragging { settings, .. } => settings,
+    let mut gates = match *state {
+        PollCadence::Initial => IdleGates::default(),
+        PollCadence::Active { gates, .. } | PollCadence::Dragging { gates, .. } => gates,
     };
-    let (settings, skip_settings) = step_settings_gate(prev_settings, i.settings_active);
+    let idle_mask = gates.step(i.activity, i.throttle);
     if !i.throttle {
         *state = if i.dragging {
-            PollCadence::Dragging { last_full_at: i.now, settings }
+            PollCadence::Dragging { last_full_at: i.now, gates }
         } else {
             PollCadence::Active {
                 last_full_at: i.now,
                 last_poll_at: i.now,
                 last_full_stamp: i.stamp,
-                settings,
+                gates,
             }
         };
         return PollCadenceDecision {
             mode: PollMode::Full,
-            skip_settings,
+            skip_mask: skip_mask_for(PollMode::Full, idle_mask, i.activity),
             wake: WakeEffect::Cancel,
         };
     }
-    match (*state, i.dragging) {
+    let (mode, wake) = match (*state, i.dragging) {
         (PollCadence::Dragging { .. }, false) => {
             *state = PollCadence::Active {
                 last_full_at: i.now,
                 last_poll_at: i.now,
                 last_full_stamp: i.stamp,
-                settings,
+                gates,
             };
-            PollCadenceDecision { mode: PollMode::Full, skip_settings, wake: WakeEffect::Cancel }
+            (PollMode::Full, WakeEffect::Cancel)
         }
         (
             PollCadence::Dragging { last_full_at, .. } | PollCadence::Active { last_full_at, .. },
             true,
         ) if i.now >= last_full_at && (i.now - last_full_at) + 1e-4 < DRAG_BG_INTERVAL_SECS => {
-            *state = PollCadence::Dragging { last_full_at, settings };
-            PollCadenceDecision {
-                mode: PollMode::Drag,
-                skip_settings,
-                wake: WakeEffect::At(last_full_at + DRAG_BG_INTERVAL_SECS),
-            }
+            *state = PollCadence::Dragging { last_full_at, gates };
+            (PollMode::Drag, WakeEffect::At(last_full_at + DRAG_BG_INTERVAL_SECS))
         }
         (_, true) => {
-            *state = PollCadence::Dragging { last_full_at: i.now, settings };
-            PollCadenceDecision { mode: PollMode::Full, skip_settings, wake: WakeEffect::Cancel }
+            *state = PollCadence::Dragging { last_full_at: i.now, gates };
+            (PollMode::Full, WakeEffect::Cancel)
         }
         (PollCadence::Initial, false) => {
             *state = PollCadence::Active {
                 last_full_at: i.now,
                 last_poll_at: i.now,
                 last_full_stamp: i.stamp,
-                settings,
+                gates,
             };
-            PollCadenceDecision { mode: PollMode::Full, skip_settings, wake: WakeEffect::None }
+            (PollMode::Full, WakeEffect::None)
         }
         (PollCadence::Active { last_full_at, last_poll_at, last_full_stamp, .. }, false) => {
             let quiet_state = !i.input_active && i.stamp == last_full_stamp;
             if quiet_state && i.now.to_bits() == last_poll_at.to_bits() {
                 *state =
-                    PollCadence::Active { last_full_at, last_poll_at, last_full_stamp, settings };
+                    PollCadence::Active { last_full_at, last_poll_at, last_full_stamp, gates };
                 let due =
                     (last_full_at + QUIET_FULL_INTERVAL_SECS).max(i.now + SAME_FRAME_FLUSH_DELAY_SECS);
-                PollCadenceDecision {
-                    mode: PollMode::SameFrame,
-                    skip_settings,
-                    wake: WakeEffect::At(due),
-                }
+                (PollMode::SameFrame, WakeEffect::At(due))
             } else if quiet_state
                 && i.now >= last_full_at
                 && (i.now - last_full_at) + 1e-4 < QUIET_FULL_INTERVAL_SECS
@@ -279,28 +421,21 @@ fn step_poll_begin(state: &mut PollCadence, i: PollCadenceInput) -> PollCadenceD
                     last_full_at,
                     last_poll_at: i.now,
                     last_full_stamp,
-                    settings,
+                    gates,
                 };
-                PollCadenceDecision {
-                    mode: PollMode::Quiet,
-                    skip_settings,
-                    wake: WakeEffect::At(last_full_at + QUIET_FULL_INTERVAL_SECS),
-                }
+                (PollMode::Quiet, WakeEffect::At(last_full_at + QUIET_FULL_INTERVAL_SECS))
             } else {
                 *state = PollCadence::Active {
                     last_full_at: i.now,
                     last_poll_at: i.now,
                     last_full_stamp: i.stamp,
-                    settings,
+                    gates,
                 };
-                PollCadenceDecision {
-                    mode: PollMode::Full,
-                    skip_settings,
-                    wake: WakeEffect::Cancel,
-                }
+                (PollMode::Full, WakeEffect::Cancel)
             }
         }
-    }
+    };
+    PollCadenceDecision { mode, skip_mask: skip_mask_for(mode, idle_mask, i.activity), wake }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -313,15 +448,19 @@ pub(crate) enum BgServerCadence {
 
 #[derive(Clone, Copy)]
 pub(crate) enum BgServerEvent {
-    Poll { now: f64, throttle: bool, dragging: bool, mode: PollMode },
+    Poll { now: f64, throttle: bool, dragging: bool },
     Empty,
 }
 
+/// Decoupled cadence for parked background server halves: enforces `QUIET_BG_SRV_INTERVAL_SECS`
+/// (`100 ms` / 10 Hz) even on `PollMode::Full` frames so foreground streaming/scrolling never polls
+/// parked servers at display refresh rate, while flushing immediately on drag release or after an
+/// idle gap (`>= 100 ms`) and cancelling `BG_SRV_WAKE_KEY` when zero parked servers remain.
 pub(crate) fn step_bg_server_cadence(
     state: &mut BgServerCadence,
     event: BgServerEvent,
 ) -> (bool, WakeEffect) {
-    let BgServerEvent::Poll { now, throttle, dragging, mode } = event else {
+    let BgServerEvent::Poll { now, throttle, dragging } = event else {
         let wake = if matches!(*state, BgServerCadence::Initial) {
             WakeEffect::None
         } else {
@@ -358,12 +497,7 @@ pub(crate) fn step_bg_server_cadence(
             (true, WakeEffect::None)
         }
         (BgServerCadence::Active { last_polled_at }, false) => {
-            if now.to_bits() == last_polled_at.to_bits() && mode != PollMode::Full {
-                (false, WakeEffect::At(now + SAME_FRAME_FLUSH_DELAY_SECS))
-            } else if mode == PollMode::Quiet
-                && now >= last_polled_at
-                && (now - last_polled_at) + 1e-4 < QUIET_BG_SRV_INTERVAL_SECS
-            {
+            if now >= last_polled_at && (now - last_polled_at) + 1e-4 < QUIET_BG_SRV_INTERVAL_SECS {
                 (false, WakeEffect::At(last_polled_at + QUIET_BG_SRV_INTERVAL_SECS))
             } else {
                 *state = BgServerCadence::Active { last_polled_at: now };
@@ -382,27 +516,40 @@ pub(crate) fn apply_wake(tx: &mut Tx, key: WakeKey, wake: WakeEffect) {
     }
 }
 
-const SKIP_SAME_FRAME: u8 = 1 << 0;
-const SKIP_SETTINGS_CLOSED: u8 = 1 << 1;
-const SKIP_QUIET: u8 = 1 << 2;
-const SKIP_DRAG: u8 = 1 << 3;
+const SKIP_SAME_FRAME: u16 = 1 << 0;
+const SKIP_SETTINGS_CLOSED: u16 = 1 << 1;
+const SKIP_QUIET: u16 = 1 << 2;
+const SKIP_DRAG: u16 = 1 << 3;
+const SKIP_SWITCHER_IDLE: u16 = 1 << 4;
+const SKIP_HOME_IDLE: u16 = 1 << 5;
+const SKIP_PROJECT_SWITCHER_IDLE: u16 = 1 << 6;
+const SKIP_BRANCH_PICKER_IDLE: u16 = 1 << 7;
+const SKIP_MENTIONS_IDLE: u16 = 1 << 8;
+const SKIP_FIND_IDLE: u16 = 1 << 9;
+const SKIP_MODEL_PICKER_IDLE: u16 = 1 << 10;
+const SKIP_DICTATION_IDLE: u16 = 1 << 11;
+const SKIP_EGG_IDLE: u16 = 1 << 12;
+const SKIP_HOVER_PREFETCH_IDLE: u16 = 1 << 13;
+const SKIP_TODOS_QUIET: u16 = 1 << 14;
+const SKIP_FILES_QUIET: u16 = 1 << 15;
 
 #[inline]
-pub(crate) const fn skip_mask_for(mode: PollMode, skip_settings: bool) -> u8 {
-    let settings = if skip_settings { SKIP_SETTINGS_CLOSED } else { 0 };
+const fn skip_mask_for(mode: PollMode, idle_mask: u16, activity: IdleActivity) -> u16 {
+    let quiet_cond = (if !activity.todos_animating { SKIP_TODOS_QUIET } else { 0 })
+        | (if !activity.files_has_videos { SKIP_FILES_QUIET } else { 0 });
     match mode {
-        PollMode::Full => settings,
-        PollMode::SameFrame => SKIP_SAME_FRAME | settings,
-        PollMode::Quiet => SKIP_SAME_FRAME | SKIP_QUIET | settings,
-        PollMode::Drag => SKIP_SAME_FRAME | SKIP_QUIET | SKIP_DRAG | settings,
+        PollMode::Full => idle_mask,
+        PollMode::SameFrame => SKIP_SAME_FRAME | idle_mask,
+        PollMode::Quiet => SKIP_SAME_FRAME | SKIP_QUIET | quiet_cond | idle_mask,
+        PollMode::Drag => SKIP_SAME_FRAME | SKIP_QUIET | SKIP_DRAG | quiet_cond | idle_mask,
     }
 }
 
 /// Per-system deferral bitmasks evaluated once per resolved schedule into `SkipPlan`.
-/// Interactive typeahead pickers, agent RPC/MCP executors, and frame-stepped animations stay live
-/// during `Quiet` (each has an O(1) idle fast path), while purely periodic/background systems
-/// defer cleanly to the 80 ms `Full` cadence.
-pub(crate) fn system_skip_flags(name: &'static str) -> u8 {
+/// Interactive pickers, overlays, and optional surfaces stay live (`0 ms`) whenever open or armed
+/// and skip cleanly when steady closed; agent RPC/MCP executors and `history.message_nav` never
+/// skip during `Quiet`.
+pub(crate) fn system_skip_flags(name: &'static str) -> u16 {
     match name {
         "windows.persist" | "tab_hibernate.poll" | "annotations.poll_saved"
         | "updater.poll_owed" | "windows.peer.behind" | "reconnect.audit"
@@ -413,7 +560,7 @@ pub(crate) fn system_skip_flags(name: &'static str) -> u8 {
         | "automations.poll" | "auto_tab_groups.poll" | "snooze-tabs.poll" => SKIP_SAME_FRAME,
         "settings.search" | "settings.servers_unavailable" | "settings.worktrees"
         | "settings.project" | "settings.about" | "settings.theme_picker"
-        | "settings.projects" => SKIP_SETTINGS_CLOSED,
+        | "settings.secrets" | "settings.projects" => SKIP_SETTINGS_CLOSED,
         "restore.persist" | "session_menu.unread" | "session_menu.preferences"
         | "restore.places" | "restore.undo" | "appearance.icons" | "speech.poll"
         | "notifications.poll" | "deep_links.drain" | "flags.poll" | "quote.poll"
@@ -422,30 +569,80 @@ pub(crate) fn system_skip_flags(name: &'static str) -> u8 {
         | "session_menu.poll_rename" | "session_menu.poll_delete" | "turn_diffs.poll"
         | "review.poll" | "plugin_host.inspector.poll" | "tab_hints.poll" | "tab_preview.poll"
         | "sidebar-sections.poll" | "new_navigation.poll" | "inbox_model.poll"
-        | "session_status.poll" => SKIP_QUIET,
-        "dictation.poll" | "files.poll" | "switcher.poll" | "mentions.poll"
-        | "workspace_tools.home_search" | "workspace_tools.branch_picker" | "find.poll"
-        | "project_switcher.poll" | "browser_rpc.poll" | "egg.poll" | "history.message_nav"
-        | "model_picker.hover" => SKIP_DRAG,
+        | "session_status.poll" | "tab-groups.poll" | "sidebar-selection.poll"
+        | "restore.show_draft" => SKIP_QUIET,
+        "switcher.poll" => SKIP_SWITCHER_IDLE | SKIP_DRAG,
+        "workspace_tools.home_search" | "home_hover.poll" => SKIP_HOME_IDLE | SKIP_DRAG,
+        "project_switcher.poll" => SKIP_PROJECT_SWITCHER_IDLE | SKIP_DRAG,
+        "workspace_tools.branch_picker" => SKIP_BRANCH_PICKER_IDLE | SKIP_DRAG,
+        "mentions.poll" => SKIP_MENTIONS_IDLE | SKIP_DRAG,
+        "find.poll" => SKIP_FIND_IDLE | SKIP_DRAG,
+        "model_picker.hover" => SKIP_MODEL_PICKER_IDLE | SKIP_DRAG,
+        "dictation.poll" => SKIP_DICTATION_IDLE | SKIP_DRAG,
+        "egg.poll" => SKIP_EGG_IDLE | SKIP_DRAG,
+        "hover_prefetch.poll" => SKIP_HOVER_PREFETCH_IDLE,
+        "timeline_extras.todos" => SKIP_TODOS_QUIET,
+        "files.poll" => SKIP_FILES_QUIET | SKIP_DRAG,
+        "browser_rpc.poll" | "history.message_nav" => SKIP_DRAG,
         _ => 0,
     }
 }
 
-/// Explicit same-clock short-circuit state for [`crate::shell::perf::poll`].
+/// Explicit cadence state machine for [`crate::shell::perf::poll`]: gates shared-feed mutex
+/// locks, OS-memory ingest, and `PERF` slot mutations to [`PERF_POLL_CADENCE_SECS`] (`4 Hz`)
+/// while leaving `WindowMonitor` frame-end recording, trigger-freeze transitions, ceiling
+/// step-ups, and optional 3rd-party live charts immediate.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum PerfPollClock {
     #[default]
     Unpolled,
-    Polled { last_clock_bits: u64, last_drawn_seq: u64 },
+    Polled {
+        last_clock: f64,
+        last_drawn_seq: u64,
+        next_due_clock: f64,
+        wake_armed: bool,
+    },
 }
 
 impl PerfPollClock {
     #[inline]
-    pub(crate) fn matches_same_clock(self, clock: f64, drawn_seq: u64) -> bool {
-        matches!(
-            self,
-            Self::Polled { last_clock_bits, last_drawn_seq }
-                if last_clock_bits == clock.to_bits() && last_drawn_seq == drawn_seq
-        )
+    pub(crate) fn can_defer(self, clock: f64, frozen: bool) -> bool {
+        match self {
+            Self::Unpolled => false,
+            Self::Polled { .. } if frozen => true,
+            Self::Polled { last_clock, next_due_clock, .. } => {
+                clock >= last_clock && clock + 1e-6 < next_due_clock
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn needs_trailing_wake(self, drawn_seq: u64) -> Option<f64> {
+        match self {
+            Self::Polled { last_drawn_seq, next_due_clock, wake_armed: false, .. }
+                if drawn_seq != last_drawn_seq =>
+            {
+                Some(next_due_clock)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn with_wake_armed(self) -> Self {
+        match self {
+            Self::Unpolled => Self::Unpolled,
+            Self::Polled { last_clock, last_drawn_seq, next_due_clock, .. } => Self::Polled {
+                last_clock,
+                last_drawn_seq,
+                next_due_clock,
+                wake_armed: true,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn had_wake_armed(self) -> bool {
+        matches!(self, Self::Polled { wake_armed: true, .. })
     }
 }

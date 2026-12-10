@@ -16,7 +16,25 @@ use rune_perf_monitor::{
 use crate::stories::scenes::open_scene;
 use crate::{App, Route};
 
-use super::install_seeded;
+use rune_psychoscript::Data;
+
+use super::{PERF, PanelMode, install_seeded};
+
+/// Returns the deterministic headless `--snap` view override, or `Data::Nil` during live runs
+/// (retained for `Diagnostics.Get("perf.seed")` compatibility).
+pub fn seed_view_data(app: &App) -> Data {
+    let Some(slot) = app.kernel.slots.try_untracked(&PERF).filter(|s| s.mode == PanelMode::Seeded)
+    else {
+        return Data::Nil;
+    };
+    let layout = slot.state.layout();
+    let edge = if layout.is_right() { "right" } else { "bottom" };
+    crate::plugin_host::services::map([
+        ("edge", Data::String(edge.to_owned())),
+        ("compact", Data::Bool(layout.is_compact())),
+        ("stageMode", Data::String(slot.state.stage_mode().as_str().to_owned())),
+    ])
+}
 
 #[derive(Clone, Copy)]
 enum Preset {

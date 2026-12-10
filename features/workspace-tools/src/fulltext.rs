@@ -238,6 +238,11 @@ impl Surfaces {
         self.get(which).state.shown()
     }
 
+    /// True when neither the palette nor Home full-text surface has an active or answered query.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.palette.state, State::Idle) && matches!(self.home.state, State::Idle)
+    }
+
     pub fn indexing_history(&self, which: Surface) -> bool {
         matches!(self.get(which).state, State::Answered { coverage: Coverage::Partial, .. } | State::Asking { shown: Last::Rows(_, Coverage::Partial), .. })
     }

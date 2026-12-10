@@ -5,7 +5,7 @@
 //! (`Ingest`, `Derive`, `React`, `Persist`), ordered by declared [`stage`] barriers and explicit
 //! `after` edges independently of feature registration order.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use opencode_kernel::{LifecycleScheduler, Phase, Stage};
@@ -86,14 +86,14 @@ const HIDE_SNAPSHOT_COOLDOWN_SECS: f64 = 180.0;
 use crate::shell::tick_cadence::{
     BG_SRV_WAKE_KEY, BgServerCadence, BgServerEvent, CADENCE_WAKE_KEY, PollCadence,
     PollCadenceDecision, PollCadenceEvent, PollCadenceInput, PollMode, QuietStamp, apply_wake,
-    capture_quiet_stamp, skip_mask_for, step_bg_server_cadence, step_poll_cadence,
+    capture_idle_activity, capture_quiet_stamp, step_bg_server_cadence, step_poll_cadence,
     system_skip_flags,
 };
 
-/// Precomputed per-system deferral bitmasks (`1 B` per system) keyed by resolved `schedule_id`.
+/// Precomputed per-system deferral bitmasks (`2 B` per system) keyed by resolved `schedule_id`.
 struct SkipPlan {
     schedule_id: u64,
-    flags: Box<[u8]>,
+    flags: Box<[u16]>,
 }
 
 /// Precomputed per-system host-span classification, allocated only while the perf monitor is open
@@ -109,14 +109,21 @@ struct SpanPlan {
     entries: Box<[SystemSpanPlan]>,
 }
 
+/// Reusable pre-stream dock face snapshot so active docks avoid allocating `Option<String>` twice
+/// per streaming frame.
+#[derive(Default)]
+struct DockFaceSnap {
+    present: bool,
+    id: String,
+}
+
 /// Per-frame tick handoff slot carrying `asked_dock_face`, explicit cadence state machines, and
-/// cached scheduler plans in untracked `Cell`s (zero `Tracked` bumps per poll).
+/// cached scheduler plans in untracked cells (zero `Tracked` bumps per poll).
 #[derive(Default)]
 struct TickFrame {
-    asked_dock_face: Cell<Option<String>>,
+    asked_dock_face: RefCell<DockFaceSnap>,
     cadence: Cell<PollCadence>,
     bg_srv_cadence: Cell<BgServerCadence>,
-    current_mode: Cell<PollMode>,
     last_hide_save_at: Cell<Option<f64>>,
     skip_plan: Cell<Option<SkipPlan>>,
     span_plan: Cell<Option<SpanPlan>>,
@@ -145,13 +152,13 @@ fn ensure_tick_frame(s: &mut App) -> &TickFrame {
 }
 
 /// Decides whether parked background server halves (`poll.bg_servers`) should swap in and poll
-/// on this tick via [`BgServerCadence`], throttling quiet animation frames and resize drags while
-/// flushing immediately on `PollMode::Full` and drag release.
+/// on this tick via [`BgServerCadence`], enforcing `100 ms` (10 Hz) even during active foreground
+/// streaming/scrolling while flushing immediately on drag release or after an idle gap.
 pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let (dragging, throttle) = (is_resize_dragging(s), can_throttle(s));
     let tf = ensure_tick_frame(s);
     let mut state = tf.bg_srv_cadence.get();
-    let event = BgServerEvent::Poll { now, throttle, dragging, mode: tf.current_mode.get() };
+    let event = BgServerEvent::Poll { now, throttle, dragging };
     let (should_poll, wake) = step_bg_server_cadence(&mut state, event);
     tf.bg_srv_cadence.set(state);
     apply_wake(tx, BG_SRV_WAKE_KEY, wake);
@@ -169,24 +176,19 @@ pub(crate) fn cancel_bg_servers_wake(s: &mut App, tx: &mut Tx) {
 
 fn select_poll_cadence(s: &mut App, now: f64, tx: &mut Tx) -> (PollCadenceDecision, QuietStamp) {
     let stamp = capture_quiet_stamp(s, tx);
-    let settings_busy = s
-        .kernel
-        .slots
-        .try_untracked(&crate::settings::SETTINGS_PAGES)
-        .is_some_and(|sp| sp.has_background_work());
+    let activity = capture_idle_activity(s);
     let input = PollCadenceInput {
         now,
         throttle: can_throttle(s),
         dragging: is_resize_dragging(s),
         input_active: tx.input_waiting() || tx.is_app_dragging(),
-        settings_active: s.settings_open() || settings_busy,
+        activity,
         stamp,
     };
     let tf = ensure_tick_frame(s);
     let mut state = tf.cadence.get();
     let decision = step_poll_cadence(&mut state, PollCadenceEvent::Begin(input));
     tf.cadence.set(state);
-    tf.current_mode.set(decision.mode);
     apply_wake(tx, CADENCE_WAKE_KEY, decision.wake);
     (decision, stamp)
 }
@@ -453,16 +455,47 @@ fn run_poll_tail(s: &mut App, tx: &mut Tx, app_changed: bool) -> bool {
 }
 
 impl App {
-    pub(crate) fn take_asked_dock_face(&mut self) -> Option<String> {
-        ensure_tick_frame(self).asked_dock_face.take()
+    /// Compares the current dock face against the pre-stream snapshot without allocating.
+    pub(crate) fn dock_face_changed_since_stream(&self) -> bool {
+        let current = self.dock_face_str();
+        match self.kernel.slots.try_untracked(&TICK_FRAME) {
+            Some(tf) => {
+                let mut snap = tf.asked_dock_face.borrow_mut();
+                let asked = snap.present.then_some(snap.id.as_str());
+                let diff = current != asked;
+                snap.present = false;
+                diff
+            }
+            None => current.is_some(),
+        }
     }
 }
 
 /// Snapshots `dock_face`, drains live SSE/WS events and due fixture playback events, and runs
 /// `stop::poll` at the exact mid-ingest boundary (`31a59a9:apps/desktop/src/main.rs`).
 pub(crate) fn poll_stream(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let asked = s.dock_face();
-    ensure_tick_frame(s).asked_dock_face.set(asked);
+    {
+        ensure_tick_frame(s);
+        let current = s.dock_face_str();
+        if let Some(tf) = s.kernel.slots.try_untracked(&TICK_FRAME) {
+            let mut snap = tf.asked_dock_face.borrow_mut();
+            match current {
+                Some(id) => {
+                    snap.present = true;
+                    if snap.id != id {
+                        snap.id.clear();
+                        snap.id.push_str(id);
+                    }
+                }
+                None => {
+                    snap.present = false;
+                    if snap.id.capacity() > 0 {
+                        snap.id = String::new();
+                    }
+                }
+            }
+        }
+    }
     let mut changed = incoming::poll(s, tx);
     while s.fixture_run.playback.front().is_some_and(|e| e.0 <= now + 1e-9) {
         let Some((at, ty, mut data)) = s.fixture_run.playback.pop_front() else { break };
@@ -613,7 +646,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         s.composer.focused = false;
     }
     let (decision, pre_stamp) = select_poll_cadence(s, now, tx);
-    let skip_mask = skip_mask_for(decision.mode, decision.skip_settings);
+    let skip_mask = decision.skip_mask;
     let scheduler = s.kernel.scheduler.clone();
     let perf_spans = crate::shell::perf::active_span_handle(s);
     let (app_changed, perf_changed) = if let Some(ref spans) = perf_spans {

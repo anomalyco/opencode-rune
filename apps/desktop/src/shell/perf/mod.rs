@@ -7,7 +7,7 @@
 //! - Stored per-window in [`PERF`] (`opencode_kernel::StateSlots`), adding zero fields to `App`.
 //! - Zero idle overhead invariant: every window starts closed with zero `SamplingLease`s, a
 //!   disabled `FrameGate`, zero timers, zero wakes, zero mutex locks, and zero allocations.
-//! - Retains app-specific [`spans`] (14 `HOST_SPAN_NAMES`), export-only `breakdown` (21 `app.*`
+//! - Retains app-specific [`spans`] (15 `HOST_SPAN_NAMES`), export-only `breakdown` (21 `app.*`
 //!   keys), conditional Linux `mimalloc` arena gauges via `PerfAttribution`, `rune.perf.v1` JSON
 //!   trace export, and `ui.perfChart` / `Diagnostics.Perf*` compatibility for third-party plugins.
 
@@ -35,15 +35,14 @@ use rune_perf_monitor::ui::{
     PerfPanelState, StageMode, launch_origin,
 };
 use rune_perf_monitor::{CacheCounts, Control, HostSpanHandle, MonitorConfig};
-use rune_psychoscript::Data;
-
 pub use self::export::start_export;
 pub(crate) use self::panel::PluginLiveChart;
 pub use self::panel::{perf_theme, render_edge};
 use self::process::AllocatorStats;
+pub use self::scenes::seed_view_data;
 use self::snapshot::PerfSnapshot;
 use crate::App;
-use crate::shell::tick_cadence::PerfPollClock;
+use crate::shell::tick_cadence::{PERF_POLL_WAKE_KEY, PerfPollClock};
 
 /// Which global window edge hosts the native [`rune_perf_monitor::ui::PerfPanel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -209,13 +208,21 @@ impl Default for WindowPerf {
 
 impl WindowPerf {
     fn apply_outcome(&self, outcome: PanelPollOutcome, tx: &mut Tx) -> bool {
-        if self.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending
-            && outcome.wake_at.is_none()
-            && !outcome.cancel_wake
-        {
-            tx.cancel_wake(PERF_WAKE_KEY);
+        if self.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending {
+            tx.cancel_wake(PERF_POLL_WAKE_KEY);
+            if outcome.wake_at.is_none() && !outcome.cancel_wake {
+                tx.cancel_wake(PERF_WAKE_KEY);
+            }
         }
         outcome.apply_tx(tx)
+    }
+
+    fn reset_poll_clock(&self, tx: Option<&mut Tx>) {
+        if self.poll_clock.replace(PerfPollClock::Unpolled).had_wake_armed()
+            && let Some(tx) = tx
+        {
+            tx.cancel_wake(PERF_POLL_WAKE_KEY);
+        }
     }
 
     fn cancel_wake_now(&self, tx: Option<&mut Tx>) {
@@ -223,6 +230,7 @@ impl WindowPerf {
             Some(tx) => {
                 self.wake_slot.set(WakeSlot::Synced);
                 tx.cancel_wake(PERF_WAKE_KEY);
+                tx.cancel_wake(PERF_POLL_WAKE_KEY);
             }
             None => self.wake_slot.set(WakeSlot::CancelPending),
         }
@@ -261,7 +269,7 @@ impl WindowPerf {
         self.state.observer().set_waker(waker);
         self.state.set_export_recording(true);
         self.cache_baseline = CacheBaseline::Synced { hits, renders };
-        self.poll_clock.set(PerfPollClock::Unpolled);
+        self.reset_poll_clock(Some(tx));
         process::ingest_outside_lock();
         let outcome = process::with_feed(|shared| {
             let out = self.state.show(&mut shared.feed, now, clock);
@@ -311,7 +319,7 @@ impl WindowPerf {
         }
         self.cached_residency.borrow_mut().clear();
         self.cache_baseline = CacheBaseline::Unset;
-        self.poll_clock.set(PerfPollClock::Unpolled);
+        self.reset_poll_clock(Some(tx));
         let _ = self.apply_outcome(outcome, tx);
         self.cancel_wake_now(Some(tx));
     }
@@ -564,7 +572,7 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
         slot.state.observer().set_waker(waker);
     }
     let was_frozen = slot.state.is_frozen();
-    slot.poll_clock.set(PerfPollClock::Unpolled);
+    slot.reset_poll_clock(Some(tx));
     if visible { process::ingest_outside_lock(); }
     let outcome = process::with_feed(|shared| {
         if visible && !was_frozen && matches!(control, Control::Freeze) {
@@ -614,6 +622,7 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         if slot.mode == PanelMode::Closed && !slot.state.is_visible() && !export_ready {
             if slot.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending {
                 tx.cancel_wake(PERF_WAKE_KEY);
+                tx.cancel_wake(PERF_POLL_WAKE_KEY);
             }
             return false;
         }
@@ -642,19 +651,19 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
             && slot.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending
         {
             tx.cancel_wake(PERF_WAKE_KEY);
+            tx.cancel_wake(PERF_POLL_WAKE_KEY);
         }
         return toast_changed;
     }
 
-    let (clock, hits, renders) = (*app.clock, app.plugins.hits.get(), app.plugins.renders.get());
-    if displayed && state_visible && !app_changed
+    let clock = *app.clock;
+    if displayed && state_visible
         && let Some(slot) = app.kernel.slots.try_untracked(&PERF)
-        && slot.poll_clock.get().matches_same_clock(clock, slot.drawn_seq.get())
-        && (slot.state.is_frozen() || slot.cache_baseline == CacheBaseline::Synced { hits, renders })
+        && panel::try_defer_live_poll(slot, clock, tx)
     {
         return toast_changed;
     }
-    let now = rune::time::now();
+    let (hits, renders, now) = (app.plugins.hits.get(), app.plugins.renders.get(), rune::time::now());
     let waker = (displayed && !state_visible).then(|| (*app.waker).clone()).flatten();
     // Skip TLS lookup + handle clone + mutex on live poll ticks; sample only if already frozen.
     let res_snap = pending_frozen_residency(app);
@@ -687,9 +696,7 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         out
     });
     let need_res_after = slot.state.is_frozen() && slot.frozen_residency.is_none();
-    slot.poll_clock.set(PerfPollClock::Polled {
-        last_clock_bits: clock.to_bits(), last_drawn_seq: slot.drawn_seq.get(),
-    });
+    panel::record_live_poll_clock(slot, clock, outcome.wake_at, tx);
     let changed = slot.apply_outcome(outcome, tx);
     slot.sync_plugin_live(changed);
     if need_res_after && let Some(snap) = residency::window_snapshot(app) {
@@ -753,22 +760,6 @@ pub fn pub_version(app: &App) -> u64 {
 /// Per-window dependency revision read by `Dep::Perf`.
 pub fn dep_version(app: &App) -> u64 {
     pub_version(app)
-}
-
-/// Returns the deterministic headless `--snap` view override, or `Data::Nil` during live runs
-/// (retained for `Diagnostics.Get("perf.seed")` compatibility).
-pub fn seed_view_data(app: &App) -> Data {
-    let Some(slot) = app.kernel.slots.try_untracked(&PERF).filter(|s| s.mode == PanelMode::Seeded)
-    else {
-        return Data::Nil;
-    };
-    let layout = slot.state.layout();
-    let edge = if layout.is_right() { "right" } else { "bottom" };
-    crate::plugin_host::services::map([
-        ("edge", Data::String(edge.to_owned())),
-        ("compact", Data::Bool(layout.is_compact())),
-        ("stageMode", Data::String(slot.state.stage_mode().as_str().to_owned())),
-    ])
 }
 
 /// Installs a deterministic frozen [`PanelSnapshot`] and layout (used strictly by `--snap` scenes).

@@ -331,6 +331,13 @@ impl Mentions {
         search::step(&mut self.seq, &mut self.search, search::Event::Closed);
     }
 
+    /// True when no `@` or `/cd` search is active and no background catalog read is in flight.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.search, search::Search::Closed)
+            && matches!(self.directory.search, search::Search::Closed)
+            && !self.by_server.values().any(|s| matches!(s.catalog, search::Catalog::Reading { .. }))
+    }
+
     /// Clears the cached mention-list projection.
     pub fn invalidate_cache(&mut self) {
         *self.cache.get_mut() = Default::default();

@@ -71,6 +71,10 @@ impl App {
     }
 }
 
+pub(crate) fn is_animating(s: &App) -> bool {
+    s.kernel.slots.try_untracked(&TODO_TICKS).is_some_and(Ticks::is_animating)
+}
+
 pub fn sync(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     opencode_feature_timeline_extras::todos::sync(s, now, tx)
 }

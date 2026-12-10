@@ -8,8 +8,9 @@ use std::rc::Rc;
 use opencode_storage::Lookup;
 use rune::{Cx, El, Shape, Tx, col, el, row};
 use rune_perf_monitor::ui::{
-    ChartOpts, LiveRing, PerfAction, PerfAttribution, PerfChartKind, PerfLayout, PerfPanel,
-    PerfPanelState, PerfSpanEntry, PerfTheme, build_live_shape, format_summary_text,
+    CaptureLease, ChartOpts, ControlSync, IdleTimer, LiveRing, PanelLifecycle, PerfAction,
+    PerfAttribution, PerfChartKind, PerfLayout, PerfPanel, PerfPanelState, PerfSpanEntry,
+    PerfTheme, PublishedPhase, build_live_shape, format_summary_text,
 };
 
 use super::residency;
@@ -81,6 +82,80 @@ impl PluginLiveChart {
             opts,
             shape,
         )
+    }
+}
+
+/// Fast-path deferral for [`super::poll`]: while the panel is live and settled within
+/// `PERF_POLL_CADENCE_SECS` (`4 Hz`), skips `PERF` slot mutation, `rune::time::now()`,
+/// `process::ingest_outside_lock()`, and `process::with_feed(...)` mutex locks without missing
+/// trigger freezes, Y-axis ceiling step-ups, due timers, or 3rd-party live charts.
+pub(super) fn try_defer_live_poll(slot: &super::WindowPerf, clock: f64, tx: &mut Tx) -> bool {
+    if slot.wake_slot.get() != super::WakeSlot::Synced {
+        return false;
+    }
+    let PanelLifecycle::Visible { capture_lease, timer, published, control_sync, .. } =
+        slot.state.lifecycle()
+    else {
+        return false;
+    };
+    if *control_sync != ControlSync::Clean || matches!(published, PublishedPhase::Initial) {
+        return false;
+    }
+    let frozen_now = slot.state.is_frozen();
+    if matches!(capture_lease, CaptureLease::Live) && frozen_now {
+        return false;
+    }
+    let timer_due = matches!(
+        *timer,
+        IdleTimer::TrailingFlush { due_clock } | IdleTimer::IdleSettle { due_clock }
+            if clock + 1e-6 >= due_clock
+    );
+    if timer_due {
+        return false;
+    }
+    let ceil_rose = published.snapshot().and_then(|s| s.window.ceil_ms).is_some_and(|prev| {
+        let c = slot.state.ceil_ms();
+        c.is_finite() && c > prev
+    });
+    if ceil_rose {
+        return false;
+    }
+    let poll_clock = slot.poll_clock.get();
+    if !poll_clock.can_defer(clock, frozen_now) {
+        return false;
+    }
+    if !frozen_now {
+        slot.sync_plugin_live(false);
+        if !matches!(*timer, IdleTimer::TrailingFlush { .. })
+            && let Some(due) = poll_clock.needs_trailing_wake(slot.drawn_seq.get())
+        {
+            tx.wake_at_key(crate::shell::tick_cadence::PERF_POLL_WAKE_KEY, due);
+            slot.poll_clock.set(poll_clock.with_wake_armed());
+        }
+    }
+    true
+}
+
+/// Records the next live `perf::poll` cadence deadline and cancels any armed deferral wake.
+pub(super) fn record_live_poll_clock(
+    slot: &super::WindowPerf,
+    clock: f64,
+    wake_at: Option<f64>,
+    tx: &mut Tx,
+) {
+    let base_due = clock + crate::shell::tick_cadence::PERF_POLL_CADENCE_SECS;
+    let next_due_clock = match wake_at {
+        Some(w) if w > clock + 1e-6 && w < base_due => w,
+        _ => base_due,
+    };
+    let next_clock = crate::shell::tick_cadence::PerfPollClock::Polled {
+        last_clock: clock,
+        last_drawn_seq: slot.drawn_seq.get(),
+        next_due_clock,
+        wake_armed: false,
+    };
+    if slot.poll_clock.replace(next_clock).had_wake_armed() {
+        tx.cancel_wake(crate::shell::tick_cadence::PERF_POLL_WAKE_KEY);
     }
 }
 
