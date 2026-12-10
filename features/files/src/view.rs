@@ -170,8 +170,9 @@ pub fn files_sidebar<H: FilesHost + 'static>(
 pub fn tree_status_view<H: FilesHost + 'static>(p: &Pal, session_id: &str, load: crate::TreeLoad) -> El {
     if load.is_failed() {
         let sid = session_id.to_owned();
+        #[allow(deprecated)]
         let retry = opencode_ui::widgets::button(opencode_i18n::t!("common.retry"), rune_kit::ButtonVariant::Neutral)
-            .control_size(rune_kit::ControlSize::Regular)
+            .size(rune_kit::ButtonSize::Small)
             .on_press(move |s: &mut H, tx: &mut Tx| {
                 tx.instant();
                 ops::retry_workspace_files(s, &sid);
