@@ -170,6 +170,15 @@ pub(crate) fn recent(s: &App, p: &Pal) -> El {
 /// so only hovering the heading button brightens the label (`recent-sessions.tsx:1201`, `opencode#66265`).
 pub(crate) static HOVERED_HEADER: opencode_kernel::Slot<Option<String>> = opencode_kernel::Slot::new();
 
+/// Explicit hover-header transition: returns `Some(next)` only when `HOVERED_HEADER` changes.
+fn next_hovered_header(cur: Option<&str>, key: &str, inside: bool) -> Option<Option<String>> {
+    match (inside, cur == Some(key)) {
+        (true, false) => Some(Some(key.to_owned())),
+        (false, true) => Some(None),
+        _ => None,
+    }
+}
+
 /// Visible UIDs for Consolidated List in exact top-to-bottom order
 /// (Drafts -> PinnedArea -> Recent groups), shared between `recent_consolidated()` and `App::nav_order()`.
 fn consolidated_uids_from(s: &App, drafts: &[&crate::tabs::Tab], groups: &[ViewGroup<&SessionInfo>]) -> Vec<String> {
@@ -411,14 +420,13 @@ fn group_header(s: &App, p: &Pal, group_key: &str, g: &GroupHeader) -> El {
             .on_hover_change({
                 let key = button_key.clone();
                 move |s: &mut App, inside: bool, tx: &mut Tx| {
-                    let cur = s.kernel.slots.untracked(&HOVERED_HEADER).as_deref();
-                    let changed = if inside { cur != Some(key.as_str()) } else { cur == Some(key.as_str()) };
-                    if !changed {
+                    let next = next_hovered_header(s.kernel.slots.untracked(&HOVERED_HEADER).as_deref(), &key, inside);
+                    if let Some(next) = next {
+                        *s.kernel.slots.get_mut(&HOVERED_HEADER) = next;
+                        tx.instant();
+                    } else {
                         tx.live_only();
-                        return;
                     }
-                    *s.kernel.slots.get_mut(&HOVERED_HEADER) = inside.then(|| key.clone());
-                    tx.instant();
                 }
             })
             .child(

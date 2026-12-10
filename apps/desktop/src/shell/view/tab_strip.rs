@@ -103,6 +103,27 @@ pub(super) fn open_tabs_sessions_stamp(s: &App, include_pins: bool) -> u64 {
             }
         }
     }
+    // Requesting child sessions' `project` feeds `auto_accepts(session)` inside `family_requests`,
+    // which controls parent-tab attention marks. Zero-cost when no requests are active.
+    let requests = rune::Tracked::untracked(&s.requests);
+    let pending = rune::Tracked::untracked(&s.pending);
+    if !requests.is_empty() {
+        let mut req_sum = 0u64;
+        for (sid, _) in requests {
+            let mut rh = std::hash::DefaultHasher::new();
+            let proj = s.session_untracked(sid).map(|i| i.project.as_str());
+            (sid.as_str(), proj).hash(&mut rh);
+            req_sum = req_sum.wrapping_add(rh.finish());
+        }
+        req_sum.hash(&mut h);
+    }
+    if !pending.is_empty() {
+        for p in pending {
+            let sid = p.session();
+            let proj = s.session_untracked(sid).map(|i| i.project.as_str());
+            (sid, proj).hash(&mut h);
+        }
+    }
     h.finish()
 }
 
@@ -110,7 +131,7 @@ pub(super) fn open_tabs_sessions_stamp(s: &App, include_pins: bool) -> u64 {
 /// slot/route/icon lookups and can memoize per-tab avatars.
 #[derive(Clone, Copy)]
 struct StripCtx<'a> {
-    pal_key: (usize, u64, bool, bool, bool),
+    pal_key: (usize, u64, bool, bool, bool, u64),
     icons_ver: (project_icon::Finish, u64, u64),
     scale_bits: u32,
     active_index: Option<usize>,
@@ -210,7 +231,7 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
         _ => None,
     };
     let ctx = StripCtx {
-        pal_key: (p.theme, p.generation, p.dark, p.forced, p.readable),
+        pal_key: (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         icons_ver: (
             crate::icons::finish(s),
             rune::Tracked::id(&s.appearance_state.icons),
@@ -414,7 +435,7 @@ fn item<'a>(
             ctx.pal_key,
             ctx.icons_ver,
             ctx.scale_bits,
-            (draft, hide_avatar, active_tab, shortcut, show_hints),
+            (draft, hide_avatar, draft && active_tab, shortcut, show_hints),
             project_key,
             fallback_name,
         );

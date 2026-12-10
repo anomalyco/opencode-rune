@@ -121,15 +121,27 @@ fn drip_step(hz: Option<f64>) -> f64 {
 /// Seeds the first displayable word of a freshly mounted live stream so `TurnText` never opens
 /// as a `0`-byte empty top-padding box before glyphs appear.
 fn initial_stream_seed(text: &str) -> usize {
-    if text.is_empty() { return 0; }
+    if text.is_empty() {
+        return 0;
+    }
     let bytes = text.as_bytes();
     let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-    while i < bytes.len() && matches!(bytes[i], b'#' | b'-' | b'*' | b'+' | b'>' | b'0'..=b'9' | b'.' | b')') { i += 1; }
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') { i += 1; }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b'#' | b'-' | b'*' | b'+' | b'>' | b'0'..=b'9' | b'.' | b')') {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
     let cap = (i + 18).min(bytes.len());
-    while i < cap && !bytes[i].is_ascii_whitespace() { i += 1; }
-    while i < bytes.len() && !text.is_char_boundary(i) { i += 1; }
+    while i < cap && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
     snap_stream_slice_with(text, i, false)
 }
 
@@ -235,10 +247,15 @@ impl Drip {
                 self.cursor.floor() as usize
             }
             DripPhase::Draining { started_at, from } => {
-                let done = ((now - started_at) / DRAIN).clamp(0.0, 1.0);
-                let c = from as f64 + (len.saturating_sub(from) as f64) * done;
-                self.cursor = c.max(self.cursor).min(len as f64);
-                if done >= 1.0 { len } else { self.cursor.floor() as usize }
+                if now >= started_at + DRAIN {
+                    self.cursor = len as f64;
+                    len
+                } else {
+                    let done = ((now - started_at) / DRAIN).clamp(0.0, 1.0);
+                    let c = from as f64 + (len.saturating_sub(from) as f64) * done;
+                    self.cursor = c.max(self.cursor).min(len as f64);
+                    self.cursor.floor() as usize
+                }
             }
             DripPhase::SupersededFlush { .. } | DripPhase::Done => {
                 self.cursor = len as f64;
@@ -674,10 +691,6 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
     outcome
 }
 
-/// Snaps `n` back to a clean word boundary and strips any dangling bare block marker (`1. `,
-/// `- `, `### `, ``` ``` ```, `| ---`) or incomplete table row so a new block never mounts
-/// half-empty. Inline delimiter closing (`**`, `` ` ``, `[label](url`) is handled by
-/// `rune-kit::markdown::stream`.
 #[inline]
 fn is_word_sep(c: u8) -> bool {
     matches!(c, b' ' | b'\n' | b'\t' | b'.' | b',' | b'!' | b'?' | b';' | b':' | b')' | b']')
@@ -695,7 +708,7 @@ fn next_reveal_offset(text: &str, target: usize, shown: usize, allow_partial_tab
         if k >= len { return len; }
         let mut sep = None;
         let mut w = k;
-        for _ in 0..15 {
+        for _ in 0..16 {
             if w == 0 { break; }
             if is_word_sep(bytes[w - 1]) { sep = Some(w); break; }
             w -= 1;
@@ -718,6 +731,11 @@ fn next_reveal_offset(text: &str, target: usize, shown: usize, allow_partial_tab
     }
     k.min(len)
 }
+
+/// Snaps `n` back to a clean word boundary and strips any dangling bare block marker (`1. `,
+/// `- `, `### `, ``` ``` ```, `| ---`) or incomplete table row so a new block never mounts
+/// half-empty. Inline delimiter closing (`**`, `` ` ``, `[label](url`) is handled by
+/// `rune-kit::markdown::stream`.
 fn snap_stream_slice_with(text: &str, n: usize, allow_partial_table: bool) -> usize {
     let mut n = n.min(text.len());
     while n > 0 && !text.is_char_boundary(n) { n -= 1; }

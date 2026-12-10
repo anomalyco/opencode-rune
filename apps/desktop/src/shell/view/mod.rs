@@ -391,7 +391,8 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 *s.sidebar_open,
                 s.can_tear(),
                 crate::tab_hints::shown(s),
-                tab_strip::open_tabs_sessions_stamp(s, include_pins),
+                (top || chrome_now.narrow || !*s.sidebar_open)
+                    .then(|| tab_strip::open_tabs_sessions_stamp(s, include_pins)),
                 crate::plugin_host::titlebar_surfaces_version(s, top),
                 crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"]),
             );
@@ -465,6 +466,20 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         // rather than on them, and its menu opens.
         .children(sidebar::peek(s))
         .child(sidebar_region(s, p))
+        // Toggle review comes next, before the page (`screen.tsx`: its `z-30` row ahead of the
+        // chat panel), and paints over the page and the panels after it.
+        // It is drawn at the window's level over the session header's slot, and Desktop's is inside the
+        // header (`message-timeline.tsx:644`), inside the timeline's scroll bar hover target: the
+        // pointer on it shows the timeline's thumb, as the pointer on the header does.
+        .children(crate::panels::view::side_toggle(s, p).map(|toggle| {
+            let toggle = match s.active_session_id() {
+                Some(id) if !crate::panels::view::toggle_in_strip(s) => {
+                    rune_kit::ScrollBar::scroll_bar_hover(toggle, &format!("scroll-{id}"))
+                }
+                _ => toggle,
+            };
+            toggle.paint_order(1).paint_contained(main)
+        }))
         // `paint_contained` establishes its children's pixel grid. The painted frame is
         // itself inside <main> (shell.tsx:304), not the element establishing containment.
         // Keep its ring, shadow and clip on the same grid as the content they surround.
@@ -477,20 +492,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
             }
             col().key("main-content").grow(1.0).min_w(0.0).h_full().paint_contained(main).child(panel).child(bottom_spacer)
         })
-        .child(crate::panels::view::side_region(s, p, win_w, bottom_reserve, main, cx))
-        // Mounted after `main-content` and `side-region` so it paints and hit-tests over the page
-        // and side panels in natural tree order without `.paint_order(1)` (keeping Rune's
-        // versioned-shape splicer eligible). Drawn at the window's level over the session header's
-        // slot, inside the timeline's scroll bar hover target (`message-timeline.tsx:644`).
-        .children(crate::panels::view::side_toggle(s, p).map(|toggle| {
-            let toggle = match s.active_session_id() {
-                Some(id) if !crate::panels::view::toggle_in_strip(s) => {
-                    rune_kit::ScrollBar::scroll_bar_hover(toggle, &format!("scroll-{id}"))
-                }
-                _ => toggle,
-            };
-            toggle.paint_contained(main)
-        }));
+        .child(crate::panels::view::side_region(s, p, win_w, bottom_reserve, main, cx));
     let live_main_w = open && sidebar_dragging && measured_w > 0.0;
     if let Some(dock) = dock {
         // Keep pin/motion/paint_contained on a thin wrapper so `bottom-dock`'s `region_with`
