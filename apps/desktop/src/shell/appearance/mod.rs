@@ -145,15 +145,15 @@ pub fn apply_args(app: &mut App) {
 }
 
 /// Picks up a change in macOS's Reduce motion and registers on-demand bundled fonts when the
-/// `Terminal font` knob selects Commit Mono.
+/// `Terminal font` knob selects Commit Mono (redraw is triggered via `Tx::add_static_font`).
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    let fonts_loaded = fonts::ensure_for_knobs(rune::Tracked::untracked(&s.diag.knobs), Some(tx));
+    fonts::ensure_for_knobs(rune::Tracked::untracked(&s.diag.knobs).as_ref(), Some(tx));
     let system = s.appearance_state.motion.system.get();
     if system == s.appearance_state.motion.applied {
-        return fonts_loaded;
+        return false;
     }
     s.appearance_state.motion.applied = system;
-    s.apply_reduce_motion() || fonts_loaded
+    s.apply_reduce_motion()
 }
 
 impl App {
@@ -182,6 +182,8 @@ impl App {
     }
 
     /// Applies the terminal's font: choice `i`, or `name`, an installed family, before the default.
+    /// Called without a `Tx` (e.g. on Settings leave); any on-demand font registration updates
+    /// Rune's process-wide registry so windows adopt it on their next frame.
     pub fn apply_terminal_font(&mut self, i: usize, name: &str) {
         self.apply_terminal_font_with(i, name, None);
     }

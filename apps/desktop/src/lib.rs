@@ -254,10 +254,12 @@ pub(crate) fn init_features() {
 /// The app's fonts (`packages/app/src/index.css`, `opencode#64797`): Inter (variable) for UI,
 /// and OpenMono Regular (weights below 600), Bold (600 and up), and Italic eagerly at launch;
 /// Nerd Fonts icons (`OpenMono-Icons.ttf`, 2.03 MiB) defer via `App::lazy_pua_fonts` until a PUA
-/// glyph is shaped; optional `CommitMono` cuts (1.05 MiB) register on demand via zero-copy
-/// `Tx::add_static_font` only when selected. Packaged macOS builds map them from the bundle
-/// (`bundle_assets`); browsers embed only the default faces and fetch `LATE_FONTS` /
-/// `TERMINAL_FONTS` on demand (`scripts/web.ps1`).
+/// glyph is shaped; optional raw OTF `CommitMono` cuts (1.05 MiB) register on demand via
+/// zero-copy `Tx::add_static_font` only when selected. Packaged macOS builds (`bundle_assets`)
+/// `mmap` eager and lazy PUA files from the bundle at launch (with PUA pages unfaulted and
+/// unparsed until first PUA glyph) and open/`mmap` `CommitMono` files only when selected;
+/// browsers embed only the default faces and fetch `LATE_FONTS` / `TERMINAL_FONTS` on demand
+/// (`scripts/web.ps1`).
 macro_rules! define_fonts {
     (eager: [$($e:literal),+], italic: [$($i:literal),+], terminal: [$($t:literal),+], commit: [$($c:literal),+]) => {
         #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
