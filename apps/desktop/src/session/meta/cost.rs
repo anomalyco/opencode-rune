@@ -388,8 +388,6 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         agent,
         created,
         outcome,
-        archived,
-        metadata,
         cold,
         browser,
     } = a;
@@ -409,7 +407,7 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && *created == b.created
         && a.outcome_str() == b.outcome_str()
         && a.revert() == b.revert()
-        && *archived == b.archived
-        && *metadata == b.metadata
+        && a.archived() == b.archived()
+        && a.metadata() == b.metadata()
         && *browser == b.browser
 }
