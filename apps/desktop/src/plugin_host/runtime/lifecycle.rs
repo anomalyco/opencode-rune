@@ -216,10 +216,9 @@ pub static WINDOW_DISPOSE: opencode_kernel::Slot<WindowDisposePhase> = opencode_
 
 fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: opencode_plugin_spec::DisposeReason) {
     let Some(vm) = script.vm_id() else { return };
-    if let Some(signal) = half.signals.borrow().get(&(vm, "ctx.Disposing".to_owned())).cloned() {
-        let reason_str = reason.as_str();
-        fire_signal_on(app, half, script, signal, |ctx, vals| vals.push(ctx.new_str(reason_str)));
-    }
+    let Some(signal) = half.signals.borrow().get(&(vm, "ctx.Disposing".to_owned())).cloned() else { return };
+    let reason_str = reason.as_str();
+    fire_signal_on(app, half, script, signal, |ctx, vals| vals.push(ctx.new_str(reason_str)));
 }
 
 /// Fires `ctx.Disposing(reason)` on every running window-half plugin as the host window closes or
