@@ -160,6 +160,22 @@ impl<H: LineCommentsHost + 'static> LineNotes<H> for Notes {
     fn pointer_moved(&self, s: &mut H, tx: &mut Tx) {
         pointer_moved_impl(s, tx);
     }
+
+    fn pose_quiet(&self, s: &H, path: &str) -> bool {
+        pose_quiet_impl(self, s, path)
+    }
+}
+
+/// No native text selection in flight or offered, and on `path`: no saved comment (its
+/// annotation row), selected lines, draft or comment editor (`Mode::Idle`), and no reveal.
+fn pose_quiet_impl(notes: &Notes, host: &dyn LineCommentsHost, path: &str) -> bool {
+    let lc = host.line_comments();
+    matches!(lc.selection, selection::State::Idle)
+        && lc.session(&notes.session).is_none_or(|c| {
+            c.focus.target().is_none()
+                && matches!(c.mode(notes.surface, path), Mode::Idle)
+                && c.on_file(path).next().is_none()
+        })
 }
 
 pub(super) fn hash_mode(mode: &Mode, h: &mut impl Hasher) {
