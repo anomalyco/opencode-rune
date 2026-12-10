@@ -183,7 +183,23 @@ pub(crate) fn spawn_and_attach(
             return fail_spawn(&link, engine, fault);
         }
     };
-    let group = os_proc::ChildGroup::attach(&child, Some(profile));
+    let group = match os_proc::ChildGroup::attach(&child) {
+        Ok(group) => group,
+        Err(err) => {
+            engine_log::log(
+                Some(profile),
+                &format!("gen={} pid={} win-job-attach-failed: {err}", link.generation, child.id()),
+            );
+            // Terminate the CREATE_SUSPENDED child via TerminateProcess (`Child::kill`) and
+            // reap it rather than resuming an un-jobbed orphan-prone engine process.
+            child.kill().ok();
+            reap_killed(child);
+            std::fs::remove_file(&spawn_sock).ok();
+            return link.set(EngineStatus::Failed(
+                Fault::Launch(format!("could not attach engine process to job object: {err}")).into(),
+            ));
+        }
+    };
     #[cfg(windows)]
     if !os_proc::resume_threads(child.id()) {
         engine_log::log(Some(profile), &format!("gen={} pid={} resume-failed", link.generation, child.id()));
@@ -257,8 +273,9 @@ pub(crate) fn spawn_and_attach(
         return;
     }
     let pid = child.id();
+    let sidecar = group.id();
     match UnixStream::connect(&spawn_sock) {
-        Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned, Some(pid)) {
+        Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned, Some(sidecar)) {
             WireResult::Attached => {}
             // Do not kill `child`: on `Stale` a newer generation may already be using it on the
             // same socket, and on `Failed` a newer generation may attach once `lost` released
@@ -289,12 +306,12 @@ pub(crate) fn spawn_and_attach(
         .spawn(move || {
             let mut group = group;
             let pre_ended = wait_until_exited(&child);
-            // Invalidate `pid` in both the OS kill registry and `SharedEngine` BEFORE reaping
+            // Invalidate `sidecar` in both the OS kill registry and `SharedEngine` BEFORE reaping
             // `child` so Retry/shutdown can never signal a recycled PID.
             group.unregister_before_reap();
             link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::ProcessExited {
                 generation: link.generation,
-                pid,
+                sidecar,
             });
             let ended = reap_child(&mut child, pre_ended);
             drop(child);
@@ -305,7 +322,7 @@ pub(crate) fn spawn_and_attach(
     {
         link_err.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::ProcessExited {
             generation: link_err.generation,
-            pid,
+            sidecar,
         });
     }
 }
@@ -447,16 +464,16 @@ fn reap_child(child: &mut Child, pre_ended: Option<Ended>) -> Option<Ended> {
     status.code().map(|c| Ended::Code(c as u32))
 }
 
-/// Ends the engine process with `pid` at once (Retry, when it stopped answering).
-pub(crate) fn kill_pid(pid: u32) {
-    os_proc::kill(pid);
+/// Ends spawned engine instance `sidecar` at once (Retry, when it stopped answering).
+pub(crate) fn kill_sidecar(sidecar: os_proc::SidecarId) {
+    os_proc::kill(sidecar);
 }
 
-/// Waits up to `graceful_wait` for spawned engine `pid` to exit cleanly; if it is still alive
-/// when the wait elapses (or `graceful_wait` is zero), kills its process tree and waits briefly
-/// for its watcher thread to finish reaping it.
-pub(crate) fn wait_exit_or_kill(pid: u32, graceful_wait: Duration) {
-    os_proc::wait_exit_or_kill(pid, graceful_wait);
+/// Waits up to `graceful_wait` for spawned engine instance `sidecar` to exit cleanly; if that
+/// exact instance is still alive when the wait elapses (or `graceful_wait` is zero), kills its
+/// process tree and waits briefly for its watcher thread to finish reaping it.
+pub(crate) fn wait_exit_or_kill(sidecar: os_proc::SidecarId, graceful_wait: Duration) {
+    os_proc::wait_exit_or_kill(sidecar, graceful_wait);
 }
 
 pub(super) fn out_of_memory(code: u32) -> bool {

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use crate::installer::EngineStatus;
+#[cfg(feature = "engine")]
+use crate::transport::SidecarId;
 use crate::protocol::HostMsg;
 
 /// Bit flags stored in the low 3 bits of [`EngineProbe`]'s packed `AtomicU64`.
@@ -121,10 +123,10 @@ pub(crate) enum EnginePhase {
     /// potentially alive until its watcher reports exit (`ProcessExited`) or Retry kills it (`EndHung`).
     #[cfg(feature = "engine")]
     HungDetached {
-        /// Connection generation that spawned `pid`, so a stale watcher from an earlier engine
-        /// cannot clear a newer engine's PID even if the OS recycles it.
+        /// Connection generation that spawned `sidecar`, so a stale watcher from an earlier engine
+        /// cannot clear a newer engine's handle.
         spawn_gen: u64,
-        pid: u32,
+        sidecar: SidecarId,
         /// The socket path this detached engine was listening on (may be a Windows fallback path).
         sock: PathBuf,
     },
@@ -137,8 +139,8 @@ pub(crate) enum EnginePhase {
         sock: PathBuf,
         outbox: Sender<HostMsg>,
         tx_done: TxDone,
-        /// PID of the child this app spawned (`None` when attached to a pre-existing socket).
-        pid: Option<u32>,
+        /// Instance handle of the child this app spawned (`None` for a pre-existing socket).
+        sidecar: Option<SidecarId>,
         /// Tabs `wire_stream` sent behind `Hello`, drained once by `flush_pending_opens`.
         early: EarlyOpensMap,
     },
@@ -177,9 +179,9 @@ pub(crate) enum EngineEvent {
     #[cfg(feature = "engine")]
     Unprepare,
     #[cfg(feature = "engine")]
-    Attach { generation: u64, origin: ConnectOrigin, sock: PathBuf, outbox: Sender<HostMsg>, tx_done: TxDone, pid: Option<u32>, early: EarlyOpensMap },
+    Attach { generation: u64, origin: ConnectOrigin, sock: PathBuf, outbox: Sender<HostMsg>, tx_done: TxDone, sidecar: Option<SidecarId>, early: EarlyOpensMap },
     #[cfg(feature = "engine")]
-    ProcessExited { generation: u64, pid: u32 },
+    ProcessExited { generation: u64, sidecar: SidecarId },
     #[cfg(feature = "engine")]
     LinkStatus { generation: u64, status: EngineStatus },
     #[cfg(feature = "engine")]
@@ -215,12 +217,12 @@ pub(crate) enum EngineEffect {
         #[cfg(feature = "engine")] sock: Option<PathBuf>,
         #[cfg(feature = "engine")] unlink_default: bool,
         #[cfg(feature = "engine")] tx_done: Option<TxDone>,
-        #[cfg(feature = "engine")] pid: Option<u32>,
+        #[cfg(feature = "engine")] sidecar: Option<SidecarId>,
     },
     #[cfg(feature = "engine")]
     Generation(u64),
     #[cfg(feature = "engine")]
-    EndHung { kill_pid: Option<u32>, sock: Option<PathBuf>, outbox: Option<Sender<HostMsg>> },
+    EndHung { kill_sidecar: Option<SidecarId>, sock: Option<PathBuf>, outbox: Option<Sender<HostMsg>> },
     #[cfg(feature = "engine")]
     Rejected,
     #[cfg(feature = "engine")]
@@ -380,22 +382,22 @@ impl SharedEngine {
         self.generation = self.generation.wrapping_add(1);
         let prev = std::mem::replace(&mut self.phase, EnginePhase::Disconnected(EngineStatus::Unsupported));
         #[cfg(feature = "engine")]
-        let (mut active_sock, mut unlink_default, mut active_done, mut active_pid) =
-            (None::<PathBuf>, false, None::<TxDone>, None::<u32>);
+        let (mut active_sock, mut unlink_default, mut active_done, mut active_sidecar) =
+            (None::<PathBuf>, false, None::<TxDone>, None::<SidecarId>);
         let (next_phase, outbox) = match prev {
             #[cfg(feature = "engine")]
-            EnginePhase::Connected { stage: LiveStage::Hung { .. }, sock, outbox, tx_done, pid: Some(pid), .. } => {
-                (active_sock, active_done, active_pid) = (Some(sock.clone()), Some(tx_done), Some(pid));
-                (EnginePhase::HungDetached { spawn_gen: prev_gen, pid, sock }, Some(outbox))
+            EnginePhase::Connected { stage: LiveStage::Hung { .. }, sock, outbox, tx_done, sidecar: Some(sidecar), .. } => {
+                (active_sock, active_done, active_sidecar) = (Some(sock.clone()), Some(tx_done), Some(sidecar));
+                (EnginePhase::HungDetached { spawn_gen: prev_gen, sidecar, sock }, Some(outbox))
             }
             #[cfg(feature = "engine")]
-            EnginePhase::Connected { stage: LiveStage::Hung { .. }, sock, outbox, tx_done, pid: None, .. } => {
+            EnginePhase::Connected { stage: LiveStage::Hung { .. }, sock, outbox, tx_done, sidecar: None, .. } => {
                 (active_sock, active_done) = (Some(sock), Some(tx_done));
                 (EnginePhase::Disconnected(EngineStatus::Failed(crate::installer::Fault::Hung.into())), Some(outbox))
             }
             #[cfg(feature = "engine")]
-            EnginePhase::Connected { sock, outbox, tx_done, pid, .. } => {
-                (active_sock, active_done, active_pid) = (Some(sock), Some(tx_done), pid);
+            EnginePhase::Connected { sock, outbox, tx_done, sidecar, .. } => {
+                (active_sock, active_done, active_sidecar) = (Some(sock), Some(tx_done), sidecar);
                 (EnginePhase::Disconnected(EngineStatus::Installed), Some(outbox))
             }
             #[cfg(feature = "engine")]
@@ -404,9 +406,9 @@ impl SharedEngine {
                 (EnginePhase::Disconnected(EngineStatus::Installed), None)
             }
             #[cfg(feature = "engine")]
-            EnginePhase::HungDetached { spawn_gen, pid, sock } => {
-                (active_sock, active_pid) = (Some(sock.clone()), Some(pid));
-                (EnginePhase::HungDetached { spawn_gen, pid, sock }, None)
+            EnginePhase::HungDetached { spawn_gen, sidecar, sock } => {
+                (active_sock, active_sidecar) = (Some(sock.clone()), Some(sidecar));
+                (EnginePhase::HungDetached { spawn_gen, sidecar, sock }, None)
             }
             EnginePhase::Captured { status, outbox } => {
                 (EnginePhase::Disconnected(normalize_shutdown_status(status)), Some(outbox))
@@ -423,7 +425,7 @@ impl SharedEngine {
             #[cfg(feature = "engine")] sock: active_sock,
             #[cfg(feature = "engine")] unlink_default,
             #[cfg(feature = "engine")] tx_done: active_done,
-            #[cfg(feature = "engine")] pid: active_pid,
+            #[cfg(feature = "engine")] sidecar: active_sidecar,
         }
     }
 
@@ -437,12 +439,12 @@ impl SharedEngine {
         }
         self.idle_ready = false;
         match std::mem::replace(&mut self.phase, EnginePhase::Disconnected(replacement)) {
-            EnginePhase::Connected { sock, outbox, pid, .. } => {
+            EnginePhase::Connected { sock, outbox, sidecar, .. } => {
                 self.generation = self.generation.wrapping_add(1);
-                Some(EngineEffect::EndHung { kill_pid: pid, sock: Some(sock), outbox: pid.is_none().then_some(outbox) })
+                Some(EngineEffect::EndHung { kill_sidecar: sidecar, sock: Some(sock), outbox: sidecar.is_none().then_some(outbox) })
             }
-            EnginePhase::HungDetached { pid, sock, .. } => {
-                Some(EngineEffect::EndHung { kill_pid: Some(pid), sock: Some(sock), outbox: None })
+            EnginePhase::HungDetached { sidecar, sock, .. } => {
+                Some(EngineEffect::EndHung { kill_sidecar: Some(sidecar), sock: Some(sock), outbox: None })
             }
             _ => None,
         }
@@ -501,7 +503,7 @@ impl SharedEngine {
                     EnginePhase::Disconnected(s) | EnginePhase::Captured { status: s, .. } if s.is_hung()
                 ) {
                     self.phase = EnginePhase::Disconnected(hung_status());
-                    EngineEffect::EndHung { kill_pid: None, sock: None, outbox: None }
+                    EngineEffect::EndHung { kill_sidecar: None, sock: None, outbox: None }
                 } else {
                     EngineEffect::None
                 }
@@ -515,21 +517,21 @@ impl SharedEngine {
                 }
             }
             #[cfg(feature = "engine")]
-            EngineEvent::Attach { generation, origin, sock, outbox, tx_done, pid, early } => {
+            EngineEvent::Attach { generation, origin, sock, outbox, tx_done, sidecar, early } => {
                 if self.generation != generation {
                     return EngineEffect::Rejected;
                 }
                 self.idle_ready = false;
-                self.phase = EnginePhase::Connected { stage: LiveStage::Connecting, origin, sock, outbox, tx_done, pid, early };
+                self.phase = EnginePhase::Connected { stage: LiveStage::Connecting, origin, sock, outbox, tx_done, sidecar, early };
                 EngineEffect::Wake
             }
             #[cfg(feature = "engine")]
-            EngineEvent::ProcessExited { generation, pid } => {
+            EngineEvent::ProcessExited { generation, sidecar } => {
                 match &mut self.phase {
-                    EnginePhase::Connected { pid: slot, .. } if self.generation == generation && *slot == Some(pid) => {
+                    EnginePhase::Connected { sidecar: slot, .. } if self.generation == generation && *slot == Some(sidecar) => {
                         *slot = None;
                     }
-                    EnginePhase::HungDetached { spawn_gen, pid: hung_pid, .. } if *spawn_gen == generation && *hung_pid == pid => {
+                    EnginePhase::HungDetached { spawn_gen, sidecar: hung, .. } if *spawn_gen == generation && *hung == sidecar => {
                         self.phase = EnginePhase::Disconnected(EngineStatus::Failed(crate::installer::Fault::Hung.into()));
                     }
                     _ => {}

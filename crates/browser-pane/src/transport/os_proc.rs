@@ -1,7 +1,7 @@
 //! OS-specific sidecar process-tree management, Windows Job Objects, and PID-reuse-safe killing.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -167,7 +167,7 @@ pub(super) fn wait_unreaped(pid: u32) {
 
 #[cfg(windows)]
 impl WinJob {
-    fn attach(child: &std::process::Child, profile: Option<&Path>) -> Option<Self> {
+    fn attach(child: &std::process::Child) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -178,11 +178,8 @@ impl WinJob {
         // wrapping immediately in `Self` ensures `CloseHandle` runs on any early return.
         let raw = match unsafe { CreateJobObjectW(None, None) } {
             Ok(h) if !h.is_invalid() && !h.0.is_null() => h,
-            Ok(_) => return None,
-            Err(e) => {
-                crate::engine_log::log(profile, &format!("pid={} win-job create skipped: {e}", child.id()));
-                return None;
-            }
+            Ok(_) => return Err("CreateJobObjectW returned invalid handle".to_owned()),
+            Err(e) => return Err(format!("CreateJobObjectW failed: {e}")),
         };
         let job = Self(raw);
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -196,17 +193,15 @@ impl WinJob {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         } {
-            crate::engine_log::log(profile, &format!("pid={} win-job configure skipped: {e}", child.id()));
-            return None;
+            return Err(format!("SetInformationJobObject failed: {e}"));
         }
         let proc_handle = HANDLE(child.as_raw_handle());
         // SAFETY: `job.0` and `proc_handle` are both live OS handles; `job` is dropped
-        // (closing `job.0`) if assignment fails (e.g. parent environment forbids nested jobs).
+        // (closing `job.0`) on error so the caller can terminate the suspended child.
         if let Err(e) = unsafe { AssignProcessToJobObject(job.0, proc_handle) } {
-            crate::engine_log::log(profile, &format!("pid={} win-job assign skipped: {e}", child.id()));
-            return None;
+            return Err(format!("AssignProcessToJobObject failed: {e}"));
         }
-        Some(job)
+        Ok(job)
     }
 
     fn terminate(&self) -> bool {
@@ -226,16 +221,25 @@ impl Drop for WinJob {
     }
 }
 
+/// Process-unique monotonic handle identifying one spawned sidecar instance so shutdown and
+/// hung-kill paths never re-look up a numeric PID that could have been recycled by a newer child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SidecarId(u64);
+
+static NEXT_SIDECAR_ID: AtomicU64 = AtomicU64::new(1);
+
 type ExitSignal = Arc<(Mutex<bool>, Condvar)>;
 
 struct LiveEntry {
+    #[cfg(unix)]
+    pid: u32,
     exited: ExitSignal,
     #[cfg(windows)]
-    job: Option<Arc<WinJob>>,
+    job: Arc<WinJob>,
 }
 
-fn live_procs() -> &'static Mutex<HashMap<u32, LiveEntry>> {
-    static LIVE: OnceLock<Mutex<HashMap<u32, LiveEntry>>> = OnceLock::new();
+fn live_procs() -> &'static Mutex<HashMap<SidecarId, LiveEntry>> {
+    static LIVE: OnceLock<Mutex<HashMap<SidecarId, LiveEntry>>> = OnceLock::new();
     LIVE.get_or_init(Default::default)
 }
 
@@ -276,23 +280,12 @@ fn kill_unix_raw(pid: u32) {
     }
 }
 
-#[cfg(windows)]
-fn kill_windows_fallback(pid: u32) {
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    // SAFETY: `pid` is verified live under `live_procs()` lock so it cannot have been recycled;
-    // the opened process handle is closed before returning.
-    unsafe {
-        if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-            TerminateProcess(process, 1).ok();
-            CloseHandle(process).ok();
-        }
-    }
-}
-
 /// Owns the spawned engine's OS process-tree handle (Windows Job Object with
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / Unix process group) and live-PID registration so
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / Unix process group) and live-instance registration so
 /// signals can never target a recycled PID and exit waiters wake immediately once reaped.
 pub(super) struct ChildGroup {
+    id: SidecarId,
+    #[cfg(unix)]
     pid: u32,
     registered: bool,
     exited: ExitSignal,
@@ -301,39 +294,47 @@ pub(super) struct ChildGroup {
 }
 
 impl ChildGroup {
-    pub(super) fn attach(child: &std::process::Child, profile: Option<&Path>) -> Self {
+    pub(super) fn attach(child: &std::process::Child) -> Result<Self, String> {
+        #[cfg(unix)]
         let pid = child.id();
+        let id = SidecarId(NEXT_SIDECAR_ID.fetch_add(1, Ordering::Relaxed));
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
         #[cfg(windows)]
-        let job = WinJob::attach(child, profile).map(Arc::new);
-        #[cfg(not(windows))]
-        let _ = profile;
+        let job = Arc::new(WinJob::attach(child)?);
         let entry = LiveEntry {
+            #[cfg(unix)]
+            pid,
             exited: exited.clone(),
             #[cfg(windows)]
             job: job.clone(),
         };
-        live_procs().lock().unwrap_or_else(PoisonError::into_inner).insert(pid, entry);
-        Self {
+        live_procs().lock().unwrap_or_else(PoisonError::into_inner).insert(id, entry);
+        Ok(Self {
+            id,
+            #[cfg(unix)]
             pid,
             registered: true,
             exited,
             #[cfg(windows)]
-            job,
-        }
+            job: Some(job),
+        })
     }
 
-    /// Removes `self.pid` from `live_procs()` before `child` is reaped/dropped so no
-    /// concurrent `kill_pid` can signal a recycled PID.
+    pub(super) fn id(&self) -> SidecarId {
+        self.id
+    }
+
+    /// Removes `self.id` from `live_procs()` before `child` is reaped/dropped so no
+    /// concurrent kill/shutdown can signal a recycled PID.
     pub(super) fn unregister_before_reap(&mut self) {
         if self.registered {
             self.registered = false;
-            let removed = live_procs().lock().unwrap_or_else(PoisonError::into_inner).remove(&self.pid);
+            let removed = live_procs().lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
             drop(removed);
         }
     }
 
-    /// Kills the child process tree while `self.pid` is still unreaped, unregisters `self.pid`,
+    /// Kills the child process tree while `self` is still unreaped, unregisters `self.id`,
     /// reaps `child` cleanly (no zombie), and notifies exit waiters.
     pub(super) fn terminate_and_reap(mut self, mut child: std::process::Child) {
         let removed = {
@@ -352,7 +353,7 @@ impl ChildGroup {
             }
             if self.registered {
                 self.registered = false;
-                map.remove(&self.pid)
+                map.remove(&self.id)
             } else {
                 None
             }
@@ -380,32 +381,28 @@ impl Drop for ChildGroup {
     }
 }
 
-/// Signals `pid` (and its process tree) ONLY while `pid` is still present in `live_procs()`
-/// under the same mutex that `unregister_before_reap` clears before reaping.
-fn kill_live(pid: u32) -> Option<ExitSignal> {
+/// Signals sidecar instance `id` (and its process tree) ONLY while that exact instance is still
+/// registered in `live_procs()` under the same mutex that `unregister_before_reap` clears before
+/// reaping — never by re-looking up a numeric PID.
+fn kill_live(id: SidecarId) -> Option<ExitSignal> {
     let map = live_procs().lock().unwrap_or_else(PoisonError::into_inner);
-    let entry = map.get(&pid)?;
+    let entry = map.get(&id)?;
     let exited = entry.exited.clone();
     #[cfg(windows)]
-    {
-        let terminated = entry.job.as_ref().is_some_and(|j| j.terminate());
-        if !terminated {
-            kill_windows_fallback(pid);
-        }
-    }
+    let _ = entry.job.terminate();
     #[cfg(unix)]
-    kill_unix_raw(pid);
+    kill_unix_raw(entry.pid);
     Some(exited)
 }
 
-pub(super) fn kill(pid: u32) {
-    let _ = kill_live(pid);
+pub(super) fn kill(id: SidecarId) {
+    let _ = kill_live(id);
 }
 
-pub(super) fn wait_exit_or_kill(pid: u32, graceful_wait: Duration) {
+pub(super) fn wait_exit_or_kill(id: SidecarId, graceful_wait: Duration) {
     let exited = {
         let map = live_procs().lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(&pid).map(|e| e.exited.clone())
+        map.get(&id).map(|e| e.exited.clone())
     };
     let Some(exited) = exited else {
         return;
@@ -413,7 +410,7 @@ pub(super) fn wait_exit_or_kill(pid: u32, graceful_wait: Duration) {
     if !graceful_wait.is_zero() && wait_exit_signal(&exited, graceful_wait) {
         return;
     }
-    if let Some(exited) = kill_live(pid) {
+    if let Some(exited) = kill_live(id) {
         const REAP_WAIT: Duration = Duration::from_millis(50);
         let _ = wait_exit_signal(&exited, REAP_WAIT);
     }

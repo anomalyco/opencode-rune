@@ -57,9 +57,9 @@ impl BrowserHost {
     pub fn start_install(&mut self) {
         // One that stopped answering is ended: its pages open again in a new one.
         let end_hung = self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::EndHung);
-        if let EngineEffect::EndHung { kill_pid, sock, outbox } = end_hung {
-            if let Some(pid) = kill_pid {
-                crate::transport::kill_pid(pid);
+        if let EngineEffect::EndHung { kill_sidecar, sock, outbox } = end_hung {
+            if let Some(sidecar) = kill_sidecar {
+                crate::transport::kill_sidecar(sidecar);
             }
             if let Some(tx) = outbox {
                 tx.send(crate::protocol::HostMsg::Shutdown).ok();

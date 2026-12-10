@@ -537,7 +537,7 @@ impl BrowserHost {
         self.close_extension_popup_inner(false, false);
         let effect = self.lock_shared().step(EngineEvent::Shutdown);
         #[cfg(feature = "engine")]
-        if let EngineEffect::Shutdown { outbox, sock, unlink_default, tx_done, pid } = effect {
+        if let EngineEffect::Shutdown { outbox, sock, unlink_default, tx_done, sidecar } = effect {
             let target = sock.or_else(|| unlink_default.then(|| self.engine_socket().ok()).flatten());
             if let Some(sock) = target {
                 std::fs::remove_file(sock).ok();
@@ -558,13 +558,13 @@ impl BrowserHost {
                     shutdown_sent = *state == crate::machine::TxState::ShutdownSent;
                 }
             }
-            if let Some(pid) = pid {
+            if let Some(sidecar) = sidecar {
                 let wait = if shutdown_sent {
                     deadline.saturating_duration_since(std::time::Instant::now())
                 } else {
                     std::time::Duration::ZERO
                 };
-                crate::transport::wait_exit_or_kill(pid, wait);
+                crate::transport::wait_exit_or_kill(sidecar, wait);
             }
         }
         #[cfg(not(feature = "engine"))]

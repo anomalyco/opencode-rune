@@ -9,7 +9,8 @@ mod paint;
 mod proc;
 
 pub(crate) use paint::{PaintEvent, paint_event};
-pub(crate) use proc::{kill_pid, spawn_and_attach, wait_exit_or_kill};
+pub(crate) use os_proc::SidecarId;
+pub(crate) use proc::{kill_sidecar, spawn_and_attach, wait_exit_or_kill};
 
 use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
@@ -174,7 +175,7 @@ pub(crate) fn wire_stream(
     mach_service: Option<String>,
     link: &Link,
     origin: ConnectOrigin,
-    pid: Option<u32>,
+    sidecar: Option<SidecarId>,
 ) -> WireResult {
     let Ok(reader_stream) = stream.try_clone() else {
         drop(stream);
@@ -210,7 +211,7 @@ pub(crate) fn wire_stream(
         sock: link.sock.clone(),
         outbox: tx,
         tx_done: tx_done.clone(),
-        pid,
+        sidecar,
         early,
     });
     if matches!(attached, EngineEffect::Rejected) {
