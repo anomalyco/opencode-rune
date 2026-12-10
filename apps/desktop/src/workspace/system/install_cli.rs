@@ -237,7 +237,7 @@ mod macos {
   set src to quoted form of (item 1 of argv)
   set dst to quoted form of (item 2 of argv)
   set dir to quoted form of (item 3 of argv)
-  do shell script "src=" & src & "; dest=" & dst & "; dest_dir=" & dir & "; mkdir -p -- \"$dest_dir\" && [ ! -d \"$dest\" ] && tmp_dir=\"$(mktemp -d \"${dest_dir}/.opencode-cli.XXXXXX\")\" && trap 'rm -rf -- \"$tmp_dir\"' EXIT && chmod 700 -- \"$tmp_dir\" && ln -s -- \"$src\" \"$tmp_dir/opencode\" && mv -f -- \"$tmp_dir/opencode\" \"$dest\"" with administrator privileges
+  do shell script "src=" & src & "; dest=" & dst & "; dest_dir=" & dir & "; mkdir -p -- \"$dest_dir\" && [ ! -d \"$dest\" ] && tmp_dir=\"$(mktemp -d \"${dest_dir}/.opencode-cli.XXXXXX\")\" && trap 'rm -rf -- \"$tmp_dir\"' EXIT && chmod -- 700 \"$tmp_dir\" && ln -s -- \"$src\" \"$tmp_dir/opencode\" && mv -f -- \"$tmp_dir/opencode\" \"$dest\"" with administrator privileges
 end run"#;
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", SCRIPT, "--", source, target_str, dir_str])
