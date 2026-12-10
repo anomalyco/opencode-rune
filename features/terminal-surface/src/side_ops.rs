@@ -302,6 +302,7 @@ pub fn poll_asked(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
 /// Starts the routed session's first terminal when it has none and this window may (the narrow
 /// window's Terminal view); with its terminals still being listed, once they are.
 pub fn first_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) {
+    host.ensure_terminal_fonts(Some(tx));
     let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
     let wk = ops::terminal_workspace_key_for_session(host, &sid);
     if !ops::waits_for_folder(host, &sid) {
@@ -320,6 +321,7 @@ pub fn first_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) {
 /// Starts a terminal in the routed session and opens its tab, in `pane` or beside its other
 /// terminals (Desktop's `create`).
 pub fn create_terminal_tab(host: &mut dyn TerminalSurfaceHost, pane: Option<PaneTarget>, tx: &mut Tx) {
+    host.ensure_terminal_fonts(Some(tx));
     let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
     if ops::waits_for_folder(host, &sid) {
         host.terminal_mut().asked = Some(Asked::Create { session: sid, pane });
@@ -367,6 +369,7 @@ pub fn toggle_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) {
     if host.side_tab_visible(&key) {
         return host.hide_side_tab(&key, tx);
     }
+    host.ensure_terminal_fonts(Some(tx));
     ops::select_terminal_tab(host, &wk, &id);
     host.show_pane_tab(&sid, &key, None, tx);
     ops::focus_terminal_surface(host);

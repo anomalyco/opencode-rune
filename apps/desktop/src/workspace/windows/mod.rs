@@ -555,11 +555,16 @@ impl App {
         }
         let prev_fonts = crate::settings::families(prev);
         let next_fonts = crate::settings::families(&self.settings);
+        let term_font_changed = (prev.terminal_font, prev.terminal_font_name.as_str())
+            != (self.settings.terminal_font, self.settings.terminal_font_name.as_str());
+        if (prev_fonts != next_fonts || term_font_changed)
+            && crate::appearance::settings_uses_commit_mono(&self.settings)
+        {
+            crate::ensure_commit_fonts(Some(tx));
+        }
         if prev_fonts != next_fonts {
             tx.set_font_families(next_fonts.0, next_fonts.1);
         }
-        let term_font_changed = (prev.terminal_font, prev.terminal_font_name.as_str())
-            != (self.settings.terminal_font, self.settings.terminal_font_name.as_str());
         if term_font_changed {
             self.diag.knobs.set(&crate::terminal::TERM_FONT, self.settings.terminal_font as f32);
             crate::terminal::set_custom_font(&self.settings.terminal_font_name);

@@ -169,10 +169,16 @@ impl TerminalSurfaceHost for App {
         crate::dirs::data().map(|d| d.join("shell-integration"))
     }
 
-    fn fetch_terminal_fonts_if_wasm(&self) {
+    fn ensure_terminal_fonts(&self, tx: Option<&mut Tx>) {
         #[cfg(target_arch = "wasm32")]
-        for url in crate::TERMINAL_FONTS {
-            rune::web::font_url_now(url);
+        crate::ensure_terminal_fonts(tx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut tx = tx;
+            crate::ensure_terminal_fonts(tx.as_deref_mut());
+            if (rune::Tracked::untracked(&self.diag.knobs).get(&TERM_FONT).round() as u8) == 0 {
+                crate::ensure_commit_fonts(tx);
+            }
         }
     }
 
@@ -456,6 +462,36 @@ impl App {
     }
 }
 
+/// Whether the routed session already opens with a visible terminal surface on frame 1 (a
+/// `terminal:*` tab in an open side/split/bottom pane, or pre-populated terminal workspaces such
+/// as `Terminal/Pane` stories), so `OpenMono-Icons` registers before the first commit with zero
+/// visual flash.
+fn has_open_terminal_on_launch(s: &App) -> bool {
+    if !s.kernel.slots.untracked(&TERMINAL).workspaces.is_empty() {
+        return true;
+    }
+    let Some(sid) = s.active_session_id() else {
+        return false;
+    };
+    let side_state = s.kernel.slots.untracked(&crate::panels::SIDE);
+    let Some(side) = side_state.sessions.get(s.panel_root(sid)) else {
+        return false;
+    };
+    let side_open = if rune::Tracked::untracked(&s.settings).shared_side_panel {
+        side_state.shared_open.unwrap_or(false)
+    } else {
+        side.visibility.open()
+    };
+    let tabs = &side.tab_state.tabs;
+    tabs.all.iter().any(|k| {
+        k.starts_with("terminal:")
+            && match tabs.panes.get(k).copied().unwrap_or(SessionPane::Side) {
+                SessionPane::Bottom => side.bottom_open,
+                _ => side_open,
+            }
+    })
+}
+
 /// Kernel feature registration for the Ghostty-VT terminal surface.
 pub struct TerminalSurfaceFeature;
 
@@ -466,6 +502,11 @@ impl Feature<App> for TerminalSurfaceFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&TERMINAL);
+        builder.add_setup("terminal.fonts", |s, _| {
+            if has_open_terminal_on_launch(s) {
+                s.ensure_terminal_fonts(None);
+            }
+        });
         builder.register_overlay(
             OverlayRegistration::<App>::new(paste::PASTE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {

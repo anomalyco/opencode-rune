@@ -220,6 +220,9 @@ pub fn listed(host: &mut dyn TerminalSurfaceHost, ws_key: &str, order: &[String]
         (Err(e), _) => (Vec::new(), Some(e)),
         (Ok(mut list), Some(srv)) => {
             list.retain(|info| info.status == PtyStatus::Running && !have.contains(&info.id));
+            if !list.is_empty() {
+                host.ensure_terminal_fonts(Some(tx));
+            }
             let rank = |id: &str| order.iter().position(|p| p == id).unwrap_or(usize::MAX);
             list.sort_by_key(|info| rank(&info.id));
             let h: &dyn TerminalSurfaceHost = &*host;
@@ -254,6 +257,7 @@ pub fn created(host: &mut dyn TerminalSurfaceHost, ws_key: &str, plain: bool, sh
     }
     let id = match result {
         Ok(info) => {
+            host.ensure_terminal_fonts(Some(tx));
             let id = info.id.clone();
             // The server's event may have brought it already.
             let here = host.terminal().workspaces.get(ws_key).is_some_and(|ws| ws.tabs.iter().any(|t| t.id == id));

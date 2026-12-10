@@ -5,6 +5,7 @@
 //! which Rune loads from the system by name.
 
 pub mod background;
+pub mod fonts;
 pub mod knobs;
 pub mod language;
 pub mod text_rendering;
@@ -18,6 +19,7 @@ use crate::App;
 use crate::popup::{self, Menu};
 
 pub use opencode_feature_settings::{CODE_FONTS, ReduceMotion, UI_FONTS, families, font_index};
+pub(crate) use fonts::{settings_uses_commit_mono, terminal_font_uses_commit_mono};
 
 static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -82,12 +84,17 @@ fn intern_family(family: String, builtins: &[opencode_feature_settings::types::F
     interned
 }
 
-/// The families a window opens with: the saved settings (a fixture run's are the defaults),
-/// with `--ui-font` and `--code-font` applied as `apply_args` applies them.
-pub fn launch_families() -> (&'static str, &'static str) {
+fn launch_settings() -> crate::settings::Settings {
     crate::init_features();
     let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { crate::settings::load() };
     apply_font_args(&mut settings);
+    settings
+}
+
+/// The families a window opens with: the saved settings (a fixture run's are the defaults),
+/// with `--ui-font` and `--code-font` applied as `apply_args` applies them.
+pub fn launch_families() -> (&'static str, &'static str) {
+    let settings = launch_settings();
     let (sans, mono) = families(&settings);
     (intern_family(sans, &UI_FONTS), intern_family(mono, &CODE_FONTS))
 }
@@ -160,6 +167,9 @@ impl App {
         crate::themes::set_active(&self.settings.theme);
         crate::keymap::overrides::apply(&self.settings.keybinds);
         self.apply_reduce_motion();
+        if settings_uses_commit_mono(&self.settings) {
+            crate::ensure_commit_fonts(None);
+        }
         self.diag.knobs.set(&crate::terminal::TERM_FONT, self.settings.terminal_font as f32);
         crate::terminal::set_custom_font(&self.settings.terminal_font_name);
         rune::spell::set_languages(&self.settings.spellcheck_languages);
@@ -167,6 +177,9 @@ impl App {
 
     /// Applies the terminal's font: choice `i`, or `name`, an installed family, before the default.
     pub fn apply_terminal_font(&mut self, i: usize, name: &str) {
+        if terminal_font_uses_commit_mono(i, name) {
+            crate::ensure_commit_fonts(None);
+        }
         let name = name.to_owned();
         crate::terminal::set_custom_font(&name);
         self.change_settings(|s| {
@@ -179,6 +192,9 @@ impl App {
     /// The terminal's font: choice `i`, or `name`, an installed family, before the default.
     pub fn set_terminal_font(&mut self, i: usize, name: &str, tx: &mut Tx) {
         tx.instant();
+        if terminal_font_uses_commit_mono(i, name) {
+            crate::ensure_commit_fonts(Some(tx));
+        }
         self.apply_terminal_font(i, name);
     }
 
@@ -195,6 +211,9 @@ impl App {
             s.ui_font = i.min(UI_FONTS.len() - 1);
             s.ui_font_name = name;
         });
+        if settings_uses_commit_mono(&self.settings) {
+            crate::ensure_commit_fonts(Some(tx));
+        }
         let (sans, mono) = families(&self.settings);
         tx.set_font_families(sans, mono);
     }
@@ -212,6 +231,9 @@ impl App {
             s.code_font = i.min(CODE_FONTS.len() - 1);
             s.code_font_name = name;
         });
+        if settings_uses_commit_mono(&self.settings) {
+            crate::ensure_commit_fonts(Some(tx));
+        }
         let (sans, mono) = families(&self.settings);
         tx.set_font_families(sans, mono);
     }

@@ -45,6 +45,7 @@ impl binding::Service for TerminalServiceHost {
             let owner = sid.clone();
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
+                crate::ensure_terminal_fonts(Some(tx));
                 s.adopt_terminal(&owner, info);
             }));
             Ok((sid, id))

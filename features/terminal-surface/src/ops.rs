@@ -393,6 +393,7 @@ pub fn adopt_terminal(host: &mut dyn TerminalSurfaceHost, sid: &str, info: Persi
 
 /// The grid a new terminal starts at, before the pane first measures itself.
 fn estimated_terminal_grid(host: &dyn TerminalSurfaceHost) -> (u16, u16) {
+    host.ensure_terminal_fonts(None);
     let (font_choice, style) = grid::terminal_font_style(host.knobs());
     let (cell_w, cell_h) = grid::cell_metrics(font_choice, style);
     let (pane_w, pane_h) = host.terminal_pane_estimate();
@@ -414,7 +415,7 @@ pub fn persistent_tab(
         theme: host.terminal_theme(terminal_dark(host)),
         ..TerminalConfig::default()
     };
-    host.fetch_terminal_fonts_if_wasm();
+    host.ensure_terminal_fonts(None);
     let session = TerminalSession::spawn_persistent_pty(srv, info.id.clone(), config, observer, terminal_waker(host))?;
     Ok(TerminalTab {
         title_number: persist::number_from_title(&info.title).unwrap_or(0),
@@ -464,6 +465,7 @@ fn insert_stream_with(
     initial_bytes: &[u8],
     wrap: fn(terminal::StreamHandle) -> TabBackend,
 ) -> Option<String> {
+    host.ensure_terminal_fonts(None);
     let (_, directory) = terminal_session_dir(host, ws_key);
     let connection = host.terminal().connections;
     let waker = terminal_waker(host);

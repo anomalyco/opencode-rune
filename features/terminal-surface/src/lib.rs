@@ -528,8 +528,12 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
             None
         }
     }
-    /// On `wasm32`, loads bundled terminal font faces on demand when a terminal first attaches.
-    fn fetch_terminal_fonts_if_wasm(&self) {}
+    /// Ensures bundled terminal icon fonts (and `CommitMono` when selected by the terminal knob)
+    /// are registered before a terminal mounts or draws. Passing `tx` lets Rune pick up newly
+    /// added faces in the same frame's commit without a 1-frame flash.
+    fn ensure_terminal_fonts(&self, tx: Option<&mut Tx>) {
+        let _ = tx;
+    }
 
     /// Reads a JSON value from host persistence.
     fn read_json(&self, ns: &str, key: &str) -> Option<Value> {

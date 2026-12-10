@@ -249,43 +249,9 @@ pub(crate) fn init_features() {
     });
 }
 
-/// The app's fonts (`packages/app/src/index.css`, `opencode#64797`): Inter (variable) for UI,
-/// and OpenMono Regular (weights below 600), Bold (600 and up), Italic, and Nerd Fonts icons for
-/// both code and the terminal, plus optional CommitMono cuts. Packaged macOS builds map them from
-/// the bundle (`bundle_assets`); browsers embed only the default faces and fetch `LATE_FONTS` /
-/// `TERMINAL_FONTS` on demand (`scripts/web.ps1`).
-macro_rules! define_fonts {
-    (eager: [$($e:literal),+], italic: [$($i:literal),+], terminal: [$($t:literal),+], commit: [$($c:literal),+]) => {
-        #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
-        const FONTS: &[&[u8]] = &[
-            $(include_bytes!(concat!("../assets/fonts/", $e)),)+
-            $(include_bytes!(concat!("../assets/fonts/", $i)),)+
-            $(include_bytes!(concat!("../assets/fonts/", $t)),)+
-            $(include_bytes!(concat!("../assets/fonts/", $c)),)+
-        ];
-        #[cfg(bundle_assets)]
-        const FONT_FILES: &[&str] = &[$($e,)+ $($i,)+ $($t,)+ $($c,)+];
-        #[cfg(target_arch = "wasm32")]
-        const FONTS: &[&[u8]] = &[$(include_bytes!(concat!("../assets/fonts/", $e)),)+];
-        #[cfg(target_arch = "wasm32")]
-        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $i),)+ $(concat!("fonts/", $c),)+];
-        #[cfg(target_arch = "wasm32")]
-        pub(crate) const TERMINAL_FONTS: &[&str] = &[$(concat!("fonts/", $t),)+];
-    };
-}
-define_fonts!(
-    eager: ["InterVariable.ttf", "OpenMono-Regular.ttf", "OpenMono-Bold.ttf"],
-    italic: ["OpenMono-Italic.ttf"],
-    terminal: ["OpenMono-Icons.ttf"],
-    commit: ["CommitMono-400-Regular.otf", "CommitMono-700-Regular.otf", "CommitMono-400-Italic.otf", "CommitMono-700-Italic.otf"]
-);
-#[cfg(bundle_assets)]
-pub(crate) fn fonts() -> &'static [&'static [u8]] {
-    static MAPPED: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
-    MAPPED.get_or_init(|| FONT_FILES.iter().filter_map(|file| crate::bundle::map(&format!("fonts/{file}"))).collect())
-}
-#[cfg(not(bundle_assets))]
-pub(crate) fn fonts() -> &'static [&'static [u8]] { FONTS }
+#[cfg(target_arch = "wasm32")]
+pub(crate) use crate::shell::appearance::fonts::LATE_FONTS;
+pub(crate) use crate::shell::appearance::fonts::{ensure_commit_fonts, ensure_terminal_fonts, fonts};
 
 /// The app's spec: `init` makes its state (`App::new`, or `App::empty`).
 pub(crate) fn spec(init: fn() -> App) -> AppSpec<App> {

@@ -166,6 +166,7 @@ pub fn render_terminal_pane<H: TerminalSurfaceHost + 'static>(
     focused: bool,
     shown: bool,
 ) -> El {
+    s.ensure_terminal_fonts(None);
     let (font_choice, style) = terminal_font_style(s.knobs());
     // ghostty-web's whole-device-pixel cell, the glyphs spaced one cell apart. `env_scale` is the
     // view's, at the app's zoom.

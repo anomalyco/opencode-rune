@@ -41,7 +41,7 @@ fn tab_needs_mount_sync(
 /// Steps each session terminal's [`mount::Mount`]: a failed one leaves once it doesn't show,
 /// and showing an unmounted terminal again, writing to it, or the server reconnecting attaches it
 /// anew. Quiet (and free of allocations) even when cold background workspaces hold unmounted tabs.
-fn sync_terminal_mounts(host: &mut dyn TerminalSurfaceHost) -> bool {
+fn sync_terminal_mounts(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
     if host.is_story_stage() || host.live_server().is_none() {
         return false;
     }
@@ -102,7 +102,7 @@ fn sync_terminal_mounts(host: &mut dyn TerminalSurfaceHost) -> bool {
         }
     }
     for (wk, id) in attach {
-        changed |= attach_terminal(host, srv.clone(), &wk, &id, observer, connection);
+        changed |= attach_terminal(host, srv.clone(), &wk, &id, observer, connection, tx);
     }
     changed
 }
@@ -117,11 +117,12 @@ fn attach_terminal(
     id: &str,
     observer: bool,
     connection: u32,
+    tx: &mut Tx,
 ) -> bool {
     let now = host.clock();
     let theme = host.terminal_theme(ops::terminal_dark(host));
     let waker = ops::terminal_waker(host);
-    host.fetch_terminal_fonts_if_wasm();
+    host.ensure_terminal_fonts(Some(tx));
     let Some(ws) = host.terminal_mut().workspaces.get_mut(wk) else { return false };
     let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == id) else { return false };
     let (cols, rows) = tab.session.grid_size();
@@ -433,7 +434,7 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
         }
     }
 
-    needs_root_rebuild |= sync_terminal_mounts(host);
+    needs_root_rebuild |= sync_terminal_mounts(host, tx);
 
     // Focus reports (`?1004`): the program hears its terminal gain and lose the keyboard, the
     // window's included (vim's FocusGained reloads a file the agent changed).
