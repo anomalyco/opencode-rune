@@ -77,7 +77,7 @@ pub(super) fn layer(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     #[cfg(not(target_arch = "wasm32"))]
     let card = card
         .on_drop_files(super::on_drop_files)
-        .accepts_drag(|_: &App, paths| super::is_single_external_runecap(paths));
+        .accepts_drag(super::is_single_external_runecap_for);
 
     sized_modal(
         "diag-capture-viewer",

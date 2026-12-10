@@ -113,12 +113,18 @@ impl Drop for WakeOnDrop {
 }
 
 /// Ensures `running` resets to `false` on panic unwind and wakes any job left queued behind it.
+/// Disarmed under the state mutex on normal exit so a retiring thread never clobbers a newly
+/// spawned worker's `running` flag or steals its queued job.
 struct WorkerGuard {
     shared: Arc<WorkerShared>,
+    armed: bool,
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let stranded = {
             let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.running = false;
@@ -134,8 +140,9 @@ impl Drop for WorkerGuard {
 }
 
 fn worker_loop(shared: Arc<WorkerShared>) {
-    let _guard = WorkerGuard {
+    let mut worker_guard = WorkerGuard {
         shared: Arc::clone(&shared),
+        armed: true,
     };
     loop {
         let job = {
@@ -144,6 +151,7 @@ fn worker_loop(shared: Arc<WorkerShared>) {
                 Some(job) => job,
                 None => {
                     guard.running = false;
+                    worker_guard.armed = false;
                     return;
                 }
             }

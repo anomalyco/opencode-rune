@@ -466,7 +466,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(not(target_arch = "wasm32"))]
     let root = root
         .on_drop_files(crate::dropzone::drop)
-        .accepts_drag(|_: &App, paths| crate::diag_viewer::is_single_external_runecap(paths));
+        .accepts_drag(crate::diag_viewer::is_single_external_runecap_for);
     let mut root = root
         // The hover peek's zones only listen for the pointer, which reaches them under anything:
         // under the sidebar and the page, a right-click lands on the row under the pointer

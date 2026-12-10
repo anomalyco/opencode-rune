@@ -33,13 +33,16 @@ use rune::rewind::capture::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{FileDialogOptions, FileDialogResult};
-use rune::{Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, Tx, WakeKey};
 
 use self::machine::{CaptureDrawerState, Effect, Event, step};
 use crate::App;
 
 /// Registered overlay identifier for the offline `.runecap` viewer drawer.
 pub(crate) const OVERLAY_ID: &str = "dialog.diag_capture_viewer";
+
+/// Keyed timer wake for exact `f64` playback deadlines across 240/120/60/30 Hz and captured cadences.
+const VIEWER_PLAYBACK_WAKE_KEY: WakeKey = WakeKey::new(0x5243_4150_504C_4159);
 
 /// Per-window `.runecap` viewer state slot.
 pub(crate) static CAPTURE_VIEWER: Slot<CaptureViewerSlot> = Slot::new();
@@ -203,6 +206,18 @@ pub(crate) fn is_single_external_runecap(paths: &[PathBuf]) -> bool {
     paths.len() == 1 && is_runecap_path(&paths[0]) && !session_view::images::drag::is_own(&paths[0])
 }
 
+/// Non-destructive drag predicate for root/modal `accepts_drag`: matches a single external
+/// `.runecap` while leaving internal Files/Review tree drags on their mention route.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_single_external_runecap_for(s: &App, paths: &[PathBuf]) -> bool {
+    is_single_external_runecap(paths)
+        && !s
+            .kernel
+            .slots
+            .untracked(&crate::open_in::OPEN_IN)
+            .is_dragged_path(&paths[0])
+}
+
 /// Routes a single external `.runecap` drop to the offline viewer; returns `true` when consumed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn try_open_dropped_paths(s: &mut App, paths: &[PathBuf], tx: &mut Tx) -> bool {
@@ -310,15 +325,17 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            CaptureDrawerState::Open { viewer, .. } => {
-                let due = viewer.loaded().is_some_and(|v| {
-                    matches!(v.playback, PlaybackState::Playing { next_due, .. } if now >= next_due)
-                });
-                if !due {
-                    return false;
+            CaptureDrawerState::Open { viewer, .. } => match viewer.loaded().map(|v| v.playback) {
+                Some(PlaybackState::Playing { next_due, .. }) => {
+                    if now >= next_due {
+                        PollAction::ViewerTick
+                    } else {
+                        tx.wake_at_key(VIEWER_PLAYBACK_WAKE_KEY, next_due);
+                        return false;
+                    }
                 }
-                PollAction::ViewerTick
-            }
+                _ => return false,
+            },
         }
     };
 
@@ -328,10 +345,23 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         PollAction::ViewerTick => {
             let slot = s.kernel.slots.get_mut(&CAPTURE_VIEWER);
             match &mut slot.state {
-                CaptureDrawerState::Open { viewer, .. } => viewer.poll(now, tx),
+                CaptureDrawerState::Open { viewer, .. } => {
+                    let changed = viewer.poll(now, tx);
+                    sync_playback_wake(viewer, tx);
+                    changed
+                }
                 _ => false,
             }
         }
+    }
+}
+
+fn sync_playback_wake(viewer: &CaptureViewer, tx: &mut Tx) {
+    match viewer.loaded().map(|v| v.playback) {
+        Some(PlaybackState::Playing { next_due, .. }) => {
+            tx.wake_at_key(VIEWER_PLAYBACK_WAKE_KEY, next_due);
+        }
+        _ => tx.cancel_wake(VIEWER_PLAYBACK_WAKE_KEY),
     }
 }
 
@@ -381,9 +411,11 @@ pub(crate) fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // Let focused modal buttons activate on Enter and let Tab traverse modal buttons when there
-    // are no overlapping stage boxes to cycle.
-    let focused_drawer_control = tx.focused().is_some_and(|k| k.starts_with("diag-viewer-"));
+    // Let focused modal and inner CaptureViewer buttons activate on Enter and let Tab traverse
+    // modal buttons when there are no overlapping stage boxes to cycle.
+    let focused_drawer_control = tx
+        .focused()
+        .is_some_and(|k| k.starts_with("diag-viewer-") || k.starts_with("runecap-"));
     if ev.key == Key::Enter && focused_drawer_control {
         return false;
     }
@@ -411,6 +443,7 @@ pub(crate) fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if let CaptureDrawerState::Open { viewer, .. } = &mut slot.state
                 && viewer.key(ev, tx)
             {
+                sync_playback_wake(viewer, tx);
                 return true;
             }
         }
@@ -454,6 +487,9 @@ fn dispatch(s: &mut App, event: Event, mut tx: Option<&mut Tx>) -> bool {
         match effect {
             #[cfg(not(target_arch = "wasm32"))]
             Effect::CancelWorker { min_seq } => {
+                if let Some(t) = tx.as_deref_mut() {
+                    t.cancel_wake(VIEWER_PLAYBACK_WAKE_KEY);
+                }
                 s.kernel
                     .slots
                     .untracked(&CAPTURE_VIEWER)
@@ -463,6 +499,7 @@ fn dispatch(s: &mut App, event: Event, mut tx: Option<&mut Tx>) -> bool {
             #[cfg(not(target_arch = "wasm32"))]
             Effect::OpenPicker { seq } => {
                 if let Some(t) = tx.as_deref_mut() {
+                    t.cancel_wake(VIEWER_PLAYBACK_WAKE_KEY);
                     let options = FileDialogOptions {
                         title: t!("rune.diagViewer.openTitle").to_owned(),
                         directory: crate::dirs::downloads().or_else(crate::dirs::logs),
@@ -529,6 +566,7 @@ fn dispatch(s: &mut App, event: Event, mut tx: Option<&mut Tx>) -> bool {
             Effect::OverlayClosed { return_focus } => {
                 s.on_overlay_closed(OVERLAY_ID);
                 if let Some(t) = tx.as_deref_mut() {
+                    t.cancel_wake(VIEWER_PLAYBACK_WAKE_KEY);
                     if let Some(focus) = return_focus {
                         t.return_focus(focus, t.focus_visible());
                     } else {
