@@ -706,7 +706,7 @@ pub fn poll<S: TimelineHost>(s: &S, tx: &mut rune::Tx) -> bool {
         let Some(k) = SESSIONS.with_borrow_mut(|m| m.remove(&lookup as &dyn SessionKey)) else { return false };
         let inp = Inputs::read(s, t);
         let (k, landed) = fill(s, t, &inp, k);
-        SESSIONS.with_borrow_mut(|m| m.insert_or_evict(OwnedSessionKey(source_id, id.to_owned()), k));
+        SESSIONS.with_borrow_mut(|m| { m.insert_or_evict(OwnedSessionKey(source_id, id.to_owned()), k); });
         landed
     });
     // Climbing: the next frame projects the next span; nothing shows changed yet.
