@@ -20,7 +20,7 @@ use {
     },
     opencode_plugin_spec as spec,
     rune::time::Instant,
-    rune::{El, Ime, Tx, col},
+    rune::{El, Ime, Tx, WakeKey, col},
     rune_psychoscript::NodeArgs,
     std::hash::{Hash, Hasher},
     std::rc::Rc,
@@ -605,11 +605,16 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     .ok_or_else(|| "ui.browserSurface draws only in a render".to_owned())?
 }
 
+/// Keyed Rune frame wake for browser polling deadlines (prompts, DevTools timeouts, cookie jobs,
+/// close-slide grace, and tab residency freeze/hibernate timers).
+#[cfg(not(target_arch = "wasm32"))]
+const BROWSER_POLL_WAKE_KEY: WakeKey = WakeKey::new(0x6272_7773_706f_6c6c);
+
 /// The engine's messages, DevTools answers and picks.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let now = Instant::now();
-    if crate::surfaces::browser::poll_fast::is_browser_poll_dormant(app, now) {
+    if crate::surfaces::browser::poll_fast::is_browser_poll_quiet(app, now) {
         return false;
     }
     let (mut changed, connected, ready) = app.poll_browser_at(now);
@@ -630,8 +635,14 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     .min();
     let wake_cell = &rune::Tracked::untracked(&app.workspace_panes.browser).visibility.poll_wake;
     let mut wake = wake_cell.get();
-    if let Some(delay) = wake.step(now, earliest) {
-        tx.wake_after(delay);
+    match wake.step(now, earliest) {
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::None => {}
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::Arm(delay) => {
+            tx.wake_at_key(BROWSER_POLL_WAKE_KEY, tx.clock() + delay.as_secs_f64());
+        }
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::Cancel => {
+            tx.cancel_wake(BROWSER_POLL_WAKE_KEY);
+        }
     }
     wake_cell.set(wake);
     if app.workspace_panes.browser.host.has_picked() {

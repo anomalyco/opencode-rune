@@ -160,7 +160,7 @@ pub(super) fn pane_index(pane: SessionPane) -> usize {
     }
 }
 
-fn pane_is_open(pane: SessionPane, side_open: bool, bottom_open: bool) -> bool {
+pub(super) fn pane_is_open(pane: SessionPane, side_open: bool, bottom_open: bool) -> bool {
     match pane {
         SessionPane::Side | SessionPane::Split => side_open,
         SessionPane::Bottom => bottom_open,
@@ -266,7 +266,7 @@ impl CloseSlide {
 }
 
 /// Explicit timer-arming state for browser polling deadlines so each deadline is scheduled once
-/// instead of re-pushing a fresh `tx.wake_after` on every poll.
+/// via a keyed wake instead of re-pushing a fresh unkeyed wake on every poll.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserPollWake {
     #[default]
@@ -274,19 +274,40 @@ pub enum BrowserPollWake {
     Armed(Instant),
 }
 
+/// Effect returned by [`BrowserPollWake::step`] for the caller to apply to `Tx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserPollWakeEffect {
+    None,
+    Arm(Duration),
+    Cancel,
+}
+
 impl BrowserPollWake {
-    pub fn step(&mut self, now: Instant, want: Option<Instant>) -> Option<Duration> {
+    pub fn step(&mut self, now: Instant, want: Option<Instant>) -> BrowserPollWakeEffect {
         match (*self, want) {
-            (_, None) => {
+            (Self::Idle, None) => BrowserPollWakeEffect::None,
+            (Self::Armed(_), None) => {
                 *self = Self::Idle;
-                None
+                BrowserPollWakeEffect::Cancel
             }
-            (Self::Armed(prev), Some(at)) if prev > now && prev <= at => None,
+            (Self::Armed(prev), Some(at)) if prev > now && prev <= at => {
+                BrowserPollWakeEffect::None
+            }
             (_, Some(at)) => {
                 let delay = at.saturating_duration_since(now).max(Duration::from_millis(25));
                 *self = Self::Armed(now + delay);
-                Some(delay)
+                BrowserPollWakeEffect::Arm(delay)
             }
+        }
+    }
+
+    /// True when `step(now, want)` would return [`BrowserPollWakeEffect::None`] without changing state.
+    #[inline]
+    pub fn is_settled(self, now: Instant, want: Option<Instant>) -> bool {
+        match (self, want) {
+            (Self::Idle, None) => true,
+            (Self::Armed(prev), Some(at)) => prev > now && prev <= at,
+            _ => false,
         }
     }
 }
@@ -412,7 +433,7 @@ impl App {
         visible
     }
 
-    fn is_browser_hard_hidden(&self) -> bool {
+    pub(super) fn is_browser_hard_hidden(&self) -> bool {
         self.window.hidden
             || rune::Tracked::untracked(&self.workspace_panes.browser).visibility.window.is_hidden()
             || self.settings_open()
