@@ -15,7 +15,7 @@ pub mod tools;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,7 +30,7 @@ use opencode_kit::model::SessionInfo;
 use opencode_kit::path;
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub const MCP_NAME: &str = "rune";
 pub const SESSION_NOT_OPEN_ERROR: &str = "This session isn't open in OpenCode (Rune)";
@@ -97,17 +97,20 @@ fn folder_key(dir: &str) -> String {
     if !path::windows(dir) {
         return dir.to_owned();
     }
-    let mut out = String::with_capacity(dir.len());
-    for ch in dir.chars() {
-        if ch == '\\' {
-            out.push('/');
-        } else if ch.is_ascii() {
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.extend(ch.to_lowercase());
+    if dir.is_ascii() {
+        let mut out = String::with_capacity(dir.len());
+        for ch in dir.chars() {
+            out.push(if ch == '\\' { '/' } else { ch.to_ascii_lowercase() });
         }
+        return out;
     }
-    out
+    // Preserve whole-string Unicode case folding (e.g. Greek final sigma: `C:\ΟΣ` -> `c:/ος`).
+    let out = dir.to_lowercase();
+    if out.contains('\\') {
+        out.replace('\\', "/")
+    } else {
+        out
+    }
 }
 
 /// Borrowed view of the active window route for MCP folder attachment and routing.
@@ -554,7 +557,7 @@ fn collect_tabs(host: &dyn RuneMcpHost) -> Vec<McpTab<'_>> {
 }
 
 fn routing_stamp(host: &dyn RuneMcpHost, server: &Server, tabs: &[McpTab<'_>]) -> u64 {
-    let mut h = FxHasher::default();
+    let mut h = DefaultHasher::new();
     let active = host.active_server();
     (server.endpoint_key(), server.is_local(), active, tools::generation()).hash(&mut h);
     let route = host.route();

@@ -38,7 +38,7 @@ fn catalog() -> Arc<[McpTool]> {
     if crate::plugin_host::mcp_tools_generation() == generation {
         let old = {
             let Ok(mut guard) = CACHE.lock() else { return built };
-            if guard.as_ref().is_some_and(|(cg, _)| *cg == generation) {
+            if guard.as_ref().is_some_and(|(cg, _)| *cg >= generation) {
                 None
             } else {
                 guard.replace((generation, Arc::clone(&built)))

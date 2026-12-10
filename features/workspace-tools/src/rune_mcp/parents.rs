@@ -19,11 +19,17 @@ const RETIRE_MIN_LEN: usize = 256;
 /// Bounded to 64 so the read-only scan tracks seen overlay entries in a single `u64` bitmask.
 const MAX_OVERLAY: usize = 64;
 
-/// Maps each session ID to `(dense_index, parent_id)`.
+/// Dense base-map entry storing a unique index in `0..map.len()` and the session's parent ID.
 ///
-/// The dense index in `0..map.len()` lets [`diff`] verify an exact bijection against a new
-/// `&[SessionInfo]` slice so duplicate session IDs cannot produce a false cache hit.
-pub(super) type ParentsMap = FxHashMap<Arc<str>, (usize, Option<Box<str>>)>;
+/// The dense index lets [`diff`] verify an exact bijection against a new `&[SessionInfo]` slice so
+/// duplicate session IDs cannot produce a false cache hit.
+pub(super) struct BaseEntry {
+    index: usize,
+    parent: Option<Box<str>>,
+}
+
+/// Maps each session ID to its [`BaseEntry`].
+pub(super) type ParentsMap = FxHashMap<Arc<str>, BaseEntry>;
 
 /// Incremental per-session delta against [`KnownParents::base`], supporting both added/re-parented
 /// rows (`Set`) and small removals (`Removed` tombstones) without rebuilding the full base map.
@@ -33,21 +39,34 @@ enum ParentOverlay {
     Set(Option<Box<str>>),
 }
 
-/// Immutable shared snapshot of `(session_id -> parent_id)` pairs with a small incremental
-/// overlay so spawning, re-parenting, or pruning a few sessions does not clone and rehash every
-/// known session.
+/// Indexed overlay entry pairing a dense `0..MAX_OVERLAY` bit position (for `diff`'s `u64` seen
+/// mask) with its [`ParentOverlay`] state for O(1) `FxHashMap` lookups.
+#[derive(Clone)]
+struct OverlayEntry {
+    bit: u8,
+    state: ParentOverlay,
+}
+
+type ParentOverlayMap = FxHashMap<Arc<str>, OverlayEntry>;
+
+/// Immutable shared snapshot of `(session_id -> parent_id)` pairs with a small indexed
+/// incremental overlay so spawning, re-parenting, or pruning a few sessions does not clone and
+/// rehash every known session.
 #[derive(Clone)]
 pub(super) struct KnownParents {
     base: Arc<ParentsMap>,
-    overlay: Option<Arc<[(Arc<str>, ParentOverlay)]>>,
-    /// False in the common append-only case (no session re-parented or removed from `base`),
-    /// letting `diff` and `for_each` skip scanning `overlay` for unchanged `base` entries.
+    overlay: Option<Arc<ParentOverlayMap>>,
+    /// True when `overlay` contains at least one key present in `base` (re-parented or removed),
+    /// letting `diff` skip overlay lookups for unchanged `base` entries in the append-only case.
     has_base_override: bool,
+    /// True when `overlay` contains at least one `ParentOverlay::Removed` tombstone, letting
+    /// `for_each` skip filtering `base` entries when the overlay only adds or re-parents keys.
+    has_base_removal: bool,
 }
 
 impl KnownParents {
     fn from_base(map: ParentsMap) -> Self {
-        Self { base: Arc::new(map), overlay: None, has_base_override: false }
+        Self { base: Arc::new(map), overlay: None, has_base_override: false, has_base_removal: false }
     }
 
     pub(super) fn same_snapshot(&self, other: &Self) -> bool {
@@ -61,29 +80,34 @@ impl KnownParents {
 
     pub(super) fn contains_key(&self, sid: &str) -> bool {
         if let Some(ov) = self.overlay.as_deref()
-            && let Some((_, state)) = ov.iter().find(|(k, _)| &**k == sid)
+            && let Some(entry) = ov.get(sid)
         {
-            return matches!(state, ParentOverlay::Set(_));
+            return matches!(entry.state, ParentOverlay::Set(_));
         }
         self.base.contains_key(sid)
     }
 
     pub(super) fn for_each<'a>(&'a self, mut f: impl FnMut(&'a str, Option<&'a str>)) {
-        let ov = self.overlay.as_deref().unwrap_or(&[]);
-        if self.has_base_override && !ov.is_empty() {
-            for (k, (_, v)) in self.base.iter() {
-                if !ov.iter().any(|(ok, _)| ok == k) {
+        if let Some(ov) = self.overlay.as_deref() {
+            if self.has_base_removal {
+                for (k, entry) in self.base.iter() {
+                    if !matches!(ov.get(k), Some(OverlayEntry { state: ParentOverlay::Removed, .. })) {
+                        f(k.as_ref(), entry.parent.as_deref());
+                    }
+                }
+            } else {
+                for (k, entry) in self.base.iter() {
+                    f(k.as_ref(), entry.parent.as_deref());
+                }
+            }
+            for (k, entry) in ov.iter() {
+                if let ParentOverlay::Set(v) = &entry.state {
                     f(k.as_ref(), v.as_deref());
                 }
             }
         } else {
-            for (k, (_, v)) in self.base.iter() {
-                f(k.as_ref(), v.as_deref());
-            }
-        }
-        for (k, state) in ov {
-            if let ParentOverlay::Set(v) = state {
-                f(k.as_ref(), v.as_deref());
+            for (k, entry) in self.base.iter() {
+                f(k.as_ref(), entry.parent.as_deref());
             }
         }
     }
@@ -198,22 +222,34 @@ pub(super) fn resolve(
     let (next, changed) = match prev_map {
         Some(prev) => match diff(&prev, sessions, &mut scratch) {
             Diff::Unchanged => (prev, false),
-            Diff::Overlay { has_base_override } => {
+            Diff::Overlay { has_base_override, has_base_removal } => {
                 let total = scratch.pending.len() + scratch.removed.len();
                 let overlay = (total > 0).then(|| {
-                    let mut entries = Vec::with_capacity(total);
+                    let mut map: ParentOverlayMap =
+                        FxHashMap::with_capacity_and_hasher(total, Default::default());
+                    let mut bit: u8 = 0;
                     for &i in &scratch.pending {
-                        entries.push((
+                        map.insert(
                             sessions[i].id.clone_arc(),
-                            ParentOverlay::Set(sessions[i].parent.clone()),
-                        ));
+                            OverlayEntry { bit, state: ParentOverlay::Set(sessions[i].parent.clone()) },
+                        );
+                        bit += 1;
                     }
                     for k in scratch.removed.drain(..) {
-                        entries.push((k, ParentOverlay::Removed));
+                        map.insert(k, OverlayEntry { bit, state: ParentOverlay::Removed });
+                        bit += 1;
                     }
-                    Arc::<[_]>::from(entries)
+                    Arc::new(map)
                 });
-                (KnownParents { base: Arc::clone(&prev.base), overlay, has_base_override }, true)
+                (
+                    KnownParents {
+                        base: Arc::clone(&prev.base),
+                        overlay,
+                        has_base_override,
+                        has_base_removal,
+                    },
+                    true,
+                )
             }
             Diff::Rebuild => {
                 drop(prev);
@@ -236,13 +272,13 @@ pub(super) fn resolve(
 
 enum Diff {
     Unchanged,
-    Overlay { has_base_override: bool },
+    Overlay { has_base_override: bool, has_base_removal: bool },
     Rebuild,
 }
 
-/// Compares `sessions` against `cached` with zero allocations on steady-state bumps. Duplicate
-/// IDs, empty resets, or more than `MAX_OVERLAY` total added/re-parented/removed rows fall back
-/// to `Diff::Rebuild`.
+/// Compares `sessions` against `cached` in strictly O(N) time with zero allocations on
+/// steady-state bumps. Duplicate IDs, empty resets, or more than `MAX_OVERLAY` total
+/// added/re-parented/removed rows fall back to `Diff::Rebuild`.
 fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScratch) -> Diff {
     let base = &cached.base;
     let base_len = base.len();
@@ -264,15 +300,16 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
     scratch.pending.clear();
     scratch.removed.clear();
 
-    let prev_ov = cached.overlay.as_deref().unwrap_or(&[]);
+    let prev_ov = cached.overlay.as_deref();
+    let prev_ov_len = prev_ov.map_or(0, ParentOverlayMap::len);
     let mut seen_ov: u64 = 0;
     let mut seen_base = 0usize;
     let mut overlay_changed = false;
     let mut next_has_base_override = false;
 
     for (i, info) in sessions.iter().enumerate() {
-        if let Some((idx, base_parent)) = base.get(info.id.as_str()) {
-            let idx = *idx;
+        if let Some(base_entry) = base.get(info.id.as_str()) {
+            let idx = base_entry.index;
             let word = idx >> 6;
             let bit = 1u64 << (idx & 63);
             if scratch.seen[word] & bit != 0 {
@@ -282,7 +319,7 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
             seen_base += 1;
 
             if !cached.has_base_override {
-                if *base_parent != info.parent {
+                if base_entry.parent != info.parent {
                     if scratch.pending.len() >= MAX_OVERLAY {
                         return Diff::Rebuild;
                     }
@@ -290,21 +327,21 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
                     overlay_changed = true;
                     next_has_base_override = true;
                 }
-            } else if let Some(ov_idx) = prev_ov.iter().position(|(k, _)| k == &info.id) {
-                seen_ov |= 1u64 << ov_idx;
-                if *base_parent != info.parent {
+            } else if let Some(ov_entry) = prev_ov.and_then(|ov| ov.get(info.id.as_str())) {
+                seen_ov |= 1u64 << ov_entry.bit;
+                if base_entry.parent != info.parent {
                     if scratch.pending.len() >= MAX_OVERLAY {
                         return Diff::Rebuild;
                     }
                     scratch.pending.push(i);
                     next_has_base_override = true;
-                    if !matches!(&prev_ov[ov_idx].1, ParentOverlay::Set(prev_p) if prev_p == &info.parent) {
+                    if !matches!(&ov_entry.state, ParentOverlay::Set(prev_p) if prev_p == &info.parent) {
                         overlay_changed = true;
                     }
                 } else {
                     overlay_changed = true;
                 }
-            } else if *base_parent != info.parent {
+            } else if base_entry.parent != info.parent {
                 if scratch.pending.len() >= MAX_OVERLAY {
                     return Diff::Rebuild;
                 }
@@ -317,9 +354,9 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
                 return Diff::Rebuild;
             }
             scratch.pending.push(i);
-            if let Some(ov_idx) = prev_ov.iter().position(|(k, _)| k == &info.id) {
-                seen_ov |= 1u64 << ov_idx;
-                if !matches!(&prev_ov[ov_idx].1, ParentOverlay::Set(prev_p) if prev_p == &info.parent) {
+            if let Some(ov_entry) = prev_ov.and_then(|ov| ov.get(info.id.as_str())) {
+                seen_ov |= 1u64 << ov_entry.bit;
+                if !matches!(&ov_entry.state, ParentOverlay::Set(prev_p) if prev_p == &info.parent) {
                     overlay_changed = true;
                 }
             } else {
@@ -332,19 +369,22 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
     if scratch.pending.len() + removed_base > MAX_OVERLAY {
         return Diff::Rebuild;
     }
-    if removed_base > 0 {
+    let next_has_base_removal = removed_base > 0;
+    if next_has_base_removal {
         next_has_base_override = true;
         let mut matched_prev_removed = 0usize;
-        if cached.has_base_override {
-            for (ov_idx, (k, state)) in prev_ov.iter().enumerate() {
-                if matches!(state, ParentOverlay::Removed)
-                    && let Some((idx, _)) = base.get(k.as_ref())
+        if cached.has_base_removal
+            && let Some(prev_ov) = prev_ov
+        {
+            for (k, ov_entry) in prev_ov.iter() {
+                if matches!(ov_entry.state, ParentOverlay::Removed)
+                    && let Some(base_entry) = base.get(k.as_ref())
                 {
-                    let idx = *idx;
+                    let idx = base_entry.index;
                     let word = idx >> 6;
                     let bit = 1u64 << (idx & 63);
                     if scratch.seen[word] & bit == 0 {
-                        seen_ov |= 1u64 << ov_idx;
+                        seen_ov |= 1u64 << ov_entry.bit;
                         scratch.seen[word] |= bit;
                         matched_prev_removed += 1;
                         scratch.removed.push(Arc::clone(k));
@@ -354,8 +394,8 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
         }
         if matched_prev_removed < removed_base {
             overlay_changed = true;
-            for (k, (idx, _)) in base.iter() {
-                let idx = *idx;
+            for (k, base_entry) in base.iter() {
+                let idx = base_entry.index;
                 let word = idx >> 6;
                 let bit = 1u64 << (idx & 63);
                 if scratch.seen[word] & bit == 0 {
@@ -368,11 +408,14 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], scratch: &mut ScanScrat
         }
     }
 
-    if seen_ov.count_ones() as usize != prev_ov.len() {
+    if seen_ov.count_ones() as usize != prev_ov_len {
         overlay_changed = true;
     }
     if overlay_changed {
-        Diff::Overlay { has_base_override: next_has_base_override }
+        Diff::Overlay {
+            has_base_override: next_has_base_override,
+            has_base_removal: next_has_base_removal,
+        }
     } else {
         Diff::Unchanged
     }
@@ -384,9 +427,9 @@ fn build(sessions: &[SessionInfo]) -> KnownParents {
     for info in sessions {
         let next_idx = map.len();
         match map.entry(info.id.clone_arc()) {
-            Entry::Occupied(mut e) => e.get_mut().1 = info.parent.clone(),
+            Entry::Occupied(mut e) => e.get_mut().parent = info.parent.clone(),
             Entry::Vacant(e) => {
-                e.insert((next_idx, info.parent.clone()));
+                e.insert(BaseEntry { index: next_idx, parent: info.parent.clone() });
             }
         }
     }

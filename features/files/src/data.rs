@@ -22,6 +22,7 @@ impl crate::FilesPane {
         #[cfg(target_arch = "wasm32")]
         let loading_auth_video = false;
         loading_auth_video
+            || self.pending_dir_batches.get() > 0
             || self.any_paths_building()
             || self.reads.has_active()
             || self.find_fetch.is_pending()
