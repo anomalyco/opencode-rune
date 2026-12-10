@@ -126,6 +126,7 @@ impl FilesPane {
                     || !ws.docs.is_empty()
                     || !ws.tables.is_empty()
                     || !ws.html.is_empty()
+                    || !ws.pdfs.is_empty()
                     || !ws.evicted_previews.is_empty()
                     || !ws.evicted_docs.is_empty()
             })

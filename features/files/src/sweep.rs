@@ -1,17 +1,19 @@
 //! Periodic, closed-panel, full-rest, and tab-hibernation sweeps for [`FilesPane`].
 //!
 //! Protects every currently visible file tab (`host.visible_file_tabs()`), active plugin
-//! `Workspace.OpenDocument` handles (`!ws.tab_opened.contains(path)`), and documents holding an
-//! open Find bar or line selection. All read-only pre-checks avoid bumping `Tracked` slots on
-//! clean windows, and evicted payloads drop off the UI thread via `opencode_code_view::drop_off_ui`.
+//! `Workspace.OpenDocument` handles (`!ws.tab_opened.contains(path)`), active-session media while
+//! the Files panel is visible, and documents holding an open Find bar or line selection. All
+//! read-only pre-checks avoid bumping `Tracked` slots on clean windows, and evicted payloads
+//! (including final `Arc<[u8]>` PDF drops after revoking loopback preview tokens) drop off the UI
+//! thread via `opencode_code_view::drop_off_ui`.
 
 use std::collections::HashSet;
 
 use crate::cache_budget::{HIDDEN_DOC_BUDGET, LARGE_DOC_THRESHOLD};
 use crate::{FilesHost, FilesPane, SessionFiles};
 
-/// Tighter byte budget across eligible hidden text `docs` while the Files panel is closed or at
-/// full idle rest, keeping small (`< 2 MiB`) source files warm while evicting multi-MiB logs/CSVs.
+/// Tighter byte budget across eligible hidden text `docs` while the Files panel is closed,
+/// keeping small (`< 2 MiB`) source files warm while evicting multi-MiB logs/CSVs.
 pub(crate) const CLOSED_DOC_BUDGET: usize = 2 * 1024 * 1024;
 
 /// Explicit intensity mode for periodic and idle [`FilesPane`] cache sweeps.
@@ -25,14 +27,33 @@ pub enum FilesSweepMode {
     FullRest,
 }
 
+fn can_evict_preview(ws: &SessionFiles, path: &str) -> bool {
+    ws.tab_opened.contains(path)
+        && !ws
+            .docs
+            .get(path)
+            .is_some_and(opencode_code_view::CodeDocState::find_open)
+}
+
+fn diagram_owned_by_plugin(ws: &SessionFiles) -> bool {
+    ws.docs
+        .iter()
+        .any(|(path, doc)| !ws.tab_opened.contains(path) && ws.diagram.matches_doc(doc))
+}
+
 fn can_evict_text_doc(
     reads: &crate::content::Reads,
     sid: &str,
     ws: &SessionFiles,
     path: &str,
     doc: &opencode_code_view::CodeDocState,
-    ignore_images: bool,
+    keep_active_media: bool,
 ) -> bool {
+    let image_blocks = if keep_active_media {
+        ws.images.contains_key(path)
+    } else {
+        ws.images.get(path).is_some_and(crate::image::FileImage::has_error)
+    };
     doc.content().is_text()
         && ws.tab_opened.contains(path)
         && !doc.find_open()
@@ -40,7 +61,7 @@ fn can_evict_text_doc(
         && !reads.running(sid, path)
         && !ws.pending_jump.contains_key(path)
         && !ws.link_opens.contains_key(path)
-        && (ignore_images || !ws.images.contains_key(path))
+        && !image_blocks
 }
 
 impl FilesPane {
@@ -51,6 +72,7 @@ impl FilesPane {
         mode: FilesSweepMode,
         files_visible: bool,
         active_sid: Option<&str>,
+        is_live: bool,
     ) -> bool {
         if mode == FilesSweepMode::ActiveClosed && files_visible {
             return false;
@@ -58,7 +80,7 @@ impl FilesPane {
         if crate::markdown::has_trimmable_cache() {
             return true;
         }
-        let doc_budget = if !files_visible || mode == FilesSweepMode::FullRest {
+        let doc_budget = if !files_visible {
             CLOSED_DOC_BUDGET
         } else {
             HIDDEN_DOC_BUDGET
@@ -70,16 +92,21 @@ impl FilesPane {
         };
         let mut doc_total: usize = 0;
         for (sid, ws) in &self.sessions {
-            if ws.has_evictable_image(|p| is_pinned(sid, p))
-                || ws.tables.keys().any(|p| ws.tab_opened.contains(p) && !is_pinned(sid, p))
-                || ws.html.keys().any(|p| ws.tab_opened.contains(p) && !is_pinned(sid, p))
-                || ws.pdfs.iter().any(|(p, pdf)| {
-                    pdf.has_bytes()
-                        && ws.tab_opened.contains(p)
-                        && !self.reads.running(sid, p)
-                        && !is_pinned(sid, p)
-                })
-                || (ws.diagram.has_any() && (!files_visible || active_sid != Some(sid.as_str())))
+            let keep_active_media = files_visible && active_sid == Some(sid.as_str());
+            if (is_live && !keep_active_media && ws.has_evictable_image(|p| is_pinned(sid, p)))
+                || ws.tables.keys().any(|p| can_evict_preview(ws, p) && !is_pinned(sid, p))
+                || ws.html.keys().any(|p| can_evict_preview(ws, p) && !is_pinned(sid, p))
+                || (is_live
+                    && !keep_active_media
+                    && ws.pdfs.iter().any(|(p, pdf)| {
+                        pdf.has_bytes()
+                            && ws.tab_opened.contains(p)
+                            && !self.reads.running(sid, p)
+                            && !is_pinned(sid, p)
+                    }))
+                || (ws.diagram.has_any()
+                    && !keep_active_media
+                    && !diagram_owned_by_plugin(ws))
             {
                 return true;
             }
@@ -90,7 +117,7 @@ impl FilesPane {
                 if doc.has_cached_highlights() || doc.has_find_slab() {
                     return true;
                 }
-                if can_evict_text_doc(&self.reads, sid, ws, path, doc, true) {
+                if is_live && can_evict_text_doc(&self.reads, sid, ws, path, doc, keep_active_media) {
                     doc_total = doc_total.saturating_add(doc.resident_bytes());
                     if doc_total > doc_budget {
                         return true;
@@ -103,30 +130,32 @@ impl FilesPane {
 
     /// Fast read-only check for whether `sid` retains any reloadable file payloads that
     /// [`hibernate_sessions`] can offload while preserving lightweight tab/tree UI state.
-    pub fn has_hibernatable_payloads(&self, sid: &str) -> bool {
+    pub fn has_hibernatable_payloads(&self, sid: &str, is_live: bool) -> bool {
         let Some(ws) = self.sessions.get(sid) else {
             return false;
         };
-        ws.has_evictable_image(|_| false)
-            || ws.tables.keys().any(|p| ws.tab_opened.contains(p))
-            || ws.html.keys().any(|p| ws.tab_opened.contains(p))
-            || ws.pdfs.iter().any(|(p, pdf)| {
-                pdf.has_bytes() && ws.tab_opened.contains(p) && !self.reads.running(sid, p)
-            })
-            || ws.diagram.has_any()
-            || !ws.code_paths.is_empty()
+        (is_live && ws.has_evictable_image(|_| false))
+            || ws.tables.keys().any(|p| can_evict_preview(ws, p))
+            || ws.html.keys().any(|p| can_evict_preview(ws, p))
+            || (is_live
+                && ws.pdfs.iter().any(|(p, pdf)| {
+                    pdf.has_bytes() && ws.tab_opened.contains(p) && !self.reads.running(sid, p)
+                }))
+            || (ws.diagram.has_any() && !diagram_owned_by_plugin(ws))
+            || ws.code_paths.keys().any(|p| !ws.docs.contains_key(p))
             || !matches!(ws.search, crate::Search::Idle)
             || ws.docs.iter().any(|(path, doc)| {
                 doc.has_cached_highlights()
                     || doc.has_find_slab()
-                    || can_evict_text_doc(&self.reads, sid, ws, path, doc, true)
+                    || (is_live && can_evict_text_doc(&self.reads, sid, ws, path, doc, false))
             })
     }
 }
 
 /// Sweeps hidden [`FilesPane`] caches according to `mode`, protecting every currently visible
-/// file tab, plugin `Workspace.OpenDocument` handle, and active Find/selection, and never calls
-/// `host.files_mut()` when nothing in `FilesPane` is evictable.
+/// file tab, active-session media when the Files panel is visible, plugin `Workspace.OpenDocument`
+/// handles, and active Find/selections, and never calls `host.files_mut()` when nothing in
+/// `FilesPane` is evictable.
 pub fn sweep_files(host: &mut dyn FilesHost, mode: FilesSweepMode) -> bool {
     let visible = host.visible_file_tabs();
     let files_visible = !visible.is_empty() || host.files_tree_shown_session().is_some();
@@ -141,7 +170,7 @@ pub fn sweep_files(host: &mut dyn FilesHost, mode: FilesSweepMode) -> bool {
     let side_open = host.side_open();
     let is_live = host.is_live();
     let active_sid = host.active_session_id().map(str::to_owned);
-    let doc_budget = if !files_visible || mode == FilesSweepMode::FullRest {
+    let doc_budget = if !files_visible {
         CLOSED_DOC_BUDGET
     } else {
         HIDDEN_DOC_BUDGET
@@ -164,8 +193,9 @@ pub fn sweep_files(host: &mut dyn FilesHost, mode: FilesSweepMode) -> bool {
         let mut eligible_docs: Vec<(String, String, u64, usize)> = Vec::new();
 
         for (sid, ws) in &pane.sessions {
+            let keep_active_media = files_visible && active_sid.as_deref() == Some(sid.as_str());
             let has_dir = is_live && host.session_directory(sid).is_some_and(|d| !d.is_empty());
-            if is_live {
+            if is_live && !keep_active_media {
                 for (path, img) in &ws.images {
                     if !img.has_error() && !is_pinned(sid, path) {
                         img_victims.push((sid.clone(), path.clone()));
@@ -183,11 +213,11 @@ pub fn sweep_files(host: &mut dyn FilesHost, mode: FilesSweepMode) -> bool {
                 }
             }
             for path in ws.tables.keys().chain(ws.html.keys()) {
-                if ws.tab_opened.contains(path) && !is_pinned(sid, path) {
+                if can_evict_preview(ws, path) && !is_pinned(sid, path) {
                     preview_victims.push((sid.clone(), path.clone()));
                 }
             }
-            if ws.diagram.has_any() && (!files_visible || active_sid.as_deref() != Some(sid.as_str())) {
+            if ws.diagram.has_any() && !keep_active_media && !diagram_owned_by_plugin(ws) {
                 diagram_sessions.push(sid.clone());
             }
             for (path, doc) in &ws.docs {
@@ -197,7 +227,7 @@ pub fn sweep_files(host: &mut dyn FilesHost, mode: FilesSweepMode) -> bool {
                 if doc.has_cached_highlights() || doc.has_find_slab() {
                     hl_victims.push((sid.clone(), path.clone()));
                 }
-                if has_dir && can_evict_text_doc(&pane.reads, sid, ws, path, doc, true) {
+                if has_dir && can_evict_text_doc(&pane.reads, sid, ws, path, doc, keep_active_media) {
                     let bytes = doc
                         .resident_bytes()
                         .saturating_sub(doc.highlight_bytes())
@@ -277,19 +307,22 @@ pub fn sweep_files(host: &mut dyn FilesHost, mode: FilesSweepMode) -> bool {
             }
         }
         pane.maybe_drop_image_cache();
-        if !dropped_pdfs.is_empty() {
-            opencode_code_view::drop_off_ui(dropped_pdfs);
-        }
     }
+    // Revoke loopback HTTP preview tokens BEFORE offloading `dropped_pdfs` so the final
+    // `Arc<[u8]>` 1 -> 0 deallocation runs off the UI thread.
     for (sid, path) in pdf_victims {
         host.close_pdf_preview(&sid, &path);
+    }
+    if !dropped_pdfs.is_empty() {
+        opencode_code_view::drop_off_ui(dropped_pdfs);
     }
     true
 }
 
 /// Evicts reloadable [`SessionFiles`] payloads (text docs, images, parsed tables/HTML, PDFs,
-/// diagrams, highlight/Find slabs, code-path checks, and filter search results) for hibernated
-/// sessions off the UI thread while preserving lightweight tab/tree UI state.
+/// non-plugin diagrams, highlight/Find slabs, orphaned code-path checks, and filter search
+/// results) for hibernated sessions off the UI thread while preserving lightweight tab/tree UI
+/// state and any retained documents' Find state or Markdown links.
 pub fn hibernate_sessions(host: &mut dyn FilesHost, sids: &[&str]) -> bool {
     if sids.is_empty() {
         return false;
@@ -359,7 +392,7 @@ pub fn hibernate_sessions(host: &mut dyn FilesHost, sids: &[&str]) -> bool {
                 if is_live {
                     evicted_any |= ws.evict_hidden_images(|_| false);
                 }
-                if ws.diagram.has_any() {
+                if ws.diagram.has_any() && !diagram_owned_by_plugin(ws) {
                     ws.diagram.clear_all();
                     ws.diagram_find = Default::default();
                     evicted_any = true;
@@ -368,7 +401,7 @@ pub fn hibernate_sessions(host: &mut dyn FilesHost, sids: &[&str]) -> bool {
                     let doc_paths: Vec<String> = ws
                         .docs
                         .iter()
-                        .filter(|(p, doc)| can_evict_text_doc(reads, sid, ws, p, doc, true))
+                        .filter(|(p, doc)| can_evict_text_doc(reads, sid, ws, p, doc, false))
                         .map(|(p, _)| p.clone())
                         .collect();
                     for path in doc_paths {
@@ -387,32 +420,40 @@ pub fn hibernate_sessions(host: &mut dyn FilesHost, sids: &[&str]) -> bool {
                     .tables
                     .keys()
                     .chain(ws.html.keys())
-                    .filter(|p| ws.tab_opened.contains(*p))
+                    .filter(|p| can_evict_preview(ws, p))
                     .cloned()
                     .collect();
                 for path in preview_paths {
                     evicted_any |= ws.evict_preview(&path);
                 }
-                if !ws.code_paths.is_empty() {
-                    dropped_code_paths.push(std::mem::take(&mut ws.code_paths));
-                    evicted_any = true;
+                let stale_cp: Vec<String> = ws
+                    .code_paths
+                    .keys()
+                    .filter(|p| !ws.docs.contains_key(*p))
+                    .cloned()
+                    .collect();
+                for path in stale_cp {
+                    if let Some(cp) = ws.code_paths.remove(&path) {
+                        dropped_code_paths.push(cp);
+                        evicted_any = true;
+                    }
                 }
+                crate::shrink_if_empty(&mut ws.code_paths);
                 if !matches!(ws.search, crate::Search::Idle) {
                     dropped_searches.push(std::mem::take(&mut ws.search));
                     evicted_any = true;
                 }
-                for view in ws.md.values_mut() {
-                    view.clear_find();
-                }
             }
         }
         pane.maybe_drop_image_cache();
-        if !dropped_pdfs.is_empty() || !dropped_code_paths.is_empty() || !dropped_searches.is_empty() {
-            opencode_code_view::drop_off_ui((dropped_pdfs, dropped_code_paths, dropped_searches));
-        }
     }
+    // Revoke loopback HTTP preview tokens BEFORE offloading `dropped_pdfs` so the final
+    // `Arc<[u8]>` 1 -> 0 deallocation runs off the UI thread.
     for (sid, path) in closed_pdfs {
         host.close_pdf_preview(&sid, &path);
+    }
+    if !dropped_pdfs.is_empty() || !dropped_code_paths.is_empty() || !dropped_searches.is_empty() {
+        opencode_code_view::drop_off_ui((dropped_pdfs, dropped_code_paths, dropped_searches));
     }
     if crate::markdown::has_trimmable_cache() {
         crate::markdown::rest_trim_cache();

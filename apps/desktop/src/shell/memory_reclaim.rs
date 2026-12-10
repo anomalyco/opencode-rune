@@ -2,10 +2,10 @@
 //! tab close / tab switch, on a quiet 30-second active sweep, and on a 5-minute active maintenance
 //! cadence (`maintenance`) so animations or live overlays never starve safe rest-only cleanups.
 
-mod active_trim;
 mod keep;
 mod maintenance;
 mod sweep;
+mod trim;
 
 use std::collections::HashSet;
 
@@ -522,9 +522,11 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
         crate::restore::clear_boot_preview(s, server, &id);
     }
     // Drop server-agnostic per-window slots only for sessions not open under another server key.
-    let other_all_shown = (!other_unreported && !dropped_ids.is_empty())
-        .then(|| windows::other_windows_all_shown(&s.window.id))
-        .unwrap_or_default();
+    let other_all_shown = if !other_unreported && !dropped_ids.is_empty() {
+        windows::other_windows_all_shown(&s.window.id)
+    } else {
+        Vec::new()
+    };
     let mut forget_tls = Vec::new();
     for sid in &dropped_ids {
         let open_elsewhere = s.tabs.iter().any(|t| !t.is_draft() && t.id == *sid)
@@ -602,12 +604,12 @@ fn sweep_all(s: &mut App, mode: SweepMode, input_waiting: bool) {
         s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
         for id in &files_gone { forget_files_session_all(s, id); }
     }
-    active_trim::prune_files(s, mode);
+    trim::prune_files(s, mode);
     if full_rest || acc.removed_any {
         s.turn_diffs.retain(&|id| acc.kept_ids.contains(id));
         s.timeline_fx.ends.retain_bounded(&|id| acc.kept_ids.contains(id), 50);
     }
-    active_trim::trim_turn_diffs(s, mode);
+    trim::trim_turn_diffs(s, mode);
     opencode_code_view::sweep_syntax_pool(full_rest);
     run_user_retain(s, acc.transcript_hashes, acc.removed_any, full_rest, other_unreported, input_waiting);
     // Keep `diagram.rest()` / `MATH.rest()` gated on empty tabs until Files markdown preview,
@@ -676,21 +678,17 @@ fn sweep_current_server(
             if !default_dir.is_empty() && !keep_dirs.contains(&default_dir) {
                 keep_dirs.push(default_dir);
             }
-            if is_initial {
-                let composer_dir = match route {
-                    Route::Session { server, id } if *server == active_server => Tracked::untracked(&s.sessions)
-                        .iter()
-                        .find(|sess| sess.id.as_str() == id.as_str())
-                        .map(|sess| sess.directory.as_str()),
-                    Route::Draft(id) => tabs.iter().find(|t| t.id == *id).map(|t| t.directory.as_str()),
-                    _ => None,
-                }
-                .filter(|d| !d.is_empty());
-                if let Some(dir) = composer_dir
-                    && !keep_dirs.contains(&dir)
-                {
-                    keep_dirs.push(dir);
-                }
+            if is_initial
+                && let Route::Session { server, id } = route
+                && *server == active_server
+                && let Some(dir) = Tracked::untracked(&s.sessions)
+                    .iter()
+                    .find(|sess| sess.id.as_str() == id.as_str())
+                    .map(|sess| sess.directory.as_str())
+                    .filter(|d| !d.is_empty())
+                && !keep_dirs.contains(&dir)
+            {
+                keep_dirs.push(dir);
             }
             let _ = s.jobs.server.picker_reads.trim_parked(&keep_dirs);
         }

@@ -61,12 +61,12 @@ pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
     tools::rest_trim(keep_sessions, full_rest);
 }
 
-/// Active 30-second UI-thread TLS trim: retains per-session timeline caches against all open/kept
-/// sessions (preserving 0 ms tab switches) and trims tool-view byte LRUs (`12 -> 2 MiB`) via
-/// `tools::rest_trim(Some(keep_sessions), false)`.
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches and execute-code
+/// `VIEWABLE` sets against all open/kept sessions (preserving 0 ms tab switches and keeping
+/// visible active tool diffs warm; tool byte LRUs trim on 5-minute maintenance and full rest).
 pub fn trim_caches_active(keep_sessions: &[&str]) {
     timeline::retain_sessions(keep_sessions);
-    tools::rest_trim(Some(keep_sessions), false);
+    tools::plain::retain_viewable_sessions(keep_sessions);
 }
 
 /// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code

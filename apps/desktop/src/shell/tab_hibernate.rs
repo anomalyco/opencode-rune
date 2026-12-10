@@ -342,6 +342,7 @@ fn run_all_servers(s: &mut App, active_tab: Option<&SessionKey>, recent: &[Sessi
     let opening_from = active_opening_from(s);
     let (mut earliest, mut evicted, mut keep_review, mut warm, mut dirs) =
         (None, FxHashSet::default(), FxHashSet::default(), FxHashSet::default(), HashSet::new());
+    let mut evicted_by_server: Vec<(ServerKey, Vec<String>)> = Vec::new();
 
     for key in &keys {
         let _ = crate::servers::runtime::with_server_no_snap(s, key, |s| {
@@ -353,7 +354,10 @@ fn run_all_servers(s: &mut App, active_tab: Option<&SessionKey>, recent: &[Sessi
             };
             earliest = min_due(earliest, due);
             if apply_evict {
-                evicted.extend(r.evict);
+                if !r.evict.is_empty() {
+                    evicted.extend(r.evict.iter().cloned());
+                    evicted_by_server.push((key.clone(), r.evict));
+                }
                 keep_review.extend(r.keep_review_ids);
                 warm.extend(r.warm_ids);
                 dirs.extend(r.warm_dirs);
@@ -392,20 +396,38 @@ fn run_all_servers(s: &mut App, active_tab: Option<&SessionKey>, recent: &[Sessi
         if Tracked::untracked(&s.launch).cold_transcripts.keys().any(|id| drop_global.contains(id)) {
             s.launch.cold_transcripts.retain(|id, _| !drop_global.contains(id));
         }
-        let hibernate_files: Vec<&str> = s
-            .kernel
+        if s.kernel
             .slots
             .try_untracked(&crate::files::FILES)
-            .map(|f| {
-                drop_global
+            .is_some_and(|f| !f.sessions.is_empty())
+        {
+            for (srv_key, srv_evicted) in &evicted_by_server {
+                let sids: Vec<&str> = srv_evicted
                     .iter()
+                    .filter(|id| drop_global.contains(id.as_str()))
                     .map(String::as_str)
-                    .filter(|sid| f.has_hibernatable_payloads(sid))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !hibernate_files.is_empty() {
-            let _ = crate::files::hibernate_sessions(s, &hibernate_files);
+                    .collect();
+                if sids.is_empty() {
+                    continue;
+                }
+                let _ = crate::servers::runtime::with_server_no_snap(s, srv_key, |s| {
+                    let is_live = matches!(*Tracked::untracked(&s.source), Source::Live { .. });
+                    let targets: Vec<&str> = s
+                        .kernel
+                        .slots
+                        .try_untracked(&crate::files::FILES)
+                        .map(|f| {
+                            sids.iter()
+                                .copied()
+                                .filter(|sid| f.has_hibernatable_payloads(sid, is_live))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !targets.is_empty() {
+                        let _ = crate::files::hibernate_sessions(s, &targets);
+                    }
+                });
+            }
         }
         if !other_unreported {
             let other_all_shown = windows::other_windows_all_shown(&Tracked::untracked(&s.window).id);

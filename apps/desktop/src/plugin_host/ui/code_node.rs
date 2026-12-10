@@ -87,7 +87,8 @@ impl SnippetCache {
             .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<CachedSnippet>() + 1)
             .saturating_add(self.order.capacity().saturating_mul(std::mem::size_of::<u64>()));
         self.map.values().fold(table, |acc, item| {
-            acc.saturating_add(item.approx_bytes)
+            acc.saturating_add(item.source.estimated_bytes())
+                .saturating_add(item.chunk.estimated_bytes())
                 .saturating_add(item.lang.as_ref().map_or(0, String::capacity))
         })
     }
@@ -102,7 +103,7 @@ impl SnippetCache {
         let source = SourceLines::new(content);
         let total = source.len().clamp(1, MAX_SNIPPET_LINES);
         let chunk = HighlightChunk::from_source(lang, source.text(), 1, total);
-        let approx_bytes = content.len().saturating_add(chunk.estimated_bytes()).max(256);
+        let approx_bytes = source.estimated_bytes().saturating_add(chunk.estimated_bytes()).max(256);
         if content.len() <= MAX_CACHE_ITEM_BYTES {
             if let Some(old) = self.map.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
@@ -131,10 +132,10 @@ thread_local! {
     static CACHE: RefCell<SnippetCache> = RefCell::new(SnippetCache::default());
 }
 
-/// Trims the UI-thread `ui.code` syntax-highlight cache (`0 B` on `FullRest`, `512 KiB` during
-/// active and maintenance sweeps) and shrinks freed table slack.
-pub(crate) fn trim_cache(full_rest: bool) -> bool {
-    let limit = if full_rest { 0 } else { TRIM_CACHE_BYTES };
+/// Trims the UI-thread `ui.code` syntax-highlight cache (`0 B` when `clear_all`, `512 KiB`
+/// otherwise) and shrinks freed table slack.
+pub(crate) fn trim_cache(clear_all: bool) -> bool {
+    let limit = if clear_all { 0 } else { TRIM_CACHE_BYTES };
     CACHE
         .try_with(|c| c.try_borrow_mut().is_ok_and(|mut cache| cache.trim(limit)))
         .unwrap_or(false)

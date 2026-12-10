@@ -24,8 +24,8 @@ const READY_CAP: usize = 16;
 const READY_MAX_BYTES: usize = 8 << 20;
 /// Cap on remembered `State::Failed` entries so offline/error runs cannot grow `states` forever.
 const FAILED_CAP: usize = 64;
-/// Target heap-byte ceiling retained across off-tab and off-epoch `State::Ready` entries during
-/// active 30-second and 5-minute maintenance sweeps.
+/// Target heap-byte ceiling retained across off-tab `State::Ready` entries during active
+/// 30-second and 5-minute maintenance sweeps (active-tab entries keep `READY_MAX_BYTES`).
 const COLD_TRIM_BUDGET: usize = 1 << 20;
 /// Drop evicted or forgotten `Box<[TurnDiffFile]>` slices off the UI thread at or above this size.
 const OFF_THREAD_DROP_BYTES: usize = 256 << 10;
@@ -325,31 +325,41 @@ impl TurnDiffs {
     /// Fast read-only pre-check for [`Self::trim_cold`] so clean windows never bump `Tracked`.
     pub fn has_trimmable(&self, active_sid: Option<&str>, full_rest: bool) -> bool {
         if full_rest {
-            return self.states.values().any(|st| matches!(st, State::Ready { .. }));
+            let hot_floor = self.epoch.saturating_sub(1);
+            return self.states.iter().any(|(k, st)| match st {
+                State::Ready { seen_epoch, .. } => {
+                    active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor
+                }
+                _ => false,
+            });
         }
-        let hot_floor = self.epoch.saturating_sub(1);
-        let mut ready_bytes = 0usize;
-        let mut has_cold = false;
+        let mut off_tab_bytes = 0usize;
         for (k, st) in &self.states {
-            if let State::Ready { bytes, seen_epoch, .. } = st {
-                ready_bytes = ready_bytes.saturating_add(*bytes);
-                if active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor {
-                    has_cold = true;
+            if active_sid != Some(&*k.0)
+                && let State::Ready { bytes, .. } = st
+            {
+                off_tab_bytes = off_tab_bytes.saturating_add(*bytes);
+                if off_tab_bytes > COLD_TRIM_BUDGET {
+                    return true;
                 }
             }
         }
-        has_cold && ready_bytes > COLD_TRIM_BUDGET
+        false
     }
 
-    /// Evicts cold `State::Ready` turn diffs: clears all ready entries on single-window full rest,
-    /// or trims off-tab and off-epoch entries down to [`COLD_TRIM_BUDGET`] (`1 MiB`) during active
-    /// and maintenance sweeps while keeping currently visible active-tab cards resident.
+    /// Evicts cold `State::Ready` turn diffs without ever disturbing currently visible active-tab
+    /// cards: on `FullRest`, evicts off-tab and off-epoch entries (clearing everything only when
+    /// `active_sid` is `None`); on `Active` / `Maintenance`, preserves active-tab diffs under
+    /// [`READY_MAX_BYTES`] and trims only off-tab entries down to [`COLD_TRIM_BUDGET`] (`1 MiB`).
     pub fn trim_cold(&mut self, active_sid: Option<&str>, full_rest: bool) {
         let mut evicted = Vec::new();
         let mut evicted_bytes = 0usize;
         if full_rest {
-            self.states.retain(|_, st| {
-                if let State::Ready { diffs, bytes, .. } = st {
+            let hot_floor = self.epoch.saturating_sub(1);
+            self.states.retain(|k, st| {
+                if let State::Ready { diffs, bytes, seen_epoch, .. } = st
+                    && (active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor)
+                {
                     evicted_bytes = evicted_bytes.saturating_add(*bytes);
                     evicted.push(std::mem::take(diffs));
                     return false;
@@ -357,25 +367,23 @@ impl TurnDiffs {
                 true
             });
         } else {
-            let hot_floor = self.epoch.saturating_sub(1);
-            let mut ready_bytes = self.estimated_bytes();
-            while ready_bytes > COLD_TRIM_BUDGET {
-                let oldest_cold = self
+            let mut off_tab_bytes = self.states.iter().fold(0usize, |acc, (k, st)| match st {
+                State::Ready { bytes, .. } if active_sid != Some(&*k.0) => acc.saturating_add(*bytes),
+                _ => acc,
+            });
+            while off_tab_bytes > COLD_TRIM_BUDGET {
+                let oldest_off_tab = self
                     .states
                     .iter()
                     .filter_map(|(k, st)| match st {
-                        State::Ready { seq, seen_epoch, .. }
-                            if active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor =>
-                        {
-                            Some((k, active_sid == Some(&*k.0), seq.get()))
-                        }
+                        State::Ready { seq, .. } if active_sid != Some(&*k.0) => Some((k, seq.get())),
                         _ => None,
                     })
-                    .min_by_key(|&(_, on_active, seq)| (on_active, seq))
-                    .map(|(k, _, _)| k.clone());
-                let Some(k) = oldest_cold else { break };
+                    .min_by_key(|&(_, seq)| seq)
+                    .map(|(k, _)| k.clone());
+                let Some(k) = oldest_off_tab else { break };
                 if let Some(State::Ready { diffs, bytes, .. }) = self.states.remove(&k) {
-                    ready_bytes = ready_bytes.saturating_sub(bytes);
+                    off_tab_bytes = off_tab_bytes.saturating_sub(bytes);
                     evicted_bytes = evicted_bytes.saturating_add(bytes);
                     evicted.push(diffs);
                 }

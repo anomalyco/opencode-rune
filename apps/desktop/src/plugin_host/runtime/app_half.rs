@@ -201,22 +201,6 @@ pub fn upgrade_compiled(id: &str, origin: &Origin, compiled: &Compiled) -> bool 
     })
 }
 
-/// Releases cached [`Compiled`] bytecode bundles held on running app halves once deferred
-/// window plugin boot finishes, reclaiming duplicate compiled-module memory.
-pub fn clear_compiled() -> bool {
-    HALVES.with_borrow(|halves| {
-        let mut cleared = false;
-        for a in halves {
-            if let Ok(mut slot) = a.compiled.try_borrow_mut()
-                && slot.take().is_some()
-            {
-                cleared = true;
-            }
-        }
-        cleared
-    })
-}
-
 /// Whether plugin `id`'s app half runs.
 pub fn runs(id: &str) -> bool {
     HALVES.with_borrow(|h| h.iter().any(|a| &*a.half.id == id))

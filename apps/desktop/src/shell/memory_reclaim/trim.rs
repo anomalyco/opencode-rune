@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rune::Tracked;
 
 use super::maintenance::SweepMode;
-use crate::{App, Route};
+use crate::{App, Route, Source};
 
 /// Sweeps hidden `FilesPane` caches using a fast untracked pre-check so clean windows never bump
 /// `FILES` or allocate.
@@ -17,15 +17,16 @@ pub(super) fn prune_files(s: &mut App, mode: SweepMode) {
         SweepMode::FullRest => crate::files::FilesSweepMode::FullRest,
     };
     let should_sweep = match s.kernel.slots.try_untracked(&crate::files::FILES) {
-        Some(pane) => {
+        Some(pane) if !pane.sessions.is_empty() => {
             let files_visible = s.files_visible();
             let active_sid = match Tracked::untracked(&s.route) {
                 Route::Session { id, .. } => Some(id.as_str()),
                 _ => None,
             };
-            pane.has_prunable_files(files_mode, files_visible, active_sid)
+            let is_live = matches!(*Tracked::untracked(&s.source), Source::Live { .. });
+            pane.has_prunable_files(files_mode, files_visible, active_sid, is_live)
         }
-        None => {
+        _ => {
             if crate::files::markdown::has_trimmable_cache() {
                 crate::files::markdown::rest_trim_cache();
             }
@@ -40,20 +41,20 @@ pub(super) fn prune_files(s: &mut App, mode: SweepMode) {
 /// Trims cold `TurnDiffs` entries after an untracked `has_trimmable` pre-check so clean windows
 /// never bump `Tracked<TurnDiffs>`.
 pub(super) fn trim_turn_diffs(s: &mut App, mode: SweepMode) {
-    let clear_all = mode == SweepMode::FullRest && !s.any_other_live_window();
+    let full_rest = mode == SweepMode::FullRest;
     let active_sid = match Tracked::untracked(&s.route) {
         Route::Session { id, .. } => Some(id.as_str()),
         _ => None,
     };
-    if Tracked::untracked(&s.turn_diffs).has_trimmable(active_sid, clear_all) {
+    if Tracked::untracked(&s.turn_diffs).has_trimmable(active_sid, full_rest) {
         let active_owned = active_sid.map(str::to_owned);
-        s.turn_diffs.trim_cold(active_owned.as_deref(), clear_all);
+        s.turn_diffs.trim_cold(active_owned.as_deref(), full_rest);
     }
 }
 
-/// Active 30-second UI-thread TLS trim: retains `session-view` timeline TLS caches against all
-/// open tabs, kept sessions, and sibling windows (keeping warm open tabs 100% 0 ms) while
-/// trimming tool-view byte LRUs (`12 -> 2 MiB`).
+/// Active 30-second UI-thread TLS trim: retains `session-view` timeline caches and execute-code
+/// `VIEWABLE` sets against all open tabs, kept sessions, and sibling windows (preserving 0 ms tab
+/// switches and keeping visible active tool diffs warm).
 pub(super) fn trim_session_view_tls_active(s: &App, kept_ids: &HashSet<String>) {
     let win_id = &Tracked::untracked(&s.window).id;
     if crate::windows::any_other_window_unreported(win_id) {

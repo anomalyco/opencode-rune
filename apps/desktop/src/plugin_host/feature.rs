@@ -441,7 +441,9 @@ impl PluginHostFeature {
         if full_rest {
             plugins.shared.images.borrow_mut().rest();
         }
-        let mut pruned = ui::code_node::trim_cache(full_rest);
+        let clear_code_node =
+            full_rest && !s.any_other_live_window() && rune::Tracked::untracked(&s.tabs).is_empty();
+        let mut pruned = ui::code_node::trim_cache(clear_code_node);
         {
             let mut last_usage = plugins.last_usage.borrow_mut();
             let before = last_usage.len();
@@ -472,7 +474,10 @@ impl PluginHostFeature {
             let mut pill_answers = plugins.pill_answers.borrow_mut();
             let before = pill_answers.len();
             pill_answers.retain(|((_, sid), _)| sid.is_empty() || keep(sid));
-            pruned |= pill_answers.len() != before;
+            if pill_answers.len() != before {
+                pruned = true;
+                crate::plugin_host::services::timeline::invalidate_reader_cache();
+            }
             shrink_vec_slack(&mut pill_answers);
         }
         {
@@ -544,11 +549,6 @@ impl PluginHostFeature {
                 p.half.epoch.set(p.half.epoch.get().wrapping_add(1));
             }
             shrink_set_slack(&mut empty);
-        }
-        if matches!(mode, CachePruneMode::QuietMaintenance | CachePruneMode::FullRest)
-            && plugins.boot.later().is_empty()
-        {
-            pruned |= app_half::clear_compiled();
         }
         pruned
     }
