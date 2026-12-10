@@ -28,13 +28,18 @@ impl crate::FilesPane {
             || self.shown != self.shown_watched
             || !self.pending_mounted_images.borrow().is_empty()
             || self.sessions.values().any(|ws| {
-                !ws.videos.is_empty()
+                ws.videos.values().any(crate::video::FileVideo::has_pending_work)
                     || ws.images.values().any(crate::image::FileImage::lands)
                     || matches!(
                         ws.tree_load,
                         crate::TreeLoad::Loading { .. } | crate::TreeLoad::RetryWait { .. }
                     )
-                    || ws.tree_refresh != crate::TreeRefresh::Idle
+                    || matches!(
+                        ws.tree_refresh,
+                        crate::TreeRefresh::Scheduled { .. }
+                            | crate::TreeRefresh::Running { .. }
+                            | crate::TreeRefresh::RunningStale { .. }
+                    )
             })
     }
 }
