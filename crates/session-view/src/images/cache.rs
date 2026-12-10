@@ -357,7 +357,7 @@ impl RefSlot {
     }
 }
 
-pub(crate) use super::budget::MediaGarbage;
+pub(crate) use super::MediaGarbage;
 
 #[cfg(not(target_arch = "wasm32"))]
 enum QueueState {
@@ -473,6 +473,10 @@ impl Media {
             q.1.notify_one();
             Fetched::Loading
         }
+    }
+
+    pub(super) fn has_ready(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).values().any(|v| matches!(v, Fetched::Ready(_)))
     }
 
     /// Drops fetched-but-unconsumed `Fetched::Ready` bytes that never entered `refs` (for example

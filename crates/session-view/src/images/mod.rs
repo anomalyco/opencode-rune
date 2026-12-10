@@ -24,9 +24,8 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 
 use budget::{
-    GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET, MediaGarbage, PARKED_PIXEL_BUDGET, PeerScope,
-    Pin, Residency, ResidencyEffect, ResidencyEvent, StoreSlot, ViewingPin, drop_media_garbage,
-    step_residency,
+    GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET, PARKED_PIXEL_BUDGET, PeerScope, Pin, Residency,
+    ResidencyEffect, ResidencyEvent, StoreSlot, ViewingPin, step_residency,
 };
 pub use budget::{MediaBytes, total_bytes};
 pub use cache::Media;
@@ -89,6 +88,25 @@ impl InlineEntry {
     pub(super) fn weight(&self) -> usize {
         self.prepared.weight()
     }
+}
+
+/// Evicted decoded pixel handles and encoded blobs batched for off-UI-thread deallocation.
+#[derive(Default)]
+pub(crate) struct MediaGarbage {
+    pub(crate) images: Vec<Image>,
+    pub(crate) inlines: Vec<InlineEntry>,
+    pub(crate) refs: Vec<RefSlot>,
+    pub(crate) fetched: Vec<Fetched>,
+}
+
+impl MediaGarbage {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.inlines.is_empty() && self.refs.is_empty() && self.fetched.is_empty()
+    }
+}
+
+pub(super) fn drop_media_garbage(garbage: MediaGarbage) {
+    if !garbage.is_empty() { opencode_ui::drop_off_ui(garbage); }
 }
 
 /// Header dimensions are available before decode; the same handle crosses from prefetch to view.
@@ -243,9 +261,9 @@ impl MediaStore {
         }
     }
 
-    /// Whether this store currently holds any inline or `media:` ref entries.
-    pub fn has_cached_media(&self) -> bool {
-        !self.slot.images.borrow().is_empty() || !self.slot.refs.borrow().is_empty()
+    /// Whether `trim_on_tab_switch` can evict local pixels/`ref_bytes` or prune `Fetched::Ready`.
+    pub fn needs_tab_switch_pins(&self) -> bool {
+        self.slot.needs_tab_switch_pins(&self.media)
     }
 
     fn trim_parked(&self) {

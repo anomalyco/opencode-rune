@@ -95,10 +95,10 @@ impl State {
             }
             q.taken_pending.retain(|w| w.strong_count() > 0); q.bridge_users.retain(|id, _| keep(id));
         }
-        if !dropped.is_empty() { opencode_ui::drop_off_ui(dropped); }
+        let dropped_bridges: Vec<_> = self.bridges.extract_if(|id, _| !keep(id)).map(|(_, h)| h).collect();
+        if !dropped.is_empty() || !dropped_bridges.is_empty() { opencode_ui::drop_off_ui((dropped, dropped_bridges)); }
         self.histories.retain(&server, keep);
         self.gaps.retain(|id, _| keep(id));
-        self.bridges.retain(|id, _| keep(id));
         self.cursor_recovered.retain(|id| keep(id));
         self.revert_replace.retain(|id, _| keep(id));
         self.cold_pack.retain(keep);
@@ -116,10 +116,10 @@ impl State {
             }
             q.bridge_users.remove(id);
         }
-        if !dropped.is_empty() { opencode_ui::drop_off_ui(dropped); }
+        let dropped_bridge = self.bridges.remove(id);
+        if !dropped.is_empty() || dropped_bridge.is_some() { opencode_ui::drop_off_ui((dropped, dropped_bridge)); }
         self.histories.forget(&server, id);
         self.gaps.remove(id);
-        self.bridges.remove(id);
         self.cursor_recovered.remove(id);
         self.revert_replace.remove(id);
         self.cold_pack.forget(id);

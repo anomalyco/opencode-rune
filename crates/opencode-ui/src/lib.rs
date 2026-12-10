@@ -40,17 +40,13 @@ pub mod tooltip;
 pub mod video_overlay;
 pub mod widgets;
 
-/// Sends a large old buffer to a single background drop thread (`rune::task::serve`), so the UI
-/// thread neither frees proportional-size state nor calls `CreateThread` during a swap. On
-/// `wasm32` there is no native background drop thread, so `value` drops in place.
+/// Sends a large old buffer to a single background drop worker (`rune::task::serve`), so the UI
+/// thread neither frees proportional-size state nor calls `CreateThread` during a swap, and
+/// `wasm32` defers large drops past the active input-handler batch.
 pub fn drop_off_ui<T: Send + 'static>(value: T) {
-    #[cfg(not(target_arch = "wasm32"))]
     drop_boxed_off_ui(Box::new(value));
-    #[cfg(target_arch = "wasm32")]
-    drop(value);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn drop_boxed_off_ui(value: Box<dyn Send>) {
     static DROP_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Box<dyn Send>>>> =
         std::sync::OnceLock::new();

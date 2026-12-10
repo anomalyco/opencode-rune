@@ -244,24 +244,7 @@ impl Pin<'_> {
     }
 }
 
-/// Evicted decoded pixel handles and encoded blobs batched for off-UI-thread deallocation.
-#[derive(Default)]
-pub(crate) struct MediaGarbage {
-    pub(crate) images: Vec<rune::Image>,
-    pub(crate) inlines: Vec<InlineEntry>,
-    pub(crate) refs: Vec<RefSlot>,
-    pub(crate) fetched: Vec<Fetched>,
-}
-
-impl MediaGarbage {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.inlines.is_empty() && self.refs.is_empty() && self.fetched.is_empty()
-    }
-}
-
-pub(super) fn drop_media_garbage(garbage: MediaGarbage) {
-    if !garbage.is_empty() { opencode_ui::drop_off_ui(garbage); }
-}
+use super::{MediaGarbage, drop_media_garbage};
 
 /// Which peer stores may be trimmed when enforcing a global ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,53 +395,53 @@ impl StoreSlot {
 
     #[allow(clippy::too_many_arguments)]
     fn trim_with_budgets(
-        &self,
-        media: &cache::Media,
-        pin: Pin<'_>,
-        md_pin: Option<(Option<&str>, &str)>,
-        px: (usize, usize),
-        refs: (usize, usize),
-        md: Option<(usize, usize, usize)>,
-        protect_frame: bool,
-        scope: PeerScope,
-        floor: usize,
-        garbage: &mut MediaGarbage,
+        &self, media: &cache::Media, pin: Pin<'_>, md_pin: Option<(Option<&str>, &str)>,
+        px: (usize, usize), refs: (usize, usize), md: Option<(usize, usize, usize)>,
+        protect_frame: bool, scope: PeerScope, floor: usize, mut garbage: MediaGarbage,
     ) {
-        cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state, garbage);
-        self.evict_local_and_global_pixels(px.0, px.1, pin, protect_frame, scope, garbage);
-        self.evict_local_and_global_ref_bytes(refs.0, refs.1, pin, protect_frame, garbage);
-        media.prune_orphaned_ready(&self.refs.borrow(), pin, garbage);
+        cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state, &mut garbage);
+        self.evict_local_and_global_pixels(px.0, px.1, pin, protect_frame, scope, &mut garbage);
+        self.evict_local_and_global_ref_bytes(refs.0, refs.1, pin, protect_frame, &mut garbage);
+        media.prune_orphaned_ready(&self.refs.borrow(), pin, &mut garbage);
         match md {
             Some((mp, mb, gp)) => self.markdown.trim(mp, mb, gp, md_pin, scope),
             None => self.markdown.trim_rest(md_pin),
         }
         self.shrink_tables(floor);
+        drop_media_garbage(garbage);
     }
 
     pub(super) fn trim_active(&self, media: &cache::Media, viewing: ViewingPin<'_>) {
         if self.is_parked() { self.trim_parked(media); return; }
-        let mut garbage = MediaGarbage::default();
         self.trim_with_budgets(
             media, viewing.pin(), viewing.md(),
-            (cache::PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET),
-            (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
+            (cache::PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET), (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
             Some((MD_PIXEL_BUDGET, MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET)),
-            true, PeerScope::ParkedThenActive, 16, &mut garbage,
+            true, PeerScope::ParkedThenActive, 16, MediaGarbage::default(),
         );
-        drop_media_garbage(garbage);
     }
 
     pub(super) fn trim_rest(&self, media: &cache::Media, viewing: ViewingPin<'_>) {
         // Rest ceilings apply only to `self` and `Parked` peers — never trim an `Active` peer.
-        let mut garbage = MediaGarbage::default();
         self.trim_with_budgets(
             media, viewing.pin(), viewing.md(),
-            (cache::REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET),
-            (cache::REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET),
-            None,
-            true, PeerScope::ParkedOnly, 0, &mut garbage,
+            (cache::REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET), (cache::REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET),
+            None, true, PeerScope::ParkedOnly, 0, MediaGarbage::default(),
         );
-        drop_media_garbage(garbage);
+    }
+
+    /// Whether `trim_on_tab_switch` can evict local pixels/`ref_bytes` or prune `Fetched::Ready`.
+    pub(super) fn needs_tab_switch_pins(&self, media: &cache::Media) -> bool {
+        if self.is_parked() { return false; }
+        let px = self.pixel_bytes();
+        if px > cache::TAB_SWITCH_PIXEL_BUDGET
+            || (px > 0 && total_pixels_excess(self.id, px, GLOBAL_TAB_SWITCH_PIXEL_BUDGET, PeerScope::ParkedOnly) > 0)
+        { return true; }
+        if self.can_refetch.get() {
+            let rb = self.ref_bytes();
+            if rb > cache::REF_BYTES_BUDGET || total_ref_bytes_excess(self.id, rb, GLOBAL_REF_BYTES_BUDGET) > 0 { return true; }
+        }
+        media.has_ready()
     }
 
     /// Tab-switch cleanup: drains parked peer pixels to `0` and dehydrates departing-tab decoded
@@ -470,12 +453,10 @@ impl StoreSlot {
         let _ = trim_peer_pixels(self.id, usize::MAX, PeerScope::ParkedOnly, &mut garbage);
         self.trim_with_budgets(
             media, pin, None,
-            (cache::TAB_SWITCH_PIXEL_BUDGET, GLOBAL_TAB_SWITCH_PIXEL_BUDGET),
-            (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
+            (cache::TAB_SWITCH_PIXEL_BUDGET, GLOBAL_TAB_SWITCH_PIXEL_BUDGET), (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
             Some((MD_PIXEL_BUDGET, MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET)),
-            false, PeerScope::ParkedOnly, 16, &mut garbage,
+            false, PeerScope::ParkedOnly, 16, garbage,
         );
-        drop_media_garbage(garbage);
     }
 
     /// Quiet 5-minute maintenance: dehydrates cold decoded pixels down to rest pixel budgets and
@@ -498,7 +479,7 @@ impl StoreSlot {
         let mut garbage = MediaGarbage::default();
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state, &mut garbage);
         self.evict_local_and_global_pixels(px_budget, GLOBAL_REST_PIXEL_BUDGET, px_pin, true, PeerScope::ParkedOnly, &mut garbage);
-        self.evict_local_and_global_ref_bytes(ref_budget, GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, false, &mut garbage);
+        self.evict_local_and_global_ref_bytes(ref_budget, GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, true, &mut garbage);
         media.prune_orphaned_ready(&self.refs.borrow(), ref_pin, &mut garbage);
         self.markdown.trim_pixels(md_budget, GLOBAL_MD_REST_PIXEL_BUDGET, viewing.md(), true, PeerScope::ParkedOnly);
         self.shrink_tables(16);
@@ -526,15 +507,12 @@ impl StoreSlot {
     }
 
     pub(super) fn trim_parked(&self, media: &cache::Media) {
-        let mut garbage = MediaGarbage::default();
         self.trim_with_budgets(
             media, Pin::None, None,
-            (PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET),
-            (PARKED_REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
+            (PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET), (PARKED_REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
             Some((MD_PARKED_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET)),
-            false, PeerScope::ParkedOnly, 0, &mut garbage,
+            false, PeerScope::ParkedOnly, 0, MediaGarbage::default(),
         );
-        drop_media_garbage(garbage);
     }
 
     pub(super) fn shrink_tables(&self, floor: usize) {

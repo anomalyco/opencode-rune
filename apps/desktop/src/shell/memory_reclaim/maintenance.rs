@@ -538,7 +538,7 @@ fn trim_session_view_tls(s: &App, full_rest: bool) {
 pub(super) fn trim_media_after_tab_close(s: &mut App, was_shown: bool, dropped_any: bool) {
     if was_shown && matches!(&*s.route, Route::Home) {
         if Tracked::untracked(&s.composer_ext.attach.store).viewing.is_some() {
-            s.composer_ext.attach.store.viewing = None;
+            s.composer_ext.attach.store.clear_viewing();
         }
         s.composer_ext.attach.store.rest();
     } else if dropped_any || was_shown {
@@ -546,16 +546,62 @@ pub(super) fn trim_media_after_tab_close(s: &mut App, was_shown: bool, dropped_a
     }
 }
 
-/// Detaches and drops cold chunks synchronously (so `ColdChunkInner::drop` unregisters
-/// `LIVE_COLD_USERS` before `retain_global_user_messages` runs) and offloads non-empty hot
-/// `Transcript`s onto the shared `bg-drop` worker thread.
+fn strip_shared_tool_files(
+    parts: &mut opencode_kit::model::Parts,
+    bg_files: &mut Vec<opencode_kit::model::Attachment>,
+) {
+    use opencode_kit::model::Part;
+    parts.update_each(|_, part| {
+        let Part::Tool(tool) = part else { return false };
+        if tool.files().is_empty() { return false; }
+        // Drop shared (`strong_count > 1`) clones synchronously (refcount decrement only, 0 B freed)
+        // so `prune_orphan_inline` sees `strong_count <= own` and offloads the `InlineEntry`
+        // (pixels + final `Arc<[u8]>`). Sole-owner (`strong_count == 1`) blobs move to `bg-drop`.
+        for f in tool.files() {
+            if f.media.is_none() && !f.bytes.is_empty() && std::sync::Arc::strong_count(&f.bytes) == 1 {
+                bg_files.push(f.clone());
+            }
+        }
+        tool.set_files(Vec::new());
+        true
+    });
+}
+
+/// Clears cold chunks via `PackEvent::Clear` (unregistering `LIVE_COLD_USERS` before
+/// `retain_global_user_messages` runs), drops shared tool-part `Arc` clones so `prune_orphan_inline`
+/// immediately reclaims closed-tab inline pixels, and offloads heavy `Transcript` + sole-owner
+/// attachment buffers onto the shared `bg-drop` worker.
 pub(super) fn drop_transcripts_off_ui(mut transcripts: Vec<opencode_kit::model::Transcript>) {
+    let mut bg_files = Vec::new();
     for t in &mut transcripts {
-        drop(std::mem::take(&mut t.cold));
+        t.clear_cold();
+        for msg in &mut t.messages {
+            match msg {
+                opencode_kit::model::Message::Assistant(a) => strip_shared_tool_files(&mut a.parts, &mut bg_files),
+                opencode_kit::model::Message::Note { step, .. } => strip_shared_tool_files(&mut step.parts, &mut bg_files),
+                _ => {}
+            }
+        }
     }
     transcripts.retain(|t| !t.messages.is_empty());
-    if !transcripts.is_empty() {
-        opencode_ui::drop_off_ui(transcripts);
+    if !transcripts.is_empty() || !bg_files.is_empty() {
+        opencode_ui::drop_off_ui((transcripts, bg_files));
+    }
+}
+
+fn record_attachments(
+    files: &[opencode_kit::model::Attachment],
+    ref_hashes: &mut HashSet<String>,
+    inline_keys: &mut Option<&mut HashSet<(usize, usize)>>,
+) {
+    for f in files {
+        if let Some(hash) = &f.media {
+            ref_hashes.insert(hash.clone());
+        } else if !f.bytes.is_empty()
+            && let Some(keys) = inline_keys.as_mut()
+        {
+            keys.insert((f.bytes.as_ptr() as usize, f.bytes.len()));
+        }
     }
 }
 
@@ -564,34 +610,19 @@ fn collect_transcript_media(
     ref_hashes: &mut HashSet<String>,
     mut inline_keys: Option<&mut HashSet<(usize, usize)>>,
 ) {
-    use opencode_kit::model::{Attachment, Message, Part, has_user_files, user_files};
+    use opencode_kit::model::{Message, Part, has_user_files, user_files};
     let check_user_files = has_user_files();
-    let mut record = |files: &[Attachment]| {
-        for f in files {
-            if let Some(hash) = &f.media {
-                ref_hashes.insert(hash.clone());
-            } else if !f.bytes.is_empty()
-                && let Some(keys) = inline_keys.as_mut()
-            {
-                keys.insert((f.bytes.as_ptr() as usize, f.bytes.len()));
-            }
-        }
-    };
     for msg in &t.messages {
         match msg {
-            Message::User { id, .. } if check_user_files => record(&user_files(id)),
+            Message::User { id, .. } if check_user_files => record_attachments(&user_files(id), ref_hashes, &mut inline_keys),
             Message::Assistant(a) => {
                 for p in &a.parts {
-                    if let Part::Tool(tool) = p {
-                        record(tool.files());
-                    }
+                    if let Part::Tool(tool) = p { record_attachments(tool.files(), ref_hashes, &mut inline_keys); }
                 }
             }
             Message::Note { step, .. } => {
                 for p in &step.parts {
-                    if let Part::Tool(tool) = p {
-                        record(tool.files());
-                    }
+                    if let Part::Tool(tool) = p { record_attachments(tool.files(), ref_hashes, &mut inline_keys); }
                 }
             }
             _ => {}
@@ -600,28 +631,41 @@ fn collect_transcript_media(
     if check_user_files {
         for chunk in t.cold.chunks() {
             for uid in chunk.user_ids() {
-                record(&user_files(uid.as_ref()));
+                record_attachments(&user_files(uid.as_ref()), ref_hashes, &mut inline_keys);
             }
         }
     }
 }
 
+fn collect_inbox_media(
+    inbox: &opencode_kit::model::Inbox,
+    ref_hashes: &mut HashSet<String>,
+    mut inline_keys: Option<&mut HashSet<(usize, usize)>>,
+) {
+    for item in &inbox.items {
+        record_attachments(&item.files, ref_hashes, &mut inline_keys);
+    }
+}
+
 /// Immediate cleanup when switching tabs: closes any open lightbox, drains parked peer pixels,
 /// and dehydrates departing-tab pixels down to `TAB_SWITCH_PIXEL_BUDGET` while pinning the
-/// incoming tab's warm images and composer queue attachments.
+/// incoming tab's warm images, inbox items, and composer queue attachments. Skips the O(N)
+/// transcript walk whenever the store is already under budget and has no `Fetched::Ready` blobs.
 pub(super) fn on_tab_switched(s: &mut App, incoming_session: Option<&str>) {
     if Tracked::untracked(&s.composer_ext.attach.store).viewing.is_some() {
         s.composer_ext.attach.store.clear_viewing();
     }
     let store = Tracked::untracked(&s.composer_ext.attach.store);
     let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
-    if let Some(sid) = incoming_session
-        && store.has_cached_media()
-        && let Some(t) = Tracked::untracked(&s.transcripts).get(sid)
-    {
+    if let Some(sid) = incoming_session && store.needs_tab_switch_pins() {
         let mut ref_hashes = HashSet::new();
         let mut inline_keys = HashSet::new();
-        collect_transcript_media(t, &mut ref_hashes, Some(&mut inline_keys));
+        if let Some(t) = Tracked::untracked(&s.transcripts).get(sid) {
+            collect_transcript_media(t, &mut ref_hashes, Some(&mut inline_keys));
+        }
+        if let Some(inbox) = Tracked::untracked(&s.inboxes).get(sid) {
+            collect_inbox_media(inbox, &mut ref_hashes, Some(&mut inline_keys));
+        }
         store.trim_on_tab_switch(
             pinned,
             (!ref_hashes.is_empty()).then_some(&ref_hashes),
@@ -636,21 +680,17 @@ fn collect_visible_ref_hashes(s: &App, other_shown: &[String]) -> HashSet<String
     let mut out = HashSet::new();
     let active_server = crate::servers::runtime::active(s);
     let transcripts = Tracked::untracked(&s.transcripts);
+    let inboxes = Tracked::untracked(&s.inboxes);
     let mut add = |sid: &str| {
-        if let Some(t) = transcripts.get(sid) {
-            collect_transcript_media(t, &mut out, None);
-        }
+        if let Some(t) = transcripts.get(sid) { collect_transcript_media(t, &mut out, None); }
+        if let Some(inbox) = inboxes.get(sid) { collect_inbox_media(inbox, &mut out, None); }
     };
-    if let Route::Session { server, id } = Tracked::untracked(&s.route)
-        && server == active_server
-    {
+    if let Route::Session { server, id } = Tracked::untracked(&s.route) && server == active_server {
         add(id);
     }
     if let Some(o) = Tracked::untracked(&s.opening) {
         add(&o.id);
-        if let Route::Session { server, id } = &o.from
-            && server == active_server
-        {
+        if let Route::Session { server, id } = &o.from && server == active_server {
             add(id);
         }
     }

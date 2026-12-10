@@ -586,8 +586,8 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
     let id = id.to_owned();
     let other_unreported = windows::any_other_window_unreported(&s.window.id);
     let mut dropped_ids = Vec::new();
-    let mut dropped_transcripts = Vec::new();
     if crate::servers::runtime::with_server(s, server, |s| {
+        let mut dropped_transcripts = Vec::new();
         let active_server = crate::servers::runtime::active(s).clone();
         let other_shown = windows::other_windows_shown(&s.window.id, &active_server);
         let held_opening = s.opening.as_ref().and_then(|o| match &o.from {
@@ -618,6 +618,9 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
                 dropped_ids.push(sid);
             }
         }
+        // Release closed-tab cold chunks and shared tool-part inline `Arc`s before
+        // `trim_media_after_tab_close` so `prune_orphan_inline` reclaims closed inline pixels now.
+        offload_transcripts(dropped_transcripts);
         trim_media_after_tab_close(s, was_shown, !dropped_ids.is_empty());
     }).is_none()
         && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
@@ -625,7 +628,6 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
     {
         crate::restore::clear_boot_preview(s, server, &id);
     }
-    offload_transcripts(dropped_transcripts);
     // Drop server-agnostic per-window slots only for sessions not open under another server key.
     for sid in &dropped_ids {
         let open_elsewhere = s.tabs.iter().any(|t| !t.is_draft() && t.id == *sid)
