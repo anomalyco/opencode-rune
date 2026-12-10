@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-/// dbghelp for this process, opened in [`take`] after the run and closed when dropped.
+/// dbghelp for this process, opened in [`super::take`] after the run and closed when dropped.
 pub(super) struct Symbols {
     process: windows_sys::Win32::Foundation::HANDLE,
     ok: bool,
@@ -45,7 +45,7 @@ impl Symbols {
                 (String::from_utf16_lossy(std::slice::from_raw_parts(info.FileName, len)), info.LineNumber)
             };
             let ours = (file.contains(r"apps\desktop\src") || file.contains(r"\crates\") || file.contains(r"anomalyco\rune") || file.contains("rune-") && file.contains(r"\checkouts\"))
-                && !file.contains("io_trace");
+                && !(file.ends_with("launch\\io_trace.rs") || file.contains("launch\\io_trace\\") || file.ends_with("launch/io_trace.rs") || file.contains("launch/io_trace/"));
             if ours {
                 let short = file.rsplit_once(r"\src\").map_or_else(|| file.clone(), |(head, tail)| format!("{}/src/{}", head.rsplit('\\').next().unwrap_or(""), tail.replace('\\', "/")));
                 out.push(format!("{short}:{line}"));
