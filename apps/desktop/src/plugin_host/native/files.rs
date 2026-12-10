@@ -435,7 +435,7 @@ fn hash_image_state(img: &crate::files::image::FileImage, h: &mut impl Hasher) {
     hash_stage_zoom(&img.zoom, h);
 }
 
-fn hash_pdf_state(app: &App, session: &str, path: &str, pdf: &crate::files::pdf::FilePdf, h: &mut impl Hasher) {
+fn hash_pdf_state(app: &App, session: &str, path: &str, pdf: &opencode_feature_files::pdf::FilePdf, h: &mut impl Hasher) {
     (pdf.size, pdf.bytes.is_some(), crate::surfaces::files::pdf::doc_version_stamp(app, session, path)).hash(h);
 }
 

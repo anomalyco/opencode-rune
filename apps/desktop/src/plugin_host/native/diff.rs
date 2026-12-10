@@ -107,7 +107,7 @@ pub(crate) fn open_review(app: &mut App, sid: &str) {
     }
 }
 
-fn defer_review_action(what: &str, f: impl FnOnce(&mut App, &mut Tx) + 'static) -> JsResult<()> {
+fn defer_review_action(what: &str, f: impl FnOnce(&mut App, &mut Tx) + Send + 'static) -> JsResult<()> {
     with_app(what, |app| {
         app.later(Box::new(f));
         Ok(())
@@ -550,7 +550,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 edit: diff_find_input,
                 changed: |s, sid, tx| {
                     tx.instant();
-                    with_review_mut(s, sid, |sr| sr.diffs.sync_find_query());
+                    with_review_mut(s, sid, |sr| { sr.diffs.sync_find_query(); });
                 },
                 step: |s, sid, forward, tx| {
                     with_review_mut(s, sid, |sr| {

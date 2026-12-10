@@ -367,7 +367,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         Request::OpenProject { server, title } => super::project_request::request(app, server, title, tx),
         Request::RunCommand { id, input } => match (id.strip_prefix("server:"), input) {
             (Some(key), _) => crate::plugin_host::connect_server(app, key, tx),
-            (None, Some(input)) => crate::plugin_host::run_slash(app, &id, &input, tx),
+            (None, Some(input)) => { crate::plugin_host::run_slash(app, &id, &input, tx); }
             (None, None) => app.run_command(&id, tx),
         },
         Request::OpenLink { href, tool_sid, in_tool } => {
