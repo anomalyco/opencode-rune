@@ -433,9 +433,12 @@ mod imp {
         let lease = if holds.is_none() {
             match try_lock_profile_lease() {
                 LeaseProbe::Held(guard) => Some(guard),
-                LeaseProbe::Unchecked => None,
-                LeaseProbe::Busy if opencode_storage::holds_profile() != Some(true) => return false,
-                LeaseProbe::Busy => None,
+                LeaseProbe::Busy | LeaseProbe::Unchecked
+                    if opencode_storage::holds_profile() != Some(true) =>
+                {
+                    return false;
+                }
+                LeaseProbe::Busy | LeaseProbe::Unchecked => None,
             }
         } else {
             None
@@ -592,9 +595,12 @@ mod imp {
         let lease = if holds.is_none() {
             match try_lock_profile_lease() {
                 LeaseProbe::Held(guard) => Some(guard),
-                LeaseProbe::Unchecked => None,
-                LeaseProbe::Busy if opencode_storage::holds_profile() != Some(true) => return,
-                LeaseProbe::Busy => None,
+                LeaseProbe::Busy | LeaseProbe::Unchecked
+                    if opencode_storage::holds_profile() != Some(true) =>
+                {
+                    return;
+                }
+                LeaseProbe::Busy | LeaseProbe::Unchecked => None,
             }
         } else {
             None
