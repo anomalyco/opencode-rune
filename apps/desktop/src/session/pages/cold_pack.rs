@@ -12,7 +12,8 @@
 //! - **Inactive background tabs** pack after cooling `>= 15 s` (`BG_IDLE`) AND clearing any `30 s`
 //!   post-unpack grace (`UNPACK_GRACE`), when not shown in another window. Busy background sessions
 //!   pack only older settled turns strictly before `last_user_turn_start` (never touching the live
-//!   final turn) when `!near_top` and free of revert/bridge/history-load/modal/shell/job guards.
+//!   final turn or busy child subagents in the active session's family tree) when `!near_top` and
+//!   free of revert/bridge/history-load/modal/shell/job guards.
 //! - **The active tab** packs **only when completely idle** (`!tx.input_waiting()`, `!running`, no
 //!   running descendant, `!starts`, `!t.busy()`, `!has_unsettled_work`, `!line_reveal` draining,
 //!   cooled `>= 15 s` and past `UNPACK_GRACE`), bottom-pinned (`ends.at_end && !ends.due`),
@@ -72,7 +73,8 @@ const ACTIVE_HEAVY_MIN_BYTES: usize = 256 * 1024;
 const ACTIVE_VIEWPORT_MARGIN: usize = 12;
 /// Minimum idle duration on the active tab before far-above off-viewport turns begin packing.
 const ACTIVE_IDLE: Duration = Duration::from_secs(15);
-/// Spare `Vec<Message>` slots kept after packing on the active tab to avoid next-push realloc.
+/// Spare `Vec<Message>` slots kept after packing on active or live-running background tabs to
+/// avoid an immediate reallocation on the next append.
 const ACTIVE_VEC_CUSHION: usize = 8;
 
 /// Grace period after any unpack (scroll-up, Ctrl+F, Rewind, Fork, Jump, bridge, history page).
@@ -186,13 +188,15 @@ struct Fingerprint {
     rewind_ver: u64,
     transcripts_len: usize,
     unpack_seq: u64,
+    turn_or_tool_settled_seq: u64,
     active_server_ver: u64,
 }
 
 impl Fingerprint {
     fn capture(s: &App) -> Self {
         let slots = &s.kernel.slots;
-        // Omit `transcripts` and `line_hold` versions so streaming deltas never trigger scans.
+        // Omit `transcripts` and `line_hold` versions so streaming deltas never trigger scans;
+        // `turn_or_tool_settled_seq` advances only on turn appends and tool/step settlements.
         Self {
             route_ver: Tracked::version(&s.route),
             ends_ver: Tracked::version(&s.timeline_fx.ends),
@@ -205,6 +209,7 @@ impl Fingerprint {
             rewind_ver: slots.try_tracked(&crate::rewind::REWIND).map_or(0, Tracked::version),
             transcripts_len: Tracked::untracked(&s.transcripts).len(),
             unpack_seq: s.transcript_edits.unpack_seq(),
+            turn_or_tool_settled_seq: s.transcript_edits.turn_or_tool_settled_seq(),
             active_server_ver: s.checkout.version(),
         }
     }
@@ -464,8 +469,7 @@ impl App {
         let Some(now) = Tracked::untracked(&self.pages).cold_pack.borrow().poll_now(fp) else {
             return false;
         };
-        let active_server = crate::servers::runtime::active(self);
-        let wake_key = cold_pack_wake_key(active_server);
+        let wake_key = cold_pack_wake_key(crate::servers::runtime::active(self));
         {
             let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
             if driver.wake_slot == WakeSlot::CancelPending {
@@ -481,6 +485,12 @@ impl App {
                 ) {
                     tx.cancel_wake(wake_key);
                 }
+                drop(driver);
+                self.transcript_edits.prune_unpacked(
+                    Tracked::untracked(&self.transcripts),
+                    now,
+                    UNPACK_GRACE,
+                );
                 return false;
             }
             let event = if driver.last_fp != Some(fp) {
@@ -494,11 +504,12 @@ impl App {
             driver.last_fp = Some(fp);
         }
 
+        let active_server = crate::servers::runtime::active(self);
         let active_id: Option<String> = match Tracked::untracked(&self.route) {
             Route::Session { server, id } if server == active_server => Some(id.clone()),
             _ => None,
         };
-        let unpacked = self.transcript_edits.take_unpacked_for(
+        let unpacked = self.transcript_edits.sync_unpacked(
             Tracked::untracked(&self.transcripts),
             now,
             UNPACK_GRACE,

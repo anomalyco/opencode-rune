@@ -409,7 +409,6 @@ impl Pages {
 
     pub(crate) fn clear_ready(&self) { self.with_queue_mut((), Queue::bump_epoch); }
     #[inline] pub(crate) fn epoch(&self) -> u64 { self.shared.epoch() }
-    #[inline] pub(crate) fn in_flight(&self) -> usize { self.shared.in_flight() }
     #[inline] pub(crate) fn is_stalled(&self) -> bool { self.shared.is_stalled() }
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
     pub fn peek(&self, id: &str) -> Option<Arc<Page>> { self.with_queue_mut(None, |q| ready::peek(&mut q.ready, id)) }
@@ -725,7 +724,7 @@ impl crate::App {
 
     /// Says once, calmly, that the server has stayed silent, and takes it back when it answers.
     fn tell_stall(&mut self) -> bool {
-        if self.pages.stall == Stall::Quiet && self.pages.pool.as_ref().is_none_or(|p| p.in_flight() == 0 && !p.is_stalled()) {
+        if self.pages.stall == Stall::Quiet && self.pages.pool.as_ref().is_none_or(|p| !p.is_stalled()) {
             return false;
         }
         // A connection drop or an unsent prompt already has an inline status. A slow page

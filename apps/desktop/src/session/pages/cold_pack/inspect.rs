@@ -65,6 +65,7 @@ pub(crate) struct ColdPackTiming {
 pub(crate) struct ColdPackInspector<'a> {
     app: &'a App,
     active_id: Option<&'a str>,
+    active_root: Option<&'a str>,
     other_shown: Vec<String>,
     near_top: Option<std::cell::Ref<'a, String>>,
 }
@@ -72,12 +73,13 @@ pub(crate) struct ColdPackInspector<'a> {
 impl<'a> ColdPackInspector<'a> {
     pub(super) fn capture_with_active(app: &'a App, active_id: Option<&'a str>) -> Self {
         let active_server = app.checkout.active_untracked();
+        let active_root = active_id.map(|aid| root_session_id(Tracked::untracked(&app.sessions), aid));
         let other_shown = crate::windows::other_windows_shown(
             &Tracked::untracked(&app.window).id,
             active_server,
         );
         let near_top = Tracked::untracked(&app.pages).near_top.try_borrow().ok();
-        Self { app, active_id, other_shown, near_top }
+        Self { app, active_id, active_root, other_shown, near_top }
     }
 
     pub(crate) fn capture(app: &'a App) -> Self {
@@ -107,6 +109,16 @@ impl<'a> ColdPackInspector<'a> {
 
     pub(super) fn is_live_running(&self, sid: &str, t: &Transcript) -> bool {
         Tracked::untracked(&self.app.running).contains(sid) || t.busy()
+    }
+
+    /// True when `sid` belongs to the active session's parent/child family tree. Busy child
+    /// subagents must stay hot because `agent_rows` (`calls.rs:53-85`) reads child `&t.messages`
+    /// directly without unpacking cold chunks to compute `Done`/`Steered`, answer, and duration.
+    fn in_active_family(&self, sid: &str) -> bool {
+        let Some(active_root) = self.active_root else {
+            return false;
+        };
+        root_session_id(Tracked::untracked(&self.app.sessions), sid) == active_root
     }
 
     fn blocked_structural(&self, sid: &str) -> bool {
@@ -164,7 +176,7 @@ impl<'a> ColdPackInspector<'a> {
             return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None);
         }
         let live_running = self.is_live_running(sid, t);
-        if live_running && self.modal_open() {
+        if live_running && (self.modal_open() || self.in_active_family(sid)) {
             return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None);
         }
         // For busy background sessions, strictly protect the active final turn (`last_user..`)
@@ -336,6 +348,22 @@ pub(super) fn is_line_draining(
         Message::Assistant(a) => line_hold.is_draining(sid, &a.id),
         _ => false,
     })
+}
+
+/// Walks `SessionInfo::parent` links (capped at 8 hops) to the root ancestor of `sid`.
+fn root_session_id<'a>(sessions: &'a [SessionInfo], sid: &'a str) -> &'a str {
+    let mut cur = sid;
+    for _ in 0..8 {
+        let Some(parent) = sessions
+            .iter()
+            .find(|s| s.id == cur)
+            .and_then(|s| s.parent.as_deref())
+        else {
+            break;
+        };
+        cur = parent;
+    }
+    cur
 }
 
 pub(super) fn has_running_descendant(
