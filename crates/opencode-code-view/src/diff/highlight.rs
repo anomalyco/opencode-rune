@@ -381,7 +381,19 @@ fn side_bounds(file: &FileDiff, full: Option<&SharedLines>, side: Side) -> Optio
 }
 
 fn build_source(file: &FileDiff, full: Option<&SharedLines>, side: Side, base: u32, end: u32) -> Arc<String> {
-    let mut buf = String::new();
+    // Sized once from the attached text's (else the hunks') mean line length, so a large range
+    // doesn't regrow by doubling; the buffer is short-lived (the worker copies it to `Arc<str>`).
+    let (bytes, count) = full.map_or_else(
+        || {
+            file.hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .fold((0usize, 0usize), |(b, c), l| (b + l.text.len(), c + 1))
+        },
+        |s| (s.text.len(), s.len() as usize),
+    );
+    let lines = end.saturating_sub(base) as usize + 1;
+    let mut buf = String::with_capacity(lines.saturating_mul(bytes / count.max(1) + 1));
     for m in base..=end {
         if m > base { buf.push('\n'); }
         if let Some(line) = file_side_line(file, full, side, m) { buf.push_str(line); }
