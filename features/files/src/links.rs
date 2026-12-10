@@ -583,7 +583,7 @@ pub(crate) fn finish_file_link(host: &mut dyn FilesHost, sid: &str, path: &str, 
 /// NEVER calls `exists()` / `metadata()` / `canonicalize()` on UNC or device paths. At most
 /// reveals a verified local fixed-drive path in the file manager (`SHOpenFolderAndSelectItems` /
 /// `open -R`).
-pub(crate) fn reveal_outside_file(host: &mut dyn FilesHost, path: &str) {
+pub fn reveal_outside_file(host: &mut dyn FilesHost, path: &str) {
     let Some(clean) = browser_policy::safe_local_reveal_path(path) else {
         host.toast_say(opencode_i18n::t!("rune.files.link.outside").to_owned(), path.to_owned());
         return;

@@ -472,10 +472,11 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
         let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
         (find, prior, need_cache)
     };
+    let Some(local_pdf) = crate::pdf::prepare_pdf_read(host, &server, sid, &directory, path) else { return };
     let pane = host.files_mut();
     let image_cache = need_image_cache.then(|| pane.image_cache());
     pane.reads
-        .start(&server, &directory, sid, path, attempt, find, prior, image_cache);
+        .start(&server, &directory, sid, path, attempt, find, prior, image_cache, local_pdf);
 }
 
 /// Opens workspace-relative `path` (local or remote) as an isolated `oc-preview://` tab.
@@ -716,6 +717,7 @@ pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: 
         pane.maybe_drop_image_cache();
     }
     for path in &stale {
+        host.close_pdf_preview(sid, path);
         watch::unwatch(host, sid, path);
     }
 }
