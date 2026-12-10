@@ -10,7 +10,7 @@ use crate::{
     narrow, palette, pickers, plugin_host, popup, queue, quote, rewind, send_failed, settings,
     speech, subagents, tool_open, working,
 };
-use crate::app::CODE_WRAP;
+use crate::app::{AGENT_HOVER, CODE_WRAP};
 
 impl session_view::TimelineHost for App {
     fn knobs(&self) -> &rune_knobs::Knobs {
@@ -28,11 +28,23 @@ impl session_view::TimelineHost for App {
     fn now_ms(&self) -> i64 {
         *self.now_ms
     }
+    fn now_ms_untracked(&self) -> i64 {
+        *self.now_ms
+    }
+    fn now_minute_ms(&self) -> i64 {
+        App::now_minute_ms(self)
+    }
+    fn now_second_ms(&self) -> i64 {
+        App::now_second_ms(self)
+    }
     fn reduced_motion(&self) -> bool {
         *self.appearance_state.reduced_motion
     }
     fn smooth_timeline(&self) -> bool {
         self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
+    }
+    fn timeline_tiles(&self) -> bool {
+        self.settings.timeline_tiles()
     }
     fn timeline_highlighted_row(&self, session: &str) -> Option<&str> {
         plugin_host::services::timeline::highlighted_row(self, session)
@@ -95,6 +107,23 @@ impl session_view::TimelineHost for App {
             settings::BackgroundActivity::Left | settings::BackgroundActivity::Off => session_view::jump::Align::Start,
         }
     }
+    fn composer_rim_card(&self) -> bool {
+        let Route::Session { id, .. } = rune::Tracked::untracked(&self.route) else {
+            return false;
+        };
+        if self.session_untracked(id).is_some_and(|i| i.parent.is_some())
+            || crate::location_missing::replaces_composer(self)
+            || session_view::dock::bare(self)
+        {
+            return false;
+        }
+        let has_queued = rune::Tracked::untracked(&self.inboxes)
+            .get(id)
+            .is_some_and(|i| i.queued().next().is_some());
+        let has_ops = self.kernel.slots.untracked(&crate::queue::QUEUE_OPS).contains_key(id);
+        !((has_queued || has_ops) && !crate::queue::rows(self, id).is_empty())
+            && !crate::go_limit::shown_for(self, id)
+    }
     fn content_width(&self) -> f32 {
         narrow::content_width(self).unwrap_or_else(|| self.settings.timeline_width.width().content())
     }
@@ -107,23 +136,32 @@ impl session_view::TimelineHost for App {
             _ => None,
         }
     }
+    fn is_timeline_visible(&self) -> bool {
+        super::super::session_timeline_visible(self)
+    }
     fn transcript(&self, session: &str) -> Option<&Transcript> {
         rune::Tracked::untracked(&self.transcripts).get(session)
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
-        Some(self.family_transcript_version(session).1)
+        Some(self.own_transcript_version(session))
     }
     fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
         App::transcript_changed_from(self, session, since)
     }
+    fn transcript_source_id(&self) -> u64 {
+        rune::Tracked::id(&self.transcripts)
+    }
     fn session_directory(&self, session: &str) -> Option<&str> {
-        self.session(session).map(|i| i.directory.as_str())
+        self.session_untracked(session).map(|i| i.directory.as_str())
     }
     fn session_title(&self, session: &str) -> Option<String> {
         self.mention_title(session)
     }
     fn is_session_live(&self, session: &str) -> bool {
         self.subtree_busy(session)
+    }
+    fn is_session_executing(&self, session: &str) -> bool {
+        self.session_executing(session)
     }
     fn timeline_busy(&self, t: &Transcript) -> bool {
         // Unified busy definition (`App::subtree_busy` / `App::session_busy`): covers server
@@ -163,7 +201,7 @@ impl session_view::TimelineHost for App {
         if self.session_busy(session) { 0 } else { self.running_subagents(session).len() }
     }
     fn session_revert(&self, session: &str) -> Option<&str> {
-        self.session(session).and_then(|i| i.revert.as_deref())
+        self.session_untracked(session).and_then(opencode_kit::model::SessionInfo::revert)
     }
     fn for_each_tracked_session(&self, mut f: impl FnMut(&str)) {
         for id in self.transcripts.keys().chain(self.running.iter()) {
@@ -225,6 +263,9 @@ impl session_view::TimelineHost for App {
         };
         crate::files::click_reply_link(self, url, click, tx);
     }
+    fn open_external(&mut self, url: &str, tx: &mut Tx) {
+        crate::open_in::open_external(tx, url);
+    }
     fn open_file(&mut self, path: std::path::PathBuf) {
         crate::open_in::reveal_abs(self, path.to_string_lossy().into_owned());
     }
@@ -238,23 +279,36 @@ impl session_view::TimelineHost for App {
     fn reply_link_menu(&mut self, url: &str, press: rune::PointerPress, tx: &mut Tx) -> bool {
         crate::files::reply::menu(self, url, press, tx)
     }
-    fn reply_video_source(&self, url: &str) -> Option<String> {
-        crate::files::reply::video(self, url)
+    fn transcript_media(&self) -> bool {
+        self.settings.transcript_media()
     }
-    fn load_reply_video(&mut self, url: &str, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_video(self, url)
+    fn reply_video_source(&self, session: &str, url: &str) -> Option<String> {
+        crate::files::reply::video(self, session, url)
+    }
+    fn load_reply_video(&mut self, session: &str, url: &str, _tx: &mut Tx) -> Option<String> {
+        crate::files::reply::load_video(self, session, url)
+    }
+    fn reply_media_source(&self, session: &str, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
+        crate::files::reply::media_source(self, session, path, folder, lookup)
+    }
+    fn load_reply_media(&mut self, session: &str, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
+        crate::files::reply::load_media(self, session, path, folder, lookup)
     }
     fn context_menu(&mut self, at: session_view::images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
         popup::context::open(self, at, press, tx);
     }
-    fn code_links(&self, body: &str, live: bool) -> Option<std::rc::Rc<std::collections::HashSet<String>>> {
-        self.reply_code_links(body, live)
+    fn code_links(&self, session: &str, body: &str, live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        self.reply_code_links(session, body, live)
     }
-    fn code_links_version(&self) -> u64 {
-        self.active_session_id().map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
+    fn code_links_version(&self, session: &str) -> u64 {
+        let sid = if session.is_empty() { self.active_session_id() } else { Some(session) };
+        sid.map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
     }
     fn reply_link_help(url: &str) -> Option<String> {
         crate::files::link_tip::tip(url, "")
+    }
+    fn reply_link_help_version() -> Option<u64> {
+        Some(crate::files::link_tip::version())
     }
     fn code_block_actions(p: &palette::Pal, language: Option<&str>, source: &str) -> Vec<rune::El> {
         plugin_host::code_block_actions(p, language, source)
@@ -280,8 +334,21 @@ impl session_view::TimelineHost for App {
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.composer_ext.pickers.model_name(model)
     }
-    fn model_speed_switch(&self, model: &opencode_kit::model::ModelRef, previous: &opencode_kit::model::ModelRef) -> Option<Option<String>> {
-        self.composer_ext.pickers.speed_switch(model, previous)
+    fn model_speed_switch(
+        &self,
+        model: &opencode_kit::model::ModelRef,
+        previous: &opencode_kit::model::ModelRef,
+    ) -> Option<Option<String>> {
+        if previous.provider != model.provider || previous.id == model.id {
+            return None;
+        }
+        let pk = &self.composer_ext.pickers;
+        let cur_key = model.key();
+        let prev_key = previous.key();
+        pk.catalog.models.find_key(&cur_key)?;
+        pk.catalog.models.find_key(&prev_key)?;
+        (pk.standard_key(&prev_key) == pk.standard_key(&cur_key))
+            .then(|| pk.speed_of(&cur_key).map(str::to_owned))
     }
     fn tool_row_action(&self, p: &palette::Pal, session: &str, call: &session_view::tools::Call) -> Option<rune::El> {
         tool_open::action(self, p, session, call)
@@ -301,14 +368,27 @@ impl session_view::TimelineHost for App {
     fn subagent_run(&self, parent: &str, call: &str, child: Option<&str>, status: &opencode_kit::model::ToolStatus) -> agent_rows::Run {
         self.agent_run(parent, call, child, status)
     }
+    fn subagent_waiting(&self, child: &str) -> bool {
+        self.pending.iter().any(|p| self.descends(p.session(), child))
+    }
+    fn shell_running(&self, shell: &str) -> bool {
+        let shells = self.kernel.slots.untracked(&crate::subagents::SHELLS);
+        shells.running().iter().any(|sh| sh.id == shell)
+            || shells
+                .jobs
+                .get(opencode_feature_subagents::SubagentsHost::server_scope(self))
+                .into_iter()
+                .flat_map(opencode_kit::model::JobTracker::running)
+                .any(|j| matches!(&j.kind, opencode_kit::model::JobKind::Shell { shell_id, .. } if shell_id == shell))
+    }
     fn prefetch_subagent(&self, child: &str) {
         self.prefetch_session(child);
     }
     fn subagent_hover(&self) -> Option<&str> {
-        self.timeline_fx.agent_hover.as_deref()
+        self.kernel.slots.get(&AGENT_HOVER).as_deref()
     }
     fn set_subagent_hover(&mut self, call: Option<String>) {
-        *self.timeline_fx.agent_hover = call;
+        *self.kernel.slots.get_mut(&AGENT_HOVER) = call;
     }
     fn open_subagent(&mut self, parent: &str, child: &str, title: &str, agent: &str, tx: &mut Tx) {
         self.open_child(parent, child, title, agent, tx);
@@ -340,7 +420,14 @@ impl session_view::TimelineHost for App {
     fn more_above(&self, session: &str) -> bool {
         // The boot record's preview of a longer session: its older messages land above it once
         // its server answers, so it is drawn as it will stand under them from the first frame.
-        self.pages.more_above(session) || self.launch.cold_transcript.as_ref().is_some_and(|cold| cold.id == session && cold.older)
+        // Read `self.transcripts` untracked so unrelated background session deltas do not
+        // subscribe `timeline-fade` or `VirtualList::row_reads` to the entire transcripts map;
+        // every view caller already keys on `own_transcript_version` / `shown_transcript_stamp`.
+        self.pages.more_above(session)
+            || rune::Tracked::untracked(&self.transcripts)
+                .get(session)
+                .is_some_and(opencode_kit::model::Transcript::has_cold)
+            || self.launch.cold_transcripts.get(session).copied().unwrap_or(false)
     }
     fn watch_scroll_top(&self, session: &str) -> Option<Box<dyn Fn(rune::ScrollPos)>> {
         // `watch()` only clones an internal `Rc<Cell<f32>>`; read untracked so layout updates to
@@ -403,10 +490,37 @@ impl session_view::TimelineHost for App {
     fn turn_tail_extra(&self, p: &palette::Pal, session: &str, lane: bool) -> Option<rune::El> {
         background::hint(self, p, session, lane)
     }
+    fn turn_tail_extra_version(&self, session: &str) -> u64 {
+        background::hint_version(self, session)
+    }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
         plugin_host::message_footer_slots(self, p, info)
     }
     fn message_footer_version(&self) -> u64 {
         plugin_host::message_footer_version(self)
+    }
+    fn secret_form_pending(
+        &self,
+        call_id: &str,
+        name: &str,
+    ) -> Option<session_view::dock::secret::PendingSecretForm> {
+        self.pending_secret_form(call_id, name)
+    }
+    fn secret_draft(&self, form_id: &str) -> Option<&session_view::dock::secret::Draft> {
+        self.kernel.slots.get(&crate::question::QUESTION).secret.get(form_id)
+    }
+    fn secret_draft_mut(
+        &mut self,
+        form_id: &str,
+        default_scope: opencode_kit::model::EnvSecretScope,
+    ) -> Option<&mut session_view::dock::secret::Draft> {
+        Some(self.kernel.slots.get_mut(&crate::question::QUESTION).secret.draft_mut(form_id, default_scope))
+    }
+    fn secret_save(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
+        self.save_secret_form(req);
+    }
+    fn secret_dismiss(&mut self, form_id: &str, _tx: &mut Tx) {
+        self.kernel.slots.get_mut(&crate::question::QUESTION).secret.forget(form_id);
+        self.dismiss_form(form_id);
     }
 }

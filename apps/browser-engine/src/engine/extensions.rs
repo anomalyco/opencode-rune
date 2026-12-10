@@ -503,7 +503,8 @@ impl EngineManager {
             #[cfg(target_os = "linux")]
             None,
             #[cfg(target_os = "macos")]
-            (),
+            Arc::new(Mutex::new(crate::frame_crop::RepaintNeed::Idle)),
+            Arc::new(Mutex::new(crate::popup_paint::CpuPopupState::default())),
             #[cfg(target_os = "linux")]
             self.events.clone(),
             #[cfg(not(target_os = "linux"))]
@@ -960,6 +961,7 @@ impl EngineManager {
             | M::SetTabUnthrottled { .. }
             | M::FreezeTab { .. }
             | M::HibernateTab { .. }
+            | M::DropHiddenFrame { .. }
             | M::Stop { .. }
             | M::StopFind { .. }
             | M::SetTabPolicy { .. }

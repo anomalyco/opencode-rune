@@ -40,7 +40,7 @@ pub enum Gesture {
     Keyboard(EntryFocus),
 }
 
-/// Which dropdown menu is open (`Model` is a modal search dialog, not a `Menu`).
+/// Which dropdown menu is open (`Model` is a modal search dialog or preset popover, not a `Menu`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKind {
     Agent,

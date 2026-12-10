@@ -5,11 +5,11 @@ pub use opencode_feature_inbox::send_failed::*;
 pub(crate) mod stories;
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 
 use opencode_kit::client::{PathAttachment, Prompt, Server, Write};
 use opencode_kit::model::{Attachment, Inbox, Message, ModelRef, PromptComment, Transcript};
 use opencode_kit::wire_error::WireError;
+use rune::task::Queue;
 use rune::{TextEdit, Tx};
 use session_view::composer::history::Entry;
 
@@ -75,7 +75,7 @@ impl SendFailedHost for App {
         matches!(*self.source, Source::Live { allow_send: true, .. })
     }
 
-    fn live_writer(&self) -> Option<Sender<Write>> {
+    fn live_writer(&self) -> Option<Queue<Write>> {
         match &*self.source {
             Source::Live { writes: Some(writer), .. } => Some(writer.clone()),
             _ => None,
@@ -92,6 +92,10 @@ impl SendFailedHost for App {
 
     fn is_session_here(&self, session: &str) -> bool {
         *self.route == Route::here(session.to_owned())
+    }
+
+    fn is_session_starting(&self, session: &str) -> bool {
+        self.queue.starts.has(session)
     }
 
     fn composer(&self) -> &TextEdit {
@@ -144,6 +148,10 @@ impl SendFailedHost for App {
         self.kernel.slots.get_mut(&crate::quote::QUOTE).push(quote);
     }
 
+    fn restore_composer_secrets(&mut self, secrets: Vec<opencode_kit::model::AttachedSecret>) {
+        crate::session::composer::secrets::restore(self, secrets);
+    }
+
     fn retain_echoes_without(&mut self, id: &str) {
         self.composer_ext.attach.echoes.retain(|e| e.1 != id);
     }
@@ -155,7 +163,7 @@ impl SendFailedHost for App {
     fn restore_inactive_draft(&mut self, session: &str, entry: Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) {
         if self.capture_draft(session).is_empty() {
             let caret = entry.text.len();
-            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, quotes });
+            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, context: Vec::new(), quotes });
         }
     }
 
@@ -165,6 +173,10 @@ impl SendFailedHost for App {
 
     fn on_send_result(&mut self, id: &str, result: SendResult) {
         crate::quote::send_result(self, id, result);
+    }
+
+    fn is_session_busy(&self, session: &str) -> bool {
+        self.busy(session)
     }
 
     fn is_queue_busy(&self, session: &str) -> bool {
@@ -198,7 +210,11 @@ impl App {
     }
 
     pub(crate) fn poll_sends(&mut self) -> bool {
-        poll_sends(self)
+        let changed = poll_sends(self);
+        if changed {
+            crate::windows::peer::touch(self);
+        }
+        changed
     }
 
     pub fn judge_sends_by_page(&mut self, session: &str, messages: &[Message]) -> bool {
@@ -238,7 +254,11 @@ impl App {
     }
 
     pub(crate) fn tick_outbox(&mut self, tx: &mut Tx) -> bool {
-        tick_outbox(self, tx)
+        let changed = tick_outbox(self, tx);
+        if changed {
+            crate::windows::peer::touch(self);
+        }
+        changed
     }
 
     pub(crate) fn pump_outbox(&mut self) -> bool {

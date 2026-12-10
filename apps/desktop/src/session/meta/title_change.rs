@@ -15,8 +15,6 @@ const PRESETS: &[Preset] = &[Preset { name: "Instant", values: &[("Title change"
 
 pub const TITLE: Group = Group::new("Header", "crumbs", &[TITLE_CHANGE, TITLE_SPEED]).presets(PRESETS);
 
-rune_register::register!(crate::knobs::GROUP_LIST: Group = [TITLE]);
-
 const FIRST: &str = "New session";
 const RENAMED: &str = "Add dark mode to the settings page";
 
@@ -36,7 +34,7 @@ fn toggle(s: &mut App, _: &mut Play<App>) {
 
 fn current(s: &App) -> Option<String> {
     let Route::Session { id, .. } = &*s.route else { return None };
-    s.sessions.iter().find(|x| &x.id == id).map(|i| i.title.clone())
+    s.sessions.iter().find(|x| &x.id == id).map(|i| i.title.to_string())
 }
 
 fn set(s: &mut App, to: &str) {

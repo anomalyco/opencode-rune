@@ -71,11 +71,12 @@ fn header(s: &App, p: &Pal, g: &Group, first: bool) -> El {
         None => icon(&ic::SERVER, 14.0).color(p.icon_muted),
     };
     let tag = g.server.as_ref().filter(|_| g.spans_servers).and_then(crate::servers::runtime::tag);
-    let dot = |color: Color| el().key("mark").size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden();
+    use session_view::style::{DOT, Dot, status_dot};
+    let dot = |d: Dot| el().key("mark").child(status_dot(p, d, DOT));
     let mark = auto_groups::mark(s, g).map(|m| match m {
         Mark::Busy => activity_ring(p).key("ring"),
-        Mark::Attention => dot(p.warning),
-        Mark::Unread => dot(p.bg_accent),
+        Mark::Attention => dot(Dot::Attention),
+        Mark::Unread => dot(Dot::Unread),
     });
     let key = g.key.clone();
     row()
@@ -95,7 +96,7 @@ fn header(s: &App, p: &Pal, g: &Group, first: bool) -> El {
         .hover(p.hover)
         // The header is the chevron's hover group, which the keyboard's focus on it lights too.
         .hover_group()
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             auto_groups::toggle(s, &key);
         })
@@ -104,7 +105,7 @@ fn header(s: &App, p: &Pal, g: &Group, first: bool) -> El {
         .children(tag.map(|tag| text(tag).key("server").font(HEADER).color(p.faint).shrink().min_w(0.0).truncate()))
         .children(mark)
         .child(session_view::style::hover_reveal(
-            icon(&ic::FILL_TRIANGLE_DOWN, 14.0).color(p.icon_muted).rotate(if g.collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl(),
+            icon(&ic::FILL_TRIANGLE_DOWN, 14.0).color(p.icon_muted).icon_rotation(if g.collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl(),
         ))
 }
 

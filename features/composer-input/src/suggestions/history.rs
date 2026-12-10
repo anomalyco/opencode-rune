@@ -29,9 +29,22 @@ pub fn history_rows(host: &dyn SuggestionsHost, query: &str) -> Vec<(String, Str
         .entries(host.shell_mode())
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.text.to_lowercase().contains(&query))
+        .filter(|(_, e)| contains_fold(&e.text, &query))
         .map(|(i, e)| (format!("history:{i}"), e.text.clone()))
         .collect()
+}
+
+/// `hay.to_lowercase().contains(needle_lower)` for an already-lowercased `needle_lower`: a
+/// zero-alloc ASCII byte scan when both are ASCII, the Unicode lowercase otherwise.
+fn contains_fold(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return hay.as_bytes().windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    hay.to_lowercase().contains(needle_lower)
 }
 
 struct PreparedHistory {
@@ -66,6 +79,7 @@ fn row_shell(p: &Pal, id: &str, title: String, font: TextStyle, is_active: bool,
         .key(format!("history-row-{id}"))
         .role("option")
         .label(title.clone())
+        .focus_selected(is_active)
         .w_full()
         .h(ROW_H)
         .px(8.0)
@@ -125,14 +139,16 @@ pub fn view<H: SuggestionsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Option<
             let is_active = prepared.active.as_deref() == Some(id.as_str());
             row_shell(p, id, title, prepared.font, is_active, prepared.lit)
                 .on_pointer_move_local(move |s: &mut H, _, tx: &mut Tx| on_pointed(s, &point, tx))
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| on_pick(s, &pick, tx))
+                .on_press(move |s: &mut H, tx: &mut Tx| on_pick(s, &pick, tx))
         })
         .collect();
+    let active_key = prepared.active.as_deref().map(|id| format!("history-row-{id}"));
     let search = suggest_search::<H>(
         p,
         &s.suggest().search,
         opencode_i18n::t!("ui.promptInput.history"),
         opencode_i18n::t!("ui.promptInput.history.search"),
+        active_key.as_deref(),
     );
     Some(frame_shell(p, width, prepared.list_h, search, row_els).on_press(|_: &mut H| {}))
 }

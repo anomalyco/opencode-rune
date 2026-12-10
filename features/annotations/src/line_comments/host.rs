@@ -124,6 +124,23 @@ impl<H: LineCommentsHost + 'static> LineNotes<H> for Notes {
         commented_impl(self, s, path, side, line)
     }
 
+    fn commented_lines(&self, s: &H, path: &str) -> Vec<(Side, u32)> {
+        s.line_comments()
+            .session(&self.session)
+            .map(|c| c.on_file(path).map(|it| (it.selection.anchor_side(), it.selection.anchor_line())).collect())
+            .unwrap_or_default()
+    }
+
+    fn saved_comments_version(&self, s: &H, path: &str) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        if let Some(session) = s.line_comments().session(&self.session) {
+            for c in session.on_file(path) {
+                (c.selection.anchor_side(), c.selection.anchor_line()).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     fn annotations(&self, s: &H, p: &Pal, path: &str, side: Side, line: u32) -> Vec<El> {
         super::view::annotations::<H>(s, p, &self.spot(path), side, line)
     }
@@ -143,6 +160,23 @@ impl<H: LineCommentsHost + 'static> LineNotes<H> for Notes {
     fn pointer_moved(&self, s: &mut H, tx: &mut Tx) {
         pointer_moved_impl(s, tx);
     }
+
+    fn pose_quiet(&self, s: &H, path: &str) -> bool {
+        pose_quiet(s.line_comments(), &self.session, self.surface, path)
+    }
+}
+
+/// No native text selection in flight or offered, and on `path` in `session`'s `surface`: no
+/// saved comment (its annotation row), selected lines, draft or comment editor (`Mode::Idle`),
+/// and no reveal. Hosts that cache a view by other dependencies read `lc` tracked, so any of
+/// these changing rebuilds the view (`C9-2` `PoseOnly` scroll pilot).
+pub fn pose_quiet(lc: &super::LineComments, session: &str, surface: Surface, path: &str) -> bool {
+    matches!(lc.selection, selection::State::Idle)
+        && lc.session(session).is_none_or(|c| {
+            c.focus.target().is_none()
+                && matches!(c.mode(surface, path), Mode::Idle)
+                && c.on_file(path).next().is_none()
+        })
 }
 
 pub(super) fn hash_mode(mode: &Mode, h: &mut impl Hasher) {
@@ -253,7 +287,7 @@ pub fn diff_doc_selection(diffs: &DiffDocState) -> Option<Range> {
 /// Applies `range` to a [`DiffDocState`]'s selection for file `path`.
 pub fn set_diff_doc_selection(diffs: &mut DiffDocState, path: &str, range: Option<Range>) {
     let Some(file) = diffs.file_index(path) else { return };
-    diffs.set_selection(range.map(|r| super::diff_selection(file, r)));
+    diffs.state.set_selection(range.map(|r| super::diff_selection(file, r)));
 }
 
 /// Formats up to two preview lines (`previewSelectedLines`) from a [`DiffDocState`] for `path`.
@@ -268,5 +302,5 @@ pub fn diff_doc_preview(diffs: &DiffDocState, path: &str, range: Range) -> Optio
 /// Scrolls a Review viewer [`DiffDocState`] to the start of `range` in `path`.
 pub fn scroll_diff_doc(diffs: &mut DiffDocState, path: &str, range: Range, tx: &mut Tx) {
     let Some(f) = diffs.file_index(path) else { return };
-    diffs.scroll_to_line(f, rune_kit::diff::LineRef::new(range.side.unwrap_or(Side::New), range.ordered().0), tx);
+    tx.instant(); diffs.state.scroll_to_line(f, rune_kit::diff::LineRef::new(range.side.unwrap_or(Side::New), range.ordered().0), tx);
 }

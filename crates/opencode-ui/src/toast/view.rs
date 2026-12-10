@@ -1,8 +1,9 @@
 //! Rendering for the toast notification stack (`Toast.Region` / `.toast-v2`), composer/dock
 //! clearance placement, card chrome, and action buttons.
 
-use rune::{Anim, Color, El, Icon, Shadow, Spring, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
+use rune::{Anim, Color, Edge, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ToastEntry, ToastEvent};
+use crate::focus::FocusExt as _;
 use crate::palette::{Elevate as _, Pal};
 
 use super::state::{dismiss_id, stack_key, step};
@@ -11,6 +12,13 @@ use super::{CONTENT_FADE, ComposerClearance, Entry, FADE, MOVE, STACK, Shown, To
 const INSTANT: Anim = Anim::INSTANT;
 const TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
 const DESC: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
+
+// `packages/ui/src/feedback/toast/toast.css` keeps removal and stack movement animated.
+// Enter and leave from the lower edge; Rune reduces travel to a fade under Reduce Motion.
+fn presence_transition() -> Transition {
+    Transition::move_edge(Edge::Bottom).combined(Transition::opacity())
+        .springs(SpringPair { enter: Spring::new(0.3, 0.0), exit: Spring::new(0.25, 0.0) })
+}
 
 /// Sonner's close glyph, which `toast.css` draws at 16 px: two strokes 6 to 18 across 24, 1.5
 /// wide with round caps.
@@ -46,6 +54,8 @@ pub fn view<S: ToastHost>(s: &S, p: &Pal) -> Option<El> {
     // a press on a toast focuses it as one on a toast's `li` does.
     let mut stack = el()
         .key(STACK)
+        // When the last toast leaves, its parent carries the exit instead of the card.
+        .transition(presence_transition())
         .role("region")
         .label("Notifications alt+T")
         .w(w)
@@ -72,6 +82,7 @@ pub fn view<S: ToastHost>(s: &S, p: &Pal) -> Option<El> {
         let (pulse, scale_motion) = s.toast().pulse.of(e.id).unwrap_or((1.0, MOVE));
         stack = stack.child(
             card.offset(0.0, -at.lift)
+                .transition(presence_transition())
                 .offset_motion(MOVE)
                 .scale(at.scale * pulse)
                 .scale_motion(scale_motion)
@@ -90,7 +101,15 @@ pub fn view<S: ToastHost>(s: &S, p: &Pal) -> Option<El> {
             tx.motion_curve(MOVE);
         }
     });
-    Some(if narrow { stack.pin(Some(16.0), None, None, Some(bottom)).raise() } else { stack.pin(None, None, Some(32.0), Some(bottom)).raise() })
+    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let pinned = if narrow {
+        stack.pin(Some(16.0), None, None, Some(bottom))
+    } else if rtl {
+        stack.pin(Some(32.0), None, None, Some(bottom))
+    } else {
+        stack.pin(None, None, Some(32.0), Some(bottom))
+    };
+    Some(pinned.unmirrored().raise())
 }
 
 fn rect_identity(r: [f32; 4]) -> [f32; 4] {
@@ -155,27 +174,33 @@ fn card<S: ToastHost>(s: &S, p: &Pal, entry: &Entry<S::CustomAction>, content_sh
         .center()
         .hover(p.hover)
         .press(p.pressed)
+        .focus_inset(p)
         .hover_group()
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dismiss_id(s, id);
             // `ToastOptions.onDismiss`: the person closed it.
             s.on_dismissed(id, tx);
+            tx.animated();
         })
         // `icon-muted` at rest, `icon-base` under the pointer.
         .child(icon(&CLOSE, 16.0).color(p.icon_muted))
         .child(icon(&CLOSE, 16.0).color(p.icon).absolute(2.0, 2.0).group_opacity(0.0, 1.0));
 
     let action_btn = entry.action.as_ref().map(|action| action_button(s, p, id, action));
-    let lead = entry.icon.map(|glyph| el().key("toast-icon").w(16.0).h(20.0).center().child(icon(glyph, 16.0).color(p.icon)));
+    // Work under way shows the app's loader where a glyph goes.
+    let lead = if entry.loading {
+        Some(el().key("toast-icon").w(16.0).h(20.0).center().child(rune_kit::Loader::new().size(14.0).build(&crate::palette::kit(p))))
+    } else {
+        entry.icon.map(|glyph| el().key("toast-icon").w(16.0).h(20.0).center().child(icon(glyph, 16.0).color(p.icon)))
+    };
 
     // A title and one action ("Removed from queue", Undo) is one line: the button beside the
     // words rather than under them, so the toast is as short as what it says (deliberate
     // difference: official stacks every action under the content).
     let one_line = entry.description.is_none() && entry.quote.is_none() && entry.next.is_none() && entry.buttons.is_empty();
     if one_line && action_btn.is_some() {
-        let title = text(entry.title.clone()).key("toast-title").font(TITLE).color(p.text).truncate().grow(1.0).shrink().min_w(0.0);
+        let title = text(entry.title.clone()).key("toast-title").font(TITLE).color(p.text).help_when_truncated(entry.title.clone()).truncate().grow(1.0).shrink().min_w(0.0);
         let body = row()
             .key("toast-head")
             .w_full()
@@ -190,13 +215,14 @@ fn card<S: ToastHost>(s: &S, p: &Pal, entry: &Entry<S::CustomAction>, content_sh
         return frame::<S>(p, entry, body).py(8.0).pl(14.0).pr(8.0);
     }
 
+    // Unlike toast.css's single-line title, a warning must keep its complete explanation.
     let mut content = col()
         .key("toast-content")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .gap(4.0)
-        .child(text(entry.title.clone()).key("toast-title").font(TITLE).color(p.text).truncate().w_full())
+        .child(text(entry.title.clone()).key("toast-title").font(TITLE).color(p.text).wrap().w_full())
         .children(entry.description.as_ref().map(|desc| text(desc.clone()).key("toast-description").font(DESC).color(p.muted).wrap().w_full()))
         // The server's words, set apart by a rule as a quotation is, in the text colour: theirs.
         .children(entry.quote.as_ref().map(|q| {
@@ -241,6 +267,17 @@ fn frame<S: ToastHost>(p: &Pal, entry: &Entry<S::CustomAction>, body: El) -> El 
         .motion(Spring::NONE)
         .on_press(|_: &mut S| {})
         .child(body)
+        .children(entry.progress.map(|fraction| progress_bar(p, fraction)))
+}
+
+/// `rune_kit::Toast::progress`'s bar: 3 pt along the card's bottom edge, inside its rounded
+/// corners, on the kit's track. Filled in `icon-base`, the progress ring's ink
+/// (`ui.progressCircle`): the kit's active border barely shows on the dark toast.
+fn progress_bar(p: &Pal, fraction: f32) -> El {
+    let k = crate::palette::kit(p);
+    let fill = el().key("toast-progress-fill").h_full().w_frac(fraction.clamp(0.0, 1.0)).fill(p.icon).a11y_hidden();
+    let track = row().key("toast-progress").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(k.c.surface_base).a11y_hidden().child(fill);
+    el().key("toast-progress-clip").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).clip_rounded(8.0).a11y_hidden().child(track)
 }
 
 fn action_button<S: ToastHost>(s: &S, p: &Pal, id: u64, action: &ToastAction<S::CustomAction>) -> El {
@@ -265,8 +302,9 @@ fn action_button<S: ToastHost>(s: &S, p: &Pal, id: u64, action: &ToastAction<S::
         .elevate(neutral_lift(p))
         .hover(p.hover)
         .press(p.pressed)
+        .focus_inset(p)
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| match action.clone() {
+        .on_press(move |s: &mut S, tx: &mut Tx| match action.clone() {
             ToastAction::Reveal(_, path) => {
                 dismiss_id(s, id);
                 s.reveal_path(&path);
@@ -290,10 +328,14 @@ fn extra_button<S: ToastHost>(p: &Pal, id: u64, i: usize, button: &ToastButton<S
     styled
         .hover(p.hover)
         .press(p.pressed)
+        .focus_inset(p)
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let was = s.toast().stack.stack();
             s.on_custom_action(id, action.clone(), tx);
+            if s.toast().stack.stack() != was {
+                tx.motion_curve(MOVE);
+            }
         })
         .child(text(label).font(TITLE).color(p.text))
 }

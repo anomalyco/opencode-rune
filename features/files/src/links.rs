@@ -9,6 +9,7 @@
 //! | An HTML file in the session's folder, on the app's own server with the browser on and the window wide | A page in the browser pane (`fileOrPage`, [`FilesHost::opens_as_page`]) |
 //! | A file outside the session's folder | Revealed in the file manager on a local fixed drive (never executed; UNC/device paths refused before touching disk) |
 //! | `skill://<id>/<file>`, a skill's virtual file | The file's tab, read through the server, at `:12` or `:12-20` |
+//! | `lnx:/home/kit/a.md`, `win:C:\a.png`, a machine's file (`opencode_kit::machine_path`) | The file's tab, read through the server's machine route, at `#L12`, `:12` or `:12-20` |
 //! | A file that isn't there | A toast naming it |
 //! | A bare word (`link`, `Makefile`) that isn't a file there | A toast saying it points nowhere (a bare word that is a file opens it) |
 //!
@@ -35,6 +36,9 @@ pub enum Link {
     /// the server and shown in the viewer as any file (official
     /// `gui-plugins/src/file/resolve-link.ts:27-29`, `:109-120`).
     Skill { path: String, lines: Option<(u32, u32)> },
+    /// A file on one of the server's machines, `<machine>:<absolute path>`
+    /// (`opencode_kit::machine_path`, canonical): read through the server's machine route.
+    Machine { path: String, lines: Option<(u32, u32)> },
 }
 
 /// Classifies `href` from a document in folder `base` (relative to `directory`, the session's
@@ -62,6 +66,10 @@ pub fn classify(href: &str, base: &str, directory: &str, home: &str) -> Link {
         let raw = href.split_once('#').map_or(href, |(path, _)| path);
         let (raw, lines) = split_line_suffix(raw);
         return Link::Skill { path: format!("skill://{}", collapse(&format!("{skill}/{}", decode(raw)))), lines };
+    }
+    // `lnx:/home/kit/a.md:12` reads as a scheme, so a machine's file is told apart first.
+    if !file_url && let Some(link) = machine(href, base) {
+        return link;
     }
     if !file_url && scheme(href) {
         return Link::Web(href.to_owned());
@@ -95,13 +103,13 @@ pub fn classify(href: &str, base: &str, directory: &str, home: &str) -> Link {
     let dir = directory.trim_end_matches('/');
     let joined = if let Some(rest) = path.strip_prefix("~/").or((path == "~").then_some("")) {
         let base = home.trim_end_matches('/');
-        if rest.is_empty() { base.to_owned() } else { format!("{base}/{rest}") }
+        if rest.is_empty() { base.to_owned() } else { [base, "/", rest].concat() }
     } else if is_absolute(&path) {
         path
     } else {
         let base = base.trim_matches('/');
-        let rel = if base.is_empty() { path } else { format!("{base}/{path}") };
-        if dir.is_empty() { rel } else { format!("{dir}/{rel}") }
+        let rel = if base.is_empty() { path } else { [base, "/", path.as_str()].concat() };
+        if dir.is_empty() { rel } else { [dir, "/", rel.as_str()].concat() }
     };
     let abs = is_absolute(&joined);
     let norm = collapse(&joined);
@@ -115,6 +123,28 @@ pub fn classify(href: &str, base: &str, directory: &str, home: &str) -> Link {
         return Link::Outside { path: norm };
     }
     Link::Inside { path: norm, lines, heading }
+}
+
+/// `href` as a machine's file, at its lines (`:12`, `:12-20`, `#L12`). A relative link in a
+/// machine's file (`base` its folder) names a file beside it.
+fn machine(href: &str, base: &str) -> Option<Link> {
+    use opencode_kit::machine_path::{canonical, is_machine_path, parse};
+    // Only strip a trailing `#L…` line fragment so literal `#` characters in machine file names
+    // (such as `gpu:/work/a#b.txt`) stay intact (`opencode#68381`).
+    let (raw, frag_lines) = match href.rsplit_once('#').and_then(|(p, f)| Some((p, parse_l_fragment(f)?))) {
+        Some((p, l)) => (p, Some(l)),
+        None => (href, None),
+    };
+    let (raw, lines) = split_line_suffix(raw);
+    let raw = decode(raw);
+    let raw = if is_machine_path(base) && !is_absolute(&raw) && !raw.starts_with('~') && !scheme(&raw) {
+        format!("{}/{raw}", base.trim_end_matches('/'))
+    } else {
+        raw
+    };
+    let path = canonical(&raw)?;
+    let p = parse(&path)?;
+    Some(Link::Machine { path: format!("{}:{}", p.machine, collapse(p.path)), lines: frag_lines.or(lines) })
 }
 
 /// Whether `path` is one bare word (`link`, `Makefile`): no folder, no extension.
@@ -312,7 +342,7 @@ pub fn click_reply_link(host: &mut dyn FilesHost, href: &str, click: ReplyFileCl
             reveal_outside_file(host, &abs);
         }
         Link::Outside { path } if !is_file_uri => reveal_outside_file(host, &path),
-        Link::Inside { .. } | Link::Outside { .. } | Link::Skill { .. } => {
+        Link::Inside { .. } | Link::Outside { .. } | Link::Skill { .. } | Link::Machine { .. } => {
             host.toast_say(opencode_i18n::t!("rune.files.link.outside").to_owned(), href.trim().to_owned());
         }
     }
@@ -361,7 +391,7 @@ fn reveal_reply_file(host: &mut dyn FilesHost, sid: &str, href: &str) -> bool {
             reveal_outside_file(host, &path);
             true
         }
-        Link::Web(_) | Link::Heading(_) | Link::Skill { .. } => false,
+        Link::Web(_) | Link::Heading(_) | Link::Skill { .. } | Link::Machine { .. } => false,
     }
 }
 
@@ -411,7 +441,9 @@ pub fn open_link(host: &mut dyn FilesHost, sid: &str, from: Option<&str>, href: 
     }
     match classified {
         Link::Web(url) => {
-            if !host.try_open_artifact_link(sid, &url) {
+            let m = tx.mods();
+            let plain = !m.shift && !m.ctrl && !m.cmd && !m.alt && !m.logo;
+            if !(plain && host.try_open_artifact_link(sid, &url)) {
                 open_web(host, Some(sid), href, from.is_some(), tx);
             }
         }
@@ -432,7 +464,7 @@ pub fn open_link(host: &mut dyn FilesHost, sid: &str, from: Option<&str>, href: 
         // Never hand a file outside the workspace to the OS shell (`ours.md` §4): it opens in
         // the viewer, a raw `file://` URL too.
         Link::Outside { path } => open_outside_file(host, sid, &path, tx),
-        Link::Skill { path, lines } => open_file_link(host, sid, &path, lines, None, tx),
+        Link::Skill { path, lines } | Link::Machine { path, lines } => open_file_link(host, sid, &path, lines, None, tx),
     }
 }
 
@@ -472,12 +504,14 @@ fn open_file_link(
     // No `tx.instant()` here: the side region this opens flies on `SIDE_SPRING`, and a tab
     // switch in an open one lands at once (`show_pane_tab`).
     host.ensure_session_review(sid);
-    {
+    let close_pdf = {
         let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
         // Ask again for a file that wasn't there, or whose answer was lost.
-        if ws.docs.get(path).is_some_and(|d| !d.content().has_content()) {
-            ws.invalidate_document(path);
-        }
+        ws.docs.get(path).is_some_and(|d| !d.content().has_content())
+            && ws.invalidate_document(path)
+    };
+    if close_pdf {
+        host.close_pdf_preview(sid, path);
     }
     ops::ensure_file_loaded(host, sid, path);
     let pending = {
@@ -498,28 +532,43 @@ fn open_file_link(
 
 /// The file a link asked for has loaded: opens its tab, or says it isn't there.
 pub(crate) fn finish_file_link(host: &mut dyn FilesHost, sid: &str, path: &str, link: LinkOpen, tx: &mut Tx) {
-    let missing = {
+    let (missing, close_pdf) = {
         let pane = host.files_mut();
-        let waker = pane.waker.clone();
-        let Some(ws) = pane.sessions.get_mut(sid) else { return };
-        if ws.docs.get(path).is_none_or(|d| d.content().is_missing()) {
-            ws.invalidate_document(path);
-            if ws.known_files.remove(path) {
-                ws.reindex(waker.as_ref());
+        if !pane.sessions.contains_key(sid) {
+            return;
+        }
+        let is_missing = pane
+            .sessions
+            .get(sid)
+            .is_none_or(|ws| ws.docs.get(path).is_none_or(|d| d.content().is_missing()));
+        if is_missing {
+            let close_pdf = pane
+                .sessions
+                .get_mut(sid)
+                .is_some_and(|ws| ws.invalidate_document(path));
+            pane.remove_known_file(sid, path);
+            if let Some(ws) = pane.sessions.get_mut(sid) {
+                ws.rebuild_tree();
             }
-            ws.rebuild_tree();
-            true
+            (true, close_pdf)
         } else {
             // A line is in the source: a rendered file shows it there.
-            if link.lines.is_some()
-                && (markdown::is_markdown(path) || ws.html.contains_key(path) || ws.tables.contains_key(path))
+            if let Some(ws) = pane.sessions.get_mut(sid)
+                && link.lines.is_some()
+                && (markdown::is_markdown(path)
+                    || ws.html.contains_key(path)
+                    || ws.tables.contains_key(path)
+                    || ws.evicted_previews.contains_key(path))
             {
                 ws.close_preview(path);
                 ws.md.entry(path.to_owned()).or_default().mode.step(markdown::PreviewModeEvent::ShowSource);
             }
-            false
+            (false, false)
         }
     };
+    if close_pdf {
+        host.close_pdf_preview(sid, path);
+    }
     if missing {
         tx.instant();
         let title = if is_bare_word(path) {
@@ -542,7 +591,7 @@ pub(crate) fn finish_file_link(host: &mut dyn FilesHost, sid: &str, path: &str, 
 /// NEVER calls `exists()` / `metadata()` / `canonicalize()` on UNC or device paths. At most
 /// reveals a verified local fixed-drive path in the file manager (`SHOpenFolderAndSelectItems` /
 /// `open -R`).
-pub(crate) fn reveal_outside_file(host: &mut dyn FilesHost, path: &str) {
+pub fn reveal_outside_file(host: &mut dyn FilesHost, path: &str) {
     let Some(clean) = browser_policy::safe_local_reveal_path(path) else {
         host.toast_say(opencode_i18n::t!("rune.files.link.outside").to_owned(), path.to_owned());
         return;

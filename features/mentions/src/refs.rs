@@ -44,6 +44,18 @@ impl Lookups {
     pub fn clear(&mut self) {
         self.asked.get_mut().clear();
     }
+
+    /// Approximate heap bytes retained by the recorded session-lookup set.
+    pub fn estimated_bytes(&self) -> usize {
+        let Ok(asked) = self.asked.try_borrow() else {
+            return 0;
+        };
+        let mut total = asked.capacity().saturating_mul(size_of::<String>() + 1);
+        for id in asked.iter() {
+            total = total.saturating_add(id.capacity());
+        }
+        total
+    }
 }
 
 /// What session `id` is, as loaded or as the `@` search found it; one neither knows is
@@ -53,16 +65,17 @@ pub fn session_ref_of(host: &dyn MentionsHost, id: &str) -> Option<SessionRef> {
     if host.active_session_id() == Some(id) {
         return None;
     }
-    let Some(info) = host.session_info(id).or_else(|| host.mentions().found_session(id)) else {
+    let server = host.server_key();
+    let Some(info) = host.session_info(id).or_else(|| host.mentions().found_session(&server, id)) else {
         look_up_session(host, id);
         return None;
     };
-    if info.archived.is_some() {
+    if info.is_archived() {
         return None;
     }
     let parent = info.parent.as_deref().map(|p| host.session_info(p).map(title_of).unwrap_or_default());
     let busy = host.is_session_live(id);
-    Some(SessionRef { title: info.title.clone(), parent, busy, updated: if busy { 0 } else { info.updated } })
+    Some(SessionRef { title: info.title.to_string(), parent, busy, updated: if busy { 0 } else { info.updated } })
 }
 
 fn look_up_session(host: &dyn MentionsHost, id: &str) {
@@ -77,10 +90,11 @@ fn look_up_session(host: &dyn MentionsHost, id: &str) {
 /// and unarchived).
 pub fn open_session_chip_menu(host: &mut dyn MentionsHost, id: &str, press: PointerPress, tx: &mut Tx) {
     let is_current = host.active_session_id() == Some(id);
+    let server = host.server_key();
     let title = host
         .session_info(id)
-        .or_else(|| host.mentions().found_session(id))
-        .filter(|s| s.archived.is_none())
+        .or_else(|| host.mentions().found_session(&server, id))
+        .filter(|s| !s.is_archived())
         .map(|s| s.title.trim())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);

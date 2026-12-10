@@ -3,7 +3,9 @@
 //! the whole plan. The `todowrite` tool keeps no server state, so the plan is the input of the
 //! session's latest finished call before any staged revert. The timeline hides those calls.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use opencode_kit::model::{Message, Part, ToolStatus, Transcript};
@@ -11,7 +13,7 @@ use rune::{El, Icon, Shape, TextStyle, Tween, Tx, canvas, col, el, icon, row, te
 use rune_knobs::{Group, Knob, Knobs};
 use serde_json::Value;
 use session_view::focus::FocusExt;
-use session_view::palette::{Elevate as _, Pal};
+use session_view::palette::Pal;
 use session_view::style::{INSTANT, UI};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +65,8 @@ pub trait TodosHost: opencode_kernel::AppEnv {
     }
 }
 
-/// The session, transcripts version and revert a plan was read at; the plan; the message it is in.
-type PlanCache = Option<((String, u64, Option<String>), Vec<Todo>, Option<usize>)>;
+/// The session, transcripts version and revert a plan was read at; the shared plan; the message it is in.
+type PlanCache = Option<((String, u64, Option<String>), Rc<[Todo]>, Option<usize>)>;
 
 thread_local! {
     /// The open session's plan, and the session, transcripts version and revert it was read at.
@@ -74,11 +76,11 @@ thread_local! {
 /// The plan in a transcript: the latest completed `todowrite` call's todos, among the messages
 /// a staged revert at `boundary` leaves.
 pub fn session_todos(t: &Transcript, boundary: Option<&str>) -> Vec<Todo> {
-    latest_plan(&t.messages[..t.visible_len(boundary)], 0).map_or_else(Vec::new, |(_, input)| parse(input))
+    latest_plan(&t.messages[..t.visible_len(boundary)], 0).map_or_else(Vec::new, |(_, input)| parse(&input))
 }
 
 /// The latest completed `todowrite` call among `messages[from..]`: its message and its input.
-fn latest_plan(messages: &[Message], from: usize) -> Option<(usize, &Value)> {
+fn latest_plan(messages: &[Message], from: usize) -> Option<(usize, Value)> {
     messages
         .iter()
         .enumerate()
@@ -90,7 +92,7 @@ fn latest_plan(messages: &[Message], from: usize) -> Option<(usize, &Value)> {
         })
         .flat_map(|(i, a)| a.parts.iter().rev().map(move |p| (i, p)))
         .find_map(|(i, p)| match p {
-            Part::Tool { name, status: ToolStatus::Completed, input, .. } if name == "todowrite" => Some((i, input)),
+            Part::Tool(t) if t.status == ToolStatus::Completed && t.name == "todowrite" => Some((i, t.payload.input())),
             _ => None,
         })
 }
@@ -123,39 +125,65 @@ pub fn current(todos: &[Todo]) -> Option<&Todo> {
         .or(todos.first())
 }
 
-/// The plan the pill shows: only while the session runs and work is left, so a finished or
-/// abandoned plan never lingers.
-pub fn shown_todos(host: &dyn TodosHost, id: &str) -> Vec<Todo> {
-    if !host.is_session_running(id) {
-        return Vec::new();
+fn empty_todos() -> Rc<[Todo]> {
+    thread_local! {
+        static EMPTY: Rc<[Todo]> = Rc::from([]);
     }
-    let Some(t) = host.transcript(id) else { return Vec::new() };
+    EMPTY.with(Rc::clone)
+}
+
+/// Shared-slice fast path for [`shown_todos`], avoiding per-poll and per-frame `Vec<Todo>` clones.
+fn shown_todos_rc(host: &dyn TodosHost, id: &str) -> Rc<[Todo]> {
+    if !host.is_session_running(id) {
+        return empty_todos();
+    }
+    let Some(t) = host.transcript(id) else { return empty_todos() };
     let revert = host.session_revert(id);
     // Every poll asks: the plan is read once per version of the transcripts, not by walking
     // a long session back to its last plan each frame.
-    let version = (id.to_owned(), host.transcript_version(id), revert.map(str::to_owned));
+    let t_ver = host.transcript_version(id);
     let todos = PLAN.with_borrow_mut(|kept| {
-        if let Some((_, todos, _)) = kept.as_ref().filter(|(v, ..)| *v == version) {
-            return todos.clone();
+        if let Some(((sid, ver, rev), todos, at)) = kept.as_mut()
+            && sid == id
+            && rev.as_deref() == revert
+        {
+            if *ver == t_ver {
+                return Rc::clone(todos);
+            }
+            // A streamed reply's writes change only the messages from the one they name on
+            // (`transcript_changed_from`): a plan found above them stands unless a newer one follows.
+            let from = host
+                .transcript_changed_from(id, *ver)
+                .filter(|&low| at.is_none_or(|pos| pos < low))
+                .unwrap_or(0);
+            *ver = t_ver;
+            match latest_plan(&t.messages[..t.visible_len(revert)], from) {
+                Some((pos, input)) => {
+                    *todos = Rc::from(parse(&input));
+                    *at = Some(pos);
+                }
+                None if from > 0 => {}
+                None => {
+                    *todos = empty_todos();
+                    *at = None;
+                }
+            }
+            return Rc::clone(todos);
         }
-        // A streamed reply's writes change only the messages from the one they name on
-        // (`transcript_changed_from`): a plan found above them stands unless a newer one follows.
-        let from = kept
-            .as_ref()
-            .filter(|((sid, _, rev), ..)| *sid == version.0 && *rev == version.2)
-            .and_then(|((_, since, _), _, at)| host.transcript_changed_from(id, *since).filter(|&low| at.is_none_or(|at| at < low)))
-            .unwrap_or(0);
-        let (todos, at) = match latest_plan(&t.messages[..t.visible_len(revert)], from) {
-            Some((at, input)) => (parse(input), Some(at)),
-            None => match kept.take().filter(|_| from > 0) {
-                Some((_, todos, at)) => (todos, at),
-                None => (Vec::new(), None),
-            },
+        let (todos, at): (Rc<[Todo]>, Option<usize>) = match latest_plan(&t.messages[..t.visible_len(revert)], 0) {
+            Some((at, input)) => (Rc::from(parse(&input)), Some(at)),
+            None => (empty_todos(), None),
         };
-        *kept = Some((version, todos.clone(), at));
+        *kept = Some(((id.to_owned(), t_ver, revert.map(str::to_owned)), Rc::clone(&todos), at));
         todos
     });
-    if todos.iter().all(Todo::finished) { Vec::new() } else { todos }
+    if todos.iter().all(Todo::finished) { empty_todos() } else { todos }
+}
+
+/// The plan the pill shows: only while the session runs and work is left, so a finished or
+/// abandoned plan never lingers.
+pub fn shown_todos(host: &dyn TodosHost, id: &str) -> Vec<Todo> {
+    shown_todos_rc(host, id).to_vec()
 }
 
 pub const CLOSE: Knob = Knob::new("Todo ring", 0.0, 0.8, 0.4).step(0.01).label("Ring closes in").about("Seconds a finished todo's fill takes to close");
@@ -164,6 +192,8 @@ pub const GROUP: Group = Group::new("Todo pill", "todos", &[CLOSE, BOUNCE]).unde
 
 /// The open session's plan as last seen, and the todos that finished while it showed, each
 /// filling its circle and striking its words on tracks of its own (t1150).
+type SeenVer = (bool, bool, u64, Option<String>);
+
 #[derive(Default)]
 pub struct Ticks {
     session: String,
@@ -171,6 +201,10 @@ pub struct Ticks {
     growing: HashMap<usize, Fill>,
     /// The host's clock as of the last poll, which a filling todo is drawn at.
     now: f64,
+    /// Last checked `(running, has_transcript, transcript_version, revert)` while `growing` is empty.
+    /// Interior-mutable so advancing the cached version after a non-todo transcript edit skips
+    /// mutating the tracked `Ticks` slot.
+    seen_ver: RefCell<Option<SeenVer>>,
 }
 
 /// A todo finishing: its fill sweeps clockwise from the top, from the half it had round to a
@@ -222,23 +256,58 @@ impl Fill {
 /// Closes the list once its pill goes, so the next plan doesn't bring it back open (t1132),
 /// starts a fill for each todo that has just finished, and draws each frame of those filling.
 pub fn sync(host: &mut dyn TodosHost, now: f64, tx: &mut Tx) -> bool {
-    let Some(id) = host.active_session_id().map(str::to_owned) else { return false };
-    let todos = shown_todos(host, &id);
+    let Some(id_ref) = host.active_session_id() else { return false };
+    let running = host.is_session_running(id_ref);
+    let (has_t, t_ver, revert_ref) = if running {
+        (host.transcript(id_ref).is_some(), host.transcript_version(id_ref), host.session_revert(id_ref))
+    } else {
+        (false, 0, None)
+    };
+    {
+        let seen = host.todo_ticks();
+        if seen.session == id_ref
+            && seen.growing.is_empty()
+            && seen
+                .seen_ver
+                .borrow()
+                .as_ref()
+                .is_some_and(|(r, ht, v, rev)| *r == running && *ht == has_t && *v == t_ver && rev.as_deref() == revert_ref)
+        {
+            if !host.todo_open() || !seen.seen.is_empty() {
+                return false;
+            }
+            host.set_todo_open(false);
+            return true;
+        }
+    }
+    let todos = shown_todos_rc(host, id_ref);
     let (secs, bounce) = (host.knobs().get(&CLOSE), host.knobs().get(&BOUNCE));
     // Every poll comes here: with no fill growing and the list as last seen, nothing below
     // changes, so the ticks aren't written.
     let seen = host.todo_ticks();
-    let quiet = seen.session == id
+    let quiet = seen.session == id_ref
         && seen.growing.is_empty()
         && seen.seen.len() == todos.len()
-        && seen.seen.iter().zip(&todos).all(|((c, st), t)| *c == t.content && *st == t.status);
+        && seen.seen.iter().zip(todos.iter()).all(|((c, st), t)| *c == t.content && *st == t.status);
     if quiet {
+        let mut sv = seen.seen_ver.borrow_mut();
+        match &mut *sv {
+            Some((r, ht, v, rev)) if rev.as_deref() == revert_ref => {
+                *r = running;
+                *ht = has_t;
+                *v = t_ver;
+            }
+            slot => *slot = Some((running, has_t, t_ver, revert_ref.map(str::to_owned))),
+        }
+        drop(sv);
         if !host.todo_open() || current(&todos).is_some() {
             return false;
         }
         host.set_todo_open(false);
         return true;
     }
+    let id = id_ref.to_owned();
+    let revert_owned = revert_ref.map(str::to_owned);
     let reduced = host.reduced_motion();
     let ticks = host.todo_ticks_mut();
     let was_filling = ticks.growing.values().any(|f| f.at(ticks.now).is_some());
@@ -255,6 +324,7 @@ pub fn sync(host: &mut dyn TodosHost, now: f64, tx: &mut Tx) -> bool {
         }
     }
     ticks.seen = todos.iter().map(|t| (t.content.clone(), t.status)).collect();
+    *ticks.seen_ver.borrow_mut() = Some((running, has_t, t_ver, revert_owned));
     ticks.growing.retain(|k, _| todos.get(*k).is_some_and(|t| t.status == Status::Completed));
     let filling = ticks.growing.values().any(|f| f.at(now).is_some());
     if filling {
@@ -301,23 +371,25 @@ pub fn toggle_pill(host: &mut dyn TodosHost, id: &str, tx: &mut Tx) {
 /// The pill: the current todo's glyph and words, cut with a fade past 260, and "+2" when more
 /// than one is in progress.
 pub fn pill<H: TodosHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> {
+    let chip = pill_shell(host, p, id)?;
     let sid = id.to_owned();
-    pill_shell(host, p, id).map(|chip| chip.on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_pill(s, &sid, tx)))
+    Some(chip.on_press(move |s: &mut H, tx: &mut Tx| toggle_pill(s, &sid, tx)))
 }
 
 fn pill_shell(host: &dyn TodosHost, p: &Pal, id: &str) -> Option<El> {
-    let todos = shown_todos(host, id);
+    let todos = shown_todos_rc(host, id);
     let now = current(&todos)?;
     let more = todos.iter().filter(|t| t.status == Status::InProgress).count().saturating_sub(1);
-    let mut chip = host.todo_chip(p, "todo-pill", label(&todos), host.todo_open())
+    let pill_key = format!("todo-pill-{id}");
+    let mut chip = host.todo_chip(p, &pill_key, label(&todos), host.todo_open())
         .pl(8.0).gap(6.0).shrink().min_w(0.0)
         .child(glyph(p, now.status, 0.0, None))
-        .child(text(now.content.clone()).key("todo-now").dir(rune::Direction::Auto).font(UI).color(p.text).truncate_fade().max_w(PILL_TEXT_MAX).shrink().min_w(0.0));
+        .child(text(now.content.clone()).key(format!("todo-now-{id}")).dir(rune::Direction::Auto).font(UI).color(p.text).truncate_fade().max_w(PILL_TEXT_MAX).shrink().min_w(0.0));
     if more > 0 {
         // Desktop's compact `Badge`: 16 tall, a hairline over `layer-02`.
         let hairline = rune::Shadow { spread: 0.5, color: p.border, inset: true, ..rune::Shadow::default() };
         chip = chip.child(
-            row().key("todo-more").h(16.0).px(4.0).center().radius(2.0).fill(p.layer2).box_shadow(hairline)
+            row().key(format!("todo-more-{id}")).h(16.0).px(4.0).center().radius(2.0).fill(p.layer2).box_shadow(hairline)
                 .child(text(opencode_i18n::t!("session.todo.moreInProgress", count = more)).dir(rune::Direction::Ltr).font(BADGE).color(p.muted)),
         );
     }
@@ -333,8 +405,8 @@ pub fn panel<H: TodosHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> 
     // `MenuScroll` (`todo-pill.tsx:85`). What it holds comes in with the list, not on fades of its
     // own, and changes at once; only a finishing todo's fill springs, on its own curves.
     let viewport = col().transition(rune::Transition::none()).w_full().max_h(MAX_H).scroll_edge_fade(12.0).scroll_margin(PAD).motion(rune::Spring::NONE);
-    let rows = session_view::scroller::scroller("todo-scroll").bar(session_view::scroller::Bar::MenuScroll).build::<H>(p, viewport, content.list);
-    Some(build_panel_frame(host.knobs(), p, content.width, content.label, rows).on_press(|_: &mut H| {}))
+    let rows = session_view::scroller::scroller(format!("todo-scroll-{id}")).bar(session_view::scroller::Bar::MenuScroll).build::<H>(p, viewport, content.list);
+    Some(build_panel_frame::<H>(host.knobs(), p, id, content.width, content.label, rows).on_press(|_: &mut H| {}))
 }
 
 struct PanelContent {
@@ -347,12 +419,13 @@ fn build_panel_content(host: &dyn TodosHost, p: &Pal, id: &str) -> Option<PanelC
     if !host.todo_open() {
         return None;
     }
-    let todos = shown_todos(host, id);
+    let todos = shown_todos_rc(host, id);
     if todos.is_empty() {
         return None;
     }
     let ticks = host.todo_ticks();
-    let wrap = words_width(&todos);
+    let width = panel_width(&todos);
+    let wrap = width - 2.0 * (PAD + 0.5 + 6.0) - 16.0 - 8.0;
     let mut list = col().key("todo-list").transition(rune::Transition::none()).w_full().padding(PAD);
     for (k, t) in todos.iter().enumerate() {
         let color = match t.status {
@@ -363,24 +436,26 @@ fn build_panel_content(host: &dyn TodosHost, p: &Pal, id: &str) -> Option<PanelC
         let fill = ticks.growing.get(&k);
         list = list.child(
             row().key(format!("todo-{k}")).transition(rune::Transition::none()).w_full().px(6.0).py(4.0).gap(8.0)
+                .radius(session_view::popover::LIST.row_radius)
+                .fill(session_view::popover::lit(p, t.status == Status::InProgress))
                 .child(el().h(ROW.line_height).center().transition(rune::Transition::none()).child(glyph(p, t.status, ticks.now, fill)))
                 .child(words(t, color, wrap, fill)),
         );
     }
-    Some(PanelContent { list, width: panel_width(&todos), label: label(&todos) })
+    Some(PanelContent { list, width, label: label(&todos) })
 }
 
-fn build_panel_frame(knobs: &Knobs, p: &Pal, width: f32, label: String, rows: El) -> El {
-    col().key("todo-panel").role("dialog").label(label).above("todo-pill", 8.0).w(width).radius(10.0)
-        .fill(p.layer1).elevate(p.floating).clip_soft(0.0)
+fn build_panel_frame<H: TodosHost + 'static>(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String, rows: El) -> El {
+    session_view::popover::surface::<H>(p, session_view::popover::LIST, format!("todo-panel-{id}"), label)
+        .role("dialog").above(format!("todo-pill-{id}"), 8.0).w(width).clip_soft(0.0)
         .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start))
         .child(rows)
 }
 
 /// Keeps the todo in progress in view when the list opens or the plan moves on.
 pub fn reveal_current(host: &dyn TodosHost, id: &str, tx: &mut Tx) {
-    if let Some(k) = shown_todos(host, id).iter().position(|t| t.status == Status::InProgress) {
-        tx.scroll_into_view_in("todo-scroll", format!("todo-{k}"));
+    if let Some(k) = shown_todos_rc(host, id).iter().position(|t| t.status == Status::InProgress) {
+        tx.scroll_into_view_in(format!("todo-scroll-{id}"), format!("todo-{k}"));
     }
 }
 
@@ -492,7 +567,7 @@ static CANCELLED: Icon = Icon {
     body: r#"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M3.5 12.5 12.5 3.5" stroke="currentColor"/>"#,
 };
 const PILL_TEXT_MAX: f32 = 260.0;
-const PAD: f32 = 4.0;
+const PAD: f32 = session_view::popover::LIST.inset;
 const MAX_H: f32 = 232.0;
 const WIDEST: f32 = 400.0;
 const TALLEST: f32 = 2000.0;

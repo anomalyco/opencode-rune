@@ -8,6 +8,7 @@ pub mod console_link;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
+pub mod go_usage;
 pub mod models;
 pub mod notifications;
 pub mod plugin_update;
@@ -15,8 +16,14 @@ pub mod project;
 pub mod project_extensions;
 pub mod projects;
 pub mod providers;
+pub mod roles;
+mod route;
+pub mod secrets;
 pub mod servers;
 pub mod shortcuts;
+pub mod sidebar_nav;
+pub mod theme_picker;
+
 pub mod timeline;
 pub mod worktrees;
 
@@ -31,133 +38,7 @@ use opencode_ui::style::{UI, UI_MED};
 
 use crate::host::SettingsHost;
 
-/// A page of Settings: Desktop's root tabs (`SettingsRootTab`), a plugin's page, or a project's tab.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Page {
-    Providers,
-    Models,
-    Extensions,
-    Projects,
-    Worktrees,
-    /// Preferences (`general`).
-    #[default]
-    General,
-    Appearance,
-    Notifications,
-    Shortcuts,
-    Servers,
-    Experimental,
-    About,
-    /// A plugin's own page (`SettingsPage` without a host page), by its contribution key.
-    Plugin(String),
-    /// A project's own pages (`SettingsProjectView`), by its folder.
-    Project(String, project::Tab),
-}
-
-impl Page {
-    /// The tab id Desktop's route names it by (`?tab=`), for settings search and plugins.
-    pub fn id(&self) -> &str {
-        match self {
-            Page::Providers => "providers",
-            Page::Models => "models",
-            Page::Extensions => "extensions",
-            Page::Projects => "projects",
-            Page::Worktrees => "workspaces",
-            Page::General => "general",
-            Page::Appearance => "appearance",
-            Page::Notifications => "notifications",
-            Page::Shortcuts => "shortcuts",
-            Page::Servers => "servers",
-            Page::Experimental => "experimental",
-            Page::About => "about",
-            Page::Plugin(id) => id,
-            Page::Project(_, tab) => tab.id(),
-        }
-    }
-
-    /// The page tab `id` names; a plugin's page otherwise. `plugins` for the old Plugins page,
-    /// which is Extensions' Plugins tab now.
-    pub fn parse(id: &str) -> Page {
-        match id {
-            "providers" => Page::Providers,
-            "models" => Page::Models,
-            "extensions" | "plugins" => Page::Extensions,
-            "projects" => Page::Projects,
-            "workspaces" | "worktrees" => Page::Worktrees,
-            "general" | "preferences" | "" => Page::General,
-            "appearance" => Page::Appearance,
-            "notifications" => Page::Notifications,
-            "shortcuts" | "keybinds" => Page::Shortcuts,
-            "servers" | "server" => Page::Servers,
-            "experimental" => Page::Experimental,
-            "about" => Page::About,
-            // A project's page names no project; its list stands in.
-            "project-general" | "project-workspaces" | "project-extensions" => Page::Projects,
-            other => Page::Plugin(other.to_owned()),
-        }
-    }
-
-    /// Its name (`pageLabels`), as settings search places a result.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Page::Providers => t!("settings.providers.title"),
-            Page::Models => t!("settings.models.title"),
-            Page::Extensions => t!("settings.tab.extensions"),
-            Page::Projects => t!("settings.tab.projects"),
-            Page::Worktrees => t!("settings.tab.workspaces"),
-            Page::General => t!("settings.tab.preferences"),
-            Page::Appearance => t!("settings.general.section.appearance"),
-            Page::Notifications => t!("settings.tab.notifications"),
-            Page::Shortcuts => t!("settings.shortcuts.title"),
-            Page::Servers => t!("settings.section.server"),
-            Page::Experimental => t!("settings.tab.experimental"),
-            Page::About => t!("settings.tab.about"),
-            Page::Plugin(_) => "",
-            Page::Project(_, tab) => tab.label(),
-        }
-    }
-
-    /// Its name in the rail (`rootClientTabs`, `serverTabs`), which calls Shortcuts by its short name.
-    pub fn tab_label(&self) -> &'static str {
-        match self {
-            Page::Shortcuts => t!("settings.tab.shortcuts"),
-            other => other.label(),
-        }
-    }
-
-    /// It shows one server's settings (`serverTabs` and a project's pages): Settings' own server
-    /// ([`servers::Scope`]), with the switcher, or the unavailable page while it can't load.
-    pub fn per_server(&self) -> bool {
-        matches!(self, Page::Providers | Page::Models | Page::Extensions | Page::Projects | Page::Worktrees | Page::Project(..))
-    }
-
-    /// Its rail icon (`pageIcons`).
-    pub fn icon(&self) -> &'static Icon {
-        match self {
-            Page::Providers => &ic::PROVIDERS,
-            Page::Models => &ic::MODELS,
-            Page::Extensions | Page::Plugin(_) => &ic::EXTENSIONS,
-            Page::Projects => &ic::FOLDER,
-            Page::Worktrees => &ic::OUTLINE_WORKTREE,
-            Page::General => &ic::SLIDERS,
-            Page::Appearance => &ic::APPEARANCE,
-            Page::Notifications => &ic::NOTIFICATIONS,
-            Page::Shortcuts => &ic::KEYBOARD,
-            Page::Servers => &ic::SERVER,
-            Page::Experimental => &ic::FLASK,
-            Page::About => &ic::INFO,
-            Page::Project(_, tab) => tab.icon(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExtensionsTab {
-    #[default]
-    Mcps,
-    Plugins,
-    Skills,
-}
+pub use route::{ExtensionsTab, Page};
 
 /// What the pages hold while Settings is open.
 #[derive(Default)]
@@ -169,6 +50,13 @@ pub struct State {
     pub collapsed: models::Folds,
     /// Pending provider expand/scroll/focus started from Providers' Console list.
     pub models_reveal: models::Reveal,
+    /// Per-server cached global agent models and visible subagents (`opencode#69420`).
+    pub roles: roles::State,
+    /// Per-server write-only environment secrets (`opencode#68325`).
+    pub secrets: secrets::State,
+    /// Active drag-to-toggle paint state on Settings > Models (`opencode#67754`).
+    pub models_paint: opencode_ui::model_paint::PaintTracker,
+
     /// Whether the OpenCode Console workspace provider list is expanded on Providers.
     pub console_expanded: bool,
     pub tab: ExtensionsTab,
@@ -176,10 +64,14 @@ pub struct State {
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
+    /// Per-server cached OpenCode Go usage allowance and popover state on Providers (`opencode#68413`).
+    pub go_usage: go_usage::State,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
     pub fonts: appearance::Fields,
+    /// Appearance's theme picker popover with swatches and live preview (`opencode#67752`).
+    pub theme_picker: theme_picker::State,
     /// About's wordmark, which scrambles each time the page shows.
     pub wordmark: about::Wordmark,
     /// About's third-party notices dialog state.
@@ -192,28 +84,34 @@ pub struct State {
     pub server: servers::Scope,
     /// Preferences' Timeline section.
     pub timeline: timeline::State,
+    /// New navigation Sessions to show custom days input.
+    pub nav_show_days: TextEdit,
     /// A project's own pages.
     pub project: project::State,
-    /// Fallback target so provider rename `on_edit` never panics if fired after close.
-    scratch_account_rename: TextEdit,
 }
 
 impl State {
+    /// True when Settings has in-flight background work (worktree delete timers or an armed
+    /// unavailable-server retry probe) that must continue polling after Settings closes.
+    pub fn has_background_work(&self) -> bool {
+        self.worktrees.has_pending_work()
+            || matches!(self.server.wait, servers::unavailable::Wait::Armed { .. })
+    }
+
     /// Takes focus out of every field on the pages.
     pub fn blur_fields(&mut self) {
         self.search.focused = false;
         self.accounts.blur();
         self.find.query.focused = false;
         self.fonts.blur();
+        self.theme_picker.blur();
         self.shortcuts.filter.focused = false;
         self.projects.filter.focused = false;
         self.project.name.focused = false;
         self.project.startup.focused = false;
         self.project.rename.focused = false;
-    }
-
-    pub(crate) fn account_rename_field_mut(&mut self) -> &mut TextEdit {
-        self.accounts.field_mut().unwrap_or(&mut self.scratch_account_rename)
+        self.nav_show_days.focused = false;
+        self.secrets.blur();
     }
 }
 
@@ -230,6 +128,20 @@ pub const LINE: TextStyle = TextStyle::new(13.0, 440.0).lh(24.0);
 /// Shows `page` (Desktop's `surface.select`): resets ephemeral page UI state and kicks off loads
 /// for pages that read from the server.
 pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
+    let server_key = host.settings_pages().server.key.clone();
+    let page = if page == Page::Roles && !host.settings().model_roles() {
+        Page::Models
+    } else if page == Page::Secrets && host.env_secrets_flag(&server_key) == Some(false) {
+        Page::General
+    } else {
+        page
+    };
+    if host.settings_pages().page == Page::Appearance {
+        appearance::commit_terminal_font_on_leave(host);
+    }
+    if host.settings_pages().page == Page::General {
+        sidebar_nav::commit_show_days_on_leave(host);
+    }
     let was_confirm = matches!(host.settings_pages().accounts, providers::Accounts::Confirm(_));
     let _ = host.settings_pages_mut().accounts.step(providers::Event::Close);
     if was_confirm {
@@ -243,9 +155,28 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.switch_server(&key);
     }
     match &page {
-        Page::Providers | Page::Models => host.sync_catalogs(None),
+        Page::Providers => {
+            host.sync_catalogs(None);
+            go_usage::load(host);
+        }
+        Page::Models => {
+            host.sync_catalogs(None);
+            if !host.settings().model_roles() {
+                roles::load(host);
+            }
+        }
+        Page::Roles => {
+            host.sync_catalogs(None);
+            roles::load(host);
+        }
+        Page::Secrets => {
+            secrets::load(host);
+        }
         Page::Extensions => {
             extensions::load(host);
+        }
+        Page::General => {
+            sidebar_nav::sync_show_days_field(host);
         }
         Page::Appearance => {
             let fields = appearance::Fields::from(host.settings());
@@ -262,14 +193,30 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         }
         _ => {}
     }
+    if host.settings_pages().page == Page::Providers && page != Page::Providers {
+        go_usage::close(host);
+    }
+    if host.settings_pages().page == Page::Appearance && page != Page::Appearance {
+        theme_picker::dispose(host);
+    }
     if host.settings_pages().page == Page::Models && page != Page::Models {
         models::cancel_reveal(host);
+        host.settings_pages_mut().models_paint.reset();
+    }
+    if host.settings_pages().page == Page::Secrets && page != Page::Secrets {
+        host.settings_pages_mut().secrets.close_editor();
     }
     if host.settings_pages().page == Page::About {
-        host.settings_pages_mut().wordmark.activate(false);
+        let now = host.clock();
+        host.settings_pages_mut().wordmark.activate(false, now);
         about::close_notices(host);
     }
     host.settings_pages_mut().page = page;
+    // Wake plugins contributing to the newly selected page synchronously so Frame N renders the
+    // page (and any search reveal target) immediately without dropping `Tx::scroll_center`.
+    if host.settings_open() {
+        host.wake_settings_plugins();
+    }
 }
 
 /// Navigates to `page` inside Settings, scrolling to top and starting the About scramble when appropriate.
@@ -280,7 +227,8 @@ pub fn open_page(host: &mut dyn SettingsHost, page: Page, tx: &mut Tx) {
     let about = page == Page::About;
     show_page(host, page);
     if about {
-        host.settings_pages_mut().wordmark.activate(true);
+        let now = host.clock();
+        host.settings_pages_mut().wordmark.activate(true, now);
     }
 }
 
@@ -398,20 +346,29 @@ pub fn select_some<H: SettingsHost + PopupHost + 'static>(
     select_with_highlight(s, p, key, label, options, current, pick, None)
 }
 
-/// [`select`] that also calls `highlight` when a choice becomes highlighted in the drawn menu
-/// (hover or arrow keys), matching official `Select`'s `onHighlight` (`notifications.tsx:53`).
-#[allow(clippy::too_many_arguments)]
-pub fn select_preview<H: SettingsHost + PopupHost + 'static>(
+/// [`select`] with a capturing callback (e.g. bound to a specific server key).
+pub(crate) fn select_cb<H: SettingsHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
     key: &str,
     label: &str,
     options: Vec<(String, String)>,
     current: &str,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
-    highlight: fn(&mut dyn SettingsHost, &str),
+    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Clone + 'static,
 ) -> El {
-    select_with_highlight(s, p, key, label, options.into_iter().map(|(id, title)| (id, title, true)).collect(), current, pick, Some(highlight))
+    select_with_highlight(s, p, key, label, options.into_iter().map(|(id, title)| (id, title, true)).collect(), current, pick, None)
+}
+
+pub(crate) fn select_choice<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    key: &str,
+    label: &str,
+    ch: &crate::preferences::ChoiceControl,
+) -> El {
+    let options = (ch.options)(s).into_iter().map(|(id, title)| (id, title, true)).collect();
+    let write = ch.set;
+    select_with_highlight(s, p, key, label, options, ch.current(s), move |host, id, tx| write.apply(host, id, tx), ch.preview)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,7 +379,7 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
     label: &str,
     options: Vec<(String, String, bool)>,
     current: &str,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
+    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Clone + 'static,
     highlight: Option<fn(&mut dyn SettingsHost, &str)>,
 ) -> El {
     let shown = options.iter().find(|(id, _, _)| id == current).map_or_else(String::new, |(_, l, _)| l.clone());
@@ -435,9 +392,10 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
         .current(Some(&shown))
         .label(label.clone())
         .open(open)
-        .trigger(kit(p))
+        .trigger(&kit(p))
         .menu_button(anchor_key, move |s: &mut H, tx: &mut Tx| {
             let menu = Menu::picker_some(label.clone(), options.clone(), &current).gap(6.0);
+            let pick = pick.clone();
             popup::open(s, menu, anchor.clone(), tx, move |s: &mut H, picked, tx| {
                 if let Some(id) = picked {
                     tx.instant();
@@ -448,18 +406,6 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
                 popup::set_highlight(s, move |s: &mut H, id: &str| cb(s, id));
             }
         })
-}
-
-/// A select over a closed choice (`prefs::Choice`).
-pub fn choice<H: SettingsHost + PopupHost + 'static, C: crate::Choice>(
-    s: &H,
-    p: &Pal,
-    key: &str,
-    label: &str,
-    current: C,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
-) -> El {
-    select(s, p, key, label, C::ALL.iter().map(|c| (c.name().to_owned(), c.label().to_owned())).collect(), current.name(), pick)
 }
 
 fn clear_filter_field(s: &mut dyn SettingsHost, field: fn(&mut State) -> &mut TextEdit, tx: &mut Tx) {
@@ -532,7 +478,7 @@ pub fn filter_field<H: SettingsHost + 'static>(
             .hover(p.hover)
             .press(p.pressed)
             .focus_inset(p)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| clear_filter_field(s, field, tx))
+            .on_press(move |s: &mut H, tx: &mut Tx| clear_filter_field(s, field, tx))
             .child(icon(&ic::XMARK_SMALL, 16.0).color(p.icon_muted))
     });
     let mut box_el = row()
@@ -581,16 +527,52 @@ pub fn text_field<H: SettingsHost + 'static>(
     field: fn(&mut State) -> &mut TextEdit,
     change: fn(&mut dyn SettingsHost, &mut Tx),
 ) -> El {
-    TextInput::new(edit)
+    text_field_inner::<H>(p, key, label, placeholder, edit, style, field, change, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn text_field_with_commit<H: SettingsHost + 'static>(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    edit: &TextEdit,
+    style: TextStyle,
+    field: fn(&mut State) -> &mut TextEdit,
+    change: fn(&mut dyn SettingsHost, &mut Tx),
+    commit: fn(&mut dyn SettingsHost, &mut Tx),
+) -> El {
+    text_field_inner::<H>(p, key, label, placeholder, edit, style, field, change, Some(commit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_field_inner<H: SettingsHost + 'static>(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    edit: &TextEdit,
+    style: TextStyle,
+    field: fn(&mut State) -> &mut TextEdit,
+    change: fn(&mut dyn SettingsHost, &mut Tx),
+    commit: Option<fn(&mut dyn SettingsHost, &mut Tx)>,
+) -> El {
+    let input = TextInput::new(edit)
         .placeholder(placeholder.to_owned())
         .label(label.to_owned())
         .width(if crate::rows_wrap() { None } else { Some(220.0) })
         .text_style(style)
         .height(28.0)
         .on_edit(move |s: &mut H| field(s.settings_pages_mut()))
-        .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx))
-        .build(kit(p))
-        .key(key.to_owned())
+        .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx));
+    let built = match commit {
+        Some(commit) => input
+            .on_submit(move |s: &mut H, tx: &mut Tx| commit(s, tx))
+            .on_blur(move |s: &mut H, tx: &mut Tx| commit(s, tx))
+            .build(&kit(p)),
+        None => input.build(&kit(p)),
+    };
+    built.key(key.to_owned())
 }
 
 /// `button-v2` ghost or ghost-muted with an optional leading icon.
@@ -607,7 +589,7 @@ pub fn ghost_button<H: SettingsHost + 'static>(
     if !enabled {
         return b;
     }
-    b.on_press_tx(move |s: &mut H, tx: &mut Tx| {
+    b.on_press(move |s: &mut H, tx: &mut Tx| {
         tx.instant();
         press(s, tx);
     })
@@ -681,23 +663,51 @@ pub fn no_results_words(p: &Pal, query: &str) -> Vec<El> {
         .collect()
 }
 
+/// Compact hash key for palette and readability state shared across Settings memos.
+pub(crate) fn pal_key(p: &Pal) -> (usize, u64, bool, bool, bool, u16) {
+    (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp())
+}
+
+/// Resolves the effective page rendered by [`view`], folding disabled gated pages to their
+/// fallbacks (`Roles -> Models`, `Secrets -> General`).
+pub(crate) fn resolved_page(s: &dyn SettingsHost) -> Page {
+    let st = s.settings_pages();
+    if st.page == Page::Roles && !s.settings().model_roles() {
+        Page::Models
+    } else if st.page == Page::Secrets && s.env_secrets_flag(&st.server.key) == Some(false) {
+        Page::General
+    } else {
+        st.page.clone()
+    }
+}
+
+/// Whether `page` embeds plugin-contributed surfaces whose internal revisions live outside
+/// `SettingsHost`'s tracked cells (`General`, `Servers`, `Extensions`, `Plugin`).
+pub(crate) fn page_uses_plugin_surfaces(page: &Page) -> bool {
+    matches!(page, Page::General | Page::Servers | Page::Extensions | Page::Plugin(_))
+}
+
 /// The content of the open page: a per-server page of a server that can't be reached shows
 /// `SettingsServerUnavailable` under its own header.
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
-    let page = &s.settings_pages().page;
+    let page = resolved_page(s);
     if page.per_server() && servers::inventory::selected(s).availability.pages_connection().is_none() {
-        let (key, title, description) = match page {
+        let (key, title, description) = match &page {
             Page::Providers => ("settings-providers-page", t!("settings.providers.title"), t!("settings.providers.description")),
             Page::Models => ("settings-models-page", t!("settings.models.title"), t!("settings.models.description")),
+            Page::Roles => ("settings-roles-page", t!("settings.roles.title"), t!("settings.roles.description")),
+            Page::Secrets => ("settings-secrets-page", t!("settings.secrets.title"), t!("settings.secrets.description")),
             Page::Extensions => ("settings-extensions-page", t!("settings.tab.extensions"), t!("settings.extensions.description")),
             Page::Worktrees => ("settings-workspaces-page", t!("settings.tab.workspaces"), t!("settings.workspaces.description")),
             _ => ("settings-projects-page", t!("settings.projects.title"), t!("settings.projects.description")),
         };
         return servers::unavailable::view(s, p, key, title, description);
     }
-    match page {
+    match &page {
         Page::Providers => providers::view(s, p),
         Page::Models => models::view(s, p),
+        Page::Roles => roles::view(s, p),
+        Page::Secrets => secrets::view(s, p),
         Page::Extensions => extensions::view(s, p),
         Page::Projects => projects::view(s, p),
         Page::Worktrees => worktrees::view(s, p),

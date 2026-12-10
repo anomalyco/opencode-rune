@@ -50,7 +50,7 @@ impl NarrowHost for App {
     }
 
     fn tab_count(&self) -> usize {
-        self.tabs.len()
+        self.tabs.iter().filter(|t| self.tab_in_strip(t)).count()
     }
 
     fn narrow_tab(&self, uid: &str) -> Option<NarrowTab> {
@@ -58,7 +58,7 @@ impl NarrowHost for App {
     }
 
     fn narrow_tabs(&self) -> Vec<NarrowTab> {
-        self.tabs.iter().map(|t| make_narrow_tab(self, t)).collect()
+        self.tabs.iter().filter(|t| self.tab_in_strip(t)).map(|t| make_narrow_tab(self, t)).collect()
     }
 
     fn tab_avatar(&self, p: &Pal, uid: &str) -> El {
@@ -118,9 +118,9 @@ impl NarrowHost for App {
             }
             None => {
                 let stored = self.kernel.slots.get(&crate::panels::SIDE).sessions.get(self.panel_root(session_id)).map(|st| &st.tab_state.tabs);
-                let active = stored.and_then(|t| t.active.clone()).filter(|k| k.starts_with(&format!("{view}:")));
+                // `{view}:` prefix test without allocating the prefix or cloning the key.
+                let active = stored.and_then(|t| t.active.as_deref()).filter(|k| k.strip_prefix(view).is_some_and(|rest| rest.starts_with(':')));
                 match active
-                    .as_deref()
                     .and_then(|k| reg.entry(k))
                     .or_else(|| reg.entries.iter().find(|e| e.plugin == view && !e.tab.hidden))
                 {
@@ -150,6 +150,10 @@ impl NarrowHost for App {
     }
 
     fn on_enter_narrow_view(&mut self, session_id: &str, view: &str, tx: &mut Tx) {
+        if view != CONVERSATION && self.kernel.slots.untracked(&crate::find::FIND).input.focused {
+            self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+            tx.blur();
+        }
         if view == "terminal:main" && self.active_session_id() == Some(session_id) {
             self.first_terminal(tx);
         }
@@ -190,6 +194,10 @@ impl NarrowHost for App {
         };
         crate::session_menu::open(self, target, press, tx);
     }
+
+    fn on_narrow_more_open(&mut self) {
+        crate::plugin_host::panels::wake_mobile_panels(self);
+    }
 }
 
 impl App {
@@ -206,11 +214,20 @@ impl App {
     }
 
     pub fn select_narrow_view(&mut self, session: &str, view: &str, tx: &mut Tx) {
+        if view != CONVERSATION && self.kernel.slots.untracked(&crate::find::FIND).input.focused {
+            self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+            tx.blur();
+        }
         select_narrow_view(self, session, view, tx);
     }
 
     pub fn place_narrow(&mut self, session: &str, key: &str, was: (crate::panels::state::Visibility, bool)) -> bool {
         if place_narrow(self, session, key) {
+            if self.narrow_view() != CONVERSATION
+                && self.kernel.slots.untracked(&crate::find::FIND).input.focused
+            {
+                self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+            }
             let st = self.session_side_mut(session);
             (st.visibility, st.bottom_open) = was;
             return true;
@@ -239,7 +256,7 @@ impl Feature<App> for NarrowFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("narrow.sheet")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     sheet::layer(s, p, cx)
                 })
                 // Visually at the bottom (SURFACE_POPOVER), kept in `key_band::POPUP` after

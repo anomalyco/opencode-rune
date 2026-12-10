@@ -33,6 +33,19 @@ pub(crate) fn is_active(s: &App) -> bool {
     }
 }
 
+/// Untracked check for whether `dictation.poll` has active recording, error, or presence work.
+pub(crate) fn needs_poll(s: &App) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.try_untracked(&DICTATION).is_some_and(Dictation::needs_poll)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        false
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn toolbar(_: &App, _: &crate::palette::Pal) -> Option<rune::El> {
     None
@@ -54,19 +67,24 @@ pub fn key_up(_: &mut App, _: &rune::KeyEvent, _: &mut rune::Tx) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn submit_mode(_: &mut App, _: crate::send::SubmitMode) -> bool {
+pub fn dismiss_error(_: &mut App) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn submit_mode(_: &mut App, _: crate::send::SubmitMode, _: &mut rune::Tx) -> bool {
     false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn submit_mode(s: &mut App, mode: crate::send::SubmitMode) -> bool {
+pub(crate) fn submit_mode(s: &mut App, mode: crate::send::SubmitMode, tx: &mut Tx) -> bool {
     let kind = match mode {
         crate::send::SubmitMode::Default => SubmitKind::Default,
         crate::send::SubmitMode::Alternate => SubmitKind::Alternate,
         crate::send::SubmitMode::QueueFirst => SubmitKind::QueueFirst,
         crate::send::SubmitMode::InPlace => SubmitKind::InPlace,
     };
-    submit(s, kind)
+    submit(s, kind, tx)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -88,7 +106,7 @@ impl DictationHost for App {
         }
     }
 
-    fn is_dictate_bind(&self, ev: &KeyEvent) -> bool {
+    fn is_dictate_bind(&self, ev: &KeyEvent, tx: &Tx) -> bool {
         // The browser's device toolbar takes the chord in the channels its plugin offers it in
         // (`App.Channel` dev or local, which every unnamed channel such as `pr-625` maps to).
         if !self.dictation().active() && !matches!(crate::updater::build_channel(), "stable" | "prod" | "latest" | "beta") {
@@ -97,7 +115,7 @@ impl DictationHost for App {
                 return false;
             }
         }
-        crate::keymap::Bind::Dictate.matches(ev)
+        crate::keymap::Bind::Dictate.matches_tx(ev, tx)
     }
 
     fn dictate_keycaps(&self) -> Vec<String> {
@@ -135,6 +153,19 @@ impl Feature<App> for DictationFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&DICTATION);
+        builder.register_escape_layer(
+            opencode_kernel::EscapeLayer::<App>::new(
+                "escape.dictation_error",
+                crate::overlays::escape_band::FALLBACK,
+                |s| s.kernel.slots.get(&DICTATION).error().is_some(),
+                |s, _, tx| {
+                    if dismiss_error(s) {
+                        tx.follow_edge();
+                    }
+                },
+            )
+            .after("escape.toast"),
+        );
         // Precaution: dictation can call `App::submit`, mutating `route`/`tabs`/`sessions`/`projects`
         // read by `projects.home` and `project_switcher.poll`.
         builder

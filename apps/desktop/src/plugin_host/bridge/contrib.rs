@@ -3,12 +3,12 @@
 //! state (MCP tools, which the MCP hub lists; code block actions, which markdown draws without
 //! the app) are mirrored by [`sync`] whenever contributions change.
 
-use std::cell::RefCell;
-use std::sync::Mutex;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use opencode_kit::client_mcp::{McpCall, McpTool};
-use rune::{El, Icon, Tx, icon, row};
+use rune::{El, Tx, icon, row};
 
 use crate::App;
 use crate::palette::Pal;
@@ -17,17 +17,37 @@ use crate::plugin_host::icons::resolve;
 struct CodeAction {
     key: &'static str,
     label: String,
-    icon: &'static Icon,
+    plugin: String,
+    icon: String,
     languages: Vec<String>,
 }
 
 thread_local! {
     /// The plugins' code block actions, mirrored by `sync`.
     static CODE_ACTIONS: RefCell<Vec<CodeAction>> = const { RefCell::new(Vec::new()) };
+    /// Bumped strictly when plugin contributions or listed states change (`Add*`, `Withdraw`,
+    /// `adopt`, `stop`, `doze`, hot-reload) so `sync` skips unrelated `plugin_host::bump()` calls.
+    /// Starts at 1 so a new window's `synced` (0) runs an initial sync once booted.
+    static CONTRIB_EPOCH: Cell<u64> = const { Cell::new(1) };
 }
 
-/// The plugins' MCP tools, mirrored by `sync`.
-static MCP_TOOLS: Mutex<Vec<McpTool>> = Mutex::new(Vec::new());
+/// Marks plugin contributions dirty so the next poll mirrors code actions, themes, and MCP tools.
+pub fn bump() {
+    CONTRIB_EPOCH.set(CONTRIB_EPOCH.get().wrapping_add(1));
+}
+
+/// Current contribution epoch.
+pub fn epoch() -> u64 {
+    CONTRIB_EPOCH.get()
+}
+
+/// The plugins' MCP tools, mirrored by `sync` behind a shared immutable slice.
+static MCP_TOOLS: Mutex<Option<Arc<[McpTool]>>> = Mutex::new(None);
+
+fn empty_mcp_tools() -> Arc<[McpTool]> {
+    static EMPTY: OnceLock<Arc<[McpTool]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::<[McpTool]>::from([])))
+}
 
 /// Bumped each time the plugins' MCP tools change.
 static MCP_TOOLS_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -39,7 +59,12 @@ pub fn sync(app: &App) {
     if !app.plugins.boot.is_started() {
         return;
     }
-    let all: Vec<CodeAction> = app.plugins.listed().flat_map(|(_, p)| p.half.contribs.borrow().code_block_actions.iter().map(|c| CodeAction { key: c.key, label: c.spec.title.clone(), icon: resolve(&p.manifest.id, &c.spec.icon), languages: c.spec.languages.clone() }).collect::<Vec<_>>()).collect();
+    let mut all = Vec::new();
+    for (_, p) in app.plugins.listed() {
+        for c in &p.half.contribs.borrow().code_block_actions {
+            all.push(CodeAction { key: c.key, label: c.spec.title.clone(), plugin: p.manifest.id.clone(), icon: c.spec.icon.clone(), languages: c.spec.languages.clone() });
+        }
+    }
     CODE_ACTIONS.with(|a| *a.borrow_mut() = all);
     let mut plugin_themes = Vec::new();
     for (_, p) in app.plugins.listed() {
@@ -52,18 +77,26 @@ pub fn sync(app: &App) {
     }
     opencode_ui::themes::sync_plugin_themes(plugin_themes);
     let tools: Vec<McpTool> = super::commands::mcp_tools(app).into_iter().map(|(name, description, schema)| McpTool::new(name, description, schema)).collect();
-    if let Ok(mut t) = MCP_TOOLS.lock()
-        && *t != tools
-    {
-        *t = tools;
-        MCP_TOOLS_GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
+    let old = {
+        let Ok(mut t) = MCP_TOOLS.lock() else { return };
+        if t.as_deref().unwrap_or(&[]) != tools.as_slice() {
+            MCP_TOOLS_GENERATION.fetch_add(1, Ordering::Relaxed);
+            t.replace(Arc::from(tools))
+        } else {
+            None
+        }
+    };
+    drop(old);
 }
 
 /// The plugins' tools on the app's client MCP (`rune_mcp::tools::catalog`). Open connections
 /// announce changes through `ClientMcp::set_tools` when `mcp_tools_generation` moves.
-pub fn mcp_tools() -> Vec<McpTool> {
-    MCP_TOOLS.lock().map(|t| t.clone()).unwrap_or_default()
+pub fn mcp_tools() -> Arc<[McpTool]> {
+    MCP_TOOLS
+        .lock()
+        .ok()
+        .and_then(|t| t.as_ref().map(Arc::clone))
+        .unwrap_or_else(empty_mcp_tools)
 }
 
 /// Which list of plugin MCP tools `mcp_tools` returns: it changes when a plugin adds,
@@ -107,8 +140,8 @@ pub fn code_block_actions(p: &Pal, language: Option<&str>, source: &str) -> Vec<
                     .hover(p.hover)
                     .press(p.pressed)
                     .hover_motion(crate::view::INSTANT, crate::view::INSTANT)
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| super::commands::run_code_block_action(s, key, &code, &lang, tx))
-                    .child(icon(a.icon, 16.0).color(p.icon_muted))
+                    .on_press(move |s: &mut App, tx: &mut Tx| super::commands::run_code_block_action(s, key, &code, &lang, tx))
+                    .child(icon(resolve(&a.plugin, &a.icon), 16.0).color(p.icon_muted))
             })
             .collect()
     })
@@ -177,17 +210,19 @@ pub struct SearchEntry {
     pub keywords: String,
 }
 
-/// The settings search index plugins add: the running ones' settings rows, and every installed
-/// plugin's manifest entries (known without running it) that no running plugin registered itself.
+/// The settings search index plugins add: the running ones' settings rows, and manifest fallback
+/// entries for pages where the plugin has not published its own `settings_pages` entry list.
 pub fn settings_search(app: &App) -> Vec<SearchEntry> {
     let mut out: Vec<SearchEntry> = Vec::new();
     for lp in &app.plugins.list {
         let owner = lp.manifest.name.clone();
         let contribs = lp.half.contribs.borrow();
         out.extend(contribs.settings.iter().map(|c| SearchEntry { owner: owner.clone(), page: "plugins".to_owned(), id: c.spec.id.clone(), title: c.spec.title.clone(), description: c.spec.description.clone().unwrap_or_default(), keywords: c.spec.keywords.clone().unwrap_or_default() }));
+        let mut live_pages: Vec<String> = Vec::new();
         for sp in &contribs.settings_pages {
             let page = sp.spec.page.map(|p| p.as_str().to_owned()).unwrap_or_else(|| sp.key.to_owned());
             if let Some(entries) = &sp.spec.entries {
+                live_pages.push(page.clone());
                 for e in entries {
                     if !out.iter().any(|o| o.id == e.id) {
                         out.push(SearchEntry {
@@ -203,7 +238,7 @@ pub fn settings_search(app: &App) -> Vec<SearchEntry> {
             }
         }
         drop(contribs);
-        out.extend(lp.manifest.settings_search.iter().filter(|e| !out.iter().any(|o| o.id == e.id)).map(|e| SearchEntry { owner: owner.clone(), page: e.page.clone(), id: e.id.clone(), title: e.title.clone(), description: e.description.clone().unwrap_or_default(), keywords: e.keywords.clone().unwrap_or_default() }).collect::<Vec<_>>());
+        out.extend(lp.manifest.settings_search.iter().filter(|e| !live_pages.contains(&e.page) && !out.iter().any(|o| o.id == e.id)).map(|e| SearchEntry { owner: owner.clone(), page: e.page.clone(), id: e.id.clone(), title: e.title.clone(), description: e.description.clone().unwrap_or_default(), keywords: e.keywords.clone().unwrap_or_default() }).collect::<Vec<_>>());
     }
     out
 }
@@ -224,7 +259,7 @@ pub(crate) fn print_index(app: &App) {
             eprintln!("plugin index: {menu} menu item: {key} {title}");
         }
     }
-    for tool in mcp_tools() {
+    for tool in mcp_tools().iter() {
         eprintln!("plugin index: MCP tool: {} – {}", tool.name, tool.description);
     }
 }

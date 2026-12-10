@@ -2,17 +2,26 @@
 //! `normalizeServerUrl`): pure URL/link parsing lives in `opencode_runtime::pairing`, while this
 //! module handles HTTP redemption of a link's single-use code for the server token.
 
+use std::fmt;
 use std::time::Duration;
 
-use serde_json::Value;
-
 pub use opencode_runtime::pairing::*;
+use opencode_runtime::server_machine::{SecretString, wipe_string};
 
 /// A redeemed pairing: the address it reached and the token that signs in there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Pairing {
     pub url: String,
-    pub password: String,
+    pub password: SecretString,
+}
+
+impl fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pairing")
+            .field("url", &self.url)
+            .field("password", &self.password)
+            .finish()
+    }
 }
 
 /// What redeeming a link came to.
@@ -51,7 +60,7 @@ fn redeem_in_turn(link: &Link) -> Redeemed {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn redeem_at_once(link: &Link) -> Redeemed {
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<String, bool>)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<SecretString, bool>)>();
     for (i, url) in link.urls.iter().enumerate() {
         let (tx, url, code) = (tx.clone(), url.clone(), link.code.clone());
         std::thread::spawn(move || {
@@ -59,7 +68,7 @@ fn redeem_at_once(link: &Link) -> Redeemed {
         });
     }
     drop(tx);
-    let mut paired: Option<(usize, String)> = None;
+    let mut paired: Option<(usize, SecretString)> = None;
     let mut expired = false;
     let mut first_answered: Option<bool> = None;
     let mut deadline: Option<rune::time::Instant> = None;
@@ -90,24 +99,34 @@ fn redeem_at_once(link: &Link) -> Redeemed {
     let Some((i, token)) = paired else { return if expired { Redeemed::Expired } else { Redeemed::Unreachable } };
     // The token works on every address: keep the first one when it answers.
     if i != 0 && first_answered == Some(true) {
-        let first = Pairing { url: link.urls[0].clone(), password: token.clone() };
-        if crate::servers::check(&first.url, Some(&first.password), Duration::from_secs(5)) == crate::servers::Health::Healthy {
-            return Redeemed::Paired(first);
+        let first_url = &link.urls[0];
+        let first_ok = token.expose_secret(|pw| {
+            crate::servers::check(first_url, Some(pw), Duration::from_secs(5))
+        }) == crate::servers::Health::Healthy;
+        if first_ok {
+            return Redeemed::Paired(Pairing { url: first_url.clone(), password: token });
         }
     }
     Redeemed::Paired(Pairing { url: link.urls[i].clone(), password: token })
 }
 
+#[derive(serde::Deserialize)]
+struct TokenResponse {
+    token: Option<String>,
+}
+
 /// `GET /auth/connect/<code>` on `url`: the session token, or whether the server refused it (401).
-fn connect(url: &str, code: &str) -> Result<String, bool> {
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(Duration::from_secs(5))).http_status_as_error(false).build().into();
-    let mut resp = agent.get(format!("{url}/auth/connect/{code}")).call().map_err(|_| false)?;
+fn connect(url: &str, code: &str) -> Result<SecretString, bool> {
+    let agent = net_trust::build_agent(net_trust::agent_config().timeout_global(Some(Duration::from_secs(5))).http_status_as_error(false).build());
+    let mut resp = agent.get([url, "/auth/connect/", code].concat()).call().map_err(|_| false)?;
     if resp.status().as_u16() == 401 {
         return Err(true);
     }
     if !resp.status().is_success() {
         return Err(false);
     }
-    let v: Value = resp.body_mut().read_to_string().ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or(false)?;
-    v["token"].as_str().map(str::to_owned).ok_or(false)
+    let mut body = resp.body_mut().read_to_string().map_err(|_| false)?;
+    let parsed = serde_json::from_str::<TokenResponse>(&body).ok().and_then(|r| r.token).map(SecretString::new);
+    wipe_string(&mut body);
+    parsed.ok_or(false)
 }

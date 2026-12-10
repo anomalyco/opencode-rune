@@ -6,7 +6,6 @@
 //! without the flag every call is one check.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
@@ -14,6 +13,7 @@ use std::sync::mpsc::Sender;
 
 use opencode_code_view::{CodeDocState, TraceHooks};
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 
 static OUT: OnceLock<Option<(Sender<String>, Instant)>> = OnceLock::new();
@@ -90,24 +90,24 @@ pub fn hooks() -> TraceHooks {
 
 thread_local! {
     /// When each file's change reached the app, until its read lands.
-    static CHANGED: RefCell<HashMap<(String, String), Instant>> = RefCell::new(HashMap::new());
+    static CHANGED: RefCell<FxHashMap<(String, String), Instant>> = RefCell::new(FxHashMap::default());
     /// Landed reads waiting for the frame that shows them.
     static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
     /// Frames drawn since the oldest change still followed: (start, end, update ms, encode ms).
     static FRAMES: RefCell<Vec<(Instant, Instant, f64, f64)>> = const { RefCell::new(Vec::new()) };
     /// Each code view's lines built in its latest build: (build, first, last).
-    static VIEWS: RefCell<HashMap<String, (u64, u32, u32)>> = RefCell::new(HashMap::new());
+    static VIEWS: RefCell<FxHashMap<String, (u64, u32, u32)>> = RefCell::new(FxHashMap::default());
     static BUILD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Luau VM calls run since the previous drawn frame (`--files-trace`).
-    static LUAU: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Plugin VM calls run since the previous drawn frame (`--files-trace`).
+    static PLUGIN: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Records one Luau VM call made during the current frame (`--files-trace`).
-pub fn luau(plugin: &str, kind: &str, name: &str, args: &str, us: u64) {
+/// Records one plugin VM call made during the current frame (`--files-trace`).
+pub fn plugin(plugin: &str, kind: &str, name: &str, args: &str, us: u64) {
     if !on() {
         return;
     }
-    LUAU.with(|l| {
+    PLUGIN.with(|l| {
         let mut l = l.borrow_mut();
         if l.len() < 128 {
             l.push(json!({ "plugin": plugin, "kind": kind, "name": name, "args": args, "us": us }));
@@ -134,6 +134,8 @@ pub fn landed(sid: &str, path: &str, attempt: u64, times: [Instant; 3], swap: In
     let Some((_, origin)) = out() else { return };
     let end = Instant::now();
     let changed = CHANGED.with(|c| c.borrow_mut().remove(&(sid.to_owned(), path.to_owned())));
+    // One scroll key serves both the `scroll_before` read and the pending line.
+    let view_key = key(sid, path);
     let line = json!({
         "path": path,
         "attempt": attempt,
@@ -148,7 +150,7 @@ pub fn landed(sid: &str, path: &str, attempt: u64, times: [Instant; 3], swap: In
             "find_active": d.active_match_index(),
             "find_count": d.match_count(),
         })),
-        "scroll_before": scroll(&key(sid, path)),
+        "scroll_before": scroll(&view_key),
         "changed_us": changed.map(|t| us(*origin, t)),
         "read_start_us": us(*origin, times[0]),
         "read_bytes_us": us(*origin, times[1]),
@@ -157,7 +159,7 @@ pub fn landed(sid: &str, path: &str, attempt: u64, times: [Instant; 3], swap: In
         "swap_end_us": us(*origin, end),
         "swap_us": end.saturating_duration_since(swap).as_micros() as u64,
     });
-    PENDING.with(|p| p.borrow_mut().push(Pending { line, from: changed.unwrap_or(times[0]), key: key(sid, path) }));
+    PENDING.with(|p| p.borrow_mut().push(Pending { line, from: changed.unwrap_or(times[0]), key: view_key }));
 }
 
 /// A read landed and wasn't shown: `why` (a failed refresh kept the text, or a newer read
@@ -197,7 +199,7 @@ pub fn frame(f: &rune::FrameEncoded) {
     if f.outcome() != rune::FrameOutcome::Drawn {
         return;
     }
-    let luau_calls = LUAU.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let plugin_calls = PLUGIN.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let following = CHANGED.with(|c| !c.borrow().is_empty()) || PENDING.with(|p| !p.borrow().is_empty());
     if !following {
         FRAMES.with(|fr| fr.borrow_mut().clear());
@@ -225,7 +227,7 @@ pub fn frame(f: &rune::FrameEncoded) {
         pending.line["drawn_encode_ms"] = json!(encode);
         pending.line["frames"] = Value::Array(frames);
         pending.line["scroll_after"] = json!(scroll(&pending.key));
-        pending.line["luau"] = Value::Array(luau_calls.clone());
+        pending.line["plugin"] = Value::Array(plugin_calls.clone());
         drop(sender.send(pending.line.to_string()));
     }
 }

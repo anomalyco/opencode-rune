@@ -2,6 +2,7 @@
 //! remembers a loaded listing across collapse (`gui-plugins/src/review/folder-machine.ts`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rune::Tx;
 use serde_json::Value;
@@ -87,12 +88,6 @@ pub fn expand_folder(host: &mut dyn ReviewHost, sid: &str, path: &str, open: boo
     });
 }
 
-/// Toggles folder `path` in session `sid`'s change tree.
-pub fn toggle_folder(host: &mut dyn ReviewHost, sid: &str, path: &str) {
-    let Some(open) = host.review().sessions.get(sid).map(|sr| !sr.tree.is_expanded(path)) else { return };
-    expand_folder(host, sid, path, open);
-}
-
 pub(crate) fn apply_loaded(
     host: &mut dyn ReviewHost,
     sid: &str,
@@ -103,7 +98,7 @@ pub(crate) fn apply_loaded(
     tx: &mut Tx,
 ) {
     let wrap = host.wrap_lines();
-    let changed = {
+    {
         let review = host.review_mut();
         let (diff_mode, expand_mode) = (review.diff_mode, review.expand_mode);
         let Some(sr) = review.sessions.get_mut(sid) else { return };
@@ -130,24 +125,28 @@ pub(crate) fn apply_loaded(
                 let mut meta = std::mem::take(&mut sr.meta);
                 meta.extend(rows.meta.into_iter().map(|mut m| {
                     m.listed += offset;
-                    m
+                    Arc::new(m)
                 }));
                 let mut listed = (0..meta.len()).collect::<Vec<_>>();
                 listed.sort_unstable_by_key(|i| meta[*i].listed);
                 let paths = listed.into_iter().map(|i| meta[i].path.clone()).collect();
-                let mut files = sr.diffs.take_files();
-                files.extend(rows.files);
-                sr.land(files, meta, paths, diff_mode, expand_mode, wrap);
+                if sr.payloads.is_full() {
+                    let mut files = sr.diffs.take_files();
+                    files.extend(rows.files);
+                    sr.land(files, meta, paths, diff_mode, expand_mode, wrap);
+                } else {
+                    sr.land_summary(meta, crate::SharedSlice::from(paths));
+                    if !rows.files.is_empty() {
+                        opencode_code_view::prepared::drop_off_ui(rows.files);
+                    }
+                }
                 for (folder, open) in opened {
                     sr.tree.set_expanded(&folder, open);
                 }
             }
         }
         sr.stamp += 1;
-        true
-    };
-    if changed {
-        host.on_review_changed(sid);
-        tx.instant();
     }
+    host.on_review_changed(sid);
+    tx.instant();
 }

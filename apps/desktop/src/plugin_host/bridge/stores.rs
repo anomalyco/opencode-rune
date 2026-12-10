@@ -37,6 +37,9 @@ struct Stores {
     recent: HashMap<String, HashMap<String, Vec<String>>>,
     /// Sessions used before their plugin's namespace was in, in order.
     waiting: Vec<(String, String, String)>,
+    /// Namespaces whose synchronous `load_now` timed out while the storage thread was busy;
+    /// avoids blocking the UI thread for 2 s per key read in a single frame until the load lands.
+    load_in_flight: std::collections::HashSet<String>,
 }
 
 /// The key of store `name`'s value for scoped session `session` (none: the global value).
@@ -114,7 +117,10 @@ fn move_first(plugin: &str, ns: &str, name: &str, key: &str) {
         (Some(serde_json::to_string(list).unwrap_or_default()), evicted)
     });
     if let Some(order) = changed {
-        crate::storage::set(ns, &index, order);
+        let ns_owned = ns.to_owned();
+        crate::storage::with_storage(move |s| {
+            s.state().set(&ns_owned, &index, order);
+        });
     }
     for gone in evicted {
         crate::storage::delete(ns, &gone);
@@ -125,12 +131,17 @@ fn move_first(plugin: &str, ns: &str, name: &str, key: &str) {
 /// Store `name`'s sessions as last saved, put right against the rows there are: a listed session
 /// without a row drops out, a row the list doesn't name (an imported store) goes last.
 fn stored_order(ns: &str, name: &str, index: &str) -> Vec<String> {
-    let prefix = format!("{name}@");
-    let keys: Vec<String> = crate::storage::items(ns).unwrap_or_default().into_iter().map(|(k, _)| k).filter(|k| k.starts_with(&prefix)).collect();
-    let saved: Vec<String> = crate::storage::json(ns, index).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    let mut list: Vec<String> = saved.into_iter().filter(|k| keys.contains(k)).collect();
-    let rest: Vec<String> = keys.into_iter().filter(|k| !list.contains(k)).collect();
-    list.extend(rest);
+    // `k` starts with `{name}@` without building the prefix string.
+    let mut keys: Vec<String> = crate::storage::keys(ns)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| k.strip_prefix(name).is_some_and(|rest| rest.starts_with('@')))
+        .collect();
+    let mut list: Vec<String> = crate::storage::json(ns, index).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    list.retain(|k| keys.contains(k));
+    // Keep the unlisted rows in place and move them over, so no second `Vec` is built.
+    keys.retain(|k| !list.contains(k));
+    list.append(&mut keys);
     list
 }
 
@@ -172,16 +183,24 @@ fn loaded(boot_done: bool) {
 }
 
 /// Reads namespace `ns` now, waiting for the storage thread (a value nothing in memory holds,
-/// asked for by a running plugin): a rare path, bounded.
+/// asked for by a running plugin): a rare path, bounded to one synchronous wait per namespace
+/// while a load is already in flight so a stalled disk cannot compound into multi-minute UI stalls.
 fn load_now(ns: &str) {
+    if !STORES.with_borrow_mut(|s| s.load_in_flight.insert(ns.to_owned())) {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     crate::storage::load_state(
         vec![ns.to_owned()],
         Box::new(move || {
-            tx.send(()).ok();
+            if tx.send(()).is_err() {
+                crate::storage::wake_all();
+            }
         }),
     );
-    rx.recv_timeout(Duration::from_secs(2)).ok();
+    if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+        STORES.with_borrow_mut(|s| s.load_in_flight.remove(ns));
+    }
 }
 
 /// Whether plugin `id`'s first reads have its saved values: they're in memory, or the boot record

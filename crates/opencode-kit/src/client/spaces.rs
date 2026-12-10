@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use rune::Waker;
-use rune::machine::{Attempt, Effects, Seq};
+use rune_core::Waker;
+use rune_core::machine::{Attempt, Effects, Seq};
 use serde_json::{Value, json};
 
 use super::{EventHub, Incoming, Server};
@@ -407,7 +407,7 @@ impl Space {
         if let State::Syncing { stream, .. } | State::Subscribing { stream, .. } | State::Live { stream, .. } = &self.state {
             let body = json!({ "stream": stream, "spaces": [self.name] });
             let server = self.server.clone();
-            rune::task::spawn("opencode-space", move || {
+            rune_core::task::spawn("opencode-space", move || {
                 server.write("POST", "/api/experimental/space/unsubscribe", Some(body)).ok();
             })
             .ok();
@@ -472,7 +472,7 @@ impl Space {
             }
         };
         let back = answer.clone();
-        if rune::task::spawn("opencode-space", move || work().into_iter().for_each(back)).is_err() {
+        if rune_core::task::spawn("opencode-space", move || work().into_iter().for_each(back)).is_err() {
             answer(failed);
         }
     }

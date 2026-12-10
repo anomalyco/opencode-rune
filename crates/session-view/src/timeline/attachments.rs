@@ -11,7 +11,7 @@ use opencode_kit::model::{self, Attachment, Message, Part};
 use rune::{El, FileDialogOptions, SurfaceFit, Tx, col, el, icon, row};
 
 use crate::TimelineHost;
-use crate::composer::attachments::{card, type_label};
+use crate::composer::attachments::{card, path_card, secret_card, type_label};
 use crate::images::{Fetched, OUTLINE_PHOTO, Strip, opens};
 use crate::palette::Pal;
 use crate::style::BUBBLE_MAX;
@@ -21,19 +21,26 @@ const THUMB: (f32, f32) = (132.0, 88.0);
 
 /// Whether prompt `id` has anything [`view`] draws.
 pub fn any(id: &str) -> bool {
-    !model::user_files(id).is_empty() || !opencode_kit::mention::user_path_attachments(id).is_empty()
+    !model::user_files(id).is_empty()
+        || !opencode_kit::mention::user_path_attachments(id).is_empty()
+        || !model::user_secrets(id).is_empty()
 }
 
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str) -> Option<El> {
     let files = model::user_files(id);
     let refs = opencode_kit::mention::user_path_attachments(id);
-    if files.is_empty() && refs.is_empty() {
+    let secrets = model::user_secrets(id);
+    if files.is_empty() && refs.is_empty() && secrets.is_empty() {
         return None;
     }
     let mut items = row().key("attachments").w_frac(0.82).max_w(BUBBLE_MAX).gap(8.0).flex_wrap().justify_end().items_start();
-    // A file named by path shows as its card, its path on hover; the server reads it.
+    // Attached write-only environment secrets show first (`message-content.tsx:539-548`).
+    for (i, sec) in secrets.iter().enumerate() {
+        items = items.child(secret_card(p, &sec.name, sec.scope, false).key(format!("secret-{i}")));
+    }
+    // A file or folder named by path shows as its card, its path on hover; the server reads it.
     for (i, r) in refs.iter().enumerate() {
-        items = items.child(card(p, &r.name, type_label(&r.name)).key(format!("ref-{i}")).help(r.path.clone()));
+        items = items.child(path_card(p, r).key(format!("ref-{i}")).help(r.path.clone()));
     }
     for (i, f) in files.iter().enumerate() {
         items = items.child(if f.is_image() { thumb(s, p, id, &files, i) } else { file_card::<S>(p, i, f) });
@@ -52,7 +59,7 @@ fn thumb<S: TimelineHost>(s: &S, p: &Pal, message: &str, files: &std::sync::Arc<
     let (w, h) = THUMB;
     let ring = el().key("ring").absolute(0.0, 0.0).size(w, h).radius(6.0).box_shadow(Pal::ring_in(p.border)).inert();
     let tile = el().key(key.clone()).label(f.name.clone()).size(w, h).radius(6.0).fill(p.layer2);
-    match image {
+    let inner = match image {
         Some(img) => {
             let thumb = tile.pixels_fit(img.pixels(), SurfaceFit::Fill).child(ring);
             let held = el().key(format!("{key}-held")).size(w, h);
@@ -64,14 +71,22 @@ fn thumb<S: TimelineHost>(s: &S, p: &Pal, message: &str, files: &std::sync::Arc<
             tile.role("button")
                 .label(opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image")))
                 .center()
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     s.media_store().retry(&retry);
                 })
                 .child(icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint))
                 .child(ring)
         }
-    }
+    };
+    let shell = el().key(format!("thumb-flight-{i}")).size(w, h).radius(6.0);
+    let shell = match s.working_state().fades.launched_epoch(message) {
+        Some(epoch) => shell
+            .matched(format!("composer-att-{epoch}-{}", crate::images::identity(f)))
+            .matched_motion(opencode_ui::roll::SLIDE),
+        None => shell,
+    };
+    shell.child(inner)
 }
 
 /// Anything else: its card, titled by its file name with its type under it, that shows the
@@ -85,7 +100,7 @@ fn file_card<S: TimelineHost>(p: &Pal, i: usize, f: &Attachment) -> El {
         .role("button")
         .focusable(true)
         .help(f.name.clone())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| open(s, &file, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| open(s, &file, tx))
 }
 
 fn open<S: TimelineHost>(s: &mut S, f: &Attachment, tx: &mut Tx) {
@@ -113,7 +128,7 @@ pub(super) fn group_tool_image_ids(steps: &[crate::turns::Step<'_>]) -> Vec<Stri
         if let Some(t) = st.tool_ref()
             && crate::images::shows(t.files)
         {
-            let call_id = t.metadata["sourceCallID"].as_str().filter(|s| !s.is_empty()).unwrap_or(t.id);
+            let call_id = t.summary().raw_source_call_id().filter(|s| !s.is_empty()).unwrap_or(t.id);
             if !tools.iter().any(|existing: &String| existing == call_id) {
                 tools.push(call_id.to_owned());
             }
@@ -134,7 +149,7 @@ pub(super) fn tool_images<S: TimelineHost>(s: &S, p: &Pal, messages: &[Message],
                 _ => None,
             };
             step?.parts.iter().find_map(|part| match part {
-                Part::Tool { id, files, .. } if id == tool_id => Some(files.as_slice()),
+                Part::Tool(t) if &*t.id == tool_id => Some(t.files()),
                 _ => None,
             })
         })
@@ -151,6 +166,17 @@ pub(super) fn tool_images<S: TimelineHost>(s: &S, p: &Pal, messages: &[Message],
         Cow::Owned(combined)
     };
     let key = tools.first().map_or_else(|| "tool-images".to_owned(), |id| format!("tool-images-{id}"));
-    crate::images::gallery(s, p, &key, &files, false, 0.0, None)
+    let cfg = crate::media::Config::read(s.transcript_media(), s.knobs());
+    let named = if cfg.enabled && cfg.dedupe == crate::media::Dedupe::Reply {
+        crate::media::turn::turn_media(messages, "", &[])
+    } else {
+        Vec::new()
+    };
+    let promoted = if cfg.enabled && cfg.strip == crate::media::Strip::Named {
+        if !named.is_empty() { named.clone() } else { crate::media::turn::turn_media(messages, "", &[]) }
+    } else {
+        Vec::new()
+    };
+    crate::media::tools::gallery_for_tool(s, p, &key, &files, &named, &promoted, cfg.strip)
         .map_or_else(col, |g| g.pt(super::rhythm::S - super::rhythm::LINE_INSET))
 }

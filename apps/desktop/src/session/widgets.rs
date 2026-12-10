@@ -252,7 +252,7 @@ impl Feature<App> for WidgetsFeature {
             opencode_kernel::OverlayRegistration::<App>::new("widgets.fullscreen")
                 .with_render(crate::overlays::layer::MEDIA_LIGHTBOX, |s, cx| {
                     let p = crate::palette::pal(s.dark(cx));
-                    screen_view(s, p)
+                    screen_view(s, &p)
                 })
                 .above("overlay.tool_details")
                 .with_key(screen_key),

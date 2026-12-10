@@ -6,7 +6,7 @@ use opencode_i18n::t;
 use opencode_kit::model::{AutomationAction, AutomationOutcome, AutomationStatus, AutomationTrigger};
 use opencode_ui::palette::Pal;
 use opencode_ui::widgets::BODY;
-use rune::{Anim, Color, Direction, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Direction, El, Spring, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use session_view::focus::FocusExt as _;
 
@@ -21,7 +21,7 @@ const ROW_SUB: TextStyle = TextStyle::new(11.0, 440.0).lh(14.0).tracking(-0.02);
 
 const STATUSES: [AutomationStatus; 3] = [AutomationStatus::Active, AutomationStatus::Paused, AutomationStatus::Done];
 
-pub(super) fn pane(s: &App, p: &Pal, viewport: El, filtered: &[Entry], selected: Option<&Entry>) -> El {
+pub(super) fn pane(s: &App, p: &Pal, viewport: El, filtered: &[&Entry], selected: Option<&Entry>) -> El {
     let st = s.kernel.slots.get(&AUTOMATIONS);
     let has_query = !st.query.text.trim().is_empty();
     let mut content = col().key("automations-list").w_full().gap(16.0);
@@ -37,7 +37,7 @@ pub(super) fn pane(s: &App, p: &Pal, viewport: El, filtered: &[Entry], selected:
         );
     }
     for status in STATUSES {
-        let items: Vec<&Entry> = filtered.iter().filter(|e| e.row.status == status).collect();
+        let items: Vec<&Entry> = filtered.iter().copied().filter(|e| e.row.status == status).collect();
         if items.is_empty() {
             continue;
         }
@@ -62,7 +62,8 @@ pub(super) fn pane(s: &App, p: &Pal, viewport: El, filtered: &[Entry], selected:
         if open {
             for entry in items {
                 let is_selected = selected.is_some_and(|cur| cur.key == entry.key);
-                section = section.child(list_row(p, entry, is_selected));
+                let running = super::source::is_running(s, entry);
+                section = section.child(list_row(p, entry, running, is_selected));
             }
         }
         content = content.child(section);
@@ -76,8 +77,8 @@ fn done_toggle(p: &Pal, open: bool) -> El {
     let triangle = icon(&ic::FILL_TRIANGLE_DOWN, 14.0)
         .color(p.icon_muted)
         .group_color(p.icon)
-        .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
-        .rotate_motion(Anim::INSTANT)
+        .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
+        .motion(Spring::NONE)
         .mirror_in_rtl();
     row()
         .key("auto-group-done-toggle")
@@ -92,7 +93,7 @@ fn done_toggle(p: &Pal, open: bool) -> El {
         .radius(6.0)
         .focus_inset(p)
         .hover_group()
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             let st = s.kernel.slots.get_mut(&AUTOMATIONS);
             st.show_done = !st.show_done;
@@ -119,17 +120,20 @@ fn row_dot(info: &opencode_kit::model::AutomationInfo) -> Option<(bool, &'static
     None
 }
 
-fn list_row(p: &Pal, entry: &Entry, selected: bool) -> El {
+fn list_row(p: &Pal, entry: &Entry, running: bool, selected: bool) -> El {
     let info = &entry.row;
     let key = entry.key.clone();
     let dot = row_dot(info);
     let icon_color = if selected { p.icon } else { p.icon_muted };
     let ring = if selected { p.layer3 } else { p.bg_base };
-    let mut glyph_box = row()
-        .size(16.0, 16.0)
-        .center()
-        .child(icon(action_icon(&info.action), 16.0).color(icon_color).group_color(p.icon));
-    if let Some((danger, tip)) = dot {
+    let mut glyph_box = row().size(16.0, 16.0).center().child(if running {
+        rune_kit::Loader::new().size(14.0).build(&opencode_ui::palette::kit(p))
+    } else {
+        icon(action_icon(&info.action), 16.0).color(icon_color).group_color(p.icon)
+    });
+    if !running
+        && let Some((danger, tip)) = dot
+    {
         let fill = if danger { p.danger } else { p.success };
         glyph_box = glyph_box.child(
             el().pin(None, Some(-1.0), Some(-2.0), None)
@@ -150,9 +154,13 @@ fn list_row(p: &Pal, entry: &Entry, selected: bool) -> El {
         .child(text(info.name.clone()).font(ROW_TITLE).color(name_ink).group_color(p.text).w_full().truncate().dir(Direction::Auto))
         .child(text(entry.trigger.clone()).font(ROW_SUB).color(sub_ink).w_full().truncate().dir(Direction::Auto));
 
-    let label = match dot {
-        Some((_, note)) => format!("{}, {note}", info.name),
-        None => info.name.clone(),
+    let label = if running {
+        format!("{}, {}", info.name, t!("automations.status.running"))
+    } else {
+        match dot {
+            Some((_, note)) => format!("{}, {note}", info.name),
+            None => info.name.clone(),
+        }
     };
     row()
         .key(format!("auto-row-{}", info.id))
@@ -169,7 +177,7 @@ fn list_row(p: &Pal, entry: &Entry, selected: bool) -> El {
         .hover_group()
         .fill(if selected { p.layer3 } else { Color::TRANSPARENT })
         .hover(if selected { Color::TRANSPARENT } else { p.layer1 })
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.kernel.slots.get_mut(&AUTOMATIONS).selected = Some(key.clone());
         })

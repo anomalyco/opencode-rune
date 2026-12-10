@@ -4,7 +4,6 @@
 //! their commands once opened.
 
 use opencode_kit::model::{Notice, NoticeKind, Outcome, ToolStatus};
-use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -27,6 +26,8 @@ pub struct Event {
     pub verb: Verb,
     pub kind: Kind,
     pub failed: bool,
+    /// True while the originating tool call itself is still executing (`ToolStatus::Running`).
+    pub running: bool,
     /// What opening the row lists: a subagent's task or a shell's command.
     pub title: Option<String>,
     pub agent: Option<String>,
@@ -35,37 +36,44 @@ pub struct Event {
     pub count: Option<u64>,
 }
 
-fn text(v: &Value) -> Option<String> {
-    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
-/// What a subagent or background shell call says happened (`toolEvent`). A call still being
-/// written has nothing to count yet. `title`, the call's own title, stands in for a subagent's
-/// task where its input names none.
-pub fn tool_event(name: &str, title: &str, status: &ToolStatus, input: &Value, metadata: &Value) -> Option<Event> {
+/// What a subagent or background shell call says happened (`toolEvent`), without expanding raw
+/// JSON payloads into `serde_json::Value`.
+pub fn tool_event_summary(
+    name: &str,
+    status: &ToolStatus,
+    summary: &opencode_kit::model::ToolSummary,
+) -> Option<Event> {
     let kind = if super::rules::current_name(name) == "shell" { Kind::Shell } else { Kind::Subagent };
     if *status == ToolStatus::Pending {
         return None;
     }
     let subagent = kind == Kind::Subagent;
-    let follow_up = subagent && text(&input["sessionID"]).is_some();
+    let follow_up = subagent && summary.input_session_id().is_some();
+    let running = *status == ToolStatus::Running;
+    let non_empty = |s: Option<&str>| s.filter(|x| !x.is_empty()).map(str::to_owned);
     let item = |verb, failed| Event {
         verb,
         kind,
         failed,
-        title: text(if subagent { &input["description"] } else { &input["command"] }).or_else(|| (subagent && !title.is_empty()).then(|| title.to_owned())),
-        agent: if subagent { text(&input["agent"]).or_else(|| text(&input["subagent_type"])) } else { None },
-        session: if subagent { opencode_kit::model::subagent_session(input, metadata).map(str::to_owned) } else { None },
-        shell: if subagent { None } else { text(&metadata["shellID"]) },
-        count: crate::turns::codemode::repeat_count_of(metadata),
+        running,
+        title: non_empty(if subagent { summary.input.description() } else { summary.input.command() })
+            .or_else(|| subagent.then(|| summary.title(name)).filter(|t| !t.is_empty())),
+        agent: if subagent { summary.agent_non_empty().map(str::to_owned) } else { None },
+        session: if subagent { summary.subagent_session().map(str::to_owned) } else { None },
+        shell: if subagent { None } else { non_empty(summary.shell_id()) },
+        count: summary.repeat_count(),
     };
     if *status == ToolStatus::Running {
         return Some(item(if follow_up { Verb::Updated } else { Verb::Started }, false));
     }
-    let background = if subagent { metadata["status"] != "completed" } else { metadata["status"] == "running" || input["background"] == true };
+    let background = if subagent {
+        summary.meta_status() != Some("completed")
+    } else {
+        summary.meta_status() == Some("running") || summary.input.input_background == Some(true)
+    };
     let verb = if background { Verb::Started } else { Verb::Ran };
     if *status == ToolStatus::Error {
-        if super::rules::stopped(status, metadata) {
+        if super::rules::stopped_summary(status, summary) {
             return Some(item(Verb::Stopped, false));
         }
         return Some(item(verb, true));
@@ -88,6 +96,7 @@ pub fn notice_event(n: &Notice) -> Option<Event> {
         verb,
         kind: if f.subagent { Kind::Subagent } else { Kind::Shell },
         failed,
+        running: false,
         title: f.data.clone().filter(|t| !t.is_empty()),
         agent: f.agent.clone(),
         session: f.child.clone(),
@@ -146,6 +155,14 @@ pub fn subagent_status(e: &Event) -> &'static str {
         Verb::Ran | Verb::Finished => t!("ui.timeline.subagent.completed"),
         v => verb_word(v),
     }
+}
+
+/// A subagent's name as its rows show it: "Explore", "Reviewer". The default `general` agent (or
+/// none named) shows no name, since it's the normal one and a name adds nothing. Desktop says
+/// "General Agent" (`ui.timeline.subagent.name`, `timeline-next/event-row.tsx`); Kit's call
+/// is the bare name, and only for specialised agents.
+pub fn agent_name(agent: Option<&str>) -> Option<String> {
+    agent.map(str::trim).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("general")).map(opencode_kit::model::capitalize)
 }
 
 /// How a group's label counts background shells beside its other calls: "started 1 shell"

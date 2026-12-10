@@ -182,7 +182,7 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         harness_log::open_url(tx, url);
     }
     /// Routes a web or app-scheme link clicked in chat or a rendered file through browser URL
-    /// policy and `Settings > Browser` (`Open links in OpenCode`).
+    /// policy and `Settings > Browser` (`Open links in`).
     fn route_web_link(&mut self, sid: Option<&str>, url: &str, from_file: bool, tx: &mut Tx) {
         let _ = (sid, from_file);
         self.open_external(url, tx);
@@ -238,6 +238,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = abs_path;
     }
 
+    /// Structural visibility stamp covering active/visible file tabs, side/bottom/narrow
+    /// state, and session/server routing so quiet `poll_files` frames do zero allocations.
+    fn visibility_stamp(&self) -> Option<u64> {
+        None
+    }
     /// Whether the side panel region is currently open.
     fn side_open(&self) -> bool {
         false
@@ -253,6 +258,14 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Returns `(session_id, Some(file_path) | None /* file:open */)` when a `file:*` tab is active & visible.
     fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         None
+    }
+    /// Returns `(session_id, file_path)` for every concrete `file:` tab currently visible on
+    /// screen across all open panes (`Side`, `Split`, `Bottom`, and narrow Files view).
+    fn visible_file_tabs(&self) -> Vec<(String, String)> {
+        self.active_file_tab()
+            .and_then(|(sid, path)| Some((sid, path?)))
+            .into_iter()
+            .collect()
     }
     /// Returns the session whose workspace file tree is currently visible on screen
     /// (wide Files tab with its sidebar open or `file:open` launcher, or narrow Files tree view).
@@ -287,6 +300,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn close_side_tab(&mut self, tab_key: &str, tx: &mut Tx) {
         let _ = (tab_key, tx);
     }
+    /// Syncs the host's rendered file-picker filter editor (in the built-in `file` plugin) to
+    /// `query` and optionally focuses it (`open_file_picker`).
+    fn set_file_filter(&mut self, query: &str, focus: bool) {
+        let _ = (query, focus);
+    }
     /// Clears the side panel's quiet hover/focus state when the user interacts with the file filter.
     fn side_quiet_clear(&mut self) {}
     /// Forwards tab-switching key chords from the file filter field to the host's panels engine.
@@ -316,10 +334,58 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = (p, sid, directory, path);
         None
     }
+    /// Returns the certified `RetainedLayerId` when `(sid, path)` is the window's single
+    /// designated `PoseOnly` Files HTML scroll owner right now (`None` otherwise).
+    fn html_pose_layer_id(&self, p: &Pal, sid: &str, path: &str) -> Option<rune::present::RetainedLayerId> {
+        let _ = (p, sid, path);
+        None
+    }
+    /// Returns the certified `RetainedLayerId` when the narrow Files view's selected source file
+    /// `(sid, path)` is the window's single designated `PoseOnly` scroll owner right now (`None`
+    /// otherwise, and always for docked or plugin `ui.codeView` tabs).
+    fn code_pose_layer_id(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+    ) -> Option<rune::present::RetainedLayerId> {
+        let _ = (p, sid, path);
+        None
+    }
+    /// Returns the host's inline PDF viewer element for `(sid, path)`, if supported.
+    fn pdf_file_viewer(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+        bytes: Option<&std::sync::Arc<[u8]>>,
+        size: usize,
+    ) -> Option<El> {
+        let _ = (p, sid, path, bytes, size);
+        None
+    }
+    /// Registers or refreshes bounded PDF bytes for inline preview of `(sid, path)`.
+    fn sync_pdf_preview(&mut self, sid: &str, path: &str, bytes: std::sync::Arc<[u8]>) {
+        let _ = (sid, path, bytes);
+    }
+    /// Tears down any active inline PDF preview for `(sid, path)` and revokes its grant.
+    fn close_pdf_preview(&mut self, sid: &str, path: &str) {
+        let _ = (sid, path);
+    }
+    /// Tears down all active inline PDF previews owned by session `sid`.
+    fn forget_pdf_session(&mut self, sid: &str) {
+        let _ = sid;
+    }
 
     /// Whether workspace-relative `path` should open as a live page in the embedded browser pane.
     fn opens_as_page(&self, path: &str) -> bool {
         let _ = path;
+        false
+    }
+    /// Whether session `sid` can open workspace files (such as open-codec WebM/Ogg videos) in an
+    /// isolated `oc-preview://` browser tab.
+    fn can_preview_in_browser(&self, sid: &str) -> bool {
+        let _ = sid;
         false
     }
     /// Opens workspace-relative `rel_path` as an isolated `oc-preview://` tab for session `sid`.
@@ -331,10 +397,6 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn try_open_artifact_link(&mut self, sid: &str, href: &str) -> bool {
         let _ = (sid, href);
         false
-    }
-    /// Opens a URL in a new embedded browser tab for session `sid`.
-    fn open_page_tab(&mut self, sid: &str, url: &str) {
-        let _ = (sid, url);
     }
 
     /// Ensures session `sid`'s review diff metadata is loaded (called when opening a file link).

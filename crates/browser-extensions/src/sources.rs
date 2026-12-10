@@ -120,7 +120,7 @@ pub fn profile_extension_dirs(profile_dir: &Path) -> Vec<(String, PathBuf)> {
                 Some((name, ve.path()))
             })
             .collect();
-        versions.sort_by(|(a, _), (b, _)| {
+        versions.sort_unstable_by(|(a, _), (b, _)| {
             // Strip Chromium's `_0` suffix when comparing version folder names.
             let va = a.split('_').next().unwrap_or(a);
             let vb = b.split('_').next().unwrap_or(b);
@@ -173,8 +173,15 @@ pub fn list_browser_extensions(
             access: extension_access(&manifest),
         });
     }
-    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    out.sort_unstable_by(|a, b| cmp_name_icase(&a.name, &b.name).then_with(|| a.id.cmp(&b.id)));
     out
+}
+
+/// Orders extension names exactly as comparing their `to_ascii_lowercase()` copies would (ASCII
+/// letters fold, every other byte, non-ASCII UTF-8 included, compares raw), without allocating.
+#[inline]
+pub fn cmp_name_icase(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 fn locate_profiles(def: &BrowserDef) -> Vec<(String, String, PathBuf)> {
@@ -196,7 +203,7 @@ fn locate_profiles(def: &BrowserDef) -> Vec<(String, String, PathBuf)> {
             found.push((id, name, dir));
         }
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     found
 }
 

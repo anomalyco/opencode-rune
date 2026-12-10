@@ -1,28 +1,32 @@
-//! A pane a poll opens flies on `SIDE_SPRING`, whatever else that poll lands.
+//! A pane an input handler or poll opens or closes flies on `SIDE_SPRING`, whatever else that
+//! frame's poll lands.
 
 use rune::Tx;
 
 use crate::host::PanelsHost;
 
-/// Whether a pane opened since this frame's poll began. The poll's systems share one `Tx`,
-/// whose last `instant()` or `animated()` wins, so a system after the one that opened the pane
-/// (a reply's link checks landing, the stream) would otherwise land the pane's flight at once.
+/// Whether a pane opened or closed since the last view commit. A frame's poll systems (and
+/// same-frame follow-up polls after input handlers) share or merge into the commit's `Tx`, where
+/// an unrelated `Tx::instant()` (waking a dormant plugin, hydrating a panel store/tree, or landing
+/// a background fetch) would otherwise snap the pending pane flight at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaneFlight {
     #[default]
     Idle,
-    /// [`crate::state::show_pane_tab`] opened a pane since the poll began.
+    /// A pane opened or closed since the last view commit and has not yet committed.
     Owed,
 }
 
 /// Events driving [`PaneFlight`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneFlightEvent {
-    /// A pane opened.
-    Opened,
-    /// The frame's poll begins: a pane an input handler opened flew in that handler's commit.
-    PollBegan,
-    /// The frame's poll ended.
+    /// A pane opened or closed.
+    Moved,
+    /// An explicit `{ instant: true }` request snapped the pane change.
+    Cancelled,
+    /// The frame's view committed the updated pane state.
+    Committed,
+    /// A poll pass ended; re-assert `Tx::animated` while a pane move is still owed for this frame.
     PollEnded,
 }
 
@@ -36,15 +40,15 @@ pub enum PaneFlightEffect {
 impl PaneFlight {
     pub fn step(&mut self, event: PaneFlightEvent) -> Option<PaneFlightEffect> {
         match event {
-            PaneFlightEvent::Opened => {
+            PaneFlightEvent::Moved => {
                 *self = Self::Owed;
                 None
             }
-            PaneFlightEvent::PollBegan => {
+            PaneFlightEvent::Cancelled | PaneFlightEvent::Committed => {
                 *self = Self::Idle;
                 None
             }
-            PaneFlightEvent::PollEnded => (std::mem::take(self) == Self::Owed).then_some(PaneFlightEffect::Animate),
+            PaneFlightEvent::PollEnded => (*self == Self::Owed).then_some(PaneFlightEffect::Animate),
         }
     }
 }
@@ -58,12 +62,24 @@ pub(super) fn step(host: &dyn PanelsHost, event: PaneFlightEvent) -> Option<Pane
     effect
 }
 
-/// Call before the frame's poll runs its systems.
-pub fn begin_poll(host: &dyn PanelsHost) {
-    step(host, PaneFlightEvent::PollBegan);
+/// Records that a pane opened or closed so same-frame poll passes keep the commit animated.
+pub fn note_moved(host: &dyn PanelsHost) {
+    step(host, PaneFlightEvent::Moved);
 }
 
-/// Call after the frame's poll ran its systems: a pane one of them opened flies.
+/// Clears any pending pane flight when a caller explicitly asked for an instant change.
+pub fn cancel(host: &dyn PanelsHost) {
+    step(host, PaneFlightEvent::Cancelled);
+}
+
+/// Clears any owed pane flight once the frame's view commits the updated pane state.
+pub fn note_committed(host: &dyn PanelsHost) {
+    if host.side().pane_flight.get() != PaneFlight::Idle {
+        step(host, PaneFlightEvent::Committed);
+    }
+}
+
+/// Call after each poll pass runs its systems: a pane opened or closed in this frame flies.
 pub fn end_poll(host: &dyn PanelsHost, tx: &mut Tx) {
     if step(host, PaneFlightEvent::PollEnded) == Some(PaneFlightEffect::Animate) {
         tx.animated();

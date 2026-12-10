@@ -12,7 +12,7 @@ use rune_knobs::Knobs;
 
 use crate::composer::attachments::push_unique;
 use crate::composer::history::{Entry, PromptHistory, arrow_up};
-use crate::composer::{ComposerHost, dock, is_stop_shortcut, land};
+use crate::composer::{ComposerHost, dock, is_stop_shortcut_tx, land};
 use crate::arrivals::{Arrivals, Seen};
 use crate::fixture::{SESSION_ID, transcript};
 use crate::palette::{Pal, pal};
@@ -154,7 +154,7 @@ impl ComposerHost for Host {
             opencode_kit::model::set_user_files(&mid, files);
         }
         if let Some(t) = self.talk.borrow_mut().as_mut() {
-            t.messages.push(Message::User { id: mid.clone(), text });
+            t.messages.push(Message::User { id: mid.clone(), text: text.into() });
         }
         let focused = self.edit.focused;
         self.edit = TextEdit::new("");
@@ -177,7 +177,7 @@ impl ComposerHost for Host {
         true
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.busy && is_stop_shortcut(ev) {
+        if self.busy && is_stop_shortcut_tx(ev, tx) {
             self.composer_stop(tx);
             return true;
         }
@@ -226,7 +226,7 @@ pub fn view(s: &Host, cx: &mut Cx<Host>) -> El {
     cx.zoom(s.zoom);
     crate::scroller::set_device_scale(cx.env().scale);
     crate::themes::set_active(&s.theme);
-    let p: &Pal = pal(is_dark(cx));
+    let p: &Pal = &pal(is_dark(cx));
     let body = if s.show_composer {
         s.with_transcript(SESSION_ID, |t| crate::timeline_area(s, p, SESSION_ID, Some(t), Vec::new(), None))
             .unwrap_or_else(|| crate::timeline_area(s, p, SESSION_ID, None, Vec::new(), None))
@@ -276,7 +276,7 @@ pub fn open_read_only(s: &mut Host, _tx: &mut Play<Host>) {
 pub fn toggle_fold(s: &mut Host, tx: &mut Tx) {
     let last = s.with_transcript(SESSION_ID, |t| {
         t.messages.iter().rev().find_map(|m| match m {
-            Message::User { id, text } if text.lines().count() > crate::fold::OVER => Some(id.clone()),
+            Message::User { id, text } if text.with_str(|s| s.lines().count()) > crate::fold::OVER => Some(id.clone()),
             _ => None,
         })
     }).flatten();
@@ -314,9 +314,12 @@ pub fn start_motion(s: &mut Host) {
 pub fn stream(s: &mut Host, more: &str) {
     if let Some(t) = s.talk.borrow_mut().as_mut()
         && let Some(Message::Assistant(a)) = t.messages.last_mut()
-        && let Some(Part::Text { text }) = a.parts.last_mut()
     {
-        text.push_str(more);
+        a.parts.update_last(|part| {
+            if let Part::Text { text } = part {
+                text.push_str(more);
+            }
+        });
     }
 }
 
@@ -326,7 +329,7 @@ pub fn arrive(s: &mut Host) {
     if let Some(t) = s.talk.borrow_mut().as_mut() {
         let seen = Seen::of(t);
         if let Some(Message::Assistant(a)) = t.messages.last_mut() {
-            a.completed = Some(at);
+            a.completed = opencode_kit::model::OptTimestamp::some(at);
         }
         t.messages.extend(opencode_kit::model::parse_messages(&serde_json::json!({"data": [
             {"id": "msg_m3", "type": "user", "time": {"created": at}, "text": "Nice. Does any embedder get it too?"},

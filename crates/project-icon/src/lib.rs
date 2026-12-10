@@ -13,13 +13,18 @@
 //! premultiplied alpha, so 16 pt at 2× uses an exact mip; SVGs and marks are drawn at the size
 //! they show at.
 
+#![forbid(unsafe_code)]
+
+mod bytes;
 mod find;
 mod finish;
 mod funky;
+mod keycap;
 mod retro;
 mod sprites;
 mod pixels;
 mod styles;
+mod tint;
 mod unread;
 
 use std::cell::{Cell, RefCell};
@@ -36,17 +41,24 @@ use rune::{Color, El, Image, ImageCache, SurfaceFit, TextStyle, Waker, el, text}
 use find::{Data, Key};
 use pixels::Buf;
 pub use finish::Finish;
+pub use keycap::shortcut;
 pub use styles::{Family, Look, Style};
 
 /// The theme colours icons are built from.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
+    /// System high-contrast / forced-colors theme active (`Pal::forced`).
+    pub forced: bool,
     /// Background and border of Desktop's avatar colours, in its order: orange, yellow, cyan,
     /// green, red, pink, blue, purple, gray (`avatar-bg-*`, `avatar-border-*`).
     pub avatars: [(Color, Color); 9],
     /// Letters and ink on an avatar colour (`avatar-fg`).
     pub fg: Color,
+    /// High-contrast primary ink (`p.text`) for neutral tiles under `forced`.
+    pub ink: Color,
+    /// Solid base fill (`p.bg_base`) for high-contrast keycaps under `forced`.
+    pub bg: Color,
     /// The neutral tile behind a transparent logo.
     pub tile: Color,
     /// The hairline around an image.
@@ -82,8 +94,65 @@ impl<'a> From<&'a opencode_kit::model::Project> for Project<'a> {
 const RECHECK: Duration = Duration::from_secs(120);
 /// Repo icons' pixels per side: 16 pt at 2× is the 32 px mip; the full level covers 32 pt.
 const PX: u32 = 64;
+/// Caps on previously unbounded per-`Icons` render and lookup caches.
+const MAX_MARKS: usize = 256;
+const MAX_LIGHTS: usize = 64;
+const MAX_VECTORS: usize = 128;
+const MAX_FOUND: usize = 256;
 
-type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish);
+fn cached_or<K: Eq + std::hash::Hash, V: Clone>(cell: &RefCell<HashMap<K, V>>, cap: usize, key: K, build: impl FnOnce() -> V) -> V {
+    let existing = cell.borrow().get(&key).cloned();
+    if let Some(v) = existing {
+        return v;
+    }
+    let val = build();
+    let mut map = cell.borrow_mut();
+    if map.len() >= cap && !map.contains_key(&key) {
+        map.clear();
+        map.shrink_to(cap / 4);
+    }
+    map.insert(key, val.clone());
+    val
+}
+
+fn lock_found(found: &Mutex<HashMap<String, Found>>) -> std::sync::MutexGuard<'_, HashMap<String, Found>> {
+    found.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn trim_found(found: &mut HashMap<String, Found>, incoming: &str) {
+    if found.len() < MAX_FOUND || found.contains_key(incoming) {
+        return;
+    }
+    let target = MAX_FOUND * 3 / 4;
+    let mut settled: Vec<(Instant, String)> = found
+        .iter()
+        .filter_map(|(k, v)| match v {
+            Found::Settled { checked, .. } => Some((*checked, k.clone())),
+            Found::Unchecked | Found::Checking { .. } => None,
+        })
+        .collect();
+    settled.sort_unstable_by_key(|(t, _)| *t);
+    for (_, k) in settled {
+        if found.len() < target {
+            break;
+        }
+        found.remove(&k);
+    }
+    if found.capacity() > found.len().saturating_mul(2).saturating_add(32) {
+        found.shrink_to(found.len().max(32));
+    }
+}
+
+/// Seed (empty for Desktop), dark, colour, pixels, look, finish, and whether its ring is left off.
+type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish, bool);
+
+/// Content-addressed identity for theme-adapted monochrome icons and icon hues (`Image::id()`
+/// BLAKE3 digest for rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum AdaptedKey {
+    Raster([u8; 32]),
+    Vector(u64),
+}
 
 #[derive(Default)]
 pub struct Icons {
@@ -96,6 +165,8 @@ pub struct Icons {
     inner: RefCell<Option<Inner>>,
     marks: RefCell<HashMap<MarkKey, Image>>,
     lights: RefCell<HashMap<(Finish, bool, u32, u32), Image>>,
+    adapted: RefCell<HashMap<(AdaptedKey, bool), Option<Image>>>,
+    hues: RefCell<HashMap<AdaptedKey, Option<f32>>>,
     vectors: RefCell<HashMap<(u64, u32), Image>>,
     unread: RefCell<unread::Tiles>,
 }
@@ -191,23 +262,17 @@ impl Found {
                     Self::Unchecked => ((0, 0), None),
                     Self::Checking { server, cached } | Self::Settled { server, cached, .. } => (server, cached),
                 };
-                match done {
+                let (next_cached, changed) = match done {
                     // The same source as before: keep its pixels.
-                    Some((key, None)) if cached.as_ref().is_some_and(|(k, _)| *k == key) => {
-                        *self = Self::Settled { checked: now, server, cached };
-                        FoundEffect::Settled { changed: false }
-                    }
+                    Some((key, None)) if cached.as_ref().is_some_and(|(k, _)| *k == key) => (cached, false),
                     Some((key, shown)) => {
                         let changed = shown.is_some() || cached.as_ref().is_some_and(|(_, i)| i.is_some());
-                        *self = Self::Settled { checked: now, server, cached: Some((key, shown)) };
-                        FoundEffect::Settled { changed }
+                        (Some((key, shown)), changed)
                     }
-                    None => {
-                        let changed = cached.is_some_and(|(_, i)| i.is_some());
-                        *self = Self::Settled { checked: now, server, cached: None };
-                        FoundEffect::Settled { changed }
-                    }
-                }
+                    None => (None, cached.is_some_and(|(_, i)| i.is_some())),
+                };
+                *self = Self::Settled { checked: now, server, cached: next_cached };
+                FoundEffect::Settled { changed }
             }
         }
     }
@@ -247,47 +312,38 @@ impl Icons {
     }
 
     /// Call from `AppSpec::setup`, before the first view.
-    pub fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
-    }
-
+    pub fn set_waker(&mut self, waker: Waker) { self.waker = Some(waker); }
     /// Resolve and decode in the view, so a headless snapshot's first frame shows icons.
-    pub fn set_sync(&mut self, sync: bool) {
-        self.sync = sync;
-    }
-
+    pub fn set_sync(&mut self, sync: bool) { self.sync = sync; }
     /// Whether to look for an icon file in the project's directory when the server has none
     /// (default on). OpenCode Desktop never does: it shows the server's image or the letter.
-    pub fn set_repo_icons(&mut self, on: bool) {
-        self.no_repo = !on;
-    }
-
+    pub fn set_repo_icons(&mut self, on: bool) { self.no_repo = !on; }
     /// Device pixels per point that marks and SVGs rasterize for (default 2).
-    pub fn set_scale(&self, scale: f32) {
-        self.scale.set(scale);
-    }
-
+    pub fn set_scale(&self, scale: f32) { self.scale.set(scale); }
     /// The mark for projects without an image (default: Gradient).
-    pub fn set_look(&self, look: Look) {
-        self.look.set(look);
-    }
-
-    pub fn look(&self) -> Look {
-        self.look.get()
-    }
-
-    /// How images and letter tiles catch the light (default: Flat, Desktop's own).
-    pub fn set_finish(&self, finish: Finish) {
-        self.finish.set(finish);
-    }
-
-    pub fn finish(&self) -> Finish {
-        self.finish.get()
-    }
+    pub fn set_look(&self, look: Look) { self.look.set(look); }
+    pub fn look(&self) -> Look { self.look.get() }
+    /// How images and letter tiles catch the light (default: Soft candy dome).
+    pub fn set_finish(&self, finish: Finish) { self.finish.set(finish); }
+    pub fn finish(&self) -> Finish { self.finish.get() }
 
     fn scale(&self) -> f32 {
         let s = self.scale.get();
         if s > 0.0 { s } else { 2.0 }
+    }
+
+    fn pixel_size(&self, size_pt: f32) -> u32 {
+        (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32
+    }
+
+    fn wait_sync(&self, img: Image) -> Image {
+        if self.sync { img.wait().ok(); }
+        img
+    }
+
+    fn rgba_image(&self, w: u32, h: u32, rgba: Vec<u8>) -> Image {
+        let img = self.with(|inner| inner.cache.rgba(w, h, rgba));
+        self.wait_sync(img)
     }
 
     fn with<R>(&self, f: impl FnOnce(&Inner) -> R) -> R {
@@ -312,16 +368,13 @@ impl Icons {
         let entry = if server.is_some() { format!("{dir}\n{stamp:?}") } else { dir.clone() };
         self.with(|inner| {
             let job = {
-                let mut found = inner.found.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut found = lock_found(&inner.found);
+                trim_found(&mut found, &entry);
                 let f = found.entry(entry.clone()).or_default();
                 match f.step(FoundEvent::Check { stamp, now: Instant::now() }) {
                     FoundEffect::Run { previous } => Some(Job {
-                        entry: entry.clone(),
-                        dir,
-                        name: p.name.to_owned(),
-                        server: server.map(str::to_owned),
-                        repo: !self.no_repo,
-                        previous,
+                        entry: entry.clone(), dir, name: p.name.to_owned(),
+                        server: server.map(str::to_owned), repo: !self.no_repo, previous,
                     }),
                     FoundEffect::None | FoundEffect::Settled { .. } => None,
                 }
@@ -329,16 +382,13 @@ impl Icons {
             if let Some(job) = job {
                 if self.sync {
                     let done = run(&inner.cache, &job);
-                    if let Some((_, Some(Shown::Tile(i, _) | Shown::Mark(i, _)))) = &done {
-                        i.wait().ok();
-                    }
+                    if let Some((_, Some(Shown::Tile(i, _) | Shown::Mark(i, _)))) = &done { i.wait().ok(); }
                     settle(&inner.found, &entry, done);
                 } else {
                     inner.jobs().send(job).ok();
                 }
             }
-            let found = inner.found.lock().unwrap_or_else(PoisonError::into_inner);
-            found.get(&entry)?.icon().cloned().filter(|s| match s {
+            lock_found(&inner.found).get(&entry)?.icon().cloned().filter(|s| match s {
                 Shown::Tile(i, _) | Shown::Mark(i, _) => i.is_ready() && i.error().is_none(),
                 Shown::Vector(..) => true,
             })
@@ -347,15 +397,10 @@ impl Icons {
 
     fn vector(&self, bytes: &Arc<[u8]>, hash: u64, size_pt: f32) -> Image {
         let px = (size_pt * self.scale()).ceil() as u32;
-        if let Some(img) = self.vectors.borrow().get(&(hash, px)) {
-            return img.clone();
-        }
-        let img = self.with(|inner| inner.cache.svg(bytes.clone(), size_pt, self.scale()));
-        if self.sync {
-            img.wait().ok();
-        }
-        self.vectors.borrow_mut().insert((hash, px), img.clone());
-        img
+        cached_or(&self.vectors, MAX_VECTORS, (hash, px), || {
+            let img = self.with(|inner| inner.cache.svg(bytes.clone(), size_pt, self.scale()));
+            self.wait_sync(img)
+        })
     }
 
     /// The project's icon at `size_pt` square: its image, else a mark in the current look.
@@ -363,9 +408,9 @@ impl Icons {
         self.view_with_label(pal, project, size_pt, None, false)
     }
 
-    /// [`Self::view`] with an optional stacked shortcut label (`project-avatar.tsx` `label`,
-    /// `tab-nav.css` #63089): when `show_label` is true, the initial slides up and fades out
-    /// while `label` rises in over `160 ms ease-out` (backing images with the avatar colour).
+    /// [`Self::view`] with an optional shortcut label (`project-avatar.tsx` `label`,
+    /// `tab-nav.css` #63089): when `show_label` is true, the tile snaps immediately to its
+    /// `1..=9` keycap and back on release.
     pub fn view_with_label<'a>(
         &self,
         pal: &Palette,
@@ -375,39 +420,9 @@ impl Icons {
         show_label: bool,
     ) -> El {
         let project = project.into();
-        let Some(lbl) = label else {
-            return self.image(pal, project, size_pt).unwrap_or_else(|| self.mark(pal, project, size_pt, self.look()));
-        };
-        let anim = rune::Anim::new(rune::Curve::tween(0.16, rune::Easing::EASE_OUT));
-        let radius = size_pt * styles::RADIUS;
-        let font = TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt).tracking(0.05).features("\"tnum\"");
-        let badge_label = |bg: Option<Color>| {
-            let mut layer = el()
-                .key("avatar-label")
-                .absolute(0.0, 0.0)
-                .size(size_pt, size_pt)
-                .center()
-                .opacity(if show_label { 1.0 } else { 0.0 })
-                .offset(0.0, if show_label { 0.0 } else { 6.0 })
-                .opacity_motion(anim)
-                .offset_motion(anim)
-                .a11y_hidden()
-                .child(text(lbl).font(font).color(pal.fg));
-            if let Some(bg) = bg {
-                layer = layer.fill(bg);
-            }
-            layer
-        };
-        if let Some(img_tile) = self.image(pal, project, size_pt) {
-            let bg = pal.avatars[chosen_color(project.color).unwrap_or(8)].0;
-            return el()
-                .size(size_pt, size_pt)
-                .radius(radius)
-                .clip_soft(0.0)
-                .child(img_tile)
-                .child(badge_label(Some(bg)));
-        }
-        self.mark_with_label(pal, project, size_pt, self.look(), Some((lbl, show_label, anim, font)))
+        let held = label.filter(|_| show_label);
+        self.found_view(pal, &project, size_pt, held)
+            .unwrap_or_else(|| self.mark_with_label(pal, project, size_pt, self.look(), held))
     }
 
     /// What lies over a tile in the current finish: Desktop's inset ring in `ring`, or the light,
@@ -422,55 +437,118 @@ impl Icons {
         if !finish.lit() {
             return top;
         }
-        let px = (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32;
+        let px = self.pixel_size(size_pt);
         let key = (finish, image, px, (size_pt * 4.0).round() as u32);
-        let cached = self.lights.borrow().get(&key).cloned();
-        let img = cached.unwrap_or_else(|| {
-            let img = self.with(|inner| inner.cache.rgba(px, px, finish::light(finish, image, size_pt, px)));
-            if self.sync {
-                img.wait().ok();
-            }
-            self.lights.borrow_mut().insert(key, img.clone());
-            img
+        let img = cached_or(&self.lights, MAX_LIGHTS, key, || {
+            self.rgba_image(px, px, finish::light(finish, image, size_pt, px))
         });
         let light = el().key("light").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
         top.child(light)
     }
 
-    /// A finished tile: lit finishes cast a shadow.
+    /// A finished tile: soft candy dome casts a light-mode shadow; lit finishes cast theirs.
     fn lift(&self, pal: &Palette, tile: El, size_pt: f32) -> El {
-        let finish = self.finish();
-        if finish.lit() { finish::shadows(finish, tile, size_pt, pal.dark) } else { tile }
+        match self.finish() {
+            Finish::Dome => keycap::lift(pal, tile, size_pt),
+            finish if finish.lit() => finish::shadows(finish, tile, size_pt, pal.dark),
+            _ => tile,
+        }
     }
 
     /// The project's real icon at `size_pt` square, or None while there's none (no mark).
     pub fn image<'a>(&self, pal: &Palette, project: impl Into<Project<'a>>, size_pt: f32) -> Option<El> {
-        let project = project.into();
-        let radius = size_pt * styles::RADIUS;
-        let variant = chosen_color(project.color);
-        Some(match self.found(&project)? {
-            Shown::Tile(img, _) => self.picture(pal, &img, variant, size_pt),
-            Shown::Mark(img, _) => {
-                let inner = el().size(size_pt * 0.75, size_pt * 0.75).pixels_fit(img.pixels(), SurfaceFit::Fit);
-                let tile = el().size(size_pt, size_pt).radius(radius).fill(pal.tile).center().child(inner);
-                self.lift(pal, tile.child(self.top(size_pt, true, pal.ring)), size_pt)
-            }
-            Shown::Vector(bytes, hash, _) => self.picture(pal, &self.vector(&bytes, hash, size_pt), variant, size_pt),
+        self.found_view(pal, &project.into(), size_pt, None)
+    }
+
+    fn adapted_image(&self, id: AdaptedKey, src: &image::RgbaImage, dark: bool) -> Option<Image> {
+        cached_or(&self.adapted, MAX_LIGHTS, (id, dark), || {
+            keycap::adapt_monochrome(src, dark).map(|rgba| self.rgba_image(src.width(), src.height(), rgba))
         })
     }
 
-    /// An image on Desktop's avatar surface (`project-avatar.css`): the chosen avatar colour, its
-    /// inset ring, and the `<img>` over both, so an opaque image hides the ring. With no colour
-    /// chosen the image stands alone: gray `avatar-bg-gray` and its bright ring would show
-    /// through an icon's transparent margin as a halo. A lit finish's light lies over the image.
-    fn picture(&self, pal: &Palette, img: &Image, variant: Option<usize>, size_pt: f32) -> El {
+    fn found_view(&self, pal: &Palette, project: &Project, size_pt: f32, held: Option<&str>) -> Option<El> {
+        let shown = self.found(project)?;
+        if self.finish() == Finish::Dome {
+            if let Some(num) = held {
+                return Some(keycap::shortcut(pal, num, size_pt));
+            }
+            let img_el = |img: Image, fit: SurfaceFit| el().key("image").pixels_fit(img.pixels(), fit);
+            let body = match shown {
+                Shown::Tile(img, src) => keycap::Body::Full(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fill)),
+                Shown::Mark(img, src) => keycap::Body::Mark(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fit)),
+                Shown::Vector(bytes, hash, src) => {
+                    let use_img = self.adapted_image(AdaptedKey::Vector(hash), &src, pal.dark).unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
+                    keycap::Body::Full(img_el(use_img, SurfaceFit::Fill))
+                }
+            };
+            return Some(keycap::tile(pal, body, size_pt));
+        }
         let radius = size_pt * styles::RADIUS;
-        let (bg, border) = variant.map_or((Color::TRANSPARENT, Color::TRANSPARENT), |v| pal.avatars[v]);
-        let pic = el().key("image").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
-        let top = self.top(size_pt, true, border);
+        let variant = chosen_color(project.color).unwrap_or(8);
+        Some(match shown {
+            Shown::Tile(img, _) => self.picture(pal, &img, variant, size_pt, held),
+            Shown::Mark(img, _) => {
+                let inner = el().key("image").size(size_pt * 0.75, size_pt * 0.75).pixels_fit(img.pixels(), SurfaceFit::Fit);
+                let surface = el().size(size_pt, size_pt).radius(radius).fill(pal.tile);
+                // The neutral tile can be near white in light mode: the number brings its avatar
+                // colour, so it never sits white on white.
+                self.framed(pal, surface, inner, pal.ring, size_pt, held, Some(pal.avatars[variant].0))
+            }
+            Shown::Vector(bytes, hash, _) => self.picture(pal, &self.vector(&bytes, hash, size_pt), variant, size_pt, held),
+        })
+    }
+
+    /// An image on the letter tile's own surface (`project-avatar.css`): the avatar colour, gray
+    /// unless one is chosen, with its sheen, so a transparent logo sits on the same squircle as
+    /// a letter, and the ring drawn once, over the image, so every icon keeps its edge.
+    fn picture(&self, pal: &Palette, img: &Image, variant: usize, size_pt: f32, held: Option<&str>) -> El {
+        let radius = size_pt * styles::RADIUS;
+        let pic = el().key("image").size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
+        let surface = self.face(pal, "", variant, Look::style(Style::Desktop), size_pt, true);
+        self.framed(pal, surface, pic, pal.avatars[variant].1, size_pt, held, None)
+    }
+
+    /// `content` on `surface`, snapping to `held` when Mod is held (on `label_bg`), and the
+    /// finish (ring or light, and its shadow) over both.
+    #[allow(clippy::too_many_arguments)]
+    fn framed(&self, pal: &Palette, surface: El, content: El, border: Color, size_pt: f32, held: Option<&str>, label_bg: Option<Color>) -> El {
+        let tile = swap(pal, surface, vec![content], held, label_bg, size_pt);
+        self.lift(pal, tile.child(self.top(size_pt, true, border)), size_pt)
+    }
+
+    /// A mark's tile before its letter: one image per look, colour, size and finish, shared by
+    /// every project that draws the same (the flat avatar colour until it's ready). `ringless`
+    /// leaves Desktop's ring off, for a tile whose ring is drawn over what it holds.
+    fn face(&self, pal: &Palette, seed: &str, variant: usize, look: Look, size_pt: f32, ringless: bool) -> El {
+        let finish = self.finish();
+        let desktop = look.style == Style::Desktop;
+        let ringless = ringless && desktop;
+        // Desktop's letter tile under a light that draws its own edge gets a ringless body.
+        let lit_body = desktop && !finish.ringed();
+        let px = self.pixel_size(size_pt);
+        // Desktop's tile is its colour, size and finish alone (the letter is text over it): every
+        // project of a colour shares one image, so a list of projects draws one tile, not one each.
+        let named = if desktop { String::new() } else { seed.to_owned() };
+        let key = (named, pal.dark, variant, px, look.key(), if desktop { finish } else { Finish::Flat }, ringless && !lit_body);
+        let img = cached_or(&self.marks, MAX_MARKS, key, || {
+            let rgba = if lit_body {
+                finish::body(pal, variant, finish, px)
+            } else if ringless {
+                styles::desktop_body(pal, variant, size_pt, px)
+            } else {
+                styles::draw(pal, seed, variant, &look, size_pt, px)
+            };
+            self.rgba_image(px, px, rgba)
+        });
+        let radius = size_pt * styles::RADIUS;
+        if img.is_ready() {
+            return el().size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
+        }
+        let (bg, border) = pal.avatars[variant];
         let tile = el().size(size_pt, size_pt).radius(radius).fill(bg);
-        let tile = if self.finish().lit() { tile.child(pic).child(top) } else { tile.child(top).child(pic) };
-        self.lift(pal, tile, size_pt)
+        // A lifted tile keeps the drop shadows it has once its image is ready, in their places,
+        // so they don't morph from the placeholder's ring when it arrives.
+        if (desktop && finish.lit()) || ringless { tile } else { tile.box_shadow(ring(border)) }
     }
 
     /// The procedural mark alone, in `look`.
@@ -478,113 +556,44 @@ impl Icons {
         self.mark_with_label(pal, project, size_pt, look, None)
     }
 
-    fn mark_with_label<'a>(
-        &self,
-        pal: &Palette,
-        project: impl Into<Project<'a>>,
-        size_pt: f32,
-        look: Look,
-        overlay: Option<(&str, bool, rune::Anim, TextStyle)>,
-    ) -> El {
+    fn mark_with_label<'a>(&self, pal: &Palette, project: impl Into<Project<'a>>, size_pt: f32, look: Look, held: Option<&str>) -> El {
         let project = project.into();
         let seed = if project.name.is_empty() { project.id } else { project.name };
         let chosen = chosen_color(project.color);
+        if look.style == Style::Desktop && self.finish() == Finish::Dome {
+            if let Some(num) = held {
+                return keycap::shortcut(pal, num, size_pt);
+            }
+            return keycap::tile(pal, keycap::Body::Letter(desktop_initial(&project, seed), chosen.filter(|&v| v < 8)), size_pt);
+        }
         // Desktop shows gray unless a colour is chosen; the others pick one from the name.
-        let finish = self.finish();
         let variant = match look.style {
             Style::Desktop => chosen.unwrap_or(8),
             _ => chosen.unwrap_or((styles::hash(seed) % 8) as usize),
         };
-        // Desktop's letter tile under a light that draws its own edge gets a ringless body.
-        let lit_body = look.style == Style::Desktop && !finish.ringed();
-        let px = (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32;
-        // Desktop's tile is its colour, size and finish alone (the letter is text over it): every
-        // project of a colour shares one image, so a list of projects draws one tile, not one each.
-        let named = if look.style == Style::Desktop { String::new() } else { seed.to_owned() };
-        let key = (named, pal.dark, variant, px, look.key(), if look.style == Style::Desktop { finish } else { Finish::Flat });
-        let cached = self.marks.borrow().get(&key).cloned();
-        let img = cached.unwrap_or_else(|| {
-            let rgba = if lit_body { finish::body(pal, variant, finish, px) } else { styles::draw(pal, seed, variant, &look, size_pt, px) };
-            let img = self.with(|inner| inner.cache.rgba(px, px, rgba));
-            if self.sync {
-                img.wait().ok();
-            }
-            self.marks.borrow_mut().insert(key, img.clone());
-            img
-        });
-        let radius = size_pt * styles::RADIUS;
-        let lifted = look.style == Style::Desktop && finish.lit();
-        let mut tile = if img.is_ready() {
-            el().size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill)
-        } else {
-            let (bg, border) = pal.avatars[variant];
-            let tile = el().size(size_pt, size_pt).radius(radius).fill(bg);
-            // A lifted tile keeps the drop shadows it has once its image is ready, in their places,
-            // so they don't morph from the placeholder's ring when it arrives.
-            if lifted { tile } else { tile.box_shadow(ring(border)) }
-        };
+        let tile = self.face(pal, seed, variant, look, size_pt, false);
+        let lifted = look.style == Style::Desktop && self.finish().lit();
+        let mut content = Vec::new();
         if look.style.lettered() {
             // Desktop: the first character of the name (an unnamed project's folder), upper-cased;
             // the others skip punctuation.
-            let first = if look.style == Style::Desktop {
-                let folder = opencode_kit::path::basename(project.directory);
-                (if project.name.is_empty() { folder } else { project.name }).chars().next().or_else(|| seed.chars().next())
-            } else {
-                seed.chars().find(|c| c.is_alphanumeric())
-            };
-            let letter = first.map_or("?".into(), |c| c.to_uppercase().to_string());
+            let letter = if look.style == Style::Desktop { desktop_initial(&project, seed) } else { initial_letter(seed.chars().find(|c| c.is_alphanumeric())) };
             // Desktop's 11 px semibold letter in a 16 px tile.
-            let font = TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt);
-            if let Some((lbl, show_label, anim, lbl_font)) = overlay {
-                let initial = text(letter)
-                    .key("avatar-initial")
-                    .font(font)
-                    .color(pal.fg)
-                    .opacity(if show_label { 0.0 } else { 1.0 })
-                    .offset(0.0, if show_label { -6.0 } else { 0.0 })
-                    .opacity_motion(anim)
-                    .offset_motion(anim);
-                let shortcut = el()
-                    .key("avatar-label")
-                    .absolute(0.0, 0.0)
-                    .size(size_pt, size_pt)
-                    .center()
-                    .opacity(if show_label { 1.0 } else { 0.0 })
-                    .offset(0.0, if show_label { 0.0 } else { 6.0 })
-                    .opacity_motion(anim)
-                    .offset_motion(anim)
-                    .a11y_hidden()
-                    .child(text(lbl).font(lbl_font).color(pal.fg));
-                tile = tile.clip_soft(0.0).center().child(initial).child(shortcut);
-            } else {
-                tile = tile.center().child(text(letter).font(font).color(pal.fg));
-            }
-        } else if let Some((lbl, show_label, anim, lbl_font)) = overlay {
-            let bg = pal.avatars[variant].0;
-            let shortcut = el()
-                .key("avatar-label")
-                .absolute(0.0, 0.0)
-                .size(size_pt, size_pt)
-                .fill(bg)
-                .center()
-                .opacity(if show_label { 1.0 } else { 0.0 })
-                .offset(0.0, if show_label { 0.0 } else { 6.0 })
-                .opacity_motion(anim)
-                .offset_motion(anim)
-                .a11y_hidden()
-                .child(text(lbl).font(lbl_font).color(pal.fg));
-            tile = tile.clip_soft(0.0).child(shortcut);
+            content.push(text(letter).key("avatar-initial").font(TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt)).color(pal.fg));
         }
         if look.style == Style::Pop {
-            let letter = seed.chars().find(|c| c.is_alphanumeric()).map_or("?".into(), |c| c.to_uppercase().to_string());
+            let letter = initial_letter(seed.chars().find(|c| c.is_alphanumeric()));
             let font = TextStyle::new(size_pt * 0.74, 860.0).lh(size_pt);
             let (ink, shadow) = funky::pop_ink();
             let off = (size_pt * 0.07).max(1.0);
             let layer = |dx: f32, color: Color| {
                 el().absolute(dx, dx).size(size_pt, size_pt).center().child(text(letter.clone()).font(font).color(color))
             };
-            tile = tile.child(layer(off * 0.5, shadow)).child(layer(-off * 0.5, ink));
+            content.extend([layer(off * 0.5, shadow), layer(-off * 0.5, ink)]);
         }
+        // Art drawn into the tile itself stays put, so the number brings the avatar colour over it.
+        let label_bg = (!look.style.lettered()).then(|| pal.avatars[variant].0);
+        let mut tile = swap(pal, tile, content, held, label_bg, size_pt);
         if lifted {
             // The light goes over the letter, as iOS's does.
             tile = tile.child(self.top(size_pt, false, Color::TRANSPARENT));
@@ -594,26 +603,39 @@ impl Icons {
     }
 }
 
+/// `content` centred on `tile`, or `held` (`1..=9`) swapped immediately into its place while Mod is held.
+fn swap(pal: &Palette, tile: El, content: Vec<El>, held: Option<&str>, label_bg: Option<Color>, size_pt: f32) -> El {
+    let Some(num) = held else {
+        return content.into_iter().fold(tile.center(), |t, c| t.child(c));
+    };
+    let font = TextStyle::new(size_pt * 11.0 / 16.0, 600.0).lh(size_pt).features("\"tnum\"");
+    let mut layer = el().key("avatar-label").absolute(0.0, 0.0).size(size_pt, size_pt).center().a11y_hidden();
+    if let Some(bg) = label_bg {
+        layer = layer.fill(bg).radius(size_pt * styles::RADIUS);
+    }
+    tile.child(layer.child(text(num).font(font).color(pal.fg)))
+}
+fn initial_letter(first: Option<char>) -> String { first.map_or_else(|| "?".to_owned(), |c| c.to_uppercase().to_string()) }
+
+fn desktop_initial(project: &Project, seed: &str) -> String {
+    let source = if project.name.is_empty() { opencode_kit::path::basename(project.directory) } else { project.name };
+    initial_letter(source.chars().next().or_else(|| seed.chars().next()))
+}
+
 /// Records what the lookup found for `dir`; true when what its tile shows changed.
 fn settle(found: &Mutex<HashMap<String, Found>>, dir: &str, done: Option<(Key, Option<Shown>)>) -> bool {
-    let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut found = lock_found(found);
     let f = found.entry(dir.to_owned()).or_default();
     matches!(f.step(FoundEvent::Settled { done, now: Instant::now() }), FoundEffect::Settled { changed: true })
 }
 
 /// Desktop's `box-shadow: inset 0 0 0 0.5px` (`project-avatar.css`): a ring just inside the tile,
 /// at its fractional width.
-fn ring(c: Color) -> rune::Shadow {
-    rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() }
-}
+fn ring(c: Color) -> rune::Shadow { rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() } }
 
 /// Desktop's avatar colour names, as indices into `Palette::avatars`.
 fn chosen_color(name: &str) -> Option<usize> {
-    let name = match name {
-        "mint" => "cyan",
-        "lime" => "green",
-        n => n,
-    };
+    let name = match name { "mint" => "cyan", "lime" => "green", n => n };
     ["orange", "yellow", "cyan", "green", "red", "pink", "blue", "purple", "gray"].iter().position(|n| *n == name)
 }
 

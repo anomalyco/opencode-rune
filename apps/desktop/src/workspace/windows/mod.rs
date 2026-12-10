@@ -9,7 +9,7 @@
 //! A tab dragged off the strip opens in a window of its own under the pointer (`tear`).
 
 use std::cell::RefCell;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 use opencode_kit::client::{Incoming, Request, Write};
 use rune::{AppHandle, WindowHandle};
@@ -22,15 +22,31 @@ mod open;
 pub mod peer;
 pub mod placement;
 pub mod reopen;
+mod settings_sync;
 pub mod store;
 pub mod taskbar;
 pub mod tear;
 pub(crate) mod tear_stories;
 
-pub use open::{new_window, open_standalone};
+pub use open::{new_window, open_settings_window, open_standalone};
+pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_settings, sync_zoom};
+
+/// Persistent frame key and window id for the singleton popped-out Settings window
+/// (`packages/desktop/src/main/windows/index.ts`, `opencode#67759`).
+pub const SETTINGS_WINDOW_ID: &str = "settings";
+
+/// What kind of top-level window this `App` runs in (`WindowKind`, `opencode#67759`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Main,
+    Settings,
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub use open::{launch, open_rest, opened};
 pub use reopen::reopen;
+
+use placement::{PLACEMENT_SAVE_WAKE_KEY, PlacementSave, PlacementSaveEffect, PlacementSaveEvent};
 
 /// One window's identity and what it tracks of itself.
 #[derive(Default)]
@@ -38,17 +54,20 @@ pub struct Window {
     /// Its persistent id (`opencode.window.<id>.dat`); empty for headless runs and tests, which
     /// keep nothing.
     pub id: String,
+    /// Main app window or dedicated popped-out Settings window (`opencode#67759`).
+    pub kind: Kind,
+    /// Initial `(page, server)` handed to a freshly opened Settings window.
+    pub settings_target: Option<(crate::settings::pages::Page, opencode_kit::servers::ServerKey)>,
     /// The one window of a profile that never saved a window list: Desktop's tabs come into it
     /// (`crate::seed`).
     pub fresh: bool,
-    /// Where it is, and the frame restoring it returns to.
-    pub placement: placement::Placement,
-    /// When `placement` was last read (`App::clock`).
-    read_at: std::cell::Cell<f64>,
+    /// Where it is, and the frame restoring it returns to. Stored in a `Cell` so coalesced
+    /// `on_placement` updates do not bump `Tracked<Window>` during window drags.
+    pub placement: std::cell::Cell<placement::Placement>,
+    /// Last saved frame and debounced pending save driven by `App::on_placement`.
+    placement_save: std::cell::Cell<PlacementSave>,
     /// What its taskbar button shows.
     pub taskbar: taskbar::Taskbar,
-    /// The frame last saved.
-    saved: Option<store::Frame>,
     /// The tab strip's rect in window points, where a tab dropped from another window lands.
     pub strip: Option<[f32; 4]>,
     /// A tab being dragged out of this window's strip into a window of its own.
@@ -71,6 +90,23 @@ impl Window {
     /// A window with its own rows.
     pub fn new(id: String, fresh: bool) -> Window {
         Window { id, fresh, ..Window::default() }
+    }
+
+    /// The dedicated popped-out Settings window (`opencode#67759`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn settings(page: crate::settings::pages::Page, server: opencode_kit::servers::ServerKey) -> Window {
+        Window {
+            id: SETTINGS_WINDOW_ID.to_owned(),
+            kind: Kind::Settings,
+            settings_target: Some((page, server)),
+            life: life::Life::Settings,
+            ..Window::default()
+        }
+    }
+
+    /// Whether this window is the dedicated popped-out Settings window.
+    pub fn is_settings(&self) -> bool {
+        self.kind == Kind::Settings
     }
 
     /// A window that keeps nothing: headless runs and tests.
@@ -97,6 +133,7 @@ struct Open {
     /// When it last came to the front (`FOCUSES`): of windows under one point, the latest is on top.
     focused: u64,
     /// Whether this window currently holds OS focus (`on_focus`).
+    #[cfg(target_os = "linux")]
     has_focus: bool,
     /// False between `register` and this window's first `sync_shown` (`servers::runtime::leave`):
     /// while unreported, another window's `App::rest` treats this window as showing everything so
@@ -178,7 +215,20 @@ pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, life: life:
     OPEN.with(|o| {
         let mut o = o.borrow_mut();
         o.retain(|w| w.id != id);
-        o.push(Open { id: id.to_owned(), handle, app, strip: None, life, focused: 0, has_focus: false, reported: false, shown_stamp: 0, shown: Vec::new(), pages: Vec::new() });
+        o.push(Open {
+            id: id.to_owned(),
+            handle,
+            app,
+            strip: None,
+            life,
+            focused: 0,
+            #[cfg(target_os = "linux")]
+            has_focus: false,
+            reported: false,
+            shown_stamp: 0,
+            shown: Vec::new(),
+            pages: Vec::new(),
+        });
     });
     focused(id);
 }
@@ -235,6 +285,22 @@ pub fn other_windows_shown(exclude_id: &str, server: &opencode_kit::servers::Ser
     })
 }
 
+/// Every session id open in a tab or active route of any OTHER live window, across all servers.
+pub(crate) fn other_windows_all_shown(exclude_id: &str) -> Vec<String> {
+    OPEN.with(|o| {
+        o.borrow()
+            .iter()
+            .filter(|w| w.id != exclude_id && w.life != life::Life::Kept)
+            .flat_map(|w| w.shown.iter().map(|(_, sid)| sid.clone()))
+            .collect()
+    })
+}
+
+/// Whether any OTHER live window besides `exclude_id` is currently open.
+pub(crate) fn any_other_live_window(exclude_id: &str) -> bool {
+    OPEN.with(|o| o.borrow().iter().any(|w| w.id != exclude_id && w.life != life::Life::Kept))
+}
+
 /// User message ids held by every OTHER open window's per-window `Pages` prefetch cache.
 pub fn other_windows_cached_user_messages(exclude_id: &str) -> Vec<String> {
     OPEN.with(|o| {
@@ -261,10 +327,12 @@ pub fn set_focused(id: &str, has_focus: bool) {
     if has_focus {
         focused(id);
     }
+    #[cfg(target_os = "linux")]
     OPEN.with(|o| o.borrow_mut().iter_mut().filter(|w| w.id == id).for_each(|w| w.has_focus = has_focus));
 }
 
 /// Whether any live window of this process currently holds OS focus (from `on_focus`).
+#[cfg(target_os = "linux")]
 pub fn any_focused() -> bool {
     OPEN.with(|o| o.borrow().iter().any(|w| w.life != life::Life::Kept && w.has_focus))
 }
@@ -294,14 +362,16 @@ pub(crate) fn app_focused(s: &App) -> bool {
 /// Steps window `id`'s life (`life::Life`); the list saved for the next launch follows.
 /// Returns what the window does itself (keeping its frame).
 pub fn life(id: &str, event: life::LifeEvent) -> life::LifeEffect {
-    let effect = OPEN.with(|o| {
-        let mut o = o.borrow_mut();
-        let w = o.iter_mut().find(|w| w.id == id)?;
-        let (next, effect) = w.life.step(event);
-        w.life = next;
-        o.retain(|w| w.life != life::Life::Closed);
-        Some(effect)
-    }).unwrap_or(life::LifeEffect::None);
+    let effect = OPEN
+        .with(|o| {
+            let mut o = o.borrow_mut();
+            let w = o.iter_mut().find(|w| w.id == id)?;
+            let (next, effect) = w.life.step(event);
+            w.life = next;
+            o.retain(|w| w.life != life::Life::Closed);
+            Some(effect)
+        })
+        .unwrap_or(life::LifeEffect::None);
     match effect {
         life::LifeEffect::SaveIds => store::save_ids(&saved_ids()),
         life::LifeEffect::Forget => {
@@ -330,35 +400,30 @@ pub fn host_window_count() -> usize {
     OPEN.with(|o| o.borrow().iter().filter(|w| w.life.saved()).count())
 }
 
+fn open_apps(mut pred: impl FnMut(&Open) -> bool) -> Vec<AppHandle<App>> {
+    OPEN.with(|o| o.borrow().iter().filter(|w| pred(w)).map(|w| w.app.clone()).collect())
+}
+
 /// Wakes every currently open host window so process-wide plugin updates (dock badge,
 /// `App.HostWindowClosed`, `Workspace.Removed`) apply promptly.
 pub fn wake_all_windows() {
-    let apps: Vec<AppHandle<App>> = OPEN.with(|o| o.borrow().iter().map(|w| w.app.clone()).collect());
-    for app in apps {
+    for app in open_apps(|_| true) {
         app.wake();
     }
 }
 
-/// Syncs `settings.scheme` and the native window color scheme across every other open host window.
-pub fn sync_color_scheme(exclude_id: &str, scheme: crate::settings::Scheme) {
-    let color_scheme = scheme.color_scheme();
-    let others: Vec<AppHandle<App>> = OPEN.with(|o| {
-        o.borrow()
-            .iter()
-            .filter(|w| w.id != exclude_id && w.life != life::Life::Kept)
-            .map(|w| w.app.clone())
-            .collect()
-    });
-    for app in others {
-        app.update_if(move |s, tx| {
-            if s.settings.scheme == scheme {
-                return false;
-            }
-            s.settings.scheme = scheme;
-            tx.set_color_scheme(color_scheme);
-            tx.instant();
-            true
-        });
+/// Runs `f` on every currently open live window other than `exclude_id`.
+pub(super) fn for_each_other_live_window(exclude_id: &str, mut f: impl FnMut(AppHandle<App>)) {
+    for app in open_apps(|w| w.id != exclude_id && w.life != life::Life::Kept) {
+        f(app);
+    }
+}
+
+/// Closes the popped-out Settings window when the last main window closes
+/// (`packages/desktop/src/main/windows/index.ts`, `opencode#67759`).
+fn close_settings_window() {
+    for app in open_apps(|w| w.life.is_settings()) {
+        app.close();
     }
 }
 
@@ -385,65 +450,134 @@ pub fn view_scale(s: &App) -> f32 {
 
 /// A window's own reads and writes on `server`. The event stream is its server's, which every
 /// window on it shares (`peer`).
-pub fn connect(server: &opencode_kit::client::Server, wake: rune::Waker) -> (Sender<Request>, Sender<Write>, Receiver<Incoming>) {
+pub fn connect(server: &opencode_kit::client::Server, wake: rune::Waker) -> (rune::task::Queue<Request>, rune::task::Queue<Write>, Receiver<Incoming>) {
     opencode_kit::client::connect_workers(server.clone(), wake)
 }
 
-
 impl App {
+    fn persists_window(&self) -> bool {
+        let w = rune::Tracked::untracked(&self.window);
+        !w.id.is_empty() && self.persists() && w.standalone.is_none()
+    }
+
+    fn set_window_strip(&mut self, strip: Option<[f32; 4]>) {
+        self.window.strip = strip;
+        let id = rune::Tracked::untracked(&self.window).id.clone();
+        OPEN.with(|o| o.borrow_mut().iter_mut().filter(|w| w.id == id).for_each(|w| w.strip = strip));
+    }
+
     /// Notes the strip's rect for drops from other windows: laid out in the view's points, kept
     /// in the window's (times the zoom), as other windows find it.
     pub(crate) fn strip_laid_out(&mut self, rect: [f32; 4]) {
-        let rect = rect.map(|v| v * *self.zoom);
-        self.window.strip = Some(rect);
-        let id = self.window.id.clone();
-        OPEN.with(|o| o.borrow_mut().iter_mut().filter(|w| w.id == id).for_each(|w| w.strip = Some(rect)));
+        self.set_window_strip(Some(rect.map(|v| v * *self.zoom)));
     }
 
-    /// `poll`: twice a second at most, reads where the window is and saves it when it moved
-    /// (written behind, coalesced), so a restart, an update or a crash reopens it there too.
-    pub(crate) fn poll_window(&mut self) {
+    fn run_placement_save(&self, event: PlacementSaveEvent, tx: Option<&mut rune::Tx>) {
+        let win = rune::Tracked::untracked(&self.window);
+        let mut state = win.placement_save.get();
+        let effect = state.step(event);
+        win.placement_save.set(state);
+        match effect {
+            PlacementSaveEffect::None => {}
+            PlacementSaveEffect::WakeAt(due) => {
+                if let Some(tx) = tx {
+                    tx.wake_at_key(PLACEMENT_SAVE_WAKE_KEY, due);
+                }
+            }
+            PlacementSaveEffect::CancelWake => {
+                if let Some(tx) = tx {
+                    tx.cancel_wake(PLACEMENT_SAVE_WAKE_KEY);
+                }
+            }
+            PlacementSaveEffect::Save { frame, cancel_wake } => {
+                if cancel_wake && let Some(tx) = tx {
+                    tx.cancel_wake(PLACEMENT_SAVE_WAKE_KEY);
+                }
+                store::save_frame(&win.id, frame);
+            }
+        }
+    }
+
+    /// `rune::App::on_placement`: receives initial, coalesced, deduplicated native window
+    /// placement (never called on Wayland, headless, or web). Updates browser minimization and
+    /// plugin visibility immediately, and debounces frame persistence without forcing a redraw.
+    pub(crate) fn on_window_placement(&mut self, p: rune::WindowPlacement, tx: &mut rune::Tx) -> bool {
+        // On macOS, AppKit's `isMiniaturized` can stay true briefly into deminiaturize after
+        // `on_visibility(true)` with no later event; keep raw `p` for `Placement::step` and
+        // flush-on-minimize, and gate visibility sync on `!tx.window_visible()`.
+        let effective_minimized = p.minimized && !tx.window_visible();
+        if effective_minimized {
+            crate::view::tab_preview::on_visibility(self, false, tx);
+        }
+        let (frame, vis_changed) = self.apply_placement(p, effective_minimized);
+        if vis_changed && let Some(w) = &self.plugins.waker {
+            w();
+        }
+        if self.persists_window() {
+            if let Some(frame) = frame {
+                self.run_placement_save(PlacementSaveEvent::Observed { frame, now: tx.clock() }, Some(tx));
+            } else if p.minimized {
+                // Persist any unsaved restored frame before the window rests minimized.
+                self.run_placement_save(PlacementSaveEvent::Flush, Some(tx));
+            }
+        }
+        false
+    }
+
+    /// Flushes any debounced placement frame on hide/occlusion or rest and cancels its wake.
+    pub(crate) fn flush_pending_placement(&self, tx: &mut rune::Tx) {
+        if self.persists_window() {
+            self.run_placement_save(PlacementSaveEvent::Flush, Some(tx));
+        }
+    }
+
+    /// `poll`: reconciles active tab tear-out, clears the drop-target strip in Inbox layout, and
+    /// flushes a debounced frame once settled. Performs zero periodic OS `placement()` queries.
+    pub(crate) fn poll_window(&mut self, now: f64, tx: &mut rune::Tx) {
         self.poll_tear();
-        if self.window.strip.is_some() && self.tab_layout() == crate::layout_state::TabLayout::Inbox {
+        if rune::Tracked::untracked(&self.window).strip.is_some()
+            && self.tab_layout() == crate::layout_state::TabLayout::Inbox
+        {
             // The inbox has no strip to drop a tab on.
-            self.window.strip = None;
-            let id = self.window.id.clone();
-            OPEN.with(|o| o.borrow_mut().iter_mut().filter(|w| w.id == id).for_each(|w| w.strip = None));
+            self.set_window_strip(None);
         }
-        if self.window.id.is_empty() || !self.persists() || self.window.standalone.is_some() || (*self.clock - self.window.read_at.get()).abs() < 0.5 {
-            return;
-        }
-        self.window.read_at.set(*self.clock);
-        let Some(frame) = self.window_frame() else { return };
-        if self.window.saved != Some(frame) {
-            self.window.saved = Some(frame);
-            store::save_frame(&self.window.id, frame);
+        if self.persists_window() {
+            self.run_placement_save(PlacementSaveEvent::Poll { now }, Some(tx));
         }
     }
 
-    /// Reads where the window is (`placement`); the frame to save, unless it's minimized.
-    fn window_frame(&mut self) -> Option<store::Frame> {
-        let p = handle(&self.window.id)?.placement()?;
-        self.set_browser_window_minimized(p.minimized);
-        if crate::plugin_host::services::app_meta::step_visibility(
+    fn apply_placement(&mut self, p: rune::WindowPlacement, minimized: bool) -> (Option<store::Frame>, bool) {
+        self.set_browser_window_minimized(minimized);
+        let vis_changed = crate::plugin_host::services::app_meta::step_visibility(
             self,
-            crate::plugin_host::services::app_meta::VisibilityEvent::Minimized(p.minimized),
-        ) {
+            crate::plugin_host::services::app_meta::VisibilityEvent::Minimized(minimized),
+        );
+        if vis_changed {
             crate::plugin_host::bump();
         }
-        let (next, frame) = self.window.placement.step(p);
-        if self.window.placement != next {
-            self.window.placement = next;
+        let win = rune::Tracked::untracked(&self.window);
+        let cur = win.placement.get();
+        let (next, frame) = cur.step(p);
+        if cur != next {
+            win.placement.set(next);
         }
-        frame
+        (frame, vis_changed)
+    }
+
+    /// Final synchronous placement sample used only on close and quit (including macOS Space-only
+    /// moves, where `on_placement` does not re-fire). Returns `None` on Wayland or while minimized.
+    fn window_frame(&mut self) -> Option<store::Frame> {
+        let p = handle(&rune::Tracked::untracked(&self.window).id)?.placement()?;
+        self.apply_placement(p, p.minimized).0
     }
 
     /// The window is closing. Unless it's the last one open or the app is quitting
     /// (`rune::quitting`: macOS Quit, the end of a Windows session), it's forgotten, files and
     /// all (Desktop's `registry.closed`); otherwise it opens again next launch where it was.
     pub(crate) fn window_closed(&mut self) {
-        let id = self.window.id.clone();
+        let id = rune::Tracked::untracked(&self.window).id.clone();
         if id.is_empty() {
+            self.run_placement_save(PlacementSaveEvent::Close, None);
             return;
         }
         self.window.focused = false;
@@ -452,36 +586,56 @@ impl App {
         if !self.persists() {
             OPEN.with(|o| o.borrow_mut().retain(|w| w.id != id));
             crate::plugin_host::on_host_window_closed(host_window_count());
+            self.run_placement_save(PlacementSaveEvent::Close, None);
+            return;
+        }
+        let save_state = rune::Tracked::untracked(&self.window).placement_save.get();
+        let latest = save_state.latest();
+        let pending = save_state.pending();
+        if rune::Tracked::untracked(&self.window).is_settings() {
+            life(&id, life::LifeEvent::Closing { keep: true });
+            life(&id, life::LifeEvent::Closed);
+            if let Some(frame) = frame.or(latest) {
+                store::save_frame(&id, frame);
+            }
+            self.run_placement_save(PlacementSaveEvent::Close, None);
             return;
         }
         let last = OPEN.with(|o| !o.borrow().iter().any(|w| w.id != id && w.life.saved()));
         // A window closed while others stay is kept, to open again (`reopen`).
         if !last && !rune::quitting() {
             // Where it was: as it closed, or (closed minimized) as it last settled.
-            self.keep_closed_window(frame.or(self.window.saved));
+            self.keep_closed_window(frame.or(latest));
         }
         let effect = life(&id, life::LifeEvent::Closing { keep: rune::quitting() || last });
         life(&id, life::LifeEvent::Closed);
-        crate::plugin_host::on_host_window_closed(host_window_count());
-        if effect != life::LifeEffect::Keep {
-            return;
+        if last {
+            close_settings_window();
         }
-        if let Some(frame) = frame {
+        crate::plugin_host::on_host_window_closed(host_window_count());
+        if effect == life::LifeEffect::Keep
+            && let Some(frame) = frame.or(pending)
+        {
             store::save_frame(&id, frame);
         }
+        self.run_placement_save(PlacementSaveEvent::Close, None);
     }
 
     /// The app starts to quit (`App::on_quit`, in every open window): the open windows' ids,
     /// this window's frame and everything it keeps go out now, so a quit, an update's restart or
     /// a Windows logoff opens every window again where it was.
     pub(crate) fn window_quitting(&mut self) {
-        if self.window.id.is_empty() || !self.persists() || self.window.standalone.is_some() {
+        if !self.persists_window() {
             return;
         }
-        store::save_ids(&saved_ids());
-        if let Some(frame) = self.window_frame() {
-            self.window.saved = Some(frame);
-            store::save_frame(&self.window.id, frame);
+        let id = rune::Tracked::untracked(&self.window).id.clone();
+        if !rune::Tracked::untracked(&self.window).is_settings() {
+            store::save_ids(&saved_ids());
+        }
+        let pending = rune::Tracked::untracked(&self.window).placement_save.get().pending();
+        if let Some(frame) = self.window_frame().or(pending) {
+            self.run_placement_save(PlacementSaveEvent::RecordSaved(frame), None);
+            store::save_frame(&id, frame);
         }
     }
 }

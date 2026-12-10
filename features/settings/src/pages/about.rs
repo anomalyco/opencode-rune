@@ -89,7 +89,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         .hover(p.layer2)
         // The ring follows the hover fill, which reaches past the label (`settings.css`, opencode#65215).
         .focus_default(p)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
         .child(text(label).font(BODY).color(p.muted).group_color(p.text));
     let link_hover = LinkPaint::new().color(p.text).underline(p.text);
     let site_words = t!("settings.about.website");
@@ -204,11 +204,12 @@ const TICK: f64 = 0.075;
 /// The wordmark's letters while the page shows (`AnimatedWordmark`'s `active`): each opening
 /// starts every letter on a random one, which changes each 75 ms tick until its own settle tick,
 /// 6 to 13, then stays right. Under Reduce Motion it is spelled at once.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Wordmark {
     pub letters: [u8; 8],
     scramble: Scramble,
-    clock: f64,
+    /// Interior-mutable so idle `poll` frames update the clock without dirtying `SETTINGS_PAGES`.
+    clock: Cell<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -231,12 +232,13 @@ struct Effects {
 
 impl Default for Wordmark {
     fn default() -> Self {
-        Wordmark { letters: TARGET, scramble: Scramble::Still, clock: 0.0 }
+        Wordmark { letters: TARGET, scramble: Scramble::Still, clock: Cell::new(0.0) }
     }
 }
 
 impl Wordmark {
-    pub fn activate(&mut self, active: bool) {
+    pub fn activate(&mut self, active: bool, now: f64) {
+        self.clock.set(now);
         self.step(Event::Active(active), |_| 0.0);
     }
 
@@ -249,7 +251,7 @@ impl Wordmark {
     fn step(&mut self, event: Event, mut next_unit: impl FnMut(u64) -> f64) -> Effects {
         match (self.scramble, event) {
             (_, Event::Active(active)) => {
-                self.scramble = if active { Scramble::Pending { since: self.clock } } else { Scramble::Still };
+                self.scramble = if active { Scramble::Pending { since: self.clock.get() } } else { Scramble::Still };
                 self.letters = TARGET;
                 Effects::default()
             }
@@ -316,13 +318,14 @@ fn pick(next_unit: &mut impl FnMut(u64) -> f64, seed: u64, below: u8) -> u8 {
 /// Runs the scramble on the app's clock: an opening's first letters, then each tick's.
 pub fn poll(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
     let reduced = s.reduced_motion();
-    let mut w = s.settings_pages().wordmark;
-    if w.scramble == Scramble::Still {
-        s.settings_pages_mut().wordmark.clock = now;
+    let wm = &s.settings_pages().wordmark;
+    if wm.scramble == Scramble::Still {
+        wm.clock.set(now);
         return false;
     }
+    let mut w = wm.clone();
     let fx = w.step(Event::Poll { now, reduced }, |seed| s.about_random_unit(seed).unwrap_or_else(|| local_unit(seed)));
-    w.clock = now;
+    w.clock.set(now);
     let letters = w.letters_string();
     s.settings_pages_mut().wordmark = w;
     s.on_wordmark_tick(now, &letters);

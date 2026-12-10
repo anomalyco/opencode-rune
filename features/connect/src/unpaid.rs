@@ -79,13 +79,13 @@ fn featured_providers(host: &dyn ConnectHost) -> Vec<(String, String)> {
 }
 
 fn free_models(host: &dyn ConnectHost) -> Vec<Model> {
-    host.models().iter().filter(|m| m.free).cloned().collect()
+    host.models().iter().filter(|m| m.free()).cloned().collect()
 }
 
 fn targets(host: &dyn ConnectHost) -> Vec<Target> {
     let mut out: Vec<Target> = free_models(host)
         .into_iter()
-        .map(|m| Target::Model { provider: m.provider, id: m.id })
+        .map(|m| Target::Model { provider: m.provider().to_owned(), id: m.id().to_owned() })
         .collect();
     for (id, _) in featured_providers(host) {
         out.push(Target::Provider(id));
@@ -187,7 +187,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         .center()
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| close(s, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| close(s, tx))
         .child(icon(&DIALOG_CLOSE, 16.0).color(p.icon_muted));
 
     // `unpaid.tsx:87` (`#64927`): `px-5 pb-1` header with 15px 530 title.
@@ -217,9 +217,9 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
 
     for (idx, m) in models.iter().enumerate() {
         let display = display_model_name(&m.name);
-        let is_current = current_key.as_deref() == Some(m.key.as_str());
+        let is_current = current_key.as_deref() == Some(m.key.as_ref());
         let is_active = active == Some(idx);
-        let (provider, id) = (m.provider.clone(), m.id.clone());
+        let (provider, id) = (m.provider().to_owned(), m.id().to_owned());
         let mut r = row()
             .key(format!("unpaid-model-{}", m.key))
             .role("button")
@@ -234,13 +234,13 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
             .hover(p.hover)
             .press(p.pressed)
             .focus_inset(p)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+            .on_press(move |s: &mut H, tx: &mut Tx| {
                 s.select_free_model(&provider, &id, tx);
                 close(s, tx);
             })
             .child(text(display).font(BODY_MED).color(p.text).shrink().min_w(0.0).truncate())
             .child(ui::badge(p, t!("model.tag.free")));
-        if m.latest {
+        if m.latest() {
             r = r.child(ui::badge(p, t!("model.tag.latest")));
         }
         if is_current {
@@ -278,7 +278,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
             .hover(p.layer1)
             .press(p.pressed)
             .focus_inset(p)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::open(s, Some(&pick_id), false, tx))
+            .on_press(move |s: &mut H, tx: &mut Tx| crate::open(s, Some(&pick_id), false, tx))
             .child(el().mt(2.0).child(ui::provider_mark(&id, p.icon)))
             .child(label_col);
         if p.dark {
@@ -327,7 +327,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         .hover(p.hover)
         .press(p.pressed)
         .focus_inset(p)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| crate::open(s, None, false, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| crate::open(s, None, false, tx))
         .child(text(t!("dialog.model.unpaid.viewMoreProviders")).font(BODY).color(p.muted));
 
     let add_more = col()

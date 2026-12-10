@@ -2,14 +2,17 @@
 
 mod actions;
 pub mod flight;
+mod focus;
 mod resolve;
 pub mod width_hold;
 
+pub use focus::{FocusMode, SideFocus, SideFocusEvent};
 pub use width_hold::{MouseClose, StripScroll, StripWidthHold, WidthHoldEvent, release_pane_width_hold, release_strip_width_holds};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::closing;
@@ -22,10 +25,10 @@ use crate::{Launch, PanelLauncherDesc, PanelRegistration, PanelTabDesc, SessionP
 pub use actions::{
     adopt_child_strip, begin_keeping_keyboard, close_side_tab, dismiss_side_new_tab, end_keeping_keyboard, finish_show_pane_tab,
     hide_side_tab, keeping_keyboard, move_side_tab, open_side_new_tab, open_side_tab, open_side_tab_for_session,
-    promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab, sync_empty_side,
-    toggle_bottom_region, toggle_side_region,
+    press_side_toggle, promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab,
+    sync_empty_side, toggle_bottom_region, toggle_side_region,
 };
-pub use resolve::resolve_side_region;
+pub use resolve::{peek_resolved_side_region, resolve_side_region};
 
 /// `PANE_HEIGHT_MIN` (`side-region.tsx`): each pane of a split side region keeps this much.
 pub const SPLIT_MIN_H: f32 = 120.0;
@@ -93,14 +96,6 @@ impl Visibility {
     }
 }
 
-/// Explicit autofocus request for a side-panel New tab view (`new-tab-machine.ts`, opencode#66818).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NewTabFocus {
-    #[default]
-    Idle,
-    Requested { pane: SessionPane, token: u64 },
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewTabEntry {
     pub id: String,
@@ -150,8 +145,8 @@ pub enum SideMenu {
     Closed,
     /// Right-click context menu on a side tab.
     Tab { key: String, x: f32, y: f32 },
-    /// `+` launcher dropdown menu anchor.
-    Add { pane: SessionPane, x: f32, y: f32 },
+    /// `+` launcher dropdown menu anchored below the pane's `+` trigger.
+    Add { pane: SessionPane, active: Option<usize> },
 }
 
 impl SideMenu {
@@ -169,175 +164,6 @@ impl SideMenu {
         if matches!(self, Self::Tab { .. }) {
             *self = Self::Closed;
         }
-    }
-}
-
-/// Keyboard focus mode of the side/bottom panel region.
-///
-/// `Quiet` cannot exist while unfocused: Desktop tracks side focus in one `last` signal updated on
-/// every `focusin`/`pointerdown`/`keydown` (`packages/app/src/runtime/plugin/closed-tabs.ts:146-153,186-193`),
-/// with no muted bit surviving blur. Re-focusing through `toggle()` calls `root.focus()`
-/// (`packages/app/src/runtime/plugin/panels.tsx:461-468`), setting `data-focused`
-/// (`packages/app/src/runtime/plugin/side-region.tsx:108`) and lighting the selected tab
-/// (`packages/ui/src/navigation/tabs/tabs.css:561-582`); `#bottom-panel` is never muted there either.
-/// A shortcut pressed in the composer moves the keyboard here in `Quiet` (Open file, New tab,
-/// Reopen closed tab), so the selected tab's label rests muted until the next key or press inside;
-/// a terminal is the exception because its focus lands later.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FocusMode {
-    #[default]
-    Unfocused,
-    Active,
-    Quiet,
-}
-
-impl FocusMode {
-    pub fn is_focused(self) -> bool {
-        match self {
-            Self::Unfocused => false,
-            Self::Active | Self::Quiet => true,
-        }
-    }
-
-    pub fn is_quiet(self) -> bool {
-        match self {
-            Self::Quiet => true,
-            Self::Unfocused | Self::Active => false,
-        }
-    }
-}
-
-/// Whether the composer held keyboard focus at the last poll without a pointer press landing in
-/// the side region since: the keyboard leaving the composer for here with no press is a
-/// shortcut's doing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum ComposerHandoff {
-    #[default]
-    Idle,
-    Armed,
-}
-
-/// Events driving [`SideFocus`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SideFocusEvent {
-    /// Focus moved into the side region programmatically (tab open, select, or toggle).
-    Focus,
-    /// A pointer press landed inside the side region (focuses, wakes from quiet, disarms shortcut handoff).
-    Press,
-    /// Focus left the side region.
-    Blur,
-    /// A key or edit inside the side region wakes a quiet tab label to active.
-    Wake,
-    /// Restores a previously saved [`FocusMode`].
-    Restore(FocusMode),
-    /// Per-frame composer focus sync (`tick.rs`).
-    SyncComposer { composing: bool, in_terminal: bool },
-}
-
-/// Explicit state machine for side/bottom region keyboard focus.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct SideFocus {
-    mode: FocusMode,
-    handoff: ComposerHandoff,
-}
-
-impl SideFocus {
-    pub fn mode(self) -> FocusMode {
-        self.mode
-    }
-
-    pub fn is_focused(self) -> bool {
-        self.mode.is_focused()
-    }
-
-    pub fn is_quiet(self) -> bool {
-        self.mode.is_quiet()
-    }
-
-    /// Whether the composer was focused at the last poll without an intervening press inside the region.
-    pub fn is_armed(self) -> bool {
-        matches!(self.handoff, ComposerHandoff::Armed)
-    }
-
-    /// Pure transition: computes the next state for `event` without mutating `self`.
-    pub fn next(self, event: SideFocusEvent) -> Self {
-        match event {
-            SideFocusEvent::Focus => Self {
-                mode: match self.mode {
-                    FocusMode::Unfocused => FocusMode::Active,
-                    FocusMode::Active => FocusMode::Active,
-                    FocusMode::Quiet => FocusMode::Quiet,
-                },
-                handoff: self.handoff,
-            },
-            SideFocusEvent::Press => Self {
-                mode: FocusMode::Active,
-                handoff: ComposerHandoff::Idle,
-            },
-            SideFocusEvent::Blur => Self {
-                mode: FocusMode::Unfocused,
-                handoff: self.handoff,
-            },
-            SideFocusEvent::Wake => Self {
-                mode: match self.mode {
-                    FocusMode::Unfocused => FocusMode::Unfocused,
-                    FocusMode::Active | FocusMode::Quiet => FocusMode::Active,
-                },
-                handoff: self.handoff,
-            },
-            SideFocusEvent::Restore(mode) => Self { mode, handoff: self.handoff },
-            SideFocusEvent::SyncComposer { composing, in_terminal } => {
-                let mode = match (self.handoff, composing, self.mode, in_terminal) {
-                    (ComposerHandoff::Armed, false, FocusMode::Active, false) => FocusMode::Quiet,
-                    _ => self.mode,
-                };
-                let handoff = if composing { ComposerHandoff::Armed } else { ComposerHandoff::Idle };
-                Self { mode, handoff }
-            }
-        }
-    }
-
-    /// Whether `event` would change the state (lets polls avoid dirtying `Tracked<SideState>`).
-    pub fn would_change(self, event: SideFocusEvent) -> bool {
-        self.next(event) != self
-    }
-
-    /// Steps the state machine; returns `true` when the state changed.
-    pub fn step(&mut self, event: SideFocusEvent) -> bool {
-        let next = self.next(event);
-        if next == *self {
-            return false;
-        }
-        *self = next;
-        true
-    }
-
-    pub fn focus(&mut self) {
-        self.step(SideFocusEvent::Focus);
-    }
-
-    pub fn press(&mut self) {
-        self.step(SideFocusEvent::Press);
-    }
-
-    pub fn blur(&mut self) {
-        self.step(SideFocusEvent::Blur);
-    }
-
-    pub fn wake(&mut self) {
-        self.step(SideFocusEvent::Wake);
-    }
-
-    pub fn restore(&mut self, mode: FocusMode) {
-        self.step(SideFocusEvent::Restore(mode));
-    }
-
-    pub fn sync_composer(&mut self, composing: bool, in_terminal: bool) -> bool {
-        self.step(SideFocusEvent::SyncComposer { composing, in_terminal })
-    }
-
-    pub fn wake_on_key(&mut self) -> bool {
-        self.step(SideFocusEvent::Wake)
     }
 }
 
@@ -471,7 +297,7 @@ pub struct SavedKeyboardFocus {
 /// saved keyboard focus snapshot only while active.
 ///
 /// Not re-entrant: every caller (`surfaces/browser/mod.rs`, `terminal-surface/src/ops.rs`)
-/// runs a synchronous non-re-entrant tab open inside [`keeping_keyboard`], and Luau `onFocus`
+/// runs a synchronous non-re-entrant tab open inside [`keeping_keyboard`], and plugin `onFocus`
 /// hooks only queue deferred work for the next poll.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackgroundOpen {
@@ -510,13 +336,34 @@ impl BackgroundOpen {
 
 pub(crate) type ResolvedCache = (u64, rune::Reads, Option<Rc<ResolvedRegion>>);
 
+static NEXT_WINDOW_ID: AtomicU32 = AtomicU32::new(1);
+
+fn alloc_window_id() -> u32 {
+    loop {
+        let cur = NEXT_WINDOW_ID.load(Ordering::Relaxed);
+        let next = cur.wrapping_add(1).max(1);
+        if NEXT_WINDOW_ID
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur.max(1);
+        }
+    }
+}
+
 pub struct SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    pub(crate) window_id: u32,
     /// The chat/side divider's gesture, over the chat panel's width.
     pub chat_resize: Resize,
     /// The split divider's gesture, over the lower pane's height.
     pub split_resize: Resize,
     /// The bottom dock's top edge's gesture, over its height.
     pub bottom_resize: Resize,
+    pub(crate) resize_only: crate::resize::ResizeOnlyTrack,
+    pub(crate) live_drag: crate::resize::LiveDragSizes,
+    /// Per-window `Live<f32>` layout handles bound during active resize drags.
+    pub live_size: crate::resize::PanelLiveSizes,
     /// The open, empty side region that already opened its New tab.
     pub empty_span: EmptySpan,
     /// The window's width at the last layout, for sizes estimated outside the view.
@@ -524,7 +371,7 @@ pub struct SideState {
     /// Whether the left sidebar's flight is moving the side region's edge, so its contents glide
     /// with the edge rather than land at once.
     pub edge_flight: EdgeFlight,
-    /// Whether a pane opened during this frame's poll, which flies past the poll's later systems.
+    /// Whether a pane opened or closed since the last view commit, so same-frame poll passes keep it flying.
     pub pane_flight: Cell<flight::PaneFlight>,
     /// A tab dragged between panes.
     pub pane_drag: PaneDrag,
@@ -545,6 +392,17 @@ pub struct SideState {
     pub strips: Rc<[StripScroll; 3]>,
     /// Chrome-style mouse-close tab width holds per pane (`tab-strip-widths.ts`, `opencode#66887`).
     pub width_holds: [StripWidthHold; 3],
+    pub(crate) tabbar_drag_w: [Cell<Option<f32>>; 3],
+    pub body_drag_w: Cell<Option<f32>>,
+    pub(crate) split_drag_h: Cell<Option<f32>>,
+    pub(crate) col_drag_h: Cell<Option<f32>>,
+    /// Last idle `side-column` height plus `bottom_reserve`, so bottom-dock drags compute the
+    /// exact proportional split height live without registering a raw `layout_with` read.
+    pub(crate) col_base_h: Cell<Option<f32>>,
+    pub(crate) side_handle_anchor_x: Cell<Option<f32>>,
+    pub(crate) split_handle_anchor_h: Cell<Option<f32>>,
+    pub bottom_drag_w: Cell<Option<f32>>,
+    pub(crate) bottom_drag_h: Cell<Option<f32>>,
     /// One side panel open state shared across sessions while `sharedSidePanel` is on (#64950).
     pub shared_open: Option<bool>,
     /// Sessions that mounted the side region while `shared_open` was true (transient, for smooth close).
@@ -552,7 +410,7 @@ pub struct SideState {
     pub sessions: HashMap<String, SessionSideState>,
     pub adding: Vec<NewTabEntry>,
     pub chosen_new_tab: HashMap<SessionPane, String>,
-    pub new_tab_focus: NewTabFocus,
+    pub compact: crate::width::CompactState,
     pub(crate) next_new_serial: u64,
     /// The last [`resolve_side_region`]: the plugins' surface versions and the `Tracked`
     /// state it read, and what it resolved.
@@ -564,12 +422,27 @@ pub struct SideState {
     pub(crate) tabs_stamp: Cell<Option<u64>>,
 }
 
+impl SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    #[inline]
+    pub fn window_id(&self) -> u32 {
+        self.window_id
+    }
+
+    /// Whether the last resolved strip for `sid` contains a visible (including pinned) tab in `pane`.
+    pub fn cached_pane_has_tab(&self, sid: &str, pane: SessionPane) -> bool {
+        self.resolved.borrow().as_ref().and_then(|(_, _, r)| r.as_ref()).is_some_and(|r| {
+            r.session_id == sid && r.strip.iter().any(|e| e.pane == pane && !e.tab.hidden)
+        })
+    }
+}
+
 impl Default for SideState {
     fn default() -> Self {
         Self {
-            chat_resize: Default::default(),
-            split_resize: Default::default(),
-            bottom_resize: Default::default(),
+            window_id: alloc_window_id(),
+            chat_resize: Default::default(), split_resize: Default::default(),
+            bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(), live_size: Default::default(),
             empty_span: EmptySpan::Outside,
             laid_w: Cell::new(1280.0),
             edge_flight: EdgeFlight::Idle,
@@ -582,7 +455,7 @@ impl Default for SideState {
             closing: Default::default(),
             menu: SideMenu::Closed,
             strips: Rc::default(),
-            width_holds: Default::default(),
+            width_holds: Default::default(), tabbar_drag_w: Default::default(), body_drag_w: Cell::new(None), split_drag_h: Cell::new(None), col_drag_h: Cell::new(None), col_base_h: Cell::new(None), side_handle_anchor_x: Cell::new(None), split_handle_anchor_h: Cell::new(None), bottom_drag_w: Cell::new(None), bottom_drag_h: Cell::new(None),
             resolved: Default::default(),
             resolved_gen: Cell::new(0),
             tabs_stamp: Cell::new(None),
@@ -591,13 +464,11 @@ impl Default for SideState {
             sessions: HashMap::new(),
             adding: Vec::new(),
             chosen_new_tab: HashMap::new(),
-            new_tab_focus: NewTabFocus::Idle,
+            compact: Default::default(),
             next_new_serial: 1,
         }
     }
 }
-
-
 #[derive(Clone)]
 pub struct ResolvedEntry {
     pub key: String,
@@ -628,28 +499,40 @@ impl ResolvedRegion {
     }
 
     pub fn pane_active(&self, pane: SessionPane, stored: &SessionTabs) -> Option<String> {
-        let members: Vec<&ResolvedEntry> = self.strip.iter().filter(|e| e.pane == pane).collect();
+        let members = || self.strip.iter().filter(|e| e.pane == pane);
         if let Some(act) = self.active.as_deref()
-            && members.iter().any(|e| e.key == act)
+            && members().any(|e| e.key == act)
         {
             return Some(act.to_owned());
         }
         if let Some(shown) = stored.selected.get(&pane)
-            && members.iter().any(|e| e.key == *shown)
+            && members().any(|e| e.key == *shown)
         {
             return Some(shown.clone());
         }
         if pane != SessionPane::Side {
-            return members.first().map(|e| e.key.clone());
+            return members().next().map(|e| e.key.clone());
         }
-        let eligible: Vec<&&ResolvedEntry> = members.iter().filter(|e| e.tab.fallback).collect();
-        eligible
-            .iter()
-            .find(|e| !e.tab.pinned && !e.tab.first)
-            .or_else(|| eligible.iter().find(|e| !e.tab.pinned && e.tab.first))
-            .or_else(|| eligible.iter().find(|e| e.tab.pinned))
-            .map(|e| e.key.clone())
-            .or_else(|| members.first().map(|e| e.key.clone()))
+        let mut first_member = None;
+        let mut unpinned_first = None;
+        let mut pinned = None;
+        for e in members() {
+            if first_member.is_none() {
+                first_member = Some(e);
+            }
+            if !e.tab.fallback {
+                continue;
+            }
+            if !e.tab.pinned && !e.tab.first {
+                return Some(e.key.clone());
+            }
+            if !e.tab.pinned && unpinned_first.is_none() {
+                unpinned_first = Some(e);
+            } else if e.tab.pinned && pinned.is_none() {
+                pinned = Some(e);
+            }
+        }
+        unpinned_first.or(pinned).or(first_member).map(|e| e.key.clone())
     }
 
     pub fn entry(&self, key: &str) -> Option<&ResolvedEntry> {
@@ -660,7 +543,8 @@ impl ResolvedRegion {
 /// The panel providers: each running plugin that adds panels, sorted by `(order, plugin)`.
 pub fn all_panels(host: &dyn PanelsHost) -> Vec<PanelRegistration> {
     let mut out = host.panel_providers();
-    out.sort_by_key(|p| (p.order, p.plugin));
+    // One registration per plugin id, so `(order, plugin)` keys are unique.
+    out.sort_unstable_by_key(|p| (p.order, p.plugin));
     out
 }
 
@@ -714,7 +598,8 @@ pub fn bottom_stored_open(host: &dyn PanelsHost) -> bool {
 /// open with no tab in it, which draws nothing: its first tab opens it.
 pub fn panes_shown(host: &dyn PanelsHost) -> (bool, bool) {
     let bottom = bottom_open(host)
-        && resolve_side_region(host).is_some_and(|r| !r.pane_entries(SessionPane::Bottom).is_empty());
+        && resolve_side_region(host)
+            .is_some_and(|r| r.strip.iter().any(|e| e.pane == SessionPane::Bottom && !e.tab.hidden));
     (side_open(host), bottom)
 }
 
@@ -735,17 +620,15 @@ pub fn shown_new_tab<'a>(
     pane_active: Option<&str>,
 ) -> Option<&'a NewTabEntry> {
     let side = host.side();
-    let live: Vec<&NewTabEntry> = side
-        .adding
-        .iter()
-        .filter(|n| n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active)
-        .collect();
+    let is_live = |n: &NewTabEntry| {
+        n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active
+    };
     if let Some(chosen) = side.chosen_new_tab.get(&pane)
-        && let Some(found) = live.iter().copied().find(|n| n.id == *chosen)
+        && let Some(found) = side.adding.iter().find(|n| is_live(n) && n.id == *chosen)
     {
         return Some(found);
     }
-    live.last().copied()
+    side.adding.iter().rev().find(|n| is_live(n))
 }
 
 pub fn live_new_tabs<'a>(

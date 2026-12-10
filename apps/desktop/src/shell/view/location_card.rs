@@ -3,11 +3,10 @@
 //! folder as submenus (Copy branch name, Open in terminal; Copy path, Reveal, Open in), the
 //! session's changes, the server when it isn't this computer's only one, and Edit project.
 
-use std::collections::HashMap;
-
 use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use rune_theme_opencode::icons as ic;
+use rustc_hash::FxHashMap;
 
 use super::location::TRIGGER;
 use crate::App;
@@ -23,7 +22,7 @@ fn branch_key(server: &ServerKey, dir: &str) -> (ServerKey, String) {
 /// dialog for a new worktree the session didn't move into.
 #[derive(Default)]
 pub struct Location {
-    branches: HashMap<(ServerKey, String), Option<String>>,
+    branches: FxHashMap<(ServerKey, String), Option<String>>,
     changes: Changes,
     pub(super) recovery: Option<super::move_recovery::Recovery>,
 }
@@ -92,10 +91,15 @@ pub(super) fn open_card(s: &mut App, tx: &mut Tx) {
         let srv_key = server.clone();
         s.job(move |srv| {
             let path = format!("/api/vcs?location%5Bdirectory%5D={}", crate::switcher::encode(&dir));
-            let branch = srv.get(&path).ok().map(|v| v["data"]["branch"]["current"].as_str().or_else(|| v["branch"]["current"].as_str()).map(str::to_owned));
+            let vcs = srv.get(&path).ok().map(|v| {
+                let data = v.get("data").unwrap_or(&v);
+                let branch = data["branch"]["current"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
+                let detached = branch.is_none() && data["provider"].as_str() == Some("git");
+                (branch, detached)
+            });
             Box::new(move |s: &mut App, tx: &mut Tx| {
-                let Some(branch) = branch else { return };
-                s.sidebar_inbox.branches.updated(&srv_key, &dir, branch.clone());
+                let Some((branch, detached)) = vcs else { return };
+                s.sidebar_inbox.branches.updated_vcs(&srv_key, &dir, branch.clone(), detached);
                 s.location.branches.insert(branch_key(&srv_key, &dir), branch);
                 reshow(s, tx);
             }) as Apply
@@ -274,13 +278,16 @@ fn move_menu(s: &App, project: &opencode_kit::model::Project, dir: &str, info: &
     menu
 }
 
-/// Moves session `sid` where `pick` says: the project's root, a new worktree made from `dir`,
-/// or an existing worktree. A failure says so in a toast, or for a worktree it made, in the
-/// recovery dialog.
+/// Moves session `sid` where `pick` says: the project's root, a new worktree made from
+/// `project.canonical` (resolving `dir` via `/api/location` when project metadata isn't loaded,
+/// matching `packages/gui-plugins/src/details/workspace-menu.tsx:343-349`), or an existing
+/// worktree. A failure says so in a toast, or for a worktree it made, in the recovery dialog.
 fn move_session(s: &mut App, sid: &str, dir: &str, project: Option<&str>, root: Option<&str>, pick: &str) {
-    let (sid, dir, project) = (sid.to_owned(), dir.to_owned(), project.unwrap_or_default().to_owned());
+    let (sid, dir) = (sid.to_owned(), dir.to_owned());
+    let project = project.filter(|p| !p.is_empty()).map(str::to_owned);
+    let root = root.filter(|r| !r.is_empty()).map(str::to_owned);
     let target = match pick {
-        "move-local" => root.map(str::to_owned),
+        "move-local" => root.clone(),
         "move-new" => None,
         other => other.strip_prefix("move-to:").map(str::to_owned),
     };
@@ -288,12 +295,28 @@ fn move_session(s: &mut App, sid: &str, dir: &str, project: Option<&str>, root: 
         return;
     }
     s.job(move |srv| {
-        let moved = match target {
-            Some(t) => srv.move_session(&sid, &t).map(|_| None),
-            None => srv.create_worktree(&project, &dir, None).map(Some),
+        let (project_id, moved) = match target {
+            Some(t) => (project.unwrap_or_default(), srv.move_session(&sid, &t).map(|_| None)),
+            None => {
+                let resolved = match (project, root) {
+                    (Some(pid), Some(canonical)) => Ok((pid, canonical)),
+                    (pid, canonical) => srv.resolve_location(&dir).map(|loc| {
+                        let pid = pid.unwrap_or(loc.project_id);
+                        let from = canonical.unwrap_or(loc.canonical);
+                        (pid, from)
+                    }),
+                };
+                match resolved {
+                    Ok((pid, from)) => {
+                        let res = srv.create_worktree(&pid, &from, None).map(Some);
+                        (pid, res)
+                    }
+                    Err(e) => (String::new(), Err(e)),
+                }
+            }
         };
         Box::new(move |s: &mut App, _tx: &mut Tx| match moved {
-            Ok(Some(created)) => super::move_recovery::move_into(s, sid, project, created),
+            Ok(Some(created)) => super::move_recovery::move_into(s, sid, project_id, created),
             Ok(None) => {}
             Err(e) => crate::status_toast::fail(s, t!("plugin.details.move.failed"), e),
         }) as Apply

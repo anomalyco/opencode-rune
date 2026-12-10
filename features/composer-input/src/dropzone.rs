@@ -134,6 +134,9 @@ pub fn hover(host: &mut dyn DropzoneHost, over: bool, tx: &mut Tx) {
 /// showing through it and fades from [`poll`].
 pub fn drop(host: &mut dyn DropzoneHost, paths: &[PathBuf], tx: &mut Tx) {
     apply(step(host.dropzone_mut(), Event::Dropped), tx);
+    if !paths.is_empty() {
+        tx.follow_edge();
+    }
     for p in paths {
         host.attach_path(p);
     }
@@ -248,7 +251,8 @@ fn stripes(w: f32, h: f32, ink: Color) -> rune::Shape {
     let mask = |[x, y]: [f32; 2]| {
         let fx = (x - (cx - cw / 2.0)) / cw;
         let side = (fx / 0.12).min((1.0 - fx) / 0.12).clamp(0.0, 1.0);
-        let r = (((x - cx) / (0.59 * cw)).powi(2) + ((y - cy) / (0.4 * h)).powi(2)).sqrt();
+        let (rx, ry) = ((x - cx) / (0.59 * cw), (y - cy) / (0.4 * h));
+        let r = (rx * rx + ry * ry).sqrt();
         let radial = if r < 0.58 { 1.0 - 0.28 * r / 0.58 } else { (0.72 * (1.0 - r) / 0.42).max(0.0) };
         side * radial
     };

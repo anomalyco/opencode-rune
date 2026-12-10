@@ -64,8 +64,13 @@ impl QueueHost for App {
         matches!(*self.source, Source::Fixture)
     }
 
-    fn queue_flights(&self) -> bool {
+    fn queue_flights(&self, session: &str) -> bool {
         session_view::TimelineHost::smooth_timeline(self)
+            && !session_view::TimelineHost::reduced_motion(self)
+            && self.timeline_fx.ends.at_end(session)
+    }
+    fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
+        Some(session_view::TimelineHost::working_state(self).fades.launch(prompt))
     }
 
     fn can_write(&self) -> bool {
@@ -127,6 +132,26 @@ impl QueueHost for App {
         self.composer_ext.attach.paths = paths;
     }
 
+    fn composer_context(&self) -> &[opencode_runtime::ContextFile] {
+        &self.composer_ext.attach.context
+    }
+
+    fn set_composer_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
+        self.composer_ext.attach.context = context;
+    }
+
+    fn composer_quotes(&self) -> Vec<PromptComment> {
+        self.kernel.slots.get(&crate::quote::QUOTE).quotes()
+    }
+
+    fn set_composer_quotes(&mut self, quotes: Vec<PromptComment>) {
+        let q = self.kernel.slots.get_mut(&crate::quote::QUOTE);
+        let _ = q.take();
+        for c in quotes {
+            q.push(c);
+        }
+    }
+
     fn composer_shell(&self) -> bool {
         self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
     }
@@ -144,6 +169,30 @@ impl QueueHost for App {
 
     fn clear_line_comments(&mut self, session: &str) {
         App::clear_line_comments(self, session);
+    }
+
+    fn composer_holds_session(&self, session: &str) -> bool {
+        crate::restore::composer_holds(self, session)
+    }
+
+    fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
+        if let Some(key) = crate::restore::draft_key(&Route::here(session.into())) {
+            let mode = if draft.shell {
+                session_view::composer::mode::Mode::Shell
+            } else {
+                session_view::composer::mode::Mode::Normal
+            };
+            self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(key.clone(), mode);
+            let parked = crate::restore::Parked::from_parts(
+                draft.entry.pills,
+                Some(draft.caret.min(draft.entry.text.len())),
+                draft.files,
+                draft.paths,
+                draft.context,
+                draft.quotes,
+            );
+            self.park_draft(key, draft.entry.text, parked);
+        }
     }
 
     fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
@@ -165,11 +214,12 @@ impl QueueHost for App {
             agents: wire.agents,
             skills: wire.skills,
             files: wire.files,
+            attachment_mentions: wire.attachment_mentions,
         }
     }
 
     fn has_staged_revert(&self, session: &str) -> bool {
-        self.session(session).and_then(|i| i.revert.as_ref()).is_some()
+        self.session_untracked(session).is_some_and(opencode_kit::model::SessionInfo::has_revert)
     }
 
     fn dock_shown(&self) -> bool {
@@ -178,6 +228,10 @@ impl QueueHost for App {
 
     fn on_steered(&mut self, session: &str, id: &str) {
         self.steered(session, id);
+    }
+
+    fn on_steer_reverted(&mut self, session: &str, id: &str) {
+        self.steer_reverted(session, id);
     }
 
     fn on_prompt_accepted(&mut self, session: &str, id: &str) -> bool {
@@ -329,12 +383,58 @@ impl App {
         edit_queued(self, session, id)
     }
 
-    pub fn confirm_queue_edit(&mut self, alternate: bool) {
-        confirm_edit(self, alternate);
+    pub fn confirm_queue_edit(&mut self, alternate: bool) -> ConfirmedEdit {
+        confirm_edit(self, alternate)
+    }
+
+    pub(crate) fn park_queue_edit(&mut self, session: &str) {
+        park_edit(self, session);
+    }
+
+    pub(crate) fn resume_queue_edit(&mut self, session: &str) {
+        resume_edit(self, session);
+    }
+
+    pub(crate) fn leave_session_queue_edit(&mut self, session: &str) {
+        leave_edit(self, session);
     }
 
     pub(crate) fn leave_queue_edits(&mut self) {
         leave_edits(self);
+    }
+
+    pub(crate) fn active_queue_edit_stash(
+        &self,
+        session: &str,
+    ) -> Option<(
+        opencode_runtime::SavedDraft,
+        Vec<opencode_runtime::ContextFile>,
+        session_view::composer::mode::Mode,
+    )> {
+        if !crate::restore::composer_holds(self, session) {
+            return None;
+        }
+        let edit = self.queue_ops().get(session)?.edit()?;
+        let stash = &edit.stash;
+        let mode = if stash.shell {
+            session_view::composer::mode::Mode::Shell
+        } else {
+            session_view::composer::mode::Mode::Normal
+        };
+        Some((
+            opencode_runtime::SavedDraft {
+                entry: opencode_runtime::Entry {
+                    text: stash.entry.text.clone(),
+                    pills: stash.entry.pills.clone(),
+                },
+                caret: stash.caret,
+                files: stash.files.clone(),
+                paths: stash.paths.clone(),
+                quotes: stash.quotes.clone(),
+            },
+            stash.context.clone(),
+            mode,
+        ))
     }
 
     pub(crate) fn queue_edit_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {

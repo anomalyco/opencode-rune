@@ -69,10 +69,14 @@ pub fn view<H: 'static>(p: &Pal, id: u64, labels: &Labels) -> El {
                 tx.live_only();
             }
         })
-        .on_scroll_offset(move |at: ScrollPos| near(id, at))
+        .on_scroll_offset(move |at: ScrollPos| {
+            registry::set_page_scroll(id, at.offset[1], at.viewport[1]);
+            near(id, at.offset[1], at.viewport[1]);
+        })
         .child(column);
     if width > 0.0 {
-        near(id, ScrollPos::default());
+        let (offset_y, viewport_h) = registry::page_scroll(id).unwrap_or((0.0, 0.0));
+        near(id, offset_y, viewport_h);
     }
     let disabled = width <= 0.0 || snap.pages.is_empty();
     let controls = row()
@@ -85,7 +89,6 @@ pub fn view<H: 'static>(p: &Pal, id: u64, labels: &Labels) -> El {
         .radius(8.0)
         .fill(p.bg_base)
         .elevate(p.raised)
-        .border(0.5, p.border)
         .child(control::<H>(p, id, "office-zoom-in", &labels.zoom_in, &rune_theme_opencode::icons::OUTLINE_MAGNIFIER_PLUS, disabled || zoom >= MAX_ZOOM, |z| (z * ZOOM_STEP).min(MAX_ZOOM)))
         .child(divider(p))
         .child(control::<H>(p, id, "office-zoom-out", &labels.zoom_out, &rune_theme_opencode::icons::OUTLINE_MAGNIFIER_MINUS, disabled || zoom <= MIN_ZOOM, |z| (z / ZOOM_STEP).max(MIN_ZOOM)))
@@ -100,22 +103,17 @@ fn page_row(p: &Pal, id: u64, i: usize, page: &office_protocol::PageInfo, snap: 
     let scale = fit(width, snap.zoom, page.width);
     let (w, h) = (page.width as f32 * scale, page.height as f32 * scale);
     let label = labels.page.replace("{{number}}", &(i + 1).to_string());
-    let mut surface = el()
-        .key(format!("office-page-{i}"))
-        .role("img")
-        .label(label)
-        .size(w, h)
-        .radius(8.0)
-        .fill(rune::Color::WHITE)
-        .elevate(p.raised)
+    let mut inner = el()
+        .w_full()
+        .h_full()
         .clip_rounded(8.0)
         .child(el().w_full().h_full().effect(registry::page_mark(id, i)));
     // A hidden slide fades the way paper over it would, in every theme.
     if page.hidden {
-        surface = surface.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::WHITE.alpha(0.5)));
+        inner = inner.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::WHITE.alpha(0.5)));
     }
     if snap.failed_pages.contains(&i) {
-        surface = surface.child(
+        inner = inner.child(
             row()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .padding(16.0)
@@ -123,8 +121,17 @@ fn page_row(p: &Pal, id: u64, i: usize, page: &office_protocol::PageInfo, snap: 
                 .child(text(labels.failed.clone()).font(NOTE).color(p.muted).role("status").fill(p.bg_base).radius(6.0).px(12.0).py(6.0).elevate(p.raised)),
         );
     }
-    // The border paints above the page's pixels, as `document-surface.css`'s `::after` does.
-    surface = surface.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).border(0.5, p.border));
+    // `p.raised` already draws the 0.5 pt outer ring around the clipped sheet; omit
+    // `document-surface.css`'s inner `::after` border so the two 0.5 pt rings do not double up.
+    let surface = el()
+        .key(format!("office-page-{i}"))
+        .role("img")
+        .label(label)
+        .size(w, h)
+        .radius(8.0)
+        .fill(rune::Color::WHITE)
+        .elevate(p.raised)
+        .child(inner);
     let mut entry = col().key(format!("office-row-{i}")).gap(12.0).items_center().child(surface);
     if page.hidden || !page.notes.is_empty() {
         let mut foot = col().w(w).gap(6.0).items_start();
@@ -140,13 +147,13 @@ fn page_row(p: &Pal, id: u64, i: usize, page: &office_protocol::PageInfo, snap: 
 }
 
 /// The pages a viewport either side of the one shown (Desktop's observer, `rootMargin: 100%`).
-fn near(id: u64, at: ScrollPos) {
+fn near(id: u64, offset_y: f32, viewport_h: f32) {
     let Some(snap) = registry::snapshot(id) else { return };
     if snap.width <= 0.0 || snap.pages.is_empty() {
         return;
     }
-    let viewport = if at.viewport[1] > 0.0 { at.viewport[1] } else { 900.0 };
-    let (top, bottom) = (at.offset[1] - viewport, at.offset[1] + viewport * 2.0);
+    let viewport = if viewport_h > 0.0 { viewport_h } else { 900.0 };
+    let (top, bottom) = (offset_y - viewport, offset_y + viewport * 2.0);
     let mut y = 1.0;
     let (mut from, mut to) = (usize::MAX, 0);
     for (i, page) in snap.pages.iter().enumerate() {
@@ -169,7 +176,7 @@ fn control<H: 'static>(p: &Pal, id: u64, key: &'static str, label: &str, icon: &
     if disabled {
         return b.layer_opacity(0.5).disabled(true).hit().cursor(rune::Cursor::NotAllowed);
     }
-    b.hover(p.hover).press(p.pressed).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT).on_press_tx(move |_: &mut H, tx: &mut Tx| {
+    b.hover(p.hover).press(p.pressed).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT).on_press(move |_: &mut H, tx: &mut Tx| {
         tx.instant();
         registry::zoom(id, to);
     })

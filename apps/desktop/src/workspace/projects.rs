@@ -3,15 +3,11 @@
 pub use opencode_feature_projects::*;
 
 use opencode_kernel::{CommandEntry, EscapeLayer, Feature, KernelBuilder, OverlayRegistration, Slot};
-use opencode_kit::client::{Request, Server, Write};
+use opencode_kit::client::{Request, Server};
 use opencode_kit::model::{LocationInfo, Project, SessionInfo, Transcript};
 use opencode_kit::servers::{Route as KitRoute, ServerKey};
 use opencode_servers::ServerConn;
-use opencode_servers::health::Health;
-use opencode_kit::wire_error::WireError;
-use rune::{El, FileDialogOptions, Tx};
-use serde_json::Value;
-use session_view::palette::Pal;
+use rune::{FileDialogOptions, Tx};
 
 use crate::pickers::PickerHost as _;
 use crate::{App, Route, Source};
@@ -20,74 +16,40 @@ pub(crate) static REMOTE_PICKER: Slot<remote_picker::Picker> = Slot::new();
 pub(crate) static HOME_STATE: Slot<home::Home> = Slot::new();
 
 impl ProjectsHost for App {
-    fn project_state(&self) -> &ProjectsState {
-        &self.project_state
+    crate::kernel::impl_app_field_methods!(project_state => get: project_state, mut: project_state_mut -> ProjectsState);
+    crate::kernel::impl_app_slot_methods! {
+        HOME_STATE => get: home_state, mut: home_state_mut -> home::Home;
+        REMOTE_PICKER => get: remote_picker, mut: remote_picker_mut -> remote_picker::Picker;
     }
-
-    fn project_state_mut(&mut self) -> &mut ProjectsState {
-        &mut self.project_state
+    crate::kernel::delegate_app_host_methods!(
+        projects, projects_mut, project, list_worktrees,
+        sessions, sessions_mut_opt, session, session_active_ms,
+        is_home_route, settings_open, project_navigation,
+        active_server, live_server_ref, server_health,
+        can_write, is_stage, switch_server, write_server,
+        storage_read_write_json, toast_fail, toast_say,
+        format_wire_error_said, project_badge,
+    );
+    crate::kernel::forward_app_methods! {
+        fn has_worktree_at(&self, project: &Project, dir: &str) -> bool;
+        fn sort_projects(&mut self);
+        fn select_tab(&mut self, uid: &str, tx: &mut Tx);
+        fn set_draft_dir(&mut self, dir: String);
+        fn close_settings(&mut self);
     }
-
-    fn home_state(&self) -> &home::Home {
-        self.kernel.slots.get(&HOME_STATE)
-    }
-
-    fn home_state_mut(&mut self) -> &mut home::Home {
-        self.kernel.slots.get_mut(&HOME_STATE)
-    }
-
-    fn remote_picker(&self) -> &remote_picker::Picker {
-        self.kernel.slots.get(&REMOTE_PICKER)
-    }
-
-    fn remote_picker_mut(&mut self) -> &mut remote_picker::Picker {
-        self.kernel.slots.get_mut(&REMOTE_PICKER)
-    }
-
-    fn projects(&self) -> &[Project] {
-        &self.projects
-    }
-
-    fn projects_mut(&mut self) -> &mut Vec<Project> {
-        &mut self.projects
-    }
-
-    fn project(&self, id: &str) -> Option<&Project> {
-        App::project(self, id)
-    }
-
-    fn has_worktree_at(&self, project: &Project, dir: &str) -> bool {
-        App::has_worktree_at(self, project, dir)
-    }
-
-    fn list_worktrees(&mut self, project_id: &str) {
-        App::list_worktrees(self, project_id);
-    }
-
-    fn sort_projects(&mut self) {
-        App::sort_projects(self);
-    }
-
-    fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
-    }
-
-    fn sessions_mut(&mut self) -> Option<&mut Vec<SessionInfo>> {
-        Some(&mut self.sessions)
-    }
-
-    fn session(&self, id: &str) -> Option<&SessionInfo> {
-        App::session(self, id)
-    }
-
-    fn session_active_ms(&self, session: &SessionInfo) -> i64 {
-        self.recent_page.active_ms(session)
-    }
+    crate::kernel::forward_self_to!(crate::status_toast =>
+        fn toast_waiting(&mut self, message: &str) -> u64 = waiting;
+        fn toast_dismiss(&mut self, id: u64) = dismiss_id;
+    );
+    crate::kernel::forward_stateless_to!(crate::servers::registry =>
+        fn server_label(&self, conn: &ServerConn) -> String = label;
+        fn server_client(&self, conn: &ServerConn) -> Option<Server> = server_for;
+    );
 
     fn ensure_transcript(&mut self, session_id: &str) {
         self.transcripts
             .entry(session_id.to_owned())
-            .or_insert_with(|| Transcript { session: session_id.to_owned(), messages: Vec::new() });
+            .or_insert_with(|| Transcript::new(session_id.to_owned(), Vec::new()));
     }
 
     fn default_selection(&self) -> DefaultSelection {
@@ -108,10 +70,6 @@ impl ProjectsHost for App {
         self.restore_project_tab().map(crate::tabs::Tab::uid)
     }
 
-    fn select_tab(&mut self, uid: &str, tx: &mut Tx) {
-        App::select_tab(self, uid, tx);
-    }
-
     fn home_dir(&self) -> &str {
         &self.home
     }
@@ -124,42 +82,11 @@ impl ProjectsHost for App {
         *self.default_dir = dir;
     }
 
-    fn set_draft_dir(&mut self, dir: String) {
-        App::set_draft_dir(self, dir);
-    }
-
     fn current_route(&self) -> KitRoute {
         match &*self.route {
             Route::Home | Route::Automations => KitRoute::Home,
             Route::Draft(id) => KitRoute::Draft(id.clone()),
             Route::Session { server, id } => KitRoute::Session { server: server.clone(), session_id: id.clone() },
-        }
-    }
-
-    fn is_home_route(&self) -> bool {
-        *self.route == Route::Home
-    }
-
-    fn settings_open(&self) -> bool {
-        App::settings_open(self)
-    }
-
-    fn close_settings(&mut self) {
-        App::close_settings(self);
-    }
-
-    fn project_navigation(&self) -> bool {
-        App::project_navigation(self)
-    }
-
-    fn active_server(&self) -> ServerKey {
-        crate::servers::runtime::active(self).clone()
-    }
-
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
         }
     }
 
@@ -178,20 +105,8 @@ impl ProjectsHost for App {
         crate::servers::runtime::listed().iter().any(|l| l.key == *key)
     }
 
-    fn server_health(&self, key: &ServerKey) -> Option<Health> {
-        crate::servers::health::get(key)
-    }
-
-    fn server_label(&self, conn: &ServerConn) -> String {
-        crate::servers::registry::label(conn)
-    }
-
     fn server_label_of(&self, key: &ServerKey) -> String {
         crate::servers::registry::label_of(self, key)
-    }
-
-    fn server_client(&self, conn: &ServerConn) -> Option<Server> {
-        crate::servers::registry::server_for(conn)
     }
 
     fn is_server_connected(&self, key: &ServerKey) -> bool {
@@ -206,58 +121,54 @@ impl ProjectsHost for App {
         crate::plugin_host::server_sources::pending_sources().is_empty()
     }
 
-    fn home_sync_stamp(&self) -> u64 {
+    fn home_topology_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         use rune::Tracked;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        crate::servers::version().hash(&mut h);
-        crate::servers::runtime::version().hash(&mut h);
-        crate::servers::runtime::sidecar_stamp().hash(&mut h);
-        crate::plugin_host::server_sources::version().hash(&mut h);
-        crate::servers::health::version().hash(&mut h);
-        opencode_i18n::I18N.locale().hash(&mut h);
-        match Tracked::untracked(&self.source) {
-            Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),
-            Source::Fixture => (false, "").hash(&mut h),
-        }
         (
-            (Tracked::id(&self.projects), Tracked::version(&self.projects)),
-            (Tracked::id(&self.sessions), Tracked::version(&self.sessions)),
-            (Tracked::id(&self.recent_page), Tracked::version(&self.recent_page)),
-            Tracked::untracked(&self.project_state).home_sync_stamp(),
+            crate::servers::version(),
+            crate::servers::local_server_version(),
+            crate::servers::runtime::version(),
+            crate::servers::runtime::sidecar_stamp(),
+            crate::plugin_host::server_sources::version(),
+            crate::servers::health::version(),
             Tracked::untracked(&self.launch).connected_stamp(),
-            (
-                self.kernel.slots.cell_id(&crate::new_worktree::NEW_WORKTREE),
-                self.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
-            ),
-            Tracked::untracked(&self.checkout).home_data_stamp(),
+            matches!(Tracked::untracked(&self.source), Source::Live { .. }),
         )
             .hash(&mut h);
         h.finish()
     }
 
-    fn can_write(&self) -> bool {
-        App::can_write(self)
+    fn home_sync_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        use rune::Tracked;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.home_topology_stamp().hash(&mut h);
+        opencode_i18n::I18N.locale().hash(&mut h);
+        if let Source::Live { server, .. } = Tracked::untracked(&self.source) {
+            server.base.as_str().hash(&mut h);
+        }
+        (
+            (Tracked::id(&self.projects), Tracked::version(&self.projects)),
+            crate::session_cost::sessions_structural_version(self),
+            (Tracked::id(&self.recent_page), Tracked::version(&self.recent_page)),
+            self.project_state.home_sync_stamp(),
+            (
+                self.kernel.slots.cell_id(&crate::new_worktree::NEW_WORKTREE),
+                self.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
+            ),
+            self.checkout.home_data_stamp(),
+        )
+            .hash(&mut h);
+        h.finish()
     }
 
     fn is_offline(&self) -> bool {
         crate::launch::offline(self)
     }
 
-    fn is_stage(&self) -> bool {
-        self.fixture_run.stage.is_some()
-    }
-
-    fn switch_server(&mut self, key: &ServerKey) {
-        crate::servers::runtime::switch(self, key);
-    }
-
     fn with_server(&mut self, server: &ServerKey, f: &mut dyn FnMut(&mut dyn ProjectsHost)) -> bool {
         crate::servers::runtime::with_server(self, server, |s| f(s)).is_some()
-    }
-
-    fn write_server(&mut self, write: Write) -> bool {
-        App::write(self, write)
     }
 
     fn request_projects(&self) {
@@ -277,36 +188,8 @@ impl ProjectsHost for App {
         crate::attended()
     }
 
-    fn storage_read_json(&self, namespace: &str, key: &str) -> Option<Value> {
-        crate::storage::json(namespace, key)
-    }
-
-    fn storage_write_json(&mut self, namespace: &str, key: &str, value: &Value) {
-        crate::storage::set_json(namespace, key, value);
-    }
-
     fn set_status(&mut self, status: String) {
         *self.diag.status = status;
-    }
-
-    fn toast_fail(&mut self, title: &str, description: &str) {
-        crate::status_toast::fail(self, title, description);
-    }
-
-    fn toast_say(&mut self, title: &str, description: &str) {
-        crate::status_toast::say(self, title, description);
-    }
-
-    fn toast_waiting(&mut self, message: &str) -> u64 {
-        crate::status_toast::waiting(self, message)
-    }
-
-    fn toast_dismiss(&mut self, id: u64) {
-        crate::status_toast::dismiss_id(self, id);
-    }
-
-    fn format_wire_error(&self, what: &str, error: &WireError) -> String {
-        crate::errors::said(self, what, error)
     }
 
     fn before_open_project_dialog(&mut self) -> bool {
@@ -323,11 +206,12 @@ impl ProjectsHost for App {
         self.kernel.slots.get_mut(&crate::session_menu::MENUS).on = None;
         crate::subagents::shells::set_open(self, false);
         *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+        self.composer.focused = false;
         restore_composer
     }
 
     fn restore_composer_focus(&mut self) {
-        if self.fixture_run.stage.is_none() {
+        if self.has_composer() && self.fixture_run.stage.is_none() {
             self.composer.focused = true;
         }
     }
@@ -376,10 +260,6 @@ impl ProjectsHost for App {
         self.open_now(id, tx);
     }
 
-    fn project_badge(&self, p: &Pal, project: Option<&Project>, name: &str) -> El {
-        crate::icons::badge(self, p, project, name)
-    }
-
     fn spawn_job(&mut self, job: ProjectsJob) {
         match job {
             ProjectsJob::ImportSession { attempt, payload } => {
@@ -420,13 +300,56 @@ impl App {
         other_projects(self)
     }
 
+    pub fn is_project_closed(&self, id: &str) -> bool {
+        is_project_closed(self, id)
+    }
+
     pub fn hide_project(&mut self, id: &str, tx: &mut Tx) {
         let removed_dir = self.project(id).map(|p| p.directory.clone());
         let server = crate::plugin_host::services::session::server_id(crate::servers::runtime::active(self));
         hide_project(self, id, tx);
+        rune::Tracked::touch(&self.projects);
         if let Some(dir) = removed_dir {
             crate::plugin_host::workspace_removed(&server, &dir);
         }
+    }
+
+    /// Closes every open tab belonging to project `id` on `server` and hides the project from this
+    /// client until it is used again (`closeProject`, `project-sessions.ts`, `opencode#69108`).
+    pub fn close_project(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let Some(proj_dir) = crate::servers::runtime::with_server(self, server, |s| s.project(id).map(|p| p.directory.clone())).flatten() else {
+            return;
+        };
+        let target_key = opencode_servers::home::same_directory_key(&proj_dir);
+        let matching_uids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.server == *server)
+            .filter(|t| {
+                let face = crate::view::tab_strip::face(self, t);
+                face.project.is_some_and(|p| p.id == id || opencode_servers::home::same_directory_key(&p.directory) == target_key)
+                    || opencode_servers::home::same_directory_key(&t.directory) == target_key
+            })
+            .map(|t| t.uid())
+            .collect();
+        for uid in matching_uids {
+            self.close_tab(&uid, tx);
+        }
+        crate::servers::runtime::with_server(self, server, |s| s.hide_project(id, tx));
+    }
+
+    /// Opens Settings directly to project `id` on `server` (`opencode#69108`).
+    pub fn open_project_settings(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let Some(dir) = crate::servers::runtime::with_server(self, server, |s| s.project(id).map(|p| p.directory.clone())).flatten() else {
+            return;
+        };
+        if *server != *crate::servers::runtime::active(self) {
+            crate::servers::runtime::switch(self, server);
+        }
+        self.open_settings_page(
+            crate::settings::pages::Page::Project(dir, crate::settings::pages::project::Tab::General),
+            tx,
+        );
     }
 
     pub fn toggle_home_project(&mut self, id: &str, tx: &mut Tx) {
@@ -513,7 +436,7 @@ impl Feature<App> for ProjectsFeature {
                 opencode_i18n::key!("command.project.copyID"),
                 crate::commands::order::COPY_PROJECT,
                 |s, tx| {
-                    let id = s.active_session_id().and_then(|id| s.session(id)).map(|i| i.project.clone());
+                    let id = s.active_session_id().and_then(|id| s.session(id)).map(|i| i.project.as_str().to_owned());
                     s.copy_id(id, tx);
                 },
             )
@@ -522,7 +445,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(crate::view::home::browse::OVERLAY_ID)
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::view::home::browse::view(s, p, cx)
                 })
                 .with_key(crate::view::home::browse::key)
@@ -532,7 +455,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.home_projects")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::view::home::home_projects_popover(s, p).into_iter().flatten().collect()
                 })
                 .above("overlay.worktree_picker"),
@@ -549,7 +472,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(REMOTE_PICKER_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     remote_picker::view::view(s, p, cx)
                 })
                 .above(crate::settings::PROVIDER_REMOVAL_OVERLAY_ID)

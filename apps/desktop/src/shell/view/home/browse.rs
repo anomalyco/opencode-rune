@@ -90,9 +90,9 @@ pub(crate) fn open(s: &mut App, tx: &mut Tx) {
 pub(crate) fn history(s: &mut App, key: &ServerKey, project: &model::Project, tx: &mut Tx) {
     let (restore_focus, restore_composer) = capture_restore(s, tx);
     let sessions = runtime::with_server(s, key, |s| {
-        let mut rows: Vec<_> = s.sessions.iter().filter(|i| i.archived.is_none() && i.parent.is_none() && s.project_for_session(i).is_some_and(|p| p.id == project.id)).collect();
+        let mut rows: Vec<_> = s.sessions.iter().filter(|i| !i.is_archived() && i.parent.is_none() && s.project_for_session(i).is_some_and(|p| p.id == project.id)).collect();
         rows.sort_by_key(|i| std::cmp::Reverse(s.recent_page.active_ms(i)));
-        rows.into_iter().map(|i| (i.id.clone(), title_of(i).to_owned())).collect()
+        rows.into_iter().map(|i| (i.id.to_string(), title_of(i).to_owned())).collect()
     }).unwrap_or_default();
     s.composer.focused = false;
     step(&mut s.kernel.slots.get_mut(&crate::projects::HOME_STATE).browser, Event::Project {
@@ -170,7 +170,13 @@ fn collect_items(s: &App) -> (Vec<BrowseItem>, usize) {
                     directory: project.directory.clone(),
                 }),
             ];
-            for (id, title) in sessions.iter().filter(|(_, title)| title.to_lowercase().contains(&query)) {
+            let on_active = server == runtime::active(s);
+            let is_archived = |id: &str| {
+                on_active
+                    && (s.session(id).is_some_and(|i| i.is_archived())
+                        || s.inbox_archived().iter().any(|a| a.id == id))
+            };
+            for (id, title) in sessions.iter().filter(|(id, title)| !is_archived(id) && title.to_lowercase().contains(&query)) {
                 items.push(BrowseItem::Row(BrowseRow::Session {
                     key: format!("browse-{id}"),
                     label: title.clone(),
@@ -267,7 +273,7 @@ fn option(p: &Pal, key: String, label: String, active: bool) -> El {
 }
 
 pub(crate) fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
-    let kit = crate::palette::kit(p);
+    let kit = &crate::palette::kit(p);
     let home = s.kernel.slots.get(&crate::projects::HOME_STATE);
     let (edit, hint) = match &home.browser {
         Browser::Closed => return vec![],
@@ -292,16 +298,16 @@ pub(crate) fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
                 }
                 let el = match row_item {
                     BrowseRow::Project { key, label, server, project } => option(p, key, label, is_active)
-                        .on_press_tx(move |s: &mut App, tx| history(s, &server, &project, tx)),
-                    BrowseRow::Back { key, label } => option(p, key, label, is_active).on_press_tx(open),
+                        .on_press(move |s: &mut App, tx: &mut Tx| history(s, &server, &project, tx)),
+                    BrowseRow::Back { key, label } => option(p, key, label, is_active).on_press(open),
                     BrowseRow::NewSession { key, label, server, directory } => option(p, key, label, is_active)
-                        .on_press_tx(move |s: &mut App, tx| {
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
                             dismiss(s, false, tx);
                             runtime::switch(s, &server);
                             s.new_session_in(&directory, tx);
                         }),
                     BrowseRow::Session { key, label, server, id } => option(p, key, label, is_active)
-                        .on_press_tx(move |s: &mut App, tx| {
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
                             dismiss(s, false, tx);
                             runtime::switch(s, &server);
                             s.open(&id, tx);
@@ -317,9 +323,9 @@ pub(crate) fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
         .placeholder(hint.clone())
         .label(hint.clone())
         .active_descendant((!active_key.is_empty()).then_some(active_key))
-        .on_edit(|s: &mut App| match &mut s.kernel.slots.get_mut(&crate::projects::HOME_STATE).browser {
-            Browser::Projects { search, .. } | Browser::History { search, .. } => search,
-            Browser::Closed => unreachable!("browser field is mounted while open"),
+        .on_edit_opt(|s: &mut App| match &mut s.kernel.slots.get_mut(&crate::projects::HOME_STATE).browser {
+            Browser::Projects { search, .. } | Browser::History { search, .. } => Some(search),
+            Browser::Closed => None,
         })
         .on_change(|s: &mut App, _: &mut Tx| match &mut s.kernel.slots.get_mut(&crate::projects::HOME_STATE).browser {
             Browser::Projects { selected, .. } | Browser::History { selected, .. } => *selected = 0,
@@ -330,7 +336,7 @@ pub(crate) fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
         .key("browse-query");
     let viewport = col().w_full().min_h(0.0).shrink().clip_soft(0.0);
     let scroll = session_view::scroller::scroller("browse-projects-scroll").build::<App>(p, viewport, list.label(hint));
-    let card = col().role("dialog").label_static(t!("project.browse.title")).padding(16.0).gap(10.0).radius(8.0).fill(p.layer1).elevate(p.overlay)
+    let card = widgets::dialog_card(p, widgets::DialogKind::Form).label_static(t!("project.browse.title")).padding(16.0).gap(10.0)
         .modal_tx(true, close)
         .child(text(t!("project.browse.title")).font(UI_MED).color(p.text)).child(field).child(scroll);
     widgets::sized_modal("browse-projects", p, widgets::DialogSize::Normal, widgets::Fit::Anchored, widgets::dialog_window(cx, *s.zoom), card)
@@ -377,15 +383,15 @@ pub(crate) fn start(s: &mut App, tx: &mut Tx) {
 pub(super) fn landing(s: &App, p: &Pal) -> El {
     let target = target(s);
     let label = match target { Start::Loading => t!("common.loading"), Start::Add => t!("session.new.project.add"), Start::Reconnect => t!("project.start.reconnect"), Start::New(_) => t!("command.session.new") };
-    let kit = crate::palette::kit(p);
+    let kit = &crate::palette::kit(p);
     let key = runtime::active(s);
     let server = s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().find(|v| v.key == *key).map(|v| v.label.as_str()).unwrap_or(key.as_str());
     let caption = match target { Start::New(p) => format!("{} · {server}", p.name), _ => server.to_owned() };
     let home_main = crate::plugin_host::home_main_slots(s, p);
     col().key("project-landing").w_full().h_full().grow(1.0).center().gap(12.0)
-        .child(widgets::button(label, ButtonVariant::Neutral).disabled(matches!(target, Start::Loading)).on_press_tx(start).build(kit))
+        .child(widgets::button(label, ButtonVariant::Neutral).disabled(matches!(target, Start::Loading)).on_press(start).build(kit))
         .child(text(caption).font(UI).color(p.muted))
-        .child(widgets::button(t!("project.browse.title"), ButtonVariant::Ghost).on_press_tx(open).build(kit))
+        .child(widgets::button(t!("project.browse.title"), ButtonVariant::Ghost).on_press(open).build(kit))
         .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().max_w(super::SESSIONS_MAX).px(24.0).pt(12.0).gap(8.0).children(home_main)))
 }
 

@@ -41,17 +41,17 @@ pub fn start(s: &mut App) {
     clear(s);
     let from = s.sessions.first().cloned().unwrap_or_default();
     s.sessions.insert(0, SessionInfo {
-        id: ids.session.clone(),
+        id: ids.session.as_str().into(),
         project: from.project,
-        directory: from.directory.clone(),
+        directory: from.directory.share(),
         title: "New session".into(),
         model: from.model,
-        agent: "build".into(),
+        agent: opencode_kit::model::intern_agent_opt("build"),
         created: *s.now_ms,
         updated: *s.now_ms,
         ..Default::default()
     });
-    s.transcripts.insert(ids.session.clone(), Transcript { session: ids.session.clone(), messages: Vec::new() });
+    s.transcripts.insert(ids.session.clone(), Transcript::new(ids.session.clone(), Vec::new()));
     s.tabs.push(Tab::session(ids.session.clone(), "", from.directory));
     *s.route = Route::here(ids.session.clone());
     s.composer.clear();
@@ -88,18 +88,18 @@ pub fn apply(s: &mut App, ty: &str, data: &Value, tx: &mut Tx) {
             let id = data["id"].as_str().unwrap_or("").to_owned();
             let from = s.session(&parent).cloned().unwrap_or_default();
             s.sessions.push(SessionInfo {
-                id: id.clone(),
-                parent: Some(parent),
+                id: id.as_str().into(),
+                parent: opencode_kit::model::intern_parent(&parent),
                 project: from.project,
                 directory: from.directory,
                 title: data["title"].as_str().unwrap_or("").into(),
                 model: from.model,
-                agent: "general".into(),
+                agent: opencode_kit::model::intern_agent_opt("general"),
                 created: *s.now_ms,
                 updated: *s.now_ms,
                 ..Default::default()
             });
-            s.transcripts.insert(id.clone(), Transcript { session: id, messages: Vec::new() });
+            s.transcripts.insert(id.clone(), Transcript::new(id, Vec::new()));
         }
         "demo.pick" => {
             let key = KeyEvent { key: Key::Text(data["key"].as_str().unwrap_or("1").into()), mods: Mods::default() };

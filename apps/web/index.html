@@ -80,7 +80,39 @@
   // catalog), the user's language comes from its catalog beside the page, which the module reads
   // a moment later too. Until it's here the page shows nothing that has words.
   /* bounded-response-reader */
+  // When `scripts/web-page.mjs` runs, it injects `crates/ureq-web/src/body.js` above (`boundedBody`).
+  // Keep an inline fallback with identical limits and `{ status, headers, body }` shape so
+  // `startFirstReads()` still works if this page is loaded directly without that build step.
+  const readBoundedBody = typeof boundedBody === 'function' ? boundedBody : async function (response, url) {
+    const path = new URL(url, location.href).pathname;
+    const message = /\/api\/session\/[^/]+\/message(?:\/|$)/.test(path);
+    const single = message && (/[?&]limit=1(?:&|$)/.test(url) || /\/api\/session\/[^/]+\/message\/[^/?]+$/.test(path));
+    const office = path.includes('/api/fs/read/') && /\.(?:docx|xlsx|pptx)$/i.test(path);
+    const limit = response.status >= 300 ? 65536 : single ? 64 << 20 : message ? 32 << 20 : office ? 64 << 20 : path.includes('/api/fs/read/') ? 16 << 20 : 64 << 20;
+    const length = Number(response.headers.get('content-length'));
+    const budget = response.status >= 300 ? limit : length > limit ? (message ? 8192 : 0) : limit + 1;
+    const chunks = [];
+    let size = 0;
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        while (size < budget) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const n = Math.min(budget - size, value.length);
+          chunks.push(n === value.length ? value : value.slice(0, n));
+          size += n;
+        }
+        if (size === budget) await reader.cancel();
+      } finally { reader.releaseLock(); }
+    }
+    const body = new Uint8Array(size);
+    let pos = 0;
+    for (const chunk of chunks) { body.set(chunk, pos); pos += chunk.length; }
+    return { status: response.status, headers: [...response.headers], body };
+  };
   const PAGE = JSON.parse(document.querySelector('#page').textContent);
+  const isPlayground = PAGE.playground === true;
   let messages = PAGE.en ?? {};
   const say = (key, vars = {}) => (messages[key] ?? PAGE.en?.[key] ?? key).replace(/\{\{(\w+)\}\}/g, (_, name) => vars[name] ?? '');
   const status = document.querySelector('#status');
@@ -93,10 +125,12 @@
     const known = id => typeof id === 'string' && (id === 'en' || tags.some(([k]) => k === id));
     const arg = params.get('language');
     if (known(arg)) return arg;
-    try {
-      const saved = JSON.parse(localStorage.getItem('opencode.global.dat:language') ?? 'null')?.locale;
-      if (known(saved)) return saved;
-    } catch {}
+    if (!isPlayground) {
+      try {
+        const saved = JSON.parse(localStorage.getItem('opencode.global.dat:language') ?? 'null')?.locale;
+        if (known(saved)) return saved;
+      } catch {}
+    }
     for (const wanted of navigator.languages ?? [navigator.language]) {
       const w = wanted.toLowerCase();
       const exact = tags.find(([, tag]) => tag.toLowerCase() === w);
@@ -139,8 +173,28 @@
   // A password never stays in the address: taken out before anything loads, and kept only in
   // this page's memory (the app sends it as the Authorization header) unless the user asks to
   // stay signed in.
-  let password = params.get('password') ?? params.get('auth_token');
-  if (password !== null) {
+  // Matches `packages/app/src/runtime/server/api.ts:9-20` and
+  // `packages/server/src/middleware/authorization.ts:22-38`: `?auth_token=` is
+  // `base64("opencode:<password>")`, while `?password=` is raw plaintext.
+  // Unlike official `authFromToken`, fall back to `raw` when not valid UTF-8 `user:password`
+  // so legacy plaintext tokens still work without decoding alphanumeric strings into garbage.
+  function decodeAuthToken(raw) {
+    if (raw === null) return null;
+    try {
+      const normalized = raw.trim().replace(/ /g, '+').replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized.padEnd(normalized.length + (4 - normalized.length % 4) % 4, '=');
+      const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      const colon = decoded.indexOf(':');
+      return colon >= 0 ? decoded.slice(colon + 1) : raw;
+    } catch {
+      return raw;
+    }
+  }
+  const rawPassword = params.get('password');
+  const rawAuthToken = params.get('auth_token');
+  let password = rawPassword !== null ? rawPassword : decodeAuthToken(rawAuthToken);
+  if (rawPassword !== null || rawAuthToken !== null) {
     params.delete('password');
     params.delete('auth_token');
     history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
@@ -208,20 +262,20 @@
       worker.postMessage({ module: compiled, lane, after });
     });
   }, () => {});
-  // The app's first reads (`launch.rs`'s FIRST_READS), asked for now, so the server answers while
-  // the module downloads; the app takes the answers up when it reads them with the same
-  // credential (`ureq_web::start_get`), and reads again otherwise.
+  // The app's first reads (`boot.rs`'s FIRST_READS; keep the session path in sync with
+  // `opencode_kit::client::SESSION_INDEX_PATH`), asked for now so the server answers while the
+  // module downloads; the app takes the answers up via `ureq_web::start_get`, or reads again.
   function startFirstReads() {
     const base = params.get('server').trim().replace(/\/+$/, '');
     const auth = password?.trim() ? `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`opencode:${password.trim()}`)))}` : '';
     const headers = auth ? { Authorization: auth } : {};
-    const paths = ['/api/project', '/api/session?limit=120', '/api/model', '/api/agent', '/api/provider', '/api/session/active', '/api/config'];
+    const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/model', '/api/agent', '/api/provider', '/api/session/active', '/api/config'];
     window.opencodeStarted = new Map(paths.map(path => {
       // Read whole as it comes: `done` holds the answer once it's in, so the app takes it at once
       // (`ureq_web::Started`), usually before its first frame.
       const entry = { auth, done: undefined };
       entry.promise = fetch(base + path, { headers }).then(async (r) => {
-        entry.done = await boundedBody(r, base + path);
+        entry.done = await readBoundedBody(r, base + path);
         return entry.done;
       });
       // Seen here so one nobody takes up isn't an unhandled rejection; the app's read still sees it fail.
@@ -235,13 +289,15 @@
   const unstarted = (stage, words) => fetch('diag', { method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true,
     body: JSON.stringify({ stage, source: String(words ?? '').slice(0, 300), ua: navigator.userAgent, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true }) }).catch(() => {});
   async function boot() {
-    stage('signedin', signIn);
+    stage(isPlayground ? 'playground' : 'signedin', isPlayground ? 'preview' : signIn);
     let drawn = false;
     document.addEventListener('runepresent', () => { drawn = true; }, { once: true });
-    setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status.textContent); }, 45000);
-    // Only a head start: the app reads for itself when this can't. It goes out before the page's
-    // messages are in, as the module did: a language other than English fetches its catalog first.
-    try { startFirstReads(); } catch {}
+    if (!isPlayground) {
+      setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status.textContent); }, 45000);
+      // Only a head start: the app reads for itself when this can't. It goes out before the page's
+      // messages are in, as the module did: a language other than English fetches its catalog first.
+      try { startFirstReads(); } catch {}
+    }
     await messagesReady;
     status.textContent = say('rune.web.loading');
     try {
@@ -254,9 +310,15 @@
       // "Loading" stays until the first frame is on screen. Then the page offers to stay signed
       // in, once, if this open came with a password; then the preview notice, until its OK is
       // pressed once (the connect form says the same each time it shows).
-      const offer = signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
+      const offer = !isPlayground && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
       document.addEventListener('runepresent', () => {
         status.remove();
+        if (isPlayground) {
+          document.querySelector('#connect')?.remove();
+          document.querySelector('#stay')?.remove();
+          document.querySelector('#notice')?.remove();
+          return;
+        }
         const notice = () => {
           const box = document.querySelector('#notice');
           try { if (localStorage.getItem(NOTICE_KEY)) { box.remove(); return; } } catch {}
@@ -283,11 +345,11 @@
           notice();
         };
       }, { once: true });
-      app.start(password ?? undefined);
+      app.start(isPlayground ? undefined : (password ?? undefined));
       password = null;
     } catch (error) {
       status.textContent = error instanceof Error ? error.message : String(error);
-      unstarted('start-error', status.textContent);
+      if (!isPlayground) unstarted('start-error', status.textContent);
       stage('error', status.textContent);
       console.error(error);
     }
@@ -373,6 +435,10 @@
       lastKnock = { status: response.status, challenge: response.headers.has('www-authenticate'), bodyTag: '' };
       if (response.status === 401) lastKnock.bodyTag = await response.json().then(b => String(b?._tag ?? ''), () => 'not-json');
       if (response.status === 401) return 'password';
+      // Official `packages/server/src/process.ts:223-226, 244-258` returns 503 while starting or
+      // stopping (and proxies return 502/504 during restarts): treat as unreachable so `open()`
+      // proceeds into the app's retry loop instead of rejecting as `'notServer'`.
+      if (response.status === 502 || response.status === 503 || response.status === 504) return 'unreachable';
       const info = response.ok ? await response.json().catch(() => null) : null;
       return typeof info?.version === 'string' ? 'ok' : 'notServer';
     } catch {
@@ -410,7 +476,7 @@
   // How this open signed in: 'offer' (with a password typed or in the address: the page offers to
   // keep it), 'kept' (with the one kept on the device) or 'none'.
   let signIn = 'none';
-  let server = params.get('server') ?? remembered();
+  let server = isPlayground ? null : (params.get('server') ?? remembered());
   // Settings › Server › Sign out (the app calls it): the kept password goes, and the page asks again.
   window.opencodeSignOut = async () => {
     if (server) await forget(server);
@@ -502,7 +568,8 @@
     signIn = kept && result.pw === kept ? 'kept' : result.pw ? 'offer' : 'none';
     connect(at, result.answer === 'ok');
   }
-  if (server) open(server);
+  if (isPlayground) boot();
+  else if (server) open(server);
   else ask(null, null, 'no server');
 </script>
 </html>

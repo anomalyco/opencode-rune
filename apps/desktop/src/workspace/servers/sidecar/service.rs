@@ -72,7 +72,15 @@ pub(super) enum Decision {
     Fail(String),
 }
 
-/// EnsureTiming (packages/client/src/service-timing.ts:1-25).
+/// After SIGTERM, a service has this many milliseconds to tear down before it reports what is
+/// stuck and exits (`shutdownDeadline`, `packages/client/src/service.ts:37-38`).
+const SHUTDOWN_DEADLINE_MS: u32 = 10_000;
+/// Milliseconds a service then takes to flush its logs before it exits
+/// (`shutdownLogFlush`, `packages/client/src/service.ts:40-41`).
+const SHUTDOWN_LOG_FLUSH_MS: u32 = 1_500;
+const STOP_POLL_INTERVAL_MS: u32 = 50;
+
+/// EnsureTiming (packages/client/src/service-timing.ts:1-28).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EnsureTiming {
     pub(super) poll_interval: Duration,
@@ -90,9 +98,16 @@ pub(super) const DEFAULT_TIMING: EnsureTiming = EnsureTiming {
     spawn_delay: Duration::from_secs(5),
     max_spawn_delay: Duration::from_secs(30),
     promise_timeout: Duration::from_secs(120),
-    stop_poll_interval: Duration::from_millis(50),
-    stop_poll_attempts: 100,
+    stop_poll_interval: Duration::from_millis(STOP_POLL_INTERVAL_MS as u64),
+    // Give a stopping service its whole shutdown deadline before SIGKILL cuts its teardown short.
+    stop_poll_attempts: (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS).div_ceil(STOP_POLL_INTERVAL_MS),
 };
+
+const _: () = assert!(
+    DEFAULT_TIMING.stop_poll_attempts == 230
+        && DEFAULT_TIMING.stop_poll_interval.as_millis() * (DEFAULT_TIMING.stop_poll_attempts as u128)
+            >= (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS) as u128
+);
 
 pub(super) struct EnsureOptions<'a> {
     pub(super) file: &'a Path,
@@ -177,13 +192,14 @@ pub(super) fn probe_result(info: &Info, timeout: Duration) -> (Option<LocalServi
         return (None, false);
     };
     let endpoint = Endpoint { url: origin.clone(), password: info.password.clone() };
-    let agent: ureq::Agent = net_trust::agent_config_for(&origin)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
+    let agent = net_trust::build_agent(
+        net_trust::agent_config_for(&origin)
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .build(),
+    );
     let mut req = agent.get(format!("{origin}/api/info"));
     if let Some(auth) = auth_header(info.password.as_deref()) {
         req = req.header("Authorization", &auth);
@@ -260,6 +276,10 @@ pub(super) fn discover(file: &Path, required_version: Option<&str>) -> Option<En
 }
 
 const STDERR_LIMIT: usize = 8 * 1024;
+/// A process the server started can inherit its stderr and keep the pipe open after the server
+/// exits, so EOF may never arrive. Wait up to this long after a failed exit for the reader thread
+/// to drain already-buffered output, then stop waiting (`stderrDrain`, `opencode#68281`).
+const STDERR_DRAIN: Duration = Duration::from_millis(100);
 
 /// Ensures an exited or released child process is reaped on Unix so detached `opencode-cli`
 /// contenders never accumulate as `<defunct>` zombies of the desktop process.
@@ -282,8 +302,16 @@ struct Contender {
     child: Option<Child>,
     pid: u32,
     stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_eof: Arc<AtomicBool>,
     released: Arc<AtomicBool>,
-    exited: Option<ExitStatus>,
+    exited: Option<(ExitStatus, Instant)>,
+}
+
+/// The error shown when the service command can't even start, kept off the spawn path.
+#[cold]
+#[inline(never)]
+fn start_failed(e: std::io::Error) -> String {
+    format!("Failed to start server: {e}")
 }
 
 impl Contender {
@@ -291,16 +319,17 @@ impl Contender {
         let Some((program, args)) = command.split_first() else {
             return Err("Missing service command".into());
         };
-        let mut child = process::spawn_detached(program, args, env)
-            .map_err(|e| format!("Failed to start server: {e}"))?;
+        let mut child = process::spawn_detached(program, args, env).map_err(start_failed)?;
         let pid = child.id();
         let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_eof = Arc::new(AtomicBool::new(child.stderr.is_none()));
         let released = Arc::new(AtomicBool::new(false));
         if let Some(mut pipe) = child.stderr.take() {
             let buf = stderr.clone();
+            let eof = stderr_eof.clone();
             let flag = released.clone();
             // Drain stderr until EOF even after release so the detached server never hits SIGPIPE.
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("opencode-svc-stderr".into())
                 .spawn(move || {
                     let mut chunk = [0u8; 2048];
@@ -326,24 +355,33 @@ impl Contender {
                             }
                         }
                     }
-                })
-                .ok();
+                    eof.store(true, Ordering::Release);
+                });
+            if spawned.is_err() {
+                stderr_eof.store(true, Ordering::Release);
+            }
         }
-        Ok(Self { child: Some(child), pid, stderr, released, exited: None })
+        Ok(Self { child: Some(child), pid, stderr, stderr_eof, released, exited: None })
     }
 
     fn poll_exited(&mut self) -> Option<ExitStatus> {
-        if let Some(status) = self.exited {
-            return Some(status);
-        }
-        let child = self.child.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                self.exited = Some(status);
+        let (status, at) = match self.exited {
+            Some(pair) => pair,
+            None => {
+                let child = self.child.as_mut()?;
+                let Ok(Some(status)) = child.try_wait() else { return None };
+                let pair = (status, Instant::now());
+                self.exited = Some(pair);
                 self.child = None;
-                Some(status)
+                pair
             }
-            _ => None,
+        };
+        // Wait up to STDERR_DRAIN on a failed exit so buffered stderr lands even if a descendant
+        // keeps the pipe open (`packages/client/src/service-contender.ts:45-52`, `opencode#68281`).
+        if status.success() || self.stderr_eof.load(Ordering::Acquire) || at.elapsed() >= STDERR_DRAIN {
+            Some(status)
+        } else {
+            None
         }
     }
 
@@ -631,6 +669,8 @@ pub(super) fn stop(file: &Path, pty: PtyMode, timing: EnsureTiming) -> Result<()
     Ok(())
 }
 
+/// 50ms cadence bounded by the service's shutdown deadline, for stop escalation
+/// (`packages/client/src/effect/service.ts:166-168`).
 fn wait_until_stopped(pid: u32, timing: EnsureTiming) -> bool {
     for attempt in 0..=timing.stop_poll_attempts {
         if !process::is_alive(pid) {

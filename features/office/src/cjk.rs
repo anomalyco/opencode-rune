@@ -49,6 +49,8 @@ fn install(fonts: &Path) -> Result<PathBuf, String> {
         }
         let partial = path.with_extension("part");
         std::fs::write(&partial, &bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
+        #[cfg(windows)]
+        std::fs::remove_file(&path).ok();
         std::fs::rename(&partial, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(dir)
@@ -57,11 +59,12 @@ fn install(fonts: &Path) -> Result<PathBuf, String> {
 /// The CJK pack's folder, when files open with it now.
 pub fn pack_dir() -> Option<PathBuf> {
     PACK.with_borrow_mut(|pack| {
-        if matches!(pack, Pack::Unknown) {
-            *pack = match fonts_dir().filter(|d| installed(d)) {
-                Some(d) => Pack::Ready(dir(&d)),
-                None => Pack::Missing,
-            };
+        if matches!(pack, Pack::Unknown | Pack::Missing | Pack::Failed)
+            && let Some(d) = fonts_dir().filter(|d| installed(d))
+        {
+            *pack = Pack::Ready(dir(&d));
+        } else if matches!(pack, Pack::Unknown) {
+            *pack = Pack::Missing;
         }
         match pack {
             Pack::Ready(d) => Some(d.clone()),
@@ -115,7 +118,11 @@ pub fn poll() -> bool {
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(std::time::Duration::from_secs(300))).build().into();
+    let agent = net_trust::build_agent(
+        net_trust::with_external_buffers(net_trust::agent_config())
+            .timeout_global(Some(std::time::Duration::from_secs(300)))
+            .build(),
+    );
     let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
     resp.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())
 }

@@ -7,80 +7,100 @@ use rune::Color;
 use crate::Palette;
 use crate::pixels::Buf;
 
-/// The mark for projects without an image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Style {
+/// Declares [`Style`] with its order, names and families, one line per style.
+macro_rules! styles {
+    ($($(#[$doc:meta])* $style:ident = $name:literal => $family:ident,)*) => {
+        /// The mark for projects without an image.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Style {
+            $($(#[$doc])* $style,)*
+        }
+
+        impl Style {
+            pub const ALL: [Style; 35] = [$(Style::$style),*];
+            pub const NAMES: [&str; 35] = [$($name),*];
+
+            pub fn family(self) -> Family {
+                match self {
+                    $(Style::$style => Family::$family,)*
+                }
+            }
+        }
+    };
+}
+
+styles! {
     /// Desktop's look: the first letter on the avatar colour (gray unless one is chosen), lit
     /// from above.
-    Desktop,
+    Desktop = "Desktop" => Gradient,
     /// A two-stop diagonal blend between neighbouring avatar hues.
-    Gradient,
+    Gradient = "Gradient" => Gradient,
     /// Soft colour waves on a gently folded, lit plane (Desktop's experimental generated mark).
-    Mesh,
+    Mesh = "Mesh" => Gradient,
     /// Three hues swept around a point.
-    Conic,
+    Conic = "Conic" => Gradient,
     /// A diagonal blend under coarse film grain.
-    Grain,
+    Grain = "Grain" => Gradient,
     /// Soft blobs of neighbouring hues on the avatar colour.
-    Blob,
+    Blob = "Blob" => Gradient,
     /// The first letter on a diagonal blend.
-    Monogram,
+    Monogram = "Monogram" => Gradient,
     /// One small geometric shape on the avatar colour.
-    Glyph,
+    Glyph = "Glyph" => Geometric,
     /// A mirrored 3×3 pattern on the avatar colour.
-    Quilt,
+    Quilt = "Quilt" => Geometric,
     /// Concentric rings from a corner.
-    Rings,
+    Rings = "Rings" => Geometric,
     /// A slanted band across the avatar colour.
-    Band,
+    Band = "Band" => Geometric,
     /// A low sun on a horizon.
-    Horizon,
+    Horizon = "Horizon" => Geometric,
     /// A mirrored 5×5 pixel sprite on a bright tile, snapped to whole device pixels.
-    Pixel,
+    Pixel = "Pixel" => Pixel,
     /// A wobbly blob with a white die-cut edge and a hard shadow, like a laptop sticker.
-    Sticker,
+    Sticker = "Sticker" => Playful,
     /// A heavy first letter with a hard offset shadow, halftone dots when it's big.
-    Pop,
+    Pop = "Pop" => Playful,
     /// Four Bauhaus blocks: quarter circles, discs and triangles in red, yellow, blue and ink.
-    Bauhaus,
+    Bauhaus = "Bauhaus" => Geometric,
     /// A glossy two-hue ball with a highlight and a contact shadow.
-    Orb,
+    Orb = "Orb" => Gradient,
     /// A hand-drawn wave, zigzag or loop and a dot on a bright tile.
-    Squiggle,
+    Squiggle = "Squiggle" => Playful,
     /// A mirrored little invader with eyes, on whole device pixels.
-    Sprite,
+    Sprite = "Sprite" => Pixel,
     /// A 1-bit ordered-dither (Bayer) glow in a dark and a light tone of the hue.
-    Dither,
+    Dither = "Dither" => Pixel,
     /// The first letter in a 5×7 bitmap font, with a hard drop shadow.
-    Bitmap,
+    Bitmap = "Bitmap" => Pixel,
     /// Quarter-circle Truchet tiles, 3×3.
-    Truchet,
+    Truchet = "Truchet" => Geometric,
     /// A tiny face from seeded eyes and mouth.
-    Face,
+    Face = "Face" => Playful,
     /// Lopsided lava-lamp metaballs.
-    Lava,
+    Lava = "Lava" => Playful,
     /// A glowing tube shape on a dark tile, with scan lines.
-    Neon,
+    Neon = "Neon" => Playful,
     /// A Tamagotchi-style critter: seeded body, ears or antennae, eyes, mouth and feet.
-    Critter,
+    Critter = "Critter" => Pixel,
     /// A mushroom, ghost, slime or robot in PICO-8 colours.
-    Monster,
+    Monster = "Monster" => Pixel,
     /// A potion, gem, heart or sword in NES colours.
-    Loot,
+    Loot = "Loot" => Pixel,
     /// A critter in the Game Boy's four greens, on a dithered ground.
-    GameBoy,
+    GameBoy = "GameBoy" => Pixel,
     /// A space invader in CGA cyan and magenta on black.
-    Cga,
+    Cga = "CGA" => Pixel,
     /// Two initials in a 3×5 pixel font, light on the hue, with a pixel shadow.
-    Duo,
+    Duo = "Duo" => Pixel,
     /// A bold 5×7 initial in the hue with an ink outline, on a pale tile.
-    Chunky,
+    Chunky = "Chunky" => Pixel,
     /// A 1-bit dithered landscape: sky, sun and hills in two tones of the hue.
-    Dusk,
+    Dusk = "Dusk" => Pixel,
     /// An 8×8 Bayer-dithered blend between two PICO-8 colours.
-    Blend,
+    Blend = "Blend" => Pixel,
     /// Error-diffused (Floyd–Steinberg) 1-bit grain of a seeded glow.
-    Static,
+    Static = "Static" => Pixel,
 }
 
 /// A group of styles in the playground.
@@ -110,79 +130,8 @@ impl Family {
 }
 
 impl Style {
-    pub const ALL: [Style; 35] = [
-        Style::Desktop,
-        Style::Gradient,
-        Style::Mesh,
-        Style::Conic,
-        Style::Grain,
-        Style::Blob,
-        Style::Monogram,
-        Style::Glyph,
-        Style::Quilt,
-        Style::Rings,
-        Style::Band,
-        Style::Horizon,
-        Style::Pixel,
-        Style::Sticker,
-        Style::Pop,
-        Style::Bauhaus,
-        Style::Orb,
-        Style::Squiggle,
-        Style::Sprite,
-        Style::Dither,
-        Style::Bitmap,
-        Style::Truchet,
-        Style::Face,
-        Style::Lava,
-        Style::Neon,
-        Style::Critter,
-        Style::Monster,
-        Style::Loot,
-        Style::GameBoy,
-        Style::Cga,
-        Style::Duo,
-        Style::Chunky,
-        Style::Dusk,
-        Style::Blend,
-        Style::Static,
-    ];
-
-    pub const NAMES: [&str; 35] = [
-        "Desktop", "Gradient", "Mesh", "Conic", "Grain", "Blob", "Monogram", "Glyph", "Quilt", "Rings", "Band", "Horizon", "Pixel", "Sticker", "Pop", "Bauhaus", "Orb",
-        "Squiggle", "Sprite", "Dither", "Bitmap", "Truchet", "Face", "Lava", "Neon",
-        "Critter", "Monster", "Loot", "GameBoy", "CGA", "Duo", "Chunky", "Dusk", "Blend", "Static",
-    ];
-
-    pub fn family(self) -> Family {
-        match self {
-            Style::Desktop | Style::Gradient | Style::Mesh | Style::Conic | Style::Grain | Style::Blob | Style::Monogram | Style::Orb => Family::Gradient,
-            Style::Glyph | Style::Quilt | Style::Rings | Style::Band | Style::Horizon | Style::Bauhaus | Style::Truchet => Family::Geometric,
-            Style::Pixel
-            | Style::Sprite
-            | Style::Dither
-            | Style::Bitmap
-            | Style::Critter
-            | Style::Monster
-            | Style::Loot
-            | Style::GameBoy
-            | Style::Cga
-            | Style::Duo
-            | Style::Chunky
-            | Style::Dusk
-            | Style::Blend
-            | Style::Static => Family::Pixel,
-            Style::Sticker | Style::Pop | Style::Squiggle | Style::Face | Style::Lava | Style::Neon => Family::Playful,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         Self::NAMES[self as usize]
-    }
-
-    /// A style by name, ignoring case.
-    pub fn from_name(name: &str) -> Option<Style> {
-        Self::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
     }
 
     /// Drawn with a letter on top.
@@ -301,7 +250,7 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
         return crate::sprites::draw(p, seed, variant, look, px);
     }
     if look.style == Style::Desktop {
-        return desktop(p, variant, size_pt, px);
+        return desktop(p, variant, size_pt, px, true);
     }
     let h = hash(seed);
     let dir = if h >> 8 & 1 == 0 { 1 } else { -1 };
@@ -384,7 +333,8 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
                     let k = 13 * i as u32;
                     let (bx, by) = (0.1 + 0.8 * unit(h, k), 0.1 + 0.8 * unit(h, k + 7));
                     let r = 0.32 + 0.2 * unit(h, (k + 29) % 48);
-                    let t = (-((u - bx).powi(2) + (v - by).powi(2)) / (r * r)).exp();
+                    let (du, dv) = (u - bx, v - by);
+                    let t = (-(du * du + dv * dv) / (r * r)).exp();
                     col = lerp(col, ink, 0.8 * t);
                 }
                 col
@@ -461,11 +411,11 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
 /// Desktop's letter tile (`project-avatar.css`): the avatar colour under a white sheen fading
 /// from `alpha-light-16` at the top to nothing at the bottom, inside a half-point inset ring of
 /// its border colour. Mixed and antialiased in sRGB, as the browser composites them.
-fn desktop(p: &Palette, variant: usize, size_pt: f32, px: u32) -> Vec<u8> {
+fn desktop(p: &Palette, variant: usize, size_pt: f32, px: u32, ringed: bool) -> Vec<u8> {
     let srgb = |c: Color| [c.r, c.g, c.b].map(crate::pixels::enc);
     let (bg, border) = (srgb(p.avatars[variant].0), srgb(p.avatars[variant].1));
     let sheen = 0x29 as f32 / 255.0;
-    let ring = 0.5 / size_pt;
+    let ring = if ringed { 0.5 / size_pt } else { 0.0 };
     let n = 4;
     let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut out = Vec::with_capacity((px * px * 4) as usize);
@@ -492,6 +442,12 @@ fn desktop(p: &Palette, variant: usize, size_pt: f32, px: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Desktop's letter tile without its ring, for a tile whose ring is drawn over what it holds,
+/// so the ring is drawn once.
+pub(crate) fn desktop_body(p: &Palette, variant: usize, size_pt: f32, px: u32) -> Vec<u8> {
+    desktop(p, variant, size_pt, px, false)
 }
 
 /// One of eight small shapes, centred, in 16 pt tile points: 1 inside, 0 outside.

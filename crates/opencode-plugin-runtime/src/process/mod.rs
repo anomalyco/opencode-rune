@@ -2,10 +2,12 @@
 //! runs with its window hidden, is killed when its plugin stops or reloads, and on Windows sits
 //! in a job object that kills it when the app exits however it does (a crash included).
 //!
-//! The app's thread only queues a spawn: a long-lived supervisor thread starts the process and
-//! the threads that read its output and wait for it, so no thread starts on the app's thread
+//! The app's thread only queues a spawn on a serial `rune::task::queue` (borrowing a shared
+//! task-pool worker only while starting a process, keeping zero idle supervisor threads at rest):
+//! that worker starts the process and the threads that read its output and wait for it, so child
+//! setup stays off the app's thread
 //! (on Windows that runs every library's thread-attach code under the loader lock). Output and
-//! the exit go to the sink the Luau `Process` service passed, which wakes the window. A process
+//! the exit go to the sink the JS `Process` service passed, which wakes the window. A process
 //! at rest costs the app's thread nothing.
 //!
 //! Each process's life is one explicit machine ([`Life`]) behind one lock that the app's thread
@@ -17,7 +19,8 @@ pub mod service;
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Sender, channel};
+use std::ops::ControlFlow;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -126,6 +129,7 @@ struct Job {
     spec: Spec,
     ctl: Arc<Ctl>,
     sink: Sink,
+    detached_guard: DetachedSpawnGuard,
 }
 
 impl Job {
@@ -184,11 +188,12 @@ impl DetachedSpawnGuard {
     fn finish(&mut self) {
         if std::mem::replace(&mut self.0, false) {
             let (lock, cv) = pending_detached();
-            if let Ok(mut n) = lock.lock() {
+            let notify = lock.lock().is_ok_and(|mut n| {
                 *n = n.saturating_sub(1);
-                if *n == 0 {
-                    cv.notify_all();
-                }
+                *n == 0
+            });
+            if notify {
+                cv.notify_all();
             }
         }
     }
@@ -224,34 +229,42 @@ pub fn flush_detached(timeout: Duration) {
 pub fn launch(spec: Spec, sink: impl Fn(Event) + Send + Sync + 'static) -> Control {
     let ctl = Arc::new(Ctl::default());
     let sink: Sink = Arc::new(sink);
-    let detached = spec.detached;
-    if detached && let Ok(mut n) = pending_detached().0.lock() {
+    let detached_guard = DetachedSpawnGuard::arm(spec.detached);
+    if spec.detached && let Ok(mut n) = pending_detached().0.lock() {
         *n += 1;
     }
-    let job = Job { spec, ctl: ctl.clone(), sink: sink.clone() };
-    if !supervisor().lock().ok().is_some_and(|tx| tx.send(job).is_ok()) {
-        if detached {
-            let mut g = DetachedSpawnGuard::arm(true);
-            g.finish();
-        }
+    let job = Job { spec, ctl: ctl.clone(), sink: sink.clone(), detached_guard };
+    #[cfg(not(target_arch = "wasm32"))]
+    let sent = supervisor().send(job).is_ok();
+    #[cfg(target_arch = "wasm32")]
+    let sent = supervisor().lock().ok().is_some_and(|tx| tx.send(job).is_ok());
+    if !sent {
+        ctl.step(LifeEvent::Exited);
         sink(Event::Exit { code: None, error: "the process supervisor isn't running".into() });
     }
     Control(ctl)
 }
 
-fn supervisor() -> &'static Mutex<Sender<Job>> {
-    static TX: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = channel::<Job>();
-        let started = std::thread::Builder::new().name("plugin-processes".into()).spawn(move || {
-            for job in rx {
-                start(job);
-            }
-        });
-        if let Err(e) = started {
-            crate::tasks::log(format!("plugin process supervisor didn't start: {e}"));
-        }
-        Mutex::new(tx)
+#[cfg(not(target_arch = "wasm32"))]
+fn supervisor() -> &'static rune::task::Queue<Job> {
+    static QUEUE: OnceLock<rune::task::Queue<Job>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        rune::task::queue("plugin-processes", |job: Job| {
+            start(job);
+            ControlFlow::Continue(())
+        })
+    })
+}
+
+/// On `wasm32`, `rune::task::Queue` wraps `!Sync` `mpsc::Sender`, so guard the static in a `Mutex`.
+#[cfg(target_arch = "wasm32")]
+fn supervisor() -> &'static Mutex<rune::task::Queue<Job>> {
+    static QUEUE: OnceLock<Mutex<rune::task::Queue<Job>>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        Mutex::new(rune::task::queue("plugin-processes", |job: Job| {
+            start(job);
+            ControlFlow::Continue(())
+        }))
     })
 }
 
@@ -275,17 +288,18 @@ static RESOLVER: OnceLock<Resolver> = OnceLock::new();
 /// before each plugin process starts (e.g. mapping bare `"opencode"` to the app's bundled/staged
 /// CLI and supplying the user's login-shell environment on Unix GUI launches).
 pub fn set_resolver(resolver: impl Fn(&str) -> Option<Resolved> + Send + Sync + 'static) {
-    let _ = RESOLVER.set(Box::new(resolver));
+    RESOLVER.set(Box::new(resolver)).ok();
 }
 
-/// Starts the supervisor with the plugins, so the first spawn finds it running.
+/// Initializes the lazy process-spawn queue (borrows a shared task-pool worker only while
+/// starting a child process, keeping zero idle supervisor threads at rest).
 pub fn warm() {
-    supervisor();
+    let _ = supervisor();
 }
 
-/// On the supervisor: starts `job`'s process and the threads that read and wait for it.
-fn start(job: Job) {
-    let mut detached_guard = DetachedSpawnGuard::arm(job.spec.detached);
+/// On the supervisor queue: starts `job`'s process and the threads that read and wait for it.
+fn start(mut job: Job) {
+    let mut detached_guard = std::mem::replace(&mut job.detached_guard, DetachedSpawnGuard::arm(false));
     let spec = &job.spec;
     if job.ctl.life.lock().is_ok_and(|l| matches!(*l, Life::Cancelled(_))) {
         detached_guard.finish();
@@ -346,9 +360,8 @@ fn start(job: Job) {
         s.write_all(&spec.stdin).and_then(|()| s.flush()).ok();
     }
     if spec.keep_stdin {
-        if let Ok(mut slot) = job.ctl.stdin.lock() {
-            *slot = stdin;
-        }
+        let prev = job.ctl.stdin.lock().ok().and_then(|mut slot| std::mem::replace(&mut *slot, stdin));
+        drop(prev);
     } else {
         drop(stdin);
     }
@@ -397,9 +410,8 @@ fn start(job: Job) {
                 break;
             }
         }
-        if let Ok(mut stdin) = waiter.ctl.stdin.lock() {
-            *stdin = None;
-        }
+        let closed_stdin = waiter.ctl.stdin.lock().ok().and_then(|mut stdin| stdin.take());
+        drop(closed_stdin);
         if let Some(text) = log.map(|l| l.take(waiter.spec.encoding)).filter(|t| !t.is_empty()) {
             waiter.send(Event::Output { stream: 2, text });
         }
@@ -589,10 +601,12 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
     use std::sync::OnceLock;
 
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -609,30 +623,47 @@ mod platform {
     }
 
     /// The job every plugin process joins: closing it, as the app's exit does, kills them all.
-    fn job() -> Option<isize> {
-        static JOB: OnceLock<Option<isize>> = OnceLock::new();
-        *JOB.get_or_init(|| {
-            // SAFETY: plain Win32 calls with valid, zeroed arguments; the handle stays open for the
-            // app's life on purpose.
-            unsafe {
-                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if job.is_null() {
-                    return None;
-                }
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-                (SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) != 0).then_some(job as isize)
+    fn job() -> Option<RawHandle> {
+        // A static `OnceLock` never drops, keeping a configured job handle open until process exit;
+        // if configuration fails (or unwinds), the local `OwnedHandle` drops and closes it once.
+        static JOB: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+        JOB.get_or_init(|| {
+            // SAFETY: null security attributes and null name create a new anonymous job object
+            // owned exclusively by this process.
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                return None;
             }
+            // SAFETY: `CreateJobObjectW` returned a non-null, non-invalid kernel handle with sole
+            // ownership transferred into `OwnedHandle`.
+            let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+            // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a Win32 POD struct whose all-zero
+            // bit pattern is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            // SAFETY: `job` is a live job object handle owned here and `info` is valid for `size`
+            // bytes matching `JobObjectExtendedLimitInformation`.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size,
+                ) != 0
+            };
+            configured.then_some(job)
         })
+        .as_ref()
+        .map(OwnedHandle::as_raw_handle)
     }
 
     pub fn adopt(child: &Child) {
-        use std::os::windows::io::AsRawHandle;
         if let Some(job) = job() {
-            // SAFETY: both handles are open; a process already in a job that forbids nesting just
-            // stays out of ours.
-            unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) };
+            // SAFETY: `job` lives in `JOB` for the process lifetime and `child` keeps its process
+            // handle open across the call; a process already in a job that forbids nesting stays
+            // out of ours.
+            unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
         }
     }
 }

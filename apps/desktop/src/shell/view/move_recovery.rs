@@ -316,11 +316,12 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     };
     let mut description = t!("plugin.details.move.recovery.description", name = name);
     if error.is_none() {
-        description = format!("{description} {}", reason_text(reason));
+        description.push(' ');
+        description.push_str(&reason_text(reason));
     }
     let close = el().key("move-recovery-close").role("button").label_static(t!("common.close")).size(20.0, 20.0).mt(-2.0).mr(-2.0).radius(4.0).center()
         .hover(p.hover).press(p.pressed)
-        .on_press_tx(keep)
+        .on_press(keep)
         .child(icon(&widgets::DIALOG_CLOSE, 16.0).color(p.icon_muted));
     let header = row().key("move-recovery-header").w_full().padding(16.0)
         .child(col().grow(1.0).shrink().min_w(0.0).gap(4.0)
@@ -329,25 +330,25 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
         .child(close);
     let spinning = |label: &str, ink_of: Option<rune::Color>| {
         let label = label.to_owned();
-        let loader = Loader::new().size(16.0).build(kit(p));
+        let loader = Loader::new().size(16.0).build(&kit(p));
         move |style: TextStyle, ink: rune::Color| row().gap(4.0).center_y().child(loader).child(text(label).font(style).color(ink_of.unwrap_or(ink)))
     };
     let danger = p.danger;
     let remove_label = t!("plugin.details.move.recovery.remove");
-    let mut delete = button(remove_label, ButtonVariant::Ghost).disabled(pending).on_press_tx(remove);
+    let mut delete = button(remove_label, ButtonVariant::Ghost).disabled(pending).on_press(remove);
     delete = if removing {
         delete.label_with(spinning(remove_label, Some(danger)))
     } else {
         delete.label_with(move |style, _| text(remove_label).font(style).color(danger))
     };
-    let mut again = button(t!("plugin.details.retry"), ButtonVariant::Contrast).disabled(pending || running).on_press_tx(retry);
+    let mut again = button(t!("plugin.details.retry"), ButtonVariant::Contrast).disabled(pending || running).on_press(retry);
     if retrying {
         again = again.label_with(spinning(t!("plugin.details.retry"), None));
     }
     let actions = row().key("move-recovery-actions").w_full().gap(8.0).justify_end()
-        .child(button(t!("plugin.details.move.recovery.keep"), ButtonVariant::Ghost).on_press_tx(keep).build(kit(p)).key("move-recovery-keep"))
-        .child(delete.build(kit(p)).key("move-recovery-delete"))
-        .child(again.build(kit(p)).key("move-recovery-retry"));
+        .child(button(t!("plugin.details.move.recovery.keep"), ButtonVariant::Ghost).on_press(keep).build(&kit(p)).key("move-recovery-keep"))
+        .child(delete.build(&kit(p)).key("move-recovery-delete"))
+        .child(again.build(&kit(p)).key("move-recovery-retry"));
     let body = match error {
         // `ErrorDetails`: the error in a selectable block above the actions.
         Some(e) => col().key("move-recovery-error").w_full().gap(12.0).px(16.0).pb(16.0)

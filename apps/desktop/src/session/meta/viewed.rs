@@ -8,7 +8,6 @@
 //! to, so a run finishing while it stays open is reported too.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::Duration;
 
 use opencode_kernel::Slot;
@@ -17,6 +16,7 @@ use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::{WireError, WireKind};
 use rune::Tx;
+use rustc_hash::FxHashMap;
 
 use crate::{App, Route, Source};
 
@@ -38,6 +38,16 @@ pub enum Viewing {
 }
 
 impl Viewing {
+    /// Read-only check matching [`Self::step`]: `true` when `step` would leave `self` unchanged.
+    fn matches(&self, session: Option<&str>, focused: bool, ready: bool) -> bool {
+        match (self, session) {
+            (Viewing::Nothing, None) => true,
+            (Viewing::Viewed { session: s }, Some(id)) => s == id,
+            (Viewing::Waiting { session: s }, Some(id)) => s == id && !(focused && ready),
+            _ => false,
+        }
+    }
+
     /// `transitionSessionViewed`: `true` when the session has just been viewed.
     fn step(&mut self, session: Option<&str>, focused: bool, ready: bool) -> bool {
         let Some(session) = session else {
@@ -151,7 +161,7 @@ impl Report {
 thread_local! {
     /// Per server and root session, shared by every window (they all run on the UI thread), so a
     /// failed report retries whichever window is looking.
-    static REPORTS: RefCell<HashMap<(ServerKey, String), Report>> = RefCell::new(HashMap::new());
+    static REPORTS: RefCell<FxHashMap<(ServerKey, String), Report>> = RefCell::new(FxHashMap::default());
 }
 
 fn dispatch(s: &mut App, root: &str, event: Event) {
@@ -184,10 +194,14 @@ fn send(s: &App, root: &str, idle: i64, attempt: u32) -> bool {
 /// (`markViewed`). The window shows it read at once.
 pub fn mark(s: &mut App, id: &str) {
     let root = s.root_of(id).to_owned();
-    let Some(idle) = s.session(&root).filter(|i| i.unread()).and_then(|i| i.idle) else { return };
+    let Some(idle) = s.session(&root).filter(|i| i.unread()).and_then(|i| i.idle.get()) else { return };
+    let cell_id = rune::Tracked::id(&s.sessions);
+    let before = rune::Tracked::version(&s.sessions);
     for info in s.sessions.iter_mut().filter(|i| i.id == root) {
-        info.viewed = Some(idle);
+        info.viewed = opencode_kit::model::OptTimestamp::some(idle);
     }
+    let after = rune::Tracked::version(&s.sessions);
+    crate::session_cost::record_non_cost_lineage_bump(s, cell_id, before, after);
     crate::windows::peer::touch(s);
     if matches!(*s.source, Source::Live { .. }) && s.fixture_run.stage.is_none() {
         dispatch(s, &root, Event::View { idle });
@@ -215,40 +229,109 @@ pub fn connected(s: &mut App) {
     }
 }
 
+/// Explicit timer-arming state for viewed-report retries so each deadline is scheduled once.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RetryWake {
+    #[default]
+    Idle,
+    Armed(i64),
+}
+
+thread_local! {
+    static RETRY_WAKE: std::cell::Cell<RetryWake> = const { std::cell::Cell::new(RetryWake::Idle) };
+}
+
+/// Non-swapping O(1) tri-state readiness probe for parked servers (`session_viewed::poll_retries`),
+/// surfacing future deadlines via `DueAt` so multi-server `RETRY_WAKE` never strands a server.
+pub(crate) fn parked_readiness(
+    server: &opencode_kit::servers::ServerKey,
+    now_ms: i64,
+    now_inst: rune::time::Instant,
+) -> crate::tick::ParkedReadiness {
+    use crate::tick::ParkedReadiness;
+    REPORTS.with_borrow(|reports| {
+        let mut earliest: Option<i64> = None;
+        for ((k, _), r) in reports {
+            if k == server && let Some(due) = r.due() {
+                if due <= now_ms {
+                    return ParkedReadiness::ReadyNow;
+                }
+                earliest = Some(earliest.map_or(due, |e| e.min(due)));
+            }
+        }
+        earliest.map_or(ParkedReadiness::Idle, |due| ParkedReadiness::from_ms_due(due, now_ms, now_inst))
+    })
+}
+
 /// Each frame on a checked-out server: sends the reports whose retry is due.
 pub fn poll_retries(s: &mut App, tx: &mut Tx) {
-    let server = crate::servers::runtime::active(s).clone();
+    let server = crate::servers::runtime::active(s);
     let now = *s.now_ms;
-    let waiting: Vec<(String, i64)> = REPORTS.with_borrow(|reports| {
-        reports.iter().filter(|((k, _), _)| *k == server).filter_map(|((_, root), r)| r.due().map(|due| (root.clone(), due))).collect()
+    let mut due_now: Vec<String> = Vec::new();
+    let mut earliest: Option<i64> = None;
+    REPORTS.with_borrow(|reports| {
+        for ((k, root), r) in reports {
+            if k == server && let Some(due) = r.due() {
+                if due <= now {
+                    due_now.push(root.clone());
+                } else {
+                    earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+                }
+            }
+        }
     });
-    for (root, due) in waiting {
-        if due <= now {
-            dispatch(s, &root, Event::Due { now });
-        } else {
+    for root in due_now {
+        dispatch(s, &root, Event::Due { now });
+    }
+    RETRY_WAKE.with(|cell| match (cell.get(), earliest) {
+        (_, None) => cell.set(RetryWake::Idle),
+        (RetryWake::Armed(prev), Some(due)) if prev > now && prev <= due => {}
+        (_, Some(due)) => {
+            cell.set(RetryWake::Armed(due));
             tx.wake_after(Duration::from_millis(u64::try_from(due - now).unwrap_or(0)));
         }
-    }
+    });
 }
 
 /// Each frame in the window: marks the routed session viewed while the window is focused, and
 /// clears its manual unread mark once it's first seen (`MarkSessionViewed`).
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     poll_retries(s, tx);
-    let session = match &*s.route {
-        Route::Session { server, id } if *server == crate::servers::runtime::current() => Some(id.clone()),
-        _ => None,
-    };
+    let current = crate::servers::runtime::current();
     // The browser build gets no window focus events; its page is the window.
     let focused = cfg!(target_arch = "wasm32") || s.window.focused;
     let ready = crate::session_menu::unread::ready(s);
-    let opened = s.kernel.slots.get_mut(&VIEWING).step(session.as_deref(), focused, ready);
-    let Some(id) = session.filter(|_| focused) else { return opened };
+    let (has_session, needs_step, unread) = {
+        let session = match &*s.route {
+            Route::Session { server, id } if *server == current => Some(id.as_str()),
+            _ => None,
+        };
+        let needs_step = !s.kernel.slots.untracked(&VIEWING).matches(session, focused, ready);
+        let unread = match session {
+            Some(id) if focused => s.session(s.root_of(id)).is_some_and(SessionInfo::unread),
+            _ => false,
+        };
+        (session.is_some(), needs_step, unread)
+    };
+    if !needs_step && !unread {
+        return false;
+    }
+    if !has_session {
+        return s.kernel.slots.get_mut(&VIEWING).step(None, focused, ready);
+    }
+    let id = match &*s.route {
+        Route::Session { id, .. } => id.clone(),
+        _ => unreachable!(),
+    };
+    let opened = needs_step && s.kernel.slots.get_mut(&VIEWING).step(Some(&id), focused, ready);
+    if !focused {
+        return opened;
+    }
     if opened {
         let root = s.root_of(&id).to_owned();
-        crate::session_menu::unread::set(s, &crate::servers::runtime::current(), &root, false);
+        crate::session_menu::unread::set(s, &current, &root, false);
     }
-    let unread = s.session(s.root_of(&id)).is_some_and(SessionInfo::unread);
+    let unread = if opened { s.session(s.root_of(&id)).is_some_and(SessionInfo::unread) } else { unread };
     if unread {
         mark(s, &id);
     }

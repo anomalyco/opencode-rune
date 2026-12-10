@@ -1,8 +1,9 @@
 //! Side tab groups saved state and computed sections
 //! (`packages/app/src/shell/titlebar/tab-groups.ts`, #64407).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 
 /// Automatic grouping mode (`TAB_GROUP_MODES`).
@@ -234,11 +235,30 @@ pub fn effective_mode(mode: Mode, servers: usize) -> Mode {
     if mode == Mode::Server && servers <= 1 { Mode::None } else { mode }
 }
 
-/// `hashGroupColor`: Java string hash over UTF-16 code units, choosing among unused colors first.
-pub fn hash_color(seed: &str, used: &BTreeSet<&'static str>) -> Color {
+#[inline]
+fn color_bit(c: Color) -> u8 {
+    match c {
+        Color::Blue => 1 << 0,
+        Color::Green => 1 << 1,
+        Color::Orange => 1 << 2,
+        Color::Purple => 1 << 3,
+        Color::Cyan => 1 << 4,
+        Color::Pink => 1 << 5,
+        Color::Gray => 1 << 6,
+    }
+}
+
+fn hash_color_mask(seed: &str, used_mask: u8) -> Color {
     let hash = seed.encode_utf16().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)));
-    let free: Vec<Color> = AUTO_COLORS.into_iter().filter(|c| !used.contains(c.name())).collect();
-    let pool = if free.is_empty() { AUTO_COLORS.to_vec() } else { free };
+    let mut free = [Color::Blue; AUTO_COLORS.len()];
+    let mut len = 0usize;
+    for c in AUTO_COLORS {
+        if used_mask & color_bit(c) == 0 {
+            free[len] = c;
+            len += 1;
+        }
+    }
+    let pool: &[Color] = if len == 0 { &AUTO_COLORS } else { &free[..len] };
     pool[(i64::from(hash).unsigned_abs() % pool.len() as u64) as usize]
 }
 
@@ -259,25 +279,36 @@ pub fn next_manual_number(existing: &[ManualGroup], format: &dyn Fn(usize) -> St
 /// Keeps the default color each group was first given (`remembered`), and picks one for a new
 /// group in sorted seed order, avoiding colors the other present groups already use. Recoloring,
 /// reordering, filtering or closing one group never changes another group's color (`#65165`).
-fn stable_colors(seeds: impl IntoIterator<Item = String>, prefix: &str, remembered: &BTreeMap<String, Color>) -> HashMap<String, Color> {
-    let unique: BTreeSet<String> = seeds.into_iter().collect();
-    let mut used: BTreeSet<&'static str> = unique
-        .iter()
-        .filter_map(|seed| remembered.get(&format!("{prefix}{seed}")).map(|c| c.name()))
-        .collect();
-    let mut out = HashMap::new();
-    for seed in &unique {
+fn stable_colors<'a>(
+    seeds: impl IntoIterator<Item = &'a str>,
+    prefix: &str,
+    remembered: &BTreeMap<String, Color>,
+) -> FxHashMap<&'a str, Color> {
+    let unique: BTreeSet<&'a str> = seeds.into_iter().collect();
+    let mut key_buf = String::with_capacity(prefix.len() + 24);
+    let mut used_mask = 0u8;
+    let mut out = FxHashMap::with_capacity_and_hasher(unique.len(), Default::default());
+    for &seed in &unique {
+        key_buf.clear();
+        key_buf.push_str(prefix);
+        key_buf.push_str(seed);
+        if let Some(&saved) = remembered.get(&key_buf) {
+            used_mask |= color_bit(saved);
+            if !(prefix == "project:" && seed == "other") {
+                out.insert(seed, saved);
+            }
+        }
+    }
+    for seed in unique {
         if prefix == "project:" && seed == "other" {
-            out.insert(seed.clone(), Color::Gray);
+            out.insert(seed, Color::Gray);
             continue;
         }
-        if let Some(&saved) = remembered.get(&format!("{prefix}{seed}")) {
-            out.insert(seed.clone(), saved);
-            continue;
-        }
-        let picked = hash_color(seed, &used);
-        used.insert(picked.name());
-        out.insert(seed.clone(), picked);
+        out.entry(seed).or_insert_with(|| {
+            let picked = hash_color_mask(seed, used_mask);
+            used_mask |= color_bit(picked);
+            picked
+        });
     }
     out
 }
@@ -287,48 +318,49 @@ fn stable_colors(seeds: impl IntoIterator<Item = String>, prefix: &str, remember
 /// in tab order and colors depend on which groups are open, so closing one tab could reorder or
 /// recolor the groups that remain.
 pub fn remember_auto_groups(groups: &[Group], doc: &Doc) -> Option<(Vec<String>, BTreeMap<String, Color>)> {
-    let auto: Vec<&Group> = groups.iter().filter(|g| matches!(g.kind, Kind::Server | Kind::Project)).collect();
-    let known: BTreeSet<&str> = doc.group_order.iter().map(String::as_str).collect();
-    let added: Vec<&Group> = auto.iter().copied().filter(|g| !known.contains(g.key.as_str())).collect();
-    let uncolored: Vec<&Group> = auto.iter().copied().filter(|g| !doc.colors.contains_key(&g.key)).collect();
-    if added.is_empty() && uncolored.is_empty() {
+    let any_missing = groups.iter().any(|g| {
+        matches!(g.kind, Kind::Server | Kind::Project)
+            && (!doc.group_order.iter().any(|k| k == &g.key) || !doc.colors.contains_key(&g.key))
+    });
+    if !any_missing {
         return None;
     }
+    let known: BTreeSet<&str> = doc.group_order.iter().map(String::as_str).collect();
     let mut group_order = doc.group_order.clone();
-    group_order.extend(added.into_iter().map(|g| g.key.clone()));
     let mut colors = doc.colors.clone();
-    for g in uncolored {
-        colors.insert(g.key.clone(), g.default_color);
+    for g in groups.iter().filter(|g| matches!(g.kind, Kind::Server | Kind::Project)) {
+        if !known.contains(g.key.as_str()) {
+            group_order.push(g.key.clone());
+        }
+        colors.entry(g.key.clone()).or_insert(g.default_color);
     }
     Some((group_order, colors))
 }
 
-pub fn matches(meta: &Meta, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    let has = |s: &str| s.to_lowercase().contains(&q);
-    has(&meta.title) || has(&meta.server_label) || meta.project_name.as_deref().is_some_and(has) || meta.directory.as_deref().is_some_and(has)
+fn matches_lower(meta: &Meta, q: &str) -> bool {
+    let has = |s: &str| s.to_lowercase().contains(q);
+    has(&meta.title)
+        || has(&meta.server_label)
+        || meta.project_name.as_deref().is_some_and(has)
+        || meta.directory.as_deref().is_some_and(has)
 }
 
-fn apply_saved_order(groups: Vec<Group>, order: &[String]) -> Vec<Group> {
-    if order.is_empty() {
+pub fn matches(meta: &Meta, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || matches_lower(meta, &q)
+}
+
+fn apply_saved_order(mut groups: Vec<Group>, order: &[String]) -> Vec<Group> {
+    if order.is_empty() || groups.len() <= 1 {
         return groups;
     }
-    let rank: HashMap<&str, usize> = order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    let mut ranked: Vec<(Option<usize>, usize, Group)> = groups
-        .into_iter()
-        .enumerate()
-        .map(|(i, g)| (rank.get(g.key.as_str()).copied(), i, g))
-        .collect();
-    ranked.sort_by(|a, b| match (a.0, b.0) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.1.cmp(&b.1),
-    });
-    ranked.into_iter().map(|(_, _, g)| g).collect()
+    if order.len() <= 16 {
+        groups.sort_by_key(|g| order.iter().rposition(|k| k == &g.key).unwrap_or(usize::MAX));
+    } else {
+        let rank: FxHashMap<&str, usize> = order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+        groups.sort_by_key(|g| rank.get(g.key.as_str()).copied().unwrap_or(usize::MAX));
+    }
+    groups
 }
 
 pub fn prune_empty(groups: &[ManualGroup], assignments: &BTreeMap<String, String>) -> Vec<ManualGroup> {
@@ -338,10 +370,13 @@ pub fn prune_empty(groups: &[ManualGroup], assignments: &BTreeMap<String, String
 
 /// `canonicalizeManualTabOrder`: keeps every manual group's tabs contiguous at the first tab's slot.
 pub fn canonical_order(keys: &[String], assignments: &BTreeMap<String, String>) -> Vec<String> {
-    let mut by_group: HashMap<&str, Vec<String>> = HashMap::new();
+    if assignments.is_empty() {
+        return keys.to_vec();
+    }
+    let mut by_group: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for k in keys {
         if let Some(g) = assignments.get(k) {
-            by_group.entry(g.as_str()).or_default().push(k.clone());
+            by_group.entry(g.as_str()).or_default().push(k.as_str());
         }
     }
     let mut emitted = BTreeSet::new();
@@ -349,7 +384,11 @@ pub fn canonical_order(keys: &[String], assignments: &BTreeMap<String, String>) 
     for k in keys {
         match assignments.get(k) {
             None => out.push(k.clone()),
-            Some(g) if emitted.insert(g.as_str()) => out.extend(by_group.remove(g.as_str()).unwrap_or_default()),
+            Some(g) if emitted.insert(g.as_str()) => {
+                if let Some(group_keys) = by_group.remove(g.as_str()) {
+                    out.extend(group_keys.into_iter().map(str::to_owned));
+                }
+            }
             Some(_) => {}
         }
     }
@@ -360,6 +399,14 @@ pub fn canonical_order(keys: &[String], assignments: &BTreeMap<String, String>) 
 /// assignments for closed tabs.
 pub fn reconcile(previous: &[String], next: &[String], assignments: &BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
     if assignments.is_empty() || next.is_empty() {
+        return None;
+    }
+    let has_promotion = previous.len() == next.len()
+        && previous.iter().zip(next).any(|(p, n)| {
+            p != n && p.starts_with("draft:") && assignments.contains_key(p) && !previous.contains(n)
+        });
+    let has_removed = assignments.keys().any(|k| !next.contains(k));
+    if !has_promotion && !has_removed {
         return None;
     }
     let prev_set: BTreeSet<&String> = previous.iter().collect();
@@ -385,8 +432,9 @@ pub fn reconcile(previous: &[String], next: &[String], assignments: &BTreeMap<St
 
 /// `buildComputedTabGroups`: returns `None` when the strip renders as a plain ungrouped list.
 pub fn build(items: &[Meta], doc: &Doc, servers: usize, known_servers: &[String], query: &str, other: &str) -> Option<Vec<Group>> {
-    let searching = !query.trim().is_empty();
-    let filtered: Vec<usize> = (0..items.len()).filter(|&i| !searching || matches(&items[i], query)).collect();
+    let q = query.trim().to_lowercase();
+    let searching = !q.is_empty();
+    let filtered: Vec<usize> = (0..items.len()).filter(|&i| !searching || matches_lower(&items[i], &q)).collect();
     let collapsed = |key: &str| !searching && doc.collapsed.get(key).copied().unwrap_or(false);
     match effective_mode(doc.mode, servers) {
         Mode::None if !doc.manual_groups.is_empty() => Some(manual(items, &filtered, doc, searching)),
@@ -404,19 +452,20 @@ pub fn build(items: &[Meta], doc: &Doc, servers: usize, known_servers: &[String]
         }]),
         mode => {
             let (prefix, kind) = if mode == Mode::Server { ("server:", Kind::Server) } else { ("project:", Kind::Project) };
-            let seed = |m: &Meta| match mode {
-                Mode::Server => m.server.clone(),
-                _ => m.project_id.clone().or_else(|| m.directory.clone()).unwrap_or_else(|| "other".into()),
-            };
-            let seeds: Vec<String> = if mode == Mode::Server {
-                known_servers.iter().cloned().chain(items.iter().map(seed)).collect()
+            fn seed_of(mode: Mode, m: &Meta) -> &str {
+                match mode {
+                    Mode::Server => m.server.as_str(),
+                    _ => m.project_id.as_deref().or(m.directory.as_deref()).unwrap_or("other"),
+                }
+            }
+            let colors = if mode == Mode::Server {
+                stable_colors(known_servers.iter().map(String::as_str).chain(items.iter().map(|m| seed_of(mode, m))), prefix, &doc.colors)
             } else {
-                items.iter().map(seed).collect()
+                stable_colors(items.iter().map(|m| seed_of(mode, m)), prefix, &doc.colors)
             };
-            let colors = stable_colors(seeds, prefix, &doc.colors);
-            let mut buckets: Vec<(String, Vec<usize>)> = Vec::new();
+            let mut buckets: Vec<(&str, Vec<usize>)> = Vec::new();
             for &i in &filtered {
-                let s = seed(&items[i]);
+                let s = seed_of(mode, &items[i]);
                 match buckets.iter_mut().find(|(k, _)| *k == s) {
                     Some((_, rows)) => rows.push(i),
                     None => buckets.push((s, vec![i])),
@@ -439,7 +488,7 @@ pub fn build(items: &[Meta], doc: &Doc, servers: usize, known_servers: &[String]
                         .filter(|n| !n.is_empty())
                         .map_or_else(|| default_name.clone(), str::to_owned);
                     let fallback = if mode == Mode::Server { Color::Blue } else { Color::Gray };
-                    let default_color = colors.get(&seed).copied().unwrap_or(fallback);
+                    let default_color = colors.get(seed).copied().unwrap_or(fallback);
                     let color = override_entry.and_then(|o| o.color).unwrap_or(default_color);
                     let c = collapsed(&key);
                     Group {
@@ -468,12 +517,16 @@ fn manual(items: &[Meta], filtered: &[usize], doc: &Doc, searching: bool) -> Vec
     };
     let mut out = Vec::new();
     let mut run: Vec<usize> = Vec::new();
-    let mut emitted = BTreeSet::new();
-    let flush = |run: &mut Vec<usize>, out: &mut Vec<Group>| {
-        if let Some(&first) = run.first() {
+    let mut emitted: BTreeSet<&str> = BTreeSet::new();
+    let flush = |run: &mut Vec<usize>, out: &mut Vec<Group>, before_id: Option<&str>| {
+        if !run.is_empty() {
             let all = std::mem::take(run);
+            let key = match before_id {
+                Some(id) => format!("ungrouped:before:{id}"),
+                None => "ungrouped:tail".to_owned(),
+            };
             out.push(Group {
-                key: format!("ungrouped:{}", items[first].key),
+                key,
                 kind: Kind::Ungrouped,
                 default_name: String::new(),
                 name: String::new(),
@@ -490,10 +543,10 @@ fn manual(items: &[Meta], filtered: &[usize], doc: &Doc, searching: bool) -> Vec
             run.push(i);
             continue;
         };
-        if !emitted.insert(g.id.clone()) {
+        if !emitted.insert(g.id.as_str()) {
             continue;
         }
-        flush(&mut run, &mut out);
+        flush(&mut run, &mut out, Some(&g.id));
         let rows: Vec<usize> = filtered.iter().copied().filter(|&j| group_of(j).is_some_and(|x| x.id == g.id)).collect();
         let key = format!("manual:{}", g.id);
         let collapsed = !searching && doc.collapsed.get(&key).copied().unwrap_or(false);
@@ -509,6 +562,6 @@ fn manual(items: &[Meta], filtered: &[usize], doc: &Doc, searching: bool) -> Vec
             all: rows,
         });
     }
-    flush(&mut run, &mut out);
+    flush(&mut run, &mut out, None);
     out
 }

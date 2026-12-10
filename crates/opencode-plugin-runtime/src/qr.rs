@@ -4,11 +4,17 @@
 //! its dark modules inside a 4-module quiet zone, which `ui.icon` draws crisp at any size in the
 //! icon's color. Encoding keeps nothing: the icon is interned once per text.
 
-use mlua::{Lua, Table};
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
+use opencode_plugin_spec as spec;
 use qrcode::bits::Bits;
 use qrcode::{EcLevel, QrCode, Version};
+use rune_psychoscript::bridge::{HostCtx, Val};
+use rune_psychoscript::{JsError, JsResult};
 
-use crate::luau::method;
+use crate::bindings::{Encoded as EncodedReturn, services::qr as binding};
 
 /// The quiet zone, in modules.
 pub const BORDER: usize = 4;
@@ -21,20 +27,28 @@ pub struct Encoded {
     pub icon: String,
 }
 
-/// Populates the Luau `Qr` service table (`Qr:Encode(text)`).
-pub fn build(lua: &Lua, t: &Table) -> mlua::Result<()> {
-    method(lua, t, "Encode", |lua, text: String| {
-        let encoded = encode(&text).ok_or_else(|| mlua::Error::runtime(format!("Qr:Encode: the text is too long for a QR code ({} bytes)", text.len())))?;
-        let out = lua.create_table()?;
-        out.raw_set("size", encoded.size)?;
-        out.raw_set("icon", encoded.icon)?;
-        let list = lua.create_table_with_capacity(encoded.modules.len(), 0)?;
-        for (i, dark) in encoded.modules.into_iter().enumerate() {
-            list.raw_set(i + 1, dark)?;
+struct QrHost;
+
+impl binding::Service for QrHost {
+    fn encode(&self, _ctx: &mut HostCtx<'_>, text: String) -> JsResult<EncodedReturn<spec::QrCode>> {
+        let encoded = encode(&text).ok_or_else(|| {
+            JsError::runtime(format!(
+                "Qr.Encode: the text is too long for a QR code ({} bytes)",
+                text.len()
+            ))
+        })?;
+        Ok(spec::QrCode {
+            size: encoded.size as i64,
+            modules: encoded.modules,
+            icon: encoded.icon,
         }
-        out.raw_set("modules", list)?;
-        Ok(out)
-    })
+        .into())
+    }
+}
+
+/// Populates the JS `Qr` service object (`Qr.Encode(text)`) for the given plugin `half`.
+pub fn build(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half) -> JsResult<()> {
+    binding::register(ctx, obj, half, Rc::new(QrHost))
 }
 
 /// Encodes `text`'s UTF-8 bytes in byte mode at error correction level L, returning its `size × size`
@@ -54,23 +68,57 @@ pub fn encode_matrix(text: &str) -> Option<(usize, Vec<bool>)> {
         QrCode::with_bits(bits, EcLevel::L).ok()
     })?;
     let width = code.width();
-    let modules = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
+    let modules = code
+        .to_colors()
+        .into_iter()
+        .map(|c| c == qrcode::Color::Dark)
+        .collect();
     Some((width, modules))
+}
+
+#[inline]
+fn push_dec_usize(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
 }
 
 /// The code's icon name: one path of its dark modules, interned under a name its text decides.
 pub fn intern_icon(text: &str, width: usize, modules: &[bool]) -> String {
-    let name = format!("qr-{:016x}", fnv(text));
-    let mut path = String::with_capacity(width * width * 8);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hash = fnv(text);
+    let mut name = String::with_capacity(19);
+    name.push_str("qr-");
+    for shift in (0..16).rev() {
+        name.push(HEX[((hash >> (shift * 4)) & 0x0f) as usize] as char);
+    }
+    let mut body = String::with_capacity(64 + width * width * 8);
+    body.push_str(r#"<path d=""#);
     for (i, _) in modules.iter().enumerate().filter(|(_, dark)| **dark) {
         let (x, y) = (i % width + BORDER, i / width + BORDER);
-        path.push_str(&format!("M{x} {y}h1v1h-1z"));
+        body.push('M');
+        push_dec_usize(&mut body, x);
+        body.push(' ');
+        push_dec_usize(&mut body, y);
+        body.push_str("h1v1h-1z");
     }
-    let body = format!(r#"<path d="{path}" fill="currentColor" shape-rendering="crispEdges"/>"#);
+    body.push_str(r#"" fill="currentColor" shape-rendering="crispEdges"/>"#);
     crate::icons::intern_icon("", &name, &body, (width + 2 * BORDER) as f32);
     name
 }
 
 fn fnv(s: &str) -> u64 {
-    s.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
+    s.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
+    })
 }

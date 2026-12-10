@@ -62,15 +62,8 @@ pub struct DiffOptions {
 
 impl Default for DiffOptions {
     fn default() -> Self {
-        Self {
-            zstd_level: DEFAULT_ZSTD_LEVEL,
-            zstd_threads: None,
-            sort_partitions: 1,
-            scan_chunk_size: Some(DEFAULT_SCAN_CHUNK_BYTES),
-            min_patch_bytes: DEFAULT_MIN_PATCH_BYTES,
-            from_sha256: None,
-            to_sha256: None,
-        }
+        let scan_chunk_size = Some(DEFAULT_SCAN_CHUNK_BYTES);
+        Self { zstd_level: DEFAULT_ZSTD_LEVEL, zstd_threads: None, sort_partitions: 1, scan_chunk_size, min_patch_bytes: DEFAULT_MIN_PATCH_BYTES, from_sha256: None, to_sha256: None }
     }
 }
 
@@ -86,20 +79,12 @@ pub struct DiffStats {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ReheaderStats {
-    pub patch_file_bytes: u64,
-    pub patch_sha256: String,
-}
+pub struct ReheaderStats { pub patch_file_bytes: u64, pub patch_sha256: String }
 
 /// Rewrites `from_sha256` and `to_sha256` in an existing `ocpatch-v1` patch header without
 /// decompressing or recompressing the Zstd payload stream. Used in CI when `.tar.zst` and
 /// `.zip` targets unpack to the exact same signed bundle tree.
-pub fn reheader_patch(
-    in_path: &Path,
-    out_path: &Path,
-    from_sha256: String,
-    to_sha256: String,
-) -> Result<ReheaderStats, String> {
+pub fn reheader_patch(in_path: &Path, out_path: &Path, from_sha256: String, to_sha256: String) -> Result<ReheaderStats, String> {
     format::validate_sha256(&from_sha256, "from_sha256")?;
     format::validate_sha256(&to_sha256, "to_sha256")?;
     if let (Ok(cin), Ok(cout)) = (fs::canonicalize(in_path), fs::canonicalize(out_path))
@@ -112,81 +97,66 @@ pub fn reheader_patch(
     let mut manifest = format::read_header(&mut reader)?;
     manifest.from_sha256 = Some(from_sha256);
     manifest.to_sha256 = Some(to_sha256);
-    format::validate_manifest(&manifest)?;
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
-    if manifest_bytes.len() > format::MAX_MANIFEST_BYTES {
-        return Err(format!("manifest exceeds {} bytes", format::MAX_MANIFEST_BYTES));
-    }
-    let manifest_len = u32::try_from(manifest_bytes.len())
-        .map_err(|_| "manifest exceeds u32::MAX bytes".to_owned())?;
+    let manifest_bytes = encode_manifest(&manifest)?;
     let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("could not create output dir: {e}"))?;
-    let tmp_name = format!(
-        ".{}.reheader-{}.tmp",
-        out_path.file_name().and_then(|n| n.to_str()).unwrap_or("patch"),
-        std::process::id(),
-    );
+    let tmp_name = format!(".{}.reheader-{}.tmp", out_path.file_name().and_then(|n| n.to_str()).unwrap_or("patch"), std::process::id());
     let tmp_path = parent.join(tmp_name);
-    let write_res = (|| -> Result<(), String> {
-        let out_file = File::create(&tmp_path).map_err(|e| format!("could not create {}: {e}", tmp_path.display()))?;
-        let mut out = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
-        out.write_all(MAGIC).map_err(|e| format!("write magic failed: {e}"))?;
-        out.write_all(&manifest_len.to_le_bytes()).map_err(|e| format!("write manifest len failed: {e}"))?;
-        out.write_all(&manifest_bytes).map_err(|e| format!("write manifest failed: {e}"))?;
-        let copied = io::copy(&mut reader, &mut out).map_err(|e| format!("copy payload failed: {e}"))?;
-        if copied == 0 {
-            return Err("reheader input has empty zstd payload".to_owned());
-        }
-        out.flush().map_err(|e| format!("flush output failed: {e}"))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
+    // The temp file goes away whether the write or the move into `out_path` fails.
+    let moved = write_patch_archive(&tmp_path, &manifest_bytes, &mut reader)
+        .and_then(|copied| if copied == 0 { Err("reheader input has empty zstd payload".to_owned()) } else { Ok(()) })
+        .and_then(|()| fs::rename(&tmp_path, out_path).map_err(|err| format!("could not move reheadered patch into {}: {err}", out_path.display())));
+    if let Err(err) = moved {
         fs::remove_file(&tmp_path).ok();
         return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, out_path) {
-        fs::remove_file(&tmp_path).ok();
-        return Err(format!("could not move reheadered patch into {}: {err}", out_path.display()));
     }
     let (patch_file_bytes, patch_sha256) = format::sha256_file(out_path)?;
     Ok(ReheaderStats { patch_file_bytes, patch_sha256 })
 }
 
-struct ScannedFile {
-    full: PathBuf,
-    size: u64,
-    sha256: String,
-    mode: u32,
-}
-
-enum ScannedEntry {
-    File(ScannedFile),
-    Symlink(String),
-}
-
-struct ScannedTree {
-    dirs: Vec<String>,
-    entries: BTreeMap<String, ScannedEntry>,
-}
-
-pub fn create_patch(
-    old_dir: &Path,
-    new_dir: &Path,
-    out_path: &Path,
-    opts: &DiffOptions,
-) -> Result<DiffStats, String> {
-    if let Some(sha) = &opts.from_sha256 {
-        format::validate_sha256(sha, "from_sha256")?;
+fn encode_manifest(manifest: &PatchManifest) -> Result<Vec<u8>, String> {
+    format::validate_manifest(manifest)?;
+    let bytes = serde_json::to_vec(manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+    if bytes.len() > format::MAX_MANIFEST_BYTES {
+        return Err(format!("manifest exceeds {} bytes", format::MAX_MANIFEST_BYTES));
     }
-    if let Some(sha) = &opts.to_sha256 {
-        format::validate_sha256(sha, "to_sha256")?;
-    }
-    let diff_params = bidiff::DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
-        .map_err(|e| format!("invalid bidiff params: {e}"))?;
+    Ok(bytes)
+}
 
+fn write_patch_archive(out_path: &Path, manifest_bytes: &[u8], payload: &mut impl Read) -> Result<u64, String> {
+    let manifest_len = u32::try_from(manifest_bytes.len()).map_err(|_| "manifest exceeds u32::MAX bytes".to_owned())?;
+    let out_file = File::create(out_path).map_err(|e| format!("could not create {}: {e}", out_path.display()))?;
+    let mut out = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
+    out.write_all(MAGIC).map_err(|e| format!("write magic failed: {e}"))?;
+    out.write_all(&manifest_len.to_le_bytes()).map_err(|e| format!("write manifest len failed: {e}"))?;
+    out.write_all(manifest_bytes).map_err(|e| format!("write manifest failed: {e}"))?;
+    let copied = io::copy(payload, &mut out).map_err(|e| format!("copy payload failed: {e}"))?;
+    out.flush().map_err(|e| format!("flush output failed: {e}"))?;
+    Ok(copied)
+}
+
+fn copy_entry(rel: &str, source: String, new_file: &ScannedFile) -> Entry {
+    Entry::Copy { path: rel.to_owned(), source, size: new_file.size, sha256: new_file.sha256.clone(), mode: new_file.mode }
+}
+
+fn add_payload_bytes(total: &mut u64, delta: u64) -> Result<(), String> {
+    *total = total.checked_add(delta).ok_or_else(|| "raw payload byte overflow".to_owned())?;
+    Ok(())
+}
+
+struct ScannedFile { full: PathBuf, size: u64, sha256: String, mode: u32 }
+
+enum ScannedEntry { File(ScannedFile), Symlink(String) }
+
+struct ScannedTree { dirs: Vec<String>, entries: BTreeMap<String, ScannedEntry> }
+
+pub fn create_patch(old_dir: &Path, new_dir: &Path, out_path: &Path, opts: &DiffOptions) -> Result<DiffStats, String> {
+    for (sha, label) in [(&opts.from_sha256, "from_sha256"), (&opts.to_sha256, "to_sha256")] {
+        if let Some(sha) = sha { format::validate_sha256(sha, label)?; }
+    }
+    let diff_params = bidiff::DiffParams::new(opts.sort_partitions, opts.scan_chunk_size).map_err(|e| format!("invalid bidiff params: {e}"))?;
     let old_tree = scan_tree(old_dir)?;
     let new_tree = scan_tree(new_dir)?;
-
     let mut old_by_path: BTreeMap<&str, &ScannedFile> = BTreeMap::new();
     let mut old_by_sha: BTreeMap<&str, &str> = BTreeMap::new();
     for (rel, entry) in &old_tree.entries {
@@ -203,15 +173,7 @@ pub fn create_patch(
     }
 
     let tmp_payload = out_path.with_extension(format!("payload-{}.tmp", std::process::id()));
-    let result = build_patch_files(
-        &old_by_path,
-        &old_by_sha,
-        &new_tree,
-        &diff_params,
-        opts,
-        &tmp_payload,
-        out_path,
-    );
+    let result = build_patch_files(&old_by_path, &old_by_sha, &new_tree, &diff_params, opts, &tmp_payload, out_path);
     fs::remove_file(&tmp_payload).ok();
     result
 }
@@ -229,29 +191,20 @@ fn build_patch_files(
     let payload_file = File::create(tmp_payload).map_err(|e| format!("could not create temp payload: {e}"))?;
     let mut encoder = zstd::stream::write::Encoder::new(BufWriter::with_capacity(IO_BUF_BYTES, payload_file), opts.zstd_level)
         .map_err(|e| format!("could not create zstd encoder: {e}"))?;
-    encoder
-        .window_log(DIFF_WINDOW_LOG)
-        .map_err(|e| format!("could not set zstd window_log: {e}"))?;
+    encoder.window_log(DIFF_WINDOW_LOG).map_err(|e| format!("could not set zstd window_log: {e}"))?;
     match opts.zstd_threads {
-        Some(workers) if workers > 1 => {
-            encoder
-                .multithread(workers)
-                .map_err(|e| format!("could not enable {workers} zstd threads: {e}"))?;
-        }
+        Some(workers) if workers > 1 => encoder.multithread(workers).map_err(|e| format!("could not enable {workers} zstd threads: {e}"))?,
         Some(_) => {}
         None => {
-            let workers = std::thread::available_parallelism()
-                .map(|n| u32::try_from(n.get().min(8)).unwrap_or(1))
-                .unwrap_or(1);
+            let workers = std::thread::available_parallelism().map(|n| u32::try_from(n.get().min(8)).unwrap_or(1)).unwrap_or(1);
             if workers > 1 {
                 encoder.multithread(workers).ok();
             }
         }
     }
-
     let mut entries = Vec::with_capacity(new_tree.entries.len());
     let mut stats = DiffStats::default();
-
+    let mut io_buf = vec![0u8; IO_BUF_BYTES];
     for (rel, scanned) in &new_tree.entries {
         match scanned {
             ScannedEntry::Symlink(target) => {
@@ -260,27 +213,13 @@ fn build_patch_files(
                 stats.symlinks += 1;
             }
             ScannedEntry::File(new_file) => {
-                if let Some(old_same) = old_by_path.get(rel.as_str())
-                    && old_same.sha256 == new_file.sha256
-                {
-                    entries.push(Entry::Copy {
-                        path: rel.clone(),
-                        source: rel.clone(),
-                        size: new_file.size,
-                        sha256: new_file.sha256.clone(),
-                        mode: new_file.mode,
-                    });
-                    stats.copied_files += 1;
-                    continue;
-                }
-                if let Some(old_rel) = old_by_sha.get(new_file.sha256.as_str()) {
-                    entries.push(Entry::Copy {
-                        path: rel.clone(),
-                        source: (*old_rel).to_owned(),
-                        size: new_file.size,
-                        sha256: new_file.sha256.clone(),
-                        mode: new_file.mode,
-                    });
+                let copy_source = old_by_path
+                    .get(rel.as_str())
+                    .filter(|old_same| old_same.sha256 == new_file.sha256)
+                    .map(|_| rel.clone())
+                    .or_else(|| old_by_sha.get(new_file.sha256.as_str()).map(|&r| r.to_owned()));
+                if let Some(source) = copy_source {
+                    entries.push(copy_entry(rel, source, new_file));
                     stats.copied_files += 1;
                     continue;
                 }
@@ -288,46 +227,24 @@ fn build_patch_files(
                     && new_file.size >= opts.min_patch_bytes
                     && old_same.size >= opts.min_patch_bytes
                 {
-                    let old_bytes = fs::read(&old_same.full)
-                        .map_err(|e| format!("could not read {}: {e}", old_same.full.display()))?;
-                    let new_bytes = fs::read(&new_file.full)
-                        .map_err(|e| format!("could not read {}: {e}", new_file.full.display()))?;
+                    let old_bytes = fs::read(&old_same.full).map_err(|e| format!("could not read {}: {e}", old_same.full.display()))?;
+                    let new_bytes = fs::read(&new_file.full).map_err(|e| format!("could not read {}: {e}", new_file.full.display()))?;
                     let mut raw_patch = Vec::with_capacity(new_bytes.len().saturating_add(4096));
-                    diff_file_bytes(&old_bytes, &new_bytes, &mut raw_patch, diff_params)
-                        .map_err(|e| format!("bidiff failed for {rel}: {e}"))?;
+                    diff_file_bytes(&old_bytes, &new_bytes, &mut raw_patch, diff_params).map_err(|e| format!("bidiff failed for {rel}: {e}"))?;
                     let payload_size = raw_patch.len() as u64;
                     if patch_is_worthwhile(&raw_patch, new_file.size) {
                         encoder.write_all(&raw_patch).map_err(|e| format!("zstd write failed for {rel}: {e}"))?;
-                        entries.push(Entry::Patch {
-                            path: rel.clone(),
-                            source: rel.clone(),
-                            base_size: old_same.size,
-                            base_sha256: old_same.sha256.clone(),
-                            size: new_file.size,
-                            sha256: new_file.sha256.clone(),
-                            payload_size,
-                            mode: new_file.mode,
-                        });
+                        let (base_size, base_sha256) = (old_same.size, old_same.sha256.clone());
+                        entries.push(Entry::Patch { path: rel.clone(), source: rel.clone(), base_size, base_sha256, size: new_file.size, sha256: new_file.sha256.clone(), payload_size, mode: new_file.mode });
                         stats.patched_files += 1;
-                        stats.raw_payload_bytes = stats
-                            .raw_payload_bytes
-                            .checked_add(payload_size)
-                            .ok_or_else(|| "raw payload byte overflow".to_owned())?;
+                        add_payload_bytes(&mut stats.raw_payload_bytes, payload_size)?;
                         continue;
                     }
                 }
-                stream_file_exact(&new_file.full, new_file.size, &mut encoder)?;
-                entries.push(Entry::Replace {
-                    path: rel.clone(),
-                    size: new_file.size,
-                    sha256: new_file.sha256.clone(),
-                    mode: new_file.mode,
-                });
+                stream_file_exact(&new_file.full, new_file.size, &mut encoder, &mut io_buf)?;
+                entries.push(Entry::Replace { path: rel.clone(), size: new_file.size, sha256: new_file.sha256.clone(), mode: new_file.mode });
                 stats.replaced_files += 1;
-                stats.raw_payload_bytes = stats
-                    .raw_payload_bytes
-                    .checked_add(new_file.size)
-                    .ok_or_else(|| "raw payload byte overflow".to_owned())?;
+                add_payload_bytes(&mut stats.raw_payload_bytes, new_file.size)?;
             }
         }
     }
@@ -335,87 +252,37 @@ fn build_patch_files(
     let mut payload_writer = encoder.finish().map_err(|e| format!("zstd finish failed: {e}"))?;
     payload_writer.flush().map_err(|e| format!("temp payload flush failed: {e}"))?;
     drop(payload_writer);
-
-    let manifest = PatchManifest {
-        format: FORMAT_NAME.to_owned(),
-        from_sha256: opts.from_sha256.clone(),
-        to_sha256: opts.to_sha256.clone(),
-        dirs: new_tree.dirs.clone(),
-        entries,
-    };
-    format::validate_manifest(&manifest)?;
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
-    let manifest_len = u32::try_from(manifest_bytes.len())
-        .map_err(|_| "manifest exceeds u32::MAX bytes".to_owned())?;
-
-    let out_file = File::create(out_path).map_err(|e| format!("could not create {}: {e}", out_path.display()))?;
-    let mut out = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
-    out.write_all(MAGIC).map_err(|e| format!("write magic failed: {e}"))?;
-    out.write_all(&manifest_len.to_le_bytes()).map_err(|e| format!("write manifest len failed: {e}"))?;
-    out.write_all(&manifest_bytes).map_err(|e| format!("write manifest failed: {e}"))?;
-    let mut compressed = BufReader::with_capacity(
-        IO_BUF_BYTES,
-        File::open(tmp_payload).map_err(|e| format!("open temp payload failed: {e}"))?,
-    );
-    io::copy(&mut compressed, &mut out).map_err(|e| format!("copy payload failed: {e}"))?;
-    out.flush().map_err(|e| format!("flush output failed: {e}"))?;
-    drop(out);
-
-    let (patch_bytes, patch_sha) = format::sha256_file(out_path)?;
+    let (from_sha256, to_sha256) = (opts.from_sha256.clone(), opts.to_sha256.clone());
+    let manifest = PatchManifest { format: FORMAT_NAME.to_owned(), from_sha256, to_sha256, dirs: new_tree.dirs.clone(), entries };
+    let manifest_bytes = encode_manifest(&manifest)?;
+    let payload = File::open(tmp_payload).map_err(|e| format!("open temp payload failed: {e}"))?;
+    write_patch_archive(out_path, &manifest_bytes, &mut BufReader::with_capacity(IO_BUF_BYTES, payload))?;
+    let (patch_bytes, patch_sha) = format::sha256_file_with_buf(out_path, &mut io_buf)?;
     stats.patch_file_bytes = patch_bytes;
     stats.patch_sha256 = patch_sha;
     Ok(stats)
 }
 
 #[derive(Clone, Copy, Debug)]
-struct IdenticalSpan {
-    old_start: usize,
-    new_start: usize,
-    len: usize,
-}
+struct IdenticalSpan { old_start: usize, new_start: usize, len: usize }
 
 /// Computes a standard `bidiff` stream while skipping large unchanged spans (>= 1 MiB, aligned
 /// or byte-shifted) so `divsufsort` and `BsdiffIterator` only index and scan changed regions.
-fn diff_file_bytes(
-    old_bytes: &[u8],
-    new_bytes: &[u8],
-    out: &mut Vec<u8>,
-    diff_params: &bidiff::DiffParams,
-) -> io::Result<()> {
+fn diff_file_bytes(old_bytes: &[u8], new_bytes: &[u8], out: &mut Vec<u8>, diff_params: &bidiff::DiffParams) -> io::Result<()> {
     let spans = find_identical_spans(old_bytes, new_bytes);
     if spans.is_empty() {
         return bidiff::simple_diff_with_params(old_bytes, new_bytes, out, diff_params);
     }
-
     let mut writer = bidiff::enc::Writer::new(out)?;
     let mut translator = bidiff::Translator::new(old_bytes, new_bytes, |control| writer.write(control));
-    let mut emitted_any = false;
-    let mut old_cursor = 0usize;
-    let mut new_cursor = 0usize;
-
+    let (mut emitted_any, mut old_cursor, mut new_cursor) = (false, 0usize, 0usize);
     for span in spans {
-        emit_diff_segment(
-            &mut translator,
-            &mut emitted_any,
-            old_bytes,
-            new_bytes,
-            old_cursor..span.old_start,
-            new_cursor..span.new_start,
-            diff_params,
-        )?;
+        emit_diff_segment(&mut translator, &mut emitted_any, old_bytes, new_bytes, old_cursor..span.old_start, new_cursor..span.new_start, diff_params)?;
         emit_identical_span(&mut translator, &mut emitted_any, span.old_start, span.new_start, span.len)?;
         old_cursor = span.old_start + span.len;
         new_cursor = span.new_start + span.len;
     }
-    emit_diff_segment(
-        &mut translator,
-        &mut emitted_any,
-        old_bytes,
-        new_bytes,
-        old_cursor..old_bytes.len(),
-        new_cursor..new_bytes.len(),
-        diff_params,
-    )?;
+    emit_diff_segment(&mut translator, &mut emitted_any, old_bytes, new_bytes, old_cursor..old_bytes.len(), new_cursor..new_bytes.len(), diff_params)?;
     translator.close()?;
     Ok(())
 }
@@ -437,7 +304,6 @@ fn find_identical_spans(old: &[u8], new: &[u8]) -> Vec<IdenticalSpan> {
     if old.len() < MIN_SKIP_SPAN_BYTES || new.len() < MIN_SKIP_SPAN_BYTES {
         return Vec::new();
     }
-
     let est_anchors = (old.len() >> 16).saturating_add(64);
     let mut old_anchors: HashMap<u64, Option<usize>> = HashMap::with_capacity(est_anchors);
     let mut fp: u64 = 0;
@@ -452,41 +318,29 @@ fn find_identical_spans(old: &[u8], new: &[u8]) -> Vec<IdenticalSpan> {
                 continue;
             }
             last_hash = Some(h);
-            old_anchors
-                .entry(h)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(start));
+            old_anchors.entry(h).and_modify(|slot| *slot = None).or_insert(Some(start));
         }
     }
-
     let mut candidates: Vec<IdenticalSpan> = Vec::new();
     let mut new_min = 0usize;
     let mut j = 0usize;
     let mut warm_until = ANCHOR_FINGERPRINT_LEN - 1;
     fp = 0;
-
     while j < new.len() {
         fp = (fp << 1).wrapping_add(GEAR[usize::from(new[j])]);
         if j >= warm_until && (fp & GEAR_ANCHOR_MASK) == 0 {
             let new_anchor = j + 1 - ANCHOR_FINGERPRINT_LEN;
             let h = fnv1a_64(&new[new_anchor..new_anchor + ANCHOR_FINGERPRINT_LEN]);
             if let Some(&Some(old_anchor)) = old_anchors.get(&h)
-                && old[old_anchor..old_anchor + ANCHOR_FINGERPRINT_LEN]
-                    == new[new_anchor..new_anchor + ANCHOR_FINGERPRINT_LEN]
+                && old[old_anchor..old_anchor + ANCHOR_FINGERPRINT_LEN] == new[new_anchor..new_anchor + ANCHOR_FINGERPRINT_LEN]
             {
                 let (old_start, new_start) = expand_backward(old, new, old_anchor, new_anchor, new_min);
-                let (old_end, new_end) = expand_forward(
-                    old,
-                    new,
-                    old_anchor + ANCHOR_FINGERPRINT_LEN,
-                    new_anchor + ANCHOR_FINGERPRINT_LEN,
-                );
+                let (_, new_end) = expand_forward(old, new, old_anchor + ANCHOR_FINGERPRINT_LEN, new_anchor + ANCHOR_FINGERPRINT_LEN);
                 let len = new_end - new_start;
                 if len >= MIN_SKIP_SPAN_BYTES {
                     candidates.push(IdenticalSpan { old_start, new_start, len });
                     new_min = new_end;
                 }
-                let _ = old_end;
                 j = new_end;
                 fp = 0;
                 warm_until = j.saturating_add(ANCHOR_FINGERPRINT_LEN - 1);
@@ -495,38 +349,30 @@ fn find_identical_spans(old: &[u8], new: &[u8]) -> Vec<IdenticalSpan> {
         }
         j += 1;
     }
-
     select_monotone_spans(candidates)
 }
 
-fn expand_backward(old: &[u8], new: &[u8], mut old_pos: usize, mut new_pos: usize, new_floor: usize) -> (usize, usize) {
-    while old_pos >= EXPAND_BLOCK_BYTES
-        && new_pos >= new_floor + EXPAND_BLOCK_BYTES
-        && old[old_pos - EXPAND_BLOCK_BYTES..old_pos] == new[new_pos - EXPAND_BLOCK_BYTES..new_pos]
-    {
-        old_pos -= EXPAND_BLOCK_BYTES;
-        new_pos -= EXPAND_BLOCK_BYTES;
-    }
-    while old_pos > 0 && new_pos > new_floor && old[old_pos - 1] == new[new_pos - 1] {
-        old_pos -= 1;
-        new_pos -= 1;
-    }
-    (old_pos, new_pos)
+fn expand_backward(old: &[u8], new: &[u8], old_pos: usize, new_pos: usize, new_floor: usize) -> (usize, usize) {
+    let max_back = old_pos.min(new_pos.saturating_sub(new_floor));
+    let old_pre = &old[old_pos - max_back..old_pos];
+    let new_pre = &new[new_pos - max_back..new_pos];
+    let blocks = old_pre.rchunks_exact(EXPAND_BLOCK_BYTES).zip(new_pre.rchunks_exact(EXPAND_BLOCK_BYTES));
+    let matched = blocks.take_while(|(oc, nc)| oc == nc).count() * EXPAND_BLOCK_BYTES;
+    let rem = max_back - matched;
+    let tail_match = old_pre[..rem].iter().rev().zip(new_pre[..rem].iter().rev()).take_while(|(a, b)| a == b).count();
+    let total = matched + tail_match;
+    (old_pos - total, new_pos - total)
 }
 
-fn expand_forward(old: &[u8], new: &[u8], mut old_pos: usize, mut new_pos: usize) -> (usize, usize) {
-    while old_pos + EXPAND_BLOCK_BYTES <= old.len()
-        && new_pos + EXPAND_BLOCK_BYTES <= new.len()
-        && old[old_pos..old_pos + EXPAND_BLOCK_BYTES] == new[new_pos..new_pos + EXPAND_BLOCK_BYTES]
-    {
-        old_pos += EXPAND_BLOCK_BYTES;
-        new_pos += EXPAND_BLOCK_BYTES;
-    }
-    while old_pos < old.len() && new_pos < new.len() && old[old_pos] == new[new_pos] {
-        old_pos += 1;
-        new_pos += 1;
-    }
-    (old_pos, new_pos)
+fn expand_forward(old: &[u8], new: &[u8], old_pos: usize, new_pos: usize) -> (usize, usize) {
+    let max_fwd = old.len().saturating_sub(old_pos).min(new.len().saturating_sub(new_pos));
+    let old_suf = &old[old_pos..old_pos + max_fwd];
+    let new_suf = &new[new_pos..new_pos + max_fwd];
+    let blocks = old_suf.chunks_exact(EXPAND_BLOCK_BYTES).zip(new_suf.chunks_exact(EXPAND_BLOCK_BYTES));
+    let matched = blocks.take_while(|(oc, nc)| oc == nc).count() * EXPAND_BLOCK_BYTES;
+    let tail_match = old_suf[matched..].iter().zip(&new_suf[matched..]).take_while(|(a, b)| a == b).count();
+    let total = matched + tail_match;
+    (old_pos + total, new_pos + total)
 }
 
 /// Selects the highest-total-length subsequence of candidate spans (already disjoint and sorted
@@ -539,66 +385,56 @@ fn select_monotone_spans(candidates: Vec<IdenticalSpan>) -> Vec<IdenticalSpan> {
     let mut best_weight = vec![0usize; n];
     let mut prev: Vec<Option<usize>> = vec![None; n];
     let mut best_end = 0usize;
-    for i in 0..n {
-        let mut w = candidates[i].len;
+    let mut best_end_w = 0usize;
+    for (i, prev_slot) in prev.iter_mut().enumerate() {
+        let (cand_head, cand_tail) = candidates.split_at(i);
+        let Some(&cand_i) = cand_tail.first() else { break };
+        let (bw_head, bw_tail) = best_weight.split_at_mut(i);
+        let Some(bw_slot) = bw_tail.first_mut() else { break };
+        let mut w = cand_i.len;
         let mut p = None;
-        for j in 0..i {
-            if candidates[j].old_start + candidates[j].len <= candidates[i].old_start {
-                let cand_w = best_weight[j].saturating_add(candidates[i].len);
+        for (j, (&cand_j, &bw_j)) in cand_head.iter().zip(bw_head.iter()).enumerate() {
+            if cand_j.old_start + cand_j.len <= cand_i.old_start {
+                let cand_w = bw_j.saturating_add(cand_i.len);
                 if cand_w > w {
                     w = cand_w;
                     p = Some(j);
                 }
             }
         }
-        best_weight[i] = w;
-        prev[i] = p;
-        if w > best_weight[best_end] {
+        *bw_slot = w;
+        *prev_slot = p;
+        if w > best_end_w {
+            best_end_w = w;
             best_end = i;
         }
     }
     let mut chosen = Vec::new();
     let mut cur = Some(best_end);
     while let Some(idx) = cur {
-        chosen.push(candidates[idx]);
-        cur = prev[idx];
+        let (Some(&span), Some(&parent)) = (candidates.get(idx), prev.get(idx)) else { break };
+        chosen.push(span);
+        cur = parent;
     }
     chosen.reverse();
     chosen
 }
 
-fn ensure_zero_anchor<F>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
-    emitted_any: &mut bool,
-    first_old_start: usize,
-) -> io::Result<()>
-where
-    F: FnMut(&bidiff::Control<'_>) -> io::Result<()>,
-{
+fn translate_match<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(translator: &mut bidiff::Translator<'_, F, io::Error>, emitted_any: &mut bool, m: bidiff::Match) -> io::Result<()> {
+    *emitted_any = true;
+    translator.translate(m)
+}
+
+fn ensure_zero_anchor<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(translator: &mut bidiff::Translator<'_, F, io::Error>, emitted_any: &mut bool, first_old_start: usize) -> io::Result<()> {
     if !*emitted_any && first_old_start > 0 {
         // bidiff::Translator assumes the first Match begins at old offset 0; anchor at 0 so it
         // emits a seek of +first_old_start before reading from old[first_old_start..].
-        translator.translate(bidiff::Match {
-            add_old_start: 0,
-            add_new_start: 0,
-            add_length: 0,
-            copy_end: 0,
-        })?;
-        *emitted_any = true;
+        translate_match(translator, emitted_any, bidiff::Match { add_old_start: 0, add_new_start: 0, add_length: 0, copy_end: 0 })?;
     }
     Ok(())
 }
 
-fn emit_identical_span<F>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
-    emitted_any: &mut bool,
-    old_start: usize,
-    new_start: usize,
-    len: usize,
-) -> io::Result<()>
-where
-    F: FnMut(&bidiff::Control<'_>) -> io::Result<()>,
-{
+fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(translator: &mut bidiff::Translator<'_, F, io::Error>, emitted_any: &mut bool, old_start: usize, new_start: usize, len: usize) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
@@ -606,73 +442,28 @@ where
     let mut off = 0usize;
     while off < len {
         let chunk = (len - off).min(IDENTICAL_MATCH_CHUNK_BYTES);
-        translator.translate(bidiff::Match {
-            add_old_start: old_start + off,
-            add_new_start: new_start + off,
-            add_length: chunk,
-            copy_end: new_start + off + chunk,
-        })?;
-        *emitted_any = true;
+        let (add_old_start, add_new_start) = (old_start + off, new_start + off);
+        translate_match(translator, emitted_any, bidiff::Match { add_old_start, add_new_start, add_length: chunk, copy_end: add_new_start + chunk })?;
         off += chunk;
     }
     Ok(())
 }
 
-fn emit_diff_segment<F>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
-    emitted_any: &mut bool,
-    old_bytes: &[u8],
-    new_bytes: &[u8],
-    old_range: Range<usize>,
-    new_range: Range<usize>,
-    diff_params: &bidiff::DiffParams,
-) -> io::Result<()>
-where
-    F: FnMut(&bidiff::Control<'_>) -> io::Result<()>,
-{
+fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(translator: &mut bidiff::Translator<'_, F, io::Error>, emitted_any: &mut bool, old_bytes: &[u8], new_bytes: &[u8], old_range: Range<usize>, new_range: Range<usize>, diff_params: &bidiff::DiffParams) -> io::Result<()> {
     if new_range.is_empty() {
         return Ok(());
     }
     ensure_zero_anchor(translator, emitted_any, old_range.start)?;
-    if old_range.is_empty() {
-        *emitted_any = true;
-        return translator.translate(bidiff::Match {
-            add_old_start: old_range.start,
-            add_new_start: new_range.start,
-            add_length: 0,
-            copy_end: new_range.end,
-        });
+    if old_range.is_empty() || old_range.len() < MIN_BIDIFF_SEGMENT_BYTES || new_range.len() < MIN_BIDIFF_SEGMENT_BYTES {
+        let add_length = if old_range.len() == new_range.len() { new_range.len() } else { 0 };
+        return translate_match(translator, emitted_any, bidiff::Match { add_old_start: old_range.start, add_new_start: new_range.start, add_length, copy_end: new_range.end });
     }
-    if old_range.len() == new_range.len() && new_range.len() < MIN_BIDIFF_SEGMENT_BYTES {
-        *emitted_any = true;
-        return translator.translate(bidiff::Match {
-            add_old_start: old_range.start,
-            add_new_start: new_range.start,
-            add_length: new_range.len(),
-            copy_end: new_range.end,
-        });
-    }
-    if old_range.len() < MIN_BIDIFF_SEGMENT_BYTES || new_range.len() < MIN_BIDIFF_SEGMENT_BYTES {
-        *emitted_any = true;
-        return translator.translate(bidiff::Match {
-            add_old_start: old_range.start,
-            add_new_start: new_range.start,
-            add_length: 0,
-            copy_end: new_range.end,
-        });
-    }
-    bidiff::diff(
-        &old_bytes[old_range.clone()],
-        &new_bytes[new_range.clone()],
-        diff_params,
-        |mut m| {
-            m.add_old_start += old_range.start;
-            m.add_new_start += new_range.start;
-            m.copy_end += new_range.start;
-            *emitted_any = true;
-            translator.translate(m)
-        },
-    )
+    bidiff::diff(&old_bytes[old_range.clone()], &new_bytes[new_range.clone()], diff_params, |mut m| {
+        m.add_old_start += old_range.start;
+        m.add_new_start += new_range.start;
+        m.copy_end += new_range.start;
+        translate_match(translator, emitted_any, m)
+    })
 }
 
 /// Uncompressed `bidiff` streams contain `add` byte deltas (`new - old`) whose length is roughly
@@ -691,18 +482,17 @@ fn patch_is_worthwhile(raw_patch: &[u8], new_size: u64) -> bool {
     zeros.saturating_mul(100) >= raw_patch.len().saturating_mul(15)
 }
 
-fn stream_file_exact(path: &Path, expected_size: u64, dst: &mut impl Write) -> Result<(), String> {
-    let mut reader = BufReader::with_capacity(IO_BUF_BYTES, File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?);
-    let mut buf = vec![0u8; IO_BUF_BYTES];
+fn stream_file_exact(path: &Path, expected_size: u64, dst: &mut impl Write, buf: &mut [u8]) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut written = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        written = written
-            .checked_add(n as u64)
-            .ok_or_else(|| format!("size overflow streaming {}", path.display()))?;
+        let n = match file.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        written = written.checked_add(n as u64).ok_or_else(|| format!("size overflow streaming {}", path.display()))?;
         dst.write_all(&buf[..n]).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     if written != expected_size {
@@ -718,57 +508,34 @@ fn scan_tree(root: &Path) -> Result<ScannedTree, String> {
     }
     let mut dirs = Vec::new();
     let mut entries = BTreeMap::new();
-    walk_dir(root, "", &mut dirs, &mut entries)?;
-    dirs.sort();
+    let mut hash_buf = vec![0u8; IO_BUF_BYTES];
+    walk_dir(root, "", &mut dirs, &mut entries, &mut hash_buf)?;
+    dirs.sort_unstable();
     Ok(ScannedTree { dirs, entries })
 }
 
-fn walk_dir(
-    current: &Path,
-    prefix: &str,
-    dirs: &mut Vec<String>,
-    entries: &mut BTreeMap<String, ScannedEntry>,
-) -> Result<(), String> {
-    let mut children: Vec<fs::DirEntry> = fs::read_dir(current)
+fn walk_dir(current: &Path, prefix: &str, dirs: &mut Vec<String>, entries: &mut BTreeMap<String, ScannedEntry>, hash_buf: &mut [u8]) -> Result<(), String> {
+    let mut children: Vec<(std::ffi::OsString, fs::DirEntry)> = fs::read_dir(current)
         .map_err(|e| format!("could not read dir {}: {e}", current.display()))?
+        .map(|entry| entry.map(|e| (e.file_name(), e)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("could not list {}: {e}", current.display()))?;
-    children.sort_by_key(fs::DirEntry::file_name);
-
-    for child in children {
-        let name = child.file_name();
-        let Some(name_str) = name.to_str() else {
-            return Err(format!("non-UTF-8 file name under {}", current.display()));
-        };
-        let rel = if prefix.is_empty() {
-            name_str.to_owned()
-        } else {
-            format!("{prefix}/{name_str}")
-        };
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, child) in children {
+        let Some(name_str) = name.to_str() else { return Err(format!("non-UTF-8 file name under {}", current.display())) };
+        let rel = if prefix.is_empty() { name_str.to_owned() } else { format!("{prefix}/{name_str}") };
         let full = child.path();
-        let meta = fs::symlink_metadata(&full)
-            .map_err(|e| format!("could not stat {}: {e}", full.display()))?;
+        let meta = fs::symlink_metadata(&full).map_err(|e| format!("could not stat {}: {e}", full.display()))?;
         if meta.file_type().is_symlink() {
-            let target = fs::read_link(&full)
-                .map_err(|e| format!("could not read symlink {}: {e}", full.display()))?;
-            let Some(target_str) = target.to_str() else {
-                return Err(format!("non-UTF-8 symlink target for {rel}"));
-            };
+            let target = fs::read_link(&full).map_err(|e| format!("could not read symlink {}: {e}", full.display()))?;
+            let Some(target_str) = target.to_str() else { return Err(format!("non-UTF-8 symlink target for {rel}")) };
             entries.insert(rel, ScannedEntry::Symlink(target_str.to_owned()));
         } else if meta.is_dir() {
             dirs.push(rel.clone());
-            walk_dir(&full, &rel, dirs, entries)?;
+            walk_dir(&full, &rel, dirs, entries, hash_buf)?;
         } else if meta.is_file() {
-            let (size, sha256) = format::sha256_file(&full)?;
-            entries.insert(
-                rel,
-                ScannedEntry::File(ScannedFile {
-                    full,
-                    size,
-                    sha256,
-                    mode: file_mode(&meta),
-                }),
-            );
+            let (size, sha256) = format::sha256_file_with_buf(&full, hash_buf)?;
+            entries.insert(rel, ScannedEntry::File(ScannedFile { full, size, sha256, mode: file_mode(&meta) }));
         } else {
             return Err(format!("unsupported special file in bundle: {rel}"));
         }
@@ -783,6 +550,4 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 }
 
 #[cfg(not(unix))]
-fn file_mode(_meta: &fs::Metadata) -> u32 {
-    DEFAULT_FILE_MODE
-}
+fn file_mode(_meta: &fs::Metadata) -> u32 { DEFAULT_FILE_MODE }

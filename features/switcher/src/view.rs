@@ -9,24 +9,21 @@ use opencode_kit::model::{Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use opencode_search::fulltext::{Kind as FullTextKind, Snippet};
 use opencode_ui::focus::FocusExt as _;
-use opencode_ui::keymap::{LABEL as KEYMAP_LABEL, caps as keymap_caps, chips as keymap_chips};
+use opencode_ui::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
+use opencode_ui::keymap::caps as keymap_caps;
+use opencode_ui::dialog as dlg;
+use opencode_ui::palette::Pal;
+use opencode_ui::style::{UI, UI_SMALL, activity_ring, touch_controls};
 use opencode_ui::widgets::DialogSize;
 use rune::{Color, Cx, Direction, El, PointerEvent, Span, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
-use rune_theme_opencode::{file_icons, icons as ic};
-use opencode_ui::palette::{Elevate as _, Pal};
-use opencode_ui::style::{UI, UI_SMALL, activity_ring, field, touch_controls};
+use rune_theme_opencode::file_icons;
+
+pub use opencode_ui::dialog::highlight_match as highlighted;
 
 use crate::entries::{Action, Entry, active, empty, entries};
 use crate::shown::Empty;
 use crate::{FullTextRow, SwitcherHost, SwitcherMode, ui_direction};
 
-/// The search block (`search-list-search` in the compact palette, `dialog.css:156-166`): 6 above
-/// the 28-tall field, 17 below it, with the hairline 8 from the block's foot.
-const HEAD_H: f32 = 6.0 + 28.0 + 9.0;
-/// A compact row (`search-list-row[data-size=compact]`, `dialog.css:202`).
-const ROW_H: f32 = 32.0;
-/// Compact section header (`dialog.css:190-198`: `padding-block: 10px 2px`, `line-height: 18px`).
-const SECTION_HEADER_H: f32 = 30.0;
 /// Non-last section bottom padding (`dialog.css:185-187`: `padding-bottom: 4px`).
 const SECTION_PB: f32 = 4.0;
 /// A row whose description goes under its title in a window 640 pt or narrower (`min-height: 40px`).
@@ -38,7 +35,7 @@ fn entry_height(stacked: bool) -> f32 {
     } else if stacked {
         STACKED_H
     } else {
-        ROW_H
+        dlg::COMPACT_ROW_H
     }
 }
 
@@ -72,33 +69,9 @@ fn stacked(s: &dyn SwitcherHost, e: &Entry) -> bool {
     w > 0.0 && w <= 640.0 && !e.description.is_empty() && !matches!(e.action, Action::File(_))
 }
 
-/// Rows and the header sit 4 apart in a section, and a section ends 4 above the next
-/// (`dialog.css:196-202`).
-const GAP: f32 = 2.0;
-/// `search-list-empty`'s height.
-const EMPTY_H: f32 = 120.0;
 /// `command-palette-meta` (`packages/app/src/shell/commands/dialog.css:62-76`): 11/16 at 440,
 /// +0.05 tracking, tabular figures.
 const META: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0).tracking(0.05).features("\"tnum\"");
-
-/// The first match of the query in `s`, in the accent colour (`SearchHighlight`).
-pub fn highlighted(s: &str, q: &str, style: TextStyle, color: Color, accent: Color) -> El {
-    let t = text(s.to_owned()).font(style).color(color).truncate_fade();
-    match match_span(s, q, accent) {
-        Some(span) => t.spans(vec![span]),
-        None => t,
-    }
-}
-
-/// [`highlighted`]'s span: the first match of the query in `s`.
-fn match_span(s: &str, q: &str, accent: Color) -> Option<Span> {
-    let lower = s.to_lowercase();
-    let needle = q.trim().to_lowercase();
-    match lower.find(&needle) {
-        Some(at) if !needle.is_empty() && lower.len() == s.len() => Some(Span::new(at, at + needle.len()).color(accent)),
-        _ => None,
-    }
-}
 
 /// `s`'s width as a text that inherits `dir` draws it, so the measure and the drawn text share
 /// one shaped layout.
@@ -109,11 +82,10 @@ fn width_in(s: &str, spans: &[Span], style: TextStyle, dir: Direction) -> f32 {
 /// The scrim, and the dialog where Desktop puts it: `<Dialog size="large" fit>`
 /// (`shell/commands/dialog.tsx`), as tall as its rows and growing down from the top edge.
 pub fn view<H: SwitcherHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] {
-    let [win_w, win_h] = cx.layout_size("window").or_else(|| cx.layout_size("zoomed")).unwrap_or([1280.0, 820.0]);
+    let win = cx.layout_size("window").or_else(|| cx.layout_size("zoomed")).unwrap_or([1280.0, 820.0]);
     let size = DialogSize::Large;
-    let w = size.width(win_w);
-    let scrim = el().key("switcher-scrim").absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(Transition::none());
-    [scrim, dialog(s, p, w, size.height(win_h)).absolute((win_w - w) / 2.0, size.top(win_h))]
+    let w = size.width(win[0]);
+    dlg::compact_modal_layer("switcher-scrim", p, size, win, dialog(s, p, w, size.height(win[1])))
 }
 
 /// The dialog itself, `w` wide and as tall as its rows up to `max_h`.
@@ -130,16 +102,22 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
         crate::prefetch(host, id);
     }
     let placeholder = dialog_placeholder(host);
-    let input = search_input_shell(host, p, placeholder, lit_key.as_deref())
-        .on_edit(|s: &mut H| &mut s.switcher_mut().search)
-        .on_input_change(|s: &mut H, _: &mut Tx| s.switcher_mut().query_changed())
-        .on_input_key(|s: &mut H, ev, tx| crate::nav_or_shortcut(s, ev, tx));
-    let search = search_row_shell(p, input);
+    // The highlighted row is the field's active descendant (`SearchList`'s `aria-activedescendant`).
+    let input = dlg::compact_search_field(&host.switcher().search, p, "switcher-input", placeholder).label(placeholder);
+    let input = match lit_key.as_deref() {
+        Some(k) => input.active_descendant(format!("sw-{k}")),
+        None => input,
+    }
+    .on_edit(|s: &mut H| &mut s.switcher_mut().search)
+    .on_input_change(|s: &mut H, _: &mut Tx| s.switcher_mut().query_changed())
+    .on_input_key(|s: &mut H, ev, tx| crate::nav_or_shortcut(s, ev, tx));
+    let search_metrics = dlg::SearchRowMetrics { h: entry_height(false) - 4.0, ..dlg::COMPACT_SEARCH_ROW };
+    let search = dlg::compact_search_row("switcher-field", search_metrics, dlg::compact_search_icon(p), input, None);
 
     let mut results = col().key("switcher-results").w_full().px(6.0).pb(6.0);
     let mut content_h = 0.0_f32;
     // Only rows near the scroll view are built (`band`); the highlighted one always is.
-    let window = host.switcher().band.window(max_h - HEAD_H - entry_height(false) + ROW_H);
+    let window = host.switcher().band.window(max_h - dlg::COMPACT_HEAD_H - entry_height(false) + dlg::COMPACT_ROW_H);
     let mode = host.switcher().mode;
     let mut i = 0;
     while i < rows.len() {
@@ -149,7 +127,7 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
         let bare = i == 0 && last && matches!(mode, SwitcherMode::Commands | SwitcherMode::Sessions | SwitcherMode::Archived);
         let mut section = section_shell(p, group, bare, last);
         let size = end - i;
-        let mut top = content_h + if bare { 4.0 } else { SECTION_HEADER_H + GAP };
+        let mut top = content_h + if bare { 4.0 } else { dlg::COMPACT_SECTION_H + dlg::COMPACT_ROW_GAP };
         // Rows left out since the last built one: their count and heights.
         let mut skipped = (0usize, 0.0_f32);
         for (n, e) in rows[i..end].iter().enumerate() {
@@ -164,24 +142,25 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
             } else {
                 skipped = (skipped.0 + 1, skipped.1 + h);
             }
-            top += h + GAP;
+            top += h + dlg::COMPACT_ROW_GAP;
         }
         if skipped.0 > 0 {
             section = section.child(gap_for(group, size, skipped));
         }
-        content_h = top - GAP + if last { 0.0 } else { SECTION_PB };
+        content_h = top - dlg::COMPACT_ROW_GAP + if last { 0.0 } else { SECTION_PB };
         results = results.child(section);
         i = end;
     }
     host.switcher().band.built(&window);
     let (results, content_h) = finish_results(host, p, results, rows.is_empty(), content_h);
-    let header = HEAD_H + entry_height(false) - ROW_H;
+    let header = dlg::COMPACT_HEAD_H + entry_height(false) - dlg::COMPACT_ROW_H;
     let scroll_h = content_h.min(max_h - header).max(0.0);
     // `MenuScroll`: the thumb shows while the list scrolls (`search-list.tsx:311`).
     let scroll = opencode_ui::scroller::scroller("switcher-scroll")
         .bar(opencode_ui::scroller::Bar::MenuScroll)
         .build::<H>(p, scroll_box(host, scroll_h), results);
-    build_dialog_card(p, placeholder, w, header + scroll_h, search, scroll).modal(true, |s: &mut H| crate::close(s, true))
+    let card = dlg::CompactCard { dialog: "switcher", label: placeholder, search: "switcher-search", divider: "switcher-divider" };
+    dlg::compact_dialog_card(p, card, [w, header + scroll_h], search, None, scroll).modal(true, |s: &mut H| crate::close(s, true))
 }
 
 fn dialog_placeholder(s: &dyn SwitcherHost) -> &'static str {
@@ -195,40 +174,6 @@ fn dialog_placeholder(s: &dyn SwitcherHost) -> &'static str {
     }
 }
 
-fn search_input_shell(s: &dyn SwitcherHost, p: &Pal, placeholder: &'static str, active: Option<&str>) -> El {
-    // `text-input-v2` in the compact palette: 28 tall and transparent, the glyph 6 in and 6 from
-    // the text, the text in `text-base` and the placeholder in it at half strength.
-    // The highlighted row is the field's active descendant: arrows keep focus in the field, and
-    // a reader says each row they land on (`SearchList`'s `aria-activedescendant`).
-    let input = field(&s.switcher().search, UI)
-        .key("switcher-input")
-        .single_line()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .color(p.text)
-        .placeholder(placeholder, p.text.alpha(p.text.a * 0.5))
-        .caret(p.text, p.selection)
-        .selection_style(p.field_selection)
-        .label(placeholder);
-    match active {
-        Some(k) => input.active_descendant(format!("sw-{k}")),
-        None => input,
-    }
-}
-
-fn search_row_shell(p: &Pal, input: El) -> El {
-    row()
-        .key("switcher-field")
-        .h(entry_height(false) - 4.0)
-        .pl(6.0)
-        .pr(6.0)
-        .gap(6.0)
-        .center_y()
-        .child(icon(&ic::MAGNIFYING_GLASS, 16.0).color(p.icon_muted))
-        .child(input)
-}
-
 fn section_shell(p: &Pal, group: &'static str, bare: bool, last: bool) -> El {
     // Space inside the section, so the next header meets this one and pushes it up. For a
     // reader the section is a group named by its header, and the header only a picture.
@@ -236,23 +181,11 @@ fn section_shell(p: &Pal, group: &'static str, bare: bool, last: bool) -> El {
         .key(format!("sw-section-{group}"))
         .w_full()
         .pt(if bare { 4.0 } else { 0.0 })
-        .gap(GAP)
+        .gap(dlg::COMPACT_ROW_GAP)
         .pb(if last { 0.0 } else { SECTION_PB })
         .role("group")
         .label(group)
-        .children((!bare).then(|| {
-            row()
-                .key("header")
-                .w_full()
-                .h(SECTION_HEADER_H)
-                .pt(10.0)
-                .pb(2.0)
-                .px(8.0)
-                .fill(p.bg_base)
-                .sticky_top(0.0)
-                .a11y_hidden()
-                .child(text(group).font(TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05)).color(p.faint))
-        }))
+        .children((!bare).then(|| dlg::compact_group_heading(p, "header", group).w_full().fill(p.bg_base).sticky_top(0.0).a11y_hidden()))
 }
 
 fn finish_results(s: &dyn SwitcherHost, p: &Pal, mut results: El, is_empty: bool, mut content_h: f32) -> (El, f32) {
@@ -263,13 +196,13 @@ fn finish_results(s: &dyn SwitcherHost, p: &Pal, mut results: El, is_empty: bool
             // header goes, blank until the wait is long enough to say so.
             waiting @ (Empty::Blank | Empty::Loading) => {
                 let said = (waiting == Empty::Loading).then(|| text(t!("common.loading")).font(UI).color(p.muted));
-                results = results.child(row().key("switcher-loading").w_full().h(ROW_H).px(6.0).center_y().children(said));
-                content_h = ROW_H + 6.0;
+                results = results.child(row().key("switcher-loading").w_full().h(dlg::COMPACT_ROW_H).px(6.0).center_y().children(said));
+                content_h = dlg::COMPACT_ROW_H + 6.0;
             }
             done => {
                 let said = if done == Empty::Failed { t!("common.requestFailed") } else { t!("palette.empty") };
-                results = col().key("switcher-results").w_full().child(col().key("switcher-empty").w_full().h(EMPTY_H).center().child(text(said).font(UI).color(p.muted)));
-                content_h = EMPTY_H;
+                results = dlg::compact_empty_results(p, "switcher-results", "switcher-empty", said);
+                content_h = dlg::COMPACT_EMPTY_H;
             }
         }
     } else {
@@ -281,12 +214,12 @@ fn finish_results(s: &dyn SwitcherHost, p: &Pal, mut results: El, is_empty: bool
                 .key("switcher-indexing")
                 .role("status")
                 .w_full()
-                .h(ROW_H)
+                .h(dlg::COMPACT_ROW_H)
                 .px(6.0)
                 .center_y()
                 .child(text(t!("rune.search.partial")).font(UI_SMALL).color(p.muted)),
         );
-        content_h += ROW_H;
+        content_h += dlg::COMPACT_ROW_H;
     }
     (results, content_h)
 }
@@ -303,29 +236,9 @@ fn scroll_box(s: &dyn SwitcherHost, scroll_h: f32) -> El {
         .on_scroll_offset(s.switcher().band.watch(s.waker()))
 }
 
-fn build_dialog_card(p: &Pal, placeholder: &'static str, w: f32, total_h: f32, search: El, scroll: El) -> El {
-    col()
-        .key("switcher")
-        .role("dialog")
-        .label(placeholder)
-        .w(w)
-        .h(total_h)
-        .radius(12.0)
-        .fill(p.bg_base)
-        .elevate(p.overlay)
-        .clip_soft(0.0)
-        .transition(Transition::none())
-        .motion(Spring::NONE)
-        .child(col().key("switcher-search").w_full().pt(6.0).px(6.0).child(search))
-        // `::after`: a 1 pt rule drawn at half its height (`scaleY(0.5)`) across the dialog
-        // (`commands/dialog.css:152-158`).
-        .child(rune::hairline(p.border).key("switcher-divider").w_full().mt(6.0).mb(2.0))
-        .child(scroll)
-}
-
 /// `count` rows left unbuilt before row `n` of `group`, as tall as they and the gaps between them.
 fn gap_for(group: &str, n: usize, (count, h): (usize, f32)) -> El {
-    el().key(format!("sw-gap-{group}-{n}")).w_full().h(h + (count - 1) as f32 * GAP).a11y_hidden()
+    el().key(format!("sw-gap-{group}-{n}")).w_full().h(h + (count - 1) as f32 * dlg::COMPACT_ROW_GAP).a11y_hidden()
 }
 
 /// A landing may change a few visible rows; re-use the rest, including their handlers. Use the
@@ -342,7 +255,7 @@ fn memo_hash(s: &dyn SwitcherHost, p: &Pal, e: &Entry, lit: bool, q: &str, w: f3
     // Not the query itself: what the row draws from it, its highlights and its line of context, so
     // a row a new query leaves as it was is kept.
     (e, w.to_bits(), lit, place, stacked(s, e), touch_controls()).hash(&mut v);
-    let mark = |t: &str| match_span(t, q, Color::TRANSPARENT).map(|m| (m.start, m.end));
+    let mark = |t: &str| dlg::first_match_span(t, q, Color::TRANSPARENT).map(|m| (m.start, m.end));
     match &e.action {
         Action::File(path) => (mark(&format!("{}/", opencode_kit::path::parent(path))), mark(opencode_kit::path::basename(path))).hash(&mut v),
         _ => (mark(&e.title), mark(&e.description)).hash(&mut v),
@@ -365,7 +278,7 @@ fn memo_hash(s: &dyn SwitcherHost, p: &Pal, e: &Entry, lit: bool, q: &str, w: f3
     }
     if let Some((server, id, remote)) = session {
         let marks = s.session_marks(id);
-        (server, marks.busy, marks.attention, marks.unread, s.is_session_open(id), e.updated.map(|t| relative_time(s.now_ms(), t))).hash(&mut v);
+        (server, marks.busy, marks.attention, marks.unread, s.is_session_open(id), e.updated.map(|t| relative_time(s.now_minute_ms(), t))).hash(&mut v);
         s.avatar_memo_version().hash(&mut v);
         if let Some(remote) = remote {
             remote.session(id).map(SessionInfo::unread).hash(&mut v);
@@ -390,13 +303,13 @@ fn entry_row<H: SwitcherHost + 'static>(s: &H, p: &Pal, e: &Entry, active: bool,
     let action = e.action.clone();
     let keyed = e.action.clone();
     let hover = e.key.clone();
-    let unhide = unhide_button(s, p, e);
+    let unhide = row_button(s, p, e);
     let r = entry_row_shell(s, p, e, active, q, w, fulltext, unhide)
         .on_key(move |s: &mut H, ev, tx: &mut Tx| crate::row_key(s, &keyed, ev, tx))
         // Only a moving pointer takes the row (`SearchList`'s `onMouseMove`), and not `on_hover`:
         // its commit would animate the highlight's fill from row to row.
         .on_pointer_move_local(move |s: &mut H, ev: PointerEvent, tx: &mut Tx| crate::row_pointer_move(s, &hover, ev, tx))
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::run_action(s, action.clone(), tx));
+        .on_press(move |s: &mut H, tx: &mut Tx| crate::run_action(s, action.clone(), tx));
     // A row runs on the click, a release over the row it went down on (`SearchList`'s
     // `onClick`); a session's page starts loading on the press so it's there by then.
     if let Action::Session(id) = &e.action {
@@ -418,7 +331,7 @@ fn entry_row_shell(s: &dyn SwitcherHost, p: &Pal, e: &Entry, active: bool, q: &s
         }
         // A project's avatar, as its sessions show it (`SessionTabAvatarView`).
         Action::Project { server, .. } => (Some(s.session_avatar(p, project_of(s, server, &e.project), &e.title, false, false)), None),
-        Action::Command(_) => (None, command_keys(p, e)),
+        Action::Command(_) => (None, command_keys(p, e, active)),
         Action::File(_) | Action::Setting(_) => (None, None),
     };
     let found_snippet = snippet(e, q, fulltext);
@@ -503,11 +416,10 @@ fn unhide_target(s: &dyn SwitcherHost, e: &Entry) -> Option<(ServerKey, String)>
     s.is_session_hidden(&server, &id).then_some((server, id))
 }
 
-fn unhide_button_shell(p: &Pal) -> (El, f32) {
-    let label = t!("sidebar.recent.unhide");
+fn ghost_button_shell(p: &Pal, key: &'static str, label: &'static str) -> (El, f32) {
     let w = rune::text::measure(label, &[], UI, None).0 + 16.0;
     let button = row()
-        .key("unhide")
+        .key(key)
         .role("button")
         .label(label.to_owned())
         .w(w)
@@ -524,11 +436,16 @@ fn unhide_button_shell(p: &Pal) -> (El, f32) {
 
 /// A hidden session's Unhide, a small ghost-muted button after its row in the session search
 /// (`DialogSessionSearch`'s `unhide`): it brings the session back to Recent and closes the dialog.
-fn unhide_button<H: SwitcherHost + 'static>(s: &H, p: &Pal, e: &Entry) -> Option<(El, f32)> {
-    let (server, id) = unhide_target(s, e)?;
-    let (shell, w) = unhide_button_shell(p);
-    let button = shell.on_press_tx(move |s: &mut H, tx: &mut Tx| crate::unhide_and_close(s, &server, &id, tx));
-    Some((button, w))
+/// An archived session's row has Unarchive there instead, as the Inbox's archived row has it in
+/// its menu (`inbox.tsx:1105`): the session is listed again and the dialog stays on the rest.
+fn row_button<H: SwitcherHost + 'static>(s: &H, p: &Pal, e: &Entry) -> Option<(El, f32)> {
+    if let Some((server, id)) = unhide_target(s, e) {
+        let (shell, w) = ghost_button_shell(p, "unhide", t!("sidebar.recent.unhide"));
+        return Some((shell.on_press(move |s: &mut H, tx: &mut Tx| crate::unhide_and_close(s, &server, &id, tx)), w));
+    }
+    let (server, id) = crate::unarchive::unarchive_target(s, e)?;
+    let (shell, w) = ghost_button_shell(p, "unarchive", t!("sidebar.inbox.unarchive"));
+    Some((shell.on_press(move |s: &mut H, tx: &mut Tx| crate::unarchive::unarchive_row(s, &server, &id, tx)), w))
 }
 
 /// A full text row's line of context (`UI_SMALL`, `text-faint`): what matched in the accent, an
@@ -630,7 +547,7 @@ fn session_parts(s: &dyn SwitcherHost, p: &Pal, e: &Entry, id: &str, project: Op
         return (Some(avatar), Some((ring, 14.0)));
     }
     let meta = e.updated.map(|at| {
-        let ago = relative_time(s.now_ms(), at);
+        let ago = relative_time(s.now_minute_ms(), at);
         let w = width_in(&ago, &[], META, ui_direction());
         // The full date shows on hover (`Tooltip` over `command-palette-meta`).
         let full = opencode_i18n::date::format(opencode_i18n::date::Style::MonthDayYearTime, opencode_ui::style::moment(rune::LocalTime::at(at)));
@@ -659,8 +576,8 @@ pub fn relative_time(now: i64, then: i64) -> String {
     }
 }
 
-/// A command's chord as Desktop's neutral `Keybind` chips, and their width.
-fn command_keys(p: &Pal, e: &Entry) -> Option<(El, f32)> {
+/// A command's chord as Compact Square keycap chips, and their laid-out width.
+fn command_keys(p: &Pal, e: &Entry, active: bool) -> Option<(El, f32)> {
     // A chord Settings › Shortcuts bound the command shows one keycap per stroke (opencode#64395).
     let chord = match e.action {
         Action::Command(id) => opencode_ui::keymap::sequence::first(id),
@@ -672,9 +589,9 @@ fn command_keys(p: &Pal, e: &Entry) -> Option<(El, f32)> {
         (_, _, Some(chord)) => keymap_caps(chord),
         _ => return None,
     };
-    // The chips' own label style, in their left-to-right row.
-    let w = caps.iter().map(|c| width_in(&c.to_uppercase(), &[], KEYMAP_LABEL, Direction::Ltr).max(6.0) + 8.0).sum::<f32>() + 2.0 * (caps.len() as f32 - 1.0);
-    Some((keymap_chips(p, caps).key("hint"), w))
+    let tone = if active { KeycapTone::Selected } else { KeycapTone::Row };
+    let w = keycap::chord_width(&caps, KeycapSize::Md);
+    Some((keycap::chord(p, &caps, KeycapSize::Md, tone).key("hint"), w))
 }
 
 /// A file's row: its coloured `FileIcon` badge, then its folder (`text-muted`, 440, cut first)
@@ -701,6 +618,6 @@ fn file_main(p: &Pal, path: &str, q: &str) -> El {
                 .dir(Direction::Ltr)
                 .child(highlighted(&dir, q, UI, p.muted, p.accent).truncate().shrink().min_w(0.0))
                 // The name never gives way (`flex-shrink: 0`).
-                .child(highlighted(name, q, UI, p.text, p.accent).min_w(width_in(name, &match_span(name, q, p.accent).into_iter().collect::<Vec<_>>(), UI, Direction::Ltr))),
+                .child(highlighted(name, q, UI, p.text, p.accent).min_w(width_in(name, &dlg::first_match_span(name, q, p.accent).into_iter().collect::<Vec<_>>(), UI, Direction::Ltr))),
         )
 }

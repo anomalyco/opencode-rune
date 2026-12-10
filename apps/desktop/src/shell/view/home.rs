@@ -1,7 +1,7 @@
 use super::*;
 use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
-use rune_kit::{ScrollBar, ScrollBarStyle};
+use rune_kit::{ButtonVariant, ScrollBar, ScrollBarStyle};
 
 pub(crate) mod fold;
 pub(crate) mod browse;
@@ -44,13 +44,14 @@ impl Tier {
         }
     }
 
+    fn pick<T>(self, narrow: T, wide: T) -> T {
+        if self == Tier::Narrow { narrow } else { wide }
+    }
+
     /// The sticky search header's height plus the list's top padding, where the group headers
     /// stick and the New session button sits (`top-[68px] md:top-[108px]`).
     fn header_top(self) -> f32 {
-        match self {
-            Tier::Narrow => 68.0,
-            Tier::Medium | Tier::Wide => 108.0,
-        }
+        self.pick(68.0, 108.0)
     }
 }
 
@@ -65,7 +66,7 @@ pub(super) fn scoped(s: &App) -> bool {
 /// pick from the projects column does by pressing outside it. An inline search filters the list
 /// in place, so its query carries over to the new project.
 pub(super) fn picked(s: &mut App, tx: &mut Tx) {
-    if scoped(s) && !s.settings.navigation_prototype() && !s.search.text.is_empty() {
+    if scoped(s) && !s.settings.home_search() && !s.search.text.is_empty() {
         s.clear_home_search(false, tx);
     }
 }
@@ -87,11 +88,16 @@ const SESSIONS_MAX: f32 = 720.0;
 
 /// Home in the panel `panel` big, in a window `window` big (zeros when unknown: a story).
 pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32; 2]) -> El {
+    let local_disabled = s.live() && crate::servers::local_server_disabled();
+    if local_disabled && crate::servers::registry::visible(s).is_empty() {
+        return no_servers_connected_home(p);
+    }
     if s.project_navigation() { return browse::landing(s, p); }
     // One server that didn't answer shows the setup card, unless it answered HTTP 401 (`Signed out`);
-    // with several servers, Home lists them.
+    // with several servers, Home lists them. Skip for a disabled sidecar while switching to a remote.
     let sidecar_auth = crate::servers::health::is_unauthorized(&opencode_kit::servers::ServerKey::sidecar());
-    if crate::launch::offline(s) && !servers::grouped(s) && !sidecar_auth {
+    let switching_from_disabled_local = local_disabled && crate::servers::runtime::active(s).is_sidecar();
+    if crate::launch::offline(s) && !servers::grouped(s) && !sidecar_auth && !switching_from_disabled_local {
         return no_server_home(s, p);
     }
     let selected = s.home_selected();
@@ -116,11 +122,25 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     // Out of the Tab order, as Desktop's `ScrollView` (`tabIndex={-1}`, opencode#65758): the items
     // inside take Tab focus, and a click still focuses it so the keys scroll it. No ring
     // (opencode#65690).
-    let viewport = col().w_full().shrink().min_h(0.0).clip_soft(0.0).focusable(true).tab_index(-1).role("region").label_static(opencode_i18n::t!("ui.scrollView.ariaLabel")).no_focus_ring();
+    let viewport = col()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .focusable(true)
+        .tab_index(-1)
+        .role("region")
+        .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel"))
+        .no_focus_ring()
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            list::on_home_wheel(s, tx);
+            false
+        })
+        .on_scroll_offset(list::watch_home_scroll(s, list::ScrollTarget::Home));
     // The thumb sits in the sessions column's 12 pt gutter under its sticky header, in a track as
     // long as the page below it, shown while the pointer is on that column (`route.tsx:34-40`,
     // `sessions/view.tsx`'s `home-session-scroll-track`).
-    let bar = ScrollBarStyle::scroll_view(crate::palette::kit(p)).hover_target().track_offset(tier.header_top(), gutter_end(panel, grid_max, pad));
+    let bar = ScrollBarStyle::scroll_view(&crate::palette::kit(p)).hover_target().track_offset(tier.header_top(), gutter_end(panel, grid_max, pad));
     let scroller = session_view::scroller::scroller("home")
         .bar(session_view::scroller::Bar::Styled(bar))
         .build::<App>(p, viewport, col().key("home-content").w_full().items_center().child(grid))
@@ -158,13 +178,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     let labels_w = (width - 12.0 - 12.0 - 16.0 - ROW_GAP).max(0.0);
 
     // `sticky top-0 bg-base pb-1 pt-6 md:pb-3 md:pt-12`.
-    let mut header = col()
-        .key("home-sessions-header")
-        .w_full()
-        .pt(if tier == Tier::Narrow { 24.0 } else { 48.0 })
-        .pb(if tier == Tier::Narrow { 4.0 } else { 12.0 })
-        .fill(p.bg_base)
-        .sticky_top(0.0);
+    let mut header = col().key("home-sessions-header").w_full().pt(tier.pick(24.0, 48.0)).pb(tier.pick(4.0, 12.0)).fill(p.bg_base).sticky_top(0.0);
     let home_main = crate::plugin_host::home_main_slots(s, p);
     let show_new_btn = !groups.is_empty() && can_create;
     header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped));
@@ -182,9 +196,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     // While the pointer is on the list its order holds, so no row moves under it (`list.rs`).
     // Every row is a Tab stop of its own, as Desktop's row buttons are; arrows don't move between them.
     let mut list = col().key("groups").role("list").w_full().on_hover_change(|s: &mut App, inside, tx: &mut Tx| s.hold_home_order(inside, tx));
-    if count > 0 {
-        list = list.pt(if tier == Tier::Narrow { 4.0 } else { 12.0 }).pb(64.0);
-    }
+    if count > 0 { list = list.pt(tier.pick(4.0, 12.0)).pb(64.0); }
     // Headers and rows are siblings, as Desktop's are, so a stuck header stays until the next
     // one, drawn over it, takes its place; its title fades out as that one comes up
     // (`packages/app/src/home/scroll.ts`: `fadeEnd = stickyTop + 16` over 16, opencode#64665).
@@ -195,16 +207,8 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     for (n, group) in groups.iter().enumerate() {
         let title = group.title;
         // `sticky h-7 ps-1.5 md:ps-3`, the label `text-muted [font-weight:440]`.
-        let mut head = row()
-            .key(format!("h-{title}"))
-            .w_full()
-            .h(28.0)
-            .pl(if tier == Tier::Narrow { 6.0 } else { 12.0 })
-            .center_y()
-            .fill(p.bg_base)
-            .sticky_top(tier.header_top())
-            .stuck_fade(16.0, 16.0)
-            .child(text(title).font(HOME).color(p.muted));
+        let mut head = row().key(format!("h-{title}")).w_full().h(28.0).pl(tier.pick(6.0, 12.0)).center_y()
+            .fill(p.bg_base).sticky_top(tier.header_top()).stuck_fade(16.0, 16.0).child(text(title).font(HOME).color(p.muted));
         if n == 0 {
             // Only the first header carries `.home-session-group-header::before` and `::after`
             // (`packages/app/src/home/sessions/view.tsx` `elevated={index === 0}`,
@@ -216,7 +220,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         }
         // `gap-px pt-2 md:pt-4`, `mb-6` but the last. Rows are the list's own children, so one
         // that changes day glides to its new group rather than leaving one and entering another.
-        list = list.child(head).child(el().key(format!("pad-{title}")).w_full().h(if tier == Tier::Narrow { 8.0 } else { 16.0 }));
+        list = list.child(head).child(el().key(format!("pad-{title}")).w_full().h(tier.pick(8.0, 16.0)));
         for ses in &group.rows {
             list = list.child(row_of(ses).mb(1.0));
         }
@@ -228,7 +232,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
             list = list.child(el().key(format!("end-{title}")).w_full().h(23.0));
         }
     }
-    let filtering = s.settings.navigation_prototype() && !s.search.text.trim().is_empty();
+    let filtering = s.settings.home_search() && !s.search.text.trim().is_empty();
     if count == 0 && filtering && !s.home_search_loading() {
         let query = s.search.text.trim();
         list = list.child(text(t!("home.sessions.search.noResults", query = query)).key("home-search-empty").font(UI).color(p.muted).px(8.0).pt(24.0));
@@ -269,8 +273,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     // When `home.main` slots are present, anchor `new_session_button` to the top of the session
     // list instead of hanging it off the sticky search header over the plugin slot content.
     let list = if show_new_btn && !home_main.is_empty() {
-        let btn_top = if tier == Tier::Narrow { 4.0 } else { 12.0 };
-        col().key("home-list-wrap").w_full().child(list).child(new_session_button(p).pin(None, Some(btn_top), Some(0.0), None))
+        col().key("home-list-wrap").w_full().child(list).child(new_session_button(p).pin(None, Some(tier.pick(4.0, 12.0)), Some(0.0), None))
     } else {
         list
     };
@@ -283,23 +286,17 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         .scroll_bar_hover("home")
 }
 
+fn new_session_row(p: &Pal, key: &'static str, px: f32, icon_color: Color, label_color: Color, label_font: TextStyle) -> El {
+    row().key(key).role("button").label_static(t!("command.session.new")).h(28.0).px(px).gap(6.0).center_y().radius(6.0)
+        .hover(p.hover).press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
+        .child(icon(&ic::EDIT, 16.0).color(icon_color))
+        .child(text(t!("command.session.new")).font(label_font).color(label_color))
+}
+
 /// The ghost-muted New session button (`h-7 px-2 [font-weight:530]`, the `edit` icon).
 fn new_session_button(p: &Pal) -> El {
-    row()
-        .key("new-session")
-        .role("button")
-        .label_static(t!("command.session.new"))
-        .h(28.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .radius(6.0)
-        .hover(p.hover)
-        .press(p.pressed)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_session(tx))
-        .child(icon(&ic::EDIT, 16.0).color(p.icon_muted))
-        // A `button-v2`: figures at one width (`button.css:21`).
-        .child(text(t!("command.session.new")).font(UI_MED.features("\"tnum\"")).color(p.muted))
+    // A `button-v2`: figures at one width (`button.css:21`).
+    new_session_row(p, "new-session", 8.0, p.icon_muted, p.muted, UI_MED.features("\"tnum\""))
 }
 
 /// `HomeSessionsEmpty`: centred 52 below the list's top, 16 apart: the title, the line under it
@@ -307,35 +304,13 @@ fn new_session_button(p: &Pal) -> El {
 /// carries `-mr-3` while `HomeSessionsEmpty` uses `px-6` without the non-empty list's `pr-3`,
 /// shifting its centre +6 pt (`pl(36.0).pr(24.0)`).
 fn empty(p: &Pal, can_create: bool) -> El {
-    let mut e = col()
-        .key("home-empty")
-        .w_full()
-        .pl(36.0)
-        .pr(24.0)
-        .pt(52.0)
-        .gap(16.0)
-        .items_center()
+    let mut e = col().key("home-empty").w_full().pl(36.0).pr(24.0).pt(52.0).gap(16.0).items_center()
         .child(text(t!("home.sessions.empty")).font(UI_MED).color(p.text))
         .child(text(t!("home.sessions.empty.description")).font(UI.lh(20.0)).color(p.muted).mb(4.0));
     if can_create {
         e = e.child(
-            row()
-                .key("home-empty-new")
-                .role("button")
-                .label_static(t!("command.session.new"))
-                .h(28.0)
-                .px(11.0)
-                .gap(6.0)
-                .center_y()
-                .radius(6.0)
-                .fill(p.q.neutral)
-                .box_shadow(Pal::ring_out(p.q.neutral_ring))
-                .shadow(1.0, 1.5, p.q.neutral_shadow)
-                .hover(p.hover)
-                .press(p.pressed)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_session(tx))
-                .child(icon(&ic::EDIT, 16.0).color(p.text))
-                .child(text(t!("command.session.new")).font(UI_MED.lh(20.0)).color(p.text)),
+            new_session_row(p, "home-empty-new", 11.0, p.text, p.text, UI_MED.lh(20.0))
+                .fill(p.q.neutral).box_shadow(Pal::ring_out(p.q.neutral_ring)).shadow(1.0, 1.5, p.q.neutral_shadow),
         );
     }
     e
@@ -351,8 +326,8 @@ fn unavailable(p: &Pal, title: &str, description: Option<String>, retry: bool) -
     if retry {
         e = e.child(
             crate::widgets::button(t!("common.retry"), rune_kit::ButtonVariant::Neutral)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| crate::projects::home::retry(s, tx))
-                .build(crate::palette::kit(p))
+                .on_press(|s: &mut App, tx: &mut Tx| crate::projects::home::retry(s, tx))
+                .build(&crate::palette::kit(p))
                 .key("home-sessions-retry"),
         );
     }
@@ -364,21 +339,13 @@ fn unavailable(p: &Pal, title: &str, description: Option<String>, retry: bool) -
 /// rows show it), the bars as wide as Desktop's.
 fn placeholder_rows(p: &Pal, tier: Tier, show_project: bool) -> El {
     const WIDTHS: [f32; 6] = [56.0, 38.0, 66.0, 46.0, 30.0, 52.0];
-    let mut rows = col().key("home-session-skeleton").w_full().pt(if tier == Tier::Narrow { 4.0 } else { 12.0 }).pr(12.0).child(el().h(28.0)).child(el().h(if tier == Tier::Narrow { 8.0 } else { 16.0 }));
+    let mut rows = col().key("home-session-skeleton").w_full().pt(tier.pick(4.0, 12.0)).pr(12.0).child(el().h(28.0)).child(el().h(tier.pick(8.0, 16.0)));
     for (i, width) in WIDTHS.iter().enumerate() {
         let bar = row().key("bar").grow(1.0).shrink().min_w(0.0).child(el().w_frac(width / 100.0).h(8.0).radius(4.0).fill(p.layer2));
         rows = rows.child(
-            row()
-                .key(format!("placeholder-{i}"))
-                .w_full()
-                .h(if tier == Tier::Narrow && show_project { 48.0 } else { 40.0 })
-                .pl(if tier == Tier::Narrow { 6.0 } else { 12.0 })
-                .pr(if tier == Tier::Narrow { 12.0 } else { 40.0 })
-                .gap(if tier == Tier::Narrow { 8.0 } else { 6.0 })
-                .mb(1.0)
-                .center_y()
-                .child(el().size(16.0, 16.0).radius(4.0).fill(p.layer2))
-                .child(bar)
+            row().key(format!("placeholder-{i}")).w_full().h(if tier == Tier::Narrow && show_project { 48.0 } else { 40.0 })
+                .pl(tier.pick(6.0, 12.0)).pr(tier.pick(12.0, 40.0)).gap(tier.pick(8.0, 6.0)).mb(1.0).center_y()
+                .child(el().size(16.0, 16.0).radius(4.0).fill(p.layer2)).child(bar)
                 .children(show_project.then(|| el().w(64.0).h(8.0).radius(4.0).fill(p.layer1))),
         );
     }
@@ -406,23 +373,16 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
     let stacked = tier == Tier::Narrow && show_project;
     let parts = Parts::of(s, p, ses, labels_w, show_project, stacked, ROW_GAP);
     let mut r = row()
-        .key(format!("r-{}", ses.id))
-        .role("button")
-        .label(ses.title.clone())
-        .focusable(true)
-        .focus_selected(index == 0)
-        .w_full()
-        .h(if stacked { 48.0 } else { 40.0 })
-        .pl(if tier == Tier::Narrow { 6.0 } else { 12.0 })
-        .pr(12.0)
-        .gap(ROW_GAP)
-        .center_y()
-        .radius(6.0)
-        .focus_inset(p)
-        .hover_group()
-        .hover(p.hover)
-        .press(p.pressed)
-        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| hover_session(s, &hover_id, inside, tx))
+        .key(format!("r-{}", ses.id)).role("button").label(title_of(ses)).focusable(true).focus_selected(index == 0)
+        .w_full().h(if stacked { 48.0 } else { 40.0 }).pl(tier.pick(6.0, 12.0)).pr(12.0).gap(ROW_GAP).center_y().radius(6.0)
+        .focus_inset(p).hover_group().hover(p.hover).press(p.pressed)
+        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+            if hover_session(s, &hover_id, inside, tx) {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
         .on_key(move |s: &mut App, ev, _: &mut Tx| s.prefetch_navigation(&nav, index, ev))
         .child(parts.avatar);
     if marked {
@@ -434,7 +394,7 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
     let labels = match crate::session_menu_view::field(s, p, &target, UI_MED.lh(24.0)) {
         Some(field) => row().key("labels").grow(1.0).shrink().min_w(0.0).gap(ROW_GAP).center_y().child(field).children(parts.project),
         None => {
-            r = r.pointer_buttons([rune::PointerButton::Middle]).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            r = r.pointer_buttons([rune::PointerButton::Middle]).on_press(move |s: &mut App, tx: &mut Tx| {
                 if s.session(&id).is_none()
                     && let Some(ses) = s.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(&id).cloned()
                 {
@@ -466,28 +426,17 @@ pub(super) fn opens_in_background(tx: &Tx) -> bool {
 }
 
 /// The pointer on a session row or search result: it shows its worktree and branch, and its
-/// page starts loading.
-pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) {
-    if inside {
-        s.prefetch_session(id);
-        if s.kernel.slots.get(&crate::home_search::HOME_SEARCH).hovered.as_deref() != Some(id) {
-            s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).hovered = Some(id.to_owned());
-            tx.instant();
-            return;
-        }
-    } else if s.kernel.slots.get(&crate::home_search::HOME_SEARCH).hovered.as_deref() == Some(id) {
-        s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).hovered = None;
-        tx.instant();
-        return;
-    }
-    tx.live_only();
+/// page starts loading after hover settles (suppressed while scrolling so trackpad flings do not
+/// rebuild Home or wake prefetches on every row passing under the cursor).
+pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) -> bool {
+    list::on_home_row_hover(s, id, inside, false, tx)
 }
 
 /// `createAltHold`: while Alt is held on Desktop, every Home row and search result shows its
 /// worktree and branch, and their branches load (`alt-hold.ts`, `onRevealLocations`).
 pub(crate) fn home_modifiers(s: &mut App, mods: rune::Mods, tx: &mut Tx) {
     *s.kernel.slots.get_mut(&crate::attachments::SHIFT_HELD) = mods.shift;
-    crate::tabs::sections::modifiers(s, mods);
+    *s.kernel.slots.get_mut(&crate::attachments::ALT_HELD) = mods.alt && !mods.cmd && !mods.ctrl && !mods.shift;
     // The quote comment editor shows its alternate send while Mod is held, and tab avatars show
     // 1..9 shortcut numbers after holding Mod alone for 400 ms (#63089).
     let quote = crate::quote::editor::modifiers(s, mods, tx);
@@ -500,8 +449,9 @@ pub(crate) fn home_modifiers(s: &mut App, mods: rune::Mods, tx: &mut Tx) {
     #[cfg(target_arch = "wasm32")]
     let browser_comment = false;
     let hints = crate::tab_hints::modifiers(s, mods, tx);
+    let sidebar_sel = super::sidebar::selection::on_modifiers(s, mods);
     if s.kernel.slots.get(&crate::home_search::HOME_SEARCH).alt_held == mods.alt {
-        if quote || line_comment || browser_comment || hints {
+        if quote || line_comment || browser_comment || hints || sidebar_sel {
             return;
         }
         return tx.live_only();
@@ -544,51 +494,37 @@ impl Parts {
         // The room after the title grows; the name keeps to its start, beside the title, whichever way it
         // reads (a left-to-right name in a right-to-left row would otherwise sit at the row's far end).
         let project_el = show_project.then(|| row().key("project-room").grow(1.0).shrink().min_w(0.0).child(text(name.clone()).key("project-name").font(project_font).color(p.muted).truncate().shrink().min_w(0.0).dir(rune::Direction::Auto)));
-        if stacked && show_project {
+        let labels = if stacked && show_project {
             // Official centres its 32 pt labels in the 48 pt row (`items-center`): 8 above them.
-            let labels = col().key("labels").grow(1.0).shrink().min_w(0.0).self_start().mt(8.0).child(title).children(project_el.clone());
-            return Parts { avatar, labels, project: project_el, ring: busy.then(|| activity_ring(p).key("ring")) };
-        }
-        let title = if show_project { title.max_w((labels_w * 0.7).min(480.0)) } else { title.grow(1.0) };
-        let mut labels = row().key("labels").grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(title).children(project_el.clone());
-        // The web app shows no worktree and branch on a row (`HomeSessionLocation`'s `!desktop`).
-        if WEB {
-            return Parts { avatar, labels, project: project_el, ring: busy.then(|| activity_ring(p).key("ring")) };
-        }
-        // Shown while the row is hovered or Alt is held; it hides at once when the pointer moves to another row.
-        let hs = s.kernel.slots.get(&crate::home_search::HOME_SEARCH);
-        let hovered = hs.hovered.as_deref();
-        let show = hs.alt_held || hovered == Some(ses.id.as_str());
-        let instant_hide = !hs.alt_held && hovered.is_some_and(|h| h != ses.id);
-        labels = labels.child(location(s, p, ses, labels_w, show, instant_hide));
+            col().key("labels").grow(1.0).shrink().min_w(0.0).self_start().mt(8.0).child(title).children(project_el.clone())
+        } else {
+            let title = if show_project { title.max_w((labels_w * 0.7).min(480.0)) } else { title.grow(1.0) };
+            let mut labels = row().key("labels").grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(title).children(project_el.clone());
+            // The web app shows no worktree and branch on a row (`HomeSessionLocation`'s `!desktop`).
+            if !WEB {
+                // Shown at once while the row is hovered or Alt is held.
+                let hs = s.kernel.slots.get(&crate::home_search::HOME_SEARCH);
+                if hs.alt_held || hs.hovered.as_deref() == Some(ses.id.as_str()) {
+                    labels = labels.child(location(s, p, ses, labels_w));
+                }
+            }
+            labels
+        };
         Parts { avatar, labels, project: project_el, ring: busy.then(|| activity_ring(p).key("ring")) }
     }
 }
 
 /// `HomeSessionLocation`: the worktree's folder and its branch, each after its icon, `gap-1.5`,
-/// at most 60% of the labels. It opens and fades in over 120 ms (iew.tsx:921-938), or hides at
-/// once (`instant_hide`).
-fn location(s: &App, p: &Pal, ses: &SessionInfo, labels_w: f32, show: bool, instant_hide: bool) -> El {
+/// at most 60% of the labels (`view.tsx:921-938`), appearing and hiding at once on hover or Alt-hold.
+fn location(s: &App, p: &Pal, ses: &SessionInfo, labels_w: f32) -> El {
     let folder = opencode_kit::path::basename(&ses.directory);
     let worktree = if folder.is_empty() { ses.directory.clone() } else { folder.to_owned() };
-    let fade = if instant_hide { rune::Anim::INSTANT } else { rune::Anim::new(Curve::tween(0.12, Easing::EASE_OUT)) };
-    let mut l = row()
-        .key("location")
-        .max_w(if show { labels_w * 0.6 } else { 0.0 })
-        .ml(if show { 0.0 } else { -6.0 })
-        .opacity(if show { 1.0 } else { 0.0 })
-        .opacity_motion(fade)
-        .motion(if instant_hide { Spring::NONE } else { Spring::new(0.12, 0.0) })
-        .shrink()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .clip_soft(0.0)
-        .dir(rune::Direction::Ltr)
-        .child(icon(&ic::OUTLINE_WORKTREE, 16.0).color(p.icon_muted))
-        .child(text(worktree).font(HOME).color(p.muted).truncate().shrink().min_w(0.0));
+    let label = |v: String| text(v).font(HOME).color(p.muted).truncate().shrink().min_w(0.0);
+    let mut l = row().key("location").max_w(labels_w * 0.6).shrink().min_w(0.0).gap(6.0).center_y().clip_x()
+        .dir(rune::Direction::Ltr).transition(rune::Transition::none())
+        .child(icon(&ic::OUTLINE_WORKTREE, 16.0).color(p.icon_muted)).child(label(worktree));
     if let Some(branch) = s.sidebar_inbox.branches.get(crate::servers::runtime::active(s), &ses.directory) {
-        l = l.child(icon(&ic::BRANCH, 16.0).color(p.icon_muted)).child(text(branch.to_owned()).font(HOME).color(p.muted).truncate().shrink().min_w(0.0));
+        l = l.child(icon(&ic::BRANCH, 16.0).color(p.icon_muted)).child(label(branch.to_owned()));
     }
     l
 }
@@ -638,7 +574,7 @@ fn no_server_home(s: &App, p: &Pal) -> El {
                 .hover(p.hover)
                 .press(p.pressed)
                 .hover_motion(INSTANT, INSTANT)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.copy(SERVE_CMD);
                     s.mark_copied(copy_key, tx);
                 })
@@ -659,8 +595,23 @@ fn no_server_home(s: &App, p: &Pal) -> El {
         .hover_motion(INSTANT, INSTANT)
         .child(text(if checking { t!("error.page.action.checking") } else { t!("rune.home.noServer.retryShort") }).font(UI_MED).color(if checking { p.faint } else { p.text }));
     if !checking {
-        retry = retry.press(p.pressed).on_press_tx(|s: &mut App, tx: &mut Tx| crate::launch::retry(s, tx));
+        retry = retry.press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| crate::launch::retry(s, tx));
     }
+
+    let kit = &crate::palette::kit(p);
+    let add_server = (!cfg!(target_arch = "wasm32")).then(|| {
+        crate::widgets::button(t!("dialog.server.add.button"), ButtonVariant::Neutral)
+            .icon(&ic::PLUS)
+            .on_press(|s: &mut App, tx: &mut Tx| crate::servers::dialog::open(s, None, tx))
+            .build(kit)
+            .key("no-server-add")
+    });
+    let disable_local = (local && crate::servers::has_local_server_slot()).then(|| {
+        crate::widgets::button(t!("rune.server.menu.disableLocal"), ButtonVariant::GhostMuted)
+            .on_press(|s: &mut App, tx: &mut Tx| s.set_disable_local_server(true, tx))
+            .build(kit)
+            .key("no-server-disable-local")
+    });
 
     let card = col()
         .key("no-server")
@@ -684,9 +635,46 @@ fn no_server_home(s: &App, p: &Pal) -> El {
                 ),
         )
         .children(local.then_some(cmd_row))
-        .child(row().w_full().child(retry));
+        .child(row().w_full().gap(8.0).center_y().child(retry).children(add_server).children(disable_local));
 
     // `connect-server`: a plain `overflow: auto` box's bar (`servers/connect/screen.css:5-7`).
+    session_view::scroller::scroller("home").build::<App>(p, col().grow(1.0).w_full().clip_soft(0.0), col().key("home-content").w_full().center().px(24.0).pt(96.0).child(card))
+}
+
+fn no_servers_connected_home(p: &Pal) -> El {
+    let forced = crate::servers::local_server_forced_disabled();
+    let kit = &crate::palette::kit(p);
+    let add = crate::widgets::button(t!("dialog.server.add.button"), ButtonVariant::Contrast)
+        .icon(&ic::PLUS)
+        .on_press(|s: &mut App, tx: &mut Tx| crate::servers::dialog::open(s, None, tx))
+        .build(kit)
+        .key("no-servers-add");
+    let mut enable = crate::widgets::button(t!("rune.server.menu.enableLocal"), ButtonVariant::Neutral)
+        .disabled(forced)
+        .on_press(|s: &mut App, tx: &mut Tx| s.set_disable_local_server(false, tx))
+        .build(kit)
+        .key("no-servers-enable-local");
+    if forced {
+        enable = enable.help(t!("rune.settings.servers.localForcedDisabled"));
+    }
+    let desc = if forced { t!("rune.home.noServers.forcedDescription") } else { t!("rune.home.noServers.description") };
+    let card = col()
+        .key("no-servers-connected")
+        .w_full()
+        .max_w(460.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(10.0)
+        .fill(p.layer2)
+        .box_shadow(Pal::ring_out(p.ring))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text(t!("rune.home.noServers.title")).font(H2).color(p.text))
+                .child(text(desc).font(PROMPT).color(p.muted).wrap()),
+        )
+        .child(row().w_full().gap(8.0).center_y().child(add).child(enable));
     session_view::scroller::scroller("home").build::<App>(p, col().grow(1.0).w_full().clip_soft(0.0), col().key("home-content").w_full().center().px(24.0).pt(96.0).child(card))
 }
 

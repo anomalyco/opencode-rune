@@ -142,6 +142,7 @@
   "zoom.out": "Zoom out",
   "zoom.reset": "Reset zoom",
   "zoom.percent": "{{percent}}%",
+  "zoom.resetHint": "Page zoom {{percent}}% — Click to reset to 100%",
   "history.clear": "Clear history",
   "history.clear.failed": "Couldn't clear the history. Try again.",
   "download.failed": "Couldn't save this download. Try again.",
@@ -152,8 +153,10 @@
   "settings.title": "Browser",
   "settings.open": "Browser settings",
   "settings.unavailable": "The browser is available in the desktop app.",
-  "settings.links.title": "Open links in OpenCode",
-  "settings.links.description": "Hold Shift and click a link to use your default browser",
+  "settings.links.title": "Open links in",
+  "settings.links.description": "Hold Shift and click a link to open it in the other one",
+  "settings.links.opencode": "OpenCode",
+  "settings.links.system": "Default browser",
   "settings.remote.title": "Share sign-ins with remote servers",
   "settings.remote.description": "Only turn on for servers you trust, since they can access your signed‑in sites",
   "settings.agentPages.title": "Open browser automatically",
@@ -371,5 +374,7 @@
   "viewport.error": "Couldn’t apply the viewport. Try again.",
   "viewport.zoomPrompt": "Reset page zoom to 100% to set a fixed viewport.",
   "viewport.zoomExit": "The page is using the pane size because page zoom changed.",
-  "viewport.fitFailed": "Couldn’t fit the preview. Use the pane size or try different dimensions."
+  "viewport.fitFailed": "Couldn’t fit the preview. Use the pane size or try different dimensions.",
+  "video.unsupportedCodec": "H.264 and HEVC videos aren't supported in the built-in browser.",
+  "video.openInFiles": "Play in Files"
 }

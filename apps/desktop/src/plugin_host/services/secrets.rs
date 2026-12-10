@@ -1,17 +1,17 @@
 //! Desktop `Secrets` service adapter over `opencode_plugin_runtime::secrets`
-//! (OS-backed per-plugin keyring, strictly namespaced to `opencode.plugin.<id>`, fail-closed).
-//! Runs OS keyring calls on a dedicated short-lived thread so a locked macOS/Linux keychain prompt
-//! never stalls the shared 4-thread `plugin_host::tasks` worker pool.
+//! (OS-backed per-plugin keyring, strictly namespaced to `opencode.plugin.<id>/<key>`,
+//! fail-closed; isolated in-memory store in headless runs).
+//! Runs persistent OS keyring calls on a dedicated short-lived thread so a locked macOS/Linux
+//! keychain prompt never stalls the shared 4-thread `plugin_host::tasks` worker pool.
 
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
-use mlua::{Lua, Table};
-use rune_luau::{Completer, Data, Host};
+use opencode_plugin_runtime::bindings::{EncodeData, TypedCompleter, services::secrets as binding};
+use opencode_plugin_runtime::secrets::{self, SecretValue};
 
-use super::{async_method, method};
-use crate::plugin_host::plugin::Half;
+use super::{HostCtx, JsResult, Val, spec_half};
 use crate::plugin_host::vm::Vmx;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,7 +38,12 @@ fn try_acquire_secret_slot() -> Option<SecretOpGuard> {
         if cur >= MAX_IN_FLIGHT_SECRET_OPS {
             return None;
         }
-        match IN_FLIGHT_SECRET_OPS.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+        match IN_FLIGHT_SECRET_OPS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
             Ok(_) => return Some(SecretOpGuard),
             Err(actual) => cur = actual,
         }
@@ -46,9 +51,18 @@ fn try_acquire_secret_slot() -> Option<SecretOpGuard> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_secret_op(done: Completer, fallback: Data, op: impl FnOnce() -> Data + Send + 'static) {
+fn run_secret_op<R: EncodeData + Send + 'static>(
+    persistent: bool,
+    done: TypedCompleter<R>,
+    fallback: R,
+    op: impl FnOnce() -> R + Send + 'static,
+) {
+    if !persistent {
+        done.resolve(op());
+        return;
+    }
     let Some(guard) = try_acquire_secret_slot() else {
-        done.complete(fallback);
+        done.resolve(fallback);
         return;
     };
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
@@ -56,64 +70,91 @@ fn run_secret_op(done: Completer, fallback: Data, op: impl FnOnce() -> Data + Se
     let spawned = std::thread::Builder::new().name("plugin-secret".into()).spawn(move || {
         let _guard = guard;
         let result = op();
-        if let Some(done) = worker_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            done.complete(result);
+        if let Some(done) =
+            worker_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        {
+            done.resolve(result);
         }
     });
     if spawned.is_err()
         && let Some(done) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     {
-        done.complete(fallback);
+        done.resolve(fallback);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_secret_op(done: Completer, _fallback: Data, op: impl FnOnce() -> Data + Send + 'static) {
-    done.complete(op());
+fn run_secret_op<R: EncodeData + Send + 'static>(
+    _persistent: bool,
+    done: TypedCompleter<R>,
+    _fallback: R,
+    op: impl FnOnce() -> R + Send + 'static,
+) {
+    done.resolve(op());
 }
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    method(lua, t, "Available", |_, ()| Ok(opencode_plugin_runtime::secrets::available()))?;
-    async_method(lua, vmx, t, "GetAsync", "Secrets.GetAsync")?;
-    async_method(lua, vmx, t, "SetAsync", "Secrets.SetAsync")?;
-    async_method(lua, vmx, t, "DeleteAsync", "Secrets.DeleteAsync")
+struct SecretsHost {
+    plugin: String,
 }
 
-pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
-    let p_get = half.id.to_string();
-    t.raw_set(
-        "Secrets.GetAsync",
-        host.async_function("Secrets:GetAsync", move |lua, a, done| {
-            let (key,): (String,) = mlua::FromLuaMulti::from_lua_multi(a, lua)?;
-            let plugin = p_get.clone();
-            run_secret_op(done, Data::Nil, move || {
-                opencode_plugin_runtime::secrets::get(&plugin, &key).map_or(Data::Nil, Data::String)
-            });
-            Ok(())
-        })?,
-    )?;
-    let p_set = half.id.to_string();
-    t.raw_set(
-        "Secrets.SetAsync",
-        host.async_function("Secrets:SetAsync", move |lua, a, done| {
-            let (key, value): (String, String) = mlua::FromLuaMulti::from_lua_multi(a, lua)?;
-            let plugin = p_set.clone();
-            run_secret_op(done, Data::Bool(false), move || {
-                Data::Bool(opencode_plugin_runtime::secrets::set(&plugin, &key, &value))
-            });
-            Ok(())
-        })?,
-    )?;
-    let p_del = half.id.to_string();
-    t.raw_set(
-        "Secrets.DeleteAsync",
-        host.async_function("Secrets:DeleteAsync", move |lua, a, done| {
-            let (key,): (String,) = mlua::FromLuaMulti::from_lua_multi(a, lua)?;
-            let plugin = p_del.clone();
-            run_secret_op(done, Data::Bool(false), move || {
-                Data::Bool(opencode_plugin_runtime::secrets::delete(&plugin, &key))
-            });
-            Ok(())
-        })?,
+impl binding::Service for SecretsHost {
+    fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
+        Ok(secrets::available())
+    }
+
+    fn get_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        key: String,
+        done: TypedCompleter<Option<String>>,
+    ) -> JsResult<()> {
+        let plugin = self.plugin.clone();
+        let store = secrets::default_store();
+        let persistent = store.is_persistent();
+        run_secret_op(persistent, done, None, move || {
+            secrets::get_in(&store, &plugin, &key).map(SecretValue::into_unprotected_string)
+        });
+        Ok(())
+    }
+
+    fn set_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        key: String,
+        value: String,
+        done: TypedCompleter<bool>,
+    ) -> JsResult<()> {
+        let value = SecretValue::new(value);
+        let plugin = self.plugin.clone();
+        let store = secrets::default_store();
+        let persistent = store.is_persistent();
+        run_secret_op(persistent, done, false, move || {
+            secrets::set_in(&store, &plugin, &key, value.as_str())
+        });
+        Ok(())
+    }
+
+    fn delete_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        key: String,
+        done: TypedCompleter<bool>,
+    ) -> JsResult<()> {
+        let plugin = self.plugin.clone();
+        let store = secrets::default_store();
+        let persistent = store.is_persistent();
+        run_secret_op(persistent, done, false, move || {
+            secrets::delete_in(&store, &plugin, &key)
+        });
+        Ok(())
+    }
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(SecretsHost { plugin: vmx.half.id.to_string() }),
     )
 }

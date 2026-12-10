@@ -24,6 +24,9 @@ pub type GhosttyTerminalSizeFn = unsafe extern "C" fn(
 pub type GhosttyTerminalRenderHoldFn =
     unsafe extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void, held: bool);
 
+// SAFETY: Signatures match `libghostty-vt` `v1.4.0` (commit `83fb95624b`) C headers linked by
+// `build.rs` across native and `wasm32-freestanding` targets.
+#[allow(unsafe_code)]
 unsafe extern "C" {
     pub fn ghostty_type_json() -> *const c_char;
     pub fn ghostty_search_new(allocator: *const GhosttyAllocator, out_search: *mut GhosttySearch, terminal: GhosttyTerminal) -> GhosttyResult;
@@ -72,6 +75,15 @@ unsafe extern "C" {
         terminal: GhosttyTerminal,
         behavior: GhosttyTerminalScrollViewport,
     );
+    pub fn ghostty_terminal_compression_activity(
+        terminal: GhosttyTerminal,
+        out_activity: *mut u64,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_compress(
+        terminal: GhosttyTerminal,
+        mode: c_int,
+        out_result: *mut c_int,
+    ) -> GhosttyResult;
     pub fn ghostty_terminal_grid_ref(
         terminal: GhosttyTerminal,
         point: GhosttyPoint,

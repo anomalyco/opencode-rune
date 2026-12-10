@@ -9,8 +9,8 @@ use super::keys::key;
 use super::menu::{Entry, Glyph, Look, Menu, hug_width, key_at, row_key};
 use super::rows::{self, CHEVRON, detail_row, diff_note};
 use super::search::{SEARCH_H, search_field};
-use super::state::{choose, choose_at, close, hover_focus, left, moved, open_sub_at};
-use super::{CARD, CONTEXT_MIN_W, GAP, GROUP, GROUP_H, PRESS_ON_DOWN, PopupHost, SELECT, SURFACE, focus, standard};
+use super::state::{choose, choose_at, close, hover_row, left, moved, open_sub_at};
+use super::{CONTEXT_MIN_W, GAP, GROUP, GROUP_H, PRESS_ON_DOWN, PopupHost, SURFACE, focus, standard};
 
 /// The drawn menu and the scrim under it that dismisses it, for the window's top layer.
 pub fn view<S: PopupHost + 'static>(s: &S, p: &Pal) -> Vec<El> {
@@ -93,8 +93,7 @@ pub fn view<S: PopupHost + 'static>(s: &S, p: &Pal) -> Vec<El> {
     };
     let search_placeholder = shown.search.as_ref().map(|x| x.placeholder.as_str());
     // A right-click menu is at least Desktop's context-menu width; one from a control hugs its rows.
-    let menu = drawn(s, p, listed, active, shown.subs.first().map(|o| o.at), search_placeholder);
-    let menu = if at_point { menu.min_w(CONTEXT_MIN_W.max(shown.menu.min_w)) } else { menu };
+    let menu = drawn(s, p, listed, active, shown.subs.first().map(|o| o.at), search_placeholder, at_point);
     // `shift={-4}` is Floating UI's cross-axis offset, which it negates for a top or bottom
     // placement in a right-to-left page: the card then sits 4 past its trigger's right edge.
     let shift = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { 4.0 } else { -4.0 };
@@ -106,45 +105,59 @@ pub fn view<S: PopupHost + 'static>(s: &S, p: &Pal) -> Vec<El> {
         let Some(Entry::Sub(sub)) = parent.entries.get(o.at) else { break };
         let open = shown.subs.get(k + 1).map(|o| o.at);
         let gap = sub.menu.gap.unwrap_or(4.0);
-        layer.push(popover::place(s.knobs(), build(Some(s), p, &sub.menu, o.active, open, k + 1, None), &row_key(&sub.id), Side::Right, Align::Start, gap));
+        layer.push(popover::place(s.knobs(), build(Some(s), p, &sub.menu, o.active, open, k + 1, None, false), &row_key(&sub.id), Side::Right, Align::Start, gap));
         parent = &sub.menu;
     }
     wrap_modal::<S>(over_modal, layer)
 }
 
-/// Wraps `layer` in a raised modal scope when another Rune modal is mounted beneath it, so the
-/// drawn menu, its submenus, and its outside-dismiss scrim stay above the modal in both paint
-/// order and Rune's active-modal hit/focus filter.
+/// Routes `layer` into the canonical `POPOVERS` overlay target under a raised modal scope when
+/// another Rune modal sits beneath it, so detached drawn menus, submenus, and outside-dismiss
+/// scrims stay above `.raise()`d dialogs in paint order, active-modal hit filtering, and
+/// `EscapeBand::POPOVER` dismissal precedence.
 fn wrap_modal<S: PopupHost + 'static>(over_modal: bool, layer: Vec<El>) -> Vec<El> {
     if !over_modal {
         return layer;
     }
+    let modal = el()
+        .key("popup-modal")
+        .role("none")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(rune::Transition::none())
+        .escape_band(rune::EscapeBand::POPOVER)
+        .modal_tx(false, |s: &mut S, tx: &mut Tx| close(s, None, focus::Reason::Keys, tx))
+        .children(layer)
+        .raise();
     vec![
-        el().key("popup-modal")
+        el().key("popup-modal-portal")
             .role("none")
             .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .transition(rune::Transition::none())
-            .modal_tx(false, |s: &mut S, tx: &mut Tx| close(s, None, focus::Reason::Keys, tx))
-            .children(layer)
-            .raise(),
+            .portal(crate::portal::POPOVERS, modal),
     ]
 }
 
 /// `menu` as a drawn surface, row `active` lit. Its rows light and pick the open menu's, so a
 /// copy drawn while none is open (a storybook preview) stays still.
 pub fn surface<S: PopupHost + 'static>(p: &Pal, menu: &Menu, active: Option<usize>) -> El {
-    build::<S>(None, p, menu, active, None, 0, None)
+    build::<S>(None, p, menu, active, None, 0, None, false)
 }
 
 /// [`surface`] with the host's project avatars, optional search field, and open submenu row.
-fn drawn<S: PopupHost + 'static>(s: &S, p: &Pal, menu: &Menu, active: Option<usize>, open: Option<usize>, search_placeholder: Option<&str>) -> El {
-    build(Some(s), p, menu, active, open, 0, search_placeholder)
+fn drawn<S: PopupHost + 'static>(
+    s: &S,
+    p: &Pal,
+    menu: &Menu,
+    active: Option<usize>,
+    open: Option<usize>,
+    search_placeholder: Option<&str>,
+    at_point: bool,
+) -> El {
+    build(Some(s), p, menu, active, open, 0, search_placeholder, at_point)
 }
 
 /// A menu's surface: the root's (`level` 0), or the submenu open `level` deep, whose rows light,
 /// pick and open their own submenus in it.
+#[allow(clippy::too_many_arguments)]
 fn build<S: PopupHost + 'static>(
     s: Option<&S>,
     p: &Pal,
@@ -153,6 +166,7 @@ fn build<S: PopupHost + 'static>(
     open: Option<usize>,
     level: usize,
     search_placeholder: Option<&str>,
+    at_point: bool,
 ) -> El {
     let nested = level > 0;
     // The first submenu keeps its keys; deeper ones number theirs.
@@ -161,18 +175,12 @@ fn build<S: PopupHost + 'static>(
         1 => sub.to_owned(),
         _ => format!("{sub}-{level}"),
     };
-    let mut list = popover::List::new(&name("popup-rows", "popup-sub-rows"), if menu.card { CARD } else if menu.select { SELECT } else { MENU });
+    let mut list = popover::List::new(&name("popup-rows", "popup-sub-rows"), menu.list_look());
     if let (Some(s), Some(placeholder)) = (s, search_placeholder) {
         list.other(search_field(s, p, placeholder), SEARCH_H);
     }
     let role = if menu.selected.is_some() { "menuitemradio" } else { "menuitem" };
-    let item_look = if menu.card {
-        CARD
-    } else if menu.select {
-        SELECT
-    } else {
-        popover::Look { pad_l: menu.item_inset.unwrap_or(MENU.pad_l), pad_r: menu.item_end.unwrap_or(MENU.pad_r), ..MENU }
-    };
+    let item_look = menu.item_look();
     for (n, entry) in menu.entries.iter().enumerate() {
         match entry {
             Entry::Item(i) if i.detail => list.other(detail_row(p, item_look, &row_key(&i.id), i), item_look.row_h),
@@ -186,32 +194,33 @@ fn build<S: PopupHost + 'static>(
                     .medium(i.medium);
                 let ink = if i.danger { p.danger } else { p.text };
                 // Menu items draw Desktop's `<Icon>` at its default `size="normal"` (16 pt, `icon.tsx:59`).
-                let o = match i.glyph {
+                let o = match &i.glyph {
                     Some(Glyph::Ink(g)) if menu.card => o.lead(icon(g, 16.0).color(p.icon_muted)),
                     Some(Glyph::Ink(g)) => o.lead(icon(g, 16.0).color(ink)),
-                    Some(Glyph::Weak(g)) => o.lead(icon(g, 14.0).color(crate::palette::token(p.dark, "icon-weak-base").unwrap_or(p.icon_faint))),
+                    Some(Glyph::Weak(g)) => o.lead(icon(*g, 14.0).color(crate::palette::token(p.dark, "icon-weak-base").unwrap_or(p.icon_faint))),
                     Some(Glyph::App(id)) => match rune_theme_opencode::app_icons::named(id, p.dark) {
                         Some(g) => o.lead(icon(g, 16.0)),
-                        None => o.lead(el().size(16.0, 16.0)),
+                        None => o.lead(s.and_then(|host| host.app_icon(p, id)).unwrap_or_else(|| el().size(16.0, 16.0))),
                     },
-                    Some(Glyph::Slot(g)) => o.lead(row().size(16.0, 16.0).center().child(icon(g, 16.0).color(p.icon_muted))),
+                    Some(Glyph::Slot(g)) => o.lead(row().size(16.0, 16.0).center().child(icon(*g, 16.0).color(p.icon_muted))),
                     Some(Glyph::Status(ind)) => {
                         let mark = match s {
-                            Some(host) => host.status_indicator(p, ind),
-                            None => rows::status_mark(p, ind),
+                            Some(host) => host.status_indicator(p, *ind),
+                            None => rows::status_mark(p, *ind),
                         };
                         o.lead(row().size(16.0, 16.0).center().child(mark))
                     }
                     Some(Glyph::Swatch(light, dark)) => {
-                        let [fill, edge] = if p.dark { dark } else { light };
+                        let [fill, edge] = if p.dark { *dark } else { *light };
                         o.lead(el().size(10.0, 10.0).radius(2.0).fill(fill).box_shadow(Pal::ring_in(edge)).a11y_hidden())
                     }
                     None => o,
                 };
-                let o = match &i.shortcut {
-                    _ if !i.keycaps.is_empty() => o.trailing(crate::keymap::view::chips(p, i.keycaps.clone())),
-                    Some(keys) => o.trailing(popover::hint(p, keys)),
-                    None => o,
+                let tone = if active == Some(n) { crate::keycap::Tone::Selected } else { crate::keycap::Tone::Row };
+                let o = if i.keycaps.is_empty() {
+                    o
+                } else {
+                    o.trailing(crate::keycap::chord(p, &i.keycaps, crate::keycap::Size::Md, tone))
                 };
                 let o = match &i.hint {
                     // `ServerLabel`'s `gap-1`: 4 from the name.
@@ -237,9 +246,9 @@ fn build<S: PopupHost + 'static>(
                     _ => o,
                 };
                 let row = if nested {
-                    popover::option_tx::<S>(p, item_look, o, move |s, tx| hover_focus(s, level, n, tx), move |s, tx| choose_at(s, level, n, tx))
+                    popover::option_hover_tx::<S>(p, item_look, o, move |s, inside, tx| hover_row(s, level, n, inside, tx), move |s, tx| choose_at(s, level, n, tx))
                 } else {
-                    popover::option_tx::<S>(p, item_look, o, move |s, tx| hover_focus(s, 0, n, tx), move |s, tx| choose(s, n, tx))
+                    popover::option_hover_tx::<S>(p, item_look, o, move |s, inside, tx| hover_row(s, 0, n, inside, tx), move |s, tx| choose(s, n, tx))
                 };
                 list.row(if i.enabled { takes_focus(row) } else { row });
             }
@@ -253,9 +262,11 @@ fn build<S: PopupHost + 'static>(
                     // margin: 0 -2px; background: var(--v2-border-border-base); transform: scaleY(0.5);`
                     rune::hairline(p.border).key(format!("popup-sep-{n}")).mx(-MENU.inset)
                 } else {
-                    col().key(format!("popup-sep-{n}")).py(2.0).mx(-MENU.inset).child(el().key("line").h(1.0).w_full().fill(p.border_muted))
+                    // Single-device-pixel hairline with 4 pt breathing room so an adjacent hovered
+                    // row's pill never visually doubles against a thick 1 pt bar.
+                    rune::hairline(p.border_muted).key(format!("popup-sep-{n}")).my(4.0).mx(-MENU.inset)
                 };
-                list.other(line, if menu.card { 1.0 } else { 5.0 });
+                list.other(line, if menu.card { 1.0 } else { 9.0 });
             }
             Entry::Group(title) => {
                 let label = row()
@@ -268,33 +279,39 @@ fn build<S: PopupHost + 'static>(
                     .child(text(title.clone()).font(GROUP).color(p.faint).shrink().truncate_fade());
                 list.other(label, GROUP_H);
             }
-            // A row that opens its menu beside it (`Menu.SubTrigger`), lit while that menu shows,
-            // its chevron in the muted ink, at any depth.
+            // A row that opens its menu beside it (`Menu.SubTrigger`), lit while active or while
+            // its submenu is open with no other row active (`packages/ui/src/navigation/menu/menu.css`
+            // `:not(:has([data-highlighted])) [data-component="menu-v2-item"][data-expanded]`).
             Entry::Sub(sub) => {
                 let o = Opt::new(row_key(&sub.id), sub.title.clone())
                     .role("menuitem")
-                    .active(sub.enabled && (active == Some(n) || open == Some(n)))
+                    .active(sub.enabled && (active == Some(n) || (active.is_none() && open == Some(n))))
                     .disabled(!sub.enabled)
                     .middle_split(sub.split_at)
                     .trailing(icon(&CHEVRON, 16.0).key("chevron").color(p.icon_muted).mirror_in_rtl());
-                let o = match sub.glyph.and_then(Glyph::mono) {
+                let o = match &sub.note {
+                    Some(note) => o.after(el().grow(1.0)).after(text(note.clone()).font(TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04)).color(p.muted)),
+                    None => o,
+                };
+                let o = match sub.glyph.as_ref().and_then(Glyph::mono) {
                     Some(g) => o.lead(icon(g, 16.0).color(p.icon_muted)),
                     None => o,
                 };
-                let look = if menu.card { CARD } else if menu.select { SELECT } else { popover::Look { pad_r: menu.item_end.unwrap_or(MENU.pad_r), ..MENU } };
-                let row = popover::option_tx::<S>(
+                let look = menu.sub_look();
+                let row = popover::option_hover_tx::<S>(
                     p,
                     look,
                     o,
-                    move |s, tx| hover_focus(s, level, n, tx),
+                    move |s, inside, tx| hover_row(s, level, n, inside, tx),
                     move |s, tx| open_sub_at(s, level, n, false, tx),
                 );
                 list.row(if sub.enabled { takes_focus(row) } else { row });
             }
         }
     }
+    let min_w = if at_point { CONTEXT_MIN_W.max(menu.min_w) } else { menu.min_w };
     let surface = popover::surface::<S>(p, MENU, &name(SURFACE, "popup-submenu"), menu.label.clone())
-        .min_w(menu.min_w)
+        .min_w(min_w)
         .on_pointer_move_local(|s: &mut S, e: rune::PointerEvent, tx: &mut Tx| moved(s, [e.window_x, e.window_y], tx));
     // An open menu holds focus (`menu-v2-content`, tabindex -1) and takes the keys from there.
     // A menu under an editing field holds it too ([`super::open_with_field`]); a search field keeps it.
@@ -305,13 +322,18 @@ fn build<S: PopupHost + 'static>(
     };
     // A menu under an editing field is a Kobalte menu: the row the pointer lit goes dark as it leaves.
     let surface = if !nested && s.is_some_and(|s| s.popup().edits()) { surface.on_hover_change(|s: &mut S, inside, tx: &mut Tx| if !inside { left(s, tx) }) } else { surface };
-    // A submenu is as wide as its widest row (`w-max`), its rows laid out apart from it.
-    let width = menu.width.or_else(|| nested.then(|| hug_width(menu).max(menu.min_w)));
+    // Every non-searchable `menu-v2` surface (root, submenu, or standalone preview) hugs its widest
+    // row (`w-max`), floored at `min_w` and capped by the host's viewport ceiling when present.
+    let width = match menu.width {
+        Some(w) => Some(w.max(min_w)),
+        None if menu.look == Look::Menu && search_placeholder.is_none() => Some(hug_width(menu).max(min_w)),
+        None => None,
+    };
     let surface = match width {
         Some(w) => {
             let available = s.and_then(PopupHost::max_width).unwrap_or(w);
             let w = w.min(available);
-            surface.min_w(menu.min_w.min(w)).w(w).max_w(w)
+            surface.min_w(min_w.min(w)).w(w).max_w(w)
         }
         None => surface,
     };
@@ -321,7 +343,7 @@ fn build<S: PopupHost + 'static>(
         if !extra.is_empty() {
             let mut foot = col().key("popup-menu-footer").w_full().px(MENU.inset).pb(MENU.inset).gap(MENU.row_gap);
             if !menu.entries.is_empty() {
-                foot = foot.child(col().key("popup-sep-footer").py(2.0).mx(-MENU.inset).child(el().key("line").h(1.0).w_full().fill(p.border_muted)));
+                foot = foot.child(rune::hairline(p.border_muted).key("popup-sep-footer").my(4.0).mx(-MENU.inset));
             }
             for (idx, item) in extra.into_iter().enumerate() {
                 foot = foot.child(col().key(format!("popup-footer-{idx}")).w_full().child(item));
@@ -349,7 +371,7 @@ fn scrim<S: PopupHost + 'static>(hover_passes: bool) -> El {
         .w_full()
         .h_full()
         .focusable(false)
-        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+        .on_press(|s: &mut S, tx: &mut Tx| {
             popover::motion::closing(s.knobs(), tx);
             close(s, None, focus::Reason::Outside, tx);
         })

@@ -1,14 +1,22 @@
 //! App (the running app's facts, lifecycle signals, options, CLI, badge, dirs) and System
 //! (the clipboard, the browser, the file manager, OS default path opening, and the clock).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use mlua::{Lua, Table};
-use rune_luau::Host;
+use opencode_plugin_runtime::bindings::{
+    Encoded, TypedCompleter,
+    services::{app as app_binding, system as sys_binding},
+};
+use opencode_plugin_spec as spec;
+use rustc_hash::FxHashMap;
 
-use super::{app_meta, async_method, json_to_lua, lazy_signals, method, with_app};
+use super::app_meta;
+use super::{
+    Data, HostCtx, JsError, JsResult, Val, arg_opt_str, arg_str, lazy_signals, method, spec_half,
+};
 use crate::plugin_host::cx::{self, Request};
-use crate::plugin_host::plugin::{Half, Kind};
 use crate::plugin_host::vm::Vmx;
 
 pub(crate) fn channel() -> opencode_plugin_spec::Channel {
@@ -21,136 +29,233 @@ pub(crate) fn channel() -> opencode_plugin_spec::Channel {
     }
 }
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()> {
+struct SystemHost {
+    plugin: Rc<str>,
+}
+
+impl sys_binding::Service for SystemHost {
+    fn copy_text(&self, _ctx: &mut HostCtx<'_>, text: String) -> JsResult<()> {
+        cx::ask(&self.plugin, Request::CopyText(text));
+        Ok(())
+    }
+
+    fn clipboard_image_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        done: TypedCompleter<Data>,
+    ) -> JsResult<()> {
+        if cx::with_app(|_| ()).is_none() {
+            return Err(JsError::runtime("System.ClipboardImageAsync needs a window"));
+        }
+        cx::ask(&self.plugin, Request::ReadClipboardImage { done: done.into_raw() });
+        Ok(())
+    }
+
+    fn open_external(&self, _ctx: &mut HostCtx<'_>, url: String) -> JsResult<()> {
+        cx::ask(&self.plugin, Request::OpenExternal(url));
+        Ok(())
+    }
+
+    fn reveal(&self, _ctx: &mut HostCtx<'_>, path: String) -> JsResult<()> {
+        cx::ask(&self.plugin, Request::Reveal(path));
+        Ok(())
+    }
+
+    fn now(&self, _ctx: &mut HostCtx<'_>) -> JsResult<f64> {
+        Ok(current_now_ms() as f64)
+    }
+
+    fn utc_offset(&self, _ctx: &mut HostCtx<'_>, ms: f64) -> JsResult<f64> {
+        Ok(f64::from(cached_utc_offset(ms as i64, current_now_ms())))
+    }
+
+    fn free_port(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<f64>> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .ok()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| f64::from(a.port()));
+        Ok(port)
+    }
+
+    fn random_id(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
+        Ok(opencode_plugin_runtime::js::random_id().into())
+    }
+
+    fn open_path(&self, _ctx: &mut HostCtx<'_>, path: String) -> JsResult<bool> {
+        Ok(open_confined_path(&self.plugin, &path))
+    }
+}
+
+struct AppHost {
+    vmx: Rc<Vmx>,
+    badge_token: usize,
+}
+
+impl app_binding::Service for AppHost {
+    fn locale(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
+        cx::read(cx::Dep::Locale);
+        Ok(opencode_i18n::locale().id().to_owned().into())
+    }
+
+    fn arg(&self, _ctx: &mut HostCtx<'_>, name: String) -> JsResult<Option<String>> {
+        Ok(crate::arg(&format!("--{name}")))
+    }
+
+    fn logs_dir(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<String>> {
+        Ok(crate::dirs::data().map(|d| d.join("logs").display().to_string()))
+    }
+
+    fn downloads_dir(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<String>> {
+        Ok(crate::dirs::downloads().map(|d| d.display().to_string()))
+    }
+
+    fn reduced_motion(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
+        cx::read(cx::Dep::ReducedMotion);
+        Ok(cx::with_app(|app| *app.appearance_state.reduced_motion)
+            .unwrap_or_else(crate::appearance::reduced_motion_global))
+    }
+
+    fn cli_command(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::CliCommand>>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(mut argv) = crate::servers::sidecar::cached_cli_command() else {
+                return Ok(Encoded::Value(None));
+            };
+            if argv.is_empty() {
+                return Ok(Encoded::Value(None));
+            }
+            let program = argv.remove(0);
+            Ok(Encoded::Value(Some(spec::CliCommand { program, args: argv })))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Encoded::Value(None))
+        }
+    }
+
+    fn host_window_count(&self, _ctx: &mut HostCtx<'_>) -> JsResult<i64> {
+        cx::read(cx::Dep::HostWindowCount);
+        let n = crate::windows::host_window_count();
+        let count = if n == 0 && cx::with_app(|_| ()).is_some() { 1 } else { n };
+        Ok(count as i64)
+    }
+
+    fn plugin_options(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+    ) -> JsResult<Encoded<BTreeMap<String, serde_json::Value>>> {
+        let map: BTreeMap<String, serde_json::Value> = match app_meta::plugin_options(&self.vmx.half.id) {
+            serde_json::Value::Object(m) => m.into_iter().collect(),
+            _ => BTreeMap::new(),
+        };
+        Ok(Encoded::Value(map))
+    }
+
+    fn plugin_data_dir(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
+        Ok(app_meta::plugin_data_dir(&self.vmx.half.id).unwrap_or_default().into())
+    }
+
+    fn temp_dir(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
+        Ok(app_meta::plugin_temp_dir(&self.vmx.half.id).unwrap_or_default().into())
+    }
+
+    fn set_badge(&self, _ctx: &mut HostCtx<'_>, count: Option<i64>) -> JsResult<()> {
+        app_meta::set_plugin_badge(
+            self.badge_token,
+            self.vmx.vm.get(),
+            self.vmx.half.id.clone(),
+            count,
+        );
+        Ok(())
+    }
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsResult<()> {
     let p = vmx.half.id.clone();
-    let is_window = vmx.half.kind == Kind::Window;
+    let half = spec_half(vmx.half.kind);
     if name == "App" {
-        t.raw_set("Version", crate::updater::build_version())?;
-        t.raw_set("Channel", channel().as_str())?;
-        t.raw_set("Commit", crate::updater::build_commit())?;
-        t.raw_set(
-            "Platform",
-            if cfg!(target_arch = "wasm32") {
-                "web"
-            } else if cfg!(target_os = "windows") {
-                "windows"
-            } else if cfg!(target_os = "macos") {
-                "macos"
-            } else {
-                "linux"
-            },
-        )?;
-        method(lua, t, "Locale", |_, ()| {
-            cx::read(cx::Dep::Locale);
-            Ok(opencode_i18n::locale().id())
-        })?;
-        method(lua, t, "Arg", |_, name: String| Ok(crate::arg(&format!("--{name}"))))?;
-        method(lua, t, "LogsDir", |_, ()| Ok(crate::dirs::data().map(|d| d.join("logs").display().to_string())))?;
-        method(lua, t, "DownloadsDir", |_, ()| Ok(crate::dirs::downloads().map(|d| d.display().to_string())))?;
-        method(lua, t, "ReducedMotion", |_, ()| {
-            cx::read(cx::Dep::ReducedMotion);
-            Ok(cx::with_app(|app| *app.appearance_state.reduced_motion).unwrap_or_else(crate::appearance::reduced_motion_global))
-        })?;
-        let announce_plugin = p.clone();
-        method(lua, t, "Announce", move |_, (message, politeness): (String, Option<String>)| {
+        let v_ver = ctx.new_str(crate::updater::build_version());
+        ctx.obj_set(obj, app_binding::KEY_VERSION, v_ver);
+
+        let v_ch = ctx.new_str(channel().as_str());
+        ctx.obj_set(obj, app_binding::KEY_CHANNEL, v_ch);
+
+        let v_commit = crate::updater::build_commit().map_or(Val::NULL, |s| ctx.new_str(s));
+        ctx.obj_set(obj, app_binding::KEY_COMMIT, v_commit);
+
+        let v_plat = ctx.new_str(if cfg!(target_arch = "wasm32") {
+            "web"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        });
+        ctx.obj_set(obj, app_binding::KEY_PLATFORM, v_plat);
+
+        let badge_token = Rc::as_ptr(&vmx.half.token) as usize;
+        app_binding::register(ctx, obj, half, Rc::new(AppHost { vmx: vmx.clone(), badge_token }))?;
+
+        // Handwritten opt-out (`rust: false`): preserves legacy `"App.Announce: invalid politeness ..."` error.
+        method(ctx, obj, app_binding::KEY_ANNOUNCE.as_str(), move |ctx, args| {
+            let message = arg_str(ctx, args, 0)?;
+            let politeness = arg_opt_str(ctx, args, 1)?;
             let level = match politeness.as_deref() {
-                None => opencode_plugin_spec::AnnouncePoliteness::Polite,
-                Some(raw) => opencode_plugin_spec::AnnouncePoliteness::parse(raw)
-                    .ok_or_else(|| mlua::Error::runtime(format!("App:Announce: invalid politeness {raw:?}")))?,
+                None => spec::AnnouncePoliteness::Polite,
+                Some(raw) => spec::AnnouncePoliteness::parse(raw).ok_or_else(|| {
+                    JsError::runtime(format!("App.Announce: invalid politeness {raw:?}"))
+                })?,
             };
             let trimmed = message.trim();
             if !trimmed.is_empty() {
                 let capped: String = trimmed.chars().take(512).collect();
-                let assertive = level == opencode_plugin_spec::AnnouncePoliteness::Assertive;
-                cx::ask(&announce_plugin, Request::Announce { message: capped, assertive });
+                let assertive = level == spec::AnnouncePoliteness::Assertive;
+                cx::ask(&p, Request::Announce { message: capped, assertive });
             }
-            Ok(())
-        })?;
-        method(lua, t, "CliCommand", |lua, ()| {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let Some(mut argv) = crate::servers::sidecar::cached_cli_command() else {
-                    return Ok(mlua::Value::Nil);
-                };
-                if argv.is_empty() {
-                    return Ok(mlua::Value::Nil);
-                }
-                let program = argv.remove(0);
-                let out = lua.create_table()?;
-                out.raw_set("program", program)?;
-                let args = lua.create_table_with_capacity(argv.len(), 0)?;
-                for a in argv {
-                    args.raw_push(a)?;
-                }
-                out.raw_set("args", args)?;
-                Ok(mlua::Value::Table(out))
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = lua;
-                Ok(mlua::Value::Nil)
-            }
-        })?;
-        method(lua, t, "HostWindowCount", move |_, ()| {
-            cx::read(cx::Dep::HostWindowCount);
-            let n = crate::windows::host_window_count();
-            let count = if n == 0 && cx::with_app(|_| ()).is_some() { 1 } else { n };
-            Ok(count as i64)
-        })?;
-        let pid_opts = p.clone();
-        method(lua, t, "PluginOptions", move |lua, ()| {
-            let val = app_meta::plugin_options(&pid_opts);
-            json_to_lua(lua, &val)
-        })?;
-        let pid_data = p.clone();
-        method(lua, t, "PluginDataDir", move |_, ()| {
-            Ok(app_meta::plugin_data_dir(&pid_data).unwrap_or_default())
-        })?;
-        let pid_tmp = p.clone();
-        method(lua, t, "TempDir", move |_, ()| {
-            Ok(app_meta::plugin_temp_dir(&pid_tmp).unwrap_or_default())
-        })?;
-        let badge_token = Rc::as_ptr(&vmx.half.token) as usize;
-        let badge_vm = vmx.vm.clone();
-        let badge_plugin = p.clone();
-        method(lua, t, "SetBadge", move |_, count: Option<i64>| {
-            app_meta::set_plugin_badge(badge_token, badge_vm.get(), badge_plugin.clone(), count);
-            Ok(())
-        })?;
-        let sigs: &'static [&'static str] = if is_window {
-            &["LocaleChanged", "ReducedMotionChanged", "HostWindowClosed", "VisibilityChanged"]
-        } else {
-            &["LocaleChanged", "ReducedMotionChanged", "BeforeQuit", "HostWindowClosed"]
-        };
-        return lazy_signals(lua, vmx, t, "App", sigs);
+            Ok(Val::UNDEFINED)
+        });
+        return lazy_signals(ctx, vmx, obj, app_binding::SERVICE, app_binding::signals(half));
     }
-    let q = p.clone();
-    method(lua, t, "CopyText", move |_, text: String| {
-        cx::ask(&q, Request::CopyText(text));
-        Ok(())
-    })?;
-    async_method(lua, vmx, t, "ClipboardImageAsync", "System.ClipboardImageAsync")?;
-    let q = p.clone();
-    method(lua, t, "OpenExternal", move |_, url: String| {
-        cx::ask(&q, Request::OpenExternal(url));
-        Ok(())
-    })?;
-    let q = p.clone();
-    method(lua, t, "Reveal", move |_, path: String| {
-        cx::ask(&q, Request::Reveal(path));
-        Ok(())
-    })?;
-    let pid_open = p.clone();
-    method(lua, t, "OpenPath", move |_, path: String| Ok(open_confined_path(&pid_open, &path)))?;
-    method(lua, t, "Now", |_, ()| {
-        cx::read(cx::Dep::Now);
-        with_app("System:Now", |app| Ok(*app.now_ms as f64))
-    })?;
-    method(lua, t, "UtcOffset", |_, ms: f64| Ok(f64::from(rune::LocalTime::at(ms as i64).offset)))?;
-    method(lua, t, "FreePort", |_, ()| {
-        Ok(std::net::TcpListener::bind("127.0.0.1:0").ok().and_then(|l| l.local_addr().ok()).map(|a| a.port()))
-    })?;
-    method(lua, t, "RandomId", |_, ()| Ok(opencode_plugin_runtime::luau::random_id()))
+
+    sys_binding::register(ctx, obj, half, Rc::new(SystemHost { plugin: p }))
+}
+
+struct OffsetCache {
+    now_min: i64,
+    offsets: FxHashMap<i64, i32>,
+}
+
+const OFFSET_CACHE_CAP: usize = 1024;
+
+/// Match `tick.rs`: fixture/story/demo runs use the deterministic `app.now_ms` clock,
+/// while live windows and the `app` half read live integer Unix ms from `wall_ms()`.
+fn current_now_ms() -> i64 {
+    cx::with_app(|app| (!app.live()).then(|| *app.now_ms))
+        .flatten()
+        .unwrap_or_else(opencode_platform::wall_ms)
+}
+
+/// Local UTC offset (seconds east of UTC) at `ms`, cached per UTC minute `ms.div_euclid(60_000)`
+/// and flushed whenever `now_ms` rolls to a new wall-clock minute (or past `OFFSET_CACHE_CAP`).
+/// Keying by `ms`'s own minute preserves DST differences across historical/future timestamps while
+/// picking up OS timezone changes within 60 s.
+fn cached_utc_offset(ms: i64, now_ms: i64) -> i32 {
+    thread_local! {
+        static OFFSET_CACHE: RefCell<OffsetCache> = RefCell::new(OffsetCache {
+            now_min: i64::MIN,
+            offsets: FxHashMap::default(),
+        });
+    }
+    let at_min = ms.div_euclid(60_000);
+    let now_min = now_ms.div_euclid(60_000);
+    OFFSET_CACHE.with_borrow_mut(|cache| {
+        if cache.now_min != now_min || (cache.offsets.len() >= OFFSET_CACHE_CAP && !cache.offsets.contains_key(&at_min)) {
+            cache.offsets.clear();
+            cache.now_min = now_min;
+        }
+        *cache.offsets.entry(at_min).or_insert_with(|| rune::LocalTime::at(ms).offset)
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -186,18 +291,4 @@ fn open_confined_path(plugin_id: &str, raw_path: &str) -> bool {
 #[cfg(target_arch = "wasm32")]
 fn open_confined_path(_plugin_id: &str, _raw_path: &str) -> bool {
     false
-}
-
-pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
-    let half = half.clone();
-    t.raw_set(
-        "System.ClipboardImageAsync",
-        host.async_function("System:ClipboardImageAsync", move |_, _, done| {
-            if cx::with_app(|_| ()).is_none() {
-                return Err(mlua::Error::runtime("System:ClipboardImageAsync needs a window"));
-            }
-            cx::ask(&half.id, Request::ReadClipboardImage { done });
-            Ok(())
-        })?,
-    )
 }

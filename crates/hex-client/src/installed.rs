@@ -5,15 +5,15 @@
 use std::env;
 #[cfg(unix)]
 use std::path::Path;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(unix, windows))]
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "linux", windows))]
-fn directory(key: &str, default: PathBuf) -> PathBuf {
+fn directory(key: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
     env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or(default)
+        .unwrap_or_else(default)
 }
 
 #[cfg(unix)]
@@ -26,7 +26,16 @@ fn executable(path: &Path) -> bool {
 #[cfg(unix)]
 fn on_path() -> bool {
     env::var_os("PATH").is_some_and(|dirs| {
-        env::split_paths(&dirs).any(|p| p.is_absolute() && executable(&p.join("hex")))
+        let mut probe = PathBuf::new();
+        env::split_paths(&dirs).any(|dir| {
+            if !dir.is_absolute() {
+                return false;
+            }
+            probe.clear();
+            probe.push(&dir);
+            probe.push("hex");
+            executable(&probe)
+        })
     })
 }
 
@@ -42,14 +51,24 @@ pub fn installed() -> bool {
 pub fn installed() -> bool {
     let roaming = directory(
         "APPDATA",
-        env::home_dir().unwrap_or_default().join("AppData/Roaming"),
+        || env::home_dir().unwrap_or_default().join("AppData/Roaming"),
     );
     roaming.join("hex/current-version").is_file()
         || roaming.join("voice-control/current-version").is_file()
         || env::var_os("PATH").is_some_and(|dirs| {
+            let mut probe = PathBuf::new();
             env::split_paths(&dirs)
                 .filter(|dir| dir.has_root())
-                .any(|dir| dir.join("hex.com").is_file() || dir.join("hex.exe").is_file())
+                .any(|dir| {
+                    probe.clear();
+                    probe.push(&dir);
+                    probe.push("hex.com");
+                    if probe.is_file() {
+                        return true;
+                    }
+                    probe.set_file_name("hex.exe");
+                    probe.is_file()
+                })
         })
 }
 
@@ -57,9 +76,9 @@ pub fn installed() -> bool {
 pub fn installed() -> bool {
     use std::os::unix::fs::FileTypeExt;
     let home = env::home_dir().unwrap_or_default();
-    let data = directory("XDG_DATA_HOME", home.join(".local/share"));
-    let support = directory("HEX_APPLICATION_SUPPORT_DIR", data.join("hex"));
-    let bin = directory("HEX_INSTALL_DIR", home.join(".local/bin"));
+    let data = directory("XDG_DATA_HOME", || home.join(".local/share"));
+    let support = directory("HEX_APPLICATION_SUPPORT_DIR", || data.join("hex"));
+    let bin = directory("HEX_INSTALL_DIR", || home.join(".local/bin"));
     executable(Path::new("/usr/bin/hex"))
         || Path::new("/usr/share/applications/anomaly.hex.desktop").is_file()
         || data.join("applications/anomaly.hex.desktop").is_file()

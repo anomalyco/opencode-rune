@@ -4,10 +4,12 @@
 //! the socket's messages, the pane's measurements and the user's input, and carries out what
 //! they return; an attachment never reconnects (the panel mounts a new one, `surface-machine.ts`).
 
-use std::time::Duration;
-use rune::time::Instant;
+#![forbid(unsafe_code)]
 
-use rune::machine::Effects;
+use std::time::Duration;
+use rune_core::time::Instant;
+
+use rune_core::machine::Effects;
 
 /// Columns and rows.
 pub(crate) type Size = (u16, u16);
@@ -118,7 +120,11 @@ fn transition(state: Connection, event: Event) -> (Connection, Effects<Effect>) 
         (Replaying { controller, desired: Some(size), held }, Event::ReplayComplete) => {
             (Live { controller, pane: Pane::Sized(size) }, flush(size, controller, held))
         }
-        (Replaying { .. } | Live { .. }, Event::Exited { code }) => (Exited { code }, Effects::none()),
+        // A persistent PTY that is already gone closes with 4404 during `onOpen` before `attached`
+        // (`packages/server/src/handlers/persistent-pty.ts:205-233`). Official `connection-machine.ts`
+        // ignores exit while `Restoring` (falling through to "Terminal disconnected"); handling
+        // `Event::Exited` in `Restoring` intentionally fixes that bug.
+        (Restoring { .. } | Replaying { .. } | Live { .. }, Event::Exited { code }) => (Exited { code }, Effects::none()),
         (Replaying { desired, held, .. }, Event::ControllerChanged { ours }) => (Replaying { controller: ours, desired, held }, Effects::none()),
         (Live { controller, pane }, Event::ControllerChanged { ours }) if controller != ours => {
             let effects = match &pane {

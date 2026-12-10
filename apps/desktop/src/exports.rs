@@ -11,7 +11,7 @@ pub(crate) use crate::shell::{
     chrome::{compositor, forms, glyph_masks, icons, scrollbar, status_toast, wheel, widgets},
     commands,
     commands::type_to_compose,
-    diag::{diagnostics, motion_log},
+    diag::{capture as diag_capture, motion_log, viewer as diag_viewer},
     input::{escape, key_sequence, keymap, keys, shortcuts},
     menus::{add_menu, app_menu, menubar, popover, popup},
     narrow,
@@ -25,13 +25,14 @@ pub(crate) use crate::shell::{
 #[allow(unused_imports)]
 pub(crate) use crate::session::{
     composer::{
-        add_selection, attachments, dictation, dropzone, free_limit, line_comments, location_missing, mentions, pickers,
+        add_selection, attachments, dictation, dropzone, free_limit, go_limit, line_comments, location_missing, mentions, pickers,
         prompt_history, quote, quote::cards as quote_cards, slash, suggestions, undo,
     },
     events,
     events::{incoming, stream::pace as stream_pace},
     inbox::{
         model as inbox_model, moves as archive_moves, order as inbox_order, queue, send, send_failed, stop, submit,
+        trail as archive_trail,
     },
     menu as session_menu,
     menu::view as session_menu_view,

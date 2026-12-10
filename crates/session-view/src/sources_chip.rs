@@ -3,7 +3,7 @@
 //! with the first three sites' tiles, opening the turn in the Sources plugin's tab through a
 //! link only that plugin takes. Off unless Knobs › Experiments › Sources is on.
 
-use opencode_kit::model::{Message, Part, ToolStatus, Transcript, tool_output};
+use opencode_kit::model::{Message, Part, ToolStatus, Transcript};
 use rune::{El, Shadow, Tx, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
@@ -18,6 +18,7 @@ const COLORS: [&str; 8] = ["orange", "yellow", "cyan", "green", "red", "pink", "
 
 /// What the chip shows of a turn: its prompt's id, how many pages it met, their first three
 /// sites (each with the host it was met on, whose favicon a site icon shows).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Chip {
     pub prompt: String,
     pub count: usize,
@@ -34,74 +35,124 @@ pub fn of(t: &Transcript, message: usize) -> Option<Chip> {
     let mut seen: Vec<String> = Vec::new();
     let mut sites: Vec<(String, String)> = Vec::new();
     let mut count = 0;
-    let mut meet = |url: &str| {
-        let Some((site, key, host)) = page(url) else { return };
+    let mut meet_page = |(site, key, host): (String, String, String)| {
         if seen.contains(&key) {
             return;
         }
         seen.push(key);
         count += 1;
-        if !sites.iter().any(|(s, _)| *s == site) {
+        if sites.len() < 3 && !sites.iter().any(|(s, _)| *s == site) {
             sites.push((site, host));
         }
     };
     for m in &t.messages[start + 1..end] {
         let Message::Assistant(a) = m else { continue };
         for part in &a.parts {
-            let Part::Tool { name, status, input, metadata, .. } = part else { continue };
+            let Part::Tool(tool) = part else { continue };
+            let (name, status, payload) = (&tool.name, &tool.status, &tool.payload);
             if matches!(status, ToolStatus::Pending) {
                 continue;
             }
             match name.as_str() {
                 "websearch" => {
                     steps += 1;
-                    if matches!(status, ToolStatus::Completed) {
-                        for url in results(tool_output(status, metadata).unwrap_or_default()) {
-                            meet(&url);
+                    if matches!(status, ToolStatus::Completed)
+                        && let Some(out) = payload.output(status)
+                    {
+                        for url in results(&out) {
+                            if let Some(p) = page(url) {
+                                meet_page(p);
+                            }
                         }
                     }
                 }
                 "webfetch" => {
-                    let Some(url) = input["url"].as_str().filter(|u| page(u).is_some()) else { continue };
+                    let Some(url) = payload.summary().input.url() else { continue };
+                    let Some(p) = page(url) else { continue };
                     steps += 1;
                     if !matches!(status, ToolStatus::Error) {
-                        meet(url);
+                        meet_page(p);
                     }
                 }
                 _ => {}
             }
         }
     }
-    sites.truncate(3);
     (steps > 0).then(|| Chip { prompt: prompt.clone(), count, sites })
 }
 
-/// The URLs of a search's `## [title](url)` result headings.
-fn results(text: &str) -> Vec<String> {
-    text.split('\n')
-        .filter_map(|line| {
-            if !line.starts_with("## [") || !line.ends_with(')') {
-                return None;
+/// Hashes the source-chip inputs of assistant step `a` into `h` for `projection::shape` without
+/// allocating temporary URL or host strings.
+pub(crate) fn hash_assistant_sources(a: &opencode_kit::model::Assistant, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    for part in &a.parts {
+        let Part::Tool(tool) = part else { continue };
+        let (name, status, payload) = (&tool.name, &tool.status, &tool.payload);
+        if matches!(status, ToolStatus::Pending) {
+            continue;
+        }
+        match name.as_str() {
+            "websearch" => {
+                1u8.hash(h);
+                std::mem::discriminant(status).hash(h);
+                if matches!(status, ToolStatus::Completed) {
+                    payload.summary().websearch_sources_hash().hash(h);
+                }
             }
-            let split = line.rfind("](").filter(|&i| i >= 4)?;
-            Some(line[split + 2..line.len() - 1].to_owned())
-        })
-        .collect()
+            "webfetch" => {
+                if let Some(parts) = payload.summary().input.url().and_then(page_parts) {
+                    2u8.hash(h);
+                    matches!(status, ToolStatus::Error).hash(h);
+                    hash_page_parts(parts, h);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn page_parts(url: &str) -> Option<(&str, &str, Option<&str>)> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..end].rsplit('@').next()?.split(':').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    let tail = rest[end..].split('#').next().unwrap_or_default();
+    let (path, query) = tail.split_once('?').map_or((tail, None), |(p, q)| (p, Some(q)));
+    Some((host, path.trim_end_matches('/'), query))
+}
+
+fn hash_page_parts((host, path, query): (&str, &str, Option<&str>), h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    host.len().hash(h);
+    for c in host.chars() {
+        for lc in c.to_lowercase() {
+            lc.hash(h);
+        }
+    }
+    (path, query).hash(h);
+}
+
+/// The URLs of a search's `## [title](url)` result headings.
+fn results(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').filter_map(|line| {
+        if !line.starts_with("## [") || !line.ends_with(')') {
+            return None;
+        }
+        let split = line.rfind("](").filter(|&i| i >= 4)?;
+        Some(&line[split + 2..line.len() - 1])
+    })
 }
 
 /// A web page's site (its host without `www.`), its identity (the site, path without a
 /// trailing slash, and query) and its host.
 fn page(url: &str) -> Option<(String, String, String)> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = rest[..end].rsplit('@').next()?.split(':').next()?.to_lowercase();
-    if host.is_empty() {
-        return None;
-    }
+    let (raw_host, path, query) = page_parts(url)?;
+    let host = raw_host.to_lowercase();
     let site = host.strip_prefix("www.").unwrap_or(&host).to_owned();
-    let tail = rest[end..].split('#').next().unwrap_or_default();
-    let (path, query) = tail.split_once('?').map_or((tail, String::new()), |(p, q)| (p, format!("?{q}")));
-    Some((site.clone(), format!("{site}{}{query}", path.trim_end_matches('/')), host))
+    let q = query.map_or_else(String::new, |q| format!("?{q}"));
+    Some((site.clone(), format!("{site}{path}{q}"), host))
 }
 
 /// The chip (`sources-chip`): 20 tall, 2 then 8 in, fully round on the hover overlay, its tiles
@@ -148,7 +199,7 @@ pub fn chip<S: TimelineHost>(s: &S, p: &Pal, chip: &Chip) -> El {
         .hover_group_focus()
         .child(icons)
         .child(text(label).font(rune::TextStyle::new(12.0, 440.0).lh(16.0).tracking(0.05)).color(p.muted).group_color(p.text).single_line())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.open_link(&href, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| s.open_link(&href, tx))
 }
 
 /// A site's favicon covers the tile as soon as it has pixels; a failed load shows its letter.

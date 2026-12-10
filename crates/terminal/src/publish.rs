@@ -8,10 +8,12 @@
 //! the worker fell behind on wakes the worker; when the reader hadn't looked for a while (a tab
 //! coming back), it waits for the fresh one so the first frame shows the screen as it is.
 
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use rune::time::Instant;
+use rune_core::time::Instant;
 
 /// How long a program may hold its frame (synchronized output, `?2026`) before it shows anyway.
 pub(crate) const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);

@@ -69,16 +69,14 @@ fn setup(s: &mut App) {
     let input = json!({ "app": "Launcher" });
     let reply = Assistant {
         id: "msg_zzzzgallery".into(),
-        completed: Some(1),
-        parts: vec![Part::Tool {
-            id: TOOL.into(),
-            name: "screenshot".into(),
-            status: ToolStatus::Completed,
-            title: "Launcher".into(),
-            input,
-            files: pictures().to_vec(),
-            metadata: json!({}),
-        }],
+        completed: Some(1).into(),
+        parts: vec![Part::tool(
+            TOOL,
+            "screenshot",
+            ToolStatus::Completed,
+            pictures().to_vec(),
+            opencode_kit::model::ToolPayload::new("screenshot", input, json!({})),
+        )].into(),
         ..Default::default()
     };
     let session = sid(s);
@@ -132,16 +130,14 @@ fn setup_tool_result_images(s: &mut App) {
     ];
     let reply = Assistant {
         id: "msg_zzzztoolimages".into(),
-        completed: Some(1),
-        parts: vec![Part::Tool {
-            id: "call_zzzztoolimages".into(),
-            name: "screenshot".into(),
-            status: ToolStatus::Completed,
-            title: "Launcher".into(),
-            input: json!({ "app": "Launcher" }),
+        completed: Some(1).into(),
+        parts: vec![Part::tool(
+            "call_zzzztoolimages",
+            "screenshot",
+            ToolStatus::Completed,
             files,
-            metadata: json!({}),
-        }],
+            opencode_kit::model::ToolPayload::new("screenshot", json!({ "app": "Launcher" }), json!({})),
+        )].into(),
         ..Default::default()
     };
     let session = sid(s);

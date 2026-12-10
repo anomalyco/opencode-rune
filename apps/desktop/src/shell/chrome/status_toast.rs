@@ -1,12 +1,12 @@
 //! Desktop host adapter for `opencode_ui::toast` (`crates/opencode-ui`).
 //!
 //! Defines desktop-only toast actions (rewind undo, deferred undo, onboarding tips, crash recovery
-//! buttons, and Luau plugin buttons) and implements [`ToastHost`] for [`App`].
+//! buttons, and plugin buttons) and implements [`ToastHost`] for [`App`].
 
 pub use opencode_ui::toast::{
     ActionMeta, ComposerClearance, DURATION, FailureNotice, ToastButton, ToastHost, dismiss,
-    dismiss_id, fail, fail_details, from_server, hotkey, key, noted, plain, poll, say, show,
-    succeed, uploads_shown, view, visibility, waiting, write_title,
+    dismiss_id, fail, fail_details, from_server, hotkey, key, noted, plain, poll, retitle, say,
+    show, succeed, update_id, uploads_shown, view, visibility, waiting, write_title,
 };
 
 use std::path::Path;
@@ -26,13 +26,25 @@ pub enum NativeButton {
 
 /// A plugin toast's button (`ToastAction` with `run`): it closes the toast, then runs `run` in its
 /// plugin or opens `url`. `secondary` is Desktop's ghost button, the rest its neutral one.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PluginButton {
     pub label: String,
     pub secondary: bool,
     pub plugin: std::rc::Rc<str>,
-    pub run: Option<mlua::Function>,
+    pub run: Option<rune_psychoscript::JsFn>,
     pub url: Option<String>,
+}
+
+impl std::fmt::Debug for PluginButton {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginButton")
+            .field("label", &self.label)
+            .field("secondary", &self.secondary)
+            .field("plugin", &self.plugin)
+            .field("run", &self.run.as_ref().map(|_| "<JsFn>"))
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 /// Desktop-specific toast action payloads carried by `opencode_ui::toast`.
@@ -45,7 +57,9 @@ pub enum DesktopToastAction {
     Tip(crate::tips::queue::Tip),
     /// Built-in recovery button (`crate::crash_notice`).
     Native(NativeButton),
-    /// Luau plugin toast button.
+    /// A button of the toast a check for updates ends in (`crate::updater`).
+    Updater(crate::updater::UpdateButton),
+    /// Plugin toast button.
     Plugin(PluginButton),
 }
 
@@ -127,7 +141,7 @@ impl ToastHost for App {
                 label: tip.install().to_owned(),
                 dedup: tip.install().to_owned(),
             },
-            DesktopToastAction::Native(_) | DesktopToastAction::Plugin(_) => {
+            DesktopToastAction::Native(_) | DesktopToastAction::Plugin(_) | DesktopToastAction::Updater(_) => {
                 ActionMeta { key: "toast-action", label: String::new(), dedup: String::new() }
             }
         }
@@ -157,6 +171,7 @@ impl ToastHost for App {
                 NativeButton::OpenSkippedSession => crate::crash_notice::open_anyway(self, id, tx),
                 NativeButton::ExportLogs => self.export_logs(),
             },
+            DesktopToastAction::Updater(button) => crate::updater::toast_pressed(self, id, button, tx),
             DesktopToastAction::Plugin(b) => {
                 dismiss_id(self, id);
                 if let Some(url) = &b.url {
@@ -176,18 +191,21 @@ impl ToastHost for App {
                 let Some(index) = self.plugins.running().find(|(_, pl)| pl.half.id == b.plugin).map(|(i, _)| i) else {
                     return;
                 };
-                crate::plugin_host::commands::spawn(self, index, run, (), tx);
+                crate::plugin_host::commands::spawn(self, index, run, &[], tx);
             }
         }
     }
 
     fn on_dismissed(&mut self, id: u64, tx: &mut Tx) {
         crate::tips::dismissed(self, id, tx);
+        // A closed progress toast hands over to the titlebar pill in this frame.
+        crate::updater::toast_closed(self, id);
     }
 
     fn on_closed(&mut self, id: u64) {
         crate::undo::toast_closed(self, id);
         crate::crash_notice::toast_closed(self, id);
+        crate::updater::toast_closed(self, id);
     }
 
     fn reveal_path(&mut self, path: &Path) {
@@ -195,7 +213,7 @@ impl ToastHost for App {
     }
 }
 
-/// Converts Luau plugin toast buttons into shared `opencode_ui::toast::ToastButton` items.
+/// Converts plugin toast buttons into shared `opencode_ui::toast::ToastButton` items.
 pub fn plugin_buttons(buttons: Vec<PluginButton>) -> Vec<ToastButton<DesktopToastAction>> {
     buttons
         .into_iter()
@@ -219,8 +237,8 @@ pub fn crash_notice(
     native_buttons: Vec<NativeButton>,
 ) -> u64 {
     let summary = match &restored_line {
-        Some(r) => format!("{title}: {description} {r}"),
-        None => format!("{title}: {description}"),
+        Some(r) => [title.as_str(), ": ", description.as_str(), " ", r.as_str()].concat(),
+        None => [title.as_str(), ": ", description.as_str()].concat(),
     };
     *s.diag.status = summary;
     let buttons = native_buttons

@@ -6,7 +6,7 @@ use rune::{
     Drag, El, Key, KeyEvent, MediaKey, Modifier, Mods, Phase, PointerButton, PointerEvent, SurfaceFit, Transition, Tx,
     WheelEvent, el,
 };
-use rune_luau::{Data, NodeArgs};
+use rune_psychoscript::{Data, NodeArgs};
 
 use crate::App;
 use crate::plugin_host::cx::{self, Dep};
@@ -207,7 +207,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
 
         let (pixels, image_size) = if let Some(id) = id {
             cx::read(Dep::Image(plugin.clone(), id));
-            let images = app.plugins.shared.images.borrow();
+            let mut images = app.plugins.shared.images.borrow_mut();
             let state = images.get(&plugin, id);
             if matches!(state, None | Some(Load::Failed(_))) && !a.children.is_empty() {
                 let mut fallback = std::mem::take(&mut a.children);

@@ -18,29 +18,15 @@
 //! messages Rune has read (their ids, kinds and times, off each page), and finds the oldest message
 //! Desktop holds. The header's step and the Context tab both read from there.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 
-use serde_json::Value;
+pub use opencode_kit::model::MessageStub as Stub;
+use opencode_kit::model::{MessageStubKind as Kind, SharedStr};
 
 use crate::App;
-
-/// One server message as the window counts it.
-#[derive(Clone, Debug)]
-pub struct Stub {
-    id: String,
-    kind: Kind,
-    created: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Assistant,
-    /// A `user` or `shell` message: a turn's start (`leadingTurnNeedsParent`).
-    Prompt,
-    Other,
-}
 
 /// Oldest server message position `(time.created, id)` in `stubs`, matching server pagination
 /// order (`opencode_kit::model::parse_messages`).
@@ -49,20 +35,7 @@ pub(crate) fn oldest_position(stubs: &[Stub]) -> Option<(i64, String)> {
         .iter()
         .filter(|s| !s.id.is_empty())
         .min_by(|a, b| (a.created, a.id.as_str()).cmp(&(b.created, b.id.as_str())))
-        .map(|s| (s.created, s.id.clone()))
-}
-
-/// A page's messages as stubs, in the page's order.
-pub fn stubs(page: &Value) -> Vec<Stub> {
-    page["data"].as_array().into_iter().flatten().map(|m| Stub {
-        id: m["id"].as_str().unwrap_or("").to_owned(),
-        kind: match m["type"].as_str() {
-            Some("assistant") => Kind::Assistant,
-            Some("user" | "shell") => Kind::Prompt,
-            _ => Kind::Other,
-        },
-        created: m["time"]["created"].as_i64().unwrap_or(0),
-    }).collect()
+        .map(|s| (s.created, s.id.as_str().to_owned()))
 }
 
 /// Desktop's window of one session.
@@ -76,7 +49,7 @@ pub struct Window {
     older: u32,
     /// The server's messages Rune has read, oldest first, and each one's place.
     stubs: Vec<Stub>,
-    places: HashMap<String, usize>,
+    places: FxHashMap<SharedStr, usize>,
     start: Start,
     /// Rune has read back to the session's first message.
     first_read: bool,
@@ -135,16 +108,37 @@ impl Window {
 
     /// Takes a page's messages (newest first): an older page's go before, a newer one's after.
     fn read(&mut self, page: &[Stub], older: bool) {
-        let fresh: Vec<Stub> = page.iter().rev().filter(|s| !s.id.is_empty() && !self.places.contains_key(&s.id)).cloned().collect();
+        let fresh: Vec<Stub> = page
+            .iter()
+            .rev()
+            .filter(|s| !s.id.is_empty() && !self.places.contains_key(&s.id))
+            .cloned()
+            .collect();
         if fresh.is_empty() {
             return;
         }
-        if older {
+        // Keep `places` (id -> index in `stubs`) in step incrementally instead of rebuilding the
+        // whole map on every page: an older page shifts every held index by its length, and only
+        // the fresh ids are inserted (cloning `SharedStr` bumps the `Arc` refcount with zero
+        // duplicate string allocation). `fresh` holds no id already in `places`, so later
+        // duplicates within it still win as in a rebuild.
+        let added = fresh.len();
+        self.stubs.reserve_exact(added);
+        let base = if older {
             self.stubs.splice(0..0, fresh);
+            for at in self.places.values_mut() {
+                *at += added;
+            }
+            0
         } else {
+            let base = self.stubs.len();
             self.stubs.extend(fresh);
+            base
+        };
+        self.places.reserve(added);
+        for (i, s) in self.stubs[base..base + added].iter().enumerate() {
+            self.places.insert(s.id.clone(), base + i);
         }
-        self.places = self.stubs.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
     }
 }
 
@@ -169,20 +163,74 @@ fn first_read(stubs: &[Stub], before: &[usize], first: usize) -> usize {
     size
 }
 
-/// Each session's window, by (server, session), and where the reader stood at the last poll.
+/// Each session's window, by `server -> session`, and where the reader stood at the last poll.
 #[derive(Default)]
 pub struct Windows {
-    map: HashMap<(String, String), Window>,
+    map: FxHashMap<String, FxHashMap<String, Window>>,
     reader: Reader,
 }
 
 impl Windows {
     pub fn retain(&mut self, server: &str, keep: &dyn Fn(&str) -> bool) {
-        self.map.retain(|(s, id), _| s != server || keep(id));
+        if let Some(by_id) = self.map.get_mut(server) {
+            by_id.retain(|id, _| keep(id));
+            if by_id.is_empty() {
+                self.map.remove(server);
+            } else if by_id.capacity() > by_id.len().saturating_mul(2).max(16) {
+                by_id.shrink_to(by_id.len());
+            }
+        }
+        if self.map.capacity() > self.map.len().saturating_mul(2).max(8) {
+            self.map.shrink_to(self.map.len());
+        }
+    }
+
+    pub fn contains(&self, server: &str, id: &str) -> bool {
+        self.map.get(server).is_some_and(|by_id| by_id.contains_key(id))
     }
 
     pub fn forget(&mut self, server: &str, id: &str) {
-        self.map.remove(&(server.to_owned(), id.to_owned()));
+        if let Some(by_id) = self.map.get_mut(server) {
+            by_id.remove(id);
+            if by_id.is_empty() {
+                self.map.remove(server);
+            } else if by_id.capacity() > by_id.len().saturating_mul(2).max(16) {
+                by_id.shrink_to(by_id.len());
+            }
+        }
+        if self.map.capacity() > self.map.len().saturating_mul(2).max(8) {
+            self.map.shrink_to(self.map.len());
+        }
+    }
+
+    /// Approximate owned heap bytes retained across per-session Desktop context windows.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = self
+            .map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>() + std::mem::size_of::<FxHashMap<String, Window>>() + 1);
+        for (srv, by_id) in &self.map {
+            total = total
+                .saturating_add(srv.capacity())
+                .saturating_add(by_id.capacity().saturating_mul(std::mem::size_of::<String>() + std::mem::size_of::<Window>() + 1));
+            for (sid, w) in by_id {
+                let stubs = w.stubs.iter().fold(
+                    w.stubs.capacity().saturating_mul(std::mem::size_of::<Stub>()),
+                    |a, st| a.saturating_add(st.id.heap_bytes(&mut seen)),
+                );
+                let places = w
+                    .places
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(SharedStr, usize)>() + 1)
+                    .saturating_add(w.places.keys().fold(0usize, |a, k| a.saturating_add(k.heap_bytes(&mut seen))));
+                total = total.saturating_add(sid.capacity()).saturating_add(stubs).saturating_add(places);
+            }
+        }
+        match &self.reader {
+            Reader::Away => total,
+            Reader::Near(id) | Reader::Landed { id, .. } => total.saturating_add(id.capacity()),
+        }
     }
 }
 
@@ -221,10 +269,24 @@ impl App {
     /// Session `id` opened: its window starts now, unless this window holds it from an earlier
     /// opening on the same connection, as Desktop's store keeps a session's pages.
     pub(crate) fn window_opened(&mut self, id: &str) {
+        if rune::Tracked::untracked(&self.context_windows)
+            .map
+            .get(server_str(self))
+            .and_then(|m| m.get(id))
+            .is_some_and(|w| w.sync == Sync::Current)
+        {
+            return;
+        }
         let first = if self.settings.timeline_detail.preset() == Some(COMPACT) { 40 } else { 20 };
-        let key = (server(self), id.to_owned());
+        let srv = server_str(self).to_owned();
         let opened = *self.now_ms;
-        let w = self.context_windows.map.entry(key).or_insert_with(|| Window { opened, first, older: 0, stubs: vec![], places: HashMap::new(), start: Start::Unknown, first_read: false, sync: Sync::Current });
+        let w = self
+            .context_windows
+            .map
+            .entry(srv)
+            .or_default()
+            .entry(id.to_owned())
+            .or_insert_with(|| Window { opened, first, older: 0, stubs: vec![], places: FxHashMap::default(), start: Start::Unknown, first_read: false, sync: Sync::Current });
         if w.sync == Sync::Forgotten {
             (w.opened, w.first, w.older, w.sync) = (opened, first, 0, Sync::Current);
         }
@@ -235,8 +297,8 @@ impl App {
     /// reached the session's first message (no cursor past it, or fewer than it asked for: the
     /// server hands out a cursor at the end too).
     pub(crate) fn window_read(&mut self, id: &str, stubs: &[Stub], older: bool, first: bool) {
-        let key = (server(self), id.to_owned());
-        let Some(w) = self.context_windows.map.get_mut(&key) else { return };
+        let srv = server_str(self).to_owned();
+        let Some(w) = self.context_windows.map.get_mut(&srv).and_then(|m| m.get_mut(id)) else { return };
         w.read(stubs, older);
         w.first_read |= first && (older || w.stubs.len() == stubs.len());
         w.locate();
@@ -245,8 +307,10 @@ impl App {
     /// The connection came back: each session reads afresh at its next opening. The open one
     /// keeps what it holds until then, as Desktop's open timeline does.
     pub(crate) fn windows_forgotten(&mut self) {
-        for w in self.context_windows.map.values_mut() {
-            w.sync = Sync::Forgotten;
+        for by_id in self.context_windows.map.values_mut() {
+            for w in by_id.values_mut() {
+                w.sync = Sync::Forgotten;
+            }
         }
     }
 
@@ -261,8 +325,9 @@ impl App {
         // Rune paints a short latest page before the history behind it; standing at the top of
         // that is no reader's approach.
         let read = self.pages.first_read_done(id);
-        let key = (server(self), id.clone());
-        match self.context_windows.map.get_mut(&key) {
+        let srv = server_str(self).to_owned();
+        let id = id.clone();
+        match self.context_windows.map.get_mut(&srv).and_then(|m| m.get_mut(&id)) {
             Some(w) if approached && read => {
                 w.older += 1;
                 w.locate();
@@ -279,22 +344,26 @@ impl App {
 
     /// What Desktop holds of session `id`: none before this window opened it (all of it counts).
     pub fn held(&self, id: &str) -> Option<Held<'_>> {
-        let w = self.context_windows.map.get(&(server(self), id.to_owned()))?;
+        let w = self.context_windows.map.get(server_str(self)).and_then(|m| m.get(id))?;
         Some(match w.start {
             Start::Unknown => Held::Unknown,
-            Start::At(from) => Held::From(&w.stubs[from].id),
+            Start::At(from) => Held::From(w.stubs[from].id.as_str()),
         })
     }
 
     /// Whether Desktop holds message `message` of session `id`. A message Rune hasn't read in a
     /// page (one that arrived since) is held.
     pub fn holds(&self, id: &str, message: &str) -> bool {
-        self.context_windows.map.get(&(server(self), id.to_owned())).is_none_or(|w| w.holds(message))
+        self.context_windows
+            .map
+            .get(server_str(self))
+            .and_then(|m| m.get(id))
+            .is_none_or(|w| w.holds(message))
     }
 }
 
-fn server(app: &App) -> String {
-    crate::servers::runtime::active(app).as_str().to_owned()
+fn server_str(app: &App) -> &str {
+    crate::servers::runtime::active(app).as_str()
 }
 
 /// `session_view::detail::PRESETS`' Compact.

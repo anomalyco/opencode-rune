@@ -31,7 +31,8 @@ pub fn view<H: WidgetsHost + TimelineHost>(s: &H, p: &Pal, session: &str, messag
     let Some(e) = s.widgets().entries.get(&key) else {
         // Not opened yet (the next frame's sync opens it): a closed one already says how it
         // ended; an open one, or one whose state is on the way, shows its placeholder.
-        let label = call.input["title"].as_str().filter(|t| !t.is_empty()).or_else(|| call.input["widgetTemplate"].as_str()).unwrap_or("widget");
+        let input = call.payload.input();
+        let label = input["title"].as_str().filter(|t| !t.is_empty()).or_else(|| input["widgetTemplate"].as_str()).unwrap_or("widget");
         let how = match s.widgets().states(session) {
             Some(States::Ready(map)) => match map.get(&key) {
                 Some(w) => closed(&w.status),

@@ -2,12 +2,12 @@
 //! URL paste), and server-side command execution output.
 
 use opencode_ui::focus::FocusExt;
-use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ButtonVariant, TextInput};
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::{Pal, kit};
 
-use super::{current, input, provider_id, step_text};
+use super::{current, input, open_url, provider_id, step_text};
 use crate::machine::{self as conn, Event as Input, State as Conn};
 use crate::ui::{self, BODY, BODY_MED, LABEL};
 use crate::{AuthHost, ConnectHost};
@@ -20,7 +20,7 @@ const FIELD_LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(18.0);
 /// The entry error under the API key or code field.
 fn entry_error(c: &Conn, code: bool) -> Option<String> {
     match c {
-        Conn::Entering(_, _, Some(conn::EntryError::Rejected(m))) => Some(m.clone()),
+        Conn::Entering(_, _, Some(conn::EntryError::Rejected(m))) => Some(m.to_string()),
         Conn::Entering(_, _, Some(conn::EntryError::Required)) => Some(
             if code {
                 opencode_i18n::t!("provider.connect.oauth.code.required")
@@ -68,10 +68,18 @@ pub(super) fn confirmation_code(c: &Conn) -> Option<String> {
     })
 }
 
+/// `WaitingButton` (`step-actions.tsx`): the loading button with a 16 pt Soft Radar in
+/// `icon_muted` before its words, 6 in from the left (`!ps-1.5`), 6 apart.
 pub(super) fn wait_button(p: &Pal, title: &str) -> El {
+    let label = title.to_owned();
+    let spinner = opencode_ui::style::activity_ring_sized(p, 16.0);
     ui::button(title.to_owned(), ButtonVariant::Loading)
+        .label_with(move |font, ink| {
+            row().gap(6.0).center_y().child(spinner).child(text(label).key("label").font(font.features("\"tnum\"")).color(ink))
+        })
         .disabled(true)
-        .build(kit(p))
+        .build(&kit(p))
+        .pl(6.0)
         .key("connect-waiting")
         .role("status")
         .busy(true)
@@ -79,8 +87,8 @@ pub(super) fn wait_button(p: &Pal, title: &str) -> El {
 
 fn open_browser<H: ConnectHost + 'static>(p: &Pal) -> El {
     ui::button(opencode_i18n::t!("provider.connect.oauth.openBrowser"), ButtonVariant::Ghost)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| input(s, Input::BrowserOpen, tx))
-        .build(kit(p))
+        .on_press(|s: &mut H, tx: &mut Tx| input(s, Input::BrowserOpen, tx))
+        .build(&kit(p))
         .key("connect-open-browser")
 }
 
@@ -108,7 +116,7 @@ pub(super) fn copy_field<H: ConnectHost + 'static>(
         .center()
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+        .on_press(move |s: &mut H, tx: &mut Tx| {
             tx.copy(copy.clone());
             s.toast_succeed(opencode_i18n::t!("common.copied").into(), copy.clone());
         })
@@ -151,7 +159,7 @@ fn build_copy_field_layout(
                 .shrink()
                 .min_w(0.0)
                 .center_y()
-                .clip_soft(0.0)
+                .clip_x()
                 .child(text(value).font(FIELD).color(p.standard.text).selectable(true)),
         )
         .child(copy_btn);
@@ -185,14 +193,14 @@ fn entry_form<H: ConnectHost + 'static>(
         .label(label.clone())
         .width(None)
         .invalid(error.is_some())
-        .on_edit(|s: &mut H| s.connect_mut().entry_mut())
+        .on_edit_opt(|s: &mut H| s.connect_mut().entry_mut())
         .on_submit(|s: &mut H, tx: &mut Tx| submit_entry(s, tx));
     let field = if let Some(message) = &error { field.description(message) } else { field };
-    let field = field.build(kit(p)).key("connect-entry");
+    let field = field.build(&kit(p)).key("connect-entry");
     let mut cont = ui::button(opencode_i18n::t!("common.continue"), ButtonVariant::Submit)
         .disabled(submitting)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| submit_entry(s, tx))
-        .build(kit(p))
+        .on_press(|s: &mut H, tx: &mut Tx| submit_entry(s, tx))
+        .build(&kit(p))
         .key("connect-submit")
         .busy(submitting);
     if console {
@@ -247,7 +255,7 @@ pub(super) fn console_key<H: ConnectHost + 'static>(s: &H, p: &Pal, sign_in: Opt
         .radius(4.0)
         .hover_group()
         .focus_inset(p)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| { let _ = s.open_external(super::CONSOLE_URL, tx); })
+        .on_press(|s: &mut H, tx: &mut Tx| { let _ = s.open_external(super::CONSOLE_URL, tx); })
         .child(
             text(opencode_i18n::t!("provider.connect.console.key.console"))
                 .font(BODY_MED)
@@ -265,8 +273,8 @@ pub(super) fn console_key<H: ConnectHost + 'static>(s: &H, p: &Pal, sign_in: Opt
     let sign_in_btn = sign_in.map(|idx| {
         ui::button(opencode_i18n::t!("provider.connect.console.key.signIn"), ButtonVariant::Ghost)
             .disabled(submitting)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| input(s, Input::MethodSelected(idx), tx))
-            .build(kit(p))
+            .on_press(move |s: &mut H, tx: &mut Tx| input(s, Input::MethodSelected(idx), tx))
+            .build(&kit(p))
             .key("console-sign-in")
     });
     col()
@@ -287,6 +295,62 @@ pub(super) fn console_key<H: ConnectHost + 'static>(s: &H, p: &Pal, sign_in: Opt
         ))
 }
 
+/// Splits a provider sign-in notice on its first `http(s)://...` URL, matching `SignInNotice`
+/// (`packages/app/src/providers/connect/dialog.tsx`).
+fn split_notice(raw: &str) -> (&str, Option<&str>) {
+    let mut offset = 0;
+    while let Some(rest) = raw.get(offset..) {
+        let found = match (rest.find("https://"), rest.find("http://")) {
+            (Some(a), Some(b)) if a < b => Some((a, 8)),
+            (Some(_), Some(b)) => Some((b, 7)),
+            (Some(a), None) => Some((a, 8)),
+            (None, Some(b)) => Some((b, 7)),
+            (None, None) => None,
+        };
+        let Some((rel, scheme)) = found else { break };
+        let start = offset + rel;
+        let after = start + scheme;
+        let tail = &raw[after..];
+        let end = tail.find(char::is_whitespace).map_or(raw.len(), |i| after + i);
+        if end > after {
+            return (raw[..start].trim_end(), Some(&raw[start..end]));
+        }
+        offset = after;
+    }
+    (raw, None)
+}
+
+/// Renders a provider's sign-in notice as one muted paragraph, turning the URL it ends on into an
+/// underlined "Learn more" external link (`SignInNotice` in `providers/connect/dialog.tsx`).
+fn auth_notice<H: ConnectHost + 'static>(c: &Conn, p: &Pal) -> Option<El> {
+    let notice = conn::authorization(c)?.notice.as_deref().filter(|n| !n.is_empty())?;
+    let (body, href) = split_notice(notice);
+    let Some(href) = href else {
+        return Some(step_text(p, body.to_owned()).key("connect-notice"));
+    };
+    let more = opencode_i18n::t!("common.learnMore");
+    let (full, start) = if body.is_empty() {
+        (more.to_owned(), 0)
+    } else {
+        (format!("{body} {more}"), body.len() + 1)
+    };
+    let end = start + more.len();
+    Some(
+        step_text(p, full)
+            .key("connect-notice")
+            .spans(vec![Span::new(start, end).underline(p.muted)])
+            .link(
+                Link::new(start..end, href)
+                    .role("link")
+                    .label(more)
+                    .hover(LinkPaint::new().color(p.text).underline(p.text)),
+            )
+            // Plain `ExternalLink` (`packages/ui/src/styles/base.css:84` gives `a` `cursor: default`).
+            .link_cursor(Cursor::Default)
+            .on_link(|s: &mut H, url: &str, tx: &mut Tx| open_url(s, url, tx)),
+    )
+}
+
 pub(super) fn code<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
     let c = current(s);
     let name = crate::provider_name(s, &provider_id(s));
@@ -297,6 +361,7 @@ pub(super) fn code<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
         .px(8.0)
         .gap(20.0)
         .child(step_text(p, opencode_i18n::t!("provider.connect.oauth.code.description", provider = name)))
+        .children(auth_notice::<H>(c, p))
         .child(entry_form(
             s,
             p,
@@ -317,7 +382,8 @@ pub(super) fn browser<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
         .key("connect-browser")
         .px(8.0)
         .gap(20.0)
-        .child(step_text(p, opencode_i18n::t!("provider.connect.oauth.auto.description", provider = name)));
+        .child(step_text(p, opencode_i18n::t!("provider.connect.oauth.auto.description", provider = name)))
+        .children(auth_notice::<H>(c, p));
     if let Some(code) = confirmation_code(c) {
         e = e.child(copy_field::<H>(p, "connect-confirmation", Some(opencode_i18n::t!("provider.connect.oauth.auto.confirmationCode")), None, None, code));
     }
@@ -347,7 +413,7 @@ pub(super) fn browser<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
                         .center_y()
                         .radius(6.0)
                         .focus_inset(p)
-                        .on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_paste(s, locked, shown, tx))
+                        .on_press(move |s: &mut H, tx: &mut Tx| toggle_paste(s, locked, shown, tx))
                         .child(icon(if shown { &ic::CHEVRON_DOWN } else { &ic::CHEVRON_RIGHT }, 14.0).mirror_in_rtl().color(p.icon_muted))
                         .child(text(toggle).font(BODY).color(p.text)),
                 );
@@ -355,7 +421,7 @@ pub(super) fn browser<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
                 let label = opencode_i18n::t!("ui.redirectPaste.label");
                 let message = err.map(|e| match e {
                     conn::EntryError::Required => opencode_i18n::t!("ui.redirectPaste.required"),
-                    conn::EntryError::Rejected(m) => m.as_str(),
+                    conn::EntryError::Rejected(m) => m,
                 });
                 let field = TextInput::new(&open.entry)
                     .large()
@@ -365,11 +431,11 @@ pub(super) fn browser<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
                     .spellcheck(false)
                     .disabled(locked)
                     .invalid(err.is_some())
-                    .on_edit(|s: &mut H| s.connect_mut().entry_mut())
+                    .on_edit_opt(|s: &mut H| s.connect_mut().entry_mut())
                     .on_change(|s: &mut H, tx: &mut Tx| input(s, Input::PasteEdited, tx))
                     .on_submit(|s: &mut H, tx: &mut Tx| submit_redirect(s, tx));
                 let field = if let Some(msg) = message { field.description(msg) } else { field };
-                let field = field.build(kit(p));
+                let field = field.build(&kit(p));
                 let mut expanded_body = col()
                     .w_full()
                     .gap(16.0)
@@ -388,8 +454,8 @@ pub(super) fn browser<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
                     actions.child(
                         ui::button(opencode_i18n::t!("common.continue"), ButtonVariant::Submit)
                             .disabled(locked)
-                            .on_press_tx(|s: &mut H, tx: &mut Tx| submit_redirect(s, tx))
-                            .build(kit(p))
+                            .on_press(|s: &mut H, tx: &mut Tx| submit_redirect(s, tx))
+                            .build(&kit(p))
                             .key("connect-paste-submit")
                             .busy(locked),
                     ),

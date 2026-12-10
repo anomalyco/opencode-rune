@@ -45,6 +45,13 @@ pub struct State {
     pub filter: Filter,
 }
 
+impl State {
+    /// True while a worktree inspect/delete/collapse timer or pending removal is in flight.
+    pub fn has_pending_work(&self) -> bool {
+        !self.timers.is_empty() || !self.delete.removed.is_empty()
+    }
+}
+
 /// Which project's worktrees the page lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
@@ -75,6 +82,7 @@ pub fn load(s: &mut dyn SettingsHost) {
 
 struct Worktree {
     project: String,
+    project_worktree: String,
     name: String,
     dir: String,
 }
@@ -85,7 +93,12 @@ impl Worktree {
     }
 
     fn target(&self) -> Target {
-        Target { key: self.key(), directory: self.dir.clone(), project: self.project.clone() }
+        Target {
+            key: self.key(),
+            directory: self.dir.clone(),
+            project: self.project.clone(),
+            project_worktree: self.project_worktree.clone(),
+        }
     }
 }
 
@@ -95,17 +108,23 @@ fn worktrees(s: &dyn SettingsHost, only: Option<&str>) -> Vec<Worktree> {
         .filter(|p| only.is_none_or(|id| p.id == id))
         .flat_map(|p| {
             let name = super::projects::name(p);
+            let project_worktree = p.directory.clone();
             s.project_worktrees(&p.id, &p.directory)
                 .into_iter()
-                .map(move |dir| Worktree { project: p.id.clone(), name: name.clone(), dir })
+                .map(move |dir| Worktree {
+                    project: p.id.clone(),
+                    project_worktree: project_worktree.clone(),
+                    name: name.clone(),
+                    dir,
+                })
         })
         .filter(|w| !s.settings_pages().worktrees.delete.removed.contains(&w.key()))
         .collect()
 }
 
 fn sessions_in<'a>(s: &'a dyn SettingsHost, dir: &str) -> Vec<&'a SessionInfo> {
-    let mut list: Vec<&SessionInfo> = s.sessions().iter().filter(|x| x.archived.is_none() && contains(dir, &x.directory)).collect();
-    list.sort_by_key(|a| std::cmp::Reverse(a.updated));
+    let mut list: Vec<&SessionInfo> = s.sessions().iter().filter(|x| !x.is_archived() && contains(dir, &x.directory)).collect();
+    list.sort_unstable_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     list
 }
 
@@ -120,7 +139,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
 
 fn inventory(s: &dyn SettingsHost) -> Vec<&Project> {
     let mut list: Vec<_> = s.projects().iter().collect();
-    list.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
+    list.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
     list
 }
 
@@ -325,7 +344,7 @@ fn worktree_row<H: SettingsHost + 'static>(s: &H, p: &Pal, w: &Worktree, active:
     let delete = if busy {
         delete.disabled(true).opacity(0.5).hit().cursor(rune::Cursor::NotAllowed)
     } else {
-        delete.hover(p.hover).press(p.pressed).on_press_tx(move |s: &mut H, tx: &mut Tx| open_delete_one(s, active_dir.clone(), target.clone(), tx))
+        delete.hover(p.hover).press(p.pressed).on_press(move |s: &mut H, tx: &mut Tx| open_delete_one(s, active_dir.clone(), target.clone(), tx))
     };
     let meta = if filtered {
         row().child(text(opencode_i18n::plural!("settings.workspaces.sessions.filtered", linked.len())).font(BODY).color(p.faint))
@@ -347,7 +366,7 @@ fn worktree_row<H: SettingsHost + 'static>(s: &H, p: &Pal, w: &Worktree, active:
         .min_w(0.0);
     let folder = if compact { folder.wrap_anywhere() } else { folder.truncate().help_when_truncated(w.dir.clone()).help_above() };
     let faint = |words: String| text(words).font(ACTIVE).color(p.faint);
-    let now_ms = s.now_ms();
+    let now_ms = s.now_minute_ms();
     let status = if compact {
         None
     } else if deleting {
@@ -400,7 +419,7 @@ fn sessions(now_ms: i64, p: &Pal, linked: &[&SessionInfo]) -> El {
     let n = linked.len();
     let rows = linked.iter().enumerate().map(|(i, x)| {
         let time = (n > 1 && x.updated > 0).then(|| text(relative_time(now_ms, x.updated)).font(BODY).color(p.faint));
-        let title = if x.title.is_empty() { t!("rune.session.untitled").to_owned() } else { x.title.clone() };
+        let title = if x.title.is_empty() { t!("rune.session.untitled").to_owned() } else { x.title.to_string() };
         row()
             .key(format!("settings-worktree-session-{}", x.id))
             .w_full()
@@ -491,12 +510,13 @@ fn stop(s: &mut dyn SettingsHost, due: Due) {
 
 fn run(s: &mut dyn SettingsHost, effect: Effect) {
     match effect {
-        Effect::InspectRun { attempt, directory, active } => {
+        Effect::InspectRun { attempt, directory, project_worktree, active } => {
             timer(s, delete::INSPECT_TIMEOUT_MS, Due::Inspect(attempt));
             let linked = !sessions_in(s, &directory).is_empty();
             s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::InspectWorktree {
                 attempt,
                 directory,
+                project_worktree,
                 active,
                 linked,
             }));
@@ -537,16 +557,38 @@ pub(super) fn messages(i: Inspection) -> Vec<String> {
     if i.dirty {
         out.push(t!("workspace.status.dirty").to_owned());
     }
+    if i.unchecked {
+        out.push(t!("workspace.status.unchecked").to_owned());
+    }
     out
 }
 
-/// A worktree's check (`inspect`): working changes, branch changes, active folder, linked sessions.
-pub(crate) fn inspect_on_server(srv: &Server, directory: &str, active: Option<&str>, linked: bool) -> Option<Inspection> {
+/// A worktree's check (`inspect`, `workspaces.tsx:208-235`, `opencode#67891`): working changes,
+/// branch changes, project checkout presence, active folder, and linked sessions.
+pub(crate) fn inspect_on_server(
+    srv: &Server,
+    directory: &str,
+    project_worktree: &str,
+    active: Option<&str>,
+    linked: bool,
+) -> Option<Inspection> {
     let loc = format!("location%5Bdirectory%5D={}", percent_encode(directory));
     let listed = |v: Value| v.get("data").unwrap_or(&v).as_array().is_some_and(|a| !a.is_empty());
     let working = listed(srv.get(&format!("/api/vcs/status?{loc}")).ok()?);
     let branch = listed(srv.get(&format!("/api/vcs/diff?{loc}&mode=branch")).ok()?);
-    Some(Inspection { active: active.is_some_and(|a| contains(directory, a)), linked, dirty: working || branch })
+    // A worktree's repository lives in the project's checkout; without it git can't read the
+    // worktree and status/diff above come back empty instead of failing (`workspaces.tsx:219-227`).
+    let checkout = match srv.get(&format!("/api/fs/list?{loc}&path={}", percent_encode(project_worktree))) {
+        Ok(_) => true,
+        Err(e) if matches!(e.kind, opencode_kit::wire_error::WireKind::Status { status: 404, .. }) => false,
+        Err(_) => return None,
+    };
+    Some(Inspection {
+        active: active.is_some_and(|a| contains(directory, a)),
+        linked,
+        dirty: checkout && (working || branch),
+        unchecked: !checkout,
+    })
 }
 
 /// `getRelativeTime` (`shell/time.ts`): "Just now", "5m ago", "3h ago", "2d ago", then local date.

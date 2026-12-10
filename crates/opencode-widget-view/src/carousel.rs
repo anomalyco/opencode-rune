@@ -73,7 +73,7 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, id: Option<&str>, children: &[Node], 
     let arrow = |left: bool| {
         let to = if left { page.checked_sub(1) } else { Some(page + 1).filter(|p| *p < count) };
         let name = if left { &cx.look.words.previous } else { &cx.look.words.next };
-        arrow(k, name, left, to.is_some()).on_press_tx({
+        arrow(k, name, left, to.is_some()).on_press({
             let go = go.clone();
             move |s: &mut S, tx: &mut Tx| {
                 if let Some(to) = to {
@@ -99,7 +99,7 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, id: Option<&str>, children: &[Node], 
             .role("tab")
             .checked(on)
             .label(format!("{} / {count}", i + 1))
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| go(s, i, tx))
+            .on_press(move |s: &mut S, tx: &mut Tx| go(s, i, tx))
     }));
     let keys = go.clone();
     col()

@@ -19,11 +19,16 @@ pub mod helper;
 mod output;
 mod permissions;
 mod handlers;
+mod ime_bounds;
 mod keys;
 #[cfg(target_os = "linux")]
 mod linux_gpu;
+#[cfg(target_os = "linux")]
+mod linux_sandbox;
 #[cfg(target_os = "macos")]
 mod mac_app;
+#[cfg(target_os = "macos")]
+mod mach_tx;
 mod agent;
 mod cdp_ledger;
 mod cef_runtime;
@@ -33,6 +38,7 @@ mod cookies;
 mod diagnostics;
 mod favicon;
 mod frame_authority;
+mod frame_crop;
 mod find;
 mod input_fps;
 mod input_guard;
@@ -43,6 +49,7 @@ mod menu_extras;
 #[cfg(windows)]
 mod modal_pump;
 mod passkeys;
+mod popup_paint;
 mod preview;
 mod profile;
 mod prompts;
@@ -67,29 +74,29 @@ use crate::wire::HostMsg;
 const RECONNECT_GRACE: Duration = Duration::from_secs(15);
 /// How long the engine stays up with no tab open, so a page opened again soon starts at once.
 const EMPTY_GRACE: Duration = Duration::from_secs(60);
-/// The longest the loop sleeps between CEF's work calls while it's idle, in case a scheduling
-/// call is missed.
+/// Maximum queued host events or macOS `CFRunLoop` iterations drained per main-loop turn so no
+/// single hot producer can starve CEF work or incoming IPC.
+const MAX_DRAIN: usize = 64;
+/// Fallback safety cap during `PumpState::Burst` (~62.5 Hz floor; `Event::Pump`-announced work
+/// drives 60-120+ fps immediately). Chromium doesn't announce all of a new page's work
+/// (cefclient pumps every 33 ms for that reason, always), and with only the 1 s cap a new tab's
+/// first frame came 1.3-2.4 s after it opened instead of ~0.4 s.
+const BURST_PUMP_DELAY: Duration = Duration::from_millis(16);
+/// How long `PumpState::Burst` stays active after host, extension, or (on macOS) navigation
+/// activity before relaxing to the idle safety cap.
 #[cfg(not(target_os = "macos"))]
-const MAX_PUMP_DELAY: Duration = Duration::from_secs(1);
-/// ...and for `BUSY_FOR` after the app asks for something: Chromium doesn't announce all of a new
-/// page's work (cefclient pumps every 33 ms for that reason, always), and with only the 1 s cap
-/// a new tab's first frame came 1.3-2.4 s after it opened instead of ~0.4 s.
+const BURST_FOR: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const BURST_FOR: Duration = Duration::from_secs(2);
+/// Steady safety fallback cap while at least one tab is awake (10 Hz on macOS vs 1 Hz on
+/// Windows/Linux); `Event::Pump`-announced work still wakes immediately at 60-120+ fps.
 #[cfg(not(target_os = "macos"))]
-const BUSY_PUMP_DELAY: Duration = Duration::from_millis(16);
-#[cfg(not(target_os = "macos"))]
-const BUSY_FOR: Duration = Duration::from_secs(3);
-/// macOS pumps the AppKit run loop every 4 ms while a tab is awake, relaxing to 50 ms when idle
-/// (0 tabs or all tabs hidden) to avoid 250 Hz idle wakeups.
+const AWAKE_IDLE_PUMP_DELAY: Duration = Duration::from_secs(1);
 #[cfg(target_os = "macos")]
-const MAX_PUMP_DELAY: Duration = Duration::from_millis(4);
-#[cfg(target_os = "macos")]
-const IDLE_PUMP_DELAY: Duration = Duration::from_millis(50);
-#[cfg(target_os = "macos")]
-const BUSY_PUMP_DELAY: Duration = MAX_PUMP_DELAY;
-#[cfg(target_os = "macos")]
-const BUSY_FOR: Duration = Duration::ZERO;
-/// Windows: while a tab waits for the app to free a frame texture, how often it looks (Linux
-/// repaints when the app's read arrives).
+const AWAKE_IDLE_PUMP_DELAY: Duration = Duration::from_millis(100);
+/// Safety fallback cap when zero tabs are awake (0 tabs or all tabs hidden).
+const DORMANT_PUMP_DELAY: Duration = Duration::from_secs(1);
+/// Poll cadence while a Windows tab waits for the host's release fence to free a texture slot.
 const FRAME_RETRY: Duration = Duration::from_millis(2);
 
 /// What wakes the main thread.
@@ -115,6 +122,99 @@ pub enum Event {
     /// Linux: a tab's frames can't come the way they do.
     #[cfg(target_os = "linux")]
     FramesFailed(dmabuf_frames::Failure),
+}
+
+/// Explicit state machine governing the sidecar's safety fallback pump cadence.
+///
+/// Direct `Event::Pump(delay_ms)` callbacks from CEF's `on_schedule_message_pump_work` and
+/// incoming host commands wake `rx.recv_timeout` immediately (`Event::Pump`-announced work drives
+/// 60-120+ fps); this machine bounds only the maximum sleep interval between fallback turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PumpState {
+    /// Zero awake tabs (0 tabs or all tabs hidden): 1 Hz safety cap.
+    Dormant,
+    /// At least one awake tab with no recent burst (100 ms on macOS, 1 s on Windows/Linux).
+    AwakeIdle,
+    /// Active interaction, startup, navigation, or extension burst until `until` (16 ms cap).
+    Burst { until: Instant },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PumpEvent {
+    /// Host command, extension activity, or (on macOS) navigation occurred at `now`.
+    Activity(Instant),
+    /// Main loop turn evaluating whether a burst expired or awake-tab presence changed.
+    Tick { now: Instant, has_awake: bool },
+}
+
+impl PumpState {
+    /// Starts in `Burst` so initial CEF startup and first-tab paint settle quickly before
+    /// relaxing to `AwakeIdle` or `Dormant`.
+    fn new(now: Instant) -> Self {
+        Self::Burst {
+            until: now + BURST_FOR,
+        }
+    }
+
+    /// Safety fallback pump cap for the current state.
+    fn cap(self) -> Duration {
+        match self {
+            Self::Dormant => DORMANT_PUMP_DELAY,
+            Self::AwakeIdle => AWAKE_IDLE_PUMP_DELAY,
+            Self::Burst { .. } => BURST_PUMP_DELAY,
+        }
+    }
+
+    /// Whether the state is actively within its burst window at `now`.
+    #[cfg(windows)]
+    fn is_burst(self, now: Instant) -> bool {
+        matches!(self, Self::Burst { until } if now < until)
+    }
+}
+
+/// Pure transition function for [`PumpState`].
+fn step_pump_cadence(state: &mut PumpState, event: PumpEvent) {
+    match (*state, event) {
+        (PumpState::Burst { until }, PumpEvent::Activity(now)) => {
+            *state = PumpState::Burst {
+                until: until.max(now + BURST_FOR),
+            };
+        }
+        (PumpState::Dormant | PumpState::AwakeIdle, PumpEvent::Activity(now)) => {
+            *state = PumpState::Burst {
+                until: now + BURST_FOR,
+            };
+        }
+        (PumpState::Burst { until }, PumpEvent::Tick { now, .. }) if now < until => {}
+        (
+            PumpState::Burst { .. } | PumpState::Dormant,
+            PumpEvent::Tick {
+                has_awake: true, ..
+            },
+        ) => {
+            *state = PumpState::AwakeIdle;
+        }
+        (
+            PumpState::Burst { .. } | PumpState::AwakeIdle,
+            PumpEvent::Tick {
+                has_awake: false, ..
+            },
+        ) => {
+            *state = PumpState::Dormant;
+        }
+        (
+            PumpState::AwakeIdle,
+            PumpEvent::Tick {
+                has_awake: true, ..
+            },
+        )
+        | (
+            PumpState::Dormant,
+            PumpEvent::Tick {
+                has_awake: false, ..
+            },
+        ) => {}
+    }
 }
 
 /// Whether something the engine waits for is there, and since when it isn't.
@@ -210,6 +310,12 @@ pub fn run_browser(
     };
     step("main");
 
+    // Linux: verify OS sandbox availability via single-threaded `fork()` + `unshare()` strictly
+    // BEFORE `reserve_unix_fds()`, `UnixListener::bind`, or `CdpPipe::create` (which spawns
+    // reader/writer threads when `--extension` is passed).
+    #[cfg(target_os = "linux")]
+    let _ = linux_sandbox::probe();
+
     #[cfg(windows)]
     end_children_with_engine();
     #[cfg(windows)]
@@ -299,6 +405,16 @@ pub fn run_browser(
         .as_ref()
         .and_then(|(p, _, _)| p.io_pipes_switch().map(str::to_owned));
 
+    // Linux: plan Ozone + dmabuf render node and pin Chromium's Vulkan device selection.
+    #[cfg(target_os = "linux")]
+    let linux_node = {
+        let node = linux_gpu::plan(arg("--dmabuf-device").cloned());
+        if let Some(ref render_node) = node {
+            linux_gpu::pin_vulkan_device(render_node);
+        }
+        node
+    };
+
     // Full parallel hardware-accelerated SHA-256 tree verification runs concurrently with
     // `cef::initialize()` (~35-60 ms hidden completely behind CEF's ~135 ms init).
     if !candidates.is_empty() {
@@ -333,13 +449,10 @@ pub fn run_browser(
     // Linux: the app's render node when it imports dmabufs; the EGL context frames are copied
     // with is made beside CEF's start too.
     #[cfg(target_os = "linux")]
-    let gpu = {
-        let node = linux_gpu::plan(arg("--dmabuf-device").cloned());
-        std::thread::Builder::new()
-            .name("engine-gpu".into())
-            .spawn(move || node.map(|node| dmabuf_frames::Gpu::new(&node)))
-            .expect("spawn engine-gpu")
-    };
+    let gpu = std::thread::Builder::new()
+        .name("engine-gpu".into())
+        .spawn(move || linux_node.map(|node| dmabuf_frames::Gpu::new(&node)))
+        .expect("spawn engine-gpu");
     let _cef = CefRuntime::initialize(
         profile,
         adapter_luid,
@@ -433,8 +546,7 @@ pub fn run_browser(
     let (mut client, mut tabs) = (Presence::AbsentSince(start), Presence::AbsentSince(start));
     let mut pump_at = Some(start);
     let mut last_pump = start;
-    // Until when the app's last request keeps CEF's work calls close together.
-    let mut busy_until = start + BUSY_FOR;
+    let mut pump_state = PumpState::new(start);
 
     // One event: false when the engine should stop.
     macro_rules! dispatch {
@@ -463,7 +575,7 @@ pub fn run_browser(
                 }
                 Event::Host(msg) => {
                     let now = Instant::now();
-                    busy_until = now + BUSY_FOR;
+                    step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
                     if matches!(
                         msg.as_ref(),
                         HostMsg::Wheel { .. }
@@ -490,8 +602,9 @@ pub fn run_browser(
                 }
                 Event::ExtensionsVerified(startup) => {
                     step("extensions_verified");
-                    busy_until = Instant::now() + BUSY_FOR;
-                    pump_at = Some(Instant::now());
+                    let now = Instant::now();
+                    step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
+                    pump_at = Some(now);
                     manager.on_extensions_verified(startup);
                     true
                 }
@@ -500,6 +613,8 @@ pub fn run_browser(
                     true
                 }
                 Event::WebNav(sig) => {
+                    #[cfg(target_os = "macos")]
+                    step_pump_cadence(&mut pump_state, PumpEvent::Activity(Instant::now()));
                     manager.on_web_navigation(sig);
                     true
                 }
@@ -510,7 +625,7 @@ pub fn run_browser(
     'run: loop {
         // What already waits goes before CEF's work, so the app's first messages (Hello, the tab
         // it opens) don't queue behind it; at most a turn's worth, so CEF's work keeps its turn.
-        for _ in 0..64 {
+        for _ in 0..MAX_DRAIN {
             match rx.try_recv() {
                 Ok(event) => {
                     if !dispatch!(event) {
@@ -522,21 +637,24 @@ pub fn run_browser(
             }
         }
         if manager.poll_extensions() {
-            busy_until = Instant::now() + BUSY_FOR;
-            pump_at = Some(Instant::now());
+            let now = Instant::now();
+            step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
+            pump_at = Some(now);
         }
         let now = Instant::now();
-        #[cfg(target_os = "macos")]
-        let max_pump = if !manager.has_awake_tabs() {
-            IDLE_PUMP_DELAY
-        } else {
-            MAX_PUMP_DELAY
-        };
-        #[cfg(not(target_os = "macos"))]
-        let max_pump = MAX_PUMP_DELAY;
-        let cap = if now < busy_until { BUSY_PUMP_DELAY } else { max_pump };
-        if pump_at.is_some_and(|at| at <= now) || now.saturating_duration_since(last_pump) >= cap {
-            pump_at = None;
+        step_pump_cadence(
+            &mut pump_state,
+            PumpEvent::Tick {
+                now,
+                has_awake: manager.has_awake_tabs(),
+            },
+        );
+        let cap = pump_state.cap();
+        let pump_due = pump_at.is_some_and(|at| at <= now);
+        if pump_due || now.saturating_duration_since(last_pump) >= cap {
+            if pump_due {
+                pump_at = None;
+            }
             last_pump = now;
             #[cfg(not(windows))]
             cef::do_message_loop_work();
@@ -562,7 +680,7 @@ pub fn run_browser(
             manager.release_passkey_held();
         }
         #[cfg(target_os = "macos")]
-        mac_app::pump_run_loop(0.004);
+        let run_loop_hit_cap = mac_app::drain_run_loop(MAX_DRAIN);
         manager.poll_frames();
 
         let connected = client_writer.lock().unwrap().is_some();
@@ -572,18 +690,40 @@ pub fn run_browser(
         if quit_at.is_some_and(|at| at <= now) {
             break;
         }
-        let wake = [Some(pump_at.unwrap_or(now + cap)), quit_at, manager.waits_for_texture().then(|| now + FRAME_RETRY)]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(now + max_pump);
+        let frame_wake = manager.next_frame_wake(now, FRAME_RETRY);
+        #[cfg(target_os = "macos")]
+        let wake = {
+            let mut cap_at = last_pump + cap;
+            if run_loop_hit_cap {
+                cap_at = cap_at.min(now + BURST_PUMP_DELAY);
+            }
+            let pump_wake = pump_at.map_or(cap_at, |at| at.min(cap_at));
+            [Some(pump_wake), quit_at, frame_wake]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(cap_at)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let wake = {
+            let fallback = now + cap;
+            [Some(pump_at.unwrap_or(fallback)), quit_at, frame_wake]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(fallback)
+        };
         #[cfg(windows)]
         high_res_timer.sync(
-            now < busy_until
-                || manager.waits_for_texture()
+            pump_state.is_burst(now)
+                || frame_wake.is_some_and(|at| at.saturating_duration_since(now) < Duration::from_millis(50))
                 || pump_at.is_some_and(|at| at.saturating_duration_since(now) < Duration::from_millis(50)),
         );
-        let event = match rx.recv_timeout(wake.saturating_duration_since(now)) {
+        #[cfg(target_os = "macos")]
+        let wait = wake.saturating_duration_since(Instant::now());
+        #[cfg(not(target_os = "macos"))]
+        let wait = wake.saturating_duration_since(now);
+        let event = match rx.recv_timeout(wait) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => {
                 if pump_at.is_none() {
@@ -703,22 +843,51 @@ fn read_messages(
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn end_children_with_engine() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
     use windows::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: plain Win32 calls on a job this process owns; the handle is kept open on purpose
-    // (closing it is what ends the job's processes), so it's never closed here.
-    unsafe {
-        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return };
+
+    // A static `OnceLock` never drops, keeping the assigned job handle open until process exit
+    // (closing it after assignment would terminate the engine); if configuration or assignment
+    // fails, the local `OwnedHandle` drops and closes the unused handle once.
+    static JOB: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    let _ = JOB.get_or_init(|| {
+        // SAFETY: null security attributes and null name create a new anonymous job object
+        // owned exclusively by this process.
+        let raw = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }.ok()?;
+        if raw.is_invalid() || raw.0.is_null() {
+            return None;
+        }
+        // SAFETY: `CreateJobObjectW` returned a non-null, non-invalid kernel handle with sole
+        // ownership transferred into `OwnedHandle`.
+        let job = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let handle = HANDLE(job.as_raw_handle());
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
-        if set.is_ok() {
-            let _ = AssignProcessToJobObject(job, GetCurrentProcess());
+        // SAFETY: `handle` is a live job object handle owned by `job` and `limits` is valid for
+        // `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()` bytes.
+        let set = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set.is_err() {
+            return None;
         }
-    }
+        // SAFETY: `handle` is the configured job object and `GetCurrentProcess()` returns the
+        // pseudo-handle for this process.
+        let assigned = unsafe { AssignProcessToJobObject(handle, GetCurrentProcess()) };
+        assigned.is_ok().then_some(job)
+    });
 }
 
 #[cfg(target_os = "linux")]

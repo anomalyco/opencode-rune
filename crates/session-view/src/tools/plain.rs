@@ -76,45 +76,125 @@ fn escape_len(s: &str) -> Option<usize> {
     (i > start && b[i - 1].is_ascii_digit()).then_some(lead + i)
 }
 
+/// Normalizes `\r\n` and bare `\r` to `\n` in a single byte scan, borrowing with zero
+/// allocations when no `\r` is present and using at most one allocation with bulk slice copies
+/// otherwise.
+fn normalize_newlines(s: &str) -> Cow<'_, str> {
+    let Some(first_cr) = s.as_bytes().iter().position(|&b| b == b'\r') else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first_cr]);
+    let mut rest = &s[first_cr..];
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\r')) {
+            out.push('\n');
+            rest = after;
+            continue;
+        }
+        match rest.as_bytes().iter().position(|&b| b == b'\r') {
+            Some(next_cr) => {
+                out.push_str(&rest[..next_cr]);
+                rest = &rest[next_cr..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// A shell's output as Desktop shows it: no ANSI escapes, `\n` line ends. Borrowed when there
 /// is nothing to change.
 pub fn clean(out: &str) -> Cow<'_, str> {
-    let stripped = strip_ansi(out);
-    if !stripped.contains('\r') {
-        return stripped;
+    match strip_ansi(out) {
+        Cow::Borrowed(s) => normalize_newlines(s),
+        Cow::Owned(s) => match normalize_newlines(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(normalized) => Cow::Owned(normalized),
+        },
     }
-    Cow::Owned(stripped.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-/// `s` on one line, its runs of whitespace one space each, as CSS `white-space: nowrap`
-/// draws a one-line trigger subtitle or arg (`packages/session-ui/src/components/basic-tool.css:107-110, 152-155`).
-/// Rune's `truncate_fade` keeps hard line breaks, so uncollapsed multi-line text stacks past its
-/// fixed-height row and paints over adjacent rows.
+/// `s` on one line, collapsing runs of collapsible Unicode whitespace to single ASCII spaces
+/// while preserving non-breaking and fixed-width spaces (`U+00A0`, `U+2007`, `U+202F`), matching
+/// CSS `white-space: nowrap` for one-line trigger subtitles and args
+/// (`packages/session-ui/src/components/basic-tool.css:107-110, 152-155`). Rune's `truncate_fade`
+/// keeps hard line breaks, so uncollapsed multi-line text stacks past its fixed-height row and
+/// paints over adjacent rows.
 pub fn one_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
+    rune::text::collapse_whitespace(s).into_owned()
 }
+
+pub use opencode_kit::model::one_line_prefix;
 
 /// Like [`one_line`], reusing `s` without allocating when it is already a single normalized line.
 pub fn one_line_owned(s: String) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() == s.len()
-        && !s.contains("  ")
-        && !s.chars().any(|c| c != ' ' && c.is_whitespace())
-    {
-        return s;
+    rune::text::collapse_whitespace_owned(s)
+}
+
+/// Characters that terminate a bare URL in prose: whitespace, control characters, ASCII
+/// delimiters, CJK / fullwidth sentence punctuation and brackets, typographic quotes, guillemets,
+/// horizontal ellipsis, and em dash. Stops before CJK punctuation (e.g. `https://example.com。下一句`)
+/// while preserving non-ASCII IRI path characters (e.g. `https://zh.wikipedia.org/wiki/中文`).
+fn url_stop(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '\u{00AB}'
+                | '\u{00BB}'
+                | '\u{2014}'
+                | '\u{2018}'..='\u{201F}'
+                | '\u{2026}'
+                | '\u{2039}'
+                | '\u{203A}'
+                | '\u{3001}'
+                | '\u{3002}'
+                | '\u{3008}'..='\u{3011}'
+                | '\u{3014}'..='\u{301F}'
+                | '\u{FE50}'..='\u{FE6B}'
+                | '\u{FF01}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}'
+        )
+}
+
+/// Strips trailing ASCII sentence punctuation and unmatched closing brackets from a scanned URL.
+fn trim_url_end(s: &str, scheme: usize) -> &str {
+    let mut url = s;
+    while url.len() > scheme {
+        let Some(last) = url.chars().next_back() else { break };
+        let drop = match last {
+            ',' | '.' | ';' | ':' | '!' | '?' => true,
+            ')' => {
+                let body = &url[scheme..];
+                body.bytes().filter(|&b| b == b')').count() > body.bytes().filter(|&b| b == b'(').count()
+            }
+            ']' => {
+                let body = &url[scheme..];
+                body.bytes().filter(|&b| b == b']').count() > body.bytes().filter(|&b| b == b'[').count()
+            }
+            _ => false,
+        };
+        if !drop {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
     }
-    one_line(&s)
+    url
 }
 
 /// The byte ranges of the http(s) URLs in `text`, without the sentence punctuation or closing
-/// brackets after them (Desktop's `linkSegments`).
+/// brackets after them (Desktop's `packages/session-ui/src/components/link-segments.ts`, extended
+/// to stop at CJK and fullwidth sentence punctuation).
 pub fn urls(text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -125,9 +205,10 @@ pub fn urls(text: &str) -> Vec<Range<usize>> {
             from = at + 4;
             continue;
         }
-        let end = tail.find(|c: char| c.is_whitespace() || "<>\"'`".contains(c)).unwrap_or(tail.len());
-        let url = tail[..end].trim_end_matches(|c: char| "),.;:!?]".contains(c));
-        if url.len() > scheme {
+        let end = tail.find(url_stop).unwrap_or(tail.len());
+        let url = trim_url_end(&tail[..end], scheme);
+        let rest = &url[scheme..];
+        if !rest.is_empty() && !matches!(rest.as_bytes()[0], b'/' | b'?' | b'#' | b':') {
             out.push(at..at + url.len());
         }
         from = at + end.max(scheme);
@@ -155,4 +236,12 @@ pub fn linked<S: TimelineHost>(p: &Pal, body: &str, font: rune::TextStyle, ink: 
         tx.instant();
         s.open_link(url, tx);
     })
+}
+
+pub(crate) fn forget_viewable_sessions(session_ids: &[String]) {
+    super::execute::forget_viewable_sessions(session_ids);
+}
+
+pub(crate) fn retain_viewable_sessions(keep_sessions: &[&str]) {
+    super::execute::viewable_rest_trim(Some(keep_sessions));
 }

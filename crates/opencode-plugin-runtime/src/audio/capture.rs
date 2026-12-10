@@ -25,7 +25,7 @@ use rune::Waker;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
-use rune_luau::{Completer, Data};
+use rune_psychoscript::{Completer, Data};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use platform::{list_input_devices, start_platform_capture};
@@ -175,7 +175,8 @@ pub(super) struct ActiveCapture {
 impl ActiveCapture {
     pub(super) fn stop_hardware(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(stop) = self.on_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let on_stop = self.on_stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(stop) = on_stop {
             stop();
         }
     }

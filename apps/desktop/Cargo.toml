@@ -28,12 +28,14 @@ browser = ["browser-pane/engine"]
 # Harness builds: the browser engine install's injected faults (OPENCODE_BROWSER_FAULT_DISK_FULL).
 browser-faults = ["browser-pane/faults"]
 # Measuring builds: heap dumps by allocation site, with the GPU's allocations, each plugin VM's
-# Luau heap and SQLite's (procwatch `alloc-sites`).
+# JS heap and SQLite's (procwatch `alloc-sites`).
 alloc-sites = ["procwatch/alloc-sites", "rune/alloc-sites"]
 # Per-frame stage timings for a live window, written to RUNE_FRAME_LOG (a diagnostic build).
 frame-profile = ["rune/frame-profile"]
-# The ⌘⇧K tuning layer.
+# The ⌥⇧⌘K tuning layer.
 knobs = ["rune-knobs/panel"]
+# Opt-in zero-backend browser playground preview (`apps/web` `--features playground`).
+web-preview = ["knobs"]
 
 [dependencies]
 base64.workspace = true
@@ -85,13 +87,14 @@ opencode-plugin-spec = { path = "../../crates/opencode-plugin-spec" }
 project-icon = { path = "../../crates/project-icon" }
 rune-knobs.workspace = true
 rune-parts = { path = "../../crates/rune-parts", features = ["view"] }
-# The plugins (`plugin_host`), run on Luau. mlua is rune-luau's own, named here for the bindings.
-rune-luau = { workspace = true, features = ["serde"] }
-mlua.workspace = true
+# The plugins (`plugin_host`), run on PsychoScript (JS).
+rune-psychoscript = { workspace = true, features = ["serde"] }
 rune-register.workspace = true
 rune = { workspace = true, features = ["avif"] }
 rune-kit = { workspace = true, features = ["markdown", "mermaid", "math"] }
+rune-perf-monitor.workspace = true
 rune-theme-opencode.workspace = true
+rustc-hash.workspace = true
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
@@ -108,7 +111,6 @@ browser-pane = { path = "../../crates/browser-pane" }
 # Random ids and passwords for plugins (System:RandomId, the askpass token).
 getrandom = "0.3"
 hex-client = { path = "../../crates/hex-client" }
-mimalloc = { version = "0.1", default-features = false }
 opencode-feature-dictation = { path = "../../features/dictation" }
 opencode-feature-notifications = { path = "../../features/notifications" }
 opencode-feature-open-in = { path = "../../features/open-in" }
@@ -117,10 +119,16 @@ procwatch.workspace = true
 rune = { workspace = true, features = ["native-file-dialog", "metal-backend", "tooling", "keys-overlay"] }
 rune-mac.workspace = true
 rune-notify.workspace = true
-rune-perf.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 # The build's identity everywhere; its install, uninstall and update registration on Windows.
 win-install = { path = "../../crates/win-install" }
+
+# `mimalloc` stays the global allocator on Linux (and other non-Apple Unix targets); Windows uses
+# `std::alloc::System` backed by `SegmentHeap` (`apps/desktop/assets/windows/app.manifest`, #2685),
+# and macOS uses `std::alloc::System` backed by `libmalloc` / `xzone_malloc` so Rust shares one
+# 16 KiB-scavenging heap with AppKit/CoreText/Metal instead of pinning 64 KiB–4 MiB mimalloc slices.
+[target.'cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 # Browser (`wasm32`) equivalents used by desktop's own cross-target modules (ureq-web, audio
 # playback, page sign-out, and wasm_js getrandom). `apps/desktop/src/lib.rs` embeds Inter and
@@ -156,16 +164,15 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 browser-pane = { path = "../../crates/browser-pane", features = ["engine"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 # The exe's icon, version and manifest resources on Windows.
 win-install = { path = "../../crates/win-install", features = ["resources"] }
-# The built-in plugins' Luau compiled to bytecode at build time (`build.rs`), with rune-luau's mlua.
-# Matches target `mlua`'s `serde` feature so native builds compile mlua and bstr once.
-mlua = { workspace = true, features = ["serde"] }
 # The built-in plugins' `locales/*.json`, read into one table each at build time.
 serde_json.workspace = true
+# Precompiles built-in plugin JS modules to `.psbc` bytecode at build time (zero-GUI feature set).
+rune-psychoscript = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

@@ -73,6 +73,18 @@ impl WireError {
         matches!(&self.kind, WireKind::Status { tag: Some(t), .. } if t == "SkillLoadError")
     }
 
+    /// Structured `InvalidCursorError` (HTTP 400) returned when a pagination cursor is stale or
+    /// malformed (e.g. after a session revert or compaction removed its anchor).
+    pub fn is_invalid_cursor_error(&self) -> bool {
+        match &self.kind {
+            WireKind::Status { status: 400, tag: Some(t), .. } if t == "InvalidCursorError" => true,
+            WireKind::Status { status: 400, message: Some(m), .. } => {
+                contains_ignore_ascii_case(m, b"invalid cursor")
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the call certainly never reached OpenCode: no connection was made, or OpenCode
     /// refused it (a 4xx or a pre-admission `SkillLoadError`). A timeout, a dropped connection or
     /// any other 5xx may have arrived.
@@ -90,10 +102,6 @@ impl WireError {
             || matches!(&self.kind, WireKind::Status { status: 502..=504, tag, .. } if tag.as_deref() != Some("SkillLoadError"))
     }
 
-    /// Something other than OpenCode answered (`Redirected`, `NotOpenCode`).
-    pub fn intercepted(&self) -> bool {
-        matches!(self.kind, WireKind::Redirected { .. } | WireKind::NotOpenCode { .. })
-    }
 }
 
 impl fmt::Display for WireError {
@@ -208,8 +216,14 @@ pub(crate) fn transport(e: ureq::Error) -> WireKind {
         },
         ureq::Error::Tls(e) => WireKind::Tls(e.to_owned()),
         // rustls's errors exist only in builds with that feature; their words say what they are.
-        e if e.to_string().to_ascii_lowercase().contains("certificate") => WireKind::Tls(e.to_string()),
-        e => WireKind::Other(e.to_string()),
+        e => {
+            let msg = e.to_string();
+            if contains_ignore_ascii_case(&msg, b"certificate") {
+                WireKind::Tls(msg)
+            } else {
+                WireKind::Other(msg)
+            }
+        }
     }
 }
 
@@ -237,6 +251,7 @@ pub(crate) fn read_failure(e: std::io::Error) -> WireKind {
 pub(crate) fn transport(e: ureq::Error) -> WireKind {
     match e {
         ureq::Error::Timeout(_) => WireKind::TimedOut,
+        ureq::Error::BodyExceedsLimit(limit) => WireKind::TooLarge { limit, length: None },
         ureq::Error::StatusCode(status) => WireKind::Status { status, tag: None, message: None },
         ureq::Error::Io(e) if e.contains("connection failed") => WireKind::Unreachable(e),
         ureq::Error::Io(e) => WireKind::Other(e),
@@ -249,7 +264,7 @@ pub(crate) fn transport(e: ureq::Error) -> WireKind {
 pub(crate) fn explanation(content_type: &str, body: &[u8]) -> (Option<String>, Option<String>) {
     let text = String::from_utf8_lossy(&body[..body.len().min(64 << 10)]);
     if is_json(content_type) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return (None, None) };
+        let Ok(v) = crate::json::from_str::<serde_json::Value>(&text) else { return (None, None) };
         let tag = v["_tag"].as_str().or_else(|| v["name"].as_str()).or_else(|| v["error"]["code"].as_str()).map(str::to_owned);
         let mut message = [&v["message"], &v["error"]["message"], &v["data"]["message"], &v["error"]]
             .into_iter()
@@ -274,5 +289,14 @@ pub(crate) fn explanation(content_type: &str, body: &[u8]) -> (Option<String>, O
 
 pub(crate) fn is_json(content_type: &str) -> bool {
     let t = content_type.split(';').next().unwrap_or("").trim();
-    t.eq_ignore_ascii_case("application/json") || t.to_ascii_lowercase().ends_with("+json")
+    t.eq_ignore_ascii_case("application/json") || ends_with_ignore_ascii_case(t, b"+json")
+}
+
+fn contains_ignore_ascii_case(hay: &str, needle: &[u8]) -> bool {
+    hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn ends_with_ignore_ascii_case(hay: &str, suffix: &[u8]) -> bool {
+    hay.len() >= suffix.len()
+        && hay.as_bytes()[hay.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }

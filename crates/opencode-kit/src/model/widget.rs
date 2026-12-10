@@ -215,10 +215,10 @@ pub fn widget_calls(messages: &[Message]) -> Vec<WidgetCall> {
             _ => continue,
         };
         for p in &a.parts {
-            if let Part::Tool { id, name, status, input, metadata, .. } = p
-                && name == "widget"
+            if let Part::Tool(t) = p
+                && t.name.as_str() == "widget"
             {
-                out.push(WidgetCall { message: a.id.clone(), call: id.clone(), status: status.clone(), input: input.clone(), metadata: metadata.clone() });
+                out.push(WidgetCall { message: a.id.clone(), call: t.id.to_string(), status: t.status.clone(), input: t.payload.input(), metadata: t.payload.metadata() });
             }
         }
     }

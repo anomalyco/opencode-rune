@@ -9,36 +9,84 @@ use std::rc::Rc;
 use opencode_plugin_spec::NodeKind;
 use opencode_ui::palette::{Pal, kit, pal, token};
 use opencode_ui::{keymap, odometer, widgets};
-use rune::{Chord, Color, Direction, El, Icon, Shadow, Spring, TextStyle, col, el, icon as rune_icon, row, text};
-use rune_kit::{ButtonVariant, Loader};
-use rune_luau::{Data, HostNode, NodeArgs};
+use rune::{Chord, Color, Direction, DynamicIconId, El, Icon, IconSource, OwnedIcon, Shadow, Spring, TextStyle, col, el, icon as rune_icon, row, text};
+use rune_kit::{ButtonSkin, ButtonVariant, Loader};
+use rune_psychoscript::{Data, HostNode, NodeArgs};
 
 use crate::icons;
 
-thread_local! {
-    static PLUGIN: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+struct RenderCtx {
+    plugin: Option<Rc<str>>,
+    surface: String,
+    session: String,
 }
 
-/// Runs `f` as plugin `plugin`'s render: nodes that act for their plugin (`ui.icon`, `ui.flyoutRow`,
-/// `ui.image`, `ui.video`) read it with [`rendering`].
-pub fn rendering_as<R>(plugin: &Rc<str>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Rc<str>>);
+#[derive(Default)]
+struct RenderStack {
+    depth: usize,
+    slots: Vec<RenderCtx>,
+}
+
+impl RenderStack {
+    fn active(&self) -> Option<&RenderCtx> {
+        self.depth.checked_sub(1).and_then(|i| self.slots.get(i))
+    }
+}
+
+thread_local! {
+    static RENDER_STACK: RefCell<RenderStack> = RefCell::new(RenderStack::default());
+}
+
+fn prop_session_id(props: &Data) -> Option<&str> {
+    props
+        .get("sessionId")
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| props.get("data").get("sessionId").as_str().filter(|s| !s.is_empty()))
+}
+
+/// Runs `f` as plugin `plugin`'s render on `surface`: nodes that act for their plugin (`ui.icon`,
+/// `ui.flyoutRow`, `ui.image`, `ui.video`) read `plugin` with [`rendering`], and stateful host
+/// primitives (`ui.metric` odometers) scope their keys lazily to `surface` and any routed
+/// `sessionId` in `props` so tab switches never roll digits.
+pub fn rendering_surface<R>(plugin: &Rc<str>, surface: &str, props: &Data, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
-            PLUGIN.set(self.0.take());
+            RENDER_STACK.with_borrow_mut(|s| {
+                if let Some(slot) = s.slots.get_mut(self.0) {
+                    slot.plugin = None;
+                }
+                s.depth = self.0;
+            });
         }
     }
-    let _restore = Restore(PLUGIN.replace(Some(plugin.clone())));
+    let sid = prop_session_id(props).unwrap_or("");
+    let prev = RENDER_STACK.with_borrow_mut(|s| {
+        let idx = s.depth;
+        if idx == s.slots.len() {
+            s.slots.push(RenderCtx { plugin: None, surface: String::new(), session: String::new() });
+        }
+        let slot = &mut s.slots[idx];
+        slot.plugin = Some(plugin.clone());
+        slot.surface.clear();
+        slot.surface.push_str(surface);
+        slot.session.clear();
+        slot.session.push_str(sid);
+        s.depth = idx + 1;
+        idx
+    });
+    let _restore = Restore(prev);
     f()
 }
 
 /// The plugin whose render runs now.
 pub fn rendering() -> Option<Rc<str>> {
-    PLUGIN.with_borrow(Clone::clone)
+    RENDER_STACK.with_borrow(|s| s.active().and_then(|c| c.plugin.clone()))
 }
 
 /// Icon `name`: the rendering plugin's own (`icons/<name>.svg`), else the host's or the app's.
-pub fn named_icon(name: &str) -> &'static Icon {
+pub fn named_icon(name: &str) -> IconSource {
     icons::resolve(rendering().as_deref().unwrap_or_default(), name)
 }
 
@@ -61,8 +109,8 @@ pub fn base_nodes<S: 'static>(
         node("iconButton", move |a| icon_button(a, command_chord)),
         node("radio", radio),
         node("checkbox", checkbox),
-        node("badge", |a| Ok(badge_widget(kit(&p(a)), a.string("text").unwrap_or_default()))),
-        node("loader", |a| Ok(Loader::new().size(a.number("size").unwrap_or(16.0) as f32).build(kit(&p(a))))),
+        node("badge", |a| Ok(badge_widget(&kit(&p(a)), a.string("text").unwrap_or_default()))),
+        node("loader", |a| Ok(Loader::new().size(a.number("size").unwrap_or(16.0) as f32).build(&kit(&p(a))))),
         node("serverIndicator", server_indicator),
         node("progressCircle", progress_circle),
         node("segmented", segmented),
@@ -83,6 +131,18 @@ pub fn node(name: &'static str, build: impl Fn(&mut NodeArgs) -> Result<El, Stri
 
 fn p(a: &NodeArgs) -> Pal {
     *pal(a.dark())
+}
+
+fn flag_or_true(a: &NodeArgs, key: &str) -> bool {
+    a.get(key).is_none() || a.flag(key)
+}
+
+fn command_caps(command: &str, fallback: impl FnOnce() -> Option<Chord>) -> Vec<String> {
+    // A chord Settings bound the command shows one keycap per stroke (opencode#64395).
+    match keymap::sequence::first(command) {
+        Some(strokes) => keymap::sequence::caps(&strokes),
+        None => fallback().map_or_else(Vec::new, keymap::caps),
+    }
 }
 
 /// The text style the props describe, from `base`.
@@ -119,7 +179,7 @@ pub fn dir(a: &NodeArgs) -> Option<Direction> {
 
 /// A layout container whose border takes room in layout (`El::border_layout`), snapped to whole
 /// device pixels at every scale the way CSS `box-sizing: border-box` does. Standard `UiBoxProps`
-/// apply automatically via `rune-luau`'s host-node prop pass.
+/// apply automatically via `rune-psychoscript`'s host-node prop pass.
 fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
     let mut out = match a.string("direction") {
         Some("row") => row(),
@@ -165,7 +225,7 @@ fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
 }
 
 /// `ui.listbox` (contract 1.12): a [`frame`] with `role("listbox")` set directly in Rust so
-/// `rune-luau`'s prop parser never rejects the role (`site-chooser.tsx:570`).
+/// `rune-psychoscript`'s prop parser never rejects the role (`site-chooser.tsx:570`).
 fn listbox<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
     Ok(frame::<S>(a)?.role("listbox"))
 }
@@ -243,35 +303,42 @@ fn metric(a: &mut NodeArgs) -> Result<El, String> {
     let value = a.number("value").unwrap_or(0.0);
     let words = a.string("text").unwrap_or_default().to_owned();
     let mut font = text_style(a, TextStyle::new(13.0, 440.0));
-    if a.get("tabular").is_none() || a.flag("tabular") {
+    if flag_or_true(a, "tabular") {
         font = font.features("\"tnum\"");
     }
-    let color = a.color("color").unwrap_or(p(a).text);
-    let animate = a.get("animate").is_none() || a.flag("animate");
-    if !animate {
+    let pal = p(a);
+    let color = a.color("color").unwrap_or(pal.text);
+    // Light-mode `faint` drops to ~3.1:1 on white (`A09`); lift metric digits to `muted` (>= 4.5:1).
+    let color = if !pal.dark && color == pal.faint { pal.muted } else { color };
+    if !flag_or_true(a, "animate") {
         return Ok(text(words).font(font).color(color));
     }
-    let key = a.string("key").unwrap_or("metric").to_owned();
-    Ok(odometer::odometer_end(format!("luau:{key}"), words, value, font, color))
+    let key = a.string("key").unwrap_or("metric");
+    let odo_key = RENDER_STACK.with_borrow(|s| match s.active() {
+        Some(c) => {
+            let plugin = c.plugin.as_deref().unwrap_or_default();
+            if !c.session.is_empty() && !c.surface.split(':').any(|seg| seg == c.session) {
+                format!("js:{plugin}:{}:{}:{key}", c.surface, c.session)
+            } else {
+                format!("js:{plugin}:{}:{key}", c.surface)
+            }
+        }
+        None => format!("js:{key}"),
+    });
+    Ok(odometer::odometer_end(odo_key, words, value, font, color))
 }
 
 fn keybind(a: &mut NodeArgs, catalog_chord: fn(&str) -> Option<Chord>) -> Result<El, String> {
     let caps = match (a.string("keys"), a.string("command")) {
-        (Some(keys), _) => keys
-            .parse::<rune::Keybind>()
+        (Some(keys), _) => rune::KeyBindings::parse_alternatives(keys)
             .ok()
-            .and_then(|k| k.chords().first().copied())
-            .map(keymap::caps)
+            .and_then(|kb| kb.first().map(|s| keymap::sequence::caps(s.chords())))
             .unwrap_or_else(|| vec![keys.to_owned()]),
-        // A chord Settings bound the command shows one keycap per stroke (opencode#64395).
-        (None, Some(command)) => match keymap::sequence::first(command) {
-            Some(strokes) => keymap::sequence::caps(&strokes),
-            None => keymap::overrides::command(command)
+        (None, Some(command)) => command_caps(command, || {
+            keymap::overrides::command(command)
                 .and_then(|k| k.chords().first().copied())
                 .or_else(|| catalog_chord(command))
-                .map(keymap::caps)
-                .unwrap_or_default(),
-        },
+        }),
         _ => Vec::new(),
     };
     Ok(keymap::view::chips(&p(a), caps))
@@ -307,9 +374,16 @@ fn button(a: &mut NodeArgs) -> Result<El, String> {
     // (`packages/app/src/runtime/plugin/ui.tsx:25-41`: `disabled={props.disabled || props.busy}`,
     // `icon={props.busy ? undefined : props.icon}`, `<Loader width={14} height={14} />`;
     // `button.css:13`). The SSH cover's and row's own buttons do the same (`ssh/cover.tsx:46-59`).
-    let mut b = widgets::button(words.clone(), variant(a.string("variant"))).size(size).disabled(disabled || loading);
+    let button_variant = variant(a.string("variant"));
+    let mut b = widgets::button(words.clone(), button_variant).size(size).disabled(disabled || loading);
     if let Some(lead) = a.string("icon").filter(|_| !loading) {
-        b = b.icon(named_icon(lead));
+        match named_icon(lead) {
+            IconSource::Static(ic) => b = b.icon(ic),
+            IconSource::Dynamic(ic) => {
+                let ink = ButtonSkin::for_variant(&k, button_variant).icon;
+                b = b.leading(rune_icon(ic, k.text_size(16.0)).key("icon").color(ink));
+            }
+        }
     }
     if loading {
         let k_spin = k.clone();
@@ -318,7 +392,7 @@ fn button(a: &mut NodeArgs) -> Result<El, String> {
             row().gap(6.0).center_y().child(spinner).child(text(words).font(style).color(ink))
         });
     }
-    let el = focus(a, widgets::not_allowed(b.build(k), disabled));
+    let el = focus(a, widgets::not_allowed(b.build(&k), disabled));
     Ok(if disabled || loading { el } else { a.on_press(el, "onPress") })
 }
 
@@ -336,11 +410,7 @@ fn icon_button(a: &mut NodeArgs, command_chord: fn(&str) -> Option<Chord>) -> Re
     let ink = a.color("color").unwrap_or(if a.string("variant") == Some("ghost-muted") && !pressed { pal.icon_muted } else { pal.icon });
     let mut b = b.child(rune_icon(named_icon(&name), 16.0).color(ink));
     if let Some(command) = a.string("keybind") {
-        // A chord Settings bound the command shows one keycap per stroke (opencode#64395).
-        let caps = match keymap::sequence::first(command) {
-            Some(strokes) => keymap::sequence::caps(&strokes),
-            None => command_chord(command).map_or_else(Vec::new, keymap::caps),
-        };
+        let caps = command_caps(command, || command_chord(command));
         if !caps.is_empty() {
             b = b.help_keys(caps);
         }
@@ -358,7 +428,7 @@ fn radio(a: &mut NodeArgs) -> Result<El, String> {
         Some("accent") => token(pal.dark, "text-text-accent"),
         _ => None,
     };
-    let r = radio_widget(kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), checked, a.flag("disabled"), tone, a.number("lineHeight").unwrap_or(20.0) as f32);
+    let r = radio_widget(&kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), checked, a.flag("disabled"), tone, a.number("lineHeight").unwrap_or(20.0) as f32);
     Ok(if a.flag("disabled") { r } else { a.on_press_with(r, "onChange", vec![("checked", Data::Bool(true))]) })
 }
 
@@ -375,9 +445,9 @@ fn checkbox(a: &mut NodeArgs) -> Result<El, String> {
     if a.flag("presentation") {
         // `Checkbox presentation` (`site-chooser.tsx:599-604`): draws only the 16x20 box visually
         // inside an `option` row, with no role, focus or click handler.
-        return Ok(checkbox_box(kit(&pal), mark, disabled, layer).a11y_hidden());
+        return Ok(checkbox_box(&kit(&pal), mark, disabled, layer).a11y_hidden());
     }
-    let c = checkbox_widget(kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), mark, disabled, layer);
+    let c = checkbox_widget(&kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), mark, disabled, layer);
     Ok(if disabled { c } else { a.on_press_with(c, "onChange", vec![("checked", Data::Bool(!checked))]) })
 }
 
@@ -403,19 +473,26 @@ static CHECKBOX_DASH: Icon = Icon {
 /// `site-chooser.tsx:366-368`).
 fn badge_widget(k: &rune_kit::Kit, label: &str) -> El {
     let c = &k.c;
+    // CSS's 0.5 px border takes a device pixel of layout (`opencode_ui::widgets::badge`).
     row()
-        .key("badge")
-        .center()
-        .h(16.0)
-        .px(4.0)
-        .radius(2.0)
-        .fill(c.layer_02)
-        .border(0.5, c.border_base)
-        // CSS's 0.5 px border takes a device pixel of layout (`opencode_ui::widgets::badge`).
-        .border_layout()
-        .shrink()
-        .min_w(0.0)
+        .key("badge").center().h(16.0).px(4.0).radius(2.0).fill(c.layer_02).border(0.5, c.border_base)
+        .border_layout().shrink().min_w(0.0)
         .child(text(label.to_owned()).font(TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05).features("\"tnum\"")).color(c.text_muted).truncate().shrink().min_w(0.0))
+}
+
+fn toggle_control(k: &rune_kit::Kit, radius: f32, base: Color, active: bool, disabled: bool) -> El {
+    let c = &k.c;
+    let hairline = Shadow { spread: 0.5, color: c.border_strong, inset: true, ..Shadow::default() };
+    let mut control = el().key("control").size(16.0, 16.0).absolute(0.0, 2.0).radius(radius).box_shadow(hairline);
+    control = if active {
+        control.fill(c.bg_accent).gradient(k.light_on(0.2, c.bg_accent), k.light(0.0))
+    } else {
+        control.fill(base)
+    };
+    if !disabled {
+        control = control.hover(if active { over(k.on(c.contrast_hover, c.bg_accent), c.bg_accent) } else { over(c.hover, base) });
+    }
+    control
 }
 
 /// A `checkbox-v2` (`checkbox-compact.css`, Desktop's `Checkbox appearance="compact"`): the 16 pt
@@ -424,20 +501,11 @@ fn badge_widget(k: &rune_kit::Kit, label: &str) -> El {
 /// a 20 line, 8 after it, and the 11/440 description 6 under it. Disabled, the row is half opacity.
 /// With a dash it is filled as a ticked one is (`:where([data-checked], [data-indeterminate])`).
 fn checkbox_box(k: &rune_kit::Kit, mark: Mark, disabled: bool, layer: bool) -> El {
-    let checked = mark != Mark::None;
     let c = &k.c;
     let base = if layer { c.layer_01 } else { c.bg_base };
-    let hairline = Shadow { spread: 0.5, color: c.border_strong, inset: true, ..Shadow::default() };
-    let mut control = el().key("control").size(16.0, 16.0).absolute(0.0, 2.0).center().radius(4.0).box_shadow(hairline);
-    control = if checked {
-        control.fill(c.bg_accent).gradient(k.light_on(0.2, c.bg_accent), k.light(0.0))
-    } else {
-        control.fill(base)
-    };
-    if !disabled {
-        control = control.hover(if checked { over(k.on(c.contrast_hover, c.bg_accent), c.bg_accent) } else { over(c.hover, base) });
-    }
-    control = control.child(rune_icon(&rune_theme_opencode::icons::CHECK, 16.0).key("check").color(c.icon_contrast).opacity(if mark == Mark::Check { 1.0 } else { 0.0 }));
+    let mut control = toggle_control(k, 4.0, base, mark != Mark::None, disabled)
+        .center()
+        .child(rune_icon(&rune_theme_opencode::icons::CHECK, 16.0).key("check").color(c.icon_contrast).opacity(if mark == Mark::Check { 1.0 } else { 0.0 }));
     if mark == Mark::Dash {
         control = control.child(rune_icon(&CHECKBOX_DASH, 16.0).key("dash").absolute(0.0, 0.0).color(c.icon_contrast));
     }
@@ -451,13 +519,7 @@ fn checkbox_widget(k: &rune_kit::Kit, label: &str, description: &str, mark: Mark
     if !description.is_empty() {
         words = words.child(text(description.to_owned()).key("description").font(TextStyle::new(11.0, 440.0).lh(16.0).tracking(0.05)).color(c.text_muted));
     }
-    let r = row()
-        .role("checkbox")
-        .label(label.to_owned())
-        .checked(mark == Mark::Check)
-        .gap(8.0)
-        .items_start()
-        .disabled(disabled)
+    let r = row().role("checkbox").label(label.to_owned()).checked(mark == Mark::Check).gap(8.0).items_start().disabled(disabled)
         .child(checkbox_box(k, mark, false, layer).a11y_hidden())
         .child(words.a11y_hidden());
     if disabled { r.layer_opacity(0.5) } else { r }
@@ -480,32 +542,12 @@ fn over(top: Color, bottom: Color) -> Color {
 /// grey, a ring in the contrast icon colour and the small elements' drop (`radio.css:140-160`).
 fn radio_widget(k: &rune_kit::Kit, label: &str, description: &str, checked: bool, disabled: bool, tone: Option<Color>, label_lh: f32) -> El {
     let c = &k.c;
-    let mut control = el()
-        .key("control")
-        .size(16.0, 16.0)
-        .absolute(0.0, 2.0)
-        .radius(8.0)
-        .box_shadow(Shadow { spread: 0.5, color: c.border_strong, inset: true, ..Shadow::default() });
-    control = if checked {
-        control.fill(c.bg_accent).gradient(k.light_on(0.2, c.bg_accent), k.light(0.0))
-    } else {
-        control.fill(c.bg_base)
-    };
+    let mut control = toggle_control(k, 8.0, c.bg_base, checked, disabled);
     if checked {
-        let dot = el()
-            .key("dot")
-            .size(6.0, 6.0)
-            .absolute(5.0, 5.0)
-            .radius(3.0)
-            .fill(c.knob_on)
+        let dot = el().key("dot").size(6.0, 6.0).absolute(5.0, 5.0).radius(3.0).fill(c.knob_on)
             .gradient(k.on(c.depth_top, c.knob_on), k.on(c.depth_bottom, c.knob_on))
             .box_shadow(Shadow { spread: 0.5, color: c.icon_contrast, inset: true, ..Shadow::default() });
         control = control.child(k.elevate(dot, &k.elevation.elements));
-        if !disabled {
-            control = control.hover(over(k.on(c.contrast_hover, c.bg_accent), c.bg_accent));
-        }
-    } else if !disabled {
-        control = control.hover(over(c.hover, c.bg_base));
     }
     if disabled {
         control = control.layer_opacity(0.5);
@@ -518,13 +560,7 @@ fn radio_widget(k: &rune_kit::Kit, label: &str, description: &str, checked: bool
         let ink = if disabled { c.text_faint } else { tone.unwrap_or(c.text_muted) };
         words = words.child(text(description.to_owned()).key("description").font(TextStyle::new(12.0, 440.0).lh(12.0).tracking(0.05).features("\"tnum\"")).color(ink));
     }
-    row()
-        .role("radio")
-        .label(label.to_owned())
-        .gap(8.0)
-        .items_start()
-        .focus_selected(checked)
-        .disabled(disabled)
+    row().role("radio").label(label.to_owned()).gap(8.0).items_start().focus_selected(checked).disabled(disabled)
         .child(el().key("stack").size(16.0, 20.0).child(control).a11y_hidden())
         .child(words.a11y_hidden())
 }
@@ -536,15 +572,15 @@ fn radio_widget(k: &rune_kit::Kit, label: &str, description: &str, checked: bool
 fn server_indicator(a: &mut NodeArgs) -> Result<El, String> {
     let pal = p(a);
     let health = a.data("health");
-    let field = |k: &str| health.as_ref().map(|h| h.get(k).clone()).unwrap_or(Data::Nil);
+    let field = |k: &str| health.as_ref().map_or(&Data::Nil, |h| h.get(k));
     let slot = || row().w(6.0).h(14.0).center();
     if a.flag("auth") {
         return Ok(slot().role("status").child(rune_icon(named_icon("lock"), 12.0).color(pal.icon_muted)));
     }
-    if a.flag("connecting") || field("checking") == Data::Bool(true) {
-        return Ok(slot().role("status").child(Loader::new().size(12.0).build(kit(&pal))));
+    if a.flag("connecting") || *field("checking") == Data::Bool(true) {
+        return Ok(slot().role("status").child(Loader::new().size(12.0).build(&kit(&pal))));
     }
-    if field("incompatible") == Data::Bool(true) {
+    if *field("incompatible") == Data::Bool(true) {
         return Ok(rune_icon(named_icon("warning"), 16.0).color(pal.v1_icon_warning));
     }
     // Desktop's v1 status colours, as the host's own server rows draw them.
@@ -562,49 +598,24 @@ pub fn dialog_header(a: &mut NodeArgs, attach_close: impl FnOnce(El) -> El) -> R
     let pal = p(a);
     let title = a.string("title").unwrap_or_default().to_owned();
     let badge = a.string("badge").map(str::to_owned);
-    let mut title_el = text(title).font(TextStyle::new(15.0, 530.0).lh(20.0).tracking(-0.13)).color(pal.text);
+    let title_el = text(title).font(TextStyle::new(15.0, 530.0).lh(20.0).tracking(-0.13)).color(pal.text);
     // With a badge the title stays on its line beside it, and each is cut short where the line
     // has no room for both (`site-chooser.tsx:363-369`: `truncate` beside a `min-w-0 shrink` badge).
     let title_el = match badge {
-        Some(badge) => row()
-            .key("dialog-title-line")
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
+        Some(badge) => row().key("dialog-title-line").w_full().min_w(0.0).gap(6.0).center_y()
             .child(title_el.truncate().shrink().min_w(0.0))
-            .child(badge_widget(kit(&pal), &badge)),
-        None => {
-            if a.get("wrapTitle").is_none() || a.flag("wrapTitle") {
-                title_el = title_el.wrap_anywhere().w_full();
-            }
-            title_el
-        }
+            .child(badge_widget(&kit(&pal), &badge)),
+        None => if flag_or_true(a, "wrapTitle") { title_el.wrap_anywhere().w_full() } else { title_el },
     };
-    let mut group = col()
-        .key("dialog-title-group")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(title_el);
+    let mut group = col().key("dialog-title-group").grow(1.0).shrink().min_w(0.0).gap(4.0).child(title_el);
     if let Some(description) = a.string("description") {
         group = group.child(text(description.to_owned()).font(widgets::BODY).color(pal.muted).wrap_anywhere().w_full());
     }
     let mut header = row().key("dialog-header").w_full().padding(16.0).child(group);
     if !a.flag("hideClose") {
         let label = a.string("closeLabel").map_or_else(|| opencode_i18n::t!("common.close").to_owned(), str::to_owned);
-        let close = el()
-            .key("dialog-close-button")
-            .role("button")
-            .label(label)
-            .size(20.0, 20.0)
-            .mt(-2.0)
-            .mr(-2.0)
-            .radius(4.0)
-            .center()
-            .hover(pal.hover)
-            .press(pal.pressed)
+        let close = el().key("dialog-close-button").role("button").label(label).size(20.0, 20.0).mt(-2.0).mr(-2.0)
+            .radius(4.0).center().hover(pal.hover).press(pal.pressed)
             .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
             .child(rune_icon(&widgets::DIALOG_CLOSE, 16.0).color(pal.icon_muted));
         header = header.child(attach_close(close));
@@ -622,45 +633,67 @@ fn progress_circle(a: &mut NodeArgs) -> Result<El, String> {
     let size = a.number("size").map_or(view, |s| s as f32);
     let percent = a.number("percentage").unwrap_or(0.0).clamp(0.0, 100.0).round() as u32;
     let (track, arc) = ring_icons(view, stroke, percent);
-    let icon = icons::icon;
     let place = |e: El| e.pin(Some(0.0), Some(0.0), None, None);
     let mut out = el().size(size, size);
-    if let Some(track) = icon(track) {
-        out = out.child(place(rune_icon(track, size).color(a.color("track").unwrap_or(pal.q.layer4))));
+    if let Some(track) = track {
+        out = out.child(place(rune_icon(&track, size).color(a.color("track").unwrap_or(pal.q.layer4))));
         if let (true, Some(overlay)) = (indicator, a.color("overlay")) {
             out = out.child(place(rune_icon(track, size).color(overlay)));
         }
     }
-    if let Some(arc) = arc.and_then(icon) {
+    if let Some(arc) = arc {
         out = out.child(place(rune_icon(arc, size).color(a.color("progress").unwrap_or(pal.icon))));
     }
     Ok(out)
 }
 
-/// The ring's track and arc icons (`None` for an empty arc), interned once per look and percent.
-fn ring_icons(view: f32, stroke: f32, percent: u32) -> (u32, Option<u32>) {
-    type RingCache = HashMap<(u32, u32, u32), (u32, Option<u32>)>;
-    thread_local! {
-        static RINGS: RefCell<RingCache> = RefCell::default();
+/// Maximum cached `(view, stroke, percent)` ring handles kept per thread.
+const MAX_RING_CACHE_ENTRIES: usize = 256;
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, cap: usize, k: K, v: V) {
+    if map.len() >= cap {
+        map.clear();
+        map.shrink_to(cap);
     }
-    let key = (view.to_bits(), stroke.to_bits(), percent);
-    if let Some(found) = RINGS.with_borrow(|r| r.get(&key).copied()) {
-        return found;
+    map.insert(k, v);
+}
+
+/// The ring's track and arc icons (`None` for an empty arc), sharing one cached track slot per
+/// `(view, stroke)` and bounded ephemeral arc entries regenerated transparently if evicted.
+pub fn ring_icons(view: f32, stroke: f32, percent: u32) -> (Option<OwnedIcon>, Option<OwnedIcon>) {
+    thread_local! {
+        static TRACKS: RefCell<HashMap<(u32, u32), DynamicIconId>> = RefCell::default();
+        static ARCS: RefCell<HashMap<(u32, u32, u32), Option<DynamicIconId>>> = RefCell::default();
+    }
+    let tk = (view.to_bits(), stroke.to_bits());
+    let ak = (tk.0, tk.1, percent);
+    let hit_track = TRACKS.with_borrow(|t| t.get(&tk).copied()).and_then(icons::icon);
+    let hit_arc = ARCS.with_borrow(|a| a.get(&ak).copied()).and_then(|aid| aid.map_or(Some(None), |id| icons::icon(id).map(Some)));
+    if let (Some(track), Some(arc)) = (hit_track.as_ref(), hit_arc.as_ref()) {
+        return (Some(track.clone()), arc.clone());
     }
     let (c, r) = (view / 2.0, view / 2.0 - stroke / 2.0);
     let circle = format!(r#"<circle cx="{c}" cy="{c}" r="{r}" stroke="currentColor" stroke-width="{stroke}"/>"#);
-    let arc = match percent {
-        0 => None,
-        100 => Some(circle.clone()),
-        _ => {
-            let angle = percent as f32 / 100.0 * std::f32::consts::TAU;
-            let (x, y) = (c + r * angle.sin(), c - r * angle.cos());
-            Some(format!(r#"<path d="M{c} {top}A{r} {r} 0 {large} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="{stroke}"/>"#, top = c - r, large = u8::from(percent > 50)))
+    let track = hit_track.or_else(|| {
+        let (tid, ic) = icons::register_ephemeral(&format!("ring-track-{view}-{stroke}"), view, &circle)?;
+        TRACKS.with_borrow_mut(|t| insert_bounded(t, 16, tk, tid));
+        Some(ic)
+    });
+    let arc = hit_arc.unwrap_or_else(|| {
+        let body = match percent {
+            0 => None,
+            100 => Some(circle),
+            _ => {
+                let a = percent as f32 / 100.0 * std::f32::consts::TAU;
+                Some(format!(r#"<path d="M{c} {t}A{r} {r} 0 {l} 1 {:.3} {:.3}" stroke="currentColor" stroke-width="{stroke}"/>"#, c + r * a.sin(), c - r * a.cos(), t = c - r, l = u8::from(percent > 50)))
+            }
+        };
+        let made = body.and_then(|b| icons::register_ephemeral(&format!("ring-arc-{view}-{stroke}-{percent}"), view, &b));
+        if percent == 0 || made.is_some() {
+            ARCS.with_borrow_mut(|a| insert_bounded(a, MAX_RING_CACHE_ENTRIES, ak, made.as_ref().map(|(id, _)| *id)));
         }
-    };
-    let track = icons::intern_icon("luau", &format!("ring-track-{view}-{stroke}"), &circle, view);
-    let arc = arc.map(|a| icons::intern_icon("luau", &format!("ring-arc-{view}-{stroke}-{percent}"), &a, view));
-    RINGS.with_borrow_mut(|r| r.insert(key, (track, arc)));
+        made.map(|(_, ic)| ic)
+    });
     (track, arc)
 }
 
@@ -674,27 +707,17 @@ fn segmented(a: &mut NodeArgs) -> Result<El, String> {
     let mut track = row().h(28.0).center_y().radius(6.0).fill(pal.layer1).box_shadow(Pal::ring_out(pal.border));
     for item in items {
         let id = item.get("id").as_str().unwrap_or_default().to_owned();
-        let label = item.get("label").as_str().unwrap_or_default().to_owned();
+        let help = item.get("label").as_str().unwrap_or_default().to_owned();
         let glyph = named_icon(item.get("icon").as_str().unwrap_or_default());
         let key = item.get("key").as_str().map_or_else(|| id.clone(), str::to_owned);
         let on = id == value;
-        let b = segmented_button(&pal, key, glyph, on, label);
+        let b = el().key(key).size(40.0, 28.0).radius(6.0).center().motion(Spring::NONE)
+            .fill(if on { pal.bg_base } else { Color::TRANSPARENT })
+            .box_shadow(Pal::ring_out(if on { pal.q.border_strong } else { Color::TRANSPARENT }))
+            .role("button").label(help.clone()).help(help)
+            .child(rune_icon(glyph, 16.0).color(if on { pal.icon } else { pal.icon_muted }).group_color(pal.icon))
+            .hover_group();
         track = track.child(if on { b } else { a.on_press_with(b, "onChange", vec![("value", Data::String(id))]) });
     }
     Ok(track)
-}
-
-fn segmented_button(p: &Pal, key: String, glyph: &'static Icon, active: bool, help: String) -> El {
-    el().key(key)
-        .size(40.0, 28.0)
-        .radius(6.0)
-        .center()
-        .motion(Spring::NONE)
-        .fill(if active { p.bg_base } else { Color::TRANSPARENT })
-        .box_shadow(Pal::ring_out(if active { p.q.border_strong } else { Color::TRANSPARENT }))
-        .role("button")
-        .label(help.clone())
-        .help(help)
-        .child(rune_icon(glyph, 16.0).color(if active { p.icon } else { p.icon_muted }).group_color(p.icon))
-        .hover_group()
 }

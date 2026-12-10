@@ -7,7 +7,7 @@ use super::super::sig;
 pub enum RustField {
     /// Plain data, with its Rust type.
     Data(String),
-    /// A Luau function the host keeps as a reference.
+    /// A JavaScript callback function the host keeps as a reference.
     Callback,
     /// A plain value or a function that returns one (`boolean | (() -> boolean)`): the value
     /// decodes as data, and the host keeps the function as a reference and calls it instead.
@@ -48,6 +48,15 @@ fn data(c: &Contract, ty: &str) -> Result<String, String> {
             return Ok(format!("BTreeMap<String, {}>", data(c, value.trim())?));
         }
         return Ok(format!("Vec<{}>", data(c, body)?));
+    }
+    let arms = sig::split_top(ty, '|');
+    if arms.len() >= 2
+        && arms.iter().all(|a| {
+            let a = a.trim();
+            a.len() >= 2 && a.starts_with('"') && a.ends_with('"')
+        })
+    {
+        return Ok("String".to_owned());
     }
     Ok(match ty {
         "string" | "IconName" => "String".to_owned(),

@@ -88,6 +88,25 @@ pub fn validate(c: &Contract) -> Result<(), Vec<String>> {
     for m in c.plugin_module.iter().chain(&c.ui_extras) {
         member_types(m, "module", &[], &mut refer);
     }
+    for t in &c.types {
+        for m in &t.members {
+            forbid_member_rust(m, &t.name, &mut errors);
+        }
+        super::rust::validate_handle_type(t, &mut errors);
+        super::rust::validate_field_decode(c, t, &mut errors);
+    }
+    for m in &c.context.members {
+        forbid_member_rust(m, "context", &mut errors);
+    }
+    for g in &c.globals {
+        for m in &g.members {
+            forbid_member_rust(m, &g.name, &mut errors);
+        }
+    }
+    for m in c.plugin_module.iter().chain(&c.ui_extras) {
+        forbid_member_rust(m, "module", &mut errors);
+    }
+    super::rust::validate_service_bindings(c, &mut errors);
 
     let members = c.types.iter().flat_map(|t| t.members.iter()).chain(c.services.iter().flat_map(|s| s.members.iter())).chain(&c.context.members);
     for m in members.chain(c.globals.iter().flat_map(|g| g.members.iter())) {
@@ -109,7 +128,21 @@ pub fn validate(c: &Contract) -> Result<(), Vec<String>> {
             errors.push(format!("contribution `{}` names a missing spec `{}`", k.kind, k.spec));
         }
     }
+    if let Some(entry) = c.manifest.fields.iter().find(|f| f.name == "entry")
+        && entry.default.as_deref() != Some("init.js")
+    {
+        errors.push(format!("manifest `entry` default must be `init.js`, found {:?}", entry.default));
+    }
     if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
+fn forbid_member_rust(m: &Member, owner: &str, errors: &mut Vec<String>) {
+    if m.rust.is_some() || m.rust_reason.is_some() {
+        errors.push(format!(
+            "{owner}.{}: `rust` and `rustReason` are only allowed on methods of `rust: true` services",
+            m.name
+        ));
+    }
 }
 
 fn member_types(m: &Member, owner: &str, outer: &[String], refer: &mut impl FnMut(&str, &str, &[String])) {

@@ -2,10 +2,10 @@
 //! `select-dialog.css:226-245`): Default and each of its efforts, the one it would run with
 //! checked, then Favorite (or Unfavorite) with its shortcut, then what the model is. Resting on
 //! the row opens it ([`super::hover`]); picking an effort picks the model with it. It appears at
-//! once, 160 pt wide, 6 pt past the row's end with its first option level with the row
+//! once, 160 pt wide, 6 pt past the dialog's edge (`LIST.inset + 6 pt` from the row's end) with its first option level with the row
 //! (`placeFlyout`, `select-dialog-machine.ts:348-359`).
 
-use opencode_kit::model::capitalize;
+use opencode_kit::model::{effort_label, is_default_effort};
 use rune::{Align, Color, El, Side, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
@@ -17,12 +17,12 @@ use crate::style::UI;
 
 /// `FLYOUT_WIDTH_PX`.
 const W: f32 = 160.0;
-/// `FLYOUT_GAP_PX`: from the row's end.
-const GAP: f32 = 6.0;
+/// Distance from the row's end to the flyout's near edge: clears the dialog's `LIST.inset`
+/// (6 pt) plus a 6 pt air gap so the two `0.5 pt` outer elevation rings never collide at
+/// `dialog.right` (intentionally fixes official `select-dialog-machine.ts` `FLYOUT_GAP_PX = 6`).
+const GAP: f32 = pop::LIST.inset + 6.0;
 /// The model stats that close it: 11 on 16 (`select-dialog.css:238-244`).
 const STATS: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
-/// `keybind-v2-label`: 11, 530, line-height 1, 0.05 tracking, tabular figures (`keybind.css:55-75`).
-const KEYCAP: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05).features("\"tnum\", \"lnum\"");
 
 /// The flyout's actions, for any [`PickerHost`].
 pub trait EffortFlyout: PickerHost + Sized + 'static {
@@ -56,7 +56,7 @@ pub fn active_option_key<S: PickerHost>(s: &S) -> Option<String> {
     let pk = s.pickers();
     let flyout = pk.hover.flyout_model().filter(|_| pk.open() == Some(Kind::Model))?;
     let i = pk.hover.option()?;
-    let model = pk.models.iter().find(|m| m.key == flyout)?;
+    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
     Some(match i {
         0 => "effort-default".to_owned(),
         i => model.variants.get(i - 1).map_or_else(|| "effort-favorite".into(), |v| format!("effort-{v}")),
@@ -70,7 +70,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
     if !s.picker_items().iter().any(|it| it.key == flyout) {
         return None;
     }
-    let model = pk.models.iter().find(|m| m.key == flyout)?;
+    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
     let keyed = active_option_key(s);
     let lit = keyed.as_deref().or_else(|| pk.hover.lit());
     let now = s.model_effort(flyout).unwrap_or_default();
@@ -79,10 +79,11 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
         list = list.child(text(label).font(UI).color(if reached { p.v2.danger.fg } else { p.muted }).padding(8.0)).child(separator(p, "budget-rule"));
     }
     // A model without efforts still lists Default, its only option.
-    for effort in std::iter::once(String::new()).chain(model.variants.iter().cloned()) {
-        let label = if effort.is_empty() { opencode_i18n::t!("common.default").to_owned() } else { capitalize(&effort) };
-        let id = format!("effort-{}", if effort.is_empty() { "default" } else { effort.as_str() });
-        let is_checked = effort == now;
+    for effort in std::iter::once(String::new()).chain(model.variants.iter().filter(|v| !is_default_effort(v)).cloned()) {
+        let default = is_default_effort(&effort);
+        let label = if default { opencode_i18n::t!("common.default").to_owned() } else { effort_label(&effort) };
+        let id = format!("effort-{}", if default { "default" } else { effort.as_str() });
+        let is_checked = if default { is_default_effort(&now) } else { effort == now };
         let check = icon(&ic::CHECK, pop::SLOT).color(p.icon);
         let indicator = row().key("indicator").size(pop::SLOT, pop::SLOT).center().children(is_checked.then_some(check));
         let key = flyout.to_owned();
@@ -91,14 +92,15 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
     list = list.child(separator(p, "effort-separator"));
     let favorite = if pk.prefs.is_favorite(flyout) { opencode_i18n::t!("dialog.model.unfavorite") } else { opencode_i18n::t!("dialog.model.favorite") };
     let key = flyout.to_owned();
-    list = list.child(item::<S>(p, lit, "effort-favorite", "menuitem", None, favorite, keycaps(p), move |s: &mut S, tx: &mut Tx| {
+    let fav_lit = lit == Some("effort-favorite");
+    list = list.child(item::<S>(p, lit, "effort-favorite", "menuitem", None, favorite, keycaps(p, fav_lit), move |s: &mut S, tx: &mut Tx| {
         tx.instant();
         // The row moves between Favorites and its group, so the flyout would be left beside nothing.
         s.toggle_favorite(&key, true);
         s.model_flyout_dismissed(tx);
     }));
     list = list.child(separator(p, "details-separator"));
-    list = list.child(details(p, &model.group, pk.limits.get(&model.key).copied().unwrap_or(0), &model.inputs, model.tools));
+    list = list.child(details(p, model, pk.catalog.limits.get(&model.key).copied().unwrap_or(0)));
     let menu = super::hover::flyout::<S>(pop::surface::<S>(p, MENU, "effort-flyout", opencode_i18n::t!("ui.promptInput.chooseVariant")).w(W).child(list));
     let mut placed = menu.anchored("effort-anchor", Side::Right, Align::Start, GAP).anchored_round();
     // Match Official `placeFlyout` (`select-dialog-machine.ts:554-572`): keep full 160 pt width
@@ -156,7 +158,7 @@ fn item<S: PickerHost>(
             tx.instant();
             super::hover::option_hovered(s, &option, inside);
         })
-        .on_press_tx(press)
+        .on_press(press)
         .child(text(label.to_owned()).key("label").font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate())
         .child(end);
     if let Some(c) = checked {
@@ -165,32 +167,29 @@ fn item<S: PickerHost>(
     row().key(format!("{id}-inset")).w_full().px(MENU.inset).child(r)
 }
 
-/// `menu-v2-separator`: 1 pt across the whole flyout, 2 pt above and below.
+/// Full-width single-device-pixel hairline with 4 pt breathing room above and below so an
+/// adjacent hovered row's pill never visually doubles against a thick 1 pt bar.
 fn separator(p: &Pal, key: &str) -> El {
-    el().key(key.to_owned()).w_full().h(1.0).my(MENU.inset).fill(p.border_muted)
+    rune::hairline(p.border_muted).key(key.to_owned()).w_full().my(4.0)
 }
 
-/// Favorite's shortcut as Desktop's neutral `Keybind` (`keybind.css`): 2 pt apart, each key 14
-/// tall and at least 14 wide with 4 pt sides and 2 pt corners on `bg-layer-03`, uppercase in
-/// `text-muted`.
-fn keycaps(p: &Pal) -> El {
-    let caps = crate::keymap::Bind::Favorite.keybind().chords().first().map(|c| crate::keymap::caps(*c)).unwrap_or_default();
-    caps.iter().fold(row().key("keys").gap(2.0).center_y(), |r, c| {
-        r.child(row().h(14.0).min_w(14.0).px(4.0).center().radius(2.0).fill(p.layer3).child(text(c.to_uppercase()).font(KEYCAP).color(p.muted)))
-    })
+/// Favorite's shortcut as Compact Square keycap chips.
+fn keycaps(p: &Pal, lit: bool) -> El {
+    let tone = if lit { crate::keycap::Tone::Selected } else { crate::keycap::Tone::Row };
+    crate::keycap::chord(p, crate::keymap::Bind::Favorite.keycaps(), crate::keycap::Size::Sm, tone)
 }
 
 /// `ModelDetails` compact and standalone (`details.tsx:150-172`): its provider and context
 /// window, then what it reads and whether it calls tools, 12 pt in, 8 above and below.
-fn details(p: &Pal, provider: &str, context: u64, inputs: &[String], tools: bool) -> El {
-    let summary = opencode_i18n::t!("model.details.summary", provider = provider, context = compact(context));
-    let abilities: Vec<&str> = inputs.iter().map(|i| match i.as_str() {
+fn details(p: &Pal, model: &super::Model, context: u64) -> El {
+    let summary = opencode_i18n::t!("model.details.summary", provider = &*model.group, context = compact(context));
+    let abilities: Vec<&str> = model.inputs.iter().map(|i| match i {
         "text" => opencode_i18n::t!("model.details.input.text"),
         "image" => opencode_i18n::t!("model.details.input.image"),
         "pdf" => opencode_i18n::t!("model.details.input.pdf"),
         "audio" => opencode_i18n::t!("model.details.input.audio"),
         _ => opencode_i18n::t!("model.details.input.video"),
-    }).chain(tools.then(|| opencode_i18n::t!("model.details.tools"))).collect();
+    }).chain(model.tools().then(|| opencode_i18n::t!("model.details.tools"))).collect();
     // `select-dialog.css:229-231` (`padding: 2px` on `[data-scrollable]`) + `details.tsx:151` (`px-3 py-2`).
     col().key("effort-details").w_full().px(12.0 + MENU.inset).py(8.0)
         .child(text(summary).key("summary").font(STATS).color(p.muted).wrap())

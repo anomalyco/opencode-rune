@@ -1,5 +1,7 @@
 //! What a prompt carries and how it goes on the wire: `POST …/prompt`'s body, or a command's.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
 
@@ -39,14 +41,34 @@ pub struct Prompt {
     /// to first (`POST …/model`, which takes them together); None leaves them as they are. Also
     /// kept in `metadata.model`.
     pub model: Option<model::ModelRef>,
+    /// Write-only environment secrets attached to this prompt (`metadata.secrets`, names + scopes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<model::AttachedSecret>,
 }
 
-/// A file attached by its path on the server (`PromptAttachmentReference`).
+/// MIME type used by OpenCode for directory mentions and path-referenced folders
+/// (`opencode#68426`).
+pub const DIRECTORY_MIME: &str = "application/x-directory";
+
+/// A file or directory attached by its path on the server (`PromptAttachmentReference`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PathAttachment {
     pub name: String,
     pub mime: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
+}
+
+impl PathAttachment {
+    /// Serialized `PromptAttachmentReference` JSON for `metadata.attachments`.
+    pub fn json(&self) -> Value {
+        let mut v = serde_json::json!({ "name": self.name, "mime": self.mime, "path": self.path });
+        if !self.mentions.is_empty() {
+            v["mentions"] = self.mentions.iter().map(Mention::json).collect();
+        }
+        v
+    }
 }
 
 /// One `PromptInput.FileAttachment`: `uri` is a `data:` URL (see [`data_url`]), `file://`, or a
@@ -130,13 +152,22 @@ impl Prompt {
         let size = inline.iter().map(|i| i.bytes.len().div_ceil(3) * 4 + i.mime.len() + 16).sum::<usize>();
         let mut out = Vec::with_capacity(json.len() + size);
         let mut rest = json.as_str();
+        let mut marker = String::with_capacity(24);
         for (n, i) in inline.iter().enumerate() {
-            let marker = format!("\\u0001inline{n}\\u0001");
-            let Some(at) = rest.find(&marker) else { break };
+            marker.clear();
+            write!(marker, "\\u0001inline{n}\\u0001").ok();
+            let Some(at) = rest.find(marker.as_str()) else { break };
             out.extend_from_slice(&rest.as_bytes()[..at]);
-            let mime = serde_json::to_string(&i.mime).unwrap_or_default();
             out.extend_from_slice(b"data:");
-            out.extend_from_slice(mime.trim_matches('"').as_bytes());
+            let mime_start = out.len();
+            if serde_json::to_writer(&mut out, &i.mime).is_ok() && out.len() >= mime_start + 2 {
+                // Strip the surrounding quotes written by `serde_json::to_writer` in place.
+                out.pop();
+                out.copy_within(mime_start + 1.., mime_start);
+                out.pop();
+            } else {
+                out.truncate(mime_start);
+            }
             out.extend_from_slice(b";base64,");
             crate::client::base64_into(&i.bytes, &mut out);
             rest = &rest[at + marker.len()..];
@@ -154,8 +185,7 @@ impl Prompt {
         let mut metadata = serde_json::Map::new();
         if display.is_some() || !self.attachments.is_empty() || !self.comments.is_empty() {
             // Desktop reads `displayText` only beside a `comments` list.
-            let attachments: Vec<Value> =
-                self.attachments.iter().map(|a| serde_json::json!({ "name": a.name, "mime": a.mime, "path": a.path })).collect();
+            let attachments: Vec<Value> = self.attachments.iter().map(PathAttachment::json).collect();
             let comments: Vec<Value> = self.comments.iter().map(crate::quote::PromptComment::json).collect();
             metadata.insert("displayText".into(), display.unwrap_or(&self.text).clone().into());
             metadata.insert("comments".into(), comments.into());
@@ -172,6 +202,14 @@ impl Prompt {
                 v["variant"] = m.variant.clone().into();
             }
             metadata.insert("model".into(), v);
+        }
+        if !self.secrets.is_empty() {
+            let list: Vec<Value> = self
+                .secrets
+                .iter()
+                .map(|s| serde_json::json!({ "name": s.name, "scope": s.scope.as_str() }))
+                .collect();
+            metadata.insert("secrets".into(), list.into());
         }
         if !metadata.is_empty() {
             body["metadata"] = Value::Object(metadata);
@@ -250,9 +288,21 @@ impl Prompt {
     }
 }
 
+/// Formats one path-referenced attachment for the model's prompt text
+/// (`formatAttachmentReference`, `packages/app/src/composer/comment-note.ts`, `opencode#68157`).
+pub fn format_attachment_reference(r: &PathAttachment) -> String {
+    if let Some(label) = r.mentions.first().map(|m| m.text.as_str()) {
+        let name = label.strip_prefix('@').unwrap_or(label);
+        if !name.is_empty() && name != r.path && name != crate::path::basename(&r.path) {
+            return format!("Attached file ({label}): `{}`", r.path);
+        }
+    }
+    format!("Attached file: `{}`", r.path)
+}
+
 /// Appends `Attached file:` lines for path-referenced attachments.
 pub fn path_lines(text: &str, refs: &[PathAttachment]) -> String {
-    let lines = refs.iter().map(|r| format!("Attached file: `{}`", r.path));
+    let lines = refs.iter().map(format_attachment_reference);
     (!text.trim().is_empty())
         .then(|| text.to_owned())
         .into_iter()
@@ -261,12 +311,36 @@ pub fn path_lines(text: &str, refs: &[PathAttachment]) -> String {
         .join("\n")
 }
 
+/// Stable composer-side identity key for an inline [`model::Attachment`] used by `@` attachment
+/// mention pills (`attachment:<key>`, `opencode#68157`): survives `Vec` reallocation and clones.
+pub fn inline_attachment_key(f: &model::Attachment) -> String {
+    match &f.media {
+        Some(hash) => format!("media:{hash}"),
+        None => format!("bytes:{:x}:{}", f.bytes.as_ptr().addr(), f.bytes.len()),
+    }
+}
+
+/// Stable composer-side identity key for a path-referenced attachment (`path:<path>`).
+pub fn path_attachment_key(path: &str) -> String {
+    format!("path:{path}")
+}
+
 /// Inline [`model::Attachment`]s as `PromptInput.FileAttachment` values: a `media:` ref, or the
 /// bytes themselves, shared, which go as a `data:` URL when the request is built on the write lane.
 pub fn attachment_inputs(files: &[model::Attachment]) -> Vec<FileInput> {
-    files
-        .iter()
-        .map(|f| match &f.media {
+    attachment_inputs_with_mentions(files, &std::collections::HashMap::new())
+}
+
+/// Like [`attachment_inputs`], attaching inline `@` mention metadata from `mentions` (keyed by
+/// [`inline_attachment_key`]) so each mentioned attachment emits one `FileInput` per mention
+/// (`packages/app/src/composer/request.ts`, `opencode#68157`).
+pub fn attachment_inputs_with_mentions(
+    files: &[model::Attachment],
+    mentions: &std::collections::HashMap<String, Vec<Mention>>,
+) -> Vec<FileInput> {
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let base = match &f.media {
             Some(hash) => FileInput {
                 uri: format!("media:{hash}"),
                 name: f.name.clone(),
@@ -274,6 +348,18 @@ pub fn attachment_inputs(files: &[model::Attachment]) -> Vec<FileInput> {
                 ..Default::default()
             },
             None => FileInput::inline(&f.name, &f.mime, f.bytes.clone()),
-        })
-        .collect()
+        };
+        let key = inline_attachment_key(f);
+        match mentions.get(&key).filter(|list| !list.is_empty()) {
+            Some(list) => {
+                for m in list {
+                    let mut entry = base.clone();
+                    entry.mention = Some(m.clone());
+                    out.push(entry);
+                }
+            }
+            None => out.push(base),
+        }
+    }
+    out
 }

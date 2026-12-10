@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use serde_json::Value;
 
 use crate::{
-    appearance, attachments, background, browser, copied, deep_links, demo, diagnostics, diagram,
-    disclosure, glitch, jump, language, line_reveal, motion_log, new_session, open_story, pickers,
+    appearance, attachments, background, browser, copied, deep_links, demo, diagram,
+    disclosure, glitch, jump, language, line_reveal, motion_log, new_session, pickers,
     pinch, plugin_host, reconnect, served, session_state, stories, submit, tabs, text_rendering,
     tool_open, undo, view, working,
 };
@@ -23,7 +23,6 @@ pub struct FixtureRun {
     /// What the fixture's server stored from the replies it streamed (`served.rs`).
     pub(crate) served: rune::Tracked<served::Served>,
     pub(crate) base_ms: rune::Tracked<i64>,
-    pub(crate) open_demo: rune::Tracked<Option<open_story::Demo>>,
     pub demo: rune::Tracked<demo::Demo>,
     /// A storybook (⌘⇧D) story's stage, in the world the playground made for it.
     pub stage: rune::Tracked<Option<stories::Stage>>,
@@ -37,14 +36,12 @@ pub struct DiagState {
     /// `--debug`: the status bar with the edge, the source and the last status.
     pub debug: rune::Tracked<bool>,
     pub status: rune::Tracked<String>,
-    /// Live look-and-feel sliders (⌘⇧K).
+    /// Live look-and-feel sliders (⌥⇧⌘K).
     pub knobs: rune::Tracked<Box<rune_knobs::Knobs>>,
     /// The frame recorder and its scrubber, for animation glitches (⌘⇧⌥R).
     pub glitch: rune::Tracked<glitch::Glitch>,
     /// The live server events taken, for the motion log (`motion_log.rs`).
     pub(crate) motion_events: rune::Tracked<motion_log::Events>,
-    /// The frame diagnostics every window reports to.
-    pub diagnostics: rune::Tracked<diagnostics::Diagnostics>,
 }
 
 /// Host-owned workspace panes and plugin panel sidebar.
@@ -89,8 +86,6 @@ pub struct TimelineFx {
     pub diagram: rune::Tracked<diagram::Diagrams>,
     /// Where each session's timeline stands against its end (`jump.rs`).
     pub ends: rune::Tracked<jump::Ends>,
-    /// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
-    pub agent_hover: rune::Tracked<Option<String>>,
     /// When each run started, for the Working label's rhythm (`working.rs`).
     pub working: rune::Tracked<working::Working>,
 }
@@ -106,9 +101,6 @@ pub struct AppearanceState {
     pub(crate) background: rune::Tracked<background::Background>,
     /// The locale this window's view last built in (`language`).
     pub language: rune::Tracked<language::Applied>,
-    /// Whether AppKit is saving the window frame yet (`rune_mac::remember_frame`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) framed: rune::Tracked<bool>,
     pub icons: rune::Tracked<project_icon::Icons>,
 }
 
@@ -116,18 +108,17 @@ pub struct AppearanceState {
 #[derive(Default)]
 pub struct ComposerExt {
     /// The composer's images, and sent prompts waiting on the server's copy.
-    pub attach: rune::Tracked<Box<attachments::Attach>>,
-    pub pickers: rune::Tracked<Box<pickers::Pickers>>,
+    pub attach: Box<attachments::Attach>,
+    pub pickers: Box<pickers::Pickers>,
     /// What the window's toasts offer back (`undo`).
     pub undos: rune::Tracked<undo::Undos>,
 }
 
-/// Held sends, fixture send counter, and optimistic session starts.
+/// Held sends and optimistic session starts.
 #[derive(Default)]
 pub struct QueueState {
     /// A send held while a session opens (`submit.rs`).
     pub submit: rune::Tracked<submit::Submit>,
-    pub(crate) sends: rune::Tracked<u32>,
     /// Sessions shown before the server has them (`new_session.rs`).
     pub starts: rune::Tracked<new_session::Starts>,
 }

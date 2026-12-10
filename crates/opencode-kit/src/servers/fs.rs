@@ -63,11 +63,11 @@ fn with_query(path: &str, params: &[Option<(&str, &str)>]) -> String {
 }
 
 /// `{ location: { directory }, data: [{ path, type }] }`, each path made absolute.
-fn listing(v: Value) -> Result<Listing, RequestError> {
-    let location = v["location"]["directory"].as_str().ok_or_else(|| RequestError::Body("no location".into()))?.to_owned();
+pub(crate) fn listing(v: Value) -> Result<Listing, RequestError> {
+    let location = v["location"]["directory"].as_str().ok_or_else(|| RequestError::body("no location"))?.to_owned();
     let entries = v["data"]
         .as_array()
-        .ok_or_else(|| RequestError::Body("no data".into()))?
+        .ok_or_else(|| RequestError::body("no data"))?
         .iter()
         .filter_map(|e| {
             let kind = match e["type"].as_str()? {
@@ -158,7 +158,8 @@ fn join(base: &str, relative: &str) -> String {
     if path.is_empty() {
         return root;
     }
-    if root.ends_with('/') { format!("{root}{path}") } else { format!("{root}/{path}") }
+    let sep = if root.ends_with('/') { "" } else { "/" };
+    [root.as_str(), sep, path].concat()
 }
 
 /// `pickerRoot` (`domain.ts:315-330`): `//server/share`, `/`, `C:/`, or none.
@@ -179,4 +180,75 @@ fn root(input: &str) -> String {
         return value[..3].to_owned();
     }
     String::new()
+}
+
+/// The directory a typed `/cd` path lists, the prefix to keep as typed, and the part left to
+/// match (`directoryCompletionSearch`, `packages/app/src/composer/directory-completion.ts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompletionSearch {
+    pub directory: String,
+    pub prefix: String,
+    pub query: String,
+}
+
+/// The TUI's `/cd` completion (`packages/tui/src/prompt/directory-completion.ts`) on
+/// browser-safe paths: list the directory the typed path is in, and keep the path as typed
+/// (`~/`, `/`, `../` or relative to the session).
+pub fn completion_search(query: &str, directory: &str, home: &str) -> CompletionSearch {
+    if query == "~" {
+        return CompletionSearch { directory: home.to_owned(), prefix: "~/".to_owned(), query: String::new() };
+    }
+    if let Some(rest) = query.strip_prefix("~/") {
+        return completion_scoped(rest, home, "~/");
+    }
+    // The path itself, listed first when it names a directory with nothing left to match.
+    if is_parent_only(query) {
+        return CompletionSearch { directory: absolute_path(query, directory), prefix: format!("{query}/"), query: String::new() };
+    }
+    if let Some(rest) = query.strip_prefix('/') {
+        let root = root(directory);
+        return completion_scoped(rest, if root.is_empty() { "/" } else { &root }, "/");
+    }
+    completion_scoped(query, directory, "")
+}
+
+/// `directoryCompletionExact`: the typed path itself when it names a directory with nothing left
+/// to match (`~`, `..`, `/usr/`).
+pub fn completion_exact(value: &str, search: &CompletionSearch) -> Option<String> {
+    (!value.is_empty() && !search.prefix.is_empty() && search.query.is_empty()).then(|| value.to_owned())
+}
+
+/// `directoryCompletionMatches`: a prefix match on the name; hidden directories wait for a typed
+/// `.`.
+pub fn completion_matches(name: &str, query: &str) -> bool {
+    if query.is_empty() && name.starts_with('.') {
+        return false;
+    }
+    // ASCII fast path: with both sides ASCII, `to_lowercase` is a byte-wise ASCII fold, so a
+    // case-insensitive byte prefix compare gives the same answer without two allocations.
+    // Non-ASCII input keeps the Unicode fold (e.g. U+212A KELVIN SIGN lowercases to ASCII `k`).
+    if name.is_ascii() && query.is_ascii() {
+        return name.as_bytes().get(..query.len()).is_some_and(|head| head.eq_ignore_ascii_case(query.as_bytes()));
+    }
+    name.to_lowercase().starts_with(&query.to_lowercase())
+}
+
+fn completion_scoped(query: &str, root: &str, prefix: &str) -> CompletionSearch {
+    let Some(separator) = query.rfind('/') else {
+        return CompletionSearch { directory: root.to_owned(), prefix: prefix.to_owned(), query: query.to_owned() };
+    };
+    let parent = &query[..=separator];
+    CompletionSearch { directory: absolute_path(parent, root), prefix: [prefix, parent].concat(), query: query[separator + 1..].to_owned() }
+}
+
+/// `/^(?:\.\.\/)*\.\.$/`: `..`, `../..`, `../../..`.
+fn is_parent_only(query: &str) -> bool {
+    let mut rest = query;
+    loop {
+        if rest == ".." {
+            return true;
+        }
+        let Some(next) = rest.strip_prefix("../") else { return false };
+        rest = next;
+    }
 }

@@ -39,8 +39,12 @@ pub fn new_id() -> String {
 /// once the first frame is up.
 pub fn launch_ids() -> (Vec<String>, bool) {
     let saved = saved_ids();
-    let mut ids = saved.clone().unwrap_or_default();
-    if saved.is_some() && ids.is_empty() {
+    let fresh = saved.is_none();
+    // Taken, not cloned: `ids` only grows from the saved list, so a changed length is a changed
+    // list.
+    let mut ids = saved.unwrap_or_default();
+    let before = ids.len();
+    if !fresh && ids.is_empty() {
         let mut left = orphaned();
         if let Some(at) = left.iter().position(|(_, tabs)| *tabs > 0) {
             ids.push(left.remove(at).0);
@@ -53,10 +57,10 @@ pub fn launch_ids() -> (Vec<String>, bool) {
     if ids.is_empty() {
         ids.push(new_id());
     }
-    if saved.as_ref() != Some(&ids) {
+    if fresh || ids.len() != before {
         save_ids(&ids);
     }
-    (ids, saved.is_none())
+    (ids, fresh)
 }
 
 /// Every window the boot packet has rows for, with how many tabs each holds, the one made last
@@ -73,7 +77,9 @@ fn orphaned() -> Vec<(String, usize)> {
         .filter_map(|name| {
             let id = name.strip_prefix("opencode.window.")?.strip_suffix(".dat")?;
             let tabs = boot.state(name, "tabs").and_then(|t| serde_json::from_str::<Vec<Value>>(t).ok()).map_or(0, |t| t.len());
-            Some((id.to_owned(), tabs))
+            // Snoozed tabs are the window's tabs too, away for a while.
+            let snoozed = boot.state(name, crate::tabs::snooze::KEY).map_or(0, crate::tabs::snooze::count_row);
+            Some((id.to_owned(), tabs + snoozed))
         })
         .collect();
     windows.sort_by_key(|(id, _)| !ours(id));
@@ -146,14 +152,39 @@ pub fn load_layout(id: &str) -> Option<rune::LayoutSeed> {
     Some(rune::LayoutSeed { viewport: [w, h], scale, zoom, rects })
 }
 
+/// The `rune.layout` row [`load_layout`] reads, written straight from the seed: no `Value` tree,
+/// no cloned keys. `rects` keeps the seed's order (unique keys, sorted by Rune). Numbers go out
+/// widened to `f64`, as a `Value` holds them, so the row's text is what it was.
+#[derive(serde::Serialize)]
+struct LayoutRow<'a> {
+    view: [f64; 4],
+    #[serde(serialize_with = "rects_map")]
+    rects: &'a [(String, Option<[f32; 4]>)],
+}
+
+fn rects_map<S: serde::Serializer>(
+    rects: &&[(String, Option<[f32; 4]>)],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_map(
+        rects
+            .iter()
+            .map(|(key, rect)| (key, rect.map(|r| r.map(f64::from)))),
+    )
+}
+
 /// Rune hands them over as the window rests, closes or quits, when they changed.
 pub fn save_layout(id: &str, seed: &rune::LayoutSeed) {
     if id.is_empty() {
         return;
     }
-    let rects: serde_json::Map<String, Value> = seed.rects.iter().map(|(key, rect)| (key.clone(), rect.map_or(Value::Null, |r| serde_json::json!(r)))).collect();
-    let value = serde_json::json!({ "view": [seed.viewport[0], seed.viewport[1], seed.scale, seed.zoom], "rects": rects });
-    crate::storage::set_json(&opencode_storage::window_namespace(id), LAYOUT, &value);
+    let row = LayoutRow {
+        view: [seed.viewport[0], seed.viewport[1], seed.scale, seed.zoom].map(f64::from),
+        rects: &seed.rects,
+    };
+    if let Ok(text) = serde_json::to_string(&row) {
+        crate::storage::set(&opencode_storage::window_namespace(id), LAYOUT, text);
+    }
 }
 
 /// Written behind, as the window settles after a move and as it closes.

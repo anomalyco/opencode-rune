@@ -16,7 +16,7 @@ use opencode_servers::health::Health;
 use opencode_servers::settings::Availability;
 use opencode_kit::wire_error::WireError;
 use opencode_ui::keymap::Section as KeymapSection;
-use rune::{Chord, El, Icon, Tx, el, icon};
+use rune::{Chord, El, Tx, el, icon};
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::Pal;
 use opencode_kit::model::Model;
@@ -90,7 +90,7 @@ pub struct PluginSearchItem {
 pub struct PluginPageMeta {
     pub id: String,
     pub title: String,
-    pub icon: &'static Icon,
+    pub icon: rune::IconSource,
     /// Placed in the final group before Experimental and About.
     pub in_about_group: bool,
     /// Placed at the end of the server group (e.g. Pairing).
@@ -192,6 +192,12 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn can_write(&self) -> bool {
         false
     }
+    /// State of the `env_secrets` server flag for `server`: `None` while loading, `Some(true)`
+    /// when enabled, `Some(false)` when disabled/unsupported (`opencode#68325`).
+    fn env_secrets_flag(&self, server: &ServerKey) -> Option<bool> {
+        let _ = server;
+        None
+    }
     /// The folder the window's server was started in (`GET /api/location`), once it's known.
     fn server_directory(&self) -> Option<&str> {
         None
@@ -236,22 +242,23 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         self.settings_mut().auto_accept = on;
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
+    fn project_auto_accept(&self, project_id: &str) -> Option<bool> {
+        self.settings().project_auto_accept_for("local", project_id)
+    }
     fn set_project_auto_accept(&mut self, project_id: &str, value: Option<bool>) {
         let before = self.settings().to_json();
-        match value {
-            Some(on) => {
-                self.settings_mut().project_auto_accept.insert(project_id.to_owned(), on);
-            }
-            None => {
-                self.settings_mut().project_auto_accept.remove(project_id);
-            }
-        }
+        self.settings_mut().set_project_auto_accept_for("local", project_id, value);
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
     fn set_pinch_zoom(&mut self, on: bool, tx: &mut Tx) {
         tx.instant();
         let before = self.settings().to_json();
         self.settings_mut().pinch_zoom = on;
+        crate::persist_settings_diff(self.persists(), &before, self.settings());
+    }
+    fn set_keep_service_running(&mut self, enabled: bool) {
+        let before = self.settings().to_json();
+        self.settings_mut().keep_service_running = enabled;
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
     fn set_scheme(&mut self, scheme: crate::types::Scheme, tx: &mut Tx) {
@@ -286,13 +293,17 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         s.code_font_name = custom_name.to_owned();
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
-    fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
-        tx.instant();
+    fn apply_terminal_font(&mut self, index: usize, custom_name: &str) {
         let before = self.settings().to_json();
         let s = self.settings_mut();
         s.terminal_font = index.min(crate::types::TERMINAL_FONTS.len() - 1);
         s.terminal_font_name = custom_name.to_owned();
         crate::persist_settings_diff(self.persists(), &before, self.settings());
+        self.on_settings_changed();
+    }
+    fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
+        tx.instant();
+        self.apply_terminal_font(index, custom_name);
     }
     fn set_reduce_motion(&mut self, mode: ReduceMotion) {
         let before = self.settings().to_json();
@@ -342,7 +353,7 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn sync_catalogs(&mut self, dir: Option<&str>) {
         let _ = dir;
     }
-    fn integrations(&self, dir: Option<&str>) -> Option<&[Integration]> {
+    fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]> {
         let _ = dir;
         None
     }
@@ -357,7 +368,7 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         &[]
     }
     fn model_visible(&self, model: &Model) -> bool {
-        !model.hidden
+        !model.hidden()
     }
     fn set_model_visibility(&mut self, key: &str, visible: bool) {
         let _ = (key, visible);
@@ -407,6 +418,10 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn commands_catalog(&self) -> Vec<CommandItem> {
         Vec::new()
     }
+    /// Monotonic counter bumped whenever plugin-contributed commands change.
+    fn commands_catalog_version(&self) -> u64 {
+        0
+    }
     fn has_command(&self, id: &str) -> bool {
         let _ = id;
         false
@@ -434,6 +449,9 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     }
     fn touch_project(&mut self, id: &str) {
         let _ = id;
+    }
+    fn hide_project(&mut self, id: &str, tx: &mut Tx) {
+        let _ = (id, tx);
     }
     fn project_has_unread(&self, project: &Project) -> bool {
         let _ = project;
@@ -512,7 +530,8 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn open_server_dialog(&mut self, edit_url: Option<&str>, tx: &mut Tx) {
         let _ = (edit_url, tx);
     }
-    fn remove_http_server(&mut self, url: &str, tx: &mut Tx) {
+    /// Remove… on a saved server: asks before the server at `url` goes.
+    fn ask_remove_http_server(&mut self, url: &str, tx: &mut Tx) {
         let _ = (url, tx);
     }
     fn server_is_hidden(&self, key: &ServerKey) -> bool {
@@ -523,8 +542,24 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         let _ = key;
         false
     }
-    fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool) {
-        let _ = (key, hidden);
+    fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool, tx: &mut Tx) {
+        let _ = (key, hidden, tx);
+    }
+    /// Whether this run has a controllable local "This computer" server slot.
+    fn can_toggle_local_server(&self) -> bool {
+        false
+    }
+    /// Whether the local "This computer" server is currently disabled.
+    fn local_server_disabled(&self) -> bool {
+        false
+    }
+    /// Whether the local server is forced disabled for this session via CLI/env override.
+    fn local_server_forced_disabled(&self) -> bool {
+        false
+    }
+    /// Disables or re-enables the local "This computer" server at runtime.
+    fn set_disable_local_server(&mut self, disabled: bool, tx: &mut Tx) {
+        let _ = (disabled, tx);
     }
     fn server_add_menu_items(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -544,6 +579,11 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         false
     }
     fn page_sign_out(&mut self) {}
+    /// Invoked after `SetServerShell` saves a server's terminal shell preference so cached shell
+    /// detection in other surfaces can invalidate.
+    fn on_server_shell_changed(&mut self, key: &ServerKey) {
+        let _ = key;
+    }
 
     // ── Shell navigation, focus, toasts, jobs & overlays ──────────────────────────────────────
 
@@ -561,6 +601,17 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     /// Invoked after `toggle_settings` opens Settings (e.g. focuses `"settings"` over a session).
     fn on_toggle_settings_opened(&mut self, tx: &mut Tx) {
         let _ = tx;
+    }
+    /// Invoked after persisted settings change so sibling windows can sync live (`opencode#67759`).
+    fn on_settings_changed(&mut self) {}
+    /// Opens the New navigation Row layout editor dialog (`settings-page.tsx:41-47`, `opencode#67795`).
+    fn open_navigation_layout_editor(&mut self, _tx: &mut Tx) {}
+    /// Migrates legacy tab groups, pin folders, and Recent pins into `navigation.groups` /
+    /// `navigation.pins` on New navigation's first enable (`experimental.tsx:29-65`, `opencode#67795`).
+    fn migrate_new_navigation(&mut self) {}
+    /// Whether this window is a dedicated popped-out Settings window (`platform.settingsWindow`).
+    fn is_settings_window(&self) -> bool {
+        false
     }
     fn open_external(&mut self, url: &str, tx: &mut Tx) {
         harness_log::open_url(tx, url);

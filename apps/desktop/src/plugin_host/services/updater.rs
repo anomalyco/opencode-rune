@@ -3,39 +3,45 @@
 
 use std::rc::Rc;
 
-use mlua::{Lua, MultiValue, Table};
-use rune_luau::{Completer, Host};
+use opencode_plugin_runtime::bindings::{Encoded, TypedCompleter, services::updater as binding};
+use opencode_plugin_spec as spec;
 
-use super::{async_method, lazy_signals, method, with_app};
+use super::{HostCtx, JsResult, Val, lazy_signals, spec_half, with_app};
 use crate::plugin_host::cx::{self, Dep};
-use crate::plugin_host::plugin::Half;
 use crate::plugin_host::vm::Vmx;
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    method(lua, t, "State", |lua, ()| {
+struct UpdaterHost;
+
+impl binding::Service for UpdaterHost {
+    fn state(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::UpdaterState>>> {
         cx::read(Dep::Updater);
-        with_app("Updater:State", |app| mlua::IntoLua::into_lua(crate::updater::state_data(app), lua))
-    })?;
-    async_method(lua, vmx, t, "CheckAsync", "Updater.CheckAsync")?;
-    async_method(lua, vmx, t, "InstallAsync", "Updater.InstallAsync")?;
-    lazy_signals(lua, vmx, t, "Updater", &["StateChanged"])
+        with_app("Updater.State", |app| Ok(crate::updater::state_record(app).into()))
+    }
+
+    fn check_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        done: TypedCompleter<spec::UpdaterState>,
+    ) -> JsResult<()> {
+        with_app("Updater.CheckAsync", |app| {
+            crate::updater::check_async(app, done);
+            Ok(())
+        })
+    }
+
+    fn install_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        done: TypedCompleter<Option<String>>,
+    ) -> JsResult<()> {
+        with_app("Updater.InstallAsync", |app| {
+            crate::updater::install_async(app, done);
+            Ok(())
+        })
+    }
 }
 
-pub fn asyncs(host: &Host<'_>, t: &Table, _half: &Rc<Half>) -> mlua::Result<()> {
-    t.raw_set("Updater.CheckAsync", host.async_function("Updater:CheckAsync", check)?)?;
-    t.raw_set("Updater.InstallAsync", host.async_function("Updater:InstallAsync", install)?)
-}
-
-fn check(_: &Lua, _: MultiValue, done: Completer) -> mlua::Result<()> {
-    with_app("Updater:CheckAsync", |app| {
-        crate::updater::check_async(app, done);
-        Ok(())
-    })
-}
-
-fn install(_: &Lua, _: MultiValue, done: Completer) -> mlua::Result<()> {
-    with_app("Updater:InstallAsync", |app| {
-        crate::updater::install_async(app, done);
-        Ok(())
-    })
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(UpdaterHost))?;
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }

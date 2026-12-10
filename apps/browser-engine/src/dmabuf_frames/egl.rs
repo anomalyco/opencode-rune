@@ -44,6 +44,7 @@ pub const UNSIGNED_BYTE: u32 = 0x1401;
 pub const NO_ERROR: u32 = 0;
 
 const GBM_BO_USE_RENDERING: u32 = 1 << 2;
+pub const GBM_BO_TRANSFER_WRITE: u32 = 1 << 1;
 
 struct Lib(*mut c_void);
 
@@ -62,11 +63,20 @@ impl Lib {
     }
 }
 
+type QueryDmaBufModifiersFn =
+    unsafe extern "C" fn(Display, i32, i32, *mut u64, *mut u32, *mut i32) -> u32;
+type GbmBoMapFn =
+    unsafe extern "C" fn(Bo, u32, u32, u32, u32, u32, *mut u32, *mut *mut c_void) -> *mut c_void;
+type GbmBoUnmapFn = unsafe extern "C" fn(Bo, *mut c_void);
+
 macro_rules! api {
     ($($field:ident: $name:literal => fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
         /// Function pointers into the loaded libraries, which stay open while this lives.
         pub struct Api {
             _libs: [Lib; 3],
+            query_dmabuf_modifiers: Option<QueryDmaBufModifiersFn>,
+            gbm_bo_map: Option<GbmBoMapFn>,
+            gbm_bo_unmap: Option<GbmBoUnmapFn>,
             $(pub $field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
         }
 
@@ -88,10 +98,25 @@ macro_rules! api {
                     let p = direct.unwrap_or_else(|| unsafe { get(c.as_ptr()) });
                     if p.is_null() { Err(format!("{name} is missing")) } else { Ok(p) }
                 };
+                let query_dmabuf_modifiers = find("eglQueryDmaBufModifiersEXT").ok().map(|p| {
+                    // SAFETY: `eglQueryDmaBufModifiersEXT` has the `EGL_EXT_image_dma_buf_import_modifiers` signature.
+                    unsafe { std::mem::transmute::<*mut c_void, QueryDmaBufModifiersFn>(p) }
+                });
+                let gbm_bo_map = find("gbm_bo_map").ok().map(|p| {
+                    // SAFETY: `gbm_bo_map` has GBM's stable C transfer-mapping signature.
+                    unsafe { std::mem::transmute::<*mut c_void, GbmBoMapFn>(p) }
+                });
+                let gbm_bo_unmap = find("gbm_bo_unmap").ok().map(|p| {
+                    // SAFETY: `gbm_bo_unmap` has GBM's stable C unmap signature.
+                    unsafe { std::mem::transmute::<*mut c_void, GbmBoUnmapFn>(p) }
+                });
                 Ok(Self {
                     // SAFETY: each symbol has the signature its field declares (EGL 1.4, GLES 3.0,
                     // EGL_KHR_image_base, EGL_KHR_fence_sync, GL_OES_EGL_image, GBM).
                     $($field: unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(find($name)?) },)*
+                    query_dmabuf_modifiers,
+                    gbm_bo_map,
+                    gbm_bo_unmap,
                     _libs: libs,
                 })
             }
@@ -100,6 +125,7 @@ macro_rules! api {
 }
 
 api! {
+    egl_get_error: "eglGetError" => fn() -> i32;
     get_platform_display: "eglGetPlatformDisplayEXT" => fn(u32, *mut c_void, *const i32) -> Display;
     initialize: "eglInitialize" => fn(Display, *mut i32, *mut i32) -> u32;
     terminate: "eglTerminate" => fn(Display) -> u32;
@@ -138,12 +164,12 @@ api! {
     gbm_bo_destroy: "gbm_bo_destroy" => fn(Bo);
 }
 
-/// One dmabuf plane; `modifier` None for the producer's implicit layout.
+/// One dmabuf plane with an explicit DRM format modifier.
 pub struct Plane {
     pub fd: i32,
     pub stride: u32,
     pub offset: u32,
-    pub modifier: Option<u64>,
+    pub modifier: u64,
 }
 
 /// An EGL context with no surface on one render node, through GBM.
@@ -228,6 +254,36 @@ impl Egl {
         unsafe { (self.api.gbm_bo_create_with_modifiers2)(self.gbm, width, height, fourcc, &linear, 1, GBM_BO_USE_RENDERING) }
     }
 
+    /// Whether `libgbm` exported both `gbm_bo_map` and `gbm_bo_unmap`.
+    pub fn can_bo_map(&self) -> bool {
+        self.api.gbm_bo_map.is_some() && self.api.gbm_bo_unmap.is_some()
+    }
+
+    /// Maps `(0, 0, width, height)` of a live GBM BO for CPU transfer; null on failure.
+    pub fn bo_map(
+        &self,
+        bo: Bo,
+        width: u32,
+        height: u32,
+        flags: u32,
+        stride: &mut u32,
+        map_data: &mut *mut c_void,
+    ) -> *mut c_void {
+        let Some(map) = self.api.gbm_bo_map else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: caller passes a live BO created on this GBM device and valid out pointers.
+        unsafe { map(bo, 0, 0, width, height, flags, stride, map_data) }
+    }
+
+    /// Unmaps a GBM BO transfer mapping obtained from `bo_map`.
+    pub fn bo_unmap(&self, bo: Bo, map_data: *mut c_void) {
+        if let Some(unmap) = self.api.gbm_bo_unmap {
+            // SAFETY: `map_data` came from a matching successful `bo_map` call on `bo`.
+            unsafe { unmap(bo, map_data) };
+        }
+    }
+
     /// Waits until the GPU has run everything submitted so far. False if it failed or took over
     /// a second.
     pub fn finish(&self) -> bool {
@@ -244,17 +300,57 @@ impl Egl {
         }
     }
 
+    /// Last EGL error code recorded on this thread.
+    pub fn last_error(&self) -> i32 {
+        // SAFETY: `eglGetError` takes no handles and reads thread-local EGL state.
+        unsafe { (self.api.egl_get_error)() }
+    }
+
+    /// Queries the display's advertised `(modifier, external_only)` list for `fourcc`.
+    /// Returns `None` when `eglQueryDmaBufModifiersEXT` is unavailable, fails, or returns 0 entries.
+    pub fn query_modifiers(&self, fourcc: u32) -> Option<Vec<(u64, bool)>> {
+        let query = self.api.query_dmabuf_modifiers?;
+        let mut count: i32 = 0;
+        // SAFETY: queries the number of supported DRM format modifiers for `fourcc`.
+        let ok = unsafe {
+            query(self.display, fourcc as i32, 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut count)
+        };
+        if ok == 0 || count <= 0 {
+            return None;
+        }
+        let len = count as usize;
+        let mut mods = vec![0u64; len];
+        let mut ext = vec![0u32; len];
+        let mut written: i32 = 0;
+        // SAFETY: `mods` and `ext` each have `len` (`count`) elements matching `max_modifiers`.
+        let ok = unsafe {
+            query(self.display, fourcc as i32, count, mods.as_mut_ptr(), ext.as_mut_ptr(), &mut written)
+        };
+        if ok == 0 || written <= 0 {
+            return None;
+        }
+        let n = (written as usize).min(len);
+        Some(mods.into_iter().zip(ext).take(n).map(|(m, e)| (m, e != 0)).collect())
+    }
+
     /// An EGL image over a single-plane dmabuf.
     pub fn import(&self, plane: Plane, width: u32, height: u32, fourcc: u32) -> Image {
         let Plane { fd, stride, offset, modifier } = plane;
-        let mut attribs = vec![
-            WIDTH, width as i32, HEIGHT, height as i32, LINUX_DRM_FOURCC, fourcc as i32,
-            DMA_BUF_PLANE0_FD, fd, DMA_BUF_PLANE0_OFFSET, offset as i32, DMA_BUF_PLANE0_PITCH, stride as i32,
+        let (Ok(w), Ok(h), Ok(off), Ok(pitch)) = (
+            i32::try_from(width),
+            i32::try_from(height),
+            i32::try_from(offset),
+            i32::try_from(stride),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let attribs = [
+            WIDTH, w, HEIGHT, h, LINUX_DRM_FOURCC, fourcc as i32,
+            DMA_BUF_PLANE0_FD, fd, DMA_BUF_PLANE0_OFFSET, off, DMA_BUF_PLANE0_PITCH, pitch,
+            DMA_BUF_PLANE0_MODIFIER_LO, modifier as u32 as i32,
+            DMA_BUF_PLANE0_MODIFIER_HI, (modifier >> 32) as u32 as i32,
+            NONE,
         ];
-        if let Some(m) = modifier {
-            attribs.extend([DMA_BUF_PLANE0_MODIFIER_LO, m as u32 as i32, DMA_BUF_PLANE0_MODIFIER_HI, (m >> 32) as u32 as i32]);
-        }
-        attribs.push(NONE);
         // SAFETY: `fd` is a dmabuf the caller holds open for this call; EGL dups what it keeps.
         unsafe { (self.api.create_image)(self.display, std::ptr::null_mut(), LINUX_DMA_BUF, std::ptr::null_mut(), attribs.as_ptr()) }
     }

@@ -11,12 +11,13 @@
   http://127.0.0.1:<any> always is. A page anywhere else needs `opencode serve --cors <origin>`.
 
   Needs: rustup's wasm32-unknown-unknown target, wasm-bindgen-cli at the Cargo.lock version
-  (cargo install wasm-bindgen-cli --version <v> --locked), WASI SDK 33 or newer for Luau's C++
-  (WASI_SDK_PATH, or -WasiSdk), Bun or Node.js 18+ for the build's steps (scripts/web-*.mjs; a CI
-  runner has Node), and Bun for -Check and for the server.
+  (cargo install wasm-bindgen-cli --version <v> --locked), Bun or Node.js 18+ for the build's steps
+  (scripts/web-*.mjs; a CI runner has Node), and Bun for -Check and for the server.
 
 .EXAMPLE
   pwsh scripts/web.ps1                      # release build, serve on 8790
+  pwsh scripts/web.ps1 -Playground          # opt-in zero-backend WebGPU playground (target/web-playground on 8791)
+  pwsh scripts/web.ps1 -Playground -Check   # cargo check the playground feature for wasm32 + web-clock
   pwsh scripts/web.ps1 -Dev -Port 8791      # quicker build, bigger and slower page
   pwsh scripts/web.ps1 -NoServe             # build only (CI)
   pwsh scripts/web.ps1 -NoBuild             # serve the last build
@@ -27,6 +28,7 @@
 #>
 param(
   [int]$Port = 8790,
+  [switch]$Playground,
   [switch]$Dev,
   [switch]$NoBuild,
   [switch]$SkipCargo,
@@ -35,40 +37,29 @@ param(
   # Keep the module's function names (a release build drops them), for a CPU profile that names them.
   [switch]$Names,
   [string]$Cargo = $env:CARGO,
-  [string]$WasiSdk = $env:WASI_SDK_PATH,
   [string]$Out
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-if (-not $Out) { $Out = Join-Path $root 'target/web' }
+if ($Playground -and -not $PSBoundParameters.ContainsKey('Port')) { $Port = 8791 }
+if (-not $Out) { $Out = Join-Path $root ($(if ($Playground) { 'target/web-playground' } else { 'target/web' })) }
 $buildProfile = if ($Dev) { 'debug' } else { 'release' }
 
 if (-not $NoBuild) {
-  if (-not $WasiSdk -or -not (Test-Path (Join-Path $WasiSdk 'bin'))) {
-    throw 'Set WASI_SDK_PATH (or pass -WasiSdk) to an unpacked WASI SDK 33 or newer: Luau builds for the web with its clang.'
-  }
-  $exe = if ($IsWindows) { '.exe' } else { '' }
-  $env:CC_wasm32_unknown_unknown = Join-Path $WasiSdk "bin/clang$exe"
-  $env:CXX_wasm32_unknown_unknown = Join-Path $WasiSdk "bin/clang++$exe"
-  $env:AR_wasm32_unknown_unknown = Join-Path $WasiSdk "bin/llvm-ar$exe"
-  $env:CXXSTDLIB_wasm32_unknown_unknown = 'c++'
-  $env:CFLAGS_wasm32_unknown_unknown = '--target=wasm32-wasip1'
-  # The wasm target's C++ alone (cc's per-target variable): the app's build script also compiles
-  # Luau for the host, which must not get these. WebAssembly exception handling, as Rune's web build.
-  $env:CXXFLAGS_wasm32_unknown_unknown = '--target=wasm32-wasip1 -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false'
   # 2 MiB linear-memory shadow stack (default 1 MiB traps at 167 nested Markdown bullet levels;
   # 2 MiB fits the 255-level nesting bound with +16 Wasm pages and +0 wire bytes).
   if ("$env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS" -notmatch '-zstack-size=') {
     $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = (($env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS, '-C link-arg=-zstack-size=2097152') | Where-Object { $_ }) -join ' '
   }
-  $env:WASI_SDK_PATH = $WasiSdk
   # A wrapper script runs through pwsh; anything else is cargo itself.
   $runCargo = if (-not $Cargo) { 'cargo' } elseif ($Cargo -like '*.ps1') { 'pwsh' } else { $Cargo }
   $wrap = if ($Cargo -like '*.ps1') { @('-NoProfile', '-File', $Cargo) } else { @() }
   if ($Check) {
     Push-Location $root
     try {
-      & $runCargo @wrap check -p opencode-web --lib --target wasm32-unknown-unknown
+      $checkArgs = @('check', '-p', 'opencode-web', '--lib', '--target', 'wasm32-unknown-unknown')
+      if ($Playground) { $checkArgs += @('--features', 'playground') }
+      & $runCargo @wrap @checkArgs
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
       # std::time::Instant panics in a browser; clippy can't ban it natively, where rune's is std's.
       & bun (Join-Path $PSScriptRoot 'web-clock.ts')
@@ -86,6 +77,7 @@ if (-not $NoBuild) {
   if (-not $js) { throw 'scripts/web.ps1 needs Bun or Node.js 18 or newer on PATH for its build steps (scripts/web-*.mjs); neither is there.' }
   Write-Host "Build steps run with $js"
   $cargoArgs = @('build', '-p', 'opencode-web', '--lib', '--target', 'wasm32-unknown-unknown')
+  if ($Playground) { $cargoArgs += @('--features', 'playground') }
   if (-not $Dev) {
     # Small rather than fast to build: one codegen unit, size-optimised, thin LTO, no symbols.
     $cargoArgs += '--release'
@@ -145,7 +137,9 @@ if (-not $NoBuild) {
   # What a phone's Home Screen reads: the web app manifest and the app's icons (`apps/web/pwa`).
   Copy-Item -Recurse (Join-Path $root 'apps/web/pwa/*') $next
   # The page (with the module's size, the build's id and its English messages) and its service worker.
-  & $js (Join-Path $PSScriptRoot 'web-page.mjs') $next
+  $pageArgs = @($next)
+  if ($Playground) { $pageArgs += '--playground' }
+  & $js (Join-Path $PSScriptRoot 'web-page.mjs') @pageArgs
   if ($LASTEXITCODE) { throw "web-page failed ($LASTEXITCODE)" }
   Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
   Move-Item $next $Out
@@ -154,7 +148,22 @@ if (-not $NoBuild) {
 }
 
 if (-not $NoServe) {
-  if (-not (Test-Path (Join-Path $Out 'index.html'))) { throw "Nothing built in $Out yet: run without -NoBuild first." }
-  Write-Host "Serving $Out on http://127.0.0.1:$Port/ (Ctrl+C stops it)"
+  $indexPath = Join-Path $Out 'index.html'
+  if (-not (Test-Path $indexPath)) { throw "Nothing built in $Out yet: run without -NoBuild first." }
+  $indexHtml = Get-Content -Raw $indexPath
+  if ($indexHtml -match '<script id="page" type="application/json">(.*?)</script>') {
+    $pageMeta = $Matches[1] | ConvertFrom-Json
+    $stagedPlayground = [bool]($pageMeta.PSObject.Properties['playground'] -and $pageMeta.playground -eq $true)
+    if ($stagedPlayground -ne [bool]$Playground) {
+      $want = if ($Playground) { 'playground' } else { 'production' }
+      $have = if ($stagedPlayground) { 'playground' } else { 'production' }
+      throw "Staged folder $Out was built in $have mode, not $want mode; re-run without -NoBuild or pick the matching folder."
+    }
+  }
+  if ($Playground) {
+    Write-Host "Serving playground $Out on http://127.0.0.1:$Port/ (?scene=streaming | ?story=Composer/Composer; Ctrl+C stops it)"
+  } else {
+    Write-Host "Serving $Out on http://127.0.0.1:$Port/ (Ctrl+C stops it)"
+  }
   & bun (Join-Path $PSScriptRoot 'web-serve.ts') $Out $Port
 }

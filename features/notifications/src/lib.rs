@@ -1,7 +1,7 @@
 //! System notifications, as OpenCode Desktop posts them (`shell/notifications/notification.tsx` and
 //! the desktop platform's `notify`): when an agent finishes (off by default), when a permission is
 //! asked (on), when the agent asks a question or an MCP server asks for input (on) and when a run
-//! fails (off), for a session with an open tab, and only while the window isn't focused. A click
+//! fails (off), for a session with an open tab (or an Inbox session in Inbox layout), and only while the window isn't focused. A click
 //! brings the app forward and opens that session. At most 40 stay in the system's list; posting
 //! another takes the oldest out.
 //!
@@ -78,7 +78,6 @@ enum SinkState {
 
 enum SinkEvent {
     Probe { available: bool },
-    Install(Option<Box<dyn Sink>>),
 }
 
 enum SinkEffect {
@@ -99,13 +98,6 @@ fn step_sink(state: &mut SinkState, event: SinkEvent) -> SinkEffect {
                 *state = SinkState::Unavailable;
                 SinkEffect::None
             }
-        }
-        SinkEvent::Install(sink) => {
-            *state = match sink {
-                Some(sink) => SinkState::Ready(sink),
-                None => SinkState::Unavailable,
-            };
-            SinkEffect::None
         }
     }
 }
@@ -156,7 +148,7 @@ thread_local! {
 impl Coordinator {
     /// Claims request `id` of `server` for one notification; false when some window already did.
     fn claim(&mut self, server: &str, id: &str) -> bool {
-        let key = format!("{server}\0{id}");
+        let key = [server, "\0", id].concat();
         if self.asked.contains(&key) {
             return false;
         }
@@ -172,11 +164,6 @@ impl Notifier {
     /// Whether this window posts to the system's notifications.
     pub fn shows(&self) -> bool {
         matches!(self.state, SinkState::Ready(_))
-    }
-
-    /// Replaces the notification sink directly (for custom platform sinks or harnesses).
-    pub fn set_sink(&mut self, sink: Option<Box<dyn Sink>>) {
-        step_sink(&mut self.state, SinkEvent::Install(sink));
     }
 
     /// A click on a notification, from any thread: it waits for its window's poll.
@@ -224,6 +211,11 @@ impl Notifier {
     }
 }
 
+/// O(1) read-only check for whether any browser extension toast or eviction awaits delivery.
+pub fn has_extension_notifications() -> bool {
+    COORDINATOR.with_borrow(|c| !c.ext_shown.is_empty() || !c.ext_evicted.is_empty())
+}
+
 /// Takes every browser-extension toast out of the system's list (Settings > Notifications turned
 /// off, or the engine that posted them is gone), answering `(extension id, notification id)` of each.
 /// A closed window's extension toasts go too: no engine is left to hear their clicks.
@@ -262,6 +254,9 @@ pub fn clear_all_extensions(host: &mut dyn NotificationsHost) -> Vec<(String, St
 /// The extension toasts the cap pushed out that this window's engine posted, to tell it they
 /// closed (`notifications.onClosed`, and out of its `getAll`). A gone window's are dropped.
 pub fn take_extension_evicted(host: &dyn NotificationsHost) -> Vec<(String, String)> {
+    if COORDINATOR.with_borrow(|c| c.ext_evicted.is_empty()) {
+        return Vec::new();
+    }
     let window = host.window_id();
     COORDINATOR.with_borrow_mut(|c| {
         let mut mine = Vec::new();
@@ -401,7 +396,9 @@ fn decide(host: &dyn NotificationsHost, ty: &str, data: &Value, sid: &str, runni
         }
         "permission.asked" | "form.created" => {
             let (kind, title, asker) = request(ty, data, sid)?;
-            if host.is_session_silenced(&asker) || !prefs.get(kind) || (ty == "permission.asked" && host.auto_accepts_permission(&asker)) {
+            // `notification.tsx:430-433` (`opencode#67687`): `metadata.required === true` notifies even under auto-approve.
+            let required = data["metadata"]["required"].as_bool() == Some(true);
+            if host.is_session_silenced(&asker) || !prefs.get(kind) || (ty == "permission.asked" && !required && host.auto_accepts_permission(&asker)) {
                 return None;
             }
             // The asking session's own tab, else its root's: a subagent's request waits there.
@@ -579,7 +576,12 @@ impl Sink for System {
             .info("session", &note.session)
             .info("server", server)
             .info("window", &note.window);
-        rune_notify::post(&note.ask.as_ref().map_or(n.clone(), |ask| actions::buttons(n, ask)));
+        // Only an ask decorates the builder, so move it in place instead of cloning it eagerly.
+        let n = match note.ask.as_ref() {
+            Some(ask) => actions::buttons(n, ask),
+            None => n,
+        };
+        rune_notify::post(&n);
     }
 
     fn remove(&mut self, id: &str) {

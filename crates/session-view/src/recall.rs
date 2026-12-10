@@ -6,15 +6,20 @@
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustc_hash::FxHashMap;
+
+static NEXT_MARK_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MARKS_ID: AtomicU64 = AtomicU64::new(1);
 
 use rune::{El, Live};
 
 /// Each session's last drawn timeline.
 #[derive(Default)]
 pub struct Recall {
-    marks: RefCell<HashMap<String, Rc<Marks>>>,
+    marks: RefCell<FxHashMap<String, Rc<Marks>>>,
 }
 
 /// How many row handles a timeline keeps once it grows past [`ROWS_MAX`]: the newest it drew.
@@ -22,24 +27,135 @@ const ROWS_KEPT: usize = 256;
 /// The row handles a timeline holds before it lets the oldest go.
 const ROWS_MAX: usize = 2 * ROWS_KEPT;
 
+/// Each row's drawn rect, and when it was last built or shown (`touched`).
+type RowMarks = FxHashMap<String, RowMark>;
+
+struct RowMark {
+    id: u64,
+    // Never replaced or zeroed: reading anchors always see the last presented rect.
+    drawn: Live<[f32; 4]>,
+    target: Live<[f32; 4]>,
+    touched: u64,
+    shape: Option<u64>,
+}
+
 /// One timeline's last drawn frame.
 pub struct Marks {
+    id: u64,
     view: Live<[f32; 4]>,
+    stack: Live<[f32; 4]>,
+    header_h: Cell<f32>,
+    at_top: Cell<bool>,
+    /// First rendered step key of an `OpeningTail` group, used as a `keep_on_screen` fallback
+    /// if the reader detaches from the bottom before the staged rise settles.
+    tail_anchors: RefCell<FxHashMap<String, String>>,
     /// Each row's drawn rect, and when it was last built or shown (`touched`), so the rows a
     /// virtual list still mounts above and below the viewport keep theirs.
-    rows: RefCell<HashMap<String, (Live<[f32; 4]>, u64)>>,
+    rows: RefCell<RowMarks>,
     touched: Cell<u64>,
+    /// Monotonic counter bumped whenever any shaped row mark is rotated/cleared, changes target
+    /// width/height, or is evicted from the LRU. Paired with `id` so `forget`/`retain` followed
+    /// by recreation produces a distinct stamp.
+    resting_gen: Rc<Cell<u64>>,
     visible: RefCell<Vec<String>>,
+    /// The scrollport's direct root facts from its last build ([`ScrollFacts`]).
+    facts: Cell<ScrollFacts>,
+    /// Opt-in perf probe baseline: `stack` top under `view` top on the last probed frame (`NaN`
+    /// until probed), so the probe reads movement from rects the frame already wrote.
+    probe_top: Cell<f32>,
+}
+
+/// Direct structural facts of a timeline scrollport, one bit each, written once per build
+/// (`timeline::timeline`) and read only by the desktop's opt-in fast-scroll veto probe. They name
+/// what the scrollport *has*, never whether a retained fast path would pass: capture-only
+/// predicates (painted coverage, emitted instances, effects) are not observable here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollFacts(pub u16);
+
+impl ScrollFacts {
+    /// `ScrollSpec { stick_bottom: true }` on the scrollport root.
+    pub const STICK_BOTTOM: u16 = 1;
+    /// A configured `ScrollFade` (the bottom fade, with or without a header).
+    pub const FADE: u16 = 1 << 1;
+    /// The identity header: a sticky child under the viewport, with a top fade below it.
+    pub const STICKY_HEADER: u16 = 1 << 2;
+    /// An `on_scroll_offset` observer on the scrollport root (paging and message nav).
+    pub const ROOT_OBSERVER: u16 = 1 << 3;
+    /// An `on_visible_rows` observer on the row stack.
+    pub const ROWS_OBSERVER: u16 = 1 << 4;
+    /// The row stack is built eagerly (`EAGER_ROWS`), not as a virtual list.
+    pub const EAGER_LIST: u16 = 1 << 5;
+    /// No row list at all (loading, or a partial output preview).
+    pub const NO_LIST: u16 = 1 << 6;
+    /// A nested scroller inside the scrollport (the partial output preview).
+    pub const NESTED_SCROLLER: u16 = 1 << 7;
+    /// Older messages still to land above (the `above` spacer is mounted).
+    pub const MORE_ABOVE: u16 = 1 << 8;
+    /// Set on every build, so an unbuilt scrollport is never read as "no blockers".
+    pub const BUILT: u16 = 1 << 15;
+
+    /// The facts of `timeline::timeline`'s scrollport: always `stick_bottom` with a fade.
+    /// `list`: `None` without rows, `Some(eager)` with them (rows always get a visible-rows observer).
+    pub fn timeline(
+        header: bool,
+        list: Option<bool>,
+        nested: bool,
+        more_above: bool,
+        observer: bool,
+    ) -> Self {
+        let flag = |on: bool, bit: u16| if on { bit } else { 0 };
+        Self(
+            Self::BUILT
+                | Self::STICK_BOTTOM
+                | Self::FADE
+                | flag(header, Self::STICKY_HEADER)
+                | flag(observer, Self::ROOT_OBSERVER)
+                | flag(list.is_some(), Self::ROWS_OBSERVER)
+                | flag(list == Some(true), Self::EAGER_LIST)
+                | flag(list.is_none(), Self::NO_LIST)
+                | flag(nested, Self::NESTED_SCROLLER)
+                | flag(more_above, Self::MORE_ABOVE),
+        )
+    }
+
+    #[inline]
+    pub const fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+/// One opt-in probe reading of a timeline that moved inside its viewport since the last probe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollProbe {
+    pub facts: ScrollFacts,
+    /// Points the rows moved inside the viewport (positive: content moved down).
+    pub moved: f32,
+    /// The rows' bottom stands at the viewport's bottom (following the end).
+    pub at_bottom: bool,
 }
 
 impl Recall {
     pub fn marks(&self, session: &str) -> Rc<Marks> {
-        self.marks.borrow_mut().entry(session.to_owned()).or_insert_with(|| Rc::new(Marks {
+        let mut marks = self.marks.borrow_mut();
+        if let Some(existing) = marks.get(session) {
+            return existing.clone();
+        }
+        let created = Rc::new(Marks {
+            id: NEXT_MARKS_ID.fetch_add(1, Ordering::Relaxed),
             view: Live::new([0.0; 4]),
+            stack: Live::new([0.0; 4]),
+            header_h: Cell::new(0.0),
+            at_top: Cell::new(false),
+            tail_anchors: RefCell::default(),
             rows: RefCell::default(),
             touched: Cell::new(0),
+            resting_gen: Rc::new(Cell::new(0)),
             visible: RefCell::default(),
-        })).clone()
+            facts: Cell::new(ScrollFacts::default()),
+            probe_top: Cell::new(f32::NAN),
+        });
+        marks.insert(session.to_owned(), created.clone());
+        created
     }
 
     /// Row `key` and where its top stood below the viewport's top (negative when above it):
@@ -60,7 +176,7 @@ impl Recall {
         if h <= 0.0 { return None; }
         let rows = marks.rows.borrow();
         marks.visible.borrow().iter().find_map(|key| {
-            let [_, y, _, h] = rows.get(key)?.0.get();
+            let [_, y, _, h] = rows.get(key)?.drawn.get();
             (h > 0.0 && y + h > top + 0.5).then(|| (key.clone(), y, top))
         })
     }
@@ -77,6 +193,32 @@ impl Recall {
     pub fn retain(&self, keep: &dyn Fn(&str) -> bool) {
         self.marks.borrow_mut().retain(|id, _| keep(id));
     }
+
+    /// Opt-in perf probe over this window's drawn timelines: calls `moved` for each one whose
+    /// rows moved inside its viewport since the last probe, and returns how many did. Reads only
+    /// the rects the frame already wrote (no tree walk); skipped while the map is borrowed.
+    pub fn probe_scroll(&self, moved: &mut dyn FnMut(ScrollProbe)) -> u32 {
+        let Ok(marks) = self.marks.try_borrow() else {
+            return 0;
+        };
+        let mut n = 0;
+        for m in marks.values() {
+            if let Some(p) = m.probe_scroll() {
+                n += 1;
+                moved(p);
+            }
+        }
+        n
+    }
+
+    /// Forgets every probe baseline, so the next probe only sets them (a fresh capture interval).
+    pub fn reset_scroll_probe(&self) {
+        if let Ok(marks) = self.marks.try_borrow() {
+            for m in marks.values() {
+                m.probe_top.set(f32::NAN);
+            }
+        }
+    }
 }
 
 impl Marks {
@@ -84,15 +226,188 @@ impl Marks {
         el.drawn_rect_into(&self.view)
     }
 
+    /// Records the timeline growth stack's presented rect on each drawn frame.
+    pub fn stack(&self, el: El) -> El {
+        el.drawn_rect_into(&self.stack)
+    }
+
+    /// Records the scrollport's direct root facts from this build ([`ScrollFacts::timeline`]).
+    #[inline]
+    pub fn set_scroll_facts(&self, facts: ScrollFacts) {
+        self.facts.set(facts);
+    }
+
+    /// How far the rows moved inside the viewport since the last probe (at least a quarter
+    /// point), updating the baseline. `None` before both rects draw and on the first probe.
+    fn probe_scroll(&self) -> Option<ScrollProbe> {
+        let [_, vy, _, vh] = self.view.get();
+        let [_, sy, _, sh] = self.stack.get();
+        if vh <= 0.0 || sh <= 0.0 {
+            self.probe_top.set(f32::NAN);
+            return None;
+        }
+        let top = sy - vy;
+        let prev = self.probe_top.replace(top);
+        let moved = top - prev;
+        if moved.is_nan() || moved.abs() < 0.25 {
+            return None;
+        }
+        Some(ScrollProbe {
+            facts: self.facts.get(),
+            moved,
+            at_bottom: sy + sh <= vy + vh + 0.5,
+        })
+    }
+
+    /// Records the sticky session header height (`HEADER_H` or `0.0` in narrow mode) above `stack`.
+    pub fn set_header(&self, h: f32) {
+        self.header_h.set(h);
+    }
+
+    /// Records whether row 0 is in the visible range (guaranteeing virtualized `before == 0`).
+    pub fn set_at_top(&self, at_top: bool) {
+        self.at_top.set(at_top);
+    }
+
+    /// How far the timeline's first row is scrolled above the viewport's content top when row 0 is
+    /// visible (so virtualized `before` is zero). Assumes no `"above"` spacer is mounted
+    /// (`!more_above`); returns `None` once row 0 scrolls out of view or before the first draw.
+    pub fn scrolled_above(&self) -> Option<f32> {
+        if !self.at_top.get() {
+            return None;
+        }
+        let [_, vy, _, vh] = self.view.get();
+        let [_, sy, _, sh] = self.stack.get();
+        if vh <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        Some((vy + self.header_h.get() - sy).max(0.0))
+    }
+
+    /// The timeline viewport's drawn height from the last frame, once drawn.
+    pub fn viewport_height(&self) -> Option<f32> {
+        let [_, _, _, vh] = self.view.get();
+        (vh > 0.0).then_some(vh)
+    }
+
+    /// Whether the drawn `stack` bottom (plus `reserve` points for extra rows added ahead of the
+    /// destination bubble) sits within `overscan_vp` viewports below `view`'s bottom, so newly
+    /// appended tail rows mount in `commit_for` without widening `virtual_overscan`.
+    pub fn tail_in_overscan(&self, overscan_vp: f32, reserve: f32) -> bool {
+        let [_, vy, _, vh] = self.view.get();
+        let [_, sy, _, sh] = self.stack.get();
+        vh > 0.0 && sh > 0.0 && (sy + sh) + reserve <= (vy + vh) + overscan_vp * vh
+    }
+
+    /// Records the first mounted step key for staged tall-group `group_key`.
+    pub fn set_tail_anchor(&self, group_key: &str, step_key: &str) {
+        let mut anchors = self.tail_anchors.borrow_mut();
+        if let Some(cur) = anchors.get_mut(group_key) {
+            if cur != step_key {
+                cur.clear();
+                cur.push_str(step_key);
+            }
+        } else {
+            anchors.insert(group_key.to_owned(), step_key.to_owned());
+        }
+    }
+
+    /// Takes the recorded step anchor for staged tall-group `group_key`.
+    pub fn take_tail_anchor(&self, group_key: &str) -> Option<String> {
+        self.tail_anchors.borrow_mut().remove(group_key)
+    }
+
+    /// The height row `key` drew last frame, once it has drawn: live in an event handler,
+    /// where a build's layout is out of reach.
+    pub fn height(&self, key: &str) -> Option<f32> {
+        let rows = self.rows.borrow();
+        let [_, _, _, h] = rows.get(key)?.drawn.get();
+        (h > 0.0).then_some(h)
+    }
+
     pub fn row(&self, key: &str, el: El) -> El {
+        self.row_shaped(key, el, None)
+    }
+
+    /// Only resting geometry seeds a remounted list. Layout is the target; paint can
+    /// still be halfway through a growth/fold spring even after streaming ends.
+    pub fn height_for(&self, key: &str, shape: impl FnOnce() -> Option<u64>) -> Option<f32> {
+        let rows = self.rows.borrow();
+        let mark = rows.get(key)?;
+        let stamp = mark.shape?;
+        let [_, _, w, h] = mark.drawn.get();
+        let [_, _, tw, th] = mark.target.get();
+        if h <= 0.0 || (h - th).abs() >= 0.001 || (w - tw).abs() >= 0.001 { return None; }
+        // A long transcript asks about every row. Fingerprint only the bounded set
+        // that actually has a resting measurement, never all its unseen prose.
+        (stamp == shape()?).then_some(h)
+    }
+
+    /// Ensures a `RowMark` exists for `key`, bumps its LRU touch, rotates `shape` (clearing
+    /// `target` when changed), and returns the mark's unique identity so memoized rows rebind if
+    /// evicted and recreated.
+    pub fn prepare_row(&self, key: &str, shape: Option<u64>) -> u64 {
         let at = self.touch();
         let mut rows = self.rows.borrow_mut();
-        // A row drawn before keeps its handle; only a new one copies its key.
-        if let Some((live, when)) = rows.get_mut(key) {
-            *when = at;
-            return el.drawn_rect_into(live);
+        if let Some(mark) = rows.get_mut(key) {
+            mark.touched = at;
+            if mark.shape != shape {
+                mark.target.set([0.0; 4]);
+                mark.shape = shape;
+                self.bump_resting();
+            }
+            return mark.id;
         }
-        el.drawn_rect_into(&rows.entry(key.to_owned()).or_insert_with(|| (Live::new([0.0; 4]), at)).0)
+        let id = NEXT_MARK_ID.fetch_add(1, Ordering::Relaxed);
+        if shape.is_some() {
+            self.bump_resting();
+        }
+        rows.insert(key.to_owned(), RowMark {
+            id,
+            drawn: Live::new([0.0; 4]),
+            target: Live::new([0.0; 4]),
+            touched: at,
+            shape,
+        });
+        id
+    }
+
+    /// Unique identity and monotonic resting-height mark generation for this session's `Marks`.
+    #[inline]
+    pub fn resting_stamp(&self) -> (u64, u64) {
+        (self.id, self.resting_gen.get())
+    }
+
+    #[inline]
+    fn bump_resting(&self) {
+        self.resting_gen.set(self.resting_gen.get().wrapping_add(1));
+    }
+
+    /// Attaches `drawn_rect_into` (and `on_layout_any` when `shaped`) for a mark prepared via
+    /// [`Self::prepare_row`], allowing callers to run this inside a `rune::memo` closure.
+    pub fn attach_row(&self, key: &str, el: El, shaped: bool) -> El {
+        let rows = self.rows.borrow();
+        let Some(mark) = rows.get(key) else { return el };
+        let el = el.drawn_rect_into(&mark.drawn);
+        if !shaped { return el; }
+        let target = mark.target.clone();
+        let resting = self.resting_gen.clone();
+        el.on_layout_any(move |rect, tx| {
+            let prev = target.get();
+            if target.set(rect)
+                && (prev[2].to_bits() != rect[2].to_bits() || prev[3].to_bits() != rect[3].to_bits())
+            {
+                resting.set(resting.get().wrapping_add(1));
+            }
+            tx.live_only();
+        })
+    }
+
+    /// Last-drawn geometry and reusable layout measurements have different lifetimes.
+    /// Rotating a shape invalidates only the seed, never the reading anchor.
+    pub fn row_shaped(&self, key: &str, el: El, shape: Option<u64>) -> El {
+        let _ = self.prepare_row(key, shape);
+        self.attach_row(key, el, shape.is_some())
     }
 
     fn touch(&self) -> u64 {
@@ -117,16 +432,26 @@ impl Marks {
         let at = self.touch();
         let mut rows = self.rows.borrow_mut();
         for key in visible.iter() {
-            if let Some((_, when)) = rows.get_mut(key) { *when = at; }
+            if let Some(mark) = rows.get_mut(key) { mark.touched = at; }
         }
         // A long session lets go of the rows it drew longest ago, never one showing or one
         // mounted since: the newest `ROWS_KEPT` stay, so scrolling into overscan still reads them.
         if rows.len() > ROWS_MAX {
-            let mut whens: Vec<u64> = rows.values().map(|(_, when)| *when).collect();
+            let mut whens: Vec<u64> = rows.values().map(|mark| mark.touched).collect();
             let cut = whens.len() - ROWS_KEPT;
             let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
             let oldest_kept = *oldest_kept;
-            rows.retain(|_, (_, when)| *when >= oldest_kept);
+            let mut dropped_shaped = false;
+            rows.retain(|_, mark| {
+                let keep = mark.touched >= oldest_kept;
+                if !keep && mark.shape.is_some() {
+                    dropped_shaped = true;
+                }
+                keep
+            });
+            if dropped_shaped {
+                self.bump_resting();
+            }
         }
     }
 }

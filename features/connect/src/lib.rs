@@ -10,6 +10,7 @@
 pub mod catalog;
 pub mod dialog;
 pub mod form;
+mod list_intern;
 pub mod machine;
 pub mod picker_reads;
 pub mod run;
@@ -24,11 +25,13 @@ use rune::machine::Effects;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
 use opencode_kit::model::Model;
+use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
-    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, provider_infos, seed_catalogs, sync_catalogs,
+    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, invalidate_catalogs,
+    on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
 };
-pub use picker_reads::{PickerList, PickerRead, PickerReads};
+pub use picker_reads::{PickerList, PickerRead, PickerReads, SyncActiveStamp};
 pub use run::{ConnectJob, ConnectReply, ConnectRequest, apply_reply, execute_request};
 
 use dialog::{Accounts, Dialog, Event, Provider, Step};
@@ -52,8 +55,21 @@ pub enum AuthHost {
     Remote(String),
 }
 
+/// Open account options menu (`⋯`) on the accounts step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountMenu {
+    /// Account credential id whose options menu is open.
+    pub id: String,
+    /// Highlighted item index in the open options menu.
+    pub active: Option<usize>,
+    /// Whether the menu was opened via keyboard (controls focus ring on restore).
+    pub by_keys: bool,
+}
+
 /// The open dialog and what its inputs hold.
 pub struct Open {
+    /// Server this dialog was opened against; parked-server updates ignore it.
+    pub server: ServerKey,
     pub dialog: Dialog,
     /// Where the credential is stored, not whether this endpoint shares a filesystem.
     pub auth_host: AuthHost,
@@ -69,7 +85,7 @@ pub struct Open {
     /// A form step's text, or its own answer; a new step starts it on its default.
     pub field: TextEdit,
     /// The account whose options are open.
-    pub menu: Option<String>,
+    pub menu: Option<AccountMenu>,
     pub rename: TextEdit,
 }
 
@@ -194,11 +210,6 @@ impl Modal {
 #[derive(Default)]
 pub struct Connect {
     pub modal: Modal,
-    /// Fallback editor targets so `on_edit` callbacks never panic if fired after close.
-    scratch_search: TextEdit,
-    scratch_entry: TextEdit,
-    scratch_field: TextEdit,
-    scratch_rename: TextEdit,
 }
 
 impl Connect {
@@ -258,32 +269,20 @@ impl Connect {
         }
     }
 
-    pub(crate) fn search_mut(&mut self) -> &mut TextEdit {
-        match &mut self.modal {
-            Modal::Dialog(o) => &mut o.search,
-            _ => &mut self.scratch_search,
-        }
+    pub(crate) fn search_mut(&mut self) -> Option<&mut TextEdit> {
+        self.dialog_mut().map(|o| &mut o.search)
     }
 
-    pub(crate) fn entry_mut(&mut self) -> &mut TextEdit {
-        match &mut self.modal {
-            Modal::Dialog(o) => &mut o.entry,
-            _ => &mut self.scratch_entry,
-        }
+    pub(crate) fn entry_mut(&mut self) -> Option<&mut TextEdit> {
+        self.dialog_mut().map(|o| &mut o.entry)
     }
 
-    pub(crate) fn field_mut(&mut self) -> &mut TextEdit {
-        match &mut self.modal {
-            Modal::Dialog(o) => &mut o.field,
-            _ => &mut self.scratch_field,
-        }
+    pub(crate) fn field_mut(&mut self) -> Option<&mut TextEdit> {
+        self.dialog_mut().map(|o| &mut o.field)
     }
 
-    pub(crate) fn rename_mut(&mut self) -> &mut TextEdit {
-        match &mut self.modal {
-            Modal::Dialog(o) => &mut o.rename,
-            _ => &mut self.scratch_rename,
-        }
+    pub(crate) fn rename_mut(&mut self) -> Option<&mut TextEdit> {
+        self.dialog_mut().map(|o| &mut o.rename)
     }
 }
 
@@ -295,6 +294,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn catalogs(&self) -> &Catalogs;
     fn catalogs_mut(&mut self) -> &mut Catalogs;
 
+    /// Active server key that catalog caches belong to.
+    fn server_key(&self) -> ServerKey {
+        ServerKey::sidecar()
+    }
+
     /// Folder for a composer-launched sign-in (the active session's or draft's directory).
     fn active_directory(&self) -> String;
     /// Active composer directory for per-location `/api/agent` reads (`None` off a composer page,
@@ -302,6 +306,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn agent_directory(&self) -> Option<String> {
         let dir = self.active_directory();
         (!dir.is_empty()).then_some(dir)
+    }
+    /// Borrowed variant of [`Self::agent_directory`] avoiding per-frame `String` allocations on
+    /// hosts that can borrow directly from state.
+    fn agent_directory_ref(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.agent_directory().map(std::borrow::Cow::Owned)
     }
     /// Whether the active live server has finished initial connect so location-scoped reads may run.
     fn server_connected(&self) -> bool {
@@ -354,6 +363,27 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn load_models(&mut self, list: &Value);
     /// Updates the host's picker agents list from `/api/agent`.
     fn load_agents(&mut self, list: &Value);
+    /// Attempts to swap `list`'s pre-parsed slice for `content_id` from cache without
+    /// materializing its compact JSON payload. Returns `false` on a cache miss or when the host
+    /// always inspects the raw JSON (e.g. `Config`).
+    fn try_apply_cached_picker_list(&mut self, _list: PickerList, _content_id: u64) -> bool {
+        false
+    }
+    /// Applies `list`'s payload keyed by its globally unique non-zero `content_id`, letting hosts
+    /// swap pre-parsed slices from an LRU cache without re-parsing JSON.
+    fn apply_picker_list(&mut self, list: PickerList, content_id: u64, value: &Value) {
+        let _ = content_id;
+        match list {
+            PickerList::Providers => self.load_providers(value),
+            PickerList::Config => self.load_config(value),
+            PickerList::Models => self.load_models(value),
+            PickerList::Agents => self.load_agents(value),
+            PickerList::Integrations => {}
+        }
+    }
+    /// Finalizes a batch of [`Self::apply_picker_list`] calls (e.g. syncing `Model::group` once
+    /// after `Providers` and `Models` swap together).
+    fn finish_picker_batch(&mut self) {}
     /// Marks newly unlocked model keys visible in model preferences.
     fn reveal_models(&mut self, keys: &[String]);
     /// Applies the model picked on the final Models step (into `scope`, or starts a new session
@@ -421,12 +451,14 @@ pub fn open_accounts(host: &mut dyn ConnectHost, provider: &str, from_settings: 
 fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: bool, accounts_step: bool, tx: &mut Tx) {
     tx.instant();
     host.before_dialog_open();
-    let dir = (!from_settings).then(|| host.active_directory()).filter(|d| !d.is_empty());
+    let server = host.server_key();
+    let dir = if from_settings { None } else { host.agent_directory().filter(|d| !d.is_empty()) };
     let scope = (!from_settings).then(|| host.picker_scope());
     let auth_host = host.auth_host();
     apply_modal(
         host,
         ModalEvent::OpenDialog(Box::new(Open {
+            server,
             dialog: Dialog::default(),
             auth_host,
             dir: dir.clone(),
@@ -482,19 +514,29 @@ pub fn preview_step(host: &mut dyn ConnectHost, provider: &str, step: Step) {
     }
 }
 
-/// The folder the currently open Connect dialog targets, if any.
+/// Target location of the currently open Connect dialog on the active server: `None` when
+/// closed (or targeting another server), `Some(None)` for the server's default location (`""`),
+/// or `Some(Some(dir))` for a specific folder.
+pub(crate) fn connect_target_dir(host: &dyn ConnectHost) -> Option<Option<&str>> {
+    let server = host.server_key();
+    host.connect().dialog().filter(|o| o.server == server).map(|o| o.dir.as_deref())
+}
+
+/// The folder the currently open Connect dialog targets on the active server, if any.
 pub fn connect_dir(host: &dyn ConnectHost) -> Option<&str> {
-    host.connect().dialog().and_then(|o| o.dir.as_deref())
+    connect_target_dir(host).flatten()
 }
 
 /// The integration's accounts as the server lists them, the active one first.
 pub fn accounts_of(host: &dyn ConnectHost, id: &str) -> Accounts {
     let Some(i) = catalog::integration_of(host, connect_dir(host), id) else { return Accounts::default() };
     let list = i.accounts();
+    let identity = i.identity_account().and_then(|a| a.identity.clone());
     Accounts {
         count: list.len(),
         active: list.first().map(|a| a.id.clone()),
         problem: list.first().is_some_and(|a| a.status.is_some()),
+        identity,
     }
 }
 
@@ -541,9 +583,11 @@ fn fresh_inputs(host: &mut dyn ConnectHost) {
 
 /// The catalogs changed: the dialog follows the accounts and Claude Agent's login.
 pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
+    let server = host.server_key();
     let Some((id, claude)) = host
         .connect()
         .dialog()
+        .filter(|o| o.server == server)
         .and_then(|o| o.dialog.provider.as_ref())
         .map(|p| (p.id.clone(), matches!(p.step, Step::Claude { .. })))
     else {
@@ -561,7 +605,7 @@ pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
 pub fn connection_models(host: &dyn ConnectHost, id: &str) -> Vec<Model> {
     let infos = catalog::provider_infos(host, connect_dir(host)).unwrap_or_default();
     let of = |provider: &str| provider == id || infos.iter().any(|p| p.id == provider && p.integration.as_deref() == Some(id));
-    host.models().iter().filter(|m| of(&m.provider)).cloned().collect()
+    host.models().iter().filter(|m| of(m.provider())).cloned().collect()
 }
 
 /// Whether the connection offers any models to pick from (`controller.ts:hasModels`).
@@ -592,14 +636,10 @@ pub fn key(host: &mut dyn ConnectHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ),
         None => return false,
     };
+    if menu_open && steps::accounts::menu_key(host, ev, tx) {
+        return true;
+    }
     if ev.key == Key::Escape {
-        if menu_open {
-            tx.instant();
-            if let Some(open) = host.connect_mut().dialog_mut() {
-                open.menu = None;
-            }
-            return true;
-        }
         close(host, tx);
         return true;
     }

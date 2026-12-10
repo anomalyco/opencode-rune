@@ -1,5 +1,5 @@
 //! The Files panel's tree (`SessionFileBrowserTab`'s sidebar): the workspace's folders, or the
-//! files a filter finds. The Luau file plugin places it (`ui.fileTree`); the narrow Files view
+//! files a filter finds. The file plugin places it (`ui.fileTree`); the narrow Files view
 //! draws it under its own filter.
 
 use std::borrow::Cow;
@@ -9,10 +9,11 @@ use std::rc::Rc;
 use opencode_ui::keymap::Bind;
 use opencode_ui::panel_chrome as chrome;
 use opencode_ui::popup::{Item, Menu};
-use rune::{Anim, Color, El, GrowthSpec, KeyEvent, PointerPress, ScrollPos, TextEdit, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Direction, El, GrowthSpec, KeyEvent, PointerPress, ScrollPos, Span, TextEdit, Tx, col, el, icon, rich, row, text};
 use rune_kit::diff::FileStatus;
 use rune_theme_opencode::icons as ic;
 use rune_theme_opencode::tree_icons;
+use rustc_hash::FxHashMap;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI_MED, UI_SMALL};
 
@@ -21,9 +22,8 @@ use crate::{FilesHost, SessionFiles, ops};
 const INSTANT: Anim = Anim::INSTANT;
 const TREE_ROW_H: f32 = chrome::ROW_H;
 const LIST_ROW_H: f32 = 28.0;
-// `.text-12-medium` (`utilities.css:30-37` + `theme.css:8,16`): `--font-size-small: 13px`,
-// `--font-weight-medium: 500`, `--line-height-large: 150%` (19.5px).
-const LIST_LABEL: rune::TextStyle = rune::TextStyle::new(13.0, 500.0).lh(19.5);
+// Calibrated Inter 530 medium on an even 20 pt line height.
+const LIST_LABEL: rune::TextStyle = UI_MED.lh(20.0);
 
 /// A hash of `tree`'s visible row ids in order (only `rows` of them, when given), as a virtual
 /// list's version (`El::virtual_rows_version`): it changes whenever a row's key can, as folders
@@ -150,13 +150,7 @@ pub fn files_sidebar<H: FilesHost + 'static>(
     );
 
     let list_area = if !ws.tree_load.is_ready() {
-        col()
-            .key("files-tree-loading")
-            .w_full()
-            .grow(1.0)
-            .px(10.0)
-            .pt(8.0)
-            .child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted))
+        tree_status_view::<H>(p, session_id, ws.tree_load)
     } else if s.files().filter.text.trim().is_empty() {
         workspace_tree_view::<H>(p, session_id, ws, active_path, None)
     } else {
@@ -171,6 +165,40 @@ pub fn files_sidebar<H: FilesHost + 'static>(
         .child(header)
         .child(filter_box)
         .child(list_area.pt(4.0))
+}
+
+/// Loading placeholder or retryable error shown while a workspace tree root has not landed.
+pub fn tree_status_view<H: FilesHost + 'static>(p: &Pal, session_id: &str, load: crate::TreeLoad) -> El {
+    if load.is_failed() {
+        let sid = session_id.to_owned();
+        #[allow(deprecated)]
+        let retry = opencode_ui::widgets::button(opencode_i18n::t!("common.retry"), rune_kit::ButtonVariant::Neutral)
+            .size(rune_kit::ButtonSize::Small)
+            .on_press(move |s: &mut H, tx: &mut Tx| {
+                tx.instant();
+                ops::retry_workspace_files(s, &sid);
+            })
+            .build(&opencode_ui::palette::kit(p))
+            .key("files-tree-retry")
+            .self_start();
+        return col()
+            .key("files-tree-failed")
+            .role("status")
+            .w_full()
+            .grow(1.0)
+            .gap(8.0)
+            .px(10.0)
+            .pt(8.0)
+            .child(text(opencode_i18n::t!("dialog.directory.readError")).font(UI_SMALL).color(p.muted).wrap())
+            .child(retry);
+    }
+    col()
+        .key("files-tree-loading")
+        .w_full()
+        .grow(1.0)
+        .px(10.0)
+        .pt(8.0)
+        .child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted))
 }
 
 /// The workspace's folders and files, its folders opening as they're pressed. A file's row opens
@@ -243,19 +271,20 @@ pub fn workspace_tree_view<H: FilesHost + 'static>(
                 let expanded = if is_dir { Some(tr.expanded.unwrap_or(false)) } else { None };
                 let mut r = chrome::tree_row_in(&pal, &node.name, tr.depth, expanded, glyph, active, chrome::PIERRE)
                     .position_in_set(i + 1, count)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id_click, is_dir, tx));
+                    .on_press(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id_click, is_dir, tx));
                 if !is_dir {
-                    r = r.on_double_press_tx(move |s: &mut H, tx: &mut Tx| {
+                    r = r.on_double_press(move |s: &mut H, tx: &mut Tx| {
                         ops::open_workspace_file_or_page(s, &id_dbl, false, tx);
                     });
                 }
-                let r = r.children(status.map(|st| chrome::change_letter(&pal, st)));
+                let r = r.children(status.map(|st| chrome::change_letter(&pal, st).ml(6.0)));
                 attach_open_in_context::<H>(r, id_ctx)
             },
         )
         .virtual_rows_version(version);
-    // Desktop's Pierre tree scrolls itself, with its own bar (`--trees-fg` muted on `bg-base`,
-    // `gui-plugins/src/file/pierre-tree.tsx:36-38`).
+    let list = attach_tree_width::<H>("files-tree", session_id, version, list);
+    // Desktop's Pierre tree scrolls itself on both axes, with its own bar (`--trees-fg` muted
+    // on `bg-base`, `gui-plugins/src/file/pierre-tree.tsx:36-50`).
     tree_scroll::<H>(p, "files-tree", session_id, list)
 }
 
@@ -359,26 +388,31 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
                     .map_or(i == 0, |hp| hp == path);
                 let active = act_owned.as_deref() == Some(path.as_str());
                 let on = active || highlighted;
-                let name = opencode_kit::path::basename(path);
-                let dir = &path[..path.len() - name.len()];
+                let trimmed = opencode_kit::path::trim(path);
+                let (dir, name) = opencode_kit::path::split(path);
                 let (click_p, dbl_p) = (path.clone(), path.clone());
                 let t = tree_icons::file(name);
                 // `file-tree-v2-row` (`packages/gui-plugins/src/file/list.tsx:201-206`): 28 tall,
                 // 8 in, 6 apart, 6 round; folder muted, filename `text-text-base` (v1 `--text-base`,
                 // `#6f6f6f` / `#a0a0a0`, selected or not), both `.text-12-medium`.
-                let label = row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .mr(12.0)
-                    .children((!dir.is_empty()).then(|| text(dir.to_owned()).font(LIST_LABEL).color(pal.muted)))
-                    .child(
-                        text(name.to_owned())
-                            .font(LIST_LABEL)
-                            .color(pal.v1_text_base)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate_fade(),
-                    );
+                // Single head-elided rich text keeps the filename whole and flush against `dir/`
+                // instead of crushing `name` beside an un-shrunk directory prefix.
+                let label = if !dir.is_empty() && !name.is_empty() {
+                    rich(trimmed.to_owned(), vec![Span::new(dir.len(), trimmed.len()).color(pal.v1_text_base)])
+                        .font(LIST_LABEL)
+                        .color(pal.muted)
+                        .truncate_head()
+                } else {
+                    text(trimmed.to_owned())
+                        .font(LIST_LABEL)
+                        .color(if dir.is_empty() { pal.v1_text_base } else { pal.muted })
+                        .truncate_fade()
+                }
+                .dir(Direction::Ltr)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .mr(12.0);
                 let r = row()
                     .w_full()
                     .h(LIST_ROW_H)
@@ -391,8 +425,8 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
                     .hover_motion(INSTANT, INSTANT)
                     .role("option")
                     .checked(highlighted)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &click_p, true, tx))
-                    .on_double_press_tx(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &dbl_p, false, tx))
+                    .on_press(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &click_p, true, tx))
+                    .on_double_press(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &dbl_p, false, tx))
                     .child(icon(t.icon(), 16.0).color(if on { t.color(pal.dark) } else { pal.icon_muted }))
                     .child(label);
                 let status = kinds.as_ref().and_then(|k| k.get(path.as_str())).and_then(|k| kind_status(k));
@@ -408,31 +442,176 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
     col().w_full().grow(1.0).min_h(0.0).child(scroll)
 }
 
-/// A Pierre tree's scroller keyed `key` with the tree's bar, in a box that takes the padding a
-/// caller gives it: Desktop pads above the scroller (`[data-file-tree-virtualized-root]`'s
-/// `padding-block-start: 4px`), so the bar's track starts with the rows. `sid` is the session
-/// whose tree it is: [`page_tree`] reads where that tree's scroller is.
+/// High-water measured width of a virtualized tree's current row set (matching Desktop's
+/// `PierreTreeState::widest` in `packages/gui-plugins/src/file/pierre-tree-machine.ts`):
+/// because `.virtual_rows` mounts only on-screen rows, a wide row that scrolls out vertically
+/// keeps the list's width steady until the visible row set itself changes, so horizontal
+/// scrolling never snaps back.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum TreeWidthState {
+    #[default]
+    Unmeasured,
+    Measured { version: u64, widest: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TreeWidthEvent {
+    SyncVersion(u64),
+    LaidOut { version: u64, list_w: f32, viewport_w: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeWidthEffect {
+    None,
+    Widen,
+}
+
+impl TreeWidthState {
+    fn step(&mut self, event: TreeWidthEvent) -> TreeWidthEffect {
+        match (*self, event) {
+            (Self::Measured { version, .. }, TreeWidthEvent::SyncVersion(next)) if version == next => {
+                TreeWidthEffect::None
+            }
+            (_, TreeWidthEvent::SyncVersion(next)) => {
+                *self = Self::Measured { version: next, widest: 0.0 };
+                TreeWidthEffect::None
+            }
+            (
+                Self::Measured { version, widest },
+                TreeWidthEvent::LaidOut { version: v, list_w, viewport_w },
+            ) if version == v
+                && viewport_w > 0.0
+                && list_w > (viewport_w - opencode_ui::scroller::TREE_GUTTER).max(0.0) + 0.5
+                && list_w > widest + 0.5 =>
+            {
+                *self = Self::Measured { version, widest: list_w };
+                TreeWidthEffect::Widen
+            }
+            _ => TreeWidthEffect::None,
+        }
+    }
+
+    fn min_width(self, version: u64) -> f32 {
+        match self {
+            Self::Measured { version: v, widest } if v == version => widest,
+            _ => 0.0,
+        }
+    }
+
+    fn bits(self) -> u32 {
+        match self {
+            Self::Measured { widest, .. } => widest.to_bits(),
+            Self::Unmeasured => 0,
+        }
+    }
+}
+
+/// Applies the measured high-water `min_w` for `(key, sid)`'s current visible row set `version`
+/// and watches its laid-out width so deeply nested rows that scroll out vertically keep the
+/// tree's scrollable width steady (matching `packages/gui-plugins/src/file/pierre-tree.tsx:291-298`).
+pub fn attach_tree_width<H: 'static>(key: &str, sid: &str, version: u64, list: El) -> El {
+    let slot = scroll_slot(key, sid);
+    let min_w = TREE_WIDTHS.with_borrow_mut(|m| {
+        let st = m.entry(slot.clone()).or_default();
+        st.step(TreeWidthEvent::SyncVersion(version));
+        st.min_width(version)
+    });
+    let list = if min_w > 0.0 { list.min_w(min_w) } else { list };
+    list.on_layout_tx(move |_: &mut H, r, tx| {
+        let vp_w = TREE_VIEWPORT_W.with_borrow(|m| m.get(&slot).copied().unwrap_or(0.0));
+        let widened = TREE_WIDTHS.with_borrow_mut(|m| {
+            let st = m.entry(slot.clone()).or_default();
+            st.step(TreeWidthEvent::LaidOut { version, list_w: r[2], viewport_w: vp_w }) == TreeWidthEffect::Widen
+        });
+        if widened {
+            TREE_WIDTH_GEN.set(TREE_WIDTH_GEN.get().wrapping_add(1));
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
+/// The current high-water width bits for `(key, sid)`, for tree memo and dependency stamps.
+pub fn tree_width_bits(key: &str, sid: &str) -> u32 {
+    let slot = scroll_slot(key, sid);
+    TREE_WIDTHS.with_borrow(|m| m.get(&slot).map_or(0, |st| st.bits()))
+}
+
+/// Monotonic generation bumped only when a virtualized tree widens past its previous high-water
+/// width, so host surface memos pick up the new `min_w` without rebuilding on normal scrolls.
+pub fn tree_width_generation() -> u64 {
+    TREE_WIDTH_GEN.get()
+}
+
+/// A Pierre tree's scroller keyed `key` with the tree's bars on both axes, in a box that takes
+/// the padding a caller gives it: Desktop pads above the scroller
+/// (`[data-file-tree-virtualized-root]`'s `padding-block-start: 4px`) and sets `overflow-x: auto`
+/// (`packages/gui-plugins/src/file/pierre-tree.tsx:48-50`), so the track starts with the rows and
+/// deeply nested trees scroll sideways with a matching horizontal bar. `sid` is the session whose
+/// tree it is: [`page_tree`] reads where that tree's scroller is.
 pub fn tree_scroll<H: 'static>(p: &Pal, key: &str, sid: &str, rows: El) -> El {
     let watched = scroll_slot(key, sid);
+    let vp_slot = watched.clone();
     let viewport = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .on_scroll_offset(move |at: ScrollPos| TREE_SCROLLS.with_borrow_mut(|m| drop(m.insert(watched.clone(), [at.offset[1], at.viewport[1], at.max[1]]))));
+        .on_layout_tx(move |_: &mut H, r, tx| {
+            tx.live_only();
+            TREE_VIEWPORT_W.with_borrow_mut(|m| {
+                let _ = m.insert(vp_slot.clone(), r[2]);
+            });
+        })
+        .on_scroll_offset(move |at: ScrollPos| {
+            TREE_SCROLLS.with_borrow_mut(|m| {
+                let _ = m.insert(watched.clone(), [at.offset[1], at.viewport[1], at.max[1]]);
+            });
+        });
     let scroll = opencode_ui::scroller::scroller(key)
+        .scroll_xy()
         .bar(opencode_ui::scroller::Bar::Tree { fg: p.muted, bg: p.bg_base })
         .build::<H>(p, viewport, rows);
     col().w_full().grow(1.0).min_h(0.0).child(scroll)
 }
 
+// Fx: the slots are this crate's own `{key}\0{sid}` strings (`scroll_slot`), not outside input.
 thread_local! {
     /// Each tree scroller's last offset, viewport height and end, by key and session, for
     /// [`page_tree`].
-    static TREE_SCROLLS: std::cell::RefCell<HashMap<String, [f32; 3]>> = std::cell::RefCell::default();
+    static TREE_SCROLLS: std::cell::RefCell<FxHashMap<String, [f32; 3]>> = std::cell::RefCell::default();
+    /// Each tree scroller's last measured viewport width, by key and session.
+    static TREE_VIEWPORT_W: std::cell::RefCell<FxHashMap<String, f32>> = std::cell::RefCell::default();
+    /// Each virtualized tree's high-water width state for its current visible row set.
+    static TREE_WIDTHS: std::cell::RefCell<FxHashMap<String, TreeWidthState>> = std::cell::RefCell::default();
+    /// Bumped whenever any tree widens past its high-water width.
+    static TREE_WIDTH_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn scroll_slot(key: &str, sid: &str) -> String {
     format!("{key}\0{sid}")
+}
+
+/// Drops scroll/width entries for closed sessions when memory reclamation runs.
+pub(crate) fn retain_tree_state(keep: &impl Fn(&str) -> bool) {
+    let retain_key = |slot: &String| slot.rsplit_once('\0').is_none_or(|(_, sid)| keep(sid));
+    TREE_SCROLLS.with_borrow_mut(|m| {
+        m.retain(|k, _| retain_key(k));
+        if m.len().saturating_mul(4) < m.capacity() && m.capacity() > 16 {
+            m.shrink_to(m.len().saturating_mul(2));
+        }
+    });
+    TREE_VIEWPORT_W.with_borrow_mut(|m| {
+        m.retain(|k, _| retain_key(k));
+        if m.len().saturating_mul(4) < m.capacity() && m.capacity() > 16 {
+            m.shrink_to(m.len().saturating_mul(2));
+        }
+    });
+    TREE_WIDTHS.with_borrow_mut(|m| {
+        m.retain(|k, _| retain_key(k));
+        if m.len().saturating_mul(4) < m.capacity() && m.capacity() > 16 {
+            m.shrink_to(m.len().saturating_mul(2));
+        }
+    });
 }
 
 /// Pages session `sid`'s tree scroller `key` by `pages` as Chromium pages an `overflow: auto` box

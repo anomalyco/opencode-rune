@@ -29,7 +29,7 @@ pub fn page(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
     let all = source::entries(s);
     let filtered = source::filtered_entries(s, &all);
     let selected = source::selected_entry(s, &filtered);
-    let target = source::draft_target(s, selected.as_ref());
+    let target = source::draft_target(s, selected);
 
     if all.is_empty() {
         return col()
@@ -55,7 +55,7 @@ pub fn page(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
             Vec::new()
         }
     };
-    let inspector = match selected.as_ref() {
+    let inspector = match selected {
         Some(entry) => detail::inspector(s, p, entry, &context(entry)),
         None => el(),
     };
@@ -63,7 +63,7 @@ pub fn page(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
     let fade = || rune::ScrollFade::strength(16.0);
     let sidebar_head = sidebar_header(s, p, has_draft, !wide || medium);
     let list_vp = col().w_full().grow(1.0).shrink().min_h(0.0).scroll_fade(fade());
-    let list_el = list::pane(s, p, list_vp, &filtered, selected.as_ref());
+    let list_el = list::pane(s, p, list_vp, &filtered, selected);
 
     if wide {
         let side_w = if medium { 240.0 } else { 256.0 };
@@ -145,7 +145,7 @@ fn empty_header(s: &App, p: &Pal) -> El {
 
 fn sidebar_header(s: &App, p: &Pal, has_draft: bool, show_toggle: bool) -> El {
     let st = s.kernel.slots.get(&AUTOMATIONS);
-    let k = kit(p);
+    let k = &kit(p);
     let mut title_row = row()
         .key("automations-header")
         .w_full()
@@ -162,7 +162,7 @@ fn sidebar_header(s: &App, p: &Pal, has_draft: bool, show_toggle: bool) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Large)
             .label(t!("automations.new"))
-            .on_press_tx(|s: &mut App, tx: &mut Tx| super::open_new_automation(s, None, tx))
+            .on_press(|s: &mut App, tx: &mut Tx| super::open_new_automation(s, None, tx))
             .build(k)
             .key("automations-new")
             .help(t!("automations.new"))
@@ -180,7 +180,12 @@ fn sidebar_header(s: &App, p: &Pal, has_draft: bool, show_toggle: bool) -> El {
         .height(28.0)
         .plain();
     if !st.query.text.is_empty() {
-        search = search.clear_button();
+        search = search.clear_button().on_action(|s: &mut App, tx: &mut Tx| {
+            let query = &mut s.kernel.slots.get_mut(&AUTOMATIONS).query;
+            query.replace_text("");
+            query.focused = true;
+            tx.instant();
+        });
     }
     let search = search
         .on_edit(|s: &mut App| &mut s.kernel.slots.get_mut(&AUTOMATIONS).query)
@@ -204,7 +209,7 @@ fn empty_state(s: &App, p: &Pal, has_draft: bool) -> El {
         t!("automations.empty.title")
     };
     let glyph = if loading {
-        Loader::new().size(16.0).build(kit(p))
+        Loader::new().size(16.0).build(&kit(p))
     } else {
         icon(&super::CLOCK, 16.0).color(p.icon_muted)
     };
@@ -230,8 +235,8 @@ fn empty_state(s: &App, p: &Pal, has_draft: bool) -> El {
         let cta = button(t!("automations.empty.cta"), ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
             .icon(&ic::PLUS)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| super::open_new_automation(s, None, tx))
-            .build(kit(p))
+            .on_press(|s: &mut App, tx: &mut Tx| super::open_new_automation(s, None, tx))
+            .build(&kit(p))
             .key("automations-empty-cta");
         inner = inner.child(cta);
     }

@@ -1,30 +1,48 @@
-//! One event stream for several windows of one app: each window has its own fetch and write
-//! threads, answering only it (`connect_workers`), while `/api/event` is read once per server
+//! One event stream for several windows of one app: each window has its own serial fetch and
+//! write queues (borrowing shared task-pool workers only when active, `connect_workers`), while
+//! `/api/event` is read once per server
 //! and every event, reconnect and stream error reaches whoever subscribed to its hub.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use rune::Waker;
-use rune::time::Instant;
+use rune_core::Waker;
+use rune_core::task::Queue;
+use rune_core::time::Instant;
 
-use super::worker::{read_events, spawn_workers};
+#[cfg(target_arch = "wasm32")]
+use super::worker::read_events;
+#[cfg(not(target_arch = "wasm32"))]
+use super::worker::start_events;
+use super::worker::spawn_workers;
 use super::{Incoming, Request, Server, Write};
 
-/// The shared event stream of one server. Its threads run until it drops and the stream next
-/// speaks (the server's heartbeat comes every 15 s).
+/// The shared event stream of one server. Natively, its stream multiplexes onto the process-wide
+/// `opencode-events-rune` poller and deregisters/closes its socket FD immediately when dropped
+/// (SSE heartbeats are filtered before sending; stream errors and reconnects also deliver through
+/// the channel), fanning out directly on delivery with no intermediate fan-out thread.
 pub struct EventHub {
     base: String,
     fan: Arc<Mutex<Fan>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    stream: Option<Arc<super::streams::Stream>>,
 }
 
 /// Where a hub's stream goes.
 enum Fan {
     /// To these subscribers, each woken once per batch; `connected` is the open stream's
     /// `server.connected`, for a subscriber that comes later ([`EventHub::subscribe_where`]).
-    Open { subs: Vec<Sub>, connected: Option<Box<Incoming>> },
-    /// Nowhere: the hub dropped, and its threads end.
+    /// On native targets `inbox` is stored here so `EventHub::drop` disconnects the sender
+    /// immediately and stream delivery drains it in-order under the mutex without a dedicated
+    /// `opencode-events-fan` thread.
+    Open {
+        subs: Vec<Sub>,
+        connected: Option<Box<Incoming>>,
+        #[cfg(not(target_arch = "wasm32"))]
+        inbox: Receiver<Incoming>,
+    },
+    /// Nowhere: the hub dropped, its inbox closed, and its socket closes on the shared poller.
     Closed,
 }
 
@@ -36,6 +54,46 @@ enum Wants {
     Type(&'static str),
     /// Only the events whose type passes.
     Where(fn(&str) -> bool),
+}
+
+/// Outcome of pushing a message or batch into one subscriber's unbounded channel.
+enum SendOutcome {
+    Sent,
+    Quiet,
+    Closed,
+}
+
+/// Wakers collected under the `fan` mutex and invoked after releasing it (inline for 0 or 1
+/// subscriber so the common single-window path allocates nothing).
+enum Wakes {
+    None,
+    One(Waker),
+    Many(Vec<Waker>),
+}
+
+impl Wakes {
+    fn push(&mut self, wake: Waker) {
+        match std::mem::replace(self, Self::None) {
+            Self::None => *self = Self::One(wake),
+            Self::One(first) => *self = Self::Many(vec![first, wake]),
+            Self::Many(mut list) => {
+                list.push(wake);
+                *self = Self::Many(list);
+            }
+        }
+    }
+
+    fn wake_all(self) {
+        match self {
+            Self::None => {}
+            Self::One(w) => w(),
+            Self::Many(list) => {
+                for w in list {
+                    w();
+                }
+            }
+        }
+    }
 }
 
 /// One subscriber: its channel, its waker, and what it takes.
@@ -54,54 +112,97 @@ impl Sub {
         }
     }
 
-    /// Sends what it wants of `batch`, woken once if that's anything; false once it stopped listening.
-    fn send(&self, batch: &[Incoming]) -> bool {
+    fn send_one_cloned(&self, m: &Incoming) -> SendOutcome {
+        if !self.wants(m) {
+            return SendOutcome::Quiet;
+        }
+        if self.tx.send(m.clone()).is_err() { SendOutcome::Closed } else { SendOutcome::Sent }
+    }
+
+    fn send_one_owned(&self, m: Incoming) -> SendOutcome {
+        if !self.wants(&m) {
+            return SendOutcome::Quiet;
+        }
+        if self.tx.send(m).is_err() { SendOutcome::Closed } else { SendOutcome::Sent }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_cloned(&self, batch: &[Incoming]) -> SendOutcome {
         let mut sent = false;
         for m in batch.iter().filter(|m| self.wants(m)) {
             if self.tx.send(m.clone()).is_err() {
-                return false;
+                return SendOutcome::Closed;
             }
             sent = true;
         }
-        if sent {
-            (self.wake)();
-        }
-        true
+        if sent { SendOutcome::Sent } else { SendOutcome::Quiet }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_owned(&self, batch: Vec<Incoming>) -> SendOutcome {
+        let mut sent = false;
+        for m in batch {
+            if self.wants(&m) {
+                if self.tx.send(m).is_err() {
+                    return SendOutcome::Closed;
+                }
+                sent = true;
+            }
+        }
+        if sent { SendOutcome::Sent } else { SendOutcome::Quiet }
+    }
+}
+
+fn close_fan(fan: &Mutex<Fan>) {
+    // Drop the previous `Fan` (`inbox` and any subscriber wakers) outside the lock so no `Drop`
+    // implementation can re-enter `fan`.
+    let old = {
+        let mut guard = fan.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, Fan::Closed)
+    };
+    drop(old);
 }
 
 impl EventHub {
     /// Opens `server`'s event stream, dropped and reopened after `idle` of silence.
     pub fn start(server: Server, idle: Duration) -> EventHub {
-        let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new(), connected: None }));
         let (events, inbox) = channel();
-        let to = fan.clone();
         let base = server.base.clone();
-        let wake: Waker = Arc::new(|| {});
         // The page has no threads: the stream is a task on its event loop, and Rune drains what
         // it heard to the subscribers.
         #[cfg(target_arch = "wasm32")]
-        {
-            if let Err(e) = rune::task::serve("opencode-events-fan", inbox, move |m| fan_one(m, &to)) {
+        let fan = {
+            let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new(), connected: None }));
+            let to = fan.clone();
+            let wake: Waker = Arc::new(|| {});
+            if let Err(e) = rune_core::task::serve("opencode-events-fan", inbox, move |m| fan_one(m, &to)) {
                 eprintln!("opencode-kit: couldn't start opencode-events-fan task: {e}");
-                *fan.lock().unwrap_or_else(|err| err.into_inner()) = Fan::Closed;
+                close_fan(&fan);
             } else {
                 read_events(&server, idle, &events, &wake);
             }
-        }
+            fan
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Err(e) = std::thread::Builder::new().name("opencode-events-fan".into()).spawn(move || fan_out(&inbox, &to)) {
-                eprintln!("opencode-kit: couldn't spawn opencode-events-fan thread: {e}");
-                *fan.lock().unwrap_or_else(|err| err.into_inner()) = Fan::Closed;
-            } else if let Err(e) = std::thread::Builder::new()
-                .name("opencode-events".into())
-                .spawn(move || read_events(&server, idle, &events, &wake))
-            {
-                eprintln!("opencode-kit: couldn't spawn opencode-events thread: {e}");
+        let (fan, stream) = {
+            let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new(), connected: None, inbox }));
+            let to = fan.clone();
+            let wake: Waker = Arc::new(move || drain_fan(&to));
+            match start_events(&server, idle, &events, &wake) {
+                Ok(stream) => (fan, Some(stream)),
+                Err(e) => {
+                    eprintln!("opencode-kit: couldn't start opencode-events task: {e}");
+                    close_fan(&fan);
+                    (fan, None)
+                }
             }
+        };
+        EventHub {
+            base,
+            fan,
+            #[cfg(not(target_arch = "wasm32"))]
+            stream,
         }
-        EventHub { base, fan }
     }
 
     /// The server whose stream this is.
@@ -130,12 +231,45 @@ impl EventHub {
 
     fn add(&self, wake: Waker, only: Wants) -> Receiver<Incoming> {
         let (tx, rx) = channel();
-        if let Fan::Open { subs, connected } = &mut *self.fan.lock().unwrap_or_else(|e| e.into_inner()) {
-            let sub = Sub { tx, wake, only };
-            if let (Wants::Where(_), Some(m)) = (only, connected.as_deref()) {
-                sub.send(std::slice::from_ref(m));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (wakes, dead) = {
+            let mut guard = self.fan.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                Fan::Open { subs, connected, inbox } => {
+                    let (mut wakes, dead) = flush_inbox(subs, connected, inbox);
+                    let sub = Sub { tx, wake, only };
+                    if let (Wants::Where(_), Some(m)) = (only, connected.as_deref())
+                        && matches!(sub.send_one_cloned(m), SendOutcome::Sent)
+                    {
+                        wakes.push(sub.wake.clone());
+                    }
+                    subs.push(sub);
+                    (wakes, dead)
+                }
+                Fan::Closed => (Wakes::None, Vec::new()),
             }
-            subs.push(sub);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            drop(dead);
+            wakes.wake_all();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let wake_now = {
+            let mut guard = self.fan.lock().unwrap_or_else(|e| e.into_inner());
+            if let Fan::Open { subs, connected } = &mut *guard {
+                let sub = Sub { tx, wake, only };
+                let sent = matches!((only, connected.as_deref()), (Wants::Where(_), Some(m)) if matches!(sub.send_one_cloned(m), SendOutcome::Sent));
+                let w = sent.then(|| sub.wake.clone());
+                subs.push(sub);
+                w
+            } else {
+                None
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        if let Some(w) = wake_now {
+            w();
         }
         rx
     }
@@ -143,7 +277,12 @@ impl EventHub {
 
 impl Drop for EventHub {
     fn drop(&mut self) {
-        *self.fan.lock().unwrap_or_else(|e| e.into_inner()) = Fan::Closed;
+        close_fan(&self.fan);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(stream) = self.stream.take() {
+            stream.close();
+            super::sse_reactor::on_stream_closed();
+        }
     }
 }
 
@@ -159,27 +298,6 @@ pub fn heard_at(data: &serde_json::Value) -> Option<Instant> {
     Some(*EPOCH.get()? + Duration::from_micros(data[HUB_AT].as_u64()?))
 }
 
-/// Every stream message to every subscriber still listening, each woken once per batch, until
-/// the hub closes; then the stream thread's next send fails and it ends too.
-#[cfg(not(target_arch = "wasm32"))]
-fn fan_out(inbox: &Receiver<Incoming>, fan: &Mutex<Fan>) {
-    let epoch = *EPOCH.get_or_init(Instant::now);
-    while let Ok(first) = inbox.recv() {
-        let heard = epoch.elapsed().as_micros() as u64;
-        let mut batch: Vec<Incoming> = std::iter::once(first).chain(inbox.try_iter()).collect();
-        for m in &mut batch {
-            if let Incoming::Event { data, .. } = m
-                && let Some(map) = data.as_object_mut()
-            {
-                map.insert(HUB_AT.into(), heard.into());
-            }
-        }
-        let Fan::Open { subs, connected } = &mut *fan.lock().unwrap_or_else(|e| e.into_inner()) else { return };
-        batch.iter().for_each(|m| note_connected(connected, m));
-        subs.retain(|sub| sub.send(&batch));
-    }
-}
-
 /// Keeps the open stream's `server.connected`, and forgets it once the stream is down.
 fn note_connected(connected: &mut Option<Box<Incoming>>, m: &Incoming) {
     match m {
@@ -189,24 +307,185 @@ fn note_connected(connected: &mut Option<Box<Incoming>>, m: &Incoming) {
     }
 }
 
-/// [`fan_out`] for one message, on the web, where Rune drains the stream's channel.
+/// Merges adjacent `session.text.delta` or `session.reasoning.delta` events that share the same
+/// non-empty `(sessionID, assistantMessageID)` and exact `(ordinal, partID)`, keeping `prev`'s
+/// `hubAt` timestamp so `stream.paint` latency reflects the oldest unshown delta.
+pub fn try_coalesce_delta(prev: &mut Incoming, next: &Incoming) -> bool {
+    let (
+        Incoming::Event { ty: prev_ty, data: prev_data },
+        Incoming::Event { ty: next_ty, data: next_data },
+    ) = (prev, next) else {
+        return false;
+    };
+    if prev_ty != next_ty || !matches!(prev_ty.as_str(), "session.text.delta" | "session.reasoning.delta") {
+        return false;
+    }
+    let (Some(pm), Some(nm)) = (prev_data.as_object_mut(), next_data.as_object()) else {
+        return false;
+    };
+    let same_id = |k: &str| {
+        pm.get(k).and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty())
+            && pm.get(k) == nm.get(k)
+    };
+    if !same_id("sessionID")
+        || !same_id("assistantMessageID")
+        || pm.get("ordinal") != nm.get("ordinal")
+        || pm.get("partID") != nm.get("partID")
+    {
+        return false;
+    }
+    if let (Some(serde_json::Value::String(dst)), Some(serde_json::Value::String(src))) =
+        (pm.get_mut("delta"), nm.get("delta"))
+    {
+        dst.push_str(src);
+        return true;
+    }
+    false
+}
+
+fn stamp_heard(m: &mut Incoming, heard: u64) {
+    if let Incoming::Event { data, .. } = m
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert(HUB_AT.into(), heard.into());
+    }
+}
+
+/// Non-blocking fan-out of one message across `subs`, moving ownership into the last subscriber
+/// that wants `m` (so filtered tail subscribers like `express` do not force the main subscriber to clone).
+fn deliver_one(subs: &mut Vec<Sub>, m: Incoming) -> (Wakes, Vec<Sub>) {
+    let Some(mut last_want) = subs.iter().rposition(|s| s.wants(&m)) else {
+        return (Wakes::None, Vec::new());
+    };
+    let mut wakes = Wakes::None;
+    let mut dead = Vec::new();
+    let mut i = 0;
+    while i < last_want {
+        match subs[i].send_one_cloned(&m) {
+            SendOutcome::Sent => {
+                wakes.push(subs[i].wake.clone());
+                i += 1;
+            }
+            SendOutcome::Quiet => i += 1,
+            SendOutcome::Closed => {
+                dead.push(subs.remove(i));
+                last_want -= 1;
+            }
+        }
+    }
+    match subs[last_want].send_one_owned(m) {
+        SendOutcome::Sent => wakes.push(subs[last_want].wake.clone()),
+        SendOutcome::Quiet => {}
+        SendOutcome::Closed => dead.push(subs.remove(last_want)),
+    }
+    (wakes, dead)
+}
+
+/// Non-blocking fan-out of a batch across `subs`, moving ownership into the last subscriber that
+/// matches at least one message in `batch`.
+#[cfg(not(target_arch = "wasm32"))]
+fn deliver_batch(subs: &mut Vec<Sub>, batch: Vec<Incoming>) -> (Wakes, Vec<Sub>) {
+    let Some(mut last_want) = subs.iter().rposition(|s| batch.iter().any(|m| s.wants(m))) else {
+        return (Wakes::None, Vec::new());
+    };
+    let mut wakes = Wakes::None;
+    let mut dead = Vec::new();
+    let mut i = 0;
+    while i < last_want {
+        match subs[i].send_cloned(&batch) {
+            SendOutcome::Sent => {
+                wakes.push(subs[i].wake.clone());
+                i += 1;
+            }
+            SendOutcome::Quiet => i += 1,
+            SendOutcome::Closed => {
+                dead.push(subs.remove(i));
+                last_want -= 1;
+            }
+        }
+    }
+    match subs[last_want].send_owned(batch) {
+        SendOutcome::Sent => wakes.push(subs[last_want].wake.clone()),
+        SendOutcome::Quiet => {}
+        SendOutcome::Closed => dead.push(subs.remove(last_want)),
+    }
+    (wakes, dead)
+}
+
+/// Drains `inbox` into `subs` under the `fan` mutex; every subscriber channel is an unbounded
+/// `mpsc::Sender`, so sending never blocks the SSE reader. Returned wakers and removed subscribers
+/// are run and dropped only after the caller releases the lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn flush_inbox(subs: &mut Vec<Sub>, connected: &mut Option<Box<Incoming>>, inbox: &Receiver<Incoming>) -> (Wakes, Vec<Sub>) {
+    let Ok(mut first) = inbox.try_recv() else {
+        return (Wakes::None, Vec::new());
+    };
+    if subs.is_empty() {
+        note_connected(connected, &first);
+        while let Ok(m) = inbox.try_recv() {
+            note_connected(connected, &m);
+        }
+        return (Wakes::None, Vec::new());
+    }
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    let heard = epoch.elapsed().as_micros() as u64;
+    stamp_heard(&mut first, heard);
+    match inbox.try_recv() {
+        Err(_) => {
+            note_connected(connected, &first);
+            deliver_one(subs, first)
+        }
+        Ok(second) => {
+            let mut batch = Vec::with_capacity(4);
+            batch.push(first);
+            for mut m in std::iter::once(second).chain(inbox.try_iter()) {
+                if let Some(prev) = batch.last_mut()
+                    && try_coalesce_delta(prev, &m)
+                {
+                    continue;
+                }
+                stamp_heard(&mut m, heard);
+                batch.push(m);
+            }
+            batch.iter().for_each(|m| note_connected(connected, m));
+            deliver_batch(subs, batch)
+        }
+    }
+}
+
+/// Direct delivery hook invoked by `opencode-events` (and `opencode-verify`) after pushing onto
+/// the hub's channel.
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_fan(fan: &Mutex<Fan>) {
+    let (wakes, dead) = {
+        let mut guard = fan.lock().unwrap_or_else(|e| e.into_inner());
+        let Fan::Open { subs, connected, inbox } = &mut *guard else { return };
+        flush_inbox(subs, connected, inbox)
+    };
+    drop(dead);
+    wakes.wake_all();
+}
+
+/// [`drain_fan`] for one message, on the web, where Rune drains the stream's channel.
 #[cfg(target_arch = "wasm32")]
 fn fan_one(mut m: Incoming, fan: &Mutex<Fan>) -> std::ops::ControlFlow<()> {
     let epoch = *EPOCH.get_or_init(Instant::now);
-    if let Incoming::Event { data, .. } = &mut m
-        && let Some(map) = data.as_object_mut()
-    {
-        map.insert(HUB_AT.into(), (epoch.elapsed().as_micros() as u64).into());
-    }
-    let Fan::Open { subs, connected } = &mut *fan.lock().unwrap_or_else(|e| e.into_inner()) else { return std::ops::ControlFlow::Break(()) };
-    note_connected(connected, &m);
-    subs.retain(|sub| sub.send(std::slice::from_ref(&m)));
+    stamp_heard(&mut m, epoch.elapsed().as_micros() as u64);
+    let (wakes, dead) = {
+        let mut guard = fan.lock().unwrap_or_else(|e| e.into_inner());
+        let Fan::Open { subs, connected } = &mut *guard else { return std::ops::ControlFlow::Break(()) };
+        note_connected(connected, &m);
+        deliver_one(subs, m)
+    };
+    drop(dead);
+    wakes.wake_all();
     std::ops::ControlFlow::Continue(())
 }
 
-/// [`super::connect_with_idle`] for one window of several: its own fetch and write threads,
-/// answering into the receiver; the event stream comes from its server's [`EventHub`].
-pub fn connect_workers(server: Server, wake: Waker) -> (Sender<Request>, Sender<Write>, Receiver<Incoming>) {
+/// [`super::connect_with_idle`] for one window of several: its own serial fetch and write queues
+/// (zero dedicated idle threads), answering into the receiver; the event stream comes from its
+/// server's [`EventHub`].
+pub fn connect_workers(server: Server, wake: Waker) -> (Queue<Request>, Queue<Write>, Receiver<Incoming>) {
     let (inbox_tx, inbox) = channel();
     let (req_tx, write_tx) = spawn_workers(&server, &inbox_tx, &wake);
     (req_tx, write_tx, inbox)

@@ -2,19 +2,18 @@
 //! reason to run the view again. Only an answer that turns plain code into a link is one.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use opencode_kit::client::Server;
 use rune::Waker;
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 
-use super::{FOUND_FOR, MISSING_FOR, reply_path_exists};
+use super::{FOUND_FOR, MISSING_FOR, ReplyMatch, resolve_reply_path};
 
 enum Check {
-    Checking { attempt: u64, was_link: bool },
-    Answer { exists: bool, at: Instant },
+    Checking { attempt: u64, prev: Option<ReplyMatch> },
+    Answer { result: Option<ReplyMatch>, at: Instant },
 }
 
 /// Keep checks for the bounded working set. Check results are hints, not authorization to
@@ -27,7 +26,7 @@ struct Paths {
     base: String,
     directory: String,
     home: String,
-    entries: HashMap<String, Check>,
+    entries: FxHashMap<String, Check>,
     bytes: usize,
     used: u64,
     rev: u64,
@@ -39,7 +38,7 @@ impl Paths {
             base: base.into(),
             directory: directory.into(),
             home: home.into(),
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             bytes: 0,
             used: serial,
             rev: serial,
@@ -50,7 +49,7 @@ impl Paths {
         self.entries.retain(|key, c| {
             // A retained row may still be drawing a link. Keep its last positive answer
             // until revalidation says the link is gone, including when this cache is full.
-            let expired = matches!(c, Check::Answer { exists: false, at } if now.duration_since(*at) >= MISSING_FOR);
+            let expired = matches!(c, Check::Answer { result: None, at } if now.duration_since(*at) >= MISSING_FOR);
             if expired {
                 self.bytes -= key.len();
             }
@@ -62,11 +61,11 @@ impl Paths {
 struct Answer {
     sid: String,
     attempt: u64,
-    entries: Vec<(String, bool)>,
+    entries: Vec<(String, Option<ReplyMatch>)>,
 }
 
 pub(crate) struct Replies {
-    sessions: RefCell<HashMap<String, Paths>>,
+    sessions: RefCell<FxHashMap<String, Paths>>,
     attempt: Cell<u64>,
     out: Sender<Answer>,
     answers: Receiver<Answer>,
@@ -96,54 +95,64 @@ impl Replies {
         directory: impl FnOnce() -> String,
         home: String,
         wake: Option<&Waker>,
-    ) -> Option<Rc<HashSet<String>>> {
+    ) -> Option<Vec<(String, ReplyMatch)>> {
         let now = Instant::now();
         let attempt = self.attempt.get().wrapping_add(1);
         self.attempt.set(attempt);
         let mut ask = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = Vec::new();
         let mut sessions = self.sessions.borrow_mut();
         let directory = directory();
-        if sessions.get(sid).is_none_or(|p| p.base != server.base || p.directory != directory || p.home != home) {
+        let paths = if let Some(existing) = sessions.get_mut(sid) {
+            if existing.base != server.base || existing.directory != directory || existing.home != home {
+                *existing = Paths::new(&server.base, &directory, &home, attempt);
+            }
+            existing
+        } else {
             if sessions.len() >= MAX_SESSIONS
-                && !sessions.contains_key(sid)
                 && let Some(old) = sessions.iter().min_by_key(|(_, p)| p.used).map(|(k, _)| k.clone())
             {
                 sessions.remove(&old);
             }
-            sessions.insert(sid.to_owned(), Paths::new(&server.base, &directory, &home, attempt));
-        }
-        let paths = sessions.get_mut(sid)?;
+            sessions
+                .entry(sid.to_owned())
+                .or_insert_with(|| Paths::new(&server.base, &directory, &home, attempt))
+        };
         paths.used = attempt;
         if paths.entries.len() >= MAX_CODES || paths.bytes >= MAX_KEY_BYTES {
             paths.expire(now);
         }
         for code in codes {
-            match paths.entries.get(&code) {
-                Some(Check::Checking { was_link, .. }) => {
-                    if *was_link {
-                        found.insert(code);
+            match paths.entries.get_mut(&code) {
+                Some(Check::Checking { prev, .. }) => {
+                    if let Some(hit) = prev {
+                        found.push((code, hit.clone()));
                     }
                 }
-                Some(Check::Answer { exists, at })
-                    if now.duration_since(*at) < if *exists { FOUND_FOR } else { MISSING_FOR } =>
+                Some(Check::Answer { result, at })
+                    if now.duration_since(*at) < if result.is_some() { FOUND_FOR } else { MISSING_FOR } =>
                 {
-                    if *exists {
-                        found.insert(code);
+                    if let Some(hit) = result {
+                        found.push((code, hit.clone()));
                     }
                 }
-                stale => {
-                    let was_link = matches!(stale, Some(Check::Answer { exists: true, .. }));
-                    if was_link {
-                        found.insert(code.clone());
+                Some(slot) => {
+                    let prev = match slot {
+                        Check::Answer { result, .. } => result.take(),
+                        Check::Checking { .. } => None,
+                    };
+                    if let Some(hit) = &prev {
+                        found.push((code.clone(), hit.clone()));
                     }
-                    if stale.is_none() {
-                        if paths.entries.len() >= MAX_CODES || code.len() > MAX_KEY_BYTES - paths.bytes {
-                            continue;
-                        }
-                        paths.bytes += code.len();
+                    *slot = Check::Checking { attempt, prev };
+                    ask.push(code);
+                }
+                None => {
+                    if paths.entries.len() >= MAX_CODES || code.len() > MAX_KEY_BYTES - paths.bytes {
+                        continue;
                     }
-                    paths.entries.insert(code.clone(), Check::Checking { attempt, was_link });
+                    paths.bytes += code.len();
+                    paths.entries.insert(code.clone(), Check::Checking { attempt, prev: None });
                     ask.push(code);
                 }
             }
@@ -154,8 +163,8 @@ impl Replies {
                 let entries = ask
                     .into_iter()
                     .map(|code| {
-                        let exists = reply_path_exists(&server, &directory, &home, &code);
-                        (code, exists)
+                        let result = resolve_reply_path(&server, &directory, &home, &code);
+                        (code, result)
                     })
                     .collect();
                 if out.send(Answer { sid: session, attempt, entries }).is_ok()
@@ -167,18 +176,19 @@ impl Replies {
             if started.is_err() {
                 paths.entries.retain(|key, c| {
                     let failed = matches!(c, Check::Checking { attempt: a, .. } if *a == attempt);
-                    if failed && matches!(c, Check::Checking { was_link: true, .. }) {
-                        *c = Check::Answer { exists: true, at: now };
+                    if !failed {
                         return true;
                     }
-                    if failed {
-                        paths.bytes -= key.len();
+                    if let Check::Checking { prev: Some(hit), .. } = c {
+                        *c = Check::Answer { result: Some(hit.clone()), at: now };
+                        return true;
                     }
-                    !failed
+                    paths.bytes -= key.len();
+                    false
                 });
             }
         }
-        (!found.is_empty()).then(|| Rc::new(found))
+        (!found.is_empty()).then_some(found)
     }
 
     pub(crate) fn land(&self, shown: Option<&str>) -> bool {
@@ -188,16 +198,16 @@ impl Replies {
             let Some(paths) = sessions.get_mut(&answer.sid) else { continue };
             let mut links = false;
             let now = Instant::now();
-            for (code, exists) in answer.entries {
+            for (code, result) in answer.entries {
                 let Some(state) = paths.entries.get_mut(&code) else { continue };
-                let Check::Checking { attempt, was_link } = state else { continue };
+                let Check::Checking { attempt, prev } = state else { continue };
                 if *attempt != answer.attempt {
                     continue;
                 }
                 // A recheck never clears the old link while the answer is on its way. Only
-                // a different answer changes what a row draws.
-                links |= exists != *was_link;
-                *state = Check::Answer { exists, at: now };
+                // a different answer (existence or resolved target) changes what a row draws.
+                links |= result != *prev;
+                *state = Check::Answer { result, at: now };
             }
             if links {
                 paths.rev = paths.rev.wrapping_add(1);

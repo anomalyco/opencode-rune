@@ -82,11 +82,13 @@ struct Runtime {
     /// `retry` callers whose every probe answered, until they ask ([`resolved`]).
     resolved: HashSet<u64>,
     version: u64,
+    /// Last `(servers::version, server_sources::version, runtime::sidecar_stamp, source_ver, local_server_version)` synced.
+    registry_stamp: Option<(u64, u64, u64, u64, u64)>,
 }
 
 impl Default for Runtime {
     fn default() -> Self {
-        Runtime { state: health::State::default(), timer: Timer::Stopped, inputs: Vec::new(), conns: HashMap::new(), hostnames: HashMap::new(), homes: HashMap::new(), answers: channel(), waiters: 0, resolved: HashSet::new(), version: 0 }
+        Runtime { state: health::State::default(), timer: Timer::Stopped, inputs: Vec::new(), conns: HashMap::new(), hostnames: HashMap::new(), homes: HashMap::new(), answers: channel(), waiters: 0, resolved: HashSet::new(), version: 0, registry_stamp: None }
     }
 }
 
@@ -183,17 +185,32 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
         return false;
     }
     let before = version();
-    let entries = super::registry::list(s);
-    let inputs: Vec<Input> = entries.iter().map(|e| Input::of(&e.conn)).collect();
-    let synced = HEALTH.with_borrow_mut(|h| {
-        h.conns = entries.into_iter().map(|e| (e.key(), e.conn)).collect();
-        if h.inputs == inputs {
-            return None;
-        }
-        let prev = shown(h);
-        h.inputs = inputs.clone();
-        Some((prev, health::step(&mut h.state, Event::ServersSynced(inputs))))
-    });
+    let reg_stamp = (
+        super::version(),
+        crate::plugin_host::server_sources::version(),
+        super::runtime::sidecar_stamp(),
+        rune::Tracked::version(&s.source),
+        super::local_server_version(),
+    );
+    let synced = if HEALTH.with_borrow(|h| h.registry_stamp == Some(reg_stamp)) {
+        None
+    } else {
+        let entries = super::registry::list(s);
+        let inputs: Vec<Input> = entries.iter().map(|e| Input::of(&e.conn)).collect();
+        HEALTH.with_borrow_mut(|h| {
+            h.registry_stamp = Some(reg_stamp);
+            if h.inputs == inputs {
+                return None;
+            }
+            h.conns = entries.into_iter().map(|e| (e.key(), e.conn)).collect();
+            let prev = shown(h);
+            h.inputs.clone_from(&inputs);
+            if h.inputs.capacity() > 64 && h.inputs.len() < 16 {
+                h.inputs.shrink_to(16);
+            }
+            Some((prev, health::step(&mut h.state, Event::ServersSynced(inputs))))
+        })
+    };
     if let Some((prev, fx)) = synced {
         run(s, prev, fx, tx);
     }
@@ -201,6 +218,9 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
     for a in answers {
         let (key, attempt, result, discovered) = match a {
             Answer::Home { key, home } => {
+                if key.is_sidecar() && super::local_server_disabled() {
+                    continue;
+                }
                 HEALTH.with_borrow_mut(|h| {
                     h.homes.insert(key, home);
                     h.version += 1;
@@ -209,6 +229,9 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
             }
             Answer::Probe { key, attempt, result, discovered } => (key, attempt, result, discovered),
         };
+        if key.is_sidecar() && super::local_server_disabled() {
+            continue;
+        }
         if let Some(actual) = discovered
             && crate::servers::runtime::own_server()
                 .as_ref()
@@ -220,7 +243,17 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
             let (prev, fx) = HEALTH.with_borrow_mut(|h| {
                 let prev = shown(h);
                 h.conns = entries.into_iter().map(|e| (e.key(), e.conn)).collect();
-                h.inputs = inputs.clone();
+                h.inputs.clone_from(&inputs);
+                if h.inputs.capacity() > 64 && h.inputs.len() < 16 {
+                    h.inputs.shrink_to(16);
+                }
+                h.registry_stamp = Some((
+                    super::version(),
+                    crate::plugin_host::server_sources::version(),
+                    super::runtime::sidecar_stamp(),
+                    rune::Tracked::version(&s.source),
+                    super::local_server_version(),
+                ));
                 (prev, health::step(&mut h.state, Event::ServersSynced(inputs)))
             });
             run(s, prev, fx, tx);
@@ -324,7 +357,11 @@ fn probe_http(server: &opencode_kit::client::Server, conn: &ServerConn) -> Probe
     let deadline = rune::time::Instant::now() + opencode_kit::servers::probe::PROBE_TIMEOUT;
     let mut count = 0u32;
     loop {
-        match server.get("/api/info") {
+        let remaining = deadline.saturating_duration_since(rune::time::Instant::now());
+        if remaining.is_zero() {
+            return ProbeResult::Unreachable;
+        }
+        match server.get_within("/api/info", remaining) {
             Ok(v) => match opencode_kit::servers::probe::ServerInfo::from_json(&v) {
                 Some(info) => return ProbeResult::Healthy {
                     version: Some(info.version),
@@ -351,9 +388,12 @@ fn probe_http(server: &opencode_kit::client::Server, conn: &ServerConn) -> Probe
 /// Runs `checkServerHealth` on a worker thread and fetches `/api/location` once on first healthy
 /// answer to infer the server's home folder (`loadPathQuery`).
 fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
+    if key.is_sidecar() && super::local_server_disabled() {
+        return None;
+    }
     let conn = HEALTH.with_borrow(|h| h.conns.get(key).cloned())?;
     let server = super::registry::server_for(&conn)?;
-    let discover_sidecar = key.is_sidecar() && crate::arg("--server").is_none();
+    let discover_sidecar = key.is_sidecar() && !super::has_explicit_server() && !super::local_server_disabled();
     let wake = s.launch.inbox_wake.clone().or_else(|| (*s.waker).clone());
     let ask_home = HEALTH.with_borrow(|h| !h.homes.contains_key(key));
     let send = HEALTH.with_borrow(|h| h.answers.0.clone());
@@ -366,7 +406,10 @@ fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
         };
         let (server, result) = (current.clone(), probe_http(&current, &conn));
         #[cfg(not(target_arch = "wasm32"))]
-        let (server, result) = if result == ProbeResult::Unreachable && discover_sidecar && super::sidecar::managed() {
+        let (server, result) = if matches!(result, ProbeResult::Unreachable | ProbeResult::Unauthorized)
+            && discover_sidecar
+            && super::sidecar::managed()
+        {
             match super::sidecar::reconnect() {
                 Ok(restarted) => {
                     let res = probe_http(&restarted, &conn);

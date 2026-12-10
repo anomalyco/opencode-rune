@@ -1,4 +1,4 @@
-//! App-independent workspace-confined filesystem watcher (`Workspace:WatchPath`) and strict
+//! App-independent workspace-confined filesystem watcher (`Workspace.WatchPath`) and strict
 //! pre-syscall path confinement with an explicit lifecycle state machine, deduplicated change
 //! queue, off-thread watch setup, and automatic teardown on reload/stop.
 
@@ -10,15 +10,16 @@ use std::path::{Component, Path};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use mlua::{Function, Lua, Table, Value};
-use rune_luau::Data;
+use rune_psychoscript::bridge::{HostCtx, Val};
+use rune_psychoscript::{Data, JsError, JsFn, JsResult, JsVal};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::luau::method;
+use crate::js::{call_fn_val, method};
 
 /// Bounded queued path notifications per plugin half.
 #[cfg(not(target_arch = "wasm32"))]
@@ -322,10 +323,10 @@ struct WatchInbox {
 impl WatchInbox {
     #[cfg(not(target_arch = "wasm32"))]
     fn push_dedup(&mut self, id: u64, rel: String) -> bool {
-        if self.set.contains(&(id, rel.clone())) {
-            return false;
-        }
         if self.queue.len() >= MAX_PENDING {
+            if self.set.contains(&(id, rel)) {
+                return false;
+            }
             // Emit a single root/rescan marker ("") instead of silently dropping events.
             let marker = (id, String::new());
             if self.set.insert(marker.clone()) {
@@ -334,7 +335,9 @@ impl WatchInbox {
             }
             return false;
         }
-        self.set.insert((id, rel.clone()));
+        if !self.set.insert((id, rel.clone())) {
+            return false;
+        }
         self.queue.push_back((id, rel));
         true
     }
@@ -343,21 +346,19 @@ impl WatchInbox {
 struct WatchEntry {
     vm: u64,
     phase: Arc<Mutex<WatchPhase>>,
-    changed: Value,
+    changed: JsVal,
     #[cfg(not(target_arch = "wasm32"))]
     watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
 }
 
 impl WatchEntry {
     fn close(&self) {
-        let effect = match self.phase.lock() {
-            Ok(mut p) => step(&mut p, WatchEvent::CloseRequested),
-            Err(_) => None,
-        };
+        let effect = self.phase.lock().ok().and_then(|mut p| step(&mut p, WatchEvent::CloseRequested));
         if effect == Some(WatchEffect::StopWatcher) {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(mut w) = self.watcher.lock() {
-                w.take();
+            {
+                let stopped = self.watcher.lock().ok().and_then(|mut w| w.take());
+                drop(stopped);
             }
         }
     }
@@ -368,6 +369,7 @@ impl WatchEntry {
 pub struct Watchers {
     entries: RefCell<HashMap<u64, WatchEntry>>,
     inbox: Arc<Mutex<WatchInbox>>,
+    has_pending: Arc<AtomicBool>,
 }
 
 impl Drop for Watchers {
@@ -377,6 +379,11 @@ impl Drop for Watchers {
 }
 
 impl Watchers {
+    /// Whether any filesystem change event is queued for draining (lock-free fast path).
+    pub fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
     /// Whether this half has any active file watchers.
     pub fn is_busy(&self) -> bool {
         !self.entries.borrow().is_empty()
@@ -384,39 +391,45 @@ impl Watchers {
 
     /// Drains up to [`MAX_DRAIN_PER_POLL`] queued path change notifications for `vm`, returning
     /// `(deliveries, has_more)`.
-    pub fn drain(&self, vm: u64) -> (Vec<(Value, Data)>, bool) {
+    pub fn drain(&self, vm: u64) -> (Vec<(JsVal, Data)>, bool) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return (Vec::new(), false);
+        }
         let mut popped = Vec::new();
-        let has_more = match self.inbox.lock() {
-            Ok(mut q) => {
-                if q.queue.is_empty() {
-                    return (Vec::new(), false);
-                }
-                let entries = self.entries.borrow();
-                let mut kept = VecDeque::new();
-                let mut remaining_for_vm = false;
-                while let Some((id, rel)) = q.queue.pop_front() {
-                    let belongs = entries.get(&id).is_some_and(|e| e.vm == vm);
-                    if !belongs {
-                        if entries.contains_key(&id) {
-                            kept.push_back((id, rel));
-                        } else {
-                            q.set.remove(&(id, rel));
-                        }
-                        continue;
-                    }
-                    if popped.len() < MAX_DRAIN_PER_POLL {
-                        q.set.remove(&(id, rel.clone()));
-                        popped.push((id, rel));
-                    } else {
-                        remaining_for_vm = true;
-                        kept.push_back((id, rel));
-                    }
-                }
-                q.queue = kept;
-                remaining_for_vm
+        let (has_more, retired_queue) = {
+            let Ok(mut q) = self.inbox.lock() else {
+                return (Vec::new(), false);
+            };
+            if q.queue.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return (Vec::new(), false);
             }
-            Err(_) => return (Vec::new(), false),
+            let entries = self.entries.borrow();
+            let mut kept = VecDeque::new();
+            let mut remaining_for_vm = false;
+            while let Some((id, rel)) = q.queue.pop_front() {
+                let belongs = entries.get(&id).is_some_and(|e| e.vm == vm);
+                if !belongs {
+                    if entries.contains_key(&id) {
+                        kept.push_back((id, rel));
+                    } else {
+                        q.set.remove(&(id, rel));
+                    }
+                    continue;
+                }
+                if popped.len() < MAX_DRAIN_PER_POLL {
+                    q.set.remove(&(id, rel.clone()));
+                    popped.push((id, rel));
+                } else {
+                    remaining_for_vm = true;
+                    kept.push_back((id, rel));
+                }
+            }
+            let old_queue = std::mem::replace(&mut q.queue, kept);
+            self.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+            (remaining_for_vm, old_queue)
         };
+        drop(retired_queue);
         let entries = self.entries.borrow();
         let mut out = Vec::with_capacity(popped.len());
         for (id, rel) in popped {
@@ -439,38 +452,43 @@ impl Watchers {
             }
             keep
         });
-        if !removed.is_empty() && let Ok(mut q) = self.inbox.lock() {
-            let mut kept = VecDeque::with_capacity(q.queue.len());
-            while let Some((id, rel)) = q.queue.pop_front() {
-                if removed.contains(&id) {
-                    q.set.remove(&(id, rel));
-                } else {
-                    kept.push_back((id, rel));
+        if !removed.is_empty() {
+            let retired_queue = self.inbox.lock().ok().map(|mut q| {
+                let mut kept = VecDeque::with_capacity(q.queue.len());
+                while let Some((id, rel)) = q.queue.pop_front() {
+                    if removed.contains(&id) {
+                        q.set.remove(&(id, rel));
+                    } else {
+                        kept.push_back((id, rel));
+                    }
                 }
-            }
-            q.queue = kept;
+                let old_queue = std::mem::replace(&mut q.queue, kept);
+                self.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+                old_queue
+            });
+            drop(retired_queue);
         }
     }
 
-    /// Opens a confined watcher on `raw_path` inside `workspace_root` and returns a Luau `WatchHandle`.
+    /// Opens a confined watcher on `raw_path` inside `workspace_root` and returns a JS `WatchHandle`.
     pub fn watch(
         self: &Rc<Self>,
-        lua: &Lua,
+        ctx: &mut HostCtx<'_>,
         vm: u64,
-        script_signal: &Function,
+        script_signal: &JsFn,
         waker: Option<rune::Waker>,
         workspace_root: &str,
         raw_path: &str,
-    ) -> mlua::Result<Table> {
+    ) -> JsResult<Val> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (lua, vm, script_signal, waker, workspace_root, raw_path);
-            Err(mlua::Error::runtime("Workspace:WatchPath is not available on wasm32"))
+            let _ = (ctx, vm, script_signal, waker, workspace_root, raw_path);
+            Err(JsError::runtime("Workspace.WatchPath is not available on wasm32"))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (canon_root, target) = confine_path(workspace_root, raw_path, false)
-                .map_err(|e| mlua::Error::runtime(format!("Workspace:WatchPath: {e}")))?;
+                .map_err(|e| JsError::runtime(format!("Workspace.WatchPath: {e}")))?;
             let is_dir = target.is_dir();
             let (watch_dir, target_file) = if is_dir {
                 (target.clone(), None)
@@ -478,7 +496,7 @@ impl Watchers {
                 let parent = target
                     .parent()
                     .filter(|p| p.starts_with(&canon_root))
-                    .ok_or_else(|| mlua::Error::runtime("Workspace:WatchPath: parent escapes workspace"))?
+                    .ok_or_else(|| JsError::runtime("Workspace.WatchPath: parent escapes workspace"))?
                     .to_path_buf();
                 (parent, Some(target))
             };
@@ -488,19 +506,23 @@ impl Watchers {
             let id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
             let phase = Arc::new(Mutex::new(WatchPhase::Watching));
             let watcher_slot: Arc<Mutex<Option<notify::RecommendedWatcher>>> = Arc::new(Mutex::new(None));
-            let changed: Value = script_signal.call(())?;
+            let sig_fn = script_signal.val(ctx);
+            let changed_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+            let changed = JsVal::pin(ctx, changed_val)
+                .ok_or_else(|| JsError::runtime("Workspace.WatchPath: failed to pin Changed signal"))?;
 
-            let h = lua.create_table()?;
-            h.raw_set("Changed", changed.clone())?;
+            let h = ctx.new_object(2);
+            let k_changed = ctx.key("Changed");
+            ctx.obj_set(h, k_changed, changed_val);
             let owner = Rc::downgrade(self);
-            method(lua, &h, "Close", move |_, ()| {
+            method(ctx, h, "Close", move |_, _| {
                 if let Some(w) = owner.upgrade()
                     && let Some(entry) = w.entries.borrow_mut().remove(&id)
                 {
                     entry.close();
                 }
-                Ok(())
-            })?;
+                Ok(Val::UNDEFINED)
+            });
 
             self.entries.borrow_mut().insert(
                 id,
@@ -514,8 +536,9 @@ impl Watchers {
 
             // Set up the OS watcher off the UI thread so recursive directory watches never stall frames.
             let inbox = self.inbox.clone();
+            let has_pending = self.has_pending.clone();
             crate::tasks::run(move || {
-                install_watcher(id, canon_root, watch_dir, is_dir, skip_ignored, target_file, phase, watcher_slot, inbox, waker);
+                install_watcher(id, canon_root, watch_dir, is_dir, skip_ignored, target_file, phase, watcher_slot, inbox, has_pending, waker);
             });
             Ok(h)
         }
@@ -563,6 +586,7 @@ fn install_watcher(
     phase: Arc<Mutex<WatchPhase>>,
     watcher_slot: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
     inbox: Arc<Mutex<WatchInbox>>,
+    has_pending: Arc<AtomicBool>,
     waker: Option<rune::Waker>,
 ) {
     if phase.lock().is_ok_and(|p| *p == WatchPhase::Closed) {
@@ -587,15 +611,15 @@ fn install_watcher(
                 continue;
             }
             let Some(rel) = relative_slash(&root_cb, &resolved) else { continue };
-            let effect = match phase_cb.lock() {
-                Ok(mut ph) => step(&mut ph, WatchEvent::FsChanged(rel)),
-                Err(_) => None,
-            };
-            if let Some(WatchEffect::EmitChanged(rel)) = effect
-                && let Ok(mut q) = inbox.lock()
-                && q.push_dedup(id, rel)
-            {
-                pushed = true;
+            let effect = phase_cb.lock().ok().and_then(|mut ph| step(&mut ph, WatchEvent::FsChanged(rel)));
+            if let Some(WatchEffect::EmitChanged(rel)) = effect {
+                let lock = inbox.lock();
+                if let Ok(mut q) = lock
+                    && q.push_dedup(id, rel)
+                {
+                    has_pending.store(true, Ordering::Release);
+                    pushed = true;
+                }
             }
         }
         if pushed && let Some(w) = &waker {
@@ -643,7 +667,8 @@ fn install_watcher(
     }
     // Re-check Close() race before installing the watcher.
     let still_open = phase.lock().is_ok_and(|p| *p == WatchPhase::Watching);
-    if still_open && let Ok(mut slot) = watcher_slot.lock() {
-        *slot = Some(rec);
+    if still_open {
+        let prev = watcher_slot.lock().ok().and_then(|mut slot| slot.replace(rec));
+        drop(prev);
     }
 }

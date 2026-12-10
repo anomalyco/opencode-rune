@@ -14,6 +14,9 @@ use crate::{TerminalSurfaceHost, grid, ops, side_ops};
 
 fn pick_tab(host: &mut dyn TerminalSurfaceHost, wk: &str, id: &str, tx: &mut Tx) {
     tx.instant();
+    if let Some(tab) = ops::terminal_tab_mut(host, wk, id) {
+        tab.session.request_reattach();
+    }
     ops::select_terminal_tab(host, wk, id);
     ops::focus_terminal_surface(host);
 }
@@ -37,14 +40,14 @@ pub fn view<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, sid: &str) -> El {
             let on = active.as_deref() == Some(t.id.as_str());
             let (pick, close, mid, wk_pick, wk_close, wk_mid) = (t.id.clone(), t.id.clone(), t.id.clone(), wk.clone(), wk.clone(), wk.clone());
             let close_btn = close_button_shell(p)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| close_tab(s, &wk_close, &close, tx));
+                .on_press(move |s: &mut H, tx: &mut Tx| close_tab(s, &wk_close, &close, tx));
             let tab = tab_shell(p, &t.id, t.display_title(), on, close_btn)
                 .closable_tab(move |s: &mut H, tx: &mut Tx| close_tab(s, &wk_mid, &mid, tx))
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| pick_tab(s, &wk_pick, &pick, tx));
+                .on_press(move |s: &mut H, tx: &mut Tx| pick_tab(s, &wk_pick, &pick, tx));
             strip.child(tab)
         },
     );
-    let add = add_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| new_tab(s, tx));
+    let add = add_button_shell(p).on_press(|s: &mut H, tx: &mut Tx| new_tab(s, tx));
     let size = rune::memo::layout_with("narrow-terminal-body", |r| (r[2], r[3]))
         .unwrap_or((s.narrow_width() - 2.0, 600.0));
     let body = match (ws.and_then(|w| w.failure.clone()), active.as_deref()) {
@@ -55,7 +58,14 @@ pub fn view<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, sid: &str) -> El {
             .center()
             .px(16.0)
             .child(text(why).font(UI).color(p.muted)),
-        (None, Some(id)) => grid::render_terminal_pane(s, p, &wk, Some(id), size, 1.0, !s.is_composer_focused(), true),
+        (None, Some(id)) => {
+            let el = grid::render_terminal_pane(s, p, &wk, Some(id), size, 1.0, !s.is_composer_focused(), true);
+            grid::mark_tab_narrow_shown(id);
+            if ws.is_some_and(|w| w.tabs.iter().any(|t| t.id == id && matches!(t.mount, crate::mount::Mount::Unmounted))) {
+                ops::terminal_waker(s)();
+            }
+            el
+        }
         (None, None) => col()
             .key("narrow-terminal-loading")
             .grow(1.0)

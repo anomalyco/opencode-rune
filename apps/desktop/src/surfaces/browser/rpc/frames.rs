@@ -19,9 +19,26 @@ pub(super) struct FrameEventEffects {
 }
 
 pub(super) enum EvalTargetError {
-    DocumentChanged(String),
-    Failed(String),
+    DocumentChanged(Box<str>),
+    Failed(Box<str>),
 }
+
+impl EvalTargetError {
+    #[cold]
+    #[inline(never)]
+    fn document_changed(msg: impl Into<Box<str>>) -> Self {
+        Self::DocumentChanged(msg.into())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn failed(msg: impl Into<Box<str>>) -> Self {
+        Self::Failed(msg.into())
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EvalTargetError>() == 24);
 
 #[derive(Default)]
 pub(super) struct TabFrameState {
@@ -464,9 +481,7 @@ impl TabFrameState {
     /// overflowed [`MAX_TRACKED_FRAMES`] so a 257th iframe cannot evade server authorization.
     pub fn source_urls(&self, main_url: &str) -> Result<Vec<String>, String> {
         if self.frame_cap_exceeded {
-            return Err(format!(
-                "Tab exceeded {MAX_TRACKED_FRAMES} tracked frames; cannot verify authorization targets safely."
-            ));
+            return Err(frame_cap_exceeded_error());
         }
         let mut urls: Vec<String> = Vec::with_capacity(self.frame_urls.len() + 1);
         if !main_url.is_empty() {
@@ -477,7 +492,7 @@ impl TabFrameState {
                 urls.push(url.clone());
             }
         }
-        urls.sort();
+        urls.sort_unstable();
         urls.dedup();
         Ok(urls)
     }
@@ -499,12 +514,11 @@ impl TabFrameState {
                         .get(fid)
                         .map(String::as_str)
                         .unwrap_or("chrome-extension://");
-                    return Err(EvalTargetError::Failed(extension_page_refusal(url)));
+                    return Err(EvalTargetError::failed(extension_page_refusal(url)));
                 }
                 if !self.frame_urls.contains_key(fid) && self.main_frame_id.as_deref() != Some(fid) {
-                    return Err(EvalTargetError::Failed(
-                        "Frame ID was not found in this tab. Call browser.frames({tabID}) and pass a current frameID."
-                            .into(),
+                    return Err(EvalTargetError::failed(
+                        "Frame ID was not found in this tab. Call browser.frames({tabID}) and pass a current frameID.",
                     ));
                 }
                 fid
@@ -512,9 +526,8 @@ impl TabFrameState {
             None => match self.main_frame_id.as_deref() {
                 Some(mid) => mid,
                 None if require_pinned => {
-                    return Err(EvalTargetError::DocumentChanged(
-                        "Main frame execution context is unavailable yet. Retry after the document settles."
-                            .into(),
+                    return Err(EvalTargetError::document_changed(
+                        "Main frame execution context is unavailable yet. Retry after the document settles.",
                     ));
                 }
                 None => return Ok((None, None)),
@@ -524,15 +537,13 @@ impl TabFrameState {
             return Ok((Some(*cid), sid.clone()));
         }
         if require_pinned {
-            return Err(EvalTargetError::DocumentChanged(
-                "Frame execution context is unavailable or navigated. Refresh state and retry."
-                    .into(),
+            return Err(EvalTargetError::document_changed(
+                "Frame execution context is unavailable or navigated. Refresh state and retry.",
             ));
         }
         if frame_id.is_some() {
-            return Err(EvalTargetError::Failed(
-                "Frame context is unavailable on this browser engine. Call browser.frames({tabID}) or omit frameID."
-                    .into(),
+            return Err(EvalTargetError::failed(
+                "Frame context is unavailable on this browser engine. Call browser.frames({tabID}) or omit frameID.",
             ));
         }
         Ok((None, None))
@@ -595,4 +606,11 @@ fn collect_frame_tree(
             collect_frame_tree(child, Some(fid), is_ext, out);
         }
     }
+}
+
+/// Builds the fail-closed frame-cap error off the hot `source_urls` path.
+#[cold]
+#[inline(never)]
+fn frame_cap_exceeded_error() -> String {
+    format!("Tab exceeded {MAX_TRACKED_FRAMES} tracked frames; cannot verify authorization targets safely.")
 }

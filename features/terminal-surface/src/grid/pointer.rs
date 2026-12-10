@@ -169,6 +169,14 @@ fn handle_drag(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, d: &mu
 /// auto-scroll interval does (`selection-manager.ts:797-829`). The session runs the scroll before
 /// the selection, so the edge row is the one the scroll brought into view.
 pub(crate) fn poll_edge_scroll(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
+    let any_active = host
+        .terminal_untracked()
+        .workspaces
+        .values()
+        .any(|ws| ws.tabs.iter().any(|t| t.edge_scroll.is_some()));
+    if !any_active {
+        return false;
+    }
     let now = tx.clock();
     let mut stepped = false;
     for ws in host.terminal_mut().workspaces.values_mut() {
@@ -434,7 +442,7 @@ fn scrollbar_shell(p: &Pal, track_h: f32, thumb_y: f32, thumb_h: f32) -> El {
 pub(super) fn render_quote_bar<H: TerminalSurfaceHost + 'static>(p: &Pal, ws_key: &str, tab_id: &str, cell: (f32, f32)) -> El {
     let (wk, tid) = (ws_key.to_owned(), tab_id.to_owned());
     let button = quote_button_shell(p)
-        .on_press_tx(move |app: &mut H, tx: &mut Tx| handle_quote_press(app, &wk, &tid, cell, tx));
+        .on_press(move |app: &mut H, tx: &mut Tx| handle_quote_press(app, &wk, &tid, cell, tx));
     quote_toolbar_shell(p, button)
 }
 

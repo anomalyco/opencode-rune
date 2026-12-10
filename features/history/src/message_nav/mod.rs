@@ -93,11 +93,12 @@ pub trait MessageNavHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays
 /// Where the session's timeline is, and the prompt a step chose.
 #[derive(Default)]
 pub struct MessageNav {
-    /// The timeline region's rect in window points, from its last layout.
-    pub view: Option<[f32; 4]>,
+    /// The timeline region's rect in window points, from its last layout (interior-mutable so
+    /// `on_layout_tx` updates during pane drags never bump the tracked slot version).
+    pub view: Cell<Option<[f32; 4]>>,
     /// The session page's rect, from its last layout: Desktop's timeline scroll view runs under
     /// the composer to the page's bottom, and Find centres a match in that (`find::seek_active`).
-    pub page: Option<[f32; 4]>,
+    pub page: Cell<Option<[f32; 4]>>,
     pub cursor: Cursor,
     /// The open timeline's scroll offset, as its viewport last reported it.
     offset: Rc<Cell<f32>>,
@@ -226,7 +227,7 @@ pub fn prepare_navigate(host: &mut dyn MessageNavHost, offset: i32, tx: &mut Tx)
         jump_by(host, &sid, Some(current), offset, tx);
         return None;
     }
-    let Some([x, y, w, _]) = host.message_nav().view else {
+    let Some([x, y, w, _]) = host.message_nav().view.get() else {
         jump_by(host, &sid, None, offset, tx);
         return None;
     };
@@ -273,7 +274,7 @@ fn jump_by(host: &mut dyn MessageNavHost, sid: &str, current: Option<String>, of
     let scroll = format!("scroll-{sid}");
     if target == end {
         drop(step(&mut host.message_nav_mut().cursor, Event::Cleared));
-        tx.scroll_to_bottom_instant(scroll);
+        tx.scroll_to_y(scroll, f32::MAX);
         return;
     }
     let (prompt, row) = list[target as usize].clone();
@@ -283,7 +284,7 @@ fn jump_by(host: &mut dyn MessageNavHost, sid: &str, current: Option<String>, of
     let more = host.more_above(sid);
     let words = host.transcript(sid).and_then(|t| {
         t.messages.iter().enumerate().find_map(|(i, m)| match m {
-            Message::User { id, text } if *id == prompt => Some(turn_words(turn_of(t, i), more, text)),
+            Message::User { id, text } if *id == prompt => Some(text.with_str(|s| turn_words(turn_of(t, i), more, s))),
             _ => None,
         })
     });

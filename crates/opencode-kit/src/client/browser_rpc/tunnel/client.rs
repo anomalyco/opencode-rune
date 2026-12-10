@@ -29,6 +29,16 @@ pub const TUNNEL_CONNECTION_HEADER: &str = "x-opencode-browser-connection";
 pub const TUNNEL_PROTOCOL_HEADER: &str = "x-opencode-browser-protocol";
 pub const PREWARM_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The error for a server URL that is neither `http` nor `https`, naming its scheme lowercased.
+#[cold]
+#[inline(never)]
+fn unsupported_scheme(scheme_raw: &str) -> TunnelUpgradeError {
+    TunnelUpgradeError::new(
+        TunnelUpgradeFailureKind::Protocol,
+        format!("Unsupported server URL protocol for browser tunnel: {}:", scheme_raw.to_ascii_lowercase()),
+    )
+}
+
 /// Derives the binary WebSocket upgrade URL solely from `server_url`, preserving any reverse-proxy
 /// base path prefix, and strictly validates `reply_path` against `BROWSER_TUNNEL_PATH`
 /// (`packages/gui-plugins/src/browser/tunnel-client.ts:41-86`).
@@ -54,16 +64,12 @@ pub fn resolve_browser_tunnel_url(
             "Unsupported server URL protocol for browser tunnel: invalid",
         ));
     };
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let ws_scheme = match scheme.as_str() {
-        "http" => "ws",
-        "https" => "wss",
-        other => {
-            return Err(TunnelUpgradeError::new(
-                TunnelUpgradeFailureKind::Protocol,
-                format!("Unsupported server URL protocol for browser tunnel: {other}:"),
-            ));
-        }
+    let ws_scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        "ws"
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        "wss"
+    } else {
+        return Err(unsupported_scheme(scheme_raw));
     };
 
     let without_frag = rest.split('#').next().unwrap_or(rest);
@@ -91,18 +97,11 @@ pub fn resolve_browser_tunnel_url(
             "Derived browser tunnel upgrade URL did not match configured server authority.",
         ));
     }
-    let expected_pathname = format!("{prefix}{BROWSER_TUNNEL_PATH}");
-    let mut url = format!(
-        "{ws_scheme}://{authority}{expected_pathname}?location%5Bdirectory%5D={}",
+    // `packages/protocol/src/groups/location.ts:6-15`: `location` query carries only `directory`.
+    Ok(format!(
+        "{ws_scheme}://{authority}{prefix}{BROWSER_TUNNEL_PATH}?location%5Bdirectory%5D={}",
         encode_component(&location.directory),
-    );
-    if let Some(ws) = &location.workspace_id
-        && !ws.is_empty()
-    {
-        url.push_str("&location%5Bworkspace%5D=");
-        url.push_str(&encode_component(ws));
-    }
-    Ok(url)
+    ))
 }
 
 /// Opens one authenticated binary WebSocket using a single-use ticket in
@@ -249,6 +248,14 @@ fn classify_ws_handshake_error(err: WsError) -> TunnelUpgradeError {
                     ),
                     status,
                 )
+            } else if matches!(status, 408 | 429 | 502 | 503 | 504) {
+                TunnelUpgradeError::with_status(
+                    TunnelUpgradeFailureKind::Transport,
+                    format!(
+                        "Browser stream tunnel upgrade hit transient HTTP {status}; retrying."
+                    ),
+                    status,
+                )
             } else {
                 TunnelUpgradeError::with_status(
                     TunnelUpgradeFailureKind::Blocked,
@@ -278,12 +285,16 @@ fn classify_ws_handshake_error(err: WsError) -> TunnelUpgradeError {
         other => {
             let msg = other.to_string();
             let upper = msg.to_ascii_uppercase();
-            if upper.contains("CERT")
-                || upper.contains("TLS")
-                || upper.contains("SSL")
-                || upper.contains("HOSTNAME")
-                || upper.contains("SELF_SIGNED")
-                || upper.contains("UNABLE_TO_VERIFY")
+            let is_transient_io = upper.contains("CONNECTION RESET")
+                || upper.contains("BROKEN PIPE")
+                || upper.contains("UNEXPECTED EOF")
+                || upper.contains("TIMED OUT");
+            if !is_transient_io
+                && (upper.contains("CERT")
+                    || upper.contains("SELF_SIGNED")
+                    || upper.contains("UNABLE_TO_VERIFY")
+                    || upper.contains("UNKNOWN ISSUER")
+                    || upper.contains("HOSTNAME"))
             {
                 TunnelUpgradeError::new(
                     TunnelUpgradeFailureKind::Tls,

@@ -1,7 +1,7 @@
 //! Pure-Rust desktop driver for the OpenCode server's `experimental.browser` v4 RPC protocol
 //! (`packages/gui-plugins/src/browser/{pane,pane-machine,machine,model}.ts`, `PRE-08` `#63500`).
 //!
-//! Lives in `StateSlots` (`BROWSER_RPC`, zero fields on `struct App`), wakes zero Luau VMs, and
+//! Lives in `StateSlots` (`BROWSER_RPC`, zero fields on `struct App`), wakes zero plugin VMs, and
 //! keeps every session's tab namespace (`tab_<uuid>`) isolated by construction.
 
 mod comes_back;
@@ -9,10 +9,15 @@ mod exec;
 pub mod express;
 mod frames;
 mod hold;
+mod idle_prune;
 mod pending_previews;
+mod reconcile;
+mod router;
 mod session;
+mod stamp;
 mod start_gate;
 mod suppression;
+pub(crate) mod diag_log;
 mod tunnel;
 mod workers;
 
@@ -21,22 +26,26 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::browser_rpc::{
-    AttachEffect, AttachEvent, AttachOutcome, Command, LocationRef, Outcome,
-    RpcCallError, decode_control, failure_code,
+    AttachEffect, AttachEvent, AttachOutcome, Command, Outcome, RpcCallError, RpcCallErrorKind,
+    decode_control,
+    failure_code,
 };
 use opencode_kit::client::Server;
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
-pub use self::comes_back::person_came;
-pub use self::exec::wake::{is_tab_or_session_busy, on_tab_hibernated};
+pub use self::comes_back::{on_location_shutdown, person_came};
+pub use self::exec::wake::{is_tab_or_session_busy, on_tab_closed, on_tab_hibernated};
+use self::reconcile::{reconcile_sessions, resolve_server, same_handle, session_running_on};
+pub use self::reconcile::{dispose_all, on_server_replaced};
+pub(crate) use self::session::trim_cold_captures;
 use self::session::SessionAttachment;
 pub use self::tunnel::grant_remote_navigation;
+pub use self::start_gate::hold_start_gate;
 use self::start_gate::{StartWaiter, drain_start_waiters};
-pub use self::start_gate::{hold_start_gate, release_start_waiters};
 use self::suppression::{maybe_start_capability_probe, server_suppressed, session_suppressed, sync_mcp_suppression};
-use crate::{App, Route, Source};
+use crate::{App, Source};
 
 pub static BROWSER_RPC: Slot<BrowserRpcState> = Slot::new();
 
@@ -64,11 +73,12 @@ pub(super) enum WorkerMsg {
     AttachEnded {
         server_key: ServerKey,
         session_id: String,
+        generation: u64,
         attempt: u64,
         outcome: AttachOutcome,
     },
     /// The session's Location answered its plugin list (`AttachEffect::ListPlugins`): `any` when it names a plugin.
-    PluginsListed { server_key: ServerKey, session_id: String, attempt: u64, any: bool },
+    PluginsListed { server_key: ServerKey, session_id: String, generation: u64, attempt: u64, any: bool },
     /// Prewarmed binary WebSocket stream connected and now owns attachment liveness (`opencode#66217`).
     StreamActivated { server_key: ServerKey, session_id: String, attempt: u64 },
     /// Liveness-owning binary WebSocket stream closed or was replaced (`opencode#66217`).
@@ -98,6 +108,12 @@ pub(super) enum ServerRpcVerdict {
 
 pub struct BrowserRpcState {
     sessions: BTreeMap<(ServerKey, String), SessionAttachment>,
+    /// Cold stash of `host_id -> tab_<uuid>` wire tab IDs preserved when an offscreen idle
+    /// session owning only hibernated tabs is pruned; cleaned on tab/session close.
+    preserved_wire_tabs: BTreeMap<(ServerKey, String), BTreeMap<u64, String>>,
+    /// Cold stash of desktop-owned captures preserved across idle pruning so offscreen captures
+    /// never pin a `browser-rpc-attach` OS thread; restored on lazy re-attach and trimmed on rest.
+    preserved_captures: BTreeMap<(ServerKey, String), session::PreservedSessionCaptures>,
     /// Sessions that attach while they stay open: the ones the person routed into on this window,
     /// and the ones that ran in a tab nobody had opened (`comes_back::unopened`).
     routed_sessions: BTreeSet<(ServerKey, String)>,
@@ -116,39 +132,52 @@ pub struct BrowserRpcState {
     mcp_suppressed: BTreeMap<ServerKey, (Server, BTreeSet<String>)>,
     tunnels: tunnel::RemoteTunnelManager,
     worker_tx: Sender<WorkerMsg>,
-    worker_rx: Receiver<WorkerMsg>,
+    pub(super) worker_rx: Receiver<WorkerMsg>,
+    /// Single buffered worker completion peeked when a bounded poll slice hits its budget.
+    pub(super) held_worker_msg: Option<WorkerMsg>,
     waker: Option<Waker>,
     next_diag_scope: u64,
     ref_counter: u64,
     /// App-wide single active trace owner (`Some(host_id)` while tracing; official `shared.trace`).
     pub(super) active_trace_host: Option<u64>,
+    router: router::EventRouter,
     holds: hold::RpcHoldManager,
     wake: std::cell::Cell<hold::RpcWake>,
+    idle_sweep: std::cell::Cell<idle_prune::IdleSweepState>,
+    reconcile_stamp: std::cell::Cell<Option<stamp::ReconcileStamp>>,
+    tabs_sync_stamp: std::cell::Cell<Option<stamp::TabsSyncStamp>>,
+    session_summary: std::cell::Cell<Option<(u64, stamp::SessionSummary)>>,
+    live_tabs_cache: std::cell::Cell<Option<((u64, u64), (u64, u32))>>,
+    holds_quiet_cache: std::cell::Cell<Option<(stamp::HoldsQuietStamp, Option<Instant>)>>,
+    holds_busy_cache: std::cell::Cell<Option<stamp::HoldsBusyCache>>,
+    /// Narrow `Tracked` cell bumped only when UI-visible RPC ownership or suppression changes,
+    /// isolating UI readers from internal poll/command/CDP/timer ticks on `BROWSER_RPC`.
+    ui_tracked: rune::Tracked<()>,
+    ui_digest: std::cell::Cell<u64>,
 }
 
 impl Default for BrowserRpcState {
     fn default() -> Self {
         let (worker_tx, worker_rx) = mpsc::channel();
-        Self {
-            sessions: BTreeMap::new(),
-            routed_sessions: BTreeSet::new(),
-            on_screen: None,
-            created_starts: BTreeSet::new(),
-            start_waiters: Vec::new(),
-            sse_connected: BTreeMap::new(),
-            server_verdicts: BTreeMap::new(),
-            probe_gen: 0,
-            mcp_suppressed: BTreeMap::new(),
-            tunnels: tunnel::RemoteTunnelManager::default(),
-            worker_tx,
-            worker_rx,
-            waker: None,
-            next_diag_scope: 1,
-            ref_counter: 0,
-            active_trace_host: None,
-            holds: hold::RpcHoldManager::default(),
+        let st = Self {
+            sessions: BTreeMap::new(), preserved_wire_tabs: BTreeMap::new(),
+            preserved_captures: BTreeMap::new(),
+            routed_sessions: BTreeSet::new(), on_screen: None,
+            created_starts: BTreeSet::new(), start_waiters: Vec::new(), sse_connected: BTreeMap::new(),
+            server_verdicts: BTreeMap::new(), probe_gen: 0, mcp_suppressed: BTreeMap::new(),
+            tunnels: Default::default(), worker_tx, worker_rx, held_worker_msg: None, waker: None,
+            next_diag_scope: 1, ref_counter: 0, active_trace_host: None,
+            router: Default::default(), holds: Default::default(),
             wake: std::cell::Cell::new(hold::RpcWake::Idle),
-        }
+            idle_sweep: std::cell::Cell::new(idle_prune::IdleSweepState::Idle),
+            reconcile_stamp: Default::default(), tabs_sync_stamp: Default::default(),
+            session_summary: Default::default(), live_tabs_cache: Default::default(),
+            holds_quiet_cache: Default::default(), holds_busy_cache: Default::default(),
+            ui_tracked: rune::Tracked::new(()),
+            ui_digest: std::cell::Cell::new(0),
+        };
+        st.ui_digest.set(suppression::ui_visible_digest(&st));
+        st
     }
 }
 
@@ -159,7 +188,8 @@ pub fn is_mcp_browser_suppressed(app: &App, server_key: &ServerKey, session_id: 
     if !app.live() {
         return false;
     }
-    let st = app.kernel.slots.get(&BROWSER_RPC);
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    let _ = &*st.ui_tracked;
     match session_id {
         Some(sid) => session_suppressed(app, st, server_key, sid),
         None => server_suppressed(st, server_key),
@@ -169,32 +199,23 @@ pub fn is_mcp_browser_suppressed(app: &App, server_key: &ServerKey, session_id: 
 /// Returns the owning `ServerKey` of any session tracked in `BROWSER_RPC` (including background
 /// remote-server sessions not currently active in the window).
 pub fn server_for_session(app: &App, session_id: &str) -> Option<ServerKey> {
-    app.kernel
-        .slots
-        .get(&BROWSER_RPC)
-        .sessions
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    let _ = &*st.ui_tracked;
+    st.sessions
         .keys()
         .find(|(_, sid)| sid == session_id)
         .map(|(k, _)| k.clone())
 }
 
-/// Whether `session_id` on `server_key` has settled its attachment attempt for `BuiltinPromptGate`.
-#[allow(dead_code)]
-pub fn session_prompt_gate_settled(app: &App, server_key: &ServerKey, session_id: &str) -> bool {
-    app.kernel
-        .slots
-        .get(&BROWSER_RPC)
-        .sessions
-        .get(&(server_key.clone(), session_id.to_owned()))
-        .is_none_or(|att| att.attach.prompt_gate_settled())
-}
 
 use self::workers::{clear_base_connected, is_base_connected, mark_base_connected};
 
 /// Called when `/api/event` drops (`Incoming::StreamDown`) so stale connected bases and remote
 /// tunnels are cleared immediately.
 pub fn on_sse_disconnected(app: &mut App, server_key: &ServerKey) {
-    if let Some(srv) = live_server_clone(app) {
+    if let Some(srv) = resolve_server(app, server_key)
+        && !crate::servers::runtime::other_server_uses_base(app, server_key, &srv.base)
+    {
         clear_base_connected(&srv.base);
     }
     app.kernel
@@ -202,18 +223,44 @@ pub fn on_sse_disconnected(app: &mut App, server_key: &ServerKey) {
         .get_mut(&BROWSER_RPC)
         .sse_connected
         .insert(server_key.clone(), false);
+    comes_back::prune_offscreen(app, server_key);
     tunnel::suspend_server_tunnels(app, server_key);
     drain_start_waiters(app);
 }
 
+fn collect_and_apply_session_effects(
+    app: &mut App,
+    server_key: &ServerKey,
+    pred: impl Fn(&SessionAttachment) -> bool,
+    make_event: impl Fn() -> AttachEvent,
+) {
+    let now = Instant::now();
+    let mut pending_effects = Vec::new();
+    {
+        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+        for ((k, sid), att) in &mut st.sessions {
+            if k == server_key && pred(att) {
+                let effs = att.attach.step(make_event(), now);
+                if !effs.is_empty() {
+                    pending_effects.push(((k.clone(), sid.clone()), effs));
+                }
+            }
+        }
+    }
+    apply_batch_effects(app, pending_effects, None);
+    maybe_start_capability_probe(app);
+    sync_mcp_suppression(app);
+}
+
 /// Called when `/api/event` opens or reconnects (`Incoming::Opened` / `Incoming::Reconnected`).
 pub fn on_sse_connected(app: &mut App, server_key: &ServerKey) {
-    let srv = live_server_clone(app);
+    let srv = resolve_server(app, server_key);
     if let Some(s) = &srv {
         mark_base_connected(&s.base);
     }
-    let now = Instant::now();
-    let mut pending_effects = Vec::new();
+    if app.kernel.slots.untracked(&BROWSER_RPC).sse_connected.contains_key(server_key) {
+        comes_back::prune_offscreen(app, server_key);
+    }
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let was_connected = st.sse_connected.insert(server_key.clone(), true).is_some();
@@ -226,63 +273,67 @@ pub fn on_sse_connected(app: &mut App, server_key: &ServerKey) {
             st.probe_gen = st.probe_gen.saturating_add(1);
             st.server_verdicts.remove(server_key);
         }
-        for ((k, sid), att) in &mut st.sessions {
-            if k == server_key {
-                let effs = att.attach.step(AttachEvent::ServerConnected, now);
-                if !effs.is_empty() {
-                    pending_effects.push(((k.clone(), sid.clone()), effs));
-                }
-            }
-        }
     }
-    apply_batch_effects(app, pending_effects, None);
-    maybe_start_capability_probe(app);
-    sync_mcp_suppression(app);
+    collect_and_apply_session_effects(
+        app,
+        server_key,
+        |att| srv.as_ref().is_none_or(|s| same_handle(&att.server, s)),
+        || AttachEvent::ServerConnected,
+    );
 }
 
 /// Called when the server emits `plugin.updated` (`PRE-08` `#63500`): clears any cached server
 /// capability verdict and immediately re-probes `Unavailable` / `Unsupported` / `Backoff`
 /// attachments (or the server itself when no session is open) on `server_key`.
 pub fn on_plugin_updated(app: &mut App, server_key: &ServerKey) {
-    let now = Instant::now();
-    let mut pending_effects = Vec::new();
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         st.probe_gen = st.probe_gen.saturating_add(1);
         st.server_verdicts.remove(server_key);
-        for ((k, sid), att) in &mut st.sessions {
-            if k == server_key {
-                let effs = att.attach.step(AttachEvent::PluginUpdated, now);
-                if !effs.is_empty() {
-                    pending_effects.push(((k.clone(), sid.clone()), effs));
-                }
-            }
-        }
     }
-    apply_batch_effects(app, pending_effects, None);
-    maybe_start_capability_probe(app);
-    sync_mcp_suppression(app);
+    collect_and_apply_session_effects(app, server_key, |_| true, || AttachEvent::PluginUpdated);
 }
 
-/// Routes an SSE `rpc.experimental.browser.control` frame to the owning attachment (`connectionID`).
+/// Routes an SSE `rpc.experimental.browser.control` frame to the owning attachment in O(1) via `EventRouter`.
 pub fn on_control_event(app: &mut App, server_key: &ServerKey, data: &Value) {
     let Some(conn_id) = data.get("connectionID").and_then(Value::as_str) else { return };
+    let target = {
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        st.router
+            .lookup_connection(server_key, conn_id)
+            .filter(|owner| {
+                st.sessions.get(&owner.key).is_some_and(|att| {
+                    att.generation == owner.generation && att.attach.connection_id() == Some(conn_id)
+                })
+            })
+            .cloned()
+    };
+    let Some(owner) = target else {
+        return;
+    };
     let now = Instant::now();
     let mut pending_effects = Vec::new();
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-        for ((k, sid), att) in &mut st.sessions {
-            if k == server_key && att.attach.connection_id() == Some(conn_id) {
-                let frame = decode_control(conn_id, data);
-                let effs = att.attach.step(AttachEvent::Control { frame }, now);
-                if !effs.is_empty() {
-                    pending_effects.push(((k.clone(), sid.clone()), effs));
-                }
-                break;
+        if let Some(att) = st.sessions.get_mut(&owner.key)
+            && att.generation == owner.generation
+            && att.attach.connection_id() == Some(conn_id)
+        {
+            let frame = decode_control(conn_id, data);
+            let effs = att.attach.step(AttachEvent::Control { frame }, now);
+            let next_conn = att.attach.connection_id().map(str::to_owned);
+            let generation = att.generation;
+            st.router.sync_connection(&owner.key, generation, next_conn.as_deref());
+            if !effs.is_empty() {
+                pending_effects.push((owner.key, effs));
             }
         }
     }
-    apply_batch_effects(app, pending_effects, None);
+    if !pending_effects.is_empty() {
+        apply_batch_effects(app, pending_effects, None);
+    } else {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
 }
 
 /// Called when `session.created`, `session.moved`, or `session.deleted` arrives over SSE.
@@ -293,249 +344,214 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
         "session.deleted" => AttachEvent::Dispose,
         _ => return,
     };
-    let now = Instant::now();
     let key = (server_key.clone(), session_id.to_owned());
+    if ty == "session.deleted" {
+        let has_cold = {
+            let st = app.kernel.slots.untracked(&BROWSER_RPC);
+            st.preserved_wire_tabs.contains_key(&key)
+                || st.preserved_captures.contains_key(&key)
+                || st.routed_sessions.contains(&key)
+        };
+        if has_cold {
+            let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+            st.routed_sessions.remove(&key);
+            st.preserved_wire_tabs.remove(&key);
+            if let Some(old) = st.preserved_captures.remove(&key) {
+                session::offload_preserved(old);
+            }
+        }
+    }
+    if !app.kernel.slots.untracked(&BROWSER_RPC).sessions.contains_key(&key) {
+        return;
+    }
+    let now = Instant::now();
     let effs = {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let Some(att) = st.sessions.get_mut(&key) else { return };
         att.attach.step(event, now)
     };
-    if !effs.is_empty() {
+    let had_effects = !effs.is_empty();
+    if had_effects {
         apply_batch_effects(app, vec![(key.clone(), effs)], None);
     }
-    if ty == "session.deleted" {
+    let deleted = ty == "session.deleted";
+    if deleted {
         let removed = {
             let st = app.kernel.slots.get_mut(&BROWSER_RPC);
             st.routed_sessions.remove(&key);
-            st.sessions.remove(&key)
+            st.preserved_wire_tabs.remove(&key);
+            if let Some(old) = st.preserved_captures.remove(&key) {
+                session::offload_preserved(old);
+            }
+            st.remove_session(&key)
         };
         if let Some(mut att) = removed {
             att.dispose_cleanup(app);
+        }
+    }
+    if !had_effects || deleted {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
+}
+
+fn min_wake(cur: &mut Option<Instant>, next: Instant) {
+    *cur = Some((*cur).map_or(next, |c| c.min(next)));
+}
+
+fn finish_poll_wake(app: &App, st: &BrowserRpcState, now: Instant, earliest: Option<Instant>, needs_rearm_wake: bool, tx: &mut Tx) {
+    let combined = match (earliest, idle_prune::next_wake(st)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let mut wake = st.wake.get();
+    if let Some(delay) = wake.step(now, combined) {
+        tx.wake_after(delay);
+    }
+    st.wake.set(wake);
+    if needs_rearm_wake {
+        let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+        if host.message_waker().is_some() {
+            host.rearm_message_waker();
+        } else if let Some(w) = st.waker.as_ref() {
+            w();
         }
     }
 }
 
 /// Main per-frame poll wired into `stage::REACT_PANELS` right after `browser.poll`.
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    let now = Instant::now();
-    let mut changed = false;
-
-    // 1. Drain worker messages (attach outcomes & fetched commands).
-    let msgs: Vec<WorkerMsg> = app.kernel.slots.untracked(&BROWSER_RPC).worker_rx.try_iter().collect();
-    let mut pending_effects = Vec::new();
-    let mut fetched_commands = Vec::new();
-    for msg in msgs {
-        changed = true;
-        match msg {
-            WorkerMsg::AttachEnded { server_key, session_id, attempt, outcome } => {
-                let key = (server_key, session_id);
-                let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-                if let Some(att) = st.sessions.get_mut(&key) {
-                    let effs = att.attach.step(AttachEvent::AttachEnded { attempt, outcome }, now);
-                    if !effs.is_empty() {
-                        pending_effects.push((key, effs));
-                    }
-                }
-            }
-            WorkerMsg::PluginsListed { server_key, session_id, attempt, any } => {
-                let key = (server_key, session_id);
-                let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-                if let Some(att) = st.sessions.get_mut(&key) {
-                    let effs = att.attach.step(AttachEvent::PluginsListed { attempt, any }, now);
-                    if !effs.is_empty() {
-                        pending_effects.push((key, effs));
-                    }
-                }
-            }
-            WorkerMsg::StreamActivated { server_key, session_id, attempt } => {
-                let key = (server_key, session_id);
-                let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-                if let Some(att) = st.sessions.get_mut(&key) {
-                    let _ = att.attach.step(AttachEvent::StreamActivated { attempt }, now);
-                }
-            }
-            WorkerMsg::StreamEnded { server_key, session_id, attempt, replaced, reason } => {
-                let key = (server_key, session_id);
-                let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-                if let Some(att) = st.sessions.get_mut(&key) {
-                    let effs = att.attach.step(AttachEvent::StreamEnded { attempt, replaced, reason }, now);
-                    if !effs.is_empty() {
-                        pending_effects.push((key, effs));
-                    }
-                }
-            }
-            WorkerMsg::CommandFetched { server_key, session_id, connection_id, request_id, result } => {
-                fetched_commands.push(((server_key, session_id), connection_id, request_id, result));
-            }
-            WorkerMsg::ProbeEnded { server_key, server, generation, supported } => {
-                let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-                if st
-                    .server_verdicts
-                    .get(&server_key)
-                    .is_some_and(|(_, g, v)| *g == generation && matches!(v, ServerRpcVerdict::Probing))
-                {
-                    let verdict = match supported {
-                        Some(true) => ServerRpcVerdict::Supported,
-                        Some(false) => ServerRpcVerdict::LegacyAllowed,
-                        None => ServerRpcVerdict::TransientError,
-                    };
-                    st.server_verdicts.insert(server_key, (server, generation, verdict));
-                }
-            }
-        }
+    if stamp::is_dormant_poll(app) {
+        return false;
     }
+    let started = Instant::now();
+    let now = started;
+    let mut changed = false;
+    let has_waker = rune::Tracked::untracked(&app.workspace_panes.browser)
+        .host
+        .message_waker()
+        .is_some()
+        || app.kernel.slots.untracked(&BROWSER_RPC).waker.is_some();
+
+    // 1. Drain worker messages under count + wall-time budgets (one-by-one, zero unbounded drain).
+    let router::WorkerDrain {
+        changed: worker_changed,
+        yielded: mut needs_rearm_wake,
+        pending_effects,
+        fetched_commands,
+    } = router::drain_worker_msgs(app, started, has_waker);
+    changed |= worker_changed;
     apply_batch_effects(app, pending_effects, None);
 
-    // 2. Reconcile open sessions against the active live server.
+    // 2. Reconcile open sessions across all live servers (active and parked).
     changed |= reconcile_sessions(app, now);
 
-    // 3. Route CDP events into diagnostics, frames, and active trace/heap buffers.
-    if app.workspace_panes.browser.host.has_cdp_events() {
-        let events: Vec<_> = app.workspace_panes.browser.host.drain_cdp_events().collect();
-        let mut oopif_enables: Vec<(u64, String)> = Vec::new();
-        let mut oopif_detaches: Vec<(u64, String)> = Vec::new();
-        {
-            let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-            for ev in events {
-                for att in st.sessions.values_mut() {
-                    if let Some(diag) = att.diagnostics.get_mut(&ev.tab_id) {
-                        diag.ingest_cdp_event(&ev.method, &ev.params, ev.session_id.as_deref());
-                    }
-                    let mut main_nav = false;
-                    if let Some(fr) = att.frames.get_mut(&ev.tab_id) {
-                        let eff = fr.ingest_cdp_event(&ev.method, &ev.params, ev.session_id.as_deref());
-                        for child_sid in eff.enable_sessions {
-                            oopif_enables.push((ev.tab_id, child_sid));
-                        }
-                        for ext_sid in eff.detach_sessions {
-                            oopif_detaches.push((ev.tab_id, ext_sid));
-                        }
-                        main_nav = eff.main_navigated;
-                    }
-                    if main_nav && att.host_to_wire.contains_key(&ev.tab_id) {
-                        att.bump_generation(ev.tab_id);
-                    }
-                    if ev.method == "Input.dragIntercepted"
-                        && let Some(data) = ev.params.get("data")
-                    {
-                        exec::ingest_drag_intercepted(att, ev.tab_id, data.clone());
-                    }
-                    exec::profile::ingest_cdp_event(att, &ev);
-                }
-            }
-        }
-        if app.workspace_panes.browser.host.engine_agent_tools() {
-            let host = &mut app.workspace_panes.browser.host;
-            let engine_auth = host.engine_frame_authority();
-            if !engine_auth {
-                for (tab_id, ext_sid) in oopif_detaches {
-                    let _ = host.send_typed_cdp(tab_id, "Target.detachFromTarget", serde_json::json!({ "sessionId": ext_sid }), None);
-                }
-            }
-            let mut oopif_frame_reqs: Vec<(u64, u64, String)> = Vec::new();
-            let auto_attach = serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true });
-            for (tab_id, child_sid) in oopif_enables {
-                if !engine_auth {
-                    let _ = host.send_typed_cdp(tab_id, "Page.enable", serde_json::json!({}), Some(child_sid.clone()));
-                    let _ = host.send_typed_cdp(tab_id, "Target.setAutoAttach", auto_attach.clone(), Some(child_sid.clone()));
-                }
-                let _ = host.send_typed_cdp(tab_id, "Runtime.enable", serde_json::json!({}), Some(child_sid.clone()));
-                // An OOPIF's console and requests, as official enables them per session (`diagnostics.ts:231-238`).
-                let _ = host.send_typed_cdp(tab_id, "Log.enable", serde_json::json!({}), Some(child_sid.clone()));
-                let net = serde_json::json!({ "maxTotalBufferSize": 5_242_880, "maxResourceBufferSize": 1_048_576, "maxPostDataSize": 20_000 });
-                let _ = host.send_typed_cdp(tab_id, "Network.enable", net, Some(child_sid.clone()));
-                if let Ok(req_id) = host.send_typed_cdp(tab_id, "Page.getFrameTree", serde_json::json!({}), Some(child_sid.clone())) {
-                    oopif_frame_reqs.push((tab_id, req_id, child_sid));
-                }
-            }
-            if !oopif_frame_reqs.is_empty() {
-                let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-                for (tab_id, req_id, child_sid) in oopif_frame_reqs {
-                    for att in st.sessions.values_mut() {
-                        if att.host_to_wire.contains_key(&tab_id) {
-                            att.bootstrap_frame_reqs.push((tab_id, req_id, Some(child_sid.clone())));
-                            break;
-                        }
-                    }
-                }
-            }
+    // 3. Route bounded CDP event slices directly to registered tab owners (O(E), not O(E × A)).
+    let cdp_out = router::dispatch_cdp_events(app, started, has_waker);
+    needs_rearm_wake |= cdp_out.yielded;
+    if cdp_out.unblocked_ui_cdp {
+        changed = true;
+        if let Some(w) = app.kernel.slots.untracked(&BROWSER_RPC).waker.as_ref() {
+            w();
         }
     }
 
+    // 3b. Periodic idle pruning of offscreen, text-only attachments (15 s sweep, >= 30 s idle, cap 2).
+    changed |= idle_prune::poll(app, now);
+
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
+    let pre = stamp::step4_pre(app);
+    let tabs_stamp = stamp::tabs_sync_stamp(app, pre.rpc_ver);
+    let tabs_synced_before = app.kernel.slots.untracked(&BROWSER_RPC).tabs_sync_stamp.get() == Some(tabs_stamp);
     if fetched_commands.is_empty() {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
-        if st.sessions.is_empty() && st.holds.is_idle() {
-            st.wake.set(hold::RpcWake::Idle);
+        if let Some(earliest) = stamp::step4_quiet(app, st, now, pre.rpc_ver, tabs_stamp) {
+            if changed {
+                st.sync_ui_tracked();
+            }
+            finish_poll_wake(app, st, now, earliest, needs_rearm_wake, tx);
             return changed;
         }
     }
-    let (mut sessions, mut holds, mut ref_counter, waker) = {
+    let mut step4_mutated_state = !fetched_commands.is_empty();
+    let (mut sessions, mut preserved_captures, mut holds, mut dirty_sync, mut ref_counter, waker) = {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-        (std::mem::take(&mut st.sessions), std::mem::take(&mut st.holds), st.ref_counter, st.waker.clone())
+        (
+            std::mem::take(&mut st.sessions),
+            std::mem::take(&mut st.preserved_captures),
+            std::mem::take(&mut st.holds),
+            std::mem::take(&mut st.router.dirty_sync_sessions),
+            st.ref_counter,
+            st.waker.clone(),
+        )
     };
 
+    let mut released_pin = false;
     for (key, conn_id, req_id, res) in fetched_commands {
         if let Some(att) = sessions.get_mut(&key) {
+            let was_pinned = comes_back::has_attachment_pin(app, att);
             att.fetch_aborts.remove(&req_id);
             match res {
                 Ok(cmd) => exec::start_command(att, app, conn_id, req_id, cmd, now, waker.clone(), tx),
-                Err(RpcCallError::InvalidInput(msg)) => {
-                    if att.attach.is_request_in_flight(&conn_id, &req_id) {
-                        att.enqueue_result(
-                            &conn_id,
-                            req_id.clone(),
-                            Outcome::fail(failure_code::UNSUPPORTED, msg),
-                        );
+                Err(err) => match err.into_kind() {
+                    RpcCallErrorKind::InvalidInput(msg) => {
+                        if att.attach.is_request_in_flight(&conn_id, &req_id) {
+                            att.enqueue_result(
+                                &conn_id,
+                                req_id.clone(),
+                                Outcome::fail(failure_code::UNSUPPORTED, msg),
+                            );
+                            let _ = att.attach.step(AttachEvent::CommandFinished { request_id: req_id }, now);
+                        }
+                    }
+                    _ => {
                         let _ = att.attach.step(AttachEvent::CommandFinished { request_id: req_id }, now);
                     }
-                }
-                Err(_) => {
-                    let _ = att.attach.step(AttachEvent::CommandFinished { request_id: req_id }, now);
-                }
+                },
             }
+            dirty_sync.insert(key);
+            if was_pinned && !comes_back::has_attachment_pin(app, att) { released_pin = true; }
         }
     }
 
     let mut tick_effects = Vec::new();
     let mut earliest_wake: Option<Instant> = None;
     for (key, att) in &mut sessions {
-        if att.drain_bootstrap_frames(app) {
-            let retry_at = now + std::time::Duration::from_millis(25);
-            earliest_wake = Some(earliest_wake.map_or(retry_at, |cur| cur.min(retry_at)));
+        let was_pinned = comes_back::has_attachment_pin(app, att);
+        let mut att_mutated = dirty_sync.contains(key);
+        if !att.bootstrap_frame_reqs.is_empty() && att.drain_bootstrap_frames(app) {
+            min_wake(&mut earliest_wake, now + std::time::Duration::from_millis(25));
         }
         // Cleanly close any cancelled `close_on_fail` tabs queued during SSE `on_control_event`
         // (eliminating ghost tabs in `session_tabs` and side-panel UI).
         if !att.pending_close_tabs.is_empty() {
             let sid = att.session_id.clone();
-            for hid in std::mem::take(&mut att.pending_close_tabs) {
-                app.close_browser_tab_for_session(&sid, hid, tx);
-            }
+            for hid in std::mem::take(&mut att.pending_close_tabs) { app.close_browser_tab_for_session(&sid, hid, tx); }
             changed = true;
+            att_mutated = true;
         }
-        let (cmd_changed, cmd_wake) =
-            exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
-        changed |= cmd_changed;
-        changed |= pending_previews::flush(att, app, tx);
-        if let Some(w) = cmd_wake {
-            earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
+        if !att.active_commands.is_empty() {
+            let (cmd_changed, cmd_wake) = exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
+            changed |= cmd_changed;
+            att_mutated = true;
+            if let Some(w) = cmd_wake { min_wake(&mut earliest_wake, w); }
         }
-        if let Some(w) = exec::profile::poll_auto_stops(att, app, now) {
-            earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
+        if att.pending_previews.has_queued() {
+            let prev_changed = pending_previews::flush(att, app, tx);
+            changed |= prev_changed;
+            att_mutated |= prev_changed;
         }
-        // Sync tab inventory changes while attached & bootstrap OOPIF/context CDP tracking.
-        if att.attach.is_attached() {
+        if (att.trace_recording.is_some() || !att.cpu_started.is_empty())
+            && let Some(w) = exec::profile::poll_auto_stops(att, app, now)
+        {
+            min_wake(&mut earliest_wake, w);
+        }
+        step4_mutated_state |= att_mutated;
+        // Sync tab inventory changes ONLY when global tab/strip inputs changed or THIS session mutated.
+        if att.attach.is_attached() && (!tabs_synced_before || att_mutated) {
             let (inv, hash) = att.sync_tabs(app);
             if app.workspace_panes.browser.host.engine_agent_tools() {
-                let to_boot: Vec<u64> = att
-                    .host_to_wire
-                    .keys()
-                    .copied()
-                    .filter(|hid| !att.cdp_bootstrapped.contains(hid))
-                    .collect();
-                for hid in to_boot {
-                    att.ensure_tab_cdp(app, hid);
-                }
+                let to_boot: Vec<u64> = att.host_to_wire.keys().copied().filter(|hid| !att.cdp_bootstrapped.contains(hid)).collect();
+                for hid in to_boot { att.ensure_tab_cdp(app, hid); }
             }
             let effs = att.attach.step(AttachEvent::StateChanged { hash }, now);
             if effs.iter().any(|e| matches!(e, AttachEffect::SendState { .. }))
@@ -547,164 +563,50 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         // Step attachment deadline / backoff timers.
         if let Some(deadline) = att.attach.next_deadline() {
             if now >= deadline {
+                step4_mutated_state = true;
                 let effs = att.attach.step(AttachEvent::Tick, now);
-                if !effs.is_empty() {
-                    tick_effects.push((key.clone(), effs));
-                    changed = true;
-                }
+                if !effs.is_empty() { tick_effects.push((key.clone(), effs)); changed = true; }
             } else {
-                earliest_wake = Some(earliest_wake.map_or(deadline, |cur| cur.min(deadline)));
+                min_wake(&mut earliest_wake, deadline);
             }
+        }
+        if was_pinned && !comes_back::has_attachment_pin(app, att) {
+            step4_mutated_state = true;
+            released_pin = true;
         }
     }
 
-    let active_root = app
-        .active_session_id()
-        .map(|sid| app.panel_root(sid).to_owned());
-    session::prune_idle_captures(&mut sessions, |sid| {
-        active_root.as_deref() == Some(app.panel_root(sid))
-            || app.session_busy(sid)
-            || app.subtree_busy(sid)
-    });
-    if let Some(w) = holds.sync(app, &mut sessions, now) {
-        earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
+    let has_captures = sessions.values().any(|a| !a.captures.is_empty()) || !preserved_captures.is_empty();
+    if has_captures {
+        let active_server = crate::servers::runtime::active(app).clone();
+        let active_root = app.active_session_id().map(|sid| app.panel_root(sid).to_owned());
+        if session::prune_idle_captures(&mut sessions, &mut preserved_captures, |srv, sid| {
+            if *srv == active_server {
+                active_root.as_deref() == Some(app.panel_root(sid)) || app.session_busy(sid) || app.subtree_busy(sid)
+            } else {
+                session_running_on(app, srv, sid)
+            }
+        }) {
+            step4_mutated_state = true;
+        }
     }
+    if let Some(w) = holds.sync(app, &mut sessions, now) { min_wake(&mut earliest_wake, w); }
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         st.sessions = sessions;
+        st.preserved_captures = preserved_captures;
         st.holds = holds;
         st.ref_counter = ref_counter;
     }
+    let had_tick_effects = !tick_effects.is_empty();
     apply_batch_effects(app, tick_effects, Some(tx));
-
-    let wake_cell = &app.kernel.slots.untracked(&BROWSER_RPC).wake;
-    let mut wake = wake_cell.get();
-    if let Some(delay) = wake.step(now, earliest_wake) {
-        tx.wake_after(delay);
+    stamp::finish_step4(app, pre, step4_mutated_state, had_tick_effects);
+    if released_pin {
+        changed |= reconcile_sessions(app, now);
     }
-    wake_cell.set(wake);
-    changed
-}
-
-fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
-    if !app.live() || app.browser_unsupported() {
-        return false;
-    }
-    let Some(server) = live_server_clone(app) else {
-        return false;
-    };
-    let active_server = crate::servers::runtime::active(app).clone();
-
-    // Match official (`packages/gui-plugins/src/browser/model.ts`, `machine.ts`): a session attaches
-    // when it is routed on screen or runs in a tab nobody has opened, and stays attached while it
-    // stays open. Skip new-session starts until `POST /api/session` returns (`created_starts`).
-    let created_starts = {
-        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-        st.created_starts.retain(|(_, sid)| app.queue.starts.has(sid));
-        st.created_starts.clone()
-    };
-    let pending_create = |sid: &str| {
-        app.queue.starts.has(sid) && !created_starts.contains(&(active_server.clone(), sid.to_owned()))
-    };
-    let mut open_dirs: BTreeMap<(ServerKey, String), String> = BTreeMap::new();
-    for t in &app.tabs {
-        if !t.is_draft() && t.server == active_server && !pending_create(&t.id) {
-            let dir = session_directory(app, &t.id, &t.directory);
-            if !dir.is_empty() {
-                open_dirs.insert((active_server.clone(), t.id.clone()), dir);
-            }
-        }
-    }
-    let mut routed_now: Option<(ServerKey, String)> = None;
-    if let Route::Session { server: rk, id } = &*app.route
-        && *rk == active_server
-        && !pending_create(id)
-    {
-        let key = (active_server.clone(), id.clone());
-        let dir = session_directory(app, id, "");
-        if !dir.is_empty() {
-            open_dirs.insert(key.clone(), dir);
-            routed_now = Some(key);
-        } else if open_dirs.contains_key(&key) {
-            routed_now = Some(key);
-        }
-    }
-
-    comes_back::keep_subagents(app, &active_server, &mut open_dirs);
-    let (unopened, released) = (comes_back::unopened(app, &open_dirs), comes_back::released(app));
-    let engine_known = app.workspace_panes.browser.host.engine_caps_known();
-    let engine_remote_proxy = app.workspace_panes.browser.host.engine_remote_proxy();
-    let mut changed = false;
-    let mut pending_effects = Vec::new();
-    let mut disposed = Vec::new();
-    {
-        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-        let came = comes_back::came_on_screen(st, routed_now.as_ref());
-        st.routed_sessions.extend(routed_now.into_iter().chain(unopened));
-        st.routed_sessions
-            .retain(|k| k.0 != active_server || open_dirs.contains_key(k));
-        let wanted: BTreeMap<(ServerKey, String), String> = open_dirs
-            .into_iter()
-            .filter(|(k, _)| st.routed_sessions.contains(k))
-            .collect();
-        let sse_ready = st.sse_connected.get(&active_server).copied().unwrap_or(false)
-            || is_base_connected(&server.base);
-        let existing_keys: BTreeSet<(ServerKey, String)> = st.sessions.keys().cloned().collect();
-        for key in existing_keys {
-            if !wanted.contains_key(&key)
-                && let Some(mut old) = st.sessions.remove(&key)
-            {
-                let _ = old.attach.step(AttachEvent::Dispose, now);
-                disposed.push(old);
-                changed = true;
-            }
-        }
-        for (key, dir) in wanted {
-            let same_machine = key.0.is_sidecar() && server.is_local();
-            let scope_seed = {
-                st.next_diag_scope = st.next_diag_scope.saturating_add(1);
-                st.next_diag_scope
-            };
-            let att = st.sessions.entry(key.clone()).or_insert_with(|| {
-                changed = true;
-                SessionAttachment::new(
-                    key.0.clone(),
-                    key.1.clone(),
-                    LocationRef::new(dir.clone(), None),
-                    server.clone(),
-                    scope_seed,
-                )
-            });
-            if att.location.directory != dir {
-                att.location.directory = dir;
-                let effs = att.attach.step(AttachEvent::SessionMoved, now);
-                if !effs.is_empty() {
-                    pending_effects.push((key.clone(), effs));
-                }
-            }
-            if !same_machine && engine_known && !engine_remote_proxy {
-                // Fail-closed security rule: never attach to remote servers when the running
-                // engine lacks `Ready.remote_proxy` confinement.
-                let effs = att.attach.step(AttachEvent::RequireRemoteProxy, now);
-                if !effs.is_empty() {
-                    pending_effects.push((key, effs));
-                }
-            } else if sse_ready {
-                let effs = comes_back::wake(&mut att.attach, came.as_ref() == Some(&key), released.contains(&key), now);
-                if !effs.is_empty() {
-                    pending_effects.push((key, effs));
-                }
-            }
-        }
-    }
-    for mut old in disposed {
-        old.dispose_cleanup(app);
-    }
-    apply_batch_effects(app, pending_effects, None);
-    maybe_start_capability_probe(app);
-    sync_mcp_suppression(app);
-    tunnel::sync_remote_tunnels(app);
-    drain_start_waiters(app);
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    st.sync_ui_tracked();
+    finish_poll_wake(app, st, now, earliest_wake, needs_rearm_wake, tx);
     changed
 }
 
@@ -717,10 +619,11 @@ fn apply_batch_effects(
         return;
     }
     let (worker_tx, waker) = {
-        let st = app.kernel.slots.get(&BROWSER_RPC);
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
         (st.worker_tx.clone(), app.workspace_panes.browser.host.message_waker().or_else(|| st.waker.clone()))
     };
     let mut sessions = std::mem::take(&mut app.kernel.slots.get_mut(&BROWSER_RPC).sessions);
+    let mut synced_conns: Vec<(router::SessionKey, u64, Option<String>)> = Vec::with_capacity(batch.len());
     for (key, effects) in batch {
         let Some(att) = sessions.get_mut(&key) else { continue };
         for effect in effects {
@@ -750,16 +653,9 @@ fn apply_batch_effects(
                     for id in &request_ids {
                         att.mark_cancelled(id);
                     }
-                    let cmds = std::mem::take(&mut att.active_commands);
-                    let mut cancelled = Vec::new();
-                    let mut kept = Vec::with_capacity(cmds.len());
-                    for cmd in cmds {
-                        if request_ids.iter().any(|id| id == &cmd.request_id) {
-                            cancelled.push(cmd);
-                        } else {
-                            kept.push(cmd);
-                        }
-                    }
+                    let (cancelled, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut att.active_commands)
+                        .into_iter()
+                        .partition(|cmd| request_ids.iter().any(|id| id == &cmd.request_id));
                     att.active_commands = kept;
                     for mut cmd in cancelled {
                         cmd.cancel_cleanup(att, app, tx_opt.as_deref_mut());
@@ -771,8 +667,15 @@ fn apply_batch_effects(
                 | AttachEffect::SetMcpSuppressed { .. } => {}
             }
         }
+        synced_conns.push((key, att.generation, att.attach.connection_id().map(str::to_owned)));
     }
-    app.kernel.slots.get_mut(&BROWSER_RPC).sessions = sessions;
+    {
+        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+        for (key, generation, conn) in synced_conns {
+            st.router.sync_connection(&key, generation, conn.as_deref());
+        }
+        st.sessions = sessions;
+    }
     sync_mcp_suppression(app);
     tunnel::sync_remote_tunnels(app);
     drain_start_waiters(app);
@@ -782,6 +685,69 @@ pub(super) fn live_server_clone(app: &App) -> Option<Server> {
     match &*app.source {
         Source::Live { server, .. } => Some(server.clone()),
         Source::Fixture => None,
+    }
+}
+
+impl BrowserRpcState {
+    /// Bumps `ui_tracked` only when UI-visible RPC ownership or suppression state actually changed.
+    pub(super) fn sync_ui_tracked(&self) {
+        let next = suppression::ui_visible_digest(self);
+        if self.ui_digest.get() != next {
+            self.ui_digest.set(next);
+            rune::Tracked::touch(&self.ui_tracked);
+        }
+    }
+
+    /// Removes a session attachment and immediately unregisters all of its tab, trace, and
+    /// connection subscriptions from `EventRouter`.
+    fn remove_session(&mut self, key: &router::SessionKey) -> Option<SessionAttachment> {
+        let old = self.sessions.remove(key)?;
+        self.router.unregister_session(key, old.host_to_wire.keys().copied());
+        Some(old)
+    }
+
+    /// Approximate `(captures, diagnostics)` heap bytes retained across all live and preserved sessions.
+    pub(crate) fn estimated_bytes(&self) -> (usize, usize) {
+        let mut captures = 0usize;
+        let mut diagnostics = 0usize;
+        for att in self.sessions.values() {
+            captures = captures.saturating_add(session::captures_estimated_bytes(&att.captures));
+            for diag in att.diagnostics.values() {
+                diagnostics = diagnostics.saturating_add(diag.estimated_bytes());
+            }
+        }
+        for preserved in self.preserved_captures.values() {
+            captures = captures.saturating_add(session::captures_estimated_bytes(&preserved.captures));
+        }
+        (captures, diagnostics)
+    }
+
+    /// Whether any attached session matching `sid` currently holds a wire tab matching `pred`.
+    pub(super) fn has_wire_tab_for(&self, sid: &str, pred: impl Fn(u64) -> bool) -> bool {
+        self.sessions.values().any(|att| {
+            !att.host_to_wire.is_empty()
+                && att.session_id == sid
+                && att.host_to_wire.keys().copied().any(&pred)
+        })
+    }
+
+    /// Order-independent `(xor, count)` summary of busy attached sessions holding at least one
+    /// wire tab matching `pred`, mirroring `exec::wake::is_tab_or_session_busy`.
+    pub(super) fn busy_wire_summary(&self, app: &App, pred: impl Fn(u64) -> bool) -> (u64, u32) {
+        if !stamp::session_summary(self, app.kernel.slots.version(&BROWSER_RPC)).any_wire_tabs {
+            return (0, 0);
+        }
+        let (mut xor, mut cnt) = (0u64, 0u32);
+        for ((srv, key_sid), att) in &self.sessions {
+            if !att.host_to_wire.is_empty()
+                && att.host_to_wire.keys().copied().any(&pred)
+                && app.session_busy(&att.session_id)
+            {
+                xor ^= stamp::hash_pair(srv.as_str(), key_sid.as_str());
+                cnt = cnt.wrapping_add(1);
+            }
+        }
+        (xor, cnt)
     }
 }
 

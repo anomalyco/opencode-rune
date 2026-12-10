@@ -6,15 +6,10 @@
 //! Authorization header.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{BufRead, BufReader, Read};
-#[cfg(not(target_arch = "wasm32"))]
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use rune::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use rune::Waker;
+use rune_core::time::Instant;
 use serde_json::Value;
 
 use crate::model::{self, Delivery, Pending, SessionInfo};
@@ -23,10 +18,11 @@ use crate::wire_error::{WireError, WireKind};
 mod automations;
 pub mod browser_rpc;
 mod downloads;
-mod http;
+pub(crate) mod http;
 mod hub;
 mod ids;
 mod jobs;
+mod machine_files;
 pub mod mcp;
 mod media;
 mod mentions;
@@ -35,14 +31,18 @@ pub use media::TempMediaFile;
 mod output_head;
 mod plugins;
 #[cfg(not(target_arch = "wasm32"))]
+mod polled;
+#[cfg(not(target_arch = "wasm32"))]
 mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use preview::{PreviewAbort, PreviewHttpHead};
+pub mod rewrite;
+mod secrets;
+mod sse;
 #[cfg(not(target_arch = "wasm32"))]
-mod reach;
+mod sse_reactor;
 #[cfg(not(target_arch = "wasm32"))]
 mod streams;
-pub mod rewrite;
 pub mod spaces;
 mod upload;
 pub mod widgets;
@@ -53,34 +53,21 @@ mod worker;
 
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
-pub use hub::{EventHub, HUB_AT, connect_workers, heard_at};
+pub use hub::{EventHub, HUB_AT, connect_workers, heard_at, try_coalesce_delta};
 pub use ids::{message_id, session_id};
 pub use jobs::{JobEndpoint, is_job_endpoint_unsupported};
+pub use machine_files::{MachineFileTicket, machine_file_route};
 pub use plugins::{PluginEndpoint, is_plugin_endpoint_unsupported};
-#[cfg(not(target_arch = "wasm32"))]
-pub use reach::reach_back;
 #[cfg(not(target_arch = "wasm32"))]
 pub use streams::verify as verify_streams;
 
 /// In a browser the page's own connection is the stream: nothing to verify.
 #[cfg(target_arch = "wasm32")]
 pub fn verify_streams() {}
-
-/// In a browser no address is watched: the page's own requests find a server back.
-#[cfg(target_arch = "wasm32")]
-pub fn reach_back(_seen: &mut u64) -> Vec<String> {
-    Vec::new()
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Server {
-    pub fn watch_reach(&self, _wake: Option<Waker>) {}
-    pub fn refusing(&self) -> bool { false }
-}
 pub use spaces::Space;
 pub use upload::UploadError;
 pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
-pub use worker::{connect, connect_with_idle};
+pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
 
@@ -140,6 +127,18 @@ pub(crate) enum Expect<'a> {
     Command,
 }
 
+/// How long a prompt's admission may take before its reply counts as lost. A plain prompt gets
+/// 15 s. Inline images ride in the body as `data:` URLs, and the server decodes and resizes each
+/// one before it answers, so a body of several MB gets a second more for every 256 KiB: enough
+/// for a slow link to a remote server and a slow machine's resizing. A fixed 15 s cut such a
+/// prompt off every time, the server dropped the half-admitted request, and the outbox sent
+/// the whole body again, forever.
+pub(crate) fn admission_timeout(body_bytes: usize) -> Duration {
+    const BASE: Duration = Duration::from_secs(15);
+    const BYTES_PER_SECOND: u64 = 256 << 10;
+    BASE + Duration::from_secs(body_bytes as u64 / BYTES_PER_SECOND)
+}
+
 /// A prompt's request, made before it's sent ([`Server::prepare`]).
 pub enum Prepared {
     Prompt(Vec<u8>),
@@ -148,6 +147,8 @@ pub enum Prepared {
 
 #[derive(Clone)]
 pub struct Server {
+    /// Server origin URL without trailing slash; expected immutable after construction (mutating
+    /// it bypasses the shared cached agent in [`Server::agent`]).
     pub base: String,
     pub(crate) auth: Option<String>,
     pub(crate) media_refs: bool,
@@ -155,8 +156,10 @@ pub struct Server {
     /// tunnel), as Desktop treats a contributed server.
     pub(crate) remote_files: bool,
     /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
-    /// first request ([`Server::agent`]).
-    pub(crate) agent: std::sync::OnceLock<ureq::Agent>,
+    /// first request ([`Server::agent`]) and shared across clones with the same `base` and `auth`.
+    /// Records the `base` it was initialized for so mutating `pub base` never reuses a mismatched
+    /// agent (e.g. plain-`http://` or loopback proxy bypass).
+    pub(crate) agent: std::sync::Arc<std::sync::OnceLock<(String, ureq::Agent)>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -193,18 +196,22 @@ impl Server {
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false }
     }
 
     /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
     pub fn with_password(mut self, password: &str) -> Server {
-        self.auth = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+        let next = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+        if self.auth != next {
+            self.auth = next;
+            self.agent = std::sync::Arc::new(std::sync::OnceLock::new());
+        }
         self
     }
 
@@ -254,12 +261,7 @@ impl Server {
 
     /// The server shares this machine's filesystem, so a local path means the same file there.
     pub fn is_local(&self) -> bool {
-        if self.remote_files {
-            return false;
-        }
-        let host = self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        !self.remote_files && crate::servers::loopback_origin(&self.base).is_some()
     }
 
     pub fn get(&self, path: &str) -> Result<Value, WireError> {
@@ -278,7 +280,7 @@ impl Server {
         let mut wait = Duration::from_millis(250);
         for _ in 0..5 {
             match f() {
-                Err(e) if e.status() == Some(503) => rune::task::sleep(wait),
+                Err(e) if e.status() == Some(503) => rune_core::task::sleep(wait),
                 done => return done,
             }
             wait *= 2;
@@ -287,18 +289,13 @@ impl Server {
     }
 
     fn get_with(&self, path: &str, capabilities: Option<&str>) -> Result<Value, WireError> {
-        self.get_timed(path, capabilities).map(|(v, _)| v)
+        self.get_json(path, capabilities, Duration::from_secs(15)).map(|(v, _)| v)
     }
 
-    /// `get_text`, waiting out a server that answers 503 while it starts, as [`Self::get_ready`]
-    /// does: off the app's thread only.
+    /// `GET path`'s unparsed JSON (its keys in the server's order), waiting out a server that
+    /// answers 503 while it starts, as [`Self::get_ready`] does: off the app's thread only.
     pub fn get_text_ready(&self, path: &str) -> Result<String, WireError> {
         self.ready(|| self.json_text(path))
-    }
-
-    /// `GET path`'s JSON as the server wrote it, unparsed (its keys in the server's order).
-    pub fn get_text(&self, path: &str) -> Result<String, WireError> {
-        self.json_text(path)
     }
 
     fn json_text(&self, path: &str) -> Result<String, WireError> {
@@ -306,15 +303,6 @@ impl Server {
         // Checked as JSON for whom it came from; handed back as the text it was.
         let text = String::from_utf8_lossy(&answer.body).into_owned();
         answer.json("GET", path).map(|_| text)
-    }
-
-    /// `read`, with when its response started, its body size and when parsing started.
-    pub fn read_timed(&self, path: &str) -> Result<(Value, ReadTiming), WireError> {
-        self.get_timed(path, self.media_refs.then_some(MEDIA_CAPABILITY))
-    }
-
-    fn get_timed(&self, path: &str, capabilities: Option<&str>) -> Result<(Value, ReadTiming), WireError> {
-        self.get_json(path, capabilities, Duration::from_secs(15))
     }
 
     /// A GET of OpenCode's JSON within `timeout`.
@@ -353,8 +341,11 @@ impl Server {
     /// answer that proves OpenCode took it: OpenCode's JSON (`http::Answer::json`) of the shape
     /// `expect` names. Anything else is an error, so the prompt's outbox row stays.
     pub(crate) fn write_bytes(&self, path: &str, body: Vec<u8>, expect: Expect) -> Result<Value, WireError> {
-        rune::marks::mark("net.sending");
-        let answer = self.exchange("POST", path, Some(&body), Some(Duration::from_secs(15)), &[])?;
+        rune_core::marks::mark("net.sending");
+        // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
+        // only prompt admission carries a cap.
+        let timeout = matches!(expect, Expect::Prompt(_)).then(|| admission_timeout(body.len()));
+        let answer = self.exchange("POST", path, Some(&body), timeout, &[])?;
         let status = answer.status;
         let (v, _, _) = answer.json("POST", path)?;
         let what = match (expect, v["data"]["id"].as_str()) {
@@ -368,13 +359,13 @@ impl Server {
 
     /// `write`, waiting up to `timeout` for the reply.
     pub(crate) fn write_within(&self, method: &'static str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value, WireError> {
-        self.write_raw(method, path, body.map(|b| b.to_string().into_bytes()), timeout)
+        self.write_raw(method, path, body.map(|b| b.to_string().into_bytes()), Some(timeout))
     }
 
     /// A write that counts only when OpenCode answers it: never a redirect followed to a sign-in
     /// page, never a 200 that isn't OpenCode's JSON (`http::Answer::json`).
-    fn write_raw(&self, method: &'static str, path: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Value, WireError> {
-        let answer = self.exchange(method, path, body.as_deref(), Some(timeout), &[])?;
+    pub(crate) fn write_raw(&self, method: &'static str, path: &str, body: Option<Vec<u8>>, timeout: Option<Duration>) -> Result<Value, WireError> {
+        let answer = self.exchange(method, path, body.as_deref(), timeout, &[])?;
         Ok(answer.json(method, path)?.0)
     }
 
@@ -393,31 +384,37 @@ impl Server {
     /// What [`Server::send`] posts, made before anything is sent: a command's body, or the
     /// prompt's with the files its comments mention (reads only, no change on the server).
     pub fn prepare(&self, session: &str, prompt: &Prompt) -> Prepared {
-        rune::marks::mark("net.prompt");
+        rune_core::marks::mark("net.prompt");
         let request = match prompt.command {
             Some(_) => Prepared::Command(prompt.command_body().to_string().into_bytes()),
             None => Prepared::Prompt(self.with_mentions(None, session, prompt).body_bytes()),
         };
-        rune::marks::mark("net.body");
+        rune_core::marks::mark("net.body");
         request
     }
 
     /// Sends what [`Server::prepare`] made: the agent and model switches, then the prompt.
     pub fn send_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         self.apply_choice(session, prompt)?;
+        self.post_prepared(session, prompt, request)
+    }
+
+    /// Posts the already-prepared command or prompt body after [`Self::apply_choice`].
+    pub(crate) fn post_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         match request {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).map(|_| None),
             Prepared::Prompt(body) => {
                 let v = self.write_bytes(&format!("/api/session/{session}/prompt"), body, Expect::Prompt(prompt.id.as_deref()))?;
-                rune::marks::mark("net.answered");
+                rune_core::marks::mark("net.answered");
                 Ok(v["data"]["id"].as_str().map(str::to_owned))
             }
         }
     }
+
     /// Desktop's `applySelection`: a prompt that runs now (a steer, or any prompt to an idle
     /// session) switches the session's agent, then its model, before it's admitted. A queued one
     /// mustn't reconfigure the turn it waits behind, so it only records its choice.
-    fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
+    pub(crate) fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
         if prompt.delivery == Some(Delivery::Queue) {
             return Ok(());
         }
@@ -445,29 +442,10 @@ impl Server {
         self.write("POST", &format!("/api/session/{session}/model"), Some(serde_json::json!({ "model": v }))).map(|_| ())
     }
 
-    /// Runs `command` in the session's directory; the server reports it as `shell.*` events.
-    pub fn shell(&self, session: &str, id: Option<&str>, command: &str) -> Result<(), WireError> {
-        let mut body = serde_json::json!({ "command": command });
-        if let Some(id) = id {
-            body["id"] = id.into();
-        }
-        self.write("POST", &format!("/api/session/{session}/shell"), Some(body)).map(|_| ())
-    }
-
     /// `decision`: `once`, `always` or `reject`.
     pub fn reply_permission(&self, session: &str, request: &str, decision: &str) -> Result<(), WireError> {
         let path = format!("/api/session/{session}/permission/{request}/reply");
         self.write("POST", &path, Some(serde_json::json!({ "decision": decision }))).map(|_| ())
-    }
-
-    /// `answer` maps each field key to a string, number, bool or list of strings.
-    pub fn reply_form(&self, session: &str, form: &str, answer: Value) -> Result<(), WireError> {
-        let path = format!("/api/session/{session}/form/{form}/reply");
-        self.write("POST", &path, Some(serde_json::json!({ "answer": answer }))).map(|_| ())
-    }
-
-    pub fn cancel_form(&self, session: &str, form: &str) -> Result<(), WireError> {
-        self.write("DELETE", &format!("/api/session/{session}/form/{form}"), None).map(|_| ())
     }
 
     /// Stops the session's current run.
@@ -475,13 +453,7 @@ impl Server {
         self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|_| ())
     }
 
-    /// Like `interrupt`, preserving whether a run was interrupted. `false` means idle or
-    /// already stopping; `None` is an older server that doesn't return an acknowledgement.
-    pub fn interrupt_ack(&self, session: &str) -> Result<Option<bool>, WireError> {
-        self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|v| v["interrupted"].as_bool())
-    }
-
-    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt_ack`
+    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt`
     /// with `resume=true`, so the server goes on with the steers already waiting (and manual
     /// compactions and moves) while queued prompts stay parked.
     pub fn stop(&self, session: &str) -> Result<Option<bool>, WireError> {
@@ -493,12 +465,6 @@ impl Server {
     /// and ignores the call when nothing blocks.
     pub fn background(&self, session: &str) -> Result<(), WireError> {
         self.write("POST", &format!("/api/session/{session}/background"), None).map(|_| ())
-    }
-
-    /// `session.compact`: asks the server to summarize the session now. It admits the compaction
-    /// to the session's inbox, steering a running turn as Desktop's does.
-    pub fn compact(&self, session: &str) -> Result<(), WireError> {
-        self.write("POST", &format!("/api/session/{session}/compact"), Some(serde_json::json!({}))).map(|_| ())
     }
 
     pub fn create_session(&self, directory: &str) -> Result<SessionInfo, WireError> {
@@ -565,8 +531,7 @@ impl Server {
     /// `worktree.remove`, forced: deletes the worktree `directory` of `project` and every file in
     /// it, waiting up to two minutes (Desktop's `WORKSPACE_REMOVE_TIMEOUT_MS`).
     pub fn remove_worktree(&self, project: &str, directory: &str) -> Result<(), WireError> {
-        let body = serde_json::json!({ "projectID": project, "directory": directory, "force": true });
-        self.write_within("DELETE", "/api/worktree", Some(body), Duration::from_secs(120)).map(|_| ())
+        self.remove_worktree_force(project, directory, true)
     }
 
     /// `StartInNewWorktree`: the worktree, then `start_as` in it.
@@ -600,19 +565,7 @@ impl Server {
     /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
     /// `listChildren`).
     pub fn children(&self, session: &str) -> Result<Vec<model::SessionInfo>, WireError> {
-        const PAGE: usize = 200;
-        let mut out = Vec::new();
-        let mut path = format!("/api/session?parentID={}&order=desc&limit={PAGE}", encode_component(session));
-        loop {
-            let page = self.get(&path)?;
-            let sessions = model::parse_sessions(&page);
-            let full = sessions.len() >= PAGE;
-            out.extend(sessions);
-            match page["cursor"]["next"].as_str() {
-                Some(next) if full => path = format!("/api/session?cursor={}&limit={PAGE}", encode_component(next)),
-                _ => return Ok(out),
-            }
-        }
+        self.fetch_children(session)
     }
 
     /// Registers `directory` as a project on the server and returns its resolved location and the
@@ -623,40 +576,8 @@ impl Server {
         Ok((location, projects))
     }
 
-    /// `session.update` with a title: the body is `{"title": …}` and nothing else.
-    pub fn rename_session(&self, session: &str, title: &str) -> Result<(), WireError> {
-        self.write("PATCH", &format!("/api/session/{session}"), Some(serde_json::json!({ "title": title }))).map(|_| ())
-    }
-
     pub fn delete_session(&self, session: &str) -> Result<(), WireError> {
         self.write("DELETE", &format!("/api/session/{session}"), None).map(|_| ())
-    }
-
-    /// What Desktop's Export saves: `{ info, messages }`, the messages oldest first in pages of
-    /// 200, with the file name it gives it.
-    pub fn export_session(&self, session: &str) -> Result<(String, String), WireError> {
-        let get = |path: &str| self.get_json(path, None, Duration::from_secs(60)).map(|(v, _)| v);
-        let v = get(&format!("/api/session/{session}"))?;
-        let info = v.get("data").unwrap_or(&v).clone();
-        let mut messages = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            // A cursor carries its order; the server refuses both together.
-            let path = match &cursor {
-                Some(c) => format!("/api/session/{session}/message?limit=200&cursor={}", encode_component(c)),
-                None => format!("/api/session/{session}/message?limit=200&order=asc"),
-            };
-            let mut page = get(&path)?;
-            let Some(rows) = page["data"].as_array_mut() else { return Err(WireError::new("GET", &path, WireKind::Shape("missing message list".into()))); };
-            messages.append(rows);
-            cursor = page["cursor"]["next"].as_str().map(str::to_owned);
-            if cursor.is_none() {
-                break;
-            }
-        }
-        let name = export_filename(&info, session);
-        let json = serde_json::to_string_pretty(&serde_json::json!({ "info": info, "messages": messages })).map_err(|e| WireError::new("GET", &format!("/api/session/{session}/message"), WireKind::Other(e.to_string())))?;
-        Ok((name, json))
     }
 
     pub fn cancel_inbox(&self, session: &str, item: &str) -> Result<(), WireError> {
@@ -686,115 +607,4 @@ impl Server {
         out.extend(self.pending_forms(session).unwrap_or_default());
         out
     }
-
-    /// Reads `stream` as `epoch` (`packages/client/src/solid/connection.ts`): 2 s connect/header
-    /// timeout, `stream.idle` (45 s) read timeout, gated on `server.connected`.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn events(&self, stream: &streams::Stream, epoch: u64, state: &mut worker::StreamState) -> Result<(), WireError> {
-        use crate::wire_error::{read_failure, transport};
-        use worker::{Handshake, StreamEffect, StreamEvent, stream_step};
-        let down = |kind: WireKind| WireError::new("GET", "/api/event", kind);
-        let config = net_trust::agent_config_for(&self.base)
-            .timeout_resolve(Some(worker::CONNECT_TIMEOUT))
-            .timeout_connect(Some(worker::CONNECT_TIMEOUT))
-            .timeout_recv_response(Some(worker::CONNECT_TIMEOUT))
-            .timeout_per_read(Some(stream.idle))
-            .http_status_as_error(false).max_redirects(0);
-        let agent: ureq::Agent = if http::loopback(&self.base) { config.proxy(None) } else { config }.build().into();
-        let mut req = agent.get(format!("{}/api/event", self.base)).header("Accept", "text/event-stream");
-        if let Some(a) = &self.auth {
-            req = req.header("Authorization", a);
-        }
-        let mut resp = req.call().map_err(|e| down(transport(e)))?;
-        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-        if resp.status().as_u16() != 200 {
-            let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let body = resp.body_mut().with_config().limit(64 << 10).read_to_vec().unwrap_or_default();
-            let answer = http::Answer { status: resp.status().as_u16(), content_type, location, body, first_byte: Instant::now() };
-            return Err(answer.json("GET", "/api/event").err().unwrap_or_else(|| down(WireKind::Shape("an empty answer".into()))));
-        }
-        if !content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream") {
-            return Err(down(WireKind::NotOpenCode { status: 200, what: http::kind_of(&content_type, false) }));
-        }
-        let mut reader = BufReader::new(resp.into_body().into_reader());
-        let mut line = String::new();
-        loop {
-            if !stream.live(epoch) {
-                stream_step(state, StreamEvent::Closed);
-                return Ok(());
-            }
-            let shrink = line.len() <= 64 * 1024 && line.capacity() > 256 * 1024;
-            line.clear();
-            if shrink {
-                line.shrink_to(64 * 1024);
-            }
-            let limit = 32 << 20;
-            let read = (&mut reader).take(limit + 1).read_line(&mut line).map_err(|e| down(read_failure(e)))?;
-            if read == 0 { break; }
-            if read as u64 > limit { return Err(down(WireKind::TooLarge { limit, length: None })); }
-            stream.heard();
-            let Some(event) = event_line(line.trim_end_matches(['\r', '\n'])) else { continue };
-            let connected = matches!(&event, Incoming::Event { ty, .. } if ty == "server.connected");
-            let mut pending_frame = Some(event);
-            let mut delivered = false;
-            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
-                match effect {
-                    StreamEffect::DeliverHandshake(h) => {
-                        let msg = match h {
-                            Handshake::Opened => Incoming::Opened,
-                            Handshake::Reconnected => Incoming::Reconnected,
-                        };
-                        if stream.inbox.send(msg).is_err() {
-                            stream_step(state, StreamEvent::Closed);
-                            return Ok(());
-                        }
-                        delivered = true;
-                    }
-                    StreamEffect::DeliverFrame => {
-                        if let Some(msg) = pending_frame.take() {
-                            if stream.inbox.send(msg).is_err() {
-                                stream_step(state, StreamEvent::Closed);
-                                return Ok(());
-                            }
-                            delivered = true;
-                        }
-                    }
-                    StreamEffect::RejectHandshake(err) => return Err(err),
-                    _ => {}
-                }
-            }
-            if delivered {
-                (stream.wake)();
-            }
-        }
-        Err(down(WireKind::Dropped("the stream ended".into())))
-    }
-}
-
-/// One line of the event stream as the app hears it: a `data:` line's event, or nothing for a
-/// heartbeat, a comment or a line it can't read.
-fn event_line(line: &str) -> Option<Incoming> {
-    let data = line.strip_prefix("data:")?;
-    let mut v = serde_json::from_str::<Value>(data.trim()).ok()?;
-    let ty = v["type"].as_str().unwrap_or("").to_owned();
-    if ty.is_empty() || ty == "server.heartbeat" {
-        return None;
-    }
-    let mut data = v["data"].take();
-    // Compaction and notice events keep `eventID`; execution events use `executionEventID` for sound dedup.
-    if let Some(id) = v["id"].as_str() {
-        if ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty) { data["eventID"] = id.into(); }
-        else if ty.starts_with("session.execution.") { data["executionEventID"] = id.into(); }
-    }
-    // When a request was asked, for the inbox's waiting age.
-    if ty.starts_with("session.execution.") || matches!(ty.as_str(), "session.created" | "permission.asked" | "form.created" | "session.archived") {
-        data["eventCreated"] = v["created"].clone();
-    }
-    // The location an event is about (a branch change's folder, the location `location.shutdown`
-    // evicted, a location-scoped catalog update).
-    let location = v["location"].take();
-    if !location.is_null() && (data.is_object() || data.is_null()) {
-        data["eventLocation"] = location;
-    }
-    Some(Incoming::Event { ty, data })
 }

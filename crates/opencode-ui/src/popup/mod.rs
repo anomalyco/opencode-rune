@@ -43,8 +43,8 @@ pub const PRESS_ON_DOWN: bool = true;
 /// The tallest a drawn menu gets before its rows scroll: eleven rows and most of the twelfth.
 pub(super) const MAX_H: f32 = 2.0 * MENU.inset + 11.5 * MENU.row_h;
 
-/// A drawn menu's narrowest, as Desktop's: a dropdown's, and a right-click menu's.
-pub(super) const MIN_W: f32 = 96.0;
+/// A drawn menu's narrowest, matching Desktop's `menu-v2-content` (`packages/ui/src/navigation/menu/menu.css:12`).
+pub(super) const MIN_W: f32 = 160.0;
 
 /// The location card's rows (`session-identity-header.css`): 2 apart, 8 in on both sides.
 pub(super) const CARD: popover::Look = popover::Look { row_gap: 2.0, pad_l: 8.0, pad_r: 8.0, ..MENU };
@@ -85,6 +85,12 @@ pub trait PopupHost: Sized {
     /// Current frame clock in seconds, used to expire native AppKit repost-suppression windows.
     fn clock(&self) -> f64;
 
+    /// Whether [`open`] presents native OS pop-up menus (`Tx::popup_menu`, macOS `NSMenu`) rather
+    /// than in-window drawn `menu-v2` surfaces. Defaults to [`NATIVE`] (`cfg!(target_os = "macos")`).
+    fn native_menus(&self) -> bool {
+        NATIVE
+    }
+
     /// Called when a drawn popup takes keyboard focus (either its search field or its menu
     /// surface), allowing the host to blur active text editors such as the session composer.
     fn on_focus_taken(&mut self) {}
@@ -97,6 +103,13 @@ pub trait PopupHost: Sized {
 
     /// Renders a 16 pt project avatar badge for `dir` when an item requests [`Item::project`].
     fn project_badge(&self, _p: &Pal, _dir: &str) -> Option<El> {
+        None
+    }
+
+    /// Renders a 16 pt app mark for `id` when `rune_theme_opencode::app_icons::named` has no
+    /// vector icon for it (for example macOS system or asset-catalog apps such as Finder,
+    /// Terminal, TextMate, Warp, and Xcode). Returns `None` to leave a 16x16 placeholder slot.
+    fn app_icon(&self, _p: &Pal, _id: &str) -> Option<El> {
         None
     }
 
@@ -245,7 +258,8 @@ pub struct Popup<S> {
     /// Kept out of the view's state: a move alone redraws nothing.
     pub(super) pointer: std::cell::Cell<[[f32; 2]; 2]>,
     /// Whether an open submenu outlives the pointer crossing its menu ([submenu]).
-    pub(super) submenu: submenu::State,
+    /// Kept out of the view's state: pointer aims and row leaves alone redraw nothing.
+    pub(super) submenu: std::cell::Cell<submenu::State>,
 }
 
 impl<S> Default for Popup<S> {
@@ -265,7 +279,7 @@ impl<S> Popup<S> {
             rows: RefCell::new(Vec::new()),
             targets: RefCell::new(Vec::new()),
             pointer: std::cell::Cell::new([[0.0; 2]; 2]),
-            submenu: submenu::State::Steady,
+            submenu: std::cell::Cell::new(submenu::State::Steady),
         }
     }
 

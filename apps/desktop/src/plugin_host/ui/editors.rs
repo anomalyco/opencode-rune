@@ -3,21 +3,21 @@
 //! editor is the same field from one setup to the next.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use rune::TextEdit;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::App;
 use crate::plugin_host::{bump, cx};
 
 /// Every plugin's fields in one window, by `(plugin, index)`.
-pub type Editors = RefCell<HashMap<(String, usize), TextEdit>>;
+pub type Editors = RefCell<FxHashMap<(String, usize), TextEdit>>;
 
 thread_local! {
     /// One-shot paste markers set on Mod+V before the next `Changed` read so paste never triggers
     /// inline address-bar completion (matching official `panel.tsx:1074` `insertText` gate).
-    static PASTED: RefCell<std::collections::HashSet<(String, usize)>> = RefCell::new(std::collections::HashSet::new());
+    static PASTED: RefCell<FxHashSet<(String, usize)>> = RefCell::new(FxHashSet::default());
 }
 
 pub fn mark_pasted(plugin: &str, index: usize) {
@@ -44,7 +44,17 @@ fn with<R>(f: impl FnOnce(&Editors) -> R) -> Option<R> {
 
 /// Makes field `index` of `plugin` if this window has none yet.
 pub fn ensure(plugin: &str, index: usize, initial: &str) {
-    with(|e| e.borrow_mut().entry((plugin.to_owned(), index)).or_insert_with(|| TextEdit::new(initial)).text.len());
+    let inserted = with(|e| match e.borrow_mut().entry((plugin.to_owned(), index)) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(TextEdit::new(initial));
+            true
+        }
+    })
+    .unwrap_or(false);
+    if inserted {
+        crate::plugin_host::bump_signal_epoch();
+    }
 }
 
 pub fn text(plugin: &str, index: usize) -> String {
@@ -76,19 +86,31 @@ pub fn set_text(plugin: &str, index: usize, text: &str) {
 }
 
 pub fn focus(plugin: &str, index: usize) {
-    with(|e| {
-        if let Some(edit) = e.borrow_mut().get_mut(&(plugin.to_owned(), index)) {
+    let changed = with(|e| {
+        e.borrow_mut().get_mut(&(plugin.to_owned(), index)).is_some_and(|edit| {
+            let was = edit.focused;
             edit.focused = true;
-        }
-    });
+            !was
+        })
+    })
+    .unwrap_or(false);
+    if changed {
+        crate::plugin_host::bump_signal_epoch();
+    }
 }
 
 pub fn blur(plugin: &str, index: usize) {
-    with(|e| {
-        if let Some(edit) = e.borrow_mut().get_mut(&(plugin.to_owned(), index)) {
+    let changed = with(|e| {
+        e.borrow_mut().get_mut(&(plugin.to_owned(), index)).is_some_and(|edit| {
+            let was = edit.focused;
             edit.focused = false;
-        }
-    });
+            was
+        })
+    })
+    .unwrap_or(false);
+    if changed {
+        crate::plugin_host::bump_signal_epoch();
+    }
 }
 
 pub fn select_all(plugin: &str, index: usize) {
@@ -169,24 +191,25 @@ pub fn redo(plugin: &str, index: usize) -> bool {
     changed
 }
 
+fn find<'a>(editors: &'a FxHashMap<(String, usize), TextEdit>, plugin: &str, index: usize) -> Option<&'a TextEdit> {
+    editors.iter().find(|((p, i), _)| *i == index && p == plugin).map(|(_, t)| t)
+}
+
 /// Returns `(start, end, len, composing, focused)` in UTF-8 bytes for `plugin`'s editor `index`.
 pub fn selection_in(app: &App, plugin: &str, index: usize) -> (usize, usize, usize, bool, bool) {
-    app.plugins
-        .editors
-        .borrow()
-        .get(&(plugin.to_owned(), index))
-        .map_or((0, 0, 0, false, false), |t| {
-            (t.anchor.min(t.focus), t.anchor.max(t.focus), t.text.len(), t.preedit().is_some(), t.focused)
-        })
+    let editors = app.plugins.editors.borrow();
+    find(&editors, plugin, index).map_or((0, 0, 0, false, false), |t| {
+        (t.anchor.min(t.focus), t.anchor.max(t.focus), t.text.len(), t.preedit().is_some(), t.focused)
+    })
 }
 
 pub fn focused(plugin: &str, index: usize) -> bool {
-    with(|e| e.borrow().get(&(plugin.to_owned(), index)).is_some_and(|t| t.focused)).unwrap_or(false)
+    with(|e| find(&e.borrow(), plugin, index).is_some_and(|t| t.focused)).unwrap_or(false)
 }
 
 /// Whether field `index` of `plugin` has the keyboard.
 pub fn focused_in(app: &App, plugin: &str, index: usize) -> bool {
-    app.plugins.editors.borrow().get(&(plugin.to_owned(), index)).is_some_and(|t| t.focused)
+    find(&app.plugins.editors.borrow(), plugin, index).is_some_and(|t| t.focused)
 }
 
 /// Whether any plugin field in this window has the keyboard.
@@ -196,7 +219,7 @@ pub fn any_focused(app: &App) -> bool {
 
 /// Whether one of `plugin`'s fields has the keyboard.
 pub fn plugin_focused(app: &App, plugin: &str) -> bool {
-    app.plugins.editors.borrow().iter().any(|((p, _), t)| p == plugin && t.focused)
+    rune::Tracked::untracked(&app.plugins).editors.borrow().iter().any(|((p, _), t)| p == plugin && t.focused)
 }
 
 /// What an edit of field `index` of `plugin` changes.
@@ -205,7 +228,16 @@ pub fn get_mut<'a>(app: &'a mut App, plugin: &str, index: usize) -> &'a mut Text
 }
 
 pub fn text_in(app: &App, plugin: &str, index: usize) -> String {
-    app.plugins.editors.borrow().get(&(plugin.to_owned(), index)).map(|t| t.text.clone()).unwrap_or_default()
+    find(&app.plugins.editors.borrow(), plugin, index).map(|t| t.text.clone()).unwrap_or_default()
+}
+
+/// Hash of field `index` of `plugin`'s text without allocating a key or cloning the text buffer.
+pub fn text_hash_in(app: &App, plugin: &str, index: usize) -> u64 {
+    let editors = app.plugins.editors.borrow();
+    let text = find(&editors, plugin, index).map_or("", |t| t.text.as_str());
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// A plugin's field took an edit (a press focuses it, keys type in it): when its plugin's tab is the one a

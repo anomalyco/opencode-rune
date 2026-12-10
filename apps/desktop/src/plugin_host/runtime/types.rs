@@ -1,6 +1,6 @@
 //! `opencode-desktop --write-plugin-types <dir>`: writes what a plugin author's editor needs
-//! beside their plugins (`opencode.d.luau`, `types/*.luau`, `.luaurc`, `plugin.schema.json`,
-//! `opencode-selene.yml`), generated from the contract this app implements, and exits.
+//! beside their plugins (`opencode.d.ts`, `types/*.d.ts`, `tsconfig.json`, `plugin.schema.json`),
+//! generated from the contract this app implements, and exits.
 
 use std::path::Path;
 
@@ -10,12 +10,19 @@ pub fn write(dir: &Path) -> Result<Vec<String>, String> {
     for (rel, content) in opencode_plugin_spec::AUTHOR_FILES {
         let path = dir.join(rel);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| path_err(parent, &e))?;
         }
-        std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&path, content).map_err(|e| path_err(&path, &e))?;
         wrote.push(path.display().to_string());
     }
     Ok(wrote)
+}
+
+/// The `<path>: <error>` line for a failed write, kept out of the loop above.
+#[cold]
+#[inline(never)]
+fn path_err(path: &Path, e: &std::io::Error) -> String {
+    format!("{}: {e}", path.display())
 }
 
 /// Handles `--write-plugin-types <dir>` at launch: true when it ran (the app then exits).

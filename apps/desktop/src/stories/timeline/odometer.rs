@@ -79,7 +79,7 @@ pub fn view(_: &App, p: &Pal) -> El {
         .fill(p.bg_base)
         .box_shadow(Pal::ring_out(p.ring))
         .child(place("Header context", odometer_end(format!("story-ctx-{sid}"), model::tokens_short(tokens), tokens as f64, UI_SMALL, p.muted)))
-        .child(place("Header cost", odometer_end(format!("story-cost-{sid}"), format!("${}.{:02}", cents / 100, cents % 100), cents as f64, UI_SMALL, p.faint)))
+        .child(place("Header cost", odometer_end(format!("story-cost-{sid}"), format!("${}.{:02}", cents / 100, cents % 100), cents as f64, UI_SMALL, if p.dark { p.faint } else { p.muted })))
         .child(place("Subagents capsule", odometer(format!("story-chip-{sid}"), format!("{agents} subagent{}", if agents == 1 { "" } else { "s" }), agents as f64, UI, p.text)))
         .child(place("Queue", odometer(format!("story-queue-{sid}"), format!("{queued} QUEUED"), queued as f64, TextStyle::new(11.0, 530.0).lh(14.0).tracking(0.05), p.muted)))
         .child(place("Question dock", odometer(format!("story-q-{sid}"), format!("{question} of 4 questions"), question as f64, TextStyle::new(13.0, 440.0).lh(20.0), p.muted)))
@@ -94,7 +94,7 @@ fn ticking(s: &mut App, tx: &mut Play<App>) {
         crate::stories::timeline::agent::spawn(s, tx);
         let now = *s.now_ms;
         let parent = s.fixture_run.fixture["open"].as_str().map(str::to_owned);
-        if let Some(c) = s.sessions.iter_mut().rev().find(|x| x.parent.is_some() && x.parent == parent) {
+        if let Some(c) = s.sessions.iter_mut().rev().find(|x| x.parent.is_some() && x.parent.as_deref() == parent.as_deref()) {
             c.created = now - 7_500;
         }
     });
@@ -107,12 +107,11 @@ fn ticking(s: &mut App, tx: &mut Play<App>) {
             if let Some(i) = s.sessions.iter_mut().find(|x| x.id == id) {
                 i.cost += add;
             }
-            let last = s.transcripts.get_mut(&id).and_then(|t| t.messages.iter_mut().rev().find_map(|m| match m {
-                Message::Assistant(a) => a.tokens.as_mut().filter(|t| t.context() > 0),
+            if let Some(a) = s.transcripts.get_mut(&id).and_then(|t| t.messages.iter_mut().rev().find_map(|m| match m {
+                Message::Assistant(a) if a.tokens().is_some_and(|t| t.context() > 0) => Some(a),
                 _ => None,
-            }));
-            if let Some(t) = last {
-                t.input += 2_300;
+            })) {
+                a.update_tokens(|t| t.input += 2_300);
             }
         });
     }

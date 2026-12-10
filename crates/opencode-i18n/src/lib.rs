@@ -19,6 +19,8 @@
 //! - [`set_locale`] switches every later lookup; [`detect`] picks the locale for the system's
 //!   languages, as Desktop does when no language is chosen.
 
+#![forbid(unsafe_code)]
+
 include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
 
 #[cfg(bundle_assets)]
@@ -30,8 +32,6 @@ pub mod names;
 mod web;
 #[cfg(target_arch = "wasm32")]
 pub use web::on_loaded;
-
-use std::borrow::Cow;
 
 pub use intl::plural_category;
 
@@ -116,6 +116,23 @@ pub fn locale() -> LocaleInfo {
     I18N.info()
 }
 
+/// Approximate heap bytes retained by dynamically loaded locale tables (`0` when all locales are
+/// embedded in static `.rodata`).
+pub fn estimated_bytes() -> usize {
+    #[cfg(bundle_assets)]
+    {
+        bundle::estimated_bytes()
+    }
+    #[cfg(all(not(bundle_assets), target_arch = "wasm32"))]
+    {
+        web::estimated_bytes()
+    }
+    #[cfg(all(not(bundle_assets), not(target_arch = "wasm32")))]
+    {
+        0
+    }
+}
+
 /// Every locale, in the order Desktop's Language setting lists them.
 pub fn locales() -> &'static [LocaleInfo] {
     I18N.locales()
@@ -130,7 +147,7 @@ pub fn set_locale(id: &str) -> bool {
         return false;
     }
     #[cfg(bundle_assets)]
-    if !bundle::load(index, id) {
+    if !bundle::load(index) {
         return false;
     }
     I18N.set_locale(index)
@@ -191,31 +208,8 @@ pub fn set_direction(dir: Direction) {
     DIRECTION.store(forced, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the current locale is an English one (Desktop compares the tag's language).
-pub fn is_english() -> bool {
-    locale().tag().split('-').next().is_some_and(|language| language.eq_ignore_ascii_case("en"))
-}
-
-/// `source` in English, else `key`'s message: Desktop's `tDynamic`, which keeps copy generated at
-/// runtime in English and uses the catalog for other locales.
-pub fn t_dynamic(key: Key, source: &str) -> Cow<'_, str> {
-    if is_english() {
-        return Cow::Borrowed(source);
-    }
-    Cow::Borrowed(I18N.text(key))
-}
-
 /// `items` as the locale's long conjunction (`a, b, and c`, `a, b und c`), as Desktop's `list`.
 pub fn list<S: AsRef<str>>(items: &[S]) -> String {
-    intl::list(items)
-}
-
-/// `items` joined for the UI package's labels: commas only in English, the locale's conjunction
-/// otherwise, as `@opencode/ui`'s `list` does.
-pub fn ui_list<S: AsRef<str>>(items: &[S]) -> String {
-    if is_english() {
-        return items.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(", ");
-    }
     intl::list(items)
 }
 

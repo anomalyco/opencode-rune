@@ -2,23 +2,24 @@
 //! its own module so `ui/nodes.rs` stays concise and focused.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use opencode_plugin_runtime::ui_nodes::dir;
 use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text};
-use rune_luau::NodeArgs;
+use rune_psychoscript::NodeArgs;
+use rustc_hash::FxHashMap;
 
 use crate::App;
 use crate::palette::{kit, pal};
-use crate::plugin_host::{input_changed, key_pressed, submitted};
+use crate::plugin_host::{input_changed, key_pressed};
 
 thread_local! {
     /// Small bounded cache mapping logical line count -> formatted gutter string.
-    static GUTTER_CACHE: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
+    static GUTTER_CACHE: RefCell<FxHashMap<usize, String>> = RefCell::new(FxHashMap::default());
 }
 
 fn gutter_numbers(lines: usize) -> (String, usize) {
-    let digits = lines.to_string().len().max(2);
+    // Decimal digit count without formatting `lines` into a throwaway `String`.
+    let digits = (lines.max(1).ilog10() as usize + 1).max(2);
     let cached = GUTTER_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if let Some(s) = map.get(&lines) {
@@ -87,13 +88,16 @@ pub(super) fn build(
         let edit_plugin = plugin.clone();
         let change_plugin = plugin.clone();
         let submit_plugin = plugin.clone();
+        let on_submit_cb = a.press_later("onSubmit");
         input = input
             .on_edit(move |app: &mut App| {
                 super::editors::note_side_field(app, &edit_plugin);
                 super::editors::get_mut(app, &edit_plugin, index)
             })
             .on_input_change(move |app: &mut App, tx: &mut Tx| input_changed(app, &change_plugin, index, tx))
-            .on_submit(move |app: &mut App, tx: &mut Tx| submitted(app, &submit_plugin, index, tx));
+            .on_submit(move |app: &mut App, tx: &mut Tx| {
+                super::nodes::fire_submit(app, &submit_plugin, index, on_submit_cb.as_ref(), tx);
+            });
     }
 
     if !handed.is_empty() && !disabled && !in_aux {

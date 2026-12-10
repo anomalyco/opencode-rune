@@ -3,7 +3,7 @@
 
 use opencode_plugin_runtime::ui_nodes;
 use rune::{El, TextStyle, col, text};
-use rune_luau::{Data, HostNode, NodeArgs};
+use rune_psychoscript::{Data, HostNode, NodeArgs};
 
 use crate::office;
 use crate::palette::{Pal, pal};
@@ -17,10 +17,10 @@ pub fn all() -> Vec<HostNode> {
 fn pages(a: &mut NodeArgs) -> Result<El, String> {
     let id = document(a)?;
     cx::read(Dep::Office(id));
-    let p = pal(a.dark());
+    let p = &pal(a.dark());
     if let Some(snap) = office::registry::snapshot(id) {
         if let Some(status) = snap.engine_status {
-            return Ok(office::status::view::<crate::App>(p, &status));
+            return Ok(office::status::view::<crate::App>(p, &status, crate::updater::shared_enabled()));
         }
         if let Some(reason) = snap.render_error {
             return Ok(render_failed(p, &reason));
@@ -47,10 +47,10 @@ fn pages(a: &mut NodeArgs) -> Result<El, String> {
 fn sheet(a: &mut NodeArgs) -> Result<El, String> {
     let id = document(a)?;
     cx::read(Dep::Office(id));
-    let p = pal(a.dark());
+    let p = &pal(a.dark());
     if let Some(snap) = office::registry::snapshot(id) {
         if let Some(status) = snap.engine_status {
-            return Ok(office::status::view::<crate::App>(p, &status));
+            return Ok(office::status::view::<crate::App>(p, &status, crate::updater::shared_enabled()));
         }
         if let Some(reason) = snap.render_error {
             return Ok(render_failed(p, &reason));

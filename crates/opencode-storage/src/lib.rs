@@ -5,9 +5,9 @@
 //! - **Reads come from memory.** [`Storage::open`] hydrates what the first frame draws in one
 //!   read transaction; everything else loads on the storage thread when asked ([`Lookup::Pending`]).
 //! - **Writes go behind.** A write updates memory at once and queues a row: `state` and window
-//!   frames coalesce for 250 ms, documents for 500 ms (Desktop's `WriteBehind`,
-//!   [`machine::write_behind`]). Outbox rows and plugin enable/trust are Tier 0: committed with
-//!   `synchronous = FULL` before their callback runs.
+//!   frames coalesce for 2 s, documents, previews and caches for 5 s (Desktop's `WriteBehind`,
+//!   [`machine::write_behind`]). Outbox admission/updates and plugin enable/trust are Tier 0:
+//!   committed with `synchronous = FULL` before their callback runs.
 //! - **Flush hooks** ([`Storage::flush`]) land every queued row on hide, close, quit, session
 //!   end and update restart; a flush with nothing queued touches nothing.
 
@@ -24,11 +24,16 @@ mod stores;
 /// even while the database's writes wait on a busy disk. A no-op on the web.
 pub mod journal {
     #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::native::journal::{is_draft_key, latest, record};
+    pub use crate::native::journal::{is_draft_key, latest, record, record_journaled};
 
     #[cfg(target_arch = "wasm32")]
     pub fn record(_key: &str, _text: Option<&str>) -> u64 {
         0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn record_journaled(_key: &str, _text: Option<&str>) -> (u64, bool) {
+        (0, false)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -50,7 +55,7 @@ pub mod web;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use boot_packet::{BootPacket, BootSource};
-pub use cache::Lookup;
+pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
 pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
@@ -145,13 +150,17 @@ pub type PreviewRead = Box<dyn FnOnce(Option<(i64, Vec<u8>)>) + Send>;
 /// Runs on the storage thread once a load put its rows in memory: wake the UI with it.
 pub type Loaded = Box<dyn FnOnce() + Send>;
 
+/// Thread name of the native storage writer thread (shared with `StateStore::get`'s deadlock guard).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const WRITER_THREAD: &str = "opencode-storage";
+
 /// The `state` namespaces the first frame draws, carried whole in the boot record and hydrated
 /// at open: the window list and app settings (`opencode.settings`), the app-wide keys
 /// (`opencode.global.dat`), the small plugin namespaces read before the first frame
 /// (`plugin.file`, `plugin.browser`, `plugin.updater`), the developer tools' (`rune.dev`), the
 /// dormant built-ins' first-use records (`rune.plugins`: what each registered, so its commands
 /// are there before it runs; ~19 KB), and
-/// every window's tabs, page and panes (`opencode.window.<id>.dat`). The rest (Luau plugin
+/// every window's tabs, page and panes (`opencode.window.<id>.dat`). The rest (plugin
 /// stores, terminal workspaces, the legacy archive) load on the storage thread when asked.
 /// Everything here is read before the first frame on every launch: keep it to what that frame
 /// draws, and large values out (a record past 64 KiB costs a positioned read per page).
@@ -161,11 +170,26 @@ pub fn is_boot_namespace(name: &str) -> bool {
     BOOT_NAMESPACES.contains(&name) || name.starts_with("opencode.window.")
 }
 
+/// Plugin namespaces loaded lazily after the first frame (never read from the boot record):
+/// keeping them out of the plugin slice avoids scanning multi-megabyte terminal buffers on every
+/// boot record rebuild and avoids triggering rebuilds/checkpoints on terminal saves.
+pub const LAZY_PLUGIN_NAMESPACES: [&str; 1] = ["plugin.terminal"];
+
+pub fn is_lazy_plugin_namespace(name: &str) -> bool {
+    LAZY_PLUGIN_NAMESPACES.contains(&name)
+}
+
 /// Whether a change to `name`/`key` can change the boot record: a boot namespace's row, or a
 /// plugin value its plugin slice may carry (any session's: which sessions show changes too).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn in_boot_record(name: &str, key: &str) -> bool {
-    is_boot_namespace(name) || (name.starts_with("plugin.") && !key.starts_with(HOST_KEY_PREFIX))
+    if name.starts_with("opencode.window.") {
+        return !boot_packet::LAZY_KEYS.contains(&key);
+    }
+    is_boot_namespace(name)
+        || (name.starts_with("plugin.")
+            && !is_lazy_plugin_namespace(name)
+            && !key.starts_with(HOST_KEY_PREFIX))
 }
 
 /// Every boot namespace's rows, as SQL (the boot record's rebuild and stage B's read).
@@ -201,14 +225,17 @@ pub(crate) use outbox::OutboxOp;
 
 /// What the stores send the storage thread (or the web backend).
 pub(crate) enum Cmd {
-    State { name: String, key: String, value: Option<Arc<str>> },
+    State { name: String, key: String, value: Option<Arc<str>>, seq: u64 },
     ClearState { name: String },
+    #[cfg(not(target_arch = "wasm32"))]
+    GetState { name: String, key: String, done: Box<dyn FnOnce(ColdRead) + Send> },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
         value: Option<Arc<str>>,
         #[cfg(not(target_arch = "wasm32"))]
         rev: u64,
+        seq: u64,
     },
     Blob { id: String, data: Arc<[u8]> },
     Window { id: String, frame: Option<WindowFrame> },
@@ -221,9 +248,12 @@ pub(crate) enum Cmd {
     Preview { server: String, session: String, value: Option<(i64, Arc<[u8]>)> },
     GetPreview { server: String, session: String, done: PreviewRead },
     Cache { key: String, value: Option<(i64, Arc<[u8]>)> },
-    GetCache { key: String, version: i64, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
+    GetCache { key: String, min_version: i64, max_version: i64, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
     /// Commit the state, document and window rows set so far at the storage thread's next turn.
     CommitSoon,
+    /// Release SQLite's idle page-cache memory without starting a parked writer thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    ShrinkMemory,
 }
 
 pub(crate) const BUFFER_STATE: u8 = 1;
@@ -323,7 +353,50 @@ impl Storage {
 
     /// Flushes and stops the writer. The database closes; later writes stay in memory only.
     pub fn close(&self) -> FlushReport {
-        self.inner.backend.close()
+        let report = self.inner.backend.close();
+        self.cache().loading_state.clear();
+        report
+    }
+
+    /// Non-blocking approximate heap bytes held in the in-memory read cache (`0` if contended).
+    pub fn cache_estimated_bytes(&self) -> usize {
+        self.inner.cache.try_lock().map_or(0, |c| c.estimated_bytes())
+    }
+
+    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored`, clean lazy plugin
+    /// `StateVal::Present` entries (e.g. `plugin.terminal`), and clean boot-only
+    /// `rune.dev`/`plugins.contributions` rows back to `StateVal::Stored` (window namespaces stay
+    /// resident so window-close snapshots never block on SQLite), drops empty forgotten window
+    /// namespaces, shrinks over-allocated maps, and asynchronously asks a running SQLite writer
+    /// thread to release idle page-cache memory. Never downgrades loaded state namespaces to
+    /// `Unloaded` and never blocks on SQLite or cache contention.
+    pub fn trim_cold(&self) -> usize {
+        let evict_docs = self.inner.backend.evictable_docs();
+        let evict_state = self.inner.backend.evictable_state();
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs, evict_state));
+        if evict_docs {
+            self.inner.backend.shrink_memory();
+        }
+        freed
+    }
+
+    pub(crate) fn tracks_dirty_docs(&self) -> bool {
+        self.inner.backend.tracks_dirty_docs()
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.inner.backend.tracks_dirty_state()
+    }
+
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> ColdRead {
+        self.inner.backend.read_state_cold(name, key)
+    }
+
+    /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when
+    /// `count_sqlite_memory()` is active on native, otherwise a non-blocking pragma-derived
+    /// page-cache estimate (`0` for in-memory or `wasm32` storage).
+    pub fn sqlite_memory_bytes(&self) -> usize {
+        self.inner.backend.sqlite_memory_bytes()
     }
 
     pub(crate) fn cache(&self) -> MutexGuard<'_, cache::Cache> {
@@ -352,4 +425,13 @@ pub fn with_storage(op: StorageOp) {
     if let Some(run) = RUNNER.get() {
         run(op);
     }
+}
+
+/// Evicts cold lazy plugin rows, clean `rune.dev`/`plugins.contributions`, and clean hydrated
+/// documents from the host's storage read cache via the registered storage runner (no-op if not
+/// configured or in-memory).
+pub fn trim_cold() {
+    with_storage(Box::new(|s| {
+        let _ = s.trim_cold();
+    }));
 }

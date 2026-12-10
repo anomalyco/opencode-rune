@@ -8,7 +8,7 @@
 //! Desktop has the stream's `connecting | connected | reconnecting` and a health check apart
 //! (`client/src/solid/connection.ts`, `runtime/server/health-machine.ts`); this is Rune's.
 
-use rune::machine::Effects;
+use rune_core::machine::Effects;
 
 use crate::wire_error::{WireError, WireKind};
 
@@ -97,7 +97,7 @@ impl Link {
         let effects = match (&*self, event) {
             // Only the stream clears a stream something else answers: a proxy that mangles the
             // event stream alone (buffering it, a sign-in page for it) leaves the probe answering.
-            (_, Event::StreamUp) | (Link::Connecting | Link::Offline { .. } | Link::SignedOut | Link::Incompatible, Event::Healthy { compatible: true }) => {
+            (_, Event::StreamUp) | (Link::Connecting | Link::Slow { .. } | Link::Offline { .. } | Link::SignedOut | Link::Incompatible, Event::Healthy { compatible: true }) => {
                 *self = Link::Online;
                 Effects::none()
             }
@@ -137,6 +137,10 @@ impl Link {
                     *self = Link::Offline { since: now, why: Offline::Silent };
                     Effects::none()
                 }
+                _ if matches!(self, Link::Slow { .. }) => {
+                    *self = Link::Reopening { since: now, shown: true };
+                    Effects::none()
+                }
                 _ => Effects::none(),
             },
             (_, Event::Unreachable { now }) => {
@@ -164,7 +168,7 @@ impl Link {
                 *self = Link::Suspect { since: now, shown: false };
                 Effects::one(WakeAt(now + QUIET))
             }
-            (Link::Suspect { .. }, Event::Heard) => {
+            (Link::Suspect { .. } | Link::Slow { .. }, Event::Heard) => {
                 *self = Link::Online;
                 Effects::none()
             }

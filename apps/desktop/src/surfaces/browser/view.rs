@@ -3,16 +3,16 @@
 //! that this build has none).
 
 use browser_pane::{Distrust, ENGINE_DOWNLOAD_MB, EngineStatus, Fault, Net};
-use rune::{Anim, El, Spring, Tx, col, el, icon, row, text};
+use opencode_ui::focus::FocusExt;
+use opencode_ui::popover::{MENU, surface as popover_surface};
+use rune::{El, Spring, Tx, col, el, icon, row, text};
+use rune_kit::ButtonVariant;
 use rune_theme_opencode::icons as ic;
-use session_view::palette::Elevate;
 
 use crate::App;
 use crate::odometer::odometer_end;
-use crate::palette::Pal;
+use crate::palette::{Pal, kit};
 use crate::view::{UI_MED, UI_SMALL};
-
-const INSTANT: Anim = Anim::INSTANT;
 
 /// Neutral button opening `tab_id`'s requested web URL in the OS default browser when one exists
 /// and passes `external_url_allowed_for_tab`.
@@ -20,19 +20,11 @@ fn open_external_btn(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
     s.browser_tab_external_url(tab_id)?;
     let label = opencode_i18n::t!("plugin.browser.external.open");
     Some(
-        el().key("browser-open-external-btn")
-            .role("button")
-            .label_static(label)
-            .h(30.0)
-            .px(14.0)
-            .radius(6.0)
-            .center()
-            .fill(p.q.neutral)
-            .box_shadow(Pal::ring_out(p.q.neutral_ring))
-            .hover(p.hover)
-            .hover_motion(INSTANT, INSTANT)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| s.open_browser_tab_externally(tab_id, tx))
-            .child(text(label).font(UI_MED).color(p.text)),
+        crate::widgets::button(label, ButtonVariant::Neutral)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.open_browser_tab_externally(tab_id, tx))
+            .build(&kit(p))
+            .key("browser-open-external-btn")
+            .focus_default(p),
     )
 }
 
@@ -43,33 +35,33 @@ fn requested_url(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
     Some(text(url).key("browser-requested-url").font(UI_SMALL).color(p.text).wrap().align(rune::Align::Center).max_w(360.0))
 }
 
+const BROWSER_PROGRESS_KEYS: ProgressKeys = ProgressKeys {
+    card: "browser-installing",
+    mb: "browser-dl-mb",
+    track: "browser-dl-track",
+    fill: "browser-dl-fill",
+};
+
 /// Page `tab_id`'s surface, `scale` device pixels a point, or the engine's state while it can't
 /// show pages; `None` when the engine is ready and the page isn't open.
 pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
-    let ext_btn = open_external_btn(s, p, tab_id);
-    Some(match s.workspace_panes.browser.host.status() {
-        EngineStatus::Unsupported => unsupported(p, requested_url(s, p, tab_id), ext_btn),
-        // The background download, when the pane opens on it, shows here and goes on.
-        EngineStatus::Downloading { downloaded_bytes, total_bytes } => {
-            let frac = total_bytes.filter(|&t| t > 0).map_or(0.25, |t| (downloaded_bytes as f32 / t as f32).clamp(0.03, 1.0));
-            progress(p, opencode_i18n::t!("rune.browser.engine.downloading"), Some((downloaded_bytes, total_bytes)), frac, ext_btn)
-        }
-        EngineStatus::Verifying => progress(p, opencode_i18n::t!("rune.browser.engine.verifying"), None, 1.0, ext_btn),
-        EngineStatus::Paused(reason) => progress(p, reason.describe(), None, 0.25, ext_btn),
+    let status = s.workspace_panes.browser.host.status();
+    // The background download, when the pane opens on it, shows here and goes on.
+    if let Some(card) = engine_progress_card(p, &status, BROWSER_PROGRESS_KEYS, || {
+        open_external_btn(s, p, tab_id).map(|b| b.mt(4.0))
+    }) {
+        return Some(card);
+    }
+    Some(match status {
+        EngineStatus::Unsupported => unsupported(p, requested_url(s, p, tab_id), open_external_btn(s, p, tab_id)),
+        EngineStatus::Downloading { .. } | EngineStatus::Verifying | EngineStatus::Paused(_) => unreachable!(),
         EngineStatus::NotInstalled => {
-            let dl_btn = el()
-                .key("browser-download-btn")
-                .role("button")
-                .label_static(opencode_i18n::t!("rune.browser.engine.download"))
-                .h(30.0)
-                .px(14.0)
-                .radius(6.0)
-                .center()
-                .fill(p.q.submit)
-                .box_shadow(Pal::ring_out(p.q.submit_ring))
-                .hover_motion(INSTANT, INSTANT)
+            let dl_btn = crate::widgets::button(opencode_i18n::t!("plugin.file.view.download"), ButtonVariant::Contrast)
                 .on_press(|s: &mut App| s.start_browser_install())
-                .child(text(opencode_i18n::t!("plugin.file.view.download")).font(UI_MED).color(p.q.submit_text));
+                .build(&kit(p))
+                .key("browser-download-btn")
+                .label_static(opencode_i18n::t!("rune.browser.engine.download"))
+                .focus_default(p);
             col()
                 .key("browser-download-prompt")
                 .grow(1.0)
@@ -77,25 +69,19 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                 .center()
                 .padding(28.0)
                 .gap(14.0)
-                .child(icon(&ic::GLOBE, 22.0).color(p.icon_muted))
+                .child(icon(&ic::GLOBE, 20.0).color(p.icon_muted))
                 .child(text(opencode_i18n::t!("rune.browser.engine.needsDownload", size = ENGINE_DOWNLOAD_MB)).font(UI_MED).color(p.text).truncate_fade())
-                .child(row().gap(8.0).center_y().child(dl_btn).children(ext_btn))
+                .child(row().gap(8.0).center_y().child(dl_btn).children(open_external_btn(s, p, tab_id)))
         }
         EngineStatus::Failed(failure) => {
+            let ext_btn = open_external_btn(s, p, tab_id);
             let retry_btn = failure.fault.retryable().then(|| {
-                el().key("browser-retry-btn")
-                    .role("button")
-                    .label_static(opencode_i18n::t!("rune.browser.engine.retryDownload"))
-                    .h(30.0)
-                    .px(14.0)
-                    .radius(6.0)
-                    .center()
-                    .fill(p.q.neutral)
-                    .box_shadow(Pal::ring_out(p.q.neutral_ring))
-                    .hover(p.hover)
-                    .hover_motion(INSTANT, INSTANT)
+                crate::widgets::button(opencode_i18n::t!("rune.home.noServer.retryShort"), ButtonVariant::Neutral)
                     .on_press(|s: &mut App| s.start_browser_install())
-                    .child(text(opencode_i18n::t!("rune.home.noServer.retryShort")).font(UI_MED).color(p.text))
+                    .build(&kit(p))
+                    .key("browser-retry-btn")
+                    .label_static(opencode_i18n::t!("rune.browser.engine.retryDownload"))
+                    .focus_default(p)
             });
             let actions = (retry_btn.is_some() || ext_btn.is_some())
                 .then(|| row().gap(8.0).center_y().children(retry_btn).children(ext_btn));
@@ -128,20 +114,31 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                     |app: &mut App| &mut app.workspace_panes.browser.host,
                 )
                 .map(|surface| {
-                    let card = el()
-                        .key("browser-ext-popup-card")
+                    // Canonical concentric `popover::MENU` floating surface (`inset 2 + row 4 = 6 pt`);
+                    // the clip goes on the inner column so the outer floating shadow is never clipped.
+                    let popup_ime = s.workspace_panes.browser.host.popup_focused().then(|| {
+                        let (x, y, w, h) = s.workspace_panes.browser.host.popup_ime_rect(*s.zoom);
+                        el().key("browser-ext-popup-ime")
+                            .absolute(x, y)
+                            .size(w, h)
+                            .a11y_hidden()
+                            .ime_cursor()
+                    });
+                    let card = popover_surface::<App>(p, MENU, "browser-ext-popup-card", opencode_i18n::t!("settings.tab.extensions"))
                         .pin(Some(4.0), Some(8.0), None, None)
-                        .radius(8.0)
-                        .fill(p.bg_base)
-                        .border(1.0, p.border)
-                        .elevate(p.overlay)
-                        .clip_rounded(8.0)
-                        .on_press(|_: &mut App| {})
-                        .child(surface);
+                        .padding(MENU.inset)
+                        .child(col().clip_rounded(MENU.row_radius).child(surface).children(popup_ime));
                     el().key("browser-ext-popup-backdrop")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .on_press(|app: &mut App| {
-                            app.workspace_panes.browser.host.close_extension_popup();
+                        .on_press(move |app: &mut App, tx: &mut Tx| {
+                            if app.active_browser_tab_id() == Some(tab_id) {
+                                app.workspace_panes.browser.host.close_extension_popup_without_engine_focus();
+                                tx.focus("browser-surface", false);
+                                app.focus_browser_page(tab_id);
+                                app.workspace_panes.browser.host.focus_tab(tab_id);
+                            } else {
+                                super::extensions::dismiss_popup_preserving_focus(app, tx.focused());
+                            }
                         })
                         .child(card)
                 });
@@ -154,10 +151,10 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                 .min_h(0.0)
                 .w_full()
                 .on_layout_tx(|app: &mut App, [_, _, w, h], tx| {
-                    app.workspace_panes.browser.overlay.set_pane_size(w, h);
-                    app.workspace_panes.browser.host.set_pane_size(w, h);
-                    if matches!(app.workspace_panes.browser.overlay.state, super::comment::Overlay::Idle)
-                        && app.workspace_panes.browser.host.popup_tab_id().is_none()
+                    set_browser_pane_size(app, w, h);
+                    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
+                    if matches!(browser.overlay.state, super::comment::Overlay::Idle)
+                        && browser.host.popup_tab_id().is_none()
                     {
                         tx.live_only();
                     }
@@ -176,6 +173,39 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                 .child(page_stack)
         }
     })
+}
+
+/// Updates `overlay` via `Tracked::untracked` (`Cell`) and skips `DerefMut` on `Tracked<BrowserPane>`
+/// when the finite positive pane size is unchanged for this `(Tracked::id, host_ptr)`.
+fn set_browser_pane_size(app: &mut App, w: f32, h: f32) {
+    const CAP: usize = 32;
+    thread_local! {
+        static LAST: std::cell::RefCell<std::collections::VecDeque<((u64, usize), (u32, u32))>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    let key = {
+        let b = rune::Tracked::untracked(&app.workspace_panes.browser);
+        b.overlay.set_pane_size(w, h);
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        (rune::Tracked::id(&app.workspace_panes.browser), std::ptr::from_ref(&b.host) as usize)
+    };
+    let bits = (w.to_bits(), h.to_bits());
+    if LAST.with_borrow(|entries| entries.iter().any(|(k, v)| *k == key && *v == bits)) {
+        return;
+    }
+    app.workspace_panes.browser.host.set_pane_size(w, h);
+    LAST.with_borrow_mut(|entries| {
+        if let Some((_, v)) = entries.iter_mut().find(|(k, _)| *k == key) {
+            *v = bits;
+        } else {
+            if entries.len() >= CAP {
+                entries.pop_front();
+            }
+            entries.push_back((key, bits));
+        }
+    });
 }
 
 /// What failed, why, and what to do, in the app's language.
@@ -213,9 +243,32 @@ pub fn fault_text(fault: &Fault) -> String {
     }
 }
 
-/// The engine download's progress: a label, the megabytes so far (rolling) when known, and a bar
-/// filled to `frac`.
-fn progress(p: &Pal, label: &str, bytes: Option<(u64, Option<u64>)>, frac: f32, ext_btn: Option<El>) -> El {
+/// Element keys for the shared engine download/verify/pause progress card.
+pub struct ProgressKeys {
+    pub card: &'static str,
+    pub mb: &'static str,
+    pub track: &'static str,
+    pub fill: &'static str,
+}
+
+/// Renders the shared engine download/verify/pause progress card when `status` is in progress.
+pub fn engine_progress_card(
+    p: &Pal,
+    status: &EngineStatus,
+    keys: ProgressKeys,
+    footer: impl FnOnce() -> Option<El>,
+) -> Option<El> {
+    let (label, bytes, frac) = match status {
+        EngineStatus::Downloading { downloaded_bytes, total_bytes } => {
+            let frac = total_bytes
+                .filter(|&t| t > 0)
+                .map_or(0.25, |t| (*downloaded_bytes as f32 / t as f32).clamp(0.03, 1.0));
+            (opencode_i18n::t!("rune.browser.engine.downloading"), Some((*downloaded_bytes, *total_bytes)), frac)
+        }
+        EngineStatus::Verifying => (opencode_i18n::t!("rune.browser.engine.verifying"), None, 1.0),
+        EngineStatus::Paused(reason) => (reason.describe(), None, 0.25),
+        _ => return None,
+    };
     let bar_w = 240.0;
     let odometer = bytes.map(|(downloaded_bytes, total_bytes)| {
         let done_mb = (downloaded_bytes as f64 / 1_000_000.0).floor();
@@ -224,26 +277,29 @@ fn progress(p: &Pal, label: &str, bytes: Option<(u64, Option<u64>)>, frac: f32, 
             Some(tot) => format!("{done_mb:.0} / {tot:.0} MB"),
             None => format!("{done_mb:.0} MB"),
         };
-        odometer_end("browser-dl-mb", odo_label, done_mb, UI_MED, p.text)
+        odometer_end(keys.mb, odo_label, done_mb, UI_MED, p.text)
     });
-    col()
-        .key("browser-installing")
-        .grow(1.0)
-        .w_full()
-        .center()
-        .padding(28.0)
-        .gap(10.0)
-        .child(row().w(bar_w).center_y().child(text(label.to_owned()).font(UI_SMALL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade()).children(odometer))
-        .child(
-            el().key("browser-dl-track")
-                .w(bar_w)
-                .h(5.0)
-                .radius(2.5)
-                .clip_rounded(2.5)
-                .fill(p.layer3)
-                .child(el().key("browser-dl-fill").w(bar_w * frac).h(5.0).radius(2.5).fill(p.icon).motion(Spring::new(0.25, 0.0))),
-        )
-        .children(ext_btn.map(|b| b.mt(4.0)))
+    Some(
+        col()
+            .key(keys.card)
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .center()
+            .padding(28.0)
+            .gap(10.0)
+            .child(row().w(bar_w).center_y().child(text(label.to_owned()).font(UI_SMALL).color(p.muted).grow(1.0).shrink().min_w(0.0).truncate_fade()).children(odometer))
+            .child(
+                el().key(keys.track)
+                    .w(bar_w)
+                    .h(5.0)
+                    .radius(2.5)
+                    .clip_rounded(2.5)
+                    .fill(p.layer3)
+                    .child(el().key(keys.fill).w(bar_w * frac).h(5.0).radius(2.5).fill(p.icon).motion(Spring::new(0.25, 0.0))),
+            )
+            .children(footer()),
+    )
 }
 
 /// This build has no browser engine for its platform: no address bar, nothing to download.
@@ -255,7 +311,7 @@ fn unsupported(p: &Pal, url: Option<El>, ext_btn: Option<El>) -> El {
         .center()
         .padding(28.0)
         .gap(8.0)
-        .child(icon(&ic::GLOBE, 22.0).color(p.icon_muted))
+        .child(icon(&ic::GLOBE, 20.0).color(p.icon_muted))
         .child(text(opencode_i18n::t!("rune.browser.unsupported.title")).font(UI_MED).color(p.text).truncate_fade())
         .child(text(opencode_i18n::t!("rune.browser.unsupported.description")).font(UI_SMALL).color(p.muted).wrap().align(rune::Align::Center).max_w(320.0))
         .children(url.map(|u| u.mt(6.0)))

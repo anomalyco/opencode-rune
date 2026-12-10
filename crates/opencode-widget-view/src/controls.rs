@@ -23,7 +23,7 @@ pub(crate) fn button<S: 'static>(cx: &Cx<S>, id: &str, label: &str, variant: But
     let mut b = Button::new(label).variant(v).disabled(disabled || !cx.live);
     if let Some(hooks) = cx.act().filter(|_| !disabled) {
         let id = id.to_owned();
-        b = b.on_press_tx(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::press(id.clone()), tx));
+        b = b.on_press(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::press(id.clone()), tx));
     }
     b.build(cx.look.kit)
 }
@@ -206,7 +206,7 @@ pub(crate) fn select<S: 'static>(cx: &Cx<S>, id: &str, title: Option<&str>, opti
                 }
                 chip = chip.child(text(o.label.clone()).key("label").font(k.ty.ui_compact).color(if on { c.text_strong } else { c.text_base }).a11y_hidden());
                 if live {
-                    chip = k.interactive(chip.focus_ring(2.0, 2.0, c.border_focus)).on_press_tx(press(o));
+                    chip = k.interactive(chip.focus_ring(2.0, 2.0, c.border_focus)).on_press(press(o));
                 }
                 chip
             };

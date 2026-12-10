@@ -12,9 +12,13 @@ use rune::{Image, Pixels};
 pub enum Load {
     /// Its bytes are on their way from the worker.
     Fetching,
-    /// Rune's image cache decodes them.
-    Decoding { image: Image, bytes: Arc<[u8]> },
+    /// Rune's image cache decodes them (`size` is populated when re-hydrating from [`Load::Dehydrated`]
+    /// so layout stays stable while pixels decode off the UI thread).
+    Decoding { image: Image, bytes: Arc<[u8]>, size: Option<[u32; 2]> },
     Loaded { image: Image, bytes: Arc<[u8]>, size: [u32; 2] },
+    /// Decoded pixels dropped during quiet maintenance while keeping the `ImageId` handle, encoded
+    /// bytes, and pixel dimensions alive for transparent on-demand re-decode.
+    Dehydrated { bytes: Arc<[u8]>, size: [u32; 2] },
     /// Live updatable RGBA8 GPU frame surface (`Images:CreateSurface`, `Images:UpdateRgba`).
     Surface { pixels: Pixels, size: [u32; 2], handle_gen: u64 },
     Failed(String),
@@ -25,6 +29,10 @@ pub enum LoadEvent {
     Fetched(Result<(Image, Arc<[u8]>), String>),
     /// The image cache settled the decode (`Image::is_ready`).
     Decoded,
+    /// Quiet maintenance dropped decoded pixels while keeping encoded `bytes` and `size`.
+    Dehydrate,
+    /// A render or `Images:State` touched a dehydrated image and started an off-thread re-decode.
+    Rehydrate(Image),
 }
 
 /// What a transition asks of the store.
@@ -37,9 +45,11 @@ pub enum LoadEffect {
 impl Load {
     pub fn step(self, event: LoadEvent) -> (Load, Option<LoadEffect>) {
         match (self, event) {
-            (Load::Fetching, LoadEvent::Fetched(Ok((image, bytes)))) => (Load::Decoding { image, bytes }, None),
+            (Load::Fetching, LoadEvent::Fetched(Ok((image, bytes)))) => {
+                (Load::Decoding { image, bytes, size: None }, None)
+            }
             (Load::Fetching, LoadEvent::Fetched(Err(why))) => (Load::Failed(why), Some(LoadEffect::Changed)),
-            (Load::Decoding { image, bytes }, LoadEvent::Decoded) => {
+            (Load::Decoding { image, bytes, .. }, LoadEvent::Decoded) => {
                 let next = match (image.error(), image.size()) {
                     (Some(e), _) => Load::Failed(e.to_string()),
                     // An image with no pixels failed, as Desktop checks `naturalWidth > 0`.
@@ -48,6 +58,12 @@ impl Load {
                 };
                 (next, Some(LoadEffect::Changed))
             }
+            (Load::Loaded { bytes, size, .. }, LoadEvent::Dehydrate) if !bytes.is_empty() => {
+                (Load::Dehydrated { bytes, size }, None)
+            }
+            (Load::Dehydrated { bytes, size }, LoadEvent::Rehydrate(image)) => {
+                (Load::Decoding { image, bytes, size: Some(size) }, None)
+            }
             (state, _) => (state, None),
         }
     }
@@ -55,7 +71,7 @@ impl Load {
     /// `Images:State`'s status.
     pub fn status(&self) -> &'static str {
         match self {
-            Load::Fetching | Load::Decoding { .. } => "loading",
+            Load::Fetching | Load::Decoding { .. } | Load::Dehydrated { .. } => "loading",
             Load::Loaded { .. } | Load::Surface { .. } => "loaded",
             Load::Failed(_) => "failed",
         }
@@ -64,7 +80,7 @@ impl Load {
     pub fn image(&self) -> Option<&Image> {
         match self {
             Load::Decoding { image, .. } | Load::Loaded { image, .. } => Some(image),
-            Load::Fetching | Load::Surface { .. } | Load::Failed(_) => None,
+            Load::Fetching | Load::Dehydrated { .. } | Load::Surface { .. } | Load::Failed(_) => None,
         }
     }
 
@@ -73,15 +89,16 @@ impl Load {
         match self {
             Load::Decoding { image, .. } | Load::Loaded { image, .. } => Some(image.pixels()),
             Load::Surface { pixels, .. } => Some(pixels),
-            Load::Fetching | Load::Failed(_) => None,
+            Load::Fetching | Load::Dehydrated { .. } | Load::Failed(_) => None,
         }
     }
 
-    /// Pixel dimensions once known.
+    /// Pixel dimensions once known (preserved across [`Load::Dehydrated`] and re-hydration).
     pub fn size(&self) -> Option<[u32; 2]> {
         match self {
-            Load::Loaded { size, .. } | Load::Surface { size, .. } => Some(*size),
-            Load::Fetching | Load::Decoding { .. } | Load::Failed(_) => None,
+            Load::Loaded { size, .. } | Load::Dehydrated { size, .. } | Load::Surface { size, .. } => Some(*size),
+            Load::Decoding { size, .. } => *size,
+            Load::Fetching | Load::Failed(_) => None,
         }
     }
 
@@ -95,7 +112,7 @@ impl Load {
 
     pub fn bytes(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Load::Decoding { bytes, .. } | Load::Loaded { bytes, .. } => Some(bytes),
+            Load::Decoding { bytes, .. } | Load::Loaded { bytes, .. } | Load::Dehydrated { bytes, .. } => Some(bytes),
             Load::Fetching | Load::Surface { .. } | Load::Failed(_) => None,
         }
     }
@@ -142,13 +159,8 @@ fn read_workspace_file_bounded(root: &str, rel: &str) -> Result<Vec<u8>, String>
         return Err("image path escapes the active workspace".into());
     }
     let meta = std::fs::metadata(&canon).map_err(|e| format!("{rel}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("{rel}: not a regular file"));
-    }
-    if meta.len() > MAX_FILE_IMAGE_BYTES {
-        return Err(format!("{rel}: image exceeds 32 MiB limit"));
-    }
-    read_file_bounded(&canon)
+    check_image_file(&meta, rel)?;
+    read_checked_file(&canon, meta.len())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -157,16 +169,29 @@ fn read_workspace_file_bounded(_root: &str, _rel: &str) -> Result<Vec<u8>, Strin
 }
 
 fn read_file_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    check_image_file(&meta, path.display())?;
+    read_checked_file(path, meta.len())
+}
+
+/// Refuses a non-regular file (checked before `open`, so a FIFO or device never blocks the read)
+/// and one over the size limit; `label` names it in the error.
+fn check_image_file(meta: &std::fs::Metadata, label: impl std::fmt::Display) -> Result<(), String> {
     if !meta.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
+        return Err(format!("{label}: not a regular file"));
     }
     if meta.len() > MAX_FILE_IMAGE_BYTES {
-        return Err(format!("{}: image exceeds 32 MiB limit", path.display()));
+        return Err(format!("{label}: image exceeds 32 MiB limit"));
     }
+    Ok(())
+}
+
+/// Reads `path`, already checked by [`check_image_file`] at `len` bytes, with one `stat` in all:
+/// the buffer is sized from that check and the read stays bounded if the file grew since.
+fn read_checked_file(path: &std::path::Path, len: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(len.min(MAX_FILE_IMAGE_BYTES) as usize);
     file.take(MAX_FILE_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;

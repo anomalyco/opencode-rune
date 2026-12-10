@@ -2,37 +2,37 @@
 //! cleanup for plugin-owned embedded web surfaces.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
-
+use opencode_plugin_runtime::js::json_to_data;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
 use rune::Tx;
-use rune_luau::Data;
+use rune_psychoscript::Data;
 
 use super::machine::{self, EMBEDS, EmbedPhase, PendingEmbedCdpKind};
 #[cfg(not(target_arch = "wasm32"))]
-use super::machine::EmbedEvent;
+use super::machine::{EmbedEvent, EngineSyncPayload};
 use super::cancel_pending_for_tab;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{dispatch_html_injection, run_effects};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::plugin_host::services::json_to_data;
-use crate::plugin_host::services::map;
 use crate::App;
 
 /// Whether `tab_id` is a plugin-owned embed tab (strictly hidden from the `Browser` service).
 pub fn is_embed_tab(app: &App, tab_id: u64) -> bool {
     app.kernel.slots.get(&EMBEDS).is_embed_tab(tab_id)
+        || crate::surfaces::files::pdf::is_pdf_tab(app, tab_id)
 }
 
 /// Embed tab IDs currently mounted in a visible surface (panel, dialog, popover, slot, or open
 /// auxiliary window) plus embeds currently loading their initial document.
 pub fn active_mounted_tab_ids(app: &App) -> Vec<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut out = crate::surfaces::files::pdf::active_visible_tab_ids(app);
+    #[cfg(target_arch = "wasm32")]
+    let mut out = Vec::new();
     let embeds = app.kernel.slots.get(&EMBEDS);
     if embeds.entries.is_empty() {
-        return Vec::new();
+        return out;
     }
-    let mut out = Vec::new();
     let parent_visible = !app.window.hidden
         && { #[cfg(not(target_arch = "wasm32"))] { !app.workspace_panes.browser.visibility.window.is_hidden() } #[cfg(target_arch = "wasm32")] { true } };
     for entry in embeds.entries.values() {
@@ -72,6 +72,9 @@ pub fn active_mounted_tab_ids(app: &App) -> Vec<u64> {
 
 /// Handles an engine-initiated tab close for a plugin embed tab.
 pub fn on_engine_tab_closed(app: &mut App, tab_id: u64) -> bool {
+    if crate::surfaces::files::pdf::on_engine_tab_closed(app, tab_id) {
+        return true;
+    }
     let Some(embed_id) = app.kernel.slots.get_mut(&EMBEDS).tab_to_embed.remove(&tab_id) else {
         return false;
     };
@@ -154,18 +157,19 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
 
 /// Closes every embed owned by this window (called on window close/quit).
 pub fn close_all(app: &mut App) {
+    crate::surfaces::files::pdf::close_all(app);
     let tabs: Vec<u64> = app.kernel.slots.get(&EMBEDS).tab_to_embed.keys().copied().collect();
-    for tid in tabs {
+    for _tid in tabs {
         #[cfg(not(target_arch = "wasm32"))]
-        if app.workspace_panes.browser.host.tab(tid).is_some() {
-            app.workspace_panes.browser.host.close_tab(tid);
+        if app.workspace_panes.browser.host.tab(_tid).is_some() {
+            app.workspace_panes.browser.host.close_tab(_tid);
         }
     }
     let pending = std::mem::take(&mut app.kernel.slots.get_mut(&EMBEDS).pending_cdp);
     for (_, p) in pending {
         match p.kind {
             PendingEmbedCdpKind::Eval(done) => {
-                done.complete(map([("error", Data::String("Window closed".to_owned()))]));
+                done.reject("Window closed");
             }
             PendingEmbedCdpKind::Capture { done, .. } => done.complete(Data::Nil),
             PendingEmbedCdpKind::HtmlInject | PendingEmbedCdpKind::DrainMessages => {}
@@ -195,6 +199,12 @@ pub fn on_ime(app: &mut App, ime: &rune::Ime) -> bool {
         let Some(tid) = app.kernel.slots.get(&EMBEDS).focused_embed_tab else {
             return false;
         };
+        if !rune::Tracked::untracked(&app.workspace_panes.browser)
+            .host
+            .tab_ime_needs_dispatch(tid, ime)
+        {
+            return false;
+        }
         app.workspace_panes.browser.host.embed_ime(tid, ime)
     }
 }
@@ -208,9 +218,8 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if app.kernel.slots.get(&EMBEDS).entries.is_empty()
-            && app.kernel.slots.get(&EMBEDS).pending_cdp.is_empty()
-        {
+        let embeds = app.kernel.slots.untracked(&EMBEDS);
+        if embeds.entries.is_empty() && embeds.pending_cdp.is_empty() {
             return false;
         }
         let mut changed = false;
@@ -236,14 +245,14 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 if !entry.phase.matches_engine(&tab.url, &tab.title, tab.loading, tab.can_go_back, tab.can_go_forward, err) {
                     snapshots.push((
                         id.clone(),
-                        EmbedEvent::EngineSync {
+                        EmbedEvent::EngineSync(Box::new(EngineSyncPayload {
                             url: tab.url.clone(),
                             title: tab.title.clone(),
                             loading: tab.loading,
                             can_go_back: tab.can_go_back,
                             can_go_forward: tab.can_go_forward,
                             error: err.map(str::to_owned),
-                        },
+                        })),
                     ));
                 }
             }
@@ -290,7 +299,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             };
             match pending.kind {
                 PendingEmbedCdpKind::Eval(done) => {
-                    done.complete(decode_eval_reply(reply));
+                    match decode_eval_reply(reply) {
+                        Ok(val) => done.complete(val),
+                        Err(err) => done.reject(err),
+                    }
                     changed = true;
                 }
                 PendingEmbedCdpKind::HtmlInject => {
@@ -338,10 +350,18 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         for id in unsynced {
             super::bridge::sync_ready_embed(app, &id);
         }
-        super::bridge::poll_message_bridges(app, now, tx);
-        if let Some(next) = app.kernel.slots.get(&EMBEDS).pending_cdp.values().map(|p| p.deadline).min() {
-            tx.wake_after(next.saturating_duration_since(now).max(Duration::from_millis(25)));
+        let bridge_wake = super::bridge::poll_message_bridges(app, now);
+        let cdp_wake = app.kernel.slots.untracked(&EMBEDS).pending_cdp.values().map(|p| p.deadline).min();
+        let earliest = match (bridge_wake, cdp_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let wake_cell = &app.kernel.slots.untracked(&EMBEDS).poll_wake;
+        let mut wake = wake_cell.get();
+        if let Some(delay) = wake.step(now, earliest) {
+            tx.wake_after(delay);
         }
+        wake_cell.set(wake);
         if changed {
             crate::plugin_host::bump();
         }
@@ -365,38 +385,54 @@ fn extract_eval_error(reply: &Result<serde_json::Value, serde_json::Value>) -> O
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn decode_eval_reply(reply: Result<serde_json::Value, serde_json::Value>) -> Data {
+fn decode_eval_reply(reply: Result<serde_json::Value, serde_json::Value>) -> Result<Data, String> {
     if let Some(err) = extract_eval_error(&reply) {
-        return map([("error", Data::String(err))]);
+        return Err(err);
     }
-    let value = reply
+    Ok(reply
         .ok()
         .and_then(|v| v.get("result").and_then(|r| r.get("value")).cloned())
-        .map_or(Data::Nil, |v| json_to_data(&v));
-    map([("result", value)])
+        .map_or(Data::Nil, |v| json_to_data(&v)))
 }
 
 /// Version hash for `Dep::EmbedEngine` (engine availability/status only, decoupled from user tabs).
 pub fn engine_version(app: &App) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
         app.use_mock_browser().hash(&mut h);
-        format!("{:?}", app.workspace_panes.browser.host.status()).hash(&mut h);
+        super::super::browser::hash_engine_status(&app.workspace_panes.browser.host.status(), &mut h);
+        h.finish()
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = app;
-    h.finish()
+    {
+        let _ = app;
+        0
+    }
 }
 
 /// Version hash for `Dep::Embed(plugin, id)`.
 pub fn version(app: &App, plugin: &str, id: &str) -> u64 {
-    app.kernel
-        .slots
-        .get(&EMBEDS)
-        .get_owned(plugin, id)
-        .map_or(0, |e| e.phase.version_hash())
+    let Some(entry) = app.kernel.slots.get(&EMBEDS).get_owned(plugin, id) else {
+        return 0;
+    };
+    let base = entry.phase.version_hash();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(tab_id) = entry.phase.tab_id() {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        let key = format!("plugin-embed-{id}");
+        let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+        (base, host.surface_ime_stamp(&key, tab_id)).hash(&mut h);
+        return h.finish();
+    }
+    base
+}
+
+/// Whether `plugin` currently has any embed entries.
+pub fn has_any(app: &App, plugin: &str) -> bool {
+    app.kernel.slots.get(&EMBEDS).entries.values().any(|e| &*e.plugin_id == plugin)
 }
 
 /// Per-plugin embed state hashes for `Embeds.Changed`.

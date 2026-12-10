@@ -1,7 +1,9 @@
 //! Pure restoration state, route/tab/notice DTOs, inbox disclosures, and organized-sidebar
 //! serialization for `opencode-feature-restore`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -9,6 +11,13 @@ use opencode_kit::servers::{ServerKey, TabKey};
 use serde_json::{Value, json};
 
 use crate::{Parked, copies, draft_doc, preview, undo};
+
+mod debounce;
+
+pub(crate) use debounce::{
+    PersistDebounce, PersistDebounceEffect, PersistDebounceEvent, PreviewDebounceEffect, PreviewDebounceEvent,
+    PreviewRouteDebounce, RouteDraftDebounce, RouteDraftDebounceEffect, RouteDraftDebounceEvent,
+};
 
 /// The page a window shows (`Home`, a draft tab's new-session page, or a session on a server).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -202,11 +211,100 @@ pub fn parse_inbox_server_cutoffs(v: &Value) -> Option<BTreeMap<String, i64>> {
     Some(map)
 }
 
-/// The rows this window last wrote (or read): its keys and each draft's document by tab key.
+/// Cheap monotonic version tuple read per poll so [`crate::poll_restore`] skips hashing and
+/// sorting on idle frames and rebuilds only the dirty persistence groups when something changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreVersions {
+    pub route: u64,
+    pub tabs: u64,
+    pub home_return: u64,
+    pub composer: u64,
+    pub attach: u64,
+    pub sidebar_open: u64,
+    pub sidebar_w: u64,
+    pub closed: u64,
+    pub project_state: u64,
+    pub side: u64,
+    pub restore: u64,
+    pub add_menu: u64,
+    pub quote: u64,
+    pub home_state: u64,
+    pub settings_screen: u64,
+    pub settings_pages: u64,
+    pub sessions: u64,
+    pub checkout: u64,
+    pub launch: u64,
+    pub hydrated: bool,
+}
+
+/// Content digest `(byte_len, hash_lo, hash_hi)` of serialized JSON text, replacing full
+/// `serde_json::Value` DOM trees and draft `String`s in [`Written`].
+pub(crate) type Digest = (usize, u64, u64);
+
+struct DigestWriter {
+    len: usize,
+    h1: DefaultHasher,
+    h2: DefaultHasher,
+}
+
+impl DigestWriter {
+    fn new() -> Self {
+        let mut h2 = DefaultHasher::new();
+        h2.write(&[0x5a, 0xa5, 0x3c, 0xc3, 0x96, 0x69, 0xf0, 0x0f]);
+        Self { len: 0, h1: DefaultHasher::new(), h2 }
+    }
+
+    fn feed(&mut self, buf: &[u8]) {
+        self.len = self.len.saturating_add(buf.len());
+        self.h1.write(buf);
+        self.h2.write(buf);
+    }
+
+    fn finish(self) -> Digest {
+        (self.len, self.h1.finish(), self.h2.finish())
+    }
+}
+
+impl std::io::Write for DigestWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.feed(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+pub(crate) fn digest_str(s: &str) -> Digest {
+    let mut w = DigestWriter::new();
+    w.feed(s.as_bytes());
+    w.finish()
+}
+
+pub(crate) fn digest_value(v: &Value) -> Digest {
+    let mut w = DigestWriter::new();
+    serde_json::to_writer(&mut w, v).ok();
+    w.finish()
+}
+
+/// Content digests of the rows this window last wrote (or read): its keys and each draft document.
 #[derive(Default)]
 pub(crate) struct Written {
-    pub(crate) keys: HashMap<&'static str, Value>,
-    pub(crate) drafts: HashMap<String, String>,
+    pub(crate) keys: HashMap<&'static str, Digest>,
+    pub(crate) drafts: HashMap<String, Digest>,
+}
+
+impl Written {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .keys
+            .capacity()
+            .saturating_mul(size_of::<&'static str>() + size_of::<Digest>() + 1)
+            .saturating_add(self.drafts.capacity().saturating_mul(size_of::<String>() + size_of::<Digest>() + 1));
+        for k in self.drafts.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        total
+    }
 }
 
 /// The window's state beyond what the first frame needed. The boot packet holds the shown draft
@@ -239,11 +337,44 @@ pub struct Restore {
     /// (`WindowDoc::unread_tabs`), so a launch never loses a tab it doesn't show.
     pub unread_tabs: Vec<Value>,
     pub(crate) unread_closed: Vec<Value>,
-    /// What each row was last written as, so a change writes only the rows it changed.
-    pub(crate) written: Written,
-    pub(crate) stamp: Option<u64>,
+    /// Content digests of each row as last written (`RefCell` so write-behind bookkeeping never
+    /// bumps the `RESTORE` tracked slot).
+    pub(crate) written: RefCell<Written>,
+    pub(crate) stamp: Cell<Option<u64>>,
+    /// Last seen monotonic version tuple from `RestoreHost::restore_versions` (`Cell` so recording
+    /// post-write versions never bumps the `RESTORE` tracked slot).
+    pub(crate) versions: Cell<Option<RestoreVersions>>,
+    /// Debounce phase for per-frame scheduled `restore.persist` ticks (`Cell`: zero slot bumps).
+    pub(crate) debounce: Cell<PersistDebounce>,
+    /// Debounce phase coalescing route-driven draft stamps during rapid tab switching (`Cell`).
+    pub(crate) route_draft_debounce: Cell<RouteDraftDebounce>,
+    /// Last observed `route` version in `flush_drafts_immediate` (`Cell`), independent of
+    /// `versions` so same-route edits stay immediate even while `PersistDebounce` lags 1–2 s.
+    pub(crate) last_seen_route: Cell<Option<u64>>,
+    /// Debounce phase coalescing non-urgent preview/copy encoding on rapid tab switches (`Cell`).
+    pub(crate) preview_debounce: Cell<PreviewRouteDebounce>,
+    /// Last `route` version forwarded to `set_active_exit_session` immediately on route switch.
+    pub(crate) exit_route_ver: Cell<Option<u64>>,
+    /// Last `(restore, tabs, route, checkout, hydrated)` tuple checked by immediate draft journaling.
+    pub(crate) full_drafts_ver: Cell<Option<(u64, u64, u64, u64, bool)>>,
+    /// Order-independent hash of the last open-tab + routed-session ID set used for `side`/`side.rest`.
+    pub(crate) hot_side_hash: Cell<Option<u64>>,
+    /// Last verified 128-bit stamp of `side.rest`'s persisted non-hot sessions + `shared_open`
+    /// while hydrated (`None` before first hydrated diff or after invalidation).
+    pub(crate) side_rest_stamp: Cell<Option<(u64, u64)>>,
+    /// `(side_version, resize_only_bumps)` baseline as of the last verified `side.rest` stamp.
+    pub(crate) side_rest_ver: Cell<Option<(u64, u64)>>,
+    /// `true` when a scheduled poll deferred `side` / `side.rest` persistence during an active
+    /// resize drag, cleared on the first flush after drag end/cancel or on `poll_restore_now`.
+    pub(crate) side_deferred: Cell<bool>,
+    /// Last verified 128-bit canonical stamp of all non-empty drafts and their resolved tab keys
+    /// (`None` before first full sync, after an active-draft write, or after invalidation).
+    pub(crate) drafts_stamp: Cell<Option<(u64, u64)>>,
     /// Whether the window has what the boot didn't hold: its closed tabs and other drafts.
     pub(crate) hydration: Hydration,
+    /// Raw `session_preview` bytes taken from the boot packet for inactive open tabs so switching
+    /// tabs paints Frame 0 synchronously after the boot packet is dropped.
+    pub(crate) boot_previews: HashMap<(ServerKey, String), Vec<u8>>,
     pub(crate) previews: preview::Previews,
     pub(crate) copies: copies::Copies,
     /// Which blob holds each draft file's bytes (`draft_doc`).
@@ -270,9 +401,117 @@ impl Restore {
         &self.unread_closed
     }
 
+    /// Clears cached poll stamps via `Cell` so the next [`crate::poll_restore`] performs a full
+    /// rebuild and digest diff (used on forced flush / shutdown without bumping `RESTORE`).
+    pub fn invalidate_cached_stamps(&self) {
+        self.stamp.set(None);
+        self.versions.set(None);
+        self.debounce.set(PersistDebounce::Clean);
+        self.route_draft_debounce.set(RouteDraftDebounce::Clean);
+        self.last_seen_route.set(None);
+        self.preview_debounce.set(PreviewRouteDebounce::Unseen);
+        self.exit_route_ver.set(None);
+        self.full_drafts_ver.set(None);
+        self.hot_side_hash.set(None);
+        self.side_rest_stamp.set(None);
+        self.side_rest_ver.set(None);
+        self.side_deferred.set(false);
+        self.drafts_stamp.set(None);
+    }
+
+    /// Forces the next [`crate::poll_restore`] to re-check every persistence group.
+    pub(crate) fn invalidate_stamp(&self) {
+        self.invalidate_cached_stamps();
+    }
+
     /// The drafts whose blob files are still on their way from storage.
     pub(crate) fn blobs_pending(&self) -> impl Iterator<Item = &String> + '_ {
         self.blobs.pending_keys()
+    }
+
+    /// Untracked pre-check whether [`crate::trim_restore`] has stale `boot_previews` (only after
+    /// initial hydration completes, [`preview::BOOT_PREVIEW_TTL_SECS`] elapses, and
+    /// `can_drop_boot_preview` approves the owning server) or off-route/expired `copies.deferred`
+    /// buffers to flush or reclaim (so clean windows never bump `RESTORE`).
+    pub fn has_trimmable(
+        &self,
+        current_route: Option<(&ServerKey, &str)>,
+        clock: f64,
+        force_deferred: bool,
+        can_drop_boot_preview: Option<&dyn Fn(&ServerKey) -> bool>,
+    ) -> bool {
+        let stale_boot = can_drop_boot_preview.is_some_and(|can_drop| {
+            self.hydrated()
+                && clock.is_finite()
+                && clock >= preview::BOOT_PREVIEW_TTL_SECS
+                && (self.boot_previews.keys().any(|(srv, _)| can_drop(srv))
+                    || (self.boot_previews.is_empty() && self.boot_previews.capacity() > 0))
+        });
+        stale_boot || self.copies.has_trimmable_deferred(current_route, clock, force_deferred)
+    }
+
+    /// Approximate heap bytes retained across `copies` (including `copies.deferred`),
+    /// `boot_previews`, `written`, `previews`, `drafts`, `parked`, `edits`, and `undo`.
+    ///
+    /// Intentionally excludes small tracking metadata (`blobs`, `unread_tabs`, `unread_closed`,
+    /// `inbox_server_cutoffs`, `shown`, shared `ServerKey` `Arc<str>` payloads, and
+    /// `Quote::source` JSON values) and approximates private `rune::TextEdit` undo/redo step
+    /// payloads at 64 B per step.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes_with(Parked::estimated_bytes)
+    }
+
+    /// Like [`Self::estimated_bytes`], deduplicating shared `Attachment::bytes` (`Arc<[u8]>`)
+    /// payloads inside `parked` drafts against `seen_bytes`.
+    pub fn estimated_bytes_dedup(&self, seen_bytes: &mut HashSet<usize>) -> usize {
+        self.estimated_bytes_with(|p| p.estimated_bytes_dedup(seen_bytes))
+    }
+
+    fn estimated_bytes_with(&self, mut parked_bytes: impl FnMut(&Parked) -> usize) -> usize {
+        let written_bytes = self.written.try_borrow().map_or(0, |w| w.estimated_bytes());
+        let mut total = self
+            .copies
+            .estimated_bytes()
+            .saturating_add(self.undo.estimated_bytes())
+            .saturating_add(written_bytes)
+            .saturating_add(self.previews.estimated_bytes())
+            .saturating_add(
+                self.boot_previews
+                    .capacity()
+                    .saturating_mul(size_of::<(ServerKey, String)>() + size_of::<Vec<u8>>() + 1),
+            )
+            .saturating_add(
+                self.drafts
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<String>() + 1),
+            )
+            .saturating_add(
+                self.parked
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<Parked>() + 1),
+            )
+            .saturating_add(
+                self.edits
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<rune::TextEdit>() + 1),
+            );
+        for ((_, id), bytes) in &self.boot_previews {
+            total = total.saturating_add(id.capacity()).saturating_add(bytes.capacity());
+        }
+        for (k, v) in &self.drafts {
+            total = total.saturating_add(k.capacity()).saturating_add(v.capacity());
+        }
+        for (k, p) in &self.parked {
+            total = total.saturating_add(k.capacity()).saturating_add(parked_bytes(p));
+        }
+        for (k, e) in &self.edits {
+            let (undo, redo) = e.history_len();
+            total = total
+                .saturating_add(k.capacity())
+                .saturating_add(e.text.capacity())
+                .saturating_add(undo.saturating_add(redo).saturating_mul(64));
+        }
+        total
     }
 }
 

@@ -27,8 +27,22 @@ impl SlashHost for App {
         &mut self.composer
     }
 
+    fn slash_server_key(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn slash_directory(&self) -> String {
         self.composer_directory()
+    }
+
+    fn slash_is_live(&self) -> bool {
+        matches!(*self.source, Source::Live { .. })
+    }
+
+    fn slash_prefetch_ready(&self) -> bool {
+        self.has_composer()
+            && matches!(*self.source, Source::Live { requests: Some(_), .. })
+            && !self.composer_directory().is_empty()
     }
 
     fn slash_live_server(&self) -> Option<Server> {
@@ -55,6 +69,7 @@ impl SlashHost for App {
                     keys,
                     // `/rename` takes a title (`message-timeline.tsx:306-307`).
                     args: self.kernel.commands.get(c.id).is_some_and(|e| e.words.is_some()),
+                    complete: c.complete,
                 })
             })
             .collect();
@@ -67,6 +82,7 @@ impl SlashHost for App {
             // A plugin's keys show too, as Desktop's `/terminal` shows Ctrl+` (`editor.tsx:1400-1402`).
             keys: crate::keymap::command_strokes(self, c.id),
             args: c.args,
+            complete: None,
         }));
         own
     }

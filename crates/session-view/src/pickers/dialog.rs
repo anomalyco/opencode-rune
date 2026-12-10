@@ -9,9 +9,14 @@
 //!   headers that stick for the whole list; 28 pt rows with the check before the name, and on
 //!   the lit row its effort, "Default ›", whose flyout ([`super::flyout`]) opens beside it.
 
-use opencode_kit::model::capitalize;
+use std::any::TypeId;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+
+use opencode_kit::model::{effort_label, is_default_effort};
 use rune::{El, Icon, Span, Spring, Transition, Tx, col, el, icon, rich, row, text};
 use rune_theme_opencode::icons as ic;
+use rustc_hash::FxHasher;
 
 use super::{FAVORITES, FREE, Item, Kind, ModelAction, PickerHost, WorkspaceRole, flyout, hover, workspace};
 use crate::palette::{Elevate as _, Pal};
@@ -51,7 +56,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .fill(p.scrim)
         .transition(Transition::none())
         .focusable(false)
-        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+        .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.close_picker(true);
         })
@@ -59,6 +64,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         // closes it and the composer takes the keys back. The modal is the scrim rather than the
         // dialog, as Desktop's overlay holds both, so the pointer over the scrim still reaches the
         // flyout's watch (`hover::watch`) and the flyout drawn after it.
+        .escape_band(rune::EscapeBand::MODAL)
         .modal_tx(true, |s: &mut S, tx: &mut Tx| {
             tx.instant();
             if s.pickers().header_menu.is_open() {
@@ -71,7 +77,6 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .child(col().key("picker-model-box").w_full().max_w(SIZE.width(f32::INFINITY)).h(SIZE.height(f32::INFINITY)).shrink().min_h(0.0).child(dialog(s, p)));
     let mut out = vec![hover::watch::<S>(scrim)];
     out.extend(flyout::view(s, p));
-    out.extend(workspace::header_menu_layer(s, p));
     out
 }
 
@@ -96,15 +101,47 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .radius(LIST.radius())
         .fill(p.bg_base)
         .elevate(p.overlay)
-        .clip_soft(0.0)
         .transition(Transition::none())
         .motion(Spring::NONE)
         .instant_changes()
         // Presses on its own space stay in it, off the scrim.
         .on_press(|_: &mut S| {})
         .on_key(|s: &mut S, ev, tx| workspace::header_menu_key(s, ev, tx))
-        .child(pop::search_row(p, "picker-search-row", field, trailing))
-        .child(list(s, p))
+        .child(
+            col()
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .clip_rounded(LIST.radius())
+                .child(pop::search_row(p, "picker-search-row", field, trailing))
+                .child(list(s, p)),
+        )
+}
+
+/// Exact total height of `items` under `stuck_headers`, used to clamp stale scroll windows when
+/// filtering shrinks the list before the scroll reset commits.
+fn exact_list_height(items: &[Item], has_ws_header: bool) -> f32 {
+    if items.is_empty() {
+        return LIST.inset + EMPTY_H;
+    }
+    let mut h = LIST.inset;
+    let mut count = 0usize;
+    let mut group = "";
+    for item in items {
+        if item.group != group {
+            let content_h = if has_ws_header && item.workspace == Some(WorkspaceRole::Lead) {
+                workspace::lead_header_height(item)
+            } else {
+                pop::HEADER_H
+            };
+            h += LIST.head + content_h + if count == 0 { 0.0 } else { LIST.row_gap };
+            count += 1;
+            group = &item.group;
+        }
+        h += LIST.row_h + if count == 0 { 0.0 } else { LIST.row_gap };
+        count += 1;
+    }
+    h
 }
 
 /// The results under its search, as tall as their rows up to the dialog's height.
@@ -112,11 +149,16 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     let pk = s.pickers();
     let items = s.picker_items();
     let active = s.picker_active();
-    let selected = s.picker_current(Kind::Model);
-    let mut list = pop::List::new("picker-options", LIST).stuck_headers(p);
+    let selected = pk.standard_key(&s.picker_current(Kind::Model));
     let ws_header = s.picker_workspace_header();
+    let flyout_model = pk.hover.flyout_model();
+    let max_vp_h = (SIZE.height(f32::INFINITY) - (pop::SEARCH_H + 2.0 * LIST.inset + 1.0)).max(240.0);
+    let total_h = exact_list_height(&items, ws_header.is_some());
+    let window = pop::ViewportWindow::read("picker-scroll", "picker-options", max_vp_h).clamped(total_h, max_vp_h);
+    let mut list = pop::List::new("picker-options", LIST).stuck_headers(p).windowed(window);
     let mut group = "";
     for item in &items {
+        let mut is_first_in_group = false;
         if item.group != group {
             let heading = if item.heading.is_empty() { item.group.as_str() } else { item.heading.as_str() };
             let key = format!("group-{}", item.group);
@@ -126,35 +168,80 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
                 let first_row_key = Some(format!("option-{}", item.key));
                 let h = workspace::lead_header_height(item);
                 list.custom_header(p, key, workspace::lead_header(s, p, info, item, first_row_key), h);
-            } else if let Some(ws) = item.workspace_badge.as_deref() {
-                list.custom_header(p, key, workspace::badged_header(p, heading, ws), pop::HEADER_H);
             } else {
                 list.header(p, key, heading);
             }
             group = &item.group;
+            is_first_in_group = true;
         }
         let lit = active.as_deref() == Some(item.key.as_str());
-        list.option(model_row(s, p, item, lit, item.key == selected, &pk.search.text), lit);
+        let has_flyout = flyout_model == Some(item.key.as_str());
+        let pin = has_flyout || (is_first_in_group && ws_header.is_some() && item.workspace == Some(WorkspaceRole::Lead));
+        let is_selected = item.key == selected;
+        let query = &pk.search.text;
+        list.option_lazy(lit, pin, || memo_model_row(s, p, item, lit, is_selected, query, has_flyout));
     }
     if items.is_empty() {
         list.other(el().key("picker-empty").w_full().h(EMPTY_H).center().transition(Transition::none())
             .child(text(opencode_i18n::t!("dialog.model.empty")).font(UI).color(p.muted)), EMPTY_H);
     }
     list.slide(s.knobs(), p, &pk.search.text);
+    list.on_scroll_offset(hover::watch_scroll(s));
     hover::scroll::<S>(list.build("picker-scroll", f32::MAX).shrink().min_h(0.0))
+}
+
+struct ModelRowInputs {
+    lit: bool,
+    selected: bool,
+    starred: bool,
+    mark: Option<Range<usize>>,
+    budget: Option<(String, bool)>,
+    effort: Option<String>,
+}
+
+fn memo_model_row<S: PickerHost>(
+    s: &S,
+    p: &Pal,
+    item: &Item,
+    lit: bool,
+    selected: bool,
+    query: &str,
+    has_flyout: bool,
+) -> El {
+    let starred = item.group != FAVORITES && s.pickers().prefs.is_favorite(&item.key);
+    let budget = s.model_budget(&item.key);
+    let effort = lit.then(|| {
+        let raw = s.model_effort(&item.key).unwrap_or_default();
+        if is_default_effort(&raw) { opencode_i18n::t!("common.default").to_owned() } else { effort_label(&raw) }
+    });
+    let mark = search_match(&item.label, query);
+    let mut h = FxHasher::default();
+    (TypeId::of::<S>(), p.theme, p.generation, p.dark, p.forced, p.readable).hash(&mut h);
+    (opencode_i18n::locale().id(), opencode_i18n::direction() as u8).hash(&mut h);
+    (item.key.as_str(), item.label.as_str(), item.group.as_str(), item.note.as_str(), item.free, item.latest).hash(&mut h);
+    (lit, selected, starred, has_flyout).hash(&mut h);
+    (
+        mark.as_ref().map(|r| (r.start, r.end)),
+        budget.as_ref().map(|(label, reached)| (label.as_str(), *reached)),
+        effort.as_deref(),
+    )
+        .hash(&mut h);
+    let inputs = ModelRowInputs { lit, selected, starred, mark, budget, effort };
+    // `rune::memo` assigns its ID as the root element's key, preserving `option-*` lookups.
+    rune::memo(format!("option-{}", item.key), h.finish(), || model_row(s, p, item, inputs))
 }
 
 /// A model's row (`select-dialog.tsx:911-979`, `select-dialog.css:177-218`): its check slot, its
 /// name with the query marked, its provider after it in Favorites and Recent, Free and Latest,
 /// and on the lit row the effort it would run with and a chevron. A press picks it.
-fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bool, query: &str) -> El {
+fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs) -> El {
+    let ModelRowInputs { lit, selected, starred, mark, budget, effort } = inputs;
     let key = item.key.clone();
     let pick = key.clone();
-    let name = match search_match(&item.label, query) {
+    let name = match mark {
         Some(r) => rich(item.label.clone(), vec![Span::new(r.start, r.end).color(p.accent)]),
         None => text(item.label.clone()),
     };
-    let starred = item.group != FAVORITES && s.pickers().prefs.is_favorite(&key);
     // The Free group's header already says so (`select-dialog.tsx:1136`).
     let show_free_badge = item.free && item.group != FREE;
     let words = row().key("name").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
@@ -163,12 +250,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .children((!item.note.is_empty()).then(|| text(item.note.clone()).key("note").font(UI).color(p.faint).shrink().truncate()))
         .children(show_free_badge.then(|| pop::badge(p, opencode_i18n::t!("model.tag.free"))))
         .children(item.latest.then(|| pop::badge(p, opencode_i18n::t!("model.tag.latest"))));
-    let budget = s.model_budget(&key);
-    let effort_label = lit.then(|| {
-        let effort = s.model_effort(&key).unwrap_or_default();
-        if effort.is_empty() { opencode_i18n::t!("common.default").to_owned() } else { capitalize(&effort) }
-    });
-    let variant = effort_label.as_ref().map(|label| {
+    let variant = effort.as_ref().map(|label| {
         row().key("variant").shrink().min_w(0.0).max_w(VARIANT_W).center_y()
             .child(text(label.clone()).font(UI).color(p.muted).shrink().truncate())
             .child(icon(&ic::CHEVRON_RIGHT, pop::SLOT).mirror_in_rtl().color(p.icon_muted).offset(0.0, 0.5))
@@ -188,14 +270,13 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
     if item.latest {
         desc_parts.push(opencode_i18n::t!("model.tag.latest"));
     }
-    if let Some(label) = effort_label.as_deref() {
+    if let Some(label) = effort.as_deref() {
         desc_parts.push(label);
     }
     if let Some((label, _)) = budget.as_ref() {
         desc_parts.push(label.as_str());
     }
     let mut r = row()
-        .key(format!("option-{key}"))
         .role("option")
         .label(item.label.clone())
         .checked(selected)
@@ -207,7 +288,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .gap(LIST.gap)
         .center_y()
         .radius(LIST.row_radius)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
         .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(selected.then(|| icon(&ic::CHECK, pop::SLOT).color(p.icon))))
         .child(words)
         .children((!lit).then_some(budget.as_ref()).flatten().map(|(label, reached)|
@@ -225,7 +306,17 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
 /// `SearchHighlight` marks (`search-list.tsx:385-411`). None when it isn't there as typed, or
 /// when lowercasing moves the name's offsets.
 fn search_match(name: &str, query: &str) -> Option<std::ops::Range<usize>> {
-    let needle = query.trim().to_lowercase();
+    let query = query.trim();
+    // All-ASCII fast path: `to_lowercase` is `to_ascii_lowercase` there, so an in-place ASCII
+    // case-insensitive scan finds the same first stretch without lowercasing two `String`s per row.
+    if name.is_ascii() && query.is_ascii() {
+        let (hay, needle) = (name.as_bytes(), query.as_bytes());
+        if needle.is_empty() {
+            return None;
+        }
+        return hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle)).map(|at| at..at + needle.len());
+    }
+    let needle = query.to_lowercase();
     let hay = name.to_lowercase();
     if needle.is_empty() || hay.len() != name.len() {
         return None;

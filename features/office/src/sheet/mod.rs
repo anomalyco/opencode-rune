@@ -61,7 +61,7 @@ pub fn view<H: OfficeHost + 'static>(p: &Pal, id: u64, labels: Labels) -> El {
     let grid_labels = Labels { name: active_name, ..labels.clone() };
     let grid = build_grid(id, &grid_labels, p.v2.border_focus, &key);
     let interactive = input::keys::<H>(input::pointer::<H>(grid, id, &key), id, grid_labels);
-    // When a workbook opened during a first-time office-engine download, Luau's document.sheets
+    // When a workbook opened during a first-time office-engine download, the plugin's document.sheets
     // was empty at OpenAsync time; render the sheet tab strip here so every sheet is reachable.
     if labels.name.is_empty() && snap.sheets.len() > 1 {
         let tabs = snap.sheets.iter().enumerate().map(|(idx, name)| {
@@ -75,7 +75,7 @@ pub fn view<H: OfficeHost + 'static>(p: &Pal, id: u64, labels: Labels) -> El {
                 .radius(6.0)
                 .center()
                 .hover(p.hover)
-                .on_press_tx(move |_: &mut H, tx: &mut Tx| {
+                .on_press(move |_: &mut H, tx: &mut Tx| {
                     tx.instant();
                     registry::set_sheet(id, idx);
                 })
@@ -122,7 +122,7 @@ fn build_grid(id: u64, labels: &Labels, focus: Color, key: &str) -> El {
     }
     // A drag steps the selection every frame: the strips build again only when the frame or the
     // tracks they light change, and each header only when its own place or lighting does.
-    let frame_key = snap.frame.as_ref().map_or(0, |f| std::sync::Arc::as_ptr(f) as usize);
+    let frame_key = snap.frame.as_ref().map_or(0, |f| std::sync::Arc::as_ptr(f).addr());
     content = content
         .child(memo(format!("office-sheet-columns-{id}"), (frame_key, header_w.to_bits(), content_w.to_bits(), range[1], range[3]), || column_headers(&snap, header_w, content_w, range)))
         .child(memo(format!("office-sheet-rows-{id}"), (frame_key, header_w.to_bits(), content_h.to_bits(), range[0], range[2]), || row_headers(&snap, header_w, content_h, range)));
@@ -372,7 +372,7 @@ fn reader(snap: &Snapshot, range: Range) -> El {
         // A row builds again only when the block or the selected part of it changes, so a drag
         // down rebuilds the row it reaches, not the block.
         let span = (r >= range[0] && r <= range[2]).then(|| (range[1].max(left), range[3].min(right)));
-        let key = (std::rc::Rc::as_ptr(read) as usize, std::sync::Arc::as_ptr(&layout) as usize, r, span);
+        let key = (std::rc::Rc::as_ptr(read).addr(), std::sync::Arc::as_ptr(&layout).addr(), r, span);
         grid = grid.child(memo(format!("office-reader-row-{r}"), key, || {
             let mut row = el().role("row").child(el().role("rowheader").label((r + 1).to_string()));
             for c in &columns {

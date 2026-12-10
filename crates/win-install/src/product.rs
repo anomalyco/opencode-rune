@@ -64,7 +64,7 @@ impl Product {
             (false, None) => dev.to_owned(),
         };
         Product {
-            name: set(title).unwrap_or(default_name(channel)).to_owned(),
+            name: set(title).unwrap_or_else(|| default_name(channel)).to_owned(),
             id: set(bundle_id).map_or_else(|| own(FAMILY, '.'), str::to_owned),
             scheme: set(scheme).map_or_else(|| own("opencode-rune", '-'), str::to_owned).to_ascii_lowercase(),
             version: version.to_owned(),
@@ -114,7 +114,23 @@ impl Product {
     }
     /// The install folder's name: the name without parentheses (`OpenCode Rune`).
     pub fn folder(&self) -> String {
-        self.name.replace(['(', ')'], "").split_whitespace().collect::<Vec<_>>().join(" ")
+        let mut out = String::with_capacity(self.name.len());
+        let mut need_space = false;
+        for ch in self.name.chars() {
+            if matches!(ch, '(' | ')') {
+                continue;
+            }
+            if ch.is_whitespace() {
+                need_space = !out.is_empty();
+            } else {
+                if need_space {
+                    out.push(' ');
+                    need_space = false;
+                }
+                out.push(ch);
+            }
+        }
+        out
     }
 
 }

@@ -10,9 +10,9 @@ use rune::{Tx, Waker};
 use terminal::{RestoreState, TerminalConfig, TerminalSession};
 
 use crate::{
-    FocusClaimEvent, HoverLink, StoryStageEvent, TabBackend, TerminalJob, TerminalReply, TerminalSurfaceHost,
-    TerminalTab, TerminalWorkspace, calls, dir_name, grid, links, mount, panel_key, persist, rename, side_ops,
-    workspace_key,
+    FocusClaimEvent, HoverLink, StoryStageEvent, TabBackend, TabSession, TerminalJob, TerminalReply,
+    TerminalSurfaceHost, TerminalTab, TerminalWorkspace, calls, dir_name, grid, links, mount, panel_key,
+    persist, rename, side_ops, workspace_key,
 };
 
 pub fn server_id_str(host: &dyn TerminalSurfaceHost) -> &str {
@@ -236,6 +236,7 @@ pub fn close_terminal_tab(host: &mut dyn TerminalSurfaceHost, ws_key: &str, tab_
         host.spawn_job(TerminalJob::Remove { pty_id: tab_id.to_owned() });
     }
 
+    grid::evict_tab_rows(tab_id);
     tx.instant();
     persist::queue_terminal_save(host);
 }
@@ -372,8 +373,9 @@ pub fn adopt_terminal(host: &mut dyn TerminalSurfaceHost, sid: &str, info: Persi
     let directory = host.session_directory(sid).unwrap_or_default().to_owned();
     let id = info.id.clone();
     let exists = {
-        let ws = host
-            .terminal_mut()
+        let pane = host.terminal_mut();
+        pane.touch_lru(&wk);
+        let ws = pane
             .workspaces
             .entry(wk.clone())
             .or_insert_with(|| TerminalWorkspace { directory, ..TerminalWorkspace::default() });
@@ -419,7 +421,7 @@ pub fn persistent_tab(
         custom_title: info.user_title.is_some(),
         id: info.id,
         title: info.title,
-        session,
+        session: TabSession::attached(session),
         backend: TabBackend::PersistentPty,
         scroll_px_accum: 0.0,
         drag: mount::TextDrag::Idle,
@@ -432,6 +434,7 @@ pub fn persistent_tab(
         focused: Cell::new(false),
         hover: HoverLink::None,
         quote_source: Cell::new(None),
+        retained: crate::retained::TabRetained::default(),
     })
 }
 
@@ -479,7 +482,7 @@ fn insert_stream_with(
         title: title.to_owned(),
         title_number,
         custom_title: false,
-        session,
+        session: TabSession::attached(session),
         backend: wrap(handle),
         scroll_px_accum: 0.0,
         drag: mount::TextDrag::Idle,
@@ -492,6 +495,7 @@ fn insert_stream_with(
         focused: Cell::new(false),
         hover: HoverLink::None,
         quote_source: Cell::new(None),
+        retained: crate::retained::TabRetained::default(),
     });
     ws.active = Some(id.to_owned());
     Some(id.to_owned())

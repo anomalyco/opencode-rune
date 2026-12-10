@@ -2,6 +2,7 @@
 //! PowerPoint previews. Speaks the versioned binary-framed `office-protocol` over stdin/stdout so
 //! the installed engine survives across OpenCode desktop updates.
 
+mod d3d_lane;
 mod raster;
 mod worker;
 
@@ -14,6 +15,8 @@ use office_preview::Document;
 use office_preview::fonts::FontPacks;
 use office_protocol::{PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
 
+use d3d_lane::{SlotCredits, SlotReleaseMsg};
+use raster::RasterJob;
 use worker::{DocHandle, DocJob};
 
 const ENGINE_VERSION: &str = match option_env!("OPENCODE_OFFICE_ENGINE_VERSION") {
@@ -115,10 +118,19 @@ fn run_stdio() -> Result<(), String> {
         })
         .map_err(|e| format!("could not spawn stdout writer: {e}"))?;
 
-    let raster = raster::start(out_tx.clone()).ok_or_else(|| "could not start rasterizer thread".to_owned())?;
+    let credits = SlotCredits::new();
+    let raster = raster::start(out_tx.clone(), credits.clone())
+        .ok_or_else(|| "could not start rasterizer thread".to_owned())?;
 
     out_tx
-        .send((Response::Hello { protocol: PROTOCOL_VERSION, engine_version: ENGINE_VERSION.to_owned() }, Vec::new()))
+        .send((
+            Response::Hello {
+                protocol: PROTOCOL_VERSION,
+                engine_version: ENGINE_VERSION.to_owned(),
+                gpu_lane: d3d_lane::advertised_capabilities(),
+            },
+            Vec::new(),
+        ))
         .map_err(|_| "stdout writer closed before hello".to_owned())?;
 
     let stdin = io::stdin().lock();
@@ -142,6 +154,9 @@ fn run_stdio() -> Result<(), String> {
                 let cjk = cjk_dir.map(PathBuf::from);
                 match worker::spawn(doc_id, kind, payload, cjk, now_serial, raster.clone(), out_tx.clone()) {
                     Some(handle) => {
+                        // Pre-initialize the Vello/wgpu rasterizer in parallel with document parsing
+                        // and formula recalculation so the first rendered frame skips cold init stall.
+                        raster.send(RasterJob::Warmup).ok();
                         docs.insert(doc_id, handle);
                     }
                     None => {
@@ -156,6 +171,9 @@ fn run_stdio() -> Result<(), String> {
             }
             Request::Close { doc_id } => {
                 docs.remove(&doc_id);
+                if docs.is_empty() {
+                    raster.send(RasterJob::TrimIdlePool { drop_scratch: true }).ok();
+                }
             }
             Request::RenderPage { doc_id, page, pixel_width, pixel_height, ticket } => {
                 if let Some(doc) = docs.get(&doc_id) {
@@ -169,6 +187,7 @@ fn run_stdio() -> Result<(), String> {
             }
             Request::RenderFrame { doc_id, sheet, viewport, ratio, pixel_width, pixel_height, ticket } => {
                 if let Some(doc) = docs.get(&doc_id) {
+                    doc.record_frame_ticket(ticket);
                     let _ = doc.send(DocJob::RenderFrame { sheet, viewport, ratio, pixel_width, pixel_height, ticket });
                 }
             }
@@ -181,6 +200,19 @@ fn run_stdio() -> Result<(), String> {
                 if let Some(doc) = docs.get(&doc_id) {
                     let _ = doc.send(DocJob::Position { sheet, cell, ticket });
                 }
+            }
+            Request::ConfigureGpuLane { offer } => {
+                raster.send(RasterJob::ConfigureGpuLane(offer)).ok();
+            }
+            Request::DisableGpuLane { epoch, reason } => {
+                credits.disable_epoch(epoch);
+                raster.send(RasterJob::DisableGpuLane { epoch, reason }).ok();
+            }
+            Request::ReleaseGpuSlot { epoch, slot_id, generation, release } => {
+                credits.push_release(SlotReleaseMsg { epoch, slot_id, generation, release });
+            }
+            Request::TrimGpuPool => {
+                raster.send(RasterJob::TrimIdlePool { drop_scratch: docs.is_empty() }).ok();
             }
             Request::Shutdown => break,
         }

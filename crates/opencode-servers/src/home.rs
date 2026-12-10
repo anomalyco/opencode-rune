@@ -3,7 +3,7 @@
 //! servers Home lists, with the selected project's worktree listing demand beside it.
 
 use opencode_kit::servers::key::ServerKey;
-use rune::machine::{Attempt, Effects};
+use rune_core::machine::{Attempt, Effects};
 
 /// `layout.home.selection` (`HomeProjectSelection`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -363,12 +363,18 @@ pub fn comparable_path(path: &str) -> String {
 /// applies `comparable_path` and lowercases Windows drive (`^[a-z]:/`) and UNC (`//`) paths so
 /// `C:\Repos\x` and `c:\repos\x` compare equal while POSIX paths stay case-sensitive.
 pub fn same_directory_key(path: &str) -> String {
-    let key = comparable_path(path);
+    let mut key = comparable_path(path);
     let b = key.as_bytes();
     let windows_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
-    if windows_drive || key.starts_with("//") {
-        key.to_lowercase()
-    } else {
+    if !(windows_drive || key.starts_with("//")) {
+        return key;
+    }
+    // ASCII paths fold in place (identical to `to_lowercase` for ASCII) without a second
+    // allocation; non-ASCII paths keep the full Unicode fold.
+    if key.is_ascii() {
+        key.make_ascii_lowercase();
         key
+    } else {
+        key.to_lowercase()
     }
 }

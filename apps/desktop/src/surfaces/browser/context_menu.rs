@@ -2,9 +2,6 @@
 //! native-page-menu}.ts`) and privacy-safe structured page diagnostics (`UP-110` `#65096`,
 //! `page-log.ts`).
 
-use std::fs::OpenOptions;
-use std::io::Write as _;
-
 use browser_pane::{
     ContextMenuCommand, DownloadSaveRequest, ExtensionMenuItem, ExtensionMenuItemKind,
     PageContextMenu, PageDiagnostic,
@@ -14,8 +11,6 @@ use rune::{FileDialogOptions, Tx};
 
 use crate::App;
 use crate::popup::{Item, Menu};
-
-const MAX_DIAG_LOG_BYTES: u64 = 1024 * 1024;
 
 /// Polls engine-raised page context menus and structured page diagnostics (zero work when empty).
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
@@ -33,7 +28,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             app.workspace_panes.browser.host.drain_diagnostics().collect();
         log_diagnostics(app, records);
     }
-    if !app.workspace_panes.browser.save_dialog_open
+    if !rune::Tracked::untracked(&app.workspace_panes.browser).save_dialog_open
+        && rune::Tracked::untracked(&app.workspace_panes.browser)
+            .host
+            .has_download_save_requests()
         && let Some(req) = app.workspace_panes.browser.host.pop_download_save_request()
     {
         open_download_save_dialog(app, req, tx);
@@ -122,7 +120,8 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
         .as_deref()
         .is_some_and(|u| app.external_url_allowed_for_tab(tab_id, u));
 
-    let mut groups: Vec<Vec<Item>> = Vec::new();
+    // At most six groups: navigation, open page, link, image, spelling, edit.
+    let mut groups: Vec<Vec<Item>> = Vec::with_capacity(6);
 
     // 1. Navigation (`page-menu.ts:81-86`)
     groups.push(vec![
@@ -165,12 +164,8 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
     // 5. Spelling suggestions (`page-menu.ts:119-128`)
     let show_spelling = !menu_extras || info.spellcheck;
     if info.is_editable && show_spelling && let Some(word) = &info.misspelled_word && !word.is_empty() {
-        let mut items: Vec<Item> = info
-            .suggestions
-            .iter()
-            .enumerate()
-            .map(|(i, s)| Item::new(format!("replace:{i}"), s.clone()))
-            .collect();
+        let mut items: Vec<Item> = Vec::with_capacity(info.suggestions.len() + 1);
+        items.extend(info.suggestions.iter().enumerate().map(|(i, s)| Item::new(format!("replace:{i}"), s.clone())));
         items.push(Item::new("add-word", t!("rune.browser.menu.addWord")));
         groups.push(items);
     }
@@ -211,7 +206,7 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
             for tag in &info.dictionaries {
                 let checked = info.languages.iter().any(|l| l == tag);
                 let enabled = !(info.languages.len() == 1 && info.languages[0] == *tag);
-                langs = langs.item(Item::new(format!("lang:{tag}"), tag.clone()).checked(checked).enabled(enabled));
+                langs = langs.item(Item::new(["lang:", tag.as_str()].concat(), tag.clone()).checked(checked).enabled(enabled));
             }
             menu = menu.submenu_enabled("languages", t!("rune.browser.menu.languages"), info.spellcheck, langs);
         }
@@ -224,7 +219,7 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
         for group in &info.extensions {
             let sub = build_extension_submenu(&group.title, &group.ext_id, &group.items, &mut ext_actions, 0);
             if !sub.is_empty() {
-                menu = menu.submenu(format!("ext-group:{}", group.ext_id), group.title.clone(), sub);
+                menu = menu.submenu(["ext-group:", group.ext_id.as_str()].concat(), group.title.clone(), sub);
             }
         }
     }
@@ -418,60 +413,23 @@ fn build_extension_submenu(
 }
 
 fn log_diagnostics(app: &App, records: Vec<PageDiagnostic>) {
-    let mut lines = Vec::with_capacity(records.len());
-    for rec in records {
-        let line = serde_json::json!({
-            "level": rec.level,
-            "event": rec.event,
-            "tab": rec.tab_id,
-            "data": rec.fields,
-        })
-        .to_string();
-        eprintln!("browser-page: {line}");
-        lines.push(line);
-    }
-    if !app.persists() || lines.is_empty() {
-        return;
-    }
-    let Some(logs_dir) = crate::dirs::logs() else { return };
-    // Append off the UI thread so Export Logs captures crash diagnostics (`ours.md` §1.2).
-    let _ = std::thread::Builder::new().name("browser-page-log".into()).spawn(move || {
-        if std::fs::create_dir_all(&logs_dir).is_err() {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let path = logs_dir.join("browser-page.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_DIAG_LOG_BYTES) {
-            let _ = std::fs::remove_file(&path);
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        if let Ok(mut file) = opts.open(&path) {
-            for line in lines {
-                let _ = writeln!(file, "{line}");
-            }
-        }
-    });
+    super::rpc::diag_log::log_page_diagnostics(app.persists(), records);
 }
 
 impl App {
     /// Routes host-bridged browser text copies/cuts (`EngineMsg::CopiedText`) and Copy image
     /// results (`EngineMsg::CopiedImage`) to Rune's host clipboard.
     pub(super) fn copy_browser_clipboard(&mut self) {
-        let texts: Vec<String> = self.workspace_panes.browser.host.drain_copied_texts().collect();
-        for text in texts {
-            self.later(Box::new(move |_s: &mut App, tx: &mut Tx| {
-                tx.copy(text);
-            }));
+        if rune::Tracked::untracked(&self.workspace_panes.browser).host.has_copied_texts() {
+            let texts: Vec<String> = self.workspace_panes.browser.host.drain_copied_texts().collect();
+            for text in texts {
+                self.later(Box::new(move |_s: &mut App, tx: &mut Tx| {
+                    tx.copy(text);
+                }));
+            }
+        }
+        if !rune::Tracked::untracked(&self.workspace_panes.browser).host.has_copied_images() {
+            return;
         }
         let images: Vec<Result<String, String>> =
             self.workspace_panes.browser.host.drain_copied_images().collect();

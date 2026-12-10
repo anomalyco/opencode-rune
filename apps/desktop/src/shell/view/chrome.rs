@@ -87,6 +87,12 @@ pub(crate) fn mac_titlebar(layout: TabLayout, zoom: f32, bottom: bool) -> Titleb
     }
 }
 
+/// The titlebar macOS declares for the dedicated popped-out Settings window (`shell.tsx`,
+/// `opencode#67759`): 42 pt band with traffic lights at `(14, 14)`.
+pub(crate) fn settings_mac_titlebar() -> Titlebar {
+    Titlebar::new(42.0).traffic_lights(14.0, 14.0)
+}
+
 /// The titlebar `view::app`'s first run sets in a window of the saved layout and zoom
 /// (`App::load_live`, `App::new_window`), for `rune::App::titlebar`: the window opens with its
 /// traffic lights there, so Rune draws a launch's first frame once. With `App::chrome`'s spot
@@ -128,6 +134,21 @@ pub(crate) fn set_chrome(insets: ChromeInsets, zoom: f32, scale: f32, layout: Ta
     let bottom = narrow && bottom && (WINDOWS || !caption_row);
     let chrome = WindowChrome { lights_end: insets.leading, row_h, row_pad, caption_w: insets.trailing, hairline, layout, narrow, bottom, caption_row };
     CHROME.with(|c| c.set(chrome));
+}
+
+impl std::hash::Hash for WindowChrome {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        [
+            self.lights_end.to_bits(),
+            self.row_h.to_bits(),
+            self.row_pad.to_bits(),
+            self.caption_w.to_bits(),
+            self.hairline.to_bits(),
+        ]
+        .hash(state);
+        self.layout.hash(state);
+        [self.narrow, self.bottom, self.caption_row].hash(state);
+    }
 }
 
 /// The window's chrome for the view being built.

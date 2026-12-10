@@ -94,7 +94,7 @@ pub fn frame<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, label: &s
     let words = words();
     // Inline, it shows inside the session's timeline: shown is near that viewport.
     let band = (!fullscreen).then(|| rune::memo::layout_with(&format!("scroll-{session}"), |r| [r[1], r[1] + r[3]])).flatten();
-    let look = Look { kit: crate::palette::kit(p), markdown: &markdown, image: &image, words: &words, width, scale: crate::scroller::device_scale(), dark: p.dark, scope: id, chips, fullscreen, band };
+    let look = Look { kit: &crate::palette::kit(p), markdown: &markdown, image: &image, words: &words, width, scale: crate::scroller::device_scale(), dark: p.dark, scope: id, chips, fullscreen, band };
     match place {
         Place::Inline(buttons) | Place::Tile { buttons, .. } => opencode_widget_view::frame(&look, local, hooks, face, label, buttons).key(format!("widget-{id}")),
         Place::Elsewhere => opencode_widget_view::placeholder(&look, label).key(format!("widget-{id}")),

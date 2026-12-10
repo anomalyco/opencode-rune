@@ -5,9 +5,12 @@
 //! holds frames the raw read refuses anyway, so keeping it current per commit would be wasted
 //! writes. A clean WAL makes quit free: no checkpoint, no sync.
 
-use rune::machine::{Attempt, Effects, Seq};
+use rune_core::machine::{Attempt, Effects, Seq};
 
-pub const IDLE_CHECKPOINT_MS: u64 = 5_000;
+/// Quiet period before truncating the WAL during an active session (15 minutes; the boot record
+/// itself is rebuilt only on clean quit, while `UNSYNCED_FOR` still syncs `-wal` every 30 s with
+/// zero `pwrite` amplification).
+pub const IDLE_CHECKPOINT_MS: u64 = 900_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WalState {

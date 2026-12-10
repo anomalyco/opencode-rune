@@ -27,7 +27,10 @@ const RETRY_LOGS: &str = "Try again. If it keeps failing, check the server's log
 const SIGN_IN_PAGE: &str = "If this network has a sign-in page, sign in, then try again.";
 
 impl UserError {
-    /// `e`, from a call to `server` (its name as the app shows it), headlined `what`.
+    /// `e`, from a call to `server` (its name as the app shows it), headlined `what`. Only a
+    /// failed call builds one, so its formatting stays out of the callers' hot paths.
+    #[cold]
+    #[inline(never)]
     pub fn from_wire(what: &str, server: &str, e: &WireError) -> UserError {
         let theirs = |m: &Option<String>| m.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
         let (why, quote, next): (String, Option<String>, Option<&str>) = match &e.kind {
@@ -78,8 +81,26 @@ impl UserError {
     /// Why, the server's words in quotation marks and what to do, one paragraph each, for a
     /// surface that shows one text (the Files panel's failed read).
     pub fn description(&self) -> String {
-        let quote = self.quote.as_ref().map(|q| format!("\u{201c}{q}\u{201d}"));
-        [Some(self.why.clone()), quote, self.next.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n")
+        let mut cap = self.why.len();
+        if let Some(q) = &self.quote {
+            cap += 1 + '\u{201c}'.len_utf8() + q.len() + '\u{201d}'.len_utf8();
+        }
+        if let Some(n) = &self.next {
+            cap += 1 + n.len();
+        }
+        let mut out = String::with_capacity(cap);
+        out.push_str(&self.why);
+        if let Some(q) = &self.quote {
+            out.push('\n');
+            out.push('\u{201c}');
+            out.push_str(q);
+            out.push('\u{201d}');
+        }
+        if let Some(n) = &self.next {
+            out.push('\n');
+            out.push_str(n);
+        }
+        out
     }
 }
 
@@ -95,6 +116,8 @@ fn sentence(m: &str) -> String {
 
 /// What a surface with one line of its own says about `e` (a row's status, a dialog's note):
 /// why, the server's words and what next, one after another, built from the typed error.
+#[cold]
+#[inline(never)]
 pub fn said(s: &crate::App, what: &str, e: &WireError) -> String {
     let server = crate::servers::runtime::label(crate::servers::runtime::active(s));
     UserError::from_wire(what, &server, e).description().replace('\n', " ")

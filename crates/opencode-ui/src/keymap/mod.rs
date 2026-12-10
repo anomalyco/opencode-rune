@@ -9,15 +9,16 @@
 
 use std::sync::LazyLock;
 
-use rune::{Key, KeyEvent, KeyPlatform, Keybind, Mods, Tx};
+use rune::{KeyEvent, KeyPlatform, Keybind, Mods, Tx};
 
 pub mod base;
 pub mod overrides;
 pub mod sequence;
 pub mod view;
 
-pub use base::{caps, label, sentence};
+pub use base::{KeybindRef, caps, label, sentence};
 pub use rune::Chord;
+pub use crate::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
 pub use view::{LABEL, chips, keycaps};
 
 use KeyPlatform::{Linux, Mac, Windows};
@@ -48,6 +49,7 @@ pub enum Bind {
     SessionSearch,
     QuickOpen,
     Settings,
+    SettingsWindow,
     Home,
     Sidebar,
     SideToggle,
@@ -126,6 +128,7 @@ pub enum Bind {
     QuestionBack,
     SettingsSearch,
     PromptModeToggle,
+    GroupTabs,
 }
 
 /// Settings > Shortcuts' groups (Desktop's `CommandSection`).
@@ -178,7 +181,7 @@ fn table() -> Vec<Binding> {
     use opencode_i18n::key;
     let on = |kb: &str| Keybind::new(kb);
     // The shared view shortcuts (`keymap::base`), listed here so Settings shows them.
-    let view = |b: base::Bind| b.keybind().clone();
+    let view = |b: base::Bind| b.default_keybind().clone();
     let rows = vec![
         // `DEFAULT_PALETTE_KEYBIND` (`command.tsx:22`): ⇧⌘P opens the palette too, and Search
         // commands has no chord of its own (`shell.tsx:196-203`).
@@ -188,6 +191,7 @@ fn table() -> Vec<Binding> {
         // `quickOpenCommand` (`titlebar.tsx`): recent projects and sessions.
         row(QuickOpen, "quick.open", key!("command.quickOpen"), General, on("mod+o")),
         row(Settings, "settings.open", key!("command.settings.open"), General, on("mod+comma")),
+        row(SettingsWindow, "settings.openWindow", key!("command.settings.openWindow"), General, on("mod+shift+comma")),
         // `titlebar.tsx`: Windows keeps Ctrl+B for Move to background.
         row(Home, "home.toggle", key!("home.title"), General, on("mod+b").on(Windows, "alt+home")),
         row(Sidebar, "sidebar.toggle", key!("command.sidebar.toggle"), General, on("mod+shift+b")),
@@ -209,8 +213,24 @@ fn table() -> Vec<Binding> {
         // `titlebar.tsx:480-486`: the session tab, even while a pane's tab would take Ctrl+W.
         row(TabCloseSession, "tab.closeSession", key!("command.tab.closeSession"), General, on("mod+alt+w")),
         row(TabReopen, "tab.reopenClosed", key!("command.tab.reopenClosed"), General, on("mod+shift+t")),
-        hidden(TabPrev, "tab.prev", key!("rune.command.tab.previous"), Navigation, on("mod+alt+left, ctrl+shift+tab")),
-        hidden(TabNext, "tab.next", key!("rune.command.tab.next"), Navigation, on("mod+alt+right, ctrl+tab")),
+        scoped(
+            TabPrev,
+            "tab.prev",
+            key!("rune.command.tab.previous"),
+            Navigation,
+            on("mod+alt+left, ctrl+shift+tab")
+                .on(Windows, "ctrl+shift+tab, mod+alt+left")
+                .on(Linux, "ctrl+shift+tab, mod+alt+left"),
+        ),
+        scoped(
+            TabNext,
+            "tab.next",
+            key!("rune.command.tab.next"),
+            Navigation,
+            on("mod+alt+right, ctrl+tab")
+                .on(Windows, "ctrl+tab, mod+alt+right")
+                .on(Linux, "ctrl+tab, mod+alt+right"),
+        ),
         row(SessionPrev, "session.previous", key!("command.session.previous"), Session, on("alt+up")),
         row(SessionNext, "session.next", key!("command.session.next"), Session, on("alt+down")),
         row(UnseenPrev, "session.previous.unseen", key!("command.session.previous.unseen"), Session, on("shift+alt+up")),
@@ -270,12 +290,13 @@ fn table() -> Vec<Binding> {
         hidden(TreeToggle, "fileTree.toggle", key!("ui.sessionReviewV2.toggleSidebar"), Session, on("mod+\\")),
         hidden(CopySelection, "edit.copy", key!("ui.message.copy"), General, on("mod+c")),
         // The terminal's own keys (`terminal-key-event.ts`, `terminal.tsx`): ⌘ chords on macOS;
-        // elsewhere Ctrl belongs to the shell, so copy and paste add Shift.
+        // on Windows, Ctrl+V also pastes (matching Windows Terminal, VS Code, and Edit › Paste);
+        // on Linux, Ctrl belongs to the shell, so copy and paste add Shift.
         hidden(TerminalCopy, "terminal.copy", key!("ui.message.copy"), Terminal, on("super+c, ctrl+shift+c").on(Windows, "ctrl+shift+c, super+c").on(Linux, "ctrl+shift+c, super+c")),
-        hidden(TerminalPaste, "terminal.paste", key!("desktop.menu.paste"), Terminal, on("super+v").on(Windows, "ctrl+shift+v, super+v").on(Linux, "ctrl+shift+v, super+v")),
+        hidden(TerminalPaste, "terminal.paste", key!("desktop.menu.paste"), Terminal, on("super+v").on(Windows, "ctrl+v, ctrl+shift+v, super+v").on(Linux, "ctrl+shift+v, super+v")),
         hidden(TerminalSelectAll, "terminal.selectAll", key!("desktop.menu.selectAll"), Terminal, on("super+a")),
         hidden(TerminalKillLine, "terminal.killLine", key!("rune.command.terminal.killLine"), Terminal, on("super+backspace")),
-        hidden(Knobs, "dev.knobs", key!("rune.command.dev.knobs"), General, on("mod+shift+k")),
+        unlisted(Knobs, "dev.knobs", key!("rune.command.dev.knobs"), General, on("alt+shift+mod+k").on(Windows, "ctrl+alt+shift+k").on(Linux, "ctrl+alt+shift+k")),
         hidden(Rewind, "dev.rewind", key!("rune.command.dev.rewind"), General, on("mod+alt+shift+r")),
         // Ctrl+Alt+R and Ctrl+Alt+P are Review and Files off macOS.
         hidden(DemoReplay, "dev.demo.replay", key!("rune.command.dev.demoReplay"), General, on("mod+alt+r").on(Windows, "ctrl+alt+enter").on(Linux, "ctrl+alt+enter")),
@@ -300,6 +321,8 @@ fn table() -> Vec<Binding> {
         scoped(SettingsSearch, "settings.search.focus", key!("settings.search.placeholder"), General, on("mod+f")),
         // The composer's shell mode (`composer/model.ts:579-585`).
         row(PromptModeToggle, "prompt.mode.toggle", key!("command.prompt.mode.toggle"), Prompt, on("mod+shift+x")),
+        // Experimental › Sidebar sections: gather selected side tabs into a new section.
+        hidden(GroupTabs, "sidebar.sections.new", key!("rune.sections.new"), Navigation, on("mod+g")),
     ];
     assert!(rows.iter().enumerate().all(|(i, r)| r.bind as usize == i), "keymap rows follow `Bind`'s order");
     rows
@@ -337,11 +360,6 @@ impl Binding {
 /// The whole table, in `Bind` order.
 pub fn all() -> &'static [Binding] {
     &TABLE
-}
-
-/// The label of the first of `binds` bound here, or "".
-pub fn first_label(binds: &[Bind]) -> String {
-    binds.iter().map(|b| b.label()).find(|l| !l.is_empty()).unwrap_or_default()
 }
 
 /// Whether the app takes `ev` from a focused pane that would otherwise type it (the terminal): a
@@ -385,8 +403,11 @@ impl Bind {
     }
 
     /// The chords bound here: Settings › Shortcuts' when changed there, else the default.
-    pub fn keybind(self) -> &'static Keybind {
-        overrides::get(self).unwrap_or(&self.binding().keybind)
+    pub fn keybind(self) -> KeybindRef {
+        match overrides::get(self) {
+            Some(keybind) => KeybindRef::Override(keybind),
+            None => KeybindRef::Static(&self.binding().keybind),
+        }
     }
 
     /// The chords before Settings › Shortcuts changes them.
@@ -397,18 +418,12 @@ impl Bind {
     /// Whether `ev` is one of this command's chords here; see `Keybind::matches`. While a key
     /// chord's command is fired (`sequence::with_fired`), whether this is that command.
     pub fn matches(self, ev: &KeyEvent) -> bool {
-        if let Some(fired) = sequence::fired_is(self.id()) {
-            return fired;
-        }
-        self.keybind().matches(ev) || control_char(ev).is_some_and(|ev| self.keybind().matches(&ev))
+        sequence::fired_is(self.id()).unwrap_or_else(|| self.keybind().matches(ev))
     }
 
     /// `matches`, following the keyboard layout (`Keybind::matches_tx`); use it in key handlers.
     pub fn matches_tx(self, ev: &KeyEvent, tx: &Tx) -> bool {
-        if let Some(fired) = sequence::fired_is(self.id()) {
-            return fired;
-        }
-        self.keybind().matches_tx(ev, tx) || control_char(ev).is_some_and(|ev| self.keybind().matches(&ev))
+        sequence::fired_is(self.id()).unwrap_or_else(|| self.keybind().matches_tx(ev, tx))
     }
 
     /// The tab-number command `ev` is: 0 for the first tab, 8 for the last.
@@ -419,19 +434,13 @@ impl Bind {
     /// How the first chord reads here: "⇧⌘T" on macOS, "Ctrl+Shift+T" elsewhere, and a chord of
     /// several strokes with a space between them ("Ctrl+K Ctrl+C"). "" when unbound.
     pub fn label(self) -> String {
-        match sequence::first(self.id()) {
-            Some(strokes) => sequence::label(&strokes),
-            None => self.chord().map_or_else(String::new, label),
-        }
+        sequence::label(&self.strokes())
     }
 
     /// One string per keycap, modifiers first, as Desktop's keybind chips draw it; a chord of
     /// several strokes gives one per stroke.
     pub fn keycaps(self) -> Vec<String> {
-        match sequence::first(self.id()) {
-            Some(strokes) => sequence::caps(&strokes),
-            None => self.chord().map_or_else(Vec::new, caps),
-        }
+        sequence::caps(&self.strokes())
     }
 
     /// The first chord here, if any.
@@ -439,21 +448,18 @@ impl Bind {
         self.keybind().chords().first().copied()
     }
 
-    /// The strokes its labels show: its chord's when Settings bound it one, else its first
-    /// chord alone. Empty when unbound.
+    /// The strokes its labels show: its first saved alternative when overridden, else its first
+    /// default chord alone. Empty when unbound.
     pub fn strokes(self) -> Vec<Chord> {
-        sequence::first(self.id()).unwrap_or_else(|| self.chord().into_iter().collect())
+        overrides::bindings(self.id()).map_or_else(
+            || self.default_keybind().chords().first().copied().into_iter().collect(),
+            |kb| kb.first().map_or_else(Vec::new, |s| s.chords().to_vec()),
+        )
     }
 
     /// The first chord as a menu item's key equivalent.
     pub fn shortcut(self) -> Option<rune::Shortcut> {
         self.chord().and_then(|c| c.to_string().parse().ok())
-    }
-
-    /// `text` with this command's label after it in parentheses, for a tooltip: "Reload page (⌘R)".
-    pub fn tip(self, text: &str) -> String {
-        let keys = self.label();
-        if keys.is_empty() { text.to_owned() } else { format!("{text} ({keys})") }
     }
 }
 
@@ -474,7 +480,7 @@ pub const BROWSER_RELOAD_PAGE: PluginBind = PluginBind { id: "browser.reloadPage
 
 impl PluginBind {
     fn keybind(self) -> Keybind {
-        overrides::command(self.id).cloned().unwrap_or_else(|| Keybind::new(self.default))
+        overrides::command(self.id).as_deref().cloned().unwrap_or_else(|| Keybind::new(self.default))
     }
 
     /// The first chord here, if any.
@@ -482,20 +488,21 @@ impl PluginBind {
         self.keybind().chords().first().copied()
     }
 
+    fn strokes(self) -> Vec<Chord> {
+        overrides::bindings(self.id).map_or_else(
+            || Keybind::new(self.default).chords().first().copied().into_iter().collect(),
+            |kb| kb.first().map_or_else(Vec::new, |s| s.chords().to_vec()),
+        )
+    }
+
     /// How the first chord reads here; "" when unbound.
     pub fn label(self) -> String {
-        match sequence::first(self.id) {
-            Some(strokes) => sequence::label(&strokes),
-            None => self.chord().map_or_else(String::new, label),
-        }
+        sequence::label(&self.strokes())
     }
 
     /// One string per keycap, modifiers first; one per stroke for a chord of several.
     pub fn keycaps(self) -> Vec<String> {
-        match sequence::first(self.id) {
-            Some(strokes) => sequence::caps(&strokes),
-            None => self.chord().map_or_else(Vec::new, caps),
-        }
+        sequence::caps(&self.strokes())
     }
 
     /// The first chord as a menu item's key equivalent.
@@ -506,6 +513,12 @@ impl PluginBind {
     /// Whether `ev` is one of its chords here.
     pub fn matches(self, ev: &KeyEvent) -> bool {
         sequence::fired_is(self.id).unwrap_or_else(|| self.keybind().matches(ev))
+    }
+
+    /// `matches`, following the keyboard layout (`Keybind::matches_tx`, including physical-key
+    /// fallback on non-Latin layouts, `packages/app/src/shell/commands/keymap.ts`, `opencode#66179`).
+    pub fn matches_tx(self, ev: &KeyEvent, tx: &Tx) -> bool {
+        sequence::fired_is(self.id).unwrap_or_else(|| self.keybind().matches_tx(ev, tx))
     }
 }
 
@@ -527,13 +540,4 @@ pub fn command_strokes(host: &dyn KeymapHost, id: &str) -> Vec<Chord> {
         Some(bind) => bind.strokes(),
         None => command_chord(host, id).into_iter().collect(),
     }
-}
-
-/// A Ctrl-letter that arrives as its control character (⌃R as U+0012), as the letter.
-fn control_char(ev: &KeyEvent) -> Option<KeyEvent> {
-    let Key::Text(t) = &ev.key else { return None };
-    let mut chars = t.chars();
-    let c = chars.next().filter(|c| ('\u{1}'..='\u{1a}').contains(c) && chars.next().is_none())?;
-    let letter = char::from(b'a' + (c as u8) - 1);
-    ev.mods.ctrl.then(|| KeyEvent { key: Key::Text(letter.to_string()), mods: ev.mods })
 }

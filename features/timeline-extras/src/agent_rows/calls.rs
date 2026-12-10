@@ -3,9 +3,9 @@
 //! ended, or when the next call to it began, whichever came first; a call cut short by the next
 //! is Steered.
 
-use opencode_kit::model::{self, Message, Part, ToolStatus};
+use opencode_kit::model::{Message, Part, ToolStatus};
 
-use super::{AgentRowsHost, Run, State, answer, step_of, steps_in, steps_of};
+use super::{AgentRowsHost, Run, State, answer, step_of_summary, steps_in, steps_of};
 
 /// Where one call's share of its child's work begins, and whether a later call followed it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,12 +24,12 @@ pub fn calls_to<'a>(host: &'a dyn AgentRowsHost, parent: &str, child: &str) -> V
     for m in host.transcript(parent).map_or(&[][..], |t| &t.messages[..]) {
         let Message::Assistant(a) = m else { continue };
         for p in &a.parts {
-            if let Part::Tool { id, name, input, metadata, .. } = p
-                && matches!(name.as_str(), "task" | "subagent")
-                && model::subagent_session(input, metadata) == Some(child)
+            if let Part::Tool(t) = p
+                && matches!(t.name.as_str(), "task" | "subagent")
+                && t.payload.summary().subagent_session() == Some(child)
             {
-                let began = model::tool_ran(metadata).or_else(|| host.agent_rows().called.get(id).copied());
-                out.push((id.as_str(), began));
+                let began = t.payload.summary().ran().or_else(|| host.agent_rows().called.get(&*t.id).copied());
+                out.push((&*t.id, began));
             }
         }
     }
@@ -78,15 +78,15 @@ pub fn earlier_run(host: &dyn AgentRowsHost, child: &str, w: &Window, next: &Opt
 /// there answered in words and called nothing.
 fn finished(host: &dyn AgentRowsHost, child: &str, from: Option<i64>, to: Option<i64>) -> Option<(i64, bool)> {
     let last = steps_of(host, child, from, to).next()?;
-    let answered = last.parts.iter().any(|p| matches!(p, Part::Text { text } if !text.trim().is_empty()));
-    let called = last.parts.iter().any(|p| matches!(p, Part::Tool { .. }));
+    let answered = last.parts.iter().any(|p| matches!(p, Part::Text { text } if !text.is_blank()));
+    let called = last.parts.iter().any(|p| matches!(p, Part::Tool(_)));
     let at = last.completed.filter(|_| answered && !called && (from.is_some() || to.is_some()))?;
-    Some((at, last.error.is_some()))
+    Some((at, last.has_error()))
 }
 
 fn tool_step(p: &Part) -> Option<String> {
     match p {
-        Part::Tool { name, input, .. } => Some(step_of(name, input)),
+        Part::Tool(t) => Some(step_of_summary(&t.name, t.payload.summary())),
         _ => None,
     }
 }

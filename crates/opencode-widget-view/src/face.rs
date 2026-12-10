@@ -134,7 +134,7 @@ pub fn frame<S: 'static>(look: &Look, local: &Local, hooks: Option<&Hooks<S>>, f
                 text(message.to_owned()).key("message").font(k.ty.mono).color(c.text_muted).wrap().selectable(true).w_full(),
             ];
             if let Some(retry) = retry {
-                b.push(row().key("actions").child(Button::new(look.words.retry.clone()).variant(ButtonVariant::Neutral).on_press_tx(move |s: &mut S, tx: &mut Tx| retry(s, tx)).build(k)));
+                b.push(row().key("actions").child(Button::new(look.words.retry.clone()).variant(ButtonVariant::Neutral).on_press(move |s: &mut S, tx: &mut Tx| retry(s, tx)).build(k)));
             }
             b
         }
@@ -144,7 +144,7 @@ pub fn frame<S: 'static>(look: &Look, local: &Local, hooks: Option<&Hooks<S>>, f
                 b.push(status(k, k.glyph.circle_x, c.danger.icon, e, None).key("error"));
             }
             if let (true, Some(retry)) = (restart, retry) {
-                b.push(row().key("actions").child(Button::new(look.words.restart.clone()).variant(ButtonVariant::Neutral).on_press_tx(move |s: &mut S, tx: &mut Tx| retry(s, tx)).build(k)));
+                b.push(row().key("actions").child(Button::new(look.words.restart.clone()).variant(ButtonVariant::Neutral).on_press(move |s: &mut S, tx: &mut Tx| retry(s, tx)).build(k)));
             }
             if sending {
                 b.push(row().key("sending").gap(8.0).items_center().child(Loader::new().size(12.0).build(k)).child(text(look.words.sending.clone()).font(k.ty.small.lh(16.0)).color(c.text_muted)));
@@ -234,7 +234,7 @@ fn corner_button<S: 'static>(look: &Look, i: usize, b: Corner<S>) -> El {
         .role("button")
         .label(label.clone())
         .help(label)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| press(s, tx))
         .child(icon(glyph, 13.0).color(c.icon_muted))
 }
 
@@ -250,7 +250,7 @@ fn recorded<S: 'static>(look: &Look, f: Recorded<S>) -> El {
         let label = if f.ask.is_some() { look.words.ask.clone() } else { look.words.asking.clone() };
         let button = Button::new(label).variant(ButtonVariant::Neutral);
         let button = match f.ask {
-            Some(ask) => button.on_press_tx(move |s: &mut S, tx: &mut Tx| ask(s, tx)),
+            Some(ask) => button.on_press(move |s: &mut S, tx: &mut Tx| ask(s, tx)),
             None => button.state(rune_kit::State::Disabled),
         };
         row().key("ask").child(button.build(k))
@@ -357,7 +357,7 @@ pub fn screen<S: 'static>(look: &Look, local: &Local, hooks: Option<&Hooks<S>>, 
         .role("button")
         .label(words.clone())
         .help(words)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| close(s, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| close(s, tx))
         .child(icon(k.glyph.close, 14.0).color(c.icon_base)));
     let root = el().key("widget-screen");
     let root = match hooks {
@@ -377,7 +377,7 @@ pub fn screen<S: 'static>(look: &Look, local: &Local, hooks: Option<&Hooks<S>>, 
         _ => root,
     };
     let root = match back {
-        Some(back) => root.pointer_buttons([rune::PointerButton::Back]).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        Some(back) => root.pointer_buttons([rune::PointerButton::Back]).on_press(move |s: &mut S, tx: &mut Tx| {
             if tx.button() == rune::PointerButton::Back {
                 back(s, tx);
             }

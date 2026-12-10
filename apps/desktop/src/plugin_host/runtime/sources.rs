@@ -1,17 +1,25 @@
 //! Desktop plugin source discovery, embedded built-ins table, and `--plugin-dir` scanning,
 //! delegating core origin/manifest/hashing primitives to `opencode_plugin_runtime::sources`.
 
-pub use opencode_plugin_runtime::sources::{
-    Found, Origin, PrecompiledModules, Tier, content_hash,
-};
+pub use opencode_plugin_runtime::sources::{Found, Origin, Tier, content_hash};
 
 /// Sanitizes and interns `plugin`'s `icons/<name>.svg` files, logging any rejected icons to the
 /// plugin console.
 pub fn intern_icons(plugin: &str, files: &[(String, String)]) {
-    for (name, reason) in opencode_plugin_runtime::sources::intern_icons(plugin, files) {
+    log_rejected_icons(plugin, opencode_plugin_runtime::sources::intern_icons(plugin, files));
+}
+
+/// Sanitizes and interns `plugin`'s `icons/<name>.svg` files directly from `origin` without
+/// cloning its source files.
+pub fn intern_origin_icons(plugin: &str, origin: &Origin) {
+    log_rejected_icons(plugin, origin.intern_icons(plugin));
+}
+
+fn log_rejected_icons(plugin: &str, rejected: Vec<(String, String)>) {
+    for (name, reason) in rejected {
         crate::plugin_host::console::push(
             plugin,
-            rune_luau::LogLevel::Warn,
+            rune_psychoscript::LogLevel::Warn,
             &format!("icons/{name}.svg ignored: {reason}"),
         );
     }
@@ -23,7 +31,7 @@ use std::path::PathBuf;
 
 #[cfg(not(disk_builtins))]
 mod embedded {
-    include!(concat!(env!("OUT_DIR"), "/luau_builtins.rs"));
+    include!(concat!(env!("OUT_DIR"), "/js_builtins.rs"));
 }
 
 #[cfg(disk_builtins)]
@@ -35,16 +43,6 @@ mod disk {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins"))
     }
 
-    pub(super) fn luaurc() -> &'static str {
-        static LUAURC: OnceLock<&'static str> = OnceLock::new();
-        LUAURC.get_or_init(|| {
-            std::fs::read_to_string(root().join(".luaurc"))
-                .ok()
-                .map(|s| &*Box::leak(s.into_boxed_str()))
-                .unwrap_or_else(opencode_plugin_runtime::sources::default_luaurc)
-        })
-    }
-
     /// Built-in `(id, contributions, signals)` scanned lazily from `plugins/` on disk, matching
     /// `apps/desktop/build.rs`'s `BUILTINS`, `CONTRIBUTIONS`, and `SIGNALS`.
     pub(super) fn index() -> &'static [(&'static str, &'static [&'static str], &'static [&'static str])] {
@@ -52,7 +50,7 @@ mod disk {
         static INDEX: OnceLock<Index> = OnceLock::new();
         INDEX.get_or_init(|| {
             let mut dirs: Vec<_> = std::fs::read_dir(root()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-            dirs.sort();
+            dirs.sort_unstable();
             let mut out = Vec::new();
             for dir in dirs {
                 if !dir.join("plugin.toml").is_file() {
@@ -60,28 +58,25 @@ mod disk {
                 }
                 let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
                 let files = opencode_plugin_runtime::sources::read_files(&dir);
-                let mut kinds: Vec<&'static str> = files
+                // Borrow kinds straight from the sources (no per-match `String` or per-file `Vec`),
+                // then sort + dedup before leaking so only unique names stay resident.
+                let mut kinds: Vec<&str> = files
                     .iter()
-                    .filter(|(rel, _)| rel.ends_with(".luau"))
-                    .flat_map(|(_, src)| {
-                        src.split("ctx:Add")
-                            .skip(1)
-                            .filter_map(|rest| rest.split_once('(').map(|(k, _)| k.to_owned()))
-                            .collect::<Vec<_>>()
-                    })
+                    .filter(|(rel, _)| opencode_plugin_runtime::sources::is_script(rel))
+                    .flat_map(|(_, src)| src.split("ctx.Add").skip(1).filter_map(|rest| rest.split_once('(').map(|(k, _)| k)))
                     .filter(|k| !k.is_empty() && k.chars().all(char::is_alphanumeric))
-                    .map(|k| &*Box::leak(k.into_boxed_str()))
                     .collect();
                 kinds.sort_unstable();
                 kinds.dedup();
-                let mut sigs: Vec<&'static str> = files
+                let kinds: Vec<&'static str> = kinds.into_iter().map(|k| &*Box::leak(Box::<str>::from(k))).collect();
+                let mut sigs: Vec<String> = files
                     .iter()
-                    .filter(|(rel, _)| rel.ends_with(".luau"))
+                    .filter(|(rel, _)| opencode_plugin_runtime::sources::is_script(rel))
                     .flat_map(|(_, src)| extract_signals(src))
-                    .map(|s| &*Box::leak(s.into_boxed_str()))
                     .collect();
                 sigs.sort_unstable();
                 sigs.dedup();
+                let sigs: Vec<&'static str> = sigs.into_iter().map(|s| &*Box::leak(s.into_boxed_str())).collect();
                 let id: &'static str = Box::leak(name.into_boxed_str());
                 let kinds: &'static [&'static str] = Box::leak(kinds.into_boxed_slice());
                 let sigs: &'static [&'static str] = Box::leak(sigs.into_boxed_slice());
@@ -93,7 +88,7 @@ mod disk {
 
     fn extract_signals(src: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for marker in [":Connect(", ":Once("] {
+        for marker in [".Connect(", ".Once("] {
             let mut rest = src;
             while let Some(pos) = rest.find(marker) {
                 let ident = rest[..pos]
@@ -105,7 +100,7 @@ mod disk {
                     if svc.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
                         && sig.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
                     {
-                        out.push(format!("{svc}.{sig}"));
+                        out.push([svc, ".", sig].concat());
                     }
                 }
                 rest = &rest[pos + marker.len()..];
@@ -115,15 +110,18 @@ mod disk {
     }
 
     pub(super) fn message(plugin_id: &str, lang: &str, key: &str) -> Option<&'static str> {
-        use std::collections::HashMap;
+        use rustc_hash::FxHashMap;
         use std::sync::Mutex;
-        type MessageCache = Mutex<HashMap<(String, String, String), Option<&'static str>>>;
+        type LangMessages = FxHashMap<String, Option<&'static str>>;
+        type PluginMessages = FxHashMap<String, LangMessages>;
+        type MessageCache = Mutex<FxHashMap<String, PluginMessages>>;
         static CACHE: OnceLock<MessageCache> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cache_key = (plugin_id.to_owned(), lang.to_owned(), key.to_owned());
-        if let Ok(guard) = cache.lock()
-            && let Some(&cached) = guard.get(&cache_key)
-        {
+        let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+        let cached = cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(plugin_id)?.get(lang)?.get(key).copied());
+        if let Some(cached) = cached {
             return cached;
         }
         let files = opencode_plugin_runtime::sources::read_files(&root().join(plugin_id));
@@ -132,42 +130,21 @@ mod disk {
             let leaked: &'static str = Box::leak(s.into_owned().into_boxed_str());
             leaked
         });
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(cache_key, text);
+        {
+            let lock = cache.lock();
+            if let Ok(mut guard) = lock {
+                guard
+                    .entry(plugin_id.to_owned())
+                    .or_default()
+                    .entry(lang.to_owned())
+                    .or_default()
+                    .insert(key.to_owned(), text);
+            }
         }
         text
     }
 }
 
-pub fn parent_luaurc() -> &'static str {
-    #[cfg(disk_builtins)]
-    {
-        disk::luaurc()
-    }
-    #[cfg(not(disk_builtins))]
-    {
-        embedded::LUAURC
-    }
-}
-
-pub fn precompiled() -> PrecompiledModules {
-    #[cfg(disk_builtins)]
-    {
-        PrecompiledModules::empty()
-    }
-    #[cfg(not(disk_builtins))]
-    {
-        // SAFETY: private static table generated by `apps/desktop/build.rs` with this VM's compiler.
-        #[allow(unsafe_code)]
-        unsafe {
-            PrecompiledModules::from_build_script(embedded::MODULES)
-        }
-    }
-}
-
-pub fn scripts(origin: &Origin, files: &[(String, String)], folder: &str, entry: &str) -> rune_luau::Sources {
-    origin.scripts_with_luaurc(files, folder, entry, parent_luaurc(), precompiled())
-}
 
 /// The built-ins: the copies built into the binary, after (in a debug build) the repository's
 /// folders, so saving one reloads it. A release build reads no file here.
@@ -178,7 +155,9 @@ pub fn builtins() -> Vec<Found> {
     }
     #[cfg(not(disk_builtins))]
     {
-        let embedded = embedded::BUILTINS.iter().filter_map(|(_, files, catalogs)| opencode_plugin_runtime::sources::read_embedded(files, catalogs));
+        let embedded = embedded::BUILTINS
+            .iter()
+            .filter_map(|(_, files, psbc, catalogs)| opencode_plugin_runtime::sources::read_embedded(files, psbc, catalogs));
         #[cfg(debug_assertions)]
         let repo = opencode_plugin_runtime::sources::scan(Tier::Bundled, Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")));
         #[cfg(not(debug_assertions))]
@@ -203,12 +182,12 @@ pub fn folders() -> Vec<Found> {
     }
     let mut found: Vec<Found> = tiers.iter().flat_map(|(tier, dir)| opencode_plugin_runtime::sources::scan(*tier, dir)).collect();
     for f in found.iter_mut().filter(|f| f.tier.needs_trust()) {
-        f.hash = Some(content_hash(&f.origin.files()));
+        f.hash = Some(f.origin.content_hash());
     }
     found
 }
 
-/// What built-in `id` contributes (`Slot`, `Panel`, `ComposerPill`, ...: its `ctx:Add…` calls,
+/// What built-in `id` contributes (`Slot`, `Panel`, `ComposerPill`, ...: its `ctx.Add…` calls,
 /// read at build time); empty for a plugin that isn't built in.
 pub fn contributions(id: &str) -> &'static [&'static str] {
     #[cfg(disk_builtins)]
@@ -255,9 +234,9 @@ pub fn signals(id: &str) -> &'static [&'static str] {
 pub fn files_hash(id: &str, origin: &Origin, tier: Tier) -> Option<String> {
     let base = match origin {
         #[cfg(not(disk_builtins))]
-        Origin::Embedded(..) => embedded::HASHES.iter().find(|(p, _)| *p == id).map(|(_, h)| (*h).to_owned()),
+        Origin::Embedded { .. } => embedded::HASHES.iter().find(|(p, _)| *p == id).map(|(_, h)| (*h).to_owned()),
         #[cfg(disk_builtins)]
-        Origin::Embedded(..) => None,
+        Origin::Embedded { .. } => None,
         Origin::Dir { files, .. } if tier == Tier::Bundled => Some(content_hash(files)),
         Origin::Dir { .. } => None,
     }?;
@@ -281,7 +260,7 @@ pub fn builtin_ids() -> impl Iterator<Item = &'static str> {
     }
     #[cfg(not(disk_builtins))]
     {
-        embedded::BUILTINS.iter().map(|(id, _, _)| *id)
+        embedded::BUILTINS.iter().map(|(id, _, _, _)| *id)
     }
 }
 

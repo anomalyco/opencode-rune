@@ -7,6 +7,7 @@ use rune::{El, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use session_view::palette::{Elevate as _, Pal};
 use session_view::style::INSTANT;
+use opencode_ui::focus::FocusExt as _;
 
 use crate::attachments::AttachmentsHost;
 use crate::attachments::uploads::Upload;
@@ -16,8 +17,11 @@ const NAME: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
 const PERCENT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04).features("\"tnum\"");
 
 fn on_cancel_upload(host: &mut dyn AttachmentsHost, id: &str, tx: &mut Tx) {
-    tx.instant();
+    tx.motion(Spring::new(0.25, 0.0));
     crate::attachments::cancel_upload(host, id);
+    // The last upload going keeps the composer's edge here in the toast, not in the composer:
+    // carry any pinned timeline rows down with it.
+    tx.follow_edge();
 }
 
 fn cancel_button_shell(p: &Pal, name: &str) -> El {
@@ -25,16 +29,19 @@ fn cancel_button_shell(p: &Pal, name: &str) -> El {
         .key("upload-row-cancel")
         .role("button")
         .label(opencode_i18n::t!("prompt.toast.uploading.cancelFile", filename = name.to_owned()))
-        .size(16.0, 16.0)
+        .size(20.0, 20.0)
         .radius(4.0)
         .center()
         // `cursor: pointer` (`attachments.css:85`), which Desktop's cursor reset does not name.
         .cursor(rune::Cursor::Pointer)
         .hover(p.hover)
+        .press(p.pressed)
+        .focus_inset(p)
+        .help(opencode_i18n::t!("prompt.toast.uploading.cancelFile", filename = name.to_owned()))
         .hover_group()
         .hover_motion(INSTANT, INSTANT)
         .child(icon(&ic::OUTLINE_XMARK, 12.0).color(p.icon_muted))
-        .child(icon(&ic::OUTLINE_XMARK, 12.0).color(p.icon).absolute(2.0, 2.0).group_opacity(0.0, 1.0))
+        .child(icon(&ic::OUTLINE_XMARK, 12.0).color(p.icon).absolute(4.0, 4.0).group_opacity(0.0, 1.0))
 }
 
 /// `upload-row`: the name and percent over the bar and its cancel, 4 apart; 8 more above every
@@ -109,7 +116,7 @@ pub fn card<H: AttachmentsHost + 'static>(s: &H, p: &Pal, content_shows: bool) -
         .map(|(i, u)| {
             let id = u.id.clone();
             let cancel = cancel_button_shell(p, &u.name)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| on_cancel_upload(s, &id, tx));
+                .on_press(move |s: &mut H, tx: &mut Tx| on_cancel_upload(s, &id, tx));
             upload_row_shell(p, u, i > 0, cancel)
         })
         .collect();

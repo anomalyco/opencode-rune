@@ -3,65 +3,47 @@
 //! composer attachments (strictly plugin-owned, unified with `features/annotations`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use opencode_kernel::Slot;
 use opencode_kit::model::{CommentOrigin, FileComment, NoteComment, PromptComment};
 use opencode_plugin_spec as spec;
 use rune::Tx;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{App, Route};
 
 const MAX_GHOST_CHARS: usize = 200;
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GhostTextOptions {
-    pub kind: Option<spec::GhostTextKind>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerFileAttachmentSpec {
-    pub path: String,
-    pub start_line: Option<i64>,
-    pub stop_line: Option<i64>,
-    pub comment: Option<String>,
-    pub preview: Option<String>,
-    pub origin: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerNoteAttachmentSpec {
-    pub text: String,
-    pub title: Option<String>,
-    pub href: Option<String>,
-    pub origin: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerAttachmentPatch {
-    pub comment: Option<String>,
-    pub preview: Option<String>,
-}
+pub use opencode_plugin_spec::{
+    ComposerAttachmentPatch, ComposerFileAttachmentSpec, ComposerNoteAttachmentSpec,
+};
 
 /// Monotonic id generator for plugin-created composer attachments.
 static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn sanitize_ghost_text(raw: &str) -> String {
-    let flat: String = raw
-        .chars()
-        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
-        .collect();
-    let trimmed = flat.trim();
-    if trimmed.chars().count() <= MAX_GHOST_CHARS {
-        trimmed.to_owned()
-    } else {
-        trimmed.chars().take(MAX_GHOST_CHARS).collect()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
+    if trimmed.is_ascii() {
+        let slice = &trimmed[..trimmed.len().min(MAX_GHOST_CHARS)];
+        if !slice.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\t')) {
+            return slice.to_owned();
+        }
+        let mut out = String::with_capacity(slice.len());
+        for b in slice.bytes() {
+            out.push(if matches!(b, b'\r' | b'\n' | b'\t') { ' ' } else { b as char });
+        }
+        return out;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(MAX_GHOST_CHARS * 4));
+    for ch in trimmed.chars().take(MAX_GHOST_CHARS) {
+        out.push(if matches!(ch, '\r' | '\n' | '\t') { ' ' } else { ch });
+    }
+    out
 }
 
 pub fn current_route_key(app: &App) -> String {
@@ -69,6 +51,14 @@ pub fn current_route_key(app: &App) -> String {
         Route::Session { id, .. } => format!("session:{id}"),
         Route::Draft(dir) => format!("draft:{dir}"),
         _ => String::new(),
+    }
+}
+
+fn route_key_matches(app: &App, key: &str) -> bool {
+    match &*app.route {
+        Route::Session { id, .. } => key.strip_prefix("session:") == Some(id.as_str()),
+        Route::Draft(dir) => key.strip_prefix("draft:") == Some(dir.as_str()),
+        _ => key.is_empty(),
     }
 }
 
@@ -152,8 +142,12 @@ impl GhostTextStore {
                 }
             }
         }
-        let after = self.active().map(|(t, k)| (t.to_owned(), k));
-        if before != after {
+        let changed = match (before.as_ref(), self.active()) {
+            (Some((bt, bk)), Some((at, ak))) => bt.as_str() != at || *bk != ak,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
             self.version = self.version.wrapping_add(1);
             true
         } else {
@@ -194,8 +188,8 @@ pub fn poll_route(app: &mut App) -> bool {
     if store.active().is_none() {
         return false;
     }
-    let route = current_route_key(app);
-    if store.route_key != route {
+    if !route_key_matches(app, &store.route_key) {
+        let route = current_route_key(app);
         return app.kernel.slots.get_mut(&COMPOSER_GHOST).step(GhostEvent::RouteChanged(route));
     }
     false
@@ -214,7 +208,7 @@ pub fn reap_plugin(app: &mut App, plugin: &str, keep_vm: Option<u64>) {
 /// Active ghost text for `ComposerHost::composer_ghost_text`.
 pub fn active_ghost_text(app: &App) -> Option<(&str, &str)> {
     let store = app.kernel.slots.get(&COMPOSER_GHOST);
-    if store.route_key != current_route_key(app) {
+    if !route_key_matches(app, &store.route_key) {
         return None;
     }
     store.active()
@@ -226,13 +220,13 @@ pub fn ghost_version(app: &App) -> u64 {
 }
 
 /// Maps plugin attachment string ids to `(owner_plugin, Pending.key)` and tracks same-turn
-/// queued attach/detach requests so chained Luau calls return accurate booleans while enforcing
+/// queued attach/detach requests so chained plugin calls return accurate booleans while enforcing
 /// strict plugin ownership isolation.
 #[derive(Default)]
 pub struct ComposerAttachmentStore {
-    pub id_to_entry: HashMap<String, (String, u64)>,
-    pub in_flight_added: RefCell<HashMap<String, String>>,
-    pub in_flight_removed: RefCell<HashSet<(String, String)>>,
+    pub id_to_entry: FxHashMap<String, (String, u64)>,
+    pub in_flight_added: RefCell<FxHashMap<String, String>>,
+    pub in_flight_removed: RefCell<FxHashSet<(String, String)>>,
 }
 
 /// Kernel-registered slot tracking plugin composer attachment ids.
@@ -246,9 +240,11 @@ pub fn next_attachment_id() -> String {
 /// True when attachment `id` exists in the composer, is owned by `plugin`, and has not been detached.
 pub fn attachment_exists(app: &App, plugin: &str, id: &str) -> bool {
     let store = app.kernel.slots.untracked(&COMPOSER_ATTACHMENTS);
-    if store.in_flight_removed.borrow().contains(&(plugin.to_owned(), id.to_owned())) {
+    let removed = store.in_flight_removed.borrow();
+    if !removed.is_empty() && removed.iter().any(|(p, i)| p == plugin && i == id) {
         return false;
     }
+    drop(removed);
     if store.in_flight_added.borrow().get(id).is_some_and(|owner| owner == plugin) {
         return true;
     }
@@ -257,15 +253,21 @@ pub fn attachment_exists(app: &App, plugin: &str, id: &str) -> bool {
 
 pub fn note_in_flight_add(app: &App, plugin: &str, id: &str) {
     let store = app.kernel.slots.untracked(&COMPOSER_ATTACHMENTS);
-    store.in_flight_removed.borrow_mut().remove(&(plugin.to_owned(), id.to_owned()));
+    let mut removed = store.in_flight_removed.borrow_mut();
+    if !removed.is_empty() {
+        removed.retain(|(p, i)| p != plugin || i != id);
+    }
+    drop(removed);
     store.in_flight_added.borrow_mut().insert(id.to_owned(), plugin.to_owned());
 }
 
 pub fn note_in_flight_remove(app: &App, plugin: &str, id: &str) {
     let store = app.kernel.slots.untracked(&COMPOSER_ATTACHMENTS);
-    if store.in_flight_added.borrow().get(id).is_some_and(|o| o == plugin) {
-        store.in_flight_added.borrow_mut().remove(id);
+    let mut added = store.in_flight_added.borrow_mut();
+    if added.get(id).is_some_and(|o| o == plugin) {
+        added.remove(id);
     }
+    drop(added);
     store.in_flight_removed.borrow_mut().insert((plugin.to_owned(), id.to_owned()));
 }
 
@@ -316,10 +318,12 @@ pub fn apply_attach_file(app: &mut App, plugin: &str, id: String, spec: Composer
         origin,
         id: None,
     });
-    let live_keys: HashSet<u64> = app.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| q.key).collect();
-    let att = app.kernel.slots.get_mut(&COMPOSER_ATTACHMENTS);
-    att.id_to_entry.retain(|_, (_, k)| live_keys.contains(k));
-    att.id_to_entry.insert(id, (plugin.to_owned(), key));
+    if !app.kernel.slots.untracked(&COMPOSER_ATTACHMENTS).id_to_entry.is_empty() {
+        let live_keys: FxHashSet<u64> =
+            app.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| q.key).collect();
+        app.kernel.slots.get_mut(&COMPOSER_ATTACHMENTS).id_to_entry.retain(|_, (_, k)| live_keys.contains(k));
+    }
+    app.kernel.slots.get_mut(&COMPOSER_ATTACHMENTS).id_to_entry.insert(id, (plugin.to_owned(), key));
 }
 
 pub fn apply_attach_note(app: &mut App, plugin: &str, id: String, spec: ComposerNoteAttachmentSpec, tx: &mut Tx) {
@@ -332,7 +336,7 @@ pub fn apply_attach_note(app: &mut App, plugin: &str, id: String, spec: Composer
     let label = title.clone().unwrap_or_else(|| origin.clone());
     let subject = title
         .clone()
-        .or_else(|| spec.href.clone().filter(|h| !h.trim().is_empty()))
+        .or_else(|| spec.href.as_deref().filter(|h| !h.trim().is_empty()).map(str::to_owned))
         .unwrap_or_else(|| origin.clone());
     tx.instant();
     let key = app.kernel.slots.get_mut(&crate::quote::QUOTE).push(NoteComment {
@@ -347,10 +351,12 @@ pub fn apply_attach_note(app: &mut App, plugin: &str, id: String, spec: Composer
         live_subject: None,
         live_href: None,
     });
-    let live_keys: HashSet<u64> = app.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| q.key).collect();
-    let att = app.kernel.slots.get_mut(&COMPOSER_ATTACHMENTS);
-    att.id_to_entry.retain(|_, (_, k)| live_keys.contains(k));
-    att.id_to_entry.insert(id, (plugin.to_owned(), key));
+    if !app.kernel.slots.untracked(&COMPOSER_ATTACHMENTS).id_to_entry.is_empty() {
+        let live_keys: FxHashSet<u64> =
+            app.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| q.key).collect();
+        app.kernel.slots.get_mut(&COMPOSER_ATTACHMENTS).id_to_entry.retain(|_, (_, k)| live_keys.contains(k));
+    }
+    app.kernel.slots.get_mut(&COMPOSER_ATTACHMENTS).id_to_entry.insert(id, (plugin.to_owned(), key));
 }
 
 pub fn apply_update_attachment(app: &mut App, plugin: &str, id: String, patch: ComposerAttachmentPatch, tx: &mut Tx) {
@@ -372,7 +378,7 @@ pub fn apply_update_attachment(app: &mut App, plugin: &str, id: String, patch: C
             match &mut item.comment {
                 PromptComment::File(f) => {
                     if let Some(c) = patch.comment {
-                        f.comment = c.clone();
+                        f.comment.clone_from(&c);
                         linked_lc_id = f.id.clone();
                         new_comment = Some(c);
                     }
@@ -402,12 +408,17 @@ pub fn apply_update_attachment(app: &mut App, plugin: &str, id: String, patch: C
 }
 
 pub fn apply_detach_attachment(app: &mut App, plugin: &str, id: String, tx: &mut Tx) {
-    app.kernel
-        .slots
-        .untracked(&COMPOSER_ATTACHMENTS)
-        .in_flight_removed
-        .borrow_mut()
-        .remove(&(plugin.to_owned(), id.clone()));
+    {
+        let mut removed = app
+            .kernel
+            .slots
+            .untracked(&COMPOSER_ATTACHMENTS)
+            .in_flight_removed
+            .borrow_mut();
+        if !removed.is_empty() {
+            removed.retain(|(p, i)| p != plugin || i != id.as_str());
+        }
+    }
     if !app.has_composer() || app.settings_open() {
         return;
     }
@@ -436,12 +447,17 @@ pub fn apply_detach_attachment(app: &mut App, plugin: &str, id: String, tx: &mut
 }
 
 pub fn apply_send_attachment(app: &mut App, plugin: &str, id: String, tx: &mut Tx) {
-    app.kernel
-        .slots
-        .untracked(&COMPOSER_ATTACHMENTS)
-        .in_flight_removed
-        .borrow_mut()
-        .remove(&(plugin.to_owned(), id.clone()));
+    {
+        let mut removed = app
+            .kernel
+            .slots
+            .untracked(&COMPOSER_ATTACHMENTS)
+            .in_flight_removed
+            .borrow_mut();
+        if !removed.is_empty() {
+            removed.retain(|(p, i)| p != plugin || i != id.as_str());
+        }
+    }
     if !app.has_composer() || app.settings_open() || !crate::quote::QuoteHost::can_send_comment(app) {
         return;
     }
@@ -458,7 +474,7 @@ pub fn apply_send_attachment(app: &mut App, plugin: &str, id: String, tx: &mut T
         .and_then(|q| q.comment.file())
         .and_then(|f| f.id.clone());
     tx.instant();
-    if app.send_comment(key, false, tx).is_some() {
+    if app.send_comment(key, false, None, tx).is_some() {
         if let (Some(lc_id), Some(sid)) = (linked_lc_id, app.active_session_id().map(str::to_owned)) {
             crate::line_comments::remove_line_comment(app, &sid, &lc_id);
         }

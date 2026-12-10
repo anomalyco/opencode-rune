@@ -143,7 +143,7 @@ pub fn project_of<'a>(s: &'a App, t: &'a Tab) -> Option<&'a Project> {
     if t.is_draft() {
         return s.project_at(&t.directory);
     }
-    match s.session(&t.id) {
+    match s.session_untracked(&t.id) {
         Some(info) => s.project_for_session(info),
         None if t.directory.is_empty() => None,
         None => s.project_at(&t.directory),
@@ -156,12 +156,12 @@ fn grouped(s: &App, collapse: bool) -> Option<Vec<Group>> {
         return None;
     }
     // Counted only where it decides something: listing the servers is not free.
-    let servers = if grouping == TabGrouping::Server { crate::servers::registry::list(s).len() } else { 0 };
+    let servers = if grouping == TabGrouping::Server { crate::servers::registry::visible(s).len() } else { 0 };
     let items: Vec<Item> = s
         .tabs
         .iter()
         .enumerate()
-        .filter(|(_, t)| !pins::holds(s, t))
+        .filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t))
         .map(|(index, t)| Item { index, server: &t.server, project: project_of(s, t).map(|p| p.id.as_str()) })
         .collect();
     if !collapse {
@@ -181,6 +181,15 @@ pub fn groups(s: &App) -> Option<Vec<Group>> {
         return None;
     }
     grouped(s, s.tab_layout() != TabLayout::Horizontal)
+}
+
+/// Visible tab UIDs from `groups` in exact rendered order (shared by `App::nav_order`).
+pub fn visible_uids(groups: &[Group], tabs: &[Tab]) -> Vec<String> {
+    groups
+        .iter()
+        .flat_map(|g| g.tabs.iter().copied())
+        .filter_map(|i| tabs.get(i).map(Tab::uid))
+        .collect()
 }
 
 
@@ -223,8 +232,11 @@ pub fn restore(s: &mut App) {
 /// A press on a group's header: it collapses, or opens again.
 pub fn toggle(s: &mut App, key: &str) {
     let collapsed = &mut s.kernel.slots.get_mut(&AUTO_GROUPS).collapsed;
-    let next = !collapsed.get(key).copied().unwrap_or(false);
-    collapsed.insert(key.to_owned(), next);
+    if let Some(v) = collapsed.get_mut(key) {
+        *v = !*v;
+    } else {
+        collapsed.insert(key.to_owned(), true);
+    }
     if s.persists() {
         crate::windows::store::save(&s.window, ROW, &json!({ "collapsed": s.kernel.slots.get(&AUTO_GROUPS).collapsed }));
     }
@@ -238,7 +250,7 @@ fn inputs(s: &App) -> u64 {
         Tracked::version(&s.sessions),
         Tracked::version(&s.projects),
         Tracked::version(&s.settings),
-        Tracked::version(&s.checkout),
+        s.checkout.version(),
         s.kernel.slots.version(&pins::PINS),
         crate::servers::runtime::version(),
     )

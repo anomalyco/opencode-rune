@@ -1,5 +1,6 @@
 //! Per-directory Git branch lookups for Inbox, Home, and draft pickers (`InboxBranchEntry`).
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use opencode_kit::servers::ServerKey;
 use rune::Tx;
+use rustc_hash::FxHashMap;
 
 use crate::Source;
 
@@ -30,16 +32,43 @@ fn branch_key(server: &ServerKey, dir: &str) -> BranchKey {
     (server.clone(), opencode_servers::home::same_directory_key(dir))
 }
 
-/// Reads the checked-out Git branch of a local folder directly from `.git/HEAD` (or a worktree's
+/// Checked-out Git HEAD state for a folder: named branch, detached HEAD, or not a git checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GitHead {
+    None,
+    Branch(String),
+    Detached,
+}
+
+impl GitHead {
+    fn from_vcs(branch: Option<String>, detached: bool) -> Self {
+        match branch.filter(|b| !b.is_empty()) {
+            Some(b) => Self::Branch(b),
+            None if detached => Self::Detached,
+            None => Self::None,
+        }
+    }
+}
+
+/// Reads the checked-out Git HEAD of a local folder directly from `.git/HEAD` (or a worktree's
 /// `gitdir:` target) without calling `/api/vcs` or booting a server project location. Matches
 /// official's `git symbolic-ref --quiet --short HEAD` (`packages/core/src/plugin/vcs/git.ts`):
-/// returns `Some(branch)` for `ref: refs/heads/<branch>` and `None` for detached HEAD or non-git.
-fn read_local_git_branch(dir: &Path) -> Option<String> {
-    let head = find_git_head(dir)?;
-    let content = read_bounded(&head)?;
-    let target = content.trim().strip_prefix("ref:")?.trim();
-    let branch = target.strip_prefix("refs/heads/")?.trim();
-    (!branch.is_empty()).then(|| branch.to_owned())
+/// returns `Branch(name)` for `ref: refs/heads/<branch>`, `Detached` for a git detached HEAD,
+/// and `None` for non-git folders.
+fn read_local_git_head(dir: &Path) -> GitHead {
+    let Some(head) = find_git_head(dir) else { return GitHead::None };
+    let Some(content) = read_bounded(&head) else { return GitHead::None };
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return GitHead::None;
+    }
+    if let Some(target) = trimmed.strip_prefix("ref:") {
+        if let Some(branch) = target.trim().strip_prefix("refs/heads/").map(str::trim).filter(|b| !b.is_empty()) {
+            return GitHead::Branch(branch.to_owned());
+        }
+        return GitHead::Detached;
+    }
+    GitHead::Detached
 }
 
 fn find_git_head(dir: &Path) -> Option<PathBuf> {
@@ -83,29 +112,119 @@ enum Branch {
     Queued { failures: u32, since: Option<f64>, skeleton: bool },
     Loading { failures: u32, since: f64, skeleton: bool },
     Retrying { failures: u32, due: f64, since: f64, skeleton: bool, dir: String },
-    Ok(Option<String>),
+    Ok(GitHead),
     Failed,
 }
 
-type BranchResult = (ServerKey, String, Result<Option<String>, ()>);
+type BranchResult = (ServerKey, String, Result<GitHead, ()>);
 
 /// The rows' branches by `(server, folder)`: passive local Inbox/Home rows read `.git/HEAD`
 /// off-thread without booting server project locations (preserving Home project recency order),
 /// explicit draft/picker choices load from `/api/vcs`, and `vcs.branch.updated` keeps all rows live.
-#[derive(Default)]
+/// Explicit timer-arming state for branch placeholder/retry deadlines so each deadline is armed once.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum BranchWake {
+    #[default]
+    Idle,
+    Armed(f64),
+}
+
+thread_local! {
+    static NEXT_BRANCHES_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_branches_id() -> u64 {
+    NEXT_BRANCHES_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    })
+}
+
 pub struct Branches {
-    by_dir: HashMap<BranchKey, Branch>,
+    id: u64,
+    version: u64,
+    by_dir: FxHashMap<BranchKey, Branch>,
     queue: Vec<(BranchKey, String)>,
     local_observed: Vec<(BranchKey, String)>,
     landed: Arc<Mutex<Vec<BranchResult>>>,
+    wake: BranchWake,
+}
+
+impl Default for Branches {
+    fn default() -> Self {
+        Self {
+            id: next_branches_id(),
+            version: 0,
+            by_dir: FxHashMap::default(),
+            queue: Vec::new(),
+            local_observed: Vec::new(),
+            landed: Arc::default(),
+            wake: BranchWake::default(),
+        }
+    }
+}
+
+fn branch_server_key_bytes(k: &ServerKey, seen: &mut std::collections::HashSet<usize>) -> usize {
+    if seen.insert(Arc::as_ptr(&k.0).cast::<()>().addr()) { k.0.len() } else { 0 }
 }
 
 impl Branches {
+    /// Monotonic `(instance_id, version)` bumped whenever a resolved `Branch::Ok(_)` entry changes.
+    pub(crate) fn version(&self) -> (u64, u64) {
+        (self.id, self.version)
+    }
+
+    /// Approximate heap bytes retained by branch lookup tables, pending queues, and landed results.
+    pub(crate) fn estimated_bytes(&self, seen_bytes: &mut std::collections::HashSet<usize>) -> usize {
+        let mut total = self
+            .by_dir
+            .capacity()
+            .saturating_mul(size_of::<BranchKey>() + size_of::<Branch>() + 1);
+        for ((srv, dir), branch) in &self.by_dir {
+            total = total
+                .saturating_add(branch_server_key_bytes(srv, seen_bytes))
+                .saturating_add(dir.capacity())
+                .saturating_add(match branch {
+                    Branch::Ok(GitHead::Branch(b)) => b.capacity(),
+                    Branch::Retrying { dir, .. } => dir.capacity(),
+                    _ => 0,
+                });
+        }
+        for q in [&self.queue, &self.local_observed] {
+            total = total.saturating_add(q.capacity().saturating_mul(size_of::<(BranchKey, String)>()));
+            for ((srv, norm), raw) in q {
+                total = total
+                    .saturating_add(branch_server_key_bytes(srv, seen_bytes))
+                    .saturating_add(norm.capacity())
+                    .saturating_add(raw.capacity());
+            }
+        }
+        if let Ok(landed) = self.landed.try_lock() {
+            total = total.saturating_add(landed.capacity().saturating_mul(size_of::<BranchResult>()));
+            for (srv, dir, res) in landed.iter() {
+                total = total
+                    .saturating_add(branch_server_key_bytes(srv, seen_bytes))
+                    .saturating_add(dir.capacity())
+                    .saturating_add(match res {
+                        Ok(GitHead::Branch(b)) => b.capacity(),
+                        _ => 0,
+                    });
+            }
+        }
+        total
+    }
+
     pub fn get(&self, server: &ServerKey, dir: &str) -> Option<&str> {
         match self.by_dir.get(&branch_key(server, dir)) {
-            Some(Branch::Ok(b)) => b.as_deref(),
+            Some(Branch::Ok(GitHead::Branch(b))) => Some(b.as_str()),
             _ => None,
         }
+    }
+
+    /// Whether `dir` on `server` is a Git checkout with a detached HEAD (`opencode#69404`).
+    pub fn is_detached(&self, server: &ServerKey, dir: &str) -> bool {
+        matches!(self.by_dir.get(&branch_key(server, dir)), Some(Branch::Ok(GitHead::Detached)))
     }
 
     /// Whether `dir`'s branch lookup on `server` has settled (`Ok` or `Failed`), rather than loading.
@@ -121,6 +240,78 @@ impl Branches {
         )
     }
 
+    /// Read-only check matching [`Self::observe`]: `true` when `dir` is non-empty and not yet tracked.
+    pub(super) fn needs_observe(&self, server: &ServerKey, dir: &str) -> bool {
+        !dir.is_empty() && !self.by_dir.contains_key(&branch_key(server, dir))
+    }
+
+    /// Read-only check matching [`Self::enqueue_draft`]: `true` when `dir` would be queued.
+    pub(super) fn needs_draft(&self, server: &ServerKey, dir: Option<&str>) -> bool {
+        let Some(dir) = dir.filter(|d| !d.is_empty()) else { return false };
+        matches!(self.by_dir.get(&branch_key(server, dir)), None | Some(Branch::Observed | Branch::LocalReading))
+    }
+
+    /// Read-only check matching [`Self::poll`]: `true` when calling `poll` would mutate nothing,
+    /// arm no timer, spawn no worker, and return `false`.
+    pub(crate) fn is_quiet(&self, server_key: &ServerKey, s: &Source, now: f64) -> bool {
+        if !self.landed.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return false;
+        }
+        let mut next_due = None::<f64>;
+        let mut note_due = |due: f64| next_due = Some(next_due.map_or(due, |d| d.min(due)));
+        for b in self.by_dir.values() {
+            match b {
+                Branch::Queued { since: None, .. } => return false,
+                Branch::Queued { since: Some(t), skeleton: false, .. } => {
+                    if now - *t >= CHECKOUT_PLACEHOLDER_DELAY { return false; }
+                    note_due(*t + CHECKOUT_PLACEHOLDER_DELAY);
+                }
+                Branch::Loading { since, skeleton: false, .. } => {
+                    if now - *since >= CHECKOUT_PLACEHOLDER_DELAY { return false; }
+                    note_due(*since + CHECKOUT_PLACEHOLDER_DELAY);
+                }
+                Branch::Retrying { due, since, skeleton, .. } => {
+                    if !*skeleton {
+                        if now - *since >= CHECKOUT_PLACEHOLDER_DELAY { return false; }
+                        note_due(*since + CHECKOUT_PLACEHOLDER_DELAY);
+                    }
+                    if *due <= now + 1e-9 { return false; }
+                    note_due(*due);
+                }
+                _ => {}
+            }
+        }
+        match (self.wake, next_due) {
+            (BranchWake::Idle, None) => {}
+            (BranchWake::Armed(prev), Some(due)) if prev > now + 1e-9 && prev <= due + 1e-9 => {}
+            _ => return false,
+        }
+        if !matches!(s, Source::Live { .. }) {
+            return self.queue.is_empty() && self.local_observed.is_empty();
+        }
+        if self.local_observed.iter().any(|((srv, _), _)| srv == server_key) {
+            return false;
+        }
+        !(self.loading() < BRANCH_BATCH && self.queue.iter().any(|((srv, _), _)| srv == server_key))
+    }
+
+    /// Tri-state readiness probe for parked servers (`inbox_model::poll_branches`).
+    pub(crate) fn parked_readiness(
+        &self,
+        server_key: &ServerKey,
+        s: &Source,
+        now: f64,
+        now_inst: rune::time::Instant,
+    ) -> crate::tick::ParkedReadiness {
+        if !self.is_quiet(server_key, s, now) {
+            return crate::tick::ParkedReadiness::ReadyNow;
+        }
+        match self.wake {
+            BranchWake::Armed(due) => crate::tick::ParkedReadiness::from_clock_due(due, now, now_inst),
+            BranchWake::Idle => crate::tick::ParkedReadiness::Idle,
+        }
+    }
+
     /// Merely showing a row must not boot its server location: booting advances project recency.
     /// On a local server, [`poll`] resolves observed folders directly from `.git/HEAD` off-thread
     /// so Inbox and Home show the same branch mark as official without touching `/api/vcs`.
@@ -130,8 +321,8 @@ impl Branches {
                 continue;
             }
             let k = branch_key(server, &dir);
-            if !self.by_dir.contains_key(&k) {
-                self.by_dir.insert(k.clone(), Branch::Observed);
+            if let Entry::Vacant(v) = self.by_dir.entry(k.clone()) {
+                v.insert(Branch::Observed);
                 self.local_observed.push((k, dir));
             }
         }
@@ -142,9 +333,16 @@ impl Branches {
     pub(super) fn enqueue_draft(&mut self, server: &ServerKey, dir: Option<String>) {
         let Some(dir) = dir.filter(|d| !d.is_empty()) else { return };
         let k = branch_key(server, &dir);
-        if matches!(self.by_dir.get(&k), None | Some(Branch::Observed | Branch::LocalReading)) {
-            self.by_dir.insert(k.clone(), Branch::Queued { failures: 0, since: None, skeleton: false });
-            self.queue.push((k, dir));
+        match self.by_dir.entry(k.clone()) {
+            Entry::Vacant(v) => {
+                v.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                self.queue.push((k, dir));
+            }
+            Entry::Occupied(mut e) if matches!(e.get(), Branch::Observed | Branch::LocalReading) => {
+                e.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                self.queue.push((k, dir));
+            }
+            Entry::Occupied(_) => {}
         }
     }
 
@@ -155,19 +353,40 @@ impl Branches {
                 continue;
             }
             let k = branch_key(server, &dir);
-            if !matches!(self.by_dir.get(&k), None | Some(Branch::Observed | Branch::LocalReading | Branch::Failed)) {
-                continue;
+            match self.by_dir.entry(k.clone()) {
+                Entry::Vacant(v) => {
+                    v.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                    self.queue.push((k, dir));
+                }
+                Entry::Occupied(mut e)
+                    if matches!(e.get(), Branch::Observed | Branch::LocalReading | Branch::Failed) =>
+                {
+                    e.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                    self.queue.push((k, dir));
+                }
+                Entry::Occupied(_) => {}
             }
-            self.by_dir.insert(k.clone(), Branch::Queued { failures: 0, since: None, skeleton: false });
-            self.queue.push((k, dir));
         }
     }
 
     /// A folder's branch changed on `server` (`packages/client/src/solid/data.ts:1478-1481`):
     /// store unconditionally scoped by `server` so events received before a draft opens are never dropped.
-    pub fn updated(&mut self, server: &ServerKey, dir: &str, branch: Option<String>) {
+    pub fn updated_vcs(&mut self, server: &ServerKey, dir: &str, branch: Option<String>, detached: bool) {
         if !dir.is_empty() {
-            self.by_dir.insert(branch_key(server, dir), Branch::Ok(branch));
+            let k = branch_key(server, dir);
+            let next = Branch::Ok(GitHead::from_vcs(branch, detached));
+            match self.by_dir.entry(k) {
+                Entry::Occupied(mut e) => {
+                    if *e.get() != next {
+                        e.insert(next);
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+                Entry::Vacant(v) => {
+                    v.insert(next);
+                    self.version = self.version.wrapping_add(1);
+                }
+            }
         }
     }
 
@@ -190,24 +409,30 @@ impl Branches {
         let mut changed = !landed.is_empty();
         for (srv, dir, result) in landed {
             let k = branch_key(&srv, &dir);
-            match self.by_dir.get(&k).cloned() {
-                Some(Branch::LocalReading) => {
-                    if let Ok(branch) = result {
-                        self.by_dir.insert(k, Branch::Ok(branch));
-                    }
-                }
-                Some(Branch::Loading { failures, since, skeleton }) => {
-                    let next = match result {
-                        Ok(branch) => Branch::Ok(branch),
-                        Err(()) if failures >= BRANCH_RETRY_LIMIT => Branch::Failed,
-                        Err(()) => {
-                            let delay = (BRANCH_RETRY_DELAY * f64::from(1u32 << failures)).min(BRANCH_RETRY_MAX_DELAY);
-                            Branch::Retrying { failures: failures + 1, due: now + delay, since, skeleton, dir }
+            if let Some(slot) = self.by_dir.get_mut(&k) {
+                match *slot {
+                    Branch::LocalReading => {
+                        if let Ok(branch) = result {
+                            *slot = Branch::Ok(branch);
+                            self.version = self.version.wrapping_add(1);
                         }
-                    };
-                    self.by_dir.insert(k, next);
+                    }
+                    Branch::Loading { failures, since, skeleton } => {
+                        *slot = match result {
+                            Ok(branch) => {
+                                self.version = self.version.wrapping_add(1);
+                                Branch::Ok(branch)
+                            }
+                            Err(()) if failures >= BRANCH_RETRY_LIMIT => Branch::Failed,
+                            Err(()) => {
+                                let delay =
+                                    (BRANCH_RETRY_DELAY * f64::from(1u32 << failures)).min(BRANCH_RETRY_MAX_DELAY);
+                                Branch::Retrying { failures: failures + 1, due: now + delay, since, skeleton, dir }
+                            }
+                        };
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let mut next_due = None::<f64>;
@@ -253,13 +478,19 @@ impl Branches {
                 _ => {}
             }
         }
-        if let Some(due) = next_due {
-            tx.wake_after(Duration::from_secs_f64((due - now).max(0.0)));
+        match (self.wake, next_due) {
+            (_, None) => self.wake = BranchWake::Idle,
+            (BranchWake::Armed(prev), Some(due)) if prev > now + 1e-9 && prev <= due + 1e-9 => {}
+            (_, Some(due)) => {
+                self.wake = BranchWake::Armed(due);
+                tx.wake_at(due);
+            }
         }
         let Source::Live { server, .. } = s else {
             // A fixture has no git: its rows show none.
             for (k, _) in self.queue.drain(..) {
-                self.by_dir.insert(k, Branch::Ok(None));
+                self.by_dir.insert(k, Branch::Ok(GitHead::None));
+                self.version = self.version.wrapping_add(1);
                 changed = true;
             }
             self.local_observed.clear();
@@ -275,8 +506,11 @@ impl Branches {
                 continue;
             }
             let (k, dir) = self.local_observed.remove(i);
-            if server.is_local() && self.by_dir.get(&k) == Some(&Branch::Observed) {
-                self.by_dir.insert(k, Branch::LocalReading);
+            if server.is_local()
+                && let Some(slot) = self.by_dir.get_mut(&k)
+                && *slot == Branch::Observed
+            {
+                *slot = Branch::LocalReading;
                 local_batch.push((server_key.clone(), dir));
             }
         }
@@ -287,7 +521,7 @@ impl Branches {
                 let results: Vec<BranchResult> = local_batch
                     .into_iter()
                     .map(|(srv, dir)| {
-                        let branch = read_local_git_branch(Path::new(&dir));
+                        let branch = read_local_git_head(Path::new(&dir));
                         (srv, dir, Ok(branch))
                     })
                     .collect();
@@ -298,8 +532,10 @@ impl Branches {
             });
             if spawned.is_err() {
                 for k in keys {
-                    if self.by_dir.get(&k) == Some(&Branch::LocalReading) {
-                        self.by_dir.insert(k, Branch::Observed);
+                    if let Some(slot) = self.by_dir.get_mut(&k)
+                        && *slot == Branch::LocalReading
+                    {
+                        *slot = Branch::Observed;
                     }
                 }
             }
@@ -307,13 +543,14 @@ impl Branches {
         while self.loading() < BRANCH_BATCH {
             let Some(pos) = self.queue.iter().position(|((srv, _), _)| srv == server_key) else { break };
             let (k, dir) = self.queue.remove(pos);
-            let Some(Branch::Queued { failures, since, skeleton }) = self.by_dir.get(&k).cloned() else { continue };
+            let Some(slot) = self.by_dir.get_mut(&k) else { continue };
+            let Branch::Queued { failures, since, skeleton } = *slot else { continue };
             let since = since.unwrap_or(now);
             let skeleton = skeleton || now - since >= CHECKOUT_PLACEHOLDER_DELAY;
             if !skeleton {
                 tx.wake_after(Duration::from_secs_f64((since + CHECKOUT_PLACEHOLDER_DELAY - now).max(0.0)));
             }
-            self.by_dir.insert(k.clone(), Branch::Loading { failures, since, skeleton });
+            *slot = Branch::Loading { failures, since, skeleton };
             let (server, landed, wake) = (server.clone(), Arc::clone(&self.landed), waker.cloned());
             let (srv_spawn, dir_spawn) = (server_key.clone(), dir.clone());
             let spawned = rune::task::spawn("inbox-branch", move || {
@@ -324,7 +561,9 @@ impl Branches {
                 // SSE populates it via `Branches::updated` (`packages/client/src/solid/data.ts:1475-1478`).
                 let result = server.get(&path).map_err(|_| ()).map(|v| {
                     let data = v.get("data").unwrap_or(&v);
-                    data["branch"]["current"].as_str().map(str::to_owned)
+                    let branch = data["branch"]["current"].as_str().map(str::to_owned);
+                    let detached = branch.as_deref().is_none_or(str::is_empty) && data["provider"].as_str() == Some("git");
+                    GitHead::from_vcs(branch, detached)
                 });
                 landed.lock().unwrap_or_else(|e| e.into_inner()).push((srv_spawn, dir_spawn, result));
                 if let Some(w) = wake {

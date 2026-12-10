@@ -3,11 +3,11 @@
 //! Keeps `build_channel`, `build_version`, and `build_commit` (including the `.rdata`
 //! `OPENCODE_RUNE_BUILD_STAMP` provenance record) inside `apps/desktop` so release
 //! verification reads the desktop crate's own build environment. On `wasm32`, the native
-//! self-updater crate is omitted and the Luau `Updater` service reports no updater.
+//! self-updater crate is omitted and the plugin `Updater` service reports no updater.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode_feature_updater::{
-    BuildInfo, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
+    BuildInfo, Polled, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
     installs_on_quit, poll, poll_owed, shared_enabled,
 };
 
@@ -18,68 +18,125 @@ pub fn shared_enabled() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kernel::{Feature, KernelBuilder};
-use rune_luau::{Completer, Data};
+use opencode_plugin_runtime::bindings::{EncodeData, TypedCompleter};
+#[cfg(not(target_arch = "wasm32"))]
+use opencode_plugin_spec::UpdaterStage;
+use opencode_plugin_spec::{UpdaterPhase, UpdaterState};
+use rune::Tx;
+use rune_psychoscript::Data;
 
 use crate::App;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "updater_progress.rs"]
+mod progress;
+
+/// A button of the toast a check someone asked for ends in (`updater_progress.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateButton {
+    /// Update Ready's Restart Now.
+    Restart,
+    /// Update Available's Download OpenCode.
+    Download,
+    Later,
+    /// A failed check's Retry.
+    Retry,
+}
+
+/// What the app menu's Check for Updates… item says and does, by the updater's discrete phase.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub enum MenuItem {
+    /// Check for Updates…
+    #[default]
+    Check,
+    Checking,
+    Downloading,
+    /// Patching, unpacking or verifying a download, or installing.
+    Preparing,
+    /// Restart to Update (<version>)…: installs.
+    Restart(String),
+    /// Download Update (<version>)…: opens the download.
+    Download(String),
+}
+
+/// The `updater` plugin's message `key` in the current language, else `fallback`.
+pub(crate) fn msg(key: &str, fallback: &str) -> String {
+    let lang = opencode_i18n::locale().id();
+    crate::plugin_host::sources::builtin_message("updater", lang, key).unwrap_or(fallback).to_owned()
+}
 
 #[cfg(target_arch = "wasm32")]
 const NO_UPDATER: &str = "No updater runs in this build";
 
 #[cfg(not(target_arch = "wasm32"))]
-fn state_to_data(view: StateView) -> Data {
-    let fields = [
-        ("phase", Data::String(view.phase.into())),
-        ("version", view.version.map_or(Data::Nil, Data::String)),
-        ("progress", view.progress.map_or(Data::Nil, Data::Number)),
-        ("error", view.error.map_or(Data::Nil, Data::String)),
-    ];
-    Data::Map(fields.into_iter().filter(|(_, v)| *v != Data::Nil).map(|(k, v)| (k.to_owned(), v)).collect())
+fn state_from_view(view: StateView) -> UpdaterState {
+    UpdaterState {
+        phase: UpdaterPhase::parse(view.phase).unwrap_or(UpdaterPhase::Error),
+        version: view.version,
+        progress: view.progress,
+        notes: None,
+        error: view.error,
+        stage: view.stage.and_then(|stage| UpdaterStage::parse(stage.as_str())),
+        bytes_downloaded: view.bytes_downloaded.and_then(|b| i64::try_from(b).ok()),
+        total_bytes: view.total_bytes.and_then(|b| i64::try_from(b).ok()),
+        staging_version: view.staging_version,
+    }
 }
 
-/// Where the updater stands, as the `UpdaterState` Luau record (`Data::Nil` when unavailable).
-pub fn state_data(s: &App) -> Data {
+/// Where the updater stands, as a typed contract `UpdaterState` (`None` when unavailable).
+pub fn state_record(s: &App) -> Option<UpdaterState> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        opencode_feature_updater::state_view(s).map_or(Data::Nil, state_to_data)
+        opencode_feature_updater::state_view(s).map(state_from_view)
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        Data::Nil
+        None
     }
 }
 
+/// Where the updater stands, as the `UpdaterState` plugin record (`Data::Nil` when unavailable).
+pub fn state_data(s: &App) -> Data {
+    state_record(s).encode_data()
+}
+
 /// `Updater:CheckAsync()`: checks now and completes `done` with the `UpdaterState` record.
-pub fn check_async(s: &App, done: Completer) {
+pub fn check_async(s: &App, done: TypedCompleter<UpdaterState>) {
     #[cfg(not(target_arch = "wasm32"))]
-    opencode_feature_updater::check_with(s, move |view| {
-        done.complete(view.map_or(Data::Nil, state_to_data));
+    opencode_feature_updater::check_with(s, move |view| match view {
+        Some(v) => done.resolve(state_from_view(v)),
+        // Preserve legacy `null` settlement if `features/updater` drops a waiting check ticket.
+        None => done.into_raw().complete(Data::Nil),
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(Data::Map(
-            [
-                ("phase".to_owned(), Data::String("error".into())),
-                ("error".to_owned(), Data::String(NO_UPDATER.into())),
-            ]
-            .into_iter()
-            .collect(),
-        ));
+        done.resolve(UpdaterState {
+            phase: UpdaterPhase::Error,
+            version: None,
+            progress: None,
+            notes: None,
+            error: Some(NO_UPDATER.into()),
+            stage: None,
+            bytes_downloaded: None,
+            total_bytes: None,
+            staging_version: None,
+        });
     }
 }
 
 /// `Updater:InstallAsync()`: restarts into the ready version or opens a required download;
-/// completes `done` with `Data::Nil` on hand-off or an error string.
-pub fn install_async(s: &App, done: Completer) {
+/// resolves `done` with `None` (`null`) on hand-off or an error string.
+pub fn install_async(s: &App, done: TypedCompleter<Option<String>>) {
     #[cfg(not(target_arch = "wasm32"))]
     opencode_feature_updater::install_with(s, move |err| {
-        done.complete(err.map_or(Data::Nil, Data::String));
+        done.resolve(err);
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(Data::String(NO_UPDATER.into()));
+        done.resolve(Some(NO_UPDATER.into()));
     }
 }
 
@@ -98,8 +155,11 @@ impl Drop for DialogGuard {
     }
 }
 
-/// Checks for updates from the app menu on non-beta channels and reports the outcome in a native
-/// OS dialog, matching official (`packages/gui-plugins/src/updater/main.ts:69-128`).
+/// Checks for updates because someone asked (the app menu on non-beta channels, ≡ › Help, the
+/// palette, Settings › Updates). A window that shows says how the check goes in a progress toast
+/// (`updater_progress.rs`); asking again while it runs brings that toast to the front. With no
+/// window showing (macOS keeps running after the last one closes), the outcome is a native OS
+/// dialog, as official reports it (`packages/gui-plugins/src/updater/main.ts:69-128`).
 pub fn check_with_dialog(s: &mut App) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -109,18 +169,20 @@ pub fn check_with_dialog(s: &mut App) {
         if opencode_feature_updater::is_suppressed() {
             return;
         }
+        if !s.window.hidden {
+            progress::request(s);
+            return;
+        }
         if CHECK_DIALOG_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
         let guard = DialogGuard;
-        let lang = opencode_i18n::locale().id();
-        let msg = |key: &str, fallback: &str| {
-            crate::plugin_host::sources::builtin_message("updater", lang, key).unwrap_or(fallback).to_owned()
-        };
         let err_title = msg("dialog.checkFailed.title", "Update Error");
         let err_msg = msg("dialog.checkFailed.message", "Update check failed.");
         let ok_title = msg("dialog.upToDate.title", "No Updates");
         let ok_msg = msg("dialog.upToDate.message", "You're up to date.");
+        let installed_title = msg("section.title", "Updates");
+        let installed_tpl = msg("toast.installed.description", "Version {{version}} is installed. It will run the next time you open OpenCode.");
         let ready_title = msg("dialog.ready.title", "Update Ready");
         let ready_tpl = msg("dialog.ready.message", "Update {{version}} downloaded. Restart now?");
         let avail_title = msg("dialog.available.title", "Update Available");
@@ -145,7 +207,16 @@ pub fn check_with_dialog(s: &mut App) {
                         dialog::alert(dialog::Kind::Info, &ok_title, &ok_msg);
                     }).ok();
                 }
-                "ready" | "installed" => {
+                // Another process put this version in place: nothing to restart into.
+                "installed" => {
+                    let version = sanitize_version(view.version.as_deref().unwrap_or_default());
+                    let body = installed_tpl.replace("{{version}}", &version);
+                    std::thread::Builder::new().name("opencode-update-dialog".into()).spawn(move || {
+                        let _guard = guard;
+                        dialog::alert(dialog::Kind::Info, &installed_title, &body);
+                    }).ok();
+                }
+                "ready" => {
                     let version = sanitize_version(view.version.as_deref().unwrap_or_default());
                     let body = ready_tpl.replace("{{version}}", &version);
                     std::thread::Builder::new().name("opencode-update-dialog".into()).spawn(move || {
@@ -187,7 +258,46 @@ static PENDING_DIALOG_INSTALL: std::sync::atomic::AtomicBool = std::sync::atomic
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
+    static AUTO_CHECK_STORE_VER: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
     static INSTALL_ON_QUIT_STORE_VER: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Deserialize)]
+struct EnabledPref {
+    enabled: Option<bool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_enabled_obj(raw: &str) -> Option<bool> {
+    serde_json::from_str::<EnabledPref>(raw).ok()?.enabled
+}
+
+/// Syncs `plugin.updater` / `autoCheck` (`{"enabled": bool}` or bool, default `true`) into
+/// `opencode_feature_updater::set_auto_check` whenever the store version changes
+/// (`packages/gui-plugins/src/updater/main.ts:33-40`, `opencode#68277`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_auto_check_pref() {
+    let ver = crate::plugin_host::services::store::store_version("updater", "autoCheck");
+    let changed = AUTO_CHECK_STORE_VER.with(|v| {
+        if v.get() == ver {
+            false
+        } else {
+            v.set(ver);
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    let enabled = crate::plugin_host::stores::text("updater", "plugin.updater", "autoCheck")
+        .and_then(|raw| match raw.trim_matches([' ', '\t', '\n', '\r']) {
+            "true" => Some(true),
+            "false" => Some(false),
+            trimmed => parse_enabled_obj(trimmed),
+        })
+        .unwrap_or(true);
+    opencode_feature_updater::set_auto_check(enabled);
 }
 
 /// Syncs `plugin.updater` / `installOnQuit` (`{"enabled": bool}`, default `false`) into
@@ -208,8 +318,7 @@ pub(crate) fn sync_install_on_quit_pref() {
         return;
     }
     let enabled = crate::plugin_host::stores::text("updater", "plugin.updater", "installOnQuit")
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("enabled")?.as_bool())
+        .and_then(|raw| parse_enabled_obj(&raw))
         .unwrap_or(false);
     opencode_feature_updater::set_install_on_quit(enabled);
 }
@@ -217,12 +326,17 @@ pub(crate) fn sync_install_on_quit_pref() {
 /// Starts the update service after the first frame when this build updates itself.
 pub fn start_if_packaged(s: &mut App) {
     #[cfg(not(target_arch = "wasm32"))]
-    opencode_feature_updater::start_if_packaged(s);
+    {
+        sync_auto_check_pref();
+        opencode_feature_updater::start_if_packaged(s);
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = s;
 }
 
-/// Reactive revision of the updater service (`0` on `wasm32`, where no updater runs).
+/// Reactive revision of the updater's view and answers (`0` on `wasm32`, where no updater
+/// runs): what plugin signals (`Updater.StateChanged`), polls and surface stamps follow. A
+/// download's bytes never move it ([`progress_revision_untracked`]).
 pub(crate) fn revision(s: &App) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -246,6 +360,144 @@ pub(crate) fn revision_untracked(s: &App) -> u64 {
         let _ = s;
         0
     }
+}
+
+/// Moves as a check someone waits on stages its release (`0` on `wasm32`): only Settings ›
+/// Updates redraws on it; the progress toast and pill follow the updater's poll themselves.
+pub(crate) fn progress_revision_untracked(s: &App) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.untracked(&UPDATER).progress_revision()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        0
+    }
+}
+
+/// The titlebar pill's words while a check someone asked for runs on behind its closed toast.
+pub(crate) fn progress_pill(app: &App) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        progress::pill_label(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Settings › Updates' line while a check or download runs, and how far its bar is.
+pub(crate) fn progress_summary(app: &App) -> Option<(String, Option<f32>)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        progress::summary(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// The progress pill was pressed: the check's toast shows again.
+pub(crate) fn progress_pill_pressed(s: &mut App, tx: &mut Tx) {
+    #[cfg(not(target_arch = "wasm32"))]
+    progress::pill_pressed(s, tx);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, tx);
+}
+
+/// Toast `id` left the stack.
+pub(crate) fn toast_closed(s: &mut App, id: u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    progress::toast_closed(s, id);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, id);
+}
+
+/// A button of a check's result toast was pressed.
+pub(crate) fn toast_pressed(s: &mut App, id: u64, button: UpdateButton, tx: &mut Tx) {
+    #[cfg(not(target_arch = "wasm32"))]
+    progress::pressed(s, id, button, tx);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, id, button, tx);
+}
+
+/// The app menu's Check for Updates… item now.
+pub(crate) fn menu_item() -> MenuItem {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        progress::menu_item()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        MenuItem::Check
+    }
+}
+
+/// The words of the app menu's `item`; `None` keeps the plugin's own (Check for Updates…).
+pub(crate) fn menu_label(item: &MenuItem) -> Option<String> {
+    Some(match item {
+        MenuItem::Check => return None,
+        MenuItem::Checking => msg("menu.checking", "Checking for Updates…"),
+        MenuItem::Downloading => msg("menu.downloading", "Downloading Update…"),
+        MenuItem::Preparing => msg("menu.preparing", "Preparing Update…"),
+        MenuItem::Restart(v) => msg("menu.restart", "Restart to Update ({{version}})…").replace("{{version}}", &sanitize_label(v)),
+        MenuItem::Download(v) => msg("menu.download", "Download Update ({{version}})…").replace("{{version}}", &sanitize_label(v)),
+    })
+}
+
+fn sanitize_label(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+/// The app menu's Check for Updates… item was chosen: Restart to Update installs, Download
+/// Update opens the download, and the rest checks or brings the check's toast back.
+pub(crate) fn run_menu(s: &mut App) {
+    match menu_item() {
+        #[cfg(not(target_arch = "wasm32"))]
+        MenuItem::Restart(_) | MenuItem::Download(_) if !opencode_feature_updater::is_suppressed() => progress::install(s),
+        _ => check_with_dialog(s),
+    }
+}
+
+/// Staged or required update version string while an update pill is shown (`None` otherwise or on `wasm32`).
+pub(crate) fn pending_version_untracked(s: &App) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.untracked(&UPDATER).service().and_then(|svc| match &svc.borrow().snapshot().state {
+            opencode_feature_updater::machine::View::Ready(v)
+            | opencode_feature_updater::machine::View::DownloadRequired(v)
+            | opencode_feature_updater::machine::View::Installing(v) => Some(v.clone()),
+            _ => None,
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        None
+    }
+}
+
+/// Whether the updater's window half still needs to run its startup What's New check for this
+/// build version (`plugins/updater/init.js` `seen` vs `App.Version`). Once `seen.version`
+/// matches `build_version()`, the window half has zero launch work and stays dormant until an
+/// update becomes pill-visible/installed, Settings opens, or a manual check runs.
+pub(crate) fn needs_whats_new() -> bool {
+    #[derive(serde::Deserialize)]
+    struct SeenPref {
+        version: Option<String>,
+    }
+    let version = build_version();
+    if version.is_empty() {
+        return false;
+    }
+    let seen = crate::plugin_host::stores::text("updater", "plugin.updater", "seen")
+        .and_then(|raw| serde_json::from_str::<SeenPref>(&raw).ok()?.version);
+    seen.as_deref() != Some(version)
 }
 
 /// Running version shown in Settings › About (bundle version once reported, else build version).
@@ -317,8 +569,70 @@ pub fn init() {
     });
 }
 
+/// Explicit per-window state machine tracking which externally-installed version has already
+/// woken this window, so the 10-minute background re-check (`Installed -> Checking -> Installed`
+/// for the same version) does not re-wake a dormant `updater` VM and repeat the toast, while a
+/// newer `Installed` version or any pill-visible phase wakes it immediately.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum InstalledNoticeState {
+    #[default]
+    None,
+    Announced { version: String },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum InstalledNoticeEvent<'a> {
+    StateChanged(Option<&'a UpdaterState>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstalledNoticeEffect {
+    None,
+    Wake,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_installed_notice(
+    state: &mut InstalledNoticeState,
+    event: InstalledNoticeEvent<'_>,
+) -> InstalledNoticeEffect {
+    let InstalledNoticeEvent::StateChanged(Some(st)) = event else {
+        return InstalledNoticeEffect::None;
+    };
+    match st.phase {
+        UpdaterPhase::Ready | UpdaterPhase::DownloadRequired | UpdaterPhase::Installing => {
+            if matches!(state, InstalledNoticeState::Announced { version } if st.version.as_deref() != Some(version.as_str())) {
+                *state = InstalledNoticeState::None;
+            }
+            InstalledNoticeEffect::Wake
+        }
+        UpdaterPhase::Installed => {
+            let Some(v) = st.version.as_deref().filter(|v| !v.is_empty()) else {
+                return InstalledNoticeEffect::None;
+            };
+            match state {
+                InstalledNoticeState::Announced { version } if version == v => InstalledNoticeEffect::None,
+                _ => {
+                    *state = InstalledNoticeState::Announced { version: v.to_owned() };
+                    InstalledNoticeEffect::Wake
+                }
+            }
+        }
+        UpdaterPhase::Checking | UpdaterPhase::Idle | UpdaterPhase::Error => InstalledNoticeEffect::None,
+        UpdaterPhase::Disabled | UpdaterPhase::UpToDate | UpdaterPhase::Downloading => {
+            *state = InstalledNoticeState::None;
+            InstalledNoticeEffect::None
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) static UPDATER: opencode_kernel::Slot<Updater> = opencode_kernel::Slot::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+static UPDATER_NOTICE: opencode_kernel::Slot<InstalledNoticeState> = opencode_kernel::Slot::new();
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UpdaterHost for App {
@@ -343,7 +657,10 @@ impl Feature<App> for UpdaterFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&UPDATER);
+        builder.register_slot(&UPDATER_NOTICE);
+        builder.register_slot(&progress::WATCH);
         builder.schedule(crate::tick::stage::INGEST_LOCAL, "updater.poll", |s, _, tx| {
+            sync_auto_check_pref();
             sync_install_on_quit_pref();
             if PENDING_DIALOG_INSTALL.swap(false, std::sync::atomic::Ordering::AcqRel) && !opencode_feature_updater::is_suppressed() {
                 let lang = opencode_i18n::locale().id();
@@ -363,13 +680,31 @@ impl Feature<App> for UpdaterFeature {
                     }
                 });
             }
-            poll(s, tx)
+            let polled = poll(s, tx);
+            if polled != Polled::Unchanged {
+                progress::changed(s, tx);
+            }
+            // Only the view or an answer moves what plugins hear: progress stays with the toast,
+            // the pill and Settings › Updates.
+            if polled == Polled::Changed {
+                let state = state_record(s);
+                let mut notice = s.kernel.slots.untracked(&UPDATER_NOTICE).clone();
+                let effect = step_installed_notice(&mut notice, InstalledNoticeEvent::StateChanged(state.as_ref()));
+                if notice != *s.kernel.slots.untracked(&UPDATER_NOTICE) {
+                    *s.kernel.slots.get_mut(&UPDATER_NOTICE) = notice;
+                }
+                if effect == InstalledNoticeEffect::Wake {
+                    crate::plugin_host::notify_updater_state_changed(s, tx);
+                }
+            }
+            polled != Polled::Unchanged
         });
         builder.schedule(crate::tick::stage::PERSIST_FLUSH, "updater.poll_owed", |s, _, _| {
             poll_owed(s);
             false
         });
         builder.add_close("updater.closing", |s| {
+            progress::closing(s);
             sync_install_on_quit_pref();
             s.kernel.slots.get_mut(&UPDATER).closing();
         });

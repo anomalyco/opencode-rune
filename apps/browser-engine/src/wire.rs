@@ -171,6 +171,9 @@ pub enum HostMsg {
     /// Closes the underlying CEF browser for `tab_id` to reclaim its renderer process while
     /// preserving completed downloads, staged uploads, and `ExtensionHost` discarded tab state.
     HibernateTab { tab_id: u64 },
+    /// Host-authoritative hidden-frame eviction: releases `tab_id`'s retained GPU snapshot
+    /// slots if `tab_id` is currently hidden.
+    DropHiddenFrame { tab_id: u64 },
     Navigate { tab_id: u64, url: String },
     Back { tab_id: u64 },
     Forward { tab_id: u64 },
@@ -302,7 +305,7 @@ pub enum HostMsg {
     /// Marks a tab as agent-driven (cancels native file choosers, skips `beforeunload`, rejects HTTP auth).
     SetAgentDriven { tab_id: u64, agent_driven: bool },
     /// Typed CDP call issued strictly by Rune's native Rust `experimental.browser` executors
-    /// (`browser_policy::check_typed_cdp`), never exposed to untrusted Luau plugins.
+    /// (`browser_policy::check_typed_cdp`), never exposed to untrusted plugins.
     TypedCdpCall {
         tab_id: u64,
         request_id: u64,
@@ -423,6 +426,12 @@ pub enum EngineMsg {
         /// Linux: CEF initialized with X11 Ozone (`ozone-platform=x11`), whose clipboard is X11.
         #[serde(default)]
         x11_clipboard: bool,
+        /// The engine retains a bounded LRU of single last-frame snapshots across tab switches.
+        #[serde(default)]
+        retain_hidden_frame: bool,
+        /// Chromium's OS process sandbox (`no_sandbox: 0`) is active for this engine run.
+        #[serde(default)]
+        os_sandbox: bool,
     },
     /// Copy image's result: the image under the menu, as PNG (base64), for the app's clipboard.
     CopiedImage { tab_id: u64, png_b64: String },
@@ -586,6 +595,14 @@ pub enum EngineMsg {
         bytes: u32,
         #[serde(default)]
         cancel: bool,
+    },
+    /// Active IME composition/caret bounds from `OnImeCompositionRangeChanged` in view points.
+    ImeCursor {
+        tab_id: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
     },
 }
 

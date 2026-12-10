@@ -1,105 +1,32 @@
-//! Contract 1.15 `Workspace` filesystem mutations, bounded binary reads, and native Save-As:
-//! `CreateDirAsync`, `DeleteFileAsync`, `RenameFileAsync`, `ReadBytesAsync`, `SaveFileAsAsync`.
-//! Every filesystem operation enforces pre-syscall confinement (`confine_path` / `confine_parent` +
-//! `pinned_local_root` + `App::persists`) and refuses root deletion or symlink escapes.
+//! `Workspace` filesystem mutations, bounded confined reads, and native Save-As:
+//! `ReadFileAsync`, `CreateDirAsync`, `DeleteFileAsync`, `RenameFileAsync`, `ReadBytesAsync`,
+//! `SaveFileAsAsync`. Every filesystem operation enforces pre-syscall confinement (`confine_path`
+//! / `confine_parent` + `pinned_local_root` + `App::persists`) and refuses root deletion or
+//! symlink escapes.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 use std::rc::Rc;
 
-use mlua::{Function, Lua, MultiValue, Table, Value};
-use rune_luau::{Completer, Data, Host};
-
 #[cfg(not(target_arch = "wasm32"))]
 use super::workspace::rename_with_retry;
 use super::workspace::resolve_local_workspace_root;
-use super::{async_method, map};
+use opencode_plugin_runtime::bindings::{Bytes, TypedCompleter};
+use opencode_plugin_spec as spec;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::Data;
 use crate::App;
 use crate::plugin_host::cx;
-use crate::plugin_host::plugin::{Half, Kind};
-use crate::plugin_host::vm::Vmx;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_READ_BYTES: u64 = 32 << 20;
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    async_method(lua, vmx, t, "CreateDirAsync", "Workspace.CreateDirAsync")?;
-    async_method(lua, vmx, t, "DeleteFileAsync", "Workspace.DeleteFileAsync")?;
-    async_method(lua, vmx, t, "RenameFileAsync", "Workspace.RenameFileAsync")?;
-    if vmx.half.kind == Kind::Window {
-        async_method(lua, vmx, t, "SaveFileAsAsync", "Workspace.SaveFileAsAsync")?;
-    }
-
-    // Wrap Workspace.ReadBytesAsync so the stashed Vec<u8> returns as a native Luau `buffer`.
-    let raw_read: Function = vmx.asyncs.raw_get("Workspace.ReadBytesAsync")?;
-    let stash = vmx.half.bytes_stash.clone();
-    let take = lua.create_function(move |lua, token: i64| {
-        if token <= 0 {
-            return Ok(Value::Nil);
-        }
-        match stash.take(token as u64) {
-            Some(bytes) => Ok(Value::Buffer(lua.create_buffer(&bytes)?)),
-            None => Ok(Value::Nil),
-        }
-    })?;
-    let wrap: Function = opencode_plugin_runtime::chunk::load(
-        lua,
-        "local f, take = ... ; return function(_, path) local tok = f(path); if tok == nil then return nil end; return take(tok) end",
-    )
-    .call((raw_read, take))?;
-    t.raw_set("ReadBytesAsync", wrap)
-}
-
-pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
-    let plugin_id = half.id.clone();
-    let is_window = half.kind == Kind::Window;
-    let stash = half.bytes_stash.clone();
-    t.raw_set(
-        "Workspace.CreateDirAsync",
-        host.async_function("Workspace:CreateDirAsync", create_dir)?,
-    )?;
-    t.raw_set(
-        "Workspace.DeleteFileAsync",
-        host.async_function("Workspace:DeleteFileAsync", delete_file)?,
-    )?;
-    t.raw_set(
-        "Workspace.RenameFileAsync",
-        host.async_function("Workspace:RenameFileAsync", rename_file)?,
-    )?;
-    t.raw_set(
-        "Workspace.ReadBytesAsync",
-        host.async_function("Workspace:ReadBytesAsync", move |lua, a, done| {
-            read_bytes(lua, a, done, &stash)
-        })?,
-    )?;
-    if is_window {
-        t.raw_set(
-            "Workspace.SaveFileAsAsync",
-            host.async_function("Workspace:SaveFileAsAsync", move |lua, a, done| {
-                save_file_as(lua, a, done, &plugin_id)
-            })?,
-        )?;
-    }
-    Ok(())
-}
-
-fn args<T: mlua::FromLuaMulti>(lua: &Lua, args: MultiValue) -> mlua::Result<T> {
-    T::from_lua_multi(args, lua)
-}
-
-fn opt_bool(val: Value, key: &str, ty: &str) -> mlua::Result<bool> {
-    match val {
-        Value::Nil => Ok(false),
-        Value::Table(t) => Ok(t.raw_get::<Option<bool>>(key)?.unwrap_or(false)),
-        _ => Err(mlua::Error::runtime(format!("{ty}: expected table"))),
-    }
-}
-
-fn fs_result(res: Result<(), String>) -> Data {
+fn fs_result(res: Result<(), String>) -> spec::WriteFileResult {
     match res {
-        Ok(()) => map([("ok", Data::Bool(true))]),
-        Err(e) => map([("ok", Data::Bool(false)), ("error", Data::String(e))]),
+        Ok(()) => spec::WriteFileResult { ok: true, error: None },
+        Err(e) => spec::WriteFileResult { ok: false, error: Some(e) },
     }
 }
 
@@ -111,26 +38,29 @@ fn require_writable_root() -> Result<String, String> {
     resolve_local_workspace_root()
 }
 
-fn create_dir(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
-    let (path, opts_val): (String, Value) = args(lua, a)?;
-    let recursive = opt_bool(opts_val, "recursive", "CreateDirOptions")?;
+pub(super) fn create_dir_spec(
+    path: String,
+    recursive: bool,
+    done: TypedCompleter<spec::WriteFileResult>,
+) {
     let root = match require_writable_root() {
         Ok(r) => r,
         Err(e) => {
-            done.complete(fs_result(Err(e)));
-            return Ok(());
+            done.resolve(fs_result(Err(e)));
+            return;
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
-        done.complete(fs_result(create_dir_confined(&root, &path, recursive)));
+        done.resolve(fs_result(create_dir_confined(&root, &path, recursive)));
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (path, recursive, root);
-        done.complete(fs_result(Err("Workspace:CreateDirAsync is not available on wasm32".into())));
+        done.resolve(fs_result(Err(
+            "Workspace.CreateDirAsync is not available on wasm32".into(),
+        )));
     }
-    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -140,66 +70,76 @@ fn create_dir_confined(root: &str, raw_path: &str, recursive: bool) -> Result<()
         return Err("directory path must not be the workspace root".into());
     }
     if recursive {
-        let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, trimmed, true)?;
+        let (canon_root, target) =
+            opencode_plugin_runtime::watcher::confine_path(root, trimmed, true)?;
         if target == canon_root {
             return Err("directory path must not be the workspace root".into());
         }
         let mut ancestor = target.as_path();
-        while std::fs::symlink_metadata(ancestor).is_err() {
+        while ancestor != canon_root && std::fs::symlink_metadata(ancestor).is_err() {
             let Some(p) = ancestor.parent() else {
                 return Err("directory escapes the active workspace".into());
             };
             ancestor = p;
         }
-        let canon_ancestor =
-            std::fs::canonicalize(ancestor).map_err(|e| format!("cannot resolve ancestor directory: {e}"))?;
-        if !canon_ancestor.starts_with(&canon_root) {
-            return Err("directory escapes the active workspace".into());
+        if ancestor != canon_root {
+            let canon_ancestor = std::fs::canonicalize(ancestor)
+                .map_err(|e| format!("cannot resolve ancestor directory: {e}"))?;
+            if !canon_ancestor.starts_with(&canon_root) {
+                return Err("directory escapes the active workspace".into());
+            }
         }
         std::fs::create_dir_all(&target).map_err(|e| format!("failed to create directory: {e}"))
     } else {
-        let (_, final_target) = opencode_plugin_runtime::watcher::confine_parent(root, trimmed, true)?;
+        let (_, final_target) =
+            opencode_plugin_runtime::watcher::confine_parent(root, trimmed, true)?;
         std::fs::create_dir(&final_target).map_err(|e| format!("failed to create directory: {e}"))
     }
 }
 
-fn delete_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
-    let (path, opts_val): (String, Value) = args(lua, a)?;
-    let recursive = opt_bool(opts_val, "recursive", "DeleteFileOptions")?;
+pub(super) fn delete_file_spec(
+    path: String,
+    recursive: bool,
+    done: TypedCompleter<spec::WriteFileResult>,
+) {
     let root = match require_writable_root() {
         Ok(r) => r,
         Err(e) => {
-            done.complete(fs_result(Err(e)));
-            return Ok(());
+            done.resolve(fs_result(Err(e)));
+            return;
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
-        done.complete(fs_result(delete_confined(&root, &path, recursive)));
+        done.resolve(fs_result(delete_confined(&root, &path, recursive)));
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (path, recursive, root);
-        done.complete(fs_result(Err("Workspace:DeleteFileAsync is not available on wasm32".into())));
+        done.resolve(fs_result(Err(
+            "Workspace.DeleteFileAsync is not available on wasm32".into(),
+        )));
     }
-    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn delete_confined(root: &str, raw_path: &str, recursive: bool) -> Result<(), String> {
     // Parent-only confinement: canonicalizes ONLY parent, never following a leaf symlink.
-    let (canon_root, final_target) = opencode_plugin_runtime::watcher::confine_parent(root, raw_path, false)?;
+    let (canon_root, final_target) =
+        opencode_plugin_runtime::watcher::confine_parent(root, raw_path, false)?;
     if final_target == canon_root {
         return Err("refusing to delete the workspace root".into());
     }
-    let meta = std::fs::symlink_metadata(&final_target).map_err(|e| format!("cannot stat target: {e}"))?;
+    let meta =
+        std::fs::symlink_metadata(&final_target).map_err(|e| format!("cannot stat target: {e}"))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
         #[cfg(windows)]
         {
             use std::os::windows::fs::FileTypeExt as _;
             if ft.is_symlink_dir() {
-                return std::fs::remove_dir(&final_target).map_err(|e| format!("delete failed: {e}"));
+                return std::fs::remove_dir(&final_target)
+                    .map_err(|e| format!("delete failed: {e}"));
             }
         }
         return std::fs::remove_file(&final_target).map_err(|e| format!("delete failed: {e}"));
@@ -216,43 +156,56 @@ fn delete_confined(root: &str, raw_path: &str, recursive: bool) -> Result<(), St
     }
     if meta.is_dir() {
         if recursive {
-            std::fs::remove_dir_all(&final_target).map_err(|e| format!("recursive delete failed: {e}"))
+            std::fs::remove_dir_all(&final_target)
+                .map_err(|e| format!("recursive delete failed: {e}"))
         } else {
-            std::fs::remove_dir(&final_target).map_err(|e| format!("directory delete failed: {e}"))
+            std::fs::remove_dir(&final_target)
+                .map_err(|e| format!("directory delete failed: {e}"))
         }
     } else {
         std::fs::remove_file(&final_target).map_err(|e| format!("file delete failed: {e}"))
     }
 }
 
-fn rename_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
-    let (from, to, opts_val): (String, String, Value) = args(lua, a)?;
-    let overwrite = opt_bool(opts_val, "overwrite", "RenameFileOptions")?;
+pub(super) fn rename_file_spec(
+    from: String,
+    to: String,
+    overwrite: bool,
+    done: TypedCompleter<spec::WriteFileResult>,
+) {
     let root = match require_writable_root() {
         Ok(r) => r,
         Err(e) => {
-            done.complete(fs_result(Err(e)));
-            return Ok(());
+            done.resolve(fs_result(Err(e)));
+            return;
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
-        done.complete(fs_result(rename_confined(&root, &from, &to, overwrite)));
+        done.resolve(fs_result(rename_confined(&root, &from, &to, overwrite)));
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (from, to, overwrite, root);
-        done.complete(fs_result(Err("Workspace:RenameFileAsync is not available on wasm32".into())));
+        done.resolve(fs_result(Err(
+            "Workspace.RenameFileAsync is not available on wasm32".into(),
+        )));
     }
-    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_case_only_same_dir_rename(src: &Path, dst: &Path) -> bool {
+fn is_case_only_same_dir_rename(
+    src: &Path,
+    dst: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] src_meta: &std::fs::Metadata,
+    #[cfg_attr(not(unix), allow(unused_variables))] dst_meta: &std::fs::Metadata,
+) -> bool {
     if src.parent() != dst.parent() {
         return false;
     }
-    let (Some(a), Some(b)) = (src.file_name().and_then(|s| s.to_str()), dst.file_name().and_then(|s| s.to_str())) else {
+    let (Some(a), Some(b)) =
+        (src.file_name().and_then(|s| s.to_str()), dst.file_name().and_then(|s| s.to_str()))
+    else {
         return false;
     };
     if a == b || !a.eq_ignore_ascii_case(b) {
@@ -262,10 +215,7 @@ fn is_case_only_same_dir_rename(src: &Path, dst: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(src), std::fs::symlink_metadata(dst)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-        false
+        src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino()
     }
     #[cfg(windows)]
     {
@@ -284,87 +234,160 @@ fn rename_confined(root: &str, from: &str, to: &str, overwrite: bool) -> Result<
     // Parent-only confinement on BOTH source and destination: never follows leaf symlinks.
     let (_, src_final) = opencode_plugin_runtime::watcher::confine_parent(root, from, false)?;
     let (_, dst_final) = opencode_plugin_runtime::watcher::confine_parent(root, to, true)?;
-    if std::fs::symlink_metadata(&src_final).is_err() {
+    let Ok(src_meta) = std::fs::symlink_metadata(&src_final) else {
         return Err("source path does not exist".into());
-    }
+    };
     if src_final == dst_final {
         return Ok(());
     }
-    if !overwrite && std::fs::symlink_metadata(&dst_final).is_ok() && !is_case_only_same_dir_rename(&src_final, &dst_final) {
+    if !overwrite
+        && let Ok(dst_meta) = std::fs::symlink_metadata(&dst_final)
+        && !is_case_only_same_dir_rename(&src_final, &dst_final, &src_meta, &dst_meta)
+    {
         return Err("destination already exists".into());
     }
     rename_with_retry(&src_final, &dst_final).map_err(|e| format!("rename failed: {e}"))
 }
 
-fn read_bytes(
-    lua: &Lua,
-    a: MultiValue,
-    done: Completer,
-    stash: &opencode_plugin_runtime::bytes::ByteStash,
-) -> mlua::Result<()> {
-    let (path,): (String,) = args(lua, a)?;
-    let vm = lua.app_data_ref::<Rc<Vmx>>().map_or(0, |v| v.vm.get());
-    let Ok(root) = resolve_local_workspace_root() else {
-        done.complete(Data::Nil);
-        return Ok(());
+pub(super) fn read_file_spec(path: String, done: TypedCompleter<spec::ReadResult>) {
+    let root = match resolve_local_workspace_root() {
+        Ok(r) => r,
+        Err(e) => {
+            done.resolve(spec::ReadResult { text: None, error: Some(e) });
+            return;
+        }
     };
-    let stash = stash.clone();
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
-        let Some(bytes) = read_bytes_confined(&root, &path) else {
+        done.resolve(match read_bytes_confined_limit(&root, &path, MAX_READ_BYTES) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => spec::ReadResult { text: Some(text), error: None },
+                Err(e) => spec::ReadResult {
+                    text: None,
+                    error: Some(format!("file is not valid UTF-8: {e}")),
+                },
+            },
+            Err((_, e)) => spec::ReadResult { text: None, error: Some(e) },
+        });
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, root);
+        done.resolve(spec::ReadResult {
+            text: None,
+            error: Some("Workspace.ReadFileAsync is not available on wasm32".into()),
+        });
+    }
+}
+
+pub(super) fn read_bytes_spec(path: String, done: TypedCompleter<Option<Bytes>>) {
+    let Ok(root) = resolve_local_workspace_root() else {
+        done.resolve(None);
+        return;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::plugin_host::tasks::run(move || {
+        let done = done.into_raw();
+        if !done.is_live() {
+            return;
+        }
+        let Ok(bytes) = read_bytes_confined_limit(&root, &path, MAX_READ_BYTES) else {
             done.complete(Data::Nil);
             return;
         };
-        match stash.insert(vm, bytes) {
-            Some(tok) => done.complete(Data::Integer(tok as i64)),
-            None => done.complete(Data::Nil),
+        match done.try_complete(Data::Bytes(bytes)) {
+            Ok(()) | Err(rune_psychoscript::CompleteError::Closed) => {}
+            Err(rune_psychoscript::CompleteError::BudgetExceeded { completer, .. }) => {
+                completer.complete(Data::Nil);
+            }
         }
     });
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (path, vm, root, stash);
-        done.complete(Data::Nil);
+        let _ = (path, root);
+        done.resolve(None);
     }
-    Ok(())
+}
+
+/// Reads a regular file strictly confined inside `root` up to `max_bytes`. Enforces pre-syscall
+/// lexical validation, symlink/junction canonicalization containment, pre-open `is_file()`
+/// (preventing FIFO/named-pipe stalls), post-open `fstat`, and a bounded `take` against TOCTOU
+/// growth. Returns `Err((observed_size, message))` without leaking canonical host paths.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bytes_confined(root: &str, rel: &str) -> Option<Vec<u8>> {
+pub(super) fn read_bytes_confined_limit(
+    root: &str,
+    rel: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, (u64, String)> {
     use std::io::Read as _;
-    let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, rel, false).ok()?;
-    let canon = std::fs::canonicalize(&target).ok()?;
-    if !canon.starts_with(&canon_root) {
-        return None;
-    }
+    let (canon_root, target) =
+        opencode_plugin_runtime::watcher::confine_path(root, rel, false).map_err(|e| (0, e))?;
+    // `confine_path` already canonicalized existing paths inside `canon_root`; stat once via
+    // `symlink_metadata` and only re-canonicalize on symlinks or Windows reparse points.
+    let link_meta = std::fs::symlink_metadata(&target)
+        .map_err(|e| (0, format!("cannot resolve file: {e}")))?;
+    let (canon, pre_meta) = if is_symlink_or_reparse(&link_meta) {
+        let canon =
+            std::fs::canonicalize(&target).map_err(|e| (0, format!("cannot resolve file: {e}")))?;
+        if !canon.starts_with(&canon_root) {
+            return Err((0, "path escapes the active workspace".into()));
+        }
+        let meta = std::fs::metadata(&canon).map_err(|e| (0, format!("cannot stat file: {e}")))?;
+        (canon, meta)
+    } else {
+        (target, link_meta)
+    };
     // Check metadata.is_file() BEFORE opening so a FIFO/named pipe cannot block forever.
-    let pre_meta = std::fs::metadata(&canon).ok()?;
-    if !pre_meta.is_file() || pre_meta.len() > MAX_READ_BYTES {
-        return None;
+    if !pre_meta.is_file() {
+        return Err((0, "target path is not a regular file".into()));
     }
-    let file = std::fs::File::open(&canon).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
-        return None;
+    if pre_meta.len() > max_bytes {
+        return Err((pre_meta.len(), format!("file exceeds {max_bytes} byte limit")));
     }
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_BYTES) as usize);
-    file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_READ_BYTES {
-        return None;
+    let file = std::fs::File::open(&canon).map_err(|e| (0, format!("cannot open file: {e}")))?;
+    let meta = file.metadata().map_err(|e| (0, format!("cannot stat file: {e}")))?;
+    if !meta.is_file() {
+        return Err((0, "target path is not a regular file".into()));
     }
-    Some(bytes)
+    if meta.len() > max_bytes {
+        return Err((meta.len(), format!("file exceeds {max_bytes} byte limit")));
+    }
+    let mut bytes = Vec::with_capacity((meta.len().min(max_bytes) as usize).saturating_add(1));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| (0, format!("cannot read file: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err((bytes.len() as u64, format!("file exceeds {max_bytes} byte limit")));
+    }
+    Ok(bytes)
 }
 
-fn save_file_as(lua: &Lua, a: MultiValue, done: Completer, plugin: &Rc<str>) -> mlua::Result<()> {
-    let (name, content): (String, Value) = args(lua, a)?;
-    let bytes = match content {
-        Value::String(s) => s.as_bytes().to_vec(),
-        Value::Buffer(b) => b.to_vec(),
-        _ => return Err(mlua::Error::runtime("Workspace:SaveFileAsAsync expects string or buffer content")),
-    };
+pub(super) fn save_file_as_spec(
+    name: String,
+    bytes: Vec<u8>,
+    done: TypedCompleter<bool>,
+    plugin: &Rc<str>,
+) {
     let persists = cx::with_app(App::persists).unwrap_or(false);
     if !persists {
-        done.complete(Data::Bool(false));
-        return Ok(());
+        done.resolve(false);
+        return;
     }
     let clean_name = Path::new(&name)
         .file_name()
@@ -377,6 +400,5 @@ fn save_file_as(lua: &Lua, a: MultiValue, done: Completer, plugin: &Rc<str>) -> 
         directory: crate::dirs::downloads(),
         ..Default::default()
     };
-    cx::ask(plugin, cx::Request::SaveFileAs { options, bytes, done });
-    Ok(())
+    cx::ask(plugin, cx::Request::SaveFileAs { options, bytes, done: done.into_raw() });
 }

@@ -188,7 +188,7 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, n: &Node) -> El {
         if let Some((hooks, id)) = sorts.clone() {
             // The web host's pressable header: `.pw-table .pw-press { cursor: pointer }`
             // (`packages/widgets-rs/web/src/styles.ts:116-117`).
-            th = k.interactive(th.cursor(rune::Cursor::Pointer)).on_press_tx(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::change(id.clone(), j), tx));
+            th = k.interactive(th.cursor(rune::Cursor::Pointer)).on_press(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::change(id.clone(), j), tx));
         }
         header = header.child(th);
     }
@@ -214,7 +214,7 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, n: &Node) -> El {
             }
             if let Some((hooks, id)) = press.clone() {
                 // The web host's pressable row (`styles.ts:116-117`).
-                line = k.interactive(line.cursor(rune::Cursor::Pointer)).on_press_tx(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::press_row(id.clone(), i), tx));
+                line = k.interactive(line.cursor(rune::Cursor::Pointer)).on_press(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::press_row(id.clone(), i), tx));
             }
             body_rows = body_rows.child(line);
         }

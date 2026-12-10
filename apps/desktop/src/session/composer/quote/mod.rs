@@ -11,8 +11,6 @@ use rune_knobs::Knobs;
 
 use crate::{App, Route, Source};
 
-rune_register::register!(crate::knobs::GROUP_LIST: rune_knobs::Group = [place::GROUP]);
-
 pub(crate) static QUOTE: opencode_kernel::Slot<Quotes> = opencode_kernel::Slot::new();
 
 impl QuoteHost for App {
@@ -26,7 +24,7 @@ impl QuoteHost for App {
 
     fn quote_session(&self) -> Option<&str> {
         let Route::Session { id, .. } = &*self.route else { return None };
-        let child = self.session(id).is_some_and(|i| i.parent.is_some());
+        let child = self.session_untracked(id).is_some_and(|i| i.parent.is_some());
         (!child && !self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() && !self.settings_open()).then_some(id.as_str())
     }
 
@@ -47,12 +45,12 @@ impl QuoteHost for App {
             && self.opening.is_none()
     }
 
-    fn send_quote(&mut self, key: u64, tx: &mut Tx) -> Option<Option<String>> {
-        App::send_quote(self, key, tx)
+    fn send_quote(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
+        App::send_quote(self, key, from, tx)
     }
 
-    fn send_comment(&mut self, key: u64, tx: &mut Tx) -> Option<Option<String>> {
-        App::send_comment(self, key, false, tx)
+    fn send_comment(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
+        App::send_comment(self, key, false, from, tx)
     }
 
     fn quote_send_result(&self, id: &str) -> Option<SendResult> {

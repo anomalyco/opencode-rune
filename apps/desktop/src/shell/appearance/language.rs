@@ -37,8 +37,26 @@ pub fn set(s: &mut App, id: &str) {
     if opencode_i18n::set_locale(&id) {
         sync_runtime_locale();
         crate::menubar::refresh();
+        crate::windows::wake_all_windows();
     }
     s.change_settings(|x| x.language = Some(id));
+}
+
+/// Applies a live `s.settings.language` change (including `None` resetting to the system locale),
+/// refreshing runtime labels, the menu bar, memoized views, and waking sibling windows.
+pub fn sync_setting(s: &mut App, tx: &mut Tx) {
+    let id = match &s.settings.language {
+        Some(id) => id.as_str(),
+        None if crate::headless() => "en",
+        None => opencode_i18n::detect(),
+    };
+    let changed = opencode_i18n::set_locale(id);
+    sync_runtime_locale();
+    crate::menubar::refresh();
+    let _ = poll(s, tx);
+    if changed {
+        crate::windows::wake_all_windows();
+    }
 }
 
 fn sync_runtime_locale() {
@@ -94,6 +112,9 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     }
     sync_runtime_locale();
     crate::menubar::refresh();
+    if s.window.is_settings() {
+        tx.set_title(crate::view::settings_window_title());
+    }
     tx.invalidate_memos_by_prefix("");
     crate::plugin_host::services::locale_changed(s);
     crate::plugin_host::dormant::locale_changed(s);

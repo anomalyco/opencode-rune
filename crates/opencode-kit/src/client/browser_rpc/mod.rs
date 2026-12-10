@@ -30,14 +30,20 @@ pub use tunnel::client::{open_authenticated_websocket, resolve_browser_tunnel_ur
 #[cfg(not(target_arch = "wasm32"))]
 pub use tunnel::proxy as tunnel_proxy;
 #[cfg(not(target_arch = "wasm32"))]
+pub use tunnel::diag::{
+    ProxyMethod, ProxyRejectCause, TransportModeTag, TunnelDiag, TunnelDiagSink, UpgradePhase,
+    sanitize_token,
+};
+#[cfg(not(target_arch = "wasm32"))]
 pub use tunnel::proxy::{PROXY_REALM, ProxyCredentials, TunnelProxy};
 pub use types::{
     AttachOutcome, BROWSER_TUNNEL_PATH, BrowserState, CLOSE_ATTACHMENT_CLOSED,
     CLOSE_ATTACHMENT_REPLACED, CONTROL_EVENT, Command, ControlFrame, LocationRef, MAX_FILE_BYTES,
     MAX_TEXT, MAX_TUNNELS, MAX_WAIT_MS, MuxCloseInfo, Outcome, PROMPT_GATE_TIMEOUT_MS,
     PROTOCOL_VERSION, REGISTER_TIMEOUT_MS, RETRY_BASE_MS, RETRY_MAX_MS, RPC_ID, ResultPayload,
-    RpcCallError, STREAM_CAPABILITY, STREAM_PROTOCOL_VERSION, TUNNEL_CHUNK_BYTES, Tab, TargetMeta,
+    RpcCallError, RpcCallErrorKind, STREAM_CAPABILITY, STREAM_PROTOCOL_VERSION, TUNNEL_CHUNK_BYTES,
+    Tab, TargetMeta,
     TunnelRead, TunnelTarget, TunnelTicket, TunnelUpgradeError, TunnelUpgradeFailureKind,
-    WireFile, decode_control, failure_code, is_valid_file_id, is_valid_tab_id, new_connection_id,
-    new_file_id, new_tab_id, normalize_ref, random_hex, uuid_v4,
+    WireFile, decode_control, failure_code, is_valid_file_id, new_connection_id, new_file_id,
+    new_tab_id, normalize_ref, uuid_v4,
 };

@@ -13,7 +13,7 @@ use std::{
 };
 use rune::time::Instant;
 use opencode_kit::client::Server;
-use opencode_kit::model::{Transcript, parse_messages};
+use opencode_kit::model::Transcript;
 use rune::{Env, Runtime};
 use session_view::{fixture::SESSION_ID, story::{Host, view}, timeline};
 
@@ -104,20 +104,19 @@ fn run() -> Result<(), String> {
             let server = Server::new(&format!("http://{addr}")).with_password("fixture");
             let worker = std::thread::spawn(move || serve_replay(listener, raw, rtt, mbps));
             let start = Instant::now();
-            let (data, timing) = server
-                .read_timed("/api/session/fixture/message")
+            let (page, timing) = server
+                .read_message_page("/api/session/fixture/message", false, false)
                 .map_err(|e| format!("replay request for {path}: {e}"))?;
             let decode = timing.parsing.elapsed().as_secs_f64() * 1000.0;
             let http = timing.parsing.duration_since(start).as_secs_f64() * 1000.0;
-            let model_start = Instant::now();
-            let messages = parse_messages(&data);
-            let model = model_start.elapsed().as_secs_f64() * 1000.0;
+            let messages = page.messages;
+            let model = 0.0_f64;
             let count = messages.len();
             let markdown_parts = messages.iter().filter_map(|m| match m {
                 opencode_kit::model::Message::Assistant(a) => Some(a.parts.iter().filter(|p| matches!(p, opencode_kit::model::Part::Text { .. })).count()),
                 _ => None,
             }).sum::<usize>();
-            let h = Host { talk: RefCell::new(Some(Transcript { session: SESSION_ID.into(), messages })), ..Host::default() };
+            let h = Host { talk: RefCell::new(Some(Transcript::new(SESSION_ID.into(), messages))), ..Host::default() };
             let rows = {
                 let talk = h.talk.borrow();
                 let transcript = talk.as_ref().ok_or_else(|| format!("{path}: replay host missing transcript"))?;

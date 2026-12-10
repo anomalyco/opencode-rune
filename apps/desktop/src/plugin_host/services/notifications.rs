@@ -3,19 +3,21 @@
 //! plugin reload or stop.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mlua::{FromLua, Function, Lua, Table, Value};
 use opencode_kit::servers::ServerKey;
+use opencode_plugin_runtime::bindings::{
+    RecordWithRaw, records::notification_spec as notif_keys, services::notifications as binding,
+};
 use opencode_plugin_spec as spec;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::Tx;
-use rune_luau::Data;
+use rustc_hash::FxHashMap;
 
-use super::method;
+use super::{HostCtx, JsFn, JsResult, Val, spec_half};
 use crate::App;
 use crate::plugin_host::cx::{self, Request};
 use crate::plugin_host::plugin;
@@ -30,7 +32,7 @@ const MAX_CALLBACKS: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 static NEXT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Queued `Notifications:Notify` request from either a window or app plugin half.
+/// Queued `Notifications.Notify` request from either a window or app plugin half.
 pub struct NotifyRequest {
     pub id: Option<String>,
     pub title: String,
@@ -39,7 +41,7 @@ pub struct NotifyRequest {
     pub server: Option<String>,
     pub variant: spec::NotificationVariant,
     pub sound: bool,
-    pub on_click: Option<Function>,
+    pub on_click: Option<JsFn>,
     pub half_kind: plugin::Kind,
     pub vm_id: Option<u64>,
 }
@@ -50,13 +52,13 @@ struct ClickCallback {
     #[cfg(not(target_arch = "wasm32"))]
     window_id: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
-    func: Function,
+    func: JsFn,
 }
 
 /// Per-window kernel slot holding window-half notification `onClick` callbacks.
 #[derive(Default)]
 pub struct PluginNotifications {
-    callbacks: HashMap<u64, ClickCallback>,
+    callbacks: FxHashMap<u64, ClickCallback>,
     order: VecDeque<u64>,
 }
 
@@ -81,13 +83,16 @@ impl PluginNotifications {
     }
 
     fn reap(&mut self, plugin_id: &str, keep_vm: Option<u64>) {
-        self.callbacks.retain(|_, cb| !(&*cb.plugin_id == plugin_id && (keep_vm.is_none() || cb.vm_id != keep_vm)));
+        self.callbacks.retain(|_, cb| {
+            !(&*cb.plugin_id == plugin_id && (keep_vm.is_none() || cb.vm_id != keep_vm))
+        });
         self.order.retain(|id| self.callbacks.contains_key(id));
     }
 }
 
 /// Per-window kernel state slot for plugin notification `onClick` callbacks.
-pub static PLUGIN_NOTIFICATIONS: opencode_kernel::Slot<PluginNotifications> = opencode_kernel::Slot::new();
+pub static PLUGIN_NOTIFICATIONS: opencode_kernel::Slot<PluginNotifications> =
+    opencode_kernel::Slot::new();
 
 thread_local! {
     /// Process-wide app-half notification `onClick` callbacks (pruned on `app_half::stop`).
@@ -97,22 +102,28 @@ thread_local! {
     static WASM_CLAIMED: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// Builds the `Notifications` Luau service table.
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    let plugin = vmx.half.id.clone();
-    let half_kind = vmx.half.kind;
-    let vm_cell = vmx.vm.clone();
-    method(lua, t, "Notify", move |lua, spec_val: Value| {
-        let on_click = match &spec_val {
-            Value::Table(tbl) => tbl.raw_get::<Option<Function>>("onClick")?,
-            _ => None,
+struct NotificationsHost {
+    vmx: Rc<Vmx>,
+}
+
+impl binding::Service for NotificationsHost {
+    fn notify(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        req: RecordWithRaw<spec::NotificationSpec>,
+    ) -> JsResult<()> {
+        let on_click = if ctx.is_object(req.raw) {
+            match ctx.obj_get(req.raw, notif_keys::KEY_ON_CLICK) {
+                Some(v) if !v.is_nullish() => JsFn::pin(ctx, v),
+                _ => None,
+            }
+        } else {
+            None
         };
-        let s: spec::NotificationSpec = Data::from_lua(spec_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("NotificationSpec: {e}")))?;
-        let vm = vm_cell.get();
+        let s = req.data;
+        let vm = self.vmx.vm.get();
         cx::ask(
-            &plugin,
+            &self.vmx.half.id,
             Request::Notify(NotifyRequest {
                 id: s.id.map(|id| id.trim().to_owned()).filter(|id| !id.is_empty()),
                 title: s.title,
@@ -122,12 +133,17 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                 variant: s.variant.unwrap_or_default(),
                 sound: s.sound == Some(true),
                 on_click,
-                half_kind,
+                half_kind: self.vmx.half.kind,
                 vm_id: (vm != 0).then_some(vm),
             }),
         );
         Ok(())
-    })
+    }
+}
+
+/// Builds the `Notifications` JS service object.
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(NotificationsHost { vmx: vmx.clone() }))
 }
 
 fn resolve_server_key(app: &App, requested: Option<&str>) -> ServerKey {
@@ -142,7 +158,7 @@ fn resolve_server_key(app: &App, requested: Option<&str>) -> ServerKey {
     crate::servers::runtime::active(app).clone()
 }
 
-/// Carries out a queued `Notifications:Notify` request against `app`.
+/// Carries out a queued `Notifications.Notify` request against `app`.
 pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
     let server_key = resolve_server_key(app, req.server.as_deref());
     if let Some(sid) = req.session.as_deref()
@@ -152,7 +168,8 @@ pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
     }
     // Check user notification preference BEFORE claiming dedup, playing sound, or posting.
     let is_error = matches!(req.variant, spec::NotificationVariant::Error);
-    let allowed = if is_error { app.settings.notify.errors } else { app.settings.notify.agent };
+    let allowed =
+        if is_error { app.settings.notify.errors } else { app.settings.notify.agent };
     if !allowed {
         return;
     }
@@ -182,7 +199,9 @@ pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
                 func,
             };
             let id = match req.half_kind {
-                plugin::Kind::Window => app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).insert(cb),
+                plugin::Kind::Window => {
+                    app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).insert(cb)
+                }
                 plugin::Kind::App => APP_CALLBACKS.with_borrow_mut(|s| s.insert(cb)),
             };
             let token = match req.half_kind {
@@ -257,15 +276,19 @@ pub fn on_clicked(app: &mut App, plugin_id: &str, callback_id: &str, tx: &mut Tx
             return;
         }
         let Ok(id) = raw_id.parse::<u64>() else { return };
-        let Some(cb) = app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).remove(id) else { return };
+        let Some(cb) = app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).remove(id) else {
+            return;
+        };
         if &*cb.plugin_id != plugin_id || cb.window_id.as_deref() != Some(app.window.id.as_str()) {
             return;
         }
         let script_idx = app.plugins.list.iter().position(|pl| {
-            pl.half.id == cb.plugin_id && pl.running() && pl.script().and_then(|sc| sc.vm_id()) == cb.vm_id
+            pl.half.id == cb.plugin_id
+                && pl.running()
+                && pl.script().and_then(|sc| sc.vm_id()) == cb.vm_id
         });
         if let Some(i) = script_idx {
-            crate::plugin_host::commands::spawn(app, i, &cb.func, (), tx);
+            crate::plugin_host::commands::spawn(app, i, &cb.func, &[], tx);
         }
     } else if let Some(raw_id) = callback_id.strip_prefix("a:") {
         let Ok(id) = raw_id.parse::<u64>() else { return };
@@ -273,11 +296,11 @@ pub fn on_clicked(app: &mut App, plugin_id: &str, callback_id: &str, tx: &mut Tx
         if &*cb.plugin_id != plugin_id {
             return;
         }
-        // Release the `HALVES` borrow BEFORE invoking Luau so re-entrant calls cannot panic.
+        // Release the `HALVES` borrow BEFORE invoking JS so re-entrant calls cannot panic.
         if let Some(target) = crate::plugin_host::runtime::app_half::find(&cb.plugin_id)
             && target.script.vm_id() == cb.vm_id
         {
-            cx::enter(app, || target.script.spawn_fn(&cb.func, (), Some(&mut *tx)).ok());
+            cx::enter(app, || target.script.spawn_fn(&cb.func, &[], Some(&mut *tx)).ok());
             crate::plugin_host::bridge::requests::carry_out(app, tx);
         }
     }

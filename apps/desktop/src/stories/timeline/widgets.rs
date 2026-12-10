@@ -500,7 +500,7 @@ fn serve(s: &App) {
         let b = [0.1 + 0.4 * hue(24), 0.15 + 0.5 * hue(4), 0.35 + 0.5 * hue(12)];
         Ok(crate::stories::gradient((480, 360), a, b))
     });
-    s.composer_ext.attach.markdown.set_fetch(Arc::new(|_: &str, _: &str| Err("not in the storybook".into())), web);
+    s.composer_ext.attach.store.markdown.set_fetch(Arc::new(|_: &str, _: &str| Err("not in the storybook".into())), web);
 }
 
 fn open(s: &mut App, tx: &mut Play<App>) {

@@ -3,6 +3,7 @@
 pub use opencode_feature_mentions::*;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::client::{Request, Server};
@@ -15,6 +16,26 @@ use crate::{App, Route, Source};
 
 pub(crate) static MENTIONS: Slot<Mentions> = Slot::new();
 static SESSION_REFS: Slot<refs::Lookups> = Slot::new();
+
+/// Approximate heap bytes retained by [`MENTIONS`] and [`SESSION_REFS`], deduplicating shared
+/// session interner handles via `seen_bytes`.
+pub(crate) fn estimated_bytes(
+    app: &App,
+    seen_bytes: &mut HashSet<usize>,
+    session_bytes: fn(&SessionInfo, &mut HashSet<usize>) -> usize,
+) -> usize {
+    let mentions = app
+        .kernel
+        .slots
+        .try_untracked(&MENTIONS)
+        .map_or(0, |m| m.estimated_bytes(seen_bytes, session_bytes));
+    let refs = app
+        .kernel
+        .slots
+        .try_untracked(&SESSION_REFS)
+        .map_or(0, refs::Lookups::estimated_bytes);
+    mentions.saturating_add(refs)
+}
 
 impl MentionsHost for App {
     fn mentions(&self) -> &Mentions {
@@ -41,16 +62,26 @@ impl MentionsHost for App {
         &mut self.composer
     }
 
+    fn server_key(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn active_directory(&self) -> String {
         self.composer_directory()
     }
 
+    fn directory_home(&self, directory: &str) -> String {
+        crate::servers::health::home(crate::servers::runtime::active(self))
+            .filter(|home| !home.is_empty())
+            .unwrap_or_else(|| opencode_kit::path::infer_home(directory))
+    }
+
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        self.session(id)
+        self.session_untracked(id)
     }
 
     fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
+        rune::Tracked::untracked(&self.sessions)
     }
 
     fn session_active_ms(&self, session: &SessionInfo) -> i64 {
@@ -74,11 +105,11 @@ impl MentionsHost for App {
     }
 
     fn sessions_stamp(&self) -> SessionsStamp {
+        let (sid, sver) = crate::session_cost::sessions_structural_version(self);
         SessionsStamp {
             sessions: (
-                rune::Tracked::id(&self.sessions),
-                rune::Tracked::version(&self.sessions)
-                    .wrapping_add(rune::Tracked::version(&self.recent_page)),
+                sid,
+                sver.wrapping_add(rune::Tracked::version(&self.recent_page)),
             ),
             projects: (rune::Tracked::id(&self.projects), rune::Tracked::version(&self.projects)),
             tabs_version: rune::Tracked::version(&self.tabs),
@@ -144,6 +175,35 @@ impl MentionsHost for App {
         crate::auto_focus_composer(tx)
     }
 
+    fn mention_attachments(&self) -> Vec<AttachedItem> {
+        let attach = &self.composer_ext.attach;
+        let mut out = Vec::with_capacity(attach.files.len() + attach.paths.len());
+        for f in &attach.files {
+            let preview = attach
+                .store
+                .image_sized(f, 32.0)
+                .filter(|img| img.error().is_none())
+                .map(|img| img.pixels().clone());
+            out.push(AttachedItem {
+                id: opencode_kit::prompt::inline_attachment_key(f),
+                filename: f.name.clone(),
+                detail: String::new(),
+                mime: f.mime.clone(),
+                preview,
+            });
+        }
+        for p in &attach.paths {
+            out.push(AttachedItem {
+                id: opencode_kit::prompt::path_attachment_key(&p.path),
+                filename: p.name.clone(),
+                detail: p.path.clone(),
+                mime: p.mime.clone(),
+                preview: None,
+            });
+        }
+        out
+    }
+
     fn mention_query(&self) -> Option<&str> {
         self.kernel.slots.get(&crate::suggestions::SUGGEST).state.context().map(|l| l.query.as_str())
     }
@@ -189,7 +249,7 @@ impl App {
     /// The composer's directory: the open session's, or where a new one starts.
     pub fn composer_directory(&self) -> String {
         match &*self.route {
-            Route::Session { id, .. } => self.session(id).map(|s| s.directory.clone()).unwrap_or_default(),
+            Route::Session { id, .. } => self.session_untracked(id).map(|s| s.directory.clone()).unwrap_or_default(),
             _ => self.draft_dir().to_owned(),
         }
     }
@@ -226,7 +286,9 @@ impl App {
 
     /// Takes in what the searches answered and the timers that came due.
     pub fn poll_mentions(&mut self, tx: &mut Tx) -> bool {
-        poll(self, tx)
+        let mentions = poll(self, tx);
+        let directories = crate::mentions::directory::poll(self, tx);
+        mentions || directories
     }
 
     /// The prompt's text and mentions for what's in the composer.
@@ -285,7 +347,7 @@ impl Feature<App> for MentionsFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.mentions")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view(s, p, cx).into_iter().collect()
                 })
                 .above("overlay.todos"),

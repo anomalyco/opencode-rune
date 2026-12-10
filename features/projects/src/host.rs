@@ -201,7 +201,7 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     }
     /// Display label for server connection `conn` (`servers::registry::label`).
     fn server_label(&self, conn: &ServerConn) -> String {
-        opencode_servers::registry::server_label(conn, conn.builtin(), None, opencode_i18n::t!("server.thisComputer"))
+        opencode_servers::registry::server_label(conn, conn.is_local_builtin(), None, opencode_i18n::t!("server.thisComputer"))
     }
     /// Display label for server `key` (`servers::registry::label_of`).
     fn server_label_of(&self, key: &ServerKey) -> String {
@@ -233,6 +233,11 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     /// Whether all server sources (including plugin server sources) have finished initial hydration.
     fn server_sources_hydrated(&self) -> bool {
         true
+    }
+    /// Stamp of server topology, health, and connection inputs read by [`crate::home::sync`]
+    /// (constant across session switches and streaming) so off-Home callers stay current.
+    fn home_topology_stamp(&self) -> u64 {
+        0
     }
     /// Stamp of every host input [`crate::home::poll`] reads when syncing Home's server list
     /// (server registry, runtime listing, health, locale, active/parked projects, sessions,

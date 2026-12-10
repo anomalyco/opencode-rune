@@ -36,6 +36,60 @@ macro_rules! choice {
 }
 pub use crate::choice;
 
+/// Defines a closed settings enum with inherent `ALL`, `name`, `label`, and `parse`.
+macro_rules! named_enum {
+    (@count) => { 0usize };
+    (@count $head:ident $($tail:ident)*) => { 1usize + $crate::prefs::named_enum!(@count $($tail)*) };
+    (@base $(#[$doc:meta])* $ty:ident { $($(#[$vdoc:meta])* $v:ident => $name:literal, $label:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $ty {
+            $($(#[$vdoc])* $v,)+
+        }
+
+        impl $ty {
+            pub const ALL: [Self; $crate::prefs::named_enum!(@count $($v)+)] = [$(Self::$v),+];
+            pub fn name(self) -> &'static str { match self { $(Self::$v => $name),+ } }
+            pub fn label(self) -> &'static str { match self { $(Self::$v => opencode_i18n::t!($label)),+ } }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } default $d:ident) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+        impl Default for $ty {
+            fn default() -> Self { Self::$d }
+        }
+        impl $ty {
+            pub fn parse(v: Option<&str>) -> Self {
+                Self::ALL.into_iter().find(|c| Some(c.name()) == v).unwrap_or_default()
+            }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } default_str $d:ident) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+        impl Default for $ty {
+            fn default() -> Self { Self::$d }
+        }
+        impl $ty {
+            /// Parses a saved name, falling back to the default variant when unknown.
+            pub fn parse(name: &str) -> Self {
+                Self::ALL.into_iter().find(|c| c.name() == name).unwrap_or_default()
+            }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } optional) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+        impl $ty {
+            pub fn parse(v: &str) -> Option<Self> {
+                Self::ALL.into_iter().find(|c| c.name() == v)
+            }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } no_parse) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+    };
+}
+pub(crate) use named_enum;
+
 choice! {
     /// Where Ctrl+N and New session start a draft (`workspaces.startIn`): the project on screen
     /// (or the last one looked at), or the server's default directory (`GET /api/location`).
@@ -205,34 +259,81 @@ choice! {
     TabGrouping { None => "none", "settings.general.row.tabGrouping.none", Project => "project", "settings.general.row.tabGrouping.project", Server => "server", "settings.general.row.tabGrouping.server" } default None
 }
 
-/// Only local and dev builds (and internal `pr-*` builds) offer the composer-integrated New
-/// question UI (`settings/model.tsx:357`, `opencode#66825`).
+/// The composer-integrated New question UI is available in every build
+/// (`settings/model.tsx`, `opencode#68047`).
 pub fn question_composer_available() -> bool {
-    let channel = crate::build_channel();
-    matches!(channel, "local" | "dev") || channel.starts_with("pr-")
+    true
 }
 
 impl crate::Settings {
-    /// Experimental › New question UI (`general.questionComposer`, `opencode#66825`): offered only
-    /// on local and dev builds, defaulting to `default` when unset (true live, false in fixtures).
+    /// Experimental › New question UI (`general.questionComposer`, `opencode#68047`): offered in
+    /// every build, defaulting to `default` when unset.
     pub fn question_composer_with_default(&self, default: bool) -> bool {
-        question_composer_available() && self.question_composer.unwrap_or(default)
+        self.question_composer.unwrap_or(default)
     }
 
-    /// Experimental › New question UI (`general.questionComposer`, `opencode#66825`): on by default
-    /// on local and dev builds.
+    /// Experimental › New question UI (`general.questionComposer`, `opencode#68047`): on by default
+    /// in every build.
     pub fn question_composer(&self) -> bool {
         self.question_composer_with_default(true)
     }
 
-    /// Experimental › New Code Mode timeline (`general.newCodeModeTimeline`, `opencode#67515`):
-    /// flatten Code Mode scripts into native timeline rows even when `full_codemode` is on.
+    /// Appearance › Smooth timeline (`smoothTimelineV2`): on by default unless turned off.
     pub fn smooth_timeline(&self) -> bool {
-        self.smooth_timeline.unwrap_or(false)
+        self.smooth_timeline.unwrap_or(true)
     }
 
+    /// Experimental › High-readability timeline: calibrated contrast, prose measure, and tuned typography.
+    pub fn readability(&self) -> bool {
+        self.readability.unwrap_or(false)
+    }
+
+    /// Experimental › Styled menus (`styledMenus`, macOS): draw themed `menu-v2` popups in-window
+    /// instead of native AppKit `NSMenu`s (on by default on macOS; `false` opts out).
+    pub fn styled_menus(&self) -> bool {
+        self.styled_menus.unwrap_or(true)
+    }
+
+    /// Experimental › Snooze tabs: a tab's menu offers Snooze (off by default).
+    pub fn snooze_tabs(&self) -> bool {
+        self.snooze_tabs.unwrap_or(false)
+    }
+
+    /// Experimental › New Code Mode timeline (`general.newCodeModeTimeline`, `opencode#67515`):
+    /// flatten Code Mode scripts into native timeline rows even when `full_codemode` is on.
     pub fn new_code_mode_timeline(&self) -> bool {
         self.new_code_mode_timeline.unwrap_or(false)
+    }
+
+    /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`):
+    /// show images, video, and audio a reply names in inline code (off by default).
+    pub fn transcript_media(&self) -> bool {
+        self.transcript_media.unwrap_or(false)
+    }
+
+    /// Experimental › Model favorites (`general.modelPresets`, `opencode#69456`): composer preset
+    /// menu replacing the model dialog on wider screens (off by default).
+    pub fn model_presets(&self) -> bool {
+        self.model_presets.unwrap_or(false)
+    }
+
+    /// Experimental › Model favorites in one list (`modelPresetsList`, Rune's own): the preset
+    /// menu without its Favorites and All views. On by default while the design is tried; it
+    /// shows only with Model favorites on.
+    pub fn model_presets_list(&self) -> bool {
+        self.model_presets_list.unwrap_or(true)
+    }
+
+    /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›
+    /// Roles page for subagent and background task models (off by default).
+    pub fn model_roles(&self) -> bool {
+        self.model_roles.unwrap_or(false)
+    }
+
+    /// Experimental › Timeline icon tiles (`timelineTiles`): unified 22 pt whisper-outline tiles
+    /// and corner status pips for standalone subagent, script, shell, and notice rows (off by default).
+    pub fn timeline_tiles(&self) -> bool {
+        self.timeline_tiles.unwrap_or(false)
     }
 }
 

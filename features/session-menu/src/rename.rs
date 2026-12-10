@@ -38,13 +38,27 @@ pub enum Edit {
     Editing { target: Target, initial: String },
 }
 
-/// The title's save (`TabRenameSave`).
+/// Boxed payload for [`Save::Saving`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavingTitle {
+    pub attempt: Attempt,
+    pub session: String,
+    pub server: ServerKey,
+    pub optimistic: String,
+    pub confirmed: String,
+    pub due: f64,
+}
+
+/// The title's save (`TabRenameSave`, `8 B` on 64-bit via `NonNull` niche).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Save {
     #[default]
     Idle,
-    Saving { attempt: Attempt, session: String, server: ServerKey, optimistic: String, confirmed: String, due: f64 },
+    Saving(Box<SavingTitle>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Save>() == 8);
 
 pub enum Event<'a> {
     /// `edit.start`: `title` is the title now.
@@ -100,7 +114,7 @@ pub fn step(seq: &mut Seq, edit: &mut Edit, save: &mut Save, event: Event<'_>) -
         },
         Event::Submit { draft, now } => commit(seq, edit, save, draft, now),
         Event::Replied { session, server, title, ok, current } => match save {
-            Save::Saving { session: s, server: k, optimistic, .. } if s == session && k == server && optimistic == title => {
+            Save::Saving(st) if st.session == session && st.server == *server && st.optimistic == title => {
                 let restore = failed(save, ok, current);
                 *save = Save::Idle;
                 restore
@@ -108,7 +122,7 @@ pub fn step(seq: &mut Seq, edit: &mut Edit, save: &mut Save, event: Event<'_>) -
             _ => Effects::none(),
         },
         Event::Tick { now, current } => match save {
-            Save::Saving { due, .. } if now + 1e-9 >= *due => {
+            Save::Saving(st) if now + 1e-9 >= st.due => {
                 let restore = failed(save, false, current);
                 *save = Save::Idle;
                 restore
@@ -137,11 +151,18 @@ fn commit(seq: &mut Seq, edit: &mut Edit, save: &mut Save, draft: &str, now: f64
     }
     // An overlapping save keeps the last title the server accepted, never the previous optimistic one.
     let confirmed = match save {
-        Save::Saving { session, server, confirmed, .. } if *session == target.id && *server == target.server => confirmed.clone(),
+        Save::Saving(st) if st.session == target.id && st.server == target.server => st.confirmed.clone(),
         _ => initial,
     };
     let due = now + SAVE_TIMEOUT;
-    *save = Save::Saving { attempt: seq.next(), session: target.id.clone(), server: target.server.clone(), optimistic: next.to_owned(), confirmed, due };
+    *save = Save::Saving(Box::new(SavingTitle {
+        attempt: seq.next(),
+        session: target.id.clone(),
+        server: target.server.clone(),
+        optimistic: next.to_owned(),
+        confirmed,
+        due,
+    }));
     Effects::Many(vec![
         Effect::Disarm,
         Effect::Remember { session: target.id.clone(), server: target.server.clone(), title: next.to_owned() },
@@ -153,16 +174,16 @@ fn commit(seq: &mut Seq, edit: &mut Edit, save: &mut Save, draft: &str, now: f64
 /// A failed or timed-out latest save puts back the accepted title, unless the server pushed
 /// another meanwhile.
 fn failed(save: &Save, ok: bool, current: Option<&str>) -> Effects<Effect> {
-    let Save::Saving { session, server, optimistic, confirmed, .. } = save else {
+    let Save::Saving(st) = save else {
         return Effects::none();
     };
     if ok {
         return Effects::none();
     }
-    let restore = (current == Some(optimistic.as_str())).then(|| Effect::Remember {
-        session: session.clone(),
-        server: server.clone(),
-        title: confirmed.clone(),
+    let restore = (current == Some(st.optimistic.as_str())).then(|| Effect::Remember {
+        session: st.session.clone(),
+        server: st.server.clone(),
+        title: st.confirmed.clone(),
     });
     match restore {
         Some(r) => Effects::two(r, Effect::Failed),
@@ -172,7 +193,10 @@ fn failed(save: &Save, ok: bool, current: Option<&str>) -> Effects<Effect> {
 
 /// Starts editing `t`'s title in place, all of it selected; one open elsewhere ends first.
 pub fn begin_rename(host: &mut dyn SessionMenuHost, t: &Target) {
-    let Some(title) = on_server(host, &t.server, |h| h.session(&t.id).map(|i| i.title.clone())).flatten() else {
+    if host.menus().generating(&t.server, &t.id) {
+        return;
+    }
+    let Some(title) = on_server(host, &t.server, |h| h.session(&t.id).map(|i| i.title.to_string())).flatten() else {
         return;
     };
     finish_rename(host, true);
@@ -194,7 +218,7 @@ pub fn finish_rename(host: &mut dyn SessionMenuHost, save: bool) {
 /// failure in `event` has to say.
 pub(crate) fn dispatch(host: &mut dyn SessionMenuHost, event: Event<'_>, why: Why) {
     let waiting = match &host.menus().save {
-        Save::Saving { session, optimistic, .. } => Some((session.clone(), optimistic.clone())),
+        Save::Saving(st) => Some((st.session.clone(), st.optimistic.clone())),
         _ => None,
     };
     let effects = {
@@ -219,7 +243,7 @@ pub(crate) fn dispatch(host: &mut dyn SessionMenuHost, event: Event<'_>, why: Wh
                         if let Some(sessions) = h.sessions_mut()
                             && let Some(info) = sessions.iter_mut().find(|s| s.id == session)
                         {
-                            info.title = title.clone();
+                            info.title = Box::from(title.as_str());
                         }
                         h.on_session_renamed(&server, &session, &title);
                         h.save_tabs();
@@ -275,7 +299,7 @@ pub(crate) fn dispatch(host: &mut dyn SessionMenuHost, event: Event<'_>, why: Wh
 /// event confirms it.
 pub fn rename_session(host: &mut dyn SessionMenuHost, id: &str, title: &str) -> bool {
     let title = title.trim();
-    let Some(current) = host.session(id).map(|s| s.title.as_str()) else {
+    let Some(current) = host.session(id).map(|s| &*s.title) else {
         return false;
     };
     if title.is_empty() || title == current {
@@ -284,7 +308,7 @@ pub fn rename_session(host: &mut dyn SessionMenuHost, id: &str, title: &str) -> 
     if let Some(sessions) = host.sessions_mut()
         && let Some(info) = sessions.iter_mut().find(|s| s.id == id)
     {
-        info.title = title.to_owned();
+        info.title = Box::from(title);
     }
     let server = host.active_server();
     host.on_session_renamed(&server, id, title);
@@ -297,6 +321,7 @@ pub fn rename_session(host: &mut dyn SessionMenuHost, id: &str, title: &str) -> 
 /// is a click away (Home's row cancels, the tab and the header save, as Desktop's blur
 /// handlers do).
 pub fn poll_rename(host: &mut dyn SessionMenuHost, now: f64, tx: &mut Tx) -> bool {
+    let gen_changed = crate::generate_title::poll(host, now, tx);
     let before = host.menus().renaming();
     let focused = host.menus().edit.focused;
     let arming = matches!(host.menus().rename, Edit::Arming { .. });
@@ -307,17 +332,17 @@ pub fn poll_rename(host: &mut dyn SessionMenuHost, now: f64, tx: &mut Tx) -> boo
         let draft = host.menus().edit.text.clone();
         dispatch(host, Event::Blurred { draft: &draft, now }, Why::Unsaid);
     }
-    if let Save::Saving { session, server, due, .. } = &host.menus().save {
-        let (session, server, due) = (session.clone(), server.clone(), *due);
+    if let Save::Saving(st) = &host.menus().save {
+        let (session, server, due) = (st.session.clone(), st.server.clone(), st.due);
         // Only the deadline needs the title: another server is checked out just for it.
         if now + 1e-9 >= due {
             let title = on_server(host, &server, |h| h.session(&session).map(|i| i.title.clone())).flatten();
             dispatch(host, Event::Tick { now, current: title.as_deref() }, Why::Unsaid);
         }
-        if matches!(host.menus().save, Save::Saving { .. }) {
+        if matches!(host.menus().save, Save::Saving(_)) {
             tx.wake_at(due);
         }
     }
     let dialog = crate::rename_dialog::poll(host, now, tx);
-    before != host.menus().renaming() || dialog
+    gen_changed || before != host.menus().renaming() || dialog
 }

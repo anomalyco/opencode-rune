@@ -31,7 +31,7 @@ pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: 
     let mut header = row().key("home-projects-header").w_full().h(28.0).pl(6.0).pr(12.0).center_y().child(text(t!("home.projects")).font(HOME_MED).color(p.muted)).child(spacer());
     if s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() <= 1 {
         let add = el().key("home-add-project").role("button").label_static(t!("home.project.add")).help(t!("home.project.add")).size(28.0, 28.0).radius(6.0).focus_inset(p).center();
-        let add = if failed { add.opacity(0.5).disabled(true).hit().cursor(rune::Cursor::NotAllowed) } else { add.hover(p.hover).press(p.pressed).on_press_tx(|s: &mut App, tx: &mut Tx| add_project(s, tx)) };
+        let add = if failed { add.opacity(0.5).disabled(true).hit().cursor(rune::Cursor::NotAllowed) } else { add.hover(p.hover).press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| add_project(s, tx)) };
         header = header.child(add.child(icon(&ic::FOLDER_ADD_LEFT, 16.0).color(p.icon_muted)));
     }
     // `pr-3`, rows `gap-1`; a row is as wide as the list leaves it, less the scroll bar's gutter
@@ -46,7 +46,7 @@ pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: 
         rows = rows.child(if failed {
             add.opacity(0.6).disabled(true)
         } else {
-            add.on_press_tx(|s: &mut App, tx: &mut Tx| add_project(s, tx))
+            add.on_press(|s: &mut App, tx: &mut Tx| add_project(s, tx))
         });
     } else {
         for proj in used {
@@ -72,13 +72,13 @@ pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: 
 /// rows `gap-1`), or along Home's foot, one at each end.
 pub(super) fn utility(p: &Pal, stacked: bool) -> El {
     let automations = nav_row(p, "home-automations", &crate::automations::CLOCK, t!("automations.title"))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| crate::automations::open(s, tx));
-    let settings = nav_row(p, "home-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings")).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| crate::automations::open(s, tx));
+    let settings = nav_row(p, "home-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings")).on_press(|s: &mut App, tx: &mut Tx| {
         if !s.settings_open() {
             s.toggle_settings(tx);
         }
     });
-    let help = nav_row(p, "home-help", &ic::HELP, t!("sidebar.help")).on_press_tx(|_: &mut App, tx: &mut Tx| {
+    let help = nav_row(p, "home-help", &ic::HELP, t!("sidebar.help")).on_press(|_: &mut App, tx: &mut Tx| {
         crate::open_in::open_external(tx, "https://opencode.ai/desktop-feedback");
     });
     if stacked {
@@ -146,7 +146,7 @@ pub(super) fn project_row(s: &App, p: &Pal, server: &ServerKey, proj: &model::Pr
             icon_button(p, &menu, t!("common.moreOptions"), &ic::OUTLINE_DOTS, menu_open)
                 .menu_button(menu.clone(), move |s: &mut App, tx: &mut Tx| open_menu(s, &menu_server, &menu_id, &menu_dir, tx)),
         )
-        .child(icon_button(p, &format!("hp-new-{new_server}-{}-{}", proj.id, proj.directory), t!("command.session.new"), &ic::EDIT, false).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .child(icon_button(p, &format!("hp-new-{new_server}-{}-{}", proj.id, proj.directory), t!("command.session.new"), &ic::EDIT, false).on_press(move |s: &mut App, tx: &mut Tx| {
             crate::servers::runtime::switch(s, &new_server);
             s.new_session_in(&new_dir, tx);
         }));
@@ -173,7 +173,7 @@ pub(super) fn project_row(s: &App, p: &Pal, server: &ServerKey, proj: &model::Pr
     let nav = if failed {
         nav.opacity(0.6).disabled(true)
     } else {
-        nav.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        nav.on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             crate::projects::home::toggle(s, &server, &dir);
             s.project_state.home_menu_open = false;
@@ -220,11 +220,6 @@ fn open_menu(s: &mut App, server: &ServerKey, id: &str, dir: &str, tx: &mut Tx) 
     crate::servers::runtime::with_server(s, server, |s| open_project_menu_in(s, id, Some(dir), menu_key(server, id, dir), tx));
 }
 
-/// `open_menu` under the element keyed `anchor`, for the server the window works against.
-pub(crate) fn open_project_menu(s: &mut App, id: &str, anchor: String, tx: &mut Tx) {
-    open_project_menu_in(s, id, None, anchor, tx);
-}
-
 fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String, tx: &mut Tx) {
     let proj = dir
         .and_then(|d| {
@@ -255,7 +250,6 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
         menu = menu.item(Item::new("reveal", super::super::location_card::reveal_label()));
     }
     menu = menu.item(Item::new("clear", t!("sidebar.project.clearNotifications")).enabled(unread)).separator().item(Item::new("close", t!("common.close")));
-    tx.instant();
     popup::open_drawn(s, menu, anchor, tx, move |s: &mut App, picked, tx| {
         // A New session leaves Home for the project's server; the rest act on it from here.
         if picked == Some("new-session") {
@@ -282,7 +276,10 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
                 }
             }
             Some("clear") => s.clear_project_notifications(&proj, tx),
-            Some("close") => s.hide_project(&proj.id, tx),
+            Some("close") => {
+                let server = crate::servers::runtime::active(s).clone();
+                s.close_project(&server, &proj.id, tx);
+            }
             _ => {}
         });
     });
@@ -293,7 +290,7 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
 fn project_unread<'a>(s: &'a App, proj: &'a model::Project) -> impl Iterator<Item = &'a SessionInfo> + 'a {
     let dir = crate::projects::clean_dir(&proj.directory);
     s.sessions.iter().filter(move |i| {
-        i.parent.is_none() && i.archived.is_none() && (i.unread() || crate::session_menu::unread::manual(s, crate::servers::runtime::active(s), &i.id)) && crate::projects::clean_dir(&i.directory) == dir
+        i.parent.is_none() && !i.is_archived() && (i.unread() || crate::session_menu::unread::manual(s, crate::servers::runtime::active(s), &i.id)) && crate::projects::clean_dir(&i.directory) == dir
     })
 }
 
@@ -315,7 +312,7 @@ impl App {
 
     /// Clear notifications: its sessions read, here and on the server.
     pub(crate) fn clear_project_notifications(&mut self, proj: &model::Project, tx: &mut Tx) {
-        let ids: Vec<String> = project_unread(self, proj).map(|i| i.id.clone()).collect();
+        let ids: Vec<String> = project_unread(self, proj).map(|i| i.id.to_string()).collect();
         tx.instant();
         for id in ids {
             crate::session_menu::unread::read(self, &id);
@@ -326,7 +323,7 @@ impl App {
 /// The focused server's name, when the picker names it in place of "All projects": under
 /// Consolidated, with several servers and no project chosen (`scopedServer`, opencode#66265).
 fn scoped_server(s: &App, selected: Option<&model::Project>) -> Option<String> {
-    if selected.is_some() || !s.settings.navigation_prototype() {
+    if selected.is_some() || !s.settings.home_search() {
         return None;
     }
     let servers = &s.kernel.slots.get(&crate::projects::HOME_STATE).servers;
@@ -379,7 +376,7 @@ pub(super) fn dropdown_trigger(s: &App, p: &Pal, selected: Option<&model::Projec
                 tx.live_only();
             }
         })
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.project_state.home_menu_open = !s.project_state.home_menu_open;
         })
@@ -419,7 +416,7 @@ pub(super) fn scope_trigger(s: &App, p: &Pal, selected: Option<&model::Project>)
         .fill(if open { p.pressed } else { rune::Color::TRANSPARENT })
         .hover(if open { rune::Color::TRANSPARENT } else { p.hover })
         .hover_group()
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.project_state.home_menu_open = !s.project_state.home_menu_open;
         })
@@ -450,7 +447,7 @@ pub(crate) fn home_projects_popover(s: &App, p: &Pal) -> Option<[El; 2]> {
         let window_h = rune::memo::layout_with("window", |r| r[3]).unwrap_or(800.0);
         (None, scroll(viewport.max_h(0.6 * window_h - 12.0), super::servers::groups(s, p, true, row_w)), None)
     } else {
-        let mut all = nav_row(p, "hpm-all", &ic::FOLDER, t!("home.projects.all")).w_full().mb(4.0).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        let mut all = nav_row(p, "hpm-all", &ic::FOLDER, t!("home.projects.all")).w_full().mb(4.0).on_press(|s: &mut App, tx: &mut Tx| {
             s.clear_home_project(tx);
             super::picked(s, tx);
         });
@@ -466,7 +463,7 @@ pub(crate) fn home_projects_popover(s: &App, p: &Pal) -> Option<[El; 2]> {
         let add = if failed {
             add.opacity(0.6).disabled(true)
         } else {
-            add.on_press_tx(|s: &mut App, tx: &mut Tx| add_project(s, tx))
+            add.on_press(|s: &mut App, tx: &mut Tx| add_project(s, tx))
         };
         (Some(all), scroll(viewport, list), Some(add))
     };
@@ -486,7 +483,7 @@ pub(crate) fn home_projects_popover(s: &App, p: &Pal) -> Option<[El; 2]> {
         .children(all)
         .child(body)
         .children(add);
-    let dismiss = el().key("home-projects-dismiss").absolute(0.0, 0.0).w_full().h_full().on_press_tx(|s: &mut App, tx: &mut Tx| {
+    let dismiss = el().key("home-projects-dismiss").absolute(0.0, 0.0).w_full().h_full().on_press(|s: &mut App, tx: &mut Tx| {
         tx.instant();
         s.project_state.home_menu_open = false;
     });

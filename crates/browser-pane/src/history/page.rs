@@ -3,6 +3,9 @@
 
 /// Maximum pages kept in `history.sqlite` and imported in one pass.
 pub const MAX_PAGES: usize = 50_000;
+/// Maximum hot pages kept in the in-memory omnibox `PageIndex` (~2 MiB vs ~10-15 MiB at 50k).
+/// Older rows stay persisted in `history.sqlite` and are streamed on search when present.
+pub const MAX_INDEX_PAGES: usize = 10_000;
 /// Longer URLs are skipped from history & autocomplete.
 pub const MAX_URL_LENGTH: usize = 2_048;
 /// Stored titles are trimmed and capped at 200 UTF-8 characters.
@@ -49,10 +52,8 @@ pub fn web_page(url: &str) -> Option<(String, String)> {
     }
     let rest = if let Some(r) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).map(|_| &url[7..]) {
         r
-    } else if let Some(r) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) {
-        r
     } else {
-        return None;
+        url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &url[8..])?
     };
     if rest.chars().any(|c| c == ' ' || is_forbidden_control_or_bidi(c)) {
         return None;
@@ -108,21 +109,23 @@ pub fn bare(url: &str) -> &str {
 
 /// Extracts `scheme://authority` origin from an `http(s)` URL.
 pub(crate) fn origin_of(url: &str) -> Option<String> {
-    let scheme_len = if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
-        8
+    let (scheme, rest) = if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        ("https://", &url[8..])
     } else if url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
-        7
+        ("http://", &url[7..])
     } else {
         return None;
     };
-    let scheme = url[..scheme_len].to_ascii_lowercase();
-    let rest = &url[scheme_len..];
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    Some(format!("{scheme}{}", authority.to_ascii_lowercase()))
+    let mut out = String::with_capacity(scheme.len() + authority.len());
+    out.push_str(scheme);
+    out.push_str(authority);
+    out[scheme.len()..].make_ascii_lowercase();
+    Some(out)
 }
 
 fn split_authority(authority: &str) -> Option<(String, String)> {

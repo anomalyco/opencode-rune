@@ -111,6 +111,7 @@ const TABLE: &[Entry] = &[
         s.toggle_auto_accept(tx);
         true
     }),
+    cmd(Bind::SettingsWindow, Phase::AfterPlugins, true),
     cmd(Bind::Settings, Phase::AfterPlugins, true),
     cmd(Bind::TabReopen, Phase::AfterPlugins, true),
     direct(Bind::TabNew, Phase::AfterPlugins, true, |s, tx| {
@@ -128,7 +129,9 @@ const TABLE: &[Entry] = &[
         true
     }),
     // Archive session, which toggles (`use-session-commands.tsx:609-614`, `keybind: "mod+shift+s"`).
-    cmd(Bind::ArchiveSession, Phase::AfterPlugins, true),
+    // Beyond Desktop, a press right after one archives nothing: that one opened the next session
+    // (`archive_trail`).
+    direct(Bind::ArchiveSession, Phase::AfterPlugins, true, |s, tx| crate::undo::shortcut(s, tx)),
     // Desktop numbers the first nine it shows (`titlebar-tab-numbers`).
     direct(Bind::Tab1, Phase::AfterPlugins, true, |s, tx| {
         s.select_nth(0, tx);
@@ -179,6 +182,7 @@ const TABLE: &[Entry] = &[
         }
         true
     }),
+    direct(Bind::Knobs, Phase::Global, cfg!(feature = "knobs"), crate::knobs::toggle),
 ];
 
 // Compile-time check: a `Bind` can appear at most once in `TABLE`.
@@ -240,7 +244,14 @@ pub fn run(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     dispatch(s, entry, tx)
 }
 
-/// Runs `Phase::Global` window commands (`Bind::Sidebar`, `Bind::Home`), trying each matching entry
+pub(crate) fn is_navigation(ev: &KeyEvent, tx: &Tx) -> bool {
+    [Bind::SessionPrev, Bind::SessionNext, Bind::UnseenPrev, Bind::UnseenNext,
+        Bind::TabPrev, Bind::TabNext, Bind::Tab1, Bind::Tab2, Bind::Tab3, Bind::Tab4,
+        Bind::Tab5, Bind::Tab6, Bind::Tab7, Bind::Tab8, Bind::Tab9]
+        .iter().any(|bind| bind.matches_tx(ev, tx))
+}
+
+/// Runs `Phase::Global` window commands (`Bind::Sidebar`, `Bind::Home`, `Bind::Knobs`), trying each matching entry
 /// in order so a disabled `Bind::Sidebar` on top tabs still lets `Bind::Home` match if overridden.
 pub(crate) fn run_global(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     for &entry in TABLE {
@@ -252,13 +263,17 @@ pub(crate) fn run_global(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Whether `ev` is a window-wide shortcut that a focused browser page yields to the shell
-/// (every `Phase::AfterPlugins` entry in [`TABLE`] except in-page zoom).
+/// (every `Phase::AfterPlugins` entry in [`TABLE`] except in-page zoom, and `Phase::Global`
+/// entries marked `claims_from_browser`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn claims_from_browser(ev: &KeyEvent) -> bool {
     TABLE
         .iter()
         .find(|e| e.phase == Phase::AfterPlugins && e.bind.matches(ev))
         .is_some_and(|e| e.claims_from_browser)
+        || TABLE
+            .iter()
+            .any(|e| e.phase == Phase::Global && e.claims_from_browser && e.bind.matches(ev))
 }
 
 /// The nearest other tab in `offset`'s direction, wrapping, that `include` accepts

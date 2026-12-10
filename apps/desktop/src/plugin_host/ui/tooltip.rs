@@ -7,12 +7,12 @@
 //! recovers from overlay memo misses by rebuilding only the owning surface.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Align, El, Side, Spring, Tracked, Transition, Tx, col, el};
-use rune_luau::NodeArgs;
+use rune_psychoscript::NodeArgs;
+use rustc_hash::{FxHashMap, FxHashSet};
 use session_view::palette::Elevate as _;
 
 use crate::App;
@@ -83,11 +83,18 @@ impl TooltipState {
     }
 }
 
+/// Target metadata for opening a rich plugin tooltip.
+pub struct TooltipTarget {
+    pub plugin: Rc<str>,
+    pub surface: String,
+    pub key: String,
+}
+
 /// Input events for [`step`].
 pub enum TooltipEvent {
-    HoverEnter { plugin: Rc<str>, surface: String, key: String },
+    HoverEnter(Box<TooltipTarget>),
     HoverLeave(String),
-    ForceOpen { plugin: Rc<str>, surface: String, key: String },
+    ForceOpen(Box<TooltipTarget>),
     ForceClose(String),
     Drawn { key: String },
     MemoMissed { key: String },
@@ -95,6 +102,9 @@ pub enum TooltipEvent {
     ClearForced,
     Dismiss,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TooltipEvent>() <= 32);
 
 fn next_gen(prev: u64) -> u64 {
     prev.wrapping_add(1).max(1)
@@ -105,8 +115,9 @@ pub fn step(state: &mut TooltipState, event: TooltipEvent) -> bool {
     let prev = state.clone();
     let next = next_gen(state.generation());
     match (&*state, event) {
-        (_, TooltipEvent::HoverEnter { plugin, surface, key }) => {
-            if state.key() != Some(key.as_str()) {
+        (_, TooltipEvent::HoverEnter(target)) => {
+            if state.key() != Some(target.key.as_str()) {
+                let TooltipTarget { plugin, surface, key } = *target;
                 *state = TooltipState::Opening { plugin, surface, key, source: TooltipSource::Hover, generation: next };
             }
         }
@@ -115,8 +126,9 @@ pub fn step(state: &mut TooltipState, event: TooltipEvent) -> bool {
         {
             *state = TooltipState::Closed;
         }
-        (_, TooltipEvent::ForceOpen { plugin, surface, key }) => {
-            if state.key() != Some(key.as_str()) {
+        (_, TooltipEvent::ForceOpen(target)) => {
+            if state.key() != Some(target.key.as_str()) {
+                let TooltipTarget { plugin, surface, key } = *target;
                 *state = TooltipState::Opening { plugin, surface, key, source: TooltipSource::Forced, generation: next };
             }
         }
@@ -172,9 +184,10 @@ struct PendingTooltip {
 #[derive(Default)]
 pub(crate) struct TooltipRuntime {
     state: TooltipState,
-    pending: RefCell<HashMap<String, PendingTooltip>>,
+    // Anchor keys are host-built (`plugin-tip-{plugin}-...`): trusted internal keys, Fx hashed.
+    pending: RefCell<FxHashMap<String, PendingTooltip>>,
     deferred: RefCell<Vec<TooltipEvent>>,
-    dismissed_forced: RefCell<HashSet<String>>,
+    dismissed_forced: RefCell<FxHashSet<String>>,
     redraw_for_pending: Cell<bool>,
     deposit_seq: Cell<u64>,
     last_route_ver: Cell<u64>,
@@ -212,11 +225,12 @@ fn current_surface_and_anchor(plugin: &str, user_key: Option<&str>) -> (String, 
                     n.to_string()
                 }
             };
-            (surface.clone(), format!("plugin-tip-{plugin}-{surface}-{suffix}"))
+            let anchor = ["plugin-tip-", plugin, "-", surface.as_str(), "-", suffix.as_str()].concat();
+            (surface.clone(), anchor)
         }
         None => {
             let suffix = user_key.unwrap_or("0");
-            (String::new(), format!("plugin-tip-{plugin}-{suffix}"))
+            (String::new(), ["plugin-tip-", plugin, "-", suffix].concat())
         }
     })
 }
@@ -253,17 +267,16 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
     let disabled = a.flag("disabled");
     let user_key = a.string("key").map(str::to_owned);
 
-    if a.children.is_empty() {
+    let mut children = std::mem::take(&mut a.children).into_iter();
+    let Some(trigger) = children.next() else {
         return Ok(el());
-    }
-    let trigger = a.children.remove(0);
-    if a.children.is_empty() {
+    };
+    let Some(content) = children.next() else {
         return Ok(match user_key {
             Some(k) => trigger.key(k),
             None => trigger,
         });
-    }
-    let content = a.children.remove(0);
+    };
 
     let plugin: Rc<str> = cx::rendering().unwrap_or_else(|| Rc::from("plugin"));
     let (surface, anchor_key) = current_surface_and_anchor(&plugin, user_key.as_deref());
@@ -287,11 +300,11 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                 return;
             }
             if !active {
-                rt.deferred.borrow_mut().push(TooltipEvent::ForceOpen {
+                rt.deferred.borrow_mut().push(TooltipEvent::ForceOpen(Box::new(TooltipTarget {
                     plugin: plugin.clone(),
                     surface: surface.clone(),
                     key: anchor_key.clone(),
-                });
+                })));
             }
             rt.deposit_seq.set(rt.deposit_seq.get().wrapping_add(1));
             rt.pending.borrow_mut().insert(anchor_key.clone(), PendingTooltip {
@@ -342,7 +355,11 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                 return tx.live_only();
             }
             let ev = if inside {
-                TooltipEvent::HoverEnter { plugin: tip_plugin.clone(), surface: tip_surface.clone(), key: tip_key.clone() }
+                TooltipEvent::HoverEnter(Box::new(TooltipTarget {
+                    plugin: tip_plugin.clone(),
+                    surface: tip_surface.clone(),
+                    key: tip_key.clone(),
+                }))
             } else {
                 TooltipEvent::HoverLeave(tip_key.clone())
             };
@@ -448,16 +465,20 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
     }
     if visual_changed {
-        tx.instant();
+        // Deferred tooltip content must not snap the rest of this frame.
+        tx.animated();
         return true;
     }
     let _ = changed;
     false
 }
 
-/// Memo dependency version for one rich tooltip `anchor_key`: `generation` while open, `0` while closed.
+/// Memo dependency version for one rich tooltip `anchor_key`: `generation` while open, `0` while
+/// closed. Reads `TOOLTIP` untracked (matching [`slot_version_any`]) so hovering across tooltips
+/// does not subscribe unrelated enclosing `region_with` scopes to the global `TOOLTIP` slot.
+/// Callers inside `region_with` must pass `slot_version_any` (or `hash_dep_scoped`) in region inputs.
 pub(crate) fn dep_version(app: &App, key: &str) -> u64 {
-    let rt = app.kernel.slots.get(&TOOLTIP);
+    let rt = app.kernel.slots.untracked(&TOOLTIP);
     if rt.state.key() == Some(key) { rt.state.generation() } else { 0 }
 }
 
@@ -534,6 +555,7 @@ fn build_card(p: &Pal, tip: PendingTooltip) -> El {
         .elevate(p.floating)
         .transition(Transition::none())
         .motion(Spring::NONE)
+        .instant_changes()
         .inert()
         .anchored_fit(tip.anchor, tip.side, tip.align, tip.gap)
         .anchored_round()

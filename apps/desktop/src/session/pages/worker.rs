@@ -1,182 +1,308 @@
-//! Page-fetch worker lanes: pulls newest/history jobs from the shared queue, frees the raw JSON
-//! tree before decoding scaled thumbnails, and collects the worker's mimalloc heap before parking.
+//! Page-fetch worker lanes: shares one process-wide elastic pool (`0..=2` `session-open-*`
+//! foreground workers + `0..=1` `session-prefetch-*` background worker, retiring after 30 s idle
+//! back to zero OS threads) across all connected servers, frees the raw JSON tree before decoding
+//! scaled thumbnails, and collects the worker's mimalloc heap before parking.
 
-use std::sync::{Arc, PoisonError, mpsc::Sender};
+use std::sync::{Arc, mpsc::Sender};
 use std::time::Duration;
 
-use opencode_kit::model;
+use opencode_kit::model::WireMessagePage;
 use rune::Waker;
 use rune::time::Instant;
-use serde_json::Value;
 
-use super::{ENTRIES, Fetch, FetchOpts, Job, LaneHealthEvent, MEMORY_BYTES, Page, PageResult, QueueEvent, QueueState, Shared, bridge, now};
+use super::{ENTRIES, Fetch, FetchOpts, Job, Lane, LaneHealthEvent, MEMORY_BYTES, Page, PageResult, QueueEvent, QueueState, Shared, bridge, now};
 
-/// Selects the next job for `foreground`'s lane: foreground picks newest-first; background serves
-/// explicit history/bridge page reads ahead of single-message re-reads and speculative prefetches.
-fn pick_job(jobs: &std::collections::VecDeque<Job>, foreground: bool) -> Option<usize> {
+#[cfg(not(target_arch = "wasm32"))]
+use super::{SharedQueue, WorkerIo};
+
+/// Explicit scheduling state for a queued page-fetch job.
+/// On native targets, transient foreground failures requeue with `Backoff` instead of sleeping on
+/// a shared pool thread, so an unreachable remote server can never block healthy servers.
+#[derive(Clone, Copy, Default)]
+pub(super) enum RetryState {
+    #[default]
+    Ready,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Backoff { not_before: Instant, attempt: u8 },
+}
+
+impl RetryState {
+    fn is_ready(self, at: Instant) -> bool {
+        match self { Self::Ready => true, Self::Backoff { not_before, .. } => at >= not_before }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn next_delay(self, at: Instant) -> Option<Instant> {
+        match self { Self::Backoff { not_before, .. } if not_before > at => Some(not_before), _ => None }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn after_transient(self, at: Instant) -> Self {
+        let attempt = match self { Self::Ready => 0, Self::Backoff { attempt, .. } => attempt };
+        Self::Backoff { not_before: at + backoff(u32::from(attempt)), attempt: attempt.saturating_add(1) }
+    }
+}
+
+/// Selects the next ready job for `foreground`'s lane at priority `tier`:
+/// - Foreground (`tier 0` -> `tier 1`): active routed session's newest page first (`P0`), then
+///   most-recent explicit foreground open (`P1`).
+/// - Background (`tier 0`..`tier 4`): active session's history/bridge reads first, then other
+///   explicit history/bridge and resident refreshes (`P2`), then speculative prefetches (`P3`).
+fn pick_job_tier(q: &super::Queue, foreground: bool, tier: u8, at: Instant) -> Option<usize> {
+    let active = q.active_session.as_deref();
+    let jobs = &q.jobs;
     if foreground {
-        jobs.iter().rposition(|j| j.foreground)
+        match tier {
+            0 => jobs.iter().rposition(|j| j.retry.is_ready(at) && j.lane == Lane::Foreground && j.cursor.is_none() && active == Some(j.key.id.as_str())),
+            1 => jobs.iter().rposition(|j| j.retry.is_ready(at) && j.lane == Lane::Foreground),
+            _ => None,
+        }
     } else {
-        jobs.iter()
-            .position(|j| !j.foreground && j.cursor.is_some() && !j.one)
-            .or_else(|| jobs.iter().position(|j| !j.foreground && j.cursor.is_some()))
-            .or_else(|| jobs.iter().rposition(|j| !j.foreground))
+        match tier {
+            0 => jobs.iter().position(|j| j.retry.is_ready(at) && j.lane != Lane::Foreground && j.cursor.is_some() && !j.one && active == Some(j.key.id.as_str())),
+            1 => jobs.iter().position(|j| j.retry.is_ready(at) && j.lane != Lane::Foreground && j.cursor.is_some() && active == Some(j.key.id.as_str())),
+            2 => jobs.iter().position(|j| j.retry.is_ready(at) && j.lane != Lane::Foreground && j.cursor.is_some() && !j.one),
+            3 => jobs.iter().position(|j| j.retry.is_ready(at) && j.lane != Lane::Foreground && (j.cursor.is_some() || j.lane == Lane::Resident)),
+            4 => jobs.iter().rposition(|j| j.retry.is_ready(at) && j.lane != Lane::Foreground),
+            _ => None,
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn worker(q: Shared, fetch: Fetch, out: Sender<PageResult>, wake: Waker, images: Arc<rune::ImageCache>, foreground: bool) {
-    let mut worked = false;
-    loop {
-        let job = {
-            let mut state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
-                let QueueState::Running(inner) = &mut *state else { return };
-                if let Some(i) = pick_job(&inner.jobs, foreground)
-                    && let Some(job) = inner.jobs.remove(i)
-                {
-                    inner.active.insert((job.key.clone(), job.cursor.clone()));
-                    break job;
-                }
-                if worked {
-                    // Return cross-thread freed blocks & retired pages before parking idle.
-                    drop(state);
-                    crate::collect_thread_heap();
-                    worked = false;
-                    state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    continue;
-                }
-                state = q.1.wait(state).unwrap_or_else(PoisonError::into_inner);
-            }
-        };
-        if !read(&q, &fetch, &out, &wake, &images, foreground, job) { return; }
-        worked = true;
+mod pool;
+
+/// Membership handle in the process-wide shared worker pool (no-op on `wasm32`).
+pub(super) struct PoolHandle(#[cfg(not(target_arch = "wasm32"))] Option<u64>);
+
+impl PoolHandle {
+    pub(super) fn none() -> Self { Self(#[cfg(not(target_arch = "wasm32"))] None) }
+
+    pub(super) fn register(shared: &Shared, io: &super::WorkerIo) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        { Self(Some(pool::register(Arc::downgrade(shared), io.clone()))) }
+        #[cfg(target_arch = "wasm32")]
+        { let _ = (shared, io); Self() }
+    }
+
+    pub(super) fn notify(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.0.is_some() { pool::notify(); }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PoolHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() { pool::unregister(id); }
     }
 }
 
 /// The next job for the lane, if one waits: the web's lanes take what's queued and stop.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn take_now(q: &Shared, foreground: bool) -> Option<Job> {
-    let mut state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut state = q.lock_mut();
     let QueueState::Running(inner) = &mut *state else { return None };
-    let i = pick_job(&inner.jobs, foreground)?;
+    let at = now();
+    let tiers: u8 = if foreground { 2 } else { 5 };
+    let i = (0..tiers).find_map(|tier| pick_job_tier(inner, foreground, tier, at))?;
     let job = inner.jobs.remove(i)?;
-    inner.active.insert((job.key.clone(), job.cursor.clone()));
+    inner.active.insert(job.active_key());
     Some(job)
 }
 
+fn stopped(q: &Shared) -> bool {
+    let g = q.lock();
+    matches!(&*g, QueueState::Stopped)
+}
+
+fn mark_answered(q: &Shared, epoch: u64) {
+    let mut state = q.lock_mut();
+    if matches!(&*state, QueueState::Running(inner) if inner.epoch == epoch) {
+        state.step(QueueEvent::Health(LaneHealthEvent::Answered));
+    }
+}
+
 /// Reads `job` from the server and hands each page to `out`; false when the pool stopped.
+/// On native targets, a transient foreground failure requeues `job` with `RetryState::Backoff`
+/// and returns immediately so shared pool threads never sleep during retries.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &Waker, images: &rune::ImageCache, foreground: bool, job: Job) -> bool {
-    {
-        let publish = |value: Value, mut read: crate::telemetry::Read, asked: usize| {
-            let parsing = Instant::now();
-            let stubs = crate::context_window::stubs(&value);
-            let cursor = value["cursor"]["next"].as_str().map(str::to_owned);
-            // Consume `value` by ownership so each message's JSON base64 strings free before the
-            // next message decodes, cutting peak RAM on screenshot-heavy pages.
-            let messages = if job.one {
-                model::parse_message(&value["data"]).into_iter().collect()
-            } else {
-                model::parse_messages_owned(value)
-            };
-            let preparing = Instant::now();
-            let prepared = if job.cursor.is_none() { crate::attachments::prepare_images(&messages, images) } else { vec![] };
-            let done = Instant::now();
-            (read.parse, read.images, read.messages) = (Some((parsing, preparing)), Some((preparing, done)), messages.len());
-            (read.inline_images, read.inline_image_bytes) = crate::attachments::inline_images(&messages);
-            read.prepared = prepared.iter().map(|p| p.handle()).collect();
-            read.thread = std::thread::current().name().unwrap_or("").to_owned();
-            let wire = if read.bytes > 0 { read.bytes } else { read.inline_image_bytes + messages.len() * 1024 };
-            let page = Arc::new(Page {
-                key: job.key.clone(), messages, stubs, asked,
-                cursor, history: job.cursor.is_some(), read_of: bridge::ReadOf::of(job.cursor.as_deref(), job.one),
-                bytes: wire + prepared.iter().map(|p| p.weight()).sum::<usize>(),
-                images: prepared,
-                read,
-            });
-            {
-                let mut state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
-                if let QueueState::Running(inner) = &mut *state {
-                    if !page.history
-                        && inner.ready.iter().all(|p| p.key.id != page.key.id || p.key.updated <= page.key.updated)
-                    {
-                        inner.ready.retain(|p| p.key.id != page.key.id);
-                        inner.ready.push_back(page.clone());
-                        while inner.ready.len() > ENTRIES || inner.ready.iter().map(|p| p.bytes).sum::<usize>() > MEMORY_BYTES {
-                            inner.ready.pop_front();
-                        }
-                    }
-                    // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
-                    inner.active.remove(&(job.key.clone(), job.cursor.clone()));
-                }
+pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &Waker, images: &rune::ImageCache, foreground: bool, mut job: Job) -> bool {
+    if stopped(q) { return false; }
+    let explicit_open = job.explicit_open();
+    let publish = |job: &Job, wire: WireMessagePage, mut read: crate::telemetry::Read, asked: usize| {
+        if stopped(q) { return; }
+        let parsing = Instant::now();
+        let stubs = if job.one { Vec::new() } else { wire.stubs };
+        let (cursor, messages) = (wire.next_cursor, wire.messages);
+        let preparing = Instant::now();
+        // Decode thumbnails eagerly only while this foreground job is still the active routed
+        // session, never for speculative prefetches (`WARM` / hover) or tabs already left behind.
+        let still_active = foreground && job.cursor.is_none() && {
+            let guard = q.lock();
+            match &*guard {
+                QueueState::Running(inner) => inner.active_session.as_deref() == Some(job.key.id.as_str()),
+                QueueState::Stopped => return,
             }
-            if out.send(Ok(page)).is_ok() { wake(); }
         };
-        let explicit_open = foreground || job.cursor.is_some();
-        let mut effective_limit = job.limit.max(1);
-        let mut single_large = false;
-        let first = foreground && job.cursor.is_none();
-        if first { rune::marks::mark("session.read.sent"); }
-        let mut start;
-        let mut attempt = 0u32;
-        let answer = loop {
-            let path = match &job.cursor {
-                Some(message) if job.one => format!("/api/session/{}/message/{message}", job.key.id),
-                Some(cursor) => format!("/api/session/{}/message?limit={effective_limit}&cursor={}", job.key.id, crate::switcher::encode(cursor)),
-                None => format!("/api/session/{}/message?limit={effective_limit}&order=desc", job.key.id),
-            };
-            start = Instant::now();
-            crate::telemetry::take_read();
-            match fetch(&path, FetchOpts { explicit_open, single_message: single_large }) {
-                Ok(value) => break Ok(value),
-                Err(error) => {
-                    if let opencode_kit::wire_error::WireKind::TooLarge { limit: cap, length } = error.kind {
-                        if !job.one && effective_limit > 1 {
-                            effective_limit = shrink_limit(effective_limit, cap, length);
-                            continue;
+        let prepared = if still_active { crate::attachments::prepare_images(&messages, images) } else { vec![] };
+        let done = Instant::now();
+        (read.parse, read.images, read.messages) = (Some((parsing, preparing)), Some((preparing, done)), messages.len());
+        (read.inline_images, read.inline_image_bytes) = crate::attachments::inline_images(&messages);
+        read.prepared = prepared.iter().map(|p| p.handle()).collect();
+        read.thread = std::thread::current().name().unwrap_or("").to_owned();
+        let wire = if read.bytes > 0 { read.bytes } else { read.inline_image_bytes + messages.len() * 1024 };
+        let page = Arc::new(Page {
+            epoch: job.epoch,
+            explicit_open,
+            key: job.key.clone(), messages, stubs, asked,
+            cursor, history: job.cursor.is_some(), read_of: bridge::ReadOf::of(job.cursor.as_deref(), job.one),
+            bytes: wire + prepared.iter().map(|p| p.weight()).sum::<usize>(),
+            images: prepared,
+            read,
+        });
+        {
+            let mut state = q.lock_mut();
+            if let QueueState::Running(inner) = &mut *state {
+                if job.epoch == inner.epoch && !page.history && super::ready::should_store(&inner.ready, &page) {
+                    super::ready::insert_loaded(&mut inner.ready, page.clone(), ENTRIES, MEMORY_BYTES);
+                }
+                // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
+                inner.active.remove(&job.active_key());
+            }
+        }
+        if out.send((job.epoch, Ok(page))).is_ok() { wake(); }
+    };
+    let mut effective_limit = job.limit.max(1);
+    let first = foreground && job.cursor.is_none();
+    if let Some((value, asked, ended)) = job.preloaded.take() {
+        mark_answered(q, job.epoch);
+        if first { rune::marks::mark("session.read.received"); }
+        let read = crate::telemetry::Read { source: "server", fetch: Some((asked, ended)), ..Default::default() };
+        publish(&job, value, read, effective_limit);
+        return true;
+    }
+    let mut single_large = false;
+    if first && matches!(job.retry, RetryState::Ready) { rune::marks::mark("session.read.sent"); }
+    let mut start;
+    #[cfg(target_arch = "wasm32")]
+    let mut attempt = 0u32;
+    let answer = loop {
+        if stopped(q) { return false; }
+        let path = match &job.cursor {
+            Some(message) if job.one => format!("/api/session/{}/message/{message}", job.key.id),
+            Some(cursor) => format!("/api/session/{}/message?limit={effective_limit}&cursor={}", job.key.id, crate::switcher::encode(cursor)),
+            None => format!("/api/session/{}/message?limit={effective_limit}&order=desc", job.key.id),
+        };
+        start = Instant::now();
+        crate::telemetry::take_read();
+        match fetch(&path, FetchOpts { explicit_open, single_message: single_large }) {
+            Ok(value) => break Ok(value),
+            Err(error) => {
+                if let opencode_kit::wire_error::WireKind::TooLarge { limit: cap, length } = error.kind {
+                    if !job.one && effective_limit > 1 { effective_limit = shrink_limit(effective_limit, cap, length); continue; }
+                    if explicit_open && !single_large { single_large = true; continue; }
+                }
+                if !foreground || !error.transient() || epoch_changed(q, job.epoch) { break Err(error); }
+                eprintln!("opencode-rune: session read failed, retrying: {error}");
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    enum Requeue { Requeued, Dropped, Obsolete(Job), Stopped }
+                    let requeued = {
+                        let mut state = q.lock_mut();
+                        let at = now();
+                        match &mut *state {
+                            QueueState::Running(inner) if inner.epoch == job.epoch => {
+                                inner.active.remove(&job.active_key());
+                                // Do not retry a transient failure for a tab the reader already left.
+                                if job.cursor.is_none() && inner.active_session.as_deref() != Some(job.key.id.as_str()) {
+                                    forgive_if_no_fg(inner);
+                                    Requeue::Dropped
+                                } else {
+                                    inner.health.step(LaneHealthEvent::TransientFailure(at));
+                                    job.limit = effective_limit;
+                                    job.retry = job.retry.after_transient(at);
+                                    if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
+                                        inner.jobs.push_back(job);
+                                    }
+                                    Requeue::Requeued
+                                }
+                            }
+                            QueueState::Running(_) => Requeue::Obsolete(job),
+                            QueueState::Stopped => Requeue::Stopped,
                         }
-                        if explicit_open && !single_large {
-                            single_large = true;
-                            continue;
+                    };
+                    match requeued {
+                        Requeue::Requeued => { wake(); pool::notify(); return true; }
+                        Requeue::Dropped => return true,
+                        Requeue::Obsolete(returned) => { wake(); job = returned; break Err(error); }
+                        Requeue::Stopped => return false,
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let dropped = {
+                        let mut state = q.lock_mut();
+                        match &mut *state {
+                            QueueState::Running(inner)
+                                if inner.epoch == job.epoch
+                                    && job.cursor.is_none()
+                                    && inner.active_session.as_deref() != Some(job.key.id.as_str()) =>
+                            {
+                                inner.active.remove(&job.active_key());
+                                forgive_if_no_fg(inner);
+                                true
+                            }
+                            _ => {
+                                state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
+                                false
+                            }
                         }
-                    }
-                    if !foreground || !error.transient() {
-                        break Err(error);
-                    }
-                    eprintln!("opencode-rune: session read failed, retrying: {error}");
-                    q.0.lock().unwrap_or_else(PoisonError::into_inner).step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
+                    };
+                    if dropped { return true; }
                     wake();
-                    if !pause(q, backoff(attempt)) { return false; }
+                    match pause(q, backoff(attempt), job.epoch, job.cursor.is_none().then_some(job.key.id.as_str())) {
+                        Pause::Waited => {}
+                        Pause::Abandoned => {
+                            let mut state = q.lock_mut();
+                            if let QueueState::Running(inner) = &mut *state {
+                                inner.active.remove(&job.active_key());
+                                forgive_if_no_fg(inner);
+                            }
+                            return true;
+                        }
+                        Pause::Obsolete => break Err(error),
+                        Pause::Stopped => return false,
+                    }
                     attempt = attempt.saturating_add(1);
                 }
             }
-        };
-        if answer.is_ok() { q.0.lock().unwrap_or_else(PoisonError::into_inner).step(QueueEvent::Health(LaneHealthEvent::Answered)); }
-        match answer {
-            Ok(value) => {
-                if first { rune::marks::mark("session.read.received"); }
-                let end = Instant::now();
-                let mut read = crate::telemetry::Read { source: "server", fetch: Some((start, end)), ..Default::default() };
-                if let Some((first_byte, bytes, parsing)) = crate::telemetry::take_read() {
-                    (read.first_byte, read.bytes, read.json) = (Some(first_byte), bytes, Some((parsing, end)));
-                    read.fetch = Some((start, parsing));
-                }
-                publish(value, read, effective_limit);
+        }
+    };
+    if answer.is_ok() { mark_answered(q, job.epoch); }
+    match answer {
+        Ok(value) => {
+            if first { rune::marks::mark("session.read.received"); }
+            let end = Instant::now();
+            let mut read = crate::telemetry::Read { source: "server", fetch: Some((start, end)), ..Default::default() };
+            if let Some((first_byte, bytes, parsing)) = crate::telemetry::take_read() {
+                (read.first_byte, read.bytes, read.json) = (Some(first_byte), bytes, Some((parsing, end)));
+                read.fetch = Some((start, parsing));
             }
-            Err(error) => {
-                {
-                    let mut state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let QueueState::Running(inner) = &mut *state {
-                        if job.cursor.is_none() {
-                            inner.failed.insert(job.key.clone(), Instant::now() + Duration::from_secs(30));
-                        }
-                        inner.active.remove(&(job.key.clone(), job.cursor.clone()));
+            publish(&job, value, read, effective_limit);
+        }
+        Err(error) => {
+            {
+                let mut state = q.lock_mut();
+                if let QueueState::Running(inner) = &mut *state {
+                    if job.epoch == inner.epoch && job.cursor.is_none() {
+                        inner.failed.insert(job.key.clone(), Instant::now() + Duration::from_secs(30));
                     }
+                    inner.active.remove(&job.active_key());
                 }
-                let read_of = bridge::ReadOf::of(job.cursor.as_deref(), job.one);
-                if out.send(Err((job.key.clone(), read_of, error))).is_ok() { wake(); }
             }
+            let read_of = bridge::ReadOf::of(job.cursor.as_deref(), job.one);
+            if out.send((job.epoch, Err((job.key.clone(), read_of, explicit_open, error)))).is_ok() { wake(); }
         }
     }
     true
@@ -187,26 +313,60 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
 fn shrink_limit(current: usize, cap: u64, length: Option<u64>) -> usize {
     let half = (current / 2).max(1);
     match length {
-        Some(len) if len > cap && cap > 0 => {
-            let scaled = (u128::from(current as u64) * u128::from(cap)) / (u128::from(len) * 2);
-            (scaled as usize).clamp(1, half)
-        }
+        Some(len) if len > cap && cap > 0 => (((u128::from(current as u64) * u128::from(cap)) / (u128::from(len) * 2)) as usize).clamp(1, half),
         _ => half,
     }
 }
 
-/// 2 s, 4 s, then 8 s between reads.
-fn backoff(attempt: u32) -> Duration {
-    let unit = Duration::from_secs(1);
-    unit * (2u32 << attempt.min(2))
+/// 250 ms, 500 ms, 1 s, 2 s, then 4 s between transient foreground read retries.
+fn backoff(attempt: u32) -> Duration { Duration::from_millis(250u64 << attempt.min(4)) }
+
+fn epoch_changed(q: &Shared, epoch: u64) -> bool {
+    let g = q.lock();
+    !matches!(&*g, QueueState::Running(inner) if inner.epoch == epoch)
 }
 
-/// Sleeps `total`; false if the pool stopped meanwhile.
-fn pause(q: &Shared, total: Duration) -> bool {
+/// Cancels unstarted foreground newest-page jobs for left tabs, keeping preloaded boot pages and
+/// promoted resident refreshes as `Lane::Resident`, and clears stale stall health when idle.
+pub(super) fn cancel_inactive_fg(q: &mut super::Queue, active: Option<&str>) {
+    let mut dropped = false;
+    q.jobs.retain_mut(|j| {
+        if j.lane != Lane::Foreground || j.cursor.is_some() || active == Some(j.key.id.as_str()) { return true; }
+        if j.preloaded.is_some() || j.had_resident { j.lane = Lane::Resident; return true; }
+        dropped = true;
+        false
+    });
+    if dropped { forgive_if_no_fg(q); }
+}
+
+/// Clears `LaneHealth::Stalled` once cancelling or dropping an abandoned foreground retry leaves
+/// zero foreground jobs queued or in flight.
+fn forgive_if_no_fg(q: &mut super::Queue) {
+    let queued = q.jobs.iter().any(|j| j.lane == Lane::Foreground);
+    let active = q.active.iter().any(|(_, _, cursor, explicit)| cursor.is_none() && *explicit);
+    if !queued && !active { q.health.step(LaneHealthEvent::Forgiven); }
+}
+
+#[cfg(target_arch = "wasm32")]
+enum Pause { Waited, Abandoned, Obsolete, Stopped }
+
+/// Sleeps `total`, returning early if the pool stopped, `epoch` was superseded, or `active_id`
+/// ceased to be the active routed session.
+#[cfg(target_arch = "wasm32")]
+fn pause(q: &Shared, total: Duration, epoch: u64, active_id: Option<&str>) -> Pause {
+    let check = || {
+        let g = q.lock();
+        match &*g {
+            QueueState::Stopped => Pause::Stopped,
+            QueueState::Running(inner) if inner.epoch != epoch => Pause::Obsolete,
+            QueueState::Running(inner) if active_id.is_some_and(|id| inner.active_session.as_deref() != Some(id)) => Pause::Abandoned,
+            QueueState::Running(_) => Pause::Waited,
+        }
+    };
     let until = Instant::now() + total;
     while Instant::now() < until {
-        if !q.0.lock().unwrap_or_else(PoisonError::into_inner).is_running() { return false; }
+        match check() { Pause::Waited => {} other => return other }
         rune::task::sleep(Duration::from_millis(10).min(until - Instant::now()));
     }
-    q.0.lock().unwrap_or_else(PoisonError::into_inner).is_running()
+    check()
 }

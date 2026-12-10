@@ -125,6 +125,14 @@ impl Glitch {
             State::Detached | State::Recording { .. } => None,
         }
     }
+
+    /// Approximate heap bytes retained by the attached [`Rewind`] tape (`0` when detached).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match &self.state {
+            State::Detached => 0,
+            State::Recording { rewind } | State::Scrubbing { rewind, .. } => rewind.bytes(),
+        }
+    }
 }
 
 /// Attaches the recorder while the setting is on, and lets it go when it's turned off.
@@ -144,14 +152,14 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     redraw
 }
 
-fn is_chord(ev: &KeyEvent) -> bool {
-    crate::keymap::Bind::Rewind.matches(ev)
+fn is_chord(ev: &KeyEvent, tx: &Tx) -> bool {
+    crate::keymap::Bind::Rewind.matches_tx(ev, tx)
 }
 
 /// ⌘⇧⌥R freezes the window (and closes the scrubber again); while it's open, it takes every key.
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.diag.glitch.is_scrubbing() {
-        if is_chord(ev) {
+        if is_chord(ev, tx) {
             s.diag.glitch.close_scrubber();
             return true;
         }
@@ -166,7 +174,7 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if !is_chord(ev) {
+    if !is_chord(ev, tx) {
         return false;
     }
     if !s.diag.glitch.is_attached() {
@@ -236,8 +244,8 @@ pub fn prompt(bundle: &rune::rewind::Bundle) -> Prompt {
     let [_, trace, contact] = bundle.files();
     let path = |p: PathBuf| p.to_string_lossy().into_owned();
     let attachments = vec![
-        PathAttachment { name: "contact.png".into(), mime: "image/png".into(), path: path(contact) },
-        PathAttachment { name: "trace.jsonl".into(), mime: "application/x-ndjson".into(), path: path(trace) },
+        PathAttachment { name: "contact.png".into(), mime: "image/png".into(), path: path(contact), mentions: Vec::new() },
+        PathAttachment { name: "trace.jsonl".into(), mime: "application/x-ndjson".into(), path: path(trace), mentions: Vec::new() },
     ];
     let summary = bundle.summary().trim_end().to_owned();
     Prompt {
@@ -314,8 +322,8 @@ fn send(s: &mut App, sent: Sent, _: &mut Tx) {
             return close(s, &session);
         }
     }
-    let t = s.transcripts.entry(session.clone()).or_insert_with(|| Transcript { session: session.clone(), messages: vec![] });
-    t.messages.push(Message::User { id: local, text: display });
+    let t = s.transcripts.entry(session.clone()).or_insert_with(|| Transcript::new(session.clone(), vec![]));
+    t.messages.push(Message::User { id: local, text: display.into() });
     close(s, &session);
 }
 

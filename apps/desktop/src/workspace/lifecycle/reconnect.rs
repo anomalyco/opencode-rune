@@ -11,13 +11,15 @@
 //! the other calls, the launch, the health probe and the OS say steps it; the header reads it.
 //! Desktop shows nothing while a server is away; the header label is Kit's (`motion_gate` ALLOW).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use opencode_kit::client::Request;
-use opencode_kit::model::{self, Message, Part, ToolStatus};
+use opencode_kit::model::{Message, Part, ToolStatus};
 use opencode_kit::servers::link::{Event, Link};
 use rune::Tx;
+use rune::time::Instant;
 
 use crate::{App, Route, Source};
 
@@ -27,101 +29,209 @@ pub const QUIET: f64 = opencode_kit::servers::link::QUIET;
 /// `defaultIdleTimeout = 45_000` (`packages/client/src/solid/connection.ts:35`). The server
 /// writes a keepalive every 15 s, so a healthy remote link tolerates two missed heartbeats.
 pub const STREAM_IDLE: Duration = Duration::from_secs(45);
-/// Backoff range for retrying a failed `GET /api/session/active` read (`ActiveSync`).
+/// Backoff bounds for retrying failed reconnect reads (`Active`, `Sessions`, `Projects`).
 const ACTIVE_RETRY_MIN: f64 = 0.25;
 const ACTIVE_RETRY_MAX: f64 = 4.0;
+const INDEX_RETRY_MAX: f64 = 2.0;
+const IN_FLIGHT_LEASE: Duration = Duration::from_secs(30);
 
-/// Sync state of `GET /api/session/active` for one server
-/// (`packages/client/src/solid/data.ts:783-807`).
+enum FetchSync<P = ()> {
+    Idle { synced: bool },
+    InFlight { payload: P, started_at: Instant, owner: u64, attempts: u32, synced: bool },
+    Retry { due: Instant, attempts: u32, synced: bool },
+}
+
+impl<P: Default> Default for FetchSync<P> {
+    fn default() -> Self {
+        Self::Idle { synced: false }
+    }
+}
+
+impl<P: Default> FetchSync<P> {
+    fn synced(&self) -> bool {
+        match *self {
+            Self::Idle { synced } | Self::InFlight { synced, .. } | Self::Retry { synced, .. } => synced,
+        }
+    }
+
+    fn start(&mut self, reset: bool, send: bool, owner: u64, now: Instant) -> bool {
+        let prev_synced = !reset && self.synced();
+        if !send {
+            if reset {
+                *self = Self::Idle { synced: false };
+            }
+            return false;
+        }
+        match *self {
+            Self::InFlight { started_at, .. } if !reset && now.saturating_duration_since(started_at) < IN_FLIGHT_LEASE => false,
+            Self::Retry { attempts, .. } if !reset => {
+                *self = Self::InFlight { payload: P::default(), started_at: now, owner, attempts, synced: prev_synced };
+                true
+            }
+            _ => {
+                *self = Self::InFlight { payload: P::default(), started_at: now, owner, attempts: 0, synced: prev_synced };
+                true
+            }
+        }
+    }
+
+    fn settle(&mut self) -> P {
+        match std::mem::replace(self, Self::Idle { synced: true }) {
+            Self::InFlight { payload, .. } => payload,
+            _ => P::default(),
+        }
+    }
+
+    fn abandon(&mut self, mark_synced: bool) {
+        *self = Self::Idle { synced: mark_synced || self.synced() };
+    }
+
+    fn failed(&mut self, now: Instant, max_shift: u32, max_delay: f64) -> Duration {
+        let attempts = match *self {
+            Self::InFlight { attempts, .. } | Self::Retry { attempts, .. } => attempts,
+            Self::Idle { .. } => 0,
+        };
+        let synced = self.synced();
+        let delay = Duration::from_secs_f64((ACTIVE_RETRY_MIN * f64::from(1u32 << attempts.min(max_shift))).min(max_delay));
+        *self = Self::Retry { due: now + delay, attempts: attempts.saturating_add(1), synced };
+        delay
+    }
+
+    fn release_owner(&mut self, token: u64, now: Instant) -> bool {
+        match *self {
+            Self::InFlight { owner, attempts, synced, .. } if owner == token => {
+                *self = Self::Retry { due: now, attempts, synced };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        match *self {
+            Self::Retry { due, .. } => now >= due,
+            Self::InFlight { started_at, .. } => now.saturating_duration_since(started_at) >= IN_FLIGHT_LEASE,
+            Self::Idle { .. } => false,
+        }
+    }
+}
+
+/// Sync state of `GET /api/session/active` and coalesced shared reconnect index reads (`Sessions`,
+/// `Projects`) for one server (`packages/client/src/solid/data.ts:783-807`).
 #[derive(Default)]
 pub struct ActiveSync {
-    /// Whether an authoritative `/api/session/active` snapshot has landed for this connection.
-    /// False on cold open (until boot's `active` read or `Incoming::Active` succeeds) and reset
-    /// to false on reconnect until the fresh snapshot lands.
-    synced: bool,
-    /// SSE execution lifecycle deltas (`true` = started, `false` = ended) received while a
-    /// `Request::Active` read is in flight, overlaid onto the snapshot so live events win.
-    in_flight: Option<HashMap<String, bool>>,
-    /// Monotonic app-clock deadline for retrying a failed `Request::Active`.
-    retry_at: Option<f64>,
-    /// Consecutive failed `Request::Active` attempts since the last success or reconnect.
-    attempts: u32,
+    active: FetchSync<HashMap<String, bool>>,
+    sessions: FetchSync,
+    projects: FetchSync,
 }
 
 impl ActiveSync {
     pub fn synced(&self) -> bool {
-        self.synced
+        self.active.synced()
     }
 
     pub fn mark_boot_synced(&mut self) {
-        self.synced = true;
-        self.retry_at = None;
-        self.attempts = 0;
+        let _ = self.active.settle();
     }
 
     pub fn absorb(&mut self, from: ActiveSync) {
-        if !self.synced && from.synced {
-            self.synced = true;
+        if !self.synced() && from.synced() {
+            let _ = self.active.settle();
         }
-    }
-
-    fn start(&mut self, reset_synced: bool) {
-        if reset_synced {
-            self.synced = false;
-            self.attempts = 0;
-        }
-        self.in_flight = Some(HashMap::new());
-        self.retry_at = None;
     }
 
     pub fn note_execution(&mut self, sid: &str, started: bool) {
-        if let Some(updates) = &mut self.in_flight {
-            updates.insert(sid.to_owned(), started);
+        if let FetchSync::InFlight { payload, .. } = &mut self.active {
+            payload.insert(sid.to_owned(), started);
         }
     }
 
     pub fn landed(&mut self) -> HashMap<String, bool> {
-        self.synced = true;
-        self.retry_at = None;
-        self.attempts = 0;
-        self.in_flight.take().unwrap_or_default()
+        self.active.settle()
     }
 
-    fn failed(&mut self, now: f64) -> f64 {
-        self.in_flight = None;
-        let delay = (ACTIVE_RETRY_MIN * f64::from(1u32 << self.attempts.min(4))).min(ACTIVE_RETRY_MAX);
-        self.attempts = self.attempts.saturating_add(1);
-        self.retry_at = Some(now + delay);
-        delay
+    pub fn sessions_landed(&mut self) {
+        self.sessions.settle();
     }
 
-    fn take_due(&mut self, now: f64) -> Option<f64> {
-        let due = self.retry_at?;
-        if due <= now + 1e-9 {
-            self.retry_at = None;
-            Some(0.0)
-        } else {
-            Some(due - now)
+    pub fn projects_landed(&mut self) {
+        self.projects.settle();
+    }
+
+    pub(crate) fn release_owner(&mut self, token: u64) -> bool {
+        let now = Instant::now();
+        self.active.release_owner(token, now)
+            | self.sessions.release_owner(token, now)
+            | self.projects.release_owner(token, now)
+    }
+
+    fn any_due(&self, now: Instant) -> bool {
+        self.active.is_due(now) || self.sessions.is_due(now) || self.projects.is_due(now)
+    }
+}
+
+/// Requests `/api/session/active`, collapsing duplicate in-flight reads while tracking concurrent
+/// SSE execution deltas (`data.ts:783-807`).
+pub fn request_active(s: &mut App, reset_synced: bool) {
+    let live = matches!(&*s.source, Source::Live { requests: Some(_), .. });
+    let owner = crate::windows::peer::token(s);
+    if s.stops.active_sync.active.start(reset_synced, live, owner, Instant::now())
+        && let Source::Live { requests: Some(r), .. } = &*s.source
+    {
+        r.send(Request::Active).ok();
+    }
+}
+
+/// Requests `/api/session` and `/api/project` on reconnect, collapsing duplicate in-flight reads.
+pub fn request_shared(s: &mut App) {
+    if !matches!(&*s.source, Source::Live { requests: Some(_), .. }) {
+        return;
+    }
+    let (owner, now) = (crate::windows::peer::token(s), Instant::now());
+    let ask_sessions = s.stops.active_sync.sessions.start(true, true, owner, now);
+    let ask_projects = s.stops.active_sync.projects.start(true, true, owner, now);
+    if let Source::Live { requests: Some(r), .. } = &*s.source {
+        if ask_sessions {
+            r.send(Request::Sessions).ok();
+        }
+        if ask_projects {
+            r.send(Request::Projects).ok();
         }
     }
 }
 
-/// Requests `/api/session/active` and begins tracking concurrent SSE execution deltas so live
-/// transitions arriving mid-request supersede the returned snapshot (`data.ts:783-807`).
-pub fn request_active(s: &mut App, reset_synced: bool) {
-    if let Source::Live { requests: Some(r), .. } = &*s.source {
-        s.stops.active_sync.start(reset_synced);
-        r.send(Request::Active).ok();
-    } else if reset_synced {
-        s.stops.active_sync.start(true);
-    }
-}
-
-/// Records a transient `Request::Active` failure and schedules an exponential-backoff retry.
+/// Records a `Request::Active` failure: retries transient errors with exponential backoff and
+/// settles non-transient ones (such as `404` on older servers) so background gates never starve.
 pub fn active_failed(s: &mut App, e: &opencode_kit::wire_error::WireError, tx: &mut Tx) {
     call_failed(s, e, tx);
-    let delay = s.stops.active_sync.failed(*s.clock);
-    tx.wake_after(Duration::from_secs_f64(delay));
+    if !e.transient() {
+        s.stops.active_sync.active.abandon(true);
+        return;
+    }
+    let delay = s.stops.active_sync.active.failed(Instant::now(), 4, ACTIVE_RETRY_MAX);
+    tx.wake_after(delay);
+}
+
+/// Intercepts `Request::Sessions` and `Request::Projects` failures: retries transient (`503` /
+/// transport) errors with coalesced backoff and clears `InFlight` on non-transient errors.
+pub fn shared_failed(s: &mut App, e: &opencode_kit::wire_error::WireError, tx: &mut Tx) -> bool {
+    if e.method != "GET" {
+        return false;
+    }
+    let slot = if e.path == opencode_kit::client::SESSION_INDEX_PATH {
+        &mut s.stops.active_sync.sessions
+    } else if e.path == "/api/project" {
+        &mut s.stops.active_sync.projects
+    } else {
+        return false;
+    };
+    if !e.transient() {
+        slot.abandon(false);
+        return false;
+    }
+    let delay = slot.failed(Instant::now(), 3, INDEX_RETRY_MAX);
+    tx.wake_after(delay);
+    true
 }
 
 /// A server's key (`opencode_kit::servers::ServerKey`'s text: `"sidecar"`, an address, `wsl:…`).
@@ -148,6 +258,8 @@ pub struct Links {
     catch_up: HashMap<ServerId, CatchUp>,
     /// Subagents whose pages were asked for again after a reconnect, by server.
     refreshing: HashMap<ServerId, HashSet<String>>,
+    /// Cached `(health_ver, runtime_ver, checkout_ver, launch_ver, links_ver)` for `probed()`.
+    probe_stamp: Cell<Option<(u64, u64, u64, u64, u64)>>,
 }
 
 impl Links {
@@ -176,9 +288,13 @@ pub fn step_link(s: &mut App, server: &str, event: opencode_kit::servers::link::
     use opencode_kit::servers::link::Effect;
     let mut state = s.services.server_links.state(server);
     let was = state.dropped();
+    let was_signed_out = matches!(state, Link::SignedOut);
     let opened = matches!(event, Event::StreamUp);
+    let stream_down = matches!(event, Event::StreamDown { .. });
     let effects = state.step(event);
     let dropped = state.dropped();
+    let signed_out = matches!(state, Link::SignedOut);
+    let up = !dropped && !matches!(state, Link::SignedOut | Link::Incompatible);
     if state == Link::Online {
         s.services.server_links.states.remove(server);
     } else {
@@ -186,9 +302,15 @@ pub fn step_link(s: &mut App, server: &str, event: opencode_kit::servers::link::
     }
     // The stream opening says the server's alive for as long as it stays up (its heartbeat), so
     // the health poll leaves it be; its dropping is the first word that the server went, and the
-    // poll asks at once and again every 10 s.
+    // poll asks at once and again every 10 s. A 401/403 on the event stream nudges health right
+    // away too, so a managed sidecar re-reads service.json / reconnects and remote servers update
+    // their auth state immediately.
+    let key = opencode_kit::servers::ServerKey::new(server);
     if opened || was != dropped {
-        crate::servers::health::streaming(s, &opencode_kit::servers::ServerKey::new(server), !dropped, tx);
+        crate::servers::health::streaming(s, &key, up, tx);
+    }
+    if stream_down && signed_out && !was_signed_out {
+        crate::servers::health::nudge(s, &key, tx);
     }
     let mut changed = false;
     for effect in effects {
@@ -214,6 +336,7 @@ pub fn link_of(s: &App, server: &str) -> Link {
 
 /// The event stream dropped or failed to open (`Incoming::StreamDown`), with its typed error.
 pub fn stream_down(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut Tx) {
+    s.stream_lost();
     let Some(server) = server_of(s) else { return };
     let now = *s.clock;
     // What was mid-text when it dropped grows again only from whole text (the barrier).
@@ -230,6 +353,7 @@ pub fn stream_down(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut
 /// After a network change or a wake, the server didn't answer a check (`client::streams`):
 /// offline now, said at once.
 pub fn unanswered(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut Tx) {
+    s.stream_lost();
     let Some(server) = server_of(s) else { return };
     let now = *s.clock;
     *s.diag.status = e.to_string();
@@ -253,10 +377,10 @@ pub fn back(s: &mut App) {
     step_link(s, &server, Event::StreamUp, &mut Tx::default());
 }
 
-/// The server answered something: a suspect link is fine. True when the header changed.
+/// The server answered something: a suspect or slow link is fine. True when the header changed.
 pub fn heard(s: &mut App) -> bool {
     let Some(server) = server_of(s) else { return false };
-    if !matches!(s.services.server_links.state(&server), Link::Suspect { .. }) {
+    if !matches!(s.services.server_links.state(&server), Link::Suspect { .. } | Link::Slow { .. }) {
         return false;
     }
     step_link(s, &server, Event::Heard, &mut Tx::default())
@@ -278,15 +402,23 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         changed |= step_link(s, &server, Event::Tick { now }, tx);
     }
     // A `&mut` borrow of `stops` is a write that rebuilds every region reading it (the composer
-    // dock): borrow it only when a retry is set, not on every poll.
-    if rune::Tracked::untracked(&s.stops).active_sync.retry_at.is_some()
-        && let Some(remaining) = s.stops.active_sync.take_due(now)
+    // dock): borrow it only when a retry armed by `active_failed` or `shared_failed` is due.
+    let now_inst = Instant::now();
+    if matches!(&*s.source, Source::Live { requests: Some(_), .. })
+        && rune::Tracked::untracked(&s.stops).active_sync.any_due(now_inst)
     {
-        if remaining <= 0.0 {
-            request_active(s, false);
+        let owner = crate::windows::peer::token(s);
+        let sync = &mut s.stops.active_sync;
+        let ask_active = sync.active.is_due(now_inst) && sync.active.start(false, true, owner, now_inst);
+        let ask_sessions = sync.sessions.is_due(now_inst) && sync.sessions.start(false, true, owner, now_inst);
+        let ask_projects = sync.projects.is_due(now_inst) && sync.projects.start(false, true, owner, now_inst);
+        if let Source::Live { requests: Some(r), .. } = &*s.source {
+            if ask_active { r.send(Request::Active).ok(); }
+            if ask_sessions { r.send(Request::Sessions).ok(); }
+            if ask_projects { r.send(Request::Projects).ok(); }
+        }
+        if ask_active || ask_sessions || ask_projects {
             crate::windows::peer::touch(s);
-        } else {
-            tx.wake_after(Duration::from_secs_f64(remaining));
         }
     }
     changed
@@ -306,6 +438,15 @@ enum Probe {
 /// change. A probe that finds nothing doesn't outvote a stream that's up.
 fn probed(s: &mut App, tx: &mut Tx) -> bool {
     use crate::view::server_unavailable::{self as unavailable, Cover};
+    let health_ver = crate::servers::health::version();
+    let runtime_ver = crate::servers::runtime::version();
+    let checkout_ver = s.checkout.version();
+    let launch_ver = rune::Tracked::version(&s.launch);
+    let links_ver = rune::Tracked::version(&s.services.server_links);
+    let stamp = (health_ver, runtime_ver, checkout_ver, launch_ver, links_ver);
+    if rune::Tracked::untracked(&s.services.server_links).probe_stamp.get() == Some(stamp) {
+        return false;
+    }
     let now = *s.clock;
     let mut changed = false;
     let active_key = crate::servers::runtime::active(s).clone();
@@ -342,6 +483,14 @@ fn probed(s: &mut App, tx: &mut Tx) -> bool {
         s.services.server_links.heard.insert(server.clone(), probe);
         changed |= step_link(s, &server, event, tx);
     }
+    let after = (
+        crate::servers::health::version(),
+        crate::servers::runtime::version(),
+        s.checkout.version(),
+        rune::Tracked::version(&s.launch),
+        rune::Tracked::version(&s.services.server_links),
+    );
+    rune::Tracked::untracked(&s.services.server_links).probe_stamp.set(Some(after));
     changed
 }
 
@@ -354,7 +503,7 @@ pub fn audit(s: &App) {
     let Some(file) = FILE.get_or_init(|| crate::arg("--stream-audit").and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Mutex::new((f, String::new())))) else { return };
     let Route::Session { id, .. } = &*s.route else { return };
     let Some(Message::Assistant(a)) = s.transcripts.get(id).and_then(|t| t.messages.iter().rev().find(|m| matches!(m, Message::Assistant(_)))) else { return };
-    let text: String = a.parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect();
+    let text: String = a.parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_cow()) } else { None }).collect();
     let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
     if f.1 == text {
         return;
@@ -378,9 +527,10 @@ pub fn catch_up(s: &mut App) {
         for m in s.transcripts.get(id).map_or(&[][..], |t| &t.messages[..]) {
             let Message::Assistant(a) = m else { continue };
             for p in &a.parts {
-                if let Part::Tool { name, status: ToolStatus::Running | ToolStatus::Pending, input, metadata, .. } = p
-                    && matches!(name.as_str(), "task" | "subagent")
-                    && let Some(child) = model::subagent_session(input, metadata)
+                if let Part::Tool(t) = p
+                    && matches!(t.status, ToolStatus::Running | ToolStatus::Pending)
+                    && matches!(t.name.as_str(), "task" | "subagent")
+                    && let Some(child) = t.payload.summary().subagent_session()
                 {
                     kids.push(child.to_owned());
                 }

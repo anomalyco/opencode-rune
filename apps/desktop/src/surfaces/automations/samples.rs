@@ -57,6 +57,7 @@ fn row(id: &str, name: &str, (project, dir): Place, trigger: AutomationTrigger, 
         last_run_at: None,
         last_outcome: None,
         last_output: None,
+        running: false,
         time: AutomationTime { created: now_ms - age * 86_400_000, updated: now_ms - age * 60_000 },
     }
 }
@@ -77,7 +78,7 @@ pub(super) fn long_rows(now_ms: i64) -> Vec<AutomationInfo> {
             run_count: 77,
             last_run_at: Some(now_ms - 55 * 60_000),
             last_outcome: Some(AutomationOutcome::Fired),
-            last_output: Some(format!("Prompted {OWNER}")),
+            last_output: Some(["Prompted ", OWNER].concat()),
             ..row(LONG_ID, "Review bot usage check", LUMEN, cron("0 9,13,17,21 * * *"), prompt(LONG_PROMPT, OWNER), now_ms, 21)
         },
         AutomationInfo {

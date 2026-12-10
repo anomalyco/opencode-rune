@@ -156,9 +156,11 @@ fn inside(r: Rect, [x, y]: [f32; 2]) -> bool {
 /// The zone under `at` for tab `key` (`hit` in `pane-drag.tsx`).
 fn hit(z: &Zones, at: [f32; 2], key: &str) -> Option<DropTarget> {
     if let Some((pane, bounds, tabs)) = z.strips.iter().find(|(_, r, _)| inside(*r, at)) {
-        let tabs: Vec<&(String, Rect)> = tabs.iter().filter(|(k, _)| k != key).collect();
-        let next = tabs.iter().find(|(_, r)| at[0] < r[0] + r[2] / 2.0);
-        let anchor = next.or(tabs.last()).map(|(_, r)| *r);
+        // A cloneable filter instead of a collected Vec: no allocation per pointer move, and the
+        // walk to the last tab only runs when no tab lies after the pointer.
+        let mut others = tabs.iter().filter(|(k, _)| k != key);
+        let next = others.clone().find(|(_, r)| at[0] < r[0] + r[2] / 2.0);
+        let anchor = next.or_else(|| others.next_back()).map(|(_, r)| *r);
         let rect = match anchor {
             Some(a) => {
                 let edge = if next.is_some() { a[0] } else { a[0] + a[2] };
@@ -342,7 +344,7 @@ pub fn layer(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
     let mut layer = el().key("pane-drag-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert();
     if let Some(t) = target {
         let [x, y, w, h] = t.rect;
-        let mark = el().key(if t.strip { "pane-drop-indicator" } else { "pane-drop-zone" }).absolute(x, y).size(w, h);
+        let mark = el().key(if t.strip { "pane-drop-indicator" } else { "pane-drop-zone" }).absolute(x, y).unmirrored().size(w, h);
         let mark = if t.strip {
             mark.radius(w.min(h) / 2.0).fill(accent)
         } else {
@@ -353,6 +355,8 @@ pub fn layer(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
     let chip = el()
         .key("pane-drag-title")
         .absolute(at[0] + 12.0, at[1] + 12.0)
+        .unmirrored()
+        .paint_contained_self()
         .max_w(240.0)
         .h(28.0)
         .px(10.0)

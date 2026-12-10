@@ -1,177 +1,319 @@
 //! Store (values kept with the app, shared by every window), Contracts (delegated to
 //! `opencode_plugin_runtime::contracts`) and Console (the Studio output and command bar).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::thread::LocalKey;
 
-use mlua::{FromLua, IntoLua, Lua, Table, Value, Variadic};
-use rune_luau::{Data, LogLevel};
+use opencode_plugin_runtime::bindings::{
+    Encoded, HostHandle,
+    records::store_value as store_val_keys,
+    services::{console as console_binding, contracts as contracts_binding, store as store_binding},
+};
+use opencode_plugin_spec as spec;
+use rune_psychoscript::LogLevel;
+use rustc_hash::FxHashMap;
 
-use super::{method, signal, with_app};
+use super::{
+    Data, HostCtx, JsError, JsFn, JsResult, Key, Val, arg_data, arg_str, arg_val, call_fn_val,
+    data_to_val, make_signal, method, spec_half, with_app,
+};
 use crate::plugin_host::cx::{self, Dep};
 use crate::plugin_host::plugin::Kind;
 use crate::plugin_host::{console, vm::Vmx};
 
+/// Version counters by plugin then key.
+type Versions = FxHashMap<String, FxHashMap<String, u64>>;
+
 thread_local! {
     /// Each store value's version, by plugin then key: what memos and `Changed` follow. A session
     /// value's write also moves its store's (the bare name's), which `Version` and `Changed` read.
-    static VERSIONS: RefCell<HashMap<String, HashMap<String, u64>>> = RefCell::default();
-    /// Ephemeral process-memory store values (`Store:Memory`), keyed by `(plugin, name)`: survives
+    static VERSIONS: RefCell<Versions> = RefCell::default();
+    /// Ephemeral process-memory store values (`Store.Memory`), keyed by `(plugin, name)`: survives
     /// plugin hot reload, never touches SQLite, and resets on app restart.
-    static MEMORY: RefCell<HashMap<(String, String), Data>> = RefCell::default();
-    /// Dedicated version counters for `Store:Memory`, isolated from persistent `VERSIONS`.
-    static MEMORY_VERSIONS: RefCell<HashMap<(String, String), u64>> = RefCell::default();
+    static MEMORY: RefCell<FxHashMap<(String, String), Data>> = RefCell::default();
+    /// Dedicated version counters for `Store.Memory`, isolated from persistent `VERSIONS`.
+    static MEMORY_VERSIONS: RefCell<Versions> = RefCell::default();
+    /// Monotonic counter bumped on every `Store` / `Store.Memory` write so watched-signal stamps
+    /// and menubar checks notice store writes without bumping global `plugin_host::epoch()`.
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// Live per-store parsed JSON caches cleared and shrunk when the window rests.
+    static PARSED_CACHES: RefCell<Vec<Weak<RefCell<ParsedCache>>>> = const { RefCell::new(Vec::new()) };
+    static PARSED_REST_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()> {
-    match name {
-        "Store" => store(lua, vmx, t),
-        "Contracts" => contracts(lua, vmx, t),
-        _ => {
-            for (name, level) in [("Log", LogLevel::Info), ("Warn", LogLevel::Warn), ("Error", LogLevel::Error)] {
-                let plugin = vmx.half.id.clone();
-                method(lua, t, name, move |_, args: Variadic<Value>| {
-                    let text: Vec<String> = args.iter().map(|v| v.to_string().unwrap_or_else(|_| v.type_name().to_owned())).collect();
-                    console::push(&plugin, level, &text.join("\t"));
-                    Ok(())
-                })?;
-            }
-            method(lua, t, "Lines", |lua, ()| {
-                cx::read(Dep::Console);
-                with_app("Console:Lines", |app| console::lines(app).into_lua(lua))
-            })?;
-            method(lua, t, "Clear", |_, ()| {
-                console::clear();
-                crate::plugin_host::bump();
-                Ok(())
-            })?;
-            let own = vmx.half.id.clone();
-            method(lua, t, "Eval", move |lua, (plugin, source): (String, String)| {
-                let result = with_app("Console:Eval", |app| {
-                    Ok(if !super::diag::debug_build() {
-                        Err("The console's command bar runs in local and beta builds only".to_owned())
-                    } else if *own == *plugin {
-                        console::eval_here(lua, &source)
-                    } else {
-                        console::eval(app, &plugin, &source)
-                    })
-                })?;
-                let out = lua.create_table()?;
-                out.raw_set("ok", result.is_ok())?;
-                match result {
-                    Ok(value) => out.raw_set("value", value)?,
-                    Err(e) => out.raw_set("error", e)?,
-                }
-                Ok(out)
-            })
+const MAX_PARSED_ENTRIES: usize = 64;
+
+struct ParsedEntry {
+    version: u64,
+    data: Data,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ParsedCache {
+    map: FxHashMap<Rc<str>, ParsedEntry>,
+    tick: u64,
+}
+
+impl ParsedCache {
+    fn get(&mut self, key: &Rc<str>, version: u64) -> Option<&Data> {
+        let entry = self.map.get_mut(key)?;
+        if entry.version != version {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(&entry.data)
+    }
+
+    fn insert(&mut self, key: Rc<str>, version: u64, data: Data) {
+        if self.map.len() >= MAX_PARSED_ENTRIES
+            && !self.map.contains_key(&key)
+            && let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| Rc::clone(k))
+        {
+            self.map.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.map.insert(key, ParsedEntry { version, data, last_used: self.tick });
+        if self.map.capacity() > MAX_PARSED_ENTRIES * 2 {
+            self.map.shrink_to(MAX_PARSED_ENTRIES);
         }
     }
+}
+
+/// Clears and shrinks all live per-store parsed JSON caches on this UI thread.
+pub(crate) fn rest_parsed_caches() {
+    PARSED_CACHES.with_borrow_mut(|list| {
+        list.retain(|weak| {
+            let Some(rc) = weak.upgrade() else { return false };
+            if let Ok(mut cache) = rc.try_borrow_mut() {
+                cache.map.clear();
+                cache.map.shrink_to_fit();
+            }
+            true
+        });
+        if list.is_empty() {
+            list.shrink_to_fit();
+        } else if list.capacity() > list.len().saturating_mul(2).max(16) {
+            list.shrink_to(list.len());
+        }
+    });
+}
+
+fn register_parsed_cache(cache: &Rc<RefCell<ParsedCache>>) {
+    if !PARSED_REST_REGISTERED.replace(true) {
+        rune::register_thread_rest_hook(rest_parsed_caches);
+    }
+    PARSED_CACHES.with_borrow_mut(|list| {
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Rc::downgrade(cache));
+    });
+}
+
+/// Monotonic version across all `Store` and `Store.Memory` writes.
+pub fn generation() -> u64 {
+    GENERATION.get()
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsResult<()> {
+    match name {
+        "Store" => store_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(StoreHost(vmx.clone()))),
+        "Contracts" => contracts(ctx, vmx, obj),
+        _ => {
+            struct ConsoleHost {
+                own: Rc<str>,
+            }
+            impl ConsoleHost {
+                fn push(&self, ctx: &mut HostCtx<'_>, level: LogLevel, args: Vec<Val>) -> JsResult<()> {
+                    let parts: Vec<String> = args.into_iter().map(|v| ctx.format_val(v)).collect();
+                    console::push(&self.own, level, &parts.join("\t"));
+                    Ok(())
+                }
+            }
+            impl console_binding::Service for ConsoleHost {
+                fn log(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Info, arg0)
+                }
+                fn warn(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Warn, arg0)
+                }
+                fn error(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Error, arg0)
+                }
+                fn lines(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::ConsoleLine>>> {
+                    cx::read(Dep::Console);
+                    with_app("Console.Lines", |app| Ok(console::lines(app).into()))
+                }
+                fn clear(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
+                    console::clear();
+                    crate::plugin_host::bump();
+                    Ok(())
+                }
+                fn eval(
+                    &self,
+                    ctx: &mut HostCtx<'_>,
+                    plugin_id: String,
+                    source: String,
+                ) -> JsResult<Encoded<spec::ConsoleEvalResult>> {
+                    let result = with_app("Console.Eval", |app| {
+                        Ok(if !super::diag::debug_build() {
+                            Err("The console's command bar runs in local and beta builds only".to_owned())
+                        } else if *self.own == *plugin_id {
+                            console::eval_here(ctx, &source)
+                        } else {
+                            console::eval(app, &plugin_id, &source)
+                        })
+                    })?;
+                    let (ok, value, error) = match result {
+                        Ok(value) => (true, Some(value), None),
+                        Err(e) => (false, None, Some(e)),
+                    };
+                    Ok(spec::ConsoleEvalResult { ok, value, error }.into())
+                }
+            }
+            let host = Rc::new(ConsoleHost { own: vmx.half.id.clone() });
+            console_binding::register(ctx, obj, spec_half(vmx.half.kind), host)
+        }
+    }
+}
+
+/// The version of `key` of `plugin` in `versions`.
+fn version_in(versions: &'static LocalKey<RefCell<Versions>>, plugin: &str, key: &str) -> u64 {
+    versions.with_borrow(|v| v.get(plugin).and_then(|keys| keys.get(key)).copied().unwrap_or(0))
+}
+
+/// Bumps each of `names` of `plugin` in `versions`, then the shared `GENERATION`.
+fn bump_versions(versions: &'static LocalKey<RefCell<Versions>>, plugin: &str, names: &[&str]) {
+    versions.with_borrow_mut(|v| {
+        let keys = match v.get_mut(plugin) {
+            Some(keys) => keys,
+            None => v.entry(plugin.to_owned()).or_default(),
+        };
+        for &k in names {
+            if let Some(n) = keys.get_mut(k) {
+                *n += 1;
+            } else {
+                keys.insert(k.to_owned(), 1);
+            }
+        }
+    });
+    GENERATION.set(GENERATION.get().wrapping_add(1));
 }
 
 /// The version of store `key` of `plugin`.
 pub fn store_version(plugin: &str, key: &str) -> u64 {
-    VERSIONS.with_borrow(|v| v.get(plugin).and_then(|keys| keys.get(key)).copied().unwrap_or(0))
+    version_in(&VERSIONS, plugin, key)
 }
 
 /// Notes that store `key` of `plugin` changed (for a session's value, its store too).
 pub fn store_changed(plugin: &str, key: &str) {
-    VERSIONS.with_borrow_mut(|v| {
-        if !v.contains_key(plugin) {
-            v.insert(plugin.to_owned(), HashMap::new());
-        }
-        let Some(keys) = v.get_mut(plugin) else { return };
-        let mut up = |k: &str| match keys.get_mut(k) {
-            Some(n) => *n += 1,
-            None => {
-                keys.insert(k.to_owned(), 1);
-            }
-        };
-        up(key);
-        if let Some((name, _)) = key.split_once('@') {
-            up(name);
-        }
-    });
-    crate::plugin_host::bump();
+    match key.split_once('@') {
+        Some((name, _)) => bump_versions(&VERSIONS, plugin, &[key, name]),
+        None => bump_versions(&VERSIONS, plugin, &[key]),
+    }
 }
 
-/// The version of ephemeral `Store:Memory` `name` for `plugin`.
+/// The version of ephemeral `Store.Memory` `name` for `plugin`.
 pub fn memory_version(plugin: &str, name: &str) -> u64 {
-    MEMORY_VERSIONS.with_borrow(|v| v.get(&(plugin.to_owned(), name.to_owned())).copied().unwrap_or(0))
+    version_in(&MEMORY_VERSIONS, plugin, name)
 }
 
-fn memory_changed(plugin: &str, name: &str) {
-    MEMORY_VERSIONS.with_borrow_mut(|v| {
-        let entry = v.entry((plugin.to_owned(), name.to_owned())).or_insert(0);
-        *entry += 1;
-    });
-    crate::plugin_host::bump();
-}
-
-/// Reads the current value of an ephemeral `Store:Memory` entry for `watch.rs` signal payloads.
+/// Reads the current value of an ephemeral `Store.Memory` entry for `watch.rs` signal payloads.
 pub(super) fn memory_value(plugin: &str, name: &str) -> Option<Data> {
     MEMORY.with_borrow(|m| m.get(&(plugin.to_owned(), name.to_owned())).cloned())
 }
 
-fn store(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    for (name, per_session) in [("Value", false), ("SessionValue", true)] {
-        let v = vmx.clone();
-        method(lua, t, name, move |lua, (key, default): (String, Value)| value(lua, &v, key, default, per_session))?;
+struct StoreHost(Rc<Vmx>);
+
+impl store_binding::Service for StoreHost {
+    fn value(&self, ctx: &mut HostCtx<'_>, name: String, default: Val) -> JsResult<HostHandle<spec::StoreValue>> {
+        value(ctx, &self.0, name, default, false).map(HostHandle::new)
     }
-    let v = vmx.clone();
-    method(lua, t, "Memory", move |lua, (key, initial): (String, Value)| memory_store(lua, &v, key, initial))?;
-    Ok(())
+
+    fn session_value(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        name: String,
+        default: Val,
+    ) -> JsResult<HostHandle<spec::SessionStoreValue>> {
+        value(ctx, &self.0, name, default, true).map(HostHandle::new)
+    }
+
+    fn memory(&self, ctx: &mut HostCtx<'_>, name: String, init: Val) -> JsResult<HostHandle<spec::StoreValue>> {
+        memory_store(ctx, &self.0, name, init).map(HostHandle::new)
+    }
 }
 
-fn memory_store(lua: &Lua, vmx: &Rc<Vmx>, name: String, initial: Value) -> mlua::Result<Table> {
+fn memory_store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, initial: Val) -> JsResult<Val> {
     let plugin = vmx.half.id.clone();
-    let default = Data::from_lua(initial, lua)?;
-    let o = lua.create_table()?;
+    let default = Data::from_val(ctx, initial);
+    let o = ctx.new_object(4);
     let name: Rc<str> = name.into();
     let (p, n, def) = (plugin.clone(), name.clone(), default.clone());
-    method(lua, &o, "Get", move |lua, ()| {
+    method(ctx, o, "Get", move |ctx, _| {
         cx::read(Dep::MemoryStore(p.clone(), n.clone()));
-        let val = MEMORY.with_borrow(|m| m.get(&(p.to_string(), n.to_string())).cloned()).unwrap_or_else(|| def.clone());
-        val.into_lua(lua)
-    })?;
+        let val = memory_value(&p, &n).unwrap_or_else(|| def.clone());
+        Ok(data_to_val(ctx, &val))
+    });
     let (p, n, def) = (plugin.clone(), name.clone(), default);
-    method(lua, &o, "Set", move |lua, val: Value| {
-        let data = Data::from_lua(val, lua)?;
+    method(ctx, o, "Set", move |ctx, args| {
+        let data = arg_data(ctx, args, 0)?;
         let changed = MEMORY.with_borrow_mut(|m| {
-            let entry_key = (p.to_string(), n.to_string());
-            if m.get(&entry_key).unwrap_or(&def) == &data {
-                return false;
+            // An absent value reads as the default, so only a different one is a change.
+            let entry = m.entry((p.to_string(), n.to_string()));
+            let changed = match &entry {
+                Entry::Occupied(e) => *e.get() != data,
+                Entry::Vacant(_) => def != data,
+            };
+            if changed {
+                entry.insert_entry(data);
             }
-            m.insert(entry_key, data);
-            true
+            changed
         });
         if changed {
-            memory_changed(&p, &n);
+            bump_versions(&MEMORY_VERSIONS, &p, &[&*n]);
         }
-        Ok(())
-    })?;
-    let (p, n) = (plugin.clone(), name.clone());
-    method(lua, &o, "Version", move |_, ()| {
-        cx::read(Dep::MemoryStore(p.clone(), n.clone()));
-        Ok(memory_version(&p, &n) as f64)
-    })?;
-    o.raw_set("Changed", signal(lua, vmx, &format!("MemoryStore.{name}.Changed"))?)?;
+        Ok(Val::UNDEFINED)
+    });
+    finish_value(ctx, vmx, o, (plugin, name), Dep::MemoryStore, memory_version, "MemoryStore")
+}
+
+/// Adds `Version` (read through `dep`) and the `<signal>.<name>.Changed` signal to value `o`.
+fn finish_value(
+    ctx: &mut HostCtx<'_>,
+    vmx: &Rc<Vmx>,
+    o: Val,
+    (plugin, name): (Rc<str>, Rc<str>),
+    dep: fn(Rc<str>, Rc<str>) -> Dep,
+    version: fn(&str, &str) -> u64,
+    signal: &str,
+) -> JsResult<Val> {
+    let (p, n) = (plugin, name.clone());
+    method(ctx, o, "Version", move |_, _| {
+        cx::read(dep(p.clone(), n.clone()));
+        Ok(Val::num(version(&p, &n) as f64))
+    });
+    let sig = make_signal(ctx, vmx, &[signal, ".", &*name, ".Changed"].concat())?;
+    ctx.obj_set(o, store_val_keys::KEY_CHANGED, sig);
     Ok(o)
 }
 
-fn value(lua: &Lua, vmx: &Rc<Vmx>, name: String, default: Value, per_session: bool) -> mlua::Result<Table> {
+fn value(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, default: Val, per_session: bool) -> JsResult<Val> {
     use crate::plugin_host::stores;
     let plugin = vmx.half.id.clone();
-    let default = Data::from_lua(default, lua)?;
-    let o = lua.create_table()?;
+    let default = Data::from_val(ctx, default);
+    let o = ctx.new_object(4);
     let name: Rc<str> = name.into();
     let ns: Rc<str> = opencode_storage::plugin_namespace(&plugin).into();
     let read = {
-        let (plugin, ns, name, default) = (plugin.clone(), ns.clone(), name.clone(), default.clone());
-        type ParsedCache = HashMap<Rc<str>, (u64, Data)>;
-        // Each key's value as last parsed, by its version: a render reads it every time it runs.
-        let parsed: Rc<std::cell::RefCell<ParsedCache>> = Rc::default();
-        move |lua: &Lua, session: &str| -> mlua::Result<Value> {
+        let (plugin, ns, name, default) = (plugin.clone(), ns.clone(), name.clone(), default);
+        // Bounded LRU of each key's value as last parsed, by its version: cleared on window rest.
+        let parsed: Rc<RefCell<ParsedCache>> = Rc::default();
+        register_parsed_cache(&parsed);
+        move |ctx: &mut HostCtx<'_>, session: &str| -> JsResult<Val> {
             let key: Rc<str> = if per_session {
                 with_app("Store", |app| {
                     let (scope, folder_known) = session_scope(app, session);
@@ -188,50 +330,56 @@ fn value(lua: &Lua, vmx: &Rc<Vmx>, name: String, default: Value, per_session: bo
             };
             cx::read(Dep::Store(plugin.clone(), key.clone()));
             let version = store_version(&plugin, &key);
-            if let Some((v, data)) = parsed.borrow().get(&key)
-                && *v == version
-            {
-                return data.clone().into_lua(lua);
+            if let Some(val) = parsed.borrow_mut().get(&key, version).map(|data| data_to_val(ctx, data)) {
+                return Ok(val);
             }
             // A value saved before values were kept per server is under the bare session id.
-            let text = if per_session { session_text(&plugin, &ns, &name, session, &key) } else { stores::text(&plugin, &ns, &key) };
+            let text = if per_session {
+                session_text(&plugin, &ns, &name, session, &key)
+            } else {
+                stores::text(&plugin, &ns, &key)
+            };
             if per_session && text.is_some() {
                 stores::touch(&plugin, &ns, &name, &key);
             }
-            let data = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map_or_else(|| default.clone(), |j| super::json_to_data(&j));
-            parsed.borrow_mut().insert(key, (version, data.clone()));
-            data.into_lua(lua)
+            let data = text
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .map_or_else(|| default.clone(), |j| super::json_to_data(&j));
+            parsed.borrow_mut().insert(key, version, data.clone());
+            Ok(data_to_val(ctx, &data))
         }
     };
     let write = {
-        let (plugin, ns, name) = (plugin.clone(), ns.clone(), name.clone());
-        move |lua: &Lua, session: &str, value: Value| -> mlua::Result<()> {
-            let json = Data::from_lua(value, lua)?.to_json().to_string();
-            let key = if per_session { with_app("Store", |app| Ok(stores::key(&name, &scope_session(app, session))))? } else { name.to_string() };
+        let (plugin, ns, name) = (plugin.clone(), ns, name.clone());
+        move |ctx: &HostCtx<'_>, session: &str, value: Val| -> JsResult<Val> {
+            let json = Data::from_val(ctx, value).to_json().to_string();
+            let key = if per_session {
+                with_app("Store", |app| Ok(stores::key(&name, &scope_session(app, session))))?
+            } else {
+                name.to_string()
+            };
             stores::set(&ns, &key, json);
             if per_session {
                 stores::touch(&plugin, &ns, &name, &key);
             }
             store_changed(&plugin, &key);
-            Ok(())
+            Ok(Val::UNDEFINED)
         }
     };
     if per_session {
-        let r = read.clone();
-        method(lua, &o, "Get", move |lua, session: String| r(lua, &session))?;
-        let w = write.clone();
-        method(lua, &o, "Set", move |lua, (session, value): (String, Value)| w(lua, &session, value))?;
+        method(ctx, o, "Get", move |ctx, args| {
+            let session = arg_str(ctx, args, 0)?;
+            read(ctx, &session)
+        });
+        method(ctx, o, "Set", move |ctx, args| {
+            let session = arg_str(ctx, args, 0)?;
+            write(ctx, &session, arg_val(args, 1))
+        });
     } else {
-        method(lua, &o, "Get", move |lua, ()| read(lua, ""))?;
-        method(lua, &o, "Set", move |lua, value: Value| write(lua, "", value))?;
+        method(ctx, o, "Get", move |ctx, _| read(ctx, ""));
+        method(ctx, o, "Set", move |ctx, args| write(ctx, "", arg_val(args, 0)));
     }
-    let (p, n) = (plugin.clone(), name.clone());
-    method(lua, &o, "Version", move |_, ()| {
-        cx::read(Dep::Store(p.clone(), n.clone()));
-        Ok(store_version(&p, &n) as f64)
-    })?;
-    o.raw_set("Changed", signal(lua, vmx, &format!("Store.{name}.Changed"))?)?;
-    Ok(o)
+    finish_value(ctx, vmx, o, (plugin, name), Dep::Store, store_version, "Store")
 }
 
 /// Where session `session`'s values live (`SessionStateKey`): its server's scope (`local` for
@@ -249,13 +397,25 @@ fn session_scope(app: &crate::App, session: &str) -> (String, bool) {
         return (String::new(), true);
     }
     let tab = app.tabs.iter().find(|t| t.id == session && !t.is_draft());
-    let server = tab.map_or_else(|| crate::servers::runtime::active(app).clone(), |t| t.server.clone());
-    let directory = app.session(session).filter(|_| server == *crate::servers::runtime::active(app)).map(|s| s.directory.clone()).or_else(|| tab.map(|t| t.directory.clone())).unwrap_or_default();
-    (session_state_key(&server.scope(), &session_route_key(Some(&base64_url_encode(directory.as_bytes())), Some(session))), !directory.is_empty())
+    let server =
+        tab.map_or_else(|| crate::servers::runtime::active(app).clone(), |t| t.server.clone());
+    let directory = app
+        .session(session)
+        .filter(|_| server == *crate::servers::runtime::active(app))
+        .map(|s| s.directory.clone())
+        .or_else(|| tab.map(|t| t.directory.clone()))
+        .unwrap_or_default();
+    (
+        session_state_key(
+            &server.scope(),
+            &session_route_key(Some(&base64_url_encode(directory.as_bytes())), Some(session)),
+        ),
+        !directory.is_empty(),
+    )
 }
 
 /// A session value under its scoped key or, for an older save, its bare session id.
-pub(crate) fn session_text(plugin: &str, ns: &str, name: &str, session: &str, key: &str) -> Option<std::sync::Arc<str>> {
+pub(crate) fn session_text(plugin: &str, ns: &str, name: &str, session: &str, key: &str) -> Option<Arc<str>> {
     use crate::plugin_host::stores;
     stores::text(plugin, ns, key).or_else(|| {
         let legacy = stores::key(name, session);
@@ -275,65 +435,101 @@ pub fn withdraw_owner(owner: &str, kind: Kind, keep: Option<u64>) {
     }
 }
 
-fn contracts(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
+/// Forgets what plugin `owner`'s `kind` half provided specifically from `vm`.
+pub fn withdraw_vm(owner: &str, kind: Kind, vm: u64) {
+    if opencode_plugin_runtime::contracts::withdraw_vm(owner, kind, vm) {
+        crate::plugin_host::bump();
+    }
+}
+
+/// Whether plugin `owner`'s `kind` half currently provides any contract from `vm`.
+pub fn owns_contract_from_vm(owner: &str, kind: Kind, vm: u64) -> bool {
+    opencode_plugin_runtime::contracts::owns_any_from_vm(owner, kind, vm)
+}
+
+fn invoke_contract_in_vm(vm_id: u64, f: &JsFn, args: &[Data]) -> Result<Data, String> {
+    let in_window = cx::with_app(|app| {
+        app.plugins.list.iter().find_map(|p| {
+            let script = p.script()?;
+            (script.vm_id() == Some(vm_id)).then(|| script.eval_fn(f, args).map_err(|e| e.message))
+        })
+    });
+    in_window
+        .flatten()
+        .or_else(|| {
+            let found = crate::plugin_host::runtime::app_half::each(|a| {
+                (a.script.vm_id() == Some(vm_id)).then(|| a.script.eval_fn(f, args).map_err(|e| e.message))
+            });
+            found.into_iter().next()
+        })
+        .unwrap_or_else(|| Err("contract provider VM is no longer running".to_owned()))
+}
+
+/// Pins built-in `Contracts` method `key` so its override can call through to it.
+fn pin_base(ctx: &mut HostCtx<'_>, obj: Val, key: Key, missing: &'static str) -> JsResult<JsFn> {
+    ctx.obj_get(obj, key).and_then(|v| JsFn::pin(ctx, v)).ok_or_else(|| JsError::runtime(missing))
+}
+
+fn contracts(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let v_vm = vmx.clone();
     let v_sig = vmx.clone();
     opencode_plugin_runtime::contracts::build(
-        lua,
-        t,
+        ctx,
+        obj,
         vmx.half.id.clone(),
         vmx.half.kind,
         move || v_vm.vm.get(),
-        move |lua, name| signal(lua, &v_sig, name),
+        move |ctx, name| make_signal(ctx, &v_sig, name),
         opencode_plugin_runtime::contracts::Hooks {
             on_read: |id| cx::read(Dep::Contract(id.to_owned())),
             on_change: crate::plugin_host::bump,
             trace_on: crate::files::trace::on,
-            trace_call: |plugin, name, args, us| crate::files::trace::luau(plugin, "contract", name, args, us),
+            trace_call: |plugin, name, args, us| {
+                crate::files::trace::plugin(plugin, "contract", name, args, us);
+            },
+            invoke_in_vm: invoke_contract_in_vm,
         },
     )?;
     // Reserve `"browser"` for the host-provided narrow contract (`UP-095-3P-CONTRACT`, official
     // `packages/plugin/src/gui/browser.ts`): third-party plugins cannot squat it and each consumer
     // gets isolated per-VM `ExperimentalBrowserTab` handles.
-    let base_provide: mlua::Function = t.raw_get("Provide")?;
+    let base_provide = pin_base(ctx, obj, contracts_binding::KEY_PROVIDE, "Contracts.Provide missing")?;
     let is_builtin_browser = vmx.half.is_builtin("browser");
-    t.raw_set(
-        "Provide",
-        lua.create_function(move |_, (this, id, value): (Table, String, Value)| {
-            if id == "browser" && !is_builtin_browser {
-                return Err(mlua::Error::runtime(
-                    "The built-in 'browser' contract is provided by the host and cannot be overridden.",
-                ));
-            }
-            base_provide.call::<Value>((this, id, value))
-        })?,
-    )?;
-    let base_use: mlua::Function = t.raw_get("Use")?;
+    method(ctx, obj, contracts_binding::KEY_PROVIDE.as_str(), move |ctx, args| {
+        let id = arg_str(ctx, args, 0)?;
+        if id == "browser" && !is_builtin_browser {
+            return Err(JsError::runtime(
+                "The built-in 'browser' contract is provided by the host and cannot be overridden.",
+            ));
+        }
+        let target = base_provide.val(ctx);
+        call_fn_val(ctx, target, args.this(), &[arg_val(args, 0), arg_val(args, 1)])
+    });
+
+    let base_use = pin_base(ctx, obj, contracts_binding::KEY_USE, "Contracts.Use missing")?;
     let v_use = vmx.clone();
-    t.raw_set(
-        "Use",
-        lua.create_function(move |lua, (this, id): (Table, String)| {
-            if id == "browser" {
-                let v_s = v_use.clone();
-                return Ok(Value::Table(super::browser_contract::use_handle(
-                    lua,
-                    &v_use,
-                    move |lua, name| signal(lua, &v_s, name),
-                )?));
-            }
-            base_use.call::<Value>((this, id))
-        })?,
-    )?;
-    let base_summary: mlua::Function = t.raw_get("Summary")?;
-    t.raw_set(
-        "Summary",
-        lua.create_function(move |_, this: Table| {
-            let out: Table = base_summary.call(this)?;
-            if super::browser_contract::available() {
-                out.raw_set("browser", "active")?;
-            }
-            Ok(out)
-        })?,
-    )?;
+    method(ctx, obj, contracts_binding::KEY_USE.as_str(), move |ctx, args| {
+        let id = arg_str(ctx, args, 0)?;
+        if id == "browser" {
+            let v_s = v_use.clone();
+            return super::browser_contract::use_handle(ctx, &v_use, move |ctx, name| {
+                make_signal(ctx, &v_s, name)
+            });
+        }
+        let target = base_use.val(ctx);
+        call_fn_val(ctx, target, args.this(), &[arg_val(args, 0)])
+    });
+
+    let base_summary = pin_base(ctx, obj, contracts_binding::KEY_SUMMARY, "Contracts.Summary missing")?;
+    method(ctx, obj, contracts_binding::KEY_SUMMARY.as_str(), move |ctx, args| {
+        const KEY_BROWSER: Key = Key::new("browser");
+        let target = base_summary.val(ctx);
+        let out = call_fn_val(ctx, target, args.this(), &[])?;
+        if super::browser_contract::available() && ctx.is_object(out) {
+            let active = ctx.new_str(spec::LiveState::Active.as_str());
+            ctx.obj_set(out, KEY_BROWSER, active);
+        }
+        Ok(out)
+    });
     Ok(())
 }

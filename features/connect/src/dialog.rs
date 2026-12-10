@@ -83,6 +83,8 @@ pub struct Accounts {
     pub active: Option<String>,
     /// The active account needs a fresh sign-in (for Claude Agent: the latest check of `claude`).
     pub problem: bool,
+    /// The identity whose sign-in this is. An identity has one account, so there is no other to add.
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +121,8 @@ pub enum Event {
     RemovePrompted(String),
     RemoveCancelled,
     RemoveConfirmed(String),
+    /// Removes an account straight from its options menu, with no confirmation.
+    RemoveRequested(String),
     AccountSettled { session: u32, attempt: u32 },
     ActivateRequested(String),
     ClaudeCheck { replacing: Vec<String> },
@@ -361,6 +365,13 @@ fn account(d: &Dialog, p: &Provider, action: &AccountAction, connect: &Conn, e: 
     let busy = matches!(action, AccountAction::Activating { .. } | AccountAction::Removing { .. });
     let set = |a: AccountAction| (with_step(d, p, Step::Accounts { action: a, connect: connect.clone() }), vec![]);
     let same = (d.clone(), vec![]);
+    let remove = |id: String| {
+        let attempt = d.attempt + 1;
+        let last = p.accounts.count == 1;
+        let step = Step::Accounts { action: AccountAction::Removing { attempt, account: id.clone(), last }, connect: connect.clone() };
+        let next = Dialog { attempt, ..with_step(d, p, step) };
+        (next, vec![Effect::AccountRemove { session: d.session, attempt, provider: p.id.clone(), account: id }])
+    };
     match e {
         Event::AccountSettled { session, attempt } => {
             let a = match action {
@@ -388,13 +399,8 @@ fn account(d: &Dialog, p: &Provider, action: &AccountAction, connect: &Conn, e: 
             let next = Dialog { attempt, ..with_step(d, p, step) };
             (next, vec![Effect::AccountActivate { session: d.session, attempt, provider: p.id.clone(), account: id }])
         }
-        Event::RemoveConfirmed(id) if *action == AccountAction::Confirming(id.clone()) => {
-            let attempt = d.attempt + 1;
-            let last = p.accounts.count == 1;
-            let step = Step::Accounts { action: AccountAction::Removing { attempt, account: id.clone(), last }, connect: connect.clone() };
-            let next = Dialog { attempt, ..with_step(d, p, step) };
-            (next, vec![Effect::AccountRemove { session: d.session, attempt, provider: p.id.clone(), account: id }])
-        }
+        Event::RemoveConfirmed(id) if *action == AccountAction::Confirming(id.clone()) => remove(id),
+        Event::RemoveRequested(id) if *action == AccountAction::Idle => remove(id),
         Event::AccountAdd => {
             if p.id == CLAUDE {
                 return (with_step(d, p, Step::Claude { back: ReturnTo::Accounts, phase: ClaudePhase::Idle, connect: connect.clone() }), vec![]);
@@ -568,7 +574,7 @@ pub fn frame(d: &Dialog) -> Frame {
 pub enum Body {
     Picker,
     Models,
-    Accounts,
+    Accounts { can_add: bool, identity: Option<String> },
     Claude { checking: bool, can_check: bool, timed_out: bool },
     NoModels { pending: bool, refreshing: bool },
     ConsoleSignIn { copied: Option<bool> },
@@ -583,7 +589,12 @@ pub fn body(d: &Dialog) -> Body {
     let Some(p) = &d.provider else { return Body::Picker };
     match &p.step {
         Step::Models => Body::Models,
-        Step::Accounts { .. } => Body::Accounts,
+        Step::Accounts { action, connect } => {
+            let busy = matches!(action, AccountAction::Activating { .. } | AccountAction::Removing { .. });
+            let identity = p.accounts.identity.as_deref().filter(|id| !id.is_empty()).map(str::to_owned);
+            let can_add = !busy && identity.is_none() && conn::catalog(connect).is_some_and(|c| !c.methods.is_empty());
+            Body::Accounts { can_add, identity }
+        }
         _ if matches!(p.step.connect(), Some(Conn::Failed(..))) => Body::Screen(Screen::Failed),
         Step::Claude { phase, connect, .. } => Body::Claude {
             checking: claude_checking(phase, connect),

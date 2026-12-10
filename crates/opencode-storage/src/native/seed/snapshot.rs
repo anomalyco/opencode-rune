@@ -29,6 +29,9 @@ pub(super) const MAX_WINDOW_STATE_BYTES: usize = 64 * 1024;
 
 const MAX_COPY_RETRIES: usize = 3;
 const SEED_COPY_PREFIX: &str = ".seed-copy-";
+/// Only sweep another process's `.seed-copy-*` once it is old enough that it cannot belong to a
+/// simultaneous fresh launch racing in Stage A before the profile lease is held.
+const STALE_COPY_AGE: Duration = Duration::from_secs(10 * 60);
 static COPY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Percent-encodes a filesystem path for a SQLite `file:` URI (`%`, `?`, `#`, spaces, non-ASCII).
@@ -49,12 +52,19 @@ pub(super) fn encode_uri_path(path: &Path) -> String {
     out
 }
 
+/// `"{verb}{path}: {e}"`: an I/O failure's message, outlined off the read and copy paths.
+#[cold]
+#[inline(never)]
+fn path_err(verb: &str, path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!("{verb}{}: {e}", path.display())
+}
+
 /// Bounded plain shared read of a UTF-8 file (never follows symlinks, never reads past `max_bytes`).
 pub(super) fn read_capped(path: &Path, max_bytes: usize) -> Result<Option<String>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Err(path_err("", path, &e)),
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(format!("{}: not a regular file", path.display()));
@@ -62,11 +72,11 @@ pub(super) fn read_capped(path: &Path, max_bytes: usize) -> Result<Option<String
     if meta.len() > max_bytes as u64 {
         return Err(format!("{}: exceeds {} B cap ({} B)", path.display(), max_bytes, meta.len()));
     }
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| path_err("", path, &e))?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| path_err("", path, &e))?;
     if buf.len() > max_bytes {
         return Err(format!("{}: grew past {} B cap", path.display(), max_bytes));
     }
@@ -79,7 +89,7 @@ fn copy_file_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<bool, Stri
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("stat {}: {e}", src.display())),
+        Err(e) => return Err(path_err("stat ", src, &e)),
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(format!("{}: not a regular file", src.display()));
@@ -87,8 +97,15 @@ fn copy_file_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<bool, Stri
     if meta.len() > max_bytes {
         return Err(format!("{}: exceeds {} B cap ({} B)", src.display(), max_bytes, meta.len()));
     }
-    let mut reader = File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?.take(max_bytes + 1);
-    let mut writer = File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let mut reader = File::open(src).map_err(|e| path_err("open ", src, &e))?.take(max_bytes + 1);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut writer = opts.open(dst).map_err(|e| path_err("create ", dst, &e))?;
     // 1 MiB a read: `io::copy` moves 8 KiB at a time here (a `Take` has no fast path), 16,000
     // reads and as many writes for a 128 MB database.
     let mut chunk = vec![0u8; 1 << 20];
@@ -98,15 +115,15 @@ fn copy_file_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<bool, Stri
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("copy {}: {e}", src.display())),
+            Err(e) => return Err(path_err("copy ", src, &e)),
         };
-        writer.write_all(&chunk[..n]).map_err(|e| format!("copy {}: {e}", src.display()))?;
+        writer.write_all(&chunk[..n]).map_err(|e| path_err("copy ", src, &e))?;
         copied += n as u64;
     }
     if copied > max_bytes {
         return Err(format!("{}: grew past {} B cap during copy", src.display(), max_bytes));
     }
-    writer.flush().map_err(|e| format!("flush {}: {e}", dst.display()))?;
+    writer.flush().map_err(|e| path_err("flush ", dst, &e))?;
     Ok(true)
 }
 
@@ -123,7 +140,7 @@ fn read_prefix<const N: usize>(path: &Path) -> Result<Option<(u64, [u8; N])>, St
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat {}: {e}", path.display())),
+        Err(e) => return Err(path_err("stat ", path, &e)),
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(format!("{}: not a regular file", path.display()));
@@ -131,8 +148,8 @@ fn read_prefix<const N: usize>(path: &Path) -> Result<Option<(u64, [u8; N])>, St
     let len = meta.len();
     let mut buf = [0u8; N];
     if len >= N as u64 {
-        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        f.read_exact(&mut buf).map_err(|e| format!("read header {}: {e}", path.display()))?;
+        let mut f = File::open(path).map_err(|e| path_err("open ", path, &e))?;
+        f.read_exact(&mut buf).map_err(|e| path_err("read header ", path, &e))?;
     }
     Ok(Some((len, buf)))
 }
@@ -160,16 +177,29 @@ fn stamp_consistent(before: &DbWalStamp, after: &DbWalStamp) -> bool {
         && after.wal_len >= before.wal_len
 }
 
-/// Sweeps any leftover `.seed-copy-*` directories left by a prior hard kill mid-copy,
-/// skipping directories belonging to this process so an active `Snapshot` is never unlinked.
+/// Sweeps leftover `.seed-copy-*` directories from dead launches, skipping both our own PID
+/// and recently modified directories that may belong to a concurrent fresh launch.
 fn sweep_stale_copies(scratch_parent: &Path) {
     let Ok(entries) = fs::read_dir(scratch_parent) else { return };
     let own_prefix = format!("{SEED_COPY_PREFIX}{}-", std::process::id());
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(SEED_COPY_PREFIX) && !name.starts_with(&own_prefix) {
-            let _ = fs::remove_dir_all(entry.path());
+        if !name.starts_with(SEED_COPY_PREFIX) || name.starts_with(&own_prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= STALE_COPY_AGE);
+        if is_stale {
+            drop(fs::remove_dir_all(&path));
         }
     }
 }
@@ -210,9 +240,12 @@ enum Source {
     InPlace { db: PathBuf, opened: Quiet },
     /// The file with its WAL applied, in memory ([`super::image`]).
     Image,
+    /// Pre-SQLite profile holding only legacy `default.dat` / `opencode.*.dat` (and/or `opencode.settings`).
+    LegacyOnly,
 }
 
-/// Official Desktop's `drafts.sqlite`, read-only: the file in place, its image in memory, or a private verified copy.
+/// Official Desktop's `drafts.sqlite` (or legacy-only folder), read-only: the file in place,
+/// its image in memory, a private verified copy, or no SQLite database for pre-SQLite installs.
 /// Dropping closes the SQLite connection first, then deletes a copy's scratch folder.
 pub(super) struct Snapshot {
     source: Source,
@@ -220,22 +253,22 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn conn(&self) -> &Connection {
-        self.conn.as_ref().expect("snapshot connection alive until drop")
+    pub(super) fn conn_opt(&self) -> Option<&Connection> {
+        self.conn.as_ref()
     }
 
     pub(super) fn has_table(&self, name: &str) -> bool {
-        self.conn()
-            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |_| Ok(()))
-            .is_ok()
+        self.conn
+            .as_ref()
+            .is_some_and(|c| c.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |_| Ok(())).is_ok())
     }
 
-    /// Whether what was read is what the database held all along: always for a copy or an image; for the file
-    /// in place, when it is still as it was when it was opened (nothing wrote to it meanwhile).
+    /// Whether what was read is what the database held all along: always for a copy, image, or
+    /// legacy-only read; for the file in place, when it is still as it was when it was opened.
     /// Ask after the last read; what a snapshot that didn't hold gave is thrown away.
     pub(super) fn held(&self) -> bool {
         match &self.source {
-            Source::Copy { .. } | Source::Image => true,
+            Source::Copy { .. } | Source::Image | Source::LegacyOnly => true,
             Source::InPlace { db, opened } => quiet(db).as_ref() == Some(opened),
         }
     }
@@ -266,14 +299,52 @@ pub(super) fn open_in_place(official_dir: &Path) -> Option<Snapshot> {
 
 pub(super) enum SnapshotErr {
     NotFound,
-    Retryable(String),
+    Retryable(Box<str>),
+}
+
+impl SnapshotErr {
+    #[cold]
+    #[inline(never)]
+    fn retryable(msg: impl Into<Box<str>>) -> Self {
+        Self::Retryable(msg.into())
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<SnapshotErr>() == 16);
+
+fn has_nonempty_rollback_journal(db: &Path) -> Result<bool, String> {
+    let journal = PathBuf::from(format!("{}-journal", db.display()));
+    match fs::symlink_metadata(&journal) {
+        Ok(m) => Ok(m.len() > 0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(path_err("stat ", &journal, &e)),
+    }
 }
 
 /// `official_dir/drafts.sqlite` with whatever its WAL holds: the image in memory, or the scratch
-/// copy when the image can't be built.
+/// copy when the image can't be built. Distinguishes true `NotFound` from stat errors, oversized
+/// files, and active rollback journals so a preferred channel is never silently skipped.
 pub(super) fn open_snapshot(official_dir: &Path, scratch_parent: &Path) -> Result<Snapshot, SnapshotErr> {
-    if !official_dir.join("drafts.sqlite").is_file() {
-        return Err(SnapshotErr::NotFound);
+    let db = official_dir.join("drafts.sqlite");
+    let meta = match fs::symlink_metadata(&db) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SnapshotErr::NotFound),
+        Err(e) => return Err(SnapshotErr::retryable(path_err("stat ", &db, &e))),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(SnapshotErr::retryable(format!("{}: not a regular file", db.display())));
+    }
+    if meta.len() > MAX_SEED_DB_BYTES {
+        return Err(SnapshotErr::retryable(format!(
+            "{}: exceeds {} B cap ({} B)",
+            db.display(),
+            MAX_SEED_DB_BYTES,
+            meta.len()
+        )));
+    }
+    if has_nonempty_rollback_journal(&db).map_err(SnapshotErr::retryable)? {
+        return Err(SnapshotErr::retryable(format!("{}: active non-empty rollback journal", db.display())));
     }
     match super::image::open(official_dir) {
         Ok(conn) => Ok(Snapshot { source: Source::Image, conn: Some(conn) }),
@@ -284,13 +355,14 @@ pub(super) fn open_snapshot(official_dir: &Path, scratch_parent: &Path) -> Resul
 /// Copies `official_dir/drafts.sqlite` (+ `-wal` if present; never `-shm`, which SQLite rebuilds
 /// via `walIndexRecover` and which Windows locks on bytes 120..128) into a private directory under
 /// `scratch_parent` (inside OUR profile), checks DB change counter + WAL salts across the copy to
-/// detect mid-checkpoint skew, recovers the copied WAL, and verifies `PRAGMA integrity_check(1) == "ok"`.
+/// detect mid-checkpoint skew, rejects active rollback journals, recovers the copied WAL, and
+/// verifies `PRAGMA integrity_check(1) == "ok"`.
 fn open_copy(official_dir: &Path, scratch_parent: &Path) -> Result<Snapshot, SnapshotErr> {
     let src_db = official_dir.join("drafts.sqlite");
-    if !src_db.is_file() {
-        return Err(SnapshotErr::NotFound);
+    if has_nonempty_rollback_journal(&src_db).map_err(SnapshotErr::retryable)? {
+        return Err(SnapshotErr::retryable(format!("{}: active non-empty rollback journal", src_db.display())));
     }
-    fs::create_dir_all(scratch_parent).map_err(|e| SnapshotErr::Retryable(format!("scratch parent: {e}")))?;
+    fs::create_dir_all(scratch_parent).map_err(|e| SnapshotErr::retryable(format!("scratch parent: {e}")))?;
 
     let src_wal = official_dir.join("drafts.sqlite-wal");
     let mut last_err = String::new();
@@ -305,6 +377,11 @@ fn open_copy(official_dir: &Path, scratch_parent: &Path) -> Result<Snapshot, Sna
             last_err = format!("create scratch dir: {e}");
             continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            drop(fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)));
+        }
         let dst_db = dir.join("drafts.sqlite");
         let dst_wal = dir.join("drafts.sqlite-wal");
 
@@ -314,6 +391,9 @@ fn open_copy(official_dir: &Path, scratch_parent: &Path) -> Result<Snapshot, Sna
                 return Err("drafts.sqlite vanished".into());
             }
             let _ = copy_file_capped(&src_wal, &dst_wal, MAX_SEED_WAL_BYTES)?;
+            if has_nonempty_rollback_journal(&src_db)? {
+                return Err("rollback journal appeared during copy".into());
+            }
             let after = read_stamp(&src_db, &src_wal)?;
             if !stamp_consistent(&before, &after) {
                 return Err("drafts.sqlite or WAL checkpointed mid-copy".into());
@@ -354,7 +434,7 @@ fn open_copy(official_dir: &Path, scratch_parent: &Path) -> Result<Snapshot, Sna
             }
         }
     }
-    Err(SnapshotErr::Retryable(last_err))
+    Err(SnapshotErr::retryable(last_err))
 }
 
 pub(super) enum PickResult {
@@ -363,44 +443,72 @@ pub(super) enum PickResult {
     Failed(String),
 }
 
-/// When `dir`'s database was last written: the later of the file's and its WAL's last write
-/// (a commit lands in the WAL first). None when there is no database.
-fn last_written(dir: &Path) -> Option<SystemTime> {
-    let db = fs::symlink_metadata(dir.join("drafts.sqlite")).ok().filter(fs::Metadata::is_file)?;
-    let wal = fs::symlink_metadata(dir.join("drafts.sqlite-wal")).ok().and_then(|m| m.modified().ok());
-    Some(db.modified().ok().into_iter().chain(wal).max().unwrap_or(SystemTime::UNIX_EPOCH))
+enum DirProbe {
+    Absent,
+    HasDb,
+    LegacyOnly,
+    Error(String),
 }
 
-/// Picks the Official Desktop `userData` folder among `dirs` whose database was written last,
-/// supporting both modern `state`-table databases and older pre-`state` (`document`/`blob`-only)
-/// ones. Which is newest is read from the files' own times, so only the one that wins is opened:
-/// opening each to ask it (`MAX(updated_at)`) copied and checked every channel's database, up to
-/// 128 MB each, before the first frame. `in_place`: a database nobody is writing is read where it
-/// is ([`open_in_place`]); the caller asks [`Snapshot::held`] after its last read and comes back
-/// with `false` when it didn't.
-pub(super) fn pick_dir(dirs: &[PathBuf], scratch_parent: &Path, in_place: bool) -> PickResult {
-    let mut found: Vec<(SystemTime, &PathBuf)> = dirs.iter().filter_map(|d| Some((last_written(d)?, d))).collect();
-    if found.is_empty() {
-        return PickResult::None;
+fn probe_dir(dir: &Path) -> DirProbe {
+    let db = dir.join("drafts.sqlite");
+    match fs::symlink_metadata(&db) {
+        Ok(_) => return DirProbe::HasDb,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return DirProbe::Error(path_err("stat ", &db, &e)),
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    match super::legacy::has_legacy_dat_files(dir) {
+        Ok(true) => return DirProbe::LegacyOnly,
+        Ok(false) => {}
+        Err(e) => return DirProbe::Error(e),
+    }
+    let settings = dir.join("opencode.settings");
+    match fs::symlink_metadata(&settings) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => DirProbe::LegacyOnly,
+        Ok(_) => DirProbe::Absent,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => DirProbe::Absent,
+        Err(e) => DirProbe::Error(path_err("stat ", &settings, &e)),
+    }
+}
+
+/// Picks the **first** Official Desktop `userData` folder in `dirs` (deterministic channel
+/// priority order supplied by `dirs::official()`) that contains a Desktop profile (`drafts.sqlite`,
+/// legacy `*.dat` files, or `opencode.settings`).
+///
+/// **Strict channel isolation:** if the preferred channel's directory exists with a locked,
+/// corrupt, oversized, or stat-failing `drafts.sqlite`, returns `PickResult::Failed` so the
+/// next launch retries THAT channel instead of silently settling from a lower-priority channel.
+pub(super) fn pick_dir(dirs: &[PathBuf], scratch_parent: &Path, in_place: bool) -> PickResult {
     sweep_stale_copies(scratch_parent);
-    let mut last_err: Option<String> = None;
-    for (_, dir) in found {
-        let snap = match in_place.then(|| open_in_place(dir)).flatten().map_or_else(|| open_snapshot(dir, scratch_parent), Ok) {
-            Ok(s) => s,
-            Err(SnapshotErr::NotFound) => continue,
-            Err(SnapshotErr::Retryable(why)) => {
-                last_err = Some(format!("{}: {why}", dir.display()));
-                continue;
+    for dir in dirs {
+        match probe_dir(dir) {
+            DirProbe::Absent => continue,
+            DirProbe::Error(why) => return PickResult::Failed(why),
+            DirProbe::LegacyOnly => {
+                return PickResult::Picked(dir.clone(), Snapshot { source: Source::LegacyOnly, conn: None });
             }
-        };
-        if snap.has_table("state") || snap.has_table("document") {
-            return PickResult::Picked(dir.clone(), snap);
+            DirProbe::HasDb => {
+                let snap = match in_place
+                    .then(|| open_in_place(dir))
+                    .flatten()
+                    .map_or_else(|| open_snapshot(dir, scratch_parent), Ok)
+                {
+                    Ok(s) => s,
+                    Err(SnapshotErr::NotFound) => continue,
+                    Err(SnapshotErr::Retryable(why)) => {
+                        return PickResult::Failed(format!("{}: {why}", dir.display()));
+                    }
+                };
+                if snap.has_table("state") || snap.has_table("document") {
+                    return PickResult::Picked(dir.clone(), snap);
+                }
+                // Guard against a CLI `opencode.db` accidentally placed at `drafts.sqlite`.
+                if super::legacy::has_legacy_dat_files(dir).unwrap_or(false) {
+                    return PickResult::Picked(dir.clone(), Snapshot { source: Source::LegacyOnly, conn: None });
+                }
+                return PickResult::Failed(format!("{}: drafts.sqlite has no state or document table", dir.display()));
+            }
         }
     }
-    match last_err {
-        Some(why) => PickResult::Failed(why),
-        None => PickResult::None,
-    }
+    PickResult::None
 }

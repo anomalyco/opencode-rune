@@ -57,15 +57,15 @@ fn header(s: &App, p: &Pal, view: View) -> El {
             super::open(s, if i == 0 { View::Dashboard } else { View::All });
             tx.settle();
         })
-        .build(kit(p));
+        .build(&kit(p));
     let edit = (view == View::Dashboard && !s.kernel.slots.get(&MINI_APPS).board.tiles.is_empty()).then(|| {
         let (label, variant) = if editing { (t!("rune.miniApps.done"), ButtonVariant::Contrast) } else { (t!("rune.miniApps.edit"), ButtonVariant::Neutral) };
         crate::widgets::button(label, variant)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 super::step(s, if editing { board::Event::Done } else { board::Event::Edit });
                 tx.settle();
             })
-            .build(kit(p))
+            .build(&kit(p))
             .key("mini-apps-edit")
     });
     row()
@@ -116,11 +116,11 @@ fn dashboard(s: &App, p: &Pal) -> El {
     let m = s.kernel.slots.get(&MINI_APPS);
     if m.board.tiles.is_empty() {
         let all = crate::widgets::button(t!("rune.miniApps.all"), ButtonVariant::Neutral)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 super::open(s, View::All);
                 tx.settle();
             })
-            .build(kit(p))
+            .build(&kit(p))
             .key("mini-apps-empty-all");
         return notice(p, "mini-apps-empty", t!("rune.miniApps.empty.title"), Some(t!("rune.miniApps.empty.body")), Some(all));
     }
@@ -216,7 +216,7 @@ fn tile(s: &App, p: &Pal, metrics: &Metrics, t: &Tile) -> El {
                 .press(p.pressed)
                 .role("button")
                 .label(t!("rune.miniApps.remove").to_owned())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     super::remove_from_dashboard(s, &key);
                     tx.settle();
                 })
@@ -295,7 +295,7 @@ fn list_row(s: &App, p: &Pal, key: &str) -> El {
         let (label, variant) = if on { (t!("rune.miniApps.added"), ButtonVariant::Ghost) } else { (t!("rune.miniApps.add"), ButtonVariant::Neutral) };
         #[allow(deprecated)]
         let b = crate::widgets::button(label, variant).size(rune_kit::ButtonSize::Small);
-        b.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        b.on_press(move |s: &mut App, tx: &mut Tx| {
             if super::on_dashboard(s, &key) {
                 super::remove_from_dashboard(s, &key);
             } else {
@@ -303,7 +303,7 @@ fn list_row(s: &App, p: &Pal, key: &str) -> El {
             }
             tx.settle();
         })
-        .build(kit(p))
+        .build(&kit(p))
         .key(id)
     };
     let status = match (&i.state.status, &i.state.failure) {

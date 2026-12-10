@@ -2,52 +2,33 @@
 //! stored in `features/annotations::line_comments` (`crate::line_comments::LINE_COMMENTS`).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mlua::{FromLua, Lua, Table, Value};
 use opencode_kernel::Slot;
 use opencode_kit::model::CommentOrigin;
+use opencode_plugin_runtime::bindings::{Encoded, services::comments as binding};
 use opencode_plugin_spec as spec;
+pub use opencode_plugin_spec::DraftCommentSpec;
 use rune::Tx;
 use rune_kit::diff::Side;
-use rune_luau::Data;
+use rustc_hash::FxHashSet;
 
-use super::{lazy_signals, method, with_app};
+use super::{HostCtx, JsResult, Val, lazy_signals, spec_half, with_app};
 use crate::App;
 use crate::line_comments::{LINE_COMMENTS, Range};
 use crate::plugin_host::cx::{self, Dep, Request};
 use crate::plugin_host::vm::Vmx;
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DraftCommentSpec {
-    pub file: String,
-    pub start_line: i64,
-    pub stop_line: i64,
-    pub comment: String,
-    pub side: Option<spec::CommentSide>,
-}
-
-struct DraftComment {
-    id: String,
-    file: String,
-    start_line: i64,
-    stop_line: i64,
-    comment: String,
-    side: Option<spec::CommentSide>,
-}
-
 static NEXT_COMMENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Same-turn in-flight tracking so chained `Add` -> `Update` / `Remove` inside one Luau entry
+/// Same-turn in-flight tracking so chained `Add` -> `Update` / `Remove` inside one entry
 /// return accurate booleans before `requests::carry_out` drains.
 #[derive(Default)]
 pub struct CommentsBridge {
-    in_flight_added: RefCell<HashSet<(String, String)>>,
-    in_flight_removed: RefCell<HashSet<(String, String)>>,
+    in_flight_added: RefCell<FxHashSet<(String, String)>>,
+    in_flight_removed: RefCell<FxHashSet<(String, String)>>,
 }
 
 /// Kernel-registered slot tracking same-turn comment mutations.
@@ -59,12 +40,18 @@ pub fn clear_in_flight(app: &App) {
     b.in_flight_removed.borrow_mut().clear();
 }
 
-/// Builds the `Comments` Luau service table.
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    let plugin = vmx.half.id.clone();
-    method(lua, t, "List", |lua, file: Option<String>| {
+struct CommentsHost {
+    plugin: Rc<str>,
+}
+
+impl binding::Service for CommentsHost {
+    fn list(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        file: Option<String>,
+    ) -> JsResult<Encoded<Vec<spec::DraftComment>>> {
         cx::read(Dep::Routed);
-        let list = with_app("Comments:List", |app| {
+        let list = with_app("Comments.List", |app| {
             let Some(sid) = app.active_session_id() else {
                 return Ok(Vec::new());
             };
@@ -73,7 +60,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let Some(session) = lc.session(sid) else {
                 return Ok(Vec::new());
             };
-            let out: Vec<DraftComment> = session
+            Ok(session
                 .list
                 .iter()
                 .filter(|c| file.as_deref().is_none_or(|f| c.file == f))
@@ -83,7 +70,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                         Side::Old => spec::CommentSide::Old,
                         Side::New => spec::CommentSide::New,
                     });
-                    DraftComment {
+                    spec::DraftComment {
                         id: c.id.clone(),
                         file: c.file.clone(),
                         start_line: i64::from(start),
@@ -92,33 +79,20 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                         side,
                     }
                 })
-                .collect();
-            Ok(out)
+                .collect())
         })?;
-        let out = lua.create_table_with_capacity(list.len(), 0)?;
-        for (i, c) in list.into_iter().enumerate() {
-            let row = lua.create_table_with_capacity(0, 6)?;
-            row.raw_set("id", c.id)?;
-            row.raw_set("file", c.file)?;
-            row.raw_set("startLine", c.start_line)?;
-            row.raw_set("stopLine", c.stop_line)?;
-            row.raw_set("comment", c.comment)?;
-            if let Some(side) = c.side {
-                row.raw_set("side", side.as_str())?;
-            }
-            out.raw_set(i + 1, row)?;
+        Ok(list.into())
+    }
+
+    fn add(&self, _ctx: &mut HostCtx<'_>, s: DraftCommentSpec) -> JsResult<Option<String>> {
+        if s.file.trim().is_empty()
+            || s.comment.trim().is_empty()
+            || s.start_line < 1
+            || s.stop_line < 1
+        {
+            return Ok(None);
         }
-        Ok(out)
-    })?;
-    let p_add = plugin.clone();
-    method(lua, t, "Add", move |lua, spec_val: Value| {
-        let s: DraftCommentSpec = Data::from_lua(spec_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("DraftCommentSpec: {e}")))?;
-        if s.file.trim().is_empty() || s.comment.trim().is_empty() || s.start_line < 1 || s.stop_line < 1 {
-            return Ok(None::<String>);
-        }
-        with_app("Comments:Add", |app| {
+        with_app("Comments.Add", |app| {
             if !app.has_composer() || app.settings_open() {
                 return Ok(None);
             }
@@ -131,32 +105,32 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let pair = (sid.clone(), id.clone());
             bridge.in_flight_removed.borrow_mut().remove(&pair);
             bridge.in_flight_added.borrow_mut().insert(pair);
-            cx::ask(&p_add, Request::CommentAdd { sid, id: id.clone(), spec: s });
+            cx::ask(&self.plugin, Request::CommentAdd { sid, id: id.clone(), spec: s });
             Ok(Some(id))
         })
-    })?;
-    let p_upd = plugin.clone();
-    method(lua, t, "Update", move |_, (id, comment): (String, String)| {
+    }
+
+    fn update(&self, _ctx: &mut HostCtx<'_>, id: String, comment: String) -> JsResult<bool> {
         if id.is_empty() || comment.trim().is_empty() {
             return Ok(false);
         }
-        with_app("Comments:Update", |app| {
+        with_app("Comments.Update", |app| {
             let Some(sid) = app.active_session_id().map(str::to_owned) else {
                 return Ok(false);
             };
             if !comment_exists(app, &sid, &id) {
                 return Ok(false);
             }
-            cx::ask(&p_upd, Request::CommentUpdate { sid, id, comment });
+            cx::ask(&self.plugin, Request::CommentUpdate { sid, id, comment });
             Ok(true)
         })
-    })?;
-    let p_rem = plugin.clone();
-    method(lua, t, "Remove", move |_, id: String| {
+    }
+
+    fn remove(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<bool> {
         if id.is_empty() {
             return Ok(false);
         }
-        with_app("Comments:Remove", |app| {
+        with_app("Comments.Remove", |app| {
             let Some(sid) = app.active_session_id().map(str::to_owned) else {
                 return Ok(false);
             };
@@ -167,13 +141,14 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let pair = (sid.clone(), id.clone());
             bridge.in_flight_added.borrow_mut().remove(&pair);
             bridge.in_flight_removed.borrow_mut().insert(pair);
-            cx::ask(&p_rem, Request::CommentRemove { sid, id });
+            cx::ask(&self.plugin, Request::CommentRemove { sid, id });
             Ok(true)
         })
-    })?;
-    method(lua, t, "Focused", |_, ()| {
+    }
+
+    fn focused(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<String>> {
         cx::read(Dep::Routed);
-        with_app("Comments:Focused", |app| {
+        with_app("Comments.Focused", |app| {
             let Some(sid) = app.active_session_id() else {
                 return Ok(None);
             };
@@ -181,18 +156,28 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let lc = app.kernel.slots.get(&LINE_COMMENTS);
             Ok(crate::line_comments::focused_comment_id(lc, sid).map(str::to_owned))
         })
-    })?;
-    let p_foc = plugin;
-    method(lua, t, "SetFocused", move |_, id: Option<String>| {
-        with_app("Comments:SetFocused", |app| {
+    }
+
+    fn set_focused(&self, _ctx: &mut HostCtx<'_>, id: Option<String>) -> JsResult<()> {
+        with_app("Comments.SetFocused", |app| {
             let Some(sid) = app.active_session_id().map(str::to_owned) else {
                 return Ok(());
             };
-            cx::ask(&p_foc, Request::CommentSetFocused { sid, id });
+            cx::ask(&self.plugin, Request::CommentSetFocused { sid, id });
             Ok(())
         })
-    })?;
-    lazy_signals(lua, vmx, t, "Comments", &["Changed"])
+    }
+}
+
+/// Builds the `Comments` JS service object.
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(CommentsHost { plugin: vmx.half.id.clone() }),
+    )?;
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }
 
 fn comment_exists(app: &App, sid: &str, id: &str) -> bool {
@@ -227,8 +212,14 @@ pub fn version(app: &App, sid: &str) -> u64 {
 }
 
 pub fn apply_add(app: &mut App, sid: String, id: String, spec: DraftCommentSpec, tx: &mut Tx) {
-    app.kernel.slots.untracked(&COMMENTS_BRIDGE).in_flight_added.borrow_mut().remove(&(sid.clone(), id.clone()));
-    if !app.has_composer() || app.settings_open() || crate::quote::QuoteHost::quote_session(app) != Some(sid.as_str()) {
+    // Move the owned ids into the lookup pair and back out: zero `String` clones per apply.
+    let pair = (sid, id);
+    app.kernel.slots.untracked(&COMMENTS_BRIDGE).in_flight_added.borrow_mut().remove(&pair);
+    let (sid, id) = pair;
+    if !app.has_composer()
+        || app.settings_open()
+        || crate::quote::QuoteHost::quote_session(app) != Some(sid.as_str())
+    {
         return;
     }
     let side = spec.side.map(|s| match s {
@@ -238,7 +229,8 @@ pub fn apply_add(app: &mut App, sid: String, id: String, spec: DraftCommentSpec,
     let a = spec.start_line.clamp(1, i64::from(u32::MAX)) as u32;
     let b = spec.stop_line.clamp(1, i64::from(u32::MAX)) as u32;
     let selection = Range { start: a.min(b), end: a.max(b), side, end_side: None };
-    let origin = if side.is_some() { Some(CommentOrigin::Review) } else { Some(CommentOrigin::File) };
+    let origin =
+        if side.is_some() { Some(CommentOrigin::Review) } else { Some(CommentOrigin::File) };
     tx.instant();
     crate::line_comments::add_comment_with_id(app, &sid, id, spec.file, selection, spec.comment, origin, tx);
 }
@@ -250,7 +242,9 @@ pub fn apply_update(app: &mut App, sid: String, id: String, comment: String, tx:
 }
 
 pub fn apply_remove(app: &mut App, sid: String, id: String, tx: &mut Tx) {
-    app.kernel.slots.untracked(&COMMENTS_BRIDGE).in_flight_removed.borrow_mut().remove(&(sid.clone(), id.clone()));
+    let pair = (sid, id);
+    app.kernel.slots.untracked(&COMMENTS_BRIDGE).in_flight_removed.borrow_mut().remove(&pair);
+    let (sid, id) = pair;
     tx.instant();
     crate::line_comments::remove_line_comment(app, &sid, &id);
 }

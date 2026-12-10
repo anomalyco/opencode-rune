@@ -23,15 +23,16 @@ fn load_capture_json(att: &SessionAttachment, host_id: u64, file_id: &str) -> Re
         .get(&host_id)
         .and_then(|list| list.iter().find(|c| c.id == file_id))
         .ok_or_else(|| "File ID not found in this tab. Call browser.files.list({tabID}).".to_owned())?;
-    let bytes = if cap.mime == "application/gzip" || cap.name.ends_with(".gz") {
+    // A plain capture parses straight from its stored bytes: no copy of a multi-MiB buffer.
+    let bytes: std::borrow::Cow<'_, [u8]> = if cap.mime == "application/gzip" || cap.name.ends_with(".gz") {
         let dec = GzDecoder::new(cap.bytes.as_slice());
         let mut out = Vec::new();
         dec.take(64 * 1024 * 1024)
             .read_to_end(&mut out)
             .map_err(|e| format!("Could not decompress capture file: {e}"))?;
-        out
+        std::borrow::Cow::Owned(out)
     } else {
-        cap.bytes.clone()
+        std::borrow::Cow::Borrowed(cap.bytes.as_slice())
     };
     serde_json::from_slice(&bytes).map_err(|e| format!("Capture file is not valid JSON: {e}"))
 }
@@ -208,7 +209,7 @@ pub(super) fn stop_target(
             .map_err(|e| Outcome::fail(failure_code::OPERATION_FAILED, e))?;
         resources.extend(live);
     }
-    resources.sort();
+    resources.sort_unstable();
     resources.dedup();
     Ok(TargetMeta { resources, key })
 }
@@ -218,10 +219,10 @@ pub(super) fn authorized_matches(expected: Option<&TargetMeta>, key: &str, resou
         return true;
     };
     let mut want_res = want.resources.clone();
-    want_res.sort();
+    want_res.sort_unstable();
     want_res.dedup();
     let mut have_res = resources.to_vec();
-    have_res.sort();
+    have_res.sort_unstable();
     have_res.dedup();
     want.key == key && want_res == have_res
 }
@@ -250,7 +251,7 @@ pub(super) fn finalize_trace(
         .ok_or_else(|| "Browser engine did not report a renderer process ID for trace isolation.".to_owned())?;
     let end_urls = att.source_urls(app, rec.host_id)?;
     rec.resources.extend(end_urls);
-    rec.resources.sort();
+    rec.resources.sort_unstable();
     rec.resources.dedup();
     let duration_ms = now.saturating_duration_since(rec.started_at).as_secs_f64() * 1000.0;
     let payload = serde_json::to_vec(&json!({
@@ -284,7 +285,7 @@ pub(super) fn finalize_cpu(
     let val = resp.map_err(|e| cdp_err_msg(&e))?;
     let end_urls = att.source_urls(app, host_id)?;
     rec.resources.extend(end_urls);
-    rec.resources.sort();
+    rec.resources.sort_unstable();
     rec.resources.dedup();
     let profile = val.get("profile").cloned().unwrap_or(val);
     let bytes = serde_json::to_vec(&profile).unwrap_or_default();

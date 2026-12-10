@@ -1,9 +1,10 @@
 //! Pictures for markdown in replies, as Desktop reads them: an image's file through the server
-//! (`readLocalImage`: a relative path in the session's directory, an absolute one in its own),
+//! (`readLocalImage`: a relative path in the session's directory, an absolute one in its own, a
+//! machine's file, `lnx:/home/kit/a.png`, by its machine path with no directory),
 //! a web image and an external link's favicon (`markdown.tsx`'s `markExternalLinkFavicons`)
 //! from the web. Each is fetched once on a worker thread and decoded by Rune's image cache.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,14 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use rune::{Image, ImageCache, Pixels, Waker};
 
-use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, live_weight, load_thumb, md_effective_pt, scaled_weight};
+use crate::media::parse::{favicon_host, has_image_suffix, percent_decode_path, percent_encode};
 
-/// Maximum decoded CPU pixel bytes kept in `MdStore`.
-pub(super) const MD_PIXEL_BUDGET: usize = 32 << 20;
-/// Tighter decoded pixel budget kept when resting (leaves room for active viewport markdown images).
-pub(super) const MD_REST_PIXEL_BUDGET: usize = 24 << 20;
-/// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots.
-pub(super) const MD_BYTES_BUDGET: usize = 24 << 20;
+use super::FullLoad;
+use super::budget::{self, GLOBAL_MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_BYTES_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, MD_BYTES_BUDGET, MD_MAX_FAILED_ENTRIES, MD_PIXEL_BUDGET, MD_REST_BYTES_BUDGET, MD_REST_PIXEL_BUDGET, PeerScope, Residency, ResidencyClock, TrimOutcome};
+use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, cap_matching, decode_thumb, dimensions, display_scale, evict_lru_while, is_recent_frame, live_weight, load_full, md_effective_pt, shrink_map};
 /// Maximum simultaneous markdown image fetch+decode worker tasks (bounds peak RAM).
 const MAX_READERS: usize = 4;
 
@@ -53,12 +51,25 @@ fn source_mime(source: &Source) -> &'static str {
 enum Slot {
     Fetching,
     /// The decoding/decoded scaled picture and its encoded bytes (kept intact so lightbox/copy/drag
-    /// always work; current-frame entries are protected from eviction).
-    Decoding { image: Image, bytes: Arc<[u8]>, size: Option<[u32; 2]>, weight: usize, last_used: u64, last_frame: u64 },
+    /// always work; current-frame and mounted-element `live` tokens protect against eviction).
+    Decoding { image: Image, bytes: Arc<[u8]>, size: Option<[u32; 2]>, weight: usize, last_used: u64, last_frame: u64, live: Arc<()> },
     /// Its encoded bytes only: let go of its decoded CPU pixels (`rest` / LRU).
     /// The next ask decodes them again, with no fetch.
-    Held { bytes: Arc<[u8]>, size: Option<[u32; 2]>, last_used: u64 },
+    Held { bytes: Arc<[u8]>, size: Option<[u32; 2]>, last_used: u64, live: Arc<()> },
     Failed(String),
+}
+
+impl Slot {
+    fn demote(&mut self) -> Option<(bool, usize)> {
+        let Slot::Decoding { image, bytes, size, weight, last_used, live, .. } = self else {
+            return None;
+        };
+        let cancelled = !image.is_ready();
+        let freed = live_weight(image, bytes.len(), *weight);
+        let sz = (*size).or_else(|| image.size());
+        *self = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used, live: live.clone() };
+        Some((cancelled, freed))
+    }
 }
 
 /// Where a site's favicon stands (`site-icon.tsx`'s `loading | loaded | failed`).
@@ -135,12 +146,11 @@ type FetchedEntry = (Source, Result<Landed, String>);
 
 /// The pictures markdown in replies shows, shared by every reply's view (`Rc`, so a view's
 /// closures can hold it).
-#[derive(Default)]
 pub struct MdStore {
+    id: u64,
+    clock: ResidencyClock,
     fetcher: RefCell<Fetcher>,
     cache: RefCell<Option<Arc<ImageCache>>>,
-    tick: Cell<u64>,
-    frame: Cell<u64>,
     slots: RefCell<HashMap<Source, Slot>>,
     /// Pictures from `data:` URIs (a widget's images), decoded once, by a hash of the URI.
     inline: RefCell<HashMap<u64, Image>>,
@@ -152,8 +162,29 @@ pub struct MdStore {
     version: Arc<AtomicU64>,
 }
 
-/// Image extensions Desktop reads (`runtime/server/image.ts`).
-const IMAGE_TYPES: [&str; 9] = ["png", "jpeg", "jpg", "gif", "webp", "svg", "avif", "bmp", "ico"];
+impl Default for MdStore {
+    fn default() -> Self {
+        Self {
+            id: budget::next_store_id(),
+            clock: ResidencyClock::default(),
+            fetcher: RefCell::default(),
+            cache: RefCell::default(),
+            slots: RefCell::default(),
+            inline: RefCell::default(),
+            fetched: Arc::default(),
+            landed: Arc::default(),
+            version: Arc::default(),
+        }
+    }
+}
+
+fn notify_landed(version: &AtomicU64, landed: &AtomicBool, waker: Option<&Waker>) {
+    version.fetch_add(1, Ordering::AcqRel);
+    landed.store(true, Ordering::Release);
+    if let Some(w) = waker {
+        w();
+    }
+}
 
 impl MdStore {
     pub fn set_waker(&self, waker: Waker) {
@@ -172,8 +203,7 @@ impl MdStore {
 
     /// Rows that showed alt text while pictures couldn't be fetched build again.
     fn changed(&self) {
-        self.version.fetch_add(1, Ordering::AcqRel);
-        self.landed.store(true, Ordering::Release);
+        notify_landed(&self.version, &self.landed, None);
     }
 
     fn send(&self, event: FetcherEvent) {
@@ -191,15 +221,25 @@ impl MdStore {
         self.landed.swap(false, Ordering::AcqRel)
     }
 
-    fn next_tick(&self) -> u64 {
-        let t = self.tick.get().wrapping_add(1);
-        self.tick.set(t);
-        t
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Memo key for [`Self::favicon`]: identifies this store, its revision, and display scale.
+    pub(crate) fn favicon_key(&self) -> (u64, u64, u32) {
+        (self.id, self.version(), display_scale().to_bits())
+    }
+
+    pub(super) fn last_active(&self) -> u64 {
+        self.clock.last_active()
+    }
+
+    pub(super) fn set_residency(&self, residency: Residency) {
+        self.clock.set_residency(residency);
     }
 
     pub(super) fn begin_frame(&self) {
-        let next = self.frame.get().wrapping_add(1).max(1);
-        self.frame.set(next);
+        self.clock.begin_frame();
     }
 
     /// The picture for markdown image `src` in a reply of a session in `directory`, once it is
@@ -208,19 +248,44 @@ impl MdStore {
         self.get(image_source(directory, src)?, MD_MAX_PT)
     }
 
-    /// Full-resolution image decoded on demand for the lightbox viewer without entering the
-    /// markdown thumbnail LRU cache.
-    pub(super) fn image_full(&self, directory: Option<&str>, src: &str) -> Option<Image> {
-        let bytes = self.bytes(directory, src)?;
-        Some(self.cache()?.load(bytes))
+    fn load_from_slot(&self, source: &Source) -> Option<FullLoad> {
+        let bytes = match self.slots.borrow().get(source)? {
+            Slot::Fetching => return Some(FullLoad::Fetching),
+            Slot::Failed(_) => return Some(FullLoad::Unavailable),
+            Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => bytes.clone(),
+        };
+        Some(self.cache().map_or(FullLoad::Unavailable, |c| FullLoad::Image(load_full(&c, bytes))))
+    }
+
+    /// Queries or starts a full-resolution lightbox load without inserting into the thumbnail LRU.
+    /// Drains already-completed background reads first and kicks off a refetch if bytes were evicted.
+    pub(crate) fn full_load(&self, directory: Option<&str>, src: &str) -> FullLoad {
+        let _ = self.land_no_trim();
+        let Some(source) = image_source(directory, src) else { return FullLoad::Unavailable };
+        if let Some(hit) = self.load_from_slot(&source) {
+            return hit;
+        }
+        let _ = self.get(source.clone(), MD_MAX_PT);
+        self.load_from_slot(&source).unwrap_or(FullLoad::Unavailable)
+    }
+
+    fn with_loaded_slot<R>(
+        &self,
+        directory: Option<&str>,
+        src: &str,
+        f: impl FnOnce(&Arc<[u8]>, Option<[u32; 2]>, &Arc<()>) -> R,
+    ) -> Option<R> {
+        match self.slots.borrow().get(&image_source(directory, src)?)? {
+            Slot::Decoding { bytes, size, live, .. } | Slot::Held { bytes, size, live, .. } => {
+                Some(f(bytes, *size, live))
+            }
+            Slot::Fetching | Slot::Failed(_) => None,
+        }
     }
 
     /// Header natural dimensions of markdown image `src`, if known.
-    pub(super) fn natural_size(&self, directory: Option<&str>, src: &str) -> Option<[u32; 2]> {
-        match self.slots.borrow().get(&image_source(directory, src)?)? {
-            Slot::Decoding { size, .. } | Slot::Held { size, .. } => *size,
-            Slot::Fetching | Slot::Failed(_) => None,
-        }
+    pub(crate) fn natural_size(&self, directory: Option<&str>, src: &str) -> Option<[u32; 2]> {
+        self.with_loaded_slot(directory, src, |_, size, _| size).flatten()
     }
 
     fn failure(&self, source: &Source) -> Option<String> {
@@ -231,7 +296,8 @@ impl MdStore {
         }
     }
 
-    pub(super) fn read_image(&self, directory: Option<&str>, src: &str) -> Result<Option<Image>, String> {
+    pub(crate) fn accepts_image(&self, d: Option<&str>, s: &str) -> bool { image_source(d, s).is_some() }
+    pub(crate) fn read_image(&self, directory: Option<&str>, src: &str) -> Result<Option<Image>, String> {
         let Some(source) = image_source(directory, src) else { return Ok(None) };
         let image = self.get(source.clone(), MD_MAX_PT);
         match self.failure(&source) {
@@ -257,12 +323,15 @@ impl MdStore {
         Some(image)
     }
 
+    /// Returns a retention token cloned into a rendered/memoized image element so active rest
+    /// never drops encoded Copy/Save/Reveal/drag bytes while that row stays mounted.
+    pub(crate) fn retain_pin(&self, directory: Option<&str>, src: &str) -> Option<Arc<()>> {
+        self.with_loaded_slot(directory, src, |_, _, live| live.clone())
+    }
+
     /// Markdown image `src`'s encoded bytes, once they've landed.
     pub fn bytes(&self, directory: Option<&str>, src: &str) -> Option<Arc<[u8]>> {
-        match self.slots.borrow().get(&image_source(directory, src)?)? {
-            Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => Some(bytes.clone()),
-            Slot::Fetching | Slot::Failed(_) => None,
-        }
+        self.with_loaded_slot(directory, src, |bytes, _, _| bytes.clone())
     }
 
     /// The favicon to draw before a link to `url`, once it has decoded: Google's favicon
@@ -270,7 +339,7 @@ impl MdStore {
     /// local hosts, and until it loads.
     pub fn favicon(&self, url: &str) -> Option<Pixels> {
         let host = favicon_host(url)?;
-        let image = self.get(Source::Web(format!("https://www.google.com/s2/favicons?domain={}&sz=32", encode(&host))), FAVICON_MAX_PT)?;
+        let image = self.get(Source::Web(format!("https://www.google.com/s2/favicons?domain={}&sz=32", percent_encode(&host))), FAVICON_MAX_PT)?;
         (image.is_ready() && image.error().is_none() && image.size().is_some_and(|[w, _]| w > 0)).then(|| image.pixels().clone())
     }
 
@@ -295,8 +364,8 @@ impl MdStore {
 
     fn get(&self, source: Source, max_pt: f32) -> Option<Image> {
         self.land();
-        let now = self.next_tick();
-        let cur_frame = self.frame.get();
+        let now = self.clock.next_tick();
+        let cur_frame = self.clock.protect_frame().unwrap_or(0);
         let held = match self.slots.borrow_mut().get_mut(&source) {
             Some(Slot::Decoding { image, last_used, last_frame, .. }) => {
                 *last_used = now;
@@ -304,17 +373,16 @@ impl MdStore {
                 return Some(image.clone());
             }
             Some(Slot::Fetching | Slot::Failed(_)) => return None,
-            Some(Slot::Held { bytes, size, .. }) => Some((bytes.clone(), *size)),
+            Some(Slot::Held { bytes, size, live, .. }) => Some((bytes.clone(), *size, live.clone())),
             None => None,
         };
-        if let Some((bytes, size)) = held {
+        if let Some((bytes, size, live)) = held {
             let scale = display_scale();
             let eff_pt = md_effective_pt(size, max_pt);
             let cache = self.cache()?;
-            let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
-            let weight = scaled_weight(size, max_px);
-            self.slots.borrow_mut().insert(source.clone(), Slot::Decoding { image: image.clone(), bytes, size, weight, last_used: now, last_frame: cur_frame });
-            self.trim_pinned(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source));
+            let (image, _, weight) = decode_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
+            self.slots.borrow_mut().insert(source.clone(), Slot::Decoding { image: image.clone(), bytes, size, weight, last_used: now, last_frame: cur_frame, live });
+            self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true, PeerScope::ParkedThenActive, false);
             return Some(image);
         }
         let scale = display_scale();
@@ -326,94 +394,113 @@ impl MdStore {
         None
     }
 
-    /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_BYTES_BUDGET`.
+    /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_REST_BYTES_BUDGET`.
     pub fn rest(&self) {
-        self.land();
+        let _ = self.land_no_trim();
         // A `data:` picture decodes again from its URI when next shown.
         self.inline.borrow_mut().clear();
+        let mut demoted = false;
         for slot in self.slots.borrow_mut().values_mut() {
-            if let Slot::Decoding { image, bytes, size, last_used, .. } = slot {
-                let sz = (*size).or_else(|| image.size());
-                *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
-            }
+            demoted |= slot.demote().is_some();
         }
-        self.trim_pinned(0, MD_BYTES_BUDGET, None);
+        let bumped = self.trim_with_global(0, MD_REST_BYTES_BUDGET, None, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_REST_BYTES_BUDGET, false, PeerScope::ParkedOnly, true);
+        if demoted && !bumped { self.version.fetch_add(1, Ordering::AcqRel); }
+        shrink_map(&mut self.slots.borrow_mut(), 0);
     }
 
-    pub(super) fn trim(&self, pixel_budget: usize, bytes_budget: usize) {
-        self.trim_pinned(pixel_budget, bytes_budget, None);
+    /// Trims decoded pixels and offscreen encoded bytes down to rest ceilings while preserving
+    /// recent-frame entries, mounted memoized rows (`live`), and any open lightbox image (`pin`).
+    pub(super) fn trim_rest(&self, pin: Option<(Option<&str>, &str)>) {
+        self.trim_with_global(MD_REST_PIXEL_BUDGET, MD_REST_BYTES_BUDGET, pin.and_then(|(d, s)| image_source(d, s)).as_ref(), GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_REST_BYTES_BUDGET, true, PeerScope::ParkedOnly, true);
     }
 
-    /// Enforces LRU budgets on decoded CPU pixels and retained encoded bytes, never evicting
-    /// `pin` or entries touched in the current render frame.
-    fn trim_pinned(&self, pixel_budget: usize, bytes_budget: usize, pin: Option<&Source>) {
-        let mut slots = self.slots.borrow_mut();
-        let mut pixels: usize = slots
-            .values()
-            .map(|s| match s { Slot::Decoding { image, weight, .. } => live_weight(image, *weight), _ => 0 })
-            .sum();
-        let cur_frame = (self.frame.get() > 0).then(|| self.frame.get());
-        while pixels > pixel_budget {
-            let oldest = slots
-                .iter()
-                .filter(|(k, _)| pin != Some(*k))
-                .filter_map(|(k, s)| match s {
-                    Slot::Decoding { last_used, last_frame, .. } if cur_frame != Some(*last_frame) => Some((k.clone(), *last_used)),
-                    _ => None,
-                })
-                .min_by_key(|(_, t)| *t)
-                .map(|(k, _)| k);
-            let Some(k) = oldest else { break };
-            if let Some(slot) = slots.get_mut(&k)
-                && let Slot::Decoding { image, bytes, size, weight, last_used, .. } = slot
-            {
-                pixels = pixels.saturating_sub(live_weight(image, *weight));
-                let sz = (*size).or_else(|| image.size());
-                *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
+    pub(super) fn trim(&self, pixel_budget: usize, bytes_budget: usize, global_pixel_budget: usize, pin: Option<(Option<&str>, &str)>, pixel_scope: PeerScope) {
+        self.trim_with_global(pixel_budget, bytes_budget, pin.and_then(|(d, s)| image_source(d, s)).as_ref(), global_pixel_budget, GLOBAL_MD_BYTES_BUDGET, true, pixel_scope, false);
+    }
+
+    /// Dehydrates decoded markdown pixels only (`Slot::Decoding -> Slot::Held`), keeping encoded bytes intact.
+    pub(super) fn trim_pixels(&self, pixel_budget: usize, global_px: usize, pin: Option<(Option<&str>, &str)>, protect_frame: bool, pixel_scope: PeerScope) {
+        self.trim_with_global(pixel_budget, usize::MAX, pin.and_then(|(dir, src)| image_source(dir, src)).as_ref(), global_px, usize::MAX, protect_frame, pixel_scope, false);
+    }
+
+    pub(super) fn measure_bytes(&self) -> (usize, usize) {
+        self.slots.try_borrow().map_or((0, 0), |slots| slot_totals(&slots))
+    }
+
+    pub(super) fn drain_and_measure(&self) -> (usize, usize) {
+        let _ = self.land_no_trim();
+        self.measure_bytes()
+    }
+
+    /// Evicts up to `px_excess` pixels and (only when `Parked`) `byte_excess` encoded bytes.
+    pub(super) fn evict_as_peer(&self, px_excess: usize, byte_excess: usize) -> (usize, usize) {
+        let Ok(mut slots) = self.slots.try_borrow_mut() else { return (0, 0) };
+        let parked = self.clock.is_parked();
+        let (before_px, before_bytes) = slot_totals(&slots);
+        // Never drop encoded bytes from an Active peer (memoized TurnText rows skip `get()`).
+        let bytes_target = if parked { before_bytes.saturating_sub(byte_excess) } else { usize::MAX };
+        let (after_px, after_bytes, trim) = trim_slots(&mut slots, before_px.saturating_sub(px_excess), bytes_target, None, self.clock.protect_frame(), if parked { 0 } else { 16 });
+        if trim.should_bump(parked) { self.version.fetch_add(1, Ordering::AcqRel); }
+        (before_px.saturating_sub(after_px), before_bytes.saturating_sub(after_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trim_with_global(&self, pixel_budget: usize, bytes_budget: usize, pin: Option<&Source>, global_px: usize, global_bytes: usize, protect_frame: bool, pixel_scope: PeerScope, is_rest: bool) -> bool {
+        let _ = self.land_no_trim();
+        let parked = self.clock.is_parked();
+        let cur_frame = protect_frame.then(|| self.clock.protect_frame()).flatten();
+        let floor = if parked { 0 } else { 16 };
+        let (self_px, self_bytes, mut trim) = trim_slots(&mut self.slots.borrow_mut(), pixel_budget, bytes_budget, pin, cur_frame, floor);
+        let (px_ex, byte_ex) = budget::markdown_excess(self.id, self_px, self_bytes, global_px, global_bytes, pixel_scope);
+        if px_ex > 0 || byte_ex > 0 {
+            if parked {
+                // Parked caller yields its own warm entries first, then only other Parked peers.
+                let (ap, ab, t2) = trim_slots(&mut self.slots.borrow_mut(), self_px.saturating_sub(px_ex), self_bytes.saturating_sub(byte_ex), pin, cur_frame, 0);
+                trim = trim.merge(t2);
+                let (rp, rb) = (px_ex.saturating_sub(self_px.saturating_sub(ap)), byte_ex.saturating_sub(self_bytes.saturating_sub(ab)));
+                if rp > 0 || rb > 0 { let _ = budget::trim_peer_markdown(self.id, rp, rb, PeerScope::ParkedOnly); }
+            } else {
+                let (rp, rb) = budget::trim_peer_markdown(self.id, px_ex, byte_ex, pixel_scope);
+                if rp > 0 || rb > 0 {
+                    let (_, _, t2) = trim_slots(&mut self.slots.borrow_mut(), self_px.saturating_sub(rp), self_bytes.saturating_sub(rb), pin, cur_frame, floor);
+                    trim = trim.merge(t2);
+                }
             }
         }
-        let mut bytes_total: usize = slots
-            .values()
-            .map(|s| match s { Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => bytes.len(), _ => 0 })
-            .sum();
-        while bytes_total > bytes_budget {
-            let oldest = slots
-                .iter()
-                .filter(|(k, _)| pin != Some(*k))
-                .filter_map(|(k, s)| match s {
-                    Slot::Held { last_used, .. } => Some((k.clone(), false, *last_used)),
-                    Slot::Decoding { last_used, last_frame, .. } if cur_frame != Some(*last_frame) => Some((k.clone(), true, *last_used)),
-                    _ => None,
-                })
-                .min_by_key(|(_, active, t)| (*active, *t))
-                .map(|(k, _, _)| k);
-            let Some(k) = oldest else { break };
-            if let Some(removed) = slots.remove(&k)
-                && let Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } = removed
-            {
-                bytes_total = bytes_total.saturating_sub(bytes.len());
-            }
+        let bump = trim.should_bump(parked || is_rest);
+        if bump { self.version.fetch_add(1, Ordering::AcqRel); }
+        bump
+    }
+
+    /// Drains finished reader entries into `slots` without running LRU eviction.
+    fn land_no_trim(&self) -> Option<Source> {
+        let Ok(mut slots) = self.slots.try_borrow_mut() else {
+            return None;
+        };
+        let fetched = std::mem::take(&mut *self.fetched.lock().unwrap_or_else(|e| e.into_inner()));
+        if fetched.is_empty() {
+            return None;
         }
+        let now = self.clock.next_tick();
+        let cur_frame = self.clock.protect_frame().unwrap_or(0);
+        let mut last = None;
+        for (source, read) in fetched {
+            let slot = match read {
+                Ok(l) => Slot::Decoding { image: l.image, bytes: l.bytes, size: l.size, weight: l.weight, last_used: now, last_frame: cur_frame, live: Arc::new(()) },
+                Err(reason) => Slot::Failed(reason),
+            };
+            last = Some(source.clone());
+            slots.insert(source, slot);
+        }
+        last
     }
 
     /// Takes what the readers fetched: each picture already decoding.
     fn land(&self) {
-        let fetched = std::mem::take(&mut *self.fetched.lock().unwrap_or_else(|e| e.into_inner()));
-        if fetched.is_empty() {
+        let Some(last) = self.land_no_trim() else {
             return;
-        }
-        let now = self.next_tick();
-        let cur_frame = self.frame.get();
-        let mut last = None;
-        for (source, read) in fetched {
-            let slot = match read {
-                Ok(l) => Slot::Decoding { image: l.image, bytes: l.bytes, size: l.size, weight: l.weight, last_used: now, last_frame: cur_frame },
-                Err(reason) => Slot::Failed(reason),
-            };
-            last = Some(source.clone());
-            self.slots.borrow_mut().insert(source, slot);
-        }
-        self.trim_pinned(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, last.as_ref());
+        };
+        self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&last), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true, PeerScope::ParkedThenActive, false);
     }
 
     fn cache(&self) -> Option<Arc<ImageCache>> {
@@ -424,9 +511,7 @@ impl MdStore {
             };
             let (landed, version) = (self.landed.clone(), self.version.clone());
             *self.cache.borrow_mut() = Some(Arc::new(ImageCache::new(Arc::new(move || {
-                version.fetch_add(1, Ordering::AcqRel);
-                landed.store(true, Ordering::Release);
-                waker();
+                notify_landed(&version, &landed, Some(&waker));
             }))));
         }
         self.cache.borrow().clone()
@@ -492,14 +577,11 @@ impl MdStore {
                     let bytes: Arc<[u8]> = bytes.into();
                     let size = dimensions(&bytes);
                     let eff_pt = md_effective_pt(size, max_pt);
-                    let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
-                    let weight = scaled_weight(size, max_px);
+                    let (image, _, weight) = decode_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
                     Landed { image, bytes, size, weight }
                 });
                 fetched.lock().unwrap_or_else(|e| e.into_inner()).push((source, read));
-                version.fetch_add(1, Ordering::AcqRel);
-                landed.store(true, Ordering::Release);
-                waker();
+                notify_landed(&version, &landed, Some(&waker));
             }
         })
         .is_ok()
@@ -519,6 +601,89 @@ impl MdStore {
     }
 }
 
+fn slot_totals(slots: &HashMap<Source, Slot>) -> (usize, usize) {
+    let (mut pixels, mut bytes_total) = (0usize, 0usize);
+    for s in slots.values() {
+        match s {
+            Slot::Decoding { image, bytes, weight, .. } => {
+                pixels = pixels.saturating_add(live_weight(image, bytes.len(), *weight));
+                bytes_total = bytes_total.saturating_add(bytes.len());
+            }
+            Slot::Held { bytes, .. } => bytes_total = bytes_total.saturating_add(bytes.len()),
+            Slot::Fetching | Slot::Failed(_) => {}
+        }
+    }
+    (pixels, bytes_total)
+}
+
+fn trim_slots(
+    slots: &mut HashMap<Source, Slot>,
+    pixel_budget: usize,
+    bytes_budget: usize,
+    pin: Option<&Source>,
+    cur_frame: Option<u64>,
+    shrink_floor: usize,
+) -> (usize, usize, TrimOutcome) {
+    let (mut pixels, mut bytes_total) = slot_totals(slots);
+    let mut out = TrimOutcome::default();
+    evict_lru_while(
+        slots,
+        &mut pixels,
+        pixel_budget,
+        |k, s| match s {
+            Slot::Decoding { last_used, last_frame, .. }
+                if pin != Some(k) && !is_recent_frame(*last_frame, cur_frame) =>
+            {
+                Some(*last_used)
+            }
+            _ => None,
+        },
+        |map, k| {
+            map.get_mut(&k).and_then(Slot::demote).map_or(0, |(cancelled, freed)| {
+                out.cancelled_decode |= cancelled;
+                freed
+            })
+        },
+    );
+    let protect_live = cur_frame.is_some();
+    evict_lru_while(
+        slots,
+        &mut bytes_total,
+        bytes_budget,
+        |k, s| match s {
+            Slot::Held { last_used, live, .. }
+                if pin != Some(k) && !(protect_live && Arc::strong_count(live) > 1) =>
+            {
+                Some((false, *last_used))
+            }
+            Slot::Decoding { last_used, last_frame, live, .. }
+                if pin != Some(k)
+                    && !is_recent_frame(*last_frame, cur_frame)
+                    && !(protect_live && Arc::strong_count(live) > 1) =>
+            {
+                Some((true, *last_used))
+            }
+            _ => None,
+        },
+        |map, k| match map.remove(&k) {
+            Some(Slot::Decoding { image, bytes, weight, .. }) => {
+                out.cancelled_decode |= !image.is_ready();
+                pixels = pixels.saturating_sub(live_weight(&image, bytes.len(), weight));
+                out.dropped = true;
+                bytes.len()
+            }
+            Some(Slot::Held { bytes, .. }) => {
+                out.dropped = true;
+                bytes.len()
+            }
+            _ => 0,
+        },
+    );
+    out.cleared_failed |= cap_matching(slots, MD_MAX_FAILED_ENTRIES, |s| matches!(s, Slot::Failed(_)));
+    shrink_map(slots, shrink_floor);
+    (pixels, bytes_total, out)
+}
+
 /// What image `src` reads: a public web URL as is; a verified local path (or `file:` URL)
 /// through the server, in its own directory when absolute, else in the session's. Refuses raw
 /// UNC/device paths and non-public web URLs before enqueuing any zero-click fetch.
@@ -526,6 +691,10 @@ fn image_source(directory: Option<&str>, src: &str) -> Option<Source> {
     let raw = src.trim();
     if raw.is_empty() || browser_policy::is_raw_unc_href(raw) {
         return None;
+    }
+    // A machine's file (`lnx:/home/kit/a.png`) reads through the server's machine route.
+    if let Some(path) = percent_decode_path(raw).and_then(|p| opencode_kit::machine_path::canonical(&p)) {
+        return has_image_suffix(&path).then(|| Source::File { directory: String::new(), path });
     }
     let value = raw.replace(['\\'], "/").replace("%5C", "/").replace("%5c", "/");
     let lower = value.to_ascii_lowercase();
@@ -548,7 +717,7 @@ fn image_source(directory: Option<&str>, src: &str) -> Option<Source> {
         }
         None => value,
     };
-    let path = decode(&path)?;
+    let path = percent_decode_path(&path)?;
     if browser_policy::is_raw_unc_href(&path) || browser_policy::is_unc_or_device_path(&path) {
         return None;
     }
@@ -556,8 +725,7 @@ fn image_source(directory: Option<&str>, src: &str) -> Option<Source> {
     if !drive && path.split_once(':').is_some_and(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))) {
         return None;
     }
-    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;
-    if !IMAGE_TYPES.contains(&ext.as_str()) {
+    if !has_image_suffix(&path) {
         return None;
     }
     if drive || path.starts_with('/') {
@@ -566,53 +734,6 @@ fn image_source(directory: Option<&str>, src: &str) -> Option<Source> {
         return Some(Source::File { directory: dir, path: name.to_owned() });
     }
     Some(Source::File { directory: directory?.to_owned(), path })
-}
-
-/// The host to ask a favicon for: a public name, not GitHub's (it keeps its mark), nor a
-/// reserved, local, credentialed, or private one (`publicFaviconHost`, `privateFaviconSuffix`).
-fn favicon_host(url: &str) -> Option<String> {
-    if !browser_policy::is_public_http_url(url) {
-        return None;
-    }
-    let rest = url.split_once("://").filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.split(':').next()?.to_ascii_lowercase();
-    if host == "github.com" || host == "home.arpa" || host.ends_with(".home.arpa") {
-        return None;
-    }
-    const PRIVATE: [&str; 9] = [".alt", ".example", ".internal", ".invalid", ".local", ".localhost", ".onion", ".test", ".ts.net"];
-    if PRIVATE.iter().any(|s| host.ends_with(s)) {
-        return None;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    let tld = labels.last()?;
-    let public = labels.len() >= 2
-        && (2..=63).contains(&tld.len())
-        && tld.chars().all(|c| c.is_ascii_lowercase())
-        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    // Desktop asks with the URL's host, port included.
-    public.then(|| authority.to_ascii_lowercase())
-}
-
-fn encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-fn decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let v = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16).ok()?;
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok().filter(|p| !p.chars().any(char::is_control) && !p.starts_with("//"))
 }
 
 /// What a reply's markdown needs to show pictures: the store and the session's directory.

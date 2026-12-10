@@ -14,7 +14,7 @@ use opencode_servers::health::Indicator;
 // Add project at the end), then its sign-in button or its projects.
 
 /// The chevron's turn (`transition-transform duration-150 ease-in-out`).
-const TURN: Curve = Curve::tween(0.15, Easing::cubic(0.42, 0.0, 0.58, 1.0));
+const TURN: Spring = Spring::new(0.15, 0.0);
 
 /// Home groups its projects by server: more than one is listed, or one is signing in
 /// (`view.tsx:247-251`).
@@ -31,7 +31,7 @@ pub(super) fn groups(s: &App, p: &Pal, dropdown: bool, width: f32) -> El {
     for v in &s.kernel.slots.get(&crate::projects::HOME_STATE).servers {
         let collapsed = home_state::collapsed(&v.key);
         let selected = sel.server.as_ref() == Some(&v.key) && sel.directory.is_none();
-        let mut group = col().key(format!("home-server-{}", v.key)).w_full().gap(4.0).child(server_row(s, p, v, selected, collapsed));
+        let mut group = col().key(["home-server-", v.key.as_str()].concat()).w_full().gap(4.0).child(server_row(s, p, v, selected, collapsed));
         let signing = v.sign_in_required() || v.connecting();
         let projects = projects_of(s, v);
         if signing {
@@ -93,9 +93,9 @@ fn server_row(s: &App, p: &Pal, v: &ServerView, selected: bool, collapsed: bool)
         .radius(4.0)
         .center()
         .opacity(if can_toggle { 1.0 } else { 0.4 })
-        .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon_muted).rotate(if collapsed || !can_toggle { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl().rotate_motion(TURN));
+        .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon_muted).icon_rotation(if collapsed || !can_toggle { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl().motion(TURN));
     let chevron = if can_toggle {
-        chevron.hover(p.hover).expanded(!collapsed).on_press_tx(move |_: &mut App, tx: &mut Tx| home_state::toggle_collapsed(&chevron_key, tx))
+        chevron.hover(p.hover).expanded(!collapsed).on_press(move |_: &mut App, tx: &mut Tx| home_state::toggle_collapsed(&chevron_key, tx))
     } else {
         chevron.disabled(true).on_press(|_: &mut App| {})
     };
@@ -131,15 +131,15 @@ fn server_row(s: &App, p: &Pal, v: &ServerView, selected: bool, collapsed: bool)
         .child(chevron)
         .child(el().key("status").size(16.0, 16.0).mr(-2.0).center().child(indicator(p, crate::servers::health::indicator(&v.key))))
         .child(label);
-    let nav = if healthy || auth { nav.on_press_tx(move |s: &mut App, tx: &mut Tx| focus(s, &focus_key, tx)) } else { nav };
+    let nav = if healthy || auth { nav.on_press(move |s: &mut App, tx: &mut Tx| focus(s, &focus_key, tx)) } else { nav };
 
     // `pl-2`, two 20 pt buttons `gap-1`, `right-1`: the fade runs over the first 8.
     let actions_w = 8.0 + 20.0 + 4.0 + 20.0;
     let fade = surface(hovered);
     let (menu_target, add_target) = (key.clone(), key.clone());
     let add_enabled = !v.failed() || auth;
-    let mut add = super::projects::icon_button(p, &format!("home-server-add-{}", v.key), t!("home.project.add"), &ic::FOLDER_ADD_LEFT, false).help(t!("home.project.add"));
-    add = if add_enabled { add.on_press_tx(move |s: &mut App, tx: &mut Tx| choose_project(s, &add_target, tx)) } else { add.disabled(true).opacity(0.5).hit().cursor(rune::Cursor::NotAllowed) };
+    let mut add = super::projects::icon_button(p, &["home-server-add-", v.key.as_str()].concat(), t!("home.project.add"), &ic::FOLDER_ADD_LEFT, false).help(t!("home.project.add"));
+    add = if add_enabled { add.on_press(move |s: &mut App, tx: &mut Tx| choose_project(s, &add_target, tx)) } else { add.disabled(true).opacity(0.5).hit().cursor(rune::Cursor::NotAllowed) };
     let actions = row()
         .key("actions")
         // 2 clear of the row's top and bottom, where the row's inset focus ring runs.
@@ -152,7 +152,7 @@ fn server_row(s: &App, p: &Pal, v: &ServerView, selected: bool, collapsed: bool)
         .child(super::projects::icon_button(p, &menu, t!("common.moreOptions"), &ic::OUTLINE_DOTS, menu_open).menu_button(menu.clone(), move |s: &mut App, tx: &mut Tx| open_menu(s, &menu_target, tx)))
         .child(add);
     let mut r = row()
-        .key(format!("hs-{}", v.key))
+        .key(["hs-", v.key.as_str()].concat())
         .w_full()
         .h(28.0)
         .center_y()
@@ -182,7 +182,7 @@ fn indicator(p: &Pal, mark: Indicator) -> El {
         Indicator::Unreachable => dot(crate::widgets::status_ink(p, "failed")),
         Indicator::Unknown => dot(p.icon_faint),
         Indicator::Auth => row().key("lock").w(6.0).h(14.0).center().role("status").label_static(t!("server.status.authentication")).child(icon(&ic::LOCK, 14.0).color(p.icon_muted)),
-        Indicator::Connecting => row().key("loader").w(6.0).h(14.0).center().role("status").label_static(t!("server.status.connecting")).child(session_view::style::activity_ring_sized(p, 12.0)),
+        Indicator::Connecting => row().key("loader").w(6.0).h(14.0).center().role("status").label_static(t!("server.status.connecting")).child(rune_kit::Loader::new().size(12.0).build(&crate::palette::kit(p))),
         Indicator::Incompatible => icon(&ic::WARNING, 14.0).key("warning").color(token("icon-warning-base", p.v1_icon_warning)),
     }
 }
@@ -196,18 +196,18 @@ fn authenticate_button(p: &Pal, v: &ServerView) -> El {
     #[allow(deprecated)]
     let mut b = crate::widgets::button(label, rune_kit::ButtonVariant::Neutral).size(rune_kit::ButtonSize::Small);
     if connecting {
-        let ring = session_view::style::activity_ring_sized(p, 14.0);
+        let ring = rune_kit::Loader::new().size(14.0).build(&crate::palette::kit(p));
         b = b.disabled(true).label_with(move |font, color| row().gap(6.0).center_y().child(ring).child(text(label).font(font).color(color)));
     } else {
-        b = b.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        b = b.on_press(move |s: &mut App, tx: &mut Tx| {
             authenticate(s, &key, tx);
         });
     }
-    b.build(crate::palette::kit(p)).key("home-server-authenticate").w_full()
+    b.build(&crate::palette::kit(p)).key("home-server-authenticate").w_full()
 }
 
 fn menu_key(key: &ServerKey) -> String {
-    format!("hs-menu-{key}")
+    ["hs-menu-", key.as_str()].concat()
 }
 
 /// A server row: Home focuses the server, all of its projects; one waiting for a sign-in asks
@@ -238,7 +238,7 @@ fn authenticate(s: &mut App, key: &ServerKey, tx: &mut Tx) -> bool {
         }
         // A plugin's server signs in through its plugin (`ServerConnection.authenticate`).
         ServerConn::Plugin { .. } => crate::plugin_host::connect_server(s, key.as_str(), tx),
-        ServerConn::Sidecar { .. } => {}
+        ServerConn::Sidecar { .. } => crate::view::server_unavailable::recover_signed_out(s, key, tx),
     }
     true
 }
@@ -260,14 +260,14 @@ pub(super) fn choose_project(s: &mut App, key: &ServerKey, tx: &mut Tx) {
 }
 
 /// `ServerRowMenuView`: Edit (an added server's), Hide from project list (the app's own, while
-/// another shows), then Remove (an added server's).
+/// another shows), then Remove… (an added server's, which asks first).
 fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     let Some(v) = s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().find(|v| v.key == *key) else { return };
     let http = match &v.conn {
         ServerConn::Http { http, .. } => Some(http.url.clone()),
         _ => None,
     };
-    let can_hide = v.conn.builtin() && s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() > 1;
+    let can_hide = crate::servers::registry::can_hide(s, key);
     let mut menu = Menu::new(t!("settings.section.server"))
         .min_width(160.0)
         .align(Align::End)
@@ -275,24 +275,19 @@ fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
         .group(t!("settings.section.server"))
         .item(Item::new("edit", t!("dialog.server.menu.edit")).enabled(http.is_some()));
     if can_hide {
-        menu = menu.item(Item::new("hide", t!("dialog.server.menu.hide")));
+        menu = menu.item(Item::new("hide", t!("server.menu.hide")));
     }
     if http.is_some() {
-        menu = menu.separator().item(Item::new("remove", t!("dialog.server.menu.remove")));
+        menu = menu.separator().item(Item::new("remove", [t!("dialog.server.menu.remove"), "…"].concat()));
     }
-    tx.instant();
     let key = key.clone();
     popup::open_drawn(s, menu, menu_key(&key), tx, move |s: &mut App, picked, tx| match (picked, &http) {
         (Some("edit"), Some(url)) => crate::servers::dialog::open(s, Some(url), tx),
         (Some("hide"), _) => {
             tx.instant();
-            home_state::set_hidden(&key, true);
+            s.set_server_hidden_tx(&key, true, tx);
         }
-        (Some("remove"), Some(url)) => {
-            tx.instant();
-            crate::servers::remove_offering(s, url);
-            crate::servers::dialog::sync(s, tx);
-        }
+        (Some("remove"), Some(url)) => crate::servers::remove::ask(s, url, tx),
         _ => {}
     });
 }

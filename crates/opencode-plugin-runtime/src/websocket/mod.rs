@@ -1,5 +1,5 @@
-//! App-independent Luau `WebSocket` service (`WebSocket:Connect`) with an explicit lifecycle
-//! state machine, bounded outbound/inbound queues with byte-budget backpressure, TLS via
+//! App-independent PsychoScript (JS) `WebSocket` service (`WebSocket.Connect`) with an explicit
+//! lifecycle state machine, bounded outbound/inbound queues with byte-budget backpressure, TLS via
 //! `net-trust`, and automatic teardown when the owning plugin half reloads or stops.
 
 #![forbid(unsafe_code)]
@@ -10,14 +10,15 @@ mod native;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mlua::{FromLua, Function, Lua, MultiValue, Table, Value};
 use opencode_plugin_spec as spec;
-use rune_luau::Data;
+use rune_psychoscript::bridge::{HostCtx, Val};
+use rune_psychoscript::{JsError, JsFn, JsResult, JsVal};
 
-use crate::luau::method;
+use crate::bindings::{HostHandle, records::web_socket_handle as ws_keys, services::web_socket as binding};
+use crate::js::{arg_opt_i64, arg_opt_str, arg_val, call_fn_val, method, record};
 
 /// Bounded outbound frames per socket.
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,7 +114,7 @@ pub fn step(phase: &mut WsPhase, event: WsEvent) -> Vec<WsEffect> {
     }
 }
 
-/// Signal payload ready to marshal directly into Luau (preserving native `buffer` for binary frames).
+/// Signal payload ready to marshal directly into JS (preserving native `Uint8Array` for binary frames).
 pub enum WsPayload {
     Empty,
     Message { text: Option<String>, bytes: Option<Vec<u8>>, binary: bool },
@@ -122,34 +123,24 @@ pub enum WsPayload {
 }
 
 impl WsPayload {
-    pub fn into_lua_args(&self, lua: &Lua) -> mlua::Result<MultiValue> {
-        let mut args = MultiValue::new();
+    pub fn into_js_args(&self, ctx: &mut HostCtx<'_>) -> Vec<Val> {
         match self {
-            Self::Empty => {}
-            Self::Message { text, bytes, binary } => {
-                let t = lua.create_table()?;
-                t.raw_set("binary", *binary)?;
-                if let Some(s) = text {
-                    t.raw_set("text", s.as_str())?;
-                }
+            Self::Empty => Vec::new(),
+            Self::Message { text, bytes, binary } => vec![record(ctx, 3, |t| {
+                t.bool("binary", *binary);
+                t.opt_str("text", text.as_deref());
                 if let Some(b) = bytes {
-                    t.raw_set("bytes", lua.create_buffer(b)?)?;
+                    t.bytes("bytes", b);
                 }
-                args.push_back(Value::Table(t));
-            }
-            Self::Closed { code, reason } => {
-                let t = lua.create_table()?;
-                t.raw_set("code", *code)?;
-                t.raw_set("reason", reason.as_str())?;
-                args.push_back(Value::Table(t));
-            }
-            Self::Error { message } => {
-                let t = lua.create_table()?;
-                t.raw_set("message", message.as_str())?;
-                args.push_back(Value::Table(t));
-            }
+            })],
+            Self::Closed { code, reason } => vec![record(ctx, 2, |t| {
+                t.int("code", *code);
+                t.str("reason", reason);
+            })],
+            Self::Error { message } => vec![record(ctx, 1, |t| {
+                t.str("message", message);
+            })],
         }
-        Ok(args)
     }
 }
 
@@ -216,6 +207,7 @@ impl InboxState {
 #[derive(Default)]
 pub(super) struct Inbox {
     pub(super) state: Mutex<InboxState>,
+    pub(super) has_pending: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) space_ready: std::sync::Condvar,
 }
@@ -254,17 +246,16 @@ impl Control {
     }
 
     fn close(&self, code: u16, reason: String) {
-        let effects = match self.phase.lock() {
-            Ok(mut p) => step(&mut p, WsEvent::CloseRequested { code, reason }),
-            Err(_) => return,
+        let effects = {
+            let Ok(mut p) = self.phase.lock() else { return };
+            step(&mut p, WsEvent::CloseRequested { code, reason })
         };
         for effect in effects {
             if let WsEffect::SendClose { code, reason } = effect {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    if let Ok(mut slot) = self.pending_close.lock() {
-                        *slot = Some((code, reason.clone()));
-                    }
+                    let prev = self.pending_close.lock().ok().and_then(|mut slot| slot.replace((code, reason.clone())));
+                    drop(prev);
                     self.tx.try_send(OutboundCmd::Close { code, reason }).ok();
                     self.inbox.space_ready.notify_all();
                 }
@@ -278,9 +269,8 @@ impl Control {
     }
 
     fn abort(&self) {
-        if let Ok(mut p) = self.phase.lock() {
-            let _ = step(&mut p, WsEvent::Abort);
-        }
+        let effects = self.phase.lock().ok().map(|mut p| step(&mut p, WsEvent::Abort));
+        drop(effects);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.tx.try_send(OutboundCmd::Abort).ok();
@@ -294,25 +284,34 @@ impl Control {
     }
 
     pub(super) fn apply_event(&self, event: WsEvent) {
-        let effects = match self.phase.lock() {
-            Ok(mut p) => step(&mut p, event),
-            Err(_) => return,
+        let mut effects = {
+            let Ok(mut p) = self.phase.lock() else { return };
+            step(&mut p, event)
         };
         if effects.is_empty() {
             return;
         }
-        if let Ok(mut q) = self.inbox.state.lock() {
-            for effect in effects {
-                let item = match effect {
-                    WsEffect::EmitOpened => Inbound::Opened,
-                    WsEffect::EmitMessage { text, bytes, binary } => Inbound::Message { text, bytes, binary },
-                    WsEffect::EmitError(msg) => Inbound::Error(msg),
-                    WsEffect::EmitClosed { code, reason } => Inbound::Closed { code, reason },
-                    WsEffect::SendClose { .. } => continue,
-                };
-                q.push(self.id, item);
+        {
+            let lock = self.inbox.state.lock();
+            if let Ok(mut q) = lock {
+                let mut pushed = false;
+                for effect in effects.drain(..) {
+                    let item = match effect {
+                        WsEffect::EmitOpened => Inbound::Opened,
+                        WsEffect::EmitMessage { text, bytes, binary } => Inbound::Message { text, bytes, binary },
+                        WsEffect::EmitError(msg) => Inbound::Error(msg),
+                        WsEffect::EmitClosed { code, reason } => Inbound::Closed { code, reason },
+                        WsEffect::SendClose { .. } => continue,
+                    };
+                    q.push(self.id, item);
+                    pushed = true;
+                }
+                if pushed {
+                    self.inbox.has_pending.store(true, Ordering::Release);
+                }
             }
         }
+        drop(effects);
         if let Some(w) = &self.waker {
             w();
         }
@@ -322,10 +321,10 @@ impl Control {
 struct WsEntry {
     vm: u64,
     control: Control,
-    opened: Value,
-    message: Value,
-    closed: Value,
-    error: Value,
+    opened: JsVal,
+    message: JsVal,
+    closed: JsVal,
+    error: JsVal,
 }
 
 /// All live WebSockets belonging to one plugin half.
@@ -342,6 +341,11 @@ impl Drop for WebSockets {
 }
 
 impl WebSockets {
+    /// Whether any WebSocket event is queued for draining (lock-free fast path).
+    pub fn has_pending(&self) -> bool {
+        self.inbox.has_pending.load(Ordering::Acquire)
+    }
+
     /// Whether this half has any open or connecting WebSockets.
     pub fn is_busy(&self) -> bool {
         !self.conns.borrow().is_empty()
@@ -349,41 +353,49 @@ impl WebSockets {
 
     /// Drains up to [`MAX_DRAIN_PER_POLL`] queued WebSocket events for `vm`, returning
     /// `(deliveries, has_more)` so bursts spread smoothly across frames.
-    pub fn drain(&self, vm: u64) -> (Vec<(Value, WsPayload)>, bool) {
+    pub fn drain(&self, vm: u64) -> (Vec<(JsVal, WsPayload)>, bool) {
+        if !self.inbox.has_pending.load(Ordering::Acquire) {
+            return (Vec::new(), false);
+        }
         let mut popped = Vec::new();
-        let has_more = match self.inbox.state.lock() {
-            Ok(mut q) => {
-                if q.queue.is_empty() {
-                    return (Vec::new(), false);
-                }
-                let mut kept = VecDeque::new();
-                let mut remaining_for_vm = false;
-                let conns = self.conns.borrow();
-                while let Some((id, ev)) = q.queue.pop_front() {
-                    let belongs = conns.get(&id).is_some_and(|e| e.vm == vm);
-                    if !belongs {
-                        let bytes = ev.byte_len();
-                        if conns.contains_key(&id) {
-                            kept.push_back((id, ev));
-                        } else {
-                            q.subtract_bytes(id, bytes);
-                        }
-                        continue;
-                    }
-                    if popped.len() < MAX_DRAIN_PER_POLL {
+        let (has_more, retired_queue, discarded) = {
+            let Ok(mut q) = self.inbox.state.lock() else {
+                return (Vec::new(), false);
+            };
+            if q.queue.is_empty() {
+                self.inbox.has_pending.store(false, Ordering::Release);
+                return (Vec::new(), false);
+            }
+            let mut kept = VecDeque::new();
+            let mut discarded = Vec::new();
+            let mut remaining_for_vm = false;
+            let conns = self.conns.borrow();
+            while let Some((id, ev)) = q.queue.pop_front() {
+                let belongs = conns.get(&id).is_some_and(|e| e.vm == vm);
+                if !belongs {
+                    if conns.contains_key(&id) {
+                        kept.push_back((id, ev));
+                    } else {
                         let bytes = ev.byte_len();
                         q.subtract_bytes(id, bytes);
-                        popped.push((id, ev));
-                    } else {
-                        remaining_for_vm = true;
-                        kept.push_back((id, ev));
+                        discarded.push(ev);
                     }
+                    continue;
                 }
-                q.queue = kept;
-                remaining_for_vm
+                if popped.len() < MAX_DRAIN_PER_POLL {
+                    let bytes = ev.byte_len();
+                    q.subtract_bytes(id, bytes);
+                    popped.push((id, ev));
+                } else {
+                    remaining_for_vm = true;
+                    kept.push_back((id, ev));
+                }
             }
-            Err(_) => return (Vec::new(), false),
+            let old_queue = std::mem::replace(&mut q.queue, kept);
+            self.inbox.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+            (remaining_for_vm, old_queue, discarded)
         };
+        drop((retired_queue, discarded));
         #[cfg(not(target_arch = "wasm32"))]
         if !popped.is_empty() {
             self.inbox.space_ready.notify_all();
@@ -421,19 +433,28 @@ impl WebSockets {
             }
             keep
         });
-        if !removed.is_empty() && let Ok(mut q) = self.inbox.state.lock() {
-            let mut kept = VecDeque::with_capacity(q.queue.len());
-            while let Some((id, ev)) = q.queue.pop_front() {
-                if removed.contains(&id) {
-                    let bytes = ev.byte_len();
-                    q.subtract_bytes(id, bytes);
-                } else {
-                    kept.push_back((id, ev));
+        if !removed.is_empty() {
+            let purged = self.inbox.state.lock().ok().map(|mut q| {
+                let mut kept = VecDeque::with_capacity(q.queue.len());
+                let mut discarded = Vec::new();
+                while let Some((id, ev)) = q.queue.pop_front() {
+                    if removed.contains(&id) {
+                        let bytes = ev.byte_len();
+                        q.subtract_bytes(id, bytes);
+                        discarded.push(ev);
+                    } else {
+                        kept.push_back((id, ev));
+                    }
                 }
+                let old_queue = std::mem::replace(&mut q.queue, kept);
+                self.inbox.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+                (old_queue, discarded)
+            });
+            if let Some(retired) = purged {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.inbox.space_ready.notify_all();
+                drop(retired);
             }
-            q.queue = kept;
-            #[cfg(not(target_arch = "wasm32"))]
-            self.inbox.space_ready.notify_all();
         }
     }
 }
@@ -441,54 +462,88 @@ impl WebSockets {
 static NEXT_WS: AtomicU64 = AtomicU64::new(1);
 
 /// Validates an RFC 6455 close code (1000 or 3000..=4999) and reason byte length (<= 123).
-fn validate_close(code: Option<i64>, reason: Option<String>) -> mlua::Result<(u16, String)> {
+fn validate_close(code: Option<i64>, reason: Option<String>) -> JsResult<(u16, String)> {
     let code = match code {
         None => 1000u16,
         Some(n) if n == 1000 || (3000..=4999).contains(&n) => n as u16,
-        Some(n) => return Err(mlua::Error::runtime(format!("WebSocketHandle:Close invalid status code {n} (expected 1000 or 3000-4999)"))),
+        Some(n) => {
+            return Err(JsError::runtime(format!(
+                "WebSocketHandle.Close invalid status code {n} (expected 1000 or 3000-4999)"
+            )));
+        }
     };
     let reason = reason.unwrap_or_default();
     if reason.len() > 123 {
-        return Err(mlua::Error::runtime("WebSocketHandle:Close reason exceeds 123 bytes (RFC 6455)"));
+        return Err(JsError::runtime(
+            "WebSocketHandle.Close reason exceeds 123 bytes (RFC 6455)",
+        ));
     }
     Ok((code, reason))
 }
 
-/// Populates the `WebSocket` service table (`Connect`).
+struct WebSocketHost<F> {
+    sockets: Rc<WebSockets>,
+    get_vm: F,
+    script_signal: JsFn,
+    get_waker: fn() -> Option<rune::Waker>,
+}
+
+impl<F: Fn() -> u64 + 'static> binding::Service for WebSocketHost<F> {
+    fn connect(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        url: String,
+        opts: Option<spec::WsConnectOptions>,
+    ) -> JsResult<HostHandle<spec::WebSocketHandle>> {
+        connect(
+            ctx,
+            &self.sockets,
+            (self.get_vm)(),
+            &self.script_signal,
+            self.get_waker,
+            url,
+            opts.unwrap_or_default(),
+        )
+        .map(HostHandle::new)
+    }
+}
+
+/// Populates the `WebSocket` service object (`Connect`) for the given plugin `half`.
 pub fn build(
-    lua: &Lua,
-    t: &Table,
+    ctx: &mut HostCtx<'_>,
+    obj: Val,
+    half: spec::Half,
     sockets: Rc<WebSockets>,
     get_vm: impl Fn() -> u64 + 'static,
-    script_signal: Function,
+    script_signal: JsFn,
     get_waker: fn() -> Option<rune::Waker>,
-) -> mlua::Result<()> {
-    method(lua, t, "Connect", move |lua, (url, opts): (String, Value)| {
-        connect(lua, &sockets, get_vm(), &script_signal, get_waker, url, opts)
-    })
+) -> JsResult<()> {
+    binding::register(ctx, obj, half, Rc::new(WebSocketHost { sockets, get_vm, script_signal, get_waker }))
 }
 
 fn connect(
-    lua: &Lua,
+    ctx: &mut HostCtx<'_>,
     sockets: &Rc<WebSockets>,
     vm: u64,
-    script_signal: &Function,
+    script_signal: &JsFn,
     get_waker: fn() -> Option<rune::Waker>,
     url: String,
-    opts_val: Value,
-) -> mlua::Result<Table> {
-    let opts: spec::WsConnectOptions = if opts_val.is_nil() {
-        spec::WsConnectOptions::default()
-    } else {
-        Data::from_lua(opts_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("WsConnectOptions: {e}")))?
-    };
+    opts: spec::WsConnectOptions,
+) -> JsResult<Val> {
 
-    let opened: Value = script_signal.call(())?;
-    let message: Value = script_signal.call(())?;
-    let closed: Value = script_signal.call(())?;
-    let error: Value = script_signal.call(())?;
+    let sig_fn = script_signal.val(ctx);
+    let opened_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+    let message_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+    let closed_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+    let error_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+    let opened = JsVal::pin(ctx, opened_val)
+        .ok_or_else(|| JsError::runtime("WebSocket.Connect: failed to pin Opened signal"))?;
+    let message = JsVal::pin(ctx, message_val)
+        .ok_or_else(|| JsError::runtime("WebSocket.Connect: failed to pin Message signal"))?;
+    let closed = JsVal::pin(ctx, closed_val)
+        .ok_or_else(|| JsError::runtime("WebSocket.Connect: failed to pin Closed signal"))?;
+    let error = JsVal::pin(ctx, error_val)
+        .ok_or_else(|| JsError::runtime("WebSocket.Connect: failed to pin Error signal"))?;
 
     let id = NEXT_WS.fetch_add(1, Ordering::Relaxed);
     let phase = Arc::new(Mutex::new(WsPhase::Connecting));
@@ -508,40 +563,53 @@ fn connect(
         waker,
     };
 
-    let h = lua.create_table()?;
-    h.raw_set("Opened", opened.clone())?;
-    h.raw_set("Message", message.clone())?;
-    h.raw_set("Closed", closed.clone())?;
-    h.raw_set("Error", error.clone())?;
+    let h = ctx.new_object(7);
+    ctx.obj_set(h, ws_keys::KEY_OPENED, opened_val);
+    ctx.obj_set(h, ws_keys::KEY_MESSAGE, message_val);
+    ctx.obj_set(h, ws_keys::KEY_CLOSED, closed_val);
+    ctx.obj_set(h, ws_keys::KEY_ERROR, error_val);
 
     let c = control.clone();
-    method(lua, &h, "Send", move |_, data: Value| match data {
-        Value::String(s) => {
+    method(ctx, h, ws_keys::KEY_SEND.as_str(), move |ctx, args| {
+        let data = arg_val(args, 0);
+        if let Some(bytes) = ctx.as_bytes(data) {
             #[cfg(not(target_arch = "wasm32"))]
-            { Ok(c.send(OutboundCmd::Text(s.to_string_lossy()))) }
+            {
+                return Ok(Val::bool(c.send(OutboundCmd::Binary(bytes.to_vec()))));
+            }
             #[cfg(target_arch = "wasm32")]
-            { let _ = (&c, s); Ok(false) }
+            {
+                let _ = (&c, bytes);
+                return Ok(Val::bool(false));
+            }
         }
-        Value::Buffer(b) => {
+        if let Some(text) = ctx.as_str(data) {
             #[cfg(not(target_arch = "wasm32"))]
-            { Ok(c.send(OutboundCmd::Binary(b.to_vec()))) }
+            {
+                return Ok(Val::bool(c.send(OutboundCmd::Text(text))));
+            }
             #[cfg(target_arch = "wasm32")]
-            { let _ = (&c, b); Ok(false) }
+            {
+                let _ = (&c, text);
+                return Ok(Val::bool(false));
+            }
         }
-        _ => Err(mlua::Error::runtime("WebSocketHandle:Send expects a string or buffer")),
-    })?;
+        Err(JsError::type_error("WebSocketHandle.Send expects a string or Uint8Array"))
+    });
 
     let c = control.clone();
-    method(lua, &h, "Close", move |_, (code, reason): (Option<i64>, Option<String>)| {
+    method(ctx, h, ws_keys::KEY_CLOSE.as_str(), move |ctx, args| {
+        let code = arg_opt_i64(args, 0)?;
+        let reason = arg_opt_str(ctx, args, 1)?;
         let (code, reason) = validate_close(code, reason)?;
         c.close(code, reason);
-        Ok(())
-    })?;
+        Ok(Val::UNDEFINED)
+    });
 
     let c = control.clone();
-    method(lua, &h, "State", move |_, ()| Ok(c.state().as_str()))?;
+    method(ctx, h, ws_keys::KEY_STATE.as_str(), move |ctx, _| Ok(ctx.new_str(c.state().as_str())));
 
-    // Register entry BEFORE spawning the worker so no thread can ever outlive or leak on Lua error.
+    // Register entry BEFORE spawning the worker so no thread can ever outlive or leak on error.
     sockets.conns.borrow_mut().insert(
         id,
         WsEntry {

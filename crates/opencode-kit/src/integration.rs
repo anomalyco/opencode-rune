@@ -95,6 +95,9 @@ pub struct Connection {
     pub method: String,
     /// Set when the connection needs a fresh sign-in.
     pub status: Option<ConnectionStatus>,
+    /// Experimental: the configured identity this sign-in belongs to (`experimental.identity`),
+    /// shared by every provider and MCP server that uses it.
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +116,8 @@ pub struct Authorization {
     pub code: bool,
     /// The sign-in also takes the redirect URL pasted from the browser.
     pub paste: bool,
+    /// A note the provider wants shown while the user signs in, such as terms that apply.
+    pub notice: Option<String>,
     pub created: i64,
     pub expires: i64,
 }
@@ -160,14 +165,28 @@ impl Integration {
     /// The methods the dialog offers, as the TUI orders them: sign-ins first, API keys last
     /// (`connectMethods`). Environment variables connect nothing from here.
     pub fn connect_methods(&self) -> Vec<Method> {
-        let mut out: Vec<Method> = self.methods.iter().filter(|m| m.kind != MethodKind::Env).cloned().collect();
-        out.sort_by_key(|m| m.kind == MethodKind::Key);
+        let count = self.methods.iter().filter(|m| m.kind != MethodKind::Env).count();
+        let mut out = Vec::with_capacity(count);
+        out.extend(
+            self.methods
+                .iter()
+                .filter(|m| !matches!(m.kind, MethodKind::Env | MethodKind::Key))
+                .cloned(),
+        );
+        out.extend(self.methods.iter().filter(|m| m.kind == MethodKind::Key).cloned());
         out
     }
 
     /// The stored credentials, the active one first, as the server lists them.
     pub fn accounts(&self) -> Vec<&Connection> {
         self.connections.iter().filter(|c| c.credential).collect()
+    }
+
+    /// The sign-in of an identity among the accounts, if any: an identity has only that one.
+    pub fn identity_account(&self) -> Option<&Connection> {
+        self.connections
+            .iter()
+            .find(|c| c.credential && c.identity.as_deref().is_some_and(|id| !id.is_empty()))
     }
 }
 
@@ -182,8 +201,8 @@ fn s(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().map(str::to_owned)
 }
 
-fn list(v: &Value) -> Vec<Value> {
-    v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default()
+fn list(v: &Value) -> &[Value] {
+    v["data"].as_array().or_else(|| v.as_array()).map_or(&[], Vec::as_slice)
 }
 
 pub fn parse_integration(v: &Value) -> Integration {
@@ -238,7 +257,7 @@ fn parse_field(v: &Value) -> Option<Field> {
         hidden: v["hidden"].as_bool().unwrap_or(false),
         custom: v["custom"].as_bool().unwrap_or(false),
         placeholder: s(v, "placeholder"),
-        default: Some(v["default"].clone()).filter(|d| !d.is_null()),
+        default: v.get("default").filter(|d| !d.is_null()).cloned(),
         options,
         when,
         min_items: v["minItems"].as_u64().map(|n| n as usize),
@@ -250,10 +269,11 @@ fn parse_connection(v: &Value) -> Connection {
     let credential = v["type"].as_str() == Some("credential");
     let status = v["status"].is_object().then(|| ConnectionStatus { message: s(&v["status"], "message").unwrap_or_default(), url: s(&v["status"], "url") });
     if credential {
-        return Connection { credential, id: s(v, "id").unwrap_or_default(), label: s(v, "label").unwrap_or_default(), method: s(v, "method").unwrap_or_default(), status };
+        let identity = s(&v["experimental"], "identity").filter(|id| !id.is_empty());
+        return Connection { credential, id: s(v, "id").unwrap_or_default(), label: s(v, "label").unwrap_or_default(), method: s(v, "method").unwrap_or_default(), status, identity };
     }
     let name = s(v, "name").unwrap_or_default();
-    Connection { credential, label: format!("${name}"), id: name, method: String::new(), status }
+    Connection { credential, label: format!("${name}"), id: name, method: String::new(), status, identity: None }
 }
 
 pub fn parse_authorization(v: &Value) -> Authorization {
@@ -264,6 +284,7 @@ pub fn parse_authorization(v: &Value) -> Authorization {
         instructions: s(d, "instructions").unwrap_or_default(),
         code: d["mode"].as_str() == Some("code"),
         paste: d["paste"].as_bool().unwrap_or(false),
+        notice: s(d, "notice").filter(|n| !n.is_empty()),
         created: d["time"]["created"].as_i64().unwrap_or(0),
         expires: d["time"]["expires"].as_i64().unwrap_or(0),
     }
@@ -384,15 +405,21 @@ impl Server {
             extra.push((name, v.as_str()));
         }
         let body_bytes = body.filter(|_| method != "GET" && method != "HEAD").map(|b| b.to_string().into_bytes());
-        let effective_timeout = timeout.unwrap_or_else(|| {
-            if method == "GET" { Duration::from_secs(30) } else { Duration::from_secs(600) }
-        });
+        let base_path = path.split('?').next().unwrap_or(&path);
+        // `/btw` (`POST /api/session/:id/generate`, `opencode#67674`) relies on the server/provider
+        // timeouts rather than a fixed client deadline unless the caller passed one explicitly.
+        let effective_timeout = match timeout {
+            Some(d) => Some(d),
+            None if method == "POST" && base_path.starts_with("/api/session/") && base_path.ends_with("/generate") => None,
+            None if method == "GET" => Some(Duration::from_secs(30)),
+            None => Some(Duration::from_secs(600)),
+        };
         let answer = self
-            .exchange(method, &path, body_bytes.as_deref(), Some(effective_timeout), &extra)
+            .exchange(method, &path, body_bytes.as_deref(), effective_timeout, &extra)
             .map_err(|e| e.to_string())?;
         let status = answer.status;
         let text = String::from_utf8_lossy(&answer.body).into_owned();
-        let json = serde_json::from_slice::<Value>(&answer.body).ok();
+        let json = crate::json::from_slice::<Value>(&answer.body).ok();
         Ok((status, json, text))
     }
 
@@ -474,9 +501,11 @@ impl Server {
         self.call("GET", &format!("/api/mcp{}", location_query(dir)), None).map(|v| parse_mcp(&v))
     }
 
-    /// Connects (`enabled`) or disconnects an MCP server of a location.
+    /// Connects (`enabled`) or disconnects an MCP server of a location
+    /// (`MCP_TOGGLE_TIMEOUT_MS = 60_000`, `packages/app/src/providers/connect/mcp-machine.ts:2`).
     pub fn mcp_toggle(&self, name: &str, dir: Option<&str>, enabled: bool) -> Result<(), String> {
         let verb = if enabled { "connect" } else { "disconnect" };
-        self.call("POST", &format!("/api/experimental/mcp/{}/{verb}{}", encode_component(name), location_query(dir)), None).map(|_| ())
+        let path = format!("/api/experimental/mcp/{}/{verb}{}", encode_component(name), location_query(dir));
+        self.call_within("POST", &path, None, Duration::from_secs(60)).map(|_| ())
     }
 }

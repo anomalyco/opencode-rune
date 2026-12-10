@@ -10,9 +10,6 @@
 //! for Home's rows, so a row waiting on a person shows its unread dot as Desktop's does. The
 //! `permission.*` and `form.*` events keep them current (`session::events`).
 
-use std::collections::HashMap;
-use std::time::Duration;
-
 use opencode_kit::client::Request;
 use opencode_kit::model::{Pending, SessionInfo};
 use rune::Tx;
@@ -20,9 +17,10 @@ use rune::Tx;
 use crate::layout_state::TabLayout;
 use crate::{App, Route, Source};
 
-/// A tab's requests load this long after it shows, the next tab's 50 ms later (`tab-strip.tsx`).
-const TAB_DELAY: f64 = 0.3;
-const TAB_STEP: f64 = 0.05;
+mod reads;
+
+pub use reads::RequestReads;
+use reads::{ReadEffect, ReadEvent, ReadKey, StatusPollStamp, read_key};
 
 /// A session's marks wherever it's listed (`useSessionTabAvatarState` for a root).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,183 +33,12 @@ pub struct Marks {
     pub unread: bool,
 }
 
-/// Retry backoff for a failed `/permission` or `/form` GET: 1 s doubling up to 30 s.
-const RETRY_BASE: f64 = 1.0;
-const RETRY_MAX: f64 = 30.0;
-
-/// Per-session pending-request fetch state on the current connection (absence means unread).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SessionRead {
-    /// Inactive busy tab waiting out its stagger delay until `at` (`App::clock`).
-    Scheduled { at: f64 },
-    /// A `Request::Pending` fetch stamped with `epoch` is currently in flight.
-    InFlight { epoch: u64, attempts: u32 },
-    /// A prior fetch failed transiently; retry at `at` (`App::clock`).
-    Retry { at: f64, attempts: u32 },
-    /// Both permission and form reads succeeded on this connection.
-    Read,
-}
-
-enum ReadEvent {
-    /// Request a session's pending permissions and forms immediately.
-    ReadNow(String),
-    /// Re-fetch a session's pending permissions and forms even when already read on this
-    /// connection (e.g. after execution ends, since server interrupt drops pending permissions
-    /// without emitting `permission.replied`).
-    Reread(String),
-    /// Reconcile inactive busy tabs and advance scheduled/retry timers at `now`.
-    SyncTabs { tabs: Vec<(usize, String)>, now: f64 },
-    /// A `Request::Pending` reply arrived for `session` at `epoch`.
-    Settled { session: String, epoch: u64, failed: bool, now: f64 },
-    /// Connection dropped: forget all read marks and pending schedules.
-    Reset,
-}
-
-enum ReadEffect {
-    Fetch { session: String, epoch: u64 },
-    WakeAfter(Duration),
-}
-
-/// Which sessions' pending requests this connection has read (`sync.run`'s done keys), the
-/// tabs waiting out their delay or retry backoff, and SSE arrival epochs so a delayed GET
-/// snapshot never deletes a request that arrived over SSE while the GET was in flight.
-#[derive(Default)]
-pub struct RequestReads {
-    sessions: HashMap<String, SessionRead>,
-    /// Strictly monotonic across reconnects: bumped on every fetch dispatch, SSE request arrival,
-    /// and connection reset.
-    epoch: u64,
-    /// `epoch` at the most recent `Reset`; any `Incoming::Pending` with `epoch <= reset_epoch`
-    /// predates the reconnect and is ignored.
-    reset_epoch: u64,
-    /// `request_id -> epoch` when `permission.asked` / `form.created` arrived over SSE.
-    sse_seen: HashMap<String, u64>,
-}
-
-impl RequestReads {
-    fn next_epoch(&mut self) -> u64 {
-        self.epoch += 1;
-        self.epoch
-    }
-
-    fn is_read_or_active(&self, id: &str) -> bool {
-        matches!(self.sessions.get(id), Some(SessionRead::Read | SessionRead::InFlight { .. } | SessionRead::Retry { .. }))
-    }
-
-    fn has_timers(&self) -> bool {
-        self.sessions.values().any(|s| matches!(s, SessionRead::Scheduled { .. } | SessionRead::Retry { .. }))
-    }
-
-    /// Stamps an SSE `permission.asked` / `form.created` arrival after every already-dispatched
-    /// fetch epoch so an in-flight GET cannot prune the live request.
-    pub(crate) fn note_sse(&mut self, request_id: &str) {
-        let ep = self.next_epoch();
-        self.sse_seen.insert(request_id.to_owned(), ep);
-    }
-
-    pub(crate) fn forget_sse(&mut self, request_id: &str) {
-        self.sse_seen.remove(request_id);
-    }
-
-    /// True if `request_id` arrived via SSE strictly after `fetch_epoch` was dispatched.
-    pub(crate) fn arrived_after(&self, request_id: &str, fetch_epoch: u64) -> bool {
-        self.sse_seen.get(request_id).is_some_and(|&ep| ep > fetch_epoch)
-    }
-
-    /// True if `Incoming::Pending { session, epoch, .. }` predates a reconnect or a newer fetch.
-    pub(crate) fn is_stale(&self, session: &str, epoch: u64) -> bool {
-        if epoch <= self.reset_epoch {
-            return true;
-        }
-        matches!(self.sessions.get(session), Some(SessionRead::InFlight { epoch: cur, .. }) if *cur > epoch)
-    }
-
-    fn step(&mut self, event: ReadEvent) -> Vec<ReadEffect> {
-        match event {
-            ReadEvent::ReadNow(id) => {
-                let attempts = match self.sessions.get(&id) {
-                    Some(SessionRead::Read | SessionRead::InFlight { .. }) => return Vec::new(),
-                    Some(SessionRead::Retry { attempts, .. }) => *attempts,
-                    Some(SessionRead::Scheduled { .. }) | None => 0,
-                };
-                let epoch = self.next_epoch();
-                self.sessions.insert(id.clone(), SessionRead::InFlight { epoch, attempts });
-                vec![ReadEffect::Fetch { session: id, epoch }]
-            }
-            ReadEvent::Reread(id) => {
-                let attempts = match self.sessions.get(&id) {
-                    Some(SessionRead::Retry { attempts, .. }) => *attempts,
-                    _ => 0,
-                };
-                let epoch = self.next_epoch();
-                self.sessions.insert(id.clone(), SessionRead::InFlight { epoch, attempts });
-                vec![ReadEffect::Fetch { session: id, epoch }]
-            }
-            ReadEvent::SyncTabs { tabs, now } => {
-                self.sessions.retain(|id, state| {
-                    !matches!(state, SessionRead::Scheduled { .. }) || tabs.iter().any(|(_, t)| t == id)
-                });
-                for (index, id) in tabs {
-                    self.sessions
-                        .entry(id)
-                        .or_insert(SessionRead::Scheduled { at: now + TAB_DELAY + TAB_STEP * index as f64 });
-                }
-                let mut effects = Vec::new();
-                let mut next: Option<f64> = None;
-                let mut due: Vec<(String, u32)> = Vec::new();
-                for (id, state) in &self.sessions {
-                    match *state {
-                        SessionRead::Scheduled { at } if at <= now + 1e-9 => due.push((id.clone(), 0)),
-                        SessionRead::Retry { at, attempts } if at <= now + 1e-9 => due.push((id.clone(), attempts)),
-                        SessionRead::Scheduled { at } | SessionRead::Retry { at, .. } => {
-                            next = Some(next.map_or(at, |m| m.min(at)));
-                        }
-                        SessionRead::InFlight { .. } | SessionRead::Read => {}
-                    }
-                }
-                for (id, attempts) in due {
-                    let epoch = self.next_epoch();
-                    self.sessions.insert(id.clone(), SessionRead::InFlight { epoch, attempts });
-                    effects.push(ReadEffect::Fetch { session: id, epoch });
-                }
-                if let Some(at) = next {
-                    effects.push(ReadEffect::WakeAfter(Duration::from_secs_f64((at - now).max(0.01))));
-                }
-                effects
-            }
-            ReadEvent::Settled { session, epoch, failed, now } => {
-                if self.is_stale(&session, epoch) {
-                    return Vec::new();
-                }
-                let attempts = match self.sessions.get(&session) {
-                    Some(SessionRead::InFlight { epoch: cur, attempts }) if *cur == epoch => *attempts,
-                    Some(SessionRead::InFlight { .. }) => return Vec::new(),
-                    _ => 0,
-                };
-                if !failed {
-                    self.sessions.insert(session, SessionRead::Read);
-                    return Vec::new();
-                }
-                let next_attempts = attempts.saturating_add(1);
-                let delay = (RETRY_BASE * f64::from(1u32 << next_attempts.saturating_sub(1).min(5))).min(RETRY_MAX);
-                self.sessions.insert(session, SessionRead::Retry { at: now + delay, attempts: next_attempts });
-                vec![ReadEffect::WakeAfter(Duration::from_secs_f64(delay))]
-            }
-            ReadEvent::Reset => {
-                self.sessions.clear();
-                self.reset_epoch = self.next_epoch();
-                Vec::new()
-            }
-        }
-    }
-}
-
 fn apply_effects(s: &mut App, effects: Vec<ReadEffect>, mut tx: Option<&mut Tx>) {
     for effect in effects {
         match effect {
-            ReadEffect::Fetch { session, epoch } => {
+            ReadEffect::Fetch { session, directory, epoch } => {
                 if let Source::Live { requests: Some(r), .. } = &*s.source {
-                    r.send(Request::Pending { session, epoch }).ok();
+                    r.send(Request::Pending { session, directory, epoch }).ok();
                 }
             }
             ReadEffect::WakeAfter(delay) => {
@@ -231,7 +58,7 @@ impl App {
         Marks {
             attention,
             busy: !attention && self.family_busy(id),
-            unread: attention || self.session(id).is_some_and(SessionInfo::unread) || crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), id),
+            unread: attention || self.session_untracked(id).is_some_and(SessionInfo::unread) || crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), id),
         }
     }
 
@@ -254,7 +81,7 @@ impl App {
     pub(crate) fn has_running_child(&self, session_id: &str) -> bool {
         self.running
             .iter()
-            .any(|c| c != session_id && self.session(c).and_then(|s| s.parent.as_deref()) == Some(session_id))
+            .any(|c| c != session_id && self.session_untracked(c).and_then(|s| s.parent.as_deref()) == Some(session_id))
     }
 
     /// The permission and the form waiting on a person anywhere in `root`'s family, by request
@@ -267,12 +94,13 @@ impl App {
             if self.root_of(session) != root {
                 continue;
             }
-            let form = match self.pending.iter().find(|p| p.id() == id) {
-                Some(Pending::Form { .. }) => true,
-                Some(Pending::Permission { .. }) => false,
-                None => !id.starts_with("per"),
+            let (form, required) = match self.pending.iter().find(|p| p.id() == id) {
+                Some(Pending::Form { .. }) => (true, false),
+                Some(Pending::Permission { required, .. }) => (false, *required),
+                None => (!id.starts_with("per"), false),
             };
-            if !form && (self.kernel.slots.get(&crate::permission::PERMISSION_SENT).busy(id) || self.auto_accepts(session)) {
+            // `project-avatar-state.ts:66` (`opencode#67687`): `metadata.required === true` still needs the user.
+            if !form && (self.kernel.slots.get(&crate::permission::PERMISSION_SENT).busy(id) || (self.auto_accepts(session) && !required)) {
                 continue;
             }
             let slot = if form { &mut found.1 } else { &mut found.0 };
@@ -298,47 +126,56 @@ impl App {
     /// Unique session ids in `ancestor`'s subtree that may hold a permission or form (plus
     /// `ancestor` itself when `include_ancestor` is true).
     pub(crate) fn family_request_ids(&self, ancestor: &str, include_ancestor: bool) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .request_candidates()
-            .filter(|sid| *sid != ancestor && self.descends(sid, ancestor))
-            .map(str::to_owned)
-            .collect();
+        let mut ids: Vec<&str> =
+            self.request_candidates().filter(|sid| *sid != ancestor && self.descends(sid, ancestor)).collect();
         if include_ancestor || self.request_candidates().any(|sid| sid == ancestor) {
-            ids.push(ancestor.to_owned());
+            ids.push(ancestor);
         }
-        ids.sort();
-        ids.dedup();
-        ids
+        owned_unique(ids)
     }
 
     /// Session ids whose pending requests the Inbox reads and waits on before settling: each
     /// working or request-holding root plus every running or request-holding descendant
     /// (`inbox-model.ts:278-287`, `UP-115`).
     pub(crate) fn inbox_request_ids(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        for root in self.sessions.iter().filter(|i| i.parent.is_none()) {
-            let live = self.has_live_family(&root.id);
-            let mut family: Vec<String> = self
-                .request_candidates()
-                .filter(|sid| self.root_of(sid) == root.id)
-                .map(str::to_owned)
-                .collect();
-            if live || !family.is_empty() {
-                ids.push(root.id.clone());
-                ids.append(&mut family);
+        let mut ids: Vec<&str> = Vec::new();
+        for sid in self.request_candidates() {
+            let root = self.root_of(sid);
+            if self.session(root).is_some_and(|i| i.parent.is_none()) {
+                ids.push(root);
+                ids.push(sid);
             }
         }
-        ids.sort();
-        ids.dedup();
-        ids
+        owned_unique(ids)
     }
 
     /// Reads `id`'s open permissions and forms, once per connection (retrying transient errors).
     pub(crate) fn read_requests(&mut self, id: &str) {
+        if id == "global" {
+            self.read_global_forms(None);
+            return;
+        }
         if !matches!(&*self.source, Source::Live { requests: Some(_), .. }) || self.request_reads.is_read_or_active(id) {
             return;
         }
-        let effects = self.request_reads.step(ReadEvent::ReadNow(id.to_owned()));
+        let effects = self.request_reads.step(ReadEvent::ReadNow { session: id.to_owned(), directory: None });
+        apply_effects(self, effects, None);
+    }
+
+    /// Reads open global forms (`GET /api/form?location[directory]=…`, `sessionID == "global"`)
+    /// for `directory` once per connection (retrying transient errors;
+    /// `packages/client/src/solid/data.ts:2320-2352`).
+    pub(crate) fn read_global_forms(&mut self, directory: Option<&str>) {
+        let dir = directory.filter(|d| !d.is_empty());
+        if !matches!(&*self.source, Source::Live { requests: Some(_), .. })
+            || self.request_reads.is_global_read_or_active(dir)
+        {
+            return;
+        }
+        let effects = self.request_reads.step(ReadEvent::ReadNow {
+            session: "global".to_owned(),
+            directory: dir.map(str::to_owned),
+        });
         apply_effects(self, effects, None);
     }
 
@@ -348,16 +185,17 @@ impl App {
         if !matches!(&*self.source, Source::Live { requests: Some(_), .. }) {
             return;
         }
-        let effects = self.request_reads.step(ReadEvent::Reread(id.to_owned()));
+        let effects = self.request_reads.step(ReadEvent::Reread { session: id.to_owned(), directory: None });
         apply_effects(self, effects, None);
     }
 
     /// Settles an in-flight `Request::Pending` reply: marks `Read` on success or schedules
     /// exponential-backoff retry on a transient error.
-    pub(crate) fn settle_pending(&mut self, session: &str, epoch: u64, failed: bool, tx: &mut Tx) {
+    pub(crate) fn settle_pending(&mut self, session: &str, directory: Option<&str>, epoch: u64, failed: bool, tx: &mut Tx) {
         let now = *self.clock;
         let effects = self.request_reads.step(ReadEvent::Settled {
             session: session.to_owned(),
+            directory: directory.filter(|d| !d.is_empty()).map(str::to_owned),
             epoch,
             failed,
             now,
@@ -385,59 +223,188 @@ impl App {
     }
 }
 
+fn active_tab_settled(s: &App, open_id: Option<&str>) -> bool {
+    if crate::reconnect::down(s) || !rune::Tracked::untracked(&s.stops).active_sync.synced() {
+        return false;
+    }
+    open_id.is_none_or(|id| {
+        !rune::Tracked::untracked(&s.pages).is_fetching_newest(id)
+            && rune::Tracked::untracked(&s.request_reads).is_settled(id)
+    })
+}
+
+/// Non-swapping O(1) tri-state readiness probe for parked servers (`session_status::poll`),
+/// respecting both `poll_stamp` changes and future retry/pacer deadlines (never bypassing timers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parked_readiness(
+    s: &App,
+    key: &opencode_kit::servers::ServerKey,
+    source: &Source,
+    rr: &RequestReads,
+    cells: &crate::windows::peer::ParkedVaultCells,
+    source_cell: (u64, u64),
+    rr_cell: (u64, u64),
+    now: f64,
+    now_inst: rune::time::Instant,
+) -> crate::tick::ParkedReadiness {
+    use crate::tick::ParkedReadiness;
+    if !matches!(source, Source::Live { requests: Some(_), .. }) {
+        return ParkedReadiness::Idle;
+    }
+    let settled = crate::reconnect::link_of(s, key.as_str()) == opencode_kit::servers::link::Link::Online && cells.synced;
+    let layout = s.tab_layout();
+    let (sessions_id, sessions_ver) =
+        crate::session_cost::sessions_lineage_version_for(s, cells.sessions.0, cells.sessions.1);
+    let flags = u8::from(layout == TabLayout::Inbox) | (u8::from(settled) << 1);
+    let stamp: StatusPollStamp = (
+        [
+            sessions_ver, cells.running.1, cells.requests.1, cells.pending.1,
+            rune::Tracked::version(&s.tabs), rune::Tracked::version(&s.route),
+            source_cell.1, rr_cell.1, rune::Tracked::version(&s.queue.starts), cells.stops.1,
+        ],
+        [
+            sessions_id, cells.running.0, cells.requests.0, cells.pending.0,
+            rune::Tracked::id(&s.tabs), rune::Tracked::id(&s.route),
+            source_cell.0, rr_cell.0, rune::Tracked::id(&s.queue.starts),
+        ],
+        flags,
+        s.settings_open(),
+    );
+    if rr.poll_stamp.get() != Some(stamp) {
+        return ParkedReadiness::ReadyNow;
+    }
+    if settled && let Some(due) = rr.next_timer_due() {
+        return ParkedReadiness::from_clock_due(due, now, now_inst);
+    }
+    ParkedReadiness::Idle
+}
+
 /// Starts the reads the shown tabs and the Inbox's working roots are due. True on a change.
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if !matches!(*s.source, Source::Live { requests: Some(_), .. }) {
         return false;
     }
-    // Keep the open session's running and request-holding family synced once `Active` or
-    // `Sessions` arrives after open/reconnect (`session/requests/model.ts:65-81`, `UP-115`).
-    let active_open = match &*s.route {
-        Route::Session { id, server }
-            if server == crate::servers::runtime::active(s) && !s.queue.starts.has(id) =>
-        {
-            Some(id.clone())
-        }
-        _ => None,
-    };
-    if let Some(open_id) = active_open.as_deref() {
-        s.read_open_requests(open_id);
-    }
     let layout = s.tab_layout();
-    // The tab strip (top or side tabs): every session in an inactive tab's family that is running
-    // or holds cached requests (`tab-strip.tsx:516-528`, `UP-115`).
-    let shown = match &*s.route {
-        Route::Session { id, server } if server == crate::servers::runtime::active(s) => Some(s.root_of(id).to_owned()),
+    let (deferring, settled) = {
+        let active_srv = crate::servers::runtime::active(s);
+        let active_open = match &*s.route {
+            Route::Session { id, server } if server == active_srv && !s.queue.starts.has(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let deferring = active_open.is_some_and(|id| {
+            crate::session::meta::open::is_side_effects_armed(s, active_srv, id)
+        });
+        let settled = !deferring && active_tab_settled(s, active_open);
+        (deferring, settled)
+    };
+    let stamp_of = |s: &App, settled: bool| -> StatusPollStamp {
+        let (sessions_id, sessions_ver) = crate::session_cost::sessions_lineage_version(s);
+        let flags = u8::from(layout == TabLayout::Inbox)
+            | (u8::from(settled) << 1)
+            | (u8::from(deferring) << 2);
+        (
+            [
+                sessions_ver,
+                rune::Tracked::version(&s.running),
+                rune::Tracked::version(&s.requests),
+                rune::Tracked::version(&s.pending),
+                rune::Tracked::version(&s.tabs),
+                rune::Tracked::version(&s.route),
+                rune::Tracked::version(&s.source),
+                rune::Tracked::version(&s.request_reads),
+                rune::Tracked::version(&s.queue.starts),
+                rune::Tracked::version(&s.stops),
+            ],
+            [
+                sessions_id,
+                rune::Tracked::id(&s.running),
+                rune::Tracked::id(&s.requests),
+                rune::Tracked::id(&s.pending),
+                rune::Tracked::id(&s.tabs),
+                rune::Tracked::id(&s.route),
+                rune::Tracked::id(&s.source),
+                rune::Tracked::id(&s.request_reads),
+                rune::Tracked::id(&s.queue.starts),
+            ],
+            flags,
+            s.settings_open(),
+        )
+    };
+    let rr = rune::Tracked::untracked(&s.request_reads);
+    if !(settled && rr.has_timers()) && rr.poll_stamp.get() == Some(stamp_of(s, settled)) {
+        return false;
+    }
+    let active_srv = crate::servers::runtime::active(s).clone();
+    let active_open = match &*s.route {
+        Route::Session { id, server } if *server == active_srv && !s.queue.starts.has(id) => Some(id.clone()),
         _ => None,
     };
-    let tabs: Vec<(usize, String)> = if layout == TabLayout::Inbox {
-        Vec::new()
-    } else {
-        s.tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.is_draft() && t.server == *crate::servers::runtime::active(s) && shown.as_deref() != Some(t.id.as_str()))
-            .flat_map(|(i, t)| {
-                s.family_request_ids(&t.id, false)
-                    .into_iter()
-                    .filter(|sid| !s.request_reads.is_read_or_active(sid))
-                    .map(move |sid| (i, sid))
-            })
-            .collect()
-    };
-    if !tabs.is_empty() || s.request_reads.has_timers() {
-        let effects = s.request_reads.step(ReadEvent::SyncTabs { tabs, now });
-        apply_effects(s, effects, Some(tx));
+    // Active tab goes immediately (`P0`), ahead of all background tab sync, unless rapid-repeat
+    // route side effects are still coalescing for this intermediate tab.
+    if !deferring
+        && let Some(open_id) = active_open.as_deref()
+    {
+        s.read_open_requests(open_id);
+        // Sync location-scoped global forms only for open sessions with a known directory
+        // (`packages/app/src/session/requests/model.ts:94-99`).
+        if let Some(dir) = s.session(open_id).map(|i| i.directory.clone()).filter(|d| !d.is_empty()) {
+            s.read_global_forms(Some(&dir));
+        }
     }
-    // A live run or cached-request family may be waiting on a person. A saved busy timestamp is
-    // not a live run: asking for its permissions/forms can boot a cold location just to draw the
-    // Inbox (`inbox-model.ts:278-287`, `UP-115`).
-    if layout == TabLayout::Inbox || s.settings_open() {
-        for id in s.inbox_request_ids() {
-            if !s.request_reads.is_read_or_active(&id) {
-                s.read_requests(&id);
+    // Hold background tabs until `ActiveSync` and the active tab's page + pending reads settle,
+    // then stagger strictly in priority order: visible split -> MRU -> rest.
+    let after_settled = !deferring && active_tab_settled(s, active_open.as_deref());
+    if after_settled {
+        let shown = active_open.as_deref().map(|id| s.root_of(id).to_owned());
+        let ordered = crate::shell::tab_hibernate::ordered_tabs(s, &active_srv);
+        let mut keys: Vec<ReadKey> = Vec::new();
+        let mut push = |key: ReadKey| {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        };
+        if layout != TabLayout::Inbox {
+            for tab_id in ordered.iter().filter(|id| shown.as_deref() != Some(id.as_str())) {
+                for sid in s.family_request_ids(tab_id, false) {
+                    if !s.request_reads.is_read_or_active(&sid) {
+                        push((sid, None));
+                    }
+                }
             }
         }
+        if layout == TabLayout::Inbox || s.settings_open() {
+            for sid in s.inbox_request_ids() {
+                if !s.request_reads.is_read_or_active(&sid) {
+                    push((sid, None));
+                }
+            }
+        }
+        for key in s
+            .pending
+            .iter()
+            .map(|p| read_key(p.session(), p.directory()))
+            .chain(s.requests.iter().filter(|(sid, _)| sid != "global").map(|(sid, _)| (sid.clone(), None)))
+        {
+            if !s.request_reads.is_key_read_or_active(&key) {
+                push(key);
+            }
+        }
+        if !keys.is_empty() || s.request_reads.has_timers() {
+            let effects = s.request_reads.step(ReadEvent::SyncTabs { keys, now });
+            apply_effects(s, effects, Some(tx));
+        }
     }
+    let rr = rune::Tracked::untracked(&s.request_reads);
+    let final_settled = active_tab_settled(s, active_open.as_deref());
+    rr.poll_stamp.set((!(final_settled && rr.has_timers())).then(|| stamp_of(s, final_settled)));
     false
+}
+
+/// Sorted, deduplicated owned copies of `ids`. Sorting and deduplicating the borrowed `&str`s
+/// first (same `Ord` as `String`; equal `&str`s are indistinguishable, so the unstable sort's
+/// result is deterministic) allocates one `String` per unique id instead of one per candidate.
+fn owned_unique(mut ids: Vec<&str>) -> Vec<String> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().map(str::to_owned).collect()
 }

@@ -6,7 +6,7 @@
 
 use std::{io::Read, time::Duration};
 
-use rune::time::Instant;
+use rune_core::time::Instant;
 use serde_json::Value;
 
 use super::Server;
@@ -52,9 +52,14 @@ const IDLE_REUSE: Duration = Duration::from_secs(4);
 /// Whether `base` names this machine, where no proxy belongs: a `HTTP_PROXY` set for the web
 /// would otherwise send the local server's (and a tunnel's) requests away.
 pub(crate) fn loopback(base: &str) -> bool {
-    let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-    let host = host.rsplit_once(':').map_or(host, |(h, p)| if p.parse::<u16>().is_ok() { h } else { host });
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]") || host.starts_with("127.")
+    let authority = base.trim().split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(authority, |(h, _)| h)
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, p)| if p.parse::<u16>().is_ok() { h } else { authority })
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The agent a server's requests share (connections kept alive between them). A plain `http://`
@@ -62,15 +67,21 @@ pub(crate) fn loopback(base: &str) -> bool {
 pub(crate) fn agent_for(base: &str) -> ureq::Agent {
     let config = net_trust::agent_config_for(base).http_status_as_error(false).max_redirects(0).max_idle_age(IDLE_REUSE);
     let config = if loopback(base) { config.proxy(None) } else { config };
-    config.build().into()
+    net_trust::build_agent(config.build())
 }
 
 impl Server {
     /// The agent every request of this server shares, made on the first one: on a worker's
     /// thread, so an `https` server's first use reads the certificate store there, not where the
     /// server was named.
-    pub(crate) fn agent(&self) -> &ureq::Agent {
-        self.agent.get_or_init(|| agent_for(&self.base))
+    pub(crate) fn agent(&self) -> std::borrow::Cow<'_, ureq::Agent> {
+        let (cached_base, agent) = self.agent.get_or_init(|| (self.base.clone(), agent_for(&self.base)));
+        if *cached_base == self.base {
+            std::borrow::Cow::Borrowed(agent)
+        } else {
+            // Defensive fallback if an external embedder mutated `pub base` after construction.
+            std::borrow::Cow::Owned(agent_for(&self.base))
+        }
     }
 
     /// One request: `body` sent as JSON when there is one, `timeout` for the whole exchange.
@@ -152,7 +163,22 @@ impl Server {
         path: &str,
         explicit_open: bool,
         single_message: bool,
-    ) -> Result<(Value, crate::client::ReadTiming), WireError> {
+    ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
+        let timeout = if single_message { Duration::from_secs(60) } else { Duration::from_secs(30) };
+        self.read_message_page_within(path, explicit_open, single_message, timeout)
+    }
+
+    pub fn read_early_message_page(&self, path: &str) -> Result<crate::model::WireMessagePage, WireError> {
+        self.read_message_page_within(path, true, false, Duration::from_secs(15)).map(|(page, _)| page)
+    }
+
+    fn read_message_page_within(
+        &self,
+        path: &str,
+        explicit_open: bool,
+        single_message: bool,
+        timeout: Duration,
+    ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
         let caps;
         let headers: &[(&str, &str)] = if self.media_refs || explicit_open {
             caps = [("X-OpenCode-Capabilities", crate::client::MEDIA_CAPABILITY)];
@@ -161,11 +187,51 @@ impl Server {
             &[]
         };
         let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
-        let timeout = if single_message { Duration::from_secs(60) } else { Duration::from_secs(30) };
         let answer = self.exchange_with_limit("GET", path, None, Some(timeout), headers, limit)?;
         let first_byte = answer.first_byte;
-        let (value, bytes, parsing) = answer.json("GET", path)?;
-        Ok((value, crate::client::ReadTiming { first_byte, bytes, parsing }))
+        let (page, bytes, parsing) = answer.decode_json("GET", path, crate::model::parse_wire_page)?;
+        Ok((page, crate::client::ReadTiming { first_byte, bytes, parsing }))
+    }
+
+    /// `GET path` of OpenCode's JSON within `timeout`.
+    pub fn get_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, None, timeout).map(|(v, _)| v)
+    }
+
+    /// `GET path` of OpenCode's JSON within `timeout`, streaming raw response bytes directly into
+    /// `decode` without building an intermediate `serde_json::Value` DOM (preserving `204` / empty
+    /// JSON defaults, strict `Content-Type` validation, and HTTP status reporting on error).
+    pub fn get_json_within_with<T: Default>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, WireError> {
+        let answer = self.exchange("GET", path, None, Some(timeout), &[])?;
+        answer.decode_json_with("GET", path, decode).map(|(v, _, _)| v)
+    }
+
+    /// Non-speculative message/inbox read for an explicitly opened session: always attaches
+    /// `X-OpenCode-Capabilities: experimental-media-uri` so the server may return `media:<hash>`
+    /// refs instead of multi-megabyte inline payloads (`packages/client/src/solid/data.ts`,
+    /// matching `read_message_page(..., explicit_open = true, ...)`).
+    pub fn read_media_refs(&self, path: &str) -> Result<Value, WireError> {
+        self.read_media_refs_within(path, Duration::from_secs(15))
+    }
+
+    /// Like [`Server::read_media_refs`], waiting up to `timeout` for the answer.
+    pub fn read_media_refs_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, Some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
+    /// Reads a session message page with inline payloads (no `media:` ref capability header) for
+    /// self-contained session exports; raises the body budget to `SINGLE_MESSAGE_INLINE_LIMIT`
+    /// when `single_message` is true.
+    pub(crate) fn read_inline_page(&self, path: &str, single_message: bool) -> Result<Value, WireError> {
+        let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?
+            .json("GET", path)
+            .map(|(v, _, _)| v)
     }
 
     /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office
@@ -182,7 +248,12 @@ impl Server {
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
-        req.config().timeout_global(timeout).build()
+        // Avoid allocating a request-level config when no timeout override is requested so
+        // `RustlsConnector`'s agent-level `OnceLock` cache populates on the first HTTPS call.
+        match timeout {
+            Some(t) => req.config().timeout_global(Some(t)).build(),
+            None => req,
+        }
     }
 }
 
@@ -201,22 +272,44 @@ impl Answer {
         Some(WireError::new(method, path, kind))
     }
 
-    /// OpenCode's JSON: a 2xx with a JSON body, or `Value::Null` for its empty answers (`204`).
-    pub fn json(self, method: &'static str, path: &str) -> Result<(Value, usize, Instant), WireError> {
+    /// Decodes a 2xx JSON body directly with `decode` (or `T::default()` on empty `204` / empty JSON).
+    pub(crate) fn decode_json<T: Default>(
+        self,
+        method: &'static str,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
+    ) -> Result<(T, usize, Instant), WireError> {
+        self.decode_json_with(method, path, |body| decode(body).map_err(|e| e.to_string()))
+    }
+
+    /// Decodes a 2xx JSON body directly with `decode` returning a parse-failure detail string (or
+    /// `T::default()` on empty `204` / empty JSON), preserving `is_json` validation and exact HTTP
+    /// status reporting.
+    pub(crate) fn decode_json_with<T: Default>(
+        self,
+        method: &'static str,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<(T, usize, Instant), WireError> {
         if let Some(e) = self.refusal(method, path) {
             return Err(e);
         }
         let parsing = Instant::now();
         let json = is_json(&self.content_type);
         if self.body.is_empty() && (self.status == 204 || json) {
-            return Ok((Value::Null, 0, parsing));
+            return Ok((T::default(), 0, parsing));
         }
         if !json {
             return Err(WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) }));
         }
-        let value = serde_json::from_slice(&self.body)
-            .map_err(|_| WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: "JSON that doesn't parse".into() }))?;
+        let value = decode(&self.body)
+            .map_err(|e| WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: format!("JSON that doesn't parse ({e})") }))?;
         Ok((value, self.body.len(), parsing))
+    }
+
+    /// OpenCode's JSON: a 2xx with a JSON body, or `Value::Null` for its empty answers (`204`).
+    pub fn json(self, method: &'static str, path: &str) -> Result<(Value, usize, Instant), WireError> {
+        self.decode_json(method, path, crate::json::from_slice)
     }
 
     /// A file's bytes as OpenCode serves them (`/api/fs/read`, `/api/experimental/media`). OpenCode

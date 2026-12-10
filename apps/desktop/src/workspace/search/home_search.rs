@@ -3,7 +3,8 @@
 
 pub use opencode_feature_workspace_tools::home_search::*;
 
-use opencode_kit::client::Server;
+use std::collections::HashSet;
+
 use opencode_kit::model::{Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use rune::{El, Key, KeyEvent, Play, TextEdit, Tx, col};
@@ -15,40 +16,39 @@ use crate::{App, Route, Source};
 
 pub(crate) static HOME_SEARCH: opencode_kernel::Slot<HomeSearch> = opencode_kernel::Slot::new();
 
+/// Approximate heap bytes retained by [`HOME_SEARCH`], deduplicating shared session interner
+/// handles via `seen_bytes`.
+pub(crate) fn estimated_bytes(
+    app: &App,
+    seen_bytes: &mut HashSet<usize>,
+    session_bytes: fn(&SessionInfo, &mut HashSet<usize>) -> usize,
+) -> usize {
+    app.kernel
+        .slots
+        .try_untracked(&HOME_SEARCH)
+        .map_or(0, |hs| hs.estimated_bytes(seen_bytes, session_bytes))
+}
+
 impl HomeSearchHost for App {
-    fn home_search(&self) -> &HomeSearch {
-        self.kernel.slots.get(&HOME_SEARCH)
-    }
-
-    fn home_search_mut(&mut self) -> &mut HomeSearch {
-        self.kernel.slots.get_mut(&HOME_SEARCH)
-    }
-
-    fn search_input(&self) -> &TextEdit {
-        &self.search
-    }
-
-    fn search_input_mut(&mut self) -> &mut TextEdit {
-        &mut self.search
-    }
-
-    fn is_home(&self) -> bool {
-        *self.route == Route::Home
-    }
-
-    fn settings_open(&self) -> bool {
-        App::settings_open(self)
+    crate::kernel::impl_app_slot_methods!(HOME_SEARCH => get: home_search, mut: home_search_mut -> HomeSearch);
+    crate::kernel::impl_app_field_methods!(search => get: search_input, mut: search_input_mut -> TextEdit);
+    crate::kernel::delegate_app_host_methods!(
+        is_home, settings_open, live_server_cloned,
+        session, push_session, project_for_session, prefetch_session,
+    );
+    crate::kernel::forward_app_methods! {
+        fn home_selected(&self) -> Option<&Project>;
+        fn search_session(&self, id: &str) -> Option<&SessionInfo>;
+        fn session_search_building(&self) -> bool;
+        fn open_find_at(&mut self, query: &str, message: &str, tx: &mut Tx);
     }
 
     fn search_inline(&self) -> bool {
-        self.settings.navigation_prototype()
+        self.settings.home_search()
     }
 
-    fn live_server(&self) -> Option<Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server.clone()),
-            Source::Fixture => None,
-        }
+    fn search_archived(&self) -> bool {
+        self.settings.new_navigation_enabled() && self.settings.new_navigation.archived
     }
 
     fn home_server(&self) -> ServerKey {
@@ -66,26 +66,6 @@ impl HomeSearchHost for App {
         let connected = matches!(*self.source, Source::Live { .. })
             && self.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().any(|v| v.key == key && v.healthy());
         (scope, connected)
-    }
-
-    fn home_selected(&self) -> Option<&Project> {
-        App::home_selected(self)
-    }
-
-    fn session(&self, id: &str) -> Option<&SessionInfo> {
-        App::session(self, id)
-    }
-
-    fn push_session(&mut self, session: SessionInfo) {
-        self.sessions.push(session);
-    }
-
-    fn search_session(&self, id: &str) -> Option<&SessionInfo> {
-        App::search_session(self, id)
-    }
-
-    fn project_for_session(&self, session: &SessionInfo) -> Option<&Project> {
-        App::project_for_session(self, session)
     }
 
     fn session_in_project(&self, session: &SessionInfo, project: &Project) -> bool {
@@ -121,10 +101,6 @@ impl HomeSearchHost for App {
         self.find_sessions(scope, query, limit)
     }
 
-    fn session_search_building(&self) -> bool {
-        App::session_search_building(self)
-    }
-
     fn fulltext_home_rows(&self) -> &[crate::fulltext::Row] {
         self.fulltext_rows(crate::fulltext::Surface::Home)
     }
@@ -134,16 +110,8 @@ impl HomeSearchHost for App {
         self.project_state.home_menu_open = false;
     }
 
-    fn prefetch_session(&self, id: &str) {
-        App::prefetch_session(self, id);
-    }
-
     fn open_session(&mut self, id: &str, tx: &mut Tx) {
         self.open(id, tx);
-    }
-
-    fn open_find_at(&mut self, query: &str, message: &str, tx: &mut Tx) {
-        App::open_find_at(self, query, message, tx);
     }
 
     fn handle_fallback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -206,11 +174,11 @@ impl App {
         let has_exact = hs.search.exact().is_some_and(|s| ids.iter().any(|id| id == &s.id))
             || hs.loaded.iter().any(|s| ids.iter().any(|id| id == &s.id))
             || matches!(&hs.search.status, Status::LookingUp { id, .. } if ids.iter().any(|g| g == id));
-        if !hs.project_sessions.affects(server) && !has_exact {
+        if !hs.project_sessions.affects(server) && !hs.remote_search.affects(server) && !has_exact {
             return false;
         }
         let hs = self.kernel.slots.get_mut(&HOME_SEARCH);
-        hs.project_sessions.remove(server, ids) | hs.forget_exact(ids)
+        hs.project_sessions.remove(server, ids) | hs.remote_search.remove(server, ids) | hs.forget_exact(ids)
     }
 
     /// Marks Home's selected-project session cache for `server` stale so the next Home poll
@@ -223,10 +191,12 @@ impl App {
 
     /// Updates a renamed session's title inside Home's selected-project cache for `server`.
     pub(crate) fn rename_home_project_session(&mut self, server: &ServerKey, id: &str, title: &str) -> bool {
-        if !self.kernel.slots.untracked(&HOME_SEARCH).project_sessions.affects(server) {
+        let hs = self.kernel.slots.untracked(&HOME_SEARCH);
+        if !hs.project_sessions.affects(server) && !hs.remote_search.affects(server) {
             return false;
         }
-        self.kernel.slots.get_mut(&HOME_SEARCH).project_sessions.rename(server, id, title)
+        let hs = self.kernel.slots.get_mut(&HOME_SEARCH);
+        hs.project_sessions.rename(server, id, title) | hs.remote_search.rename(server, id, title)
     }
 
     /// Keeps Home's selected-project session cache aligned with server SSE session lifecycle

@@ -15,7 +15,7 @@ const VARIANTS: &[(&str, usize)] = &[("Default", 0), ("Multi-selected", 1), ("Na
 
 const KEYS: &[Trigger] = &[
     replay(open),
-    Trigger { key: 's', label: "Select two tabs", run: |s, _| pick(s) },
+    Trigger { key: 's', label: "Select two tabs", run: |s, play| { play.instant(); pick(s); } },
     Trigger { key: 'g', label: "Group the selection", run: |s, tx| {
         let uids = sec::state(s).selection.uids().to_vec();
         sec::create(s, &uids, tx);
@@ -24,6 +24,17 @@ const KEYS: &[Trigger] = &[
         if let Some(id) = sec::state(s).doc.sections.first().map(|x| x.id.clone()) {
             sec::toggle(s, &id, tx);
         }
+    } },
+    Trigger { key: 'z', label: "Undo section edit", run: |s, tx| {
+        sec::run_undo(s, false, tx);
+    } },
+    Trigger { key: 'c', label: "Close a grouped tab", run: |s, tx| {
+        if let Some(u) = sec::state(s).doc.sections.first().and_then(|x| x.members.first()).cloned() {
+            s.close_tab_animated(&u, tx);
+        }
+    } },
+    Trigger { key: 't', label: "Reopen closed tab", run: |s, tx| {
+        s.reopen_tab(tx);
     } },
 ];
 
@@ -52,7 +63,7 @@ fn setup(s: &mut App) {
     let mut tabs = Vec::new();
     for (id, title) in TABS {
         if let Some(info) = s.sessions.iter_mut().find(|x| x.id == id) {
-            info.title = title.to_owned();
+            info.title = Box::from(title);
             tabs.push(crate::tabs::Tab::session(id, title, info.directory.clone()));
         }
     }
@@ -66,6 +77,7 @@ fn setup(s: &mut App) {
     st.selection = select::Selection::Empty;
     st.naming = Default::default();
     st.drag = Default::default();
+    st.history = Default::default();
 }
 
 fn pick(s: &mut App) {
@@ -126,7 +138,8 @@ fn walkthrough(play: &mut rune::Play<'_, App>) {
     }
     play.after(4.85, |s, play| {
         let now = *s.clock;
-        if let drag::Effect::Reorder { id, to } = drag::step(&mut sec::state_mut(s).drag, drag::Event::Up { on_self: true, now }) {
+        let reduced_motion = *s.appearance_state.reduced_motion;
+        if let drag::Effect::Reorder { id, to } = drag::step(&mut sec::state_mut(s).drag, drag::Event::Up { on_self: true, now, reduced_motion }) {
             sec::reorder_section(s, &id, to);
         }
         drag::step(&mut sec::state_mut(s).drag, drag::Event::Press(None));
@@ -145,18 +158,21 @@ fn walkthrough(play: &mut rune::Play<'_, App>) {
 fn carry(s: &mut App, play: &mut rune::Play<'_, App>, dy: Option<f32>) {
     let Some(id) = newest(s) else { return };
     let event = match dy {
-        None => {
-            let uids = sec::state(s).doc.get(&id).map(|x| x.members.clone()).unwrap_or_default();
-            drag::Event::DownSection { id, uids, items: sec::shown_items(s), start_scroll: 0.0, touch: false }
-        }
-        Some(dy) => drag::Event::MoveSection { dy, scroll_y: 0.0 },
+        None => drag::Event::DownSection {
+            id,
+            items: sec::shown_items(s),
+            end: super::look::section_style(s),
+            start_scroll: 0.0,
+            touch: false,
+        },
+        Some(dy) => drag::Event::MoveSection { dy, scroll_y: 0.0, viewport: None, reduced_motion: *s.appearance_state.reduced_motion },
     };
     drag::step(&mut sec::state_mut(s).drag, event);
     play.animated();
 }
 
 fn pick_one(s: &mut App, play: &mut rune::Play<'_, App>, i: usize) {
-    play.animated();
+    play.instant();
     let u = uid(s, i);
     sec::state_mut(s).selection.step(select::Event::Toggle(&u));
 }
@@ -187,6 +203,25 @@ fn view(s: &App, p: &Pal) -> El {
         .child(super::list(s, p, None))
 }
 
+fn full_scene(s: &mut App) {
+    setup(s);
+    for (id, title) in [
+        ("ses_fx0012aaaaaaaaaaaaaaaaaa", "Upgrade 2026 toolchain"),
+        ("ses_fx0014aaaaaaaaaaaaaaaaaa", "Cache toolchain in CI"),
+        ("ses_fx0015aaaaaaaaaaaaaaaaaa", "Split release workflow"),
+        ("ses_fx0016aaaaaaaaaaaaaaaaaa", "Pin linker version"),
+    ] {
+        if let Some(info) = s.sessions.iter_mut().find(|x| x.id == id) {
+            info.title = Box::from(title);
+            s.tabs.push(crate::tabs::Tab::session(id, title, info.directory.clone()));
+        }
+    }
+}
+
+rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+    ("sidebar-sections", full_scene),
+]);
+
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Shell/Whisper sections", scene: |s| { setup(s); stage(s, view); }, knobs: &[], keys: KEYS, variants: VARIANTS },
+    Story { path: "Shell/Whisper sections", scene: |s| { setup(s); stage(s, view); }, knobs: &[super::super::tab_groups::look::SIDE_TABS], keys: KEYS, variants: VARIANTS },
 ]);

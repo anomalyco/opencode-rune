@@ -46,7 +46,7 @@ const ALLOWED_VIDEO_EXTS: &[&str] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 const ALLOWED_AUDIO_EXTS: &[&str] = &[
-    "mp3", "wav", "m4a", "aac", "flac", "opus", "aiff", "weba", "ogg",
+    "mp3", "wav", "m4a", "aac", "flac", "opus", "aiff", "weba", "webm", "ogg",
 ];
 
 /// A downloaded remote media file stored in a private per-process directory with `0o600`
@@ -75,11 +75,7 @@ impl TempMediaFile {
         if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
             return Err("audio bytes empty or exceed 32 MiB limit".to_owned());
         }
-        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
-        let safe_ext = ALLOWED_AUDIO_EXTS
-            .iter()
-            .copied()
-            .find(|&e| e == lower)
+        let safe_ext = find_allowed_ext(ext, ALLOWED_AUDIO_EXTS)
             .ok_or_else(|| "unsupported audio extension".to_owned())?;
         Self::write(bytes, safe_ext)
     }
@@ -126,32 +122,108 @@ fn private_media_dir() -> Result<std::path::PathBuf, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn is_extensionless_media_path(path: &str) -> bool {
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    path_only.starts_with("/api/experimental/media/")
+        || (path_only.starts_with("/api/experimental/blob/") && path_only.ends_with("/content"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_allowed_ext(ext: &str, allowlist: &[&'static str]) -> Option<&'static str> {
+    let trimmed = ext.trim_start_matches('.');
+    allowlist.iter().copied().find(|&e| e.eq_ignore_ascii_case(trimmed))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const VIDEO_MIME_EXTS: &[(&str, &str)] = &[
+    ("video/mp4", "mp4"),
+    ("video/webm", "webm"),
+    ("video/quicktime", "mov"),
+    ("video/x-m4v", "m4v"),
+    ("video/x-matroska", "mkv"),
+    ("video/ogg", "ogv"),
+    ("video/x-msvideo", "avi"),
+    ("video/x-ms-wmv", "wmv"),
+    ("video/mp2t", "ts"),
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+fn video_ext_from_content_type(content_type: &str) -> Option<&'static str> {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    VIDEO_MIME_EXTS.iter().find_map(|&(m, ext)| m.eq_ignore_ascii_case(mime).then_some(ext))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const AUDIO_MIME_EXTS: &[(&str, &str)] = &[
+    ("audio/mpeg", "mp3"),
+    ("audio/mp3", "mp3"),
+    ("audio/wav", "wav"),
+    ("audio/x-wav", "wav"),
+    ("audio/wave", "wav"),
+    ("audio/ogg", "ogg"),
+    ("application/ogg", "ogg"),
+    ("audio/mp4", "m4a"),
+    ("audio/m4a", "m4a"),
+    ("audio/x-m4a", "m4a"),
+    ("audio/flac", "flac"),
+    ("audio/x-flac", "flac"),
+    ("audio/webm", "webm"),
+    ("audio/aac", "aac"),
+    ("audio/opus", "opus"),
+    ("audio/aiff", "aiff"),
+    ("audio/x-aiff", "aiff"),
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+fn audio_ext_from_content_type(content_type: &str) -> Option<&'static str> {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    AUDIO_MIME_EXTS.iter().find_map(|&(m, ext)| m.eq_ignore_ascii_case(mime).then_some(ext))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Server {
+    /// Authenticated media bytes and response `Content-Type` from `path` (up to `64 MiB`),
+    /// sending credentials strictly via `Authorization` with zero redirects.
+    fn get_media_with_type(&self, path: &str) -> Result<(Vec<u8>, String), WireError> {
+        let answer = self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], 64 << 20)?;
+        let content_type = answer.content_type.clone();
+        let bytes = answer.bytes("GET", path)?;
+        Ok((bytes, content_type))
+    }
+
     /// Downloads authenticated media from `path` via `Authorization` header (never `auth_token`
     /// query parameters) into a private owner-only [`TempMediaFile`] with an allow-listed video
-    /// extension (`ext`).
+    /// extension (`ext`, or derived from the HTTP `Content-Type` header for extensionless server
+    /// media endpoints such as `/api/experimental/blob/:id/content` and `/api/experimental/media/:hash`).
     pub fn download_media_temp(&self, path: &str, ext: &str) -> Result<TempMediaFile, String> {
-        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
-        let safe_ext = ALLOWED_VIDEO_EXTS
-            .iter()
-            .copied()
-            .find(|&e| e == lower)
+        if !is_extensionless_media_path(path) && !ext.is_empty() {
+            let safe_ext = find_allowed_ext(ext, ALLOWED_VIDEO_EXTS)
+                .ok_or_else(|| "unsupported video extension".to_owned())?;
+            let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
+            return TempMediaFile::write(&bytes, safe_ext);
+        }
+        let (bytes, content_type) = self.get_media_with_type(path).map_err(|e| e.to_string())?;
+        let safe_ext = video_ext_from_content_type(&content_type)
+            .and_then(|e| find_allowed_ext(e, ALLOWED_VIDEO_EXTS))
             .ok_or_else(|| "unsupported video extension".to_owned())?;
-        let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
         TempMediaFile::write(&bytes, safe_ext)
     }
 
     /// Downloads authenticated audio from `path` via `Authorization` header (never `auth_token`
     /// query parameters) into a private owner-only [`TempMediaFile`] with an allow-listed audio
-    /// extension (`ext`).
+    /// extension (`ext`, or derived from the HTTP `Content-Type` header for extensionless server
+    /// media endpoints such as `/api/experimental/blob/:id/content` and `/api/experimental/media/:hash`).
     pub fn download_audio_temp(&self, path: &str, ext: &str) -> Result<TempMediaFile, String> {
-        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
-        let safe_ext = ALLOWED_AUDIO_EXTS
-            .iter()
-            .copied()
-            .find(|&e| e == lower)
+        if !is_extensionless_media_path(path) && !ext.is_empty() {
+            let safe_ext = find_allowed_ext(ext, ALLOWED_AUDIO_EXTS)
+                .ok_or_else(|| "unsupported audio extension".to_owned())?;
+            let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
+            return TempMediaFile::write(&bytes, safe_ext);
+        }
+        let (bytes, content_type) = self.get_media_with_type(path).map_err(|e| e.to_string())?;
+        let safe_ext = audio_ext_from_content_type(&content_type)
+            .and_then(|e| find_allowed_ext(e, ALLOWED_AUDIO_EXTS))
             .ok_or_else(|| "unsupported audio extension".to_owned())?;
-        let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
         TempMediaFile::write(&bytes, safe_ext)
     }
 }

@@ -102,21 +102,6 @@ impl App {
     pub fn toggle_mcp_dialog(&mut self, tx: &mut Tx) {
         toggle_dialog(self, tx);
     }
-
-    /// Opens the dialog on `dir`; `server` opens it straight on that server's error.
-    pub fn open_mcp_dialog(&mut self, dir: String, server: Option<&str>, tx: &mut Tx) {
-        open_dialog(self, dir, server, tx);
-    }
-
-    pub fn close_mcp_dialog(&mut self, tx: &mut Tx) {
-        close_dialog(self, tx);
-    }
-
-    /// Connects (`enabled`) or disconnects a server, or starts its sign-in when it needs one
-    /// (`mcp.tsx` `toggle`). One toggle per server at a time; a connecting server takes none.
-    pub fn toggle_mcp(&mut self, dir: &str, name: &str, enabled: bool) {
-        toggle_server(self, dir, name, enabled);
-    }
 }
 
 /// Kernel feature registration for the MCPs and browser OAuth sign-in dialogs.
@@ -143,7 +128,7 @@ impl Feature<App> for McpFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view::layer(s, p, cx)
                 })
                 .above(crate::connect::WELCOME_OVERLAY_ID)
@@ -156,7 +141,7 @@ impl Feature<App> for McpFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(SIGN_IN_OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     sign_in::layer(s, p, cx)
                 })
                 .above(OVERLAY_ID)
@@ -169,10 +154,15 @@ impl Feature<App> for McpFeature {
 // scrolls in it.
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("mcp-sign-in-long", |s| {
-        let error = (1..=30)
-            .map(|i| format!("at frame {i}: invalid_grant from https://auth.example.com/token"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        use std::fmt::Write as _;
+        // One buffer for the 30 lines (~70 bytes each), with no `Vec<String>` to join.
+        let mut error = String::with_capacity(30 * 72);
+        for i in 1..=30 {
+            if i > 1 {
+                error.push('\n');
+            }
+            write!(error, "at frame {i}: invalid_grant from https://auth.example.com/token").ok();
+        }
         s.mcp_mut().sign_in = Some(sign_in::SignIn::failed_auth_preview(
             String::new(),
             "linear".into(),

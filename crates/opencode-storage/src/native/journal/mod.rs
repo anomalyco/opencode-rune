@@ -3,8 +3,9 @@
 //! writer is stuck behind a busy disk. It's the `journal` row's overflow pages, reserved once
 //! (a zeroed 1 MiB blob, written without a sync) and checkpointed, so they're in the main file
 //! and never in the WAL; SQLite never writes them again. Recorded on the UI thread with a
-//! memory copy (no system call, lock or allocation for a draft it has seen); read back before the
-//! first frame, where a record newer than the database's (`draft_rev`) is the draft shown.
+//! memory copy (non-blocking `try_lock`, no system call on the uncontended path, and no
+//! allocation for a draft it has seen); read back before the first frame, where a record newer
+//! than the database's (`draft_rev`) is the draft shown.
 //!
 //! Lifetime: [`attach`] maps it on the open's thread after the instance claim (before any key),
 //! or, on the first launch after the update that brought it, on the writer's thread once the first
@@ -15,8 +16,6 @@
 
 mod layout;
 
-use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -48,15 +47,11 @@ pub struct Location {
 
 impl Location {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(20 + self.pages.len() * 4);
+        let mut v = Vec::with_capacity(24 + self.pages.len() * 4);
         v.extend_from_slice(&self.instance.to_le_bytes());
-        v.extend_from_slice(&self.page_size.to_le_bytes());
-        v.extend_from_slice(&self.last.to_le_bytes());
-        v.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
-        for p in &self.pages {
-            v.extend_from_slice(&p.to_le_bytes());
+        for w in [self.page_size, self.last, self.pages.len() as u32].into_iter().chain(self.pages.iter().copied()).chain([self.root]) {
+            v.extend_from_slice(&w.to_le_bytes());
         }
-        v.extend_from_slice(&self.root.to_le_bytes());
         v
     }
 
@@ -85,79 +80,77 @@ struct Entry {
 }
 
 struct Inner {
-    _map: memmap2::MmapMut,
     region: Region,
     header: Header,
     gen_counter: u64,
     head: Pos,
-    index: HashMap<String, Entry>,
+    index: rune_core::HashMap<String, Entry>,
 }
 
 pub(crate) struct Journal {
-    /// The UI thread's one writer at a time: a write that finds it taken is skipped, never waited.
-    busy: AtomicBool,
     open: AtomicBool,
     seq: AtomicU64,
-    inner: UnsafeCell<Inner>,
+    /// Exclusive access to the mapped journal and index. Hot paths use `try_lock()` so the UI
+    /// thread never blocks; shutdown paths (`finish`, `is_clean`) use `lock()`. `MutexGuard`'s
+    /// `Drop` releases the lock on panic (never wedging shutdown) and poisons it so callers fall
+    /// back safely to SQLite rather than inspecting partially mutated state.
+    inner: Mutex<Inner>,
     /// What the writer has committed: key → the newest seq in the database.
-    settled: Mutex<HashMap<String, u64>>,
+    settled: Mutex<rune_core::HashMap<String, u64>>,
     /// Its place's instance (`Location::instance`).
     instance: u64,
 }
 
-// SAFETY: `inner` is only touched by whoever holds `busy` (or the open's thread before the
-// journal is published).
-#[allow(unsafe_code)]
-unsafe impl Sync for Journal {}
-// SAFETY: the mapping's pointer stays valid wherever the journal is; see `Sync`.
-#[allow(unsafe_code)]
-unsafe impl Send for Journal {}
-
 static JOURNAL: OnceLock<Journal> = OnceLock::new();
 
 /// Whether `key` is a window's draft document (`opencode.window.<id>.dat:draft:<tab>`).
-pub fn is_draft_key(key: &str) -> bool {
-    key.starts_with("opencode.window.") && key.contains(".dat:draft:")
-}
-
+pub fn is_draft_key(key: &str) -> bool { key.starts_with("opencode.window.") && key.contains(".dat:draft:") }
 /// The window namespace a draft key belongs to.
-pub(crate) fn namespace_of(key: &str) -> Option<&str> {
-    key.split_once(":draft:").map(|(ns, _)| ns)
-}
-
+pub(crate) fn namespace_of(key: &str) -> Option<&str> { key.split_once(":draft:").map(|(ns, _)| ns) }
 /// Records draft `key`'s new text (none: cleared) and returns its revision, for the writer to
 /// store beside it; 0 without a journal (a run in memory, a profile that couldn't reserve one).
-pub fn record(key: &str, text: Option<&str>) -> u64 {
-    if !is_draft_key(key) {
-        return 0;
+pub fn record(key: &str, text: Option<&str>) -> u64 { record_journaled(key, text).0 }
+
+fn open_journal() -> Option<&'static Journal> { JOURNAL.get().filter(|j| j.open.load(Ordering::Acquire)) }
+
+fn try_with_open_inner<R>(j: &Journal, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
+    let mut inner = j.inner.try_lock().ok()?;
+    j.open.load(Ordering::Acquire).then(|| f(&mut inner))
+}
+
+/// Like [`record`], also reporting whether `text`'s bytes landed in the memory-mapped journal
+/// (so a kill preserves this exact draft without an immediate SQLite WAL commit). Clears
+/// (`None`), oversized drafts, and unavailable/contended/poisoned journals return `false` so the
+/// caller still commits promptly via `Storage::commit_soon`.
+pub fn record_journaled(key: &str, text: Option<&str>) -> (u64, bool) {
+    if !is_draft_key(key) || (JOURNAL.get().is_none() && !(HOLDING.load(Ordering::Acquire) && hold(key, text))) {
+        return (0, false);
     }
-    if JOURNAL.get().is_none() && !(HOLDING.load(Ordering::Acquire) && hold(key, text)) {
-        return 0;
-    }
-    let Some(j) = JOURNAL.get().filter(|j| j.open.load(Ordering::Acquire)) else { return 0 };
+    let Some(j) = open_journal() else { return (0, false) };
     let seq = j.seq.fetch_add(1, Ordering::AcqRel) + 1;
-    if j.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return seq;
-    }
-    // SAFETY: `busy` is ours.
-    #[allow(unsafe_code)]
-    let inner = unsafe { &mut *j.inner.get() };
-    inner.write(j, key, seq, text);
-    j.busy.store(false, Ordering::Release);
-    seq
+    let written = try_with_open_inner(j, |inner| inner.write(&j.seq, &j.settled, key, seq, text)).unwrap_or(false);
+    (seq, written)
+}
+
+/// Whether the live mmap journal currently holds `key`'s bytes at revision `rev` (or newer).
+/// Returns `false` on clears, oversized drafts, evicted entries, closed journals, lock
+/// contention, or a poisoned lock so callers fall back to immediate SQLite commits when unsure.
+pub(crate) fn holds(key: &str, rev: u64) -> bool {
+    rev != 0
+        && open_journal().is_some_and(|j| {
+            try_with_open_inner(j, |inner| inner.index.get(key).is_some_and(|e| e.at.is_some() && e.seq >= rev)).unwrap_or(false)
+        })
 }
 
 /// The revision of draft `key`'s newest change (what a send that takes its words settles).
+/// On lock contention or poison returns the journal's monotonic sequence counter (`>= key`'s
+/// latest rev) instead of `0`, so callers such as `hand_off_doc` never skip `put_rev`/`settle`.
 pub fn latest(key: &str) -> u64 {
     let Some(j) = JOURNAL.get() else { return 0 };
-    if j.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return 0;
-    }
-    // SAFETY: `busy` was acquired with `Acquire`, giving exclusive access to `j.inner` until `busy` is released below.
-    #[allow(unsafe_code)]
-    let seq = unsafe { &*j.inner.get() }.index.get(key).map_or(0, |e| e.seq);
-    j.busy.store(false, Ordering::Release);
-    seq
+    let Ok(inner) = j.inner.try_lock() else {
+        return j.seq.load(Ordering::Acquire);
+    };
+    inner.index.get(key).map_or(0, |e| e.seq)
 }
 
 /// The database now holds these drafts at these revisions (the writer, after a commit).
@@ -165,8 +158,11 @@ pub(crate) fn settle<'a>(done: impl IntoIterator<Item = (&'a str, u64)>) {
     let Some(j) = JOURNAL.get() else { return };
     let mut s = j.settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (key, rev) in done {
-        let e = s.entry(key.to_owned()).or_insert(0);
-        *e = (*e).max(rev);
+        if let Some(e) = s.get_mut(key) {
+            *e = (*e).max(rev);
+        } else {
+            s.insert(key.to_owned(), rev);
+        }
     }
 }
 
@@ -175,15 +171,10 @@ pub(crate) fn forget_window(namespace: &str) {
     let Some(j) = JOURNAL.get() else { return };
     let prefix = format!("{namespace}:draft:");
     let keys: Vec<(String, u64)> = {
-        if j.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        let Ok(inner) = j.inner.try_lock() else {
             return;
-        }
-        // SAFETY: `busy` was acquired with `Acquire`, giving exclusive access to `j.inner` until `busy` is released below.
-        #[allow(unsafe_code)]
-        let inner = unsafe { &*j.inner.get() };
-        let keys = inner.index.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, e)| (k.clone(), e.seq)).collect();
-        j.busy.store(false, Ordering::Release);
-        keys
+        };
+        inner.index.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, e)| (k.clone(), e.seq)).collect()
     };
     settle(keys.iter().map(|(k, seq)| (k.as_str(), *seq)));
 }
@@ -196,19 +187,17 @@ pub(crate) fn finish(saved: bool) {
     if !j.open.swap(false, Ordering::AcqRel) {
         return;
     }
-    while j.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        std::hint::spin_loop();
-    }
-    // SAFETY: the CAS loop acquired `busy` with `Acquire`, giving exclusive mutable access to `j.inner` until `busy` is released below.
-    #[allow(unsafe_code)]
-    let inner = unsafe { &mut *j.inner.get() };
+    let Ok(mut inner) = j.inner.lock() else {
+        // Poisoned by an earlier panic: leave the journal dirty so the next launch recovers any
+        // committed records rather than discarding them based on a possibly torn index.
+        return;
+    };
     let settled = j.settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let all = inner.index.iter().all(|(k, e)| e.at.is_none() || settled.get(k).is_some_and(|s| *s >= e.seq));
     drop(settled);
     if saved && all {
         inner.reset(j.seq.load(Ordering::Acquire));
     }
-    j.busy.store(false, Ordering::Release);
 }
 
 /// Whether the draft journal is closed and clean (or not attached), so `repage()` may safely drop
@@ -218,77 +207,80 @@ pub(crate) fn is_clean() -> bool {
     if j.open.load(Ordering::Acquire) {
         return false;
     }
-    while j.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        std::hint::spin_loop();
-    }
-    // SAFETY: the CAS loop acquired `busy` with `Acquire`, giving exclusive access to `j.inner` until `busy` is released below.
-    #[allow(unsafe_code)]
-    let clean = unsafe { &*j.inner.get() }.header.clean;
-    j.busy.store(false, Ordering::Release);
-    clean
+    let Ok(inner) = j.inner.lock() else {
+        return false;
+    };
+    inner.header.clean
 }
 
 impl Inner {
-    fn write(&mut self, j: &Journal, key: &str, seq: u64, text: Option<&str>) {
-        let at = text.and_then(|t| self.append(j, key, seq, t));
+    fn write(&mut self, seq_counter: &AtomicU64, settled: &Mutex<rune_core::HashMap<String, u64>>, key: &str, seq: u64, text: Option<&str>) -> bool {
+        let at = text.and_then(|t| self.append(seq_counter, settled, key, seq, t));
+        let written = at.is_some();
         match self.index.get_mut(key) {
             Some(e) => *e = Entry { seq, at },
             None => {
                 self.index.insert(key.to_owned(), Entry { seq, at });
             }
         }
+        written
     }
 
     /// Appends a record in the active half, moving to the other half when it's full.
-    fn append(&mut self, j: &Journal, key: &str, seq: u64, text: &str) -> Option<(usize, Pos, usize)> {
+    fn append(&mut self, seq_counter: &AtomicU64, settled: &Mutex<rune_core::HashMap<String, u64>>, key: &str, seq: u64, text: &str) -> Option<(usize, Pos, usize)> {
         let len = layout::record_len(key.len(), text.len());
         if self.header.clean {
             self.header.clean = false;
-            self.header.hseq += 1;
-            self.region.write_header(&self.header);
+            self.commit_header();
         }
         let active = self.header.active as usize;
         let (start, end) = match self.region.place(active, self.head, len) {
             Some(p) => p,
             None => {
-                self.switch(j, key);
-                let active = self.header.active as usize;
-                self.region.place(active, self.head, len)?
+                self.switch(seq_counter, settled, key);
+                self.region.place(self.header.active as usize, self.head, len)?
             }
         };
         let active = self.header.active as usize;
         self.region.write_record(start, self.header.gens[active], seq, key, text);
+        super::writer::stats::record_journal_write(len);
         self.head = end;
         Some((active, start, len))
     }
 
+    fn commit_header(&mut self) {
+        self.header.hseq += 1;
+        self.region.write_header(&self.header);
+    }
+
     /// The other half becomes active under a new generation; the newest record of every draft
     /// the database may not hold yet is copied into it (`except`: the one being written now).
-    fn switch(&mut self, j: &Journal, except: &str) {
+    fn switch(&mut self, seq_counter: &AtomicU64, settled: &Mutex<rune_core::HashMap<String, u64>>, except: &str) {
         let to = 1 - self.header.active as usize;
         self.gen_counter += 1;
         self.header.gens[to] = self.gen_counter;
         self.header.active = to as u32;
-        self.header.hseq += 1;
-        self.header.seq_hint = j.seq.load(Ordering::Acquire);
-        self.region.write_header(&self.header);
+        self.header.seq_hint = seq_counter.load(Ordering::Acquire);
+        self.commit_header();
         self.head = self.region.start(to);
-        let settled = j.settled.try_lock().ok();
+        // Clear pointers into the overwritten half so `holds()` never inspects an entry whose
+        // generation was just invalidated.
+        for e in self.index.values_mut() {
+            if matches!(e.at, Some((half, _, _)) if half == to) {
+                e.at = None;
+            }
+        }
+        let settled = settled.try_lock().ok();
         let mut keep: Vec<(&String, &mut Entry)> = self.index.iter_mut().filter(|(k, e)| e.at.is_some() && *k != except && settled.as_ref().is_none_or(|s| s.get(*k).is_none_or(|r| *r < e.seq))).collect();
         keep.sort_by_key(|(_, e)| std::cmp::Reverse(e.seq));
         for (_, e) in keep {
             let Some((from_half, from, len)) = e.at else { continue };
-            if from_half == to {
-                continue;
-            }
-            match self.region.place(to, self.head, len) {
-                Some((start, end)) => {
-                    self.region.copy_record(from, len, start, self.header.gens[to]);
-                    self.head = end;
-                    e.at = Some((to, start, len));
-                }
-                None => e.at = None,
-            }
+            if from_half == to { continue; }
+            e.at = self.region.place(to, self.head, len).map(|(start, end)| {
+                self.region.copy_record(from, len, start, self.header.gens[to]);
+                self.head = end;
+                (to, start, len)
+            });
         }
     }
 
@@ -298,9 +290,8 @@ impl Inner {
         self.header.gens = [self.gen_counter - 1, self.gen_counter];
         self.header.active = 0;
         self.header.clean = true;
-        self.header.hseq += 1;
         self.header.seq_hint = seq;
-        self.region.write_header(&self.header);
+        self.commit_header();
         self.head = self.region.start(0);
         self.index.clear();
     }
@@ -318,18 +309,21 @@ pub(crate) fn attach(db: &Path, loc: &Location, fresh: bool, now_us: u64) -> Res
     let file = super::dbfile::get(db).map_err(|e| e.to_string())?;
     let ps = u64::from(loc.page_size);
     let (lo, hi) = (loc.pages.iter().min().copied().ok_or("no pages")?, loc.pages.iter().max().copied().ok_or("no pages")?);
+    if lo == 0 || !(512..=65536).contains(&loc.page_size) || !loc.page_size.is_power_of_two() {
+        return Err("invalid journal page geometry".into());
+    }
     let from = (u64::from(lo) - 1) * ps;
-    let len = (u64::from(hi) * ps - from) as usize;
+    let len = usize::try_from(u64::from(hi) * ps - from).map_err(|_| "journal mapping too large")?;
     if file.metadata().map_err(|e| e.to_string())?.len() < u64::from(hi) * ps {
         return Err("the file is shorter than the journal".into());
     }
     // SAFETY: the pages are the journal row's overflow pages, which nothing else in this process
     // writes; other processes don't write them either (only the profile's lease holder maps them:
-    // `lease`).
+    // `lease`). `still_the_row` borrows `&map` strictly before `map` moves into `Region`, so no
+    // mutable raw pointer aliases that shared borrow.
     #[allow(unsafe_code)]
-    let mut map = unsafe { memmap2::MmapOptions::new().offset(from).len(len).map_mut(file) }.map_err(|e| e.to_string())?;
-    let base = map.as_mut_ptr();
-    rune::marks::mark("journal.mapped");
+    let map = unsafe { memmap2::MmapOptions::new().offset(from).len(len).map_mut(file) }.map_err(|e| e.to_string())?;
+    rune_core::marks::mark("journal.mapped");
     // Still the row's pages: its table's root holds row 1 pointing at the first, and each page
     // points at the next (SQLite's overflow chain, the pages' first 4 bytes). A row an outside tool
     // deleted or rewrote fails this, so no record goes into a page SQLite may give to other data.
@@ -347,10 +341,7 @@ pub(crate) fn attach(db: &Path, loc: &Location, fresh: bool, now_us: u64) -> Res
             Seg { at, len: if i + 1 == n { (loc.last as usize).min(full) / 4 * 4 } else { full / 4 * 4 } }
         })
         .collect();
-    if segs.len() < 3 {
-        return Err("too few pages".into());
-    }
-    let region = Region { base, segs };
+    let mut region = Region::new(map, segs)?;
     let (header, found) = match region.read_header() {
         Some(h) if !fresh && h.instance == loc.instance => {
             let mut found = Vec::new();
@@ -369,37 +360,42 @@ pub(crate) fn attach(db: &Path, loc: &Location, fresh: bool, now_us: u64) -> Res
         _ => return Err("the journal at the recorded place isn't this database's".into()),
     };
     let top = found.iter().map(|f| f.seq).max().unwrap_or(0).max(header.seq_hint).max(now_us);
-    let mut newest: HashMap<String, Found> = HashMap::new();
+    let mut newest: rune_core::HashMap<String, Found> = rune_core::HashMap::default();
     for f in found {
-        if newest.get(&f.key).is_none_or(|n| n.seq < f.seq) {
-            newest.insert(f.key.clone(), f);
+        match newest.get_mut(&f.key) {
+            Some(n) => {
+                if n.seq < f.seq {
+                    *n = f;
+                }
+            }
+            None => {
+                newest.insert(f.key.clone(), f);
+            }
         }
     }
     let gen_counter = header.gens[0].max(header.gens[1]);
-    let mut inner = Inner { _map: map, head: region.start(header.active as usize), region, header, gen_counter, index: HashMap::new() };
+    let head = region.start(header.active as usize);
+    let mut inner = Inner { region, header, gen_counter, head, index: rune_core::HashMap::default() };
     let recovered: Vec<Recovered> = newest.values().filter_map(|f| Some(Recovered { key: f.key.clone(), seq: f.seq, text: f.text.clone()? })).collect();
     for f in newest.into_values() {
         inner.index.insert(f.key, Entry { seq: f.seq, at: Some((f.half, f.at, f.len)) });
     }
-    let j = Journal { busy: AtomicBool::new(false), open: AtomicBool::new(true), seq: AtomicU64::new(top), inner: UnsafeCell::new(inner), settled: Mutex::new(HashMap::new()), instance: loc.instance };
+    let seq = AtomicU64::new(top);
+    let settled = Mutex::new(rune_core::HashMap::default());
     // A journal that held records starts this run on a fresh half: they're copied forward.
     if !recovered.is_empty() {
-        // SAFETY: `j` is local and not yet published to `JOURNAL`, and `switch` only reads `j.seq` and `j.settled`, never `j.inner`.
-        #[allow(unsafe_code)]
-        unsafe { &mut *j.inner.get() }.switch(&j, "");
+        inner.switch(&seq, &settled, "");
     }
     // What the windows typed while this was decided goes in first, then it's published (under the
     // lock `hold` takes, so no key falls between the two and every later key has a later seq).
     let mut e = early();
     if let Early::Holding(held) = std::mem::replace(&mut *e, Early::Decided) {
-        // SAFETY: `j` is still unpublished in `JOURNAL`, and `Inner::write` only accesses `j.seq` and `j.settled`, never `j.inner`.
-        #[allow(unsafe_code)]
-        let inner = unsafe { &mut *j.inner.get() };
         for (key, text) in held {
-            let seq = j.seq.fetch_add(1, Ordering::AcqRel) + 1;
-            inner.write(&j, &key, seq, text.as_deref());
+            let rev = seq.fetch_add(1, Ordering::AcqRel) + 1;
+            inner.write(&seq, &settled, &key, rev, text.as_deref());
         }
     }
+    let j = Journal { open: AtomicBool::new(true), seq, inner: Mutex::new(inner), settled, instance: loc.instance };
     HOLDING.store(false, Ordering::Release);
     let published = JOURNAL.set(j).map_err(|_| "the journal is already open".to_owned());
     drop(e);
@@ -417,19 +413,13 @@ pub(crate) fn abandon() {
     decided();
 }
 
-/// The instance of the journal this run keeps: mapped and not abandoned (still after `finish`, so
-/// the quit's own record names it).
-pub(crate) fn kept_instance() -> Option<u64> {
-    JOURNAL.get().filter(|_| !ABANDONED.load(Ordering::Acquire)).map(|j| j.instance)
-}
-
 /// The journal's file was found damaged and moved aside (`abandon`).
 static ABANDONED: AtomicBool = AtomicBool::new(false);
-
+/// The instance of the journal this run keeps: mapped and not abandoned (still after `finish`, so
+/// the quit's own record names it).
+pub(crate) fn kept_instance() -> Option<u64> { JOURNAL.get().filter(|_| !ABANDONED.load(Ordering::Acquire)).map(|j| j.instance) }
 /// Whether a journal is mapped for this run.
-pub(crate) fn attached() -> bool {
-    JOURNAL.get().is_some()
-}
+pub(crate) fn attached() -> bool { JOURNAL.get().is_some() }
 
 /// The keys that come before the journal is decided (a new profile, the first launch after the
 /// update: it's reserved after the first frame, and the first input never waits for it). They
@@ -440,7 +430,7 @@ enum Early {
     /// No open was started (a run in memory): nothing is held.
     Idle,
     /// The open is deciding: each draft's newest change since it started.
-    Holding(HashMap<String, Option<String>>),
+    Holding(rune_core::HashMap<String, Option<String>>),
     /// Mapped (what was held is in it) or this run has none.
     Decided,
 }
@@ -455,7 +445,7 @@ fn early() -> std::sync::MutexGuard<'static, Early> {
 
 /// An open started: keys until it decides are held for the journal.
 pub(crate) fn pending() {
-    *early() = Early::Holding(HashMap::new());
+    *early() = Early::Holding(rune_core::HashMap::default());
     HOLDING.store(true, Ordering::Release);
 }
 
@@ -474,7 +464,12 @@ fn hold(key: &str, text: Option<&str>) -> bool {
         return true;
     }
     if let Early::Holding(held) = &mut *e {
-        held.insert(key.to_owned(), text.map(str::to_owned));
+        let val = text.map(str::to_owned);
+        if let Some(slot) = held.get_mut(key) {
+            *slot = val;
+        } else {
+            held.insert(key.to_owned(), val);
+        }
     }
     false
 }
@@ -496,13 +491,22 @@ pub(crate) fn kept(conn: &Connection) -> rusqlite::Result<Option<Location>> {
     Ok(location(conn)?.filter(|l| row_ok(conn, l)))
 }
 
+/// Runs `f` with `synchronous = OFF` and `wal_autocheckpoint = 0` (preventing unsynced automatic
+/// checkpoints into the main DB), rolling back on error and restoring normal pragmas.
+fn with_unsynced_pragmas<T>(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0")?;
+    let res = f();
+    if res.is_err() {
+        conn.execute_batch("ROLLBACK").ok();
+    }
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000")?;
+    res
+}
+
 /// [`provision`]'s first write: the tables and the zeroed blob, in one unsynced transaction (the
 /// next synced checkpoint makes it durable, as with any kill-safe commit).
 pub(crate) fn reserve(conn: &Connection) -> rusqlite::Result<()> {
-    // Keep `wal_autocheckpoint` off while `synchronous = OFF`: an automatic checkpoint at OFF
-    // would copy unsynced frames into the database file without syncing `-wal` or the file first.
-    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0")?;
-    let reserved = (|| {
+    with_unsynced_pragmas(conn, || {
         conn.execute_batch(
             "BEGIN IMMEDIATE; \
              CREATE TABLE IF NOT EXISTS boot (id INTEGER PRIMARY KEY, data BLOB NOT NULL); \
@@ -511,24 +515,18 @@ pub(crate) fn reserve(conn: &Connection) -> rusqlite::Result<()> {
              CREATE TABLE IF NOT EXISTS draft_rev (key TEXT PRIMARY KEY, rev INTEGER NOT NULL) WITHOUT ROWID; \
              DELETE FROM journal;",
         )?;
-        rune::marks::mark("journal.tables");
+        rune_core::marks::mark("journal.tables");
         conn.execute("INSERT INTO journal (id, data) VALUES (1, zeroblob(?1))", [BYTES])?;
         conn.execute_batch("COMMIT")?;
-        rune::marks::mark("journal.inserted");
+        rune_core::marks::mark("journal.inserted");
         Ok(())
-    })();
-    if reserved.is_err() {
-        conn.execute_batch("ROLLBACK").ok();
-    }
-    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000")?;
-    reserved
+    })
 }
 
 /// [`provision`]'s second write, after [`reserve`]: the blob's pages into the main file, and its
 /// place recorded. Returns the place.
 pub(crate) fn locate(conn: &Connection, db: &Path, clock: fn() -> i64) -> rusqlite::Result<Location> {
-    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0")?;
-    let reserved = (|| {
+    with_unsynced_pragmas(conn, || {
         // In WAL mode the pages are in the WAL now: into the main file with them. (A new file
         // has no WAL yet: they went there directly.)
         if conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? == "wal" {
@@ -536,22 +534,17 @@ pub(crate) fn locate(conn: &Connection, db: &Path, clock: fn() -> i64) -> rusqli
             if busy != 0 || log < 0 || ckpt < log {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            rune::marks::mark("journal.checkpointed");
+            rune_core::marks::mark("journal.checkpointed");
         }
         let mut loc = overflow(conn, db).ok_or(rusqlite::Error::InvalidQuery)?;
-        rune::marks::mark("journal.located");
+        rune_core::marks::mark("journal.located");
         loc.instance = instance(clock);
         conn.execute("INSERT INTO journal_meta (id, location) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET location = excluded.location", [loc.encode()])?;
         // The boot record as it stood when the journal was reserved (row 2): until this build
         // rebuilds it (naming the journal), an unchanged record means nobody else did either.
         conn.execute("INSERT INTO journal_meta (id, location) VALUES (2, ?1) ON CONFLICT (id) DO UPDATE SET location = excluded.location", [boot_sum(conn)?.to_le_bytes()])?;
         Ok(loc)
-    })();
-    if reserved.is_err() {
-        conn.execute_batch("ROLLBACK").ok();
-    }
-    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000")?;
-    reserved
+    })
 }
 
 /// The boot record's checksum (0 without one).
@@ -591,26 +584,39 @@ fn instance(clock: fn() -> i64) -> u64 {
     h.finish() | 1
 }
 
+/// Reads SQLite's 100-byte header returning `(page_size, usable_size)`.
+fn read_header_geometry(file: &std::fs::File) -> Option<(usize, usize)> {
+    let mut head = [0u8; 100];
+    if super::boot_record::read_some(file, &mut head, 0) != Some(100) {
+        return None;
+    }
+    let ps = match u16::from_be_bytes([head[16], head[17]]) {
+        1 => 65536,
+        n => usize::from(n),
+    };
+    Some((ps, ps.checked_sub(usize::from(head[20]))?))
+}
+
+/// Reads leaf table root page `root` (1-based) and parses row 1's first overflow page and payload size.
+fn read_root_overflow(file: &std::fs::File, root: u32, ps: usize, usable: usize) -> Option<(u32, usize)> {
+    if root == 0 {
+        return None;
+    }
+    let mut page = vec![0u8; ps];
+    if super::boot_record::read_some(file, &mut page, u64::from(root - 1) * ps as u64) != Some(ps) {
+        return None;
+    }
+    first_overflow(&page, usable)
+}
+
 /// Whether the file still has the journal row at `loc`: the file's page size, the table's root
 /// page holding row 1 whose overflow chain starts at the first page, and each mapped page pointing
 /// at the next. Read from the file, which is current when the WAL is empty (the raw path); with
 /// frames in it, [`row_ok`] asks SQLite too.
 fn still_the_row(file: &std::fs::File, loc: &Location, map: &memmap2::MmapMut, from: u64) -> bool {
     let ps = loc.page_size as usize;
-    let mut head = [0u8; 100];
-    let Some(100) = super::boot_record::read_some(file, &mut head, 0) else { return false };
-    let file_ps = match u16::from_be_bytes([head[16], head[17]]) {
-        1 => 65536,
-        n => usize::from(n),
-    };
-    if file_ps != ps || loc.root == 0 {
-        return false;
-    }
-    let mut page = vec![0u8; ps];
-    if super::boot_record::read_some(file, &mut page, u64::from(loc.root - 1) * ps as u64) != Some(ps) {
-        return false;
-    }
-    if first_overflow(&page, ps - usize::from(head[20])).is_none_or(|(first, payload)| first != loc.pages[0] || payload < BYTES as usize) {
+    let Some((file_ps, usable)) = read_header_geometry(file) else { return false };
+    if file_ps != ps || read_root_overflow(file, loc.root, ps, usable).is_none_or(|(first, payload)| first != loc.pages[0] || payload < BYTES as usize) {
         return false;
     }
     loc.pages.iter().enumerate().all(|(i, p)| {
@@ -647,29 +653,11 @@ fn first_overflow(page: &[u8], usable: usize) -> Option<(u32, usize)> {
 /// The journal row's overflow pages, read from the file (they're in it after the checkpoint).
 fn overflow(conn: &Connection, db: &Path) -> Option<Location> {
     let root: i64 = conn.query_row("SELECT rootpage FROM sqlite_schema WHERE name = 'journal'", [], |r| r.get(0)).ok()?;
+    let root = u32::try_from(root).ok()?;
     let file = super::dbfile::get(db).ok()?;
-    let mut head = [0u8; 100];
-    super::boot_record::read_some(file, &mut head, 0)?;
-    let ps = match u16::from_be_bytes([head[16], head[17]]) {
-        1 => 65536,
-        n => usize::from(n),
-    };
-    let usable = ps - usize::from(head[20]);
-    let mut page = vec![0u8; ps];
-    let at = (u64::try_from(root).ok()? - 1) * ps as u64;
-    if super::boot_record::read_some(file, &mut page, at)? != ps || page[0] != 0x0D || u16::from_be_bytes([page[3], page[4]]) != 1 {
-        return None;
-    }
-    let cell = usize::from(u16::from_be_bytes([page[8], page[9]]));
-    let (payload, a) = super::boot_record::varint(page.get(cell..)?)?;
-    let (rowid, b) = super::boot_record::varint(page.get(cell + a..)?)?;
-    if rowid != 1 {
-        return None;
-    }
-    let payload = usize::try_from(payload).ok()?;
+    let (ps, usable) = read_header_geometry(file)?;
+    let (mut next, payload) = read_root_overflow(file, root, ps, usable)?;
     let local = super::boot_record::local_size(payload, usable);
-    let ptr = cell + a + b + local;
-    let mut next = u32::from_be_bytes(page.get(ptr..ptr + 4)?.try_into().ok()?);
     let mut pages = Vec::new();
     let mut left = payload - local;
     let mut word = [0u8; 4];
@@ -680,7 +668,7 @@ fn overflow(conn: &Connection, db: &Path) -> Option<Location> {
         next = u32::from_be_bytes(word);
     }
     let last = (payload - local - (pages.len().saturating_sub(1)) * (usable - 4)) as u32;
-    Some(Location { instance: 0, page_size: ps as u32, pages, last, root: u32::try_from(root).ok()? })
+    Some(Location { instance: 0, page_size: ps as u32, pages, last, root })
 }
 
 /// Stage B: each draft the journal holds that's newer than the database's copy (and whose window
@@ -726,7 +714,11 @@ pub(crate) fn reconcile(conn: &Connection, recovered: &[Recovered], now_ms: i64)
     written
 }
 
-/// Stores draft `key`'s revision (never lowering it).
-pub(crate) fn put_rev(c: &Connection, key: &str, rev: u64) -> rusqlite::Result<()> {
-    c.prepare_cached("INSERT INTO draft_rev (key, rev) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET rev = max(rev, excluded.rev)")?.execute(params![key, rev as i64]).map(drop)
+/// Stores draft `key`'s revision (never lowering it). Returns `true` when a row was inserted
+/// or its stored revision strictly increased.
+pub(crate) fn put_rev(c: &Connection, key: &str, rev: u64) -> rusqlite::Result<bool> {
+    let n = c
+        .prepare_cached("INSERT INTO draft_rev (key, rev) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET rev = excluded.rev WHERE excluded.rev > draft_rev.rev")?
+        .execute(params![key, rev as i64])?;
+    Ok(n > 0)
 }

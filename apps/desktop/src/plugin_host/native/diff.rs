@@ -4,25 +4,62 @@
 //! the preview shows. `ui.diffView` previews that one file, under its header, as Desktop's
 //! `SessionReviewFilePreviewV2`, or with `list` lists every file as the narrow Changes view.
 
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use mlua::{FromLua, Lua, Table, Value};
+use opencode_plugin_runtime::bindings::{
+    EncodeVal as _, Encoded, HostHandle, services::diff as binding,
+};
+use opencode_plugin_runtime::js::{
+    Data, HostCtx, JsError, JsResult, Val, arg_opt_str, arg_str, data_to_val, map, method,
+};
 use opencode_plugin_spec as spec;
 use rune::{El, KeyEvent, Tx, col};
 use rune_kit::diff::{DiffMode, FileStatus};
-use rune_luau::{Data, NodeArgs};
+use rune_psychoscript::NodeArgs;
 
 use super::super::cx::{self, Dep};
-use super::super::services::{lazy_signals, map, method, signal, with_app};
+use super::super::services::{lazy_signals, signal, spec_half, with_app};
 use super::super::vm::Vmx;
-use super::{handle_field, object, p};
+use super::{handle_field, opt_str_val, p, set_str_field};
 use crate::App;
 use crate::code_view::find_bar::{FindBar, find_bar, over};
 use crate::code_view::{DiffViewer, ExpandMode};
 use crate::review::{ChangeMode, SessionReview};
 
+fn bundled_review_running(app: &App) -> bool {
+    app.plugins
+        .running()
+        .any(|(_, p)| p.tier == super::super::Tier::Bundled && p.manifest.id == "review")
+}
+
+/// Whether the bundled `review` plugin is active (running or dormant, not disabled or shadowed
+/// by a third-party plugin), so cold sessions read its saved change mode even while it sleeps.
+fn bundled_review_listed(app: &App) -> bool {
+    app.plugins
+        .listed()
+        .any(|(_, p)| p.tier == super::super::Tier::Bundled && p.manifest.id == "review")
+}
+
+fn session_review<'a>(app: &'a App, sid: &str) -> Option<&'a SessionReview> {
+    app.kernel.slots.get(&crate::review::REVIEW).sessions.get(sid)
+}
+
+fn with_review_mut(app: &mut App, sid: &str, f: impl FnOnce(&mut SessionReview)) {
+    if let Some(sr) = app.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) {
+        f(sr);
+    }
+}
+
+fn review_totals(sr: Option<&SessionReview>) -> (usize, u32, u32) {
+    sr.map_or((0, 0, 0), |r| {
+        let (a, d) = r.totals();
+        (r.root_count, a, d)
+    })
+}
+
 fn saved_review_mode(app: &App, sid: &str) -> ChangeMode {
-    if let Some(sr) = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(sid) {
+    if let Some(sr) = session_review(app, sid) {
         return sr.mode;
     }
     stored_mode(app, sid).unwrap_or_default()
@@ -38,20 +75,24 @@ fn stored_mode(app: &App, sid: &str) -> Option<ChangeMode> {
         .and_then(|v| ChangeMode::parse(v.get("mode")?.as_str()?))
 }
 
-/// [`stored_mode`] for the review engine (`ReviewHost::saved_mode`): only the bundled Review's
-/// store is read, as in [`prepare_route`].
+/// [`stored_mode`] for the review engine (`ReviewHost::saved_mode`): reads the bundled Review's
+/// saved change mode even while `review` is dormant (never for disabled or third-party panels).
 pub(crate) fn stored_review_mode(app: &App, sid: &str) -> Option<ChangeMode> {
-    app.plugins.running().any(|(_, p)| p.tier == super::super::Tier::Bundled && p.manifest.id == "review").then(|| stored_mode(app, sid)).flatten()
+    bundled_review_listed(app).then(|| stored_mode(app, sid)).flatten()
 }
 
 /// A routed session with the built-in Review already on screen needs its saved source in
 /// the navigation update, before its label asks for the count. Don't start an inactive VM
 /// or apply the bundled plugin's store schema to a third-party panel.
 pub(crate) fn prepare_route(app: &mut App, sid: &str) {
-    if !app.review_shown() { return; }
-    if !app.plugins.running().any(|(_, p)| p.tier == super::super::Tier::Bundled && p.manifest.id == "review") {
+    if !app.review_shown() {
+        return;
+    }
+    if !bundled_review_running(app) {
         // Other providers keep their own choice of source and their existing refresh timing.
-        if app.side_open() { app.kernel.slots.get_mut(&crate::review::REVIEW).refresh.step(crate::review::RefreshEvent::Immediate); }
+        if app.side_open() {
+            app.kernel.slots.get_mut(&crate::review::REVIEW).refresh.step(crate::review::RefreshEvent::Immediate);
+        }
         return;
     }
     let mode = saved_review_mode(app, sid);
@@ -62,34 +103,71 @@ pub(crate) fn prepare_route(app: &mut App, sid: &str) {
 /// reopens (`Request::OpenPanel`/`TogglePanel`), eliminating the one-frame delay before firing
 /// `/api/vcs/diff` and refreshing cached diffs in the background as Desktop's `side.opened` does.
 pub(crate) fn open_review(app: &mut App, sid: &str) {
-    if !app.plugins.running().any(|(_, p)| p.tier == super::super::Tier::Bundled && p.manifest.id == "review") {
+    if !bundled_review_running(app) {
         app.refresh_review_on_open(sid);
         return;
     }
     let mode = saved_review_mode(app, sid);
-    let already_same_mode = app
-        .kernel
-        .slots
-        .get(&crate::review::REVIEW)
-        .sessions
-        .get(sid)
-        .is_some_and(|sr| sr.mode == mode);
-    if already_same_mode {
+    if session_review(app, sid).is_some_and(|sr| sr.mode == mode) {
         app.refresh_review_on_open(sid);
     } else {
         app.set_session_change_mode(sid, mode);
     }
 }
 
-/// `Diff:Open(spec)`: session `sessionId`'s changes, read from `source`.
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    let v = vmx.clone();
-    method(lua, t, "Open", move |lua, s: Value| {
-        let s: spec::DiffOpenSpec = Data::from_lua(s, lua)?.decode().map_err(|e| mlua::Error::runtime(format!("DiffOpenSpec: {e}")))?;
+fn defer_review_action(what: &str, f: impl FnOnce(&mut App, &mut Tx) + Send + 'static) -> JsResult<()> {
+    with_app(what, |app| {
+        app.later(Box::new(f));
+        Ok(())
+    })
+}
+
+fn resolve_diff_session<R>(
+    what: &str,
+    session_id: Option<String>,
+    f: impl FnOnce(&App, &str) -> JsResult<R>,
+) -> JsResult<R> {
+    if session_id.is_none() {
+        cx::read(Dep::Routed);
+    }
+    with_app(what, |app| {
+        let sid = session_id.as_deref().or_else(|| app.active_session_id()).unwrap_or_default();
+        f(app, sid)
+    })
+}
+
+/// `Diff` service registration (`Open`, `Mode`, `SetMode`, `Summary`, `Files`, `FromFiles`, `FromPatch`).
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(DiffServiceHost { vmx: vmx.clone() }))?;
+    // Handwritten opt-out (`rust: false`): maps any non-`"unified"` string to `DiffMode::Split`.
+    method(ctx, obj, binding::KEY_SET_MODE.as_str(), |ctx, args| {
+        let mode = if arg_str(ctx, args, 0)? == "unified" { DiffMode::Unified } else { DiffMode::Split };
+        defer_review_action("Diff.SetMode", move |s, tx| {
+            if s.kernel.slots.untracked(&crate::review::REVIEW).diff_mode != mode {
+                tx.instant();
+                s.set_review_diff_mode(mode);
+            }
+        })?;
+        Ok(Val::UNDEFINED)
+    });
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
+}
+
+struct DiffServiceHost {
+    vmx: Rc<Vmx>,
+}
+
+impl binding::Service for DiffServiceHost {
+    fn open(&self, ctx: &mut HostCtx<'_>, s: spec::DiffOpenSpec) -> JsResult<HostHandle<spec::DiffDocument>> {
         let mode = ChangeMode::parse(s.source.as_str()).unwrap_or_default();
         let sid = s.session_id;
-        with_app("Diff:Open", |app| {
-            if !app.kernel.slots.get(&crate::review::REVIEW).has_read(&sid, mode) {
+        with_app("Diff.Open", |app| {
+            let scope = if app.review_surface_visible() {
+                crate::review::data::ReviewFetchScope::Full
+            } else {
+                crate::review::data::ReviewFetchScope::SummaryOnly
+            };
+            if !app.kernel.slots.get(&crate::review::REVIEW).has_read_scope(&sid, mode, scope) {
                 let id = sid.clone();
                 // The plugin read its saved source before the server listed the session, so under
                 // a key without the session's folder: `mode` is its default, not its choice. The
@@ -105,77 +183,77 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             }
             Ok(())
         })?;
-        document(lua, &v, &sid)
-    })?;
-    method(lua, t, "Mode", |_, ()| {
-        cx::read(Dep::DiffMode);
-        with_app("Diff:Mode", |app| Ok(if app.kernel.slots.get(&crate::review::REVIEW).diff_mode == DiffMode::Split { "split" } else { "unified" }))
-    })?;
-    method(lua, t, "SetMode", |_, mode: String| {
-        let mode = if mode == "unified" { DiffMode::Unified } else { DiffMode::Split };
-        with_app("Diff:SetMode", |app| {
-            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.set_review_diff_mode(mode);
-            }));
-            Ok(())
+        document(ctx, &self.vmx, &sid).map(HostHandle::new)
+    }
+
+    fn mode(&self, _ctx: &mut HostCtx<'_>) -> JsResult<spec::DiffMode> {
+        read_dep(Dep::DiffMode, "Diff.Mode", |app| {
+            if app.kernel.slots.get(&crate::review::REVIEW).diff_mode == DiffMode::Split {
+                spec::DiffMode::Split
+            } else {
+                spec::DiffMode::Unified
+            }
         })
-    })?;
-    method(lua, t, "Summary", |lua, session_id: Option<String>| {
-        if session_id.is_none() {
-            cx::read(Dep::Routed);
-        }
-        let data = with_app("Diff:Summary", |app| {
-            let sid = session_id.as_deref().or_else(|| app.active_session_id()).unwrap_or_default();
+    }
+
+    fn summary(&self, _ctx: &mut HostCtx<'_>, session_id: Option<String>) -> JsResult<Encoded<spec::DiffSummary>> {
+        resolve_diff_session("Diff.Summary", session_id, |app, sid| {
             if !sid.is_empty() {
                 cx::read(Dep::DiffTotals(sid.to_owned()));
                 cx::read(Dep::DiffMeta(sid.to_owned()));
                 ensure_loaded_for_summary(app, sid);
             }
-            let sr = (!sid.is_empty())
-                .then(|| app.kernel.slots.get(&crate::review::REVIEW).sessions.get(sid))
-                .flatten();
-            let (count, added, removed) = sr.map_or((0, 0, 0), |r| {
-                let (a, d) = r.totals();
-                (r.root_count, a, d)
-            });
-            let st = if sid.is_empty() { "ready" } else { status(sr) };
-            let src = sr.map_or(ChangeMode::Git, |r| r.mode).name();
-            Ok(map([
-                ("sessionId", (!sid.is_empty()).then(|| Data::String(sid.to_owned())).unwrap_or(Data::Nil)),
-                ("status", Data::String(st.into())),
-                ("source", Data::String(src.into())),
-                ("files", Data::Integer(count as i64)),
-                ("added", Data::Integer(i64::from(added))),
-                ("removed", Data::Integer(i64::from(removed))),
-                ("dirty", Data::Bool(count > 0)),
-            ]))
-        })?;
-        lua_data(lua, data)
-    })?;
-    method(lua, t, "Files", |lua, session_id: Option<String>| {
-        if session_id.is_none() {
-            cx::read(Dep::Routed);
-        }
-        let list = with_app("Diff:Files", |app| {
-            let sid = session_id.as_deref().or_else(|| app.active_session_id()).unwrap_or_default();
-            if sid.is_empty() {
-                return Ok(Vec::new());
+            let sr = (!sid.is_empty()).then(|| session_review(app, sid)).flatten();
+            let (count, added, removed) = review_totals(sr);
+            let st = if sid.is_empty() {
+                spec::DiffStatus::Ready
+            } else {
+                spec::DiffStatus::parse(status(sr)).unwrap_or(spec::DiffStatus::Loading)
+            };
+            let source = match sr.map_or(ChangeMode::Git, |r| r.mode) {
+                ChangeMode::Git => spec::DiffSource::Git,
+                ChangeMode::Branch => spec::DiffSource::Branch,
+                ChangeMode::Turn => spec::DiffSource::Turn,
+            };
+            Ok(spec::DiffSummary {
+                session_id: (!sid.is_empty()).then(|| sid.to_owned()),
+                status: st,
+                source,
+                files: count as i64,
+                added: i64::from(added),
+                removed: i64::from(removed),
+                dirty: count > 0,
             }
-            cx::read(Dep::Diff(sid.to_owned()));
+            .into())
+        })
+    }
+
+    fn files(&self, _ctx: &mut HostCtx<'_>, session_id: Option<String>) -> JsResult<Encoded<Vec<spec::DiffFile>>> {
+        resolve_diff_session("Diff.Files", session_id, |app, sid| {
+            if sid.is_empty() {
+                return Ok(Encoded::Value(Vec::new()));
+            }
+            // Subscribe to change-tree path/status and line totals without recording `Dep::DiffView`
+            // (so read-only consumers like `plugins/file` stay reactive without pinning `ReviewPane`
+            // or re-rendering on Review UI-only changes such as find bar / sticky headers).
+            cx::read(Dep::DiffTree(sid.to_owned()));
+            cx::read(Dep::DiffTotals(sid.to_owned()));
             ensure_loaded_for_summary(app, sid);
-            Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(sid).map_or_else(Vec::new, files))
-        })?;
-        lua_data(lua, Data::List(list))
-    })?;
-    super::custom_diff::register(lua, vmx, t)?;
-    lazy_signals(lua, vmx, t, "Diff", &["Changed"])
+            Ok(session_review(app, sid).map_or_else(Vec::new, files).into())
+        })
+    }
+
+    fn from_files(&self, ctx: &mut HostCtx<'_>, files: Vec<spec::CustomDiffFile>) -> JsResult<HostHandle<spec::DiffDocument>> {
+        super::custom_diff::from_files_spec(ctx, &self.vmx, files).map(HostHandle::new)
+    }
+
+    fn from_patch(&self, ctx: &mut HostCtx<'_>, patch: String) -> JsResult<HostHandle<spec::DiffDocument>> {
+        super::custom_diff::from_patch_spec(ctx, &self.vmx, patch).map(HostHandle::new)
+    }
 }
 
 fn ensure_loaded_for_summary(app: &App, sid: &str) {
-    if app.session(sid).is_some()
-        && !app.kernel.slots.get(&crate::review::REVIEW).sessions.contains_key(sid)
-    {
+    if app.session(sid).is_some() && session_review(app, sid).is_none() {
         let id = sid.to_owned();
         app.later(Box::new(move |s: &mut App, _: &mut Tx| {
             s.ensure_session_review(&id);
@@ -183,121 +261,123 @@ fn ensure_loaded_for_summary(app: &App, sid: &str) {
     }
 }
 
-fn read_diff<R>(sid: &str, what: &str, f: impl FnOnce(&App) -> mlua::Result<R>) -> mlua::Result<R> {
-    cx::read(Dep::Diff(sid.to_owned()));
-    with_app(what, f)
+fn read_dep<R>(dep: Dep, what: &str, f: impl FnOnce(&App) -> R) -> JsResult<R> {
+    cx::read(dep);
+    with_app(what, |app| Ok(f(app)))
 }
 
-fn read_meta<R>(sid: &str, what: &str, f: impl FnOnce(&App) -> mlua::Result<R>) -> mlua::Result<R> {
-    cx::read(Dep::DiffMeta(sid.to_owned()));
-    with_app(what, f)
+fn doc_get<R>(
+    ctx: &mut HostCtx<'_>,
+    obj: Val,
+    sid: &str,
+    name: &'static str,
+    dep: fn(String) -> Dep,
+    read: impl Fn(&App, &str) -> R + 'static,
+    encode: impl Fn(&mut HostCtx<'_>, R) -> Val + 'static,
+) {
+    let id = sid.to_owned();
+    let what = format!("DiffDocument.{name}");
+    method(ctx, obj, name, move |ctx, _| {
+        let val = read_dep(dep(id.clone()), &what, |app| read(app, &id))?;
+        Ok(encode(ctx, val))
+    });
 }
 
-fn document(lua: &Lua, vmx: &Rc<Vmx>, sid: &str) -> mlua::Result<Table> {
-    let m = lua.create_table()?;
-    let sid_totals = sid.to_owned();
-    method(lua, &m, "Totals", move |lua, ()| {
-        cx::read(Dep::DiffTotals(sid_totals.clone()));
-        let (files, added, removed) = with_app("DiffDocument:Totals", |app| {
-            Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&sid_totals).map_or((0, 0, 0), |sr| {
-                let (a, d) = sr.totals();
-                (sr.root_count, a, d)
-            }))
+fn document(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, sid: &str) -> JsResult<Val> {
+    let obj = ctx.new_object(16);
+    set_str_field(ctx, obj, "sessionId", sid);
+
+    doc_get(ctx, obj, sid, "Totals", Dep::DiffTotals, |app, id| review_totals(session_review(app, id)), |ctx, (files, added, removed)| {
+        data_to_val(ctx, &map([
+            ("files", Data::Integer(files as i64)),
+            ("added", Data::Integer(i64::from(added))),
+            ("removed", Data::Integer(i64::from(removed))),
+        ]))
+    });
+    doc_get(ctx, obj, sid, "Files", Dep::Diff, |app, id| session_review(app, id).map_or_else(Vec::new, files), |ctx, list| list.encode_val(ctx));
+    doc_get(ctx, obj, sid, "Source", Dep::DiffMeta, |app, id| session_review(app, id).map_or(ChangeMode::Git, |sr| sr.mode).name(), |ctx, s| ctx.new_str(s));
+    doc_get(ctx, obj, sid, "Sources", Dep::DiffMeta, sources, |ctx, modes| {
+        let list: Vec<Data> = modes.iter().map(|m| Data::String(m.name().into())).collect();
+        data_to_val(ctx, &Data::List(list))
+    });
+    doc_get(ctx, obj, sid, "Status", Dep::DiffMeta, |app, id| status(session_review(app, id)), |ctx, s| ctx.new_str(s));
+    doc_get(ctx, obj, sid, "Error", Dep::DiffMeta, |app, id| session_review(app, id).and_then(|sr| sr.load.failed().map(str::to_owned)), |ctx, err| opt_str_val(ctx, err.as_deref()));
+    doc_get(ctx, obj, sid, "Loading", Dep::DiffMeta, |app, id| status(session_review(app, id)) == "loading", |_, b| Val::bool(b));
+    doc_get(ctx, obj, sid, "Version", Dep::Diff, |app, id| session_review(app, id).map_or(0, |sr| sr.stamp) as f64, |_, v| Val::num(v));
+    doc_get(ctx, obj, sid, "Active", Dep::DiffMeta, |app, id| session_review(app, id).and_then(|sr| sr.active_path.clone()), |ctx, a| opt_str_val(ctx, a.as_deref()));
+
+    let id = sid.to_owned();
+    method(ctx, obj, "Focus", move |ctx, args| {
+        let path = arg_str(ctx, args, 0)?;
+        let id = id.clone();
+        defer_review_action("DiffDocument.Focus", move |s, tx| {
+            tx.instant();
+            with_review_mut(s, &id, |sr| {
+                sr.show(&path);
+                sr.tree.reveal(&path, tx);
+            });
+            crate::review::request_missing_file_texts(s, &id);
         })?;
-        lua_data(lua, map([("files", Data::Integer(files as i64)), ("added", Data::Integer(i64::from(added))), ("removed", Data::Integer(i64::from(removed)))]))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Files", move |lua, ()| {
-        let files = read_diff(&id, "DiffDocument:Files", |app| Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id).map_or_else(Vec::new, files)))?;
-        lua_data(lua, Data::List(files))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Source", move |_, ()| {
-        read_meta(&id, "DiffDocument:Source", |app| Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id).map_or(ChangeMode::Git, |sr| sr.mode).name()))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Sources", move |lua, ()| {
-        let modes = read_meta(&id, "DiffDocument:Sources", |app| Ok(sources(app, &id)))?;
-        lua_data(lua, Data::List(modes.into_iter().map(|m| Data::String(m.name().into())).collect()))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Status", move |_, ()| {
-        read_meta(&id, "DiffDocument:Status", |app| Ok(status(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id))))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Error", move |_, ()| {
-        read_meta(&id, "DiffDocument:Error", |app| Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id).and_then(|sr| sr.load.failed().map(str::to_owned))))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Loading", move |_, ()| {
-        read_meta(&id, "DiffDocument:Loading", |app| Ok(status(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id)) == "loading"))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Version", move |_, ()| {
-        read_diff(&id, "DiffDocument:Version", |app| Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id).map_or(0, |sr| sr.stamp) as f64))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Active", move |_, ()| {
-        read_meta(&id, "DiffDocument:Active", |app| Ok(app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&id).and_then(|sr| sr.active_path.clone())))
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Focus", move |_, path: String| {
-        let id = id.clone();
-        with_app("DiffDocument:Focus", |app| {
-            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                if let Some(sr) = s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(&id) {
-                    sr.show(&path);
-                    sr.tree.reveal(&path, tx);
-                }
-            }));
-            Ok(())
-        })
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "SetSource", move |_, (source, _message): (String, Option<String>)| {
-        let (id, mode) = (id.clone(), ChangeMode::parse(&source).ok_or_else(|| mlua::Error::runtime(format!("DiffDocument:SetSource: no source {source:?}")))?);
-        with_app("DiffDocument:SetSource", |app| {
-            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.set_session_change_mode(&id, mode);
-            }));
-            Ok(())
-        })
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Retry", move |_, ()| {
-        let id = id.clone();
-        with_app("DiffDocument:Retry", |app| {
-            app.later(Box::new(move |s: &mut App, _: &mut Tx| {
-                s.kernel.slots.get_mut(&crate::review::REVIEW).revision += 1;
-                s.ensure_session_review(&id);
-            }));
-            Ok(())
-        })
-    })?;
-    let id = sid.to_owned();
-    method(lua, &m, "Tree", move |lua, ()| object(lua, "FileTreeModel", &[("kind", Value::String(lua.create_string("diff")?)), ("sessionId", Value::String(lua.create_string(&id)?))], super::tree::methods(lua)?))?;
-    method(lua, &m, "Close", |_, ()| Ok(()))?;
-    m.raw_set("Changed", signal(lua, vmx, &format!("Diff.{sid}.Changed"))?)?;
-    object(lua, "DiffDocument", &[("sessionId", Value::String(lua.create_string(sid)?))], m)
-}
+        Ok(Val::UNDEFINED)
+    });
 
-pub(super) fn lua_data(lua: &Lua, d: Data) -> mlua::Result<Value> {
-    mlua::IntoLua::into_lua(d, lua)
+    let id = sid.to_owned();
+    method(ctx, obj, "SetSource", move |ctx, args| {
+        let source = arg_str(ctx, args, 0)?;
+        let _message = arg_opt_str(ctx, args, 1)?;
+        let mode = ChangeMode::parse(&source).ok_or_else(|| {
+            JsError::runtime(format!("DiffDocument.SetSource: no source {source:?}"))
+        })?;
+        let id = id.clone();
+        defer_review_action("DiffDocument.SetSource", move |s, tx| {
+            tx.instant();
+            s.set_session_change_mode(&id, mode);
+        })?;
+        Ok(Val::UNDEFINED)
+    });
+
+    let id = sid.to_owned();
+    method(ctx, obj, "Retry", move |_, _| {
+        let id = id.clone();
+        defer_review_action("DiffDocument.Retry", move |s, _| {
+            s.kernel.slots.get_mut(&crate::review::REVIEW).revision += 1;
+            s.ensure_session_review(&id);
+        })?;
+        Ok(Val::UNDEFINED)
+    });
+
+    let id = sid.to_owned();
+    method(ctx, obj, "Tree", move |ctx, _| {
+        Ok(super::tree::make_model(ctx, super::tree::TreeKind::Diff { sid: id.clone() }, None))
+    });
+
+    method(ctx, obj, "Close", |_, _| Ok(Val::UNDEFINED));
+
+    let changed = signal(ctx, vmx, &format!("Diff.{sid}.Changed"))?;
+    let k_changed = ctx.key("Changed");
+    ctx.obj_set(obj, k_changed, changed);
+    Ok(obj)
 }
 
 /// The sources session `id` offers (`DiffDocument:Sources`). None while the engine waits for the
 /// server to list the session: its saved source can't be read yet, and naming the default would
 /// name a source it may not be in (Desktop's `canReview`: "the mode picker waits for the stored
 /// mode", `packages/gui-plugins/src/review/model.ts`).
-fn sources(app: &App, id: &str) -> Vec<ChangeMode> {
+fn sources(app: &App, id: &str) -> &'static [ChangeMode] {
+    const GIT_TURN: &[ChangeMode] = &[ChangeMode::Git, ChangeMode::Turn];
+    const GIT_BRANCH_TURN: &[ChangeMode] = &[ChangeMode::Git, ChangeMode::Branch, ChangeMode::Turn];
     let review = app.kernel.slots.get(&crate::review::REVIEW);
     // Not listed yet: also before the engine was first asked about it (the frame the panel opens in).
-    if review.waits(id) || (app.live() && app.session(id).is_none_or(|s| s.directory.is_empty())) {
-        return Vec::new();
+    if review.waits(id) || (app.live() && app.session_untracked(id).is_none_or(|s| s.directory.is_empty())) {
+        return &[];
     }
-    review.sessions.get(id).map_or_else(|| vec![ChangeMode::Git, ChangeMode::Turn], SessionReview::available_modes)
+    let has_branch = review.sessions.get(id).is_some_and(|sr| {
+        matches!(
+            (&sr.branch_current, &sr.branch_default),
+            (Some(cur), Some(def)) if !cur.is_empty() && !def.is_empty() && cur != def
+        )
+    });
+    if has_branch { GIT_BRANCH_TURN } else { GIT_TURN }
 }
 
 /// How session `sr`'s read went (`DiffStatus`).
@@ -312,7 +392,7 @@ pub fn status(sr: Option<&SessionReview>) -> &'static str {
 }
 
 /// Its files, as the server listed them (`DiffFile`).
-fn files(sr: &SessionReview) -> Vec<Data> {
+fn files(sr: &SessionReview) -> Vec<spec::DiffFile> {
     sr.listed
         .iter()
         .filter_map(|path| sr.tree.get(path)?.data.as_ref())
@@ -323,25 +403,26 @@ fn files(sr: &SessionReview) -> Vec<Data> {
                 FileStatus::Renamed => "renamed",
                 _ => "modified",
             };
-            map([("path", Data::String(m.path.clone())), ("status", Data::String(status.into())), ("added", Data::Integer(i64::from(m.additions))), ("removed", Data::Integer(i64::from(m.deletions)))])
+            spec::DiffFile {
+                path: m.path.clone(),
+                status: status.to_owned(),
+                added: i64::from(m.additions),
+                removed: i64::from(m.deletions),
+            }
         })
         .collect()
 }
 
 /// The version of what `Dep::DiffTotals(session)` reads (`DiffDocument:Totals`).
 pub fn totals_version(app: &App, session: &str) -> (usize, u32, u32) {
-    app.kernel.slots.get(&crate::review::REVIEW).sessions.get(session).map_or((0, 0, 0), |sr| {
-        let (a, d) = sr.totals();
-        (sr.root_count, a, d)
-    })
+    review_totals(session_review(app, session))
 }
 
 /// The version of what `Dep::DiffMeta(session)` reads: source, status, error, active path and
 /// available sources, without hunk line counts or sticky headers.
 pub fn meta_version(app: &App, session: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
-    let sr = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(session);
+    let sr = session_review(app, session);
     (
         sr.map_or(ChangeMode::Git, |r| r.mode).name(),
         status(sr),
@@ -356,9 +437,8 @@ pub fn meta_version(app: &App, session: &str) -> u64 {
 /// The version of what `Dep::DiffTree(session)` reads: the visible change-tree rows, their
 /// folder expansion and counts, and each changed file's status kind (`add`, `del`, `mix`).
 pub fn tree_version(app: &App, session: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
-    if let Some(sr) = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(session) {
+    if let Some(sr) = session_review(app, session) {
         let len = sr.tree.visible_len();
         len.hash(&mut h);
         for i in 0..len {
@@ -373,26 +453,46 @@ pub fn tree_version(app: &App, session: &str) -> u64 {
         }
         sr.highlighted_filter_path.hash(&mut h);
     }
+    crate::files::view::tree_width_bits("review-tree", session).hash(&mut h);
     h.finish()
 }
 
 pub type FindVersion = (usize, usize, String, bool);
-pub type DiffVersion = (u64, bool, bool, Option<usize>, Option<FindVersion>);
+pub type DiffVersion = (u64, u64, u64, bool, bool, Option<usize>, Option<FindVersion>);
 
-/// The version of what `Dep::Diff(session)` reads, the file heading stuck over the scrolled
-/// diff included: scrolling past a file's heading sticks it without changing the diff.
+/// The version of what `Dep::Diff(session)` reads: the session stamp (kept at `.0` for
+/// `Diff.Changed`), `diffs.keys_rev()` / `diffs.rev()` (bumped when header collapse, fold
+/// reveal, wrap toggle, or offline text failure rebuilds rows without touching `sr.stamp`),
+/// the active modes, sticky header, and find bar.
 pub fn version(app: &App, session: &str) -> DiffVersion {
-    let sr = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(session);
+    let review = app.kernel.slots.get(&crate::review::REVIEW);
+    let sr = review.sessions.get(session);
     // The find bar the diff draws over itself: open, its matches, its field.
     let find = sr.map(|sr| &sr.diffs).filter(|d| d.find_open()).map(|d| (d.find_count(), d.find_index(), d.find.input.text.clone(), d.find.input.focused));
-    (sr.map_or(0, |sr| sr.stamp), app.kernel.slots.get(&crate::review::REVIEW).diff_mode == DiffMode::Split, app.kernel.slots.get(&crate::review::REVIEW).expand_mode == ExpandMode::Expand, sr.and_then(|sr| sr.diffs.sticky()), find)
+    (
+        sr.map_or(0, |sr| sr.stamp),
+        sr.map_or(0, |sr| sr.diffs.keys_rev()),
+        sr.map_or(0, |sr| sr.diffs.rev()),
+        review.diff_mode == DiffMode::Split,
+        review.expand_mode == ExpandMode::Expand,
+        sr.and_then(|sr| sr.diffs.sticky_file()),
+        find,
+    )
 }
 
-/// The version of what `Dep::NarrowReview(session)` reads: the files open in the narrow list
-/// and the session's line comments.
-pub fn narrow_version(app: &App, session: &str) -> (Vec<String>, u64) {
-    let open = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(session).map(|sr| sr.narrow.open_paths()).unwrap_or_default();
-    (open, app.kernel.slots.get(&crate::line_comments::LINE_COMMENTS).version(session))
+/// The version of what `Dep::NarrowReview(session)` reads: the session stamp, each open
+/// narrow diff's path and row/wrap revisions, and the session's line comments.
+pub fn narrow_version(app: &App, session: &str) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    if let Some(sr) = session_review(app, session) {
+        sr.stamp.hash(&mut h);
+        sr.narrow.open_diffs().len().hash(&mut h);
+        for (path, doc) in sr.narrow.open_diffs() {
+            (path, doc.keys_rev(), doc.rev()).hash(&mut h);
+        }
+    }
+    app.kernel.slots.get(&crate::line_comments::LINE_COMMENTS).version(session).hash(&mut h);
+    h.finish()
 }
 
 /// `ui.diffView`: the preview of `file`, else every file one under another; with `list`, the
@@ -419,23 +519,25 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
         if a.flag("list") {
             // Its rows are built here, not as they lay out: what they show is read here.
             cx::read(Dep::NarrowReview(sid.clone()));
-            let title = if a.children.is_empty() { rune::el() } else { a.children.remove(0) };
+            let title = std::mem::take(&mut a.children).into_iter().next().unwrap_or_else(rune::el);
             let notes = crate::line_comments::host::Notes::new(&sid, crate::line_comments::Surface::Narrow)
                 as Rc<dyn crate::code_view::notes::LineNotes<App>>;
             return Ok(crate::review::mobile::view(app, &pal, &sid, title, Some(notes)));
         }
-        cx::read(Dep::Diff(sid.clone()));
-        let sr = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&sid);
+        cx::read(Dep::DiffView(sid.clone()));
+        let review = app.kernel.slots.get(&crate::review::REVIEW);
+        let sr = review.sessions.get(&sid);
         let shown = sr.and_then(|sr| sr.diffs.only().and_then(|f| sr.diffs.files().get(f)).map(|f| f.path().to_owned()));
         let stale_file = file.is_some() && file != shown && sr.is_some_and(|sr| file.as_deref().and_then(|f| sr.diffs.file_index(f)).is_some());
-        if mode != app.kernel.slots.get(&crate::review::REVIEW).diff_mode || expand != app.kernel.slots.get(&crate::review::REVIEW).expand_mode || stale_file {
+        if mode != review.diff_mode || expand != review.expand_mode || stale_file {
             let id = sid.clone();
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.set_review_diff_mode(mode);
                 s.set_review_expand_mode(expand);
-                if let (Some(path), Some(sr)) = (file, s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(&id)) {
-                    sr.show(&path);
+                if let Some(path) = file {
+                    with_review_mut(s, &id, |sr| sr.show(&path));
+                    crate::review::request_missing_file_texts(s, &id);
                 }
             }));
         }
@@ -454,6 +556,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 }
             },
         )
+        .overview(true)
         .on_fetch_text(|s: &mut App, f: usize| s.request_review_file_text(f))
         .notes(crate::line_comments::host::Notes::new(&sid, crate::line_comments::Surface::Review))
         .build(app, &pal);
@@ -466,21 +569,17 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 edit: diff_find_input,
                 changed: |s, sid, tx| {
                     tx.instant();
-                    if let Some(sr) = s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) {
-                        sr.diffs.sync_find_query();
-                    }
+                    with_review_mut(s, sid, |sr| { sr.diffs.sync_find_query(); });
                 },
                 step: |s, sid, forward, tx| {
-                    if let Some(sr) = s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) {
+                    with_review_mut(s, sid, |sr| {
                         sr.diffs.sync_find_query();
                         sr.diffs.step_find(forward, tx);
-                    }
+                    });
                 },
                 close: |s, sid, tx| {
                     tx.instant();
-                    if let Some(sr) = s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) {
-                        sr.diffs.set_find_open(false);
-                    }
+                    with_review_mut(s, sid, |sr| sr.diffs.set_find_open(false));
                 },
                 target: sid.clone(),
             };
@@ -501,7 +600,7 @@ fn diff_find_input<'a>(s: &'a mut App, sid: &str) -> &'a mut rune::TextEdit {
 }
 
 /// Depth-first changed-file order with subfolders before sibling files, matching
-/// `plugins/review/kinds.luau:40-80` and Desktop's `packages/gui-plugins/src/review/kinds.ts`.
+/// `plugins/review/kinds.js` and Desktop's `packages/gui-plugins/src/review/kinds.ts`.
 fn sorted_review_paths(paths: &[String]) -> Vec<String> {
     use std::collections::{BTreeMap, HashMap};
     let mut children: HashMap<String, BTreeMap<(bool, String), String>> = HashMap::new();
@@ -538,26 +637,23 @@ fn sorted_review_paths(paths: &[String]) -> Vec<String> {
 /// matching `SessionReviewV2` (`packages/session-ui/src/v2/components/session-review-v2.tsx:215-262`).
 fn step_review_file(app: &mut App, sid: &str, forward: bool, tx: &mut Tx) -> bool {
     let target = {
-        let Some(sr) = app.kernel.slots.get(&crate::review::REVIEW).sessions.get(sid) else {
+        let Some(sr) = session_review(app, sid).filter(|sr| !sr.listed.is_empty()) else {
             return false;
         };
-        if sr.listed.is_empty() {
-            return false;
-        }
         let order = sorted_review_paths(&sr.listed);
         if order.is_empty() {
             return false;
         }
         let at = sr.active_path.as_deref().and_then(|a| order.iter().position(|p| p == a)).unwrap_or(0);
         let len = order.len();
-        let next = if forward { (at + 1) % len } else { (at + len - 1) % len };
-        order[next].clone()
+        order[if forward { (at + 1) % len } else { (at + len - 1) % len }].clone()
     };
     tx.instant();
-    if let Some(sr) = app.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) {
+    with_review_mut(app, sid, |sr| {
         sr.show(&target);
         sr.tree.reveal(&target, tx);
-    }
+    });
+    crate::review::request_missing_file_texts(app, sid);
     super::super::bump();
     if matches!(tx.focused(), Some("review-prev-file" | "review-next-file")) {
         tx.focus(if forward { "review-next-file" } else { "review-prev-file" }, false);
@@ -576,13 +672,8 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(sid) = app.active_session_id().map(str::to_owned) else { return false };
     let unmodified = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
     if unmodified && matches!(ev.key, rune::Key::Left | rune::Key::Right) {
-        let diff_find_focused = app
-            .kernel
-            .slots
-            .get(&crate::review::REVIEW)
-            .sessions
-            .get(&sid)
-            .is_some_and(|sr| sr.diffs.find_open() && sr.diffs.find.input.focused);
+        let diff_find_focused =
+            session_review(app, &sid).is_some_and(|sr| sr.diffs.find_open() && sr.diffs.find.input.focused);
         let in_tree = tx.focused().is_some_and(|k| k.starts_with("rt:") || k.starts_with("ft:"));
         let in_comment = {
             let lc = app.kernel.slots.get(&crate::line_comments::LINE_COMMENTS);
@@ -608,9 +699,11 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && tx.focused().is_none()
         && let rune::Key::Text(ref t) = ev.key
         && matches!(t.as_str(), "[" | "]")
-        && app.kernel.slots.get(&crate::review::REVIEW).sessions.get(&sid).is_some_and(|sr| sr.diffs.only().is_some())
+        && session_review(app, &sid).is_some_and(|sr| sr.diffs.only().is_some())
     {
         return step_review_file(app, &sid, t == "]", tx);
     }
     app.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(&sid).is_some_and(|sr| sr.diffs.handle_key(ev, tx, &crate::code_view::DesktopKeys))
 }
+
+pub(crate) use super::{has_visible_diff_view, visible_diff_session_ids};

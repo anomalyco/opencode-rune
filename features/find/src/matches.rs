@@ -87,27 +87,43 @@ pub fn unfold_if_hidden(s: &mut dyn FindHost, sid: &str, row_key: &str, end_byte
     }
     let Some(body) = s.transcript(sid).and_then(|t| {
         t.messages.iter().find_map(|m| match m {
-            Message::User { id: mid, text } if mid == id => Some(text.clone()),
+            Message::User { id: mid, text } if mid == id => Some(text.as_cow().into_owned()),
             _ => None,
         })
     }) else {
         return false;
     };
-    let shown = s.bubble_text(id, &body);
     let quotes = !opencode_kit::model::user_comments(id).is_empty() && !body.trim().is_empty();
-    let wrap_w = session_view::fold::text_width(session_view::fold::viewport_width(), quotes);
-    if session_view::fold::lines(&shown, wrap_w) <= session_view::fold::OVER {
+    let vp = s
+        .timeline_view_rect()
+        .map_or_else(session_view::fold::viewport_width, |[_, _, w, _]| {
+            w.clamp(0.0, session_view::fold::default_viewport())
+        });
+    let wrap_w = session_view::fold::text_width(vp, quotes);
+    let bubble_lh = session_view::style::bubble_font(true).line_px();
+    let clear = session_view::fold::SHOW as f32 * bubble_lh - session_view::fold::FADE;
+    let hit_h = if s.user_markdown_enabled() && session_view::user_markdown::has_markdown(&body) {
+        let over_limit = (session_view::fold::OVER as f32 + 2.0) * bubble_lh;
+        let vis_h = session_view::user_markdown::visual_height_capped(&body, wrap_w, false, over_limit);
+        if (vis_h / bubble_lh.max(1.0)).round() as usize <= session_view::fold::OVER {
+            return false;
+        }
+        let end = body.ceil_char_boundary(end_byte.min(body.len()));
+        session_view::user_markdown::visual_height_capped(&body[..end], wrap_w, false, clear + bubble_lh)
+    } else {
+        let shown = s.bubble_text(id, &body);
+        if session_view::fold::plain_lines(&shown, wrap_w) <= session_view::fold::OVER {
+            return false;
+        }
+        let end = shown.ceil_char_boundary(end_byte.min(shown.len()));
+        let prefix = &shown[..end];
+        let (_, measured_h) = session_view::fold::measure(prefix, wrap_w);
+        let hard_h = prefix.split('\n').count() as f32 * bubble_lh;
+        measured_h.max(hard_h)
+    };
+    if hit_h <= clear {
         return false;
     }
-    let end = shown.ceil_char_boundary(end_byte.min(shown.len()));
-    let prefix = &shown[..end];
-    let (_, measured_h) = session_view::fold::measure(prefix, wrap_w);
-    let hard_h = prefix.split('\n').count() as f32 * session_view::style::BUBBLE.line_px();
-    let clear = session_view::fold::SHOW as f32 * session_view::style::BUBBLE.line_px() - 40.0;
-    if measured_h.max(hard_h) <= clear {
-        return false;
-    }
-    drop(shown);
     s.expanded_mut().insert(fold_key);
     true
 }

@@ -24,6 +24,12 @@ pub(super) struct StartWaiter {
     release: Sender<()>,
 }
 
+impl StartWaiter {
+    pub(super) fn matches(&self, server_key: &ServerKey, session_id: &str) -> bool {
+        self.server_key == *server_key && self.session_id == session_id
+    }
+}
+
 impl Drop for StartWaiter {
     fn drop(&mut self) {
         let _ = self.release.send(());
@@ -33,6 +39,9 @@ impl Drop for StartWaiter {
 /// Releases all pending new-session prompt-gate waiters immediately (called on window close so
 /// closing a window mid-hold wakes the worker thread in 0 ms to post the prompt on its own server).
 pub fn release_start_waiters(app: &mut App) {
+    if app.kernel.slots.untracked(&BROWSER_RPC).start_waiters.is_empty() {
+        return;
+    }
     app.kernel.slots.get_mut(&BROWSER_RPC).start_waiters.clear();
 }
 
@@ -87,6 +96,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
                 st.next_diag_scope = st.next_diag_scope.saturating_add(1);
                 st.next_diag_scope
             };
+            let waker = st.waker.clone();
             let att = st.sessions.entry(key.clone()).or_insert_with(|| {
                 SessionAttachment::new(
                     active_server.clone(),
@@ -94,6 +104,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
                     LocationRef::new(dir.clone(), None),
                     server.clone(),
                     scope_seed,
+                    waker,
                 )
             });
             if att.location.directory != dir {
@@ -107,7 +118,11 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
             hold = !att.attach.prompt_gate_settled();
         }
     }
-    apply_batch_effects(app, pending_effects, None);
+    if !pending_effects.is_empty() {
+        apply_batch_effects(app, pending_effects, None);
+    } else {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
     if hold {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let still_waiting = st
@@ -127,18 +142,27 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
 }
 
 pub(super) fn drain_start_waiters(app: &mut App) {
-    let active_server = crate::servers::runtime::active(app).clone();
-    let srv_base = live_server_clone(app).map(|s| s.base);
-    let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-    if st.start_waiters.is_empty() {
+    if app.kernel.slots.untracked(&BROWSER_RPC).start_waiters.is_empty() {
         return;
     }
+    let bases: Vec<Option<String>> = app
+        .kernel
+        .slots
+        .untracked(&BROWSER_RPC)
+        .start_waiters
+        .iter()
+        .map(|w| super::reconcile::resolve_server(app, &w.server_key).map(|s| s.base))
+        .collect();
+    let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+    let mut idx = 0usize;
     st.start_waiters.retain(|w| {
-        if w.server_key != active_server {
+        let base = bases.get(idx).and_then(Option::as_deref);
+        idx += 1;
+        let Some(base) = base else {
             return false;
-        }
+        };
         let sse_ready = st.sse_connected.get(&w.server_key).copied().unwrap_or(false)
-            || srv_base.as_deref().is_some_and(is_base_connected);
+            || is_base_connected(base);
         if !sse_ready {
             return false;
         }

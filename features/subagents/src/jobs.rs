@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 
 use opencode_kit::model::{
-    JobInfo, JobTracker, JobTrackerEffect, JobTrackerEvent, Message, Part, ToolStatus, is_job_event, parse_job_updated,
+    JobInfo, JobStatus, JobTracker, JobTrackerEffect, JobTrackerEvent, Message, Part, ToolStatus, is_job_event,
+    parse_job_updated,
 };
 use serde_json::Value;
 
+use crate::activity::{Event as ActivityEvent, ScriptEndStatus, ScriptPhase};
 use crate::shells::{JobListReply, SubagentJob, SubagentRequest};
 use crate::{SubagentsHost, ancestors};
 
@@ -21,6 +23,8 @@ use crate::{SubagentsHost, ancestors};
 pub struct Script {
     /// Its job's id.
     pub id: String,
+    /// The session that started it.
+    pub session: String,
     /// The first non-blank line of its `execute` call's `code`, or its job id.
     pub label: String,
     pub started: i64,
@@ -74,7 +78,20 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
     if !changes {
         return false;
     }
+    let terminal = (!info.is_running() && info.is_codemode()).then(|| {
+        let status = match info.status {
+            JobStatus::Completed => ScriptEndStatus::Completed,
+            JobStatus::Error => ScriptEndStatus::Failed,
+            JobStatus::Cancelled | JobStatus::Running | JobStatus::Unknown(_) => ScriptEndStatus::Stopped,
+        };
+        (info.id.clone(), status, info.time.completed.unwrap_or_else(|| host.now_ms()))
+    });
     dispatch(host, JobTrackerEvent::Updated(info));
+    if let Some((id, status, completed)) = terminal
+        && host.shells().activity.shown_script().is_some_and(|(sc, phase, ..)| sc.id == id && phase == ScriptPhase::Running)
+    {
+        crate::shells::dispatch(host, ActivityEvent::ScriptEnded { id, status, completed });
+    }
     true
 }
 
@@ -98,6 +115,44 @@ pub fn owned_by<'a>(host: &'a dyn SubagentsHost, session: &'a str) -> impl Itera
     running(host).filter(move |j| ancestors(host, j.owner()).take(32).any(|a| a == session))
 }
 
+#[derive(Clone)]
+struct CachedScriptCall {
+    mi: usize,
+    pi: usize,
+    job_id: String,
+    label: Option<String>,
+}
+
+thread_local! {
+    static SCRIPT_CALLS: std::cell::RefCell<crate::cache::TranscriptScanCache<CachedScriptCall>> =
+        std::cell::RefCell::new(crate::cache::TranscriptScanCache::new());
+}
+
+fn scan_script_calls(messages: &[Message], from: usize, out: &mut Vec<CachedScriptCall>) {
+    for (offset, m) in messages[from..].iter().enumerate() {
+        let Message::Assistant(a) = m else { continue };
+        let mi = from + offset;
+        for (pi, p) in a.parts.iter().enumerate() {
+            if let Part::Tool(t) = p
+                && t.status == ToolStatus::Completed
+                && t.name == "execute"
+                && let Some(job) = t.payload.summary().job_id_str()
+            {
+                out.push(CachedScriptCall {
+                    mi,
+                    pi,
+                    job_id: job.to_owned(),
+                    label: t.payload.summary().input.code_first_line().map(str::to_owned),
+                });
+            }
+        }
+    }
+}
+
+fn script_calls_for(host: &dyn SubagentsHost, id: &str) -> Vec<CachedScriptCall> {
+    SCRIPT_CALLS.with_borrow_mut(|c| c.scan(host, id, |c| c.mi, scan_script_calls))
+}
+
 /// The open session's own Code Mode scripts running in the background, oldest first
 /// (`requests/background.ts`'s `scripts`). Each completed `execute` call carrying `metadata.jobID`
 /// names the job by the first non-blank line of `input.code`.
@@ -106,17 +161,10 @@ pub fn scripts(host: &dyn SubagentsHost, id: &str) -> Vec<Script> {
     if running.is_empty() {
         return Vec::new();
     }
-    let mut named: BTreeMap<&str, Option<String>> = BTreeMap::new();
-    for m in host.transcript(id).map_or(&[][..], |t| &t.messages[..]) {
-        let Message::Assistant(a) = m else { continue };
-        for p in &a.parts {
-            if let Part::Tool { name, status: ToolStatus::Completed, input, metadata, .. } = p
-                && name == "execute"
-                && let Some(job) = metadata["jobID"].as_str()
-            {
-                named.insert(job, first_line(input["code"].as_str()));
-            }
-        }
+    let calls = script_calls_for(host, id);
+    let mut named: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for c in &calls {
+        named.insert(c.job_id.as_str(), c.label.as_deref());
     }
     // Every script runs as a job, so one still in the foreground only counts once its `execute`
     // call has ended with the job's id (opencode#65303).
@@ -125,11 +173,65 @@ pub fn scripts(host: &dyn SubagentsHost, id: &str) -> Vec<Script> {
         .filter(|j| named.contains_key(j.id.as_str()))
         .map(|j| Script {
             id: j.id.clone(),
-            label: named.get(j.id.as_str()).cloned().flatten().unwrap_or_else(|| j.id.clone()),
+            session: id.to_owned(),
+            label: named.get(j.id.as_str()).copied().flatten().map_or_else(|| j.id.clone(), str::to_owned),
             started: j.time.started,
         })
         .collect();
     out.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
+    out
+}
+
+const MAX_SCRIPT_PREVIEW_BYTES: usize = 8192;
+
+/// Materializes the initiating `execute` call's `code` for background script `job_id` on demand
+/// (only when its activity row is opened), normalized and bounded for the detail popover.
+pub fn script_code(host: &dyn SubagentsHost, session: &str, job_id: &str) -> Option<String> {
+    let calls = script_calls_for(host, session);
+    let call = calls.iter().rev().find(|c| c.job_id == job_id)?;
+    let t = host.transcript(session)?;
+    let Message::Assistant(a) = t.messages.get(call.mi)? else { return None };
+    let Part::Tool(tool) = a.parts.get(call.pi)? else { return None };
+    let input = tool.payload.input();
+    let raw = input["code"].as_str()?;
+    Some(format_script_preview(raw))
+}
+
+fn format_script_preview(raw: &str) -> String {
+    let trimmed = raw.trim_end();
+    let prefix = &trimmed[..trimmed.floor_char_boundary(MAX_SCRIPT_PREVIEW_BYTES.saturating_mul(2))];
+    let mut was_truncated = trimmed.len() > prefix.len();
+    let normalized = prefix.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
+    let lines: Vec<&str> = normalized.trim_end().lines().skip_while(|l| l.trim().is_empty()).collect();
+    let indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|b| *b == b' ').count())
+        .min()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let stripped = if line.trim().is_empty() {
+            ""
+        } else {
+            line.get(indent..).unwrap_or(line).trim_end()
+        };
+        out.push_str(stripped);
+        if out.len() > MAX_SCRIPT_PREVIEW_BYTES {
+            out.truncate(out.floor_char_boundary(MAX_SCRIPT_PREVIEW_BYTES));
+            was_truncated = true;
+            break;
+        }
+    }
+    if was_truncated {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('…');
+    }
     out
 }
 
@@ -140,12 +242,10 @@ pub fn first_line(code: Option<&str>) -> Option<String> {
 
 /// Commands of running shells inside a foreground `execute` call's `metadata.toolCalls`
 /// (`executeShellCommands` in `requests/background.ts`).
-pub fn script_shell_commands(metadata: &Value) -> Vec<&str> {
-    metadata["toolCalls"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["tool"] == "shell" && c["status"] == "running")
-        .filter_map(|c| c["input"]["command"].as_str())
-        .collect()
+pub fn script_shell_commands(payload: &opencode_kit::model::ToolPayload) -> Vec<&str> {
+    payload
+        .summary()
+        .execute()
+        .map(|e| e.running_shell_commands.iter().map(AsRef::as_ref).collect())
+        .unwrap_or_default()
 }

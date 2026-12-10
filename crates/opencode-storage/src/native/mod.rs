@@ -18,14 +18,14 @@ mod writer;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub use boot::{BootReport, Opening};
 pub use import::{ImportConfig, ImportGroup};
 pub use schema::SCHEMA_VERSION;
 
-use crate::{BootPacket, Cmd, FlushReason, FlushReport, Loaded, Storage};
+use crate::{Cmd, FlushReason, FlushReport, Loaded, Storage};
 
 /// Where the database is and what the open needs. Only this type names paths.
 pub struct StorageConfig {
@@ -47,11 +47,13 @@ pub struct StorageConfig {
     pub(crate) on_packet: Option<fn()>,
 }
 
+pub(crate) type EarlyOffer = Box<dyn FnOnce(&[u8]) + Send>;
+
 /// A `cache` row wanted before the first frame, off the UI thread.
 pub(crate) struct EarlyCache {
     pub(crate) key: &'static str,
     pub(crate) version: i64,
-    pub(crate) offer: Box<dyn FnOnce(Arc<[u8]>) + Send>,
+    pub(crate) offer: EarlyOffer,
 }
 
 impl StorageConfig {
@@ -76,9 +78,11 @@ impl StorageConfig {
     /// Reads `cache` row `key` at `version` on the open's thread right after SQLite opens (once
     /// the boot packet is out, when the open owes it), and hands its bytes to `offer` there: for
     /// a cache the first frame uses if it's in time (Rune's glyph masks) and does without if not.
-    /// No row, another version, or an open that fails: no call. Never on the UI thread, never in
-    /// the boot record.
-    pub fn early_cache(mut self, key: &'static str, version: i64, offer: impl FnOnce(Arc<[u8]>) + Send + 'static) -> StorageConfig {
+    /// `offer` borrows SQLite's column buffer directly while the read statement is active (zero
+    /// intermediate `Vec<u8>` / `Arc<[u8]>` copy), so it must decode what it keeps without
+    /// re-entering storage. No row, another version, or an open that fails: no call. Never on the
+    /// UI thread, never in the boot record.
+    pub fn early_cache(mut self, key: &'static str, version: i64, offer: impl FnOnce(&[u8]) + Send + 'static) -> StorageConfig {
         self.early.push(EarlyCache { key, version, offer: Box::new(offer) });
         self
     }
@@ -116,10 +120,6 @@ impl Storage {
         (storage, report)
     }
 
-    /// [`Storage::open`] with the boot packet stage A read.
-    pub fn open_with_boot(config: StorageConfig) -> (Storage, BootReport, BootPacket) {
-        boot::open(config)
-    }
 
     /// The open on its own thread, started at once: call it first thing in `main`, take
     /// [`Opening::boot`] where the first frame is built and [`Opening::storage`] after it.
@@ -160,22 +160,78 @@ pub(crate) struct Backend {
     writer: Mutex<Writer>,
     queue: SharedQueue,
     urgent: Arc<AtomicU64>,
+    sqlite_bytes: Arc<AtomicUsize>,
+    backing: AtomicBool,
 }
 
 impl Backend {
     pub(crate) fn memory() -> Backend {
-        Backend { writer: Mutex::new(Writer::Off), queue: SharedQueue::default(), urgent: Arc::default() }
+        Backend { writer: Mutex::new(Writer::Off), queue: SharedQueue::default(), urgent: Arc::default(), sqlite_bytes: Arc::new(AtomicUsize::new(0)), backing: AtomicBool::new(false) }
     }
 
     pub(crate) fn parked(w: writer::Writer) -> Backend {
         let dirty = w.wal_dirty();
-        let backend = Backend { writer: Mutex::new(Writer::Parked(Box::new(w))), queue: SharedQueue::default(), urgent: Arc::default() };
+        let sqlite_bytes = w.sqlite_bytes_handle();
+        let backend = Backend { writer: Mutex::new(Writer::Parked(Box::new(w))), queue: SharedQueue::default(), urgent: Arc::default(), sqlite_bytes, backing: AtomicBool::new(true) };
         if dirty {
             // A database opened dirty has an armed idle-checkpoint timer that needs the writer
             // thread running even if no writes arrive.
             backend.sender();
         }
         backend
+    }
+
+    pub(crate) fn evictable(&self) -> bool {
+        self.backing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn evictable_docs(&self) -> bool {
+        self.evictable()
+    }
+
+    pub(crate) fn evictable_state(&self) -> bool {
+        self.evictable()
+    }
+
+    pub(crate) fn tracks_dirty_docs(&self) -> bool {
+        self.evictable()
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.evictable()
+    }
+
+    /// Reads one cold state row synchronously through the storage thread (never call on the UI
+    /// thread). Returns [`crate::ColdRead::Unavailable`] when offline or on a 2 s timeout.
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> crate::ColdRead {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::GetState {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            done: Box::new(move |value| {
+                tx.send(value).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::ColdRead::Unavailable)
+    }
+
+    /// Asynchronously asks a running storage thread to release SQLite idle page-cache memory
+    /// (never runs SQLite pragmas synchronously on the UI thread and never spawns a parked writer).
+    pub(crate) fn shrink_memory(&self) {
+        let w = self.lock();
+        if let Writer::Running { tx, .. } = &*w {
+            if self.enqueue(Cmd::ShrinkMemory) {
+                tx.send(writer::Msg::Wake).ok();
+            }
+        }
+    }
+
+    pub(crate) fn sqlite_memory_bytes(&self) -> usize {
+        let used = sqlite_memory().0;
+        if used > 0 {
+            return usize::try_from(used).unwrap_or(0);
+        }
+        self.sqlite_bytes.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
@@ -191,7 +247,7 @@ impl Backend {
                 let queue = self.queue.clone();
                 let urgent = self.urgent.clone();
                 // Below normal: a commit the UI thread asked for (`commit_soon`) never preempts it.
-                let spawned = std::thread::Builder::new().name("opencode-storage".into()).spawn(move || {
+                let spawned = std::thread::Builder::new().name(crate::WRITER_THREAD.into()).spawn(move || {
                     boot::priority(-1);
                     parked.run(rx, queue, urgent)
                 });
@@ -291,6 +347,8 @@ impl Backend {
         // every draft it holds is checkpointed into the database (or the database was clean).
         journal::finish(!report.timed_out && crate::write_trouble().is_none() && (report.clean || report.checkpointed));
         let w = std::mem::replace(&mut *self.lock(), Writer::Off);
+        self.backing.store(false, Ordering::Release);
+        self.sqlite_bytes.store(0, Ordering::Relaxed);
         if let Writer::Running { tx, join } = w {
             tx.send(writer::Msg::Stop).ok();
             join.join().ok();
@@ -307,6 +365,7 @@ fn answer_offline(cmd: Cmd) {
         Cmd::PluginRecord { done: Some(done), .. } => done(Ok(())),
         Cmd::Outbox { op, done } => crate::outbox::offline(op, done),
         Cmd::LoadState { done: Some(done), .. } | Cmd::LoadDocs { done: Some(done), .. } | Cmd::LoadOutbox { done: Some(done) } => done(),
+        Cmd::GetState { done, .. } => done(crate::ColdRead::Unavailable),
         Cmd::GetBlob { done, .. } => done(None),
         Cmd::GetPreview { done, .. } => done(None),
         Cmd::GetCache { done, .. } => done(None),

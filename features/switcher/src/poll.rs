@@ -45,7 +45,8 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
     let now = tx.clock();
     // The list scrolled past the rows built: build the ones it shows now.
     let mut changed = local_answers | host.switcher().band.moved();
-    if let Some(reply) = host.switcher_mut().fetch.take() {
+    // Read-only take via `Latest::take(&self)` so idle polls never bump `Tracked::version(&SWITCHER)`.
+    if let Some(reply) = host.switcher().fetch.take() {
         let current = host.switcher().sessions.loading_attempt() == Some(reply.attempt);
         let event = match reply.items {
             Ok(sessions) => {
@@ -68,7 +69,7 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
         }
         None => None,
     };
-    if let Some(reply) = host.switcher_mut().files_fetch.take().or(fixture) {
+    if let Some(reply) = host.switcher().files_fetch.take().or(fixture) {
         let current = host.switcher().files.loading_attempt() == Some(reply.attempt);
         let event = match reply.items {
             Ok(items) => search::Event::Answered { attempt: reply.attempt, items },
@@ -81,8 +82,8 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
         return changed;
     }
     let restoring = match &host.switcher().restore {
-        Restore::Restoring { session, due } => Some((session.clone(), *due)),
-        Restore::Idle => None,
+        Restore::Restoring { session, due, .. } => Some((session.clone(), *due)),
+        Restore::Idle | Restore::Detached { .. } => None,
     };
     if let Some((session, due)) = restoring {
         if now + 1e-9 >= due {
@@ -137,7 +138,9 @@ fn query_step(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -> bool {
     // A new query starts from the top.
     tx.scroll_to_y("switcher-scroll", 0.0);
     let ask = asks_sessions(host, &q);
-    sessions_step(host, search::Event::Query { query: q.clone(), ask, wait: !q.is_empty(), now }, tx);
+    // Typed searches wait for a pause; empty queries and exact session IDs resolve right away (`palette.ts:374-378`).
+    let wait = !q.is_empty() && crate::parse_session_id(&q).is_none();
+    sessions_step(host, search::Event::Query { query: q.clone(), ask, wait, now }, tx);
     let files = files_session(host).is_some().then(|| parse_path_and_line(&q).0).filter(|c| !c.is_empty());
     let file_query = files.clone().unwrap_or_default();
     files_step(host, search::Event::Query { query: file_query, ask: files.is_some(), wait: false, now }, tx);

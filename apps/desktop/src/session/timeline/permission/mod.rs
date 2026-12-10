@@ -28,12 +28,25 @@ impl PermissionHost for App {
         self.pending.iter().find(|p| p.id() == id).map(|p| p.session().to_owned())
     }
 
+    fn pending_directory(&self, id: &str) -> Option<String> {
+        self.pending
+            .iter()
+            .find(|p| p.id() == id)
+            .and_then(|p| p.directory())
+            .map(str::to_owned)
+            .or_else(|| match &*self.route {
+                Route::Session { id, .. } => self.session(id).map(|s| s.directory.clone()).filter(|d| !d.is_empty()),
+                Route::Draft(_) => Some(self.draft_dir().to_owned()).filter(|d| !d.is_empty()),
+                _ => None,
+            })
+    }
+
     fn permission_asked(&self) -> Option<Pending> {
         session_view::dock::permission::asked(self)
     }
 
     fn dock_face(&self) -> Option<String> {
-        session_view::dock::shown(self)
+        self.dock_face_str().map(str::to_owned)
     }
 
     fn writes_open(&self) -> bool {
@@ -82,11 +95,11 @@ impl App {
     }
 
     pub fn dock_face(&self) -> Option<String> {
-        opencode_feature_timeline_extras::permission::dock_face(self)
+        self.dock_face_str().map(str::to_owned)
     }
 
     pub fn dock_shown(&self) -> bool {
-        opencode_feature_timeline_extras::permission::dock_shown(self)
+        self.dock_face_str().is_some()
     }
 
     pub fn reply_permission(&mut self, id: &str, decision: &str) {

@@ -15,7 +15,7 @@ use crate::compaction::{Beside, Over, Run};
 pub(super) fn pair_switches(t: &Transcript, out: &mut Vec<RowSpec>) {
     let is_switch = |row: &RowSpec| match row.content {
         RowContent::Notice { message, .. } => matches!(
-            &t.messages[message],
+            &t.messages[message as usize],
             Message::Notice(n) if matches!(n.kind, NoticeKind::Agent { .. } | NoticeKind::Model { .. } | NoticeKind::Moved { .. })
         ),
         _ => false,
@@ -58,6 +58,7 @@ fn flush_switch_run(t: &Transcript, run: &[RowSpec], out: &mut Vec<RowSpec>) {
     let mut moves = Vec::new();
     for (pos, row) in run.iter().enumerate() {
         let RowContent::Notice { message, .. } = row.content else { continue };
+        let message = message as usize;
         let Message::Notice(n) = &t.messages[message] else { continue };
         match &n.kind {
             NoticeKind::Agent { .. } => agents.push((pos, message)),
@@ -91,22 +92,30 @@ fn flush_switch_run(t: &Transcript, run: &[RowSpec], out: &mut Vec<RowSpec>) {
         let id = t.messages[message].id();
         RowSpec {
             key: format!("n-{id}"),
-            content: RowContent::Notice { message, alongside, from, run: Run::default(), pt: super::rhythm::NOTICE_PT },
+            content: RowContent::Notice {
+                message: message as u32,
+                alongside: alongside.map(|i| i as u32),
+                from: from.map(|i| i as u32),
+                run: Run::default(),
+                pt: 0.0,
+            },
             streaming: false,
-            under: 0.0,
-            divider: None,
         }
     };
     let moved = location.map(|(_, _, last)| make_row(last, None, None));
-    let mut kinds: Vec<(usize, usize, usize)> = [agent, model].into_iter().flatten().collect();
-    kinds.sort_by_key(|&(pos, _, _)| pos);
-    let chose = kinds.first().map(|&(_, _, last)| {
-        let alongside = kinds.get(1).map(|&(_, _, l)| l);
+    // The earlier of the agent and model changes leads (the agent on a tie), on the stack.
+    let (lead, other) = match (agent, model) {
+        (Some(a), Some(m)) if m.0 < a.0 => (Some(m), Some(a)),
+        (Some(a), m) => (Some(a), m),
+        (None, m) => (m, None),
+    };
+    let chose = lead.map(|(_, _, last)| {
+        let alongside = other.map(|(_, _, l)| l);
         let from = model.and_then(|(_, first, last_m)| (first != last_m).then_some(first));
         make_row(last, alongside, from)
     });
     let loc_pos = location.map_or(run.len(), |(p, _, _)| p);
-    let chose_pos = kinds.first().map_or(run.len(), |&(p, _, _)| p);
+    let chose_pos = lead.map_or(run.len(), |(p, _, _)| p);
     if loc_pos < chose_pos {
         if let Some(r) = moved { out.push(r); }
         if let Some(r) = chose { out.push(r); }
@@ -116,61 +125,57 @@ fn flush_switch_run(t: &Transcript, run: &[RowSpec], out: &mut Vec<RowSpec>) {
     }
 }
 
-/// Notes on each divider row in `out` what sits beside it.
+fn prev_content(out: &[RowSpec], i: usize) -> Option<&RowContent> {
+    out[..i].iter().rev().map(|r| &r.content).find(|c| !matches!(c, RowContent::Gap { .. }))
+}
+
+fn next_content(out: &[RowSpec], i: usize) -> Option<&RowContent> {
+    out.get(i + 1..)?.iter().map(|r| &r.content).find(|c| !matches!(c, RowContent::Gap { .. }))
+}
+
+/// Notes on each divider row in `out` what sits beside it, and stores any pre-divider stack
+/// half-gap on the dedicated [`RowContent::Gap`] row directly above it.
 pub(super) fn stack(t: &Transcript, out: &mut [RowSpec]) {
-    let shown: Vec<usize> = (0..out.len()).collect();
-    let kinds: Vec<Kind> = shown.iter().map(|&i| kind(t, &out[i].content)).collect();
-    for (k, &i) in shown.iter().enumerate() {
-        if kinds[k] != Kind::Divider {
-            continue;
-        }
-        let above = match k.checked_sub(1).map(|j| kinds[j]) {
-            Some(Kind::Divider) => Beside::Divider,
-            Some(Kind::Prompt) => Beside::Spaced,
-            _ => Beside::Other,
-        };
-        let below = match kinds.get(k + 1) {
-            Some(Kind::Divider) => Beside::Divider,
-            Some(Kind::Prompt | Kind::Roomy) | None => Beside::Spaced,
-            Some(Kind::Other) => Beside::Other,
-        };
-        // The row above holds the room over the divider's words (`Over`).
-        let over = if k > 0 { Over::Above } else { Over::Own };
-        let run = Run { above, below, over };
-        match &mut out[i].content {
-            RowContent::Notice { run: r, .. } | RowContent::Compaction { run: r, .. } | RowContent::CompactionQueued(r) | RowContent::TurnDivider(r) => *r = run,
-            _ => {}
-        }
-        if k > 0 {
-            out[shown[k - 1]].divider = Some(above);
-        }
+    if !out.iter().any(|r| kind(t, &r.content) == Kind::Divider) {
+        return;
     }
+    stack_at(t, out, 0..out.len());
 }
 
 /// [`stack`] for rows `at` alone, against the rows beside them: where two spans of a projection
 /// meet (`projection`). A projection's rows hold no lane.
 pub(super) fn stack_at(t: &Transcript, out: &mut [RowSpec], at: std::ops::Range<usize>) {
-    for i in at {
-        if out.get(i).is_none_or(|r| kind(t, &r.content) != Kind::Divider) {
+    let end = at.end.min(out.len());
+    for i in at.start.min(end)..end {
+        if kind(t, &out[i].content) != Kind::Divider {
             continue;
         }
-        let above = match i.checked_sub(1).map(|j| kind(t, &out[j].content)) {
+        let prev = prev_content(out, i);
+        let above = match prev.map(|c| kind(t, c)) {
             Some(Kind::Divider) => Beside::Divider,
             Some(Kind::Prompt) => Beside::Spaced,
             _ => Beside::Other,
         };
-        let below = match out.get(i + 1).map(|r| kind(t, &r.content)) {
+        let below = match next_content(out, i).map(|c| kind(t, c)) {
             Some(Kind::Divider) => Beside::Divider,
             Some(Kind::Prompt | Kind::Roomy) | None => Beside::Spaced,
             Some(Kind::Other) => Beside::Other,
         };
-        let over = if i > 0 { Over::Above } else { Over::Own };
+        let has_gap = i > 0 && matches!(out[i - 1].content, RowContent::Gap { .. });
+        // The `Gap` row above holds the room over the divider's words (`Over::Above`), except an
+        // active `TurnTail` whose height stays untouched while `Over::Tail` spaces the divider.
+        let over = match prev {
+            Some(RowContent::TurnTail { .. }) => Over::Tail,
+            Some(_) => Over::Above,
+            None if has_gap => Over::Above,
+            None => Over::Own,
+        };
         match &mut out[i].content {
             RowContent::Notice { run: r, .. } | RowContent::Compaction { run: r, .. } | RowContent::CompactionQueued(r) | RowContent::TurnDivider(r) => *r = Run { above, below, over },
             _ => {}
         }
-        if i > 0 {
-            out[i - 1].divider = Some(above);
+        if has_gap && let RowContent::Gap { divider, .. } = &mut out[i - 1].content {
+            *divider = (over == Over::Above).then_some(above);
         }
     }
 }
@@ -195,11 +200,11 @@ enum Kind {
 
 fn kind(t: &Transcript, c: &RowContent) -> Kind {
     match c {
-        RowContent::Notice { message, .. } => match &t.messages[*message] {
+        RowContent::Notice { message, .. } => match &t.messages[*message as usize] {
             Message::Notice(n) if crate::turn_errors::is_divider(n) => Kind::Divider,
             _ => Kind::Other,
         },
-        RowContent::Compaction { message, piece, .. } => match &t.messages[*message] {
+        RowContent::Compaction { message, piece, .. } => match &t.messages[*message as usize] {
             Message::Compaction(_) if crate::compaction::is_divider(*piece) => Kind::Divider,
             _ => Kind::Other,
         },

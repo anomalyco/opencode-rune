@@ -1,10 +1,12 @@
 //! Stage layout and Chromium-style playback controls for a video open in the Files panel.
 
 use opencode_ui::palette::{Pal, kit};
+use opencode_ui::widgets::button as ui_button;
 use rune::{
     Anim, Color, Curve, Easing, El, Family, Icon, Key, Shadow, SurfaceFit, TextStyle, Tx, el, icon,
     row, text,
 };
+use rune_kit::ButtonVariant;
 use rune_theme_opencode::icons as ic;
 
 use super::{
@@ -26,8 +28,40 @@ const TIME: TextStyle = TextStyle::new(14.0, 400.0)
     .family(Family::Named("Roboto-Regular, Roboto, Arial"))
     .lh(48.0);
 
+/// Fallback stage when the native player cannot decode `path` (for example WebM/Ogg on macOS
+/// AVFoundation, missing HEVC codec on Windows, or platforms without a native video backend).
+fn failed_stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &str) -> El {
+    let can_browser = !crate::data::is_outside(path)
+        && super::is_open_web_video(path)
+        && s.can_preview_in_browser(session_id);
+    let primary = can_browser.then(|| {
+        let (sid, at) = (session_id.to_owned(), path.to_owned());
+        ui_button(opencode_i18n::t!("plugin.file.view.openInBrowser"), ButtonVariant::Neutral)
+            .build(&kit(p))
+            .key("artifact-video-open-browser")
+            .on_press(move |h: &mut H, tx: &mut Tx| {
+                tx.instant();
+                h.open_workspace_preview(&sid, &at, tx);
+            })
+    });
+    crate::pdf::unavailable_media_stage(
+        s,
+        p,
+        path,
+        "artifact-stage",
+        "artifact-video-unsupported",
+        "artifact-video-reveal",
+        opencode_i18n::t!("rune.files.video.unsupported"),
+        opencode_i18n::t!("rune.files.video.unsupportedHint"),
+        primary,
+    )
+}
+
 /// The stage for `v`, filling the panel under the toolbar.
 pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &str, v: &FileVideo) -> El {
+    if v.failed() {
+        return failed_stage(s, p, session_id, path);
+    }
     let [w, h] = s.files().stage_size.get();
     let (nw, nh) = v.player.natural_size().unwrap_or((16, 9));
     // `w-full` in the `p-6` frame, its height from the clip's shape, at most the frame's
@@ -52,7 +86,7 @@ pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &st
             color: p.text.alpha(0.25),
             ..Shadow::default()
         })
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| on_stage_press(s, &press_sid, &press_path, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| on_stage_press(s, &press_sid, &press_path, tx))
         .video(&v.player, SurfaceFit::Fit)
         .children((!loading).then(|| controls::<H>(session_id, path, v, box_w, box_h, shown)));
     let mut expand = expand_button(p, shown).absolute(box_w - 96.0, box_h - 72.0);
@@ -92,7 +126,7 @@ pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &st
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .inert()
-                .child(rune_kit::Loader::new().size(16.0).build(kit(p)))
+                .child(rune_kit::Loader::new().size(16.0).build(&kit(p)))
         }))
 }
 
@@ -114,6 +148,7 @@ fn controls<H: FilesHost + 'static>(sid: &str, path: &str, v: &FileVideo, w: f32
         .linear_gradient(std::f32::consts::PI, SCRIM_STOPS.map(|(at, a)| (at, Color::BLACK.alpha(a))));
     let buttons = row()
         .key("media-buttons")
+        .instant_changes()
         .pin(Some(0.0), None, Some(0.0), Some(TIMELINE))
         .h(BUTTON)
         .center_y()
@@ -224,7 +259,7 @@ fn button<H: FilesHost + 'static>(
 ) -> El {
     let (sid, path) = (sid.to_owned(), path.to_owned());
     button_shell(key, glyph, label)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| on_button_press(s, &sid, &path, press, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| on_button_press(s, &sid, &path, press, tx))
 }
 
 /// A control Chromium disables (`:disabled`): its glyph at 40 % opacity, no hover disc, no press.
@@ -241,6 +276,7 @@ fn disabled_button(key: &'static str, glyph: &'static Icon, label: &'static str)
 
 fn timeline_shell(track: f32, played: f32, scrubbing: bool) -> El {
     el().key("media-timeline")
+        .instant_changes()
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .h(TIMELINE)
         .role("slider")

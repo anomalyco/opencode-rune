@@ -1,0 +1,528 @@
+//! Incremental cooldown packing driver and transparent near-top unpack hooks for tiered cold
+//! transcript chunks (`opencode_kit::model::cold_chunks`).
+//!
+//! **Instant tab switching invariant:** Every open tab keeps its hot window (`Transcript::messages`,
+//! default `BG_KEEP_TAIL = 24` messages, tightening to `BG_HEAVY_KEEP_TAIL = 16` when the packable
+//! complete-turn prefix retains `>= 64 KiB`, always snapped to a `Message::User` turn boundary plus
+//! the full newest turn, any latest unfinished `todowrite` plan, and any saved scroll-anchor turn)
+//! **uncompressed in RAM**, so switching between open tabs is `0.00 ms` with zero decompression
+//! and zero HTTP requests.
+//!
+//! **Off-UI compression & parked-server cooling:**
+//! - Both active-server background tabs and **parked-server** transcripts follow the same
+//!   background policy (`BG_KEEP_TAIL = 24`, tightening to `BG_HEAVY_KEEP_TAIL = 16` when the
+//!   packable complete-turn prefix retains `>= 64 KiB`, always preserving the full newest turn,
+//!   unfinished todos, and saved scroll anchors) so switching back to a parked server remains
+//!   `0.00 ms`.
+//! - Compression runs off the UI thread via [`PackJobState`]: `prepare_pack_prefix` snapshots one
+//!   complete-turn prefix on the UI thread (`< 25 µs`), a `rune::task::spawn` worker compresses it
+//!   and wakes the window, and `finish_cold_pack_job` re-checks full `ColdPackInspector`
+//!   eligibility plus exact encoded-byte hash verification inside `apply_compressed_chunk` before
+//!   draining `..count` (discarding stale chunks harmlessly if anything mutated in flight).
+//! - **The active tab** packs **only when completely idle** (`!tx.input_waiting()`, `!running`, no
+//!   running descendant, `!starts`, `!t.busy()`, `!has_unsettled_work`, `!line_reveal` draining,
+//!   cooled `>= 15 s` and past `UNPACK_GRACE`), bottom-pinned (`ends.at_end && !ends.due`),
+//!   `!near_top`, single window (`!any_other_live_window`), with no open Find/Fork/Jump/Rewind modal
+//!   or menu, no staged revert/bridge/in-flight history read/echo/running shell/job, and **strictly
+//!   above the visible viewport** (`ACTIVE_VIEWPORT_MARGIN = 12` messages above the first visible
+//!   turn row, keeping `>= 48` hot messages or `>= 24` when the packable prefix retains `>= 256 KiB`).
+//!
+//! Disjoint from `shell/tab_hibernate.rs` (which evicts entire untouched background tabs outside
+//! the 2-tab MRU buffer after 90 s). Uses a single per-server keyed wake (`cold_pack_wake_key`)
+//! with zero perpetual idle polling.
+
+#![forbid(unsafe_code)]
+
+mod driver;
+mod inspect;
+
+pub(crate) use self::driver::ParkedFingerprint;
+pub(super) use self::driver::Driver;
+use self::driver::{
+    CompletedPackJob, DriverEffect, DriverEvent, Fingerprint, PackJobEffect, PackJobEvent,
+    PackJobStart, TabIdle, step_driver,
+};
+pub(crate) use self::inspect::{
+    ColdPackInspector, ColdPackTiming, IneligibleReason, TranscriptPackClass,
+};
+
+use std::time::Duration;
+
+use opencode_kit::model::Transcript;
+use opencode_kit::servers::ServerKey;
+use rune::time::Instant;
+use rune::{Tracked, WakeKey};
+
+use self::inspect::{has_running_descendant, is_line_draining};
+use super::machines::HistoryEvent;
+use crate::{App, Route};
+
+/// Hot message window kept uncompressed on idle background tabs (`0.00 ms` instant tab switch).
+pub(crate) const BG_KEEP_TAIL: usize = 24;
+/// Tighter hot tail allowed on idle background tabs when the packable prefix retains `>= 64 KiB`.
+const BG_HEAVY_KEEP_TAIL: usize = 16;
+/// Packable older-turn retained-byte threshold enabling [`BG_HEAVY_KEEP_TAIL`] on background tabs.
+const BG_HEAVY_MIN_BYTES: usize = 64 * 1024;
+/// Hysteresis above `BG_KEEP_TAIL` so we do not pack tiny 1–8 message prefixes on short tabs.
+const BG_MIN_PACK_EXTRA: usize = 8;
+/// Minimum inactive duration before a background tab's older complete turns begin packing.
+const BG_IDLE: Duration = Duration::from_secs(15);
+/// Extra messages kept hot above a scrolled-up background tab's saved scroll-anchor turn.
+const ANCHOR_MARGIN: usize = 12;
+
+/// Generous hot tail kept uncompressed on an idle bottom-pinned active tab.
+const ACTIVE_KEEP_TAIL: usize = 48;
+/// Hysteresis above `ACTIVE_KEEP_TAIL` before count-based active packing begins.
+const ACTIVE_MIN_PACK_EXTRA: usize = 8;
+/// Tighter active hot tail when complete turns above it retain at least [`ACTIVE_HEAVY_MIN_BYTES`].
+const ACTIVE_HEAVY_KEEP_TAIL: usize = 24;
+/// Packable older-turn retained-byte threshold enabling [`ACTIVE_HEAVY_KEEP_TAIL`] on active tabs.
+const ACTIVE_HEAVY_MIN_BYTES: usize = 256 * 1024;
+/// Minimum messages kept hot strictly above the active tab's first visible turn row.
+const ACTIVE_VIEWPORT_MARGIN: usize = 12;
+/// Minimum idle duration on the active tab before far-above off-viewport turns begin packing.
+const ACTIVE_IDLE: Duration = Duration::from_secs(15);
+/// Spare `Vec<Message>` slots kept after packing on active or live-running background tabs to
+/// avoid an immediate reallocation on the next append.
+const ACTIVE_VEC_CUSHION: usize = 8;
+
+/// Grace period after any unpack (scroll-up, Ctrl+F, Rewind, Fork, Jump, bridge, history page).
+const UNPACK_GRACE: Duration = Duration::from_secs(30);
+/// Pacing between consecutive 1-chunk pack ticks when more chunks remain eligible.
+const CHUNK_PACE: Duration = Duration::from_millis(250);
+
+/// Domain-separation salt mixed with `ServerKey` so active and parked servers keep independent
+/// cold-pack wake timers (one server entering `Settled` / `Rest` never cancels another's cooldown).
+const COLD_PACK_WAKE_SALT: u64 = 0x636f_6c64_7061_636b;
+
+fn cold_pack_wake_key(server: &ServerKey) -> WakeKey {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut h = DefaultHasher::new();
+    COLD_PACK_WAKE_SALT.hash(&mut h);
+    server.hash(&mut h);
+    WakeKey::new(h.finish() | 1)
+}
+
+struct Candidate {
+    id: String,
+    keep_tail: usize,
+    excess: usize,
+    is_active: bool,
+    is_live: bool,
+}
+
+impl App {
+    /// Unpacks the newest cold chunk for `id` (`< 0.5 ms`), adjusting scroll anchoring identically
+    /// to prepending an older HTTP history page (`VirtualList::anchor_delta`).
+    pub(crate) fn unpack_one_cold(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
+        if !Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
+            return false;
+        }
+        let added = self
+            .transcript_edits
+            .edit(&mut self.transcripts, id, |t| {
+                let n = t.unpack_latest_cold();
+                ((n > 0).then_some(0), n)
+            })
+            .unwrap_or(0);
+        if added == 0 {
+            return false;
+        }
+        // Clear `near_top` just like `merge_joined` on `page.history`: the virtual list reports
+        // where anchoring left the reader on the next frame; only unpack further if still near top.
+        let mut near = self.pages.near_top.borrow_mut();
+        if *near == *id {
+            near.clear();
+        }
+        drop(near);
+        if !self.land_place(id, tx) {
+            self.timeline_fx.ends.progress(id);
+        }
+        true
+    }
+
+    /// Unpacks every cold chunk for `id` (used for Ctrl+F, Jump to message, Fork, Rewind, nav).
+    pub(crate) fn unpack_all_cold(&mut self, id: &str) -> bool {
+        if !Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
+            return false;
+        }
+        self.transcript_edits
+            .edit(&mut self.transcripts, id, |t| {
+                let n = t.unpack_all();
+                ((n > 0).then_some(0), n)
+            })
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// Unpacks cold chunks for `id` if a staged/committed revert `boundary` is not in the hot
+    /// tail of `Transcript::messages` (IDs do not sort in transcript order, `opencode#68219`).
+    pub(crate) fn unpack_cold_for_revert(&mut self, id: &str, boundary: &str) -> bool {
+        let needs = Tracked::untracked(&self.transcripts).get(id).is_some_and(|t| {
+            t.has_cold() && !t.messages.iter().any(|m| m.id() == boundary)
+        });
+        needs && self.unpack_all_cold(id)
+    }
+
+    /// A place coming back whose row is older than what's loaded (`session_view::returning`)
+    /// unpacks local cold chunks first, then reads HTTP history a page at a time.
+    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) {
+        if self.unpack_one_cold(id, tx) {
+            return;
+        }
+        if self.pages.pool.is_some() {
+            self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx);
+        }
+    }
+
+    /// Unpacks one local cold chunk or reads the page before `id`'s oldest loaded message (Find
+    /// opened on a message not loaded yet).
+    pub(crate) fn read_older(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
+        if self.unpack_one_cold(id, tx) {
+            return true;
+        }
+        if self.pages.pool.is_none() {
+            return false;
+        }
+        self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+    }
+
+    /// Unpacks one local cold chunk FIRST before sending an older HTTP history request when the
+    /// open session's timeline nears the top (`watch_top`).
+    pub(super) fn load_older(&mut self, tx: &mut rune::Tx) -> bool {
+        let Route::Session { id, .. } = &*self.route else { return false };
+        if *self.pages.near_top.borrow() != *id {
+            return false;
+        }
+        let id = id.clone();
+        if self.unpack_one_cold(&id, tx) {
+            return true;
+        }
+        if self.pages.pool.is_none() {
+            return false;
+        }
+        self.step_history(&id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+    }
+
+    /// Calm-tick incremental driver: packs **at most ONE** `~64 KiB` chunk of complete turns from
+    /// a cooled background/parked session (or an idle bottom-pinned active session strictly above
+    /// its visible viewport) per poll when `!tx.input_waiting()`. Compression runs off the UI
+    /// thread via [`PackJobState`]; never touches `&mut self.pages` on no-op ticks and never arms
+    /// perpetual idle wakes.
+    pub(super) fn poll_cold_pack(&mut self, tx: &mut rune::Tx) -> bool {
+        if tx.input_waiting()
+            || Tracked::untracked(&self.opening).is_some()
+            || crate::launch::trace::held().is_some()
+        {
+            // Never strand a finished compression job or pending wake cancel when the worker's
+            // wakeup lands on an input/opening frame: schedule a calm retry via `cold_pack_wake_key`.
+            if Tracked::untracked(&self.pages).cold_pack.borrow().needs_deferred_retry() {
+                let wake_key = cold_pack_wake_key(crate::servers::runtime::active(self));
+                tx.wake_after_key(wake_key, CHUNK_PACE);
+            }
+            return false;
+        }
+        let fp = Fingerprint::capture(self);
+        // Read-only fast path: skip `borrow_mut()` and `Instant::now()` when `Settled` and
+        // unchanged, or while an off-UI compression worker is still running.
+        let Some(now) = Tracked::untracked(&self.pages).cold_pack.borrow().poll_now(fp) else {
+            return false;
+        };
+        let active_server = crate::servers::runtime::active(self).clone();
+        let wake_key = cold_pack_wake_key(&active_server);
+        let completed_job = {
+            let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+            if matches!(step_driver(&mut driver.state, DriverEvent::ClearCancel, now), DriverEffect::CancelWake) {
+                tx.cancel_wake(wake_key);
+            }
+            match driver.job.step(PackJobEvent::TakeReady) {
+                PackJobEffect::Completed(job) => Some(job),
+                PackJobEffect::None => None,
+            }
+        };
+        if let Some(job) = completed_job {
+            return self.finish_cold_pack_job(job, &active_server, wake_key, now, tx);
+        }
+
+        let pfp = fp.parked();
+        if fp.transcripts_len == 0 {
+            let effect = {
+                let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                driver.idle.clear();
+                step_driver(&mut driver.state, DriverEvent::Completed { next_due: None, fp, parked_fp: pfp }, now)
+            };
+            apply_driver_effect(tx, wake_key, effect);
+            self.transcript_edits.prune_unpacked(
+                Tracked::untracked(&self.transcripts),
+                now,
+                UNPACK_GRACE,
+            );
+            return false;
+        }
+
+        let active_id: Option<String> = match Tracked::untracked(&self.route) {
+            Route::Session { server, id } if *server == active_server => Some(id.clone()),
+            _ => None,
+        };
+        let unpacked = self.transcript_edits.sync_unpacked(
+            Tracked::untracked(&self.transcripts),
+            now,
+            UNPACK_GRACE,
+        );
+        let active_busy = active_id.as_deref().is_some_and(|aid| {
+            let running = Tracked::untracked(&self.running);
+            let sessions = Tracked::untracked(&self.sessions);
+            let line_hold = Tracked::untracked(&self.timeline_fx.line_hold);
+            running.contains(aid)
+                || has_running_descendant(sessions, running, aid)
+                || Tracked::untracked(&self.queue.starts).has(aid)
+                || Tracked::untracked(&self.transcripts).get(aid).is_some_and(|t| {
+                    t.busy()
+                        || t.has_unsettled_work(0..t.messages.len())
+                        || is_line_draining(line_hold, aid, &t.messages)
+                })
+        });
+        {
+            let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+            for (id, at) in unpacked {
+                let is_active = active_id.as_deref() == Some(id.as_str());
+                driver.note_unpacked(id, at, is_active);
+            }
+            driver.sync_idle(
+                Tracked::untracked(&self.transcripts),
+                active_id.as_deref(),
+                active_busy,
+                now,
+            );
+        }
+
+        let (chosen, mut next_due) = self.pick_cold_candidate(active_id.as_deref(), now);
+        let mut active_packed = false;
+        if let Some(cand) = chosen {
+            let cushion = if cand.is_active || cand.is_live { ACTIVE_VEC_CUSHION } else { 0 };
+            let prepared = Tracked::untracked(&self.transcripts)
+                .get(&cand.id)
+                .and_then(|t| t.prepare_pack_prefix(cand.keep_tail));
+            if let Some(prepared) = prepared {
+                let async_waker = (!crate::headless() || crate::harness_writes())
+                    .then(|| {
+                        Tracked::untracked(&self.waker)
+                            .clone()
+                            .or_else(|| Tracked::untracked(&self.pages).wake.borrow().clone())
+                    })
+                    .flatten();
+                if let Some(waker) = async_waker {
+                    let count = prepared.count();
+                    let first_id = prepared.first_id().to_owned();
+                    let last_id = prepared.last_id().to_owned();
+                    let own_ver = self.transcript_edits.own_version(
+                        Tracked::id(&self.transcripts),
+                        Tracked::version(&self.transcripts),
+                        &cand.id,
+                        true,
+                    );
+                    let (out, rx) = std::sync::mpsc::channel();
+                    let spawned = rune::task::spawn("cold-pack", move || {
+                        let chunk = prepared.compress();
+                        if out.send(chunk).is_ok() {
+                            waker();
+                        }
+                    });
+                    if spawned.is_ok() {
+                        let effect = {
+                            let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                            driver.job.step(PackJobEvent::Start(PackJobStart {
+                                server: active_server,
+                                session: cand.id,
+                                count,
+                                first_id,
+                                last_id,
+                                own_ver,
+                                cushion,
+                                is_active: cand.is_active,
+                                rx,
+                            }));
+                            step_driver(
+                                &mut driver.state,
+                                DriverEvent::Completed { next_due: None, fp, parked_fp: pfp },
+                                now,
+                            )
+                        };
+                        apply_driver_effect(tx, wake_key, effect);
+                        return false;
+                    }
+                    next_due = min_instant(next_due, Some(now + CHUNK_PACE));
+                } else {
+                    let count = prepared.count();
+                    let first_id = prepared.first_id().to_owned();
+                    let last_id = prepared.last_id().to_owned();
+                    let chunk = prepared.compress();
+                    let packed = self
+                        .transcript_edits
+                        .edit(&mut self.transcripts, &cand.id, |t| {
+                            let ok = t.apply_compressed_chunk(chunk, &first_id, &last_id, count, cushion);
+                            (ok.then_some(0), ok)
+                        })
+                        .unwrap_or(false);
+                    if packed {
+                        active_packed = cand.is_active;
+                        next_due = min_instant(next_due, Some(now + CHUNK_PACE));
+                    }
+                }
+            }
+        }
+        let post_fp = Fingerprint::capture(self);
+        self.finish_cold_pack_phase(wake_key, next_due, post_fp, now, active_packed, tx)
+    }
+
+    fn finish_cold_pack_job(
+        &mut self,
+        job: CompletedPackJob,
+        active_server: &ServerKey,
+        wake_key: WakeKey,
+        now: Instant,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let mut active_packed = false;
+        if let Some(chunk) = job.chunk && job.server == *active_server {
+            let active_id: Option<String> = match Tracked::untracked(&self.route) {
+                Route::Session { server, id } if server == active_server => Some(id.clone()),
+                _ => None,
+            };
+            let prefix_untouched = self
+                .transcript_edits
+                .changed_from(
+                    Tracked::id(&self.transcripts),
+                    Tracked::version(&self.transcripts),
+                    &job.session,
+                    Tracked::untracked(&self.transcripts).contains_key(&job.session),
+                    job.own_ver,
+                )
+                .is_none_or(|low| low >= job.count);
+            let eligible = prefix_untouched && {
+                let inspector = ColdPackInspector::capture_with_active(self, active_id.as_deref());
+                Tracked::untracked(&self.transcripts)
+                    .get(&job.session)
+                    .is_some_and(|t| inspector.can_apply_job(&job.session, t, job.count, job.is_active, now))
+            };
+            if eligible {
+                let packed = self
+                    .transcript_edits
+                    .edit(&mut self.transcripts, &job.session, |t| {
+                        let ok = t.apply_compressed_chunk(chunk, &job.first_id, &job.last_id, job.count, job.cushion);
+                        (ok.then_some(0), ok)
+                    })
+                    .unwrap_or(false);
+                if packed {
+                    active_packed = job.is_active;
+                }
+            }
+        }
+        let fp = Fingerprint::capture(self);
+        // Re-evaluate remaining eligible chunks calmly after `CHUNK_PACE` (or settle to `Settled`).
+        self.finish_cold_pack_phase(wake_key, Some(now + CHUNK_PACE), fp, now, active_packed, tx)
+    }
+
+    fn finish_cold_pack_phase(
+        &mut self,
+        wake_key: WakeKey,
+        next_due: Option<Instant>,
+        fp: Fingerprint,
+        now: Instant,
+        active_packed: bool,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let effect = {
+            let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+            step_driver(
+                &mut driver.state,
+                DriverEvent::Completed { next_due, fp, parked_fp: fp.parked() },
+                now,
+            )
+        };
+        apply_driver_effect(tx, wake_key, effect);
+        if active_packed {
+            Tracked::touch(&self.pages);
+        }
+        active_packed
+    }
+
+    /// Read-only cold-pack classification context for export-time transcript attribution.
+    pub(crate) fn cold_pack_inspector(&self) -> ColdPackInspector<'_> {
+        ColdPackInspector::capture(self)
+    }
+
+    fn pick_cold_candidate(
+        &self,
+        active_id: Option<&str>,
+        now: Instant,
+    ) -> (Option<Candidate>, Option<Instant>) {
+        let transcripts = Tracked::untracked(&self.transcripts);
+        let inspector = ColdPackInspector::capture_with_active(self, active_id);
+        let mut best_bg: Option<Candidate> = None;
+        let mut active_cand: Option<Candidate> = None;
+        let mut next_due: Option<Instant> = None;
+
+        for (sid, t) in transcripts {
+            if active_id == Some(sid.as_str()) {
+                if let Some((avail, keep_tail, due)) = inspector.evaluate_foreground(sid, t, now) {
+                    if let Some(d) = due {
+                        next_due = min_instant(next_due, Some(d));
+                    } else if avail > 0 {
+                        active_cand = Some(Candidate {
+                            id: sid.clone(),
+                            keep_tail,
+                            excess: avail,
+                            is_active: true,
+                            is_live: false,
+                        });
+                    }
+                }
+                continue;
+            }
+            let (class, keep_tail, due) = inspector.evaluate(sid, t, now);
+            match class {
+                TranscriptPackClass::BgEligibleReady { avail } => {
+                    let excess = avail;
+                    let take = match &best_bg {
+                        None => true,
+                        Some(prev) => excess > prev.excess || (excess == prev.excess && sid < &prev.id),
+                    };
+                    if take {
+                        best_bg = Some(Candidate {
+                            id: sid.clone(),
+                            keep_tail,
+                            excess,
+                            is_active: false,
+                            is_live: inspector.is_live_running(sid, t),
+                        });
+                    }
+                }
+                TranscriptPackClass::BgEligibleCooling { .. } => {
+                    if let Some(d) = due {
+                        next_due = min_instant(next_due, Some(d));
+                    }
+                }
+                TranscriptPackClass::Foreground | TranscriptPackClass::BgIneligible(_) => {}
+            }
+        }
+        (best_bg.or(active_cand), next_due)
+    }
+}
+
+#[inline]
+fn apply_driver_effect(tx: &mut rune::Tx, wake_key: WakeKey, effect: DriverEffect) {
+    match effect {
+        DriverEffect::WakeAfter(wait) => tx.wake_after_key(wake_key, wait),
+        DriverEffect::CancelWake => tx.cancel_wake(wake_key),
+        DriverEffect::None => {}
+    }
+}
+
+fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}

@@ -69,7 +69,7 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     if working {
         let id = sid(s);
         if let Some(Message::Assistant(a)) = s.transcripts.get_mut(&id).and_then(|t| t.messages.last_mut()) {
-            a.completed = None;
+            a.completed = None.into();
         }
         s.running.insert(id);
     }
@@ -115,15 +115,13 @@ fn last_answer<'a>(s: &'a mut App, parent: &str) -> Option<&'a mut Assistant> {
 pub fn delegate(s: &mut App, tx: &mut Tx) {
     let parent = sid(s);
     let k = started(s).len();
-    let call = Part::Tool {
-        id: format!("call_story_agent_{k:02}"),
-        name: "subagent".into(),
-        status: ToolStatus::Pending,
-        title: String::new(),
-        input: json!({}),
-        files: Vec::new(),
-        metadata: json!({}),
-    };
+    let call = Part::tool(
+        format!("call_story_agent_{k:02}"),
+        "subagent",
+        ToolStatus::Pending,
+        Vec::new(),
+        opencode_kit::model::ToolPayload::new("subagent", json!({}), json!({})),
+    );
     if let Some(a) = last_answer(s, &parent) {
         a.parts.push(call);
     }
@@ -133,7 +131,7 @@ pub fn delegate(s: &mut App, tx: &mut Tx) {
 /// Whether a call [`delegate`] started is still being written.
 pub fn delegating(s: &mut App) -> bool {
     let parent = sid(s);
-    last_answer(s, &parent).is_some_and(|a| a.parts.iter().any(|p| matches!(p, Part::Tool { status: ToolStatus::Pending, .. })))
+    last_answer(s, &parent).is_some_and(|a| a.parts.iter().any(|p| matches!(p, Part::Tool(t) if t.status == ToolStatus::Pending)))
 }
 
 /// The open session calls another agent in the background: its card joins the timeline (or the
@@ -152,28 +150,27 @@ fn spawn_as(s: &mut App, tx: &mut Tx, titled: bool) {
     let call_id = format!("call_story_agent_{k:02}");
     let from = s.session(&parent).cloned().unwrap_or_default();
     s.sessions.push(SessionInfo {
-        id: id.clone(),
-        parent: Some(parent.clone()),
+        id: id.as_str().into(),
+        parent: opencode_kit::model::intern_parent(&parent),
         project: from.project,
         directory: from.directory,
         title: title.into(),
-        agent: agent.into(),
+        agent: opencode_kit::model::intern_agent_opt(agent),
         created: *s.now_ms,
         updated: *s.now_ms,
         ..Default::default()
     });
-    let call = Part::Tool {
-        id: call_id.clone(),
-        name: "subagent".into(),
-        status: ToolStatus::Completed,
-        title: title.into(),
-        input: json!({ "agent": agent, "description": title, "background": true }),
-        files: Vec::new(),
-        metadata: json!({ "sessionID": id, "status": "running" }),
-    };
+    let call = Part::tool(
+        call_id.as_str(),
+        "subagent",
+        ToolStatus::Completed,
+        Vec::new(),
+        opencode_kit::model::ToolPayload::new("subagent", json!({ "agent": agent, "description": title, "background": true }), json!({ "sessionID": id, "status": "running" })),
+    );
     if let Some(a) = last_answer(s, &parent) {
-        match a.parts.iter_mut().find(|p| matches!(p, Part::Tool { id, .. } if *id == call_id)) {
-            Some(written) => *written = call,
+        let pos = a.parts.iter().position(|p| matches!(p, Part::Tool(t) if &*t.id == call_id));
+        match pos {
+            Some(idx) => a.parts.set(idx, call),
             None => a.parts.push(call),
         }
     }
@@ -202,11 +199,11 @@ pub fn finish_oldest(s: &mut App, tx: &mut Tx) {
         let id = all[k].clone();
         let answer = Assistant {
             id: format!("msg_story_answer_{k:02}"),
-            completed: Some(*s.now_ms),
-            parts: vec![Part::Text { text: ANSWERS[k % ANSWERS.len()].into() }],
+            completed: Some(*s.now_ms).into(),
+            parts: vec![Part::Text { text: ANSWERS[k % ANSWERS.len()].into() }].into(),
             ..Default::default()
         };
-        s.transcripts.entry(id.clone()).or_insert_with(|| Transcript { session: id.clone(), messages: Vec::new() }).messages.push(Message::Assistant(answer));
+        s.transcripts.entry(id.clone()).or_insert_with(|| Transcript::new(id.clone(), Vec::new())).messages.push(Message::Assistant(answer));
         emit(s, "session.execution.succeeded", json!({ "sessionID": id }), tx);
         report(s, k, Outcome::Completed);
     }
@@ -238,15 +235,13 @@ pub fn follow_up(s: &mut App, tx: &mut Tx) {
     let all = started(s);
     let Some(k) = all.iter().position(|c| s.running.contains(c)) else { return };
     let (agent, _, _) = AGENTS[k % AGENTS.len()];
-    let call = Part::Tool {
-        id: format!("call_story_agent_{k:02}_follow_up"),
-        name: "subagent".into(),
-        status: ToolStatus::Completed,
-        title: "Also cover the jitter cap".into(),
-        input: json!({ "agent": agent, "description": "Also cover the jitter cap", "sessionID": all[k] }),
-        files: Vec::new(),
-        metadata: json!({ "sessionID": all[k], "status": "running" }),
-    };
+    let call = Part::tool(
+        format!("call_story_agent_{k:02}_follow_up"),
+        "subagent",
+        ToolStatus::Completed,
+        Vec::new(),
+        opencode_kit::model::ToolPayload::new("subagent", json!({ "agent": agent, "description": "Also cover the jitter cap", "sessionID": all[k] }), json!({ "sessionID": all[k], "status": "running" })),
+    );
     if let Some(a) = last_answer(s, &parent) {
         a.parts.push(call);
     }

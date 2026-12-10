@@ -242,5 +242,5 @@ fn card<S: 'static>(cx: &Cx<S>, id: Option<&str>, selected: bool, children: &[No
     let Some(hooks) = cx.act() else { return body };
     let id = id.to_owned();
     k.interactive(body.hover(c.surface_raised_hover).focus_ring(2.0, 2.0, c.border_focus).press_scale(0.99))
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::press(id.clone()), tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| hooks.send(s, WidgetEvent::press(id.clone()), tx))
 }

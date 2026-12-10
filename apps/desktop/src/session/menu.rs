@@ -3,8 +3,8 @@
 pub use opencode_feature_session_menu::*;
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
-use opencode_kit::client::{Server, Write};
-use opencode_kit::model::{SessionInfo, Transcript};
+use opencode_kit::client::Write;
+use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::WireError;
 use opencode_ui::popup::{Menu, PopupAnchor};
@@ -13,7 +13,7 @@ use serde_json::Value;
 use session_view::palette::Pal;
 
 use crate::keymap::Bind;
-use crate::{App, Route, Source};
+use crate::{App, Route};
 
 /// A right-click on `e` opens `t`'s menu (specialized to [`App`]).
 pub fn on(e: El, t: Target) -> El {
@@ -25,37 +25,24 @@ pub fn on_home(e: El, t: Target) -> El {
     opencode_feature_session_menu::on_home::<App>(e, t)
 }
 
-/// [`on`] for a project sidebar's session row where Rename opens the Rename dialog.
-pub fn on_dialog(e: El, t: Target) -> El {
-    opencode_feature_session_menu::on_dialog::<App>(e, t)
-}
-
 pub(crate) static MENUS: Slot<Menus> = Slot::new();
 
 impl SessionMenuHost for App {
-    fn menus(&self) -> &Menus {
-        self.kernel.slots.get(&MENUS)
-    }
-
-    fn menus_mut(&mut self) -> &mut Menus {
-        self.kernel.slots.get_mut(&MENUS)
-    }
-
-    fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
-    }
-
-    fn sessions_mut(&mut self) -> Option<&mut Vec<SessionInfo>> {
-        Some(&mut self.sessions)
+    crate::kernel::impl_app_slot_methods!(MENUS => get: menus, mut: menus_mut -> Menus);
+    crate::kernel::delegate_app_host_methods!(
+        sessions, sessions_mut_opt, transcript, project_navigation,
+        stage_active, active_server, live_server_ref, write_server,
+        format_wire_error_said, toast_fail, toast_say, toast_succeed,
+        storage_read_write_json,
+    );
+    crate::kernel::forward_app_methods! {
+        fn save_tabs(&mut self);
+        fn record_inbox_shown(&mut self);
     }
 
     fn session(&self, id: &str) -> Option<&SessionInfo> {
         App::session(self, id)
             .or_else(|| self.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(id))
-    }
-
-    fn transcript(&self, id: &str) -> Option<&Transcript> {
-        self.transcripts.get(id)
     }
 
     fn root_of<'a>(&'a self, id: &'a str) -> &'a str {
@@ -89,10 +76,6 @@ impl SessionMenuHost for App {
         self.tab_layout().has_sidebar()
     }
 
-    fn project_navigation(&self) -> bool {
-        App::project_navigation(self)
-    }
-
     fn navigation_prototype(&self) -> bool {
         self.settings.navigation_prototype()
     }
@@ -101,23 +84,8 @@ impl SessionMenuHost for App {
         self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
     }
 
-    fn stage_active(&self) -> bool {
-        self.fixture_run.stage.is_some()
-    }
-
-    fn active_server(&self) -> ServerKey {
-        crate::servers::runtime::active(self).clone()
-    }
-
     fn storage_boot_readable(&self) -> bool {
         crate::storage::is_ready() || crate::storage::boot_packet().is_some()
-    }
-
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
-        }
     }
 
     fn checkout_known(&self, server: &ServerKey, id: &str) -> bool {
@@ -130,7 +98,7 @@ impl SessionMenuHost for App {
 
     fn session_copy_info(&self, server: &ServerKey, id: &str) -> Option<(String, String)> {
         if *server == self.active_server() {
-            return self.session(id).map(|i| (i.title.clone(), i.project.clone()));
+            return self.session(id).map(|i| (i.title.to_string(), i.project.as_str().to_owned()));
         }
         if !self.checkout.known(server, id) {
             return None;
@@ -147,10 +115,6 @@ impl SessionMenuHost for App {
 
     fn with_server(&mut self, server: &ServerKey, f: &mut dyn FnMut(&mut dyn SessionMenuHost)) -> bool {
         crate::servers::runtime::with_server(self, server, |s| f(s)).is_some()
-    }
-
-    fn write_server(&mut self, write: Write) -> bool {
-        App::write(self, write)
     }
 
     fn write_server_quiet(&mut self, write: Write) -> Offered {
@@ -170,24 +134,12 @@ impl SessionMenuHost for App {
         crate::servers::runtime::label(server)
     }
 
-    fn format_wire_error(&self, what: &str, error: &WireError) -> String {
-        crate::errors::said(self, what, error)
-    }
-
     fn open_popup(&mut self, menu: Menu, anchor: PopupAnchor, tx: &mut Tx, on_pick: MenuPick) {
         crate::popup::open(self, menu, anchor, tx, move |s: &mut App, picked, tx| on_pick(s, picked, tx));
     }
 
     fn popup_surface(&self, p: &Pal, menu: &Menu, active: Option<usize>) -> El {
         crate::popup::surface(p, menu, active)
-    }
-
-    fn toast_fail(&mut self, title: &str, description: &str) {
-        crate::status_toast::fail(self, title, description);
-    }
-
-    fn toast_succeed(&mut self, title: &str, description: &str) {
-        crate::status_toast::succeed(self, title, description);
     }
 
     fn toast_wire_error(&mut self, error: WireError) {
@@ -206,14 +158,6 @@ impl SessionMenuHost for App {
         crate::storage::is_ready()
     }
 
-    fn storage_read_json(&self, namespace: &str, key: &str) -> Option<Value> {
-        crate::storage::json(namespace, key)
-    }
-
-    fn storage_write_json(&mut self, namespace: &str, key: &str, value: &Value) {
-        crate::storage::set_json(namespace, key, value);
-    }
-
     fn touch_peers(&mut self) {
         crate::windows::peer::touch(self);
     }
@@ -221,10 +165,6 @@ impl SessionMenuHost for App {
     fn on_rename_focus_taken(&mut self) {
         self.composer.focused = false;
         self.search.focused = false;
-    }
-
-    fn save_tabs(&mut self) {
-        App::save_tabs(self);
     }
 
     fn refresh_session(&mut self, id: &str) {
@@ -251,15 +191,43 @@ impl SessionMenuHost for App {
     }
 
     fn tab_menu_extra(&self, uid: &str) -> Vec<crate::session_menu::Line> {
-        crate::tabs::groups::tab_menu(self, uid)
+        // Experimental › Snooze tabs adds its submenu after the others.
+        let snooze = crate::tabs::snooze::menu_lines(self, uid);
+        if self.settings.new_navigation_enabled() {
+            let mut out = crate::shell::navigation::groups::tab_menu_lines(self, uid);
+            if let Some(t) = self.tab(uid)
+                && !t.is_draft()
+            {
+                let mut lead = crate::tabs::pins::menu_lines(self, &t.server, &t.id);
+                lead.extend(out);
+                out = lead;
+            }
+            out.extend(snooze);
+            return out;
+        }
+        let mut out = crate::tabs::groups::tab_menu(self, uid);
+        out.extend(snooze);
+        out
     }
 
-    fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, _tx: &mut Tx) -> bool {
+    fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {
+            return true;
+        }
+        if self.settings.new_navigation_enabled() {
+            if let Some(t) = self.tab(uid)
+                && !t.is_draft()
+                && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id)
+            {
+                return true;
+            }
+            return crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id);
+        }
         crate::tabs::groups::run_tab_menu(self, uid, menu_id)
     }
 
     fn close_tab(&mut self, uid: &str, tx: &mut Tx) {
-        App::close_tab(self, uid, tx);
+        App::close_tab_animated(self, uid, tx);
     }
 
     fn shown_tab(&self) -> Option<String> {
@@ -293,10 +261,6 @@ impl SessionMenuHost for App {
         crate::servers::runtime::with_server(self, server, |s| App::unarchive_session(s, id));
     }
 
-    fn record_inbox_shown(&mut self) {
-        App::record_inbox_shown(self);
-    }
-
     fn on_sessions_hidden(&mut self, server: &ServerKey, ids: &[String]) {
         self.hide_home_project_sessions(server, ids);
         self.session_search.invalidate();
@@ -323,6 +287,7 @@ impl SessionMenuHost for App {
         let open_gone = matches!(&*self.route, Route::Session { id: open, server: on } if on == server && (gone.contains(open) || gone.iter().any(|g| g == self.root_of(open))));
         self.tabs.retain(|t| t.is_draft() || t.server != *server || !gone.contains(&t.id));
         self.gestures.closed.remove(|id| gone.iter().any(|g| g == id));
+        crate::tabs::snooze::forget(self, server, gone);
         if open_gone {
             if let Some(next) = self.pick_inbox_successor(server, gone) {
                 self.open_inbox_session(&next, tx);
@@ -407,6 +372,26 @@ impl App {
     }
 }
 
+/// Moves the open session to `words` (the TUI's `/cd`): the server expands `~` and resolves
+/// a relative path against the session's directory. A failure says so in a toast with the
+/// server's words, as Desktop's `changeDirectory` does (`use-session-commands.tsx:337-353`).
+fn change_directory(s: &mut App, words: &str, _tx: &mut Tx) {
+    let Some(session) = s.open_root_session() else { return };
+    let directory = words.trim().to_owned();
+    if directory.is_empty() {
+        crate::status_toast::fail(s, opencode_i18n::t!("command.session.cd.required"), "");
+        return;
+    }
+    s.job(move |srv| {
+        let moved = srv.move_session(&session, &directory);
+        Box::new(move |s: &mut App, _tx: &mut Tx| {
+            if let Err(error) = moved {
+                crate::status_toast::failed_wire(s, opencode_i18n::t!("command.session.cd.failed"), &error);
+            }
+        }) as crate::jobs::Apply
+    });
+}
+
 /// Kernel feature registration for session context menus, rename, delete, unread, and preferences.
 pub struct SessionMenuFeature;
 
@@ -437,7 +422,10 @@ impl Feature<App> for SessionMenuFeature {
                 generate_title::set_title(s, &id, words);
             })
             .bind_id(Bind::Rename.id())
-            .when(App::in_root_session),
+            .when(|s| {
+                let menus = s.kernel.slots.get(&MENUS);
+                s.open_root_session().is_some_and(|id| menus.renaming().is_none() && !menus.generating(crate::servers::runtime::active(s), &id))
+            }),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(
@@ -471,6 +459,24 @@ impl Feature<App> for SessionMenuFeature {
             .slash("export")
             .section("session")
             .when(|s| s.open_root_session().is_some_and(|id| !s.exporting(crate::servers::runtime::active(s), &id))),
+        );
+        // `/cd <path>` mirrors the TUI's: the server resolves `~` and relative paths against the
+        // session's directory, moving it to any folder, another project's too
+        // (`use-session-commands.tsx:337-353`). Hidden from the palette, which can't supply its
+        // argument; the composer's `/cd` lists directories for it.
+        builder.add_command(
+            CommandEntry::<App>::from_key(
+                "session.cd",
+                opencode_i18n::key!("command.session.cd"),
+                crate::commands::order::SESSION_CD,
+                |_, _| {},
+            )
+            .describe(opencode_i18n::key!("command.session.cd.description"))
+            .slash("cd")
+            .slash_words(change_directory)
+            .slash_complete(opencode_kernel::SlashComplete::Directory)
+            .hidden()
+            .when(|s| s.open_root_session().is_some()),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(
@@ -533,7 +539,7 @@ impl Feature<App> for SessionMenuFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(DELETE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view::confirm(s, p, cx)
                 })
                 .with_key(|s, ev, tx| key(s, ev, tx))
@@ -545,7 +551,7 @@ impl Feature<App> for SessionMenuFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(RENAME_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     rename_dialog::view(s, p, cx)
                 })
                 .above(DELETE_OVERLAY_ID)

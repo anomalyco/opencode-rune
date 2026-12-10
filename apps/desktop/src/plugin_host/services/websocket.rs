@@ -2,18 +2,19 @@
 
 use std::rc::Rc;
 
-use mlua::{Lua, Table, Value};
 use opencode_plugin_runtime::websocket::WsPayload;
 
+use super::{HostCtx, JsResult, JsVal, Val, spec_half};
 use crate::plugin_host::cx;
 use crate::plugin_host::plugin::Half;
 use crate::plugin_host::vm::Vmx;
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let v_vm = vmx.clone();
     opencode_plugin_runtime::websocket::build(
-        lua,
-        t,
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
         vmx.half.sockets.clone(),
         move || v_vm.vm.get(),
         vmx.script_signal.clone(),
@@ -21,7 +22,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     )
 }
 
-pub fn drain(half: &Half, vm: u64) -> (Vec<(Value, WsPayload)>, bool) {
+pub fn drain(half: &Half, vm: u64) -> (Vec<(JsVal, WsPayload)>, bool) {
     half.sockets.drain(vm)
 }
 
