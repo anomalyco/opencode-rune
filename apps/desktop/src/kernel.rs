@@ -361,7 +361,7 @@ pub fn build() -> Kernel<App> {
             .with_dismiss(crate::servers::dialog::close),
     );
     b.register_escape_layer(
-        EscapeLayer::<App>::new("escape.tool_step", escape_band::FALLBACK, |s| s.tool_view_open(), |s, _, tx| s.dismiss_tool_step(tx))
+        EscapeLayer::<App>::new("escape.tool_step", escape_band::FALLBACK, |s| s.tool_view_open(), |s, _, tx| { s.dismiss_tool_step(tx); })
             .after("escape.toast"),
     );
     b.register_escape_layer(EscapeLayer::new(
