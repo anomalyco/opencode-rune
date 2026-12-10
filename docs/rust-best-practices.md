@@ -13,8 +13,8 @@ Systems-Rust engineering reference companion to [`AGENTS.md`](../AGENTS.md) (`##
 ```rust
 // Thin inline conversion + erased `&mut dyn Write` + outlined cold error path:
 #[inline]
-pub fn send_named<W: io::Write + ?Sized>(w: &mut W, name: impl Into<String>, body: &[u8]) -> io::Result<()> {
-    send_named_inner(w.by_ref(), name.into(), body)
+pub fn send_named<W: io::Write>(w: &mut W, name: impl Into<String>, body: &[u8]) -> io::Result<()> {
+    send_named_inner(w, name.into(), body)
 }
 
 fn send_named_inner(w: &mut dyn io::Write, name: String, body: &[u8]) -> io::Result<()> {
@@ -31,19 +31,19 @@ fn oversized_frame_cold(name: &str, len: usize) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("oversized {name}: {len}"))
 }
 
-// Caller-blaming arena indexer + boxed cold sub-future:
-impl<T: 'static> std::ops::Index<SlotKey<T>> for StateSlots {
+// Caller-blaming slot indexer (propagate `#[track_caller]` through panicking `get` helpers too):
+impl<T: 'static> std::ops::Index<&'static Slot<T>> for StateSlots {
     type Output = T;
     #[inline]
     #[track_caller]
-    fn index(&self, key: SlotKey<T>) -> &Self::Output {
-        self.try_get(key).expect("unregistered StateSlot key")
+    fn index(&self, slot: &'static Slot<T>) -> &T {
+        self.get(slot)
     }
 }
 
 pub async fn run_turn(cx: &mut TurnCx) -> Result<(), TurnError> {
     if cx.needs_token_refresh() {
-        Box::pin(cx.refresh_oauth_cold()).await?; // 16 B pointer instead of multi-KB inline Future arm
+        Box::pin(cx.refresh_oauth_cold()).await?; // 8 B thin pointer on 64-bit (vs 16 B for Pin<Box<dyn Future>>)
     }
     cx.stream_tokens().await
 }
@@ -56,7 +56,7 @@ pub async fn run_turn(cx: &mut TurnCx) -> Result<(), TurnError> {
 - **Reuse workhorse buffers (`clone_from` / `clone_into`) with `shrink_to` hysteresis:** `self.buf = next.clone();` allocates a fresh buffer and drops pre-warmed capacity on every tick. Use `self.buf.clone_from(&next)` (for owned `String` / `Vec<T>` / `PathBuf`) or `next_str.clone_into(&mut self.buf)` (for `&str` / `&[T]`), paired with `shrink_to` hysteresis during active and rest sweeps so multi-MB spike buffers release cleanly.
 - **Steal ownership (`std::mem::take`) and split disjoint borrows:** Drain state-machine fields in `O(1)` with `std::mem::take(&mut self.pending)` (or `std::mem::swap(&mut self.pending, &mut scratch)` to keep hot-loop capacity) instead of `.clone()` + `.clear()`. When iterating `self.items` while mutating `self.out`, factor disjoint sub-structs or pass explicit field projections (`Self::emit(&self.theme, &mut self.out, item)`) instead of cloning `self.items.clone()` to appease `&mut self`.
 - **Pack optional indices (`Option<NonZero*>`) and use iterative `Drop` on linked trees:** On 64-bit targets, `Option<usize>` occupies `16 B` (`7 B` padding). Wrap bounded arena or row indices in `NonZeroU32` (`raw_idx + 1` via checked `u32::try_from`) so `Option<RowIx>` packs into `4 B` (`4×` smaller). Keep default `repr(Rust)` field reordering unless crossing FFI (sort internal `#[repr(C)]` fields by descending alignment without altering external C headers), and implement an iterative `while let Some(mut n) = cur { cur = n.next.take(); }` `Drop` on deep pointer-linked trees to prevent stack overflow.
-- **Pre-size collections, compact in place (`Vec::retain`), and copy slices in bulk:** Pre-allocate known lengths with `Vec::with_capacity`, compact owned vectors in place via `Vec::retain` instead of `.into_iter().filter().collect()` (`Filter::size_hint` starts at `0`), use `VecDeque` for FIFO queues (`Vec::remove(0)` shifts `O(N)`), use `Vec::swap_remove` strictly when element order is unobservable, stream into `.extend(...)` / `.extend_from_slice(...)` / `.copy_from_slice(...)` instead of scalar push loops, and avoid `SmallVec` when inline storage pushes structs past `64 B`.
+- **Pre-size collections, compact in place (`Vec::retain`), and copy slices in bulk:** Pre-allocate known lengths with `Vec::with_capacity`, compact `&mut Vec<T>` buffers directly in place via `Vec::retain` instead of `mem::take` + `.into_iter().filter().collect()` (or allocating `.iter().filter().cloned().collect()`), use `VecDeque` for FIFO queues (`Vec::remove(0)` shifts `O(N)`), use `Vec::swap_remove` strictly when element order is unobservable, stream into `.extend(...)` / `.extend_from_slice(...)` / `.copy_from_slice(...)` instead of scalar push loops, and avoid `SmallVec` when inline storage pushes structs past `64 B`.
 - **Defer fallbacks with `_else` thunks:** Rust evaluates arguments eagerly; replace `.unwrap_or(...)`, `.ok_or(...)`, `.map_or(...)`, and `.or(...)` with `_else` closures whenever the fallback allocates, formats, or scans (`.find(...)`, `.to_owned()`, `format!`).
 
 ```rust
@@ -154,7 +154,7 @@ struct WireFrame<'a> {
 - **Drain channels in bounded batches (`.try_recv()`) and push `if`s up:** Popping one SSE, PTY, or IPC event per frame (`if let Ok(ev) = rx.try_recv()`) triggers `N` layout and dirty-stamp passes under bursts, while uncapped drains can starve the `180 Hz` presenter. Drain up to `MAX_BATCH_PER_TICK` into a reusable `Vec`, coalesce adjacent text deltas and superseded states, and commit at most one `Tracked<T>` mutation per tick (never debouncing `0 ms` visible tab switches). Hoist loop-invariant mode `if` / `match` branches above hot `for` loops.
 - **Use `FxHashMap` / `FxHashSet` for internal keys, single-probe `Entry`, and 1-slot front-caches:** Use `rustc_hash::{FxHashMap, FxHashSet}` (or dense `Vec` indexed by typed `u32` handles) for trusted or bounded internal IDs, symbols, and node maps; keep `std::collections::HashMap` (`SipHash 1-3`) on untrusted external network, HTTP header, and arbitrary JSON keys to prevent HashDoS. Replace `contains_key` + `insert` double-lookups with `.entry(k).or_insert_with(...)` (or `get_mut(str_key)` before `to_owned()` insert on hit-heavy string maps), and place a 1-slot `last: Option<(K, V)>` front-cache ahead of consecutive tree or span lookups.
 - **Use `sort_unstable*` and `O(N)` `select_nth_unstable*` strictly on deterministic total orders:** Stable `slice::sort*` allocates an `O(N)` merge scratch buffer, and `.sort_by(...); .truncate(k);` wastes `O(N log N)` work for top-`K` queries. Partition top-`K` hits in `O(N)` with `select_nth_unstable_by(k - 1, &mut cmp)` (guarding `k > 0 && items.len() > k`) before `.truncate(k)` and `sort_unstable_by`, avoid per-compare heap allocations inside `sort_by_key` (compare bytes directly or use `sort_by_cached_key`), order floats with `f32::total_cmp`, and switch `sort*` to `sort_unstable*` **only** when keys are unique or carry a deterministic tie-breaker (`.then_with(|| a.id.cmp(&b.id))`).
-- **Replace `powi(2)` / `powf(2.0)` with `x * x` and byte `matches!` ladders with `[u8; 256]` LUTs:** `x.powf(2.0)` calls `libm` `powf` (blocking SIMD vectorization) and `x.powi(2)` emits `@llvm.powi`; bind `let t = expr; t * t` for single-instruction `fmul` / `vmulps`. Gate `f32::mul_add` on hardware FMA (`aarch64` or `target_feature = "fma"`), ensure `lo <= hi` before `.clamp(lo, hi)`, compile multi-arm ASCII byte predicates into `.rodata` `const [bool; 256]` / `[u8; 256]` tables (`LUT[b as usize]` has zero bounds checks), and use `u64` SWAR word scans across both native 64-bit and `wasm32` (native `i64` VM ops).
+- **Prefer `x * x` over `powi(2)` / `powf(2.0)` and `[u8; 256]` LUTs over byte `matches!` ladders:** While LLVM folds `powi(2)` and `powf(2.0)` at `-O1+`, binding `let t = expr; t * t` is clearer and avoids `libm` / `@llvm.powi` calls in unoptimized debug builds. Gate `f32::mul_add` on hardware FMA (`aarch64` or `target_feature = "fma"`), ensure `lo <= hi` before `.clamp(lo, hi)`, compile multi-arm ASCII byte predicates into `.rodata` `const [bool; 256]` / `[u8; 256]` tables (`LUT[b as usize]` has zero bounds checks), and use `u64` SWAR word scans across both native 64-bit and `wasm32` (native `i64` VM ops).
 - **Hoist static tables to `.rodata` and launch flags to `OnceLock` / `LazyLock`:** Replace per-call `HashSet::from([...])` builds with `.rodata` `const` `match` or sorted `binary_search` arrays, and cache immutable process-launch `std::env::var_os("OPENCODE_*")` probes in `OnceLock<bool>` / `LazyLock` (`< 1 ns` `Acquire` load vs ~300 ns OS env lock). In crates compiled by `opencode-web` (`wasm32`), always use `rune::time::Instant` — never `std::time::Instant` or `SystemTime::now` (enforced by `scripts/web-clock.ts`).
 
 ```rust
@@ -196,12 +196,12 @@ pub fn trace_enabled() -> bool {
 
 ## 5. Concurrency, lock scope & filesystem I/O
 
-- **Lift `.lock()` / `.read()` / `.write()` out of `if let`, `while let`, and `match` headers:** Temporary lock guards inside `match state.lock()...` and compound `if let` / `while let` headers can remain alive across branch bodies (or shift drop timing across Rust 2021 vs Rust 2024 rules), deadlocking if any callback or helper re-locks the mutex (`await_holding_lock = "deny"` guards `.await`). Always extract the copied or taken value in a standalone `let item = lock.lock()...;` statement so the guard drops at `;` before branch bodies run.
+- **Lift `.lock()` / `.read()` / `.write()` out of `if let`, `while let`, and `match` headers:** Even in Rust 2024 (`edition = "2024"`), unnamed temporary guards stay locked across `match` arms, `if let` `then`-blocks, and `while let` loop bodies (Rust 2024 only drops `if let` scrutinee temporaries before `else`), deadlocking if any callback or helper re-locks the mutex (`await_holding_lock = "deny"` guards `.await`). Always extract the copied or taken value in a standalone `let item = lock.lock()...;` statement so the guard drops at `;` before any branch body runs.
 - **Defer heavy `Drop`s and I/O outside locks; avoid `RwLock` ping-pong and bare `Condvar::wait`:** Never perform disk or network I/O, channel callbacks, or large collection deallocations inside a lock. Swap retired data out via `let old = std::mem::replace(&mut *guard, next); drop(guard); drop(old);` (or `opencode_ui::drop_off_ui`). Prefer `AtomicBool` / `AtomicU64` / `AtomicPtr` (or single-thread `Cell` / `RefCell`) over `RwLock` on 1-word states to avoid reader-count cache-line ping-pong, and always guard `Condvar::wait` with `while !ready(&guard)` / `wait_while`.
 - **Use OS mutexes over spinlocks, RAII unwind guards, and Reserve-First:** Never spin unboundedly in userspace with `spin_loop()` waiting on another thread (OS scheduler preemption triggers priority-inversion livelocks; use `std::sync::Mutex`, or strictly bound TTAS spins before parking). Reset thread-local reentrancy flags, in-flight cache states, and C global hooks via RAII `Drop` guards on unwind. Separate multi-structure updates into fallible reservations first and infallible commits second (Reserve-First), set `Vec::set_len` to the valid prefix *before* moving elements out, and omit value-like `#[derive(Clone)]` on stateful `Arc<Mutex<...>>` cursors.
 - **Keep filesystem I/O single-syscall, scratch-reused, and symlink-safe:**
-  - Open or read atomically (`fs::read`, `OpenOptions::create_new(true)`) instead of TOCTOU `path.exists()` pre-checks; wrap multi-write `File`s in `BufWriter` with an explicit checked `writer.flush()?` (never silencing `#[must_use]` `Result`s via `let _ = ...` under `unused_must_use = "deny"` and `let_underscore_must_use = "warn"`); use `write_vectored` (`IoSlice`) for framed headers; reuse one `String` with `BufRead::read_line` (trimming `['\r', '\n']`) instead of allocating `.lines()`; pass caller `&mut [u8]` (or `<= 8 KiB` stack `[0u8; 8192]`) instead of per-call `vec![0u8; 64 * 1024]` + `BufReader` double-buffering; use `FileExt::read_at` (Unix) / `FileExt::seek_read` (Windows, never mixed with cursor `Read::read` on the same `HANDLE`) for lock-free concurrent offset reads; and set `Stdio::null()` on unused child streams to preserve Linux `vfork`/`clone3`.
-  - Use `DirEntry::file_type()` inside `fs::read_dir` (`0` extra `stat` syscalls, `0` `PathBuf` allocs), handling `ft.is_symlink()` explicitly only where symlink traversal is intended — **and preserve `O_NOFOLLOW | O_NONBLOCK` (`openat` on Unix) plus `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` (on Windows) across all preview, archive, extension, updater, and local-FS verification paths so symlinks, junctions, and blocking FIFOs or device nodes are never traversed or opened.**
+  - Open or read atomically (`fs::read`, `OpenOptions::create_new(true)`) instead of TOCTOU `path.exists()` pre-checks; wrap multi-write `File`s in `BufWriter` with an explicit checked `writer.flush()?` (never silencing `#[must_use]` `Result`s via `let _ = ...` under `unused_must_use = "deny"` and `let_underscore_must_use = "warn"`); use `write_vectored` (`IoSlice`) for framed headers; reuse one `String` with `BufRead::read_line` (trimming `['\r', '\n']`) instead of allocating `.lines()`; pass caller `&mut [u8]` (or `<= 8 KiB` stack `[0u8; 8192]`) instead of per-call `vec![0u8; 64 * 1024]` + `BufReader` double-buffering; use `FileExt::read_at` (Unix) / `FileExt::seek_read` (Windows, never mixed with cursor `Read::read` on the same `HANDLE`) for lock-free concurrent offset reads; and set `Stdio::null()` on unread child streams so children cannot block on full OS pipe buffers.
+  - Use `DirEntry::file_type()` inside `fs::read_dir` (`0` extra `stat` syscalls, `0` `PathBuf` allocs), handling `ft.is_symlink()` explicitly only where symlink traversal is intended. On untrusted preview, archive, extension, updater, and local-FS boundaries, keep `O_NOFOLLOW | O_NONBLOCK` (Unix) and `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` + post-open `FILE_ATTRIBUTE_REPARSE_POINT` checks (Windows) so final-component symlinks, junctions, and blocking FIFOs or device nodes are rejected — **noting both flags guard only the final path component** (ancestor-directory symlinks require component-wise `openat(..., O_NOFOLLOW)` or Linux `openat2(RESOLVE_NO_SYMLINKS)`, and component-wise reparse walks on Windows; also note rejecting all `FILE_ATTRIBUTE_REPARSE_POINT` tags rejects cloud-placeholder and deduplicated files outside strict local-root policies).
   - Respect sidecar input hashes (`ENGINE_REVISION` in `crates/browser-pane/src/installer.rs` via `engine-revision.mjs`, and `OFFICE_ENGINE_REVISION` in `features/office/src/engine/installer.rs` covering `apps/office-engine`, `crates/office-preview`, and `crates/office-protocol` via `office-engine-revision.mjs`): avoid incidental edits to sidecar-tracked files unless bumping the revision and refreshing its `*-inputs.txt` manifest (see [`docs/releasing.md`](releasing.md)).
 
 ```rust
@@ -234,23 +234,32 @@ for entry in std::fs::read_dir(root)?.flatten() {
 - **Wrap OS descriptors and Win32 handles in RAII immediately:** Wrap raw file descriptors (`SCM_RIGHTS`, `openat`, DMA-BUF fds) in `OwnedFd` on the stack and Win32 `HANDLE`s (`CreateJobObjectW`, `CreateFileW`) in RAII `Drop` newtypes **before** any fallible allocation (`Vec::push`, `?`) or panicking call can execute. Bind raw-pointer helper lifetimes explicitly to an owner reference (`&'a Owner`), audit manual `Send` / `Sync` impls, and guard generic pointer arithmetic against zero-sized types (`size_of::<T>() == 0`).
 
 ```rust
+use std::os::fd::{FromRawFd, OwnedFd};
+
 let page_ptr = image_base.wrapping_byte_add(page_idx * page_size); // Preserves allocation provenance
 assert!(header_bytes.len() >= std::mem::size_of::<u32>());
-// SAFETY: `header_bytes` holds at least 4 initialized bytes; `read_unaligned` allows any alignment.
+// SAFETY: `assert!` above guarantees `header_bytes` has at least 4 initialized bytes, every 4-byte
+// bit pattern is a valid `u32`, and `read_unaligned` permits arbitrary byte alignment.
 let wire_magic = unsafe { std::ptr::read_unaligned(header_bytes.as_ptr().cast::<u32>()) };
 
 let mut raw_hdr = std::mem::MaybeUninit::<FfiHeader>::uninit();
 let mut is_dirty: u8 = 0; // Never pass `*mut bool` to C out-parameters
-// SAFETY: `raw_hdr` and `is_dirty` are valid out-pointers; `spare` covers `spare.len()` bytes.
+let spare = buf.spare_capacity_mut();
+// SAFETY:
+// - `raw_hdr.as_mut_ptr()` points to a live, properly aligned `FfiHeader` stack slot; `&raw mut`
+//   projects `version` without creating a `&mut` reference to uninitialized fields, and `.write(1)`
+//   initializes `version` before C reads it and writes the remaining `FfiHeader` out-fields.
+// - `spare.as_mut_ptr().cast::<u8>()` derives writable provenance from the full `spare` slice for
+//   `spare.len()` bytes, and `&raw mut is_dirty` points to a writable `u8` slot valid for any byte.
 let raw_fd = unsafe {
     (&raw mut (*raw_hdr.as_mut_ptr()).version).write(1);
-    let spare = buf.spare_capacity_mut();
-    c_read_snapshot(raw_hdr.as_ptr(), spare.as_mut_ptr().cast::<u8>(), spare.len(), &raw mut is_dirty)
+    c_read_snapshot(raw_hdr.as_mut_ptr(), spare.as_mut_ptr().cast::<u8>(), spare.len(), &raw mut is_dirty)
 };
 // Wrap descriptor in RAII `OwnedFd` BEFORE any fallible reservation or `?` early return:
 let fd = (raw_fd >= 0).then(|| {
-    // SAFETY: `c_read_snapshot` transfers ownership of a fresh open file descriptor when `>= 0`.
-    unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) }
+    // SAFETY: `c_read_snapshot` returns `>= 0` only for a newly opened, unowned file descriptor
+    // whose ownership transfers exclusively to the caller.
+    unsafe { OwnedFd::from_raw_fd(raw_fd) }
 });
 let dirty = is_dirty != 0;
 ```
