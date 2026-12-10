@@ -635,6 +635,8 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Starts (or retries) an asynchronous read of `path` for `session`.
     fn load_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Releases any script-fallback cache pin held for `path` when its row collapses.
+    fn unpin_script_file(&mut self, _session: &str, _path: &str) {}
     /// Whether [`Self::open_script_file`] can open a script-changed file in the host's file viewer.
     fn can_open_script_file(&self) -> bool {
         false

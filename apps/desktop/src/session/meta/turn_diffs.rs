@@ -346,7 +346,7 @@ impl TurnDiffs {
             if !tf.patch.as_deref().is_some_and(|p| !p.is_empty()) {
                 return false;
             }
-            canonical_diff_path(file, dir).is_some_and(|got| same_diff_path(&got, &want, dir))
+            canonical_diff_path(file, dir).is_some_and(|got| same_diff_path(&got, &want, dir, file, path))
         })
     }
 
@@ -495,11 +495,16 @@ fn canonical_diff_path(path: &str, dir: Option<&str>) -> Option<String> {
     (!norm.is_empty()).then_some(norm)
 }
 
-fn same_diff_path(a: &str, b: &str, dir: Option<&str>) -> bool {
-    if cfg!(windows)
-        || dir.is_some_and(opencode_kit::path::windows)
-        || opencode_kit::path::windows(a)
-        || opencode_kit::path::windows(b)
+fn is_windows_path(path: &str) -> bool {
+    opencode_kit::path::windows(path) || path.contains('\\')
+}
+
+fn same_diff_path(a: &str, b: &str, dir: Option<&str>, raw_a: &str, raw_b: &str) -> bool {
+    if dir.is_some_and(is_windows_path)
+        || is_windows_path(a)
+        || is_windows_path(b)
+        || is_windows_path(raw_a)
+        || is_windows_path(raw_b)
     {
         a.eq_ignore_ascii_case(b)
     } else {

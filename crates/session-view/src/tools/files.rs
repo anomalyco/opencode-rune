@@ -552,11 +552,19 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         move |s: &mut S, tx: &mut rune::Tx| {
             let opening = !crate::disclosure::is_open(s, &key, default_open);
             crate::disclosure::set_instant::<S>(key.clone(), default_open, hold.clone())(s, tx);
-            if opening
-                && let Some((session, msg, path)) = &lazy_load
-                && !matches!(s.script_file_fallback(session, msg, path, false), crate::ScriptFileFallback::Diff(_))
-            {
-                s.load_script_file(session, path);
+            if let Some((session, msg, path)) = &lazy_load {
+                if opening {
+                    if matches!(
+                        s.script_file_fallback(session, msg, path, false),
+                        crate::ScriptFileFallback::Unloaded
+                            | crate::ScriptFileFallback::Missing
+                            | crate::ScriptFileFallback::Failed
+                    ) {
+                        s.load_script_file(session, path);
+                    }
+                } else {
+                    s.unpin_script_file(session, path);
+                }
             }
         }
     };

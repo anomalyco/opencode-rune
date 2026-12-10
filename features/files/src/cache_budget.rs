@@ -123,6 +123,7 @@ impl FilesPane {
         !self.shown_visible.is_empty()
             || !self.mounted_image_pins.is_empty()
             || !self.pending_mounted_images.borrow().is_empty()
+            || !self.mounted_script_pins.borrow().is_empty()
             || self.sessions.values().any(|ws| {
                 !ws.images.is_empty()
                     || !ws.evicted_images.is_empty()
@@ -138,6 +139,7 @@ impl FilesPane {
     /// Removes session `id` and offloads its heavy document, preview, image, PDF, and catalog
     /// buffers off the UI thread via `bg-drop`.
     pub fn remove_session(&mut self, id: &str) {
+        self.clear_script_pins(id);
         let Some(mut sess) = self.sessions.remove(id) else { return };
         for (_, mut doc) in sess.docs.drain() {
             doc.release_buffers_off_ui();
@@ -263,13 +265,12 @@ impl SessionFiles {
         self.doc_last_used.remove(path);
         doc.release_buffers_off_ui();
         drop(doc);
+        self.script_loaded.remove(path);
+        if self.script_loaded.is_empty() && self.script_loaded.capacity() > 8 {
+            self.script_loaded.shrink_to_fit();
+        }
         if self.tab_opened.contains(path) {
             self.evicted_docs.insert(path.to_owned());
-        } else {
-            self.script_loaded.remove(path);
-            if self.script_loaded.is_empty() && self.script_loaded.capacity() > 8 {
-                self.script_loaded.shrink_to_fit();
-            }
         }
         self.docs_rev = self.docs_rev.wrapping_add(1);
         shrink_map_slack(&mut self.docs);
@@ -289,13 +290,12 @@ impl SessionFiles {
             doc.release_buffers_off_ui();
         }
         self.doc_last_used.remove(path);
+        self.script_loaded.remove(path);
+        if self.script_loaded.is_empty() && self.script_loaded.capacity() > 8 {
+            self.script_loaded.shrink_to_fit();
+        }
         if self.tab_opened.contains(path) {
             self.evicted_docs.insert(path.to_owned());
-        } else {
-            self.script_loaded.remove(path);
-            if self.script_loaded.is_empty() && self.script_loaded.capacity() > 8 {
-                self.script_loaded.shrink_to_fit();
-            }
         }
         self.docs_rev = self.docs_rev.wrapping_add(1);
         shrink_map_slack(&mut self.docs);

@@ -398,16 +398,24 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
     read_file(host, session_id, path, false);
 }
 
-/// Reads `path` for an expanded patchless script file row and records it in `script_loaded` so
-/// hidden-tab cache budgets and idle sweeps can evict it once unpinned.
+/// Reads `path` for an expanded patchless script file row and records it in `script_loaded`
+/// only when no document already exists in `ws.docs` (never adopting plugin-owned
+/// `Workspace.OpenDocument` handles or viewer tabs) so budgets and sweeps can evict it once
+/// unpinned.
 pub fn read_script_file(host: &mut dyn FilesHost, sid: &str, path: &str, force: bool) {
     if !host.is_live() {
         return;
     }
     {
         let pane = host.files_mut();
+        let ws = pane.sessions.entry(sid.to_owned()).or_default();
+        if !ws.docs.contains_key(path)
+            && !ws.tab_opened.contains(path)
+            && !ws.evicted_docs.contains(path)
+        {
+            ws.script_loaded.insert(path.to_owned());
+        }
         pane.pin_script_doc(sid, path);
-        pane.sessions.entry(sid.to_owned()).or_default().script_loaded.insert(path.to_owned());
     }
     read_file(host, sid, path, force);
 }
@@ -558,6 +566,7 @@ fn open_workspace_file_in_viewer(
         let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
         ws.tab_opened.extend(prior_tabs);
         ws.tab_opened.insert(path.to_owned());
+        ws.script_loaded.remove(path);
         // Apply forced source mode *before* `ensure_file_loaded` so `start_read` sees
         // `is_forced_source()` and skips eager 2x SVG rasterization.
         if force_source {

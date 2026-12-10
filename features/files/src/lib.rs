@@ -236,6 +236,14 @@ impl SessionFiles {
         self.evicted_images.contains_key(path)
     }
 
+    pub fn is_script_loaded(&self, path: &str) -> bool {
+        self.script_loaded.contains(path)
+    }
+
+    pub fn clear_script_loaded(&mut self, path: &str) {
+        self.script_loaded.remove(path);
+    }
+
     pub(crate) fn is_evictable_owner(&self, path: &str) -> bool {
         self.tab_opened.contains(path) || self.script_loaded.contains(path)
     }
@@ -547,7 +555,11 @@ impl FilesPane {
     }
 
     /// Pins an active-session open script fallback doc (at most 4 MRU) against self-eviction.
+    /// Skips non-evictable plugin-owned documents so they never consume a pin slot.
     pub fn pin_script_doc(&self, sid: &str, path: &str) {
+        if !self.sessions.get(sid).is_some_and(|ws| ws.is_evictable_owner(path)) {
+            return;
+        }
         let mut pins = self.mounted_script_pins.borrow_mut();
         if let Some(pos) = pins.iter().position(|(s, p)| s == sid && p == path) {
             if pos + 1 != pins.len()
@@ -561,6 +573,33 @@ impl FilesPane {
             pins.pop_front();
         }
         pins.push_back((sid.to_owned(), path.to_owned()));
+    }
+
+    /// Releases an active script fallback pin (and any queued read) when its row collapses so
+    /// script-only docs become eligible for hidden-tab cache budgets and idle sweeps.
+    pub fn unpin_script_doc(&self, sid: &str, path: &str) {
+        let mut pins = self.mounted_script_pins.borrow_mut();
+        if !pins.is_empty() {
+            pins.retain(|(s, p)| !(s == sid && p == path));
+        }
+        drop(pins);
+        let mut pending = self.pending_script_reads.borrow_mut();
+        if !pending.is_empty() {
+            pending.retain(|(s, p)| !(s == sid && p == path));
+        }
+    }
+
+    /// Clears all script fallback pins (and queued reads) for `sid` when no script row is open.
+    pub fn clear_script_pins(&self, sid: &str) {
+        let mut pins = self.mounted_script_pins.borrow_mut();
+        if !pins.is_empty() {
+            pins.retain(|(s, _)| s != sid);
+        }
+        drop(pins);
+        let mut pending = self.pending_script_reads.borrow_mut();
+        if !pending.is_empty() {
+            pending.retain(|(s, _)| s != sid);
+        }
     }
 
     pub fn retain_reply_links(&self, keep: impl Fn(&str) -> bool) {

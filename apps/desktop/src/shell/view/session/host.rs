@@ -179,6 +179,7 @@ impl session_view::TimelineHost for App {
         let docs = if need_docs {
             self.kernel.slots.untracked(&crate::files::FILES).docs_version(session)
         } else {
+            self.kernel.slots.untracked(&crate::files::FILES).clear_script_pins(session);
             0
         };
         let diffs = rune::Tracked::untracked(&self.turn_diffs).ready_stamp(session);
@@ -200,6 +201,14 @@ impl session_view::TimelineHost for App {
         } else {
             self.ensure_file_loaded(session, &key);
         }
+    }
+    fn unpin_script_file(&mut self, session: &str, path: &str) {
+        let dir = self.session_untracked(session).map(|i| i.directory.as_str());
+        let Some(key) = script_doc_path(path, dir) else { return };
+        self.kernel
+            .slots
+            .untracked(&crate::files::FILES)
+            .unpin_script_doc(session, &key);
     }
     fn can_open_script_file(&self) -> bool {
         true

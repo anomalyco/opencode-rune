@@ -54,8 +54,14 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             } else if host.fixture_root().is_some_and(|v| !v.is_null()) {
                 {
                     let pane = host.files_mut();
+                    let ws = pane.sessions.entry(sid.clone()).or_default();
+                    if !ws.docs.contains_key(&path)
+                        && !ws.tab_opened.contains(&path)
+                        && !ws.evicted_docs.contains(&path)
+                    {
+                        ws.script_loaded.insert(path.clone());
+                    }
                     pane.pin_script_doc(&sid, &path);
-                    pane.sessions.entry(sid.clone()).or_default().script_loaded.insert(path.clone());
                 }
                 ops::ensure_file_loaded(host, &sid, &path);
             }
@@ -574,6 +580,7 @@ fn touch_visible_file(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
         && let Some(ws) = host.files_mut().sessions.get_mut(sid)
     {
         ws.tab_opened.insert(path.to_owned());
+        ws.script_loaded.remove(path);
     }
     cache_budget::touch_or_restore_doc(host, sid, path) | touch_or_restore_image(host, sid, path)
 }
