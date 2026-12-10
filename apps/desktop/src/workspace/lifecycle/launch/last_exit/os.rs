@@ -60,6 +60,43 @@ pub(super) fn raw_pid() -> u32 {
 }
 
 #[cfg(windows)]
+pub(super) fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` queries process existence
+    // without heap allocation; any non-null handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &raw mut code) == 0 || code == STILL_ACTIVE as u32;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `pid > 0` targets a single process with signal `0` (existence check only); `kill` is
+    // async-signal-safe and delivers no signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
 pub(super) fn reserve_main_stack_guarantee() {
     let mut bytes = 16 * 1024u32;
     // SAFETY: `&raw mut bytes` points to a valid, aligned `u32` owned by this stack frame.

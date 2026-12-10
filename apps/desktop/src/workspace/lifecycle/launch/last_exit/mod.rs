@@ -273,7 +273,7 @@ mod imp {
 
     use super::os::{
         EncodedPaths, close_raw, commit_short_and_avail, install_os_hooks, into_raw_fd, open_file,
-        open_raw_emergency, raw_pid, read_raw, reserve_main_stack_guarantee, write_raw,
+        open_raw_emergency, pid_alive, raw_pid, read_raw, reserve_main_stack_guarantee, write_raw,
         write_skip_sentinel,
     };
     use super::{
@@ -416,7 +416,7 @@ mod imp {
         if SKIPPED_HASH.load(Ordering::Acquire) == want {
             return true;
         }
-        if opencode_storage::holds_profile() == Some(false) {
+        if is_blocked_by_peer(opencode_storage::holds_profile()) {
             return false;
         }
         let Some(paths) = PATHS.get() else { return false };
@@ -545,6 +545,10 @@ mod imp {
         }
     }
 
+    fn is_blocked_by_peer(holds: Option<bool>) -> bool {
+        holds == Some(false) || (holds.is_none() && opencode_storage::held_by_another_copy())
+    }
+
     pub(super) fn record_fault(
         tag: u8,
         flags: u8,
@@ -553,6 +557,16 @@ mod imp {
         avail: u64,
         terminal: bool,
     ) {
+        // A second copy's fault must never clobber the primary instance's crash record: abort when
+        // storage confirmed another instance holds the profile (`Some(false)`) or already observed
+        // the lease held by another copy while deciding (`None` + `held_by_another_copy()`).
+        // Pre-profile startup crashes (`None` without a detected peer) still record safely below
+        // after verifying `last-exit.bin` does not belong to a live primary PID.
+        let holds = opencode_storage::holds_profile();
+        if is_blocked_by_peer(holds) {
+            return;
+        }
+
         if terminal {
             if TERMINAL_RECORDED.swap(true, Ordering::AcqRel) {
                 return;
@@ -561,16 +575,12 @@ mod imp {
             return;
         }
 
-        // A second copy's fault isn't the profile's record (`open_once`); nor one before the
-        // storage has decided whose the profile is.
-        if opencode_storage::holds_profile() != Some(true) {
-            return;
-        }
         let mut fd = RECORD_FD.load(Ordering::Acquire);
         let mut prev_tag = PREV_TAG.load(Ordering::Acquire);
         let mut prev_hash = PREV_HASH.load(Ordering::Acquire);
         let mut prev_cons = PREV_CONSECUTIVE.load(Ordering::Acquire);
         let mut seq = SEQ.load(Ordering::Acquire);
+        let self_pid = raw_pid();
 
         let mut opened_temp = false;
         if fd == -1 || fd == 0 {
@@ -582,8 +592,15 @@ mod imp {
             if !PREV_LOADED.load(Ordering::Acquire) {
                 let mut existing = [0u8; RECORD_BYTES];
                 if read_raw(fd, &mut existing)
-                    && let Some((pt, _, _, _, _, _, pseq, psh, pcons)) = decode_raw_fields(&existing)
+                    && let Some((pt, _, _, ppid, _, _, pseq, psh, pcons)) = decode_raw_fields(&existing)
                 {
+                    if holds.is_none() && pt == TAG_RUNNING && ppid != 0 && ppid != self_pid && pid_alive(ppid) {
+                        close_raw(fd);
+                        if !terminal {
+                            TENTATIVE_PANIC.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
                     prev_tag = pt;
                     prev_hash = psh;
                     prev_cons = pcons;
@@ -606,7 +623,7 @@ mod imp {
             1
         };
 
-        let buf = encode_record(tag, flags, code, raw_pid(), requested, avail, seq, session_hash, consecutive);
+        let buf = encode_record(tag, flags, code, self_pid, requested, avail, seq, session_hash, consecutive);
         write_raw(fd, &buf);
         if opened_temp {
             close_raw(fd);
