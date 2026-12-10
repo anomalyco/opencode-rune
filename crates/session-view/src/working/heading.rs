@@ -287,22 +287,22 @@ fn strip_markdown_links(src: &str) -> String {
 pub struct LiveThoughts<'a> {
     pub key: String,
     pub parts: Vec<crate::style::ThoughtPart<'a>>,
+    /// Parallel `(message_index, part_index, message_id)` for each entry in `parts` so expanded
+    /// live thinking in `TurnTail` can attach `Transcript::reasoning_append_proof` and `text_scan`.
+    pub(crate) locs: Vec<(usize, usize, &'a str)>,
     pub heading: Option<String>,
     pub has_details: bool,
 }
 
-/// Walks consecutive trailing reasoning parts of the active unended run at the end of `messages`
-/// in reverse (`(msg_id, ordinal, body, streaming)`), without allocating, while `keep_going`
-/// returns `true`. Returns `true` when `keep_going` stopped early.
-pub(crate) fn walk_trailing_thoughts<'a>(
+fn walk_trailing_thoughts_indexed<'a>(
     messages: &'a [opencode_kit::model::Message],
     detail: &crate::detail::Detail,
     executing: bool,
-    mut keep_going: impl FnMut(&'a str, usize, &'a str, bool) -> bool,
+    mut keep_going: impl FnMut(usize, usize, &'a str, usize, &'a str, bool) -> bool,
 ) -> bool {
     use opencode_kit::model::{Message, NoticeKind, Part};
     let mut saw_live = false;
-    for m in messages.iter().rev() {
+    for (mi, m) in messages.iter().enumerate().rev() {
         let a = match m {
             Message::Assistant(a) => a,
             Message::Notice(n) if n.kind != NoticeKind::Idle && (crate::detail::notice_placement(n, detail) == crate::detail::Placement::Hidden || crate::timeline::echoes_user_shell(n, messages)) => continue,
@@ -313,13 +313,13 @@ pub(crate) fn walk_trailing_thoughts<'a>(
         }
         saw_live = true;
         let mut ordinal = None;
-        for part in a.parts.iter().rev() {
+        for (pi, part) in a.parts.iter().enumerate().rev() {
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
                 Part::Reasoning { text, completed, .. } => {
                     let ord = ordinal.get_or_insert_with(|| a.parts.iter().filter(|p| matches!(p, Part::Reasoning { .. })).count());
                     *ord = ord.saturating_sub(1);
-                    if !keep_going(&a.id, *ord, text.as_str(), completed.is_none()) {
+                    if !keep_going(mi, pi, &a.id, *ord, text.as_str(), completed.is_none()) {
                         return true;
                     }
                 }
@@ -333,25 +333,42 @@ pub(crate) fn walk_trailing_thoughts<'a>(
     false
 }
 
+/// Walks consecutive trailing reasoning parts of the active unended run at the end of `messages`
+/// in reverse (`(msg_id, ordinal, body, streaming)`), without allocating, while `keep_going`
+/// returns `true`. Returns `true` when `keep_going` stopped early.
+pub(crate) fn walk_trailing_thoughts<'a>(
+    messages: &'a [opencode_kit::model::Message],
+    detail: &crate::detail::Detail,
+    executing: bool,
+    mut keep_going: impl FnMut(&'a str, usize, &'a str, bool) -> bool,
+) -> bool {
+    walk_trailing_thoughts_indexed(messages, detail, executing, |_, _, msg, ord, body, streaming| {
+        keep_going(msg, ord, body, streaming)
+    })
+}
+
 /// Collects the consecutive trailing reasoning parts of the active unended run at the end of
 /// `messages`, matching `turns::ends_in_thought` and `turns::fold_with_flags`.
 pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &crate::detail::Detail, executing: bool) -> Option<LiveThoughts<'a>> {
-    let mut found: Vec<(&'a str, usize, &'a str, bool)> = Vec::new();
-    walk_trailing_thoughts(messages, detail, executing, |msg, ord, body, streaming| {
-        found.push((msg, ord, body, streaming));
+    let mut found: Vec<(usize, usize, &'a str, usize, &'a str, bool)> = Vec::new();
+    walk_trailing_thoughts_indexed(messages, detail, executing, |mi, pi, msg, ord, body, streaming| {
+        found.push((mi, pi, msg, ord, body, streaming));
         true
     });
     if found.is_empty() {
         return None;
     }
     found.reverse();
-    let has_details = found.iter().any(|(_, _, body, _)| !body.trim().is_empty());
-    let (msg, idx, _, _) = found.iter().copied().find(|(_, _, body, _)| !body.trim().is_empty()).unwrap_or(found[0]);
-    let parts: Vec<crate::style::ThoughtPart<'a>> = found
-        .into_iter()
-        .filter(|(_, _, body, streaming)| !has_details || *streaming || !body.trim().is_empty())
-        .map(|(_, _, body, streaming)| crate::style::ThoughtPart { body, streaming })
-        .collect();
+    let has_details = found.iter().any(|(_, _, _, _, body, _)| !body.trim().is_empty());
+    let (_, _, msg, idx, _, _) = found.iter().copied().find(|(_, _, _, _, body, _)| !body.trim().is_empty()).unwrap_or(found[0]);
+    let mut parts = Vec::with_capacity(found.len());
+    let mut locs = Vec::with_capacity(found.len());
+    for (mi, pi, msg_id, _, body, streaming) in found {
+        if !has_details || streaming || !body.trim().is_empty() {
+            parts.push(crate::style::ThoughtPart { body, streaming });
+            locs.push((mi, pi, msg_id));
+        }
+    }
     let heading = parts.iter().rev().find_map(|p| reasoning_heading(p.body));
-    Some(LiveThoughts { key: format!("r-{msg}-{idx}"), parts, heading, has_details })
+    Some(LiveThoughts { key: format!("r-{msg}-{idx}"), parts, locs, heading, has_details })
 }

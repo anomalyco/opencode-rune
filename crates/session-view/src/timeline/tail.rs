@@ -391,7 +391,15 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         (tail_extra + crate::working::LANE).max(footer)
     };
     let thought_body = live_thought.as_ref().filter(|lt| lt.has_details && (thought_open || thought_closing)).map(|lt| {
-        crate::style::reasoning_body::<S>(p, &lt.key, default_open, row_key.to_owned(), thought_hold, thought_hint, &lt.parts, thought_closing, fade, -3.0)
+        let stream_meta: Vec<_> = lt
+            .parts
+            .iter()
+            .zip(&lt.locs)
+            .map(|(part, &(mi, pi, msg_id))| {
+                super::row_build::reasoning_scan_and_meta(s, t, mi, pi, msg_id, row_key, part.body, part.streaming).1
+            })
+            .collect();
+        crate::style::reasoning_body::<S>(p, &lt.key, default_open, row_key.to_owned(), thought_hold, thought_hint, &lt.parts, &stream_meta, thought_closing, fade, -3.0)
     });
     let mut lane = el().w_full().h(lane_h)
         .frame_motion(INSTANT)

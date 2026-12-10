@@ -57,16 +57,15 @@ impl TextScan {
         self.flags & bit != 0
     }
 
-    /// True when this full-body scan can be reused directly as a conservative hint for any UTF-8
-    /// prefix `&body[..n]` with bit-identical `markdown_view_top` behavior:
-    /// - No `FLAG_FENCE` implies no `FLAG_UI`, `FLAG_MERMAID`, or `FLAG_INDENT_FENCE`, so
-    ///   `table_bleed_style` and `genui` take identical branches on every prefix.
-    /// - No `FLAG_SES_RAW` ensures `has_session_refs` is never enabled before `"session-raw:"`
-    ///   appears in the revealed slice.
-    /// - Every remaining flag is monotonic and only gates skip-when-false fast paths.
+    /// Builds [`crate::style::MarkdownHints`] from this scan's pre-computed content flags.
     #[inline]
-    pub(in crate::timeline) fn safe_for_prefix(self) -> bool {
-        self.flags & (FLAG_FENCE | FLAG_SES_RAW) == 0
+    pub(in crate::timeline) fn markdown_hints(self) -> crate::style::MarkdownHints {
+        crate::style::MarkdownHints {
+            has_pipe: self.has(FLAG_PIPE),
+            has_img: self.has(FLAG_IMG),
+            has_link: self.has(FLAG_LINK),
+            has_ses_raw: self.has(FLAG_SES_RAW),
+        }
     }
 }
 
@@ -492,9 +491,8 @@ pub(in crate::timeline) fn text_scan(
     TEXT_SCANS.with_borrow_mut(|m| *m.get_or_insert_with(g, || compute_full(body)).0)
 }
 
-/// Resolves a sound `TextScan` for an Adaptive Drip paced prefix `body` (`body.len() <= full_len`)
-/// without discarding full-body hints on catch-up or thrashing `LIVE_SCAN`. On the
-/// `safe_for_prefix()` fast path, `TextScan.hash` retains the full-body hash (unused by paced callers).
+/// Resolves a sound `TextScan` (exact flags and prefix hash) for an Adaptive Drip paced prefix
+/// `body` (`body.len() <= full_len`) without thrashing `LIVE_SCAN`.
 pub(in crate::timeline) fn text_scan_prefix(
     full_scan: Option<TextScan>,
     proof: Option<TextAppendProof>,
@@ -503,11 +501,6 @@ pub(in crate::timeline) fn text_scan_prefix(
 ) -> Option<TextScan> {
     if body.len() == full_len {
         return full_scan;
-    }
-    if let Some(sc) = full_scan
-        && sc.safe_for_prefix()
-    {
-        return Some(sc);
     }
     let p = proof?;
     if body.len() > full_len || p.prev_len > full_len {
