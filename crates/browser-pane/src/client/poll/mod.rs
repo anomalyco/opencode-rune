@@ -13,7 +13,7 @@ use crate::machine::LiveStage;
 use crate::machine::{EngineCaps, EngineEffect, EngineEvent, EnginePhase, SharedEngine};
 
 fn shared_status_eq(s: &SharedEngine, other: &EngineStatus) -> bool {
-    match (&s.phase, other) {
+    match (s.phase(), other) {
         (EnginePhase::Disconnected(st) | EnginePhase::Captured { status: st, .. }, o) => st == o,
         #[cfg(feature = "engine")]
         (EnginePhase::Connected { stage: LiveStage::Ready, .. }, EngineStatus::Ready)
@@ -184,6 +184,12 @@ impl BrowserHost {
     #[inline]
     pub fn status_seq(&self) -> u64 {
         self.shared_probe.status_seq()
+    }
+
+    /// Advisory deadline for the startup DNR extension filter gate, if currently waiting.
+    #[inline]
+    pub fn filter_gate_deadline(&self) -> Option<rune::time::Instant> {
+        self.extensions.filter_gate.deadline()
     }
 
     /// Re-arms the installed message waker once when bounded downstream work remains pending.

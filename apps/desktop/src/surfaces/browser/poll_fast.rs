@@ -587,14 +587,14 @@ pub(super) fn try_fast_visible_pane_tabs(
 /// queues/overlays/devtools/cookie jobs/extension events/previews exist, settled visibility,
 /// openers, prompt-UI, viewport, focus, and residency stamps match, and `poll_wake` already
 /// covers the earliest pending deadline.
-pub(crate) fn is_browser_poll_quiet(app: &App, now: Instant) -> bool {
+pub(crate) fn is_browser_poll_quiet(app: &App, now: Instant, now_clock: f64) -> bool {
     let b = Tracked::untracked(&app.workspace_panes.browser);
     let host = &b.host;
     let (quiet, connected, ready) = host.quiet_snapshot(now);
     if !quiet
         || !b.devtools.is_empty()
         || !b.cookies.is_idle()
-        || (connected && ready && host.engine_cookies() && b.cookies.counted().1.is_some())
+        || (connected && ready && host.engine_cookies() && b.cookies.has_disk_count_active())
         || b.app_icons.has_landed()
         || !b.preview_bindings.is_empty()
         || host.has_preview_fetches()
@@ -665,23 +665,26 @@ pub(crate) fn is_browser_poll_quiet(app: &App, now: Instant) -> bool {
             return false;
         }
     }
+    let filter_wake = host.filter_gate_deadline();
     if host.tabs().is_empty() {
         let prompts = app.kernel.slots.untracked(&super::prompts::BROWSER_PROMPTS);
         return prompts.visible_tab.is_none()
             && prompts.dialog_target.is_none()
             && prompts.auth_target.is_none()
             && prompts.perm_target.is_none()
-            && b.visibility.poll_wake.get().is_settled(now, None);
+            && b.visibility.poll_wake.get().is_settled(now_clock, filter_wake);
     }
-    is_live_tabs_poll_quiet(app, b, now, connected, hard_hidden)
+    is_live_tabs_poll_quiet(app, b, now, now_clock, connected, hard_hidden, filter_wake)
 }
 
 fn is_live_tabs_poll_quiet(
     app: &App,
     b: &super::BrowserPane,
     now: Instant,
+    now_clock: f64,
     connected: bool,
     hard_hidden: bool,
+    filter_wake: Option<Instant>,
 ) -> bool {
     let host = &b.host;
     let super::poll::PaneTrack::Observed { visible, visible_panes, .. } = &b.visibility.track else {
@@ -756,9 +759,6 @@ fn is_live_tabs_poll_quiet(
     } else {
         None
     };
-    let earliest = match (prompts_wake, residency_wake) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    b.visibility.poll_wake.get().is_settled(now, earliest)
+    let earliest = [prompts_wake, filter_wake, residency_wake].into_iter().flatten().min();
+    b.visibility.poll_wake.get().is_settled(now_clock, earliest)
 }

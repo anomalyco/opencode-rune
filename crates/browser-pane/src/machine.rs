@@ -143,7 +143,7 @@ pub(crate) enum EnginePhase {
 pub(crate) struct SharedEngine {
     pub(crate) generation: u64,
     status_seq: u64,
-    pub(crate) phase: EnginePhase,
+    phase: EnginePhase,
     probe: EngineProbe,
     /// Whether the host currently holds at least one backing engine tab.
     #[cfg(feature = "engine")]
@@ -315,6 +315,8 @@ impl SharedEngine {
             EnginePhase::Captured { status, .. } => status.clone(),
         }
     }
+
+    pub(crate) fn phase(&self) -> &EnginePhase { &self.phase }
 
     pub(crate) fn status_seq(&self) -> u64 { self.status_seq }
 

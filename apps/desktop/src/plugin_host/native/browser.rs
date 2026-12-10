@@ -614,7 +614,8 @@ const BROWSER_POLL_WAKE_KEY: WakeKey = WakeKey::new(0x6272_7773_706f_6c6c);
 #[cfg(not(target_arch = "wasm32"))]
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let now = Instant::now();
-    if crate::surfaces::browser::poll_fast::is_browser_poll_quiet(app, now) {
+    let now_clock = tx.clock();
+    if crate::surfaces::browser::poll_fast::is_browser_poll_quiet(app, now, now_clock) {
         return false;
     }
     let (mut changed, connected, ready) = app.poll_browser_at(now);
@@ -624,21 +625,23 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         | crate::surfaces::browser::context_menu::poll(app, tx)
         | crate::surfaces::browser::comment::poll(app, tx)
         | crate::surfaces::browser::extensions::poll_popup_focus(app, tx);
+    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
     let earliest = [
         prompts_wake,
-        rune::Tracked::untracked(&app.workspace_panes.browser).devtools.values().map(|p| p.deadline).min(),
+        browser.host.filter_gate_deadline(),
+        browser.devtools.values().map(|p| p.deadline).min(),
         app.cookie_jobs_deadline(),
         app.browser_visibility_wake_at(now, connected),
     ]
     .into_iter()
     .flatten()
     .min();
-    let wake_cell = &rune::Tracked::untracked(&app.workspace_panes.browser).visibility.poll_wake;
+    let wake_cell = &browser.visibility.poll_wake;
     let mut wake = wake_cell.get();
-    match wake.step(now, earliest) {
+    match wake.step(now, now_clock, earliest) {
         crate::surfaces::browser::poll::BrowserPollWakeEffect::None => {}
-        crate::surfaces::browser::poll::BrowserPollWakeEffect::Arm(delay) => {
-            tx.wake_at_key(BROWSER_POLL_WAKE_KEY, tx.clock() + delay.as_secs_f64());
+        crate::surfaces::browser::poll::BrowserPollWakeEffect::Arm(due) => {
+            tx.wake_at_key(BROWSER_POLL_WAKE_KEY, due);
         }
         crate::surfaces::browser::poll::BrowserPollWakeEffect::Cancel => {
             tx.cancel_wake(BROWSER_POLL_WAKE_KEY);
