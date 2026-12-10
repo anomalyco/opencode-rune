@@ -144,8 +144,20 @@ pub(crate) fn plain_error(e: &str) -> String {
 pub struct StateView {
     pub phase: &'static str,
     pub version: Option<String>,
+    /// How far the staging step is, 0 to 1, when it can say.
     pub progress: Option<f64>,
     pub error: Option<String>,
+    /// The staging step while a release stages.
+    pub stage: Option<platform::StagePhase>,
+    /// A download's bytes so far and total.
+    pub bytes_downloaded: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+impl StateView {
+    fn plain(phase: &'static str, error: Option<String>) -> Self {
+        StateView { phase, version: None, progress: None, error, stage: None, bytes_downloaded: None, total_bytes: None }
+    }
 }
 
 /// Per-window updater lifecycle: idle before startup or when another copy holds the profile,
@@ -156,18 +168,19 @@ enum Lifecycle {
     Idle,
     /// Its start waits for storage to say whether this copy holds the profile.
     WaitingProfile,
-    /// Attached to the shared updater service; `seen` is the revision this window last showed.
+    /// Attached to the shared updater service; `seen` is the revision and progress revision this
+    /// window last showed.
     Running {
         service: Rc<RefCell<UpdaterService>>,
-        seen: u64,
+        seen: (u64, u64),
     },
 }
 
 enum LifecycleEvent {
     StartRequested { allowed: bool, holds_profile: Option<bool> },
     ProfileDecided { allowed: bool, holds_profile: bool },
-    Attached { service: Rc<RefCell<UpdaterService>>, seen: u64 },
-    RevisionSeen(u64),
+    Attached { service: Rc<RefCell<UpdaterService>>, seen: (u64, u64) },
+    RevisionSeen((u64, u64)),
     Closing,
 }
 
@@ -250,9 +263,19 @@ impl Updater {
         self.service_ref().cloned()
     }
 
-    /// The service's revision: grows whenever what a UI draws of it changes.
+    /// The service's revision: grows whenever its view changes or an answer lands.
     pub fn revision(&self) -> u64 {
         self.service_ref().map_or(0, |s| s.borrow().revision())
+    }
+
+    /// The service's progress revision: grows as a check someone waits on stages its release.
+    pub fn progress_revision(&self) -> u64 {
+        self.service_ref().map_or(0, |s| s.borrow().progress_revision())
+    }
+
+    /// Whether someone asked for the check under way and waits on its answer.
+    pub fn manual_check_active(&self) -> bool {
+        self.service_ref().is_some_and(|s| s.borrow().is_manual_check_active())
     }
 
     /// This window closes. When it's the last, the app quits, and a ready update installs on the
@@ -369,7 +392,7 @@ pub const ISOLATED: &str = "isolated";
 
 fn disabled_view() -> StateView {
     let isolated = matches!(start_decision(), policy::Decision::HarnessWindowSuppressed | policy::Decision::ScratchRootSuppressed);
-    StateView { phase: "disabled", version: None, progress: None, error: isolated.then(|| ISOLATED.to_owned()) }
+    StateView::plain("disabled", isolated.then(|| ISOLATED.to_owned()))
 }
 
 fn log_suppressed_once(decision: policy::Decision) {
@@ -450,7 +473,7 @@ fn attach_service(s: &mut dyn UpdaterHost) {
     WINDOWS.set(WINDOWS.get() + 1);
     let (version, channel, seen) = {
         let service = service.borrow();
-        (service.snapshot().version.clone(), service.snapshot().channel.clone(), service.revision())
+        (service.snapshot().version.clone(), service.snapshot().channel.clone(), (service.revision(), service.progress_revision()))
     };
     let updater = s.updater_mut();
     updater.version = version;
@@ -474,11 +497,12 @@ pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
     let (quit, relaunch, revision, version) = {
         let mut service = service.borrow_mut();
         service.poll();
-        if service.revision() == seen && !service.quit_pending() {
+        let now = (service.revision(), service.progress_revision());
+        if now == seen && !service.quit_pending() {
             return false;
         }
         // The worker names the running version once it's up (the bundle's, on macOS).
-        (service.take_quit(), service.relaunches(), service.revision(), service.snapshot().version.clone())
+        (service.take_quit(), service.relaunches(), now, service.snapshot().version.clone())
     };
     {
         let updater = s.updater_mut();
@@ -558,13 +582,23 @@ fn view_state(view: &View, snapshot: &Snapshot) -> StateView {
         View::Installing(v) => ("installing", Some(v), None),
         View::Error(e) => ("error", None, Some(e.as_str())),
     };
-    let progress = snapshot.progress.filter(|p| p.total > 0).map(|p| p.downloaded as f64 / p.total as f64);
+    let staging = snapshot.progress;
+    let downloads = staging.filter(|p| p.phase.downloads() && p.total > 0);
     StateView {
         phase,
         version: version.cloned(),
-        progress,
+        progress: staging.and_then(|p| p.fraction()),
         error: error.map(str::to_owned),
+        stage: staging.map(|p| p.phase),
+        bytes_downloaded: downloads.map(|p| p.downloaded),
+        total_bytes: downloads.map(|p| p.total),
     }
+}
+
+/// The shared service's snapshot, read by `f`, while one runs (the app menu reads it with no
+/// window open).
+pub fn with_shared_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+    SHARED.with(|shared| shared.borrow().as_ref().map(|svc| f(svc.borrow().snapshot())))
 }
 
 /// Checks for updates now and passes the resulting [`StateView`] to `done`.
@@ -573,7 +607,7 @@ pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 's
         let view = if is_suppressed() {
             disabled_view()
         } else {
-            StateView { phase: "error", version: None, progress: None, error: Some(NO_UPDATER.into()) }
+            StateView::plain("error", Some(NO_UPDATER.into()))
         };
         done(Some(view));
         return;

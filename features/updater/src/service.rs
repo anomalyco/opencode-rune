@@ -3,9 +3,12 @@
 //! updater UI).
 //!
 //! - **State** ([`Snapshot`]): the machine's view (`UpdaterState`: disabled, idle, checking,
-//!   downloading, up to date, ready, download required, installing, error), the download's [`Progress`], and the
-//!   running version and feed channel. [`UpdaterService::revision`] grows whenever any of it
-//!   changes.
+//!   downloading, up to date, ready, download required, installing, error), staging's [`Progress`]
+//!   (its [`StagePhase`] and bytes), and the running version and feed channel.
+//!   [`UpdaterService::revision`] grows whenever the view changes or an answer lands;
+//!   [`UpdaterService::progress_revision`] grows as staging moves, but only while a caller waits on
+//!   a check ([`UpdaterService::is_manual_check_active`]), so a silent scheduled download wakes no
+//!   window and redraws nothing until it is ready.
 //! - **Actions**: [`UpdaterService::check`] and [`UpdaterService::install`] each return a
 //!   [`Ticket`]; [`UpdaterService::take_answer`] gives its [`Answer`] once the machine settles it
 //!   (what the check found, or whether the install handed off), which is what Desktop's toasts
@@ -34,7 +37,7 @@ use rune::time::Instant;
 
 use super::feed;
 use super::machine::{self, Attempt, Effect, Event, Plan, State, View};
-use super::platform::Platform;
+use super::platform::{Platform, StagePhase};
 
 /// A caller's check or install, answered by [`UpdaterService::take_answer`].
 pub type Ticket = u64;
@@ -42,18 +45,28 @@ pub type Ticket = u64;
 /// Makes the platform updater on the worker thread; `None` when this build has no updater.
 pub type MakePlatform = Box<dyn FnOnce() -> Option<Arc<dyn Platform>> + Send>;
 
-/// The download under way: bytes so far of `total`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Staging under way: its step, and that step's bytes so far of `total` (`0` while the step can't
+/// say how far it is).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
+    pub phase: StagePhase,
     pub downloaded: u64,
     pub total: u64,
+}
+
+impl Progress {
+    /// How far the step is, 0 to 1, when it can say.
+    pub fn fraction(&self) -> Option<f64> {
+        (self.total > 0).then(|| (self.downloaded.min(self.total) as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
 }
 
 /// Everything a UI draws of the updater.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub state: View,
-    /// While downloading.
+    /// While a release stages: downloading, a silent refresh's download behind a ready update,
+    /// or an installation's last download.
     pub progress: Option<Progress>,
     /// The running build's version, as the feed names releases.
     pub version: String,
@@ -136,13 +149,18 @@ pub struct UpdaterService {
     state: State,
     snapshot: Snapshot,
     revision: u64,
+    /// Grows as staging moves while [`Self::is_manual_check_active`].
+    progress_revision: u64,
     apply_error: Option<String>,
     /// Set once, by `Message::Started`: the machine is past `Starting` and this build updates.
     platform: OnceCell<Arc<dyn Platform>>,
     jobs: rune::task::Queue<Job>,
     messages: Receiver<Message>,
-    /// Bytes downloaded and the total, written by the worker.
-    progress: Arc<[AtomicU64; 2]>,
+    /// Staging's bytes so far, total and step (`StagePhase::code`), written by the worker.
+    progress: Arc<[AtomicU64; 3]>,
+    /// Whether a caller waits on a check, so the worker wakes the app for each step of progress;
+    /// otherwise only for a new step.
+    observed: Arc<AtomicBool>,
     wakers: Arc<Mutex<Vec<Waker>>>,
     /// Set on [`Self::quitting`] or drop so scheduled periodic ticks and queued jobs stop cleanly.
     stopped: Arc<AtomicBool>,
@@ -166,13 +184,15 @@ impl UpdaterService {
     pub fn start(make: MakePlatform, version: &str, channel: String, waker: Option<Waker>) -> Self {
         let state = machine::init();
         let (msg_tx, messages) = std::sync::mpsc::channel();
-        let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+        let observed = Arc::new(AtomicBool::new(false));
         let wakers = Arc::new(Mutex::new(waker.into_iter().collect()));
         let stopped = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             messages: msg_tx,
             wakers: wakers.clone(),
             progress: progress.clone(),
+            observed: observed.clone(),
             last_wake: Mutex::new(Instant::now()),
             stopped: stopped.clone(),
         };
@@ -182,7 +202,7 @@ impl UpdaterService {
         });
         let init_ok = jobs.send(Job::Init(make)).is_ok();
         let snapshot = Snapshot { state: machine::view(&state), progress: None, version: version.to_owned(), channel };
-        let mut service = UpdaterService { state, snapshot, revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), stage_backoff: StageBackoff::Ready, quit: false };
+        let mut service = UpdaterService { state, snapshot, revision: 0, progress_revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, observed, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), stage_backoff: StageBackoff::Ready, quit: false };
         if !init_ok {
             eprintln!("updater: failed to enqueue initialization on task queue");
             service.dispatch(Event::Unavailable);
@@ -200,9 +220,33 @@ impl UpdaterService {
         &self.snapshot
     }
 
-    /// Grows whenever the snapshot changes or an answer lands.
+    /// Grows whenever the snapshot's view changes or an answer lands; staging's progress alone
+    /// never moves it (see [`Self::progress_revision`]).
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Grows as staging's step or bytes move while [`Self::is_manual_check_active`]: what a
+    /// progress toast, pill or Settings row redraws on. A scheduled check's download moves it never.
+    pub fn progress_revision(&self) -> u64 {
+        self.progress_revision
+    }
+
+    /// Whether someone asked for the check under way (a menu item, the palette, Settings) and waits
+    /// on its answer, rather than only the schedule.
+    pub fn is_manual_check_active(&self) -> bool {
+        machine::check_waiters(&self.state).iter().any(|w| !self.own.contains(w))
+    }
+
+    /// The release staging now, while one does: a download's, a silent refresh's next release
+    /// behind a ready update, or an installation's last download.
+    pub fn staging_version_now(&self) -> Option<&str> {
+        match &self.state {
+            State::Downloading { version, .. } => Some(version.as_str()),
+            State::Ready { refresh: Some(machine::Refresh::Staging { next, .. }), .. } => Some(next.as_str()),
+            State::Installing { plan: Plan::Staging { next, .. }, .. } => Some(next.as_str()),
+            _ => None,
+        }
     }
 
     /// An out-of-process helper failure recorded since the last run, taken once for a toast.
@@ -275,10 +319,16 @@ impl UpdaterService {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        let progress = matches!(self.snapshot.state, View::Downloading(_)).then(|| Progress { downloaded: self.progress[0].load(Ordering::Relaxed), total: self.progress[1].load(Ordering::Relaxed) });
+        let progress = self.staging_version_now().and_then(|_| {
+            let phase = StagePhase::from_code(self.progress[2].load(Ordering::Relaxed))?;
+            Some(Progress { phase, downloaded: self.progress[0].load(Ordering::Relaxed), total: self.progress[1].load(Ordering::Relaxed) })
+        });
         if progress != self.snapshot.progress {
             self.snapshot.progress = progress;
-            self.revision += 1;
+            // A silent download keeps its progress current for whoever draws next, unannounced.
+            if self.observed.load(Ordering::Relaxed) {
+                self.progress_revision += 1;
+            }
         }
         if self.platform.get().is_some_and(|p| p.auto_install()) && matches!(self.snapshot.state, View::Ready(_)) {
             let t = self.ticket();
@@ -286,6 +336,14 @@ impl UpdaterService {
             self.dispatch(Event::InstallRequested(t));
         }
         self.revision != before || self.quit
+    }
+
+    /// Who waits on the check now decides whether the worker wakes the app for its progress.
+    fn observe(&mut self) {
+        let observed = self.is_manual_check_active();
+        if self.observed.swap(observed, Ordering::Relaxed) != observed {
+            self.progress_revision += 1;
+        }
     }
 
     /// The app quits: when opt-in install-on-quit is enabled (`opencode#66501`, `platform.ts`), a
@@ -347,22 +405,25 @@ impl UpdaterService {
         let view = machine::view(&self.state);
         if view != self.snapshot.state && !matches!(self.state, State::Disposed(_)) {
             eprintln!("updater: {:?} -> {view:?}", self.snapshot.state);
-            if matches!(view, View::Downloading(_)) {
-                self.progress[0].store(0, Ordering::Relaxed);
-                self.progress[1].store(0, Ordering::Relaxed);
-            }
             self.snapshot.state = view;
             self.revision += 1;
         }
         for effect in effects {
             self.run(effect);
         }
+        self.observe();
     }
 
     fn run(&mut self, effect: Effect) {
         match effect {
             Effect::Check(a) => self.send(Job::Check(a)),
-            Effect::Stage(a) => self.send(Job::Stage(a)),
+            Effect::Stage(a) => {
+                // A new staging starts from nothing: no step, no bytes.
+                for slot in self.progress.iter() {
+                    slot.store(0, Ordering::Relaxed);
+                }
+                self.send(Job::Stage(a));
+            }
             Effect::Restart(a) => self.send(Job::Install(a)),
             Effect::External(a, url) => self.send(Job::External(a, url)),
             // A blocking platform call can't be stopped; its stale result is fenced by its attempt.
@@ -452,7 +513,8 @@ fn schedule_tick(target: TickTarget, delay: Duration) {
 struct Worker {
     messages: Sender<Message>,
     wakers: Arc<Mutex<Vec<Waker>>>,
-    progress: Arc<[AtomicU64; 2]>,
+    progress: Arc<[AtomicU64; 3]>,
+    observed: Arc<AtomicBool>,
     last_wake: Mutex<Instant>,
     stopped: Arc<AtomicBool>,
 }
@@ -511,7 +573,7 @@ impl Worker {
             }
             Job::Stage(a) => {
                 let Some(platform) = platform_slot.as_ref() else { return ControlFlow::Break(()) };
-                let event = match platform.stage(&|done, total| self.downloaded(done, total)) {
+                let event = match platform.stage(&|phase, done, total| self.staged(phase, done, total)) {
                     Ok(()) => Event::StageSucceeded(a),
                     Err(e) => match platform.fallback_download_url() {
                         Some(url) => Event::StageFallback(a, url, e),
@@ -544,13 +606,18 @@ impl Worker {
         }
     }
 
-    /// Records the download's progress, waking the app at most ten times a second.
-    fn downloaded(&self, done: u64, total: u64) {
+    /// Records staging's step and progress. A new step wakes the app at once; its bytes wake it at
+    /// most ten times a second, and only while someone waits on the check (`observed`).
+    fn staged(&self, phase: StagePhase, done: u64, total: u64) {
         self.progress[0].store(done, Ordering::Relaxed);
         self.progress[1].store(total, Ordering::Relaxed);
+        let stepped = self.progress[2].swap(phase.code(), Ordering::Relaxed) != phase.code();
+        if !stepped && !self.observed.load(Ordering::Relaxed) {
+            return;
+        }
         let should_wake = {
             let Ok(mut last) = self.last_wake.lock() else { return };
-            if last.elapsed() >= Duration::from_millis(100) || done == total {
+            if stepped || last.elapsed() >= Duration::from_millis(100) || done == total {
                 *last = Instant::now();
                 true
             } else {
