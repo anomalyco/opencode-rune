@@ -163,7 +163,7 @@ impl RowSpec {
                         let footer = ctx.last_text_part == Some((*message, *part));
                         let pictures = (scan.has(FLAG_IMG) || scan.has(FLAG_LINK)).then(|| {
                             let m = s.media_store();
-                            let directory = s.active_session_id().and_then(|id| s.session_directory(id));
+                            let directory = s.session_directory(&t.session);
                             (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), directory)
                         });
                         let own = parts::has_reply_hover(t, *message, *part, *live, footer).then(|| t.messages[*message].id());
@@ -172,7 +172,7 @@ impl RowSpec {
                         let videos = (!*live && scan.has(FLAG_VIDEO)).then(|| {
                             (
                                 s.media_store().videos.version(),
-                                s.active_session_id().and_then(|id| s.session_directory(id)),
+                                s.session_directory(&t.session),
                             )
                         });
                         let inline_media = (!*live && s.transcript_media() && scan.has(FLAG_TICK))
