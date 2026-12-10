@@ -1,5 +1,6 @@
 //! Desktop host adapter for `opencode-feature-panels` (`features/panels`).
 
+mod fast_keys;
 mod focus;
 pub(crate) use focus::{blur_side_focus, sync_main_focus};
 
@@ -165,8 +166,8 @@ impl PanelsHost for App {
     fn panel_tabs_stamp(&self) -> u64 {
         use crate::plugin_host::ui::{panel_cache::{ListedKeyRef, deps_may_reenter}, surfaces::stamp_surface_deps};
         use rune::Tracked;
-        let cache_slot = self.kernel.slots.try_untracked(&PANEL_TABS_STAMP);
-        let fast_key = cache_slot.map(|_| capture_panels_poll_fast_key(self));
+        let cache_slot = self.kernel.slots.try_untracked(&fast_keys::PANEL_TABS_STAMP);
+        let fast_key = cache_slot.map(|_| fast_keys::capture_panels_poll_fast_key(self));
         if let (Some(slot), Some(fk)) = (cache_slot, fast_key)
             && let Some(cached) = slot.0.get()
             && cached.fast_key == fk
@@ -197,7 +198,9 @@ impl PanelsHost for App {
         }
         if !has_transient {
             let stamp = h.finish();
-            if let (Some(slot), Some(fk)) = (cache_slot, fast_key) { slot.0.set(Some(CachedPanelTabsStamp { fast_key: fk, stamp })); }
+            if let (Some(slot), Some(fk)) = (cache_slot, fast_key) {
+                slot.0.set(Some(fast_keys::CachedPanelTabsStamp { fast_key: fk, stamp }));
+            }
             return stamp;
         }
         // Fast path: stamp cached `panel_listed` deps of transient plugins owning a stored key,
@@ -246,7 +249,7 @@ impl PanelsHost for App {
                         if entry.asked != asked || deps_may_reenter(&entry.reads) { ok = false; break 'plugins; }
                         let cur = stamp_surface_deps(self, plugins, &entry.reads);
                         let synced = cur == entry.read;
-                        all_deps_covered &= synced && entry.reads.iter().all(fast_key_covers_dep);
+                        all_deps_covered &= synced && entry.reads.iter().all(fast_keys::fast_key_covers_dep);
                         (panel_id, asked, cur, synced).hash(&mut fast);
                     }
                 }
@@ -254,7 +257,7 @@ impl PanelsHost for App {
             if ok {
                 let stamp = fast.finish();
                 if let (Some(slot), Some(fk)) = (cache_slot, fast_key) {
-                    slot.0.set(all_deps_covered.then_some(CachedPanelTabsStamp { fast_key: fk, stamp }));
+                    slot.0.set(all_deps_covered.then_some(fast_keys::CachedPanelTabsStamp { fast_key: fk, stamp }));
                 }
                 return stamp;
             }
@@ -484,28 +487,28 @@ impl App {
             .list
             .iter()
             .any(|p| p.half.adopted_vm.get().is_some() || p.script().and_then(rune_psychoscript::Script::vm_id).is_some());
+        let transcript = fast_keys::tracked_stamp(&self.transcripts);
         let (watched_stamp, transcript_stamp, watched_changed, transcript_changed) = if has_running_vm {
-            let transcript = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
-            let seen = &self.kernel.slots.untracked(&PLUGIN_WATCHED_STAMP).0;
+            let seen = &self.kernel.slots.untracked(&fast_keys::PLUGIN_WATCHED_STAMP).0;
             let prev = seen.get();
             if let Some(prev) = prev
-                && capture_watched_fast_key(self, prev.signal_mask) == prev.fast_key
+                && fast_keys::capture_watched_fast_key(self, prev.signal_mask) == prev.fast_key
             {
                 let transcript_changed = prev.transcript != transcript;
                 if transcript_changed {
-                    seen.set(Some(CachedWatchedStamp { transcript, ..prev }));
+                    seen.set(Some(fast_keys::CachedWatchedStamp { transcript, ..prev }));
                 }
                 (prev.base, transcript, false, transcript_changed)
             } else {
-                let (base, signal_mask) = plugin_watched_stamp(self);
-                let fast_key = capture_watched_fast_key(self, signal_mask);
-                seen.set(Some(CachedWatchedStamp { fast_key, signal_mask, base, transcript }));
+                let (base, signal_mask) = fast_keys::plugin_watched_stamp(self);
+                let fast_key = fast_keys::capture_watched_fast_key(self, signal_mask);
+                seen.set(Some(fast_keys::CachedWatchedStamp { fast_key, signal_mask, base, transcript }));
                 let (w_ch, t_ch) = prev.map_or((true, true), |p| (p.base != base, p.transcript != transcript));
                 (base, transcript, w_ch, t_ch)
             }
         } else {
-            self.kernel.slots.untracked(&PLUGIN_WATCHED_STAMP).0.set(None);
-            (0, (0, 0), false, false)
+            self.kernel.slots.untracked(&fast_keys::PLUGIN_WATCHED_STAMP).0.set(None);
+            (0, transcript, false, false)
         };
         crate::plugin_host::poll(self, watched_changed, transcript_changed, watched_stamp, transcript_stamp, tx)
     }
@@ -527,231 +530,6 @@ impl App {
     }
 }
 
-#[inline]
-fn tracked_stamp<T>(t: &rune::Tracked<T>) -> (u64, u64) { (rune::Tracked::id(t), rune::Tracked::version(t)) }
-
-#[inline]
-fn mix_u64(acc: u64, v: u64) -> u64 { acc.rotate_left(13) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15) }
-
-/// Zero-borrow O(1) guard key covering every input hashed by `panel_tabs_stamp` when no
-/// unguarded transient panel dependency requires per-frame re-evaluation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PanelsPollFastKey {
-    cells: [(u64, u64); 9],
-    epochs: [u64; 4],
-    locale: usize,
-    flags: u8,
-}
-
-#[derive(Clone, Copy)]
-struct CachedPanelTabsStamp { fast_key: PanelsPollFastKey, stamp: u64 }
-
-#[derive(Default)]
-struct PanelTabsStamp(std::cell::Cell<Option<CachedPanelTabsStamp>>);
-
-static PANEL_TABS_STAMP: Slot<PanelTabsStamp> = Slot::new();
-
-#[inline]
-fn fast_key_covers_dep(dep: &crate::plugin_host::cx::Dep) -> bool {
-    use crate::plugin_host::cx::Dep;
-    matches!(dep, Dep::Terminals(_) | Dep::Store(_, _) | Dep::Locale | Dep::Narrow | Dep::Routed | Dep::Server | Dep::StoredPanels(_) | Dep::Panel(_, _))
-}
-
-fn capture_panels_poll_fast_key(app: &App) -> PanelsPollFastKey {
-    use rune::Tracked;
-    let (slots, plugins) = (&app.kernel.slots, Tracked::untracked(&app.plugins));
-    let mut half_fp = plugins.list.len() as u64;
-    for p in &plugins.list {
-        half_fp = mix_u64(half_fp, u64::from(p.life.listed()) | (u64::from(p.running()) << 1));
-        half_fp = mix_u64(half_fp, p.half.adopted_vm.get().unwrap_or(0));
-        half_fp = mix_u64(half_fp, p.half.epoch.get());
-        if let Some(s) = p.script() {
-            half_fp = mix_u64(half_fp, s.vm_id().unwrap_or(0));
-            if !p.half.owns_redraw { half_fp = mix_u64(half_fp, s.version()); }
-        }
-    }
-    let stage = Tracked::untracked(&app.fixture_run.stage).is_some();
-    let narrow = Tracked::untracked(&app.layout).narrow.is_narrow() && !stage;
-    let flags = u8::from(narrow)
-        | (u8::from(Tracked::untracked(&app.settings).shared_side_panel) << 1)
-        | (u8::from(stage) << 2);
-    PanelsPollFastKey {
-        cells: [
-            (Tracked::id(app.checkout.tracked()), app.checkout.version()),
-            tracked_stamp(&app.route),
-            tracked_stamp(&app.tabs),
-            tracked_stamp(&app.source),
-            structural_version(app),
-            crate::session_cost::sessions_structural_version(app),
-            tracked_stamp(&app.plugins),
-            tracked_stamp(&app.workspace_panes.browser),
-            slots.try_tracked(&crate::terminal::TERMINAL).map_or((0, 0), tracked_stamp),
-        ],
-        epochs: [crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch(), crate::plugin_host::services::store::generation(), half_fp],
-        locale: opencode_i18n::I18N.locale_untracked(),
-        flags,
-    }
-}
-
-/// Allocation-free, zero-hash O(1) guard key covering every input hashed by
-/// [`plugin_watched_stamp`] so steady frames bypass hashing and `RefCell` borrows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct WatchedFastKey {
-    checkout: (u64, u64),
-    base_cells: [(u64, u64); 15],
-    extra_cells: [(u64, u64); 5],
-    servers: (u64, u64, u64, u64, u64),
-    scalars: [u64; 7],
-    theme_active: usize,
-    locale: usize,
-    flags: u8,
-}
-
-#[derive(Clone, Copy)]
-struct CachedWatchedStamp { fast_key: WatchedFastKey, signal_mask: u8, base: u64, transcript: (u64, u64) }
-
-/// Last observed `(base_stamp, transcript_stamp)` and fast-path guard read by
-/// `plugin_host::services::watch::fire_watched`.
-#[derive(Default)]
-struct PluginWatchedStamp(std::cell::Cell<Option<CachedWatchedStamp>>);
-
-static PLUGIN_WATCHED_STAMP: Slot<PluginWatchedStamp> = Slot::new();
-
-fn watched_base_cells(app: &App) -> [(u64, u64); 15] {
-    let slots = &app.kernel.slots;
-    [
-        tracked_stamp(&app.projects),
-        tracked_stamp(&app.running),
-        tracked_stamp(&app.inboxes),
-        tracked_stamp(&app.context_windows),
-        tracked_stamp(&app.route),
-        tracked_stamp(&app.tabs),
-        tracked_stamp(&app.workspace_panes.browser),
-        (slots.cell_id(&crate::review::REVIEW), slots.version(&crate::review::REVIEW)),
-        tracked_stamp(&app.services.server_links),
-        tracked_stamp(&app.plugins),
-        tracked_stamp(&app.appearance_state.reduced_motion),
-        tracked_stamp(&app.requests),
-        tracked_stamp(&app.pending),
-        (slots.cell_id(&crate::permission::PERMISSION_SENT), slots.version(&crate::permission::PERMISSION_SENT)),
-        (slots.cell_id(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY), slots.version(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY)),
-    ]
-}
-
-#[inline]
-fn sessions_watched_stamp(app: &App, signal_mask: u8) -> (u64, u64) {
-    if signal_mask & crate::plugin_host::Half::SIG_SESSIONS_CHANGED != 0 {
-        tracked_stamp(&app.sessions)
-    } else {
-        crate::session_cost::sessions_structural_version(app)
-    }
-}
-
-fn capture_watched_fast_key(app: &App, signal_mask: u8) -> WatchedFastKey {
-    use crate::plugin_host::Half;
-    use rune::Tracked;
-    let slots = &app.kernel.slots;
-    let plugins = Tracked::untracked(&app.plugins);
-    let watch_focus = signal_mask & Half::SIG_COMPOSER_FOCUS != 0;
-    let composer = if signal_mask & (Half::SIG_COMPOSER_TEXT | Half::SIG_COMPOSER_FOCUS) != 0 { tracked_stamp(&app.composer) } else { (0, 0) };
-    let line_comments = if signal_mask & Half::SIG_COMMENTS != 0 {
-        (slots.cell_id(&crate::line_comments::LINE_COMMENTS), slots.version(&crate::line_comments::LINE_COMMENTS))
-    } else { (0, 0) };
-    let timeline_anchor = if signal_mask & Half::SIG_TIMELINE_ACTIVE != 0 { crate::plugin_host::services::timeline::active_anchor_stamp(app) } else { 0 };
-    let custom_diff = if signal_mask & Half::SIG_CUSTOM_DIFF != 0 { crate::plugin_host::native::custom_diff::watched_stamp(app) } else { 0 };
-    let flags = u8::from(plugins.dark.get())
-        | (u8::from(plugins.window_blurred.get()) << 1)
-        | (u8::from(app.settings_open()) << 2)
-        | (u8::from(watch_focus && app.has_composer()) << 3)
-        | (u8::from(watch_focus && Tracked::untracked(&app.composer).focused) << 4);
-    WatchedFastKey {
-        checkout: (Tracked::id(app.checkout.tracked()), app.checkout.version()),
-        base_cells: watched_base_cells(app),
-        extra_cells: [sessions_watched_stamp(app, signal_mask), tracked_stamp(&app.composer_ext.pickers.catalog), tracked_stamp(&app.source), composer, line_comments],
-        servers: crate::plugin_host::services::servers_version_parts(app),
-        scalars: [
-            crate::themes::generation(),
-            crate::updater::revision_untracked(app),
-            crate::plugin_host::epoch(),
-            crate::plugin_host::services::store::generation(),
-            crate::plugin_host::signal_epoch(),
-            timeline_anchor,
-            custom_diff,
-        ],
-        theme_active: crate::themes::active(),
-        locale: opencode_i18n::I18N.locale_untracked(),
-        flags,
-    }
-}
-
-/// Stamp of every host input watched by plugin signals (`plugin_host::services::watch`):
-/// `Sessions.Changed`, `Sessions.RoutedChanged`, `Browser.Changed`, `Models.Changed`,
-/// `Theme.Changed`, `I18n.Changed`, `App.LocaleChanged`, `Server.Connected`, `Servers.Changed`,
-/// `ctx.FocusChanged`, `Updater.StateChanged`, `editor.*.{Changed,FocusChanged}`,
-/// `Store.*.Changed`, `Diff.*.Changed`, and `Contracts.*.Changed`.
-fn plugin_watched_stamp(app: &App) -> (u64, u8) {
-    use rune::Tracked;
-    let slots = &app.kernel.slots;
-    let mut h = DefaultHasher::new();
-    (Tracked::id(app.checkout.tracked()), app.checkout.version()).hash(&mut h);
-    watched_base_cells(app).hash(&mut h);
-    let pickers = app.composer_ext.pickers.catalog_untracked();
-    (pickers.models.len(), pickers.limits.len(), pickers.paid.len()).hash(&mut h);
-    match Tracked::untracked(&app.source) {
-        crate::Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),
-        crate::Source::Fixture => (false, "").hash(&mut h),
-    }
-    (
-        crate::themes::active(),
-        crate::themes::generation(),
-        app.plugins.dark.get(),
-        opencode_i18n::I18N.locale(),
-        crate::plugin_host::services::servers_version(app),
-        app.plugins.window_blurred.get(),
-        crate::updater::revision_untracked(app),
-        crate::plugin_host::epoch(),
-        crate::plugin_host::services::store::generation(),
-    )
-        .hash(&mut h);
-    // Editor focus can change through interior mutability (`editors::{focus,blur}`) before
-    // `requests::carry_out` bumps the plugin epoch; XOR makes the hash order-independent.
-    let editors = app.plugins.editors.borrow();
-    if !editors.is_empty() {
-        let mut editor_focus = 0u64;
-        for (key, edit) in editors.iter() {
-            let mut eh = DefaultHasher::new();
-            (key, edit.focused).hash(&mut eh);
-            editor_focus ^= eh.finish();
-        }
-        editor_focus.hash(&mut h);
-    }
-    drop(editors);
-    // Lazily created signals (`Store`, `Contracts`, `editor`, `Browser.Changed`) register via
-    // `RefCell` without bumping `epoch()`; hashing each plugin's signal count ensures
-    // `fire_watched` baselines new signals before their first real mutation arrives.
-    use crate::plugin_host::Half;
-    let mut mask = 0u8;
-    for p in &app.plugins.list {
-        (p.half.id.as_ref(), p.half.signals.borrow().len()).hash(&mut h);
-        if p.script().and_then(rune_psychoscript::Script::vm_id).is_some() {
-            mask |= p.half.signal_mask.get();
-        }
-    }
-    sessions_watched_stamp(app, mask).hash(&mut h);
-    if mask & (Half::SIG_COMPOSER_TEXT | Half::SIG_COMPOSER_FOCUS) != 0 { tracked_stamp(&app.composer).hash(&mut h); }
-    if mask & Half::SIG_COMPOSER_FOCUS != 0 {
-        (app.has_composer(), app.settings_open(), Tracked::untracked(&app.composer).focused).hash(&mut h);
-    }
-    if mask & Half::SIG_TIMELINE_ACTIVE != 0 { crate::plugin_host::services::timeline::active_anchor_stamp(app).hash(&mut h); }
-    if mask & Half::SIG_COMMENTS != 0 {
-        (slots.cell_id(&crate::line_comments::LINE_COMMENTS), slots.version(&crate::line_comments::LINE_COMMENTS)).hash(&mut h);
-    }
-    if mask & Half::SIG_CUSTOM_DIFF != 0 {
-        crate::plugin_host::native::custom_diff::watched_stamp(app).hash(&mut h);
-    }
-    (h.finish(), mask)
-}
-
 /// Kernel feature registration for the session side, split, and bottom panels engine.
 pub struct PanelsFeature;
 
@@ -761,7 +539,11 @@ impl Feature<App> for PanelsFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
-        builder.register_slot(&SIDE).register_slot(&PANEL_TABS_STAMP).register_slot(&PLUGIN_WATCHED_STAMP).register_slot(&crate::session_cost::COST_BUMPS);
+        builder
+            .register_slot(&SIDE)
+            .register_slot(&fast_keys::PANEL_TABS_STAMP)
+            .register_slot(&fast_keys::PLUGIN_WATCHED_STAMP)
+            .register_slot(&crate::session_cost::COST_BUMPS);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.panel_menus")
                 .with_render(crate::overlays::layer::FLOATING_CHROME, |s, cx| {
