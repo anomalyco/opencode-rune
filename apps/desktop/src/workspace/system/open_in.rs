@@ -83,16 +83,12 @@ impl OpenInHost for App {
         if !self.can_reveal_outside() || dir.is_empty() {
             return None;
         }
-        match self.pinned_sidecar_root_status(dir) {
-            browser_policy::LocalWorkspaceRoot::Safe(path) => Some(path),
-            // Broad-root confinement (`$HOME`, `Desktop`, `Documents`, `Downloads`) protects
-            // browser HTML previews, not explicit user-initiated "Open in <app>" clicks; still
-            // resolve through `resolve_local_root` so UNC/network/reparse escapes stay refused.
-            browser_policy::LocalWorkspaceRoot::Home | browser_policy::LocalWorkspaceRoot::Broad => {
-                browser_policy::resolve_local_root(dir).ok().map(|v| v.path)
-            }
-            browser_policy::LocalWorkspaceRoot::Unsafe => None,
-        }
+        // Broad-root confinement (`$HOME`, `Desktop`, `Documents`, `Downloads`) protects browser
+        // HTML previews (`pinned_local_root`), not explicit user-initiated "Open in <app>" clicks;
+        // still pin the verified physical destination once per process so a retargeted local
+        // symlink/junction can never redirect later clicks.
+        let home = (!self.home.is_empty()).then_some(self.home.as_str());
+        opencode_feature_open_in::pinned_open_in_root(dir, home)
     }
 
     fn read_json(&self, ns: &str, key: &str) -> Option<Value> {

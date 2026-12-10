@@ -229,14 +229,15 @@ mod macos {
             return InstallResult::Failed("Invalid install target directory.".into());
         };
         // Pass paths via argv and quote them with AppleScript's built-in `quoted form of` so
-        // no user or bundle path is ever interpolated into script source.
-        const SCRIPT: &str = "\
-on run argv\n\
-  set src to quoted form of (item 1 of argv)\n\
-  set dst to quoted form of (item 2 of argv)\n\
-  set dir to quoted form of (item 3 of argv)\n\
-  do shell script \"mkdir -p \" & dir & \" && ln -sfn \" & src & \" \" & dst with administrator privileges\n\
-end run";
+        // no user or bundle path is ever interpolated into script source. Stage a unique temporary
+        // symlink in the target directory and atomically rename it into place, cleaning up `$tmp`
+        // on failure.
+        const SCRIPT: &str = r#"on run argv
+  set src to quoted form of (item 1 of argv)
+  set dst to quoted form of (item 2 of argv)
+  set dir to quoted form of (item 3 of argv)
+  do shell script "src=" & src & "; dest=" & dst & "; dir=" & dir & "; mkdir -p -- \"$dir\" && [ ! -d \"$dest\" ] && tmp=\"$(mktemp \"${dest}.tmp.XXXXXX\")\" && { { rm -f -- \"$tmp\" && ln -s -- \"$src\" \"$tmp\" && mv -f -- \"$tmp\" \"$dest\"; } || { st=$?; rm -f -- \"$tmp\"; exit \"$st\"; }; }" with administrator privileges
+end run"#;
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", SCRIPT, "--", source, target_str, dir_str])
             .stdin(Stdio::null())
