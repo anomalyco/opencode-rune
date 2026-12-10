@@ -8,8 +8,8 @@
 //! (`timeline::tail`, from [`retry_copy_for`]).
 
 use opencode_kit::model::{
-    Assistant, GoActionKind, GoReason, GoWindow, Notice, NoticeKind, Retry, StepError, capitalize,
-    decode_go_refusal, effort_label, is_default_effort,
+    Assistant, GoActionKind, GoProduct, GoReason, GoWindow, Notice, NoticeKind, Retry, StepError,
+    capitalize, decode_go_refusal, effort_label, is_default_effort,
 };
 use rune::{El, Link, LinkPaint, LocalTime, Span, Tx, col, icon, row, text};
 
@@ -211,18 +211,18 @@ enum GoStepKind {
 struct GoLimitMeta {
     window: Option<GoWindow>,
     upgrade: Option<String>,
-    go_teams: bool,
+    product: GoProduct,
 }
 
 struct GoAccessMeta {
     kind: GoAccessKind,
     reset_at: Option<i64>,
-    go_teams: bool,
+    product: GoProduct,
     action: Option<(GoStepKind, String)>,
 }
 
 /// A Go usage limit's window and, on the Go plan, the Go Plus upgrade Console offered
-/// (`goLimit`, `packages/session-ui/src/timeline/go-access.ts:38-45`).
+/// (`goLimit`, `packages/session-ui/src/timeline/go-access.ts:43-56`).
 fn go_limit_meta(body: Option<&str>) -> GoLimitMeta {
     let refusal = decode_go_refusal(body);
     let window = refusal.as_ref().and_then(|r| r.limit_name.as_deref()).and_then(GoWindow::from_limit_name);
@@ -233,8 +233,8 @@ fn go_limit_meta(body: Option<&str>) -> GoLimitMeta {
             .find(|a| a.kind == GoActionKind::Upgrade)
             .map(|a| a.url.clone())
     });
-    let go_teams = refusal.as_ref().is_some_and(|r| r.product.as_deref() == Some("go-teams"));
-    GoLimitMeta { window, upgrade, go_teams }
+    let product = GoProduct::from_product(refusal.as_ref().and_then(|r| r.product.as_deref()));
+    GoLimitMeta { window, upgrade, product }
 }
 
 /// OpenCode Go refusing for its subscription's standing when Console offers a step
@@ -265,13 +265,13 @@ fn go_access_meta(a: &Assistant) -> Option<GoAccessMeta> {
     Some(GoAccessMeta {
         kind,
         reset_at: (kind == GoAccessKind::Paused).then_some(refusal.resumes_at).flatten(),
-        go_teams: refusal.product.as_deref() == Some("go-teams"),
+        product: GoProduct::from_product(refusal.product.as_deref()),
         action: Some(action),
     })
 }
 
-fn go_product_name(go_teams: bool) -> &'static str {
-    if go_teams { "OpenCode Go Teams" } else { "OpenCode Go" }
+fn go_product_name(product: GoProduct) -> &'static str {
+    product.opencode_name()
 }
 
 fn go_window_label(window: GoWindow) -> &'static str {
@@ -282,8 +282,8 @@ fn go_window_label(window: GoWindow) -> &'static str {
     }
 }
 
-fn go_action_label(kind: GoStepKind, go_teams: bool) -> String {
-    let product = if go_teams { "Go Teams" } else { "Go" };
+fn go_action_label(kind: GoStepKind, product: GoProduct) -> String {
+    let product = product.plan_name();
     match kind {
         GoStepKind::Renew => opencode_i18n::t!("ui.sessionTurn.goAction.renew", product = product),
         GoStepKind::Pay => opencode_i18n::t!("ui.sessionTurn.goAction.pay").to_owned(),
@@ -293,7 +293,7 @@ fn go_action_label(kind: GoStepKind, go_teams: bool) -> String {
 }
 
 fn go_access_line(meta: &GoAccessMeta) -> String {
-    let product = go_product_name(meta.go_teams);
+    let product = go_product_name(meta.product);
     match meta.kind {
         GoAccessKind::Ended => opencode_i18n::t!("ui.sessionTurn.goAccess.ended", product = product),
         GoAccessKind::Lapsed => opencode_i18n::t!("ui.sessionTurn.goAccess.lapsed", product = product),
@@ -360,7 +360,7 @@ pub fn error<S: TimelineHost>(s: &S, p: &Pal, a: &Assistant) -> El {
             let meta = go_limit_meta(a.failure().and_then(|f| f.body.as_deref()));
             let words = match meta.window {
                 Some(window) => {
-                    let product = go_product_name(meta.go_teams);
+                    let product = go_product_name(meta.product);
                     let window = go_window_label(window);
                     match at {
                         Some(at) => opencode_i18n::t!(
@@ -395,7 +395,7 @@ pub fn error<S: TimelineHost>(s: &S, p: &Pal, a: &Assistant) -> El {
     {
         let words = go_access_line(&meta);
         let action = meta.action.map(|(kind, url)| InlineAction::External {
-            label: go_action_label(kind, meta.go_teams),
+            label: go_action_label(kind, meta.product),
             url,
         });
         return status_line::<S>(p, words, action);
