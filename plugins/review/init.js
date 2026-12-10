@@ -21,12 +21,15 @@ module.exports = plugin.defineWindow((ctx) => {
     const Workspace = ctx.GetService("Workspace");
     const env = {
         I18n,
+        Sessions,
         Diff: ctx.GetService("Diff"),
         Layout,
         Menu: ctx.GetService("Menu"),
         Theme: ctx.GetService("Theme"),
         menuTrigger: true,
         docs: {},
+        docOrder: [],
+        cache: {},
         filter: ctx.CreateEditor(""),
         // Desktop's `layout` review style (split) and `review-panel-v2` expand mode (collapse).
         style: Store.Value("diff", { diffStyle: "split" }),
@@ -226,5 +229,8 @@ module.exports = plugin.defineWindow((ctx) => {
         for (const doc of Object.values(env.docs)) {
             doc.Close();
         }
+        env.docs = {};
+        env.cache = {};
+        env.docOrder = [];
     });
 });

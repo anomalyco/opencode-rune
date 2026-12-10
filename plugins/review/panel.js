@@ -9,6 +9,34 @@ const kinds = require("./kinds");
 
 const panel = {};
 
+// Maximum inactive sessions retained in `env.docs` / `env.cache` (FIFO eviction).
+const MAX_CACHED_SESSIONS = 8;
+
+function evictSessions(env, keepSid) {
+    const order = env.docOrder;
+    if (order == null || order.length <= MAX_CACHED_SESSIONS) {
+        return;
+    }
+    const routed = env.Sessions ? env.Sessions.Routed() : null;
+    const routedId = routed != null ? routed.id : null;
+    for (let i = 0; i < order.length && order.length > MAX_CACHED_SESSIONS; ) {
+        const oldSid = order[i];
+        if (oldSid === keepSid || oldSid === routedId) {
+            i++;
+            continue;
+        }
+        order.splice(i, 1);
+        const oldDoc = env.docs[oldSid];
+        if (oldDoc != null) {
+            oldDoc.Close();
+            delete env.docs[oldSid];
+        }
+        if (env.cache != null) {
+            delete env.cache[oldSid];
+        }
+    }
+}
+
 // Session `sid`'s changes, read from its source.
 panel.doc = function (env, sid) {
     let doc = env.docs[sid];
@@ -16,6 +44,11 @@ panel.doc = function (env, sid) {
         const stored = env.source.Get(sid);
         doc = env.Diff.Open({ sessionId: sid, source: stored.mode || "git" });
         env.docs[sid] = doc;
+        if (env.docOrder == null) {
+            env.docOrder = [];
+        }
+        env.docOrder.push(sid);
+        evictSessions(env, sid);
         // The file picked last shows again while the changes still list it (`activeFile`).
         if (stored.file) {
             doc.Focus(stored.file);
@@ -24,24 +57,35 @@ panel.doc = function (env, sid) {
     return doc;
 };
 
-// Memoizes `doc.Files()`, `kinds.of(...)`, `kinds.marks(...)` and `kinds.sorted(...)` per
-// `doc.Version()`, so file reloads and multi-consumer reads do not re-marshal or re-sort paths.
+function cacheStore(env) {
+    if (env.cache == null) {
+        env.cache = {};
+    }
+    return env.cache;
+}
+
+// Single per-session cache deduplicating tree metadata (`kinds`, `marks`, `order` keyed on
+// `doc.Tree().Version()` / `Dep::DiffTree`) and full `files` snapshots (keyed on `doc.Version()`
+// / `Dep::Diff` only when `panel.cached` is asked for `files`).
 panel.cached = function (env, sid) {
     const doc = panel.doc(env, sid);
     const v = doc.Version();
-    let store = env.cache;
-    if (store == null) {
-        store = {};
-        env.cache = store;
-    }
+    const store = cacheStore(env);
     const cur = store[sid];
-    if (cur != null && cur.version === v) {
+    if (cur != null && cur.filesVersion === v && cur.files != null) {
         return cur;
     }
     const files = doc.Files();
+    const tv = doc.Tree().Version();
+    if (cur != null && cur.treeVersion === tv) {
+        cur.filesVersion = v;
+        cur.files = files;
+        return cur;
+    }
     const k = kinds.of(files);
     const built = {
-        version: v,
+        treeVersion: tv,
+        filesVersion: v,
         files,
         kinds: k,
         marks: kinds.marks(k),
@@ -56,11 +100,7 @@ panel.cached = function (env, sid) {
 panel.cachedTree = function (env, sid) {
     const doc = panel.doc(env, sid);
     const tv = doc.Tree().Version();
-    let store = env.kindsCache;
-    if (store == null) {
-        store = {};
-        env.kindsCache = store;
-    }
+    const store = cacheStore(env);
     const cur = store[sid];
     if (cur != null && cur.treeVersion === tv) {
         return cur;
@@ -69,6 +109,8 @@ panel.cachedTree = function (env, sid) {
     const k = kinds.of(files);
     const built = {
         treeVersion: tv,
+        filesVersion: null,
+        files: null,
         kinds: k,
         marks: kinds.marks(k),
         order: kinds.sorted(kinds.paths(files)),
