@@ -46,6 +46,7 @@ pub enum Field {
 pub struct Original {
     pub url: String,
     pub name: Option<String>,
+    pub username: Option<String>,
     pub password: Option<SecretString>,
     pub unauthorized: bool,
 }
@@ -55,6 +56,7 @@ impl fmt::Debug for Original {
         f.debug_struct("Original")
             .field("url", &self.url)
             .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password)
             .field("unauthorized", &self.unauthorized)
             .finish()
@@ -89,6 +91,7 @@ pub enum Error {
 #[derive(PartialEq, Eq)]
 pub struct Http {
     pub url: String,
+    pub username: Option<String>,
     pub password: Option<SecretString>,
 }
 
@@ -96,6 +99,7 @@ impl fmt::Debug for Http {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Http")
             .field("url", &self.url)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password)
             .finish()
     }
@@ -184,6 +188,7 @@ impl State {
 
     fn close(&mut self) {
         if let Target::Edit(o) = &mut self.target {
+            o.username = None;
             o.password = None;
         }
         self.status = Status::Closed;
@@ -294,11 +299,15 @@ impl State {
             self.close();
             return vec![Effect::Close { saved: false }];
         }
+        let username = match &self.target {
+            Target::Edit(o) if password.is_some() => o.username.clone(),
+            _ => None,
+        };
         let attempt = next_attempt();
         self.attempt = attempt;
         self.status = Status::Submitting { attempt };
         vec![
-            Effect::ConnectHttp { attempt, http: Http { url, password: password.map(SecretString::new) } },
+            Effect::ConnectHttp { attempt, http: Http { url, username, password: password.map(SecretString::new) } },
             Effect::TimerStart { attempt },
         ]
     }

@@ -123,6 +123,9 @@ impl BootNotice {
                     // In its own words, over a held frame's notice that blames another program.
                     Opened::InUse => Self::Owed(Notice::InUse),
                     Opened::Fresh(kept) => Self::Owed(Notice::Damaged(kept.display().to_string())),
+                    // Preserve migration notices ahead of `Saving` so held boot never hides them.
+                    Opened::Saving { seed_failed: Some((why, settled)), .. } => Self::Owed(Notice::SeedFailed { why, settled }),
+                    Opened::Saving { dropped_drafts: Some((count, official_dir)), .. } => Self::Owed(Notice::SeedDroppedDrafts { count, official_dir }),
                     Opened::Saving { .. } => Self::Owed(Notice::Saving),
                 };
                 None
