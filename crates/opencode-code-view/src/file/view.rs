@@ -424,16 +424,11 @@ impl<S: 'static> Inner<S> {
                 self.look.version,
                 &*self.path,
                 st.digits(),
-                st.wrap(),
-                self.sticky_x,
-                self.a11y_active,
                 n,
                 hl_hash,
-                selected,
                 matches,
                 notes_version,
-                quiet,
-                cursor,
+                (st.wrap(), self.sticky_x, self.a11y_active, selected, quiet, cursor),
             ),
             || {
                 let line_key = format!("cl{n}");
