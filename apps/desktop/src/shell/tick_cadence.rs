@@ -167,7 +167,7 @@ pub(crate) fn capture_idle_activity(s: &App) -> IdleActivity {
         .is_some_and(|ps| ps.is_open());
     let branch_picker = sl
         .try_untracked(&crate::new_worktree::NEW_WORKTREE)
-        .is_some_and(|nw| nw.picker.is_open() || nw.picker.typeahead.pending());
+        .is_some_and(|nw| nw.picker.needs_poll());
     let mentions = sl
         .try_untracked(&crate::suggestions::SUGGEST)
         .is_some_and(|sg| sg.state.context().is_some())
