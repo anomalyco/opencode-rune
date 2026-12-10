@@ -304,7 +304,6 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         };
         body = body.child(status);
     } else {
-        let painting = s.settings_pages().models_paint.painting();
         let mut emitted_console = false;
         for g in &split.groups {
             if let Some(cg) = &managed
@@ -319,16 +318,16 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                         .map(|x| (&x.category, &x.items))
                         .collect();
                     let open = searching || !s.settings_pages().collapsed.get(s).contains(CONSOLE_GROUP_KEY);
-                    body = body.child(console_section(s, p, cg, &nested, open, searching, painting));
+                    body = body.child(console_section(s, p, cg, &nested, open, searching));
                 }
                 continue;
             }
             let open = searching || !s.settings_pages().collapsed.get(s).contains(&g.category);
-            body = body.child(group(s, p, &g.category, &g.items, false, open, searching, painting));
+            body = body.child(group(s, p, &g.category, &g.items, false, open, searching));
         }
         if let Some(free) = &split.free {
             let open = searching || !s.settings_pages().collapsed.get(s).contains(&free.category);
-            body = body.child(group(s, p, &free.category, &free.items, true, open, searching, painting));
+            body = body.child(group(s, p, &free.category, &free.items, true, open, searching));
         }
     }
     let head = col()
@@ -383,10 +382,6 @@ fn section_header_trigger<H: SettingsHost + 'static>(
     }
 }
 
-fn pal_key(p: &Pal) -> (usize, u64, bool, bool, bool, u64) {
-    (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp())
-}
-
 fn models_digest(s: &dyn SettingsHost, models: &[&Model]) -> u64 {
     let mut h = DefaultHasher::new();
     models.len().hash(&mut h);
@@ -398,7 +393,6 @@ fn models_digest(s: &dyn SettingsHost, models: &[&Model]) -> u64 {
 
 /// OpenCode Console workspace section (`ProviderModelSections` managed branch, `provider-group.tsx:172-218`):
 /// collapsible `OpenCode` + workspace badge over indented provider cards with a clickable collapse rail.
-#[allow(clippy::too_many_arguments)]
 fn console_section<H: SettingsHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
@@ -406,7 +400,6 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
     nested: &[(&String, &Vec<&Model>)],
     open: bool,
     searching: bool,
-    painting: bool,
 ) -> El {
     let trigger = section_header_trigger::<H>(
         p,
@@ -430,7 +423,7 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
         for (idx, (provider, models)) in nested.iter().enumerate() {
             let expanded = searching || !s.settings_pages().collapsed.get(s).contains(*provider);
             let trailing_mb = expanded && idx + 1 < count;
-            cards = cards.child(console_provider_card(s, p, provider, models, expanded, searching, trailing_mb, painting));
+            cards = cards.child(console_provider_card(s, p, provider, models, expanded, searching, trailing_mb));
         }
         let mut rail = el()
             .key("settings-models-console-rail")
@@ -457,14 +450,10 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     open: bool,
     searching: bool,
     trailing_mb: bool,
-    painting: bool,
 ) -> El {
     let key = format!("settings-models-provider-{provider}");
     let anchor = format!("settings-models-group-menu-{provider}");
     let menu_open = s.popup().open_at(&anchor);
-    if painting {
-        return build_console_provider_card(s, p, provider, models, open, searching, trailing_mb, anchor, menu_open, true).key(key);
-    }
     let name = models.first().map(|m| m.group.as_str());
     let rows_hash = open.then(|| models_digest(s, models));
     let version = (
@@ -475,11 +464,11 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
         trailing_mb,
         menu_open,
         rows_hash,
-        pal_key(p),
+        super::pal_key(p),
         opencode_i18n::locale().id(),
     );
     rune::memo(key, version, || {
-        build_console_provider_card(s, p, provider, models, open, searching, trailing_mb, anchor, menu_open, false)
+        build_console_provider_card(s, p, provider, models, open, searching, trailing_mb, anchor, menu_open)
     })
 }
 
@@ -494,7 +483,6 @@ fn build_console_provider_card<H: SettingsHost + PopupHost + 'static>(
     trailing_mb: bool,
     anchor: String,
     menu_open: bool,
-    painting: bool,
 ) -> El {
     let name = models.first().map_or_else(|| provider.to_owned(), |m| m.group.to_string());
     let fold = provider.to_owned();
@@ -547,7 +535,7 @@ fn build_console_provider_card<H: SettingsHost + PopupHost + 'static>(
         let n = models.len();
         let mut inner = col().w_full().px(16.0).child(rule(0.5, p.border));
         for (at, m) in models.iter().enumerate() {
-            inner = inner.child(model_row(s, p, m, painting));
+            inner = inner.child(model_row(s, p, m));
             if at + 1 < n {
                 inner = inner.child(rule(0.5, p.border));
             }
@@ -594,14 +582,10 @@ fn group<H: SettingsHost + PopupHost + 'static>(
     free: bool,
     open: bool,
     searching: bool,
-    painting: bool,
 ) -> El {
     let key = format!("settings-models-provider-{category}");
     let anchor = format!("settings-models-group-menu-{category}");
     let menu_open = s.popup().open_at(&anchor);
-    if painting {
-        return build_group(s, p, category, models, free, open, searching, anchor, menu_open, true).key(key);
-    }
     let provider_id = models.first().map_or(category, |m| m.provider());
     let group_name = (!free).then(|| models.first().map(|m| m.group.as_str()));
     let rows_hash = open.then(|| models_digest(s, models));
@@ -614,11 +598,11 @@ fn group<H: SettingsHost + PopupHost + 'static>(
         searching,
         menu_open,
         rows_hash,
-        pal_key(p),
+        super::pal_key(p),
         opencode_i18n::locale().id(),
     );
     rune::memo(key, version, || {
-        build_group(s, p, category, models, free, open, searching, anchor, menu_open, false)
+        build_group(s, p, category, models, free, open, searching, anchor, menu_open)
     })
 }
 
@@ -633,7 +617,6 @@ fn build_group<H: SettingsHost + PopupHost + 'static>(
     searching: bool,
     anchor: String,
     menu_open: bool,
-    painting: bool,
 ) -> El {
     let provider_id = models.first().map_or(category, |m| m.provider());
     // Free models sit in their own section labeled "OpenCode Free"; paid providers keep their own name (`provider-group.tsx:106-107`).
@@ -660,23 +643,20 @@ fn build_group<H: SettingsHost + PopupHost + 'static>(
                 .child(dots),
         );
     if open {
-        let rows = models.iter().map(|m| model_row(s, p, m, painting)).collect();
+        let rows = models.iter().map(|m| model_row(s, p, m)).collect();
         section = section.child(catalog(p, "settings-models-list", rows));
     }
     section
 }
 
-fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model, painting: bool) -> El {
+fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
     let shown = s.model_visible(m);
     let row_key = format!("settings-model-{}", m.key);
-    if painting {
-        return build_model_row::<H>(p, m, shown).key(row_key);
-    }
     let version = (
         &*m.key,
         &*m.name,
         shown,
-        pal_key(p),
+        super::pal_key(p),
         opencode_i18n::locale().id(),
     );
     rune::memo(row_key, version, || build_model_row::<H>(p, m, shown))

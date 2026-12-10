@@ -232,10 +232,6 @@ impl SectionRows<'_> {
     }
 }
 
-fn pal_key(p: &Pal) -> (usize, u64, bool, bool, bool, u64) {
-    (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp())
-}
-
 fn build_shortcut_row<H: SettingsHost + 'static>(
     p: &Pal,
     capture: &Capture,
@@ -299,7 +295,8 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
     let cached = cached_entries(s);
     let capture = &st.capture;
     let reveal = crate::search::reveal_stamp(s);
-    let pal = pal_key(p);
+    let pal = super::pal_key(p);
+    let font_epoch = rune::text::font_epoch();
     let changed = !s.settings().keybinds.is_empty() || s.settings().terminal_leader_key.is_some();
     let reset = ghost_button::<H>(p, "settings-shortcuts-reset", t!("settings.shortcuts.reset.button"), None, false, changed, reset_button_pressed);
     let head = col()
@@ -354,6 +351,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
             cached.overrides_ver,
             cached.catalog_digest,
             pal,
+            font_epoch,
             cached.locale,
         );
         body = body.child(rune::memo(memo_key, version, || {

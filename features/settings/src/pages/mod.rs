@@ -663,6 +663,11 @@ pub fn no_results_words(p: &Pal, query: &str) -> Vec<El> {
         .collect()
 }
 
+/// Compact hash key for palette and readability state shared across Settings memos.
+pub(crate) fn pal_key(p: &Pal) -> (usize, u64, bool, bool, bool, u16) {
+    (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp())
+}
+
 /// Resolves the effective page rendered by [`view`], folding disabled gated pages to their
 /// fallbacks (`Roles -> Models`, `Secrets -> General`).
 pub(crate) fn resolved_page(s: &dyn SettingsHost) -> Page {

@@ -153,10 +153,10 @@ fn content_region<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     rune::region_with("settings-content-body", inputs, || col().w_full().child(pages::view(s, p)))
 }
 
-/// Untracked inputs for `"settings-content-body"` covering every non-`Tracked` dependency any
-/// non-plugin Settings page can read (palette, wrap/compact layout, locale, scale, pointer mode,
-/// server inventory/availability on per-server pages, keymap overrides, worktree sandboxes,
-/// minute timestamps, theme/notices scroller gutters, and About metadata).
+/// Untracked inputs for `"settings-content-body"`: palette/readability, wrap/compact layout,
+/// locale, scale, pointer mode, per-server inventory/availability, keymap overrides, plugin
+/// command catalog epoch, font epoch, theme registry generation, worktree sandboxes, minute
+/// timestamps, scroller gutters, and About metadata.
 fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -164,7 +164,7 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
 
     let mut h = DefaultHasher::new();
     (
-        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+        pages::pal_key(p),
         (crate::rows_wrap(), crate::compact()),
         opencode_i18n::locale().id(),
         opencode_ui::scroller::device_scale().to_bits(),
@@ -189,8 +189,26 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
     match page {
         Page::Providers => s.now_minute_ms().hash(&mut h),
         Page::Worktrees => (opencode_kit::model::project_sandboxes_version(), s.now_minute_ms()).hash(&mut h),
-        Page::Appearance => (opencode_ui::scroller::gutter("settings-theme-picker-scroll") > 0.0).hash(&mut h),
-        Page::Shortcuts | Page::Experimental => opencode_ui::keymap::overrides::version().hash(&mut h),
+        Page::Project(_, tab) => {
+            opencode_kit::model::project_sandboxes_version().hash(&mut h);
+            match tab {
+                pages::project::Tab::General => rune::text::font_epoch().hash(&mut h),
+                pages::project::Tab::Worktrees => s.now_minute_ms().hash(&mut h),
+                pages::project::Tab::Extensions => {}
+            }
+        }
+        Page::Appearance => (
+            opencode_ui::themes::generation(),
+            opencode_ui::scroller::gutter("settings-theme-picker-scroll") > 0.0,
+        )
+            .hash(&mut h),
+        Page::Shortcuts => (
+            opencode_ui::keymap::overrides::version(),
+            s.commands_catalog_version(),
+            rune::text::font_epoch(),
+        )
+            .hash(&mut h),
+        Page::Experimental => opencode_ui::keymap::overrides::version().hash(&mut h),
         Page::About => {
             let info = s.about_info();
             (
