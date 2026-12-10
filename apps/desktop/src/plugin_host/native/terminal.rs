@@ -294,20 +294,27 @@ pub fn version(app: &App, session: &str) -> u64 {
 pub fn screen_version(app: &App, session: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let term = app.kernel.slots.get(&crate::terminal::TERMINAL);
+    let a11y = term.a11y_active.get();
     let ws = workspace_for_session(app, &term.workspaces, session);
     hash_workspace_meta(ws, &mut h);
     if let Some(ws) = ws {
         ws.tabs.iter().for_each(|t| {
             crate::terminal::outer_shell_stamp(t).hash(&mut h);
+            if a11y {
+                t.session.generation().hash(&mut h);
+            }
         });
     }
     // Untracked clock: `terminal_surface::poll` mutates `TERMINAL` on bell rang/expiry while
-    // 2 Hz cursor blink splices directly inside each tab's `RetainedRegion`.
+    // 2 Hz cursor blink splices directly inside each tab's `RetainedRegion` (except under
+    // AccessKit screen-reader mode where the grid mounts directly on `SCREEN_KEY`).
     let now = *app.clock;
     let side = app.kernel.slots.get(&crate::panels::SIDE);
     (
+        a11y,
         term.bell.is_ringing(now),
         app.plugins.window_blurred.get(),
+        a11y && term.cursor_lit(now),
         app.composer.focused,
         side.focus.is_focused(),
         side.active_pane_focus,

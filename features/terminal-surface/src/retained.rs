@@ -225,10 +225,20 @@ impl TabRetained {
         self.ime_sync.get().rendered_pos()
     }
 
+    /// Resets cached generation and structural snapshots after a PTY session reattaches.
+    pub(crate) fn reset_for_reattach(&self) {
+        self.last_gen.set(u64::MAX);
+        self.last_outer.set(None);
+        self.last_scrollbar.set(ScrollbarSnapshot::default());
+        self.ime_sync.set(ImeSyncState::Unsynced);
+    }
+
     /// Records the structural state committed by an outer full rebuild of `tab`.
+    /// `snap_gen` MUST be read before `snap` so concurrent publishes never skip a frame.
     pub(crate) fn note_outer_rendered(
         &self,
         tab: &TerminalTab,
+        snap_gen: u64,
         snap: &TerminalSnapshot,
         ime_pos: Option<(u16, u16)>,
     ) {
@@ -242,7 +252,7 @@ impl TabRetained {
         let stamp = compute_outer_stamp(tab, snap, ime_pos);
         self.last_outer.set(Some(stamp));
         self.last_scrollbar.set(snap.scrollbar);
-        self.last_gen.set(tab.session.generation());
+        self.last_gen.set(snap_gen);
     }
 
     /// Steps [`ImeSyncState`] in place and returns its effects.

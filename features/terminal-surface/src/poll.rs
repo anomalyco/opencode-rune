@@ -134,6 +134,8 @@ fn attach_terminal(
     match TerminalSession::spawn_persistent_pty(srv, id.to_owned(), config, observer, waker) {
         Ok(session) => {
             tab.session.reattach(session);
+            grid::evict_tab_rows(id);
+            tab.retained.reset_for_reattach();
             tab.fit = Cell::new(mount::Fit::Unmeasured);
             tab.drag = mount::TextDrag::Idle;
             tab.edge_scroll = None;
@@ -148,12 +150,55 @@ fn attach_terminal(
     }
 }
 
-/// Routes pure live PTY output and 2 Hz cursor blink updates directly into each mounted tab's
+#[inline]
+fn ws_active_id(ws: &crate::TerminalWorkspace) -> Option<&str> {
+    ws.active.as_deref().or_else(|| ws.tabs.first().map(|t| t.id.as_str()))
+}
+
+/// Unified focus predicate matching `render_terminal_pane` across wide side/split/bottom panes,
+/// narrow mobile view, and Storybook stages.
+fn tab_is_focused(
+    host: &dyn TerminalSurfaceHost,
+    wk: &str,
+    ws: &crate::TerminalWorkspace,
+    tab: &TerminalTab,
+    side_focus: Option<&(String, String)>,
+) -> bool {
+    if host.is_story_stage() {
+        return host.terminal_untracked().story.is_focused()
+            && ws_active_id(ws) == Some(tab.id.as_str());
+    }
+    if host.is_window_blurred() {
+        return false;
+    }
+    if grid::is_tab_narrow_shown(&tab.id) {
+        return !host.is_composer_focused() && ws_active_id(ws) == Some(tab.id.as_str());
+    }
+    side_focus.is_some_and(|(fw, fid)| fw == wk && *fid == tab.id)
+}
+
+#[derive(Clone, Copy)]
+enum PendingImeWake {
+    None,
+    At(f64),
+    Cancel,
+}
+
+struct PendingTabCommit<'a> {
+    tab: &'a TerminalTab,
+    new_gen: Option<u64>,
+    new_scrollbar: Option<terminal::ScrollbarSnapshot>,
+    ime_next: Option<(ImeSyncState, PendingImeWake)>,
+    screen_token: Option<RegionToken>,
+    scrollbar_token: Option<RegionToken>,
+}
+
+/// Routes pure live PTY output and 2 Hz cursor blink updates atomically into each mounted tab's
 /// `RetainedRegion` handles (`screen` + `scrollbar`) via `Tx::invalidate_region`.
 ///
-/// Returns `true` when every visible dirty tab was spliced through its mounted `RetainedRegion`
-/// with zero outer structural changes (so `poll_terminal` returns `false` and Rune skips root
-/// `App::view()` via `CommitKind::Retained`), or `false` when a full rebuild is required.
+/// Validates EVERY dirty tab before mutating any `Cell` or `Tx` wake, returning `true` only when
+/// every visible dirty tab was spliced through its mounted `RetainedRegion` with zero outer
+/// structural changes (so `poll_terminal` returns `false` and Rune skips root `App::view()`).
 fn try_route_retained_updates(
     host: &dyn TerminalSurfaceHost,
     tx: &mut Tx,
@@ -161,37 +206,39 @@ fn try_route_retained_updates(
     blink_flipped: bool,
 ) -> bool {
     let pane = host.terminal_untracked();
+    if pane.a11y_active.get() {
+        return false;
+    }
     let story = host.is_story_stage();
-    let focus = if story || host.is_window_blurred() {
+    let side_focus = if story || host.is_window_blurred() {
         None
     } else {
         side_ops::terminal_focus(host)
     };
-    let mut tokens: Vec<RegionToken> = Vec::new();
+    let mut commits: Vec<PendingTabCommit<'_>> = Vec::new();
 
     for (wk, ws) in &pane.workspaces {
-        let story_active = story.then(|| {
-            ws.active
-                .as_deref()
-                .or_else(|| ws.tabs.first().map(|t| t.id.as_str()))
-        });
+        let active_id = ws_active_id(ws);
         for tab in &ws.tabs {
             let cur_gen = tab.session.generation();
             let gen_changed = cur_gen != tab.retained.last_gen.get();
-            let tab_focused = if story {
-                pane.story.is_focused() && story_active.flatten() == Some(tab.id.as_str())
-            } else {
-                focus.as_ref().is_some_and(|(fw, fid)| fw == wk && *fid == tab.id)
-            };
+            let tab_focused = tab_is_focused(host, wk, ws, tab, side_focus.as_ref());
             if !gen_changed && !(blink_flipped && tab_focused) {
                 continue;
             }
             let mounted = tab.retained.both_mounted();
             let shown = mounted
                 || is_tab_shown(host, &tab.id)
-                || (story && story_active.flatten() == Some(tab.id.as_str()));
+                || (story && active_id == Some(tab.id.as_str()));
             if !shown {
-                tab.retained.last_gen.set(cur_gen);
+                commits.push(PendingTabCommit {
+                    tab,
+                    new_gen: Some(cur_gen),
+                    new_scrollbar: None,
+                    ime_next: None,
+                    screen_token: None,
+                    scrollbar_token: None,
+                });
                 continue;
             }
             if !mounted {
@@ -204,30 +251,64 @@ fn try_route_retained_updates(
                 if tab.retained.last_outer.get() != Some(outer) {
                     return false;
                 }
-                if tab_focused && !snap.cursor.password_input {
+                let mut next_ime = tab.retained.ime_sync.get();
+                let ime_effects = if tab_focused && !snap.cursor.password_input {
                     let pos = retained::cursor_ime_cell(&snap);
-                    let effects = tab.retained.step_ime(ImeSyncEvent::Observed { pos, now });
-                    if retained::apply_ime_effects(effects, tx) {
-                        return false;
-                    }
+                    next_ime.step(ImeSyncEvent::Observed { pos, now })
                 } else {
-                    let effects = tab.retained.step_ime(ImeSyncEvent::Hidden);
-                    let _ = retained::apply_ime_effects(effects, tx);
+                    next_ime.step(ImeSyncEvent::Hidden)
+                };
+                let mut ime_wake = PendingImeWake::None;
+                for effect in ime_effects {
+                    match effect {
+                        retained::ImeSyncEffect::SyncFullRebuild => return false,
+                        retained::ImeSyncEffect::WakeAt(due) => ime_wake = PendingImeWake::At(due),
+                        retained::ImeSyncEffect::CancelWake => ime_wake = PendingImeWake::Cancel,
+                    }
                 }
-                tokens.push(tab.retained.screen.token());
-                if snap.scrollbar != tab.retained.last_scrollbar.get() {
-                    tab.retained.last_scrollbar.set(snap.scrollbar);
-                    tokens.push(tab.retained.scrollbar.token());
-                }
-                tab.retained.last_gen.set(cur_gen);
+                let sb_changed = snap.scrollbar != tab.retained.last_scrollbar.get();
+                commits.push(PendingTabCommit {
+                    tab,
+                    new_gen: Some(cur_gen),
+                    new_scrollbar: sb_changed.then_some(snap.scrollbar),
+                    ime_next: Some((next_ime, ime_wake)),
+                    screen_token: Some(tab.retained.screen.token()),
+                    scrollbar_token: sb_changed.then(|| tab.retained.scrollbar.token()),
+                });
             } else {
-                tokens.push(tab.retained.screen.token());
+                commits.push(PendingTabCommit {
+                    tab,
+                    new_gen: None,
+                    new_scrollbar: None,
+                    ime_next: None,
+                    screen_token: Some(tab.retained.screen.token()),
+                    scrollbar_token: None,
+                });
             }
         }
     }
 
-    for token in tokens {
-        tx.invalidate_region(token);
+    for commit in commits {
+        if let Some((next_ime, wake)) = commit.ime_next {
+            commit.tab.retained.ime_sync.set(next_ime);
+            match wake {
+                PendingImeWake::None => {}
+                PendingImeWake::At(due) => tx.wake_at_key(retained::IME_SYNC_WAKE_KEY, due),
+                PendingImeWake::Cancel => tx.cancel_wake(retained::IME_SYNC_WAKE_KEY),
+            }
+        }
+        if let Some(sb) = commit.new_scrollbar {
+            commit.tab.retained.last_scrollbar.set(sb);
+        }
+        if let Some(g) = commit.new_gen {
+            commit.tab.retained.last_gen.set(g);
+        }
+        if let Some(token) = commit.screen_token {
+            tx.invalidate_region(token);
+        }
+        if let Some(token) = commit.scrollbar_token {
+            tx.invalidate_region(token);
+        }
     }
     true
 }
@@ -393,51 +474,35 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
         }
     }
 
-    // Check resting `terminal-ime` settle deadlines for mounted tabs.
-    if !needs_root_rebuild {
-        for ws in host.terminal_untracked().workspaces.values() {
-            for tab in &ws.tabs {
-                if matches!(tab.retained.ime_sync.get(), ImeSyncState::Pending { .. }) {
-                    let effects = tab.retained.step_ime(ImeSyncEvent::Tick { now });
-                    if retained::apply_ime_effects(effects, tx) {
-                        needs_root_rebuild = true;
-                    }
+    // Always step resting `terminal-ime` settle deadlines so expired `Pending` states never strand
+    // behind a concurrent `needs_root_rebuild` event.
+    for ws in host.terminal_untracked().workspaces.values() {
+        for tab in &ws.tabs {
+            if matches!(tab.retained.ime_sync.get(), ImeSyncState::Pending { .. }) {
+                let effects = tab.retained.step_ime(ImeSyncEvent::Tick { now });
+                if retained::apply_ime_effects(effects, tx) {
+                    needs_root_rebuild = true;
                 }
             }
         }
     }
 
-    let visible_and_focused = if host.terminal_untracked().workspaces.is_empty() {
-        false
-    } else if host.is_story_stage() {
-        host.terminal_untracked().story.is_focused()
-    } else {
-        !host.is_window_blurred() && side_ops::terminal_focus(host).is_some()
-    };
-
     let mut blink_flipped = false;
-    if visible_and_focused {
-        let focused_tab = if host.is_story_stage() {
-            ops::active_terminal_workspace_key(host).and_then(|k| {
-                let ws = host.terminal_untracked().workspaces.get(&k)?;
-                let id = ws
-                    .active
-                    .as_deref()
-                    .or_else(|| ws.tabs.first().map(|t| t.id.as_str()))?;
-                Some((k, id.to_owned()))
-            })
+    if !host.terminal_untracked().workspaces.is_empty() {
+        let side_focus = if host.is_story_stage() || host.is_window_blurred() {
+            None
         } else {
             side_ops::terminal_focus(host)
         };
-        let blinks = focused_tab
-            .as_ref()
-            .and_then(|(k, id)| {
-                let ws = host.terminal_untracked().workspaces.get(k)?;
-                let tab = ws.tabs.iter().find(|t| t.id == *id)?;
+        let blinks = host.terminal_untracked().workspaces.iter().any(|(wk, ws)| {
+            ws.tabs.iter().any(|tab| {
+                if !tab_is_focused(host, wk, ws, tab, side_focus.as_ref()) {
+                    return false;
+                }
                 let c = tab.session.peek().cursor;
-                Some(c.visible && c.in_viewport && c.blinking)
+                c.visible && c.in_viewport && c.blinking
             })
-            .unwrap_or(false);
+        });
 
         if blinks {
             let blink = host.terminal_untracked().blink_state();

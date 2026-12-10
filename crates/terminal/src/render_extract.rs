@@ -313,6 +313,12 @@ fn extract_row(
                 (u64::from(b.r) << 16) | (u64::from(b.g) << 8) | u64::from(b.b),
             );
         }
+        if let Some(uc) = underline_color {
+            mix(
+                &mut hash,
+                0x100_0000 | (u64::from(uc.r) << 16) | (u64::from(uc.g) << 8) | u64::from(uc.b),
+            );
+        }
 
         if bg.is_some() || selected {
             match bg_spans.last_mut() {
@@ -341,6 +347,8 @@ fn extract_row(
         });
         col = col.saturating_add(1);
     }
+
+    mix(&mut hash, u64::from(header.wrapped));
 
     TerminalRow {
         id,

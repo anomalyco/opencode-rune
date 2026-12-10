@@ -11,30 +11,42 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use opencode_ui::palette::Pal;
 use rune::time::Instant;
-use rune::{Color, GridRow, LineCap, Shape, Span, TextStyle};
+use rune::{Color, Family, GridRow, LineCap, Shape, Span, TextStyle};
 use terminal::{CellFlags, RenderedCell, TerminalRow, TerminalSnapshot, UnderlineKind};
 
 use crate::draw::{draw_cell_art, draw_special_underline};
 use crate::{TerminalPane, panel_key};
 
-/// Style and palette signature governing shaped `GridRow` validity.
+/// Style, font family/epoch, and palette signature governing shaped `GridRow` validity.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowStyleSig {
     style_key: (u8, u32, u32, u32, u32),
+    family_tag: u8,
+    family_ptr: usize,
+    font_epoch: u64,
     dark: bool,
     selection_rgba: [u32; 4],
 }
 
 impl RowStyleSig {
     #[inline]
-    fn new(style_key: (u8, u32, u32, u32, u32), p: &Pal) -> Self {
+    fn new(style_key: (u8, u32, u32, u32, u32), style: TextStyle, p: &Pal) -> Self {
+        let (family_tag, family_ptr) = match style.family {
+            Family::Named(list) => (1, list.as_ptr() as usize),
+            Family::SystemMono => (2, 0),
+            Family::Mono => (3, 0),
+            Family::Sans => (4, 0),
+        };
         Self {
             style_key,
+            family_tag,
+            family_ptr,
+            font_epoch: rune::text::font_epoch(),
             dark: p.dark,
             selection_rgba: [
                 p.selection.r.to_bits(),
@@ -72,7 +84,7 @@ struct TabGridCache {
     vis: TabVis,
     style_sig: Option<RowStyleSig>,
     last_gen: u64,
-    last_snap_ptr: usize,
+    last_snap: Weak<TerminalSnapshot>,
     /// Viewport-indexed rows from the previous build (`len <= slot_rows`).
     slots: Vec<SlotRow>,
     /// Double-buffered next-frame row vec (cleared immediately after swap so evicted `Rc`s drop).
@@ -326,8 +338,7 @@ pub(super) fn build_rows(
     shown: bool,
 ) -> Vec<Rc<GridRow>> {
     let now = Instant::now();
-    let style_sig = RowStyleSig::new(style_key, p);
-    let snap_ptr = Arc::as_ptr(snap) as usize;
+    let style_sig = RowStyleSig::new(style_key, style, p);
     GRID_ROWS.with_borrow_mut(|cache| {
         let tab_cache = if let Some(existing) = cache.get_mut(tab_id) {
             existing
@@ -341,7 +352,7 @@ pub(super) fn build_rows(
                 },
                 style_sig: None,
                 last_gen: u64::MAX,
-                last_snap_ptr: 0,
+                last_snap: Weak::new(),
                 slots: Vec::with_capacity(slot_rows),
                 scratch: Vec::with_capacity(slot_rows),
                 lookup: HashMap::new(),
@@ -354,10 +365,10 @@ pub(super) fn build_rows(
             tab_cache.vis = TabVis::Hidden { since: now };
         }
 
-        // Tier 0: identical snapshot pointer + generation + style + row count (0 hashes, 0 rebuilds).
+        // Tier 0: identical live snapshot Arc (via Weak to prevent ABA reuse) + generation + style + row count.
         if tab_cache.style_sig == Some(style_sig)
             && tab_cache.last_gen == snap_gen
-            && tab_cache.last_snap_ptr == snap_ptr
+            && tab_cache.last_snap.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, snap))
             && tab_cache.slots.len() == slot_rows
         {
             return tab_cache.slots.iter().map(|s| Rc::clone(&s.row)).collect();
@@ -367,6 +378,7 @@ pub(super) fn build_rows(
             tab_cache.slots.clear();
             tab_cache.empty_row = None;
             tab_cache.lookup.clear();
+            tab_cache.last_snap = Weak::new();
             tab_cache.style_sig = Some(style_sig);
         }
 
@@ -442,7 +454,7 @@ pub(super) fn build_rows(
             lookup.shrink_to(0);
         }
         tab_cache.last_gen = snap_gen;
-        tab_cache.last_snap_ptr = snap_ptr;
+        tab_cache.last_snap = Arc::downgrade(snap);
         rows
     })
 }

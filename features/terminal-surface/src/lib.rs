@@ -316,6 +316,9 @@ pub struct TerminalPane {
     /// The appearance the window last drew in, resolved from the System setting; state
     /// updates have no `Cx` to ask.
     pub painted_dark: Cell<Option<bool>>,
+    /// Whether the native AccessKit accessibility adapter is active for this window (synced once
+    /// per root view pass via `Cx::a11y_active`, never inside a `RetainedRegion` builder).
+    pub a11y_active: Cell<bool>,
     pub dirty_flag: Arc<AtomicBool>,
     pub story: StoryStage,
     /// The tab whose title is a field (`TerminalTabLabel`'s inline rename).

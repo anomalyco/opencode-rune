@@ -87,9 +87,25 @@ impl TerminalSurfaceHost for App {
         increased_contrast: bool,
     ) -> std::sync::Arc<opencode_ui::palette::Pal> {
         let settings = rune::Tracked::untracked(&self.settings);
+        let settings_open = self
+            .kernel
+            .slots
+            .try_untracked(&crate::settings::SETTINGS_SCREEN)
+            .is_some_and(|screen| screen.is_open());
+        let theme_id = if settings_open
+            && let Some(preview) = self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_PAGES)
+                .and_then(|pages| pages.theme_picker.preview_id())
+        {
+            preview
+        } else {
+            settings.theme.as_str()
+        };
         match system_contrast {
             Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
-            None => crate::themes::set_active(settings.theme.as_str()),
+            None => crate::themes::set_active(theme_id),
         }
         crate::themes::set_raised_contrast(increased_contrast);
         let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
