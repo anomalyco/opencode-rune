@@ -24,9 +24,11 @@ const READY_CAP: usize = 16;
 const READY_MAX_BYTES: usize = 8 << 20;
 /// Cap on remembered `State::Failed` entries so offline/error runs cannot grow `states` forever.
 const FAILED_CAP: usize = 64;
+/// Target heap-byte ceiling retained across off-tab and off-epoch `State::Ready` entries during
+/// active 30-second and 5-minute maintenance sweeps.
+const COLD_TRIM_BUDGET: usize = 1 << 20;
 /// Drop evicted or forgotten `Box<[TurnDiffFile]>` slices off the UI thread at or above this size.
-#[cfg(not(target_arch = "wasm32"))]
-const OFF_THREAD_DROP_BYTES: usize = 1 << 20;
+const OFF_THREAD_DROP_BYTES: usize = 256 << 10;
 /// Minimum `HashMap` capacity kept before `shrink_to_fit` runs on `states`.
 const STATES_SHRINK_FLOOR: usize = 16;
 
@@ -114,13 +116,10 @@ fn retire_diffs(evicted: Vec<Box<[TurnDiffFile]>>, bytes: usize) {
     if evicted.is_empty() {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if bytes >= OFF_THREAD_DROP_BYTES {
-        drop(rune::task::spawn("turn-diff-free", move || drop(evicted)));
+        opencode_ui::drop_off_ui(evicted);
         return;
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = bytes;
     drop(evicted);
 }
 
@@ -321,6 +320,71 @@ impl TurnDiffs {
 
     pub fn forget(&mut self, session: &str) {
         self.retain(&|s| s != session);
+    }
+
+    /// Fast read-only pre-check for [`Self::trim_cold`] so clean windows never bump `Tracked`.
+    pub fn has_trimmable(&self, active_sid: Option<&str>, full_rest: bool) -> bool {
+        if full_rest {
+            return self.states.values().any(|st| matches!(st, State::Ready { .. }));
+        }
+        let hot_floor = self.epoch.saturating_sub(1);
+        let mut ready_bytes = 0usize;
+        let mut has_cold = false;
+        for (k, st) in &self.states {
+            if let State::Ready { bytes, seen_epoch, .. } = st {
+                ready_bytes = ready_bytes.saturating_add(*bytes);
+                if active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor {
+                    has_cold = true;
+                }
+            }
+        }
+        has_cold && ready_bytes > COLD_TRIM_BUDGET
+    }
+
+    /// Evicts cold `State::Ready` turn diffs: clears all ready entries on single-window full rest,
+    /// or trims off-tab and off-epoch entries down to [`COLD_TRIM_BUDGET`] (`1 MiB`) during active
+    /// and maintenance sweeps while keeping currently visible active-tab cards resident.
+    pub fn trim_cold(&mut self, active_sid: Option<&str>, full_rest: bool) {
+        let mut evicted = Vec::new();
+        let mut evicted_bytes = 0usize;
+        if full_rest {
+            self.states.retain(|_, st| {
+                if let State::Ready { diffs, bytes, .. } = st {
+                    evicted_bytes = evicted_bytes.saturating_add(*bytes);
+                    evicted.push(std::mem::take(diffs));
+                    return false;
+                }
+                true
+            });
+        } else {
+            let hot_floor = self.epoch.saturating_sub(1);
+            let mut ready_bytes = self.estimated_bytes();
+            while ready_bytes > COLD_TRIM_BUDGET {
+                let oldest_cold = self
+                    .states
+                    .iter()
+                    .filter_map(|(k, st)| match st {
+                        State::Ready { seq, seen_epoch, .. }
+                            if active_sid != Some(&*k.0) || seen_epoch.get() < hot_floor =>
+                        {
+                            Some((k, active_sid == Some(&*k.0), seq.get()))
+                        }
+                        _ => None,
+                    })
+                    .min_by_key(|&(_, on_active, seq)| (on_active, seq))
+                    .map(|(k, _, _)| k.clone());
+                let Some(k) = oldest_cold else { break };
+                if let Some(State::Ready { diffs, bytes, .. }) = self.states.remove(&k) {
+                    ready_bytes = ready_bytes.saturating_sub(bytes);
+                    evicted_bytes = evicted_bytes.saturating_add(bytes);
+                    evicted.push(diffs);
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            maybe_shrink_states(&mut self.states);
+            retire_diffs(evicted, evicted_bytes);
+        }
     }
 }
 

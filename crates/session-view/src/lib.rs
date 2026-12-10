@@ -60,6 +60,24 @@ pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
     timeline::rest_trim(keep_sessions, full_rest);
     tools::rest_trim(keep_sessions, full_rest);
 }
+
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches against all open/kept
+/// sessions (preserving 0 ms tab switches) and trims tool-view byte LRUs (`12 -> 2 MiB`) via
+/// `tools::rest_trim(Some(keep_sessions), false)`.
+pub fn trim_caches_active(keep_sessions: &[&str]) {
+    timeline::retain_sessions(keep_sessions);
+    tools::rest_trim(Some(keep_sessions), false);
+}
+
+/// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code
+/// TLS caches (`projection`, `turn_cache`, `group_hash`, `stamp_cache`, `turn_of`, `VIEWABLE`).
+pub fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    timeline::forget_sessions(session_ids);
+    tools::plain::forget_viewable_sessions(session_ids);
+}
 pub mod user_parts;
 pub mod user_quotes;
 pub mod working;

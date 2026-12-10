@@ -392,6 +392,32 @@ fn run_all_servers(s: &mut App, active_tab: Option<&SessionKey>, recent: &[Sessi
         if Tracked::untracked(&s.launch).cold_transcripts.keys().any(|id| drop_global.contains(id)) {
             s.launch.cold_transcripts.retain(|id, _| !drop_global.contains(id));
         }
+        let hibernate_files: Vec<&str> = s
+            .kernel
+            .slots
+            .try_untracked(&crate::files::FILES)
+            .map(|f| {
+                drop_global
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|sid| f.has_hibernatable_payloads(sid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !hibernate_files.is_empty() {
+            let _ = crate::files::hibernate_sessions(s, &hibernate_files);
+        }
+        if !other_unreported {
+            let other_all_shown = windows::other_windows_all_shown(&Tracked::untracked(&s.window).id);
+            let forget_tls: Vec<String> = drop_global
+                .iter()
+                .filter(|id| !other_all_shown.iter().any(|shown| shown == *id))
+                .cloned()
+                .collect();
+            if !forget_tls.is_empty() {
+                session_view::forget_sessions(&forget_tls);
+            }
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     crate::purge_free_pages_soft();

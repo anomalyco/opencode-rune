@@ -205,3 +205,7 @@ pub fn linked<S: TimelineHost>(p: &Pal, body: &str, font: rune::TextStyle, ink: 
         s.open_link(url, tx);
     })
 }
+
+pub(crate) fn forget_viewable_sessions(session_ids: &[String]) {
+    super::execute::forget_viewable_sessions(session_ids);
+}
