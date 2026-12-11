@@ -50,8 +50,8 @@ pub fn renderer_override() -> Option<RendererOverride> {
 /// When a real attended launch resolves to a saved [`Renderer::Gpu`] (`CpuFirst::Gpu`, which
 /// opens on the CPU renderer and hands over to the GPU in the background), an explicit startup
 /// probe guard (`gpu_probe`) still protects against startup crashes: if the previous saved-GPU
-/// launch exited before drawing frame 1, this launch automatically recovers to [`Renderer::Auto`]
-/// and persists the reset before clearing the guard.
+/// launch exited before presenting a settled GPU (or final CPU fallback) frame, this launch
+/// automatically recovers to [`Renderer::Auto`] and persists the reset before clearing the guard.
 pub fn launch_renderer() -> Renderer {
     static LAUNCH: OnceLock<Renderer> = OnceLock::new();
     *LAUNCH.get_or_init(|| {
@@ -90,11 +90,18 @@ pub fn launch_cpu_first() -> rune::CpuFirst {
     launch_renderer().cpu_first()
 }
 
-/// Marks that the first window frame drew cleanly, clearing an armed GPU startup probe guard
-/// (and finalizing a recovered `Auto` reset once storage is ready).
-pub fn confirm_renderer_frame() {
+/// Marks that a window frame drew cleanly with `active_renderer` and `render_tier`, clearing an
+/// armed GPU startup probe guard once the renderer settles on GPU (or falls back permanently to
+/// [`rune::RenderTier::SoftwareCpu`]) and finalizing a recovered `Auto` reset once storage is
+/// ready.
+pub fn confirm_renderer_frame(
+    active_renderer: rune::RendererKind,
+    render_tier: Option<rune::RenderTier>,
+) {
     #[cfg(not(target_arch = "wasm32"))]
-    gpu_probe::confirm_first_frame();
+    gpu_probe::confirm_frame(active_renderer, render_tier);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (active_renderer, render_tier);
 }
 
 /// Finalizes a recovered `Auto` reset once backing storage finishes joining, flushing the reset
@@ -112,21 +119,21 @@ mod gpu_probe {
     use opencode_feature_settings::Renderer;
 
     /// Tiny marker file in `dirs::data()` armed before opening a saved `Renderer::Gpu` window and
-    /// removed as soon as frame 1 draws cleanly (or after a recovered `Auto` reset is confirmed
-    /// flushed on disk).
+    /// removed once a settled GPU (or final `RenderTier::SoftwareCpu` fallback) frame draws
+    /// cleanly, or after a recovered `Auto` reset is confirmed flushed on disk.
     const MARKER: &str = "renderer-gpu-probe";
 
     /// Explicit startup-probe state machine guarding saved `Renderer::Gpu` (`CpuFirst::Gpu`)
-    /// launches against startup crashes before frame 1.
+    /// launches against crashes before GPU handover (or final CPU fallback) settles.
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum State {
         /// Not launched from a saved `Renderer::Gpu` preference (or arming fell back to `Auto`).
         #[default]
         Inactive = 0,
-        /// Marker written to disk; cleared once frame 1 draws cleanly.
+        /// Marker written to disk; cleared once a settled GPU (or final CPU fallback) frame draws.
         Armed = 1,
-        /// Previous saved `Renderer::Gpu` launch died before frame 1; fell back to `Auto` and
+        /// Previous saved `Renderer::Gpu` launch died before settling; fell back to `Auto` and
         /// keeping the marker on disk until the reset flushes durably to storage.
         Recovered = 2,
         /// Synchronously flushing the recovered `Auto` reset to on-disk storage.
@@ -134,7 +141,7 @@ mod gpu_probe {
         /// Flush of the recovered `Auto` reset timed out or reported write trouble; marker stays
         /// on disk so the next launch still recovers cleanly without spinning on the UI thread.
         RecoveryUnconfirmed = 4,
-        /// Frame 1 drew cleanly (or recovered reset flushed durably) and the marker was removed.
+        /// Settled frame drew cleanly (or recovered reset flushed durably) and marker was removed.
         Cleared = 5,
     }
 
@@ -155,7 +162,7 @@ mod gpu_probe {
     enum Event {
         LaunchSavedGpu { previous_marker_present: bool },
         ArmFailed,
-        FirstFrameDrawn,
+        SettledFrameDrawn,
         BeginRecoveryFlush,
         RecoveryFlushSucceeded,
         RecoveryFlushFailed,
@@ -194,7 +201,7 @@ mod gpu_probe {
                 *state = State::Inactive;
                 Effect::None
             }
-            (State::Armed, Event::FirstFrameDrawn) => {
+            (State::Armed, Event::SettledFrameDrawn) => {
                 *state = State::Cleared;
                 Effect::ClearMarker
             }
@@ -280,7 +287,7 @@ mod gpu_probe {
                 saved.renderer = Renderer::Auto;
                 crate::settings::save(&saved);
                 eprintln!(
-                    "renderer: previous GPU launch did not reach frame 1; fell back to Automatic"
+                    "renderer: previous GPU launch did not settle; fell back to Automatic"
                 );
                 Renderer::Auto
             }
@@ -288,11 +295,21 @@ mod gpu_probe {
         }
     }
 
-    pub(super) fn confirm_first_frame() {
+    pub(super) fn confirm_frame(
+        active_renderer: rune::RendererKind,
+        render_tier: Option<rune::RenderTier>,
+    ) {
         match State::from_u8(PROBE.load(Ordering::Acquire)) {
             State::Armed => {
+                // Under `CpuFirst::Gpu`, frame 1 paints on `CpuPainter` with `render_tier == None`
+                // while background GPU init runs. Keep the guard armed until either a GPU frame
+                // presents or `render_tier` settles (such as permanent `RenderTier::SoftwareCpu`
+                // fallback, so a clean no-GPU run does not falsely trip recovery on next launch).
+                if active_renderer.is_cpu() && render_tier.is_none() {
+                    return;
+                }
                 let mut next = State::Armed;
-                let effect = step(&mut next, Event::FirstFrameDrawn);
+                let effect = step(&mut next, Event::SettledFrameDrawn);
                 if PROBE
                     .compare_exchange(
                         State::Armed as u8,
