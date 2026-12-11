@@ -511,28 +511,12 @@ impl EngineManager {
         );
         let media_gate = Arc::new(crate::media_gate::TabMediaGate::new());
         let display = TabDisplayHandler::new(
-            u64::MAX,
-            None,
-            snap.clone(),
-            prompts.clone(),
-            media_gate.clone(),
-            self.permissions.clone(),
-            None,
-            favicon,
-            null_out.clone(),
-            self.events.clone(),
+            u64::MAX, None, snap.clone(), prompts.clone(), media_gate.clone(),
+            self.permissions.clone(), None, favicon, None, null_out.clone(), self.events.clone(),
         );
         let load = TabLoadHandler::new(
-            u64::MAX,
-            file_roots.clone(),
-            None,
-            snap.clone(),
-            prompts.clone(),
-            media_gate.clone(),
-            diagnostics.clone(),
-            Arc::new(AtomicBool::new(false)),
-            null_out.clone(),
-            self.events.clone(),
+            u64::MAX, file_roots.clone(), None, snap.clone(), prompts.clone(), media_gate.clone(),
+            diagnostics.clone(), Arc::new(AtomicBool::new(false)), None, null_out.clone(), self.events.clone(),
         );
         let request = TabRequestHandler::new(
             u64::MAX,

@@ -115,6 +115,9 @@ wrap_frame_handler! {
                 .as_deref()
                 .map(|f| CefString::from(&f.identifier()).to_string())
                 .filter(|id| !id.is_empty());
+            if let Some(gate) = &self.notification_gate {
+                gate.on_main_frame_changed(fid.as_deref());
+            }
             if self.prompts.on_main_frame_changed(fid)
                 && let Some(frame) = new_frame
             {
@@ -256,12 +259,15 @@ wrap_client! {
             }
             let Some(frame) = frame else { return 0 };
             let Some(msg) = message else { return 0 };
-            let name = CefString::from(&msg.name()).to_string();
-            if name == "opencode.renderer_pid" {
+            let msg_name = msg.name();
+            if crate::notification_gate::cef_string_eq_ascii(&msg_name, "opencode.renderer_pid") {
                 if frame.is_main() == 0 {
                     return 0;
                 }
-                if let Some(args) = msg.argument_list() {
+                if let Some(args) = msg.argument_list()
+                    && args.size() > 0
+                    && args.get_type(0) == ValueType::INT
+                {
                     let pid = args.int(0);
                     if pid > 0 {
                         let fid = CefString::from(&frame.identifier()).to_string();
@@ -276,7 +282,7 @@ wrap_client! {
             let Some(bridge) = self.native_bridge.as_ref() else {
                 return 0;
             };
-            if name == crate::notification_gate::MSG_NOTIF {
+            if crate::notification_gate::cef_string_eq_ascii(&msg_name, crate::notification_gate::MSG_NOTIF) {
                 // Fail closed on all iframes/subframes so a sandboxed iframe with an `https://`
                 // URL can never spoof the top-level origin.
                 if frame.is_main() == 0
@@ -286,16 +292,17 @@ wrap_client! {
                     return 1;
                 }
                 let Some(args) = msg.argument_list() else { return 1 };
-                if args.size() < 3 {
+                if args.size() < 3
+                    || args.get_type(0) != ValueType::INT
+                    || args.get_type(1) != ValueType::INT
+                    || args.get_type(2) != ValueType::INT
+                {
                     return 1;
                 }
-                let Some(op) = read_bounded_ipc_utf8(&args, 0, 8) else {
-                    return 1;
-                };
-                if op != "show" && op != "close" {
-                    return 1;
-                }
-                if args.get_type(1) != ValueType::INT || args.get_type(2) != ValueType::INT {
+                let op = args.int(0);
+                if op != crate::notification_gate::NOTIF_OP_SHOW
+                    && op != crate::notification_gate::NOTIF_OP_CLOSE
+                {
                     return 1;
                 }
                 let ctx_gen = args.int(1);
@@ -303,26 +310,23 @@ wrap_client! {
                 if ctx_gen <= 0 || page_id <= 0 {
                     return 1;
                 }
+                let Some(b) = browser.as_deref() else { return 1 };
+                let Some(main_frame) = b.main_frame() else { return 1 };
                 let fid = CefString::from(&frame.identifier()).to_string();
-                if fid.is_empty() {
+                if fid.is_empty() || CefString::from(&main_frame.identifier()).to_string() != fid {
                     return 1;
                 }
                 let main_url = CefString::from(&frame.url()).to_string();
-                if bridge.notification_gate.is_main_sandboxed(&main_url) {
-                    return 1;
-                }
-                let Some(origin) = crate::prompts::origin_of(&main_url)
+                let Some(origin) = browser_policy::destination_origin(&main_url)
                     .filter(|o| crate::prompts::is_secure_origin(o))
                 else {
                     return 1;
                 };
-                let (permission_granted, title, body) = if op == "show" {
+                if !bridge.notification_gate.is_committed_unsandboxed(&fid, &main_url, &origin) {
+                    return 1;
+                }
+                let (permission_granted, title, body) = if op == crate::notification_gate::NOTIF_OP_SHOW {
                     if args.size() < 5 {
-                        return 1;
-                    }
-                    let Some(b) = browser.as_deref() else { return 1 };
-                    let Some(main_frame) = b.main_frame() else { return 1 };
-                    if CefString::from(&main_frame.identifier()).to_string() != fid {
                         return 1;
                     }
                     let Some(ctx) = b
@@ -360,7 +364,7 @@ wrap_client! {
                     bridge.tab_id,
                     fid,
                     origin,
-                    &op,
+                    op,
                     permission_granted,
                     ctx_gen,
                     page_id,
@@ -370,17 +374,18 @@ wrap_client! {
                 );
                 return 1;
             }
-            if name == crate::passkeys::MSG_PASSKEY_REFUSED && !bridge.passkeys.native() {
+            if crate::notification_gate::cef_string_eq_ascii(&msg_name, crate::passkeys::MSG_PASSKEY_REFUSED)
+                && !bridge.passkeys.native()
+            {
                 let Some(args) = msg.argument_list() else { return 1 };
-                if args.size() == 0 {
+                if args.size() == 0 || args.get_type(0) != ValueType::INT {
                     return 1;
                 }
-                let Some(kind) = read_bounded_ipc_utf8(&args, 0, 8) else {
-                    return 1;
+                let kind = match args.int(0) {
+                    crate::passkeys::PASSKEY_KIND_GET => "get".to_owned(),
+                    crate::passkeys::PASSKEY_KIND_CREATE => "create".to_owned(),
+                    _ => return 1,
                 };
-                if kind != "get" && kind != "create" {
-                    return 1;
-                }
                 let origin = frame_origin(frame);
                 let main_frame = frame.is_main() != 0;
                 let main_origin = browser_policy::destination_origin(&bridge.snap.lock().unwrap().url);

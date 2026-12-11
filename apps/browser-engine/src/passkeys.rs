@@ -34,6 +34,8 @@ pub const PASSKEY_ID_BASE: i32 = 1_500_000_000;
 
 /// Native CEF renderer-to-browser process message for macOS/Linux passkey refusal notices.
 pub(crate) const MSG_PASSKEY_REFUSED: &str = "opencode.passkey_refused";
+pub(crate) const PASSKEY_KIND_GET: i32 = 0;
+pub(crate) const PASSKEY_KIND_CREATE: i32 = 1;
 
 /// Exact user- and agent-facing refusal message (`webauthn-gate.ts:17-18`).
 pub const PASSKEY_REFUSAL: &str = "Passkeys and security keys are not supported in this browser yet. Use another sign-in method, or sign in with your own browser and import the sign-in.";

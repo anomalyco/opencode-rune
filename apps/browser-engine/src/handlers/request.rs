@@ -9,7 +9,8 @@ use cef::{
     AuthCallback, Browser, Callback, CefString, CefStringMultimap, Frame, ImplAuthCallback,
     ImplBrowser, ImplBrowserHost, ImplFrame, ImplRequest, ImplRequestHandler,
     ImplResourceRequestHandler, ImplResponse, ImplSelectClientCertificateCallback, Request,
-    RequestHandler, ResourceRequestHandler, Response, ReturnValue, SelectClientCertificateCallback,
+    RequestHandler, ResourceRequestHandler, ResourceType, Response, ReturnValue,
+    SelectClientCertificateCallback,
     TerminationStatus, WindowOpenDisposition, WrapRequestHandler, WrapResourceRequestHandler,
     X509Certificate, sys, wrap_request_handler, wrap_resource_request_handler,
 };
@@ -100,11 +101,14 @@ wrap_resource_request_handler! {
         fn on_resource_response(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             response: Option<&mut Response>,
         ) -> ::std::os::raw::c_int {
             if let Some(gate) = &self.notification_gate
+                && let Some(request) = request.as_deref()
+                && request.resource_type() == ResourceType::MAIN_FRAME
+                && frame.as_deref().is_none_or(|f| f.is_main() == 1)
                 && let Some(response) = response
             {
                 let status = response.status();
@@ -130,11 +134,13 @@ wrap_resource_request_handler! {
                         }
                     }
                     if !is_attachment {
-                        let url = request
-                            .map(|r| CefString::from(&r.url()).to_string())
-                            .filter(|u| !u.is_empty())
-                            .unwrap_or_else(|| CefString::from(&response.url()).to_string());
-                        gate.record_main_response_sandboxed(&url, sandboxed);
+                        let req_url = CefString::from(&request.url()).to_string();
+                        let url = if req_url.is_empty() {
+                            CefString::from(&response.url()).to_string()
+                        } else {
+                            req_url
+                        };
+                        gate.record_main_response(&url, !sandboxed);
                     }
                 }
             }
@@ -470,11 +476,12 @@ wrap_request_handler! {
                 return crate::preview::context::handle_resource_request(grant, frame, request, is_navigation, request_initiator);
             }
             let is_main = frame.is_none_or(|f| f.is_main() == 1);
+            let is_main_doc = request.is_some_and(|r| r.resource_type() == ResourceType::MAIN_FRAME);
             Some(TabResourceRequestHandler::new(
                 self.file_roots.clone(),
                 self.context_ready.clone(),
                 self.prompts.clone(),
-                if is_navigation != 0 && is_download == 0 && is_main {
+                if is_navigation != 0 && is_download == 0 && is_main && is_main_doc {
                     self.notification_gate.clone()
                 } else {
                     None
@@ -495,6 +502,9 @@ wrap_request_handler! {
             error_string: Option<&CefString>,
         ) {
             self.prompts.reset_on_crash(self.tab_id, &self.out_tx);
+            if let Some(gate) = &self.notification_gate {
+                gate.clear_committed();
+            }
             if self.prompt_shared.release_trace(self.tab_id)
                 && let Some(host) = browser.and_then(|b| b.host())
             {

@@ -225,17 +225,19 @@ impl EngineManager {
             crate::permissions::block_device_permission_guards_for_origin(ctx, &initial_url);
         }
         let media_gate = Arc::new(crate::media_gate::TabMediaGate::new());
+        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let display = TabDisplayHandler::new(
             tab_id, preview_grant.clone(), snap.clone(), prompts.clone(), media_gate.clone(),
-            self.permissions.clone(), scope_id.clone(), favicon, self.out_tx.clone(), self.events.clone(),
+            self.permissions.clone(), scope_id.clone(), favicon, Some(notification_gate.clone()),
+            self.out_tx.clone(), self.events.clone(),
         );
         let load = TabLoadHandler::new(
             tab_id, file_roots.clone(), preview_grant.clone(), snap.clone(), prompts.clone(),
-            media_gate.clone(), diagnostics.clone(), deferred_initial.clone(), self.out_tx.clone(), self.events.clone(),
+            media_gate.clone(), diagnostics.clone(), deferred_initial.clone(),
+            Some(notification_gate.clone()), self.out_tx.clone(), self.events.clone(),
         );
         let input_guard = Arc::new(Mutex::new(crate::input_guard::InputGuard::default()));
         let emulation_scale = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let request = TabRequestHandler::new(
             tab_id,
             file_roots.clone(),

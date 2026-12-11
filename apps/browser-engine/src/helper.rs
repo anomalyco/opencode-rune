@@ -326,22 +326,18 @@ wrap_v8_handler! {
             _exception: Option<&mut CefString>,
         ) -> ::std::os::raw::c_int {
             let Some(args) = arguments else { return 1 };
-            let Some(op) = args.first().and_then(|v| v.as_ref()).filter(|v| v.is_string() != 0) else {
+            let Some(op) = args.first().and_then(|v| v.as_ref()).filter(|v| v.is_string() != 0) else { return 1 };
+            let Some(id) = args.get(1).and_then(|v| v.as_ref()).filter(|v| v.is_int() != 0).map(|v| v.int_value()).filter(|&id| id > 0) else {
                 return 1;
             };
-            let Some(id) = args
-                .get(1)
-                .and_then(|v| v.as_ref())
-                .filter(|v| v.is_int() != 0)
-                .map(|v| v.int_value())
-                .filter(|&id| id > 0)
-            else {
+            let op_raw = op.string_value();
+            let op_code = if crate::notification_gate::cef_string_eq_ascii(&op_raw, "show") {
+                crate::notification_gate::NOTIF_OP_SHOW
+            } else if crate::notification_gate::cef_string_eq_ascii(&op_raw, "close") {
+                crate::notification_gate::NOTIF_OP_CLOSE
+            } else {
                 return 1;
             };
-            let op_str = crate::notification_gate::decode_bounded_cef_string(&op.string_value(), 8);
-            if op_str != "show" && op_str != "close" {
-                return 1;
-            }
             let Some(frame) = cef::v8_context_get_current_context()
                 .and_then(|c| c.frame())
                 .filter(|f| f.is_main() != 0)
@@ -352,10 +348,10 @@ wrap_v8_handler! {
                 return 1;
             };
             if let Some(list) = msg.argument_list() {
-                write_ipc_utf8(&list, 0, &op_str);
+                list.set_int(0, op_code);
                 list.set_int(1, self.ctx_gen);
                 list.set_int(2, id);
-                if op_str == "show" {
+                if op_code == crate::notification_gate::NOTIF_OP_SHOW {
                     let str_arg = |idx: usize, max: usize| {
                         args.get(idx)
                             .and_then(|v| v.as_ref())
@@ -595,17 +591,17 @@ wrap_v8_handler! {
             _retval: Option<&mut Option<V8Value>>,
             _exception: Option<&mut CefString>,
         ) -> ::std::os::raw::c_int {
-            let Some(kind) = arguments
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_ref())
-                .filter(|v| v.is_string() != 0)
-                .map(|v| crate::notification_gate::decode_bounded_cef_string(&v.string_value(), 8))
-            else {
+            let Some(kind) = arguments.and_then(|a| a.first()).and_then(|v| v.as_ref()).filter(|v| v.is_string() != 0) else {
                 return 1;
             };
-            if kind != "get" && kind != "create" {
+            let kind_raw = kind.string_value();
+            let kind_code = if crate::notification_gate::cef_string_eq_ascii(&kind_raw, "get") {
+                crate::passkeys::PASSKEY_KIND_GET
+            } else if crate::notification_gate::cef_string_eq_ascii(&kind_raw, "create") {
+                crate::passkeys::PASSKEY_KIND_CREATE
+            } else {
                 return 1;
-            }
+            };
             let Some(frame) = cef::v8_context_get_current_context().and_then(|c| c.frame()) else {
                 return 1;
             };
@@ -613,7 +609,7 @@ wrap_v8_handler! {
                 return 1;
             };
             if let Some(list) = msg.argument_list() {
-                write_ipc_utf8(&list, 0, &kind);
+                list.set_int(0, kind_code);
                 frame.send_process_message(sys::cef_process_id_t::PID_BROWSER.into(), Some(&mut msg));
             }
             1
@@ -762,12 +758,12 @@ wrap_render_process_handler! {
                 return 0;
             }
             let Some(msg) = message else { return 0 };
-            let name = CefString::from(&msg.name()).to_string();
-            if name == "opencode.renderer_pid_ping" {
+            let msg_name = msg.name();
+            if crate::notification_gate::cef_string_eq_ascii(&msg_name, "opencode.renderer_pid_ping") {
                 send_renderer_pid(frame.cloned().or_else(|| browser.and_then(|b| b.main_frame())));
                 return 1;
             }
-            if name == crate::notification_gate::MSG_NOTIF_EVENT {
+            if crate::notification_gate::cef_string_eq_ascii(&msg_name, crate::notification_gate::MSG_NOTIF_EVENT) {
                 if let Some(frame) = frame.as_deref() {
                     dispatch_notification_event(frame, msg);
                 }

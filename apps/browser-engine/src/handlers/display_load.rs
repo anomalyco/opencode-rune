@@ -35,6 +35,7 @@ wrap_display_handler! {
         permissions: Arc<crate::permissions::PermissionTracker>,
         context_scope_id: Option<String>,
         favicon: Arc<crate::favicon::TabFavicon>,
+        notification_gate: Option<Arc<crate::notification_gate::TabNotificationGate>>,
         out_tx: Output,
         events: Sender<crate::Event>,
     }
@@ -65,6 +66,9 @@ wrap_display_handler! {
                     && self.prompts.agent_driven.load(Ordering::Acquire)
                     && self.permissions.has_inherited_default_grant(&url)
                 {
+                    if let Some(gate) = &self.notification_gate {
+                        gate.clear_committed();
+                    }
                     if let Some(b) = browser.as_deref() {
                         b.stop_load();
                         if let Some(f) = b.main_frame() {
@@ -76,6 +80,20 @@ wrap_display_handler! {
                         url: Some(url),
                     });
                     return;
+                }
+                if let Some(gate) = &self.notification_gate {
+                    let fid = frame
+                        .as_deref()
+                        .map(cef_frame_id)
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| {
+                            browser
+                                .as_deref()
+                                .and_then(|b| b.main_frame())
+                                .map(|f| cef_frame_id(&f))
+                        })
+                        .unwrap_or_default();
+                    gate.on_main_address_change(&fid, &url);
                 }
                 let mut s = self.snap.lock().unwrap();
                 // Chromium's error page commits the failed address; another address is another document.
@@ -208,6 +226,7 @@ wrap_load_handler! {
         media_gate: Arc<crate::media_gate::TabMediaGate>,
         diagnostics: Arc<crate::diagnostics::TabDiagnostics>,
         deferred_initial: Arc<AtomicBool>,
+        notification_gate: Option<Arc<crate::notification_gate::TabNotificationGate>>,
         out_tx: Output,
         events: Sender<crate::Event>,
     }
@@ -244,6 +263,9 @@ wrap_load_handler! {
             let url = CefString::from(&frame.url()).to_string();
             emit_web_nav(&self.events, self.tab_id, Some(frame), url.clone(), crate::extensions::web_nav::WebNavKind::Committed);
             if frame.is_main() == 1 {
+                if let Some(gate) = &self.notification_gate {
+                    gate.on_main_load_start(&cef_frame_id(frame), &url);
+                }
                 self.prompts.clear_all_ext_frame_tracking();
                 let (_, was_playback) = self.media_gate.reset_audible();
                 let mut s = self.snap.lock().unwrap();
@@ -313,6 +335,9 @@ wrap_load_handler! {
                 return;
             }
             self.prompts.set_pending_top_url(None);
+            if let Some(gate) = &self.notification_gate {
+                gate.on_main_load_error(&fail_url, code == E::ERR_ABORTED);
+            }
             if code == E::ERR_ABORTED {
                 return;
             }

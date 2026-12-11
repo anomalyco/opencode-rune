@@ -48,6 +48,20 @@ pub(crate) fn decode_bounded_cef_string(raw: &CefStringUserfree, max_chars: usiz
     out
 }
 
+/// Compares a `CefStringUserfree` against a short ASCII literal without heap allocation,
+/// failing immediately in O(1) when the UTF-16 code-unit length does not match.
+pub(crate) fn cef_string_eq_ascii(raw: &CefStringUserfree, expected: &str) -> bool {
+    let Some(raw_ref) = Option::<&sys::_cef_string_utf16_t>::from(raw) else {
+        return false;
+    };
+    let borrowed = CefString::from(std::ptr::from_ref(raw_ref));
+    let Some(units) = borrowed.as_slice() else {
+        return false;
+    };
+    units.len() == expected.len()
+        && units.iter().copied().zip(expected.bytes()).all(|(u, b)| u == u16::from(b))
+}
+
 /// Returns `true` when any policy in a `Content-Security-Policy` header value enforces a
 /// `sandbox` directive without `allow-same-origin` (giving the document an opaque `"null"`
 /// origin even when its URL is `https://...`).
@@ -80,6 +94,8 @@ fn truncate_chars(mut s: String, max_chars: usize) -> String {
 
 pub(crate) const MSG_NOTIF: &str = "opencode.notif";
 pub(crate) const MSG_NOTIF_EVENT: &str = "opencode.notif_event";
+pub(crate) const NOTIF_OP_SHOW: i32 = 0;
+pub(crate) const NOTIF_OP_CLOSE: i32 = 1;
 
 #[derive(Clone, PartialEq, Eq)]
 struct PageNotifKey {
@@ -88,10 +104,19 @@ struct PageNotifKey {
     page_id: i32,
 }
 
+struct CommittedDoc {
+    frame_id: String,
+    origin: String,
+    url: String,
+    unsandboxed: bool,
+    load_started: bool,
+}
+
 #[derive(Default)]
 struct State {
     shown: Vec<(String, PageNotifKey)>,
-    main_sandboxed: Vec<(String, bool)>,
+    pending_responses: Vec<(String, bool)>,
+    committed: Option<CommittedDoc>,
 }
 
 pub struct TabNotificationGate {
@@ -107,34 +132,148 @@ impl TabNotificationGate {
         }
     }
 
-    pub fn record_main_response_sandboxed(&self, url: &str, sandboxed: bool) {
+    fn take_pending(state: &mut State, key: &str) -> Option<bool> {
+        let pos = state.pending_responses.iter().rposition(|(u, _)| u == key)?;
+        let unsandboxed = state.pending_responses[pos].1;
+        state.pending_responses.drain(..=pos);
+        Some(unsandboxed)
+    }
+
+    pub fn record_main_response(&self, url: &str, unsandboxed: bool) {
+        let Some(origin) = browser_policy::destination_origin(url) else {
+            return;
+        };
+        if !crate::prompts::is_secure_origin(&origin) {
+            return;
+        }
         let key = normalize_doc_url(url);
         if key.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if let Some(pos) = state.main_sandboxed.iter().position(|(u, _)| u == key) {
-            state.main_sandboxed.remove(pos);
-        } else if state.main_sandboxed.len() >= MAX_TRACKED {
-            state.main_sandboxed.remove(0);
+        if let Some(pos) = state.pending_responses.iter().position(|(u, _)| u == key) {
+            state.pending_responses.remove(pos);
+        } else if state.pending_responses.len() >= MAX_TRACKED {
+            state.pending_responses.remove(0);
         }
-        state.main_sandboxed.push((key.to_owned(), sandboxed));
+        state.pending_responses.push((key.to_owned(), unsandboxed));
     }
 
-    pub fn is_main_sandboxed(&self, url: &str) -> bool {
+    pub fn on_main_load_start(&self, frame_id: &str, url: &str) {
         let key = normalize_doc_url(url);
-        self.state
-            .lock()
-            .unwrap()
-            .main_sandboxed
-            .iter()
-            .rev()
-            .find(|(u, _)| u == key)
-            .is_some_and(|(_, sandboxed)| *sandboxed)
+        let origin = browser_policy::destination_origin(url)
+            .filter(|o| crate::prompts::is_secure_origin(o));
+        let mut state = self.state.lock().unwrap();
+        let pending = Self::take_pending(&mut state, key);
+        match (origin, pending) {
+            (Some(origin), Some(unsandboxed)) if !frame_id.is_empty() => {
+                state.committed = Some(CommittedDoc {
+                    frame_id: frame_id.to_owned(),
+                    origin,
+                    url: key.to_owned(),
+                    unsandboxed,
+                    load_started: true,
+                });
+            }
+            (Some(origin), None) if !frame_id.is_empty() => {
+                if let Some(doc) = state.committed.as_mut()
+                    && !doc.load_started
+                    && doc.frame_id == frame_id
+                    && doc.origin == origin
+                    && doc.url == key
+                {
+                    doc.load_started = true;
+                } else {
+                    state.committed = None;
+                }
+            }
+            _ => {
+                state.committed = None;
+            }
+        }
+    }
+
+    pub fn on_main_address_change(&self, frame_id: &str, url: &str) {
+        let key = normalize_doc_url(url);
+        let origin = browser_policy::destination_origin(url)
+            .filter(|o| crate::prompts::is_secure_origin(o));
+        let mut state = self.state.lock().unwrap();
+        let pending = Self::take_pending(&mut state, key);
+        match (origin, pending) {
+            (Some(origin), Some(unsandboxed)) if !frame_id.is_empty() => {
+                state.committed = Some(CommittedDoc {
+                    frame_id: frame_id.to_owned(),
+                    origin,
+                    url: key.to_owned(),
+                    unsandboxed,
+                    load_started: false,
+                });
+            }
+            (Some(origin), None) if !frame_id.is_empty() => {
+                if let Some(doc) = state.committed.as_mut()
+                    && doc.frame_id == frame_id
+                    && doc.origin == origin
+                {
+                    doc.url = key.to_owned();
+                } else {
+                    state.committed = None;
+                }
+            }
+            _ => {
+                state.committed = None;
+            }
+        }
+    }
+
+    pub fn on_main_load_error(&self, failed_url: &str, aborted: bool) {
+        let key = normalize_doc_url(failed_url);
+        let mut state = self.state.lock().unwrap();
+        if !key.is_empty() {
+            state.pending_responses.retain(|(u, _)| u != key);
+        }
+        if !aborted {
+            state.committed = None;
+        }
+    }
+
+    pub fn on_main_frame_changed(&self, new_frame_id: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .committed
+            .as_ref()
+            .is_some_and(|doc| Some(doc.frame_id.as_str()) != new_frame_id)
+        {
+            state.committed = None;
+        }
+    }
+
+    pub fn clear_committed(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.committed = None;
+        state.pending_responses.clear();
+    }
+
+    /// Fails closed unless an affirmative unsandboxed main-frame HTTP(S) response decision has been
+    /// recorded for the current committed document.
+    pub fn is_committed_unsandboxed(&self, frame_id: &str, url: &str, origin: &str) -> bool {
+        if frame_id.is_empty() || origin.is_empty() {
+            return false;
+        }
+        let key = normalize_doc_url(url);
+        self.state.lock().unwrap().committed.as_ref().is_some_and(|doc| {
+            doc.unsandboxed
+                && doc.frame_id == frame_id
+                && doc.origin == origin
+                && doc.url == key
+        })
     }
 
     pub fn on_frame_destroyed(&self, frame_id: &str) {
-        self.state.lock().unwrap().shown.retain(|(_, k)| k.frame_id != frame_id);
+        let mut state = self.state.lock().unwrap();
+        state.shown.retain(|(_, k)| k.frame_id != frame_id);
+        if state.committed.as_ref().is_some_and(|doc| doc.frame_id == frame_id) {
+            state.committed = None;
+        }
     }
 
     pub fn send_event(&self, browser: &Browser, notif_id: &str, clicked: bool) -> bool {
@@ -167,7 +306,7 @@ impl TabNotificationGate {
         tab_id: u64,
         frame_id: String,
         origin: String,
-        op: &str,
+        op: i32,
         permission_granted: bool,
         ctx_gen: i32,
         page_id: i32,
@@ -180,7 +319,7 @@ impl TabNotificationGate {
         }
         let key = PageNotifKey { frame_id, ctx_gen, page_id };
         match op {
-            "show" => {
+            NOTIF_OP_SHOW => {
                 if !permission_granted {
                     return;
                 }
@@ -207,7 +346,7 @@ impl TabNotificationGate {
                     body: if body.is_empty() { host } else { format!("{body}\n{host}") },
                 });
             }
-            "close" => {
+            NOTIF_OP_CLOSE => {
                 let removed = {
                     let mut state = self.state.lock().unwrap();
                     state.shown.iter().position(|(_, k)| *k == key).map(|at| state.shown.remove(at).0)
