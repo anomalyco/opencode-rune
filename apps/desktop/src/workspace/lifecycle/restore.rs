@@ -384,7 +384,6 @@ impl App {
     pub(crate) fn land_upload(&mut self, key: Option<&str>, r: PathAttachment) { land_upload(self, key, r); }
     pub(crate) fn land_place(&mut self, id: &str, tx: &mut Tx) -> bool { land_place(self, id, tx) }
     pub(crate) fn poll_places(&mut self, now: f64, tx: &mut Tx) -> bool { poll_places(self, now, tx) }
-    pub(crate) fn poll_copies(&mut self, tx: &mut Tx) -> bool { poll_copies(self, tx) }
     pub(crate) fn poll_preview(&mut self, now: bool) { poll_preview(self, now); }
     pub(crate) fn poll_undo(&mut self, now: f64, tx: &mut Tx) { poll_undo(self, now, tx); }
 }

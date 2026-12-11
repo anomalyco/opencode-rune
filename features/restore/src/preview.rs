@@ -648,13 +648,15 @@ pub(crate) fn poll_preview_with(
     crate::copies::flush_encoded(host, now);
     let route_ver = versions.map(|v| v.route);
     let mut steady_stamp = None;
-    let deferred_clean = !host.restore().copies.has_deferred()
-        || host.active_session_id().is_some_and(|id| {
-            !host
-                .restore()
-                .copies
-                .has_trimmable_deferred(Some((&host.active_server(), id)), host.clock(), false)
-        });
+    let is_deferred_clean = |h: &dyn RestoreHost| {
+        !h.restore().copies.has_deferred()
+            || h.active_session_id().is_some_and(|id| {
+                !h.restore()
+                    .copies
+                    .has_trimmable_deferred(Some((&h.active_server(), id)), h.clock(), false)
+            })
+    };
+    let deferred_clean = is_deferred_clean(host);
     if !now
         && let Some(v) = versions
         && deferred_clean
@@ -741,7 +743,7 @@ pub(crate) fn poll_preview_with(
     }
     if !now
         && let Some(v) = versions
-        && !host.restore().copies.has_deferred()
+        && is_deferred_clean(host)
         && matches!(host.restore().preview_debounce.get(), PreviewRouteDebounce::Settled { route_ver } if route_ver == v.route)
     {
         let next_stamp = steady_stamp.or_else(|| compute_preview_poll_stamp(host, v));

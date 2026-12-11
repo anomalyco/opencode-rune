@@ -488,7 +488,9 @@ impl App {
             .slots
             .try_untracked(&fast_keys::PANELS_POLL_CLEAN)
             .and_then(|c| c.0.get());
-        if let Some((prev_fk, prev_gen)) = cached
+        let has_panel_session = self.panel_session_id().is_some();
+        if has_panel_session
+            && let Some((prev_fk, prev_gen)) = cached
             && side_quiet(self)
             && self.kernel.slots.untracked(&SIDE).resolved_gen() == prev_gen
             && fast_keys::capture_panels_poll_fast_key(self) == prev_fk
@@ -500,10 +502,11 @@ impl App {
         let _guard = Guard(POLL_SURFACES.replace(PollSurfaces::Empty));
         let changed = poll_panels(self, tx);
         let next = if !changed && side_quiet(self) {
-            let after_fk = fast_keys::capture_panels_poll_fast_key(self);
-            let can_cache = match self.panel_session_id() {
-                None => true,
+            match self.panel_session_id() {
+                None => None,
                 Some(sid) => {
+                    let after_fk = fast_keys::capture_panels_poll_fast_key(self);
+                    let can_cache = {
                     let side = self.kernel.slots.untracked(&SIDE);
                     let (has_all, has_any) = side.sessions.get(sid).map_or((false, false), |st| {
                         let t = &st.tab_state.tabs;
@@ -526,9 +529,10 @@ impl App {
                                 .and_then(|c| c.0.get())
                                 .is_some_and(|c| c.fast_key == after_fk)
                     }
+                    };
+                    can_cache.then_some((after_fk, self.kernel.slots.untracked(&SIDE).resolved_gen()))
                 }
-            };
-            can_cache.then_some((after_fk, self.kernel.slots.untracked(&SIDE).resolved_gen()))
+            }
         } else {
             None
         };
