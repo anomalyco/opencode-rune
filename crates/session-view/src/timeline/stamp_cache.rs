@@ -253,6 +253,12 @@ pub(super) struct CacheHit {
     pub(super) collect_math: bool,
 }
 
+enum RowDiscCheck {
+    None,
+    Calls(u64),
+    Group { stamp: u64, exact: Box<[Box<str>]> },
+}
+
 struct CachedRow {
     ver_hash: u64,
     shape: Option<u64>,
@@ -260,7 +266,7 @@ struct CachedRow {
     spec_sig: u64,
     find_ver: u64,
     action_stamp: u64,
-    disc_stamp: Option<(bool, u64)>,
+    disc_check: RowDiscCheck,
     shell_ver: Option<u64>,
     script_file_ver: Option<u64>,
     hold_math: bool,
@@ -523,14 +529,17 @@ pub(super) fn lookup<S: TimelineHost>(
         if let Some(fv) = row.script_file_ver && s.script_file_version(&t.session) != fv {
             return None;
         }
-        if let Some((all, ds)) = row.disc_stamp {
-            let cur = if all {
-                s.expanded().all_stamp()
-            } else {
-                super::group_hash::ids_disclosure_stamp(s.expanded(), &t.session, &row.action_ids)
-            };
-            if cur != ds {
-                return None;
+        match &row.disc_check {
+            RowDiscCheck::None => {}
+            RowDiscCheck::Calls(ds) => {
+                if super::group_hash::ids_disclosure_stamp(s.expanded(), &t.session, None, &row.action_ids, &[]) != *ds {
+                    return None;
+                }
+            }
+            RowDiscCheck::Group { stamp, exact } => {
+                if super::group_hash::ids_disclosure_stamp(s.expanded(), &t.session, Some(r.key.as_str()), &row.action_ids, exact) != *stamp {
+                    return None;
+                }
             }
         }
         if !row.action_ids.is_empty() && action_stamp(s, &row.action_ids) != row.action_stamp {
@@ -583,17 +592,28 @@ pub(super) fn store_with_files<S: TimelineHost>(
     let Some(version) = s.transcript_version(&t.session) else { return };
     let Some(sig) = spec_sig(s, t, r, proj, ctx) else { return };
     let action_st = action_stamp(s, &action_ids);
-    let disc_stamp = match &r.content {
-        RowContent::Turn { detail, .. } => match &detail.kind {
-            TurnRowKind::Group { .. } => {
+    let disc_check = match &r.content {
+        RowContent::Turn { start, detail, .. } => match &detail.kind {
+            TurnRowKind::Group { group, .. } => {
                 let d = r.disclosure();
                 let open = crate::disclosure::is_open(s, &d, d.starts_with("r-") && ctx.detail.expanded(crate::detail::Category::Thinking));
-                (open || crate::disclosure::is_shutting(s, &d)).then(|| (true, s.expanded().all_stamp()))
+                if open || crate::disclosure::is_shutting(s, &d) {
+                    let Some(last) = group.last() else { return };
+                    let Some(slice) = t.messages.get(*start..(*start + last.entry as usize + 1).min(t.messages.len())) else { return };
+                    let Some(steps) = super::group_hash::steps_from_locs(group, slice, ctx.script_diffs) else { return };
+                    let exact: Box<[Box<str>]> = steps.iter().filter_map(|st| match st {
+                        Step::Thought { msg, index, .. } => Some(format!("r-{msg}-{index}").into_boxed_str()),
+                        Step::Notice(n) => Some(format!("ev-{}", n.id).into_boxed_str()),
+                        _ => None,
+                    }).collect();
+                    let stamp = super::group_hash::ids_disclosure_stamp(s.expanded(), &t.session, Some(r.key.as_str()), &action_ids, &exact);
+                    RowDiscCheck::Group { stamp, exact }
+                } else { RowDiscCheck::None }
             }
-            TurnRowKind::Calls { .. } => Some((false, super::group_hash::ids_disclosure_stamp(s.expanded(), &t.session, &action_ids))),
-            _ => None,
+            TurnRowKind::Calls { .. } => RowDiscCheck::Calls(super::group_hash::ids_disclosure_stamp(s.expanded(), &t.session, None, &action_ids, &[])),
+            _ => RowDiscCheck::None,
         },
-        _ => None,
+        _ => RowDiscCheck::None,
     };
     let source_id = s.transcript_source_id();
     let lookup_key = (source_id, t.session.as_str());
@@ -604,7 +624,7 @@ pub(super) fn store_with_files<S: TimelineHost>(
         spec_sig: sig,
         find_ver: write.find_ver,
         action_stamp: action_st,
-        disc_stamp,
+        disc_check,
         shell_ver,
         script_file_ver,
         hold_math,

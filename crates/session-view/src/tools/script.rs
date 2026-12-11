@@ -160,14 +160,22 @@ pub(crate) fn estimate_files_row_lower_bound<S: TimelineHost>(
         let n = steps[i..].iter().take_while(|st| matches!(st, crate::turns::Step::Change { .. }) == is_change).count();
         let run = &steps[i..i + n];
         i += n;
-        let mut items: Vec<(Cow<'_, str>, &str, u64, u64, usize, bool)> = Vec::new();
-        let mut plain_paths: Vec<&str> = Vec::new();
+        // (disc_id, path, patch_add, patch_del, patch_count, all_chain, key_uncertain)
+        let mut items: Vec<(Cow<'_, str>, &str, u64, u64, usize, bool, bool)> = Vec::new();
+        let mut deleted_plain: Vec<&str> = Vec::new();
         if is_change {
             for st in run {
                 let crate::turns::Step::Change { msg, script, index, file, .. } = st else { continue };
                 if !file.is_card() {
-                    if !items.iter().any(|it| it.1 == &*file.file) && !plain_paths.contains(&&*file.file) {
-                        plain_paths.push(&file.file);
+                    if file.status == Some(opencode_kit::model::FileChangeStatus::Deleted) {
+                        if !items.iter().any(|it| it.1 == &*file.file) && !deleted_plain.contains(&&*file.file) {
+                            deleted_plain.push(&file.file);
+                        }
+                    } else if !items.iter().any(|it| it.1 == &*file.file) {
+                        // Patchless Added/Modified is expandable in `script::changes` and owns the
+                        // first-change disclosure key when a later patch-bearing edit merges in.
+                        let uncertain = deleted_plain.contains(&&*file.file);
+                        items.push((Cow::Owned(change_id(msg, script, *index)), &file.file, 0, 0, 0, true, uncertain));
                     }
                     continue;
                 }
@@ -178,7 +186,10 @@ pub(crate) fn estimate_files_row_lower_bound<S: TimelineHost>(
                         it.4 += 1;
                         it.5 &= file.chainable_patch;
                     }
-                    None => items.push((Cow::Owned(change_id(msg, script, *index)), &file.file, file.additions, file.deletions, 1, file.chainable_patch)),
+                    None => {
+                        let uncertain = deleted_plain.contains(&&*file.file);
+                        items.push((Cow::Owned(change_id(msg, script, *index)), &file.file, file.additions, file.deletions, 1, file.chainable_patch, uncertain));
+                    }
                 }
             }
         } else {
@@ -196,21 +207,23 @@ pub(crate) fn estimate_files_row_lower_bound<S: TimelineHost>(
                             it.4 += 1;
                             it.5 &= f.chainable_patch;
                         }
-                        None => items.push((Cow::Borrowed(first_id), &f.file, f.additions, f.deletions, 1, f.chainable_patch)),
+                        None => items.push((Cow::Borrowed(first_id), &f.file, f.additions, f.deletions, 1, f.chainable_patch, false)),
                     }
                 }
             }
         }
         let mut run_h = 0.0f32;
-        for (idx, (disc_id, path, add, del, count, chain)) in items.iter().enumerate() {
+        for (idx, (disc_id, path, add, del, count, chain, uncertain)) in items.iter().enumerate() {
             run_h += if idx == 0 { 32.0 } else { 31.0 };
-            let shown = super::session_relative(s, session, path);
-            if crate::disclosure::is_open(s, &sub_key(disc_id, format!("file:{shown}")), default_open) {
-                let min_lines = if *count > 1 && *chain { add.abs_diff(*del) } else { add.saturating_add(*del) };
-                run_h += (min_lines.min(180) as f32 * 24.0 - 1.0).max(0.0);
+            if *count > 0 && !*uncertain {
+                let shown = super::session_relative(s, session, path);
+                if crate::disclosure::is_open(s, &sub_key(disc_id, format!("file:{shown}")), default_open) {
+                    let min_lines = if *count > 1 && *chain { add.abs_diff(*del) } else { add.saturating_add(*del) };
+                    run_h += (min_lines.min(180) as f32 * 24.0 - 1.0).max(0.0);
+                }
             }
         }
-        let plain_headers = plain_paths.iter().copied().filter(|&p| !items.iter().any(|it| it.1 == p)).count();
+        let plain_headers = deleted_plain.iter().copied().filter(|&p| !items.iter().any(|it| it.1 == p)).count();
         if plain_headers > 0 {
             let first_h = if items.is_empty() { 32.0 } else { 31.0 };
             run_h += first_h + (plain_headers - 1) as f32 * 31.0;

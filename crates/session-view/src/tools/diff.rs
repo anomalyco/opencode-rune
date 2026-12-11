@@ -546,15 +546,19 @@ pub(super) fn view<S: TimelineHost>(
         inner
     };
     if prepared.was_cached() {
-        let mut bk = StackRowKey::new();
-        bk.push_bytes(b"d");
-        bk.push_hex(scope);
-        bk.push_bytes(b"-b");
-        let locale = opencode_i18n::locale().id();
-        out.child(rune::memo(bk.as_str(), (prepared.id(), expand_stamp, look.pal_stamp, look.plain_add, locale, gap_prefix), build_inline))
-    } else {
-        out.child(build_inline())
-    }
+        let (mut bk, mut mh, gaps) = (StackRowKey::new(), FxHasher::default(), prepared.gaps());
+        bk.push_bytes(b"d"); bk.push_hex(scope); bk.push_bytes(b"-b");
+        for &item in items {
+            match item {
+                Item::Line(hi, li) => { let l = &fd.hunks[hi].lines[li]; (0u8, hi, li, if l.kind == LineKind::Removed { l.old } else { l.new }, l.changes.as_slice()).hash(&mut mh); }
+                Item::Gap(gi) | Item::GapCollapse(gi) => (1u8, gi, gaps[gi]).hash(&mut mh),
+                Item::GapLine(gi, off) => (2u8, gi, off, gaps[gi].new_start.saturating_add(off as u32)).hash(&mut mh),
+                Item::Separator(hi) => (3u8, hi).hash(&mut mh),
+            }
+        }
+        let ver = (prepared.id(), expand_stamp, mh.finish(), look.pal_stamp, look.plain_add, opencode_i18n::locale().id(), gap_prefix);
+        out.child(rune::memo(bk.as_str(), ver, build_inline))
+    } else { out.child(build_inline()) }
 }
 
 /// [`view`]'s rows built by index: each hunk coloured as a whole the first time one of its

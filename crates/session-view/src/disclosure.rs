@@ -232,19 +232,6 @@ impl Disclosures {
             })
     }
 
-    /// Single-pass order-independent stamp of all touched disclosures (including staged `skip`).
-    pub(crate) fn all_stamp(&self) -> u64 {
-        if self.0.is_empty() { return 0; }
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let sum = self.0.iter().fold(0u64, |acc, (k, d)| {
-            let mut h = DefaultHasher::new();
-            let skip = match d { Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. } => *skip, _ => 0 };
-            (k, std::mem::discriminant(d), skip).hash(&mut h);
-            acc.wrapping_add(h.finish())
-        });
-        let mut h = DefaultHasher::new(); (self.0.len(), sum).hash(&mut h); h.finish()
-    }
-
     /// Stamp of toggled keys starting with `prefix`.
     pub fn stamp(&self, prefix: &str) -> u64 { self.stamp_parts(prefix, "", "") }
 
@@ -265,12 +252,14 @@ impl Disclosures {
     /// Stamp of touched file-diff accordion disclosures (`*/file:*`, excluding diff gaps).
     pub(crate) fn file_diff_stamp(&self) -> u64 { self.stamp_matching(|k| !k.starts_with(DIFF_GAP_PREFIX) && k.contains("/file:")) }
 
+    /// True when any touched disclosure matching `pred` is currently springing shut.
+    pub(crate) fn any_shutting_matching(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
+        !self.0.is_empty() && self.0.iter().any(|(k, st)| matches!(st, Disclosure::Shutting { .. }) && pred(k))
+    }
+
     /// True when any key starting with `a + b + c` is currently springing shut.
     pub fn any_shutting_parts(&self, a: &str, b: &str, c: &str) -> bool {
-        !self.0.is_empty()
-            && self.0.iter().any(|(key, state)| {
-                matches!(state, Disclosure::Shutting { .. }) && key_matches_parts(key, a, b, c)
-            })
+        self.any_shutting_matching(|k| key_matches_parts(k, a, b, c))
     }
 
     /// Live progress (`0.0` open, `1.0` folded shut) and vertical expand travel offset tracks

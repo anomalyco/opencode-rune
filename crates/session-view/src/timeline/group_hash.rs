@@ -664,27 +664,32 @@ pub(super) fn steps_disclosure_stamp(
                 return steps.iter().any(|st| matches!(st, Step::Notice(n) if n.id == rest));
             }
         }
-        let Some(rest) = tool_key_rest(k, session) else { return false };
-        steps.iter().any(|st| match st {
-            Step::Change { msg, script, index, .. } => {
-                id_prefix_match(rest, script) || change_id_prefix_match(rest, msg, script, *index)
-            }
-            _ => st.tool_ref().is_some_and(|t| id_prefix_match(rest, t.id)),
-        })
+        key_matches_step(k, session, steps)
     })
 }
 
-/// Row-scoped disclosure stamp for cached `Calls` rows from their pre-collected tool/change IDs.
+fn key_matches_step(k: &str, session: &str, steps: &[Step<'_>]) -> bool {
+    let Some(rest) = tool_key_rest(k, session) else { return false };
+    steps.iter().any(|st| match st {
+        Step::Change { msg, script, index, .. } => id_prefix_match(rest, script) || change_id_prefix_match(rest, msg, script, *index),
+        _ => st.tool_ref().is_some_and(|t| id_prefix_match(rest, t.id)),
+    })
+}
+
+/// True when any disclosure belonging to `steps` is mid-close (`Disclosure::Shutting`).
+pub(super) fn steps_has_shutting_disclosure(expanded: &crate::disclosure::Disclosures, session: &str, steps: &[Step<'_>]) -> bool {
+    expanded.any_shutting_matching(|k| key_matches_step(k, session, steps))
+}
+
+/// Row-scoped disclosure stamp for cached `Calls` / open `Group` rows from pre-collected IDs.
 pub(super) fn ids_disclosure_stamp(
-    expanded: &crate::disclosure::Disclosures,
-    session: &str,
-    ids: &[Box<str>],
+    expanded: &crate::disclosure::Disclosures, session: &str, group_key: Option<&str>, ids: &[Box<str>], exact: &[Box<str>],
 ) -> u64 {
-    if expanded.none_touched() || ids.is_empty() {
-        return 0;
-    }
+    if expanded.none_touched() || (group_key.is_none() && ids.is_empty() && exact.is_empty()) { return 0; }
     expanded.stamp_matching(|k| {
-        tool_key_rest(k, session).is_some_and(|rest| ids.iter().any(|id| id_prefix_match(rest, id)))
+        if group_key.is_some_and(|gk| k.strip_prefix(gk).is_some_and(|r| r.starts_with(":events:"))) { return true; }
+        if !exact.is_empty() && exact.iter().any(|e| &**e == k) { return true; }
+        !ids.is_empty() && tool_key_rest(k, session).is_some_and(|rest| ids.iter().any(|id| id_prefix_match(rest, id)))
     })
 }
 

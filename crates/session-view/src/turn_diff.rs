@@ -32,7 +32,7 @@ pub enum TurnDiffStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TurnDiffFile {
     pub file: Option<Box<str>>,
-    pub patch: Option<Box<str>>,
+    patch: Option<Box<str>>,
     pub additions: u64,
     pub deletions: u64,
     patch_hash: u32,
@@ -92,6 +92,12 @@ impl TurnDiffFile {
             (v ^ (v >> 32)) as u32
         });
         Self { file, patch, additions, deletions, patch_hash, status, flags }
+    }
+
+    /// Borrowed unified diff patch text, kept read-only so `patch_hash` stays sound by construction.
+    #[inline]
+    pub fn patch(&self) -> Option<&str> {
+        self.patch.as_deref()
     }
 
     /// Approximate heap bytes owned by this file's boxed strings (excluding inline `size_of`).
