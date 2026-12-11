@@ -333,12 +333,12 @@ impl Drip {
             self.cursor = len as f64;
             return DripEffects { shown_changed: false, next_wake: None };
         }
-        let elapsed = now - self.last_tick;
-        if elapsed < 0.0 || elapsed + EARLY_WAKE_GUARD >= SOFTWARE_REVEAL_DT {
+        let next_due = self.last_tick + SOFTWARE_REVEAL_DT;
+        if now < self.last_tick || now >= next_due {
             self.snap_to_end(len, now);
             return DripEffects { shown_changed: true, next_wake: None };
         }
-        let wait = (SOFTWARE_REVEAL_DT - elapsed + WAKE_MARGIN).max(0.001);
+        let wait = (next_due - now) + WAKE_MARGIN;
         DripEffects { shown_changed: false, next_wake: Some(wait) }
     }
 

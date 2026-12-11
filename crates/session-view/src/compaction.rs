@@ -454,11 +454,12 @@ fn quiet_label<S: TimelineHost>(s: &S, p: &Pal, running: bool, open: bool, start
     let ending_w = width(ing).max(width(ed)).ceil();
     let calm = s.reduced_motion();
     let software = settled_software(s);
-    let quiet = calm || s.software_decorative_reduced();
+    let sw_quiet = s.software_decorative_reduced();
+    let quiet = calm || sw_quiet;
     let shift = if quiet { 0.0 } else { 3.0 };
     let blur = if quiet || software { 0.0 } else { 2.0 };
-    let out: rune::Anim = if quiet { crate::style::INSTANT } else { Curve::tween(0.2, Easing::cubic(0.4, 0.0, 1.0, 1.0)).into() };
-    let into: rune::Anim = if quiet { crate::style::INSTANT } else { Curve::tween(0.28, Easing::cubic(0.2, 0.8, 0.2, 1.0)).delay(0.08) };
+    let out: rune::Anim = if sw_quiet { crate::style::INSTANT } else { Curve::tween(0.2, Easing::cubic(0.4, 0.0, 1.0, 1.0)).into() };
+    let into: rune::Anim = if sw_quiet { crate::style::INSTANT } else { Curve::tween(0.28, Easing::cubic(0.2, 0.8, 0.2, 1.0)).delay(0.08) };
     let morph = |t: El, shown: bool, dy: f32, anim: rune::Anim| {
         let el = t
             .absolute(0.0, 0.0)
