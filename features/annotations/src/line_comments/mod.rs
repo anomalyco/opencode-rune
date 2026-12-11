@@ -310,14 +310,21 @@ impl LineComments {
     /// memoized views (`Dep::FilesDoc`, narrow `Dep::Files`).
     pub fn file_version(&self, sid: &str, surface: Surface, path: &str) -> u64 {
         use std::hash::{Hash, Hasher};
+        static IDLE: Mode = Mode::Idle;
+        let quiet = self.plus_quiet_on(sid, surface, path);
+        let session = self.sessions.get(sid);
+        let mode = session.map_or(&IDLE, |s| s.mode(surface, path));
+        if !quiet && matches!(mode, Mode::Idle) && session.is_none_or(|s| s.on_file(path).next().is_none()) {
+            return 0;
+        }
         let mut h = std::hash::DefaultHasher::new();
-        self.plus_quiet_on(sid, surface, path).hash(&mut h);
-        if let Some(s) = self.sessions.get(sid) {
+        quiet.hash(&mut h);
+        if let Some(s) = session {
             for c in s.on_file(path) {
                 (&c.id, c.selection, &c.comment).hash(&mut h);
             }
-            host::hash_mode(s.mode(surface, path), &mut h);
         }
+        host::hash_mode(mode, &mut h);
         h.finish()
     }
 
