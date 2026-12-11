@@ -299,7 +299,9 @@ impl App {
                 .or_else(|| self.inbox_archived().iter().find(|a| a.id == root_id))?;
             if root_info.parent.is_some()
                 || crate::view::is_automation(&root_info.title)
-                || ((info.is_archived() || root_info.is_archived()) && !self.settings.new_navigation.archived)
+                || ((info.is_archived() || root_info.is_archived())
+                    && !self.settings.new_navigation.archived
+                    && !self.has_direct_pending_request(&info.id))
             {
                 return None;
             }
@@ -344,6 +346,26 @@ impl App {
             }
         }
         Some(info.title.to_string())
+    }
+
+    /// Whether `session_id` itself currently holds a pending permission or question/form request
+    /// waiting on the user (matching `view_model::project`'s `needs_you`).
+    fn has_direct_pending_request(&self, session_id: &str) -> bool {
+        if self.requests.is_empty() {
+            return false;
+        }
+        let sent = self.kernel.slots.get(&crate::permission::PERMISSION_SENT);
+        self.requests.iter().any(|(session, req_id)| {
+            if session.as_str() != session_id {
+                return false;
+            }
+            let (form, required) = match self.pending.iter().find(|p| p.id() == req_id.as_str()) {
+                Some(opencode_kit::model::Pending::Form { .. }) => (true, false),
+                Some(opencode_kit::model::Pending::Permission { required, .. }) => (false, *required),
+                None => (!req_id.starts_with("per"), false),
+            };
+            form || (!sent.busy(req_id) && (!self.auto_accepts(session) || required))
+        })
     }
 
     /// Whether this window tracks `root_session_id` in a list-based navigation layout (`Inbox`,
