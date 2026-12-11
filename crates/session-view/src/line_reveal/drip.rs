@@ -1,6 +1,7 @@
 //! Continuous leaky-bucket Adaptive Drip state machine for one streaming assistant text part.
 
 use super::snap::{initial_stream_seed, next_reveal_offset, snap_stream_slice_with};
+use super::wake::EARLY_WAKE_GUARD;
 
 /// How long a reply's remaining buffer drains once its turn ends: 90 ms, linearly.
 const DRAIN: f64 = 0.09;
@@ -10,12 +11,13 @@ const STALL_SNAP_SECS: f64 = 0.25;
 const TABLE_HOLD_MAX_SECS: f64 = 0.18;
 /// Per-step integration clamp during streaming (below `TABLE_HOLD_MAX_SECS` and `STALL_SNAP_SECS`).
 const MAX_STREAM_DT: f64 = 0.14;
-/// Upper bound on boundary-aligned streaming wakes (strictly below `MAX_STREAM_DT` even after
-/// 60 Hz frame quantization, and below `smooth_tau` so cursor advance stays strictly monotonic).
+/// Upper bound on boundary-aligned streaming wakes: below both `MAX_STREAM_DT` (0.14 s, leaving
+/// headroom for 60 Hz frame quantization) and the decelerating `smooth_tau` (0.14 s), keeping
+/// cursor advance strictly monotonic over `[0, MAX_STREAM_DT]`.
 const MAX_BOUNDARY_WAIT: f64 = 0.12;
-/// Small margin above `watch::poll_watched`'s `1e-4` s early-wake guard so boundary, hold, and
-/// drain wakes land on or after their target threshold on the first poll.
-const WAKE_MARGIN: f64 = 1.5e-4;
+/// Small margin above [`EARLY_WAKE_GUARD`] so boundary, hold, and drain wakes land on or after
+/// their target threshold on the first poll.
+const WAKE_MARGIN: f64 = EARLY_WAKE_GUARD + 0.5e-4;
 /// Upper bound on a legitimately armed wake horizon (matches `STALL_SNAP_SECS`, guards against backward clock jumps).
 pub(super) const MAX_ARMED_SPAN: f64 = STALL_SNAP_SECS;
 
@@ -251,10 +253,13 @@ impl Drip {
 
     /// Evaluates one leaky-bucket advance of `dt` seconds at timestamp `at`, shared by
     /// [`Self::step`] and [`Self::wake_dt_to_boundary`] so boundary wakes match the actual cursor
-    /// trajectory.
+    /// trajectory. Decay applies only to the post-quiet portion of `dt` so `cursor(dt)` is
+    /// continuous and strictly increasing across the quiet threshold on `[0, MAX_STREAM_DT]`.
     fn advance_streaming(&self, len: usize, at: f64, dt: f64) -> (f64, f64, f64) {
-        let arr_rate = if at - self.last_arrival > self.ema_batch_dt * 1.25 && dt > 0.0 {
-            (self.arr_rate * (-dt / 0.45).exp()).max(24.0)
+        let quiet_threshold = self.ema_batch_dt * 1.25;
+        let dt_post = ((at - self.last_arrival) - quiet_threshold).clamp(0.0, dt.max(0.0));
+        let arr_rate = if dt_post > 0.0 {
+            (self.arr_rate * (-dt_post / 0.45).exp()).max(24.0)
         } else {
             self.arr_rate
         };
@@ -274,52 +279,30 @@ impl Drip {
     }
 
     /// Solves for the earliest wake delay in `[step_dt, max_wait]` at which `cursor` crosses
-    /// `next_k`, avoiding premature sub-word `noView` timer polls while `rate` ramps or
-    /// decelerates. New SSE arrivals bypass the wake via transcript version changes.
+    /// `next_k` via 10-step monotonic bisection (~120 µs resolution + `WAKE_MARGIN`), avoiding
+    /// premature sub-word `noView` timer polls while `rate` ramps or decelerates. New SSE
+    /// arrivals bypass the wake via transcript version changes.
     fn wake_dt_to_boundary(&self, len: usize, now: f64, next_k: usize, step_dt: f64) -> f64 {
         let max_wait = MAX_BOUNDARY_WAIT.max(step_dt);
         let goal = next_k.min(len) as f64;
         let reaches = |dt: f64| self.advance_streaming(len, now + dt, dt).2 >= goal;
         let min_probe = (step_dt - WAKE_MARGIN).max(0.0);
-        if reaches(min_probe) && reaches(step_dt) {
+        if reaches(min_probe) {
             return step_dt;
         }
         let max_probe = (max_wait - WAKE_MARGIN).max(min_probe);
-        let dt_cross = self.last_arrival + self.ema_batch_dt * 1.25 - now;
-        let bisect = |mut lo: f64, mut hi: f64| -> f64 {
-            for _ in 0..10 {
-                let mid = 0.5 * (lo + hi);
-                if reaches(mid) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            hi
-        };
-        let hi = if dt_cross > min_probe && dt_cross < max_probe && reaches(dt_cross) {
-            let solved = bisect(min_probe, dt_cross);
-            // If adding `WAKE_MARGIN` crosses `dt_cross` into the decayed `arr_rate` branch and
-            // drops below `goal`, re-solve on the post-cross branch so the wake still crosses.
-            if solved + WAKE_MARGIN > dt_cross && !reaches(solved + WAKE_MARGIN) {
-                if !reaches(max_probe) {
-                    return max_wait;
-                }
-                bisect((dt_cross + 1e-6).min(max_probe), max_probe)
+        if !reaches(max_probe) {
+            return max_wait;
+        }
+        let (mut lo, mut hi) = (min_probe, max_probe);
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            if reaches(mid) {
+                hi = mid;
             } else {
-                solved
+                lo = mid;
             }
-        } else {
-            if !reaches(max_probe) {
-                return max_wait;
-            }
-            let lo = if dt_cross > min_probe && dt_cross < max_probe {
-                (dt_cross + 1e-6).min(max_probe)
-            } else {
-                min_probe
-            };
-            bisect(lo, max_probe)
-        };
+        }
         (hi + WAKE_MARGIN).clamp(step_dt, max_wait)
     }
 
