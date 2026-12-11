@@ -158,6 +158,8 @@ pub fn start(password: Option<String>) {
         let wake = web_api::launch_inbox_waker(handle.clone());
         let i18n_wake = wake.clone();
         opencode_i18n::on_loaded(move || i18n_wake());
+        let syntax_handle = handle.clone();
+        rune_kit::syntax::set_web_waker(move || syntax_handle.update(|_, _| {}));
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
@@ -208,6 +210,8 @@ pub fn start(password: Option<String>) {
         let wake = web_api::launch_inbox_waker(handle.clone());
         let i18n_wake = wake.clone();
         opencode_i18n::on_loaded(move || i18n_wake());
+        let syntax_handle = handle.clone();
+        rune_kit::syntax::set_web_waker(move || syntax_handle.update(|_, _| {}));
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
