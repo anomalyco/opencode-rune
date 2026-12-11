@@ -266,7 +266,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                             .caret(p.text, p.selection)
                                             .selection_style(p.field_selection)
                                             .spellcheck(s.composer_spellcheck() && !s.composer_shell_mode())
-                                            .enter_key_hint(if opencode_ui::style::touch_controls() && !s.composer_shell_mode() {
+                                            .enter_key_hint(if opencode_ui::style::touch_controls() {
                                                 rune::EnterKeyHint::Enter
                                             } else {
                                                 rune::EnterKeyHint::Send

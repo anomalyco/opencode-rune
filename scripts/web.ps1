@@ -252,15 +252,33 @@ if (-not $NoBuild) {
     $runeRoot = Split-Path (Split-Path $runeMermaidDir -Parent) -Parent
     $mermaidManifest = Join-Path $runeRoot 'tools/mermaid-wasm/Cargo.toml'
     if (-not (Test-Path -LiteralPath $mermaidManifest -PathType Leaf)) { throw "Missing rune-mermaid guest crate: $mermaidManifest (or set MERMAID_WASM)" }
-    $mermaidTarget = Join-Path $meta.target_directory 'mermaid-wasm'
+    $runeRevShort = if ($runeMermaidPkg.source -and $runeMermaidPkg.source -match '#([0-9a-fA-F]{7,40})$') {
+      $Matches[1].Substring(0, [Math]::Min(12, $Matches[1].Length)).ToLowerInvariant()
+    } elseif ($runeMermaidPkg.source -and $runeMermaidPkg.source -match 'rev=([0-9a-fA-F]{7,40})') {
+      $Matches[1].Substring(0, [Math]::Min(12, $Matches[1].Length)).ToLowerInvariant()
+    } else {
+      ((Split-Path $runeRoot -Leaf) -replace '[^A-Za-z0-9._-]', '_')
+    }
+    if ([string]::IsNullOrWhiteSpace($runeRevShort)) { $runeRevShort = 'local' }
+    $mermaidTarget = Join-Path $meta.target_directory "mermaid-wasm/$runeRevShort"
     $mermaidBuilt = Join-Path $mermaidTarget 'wasm32-unknown-unknown/release/mermaid_wasm.wasm'
-    if (-not ($SkipCargo -and (Test-Path -LiteralPath $mermaidBuilt -PathType Leaf))) {
+    if ($SkipCargo) {
+      if (-not (Test-Path -LiteralPath $mermaidBuilt -PathType Leaf)) {
+        throw "Missing prebuilt rune-mermaid module for -SkipCargo: $mermaidBuilt (rebuild without -SkipCargo or set MERMAID_WASM)"
+      }
+    } else {
+      $prevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+      $prevRustflags = $env:RUSTFLAGS
       $prevWasmRustflags = $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS
       try {
-        $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = "--remap-path-prefix=$runeRoot=/rune -C link-arg=--max-memory=67108864"
+        $env:RUSTFLAGS = $null
+        $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = $null
+        $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$runeRoot=/rune", '-C', 'link-arg=--max-memory=67108864') -join [char]0x1f
         & $runCargo @wrap build --locked --release --target wasm32-unknown-unknown --manifest-path $mermaidManifest --target-dir $mermaidTarget
         if ($LASTEXITCODE) { throw "cargo build (mermaid-wasm) failed ($LASTEXITCODE)" }
       } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustflags
+        $env:RUSTFLAGS = $prevRustflags
         $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = $prevWasmRustflags
       }
     }
@@ -272,7 +290,9 @@ if (-not $NoBuild) {
         '--enable-bulk-memory',
         '--enable-nontrapping-float-to-int',
         '--enable-sign-ext',
+        '--enable-mutable-globals',
         '--enable-reference-types',
+        '--enable-multivalue',
         '-o', $mermaidOut,
         $mermaidBuilt
       )

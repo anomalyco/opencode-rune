@@ -48,6 +48,7 @@ fn compute_env_stamp(p: &Pal) -> u64 {
         p.readable,
         opencode_ui::readability::stamp(),
         rune::text::font_epoch(),
+        rune_kit::mermaid::web_ready_generation(),
     )
         .hash(&mut h);
     h.finish()
