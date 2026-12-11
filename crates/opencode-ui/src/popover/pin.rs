@@ -29,8 +29,8 @@ fn pinned_insets(prefer: Side, trigger: [f32; 4], window: [f32; 2], insets: [f32
         Side::Top | Side::Bottom => (trigger[1], trigger[3], insets[0], (window[1] - insets[2]).max(insets[0])),
         Side::Left | Side::Right => (trigger[0], trigger[2], insets[3], (window[0] - insets[1]).max(insets[3])),
     };
-    let before = start - gap - MARGIN - min_edge;
-    let after = max_edge - MARGIN - (start + len + gap);
+    let before = start.min(max_edge) - min_edge - gap - MARGIN;
+    let after = max_edge - (start + len).max(min_edge) - gap - MARGIN;
     let (own, other, opposite) = match prefer {
         Side::Top => (before, after, Side::Bottom),
         Side::Bottom => (after, before, Side::Top),

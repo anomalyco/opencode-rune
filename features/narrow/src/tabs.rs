@@ -68,8 +68,8 @@ fn open_tab_menu(host: &mut dyn NarrowHost, uid: &str, press: PointerPress, tx: 
     host.open_tab_menu(uid, press, tx);
 }
 
-/// `mobile-tabs-trigger`: 28 tall (36 tall under `touch_controls()` for touch ergonomics),
-/// `px-2 gap-2`, 6 pt corners; the layer-02 wash under the hover overlay while its drawer is open.
+/// `mobile-tabs-trigger`: 28 tall, `px-2 gap-2`, 6 pt corners; the layer-02 wash under the
+/// hover overlay while its drawer is open.
 pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
     let current = s.current_tab_uid();
     let tab = current.as_deref().and_then(|uid| s.narrow_tab(uid));
@@ -84,13 +84,12 @@ pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
     };
     let busy = tab.as_ref().is_some_and(|t| !t.is_draft && t.status == Some(NarrowTabStatus::Busy));
     let open = s.narrow_state().tabs.is_open();
-    let h = if opencode_ui::style::touch_controls() { 36.0 } else { 28.0 };
     let mut b = row()
         .key("narrow-tabs-trigger")
         .role("button")
         .label_static(t!("titlebar.tabs"))
         .expanded(open)
-        .h(h)
+        .h(28.0)
         .grow(1.0)
         .shrink()
         .min_w(0.0)

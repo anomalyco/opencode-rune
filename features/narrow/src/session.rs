@@ -161,13 +161,13 @@ fn tab<H: NarrowHost + 'static>(p: &Pal, key: &str, label: &str, selected: bool,
         .child(text(label.to_owned()).font(TAB).color(if selected { p.text } else { p.muted }).group_color(p.text).truncate())
 }
 
-/// `session-location-bar`: 36 tall (44 tall with a 40 pt trigger hit box under
+/// `session-location-bar`: 36 tall (44 tall with a 44 pt trigger hit box under
 /// `touch_controls()`), `px-2`, a 1 px `border-base` rule along its foot, the session's
 /// location (compact for a subagent's).
 fn location_bar(host: &dyn NarrowHost, p: &Pal, id: &str, hairline: f32) -> El {
     let touch = opencode_ui::style::touch_controls();
     let h = if touch { 44.0 } else { 36.0 };
-    let trigger = host.location_trigger(p, id).map(|t| if touch { t.h(40.0) } else { t });
+    let trigger = host.location_trigger(p, id).map(|t| if touch { t.h(44.0) } else { t });
     row()
         .key("narrow-location")
         .w_full()

@@ -37,7 +37,8 @@ pub fn draggable_sheet<S: 'static>(p: &Pal, key: &str, leaving: bool, travel: f3
     let kb = crate::style::keyboard_inset();
     let bleed_bottom = (bottom - kb).max(0.0);
     let avail_h = (win_h - top - kb).max(0.0);
-    let max_h = (avail_h * 0.75 + bleed_bottom).min((avail_h - 16.0).max(0.0));
+    let safe_h = (win_h - top - bottom.max(kb)).max(0.0);
+    let max_h = (safe_h * 0.75 + bleed_bottom).min((avail_h - 16.0).max(0.0));
     let fade = if leaving { Curve::tween(SLIDE_OUT, Easing::cubic(0.42, 0.0, 1.0, 1.0)) } else { Curve::tween(SLIDE_IN, Easing::cubic(0.0, 0.0, 0.58, 1.0)) };
     let mut scrim = el()
         .key(format!("{key}-scrim"))

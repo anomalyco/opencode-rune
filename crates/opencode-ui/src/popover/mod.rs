@@ -647,7 +647,6 @@ fn composer_popup_inner<H: 'static>(
         let kb_inset = crate::style::keyboard_inset();
         if (top_inset > 0.0 || kb_inset > 0.0)
             && let Some(room) = rune::memo::window_layout_with("composer", move |r| (r[1] - 8.0 - (top_inset + 8.0)).max(0.0))
-            && room > 0.0
         {
             h = h.min(room);
         }
