@@ -100,6 +100,14 @@ impl CtrlLatch {
     }
 }
 
+/// Whether the mobile extra-key bar is currently active (`touch_controls()` and live narrow
+/// terminal view), so rotating narrow->wide or switching touch->mouse never leaves a hidden
+/// `Ctrl` latch active.
+#[inline]
+pub(crate) fn is_bar_active(host: &dyn TerminalSurfaceHost) -> bool {
+    opencode_ui::style::touch_controls() && host.narrow_terminal_active()
+}
+
 /// Resets [`CtrlLatch`] to [`CtrlLatch::Off`] if active, returning `true` when state changed.
 pub(crate) fn reset_ctrl_latch(host: &mut dyn TerminalSurfaceHost) -> bool {
     if !host.terminal_untracked().ctrl_latch.is_active() {
@@ -227,14 +235,14 @@ impl TouchKey {
                 ..KeyInput::press(GhosttyKey::Minus)
             },
             Self::Pipe => KeyInput {
-                shift: true,
+                shift: !ctrl,
                 ctrl,
                 text: (!ctrl).then(|| "|".to_owned()),
                 unshifted_codepoint: Some('\\' as u32),
                 ..KeyInput::press(GhosttyKey::Backslash)
             },
             Self::Tilde => KeyInput {
-                shift: true,
+                shift: !ctrl,
                 ctrl,
                 text: (!ctrl).then(|| "~".to_owned()),
                 unshifted_codepoint: Some('`' as u32),
@@ -267,7 +275,8 @@ const ITEMS: [TouchItem; 12] = [
 
 fn tap_ctrl(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) {
     tx.instant();
-    if !host.allows_terminal_input() {
+    if !host.allows_terminal_input() || !is_bar_active(host) {
+        let _ = reset_ctrl_latch(host);
         return;
     }
     let now = Instant::now();
@@ -282,7 +291,8 @@ fn press_key(
     tx: &mut Tx,
 ) {
     tx.instant();
-    if !host.allows_terminal_input() {
+    if !host.allows_terminal_input() || !is_bar_active(host) {
+        let _ = reset_ctrl_latch(host);
         return;
     }
     let ctrl = host.terminal_untracked().ctrl_latch.is_active();
@@ -330,6 +340,7 @@ pub fn bar<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, wk: &str, tab_id: &
             .px(8.0)
             .gap(6.0)
             .center_y()
+            .preserve_focus_on_press(true)
             .scroll_x(),
         |strip, &item| match item {
             TouchItem::Ctrl => strip.child(
@@ -360,6 +371,7 @@ fn strip_shell(p: &Pal, keys: El) -> El {
         .center_y()
         .fill(p.bg_base)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .preserve_focus_on_press(true)
         .child(keys)
 }
 

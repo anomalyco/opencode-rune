@@ -159,6 +159,7 @@ pub(crate) fn key_terminal_in(
     if tx.focused() != Some(grid::SCREEN_KEY) {
         return false;
     }
+    let _ = host.terminal_untracked().sync_screen_focus(true);
     let force_send = match host.intercept_terminal_key(ev, tx) {
         TerminalKeyIntercept::Pass => false,
         TerminalKeyIntercept::Consumed => return true,
@@ -205,7 +206,12 @@ pub(crate) fn key_terminal_in(
 
     let option_meta = host.terminal_option_meta();
     let plugin_takes_chord = host.plugin_takes_chord(ev, tx);
-    let ctrl_latched = host.terminal().ctrl_latch.is_active();
+    let ctrl_latched = if touch_keys::is_bar_active(host) {
+        host.terminal().ctrl_latch.is_active()
+    } else {
+        let _ = touch_keys::reset_ctrl_latch(host);
+        false
+    };
     let blink = {
         let Some(ws) = host.terminal().workspaces.get(&wk) else { return false };
         let Some(tab) = ws.tabs.iter().find(|t| t.id == id) else { return false };
@@ -251,6 +257,9 @@ pub(crate) fn key_terminal_in(
 }
 
 pub fn ime_terminal(host: &mut dyn TerminalSurfaceHost, ime: &Ime) -> bool {
+    if !host.terminal_untracked().is_screen_focused() {
+        return false;
+    }
     let Some((wk, id)) = terminal_focus(host) else { return false };
     let has_preedit = host
         .terminal()
@@ -268,7 +277,12 @@ pub fn ime_terminal(host: &mut dyn TerminalSurfaceHost, ime: &Ime) -> bool {
         return false;
     }
     host.speech_terminal_key(&wk, &id);
-    let ctrl_latched = host.terminal().ctrl_latch.is_active();
+    let ctrl_latched = if touch_keys::is_bar_active(host) {
+        host.terminal().ctrl_latch.is_active()
+    } else {
+        let _ = touch_keys::reset_ctrl_latch(host);
+        false
+    };
     let now = host.clock();
     let Some(tab) = ops::terminal_tab_mut(host, &wk, &id) else { return false };
     match input::dispatch_ime(tab, ime, ctrl_latched) {
@@ -287,21 +301,24 @@ pub fn ime_terminal(host: &mut dyn TerminalSurfaceHost, ime: &Ime) -> bool {
 }
 
 /// The terminal that has the keyboard: the one the focused pane shows (or the active narrow
-/// mobile terminal), while on screen and the composer isn't focused.
+/// mobile terminal while the narrow Terminal view is live), while on screen and the composer
+/// isn't focused.
 pub fn terminal_focus(host: &dyn TerminalSurfaceHost) -> Option<(String, String)> {
     if !host.is_side_focused() || host.is_composer_focused() {
         return None;
     }
     let sid = host.active_session_id()?;
     let wk = ops::terminal_workspace_key_for_session(host, sid);
-    if let Some(key) = host.focused_pane_shown_tab()
-        && let Some(id) = key.strip_prefix(PLUGIN).and_then(|s| s.strip_prefix(':'))
-    {
+    if let Some(key) = host.focused_pane_shown_tab() {
+        let id = key.strip_prefix(PLUGIN)?.strip_prefix(':')?;
         return Some((wk, id.to_owned()));
+    }
+    if !host.narrow_terminal_active() {
+        return None;
     }
     let ws = host.terminal_untracked().workspaces.get(&wk)?;
     let id = ws.active.as_deref().or_else(|| ws.tabs.first().map(|t| t.id.as_str()))?;
-    grid::is_tab_narrow_shown(id).then(|| (wk, id.to_owned()))
+    Some((wk, id.to_owned()))
 }
 
 /// A terminal asked for (a toggle, a new tab, a plugin's open) before the server listed its

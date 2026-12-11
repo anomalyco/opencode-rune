@@ -270,6 +270,7 @@ fn screen_a11y_attrs<H: TerminalSurfaceHost + 'static>(target: El, tab: &Termina
         // The caret shows focus, never a ring (`packages/gui-plugins/src/terminal/terminal.tsx`: `outline-none`).
         .no_focus_ring()
         .on_focus_change(|s: &mut H, focused: bool, _tx: &mut rune::Tx| {
+            let _ = s.terminal_untracked().sync_screen_focus(focused);
             if !focused {
                 let _ = crate::touch_keys::reset_ctrl_latch(s);
             }

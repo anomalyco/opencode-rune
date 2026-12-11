@@ -46,7 +46,7 @@ pub use host::{TerminalKeyIntercept, TerminalSurfaceHost};
 pub use idle_detach::{DetachedSession, IDLE_DETACH_SECS, MAX_MOUNTED_BG_WORKSPACES, TabSession};
 pub use machines::{
     BLINK_IDLE_SECS, Bell, BellEffect, BellEvent, BlinkEffect, BlinkEvent, CursorBlink, FocusClaim,
-    FocusClaimEffect, FocusClaimEvent, StoryStage, StoryStageEvent,
+    FocusClaimEffect, FocusClaimEvent, ScreenFocus, ScreenFocusEvent, StoryStage, StoryStageEvent,
 };
 pub use retained::{OuterShellStamp, outer_shell_stamp};
 pub use ops::{
@@ -350,6 +350,8 @@ pub struct TerminalPane {
     pub(crate) idle_detach: idle_detach::IdleDetach,
     /// Explicit mobile extra-key bar `Ctrl` modifier latch (`touch_keys`).
     pub ctrl_latch: touch_keys::CtrlLatch,
+    /// Interior-mutable keyboard focus state for `grid::SCREEN_KEY` (`ScreenFocus`).
+    pub(crate) screen_focus: Cell<ScreenFocus>,
 }
 
 impl TerminalPane {
@@ -359,6 +361,19 @@ impl TerminalPane {
 
     pub fn blink_state(&self) -> CursorBlink {
         self.blink.get()
+    }
+
+    #[inline]
+    pub(crate) fn is_screen_focused(&self) -> bool {
+        self.screen_focus.get().is_focused()
+    }
+
+    #[inline]
+    pub(crate) fn sync_screen_focus(&self, focused: bool) -> bool {
+        let mut st = self.screen_focus.get();
+        let changed = st.step(ScreenFocusEvent::Changed { focused });
+        self.screen_focus.set(st);
+        changed
     }
 
     pub fn reset_blink(&mut self, clock: f64) {

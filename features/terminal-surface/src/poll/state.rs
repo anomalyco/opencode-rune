@@ -411,7 +411,9 @@ pub(super) fn compute_poll_stamp(
         | (u16::from(dark) << 6)
         | (u16::from(has_cached_rows) << 7)
         | (u16::from(pane.workspaces.is_empty()) << 8)
-        | (u16::from(matches!(pane.grid_trim, memory::GridTrim::Waiting { .. })) << 9);
+        | (u16::from(matches!(pane.grid_trim, memory::GridTrim::Waiting { .. })) << 9)
+        | (u16::from(host.narrow_terminal_active()) << 10)
+        | (u16::from(opencode_ui::style::touch_controls()) << 11);
     let sid = host.active_session_id();
     let painted = PaintedTheme {
         dark,
@@ -467,12 +469,13 @@ pub(super) fn compute_poll_stamp(
     )
         .hash(&mut h);
     let ctrl_tag = pane.ctrl_latch.visual_tag();
-    let ctrl_mounted = ctrl_tag != 0
-        && (pane.a11y_active.get()
-            || pane
-                .workspaces
-                .values()
-                .any(|ws| ws.tabs.iter().any(|t| t.retained.screen.is_mounted())));
+    let ctrl_bar_live = ctrl_tag != 0
+        && crate::touch_keys::is_bar_active(host)
+        && active_wk.is_some_and(|wk| {
+            pane.workspaces
+                .get(wk)
+                .is_some_and(|ws| ws.failure.is_none() && !ws.tabs.is_empty())
+        });
     (
         pane.connections,
         story_key,
@@ -480,7 +483,7 @@ pub(super) fn compute_poll_stamp(
         detach_key,
         hydrate_key,
         ctrl_tag,
-        ctrl_mounted,
+        ctrl_bar_live,
         pane.lru_order.len(),
         pane.lru_order.back().map(String::as_str),
         pane.workspaces.len(),

@@ -52,6 +52,9 @@ fn primary_link_mod(mods: rune::Mods) -> bool {
 
 fn handle_key(host: &mut dyn TerminalSurfaceHost, ws_key: &str, tab_id: &str, narrow: bool, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if narrow {
+        if !host.narrow_terminal_active() {
+            return false;
+        }
         super::mark_tab_narrow_shown(tab_id);
     }
     if side_ops::terminal_focus(host).is_none() {
