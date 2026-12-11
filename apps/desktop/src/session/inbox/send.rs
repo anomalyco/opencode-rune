@@ -195,12 +195,6 @@ impl App {
                     opencode_i18n::t!("prompt.toast.modelAgentRequired.title"),
                     opencode_i18n::t!("prompt.toast.modelAgentRequired.description"),
                 );
-                if loaded
-                    && self.composer_ext.pickers.catalog.models.is_empty()
-                    && (self.composer_ext.pickers.has_paid_provider() || !self.picker_open_unpaid(tx))
-                {
-                    self.open_connect(None, false, tx);
-                }
                 return;
             }
         }
