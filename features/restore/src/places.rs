@@ -13,9 +13,9 @@
 
 use std::cell::{Cell, RefCell};
 
+use opencode_ui::scroller::Place;
 use rune::Tx;
 use serde_json::{Value, json};
-use opencode_ui::scroller::Place;
 
 use crate::{RestoreHost, RestoreRoute};
 
@@ -26,8 +26,8 @@ mod value;
 use due::{poll_due, poll_preview_due};
 pub(crate) use settle::{Settle, SettleEffect, SettleEvent};
 use value::{
-    StructStamp, arm_wake, build_places_value, check_expanded, collect_places, resolve_opened, round_at, same_place,
-    same_places, split_stamp,
+    StructStamp, arm_wake, build_places_value, collect_places, opened_rows, round_at, same_place,
+    same_places,
 };
 
 const KEY: &str = "rune.timeline";
@@ -46,90 +46,34 @@ const OPENED: usize = 200;
 #[derive(Default)]
 pub struct Kept {
     written: Option<Value>,
-    candidate: Settle<Value>,
-    /// The toggled disclosures, oldest toggle first, for keeping the newest [`OPENED`].
+    candidate: Settle<()>,
+    /// Oldest disclosure first. Update the order on disclosure changes, even before a write.
     order: Vec<String>,
-    /// Exact `(route_ver, tabs_ver, ends_ver, expanded_ver)` when the currently routed session is
-    /// not detached (`shown_detached == false`), matching `written` (when `candidate` is idle) or
-    /// `candidate`'s pending value. `Cell` allows promoting unchanged stamps without mutating the
-    /// tracked slot.
-    clean_stamp: Cell<Option<(u64, u64, u64, u64)>>,
-    /// Last `(route_ver, tabs_ver, ends_ver, expanded_ver)` for which `last_places` captured all
-    /// open tabs (so inactive detached tabs can keep their cached places while only the active
-    /// detached session is re-sampled).
-    last_struct_stamp: Cell<Option<(u64, u64, u64, u64)>>,
-    /// Clock timestamp of the most recent active detached `Recall` sample.
-    last_sample_at: Cell<Option<f64>>,
-    /// Last evaluated raw `timeline_places` snapshot for read-only comparison when the shown
-    /// session is detached or the host does not supply version stamps.
-    last_places: Option<Vec<Place>>,
-    /// Tracked `expanded` version matching `last_opened` when the host supplies version stamps.
-    last_expanded_ver: Option<u64>,
-    /// Last evaluated raw `touched_expanded` snapshot when the host omits version stamps.
-    last_touched: Option<Vec<(String, bool)>>,
-    /// Cached `opened` JSON array matching `last_expanded_ver` / `last_touched` and `order`.
-    last_opened: Option<Vec<Value>>,
+    opened: Vec<(String, bool)>,
+    observed: Option<Observation>,
     /// Last settle wake timestamp armed via `tx.wake_at`, avoiding duplicate wakes per poll.
     wake_armed: Cell<Option<f64>>,
-    /// Active session id observed on the last evaluated poll; switching away flushes any pending
-    /// scroll/disclosure change immediately without waiting for `SETTLE`.
-    last_route_session: RefCell<Option<String>>,
     /// Deferred `preview_place` call `(session_id, due_at)` armed after `places` settles.
     preview_due: RefCell<Option<(String, f64)>>,
 }
 
+/// Versioned hosts only sample Recall for the shown detached session. Other hosts
+/// supply raw places so unchanged polls can still avoid rebuilding the JSON row.
+enum Observation {
+    Stamped {
+        versions: StructStamp,
+        shown: Option<Place>,
+        sampled_at: f64,
+    },
+    Raw(Vec<Place>),
+}
+
 impl Kept {
-    fn record_stamp(&self, clean: Option<StructStamp>, structural: Option<StructStamp>, sample_at: Option<f64>) {
-        self.clean_stamp.set(clean);
-        self.last_struct_stamp.set(structural);
-        self.last_sample_at.set(sample_at);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_eval(
-        &mut self,
-        clean: Option<StructStamp>,
-        structural: Option<StructStamp>,
-        sample_at: Option<f64>,
-        places: Vec<Place>,
-        expanded_ver: Option<u64>,
-        touched: Option<Vec<(String, bool)>>,
-        opened: Vec<Value>,
-        cur_session: Option<&str>,
-    ) {
-        self.record_stamp(clean, structural, sample_at);
-        self.last_places = Some(places);
-        self.last_expanded_ver = expanded_ver;
-        self.last_touched = touched;
-        self.last_opened = Some(opened);
-        self.set_route_session(cur_session);
-    }
-
     fn arm_preview_due(&self, tx: &mut Tx, now: f64) {
         let due = self.preview_due.borrow().as_ref().map(|(_, d)| *d);
         if let Some(due) = due {
             arm_wake(&self.wake_armed, tx, now, due.max(now));
         }
-    }
-
-    fn set_route_session(&self, cur: Option<&str>) {
-        let mut slot = self.last_route_session.borrow_mut();
-        if slot.as_deref() != cur {
-            *slot = cur.map(str::to_owned);
-        }
-    }
-
-    fn clear_cache(&mut self) {
-        self.clean_stamp.set(None);
-        self.last_struct_stamp.set(None);
-        self.last_sample_at.set(None);
-        self.last_places = None;
-        self.last_expanded_ver = None;
-        self.last_touched = None;
-        self.last_opened = None;
-        self.wake_armed.set(None);
-        *self.last_route_session.borrow_mut() = None;
-        *self.preview_due.borrow_mut() = None;
     }
 }
 
@@ -184,13 +128,18 @@ pub fn restore_places(host: &mut dyn RestoreHost) {
     }
     let kept = host.kept_places_mut();
     kept.written = Some(canonical);
-    kept.clear_cache();
+    kept.observed = None;
+    kept.candidate.step(SettleEvent::Matched);
+    kept.wake_armed.set(None);
+    *kept.preview_due.borrow_mut() = None;
 }
 
 /// Puts session `id`'s place back in this commit if its transcript has the place's row
 /// (`session_view::returning`); false while the row hasn't come.
 pub fn land_place(host: &mut dyn RestoreHost, id: &str, tx: &mut Tx) -> bool {
-    let Some(row) = host.place_due_row(id).map(str::to_owned) else { return false };
+    let Some(row) = host.place_due_row(id).map(str::to_owned) else {
+        return false;
+    };
     if !host.timeline_has_row(id, &row) {
         return false;
     }
@@ -214,35 +163,41 @@ pub fn flush_places(host: &mut dyn RestoreHost) {
     if !host.persists() || host.window_id().is_empty() {
         return;
     }
-    let stamp = host.places_stamp();
-    let (struct_stamp, clean_stamp) = split_stamp(stamp);
-    if let Some(cs) = clean_stamp {
-        let kept = host.kept_places();
-        if kept.written.is_some() && kept.clean_stamp.get() == Some(cs) && kept.candidate.is_idle() {
-            return;
-        }
+    refresh_opened(host);
+    save_places(host);
+    let kept = host.kept_places_mut();
+    kept.observed = None;
+    kept.candidate.step(SettleEvent::Matched);
+    kept.wake_armed.set(None);
+    *kept.preview_due.borrow_mut() = None;
+}
+
+fn refresh_opened(host: &mut dyn RestoreHost) -> bool {
+    let touched = host.touched_expanded();
+    let opened = opened_rows(&mut host.kept_places_mut().order, touched);
+    if host.kept_places().opened == opened {
+        return false;
     }
-    let places_raw = collect_places(host);
-    let expanded_ver = stamp.map(|(_, _, _, xv, _)| xv);
-    let (expanded_same, touched_raw) = check_expanded(host, expanded_ver);
-    let opened = resolve_opened(host, expanded_same, &touched_raw);
-    let value = build_places_value(&places_raw, &opened);
-    let cur_session = host.active_session_id().map(str::to_owned);
-    let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
-    let unchanged = host.kept_places().written.as_ref() == Some(&value);
-    if !empty_unwritten && !unchanged {
+    host.kept_places_mut().opened = opened;
+    true
+}
+
+/// Materialize the row only on settle or a synchronous flush barrier.
+fn save_places(host: &mut dyn RestoreHost) -> bool {
+    let places = collect_places(host);
+    let kept = host.kept_places();
+    let value = build_places_value(&places, &kept.opened);
+    if kept.written.as_ref() == Some(&value) {
+        return false;
+    }
+    let shown_changed = host.active_session_id().is_some_and(|id| {
+        kept.written.as_ref().and_then(|v| v["places"].get(id)) != value["places"].get(id)
+    });
+    if kept.written.is_some() || !places.is_empty() || !kept.opened.is_empty() {
         crate::doc::save_window_key(host, KEY, &value);
     }
-    let kept = host.kept_places_mut();
-    if !kept.candidate.is_idle() {
-        kept.candidate.step(SettleEvent::Matched);
-    }
-    if !unchanged {
-        kept.written = Some(value);
-        *kept.preview_due.borrow_mut() = None;
-    }
-    kept.commit_eval(clean_stamp, struct_stamp, None, places_raw, expanded_ver, touched_raw, opened, cur_session.as_deref());
-    kept.wake_armed.set(None);
+    host.kept_places_mut().written = Some(value);
+    shown_changed
 }
 
 fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
@@ -250,165 +205,85 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
         return;
     }
     poll_preview_due(host, now, tx);
-    let stamp = host.places_stamp();
-    let (struct_stamp, clean_stamp) = split_stamp(stamp);
-    if let Some(cs) = clean_stamp {
-        let kept = host.kept_places();
-        if kept.written.is_some() && kept.clean_stamp.get() == Some(cs) {
-            if kept.candidate.is_idle() {
-                return;
-            }
-            if let Some(at) = kept.candidate.wake_if(|_| true, now, SETTLE) {
-                arm_wake(&kept.wake_armed, tx, now, at);
-                return;
-            }
-        }
-    }
-    // Inactive background tabs cannot scroll while unmounted. When the shown session is detached
-    // and structural versions (route, tabs, ends, expanded) are unchanged, throttle re-sampling
-    // and inspect ONLY the shown session, keeping cached places for inactive detached tabs.
-    let mut active_only_places: Option<Vec<Place>> = None;
-    if let Some((rv, tv, ev, xv, true)) = stamp
-        && let Some(shown_id) = host.active_session_id()
+    let kept = host.kept_places();
+    let (dirty, moved) = if let Some((route, tabs, ends, expanded, detached)) = host.places_stamp()
     {
-        let kept = host.kept_places();
-        if kept.written.is_some()
-            && kept.last_struct_stamp.get() == Some((rv, tv, ev, xv))
-            && kept.last_expanded_ver == Some(xv)
-            && kept.last_opened.is_some()
-            && let Some(prev_places) = kept.last_places.as_deref()
-        {
-            if let Some(last_at) = kept.last_sample_at.get()
-                && now - last_at + 1e-9 < SAMPLE_INTERVAL
-            {
-                let sample_due = last_at + SAMPLE_INTERVAL;
-                if let Some(settle_at) = kept.candidate.wake_if(|_| true, now, SETTLE) {
-                    arm_wake(&kept.wake_armed, tx, now, sample_due.min(settle_at));
-                    return;
-                }
-                if kept.candidate.is_idle() {
-                    arm_wake(&kept.wake_armed, tx, now, sample_due);
-                    return;
-                }
+        let versions = (route, tabs, ends, expanded, detached);
+        let previous = match &kept.observed {
+            Some(Observation::Stamped {
+                versions,
+                shown,
+                sampled_at,
+            }) => Some((*versions, shown, *sampled_at)),
+            _ => None,
+        };
+        let structural = previous.is_none_or(|(prev, _, _)| prev != versions);
+        let sampling = detached
+            && (structural || previous.is_none_or(|(_, _, last)| now >= last + SAMPLE_INTERVAL));
+        if !structural && !sampling {
+            if detached && let Some((_, _, last)) = previous {
+                arm_wake(&kept.wake_armed, tx, now, last + SAMPLE_INTERVAL);
             }
-            kept.last_sample_at.set(Some(now));
-            let cur_shown = host.timeline_places(&[shown_id]).into_iter().next();
-            let prev_idx = prev_places.iter().position(|p| p.session == shown_id);
-            let unchanged = match (prev_idx.map(|i| &prev_places[i]), cur_shown.as_ref()) {
-                (Some(a), Some(b)) => same_place(a, b),
-                (None, None) => true,
-                _ => false,
+            (false, false)
+        } else {
+            let shown = host
+                .active_session_id()
+                .filter(|_| detached)
+                .and_then(|id| host.timeline_places(&[id]).pop());
+            let moved = match (previous.and_then(|(_, p, _)| p.as_ref()), shown.as_ref()) {
+                (Some(a), Some(b)) => !same_place(a, b),
+                (None, None) => false,
+                _ => true,
             };
-            if unchanged {
-                if kept.candidate.is_idle() {
-                    return;
-                }
-                if let Some(at) = kept.candidate.wake_if(|_| true, now, SETTLE) {
-                    arm_wake(&kept.wake_armed, tx, now, at);
-                    return;
-                }
-                active_only_places = Some(prev_places.to_vec());
-            } else {
-                let mut updated = prev_places.to_vec();
-                match (prev_idx, cur_shown) {
-                    (Some(i), Some(p)) => updated[i] = p,
-                    (Some(i), None) => {
-                        updated.remove(i);
-                    }
-                    (None, Some(p)) => updated.push(p),
-                    (None, None) => {}
-                }
-                active_only_places = Some(updated);
-            }
+            let navigated = previous.is_none_or(|(prev, _, _)| (prev.0, prev.1) != (route, tabs));
+            let expanded_changed = previous.is_none_or(|(prev, _, _)| prev.3 != expanded);
+            let opened_changed = expanded_changed && refresh_opened(host);
+            host.kept_places_mut().observed = Some(Observation::Stamped {
+                versions,
+                shown,
+                sampled_at: now,
+            });
+            (structural, navigated || moved || opened_changed)
         }
-    }
-    let places_raw = active_only_places.unwrap_or_else(|| collect_places(host));
-    let expanded_ver = stamp.map(|(_, _, _, xv, _)| xv);
-    let (expanded_same, touched_raw) = check_expanded(host, expanded_ver);
-    let cur_session = host.active_session_id().map(str::to_owned);
-    let session_changed = {
-        let prev = host.kept_places().last_route_session.borrow();
-        prev.is_some() && prev.as_deref() != cur_session.as_deref()
-    };
-    {
-        let kept = host.kept_places();
-        if kept.written.is_some()
-            && expanded_same
-            && kept.last_places.as_deref().is_some_and(|prev| same_places(prev, &places_raw))
-        {
-            if kept.candidate.is_idle() {
-                kept.record_stamp(clean_stamp, struct_stamp, Some(now));
-                kept.set_route_session(cur_session.as_deref());
-                return;
-            }
-            if !session_changed
-                && let Some(at) = kept.candidate.wake_if(|_| true, now, SETTLE)
-            {
-                kept.record_stamp(clean_stamp, struct_stamp, Some(now));
-                kept.set_route_session(cur_session.as_deref());
-                arm_wake(&kept.wake_armed, tx, now, at);
-                return;
-            }
-        }
-    }
-    let opened = resolve_opened(host, expanded_same, &touched_raw);
-    let value = build_places_value(&places_raw, &opened);
-    let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
-    let commit = |kept: &mut Kept, cur: Option<&str>| {
-        kept.commit_eval(clean_stamp, struct_stamp, Some(now), places_raw, expanded_ver, touched_raw, opened, cur);
-    };
-    // A window with nothing kept writes nothing until it has something.
-    if empty_unwritten || host.kept_places().written.as_ref() == Some(&value) {
-        let kept = host.kept_places_mut();
-        if !kept.candidate.is_idle() {
-            kept.candidate.step(SettleEvent::Matched);
-        }
-        if empty_unwritten {
-            kept.written = Some(value);
-        }
-        commit(kept, cur_session.as_deref());
-        kept.wake_armed.set(None);
-        if !empty_unwritten {
-            kept.arm_preview_due(tx, now);
-        }
-        return;
-    }
-    if !session_changed && let Some(at) = host.kept_places().candidate.wake_if(|v| *v == value, now, SETTLE) {
-        let kept = host.kept_places_mut();
-        commit(kept, cur_session.as_deref());
-        arm_wake(&kept.wake_armed, tx, now, at);
-        return;
-    }
-    let effect = if session_changed {
-        host.kept_places_mut().candidate.step(SettleEvent::Matched);
-        SettleEffect::Ready(value)
     } else {
-        host.kept_places_mut().candidate.step(SettleEvent::Changed { value, now, delay: SETTLE })
-    };
-    match effect {
-        SettleEffect::Ready(value) => {
-            let places_changed = host.kept_places().written.as_ref().is_none_or(|prev| prev.get("places") != value.get("places"));
-            crate::doc::save_window_key(host, KEY, &value);
-            let kept = host.kept_places_mut();
-            kept.written = Some(value);
-            commit(kept, cur_session.as_deref());
-            kept.wake_armed.set(None);
-            // The boot preview follows the place to its turn once the reader dwells for
-            // `PREVIEW_DWELL` total seconds, avoiding repeated 48 KiB rewrites mid-scroll.
-            if session_changed {
-                *kept.preview_due.borrow_mut() = None;
-            } else if places_changed && let Some(sess) = cur_session {
-                let due = now + (PREVIEW_DWELL - SETTLE).max(0.0);
-                *kept.preview_due.borrow_mut() = Some((sess, due));
-                arm_wake(&kept.wake_armed, tx, now, due);
-            } else {
-                kept.arm_preview_due(tx, now);
-            }
+        let places = collect_places(host);
+        let moved =
+            !matches!(&kept.observed, Some(Observation::Raw(prev)) if same_places(prev, &places));
+        if moved {
+            host.kept_places_mut().observed = Some(Observation::Raw(places));
         }
-        SettleEffect::WakeAt(at) => {
-            let kept = host.kept_places_mut();
-            commit(kept, cur_session.as_deref());
+        (false, refresh_opened(host) || moved)
+    };
+    let kept = host.kept_places();
+    if !moved {
+        if kept.candidate.is_idle() && !dirty {
+            return;
+        }
+        if let Some(at) = kept.candidate.wake_if(|_| true, now, SETTLE) {
             arm_wake(&kept.wake_armed, tx, now, at);
+            return;
+        }
+    }
+    let candidate = &mut host.kept_places_mut().candidate;
+    if moved {
+        candidate.step(SettleEvent::Matched);
+    }
+    match candidate.step(SettleEvent::Changed {
+        value: (),
+        now,
+        delay: SETTLE,
+    }) {
+        SettleEffect::WakeAt(at) => arm_wake(&host.kept_places().wake_armed, tx, now, at),
+        SettleEffect::Ready(()) => {
+            if save_places(host)
+                && let Some(id) = host.active_session_id()
+            {
+                let due = now + (PREVIEW_DWELL - SETTLE);
+                *host.kept_places().preview_due.borrow_mut() = Some((id.to_owned(), due));
+            }
+            let kept = host.kept_places();
+            kept.wake_armed.set(None);
+            kept.arm_preview_due(tx, now);
         }
         SettleEffect::None => {}
     }
