@@ -82,6 +82,10 @@ const hasher = createHash("sha256")
 for (const snippet of snippets) {
   hasher.update(`\0${snippet}\0`).update(readFileSync(join(out, snippet)))
 }
+for (const asset of ["manifest.webmanifest", "check.js"]) {
+  const file = join(out, asset)
+  if (existsSync(file)) hasher.update(`\0${asset}\0`).update(readFileSync(file))
+}
 const build = hasher.digest("hex").slice(0, 12)
 
 const english = {}

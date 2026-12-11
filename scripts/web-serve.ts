@@ -28,15 +28,41 @@ const types: Record<string, string> = {
   ".aff": "text/plain; charset=utf-8",
 }
 
+function parseQ(params: string[]): number {
+  for (const param of params) {
+    const trimmed = param.trim()
+    if (!trimmed.startsWith("q=")) continue
+    const value = Number(trimmed.slice(2).trim())
+    return Number.isFinite(value) ? value : 0
+  }
+  return 1
+}
+
 function acceptsBrotli(header: string | null): boolean {
   if (!header) return false
+  let brQ: number | null = null
+  let starQ: number | null = null
   for (const part of header.split(",")) {
-    const [coding, ...params] = part.trim().toLowerCase().split(";")
-    if (coding.trim() !== "br") continue
-    const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="))
-    if (!q) return true
-    const value = Number(q.slice(2).trim())
-    return Number.isFinite(value) && value > 0
+    const [rawCoding, ...params] = part.trim().toLowerCase().split(";")
+    const coding = rawCoding.trim()
+    if (coding === "br") brQ = parseQ(params)
+    else if (coding === "*") starQ = parseQ(params)
+  }
+  if (brQ !== null) return brQ > 0
+  return starQ !== null && starQ > 0
+}
+
+function stripWeak(tag: string): string {
+  return tag.startsWith("W/") ? tag.slice(2) : tag
+}
+
+function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false
+  const trimmed = header.trim()
+  if (trimmed === "*") return true
+  const target = stripWeak(etag)
+  for (const match of trimmed.matchAll(/(?:W\/)?"[^"]*"/g)) {
+    if (stripWeak(match[0]) === target) return true
   }
   return false
 }
@@ -100,7 +126,7 @@ async function answer(request: Request, url: URL) {
     vary: "Accept-Encoding",
   }
   if (brotli) headers["content-encoding"] = "br"
-  if (request.headers.get("if-none-match") === tag) return new Response(null, { status: 304, headers })
+  if (matchesIfNoneMatch(request.headers.get("if-none-match"), tag)) return new Response(null, { status: 304, headers })
   if (request.method === "HEAD") return new Response(null, { headers: { ...headers, "content-length": String(chosen.size) } })
   // A release precompresses Wasm, JS, HTML, manifest, locales, fonts, and dictionaries as `.br` sidecars.
   return new Response(chosen, { headers })

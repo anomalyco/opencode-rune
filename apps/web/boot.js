@@ -46,22 +46,6 @@ const params = new URLSearchParams(location.search);
 // Check JSPI before fetching `app_bg.wasm` so unsupported browsers never waste bandwidth on a
 // module they cannot run.
 const hasJspi = typeof WebAssembly === 'object' && typeof WebAssembly.Suspending === 'function';
-// Explicit `#status` display state:
-// `{ kind: 'idle' } | { kind: 'loading' } | { kind: 'error', key?: string, text: string } | { kind: 'done' }`.
-let statusView = { kind: 'idle' };
-function setStatus(next) {
-  statusView = next;
-  if (!status) return;
-  if (next.kind === 'done') { status.remove(); return; }
-  if (next.kind === 'idle') { status.textContent = ''; return; }
-  if (next.kind === 'loading') { status.textContent = say('rune.web.loading'); return; }
-  status.textContent = next.key ? say(next.key) : next.text;
-}
-// Show "Loading…" immediately from the inlined English `#page` string instead of waiting on
-// `/api/info` and `i18n/<id>.json`.
-if (!needsSlash) {
-  setStatus(hasJspi ? { kind: 'loading' } : { kind: 'error', key: 'rune.web.needsJspi', text: say('rune.web.needsJspi') });
-}
 // The browser's languages in order, as the app picks one when none is chosen: the full tag,
 // then its language alone. `?language=<id>` or a saved choice in localStorage wins, so the
 // catalog fetched here is the one the module's first frame needs (`opencodeInitialLocale`).
@@ -86,9 +70,28 @@ function localeId() {
   }
   return 'en';
 }
+const initialLocale = needsSlash ? 'en' : localeId();
+// Gate localized `#status` text until the chosen locale is ready so English users see "Loading…"
+// immediately from `#page` while non-English users never get an English flash before `i18n` lands.
+let localeReady = initialLocale === 'en';
+// Explicit `#status` display state:
+// `{ kind: 'idle' } | { kind: 'loading' } | { kind: 'error', key?: string, text: string } | { kind: 'done' }`.
+let statusView = { kind: 'idle' };
+function setStatus(next) {
+  statusView = next;
+  if (!status) return;
+  if (next.kind === 'done') { status.remove(); return; }
+  if (next.kind === 'idle') { status.textContent = ''; return; }
+  if (next.kind === 'loading') { status.textContent = localeReady ? say('rune.web.loading') : ''; return; }
+  if (next.key) { status.textContent = localeReady ? say(next.key) : ''; return; }
+  status.textContent = next.text;
+}
+if (!needsSlash) {
+  setStatus(hasJspi ? { kind: 'loading' } : { kind: 'error', key: 'rune.web.needsJspi', text: say('rune.web.needsJspi') });
+}
 const messagesReady = (async () => {
   if (needsSlash) return;
-  const id = localeId();
+  const id = initialLocale;
   const meta = (PAGE.locales ?? []).find(([k]) => k === id);
   document.documentElement.lang = meta?.[1] ?? id;
   document.documentElement.dir = meta?.[2] ? 'rtl' : 'ltr';
@@ -102,6 +105,7 @@ const messagesReady = (async () => {
       }
     } catch {}
   }
+  localeReady = true;
   for (const el of document.querySelectorAll('[data-say]')) el.textContent = say(el.dataset.say);
   if (statusView.kind === 'loading' || (statusView.kind === 'error' && statusView.key)) setStatus(statusView);
 })();
@@ -140,7 +144,8 @@ function decodeAuthToken(raw) {
 }
 const rawPassword = params.get('password');
 const rawAuthToken = params.get('auth_token');
-let password = rawPassword !== null ? rawPassword : decodeAuthToken(rawAuthToken);
+const rawCredential = rawPassword !== null ? rawPassword : decodeAuthToken(rawAuthToken);
+let password = rawCredential?.trim() || null;
 if (!needsSlash && (rawPassword !== null || rawAuthToken !== null)) {
   params.delete('password');
   params.delete('auth_token');
@@ -221,6 +226,11 @@ function clearFirstReads() {
   }
   delete window.opencodeStarted;
 }
+// Drop our module reference once Wasm adopts `window.opencodeStarted` so prefetched response
+// buffers (up to 32 MiB) can be garbage-collected instead of pinned for the tab's lifetime.
+function releaseFirstReads() {
+  firstReads = { kind: 'idle' };
+}
 // The app's first reads (`boot.rs`'s FIRST_READS; keep the session list path in sync with
 // `opencode_kit::client::SESSION_INDEX_PATH`, and the `?session=` page size in sync with
 // `session_pages::LATEST` in `crates/opencode-runtime/src/machines/pages.rs` and `newest_page`
@@ -238,8 +248,8 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
   const controller = new AbortController();
   const fetchCredentials = isSameOrigin(base) ? 'include' : 'same-origin';
   const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/model', '/api/agent', '/api/provider', '/api/session/active', '/api/config'];
-  const sid = params.get('session')?.trim() ?? '';
-  const sessionPath = sid && !/[/?#\s]/.test(sid) ? `/api/session/${encodeURIComponent(sid)}/message?limit=12&order=desc` : null;
+  const rawSid = (params.get('session')?.trim() ?? '').replace(/^@session:/, '');
+  const sessionPath = /^ses_[A-Za-z0-9_-]+$/.test(rawSid) ? `/api/session/${encodeURIComponent(rawSid)}/message?limit=12&order=desc` : null;
   if (sessionPath) paths.push(sessionPath);
   const map = new Map();
   for (const path of paths) {
@@ -251,7 +261,10 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
     // (`ureq_web::Started`), usually before its first frame.
     const entry = { auth, done: undefined };
     entry.promise = fetch(url, { headers, credentials: fetchCredentials, signal: controller.signal }).then(async (r) => {
-      if (r.status === 401 || r.status === 403) {
+      // Only discard 401/403 while `map` is still speculative (`window.opencodeStarted === map`).
+      // Once Wasm has adopted `map`, preserve `{ status, headers, body }` so `ureq_web` observes
+      // the real HTTP status instead of turning it into a transient `CONN_FAILED`.
+      if ((r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
         map.delete(url);
         throw new Error(`http status: ${r.status}`);
       }
@@ -259,8 +272,10 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
       return entry.done;
     });
     // Seen here so one nobody takes up isn't an unhandled rejection; drop failed speculative
-    // entries so Wasm re-fetches cleanly instead of consuming a stale failure.
-    entry.promise.catch(() => { map.delete(url); });
+    // entries only while `map` is still un-adopted so Wasm re-fetches cleanly.
+    entry.promise.catch(() => {
+      if (window.opencodeStarted === map) map.delete(url);
+    });
     map.set(url, entry);
   }
   firstReads = { kind: 'active', base, auth, controller, map };
@@ -356,8 +371,10 @@ async function boot() {
       };
     }, { once: true });
     app.start(isPlayground ? undefined : (password ?? undefined));
+    releaseFirstReads();
     password = null;
   } catch (error) {
+    clearFirstReads();
     const text = error instanceof Error ? error.message : String(error);
     setStatus({ kind: 'error', text });
     if (!isPlayground) unstarted('start-error', text);
@@ -403,7 +420,7 @@ const setCookie = kept => writeCookie(COOKIE, Object.keys(kept).length ? JSON.st
 async function keptPassword(server) {
   const page = readJson(SIGNIN_KEY, {});
   // A Home Screen app's first open: nothing in its own storage, the cookie copied from Safari.
-  const kept = page[server] ?? cookieKept()[server] ?? null;
+  const kept = (page[server] ?? cookieKept()[server] ?? null)?.trim() || null;
   if (kept) {
     writeJson(SIGNIN_KEY, { ...page, [server]: kept });
     setCookie({ ...cookieKept(), [server]: kept });
@@ -411,7 +428,7 @@ async function keptPassword(server) {
   }
   if (!credentials) return null;
   const found = await navigator.credentials.get({ password: true, mediation: 'silent' }).catch(() => null);
-  return found?.id === 'opencode' && found.name === server ? found.password : null;
+  return found?.id === 'opencode' && found.name === server ? (found.password?.trim() || null) : null;
 }
 async function keep(server, pw) {
   writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [server]: pw });
@@ -526,7 +543,7 @@ async function probeSameOrigin() {
   const given = password?.trim() ? password : kept;
   try { startFirstReads(origin, given); } catch {}
   const result = await knockAny(origin, given);
-  const nextPassword = result.pw?.trim() ? result.pw : null;
+  const nextPassword = result.pw?.trim() || null;
   if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
   if (result.answer === 'ok') {
     hostedByServer = true;
@@ -576,13 +593,18 @@ async function ask(at, error, why) {
   form.style.display = 'block';
   stage('form', why);
   (url.value ? field : url).focus();
+  let submitSeq = 0;
+  let connected = false;
   form.onsubmit = async event => {
     event.preventDefault();
+    if (connected) return;
+    const seq = ++submitSeq;
     const next = url.value.trim();
-    const typed = field.value || null;
+    const typed = field.value.trim() || null;
     try { startFirstReads(next, typed); } catch {}
     const result = await knockAny(next, typed);
-    const nextPassword = result.pw?.trim() ? result.pw : null;
+    if (connected || seq !== submitSeq) return;
+    const nextPassword = result.pw?.trim() || null;
     if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(typed)) clearFirstReads();
     if (isSameOrigin(next) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
     if (result.answer !== 'ok') {
@@ -594,6 +616,7 @@ async function ask(at, error, why) {
       (result.answer === 'password' ? field : url).focus();
       return;
     }
+    connected = true;
     password = nextPassword;
     signIn = password ? 'offer' : 'none';
     form.remove();
@@ -609,7 +632,7 @@ async function open(at) {
   const given = password?.trim() ? password : kept;
   try { startFirstReads(at, given); } catch {}
   const result = await knockAny(at, given);
-  const nextPassword = result.pw?.trim() ? result.pw : null;
+  const nextPassword = result.pw?.trim() || null;
   if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {

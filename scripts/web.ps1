@@ -139,7 +139,7 @@ if (-not $NoBuild) {
   if (-not $Dev) {
     $brotliScript = @'
 const z = require('node:zlib'), fs = require('node:fs'), p = require('node:path');
-const exts = new Set(['.wasm', '.js', '.html', '.json', '.webmanifest', '.otf', '.ttf', '.woff2', '.dic', '.aff']);
+const exts = new Set(['.wasm', '.js', '.html', '.json', '.webmanifest', '.otf', '.ttf', '.dic', '.aff']);
 const text = new Set(['.js', '.html', '.json', '.webmanifest', '.dic', '.aff']);
 const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(p.join(d, e.name)) : [p.join(d, e.name)]);
 let count = 0, raw = 0, packed = 0;
@@ -149,8 +149,10 @@ for (const f of walk(process.argv[1]).sort()) {
   const b = fs.readFileSync(f);
   const mode = text.has(ext) ? z.constants.BROTLI_MODE_TEXT : z.constants.BROTLI_MODE_GENERIC;
   const out = z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_MODE]: mode, [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } });
-  fs.writeFileSync(f + '.br', out);
-  count++; raw += b.length; packed += out.length;
+  if (out.length < b.length) {
+    fs.writeFileSync(f + '.br', out);
+    count++; raw += b.length; packed += out.length;
+  }
 }
 console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
 '@

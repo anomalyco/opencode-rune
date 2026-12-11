@@ -10,9 +10,13 @@ const SHELL = __SHELL__;
 // diagnostic check (`check.js`), and offline Wasm.
 const LATER = /^(?:(?:fonts|i18n|spell|sounds|icons|snippets)\/|check\.js$|app_bg\.wasm$)/;
 const scope = new URL(self.registration.scope);
-// Scope cache names to this mount's pathname so cleanup never wipes sibling Rune mounts on the same origin.
-const PREFIX = `rune-v2:${scope.pathname}:`;
+// Percent-encode the scope pathname so `:` can never appear inside it and `/` can never collide
+// with sibling mounts like `/:preview/`.
+const PREFIX = `rune-v2:${encodeURIComponent(scope.pathname)}:`;
 const CACHE = `${PREFIX}${BUILD}`;
+// Pre-scoped legacy caches (`rune-v2-<12-hex-build>`) cleaned up on upgrade so iOS PWAs don't
+// retain stale ~40 MiB caches indefinitely.
+const LEGACY_CACHE = /^rune-v2-[0-9a-f]{12}$/;
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
@@ -25,6 +29,13 @@ self.addEventListener('install', event => {
       const response = await fetch(url, { cache: 'no-cache' });
       if (response.ok) await cache.put(url, response);
     }));
+    // Seed `app_bg.wasm` for offline opens from the browser's HTTP cache (`only-if-cached` never
+    // touches the network, so it avoids a duplicate wire download after Frame 1).
+    const wasmUrl = new URL('app_bg.wasm', scope);
+    if (!(await cache.match(wasmUrl))) {
+      const cached = await fetch(wasmUrl, { cache: 'only-if-cached', mode: 'same-origin' }).catch(() => null);
+      if (cached?.ok) await cache.put(wasmUrl, cached).catch(() => {});
+    }
     await self.skipWaiting();
   })());
 });
@@ -32,7 +43,9 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     for (const name of await caches.keys()) {
-      if (name.startsWith(PREFIX) && name !== CACHE) await caches.delete(name);
+      if ((name.startsWith(PREFIX) && name !== CACHE) || LEGACY_CACHE.test(name)) {
+        await caches.delete(name);
+      }
     }
     await self.clients.claim();
   })());
@@ -51,16 +64,22 @@ self.addEventListener('fetch', event => {
   // Wasm code beside the HTTP cache's copy, and skipping SW precache avoids re-downloading the
   // full Wasm binary right after Frame 1. Offline, fall through to the runtime cache.
   if (path === 'app_bg.wasm' && self.navigator.onLine) return;
-  event.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    const key = page ? new URL('./', scope) : new URL(path, scope);
+  const key = page ? new URL('./', scope) : new URL(path, scope);
+  const cachePromise = caches.open(CACHE);
+  let writePromise = Promise.resolve();
+  const responsePromise = (async () => {
+    const cache = await cachePromise;
     const kept = await cache.match(key);
     if (kept) return kept;
     const response = await fetch(page ? key : request);
-    if (response.ok && (page || SHELL.includes(path) || LATER.test(path))) {
+    if (response.ok) {
       const copy = response.clone();
-      event.waitUntil(cache.put(key, copy).catch(() => {}));
+      writePromise = cache.put(key, copy).catch(() => {});
     }
     return response;
-  })());
+  })();
+  // Register both `respondWith` and `waitUntil` synchronously during dispatch (WebKit throws
+  // `InvalidStateError` if `waitUntil` is invoked after an `await`).
+  event.respondWith(responsePromise);
+  event.waitUntil(responsePromise.then(() => writePromise, () => {}));
 });
