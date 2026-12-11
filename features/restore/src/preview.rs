@@ -633,16 +633,31 @@ fn compute_preview_poll_stamp(host: &dyn RestoreHost, v: RestoreVersions) -> Opt
 /// compressed bytes on settle, defers repeat SQLite writes for 120 s per session, and flushes
 /// buffered bytes directly on tab switch/close, cross-server switch, or `now`.
 pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
+    let versions = host.restore_versions();
+    poll_preview_with(host, now, versions);
+}
+
+pub(crate) fn poll_preview_with(
+    host: &mut dyn RestoreHost,
+    now: bool,
+    versions: Option<RestoreVersions>,
+) {
     if flush_encoded_previews(host) {
         host.restore().preview_poll_stamp.set(None);
     }
     crate::copies::flush_encoded(host, now);
-    let versions = host.restore_versions();
     let route_ver = versions.map(|v| v.route);
     let mut steady_stamp = None;
+    let deferred_clean = !host.restore().copies.has_deferred()
+        || host.active_session_id().is_some_and(|id| {
+            !host
+                .restore()
+                .copies
+                .has_trimmable_deferred(Some((&host.active_server(), id)), host.clock(), false)
+        });
     if !now
         && let Some(v) = versions
-        && !host.restore().copies.has_deferred()
+        && deferred_clean
         && matches!(host.restore().preview_debounce.get(), PreviewRouteDebounce::Settled { route_ver } if route_ver == v.route)
         && let Some(poll_stamp) = compute_preview_poll_stamp(host, v)
     {
