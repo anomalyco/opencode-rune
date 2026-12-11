@@ -363,20 +363,16 @@ pub fn any_focused() -> bool {
 /// On macOS and Windows, `rune_notify::app_focused()` asks the OS directly. On Linux,
 /// `rune_notify::app_focused()` always returns `false` because Wayland has no process-wide
 /// foreground query, so we read the focus state tracked from each window's `on_focus` events.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn app_focused(s: &App) -> bool {
     #[cfg(target_os = "linux")]
     {
         (!s.window.hidden && s.window.focused) || any_focused()
     }
-    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = s;
         rune_notify::app_focused()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        false
     }
 }
 

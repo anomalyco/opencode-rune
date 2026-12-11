@@ -280,12 +280,9 @@ console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
 '@
     & $js -e $brotliScript $next
     if ($LASTEXITCODE) { throw "brotli failed ($LASTEXITCODE)" }
-  }
-  Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
-  Move-Item $next $Out
-  $size = (Get-Item (Join-Path $Out 'app_bg.wasm')).Length
-  Write-Host ("Built {0}: app_bg.wasm {1:N0} bytes. Folder: {2}" -f $buildProfile, $size, $Out)
-  if (-not $Dev) {
+
+    # Measure and validate release budgets against the staged `$next` folder before swapping it
+    # into `$Out`, so a rejected build never overwrites the previous good output.
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     $sizeOf = {
       param([string]$path)
@@ -299,37 +296,51 @@ console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
         [string]::Format($inv, '{0:0.0} KiB ({1:N0} B)', ($bytes / 1KB), $bytes)
       }
     }
-    $parseBudgetMiB = {
+    $resolveBudget = {
       param([string]$envName, [double]$defaultMiB)
       $raw = [System.Environment]::GetEnvironmentVariable($envName)
-      if ([string]::IsNullOrWhiteSpace($raw)) { return $defaultMiB }
+      if ([string]::IsNullOrWhiteSpace($raw)) {
+        if ($Names) {
+          return [pscustomobject]@{ MiB = 0.0; Bytes = [int64]0; Reason = 'disabled (-Names)' }
+        }
+        return [pscustomobject]@{ MiB = $defaultMiB; Bytes = [int64][Math]::Round($defaultMiB * 1MB); Reason = $null }
+      }
       $parsed = 0.0
       if (-not [double]::TryParse($raw.Trim(), [System.Globalization.NumberStyles]::Float, $inv, [ref]$parsed) -or [double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) {
         throw "Invalid $envName='$raw': expected a finite number of MiB (or 0 to disable)."
       }
-      return $parsed
+      if ($parsed -le 0) {
+        return [pscustomobject]@{ MiB = 0.0; Bytes = [int64]0; Reason = 'disabled' }
+      }
+      return [pscustomobject]@{ MiB = $parsed; Bytes = [int64][Math]::Round($parsed * 1MB); Reason = $null }
     }
 
-    $wasmRawBytes = & $sizeOf (Join-Path $Out 'app_bg.wasm')
-    $wasmBrBytes = & $sizeOf (Join-Path $Out 'app_bg.wasm.br')
-    $highlightsBrBytes = & $sizeOf (Join-Path $Out 'highlights.wasm.br')
+    $wasmRawBytes = & $sizeOf (Join-Path $next 'app_bg.wasm')
+    $wasmBrPath = Join-Path $next 'app_bg.wasm.br'
+    $wasmBrPresent = Test-Path -LiteralPath $wasmBrPath -PathType Leaf
+    # If Brotli output was skipped (incompressible fallback), budget against actual transfer bytes.
+    $wasmWireBytes = if ($wasmBrPresent) { [int64](Get-Item -LiteralPath $wasmBrPath).Length } else { $wasmRawBytes }
+    $wasmBrSizeText = if ($wasmBrPresent) {
+      & $fmtSize $wasmWireBytes
+    } else {
+      '{0} (missing .br; raw transfer)' -f (& $fmtSize $wasmWireBytes)
+    }
+    $highlightsBrBytes = & $sizeOf (Join-Path $next 'highlights.wasm.br')
     $eagerFontFiles = @('InterVariable.woff2', 'OpenMono-Regular.woff2', 'OpenMono-Bold.woff2')
     [int64]$eagerWoff2Bytes = 0
-    foreach ($f in $eagerFontFiles) { $eagerWoff2Bytes += & $sizeOf (Join-Path $Out "fonts/$f") }
+    foreach ($f in $eagerFontFiles) { $eagerWoff2Bytes += & $sizeOf (Join-Path $next "fonts/$f") }
     $lazyFontFiles = @('OpenMono-Italic.woff2', 'OpenMono-Icons.woff2')
     [int64]$lazyWoff2Bytes = 0
-    foreach ($f in $lazyFontFiles) { $lazyWoff2Bytes += & $sizeOf (Join-Path $Out "fonts/$f") }
-    $iconBrItems = @(Get-ChildItem -LiteralPath (Join-Path $Out 'icons') -Filter '*.json.br' -File -ErrorAction SilentlyContinue)
+    foreach ($f in $lazyFontFiles) { $lazyWoff2Bytes += & $sizeOf (Join-Path $next "fonts/$f") }
+    $iconBrItems = @(Get-ChildItem -LiteralPath (Join-Path $next 'icons') -Filter '*.json.br' -File -ErrorAction SilentlyContinue)
     [int64]$lazyIconsBrBytes = 0
     foreach ($item in $iconBrItems) { $lazyIconsBrBytes += [int64]$item.Length }
 
-    $budgetRawMiB = & $parseBudgetMiB 'WASM_BUDGET_RAW_MB' 32.0
-    $budgetBrMiB = & $parseBudgetMiB 'WASM_BUDGET_BR_MB' 9.5
-    $budgetRawBytes = if ($budgetRawMiB -gt 0) { [int64][Math]::Round($budgetRawMiB * 1MB) } else { [int64]0 }
-    $budgetBrBytes = if ($budgetBrMiB -gt 0) { [int64][Math]::Round($budgetBrMiB * 1MB) } else { [int64]0 }
+    $budgetRaw = & $resolveBudget 'WASM_BUDGET_RAW_MB' 32.0
+    $budgetBr = & $resolveBudget 'WASM_BUDGET_BR_MB' 9.5
 
-    $rawStatus = if ($budgetRawBytes -le 0) { 'disabled' } elseif ($wasmRawBytes -le $budgetRawBytes) { [string]::Format($inv, '<= {0:0.00} MiB (PASS)', $budgetRawMiB) } else { [string]::Format($inv, '> {0:0.00} MiB (FAIL)', $budgetRawMiB) }
-    $brStatus = if ($budgetBrBytes -le 0) { 'disabled' } elseif ($wasmBrBytes -le $budgetBrBytes) { [string]::Format($inv, '<= {0:0.00} MiB (PASS)', $budgetBrMiB) } else { [string]::Format($inv, '> {0:0.00} MiB (FAIL)', $budgetBrMiB) }
+    $rawStatus = if ($budgetRaw.Bytes -le 0) { $budgetRaw.Reason } elseif ($wasmRawBytes -le $budgetRaw.Bytes) { [string]::Format($inv, '<= {0:0.00} MiB (PASS)', $budgetRaw.MiB) } else { [string]::Format($inv, '> {0:0.00} MiB (FAIL)', $budgetRaw.MiB) }
+    $brStatus = if ($budgetBr.Bytes -le 0) { $budgetBr.Reason } elseif ($wasmWireBytes -le $budgetBr.Bytes) { [string]::Format($inv, '<= {0:0.00} MiB (PASS)', $budgetBr.MiB) } else { [string]::Format($inv, '> {0:0.00} MiB (FAIL)', $budgetBr.MiB) }
 
     $summaryTitle = if ($Playground) { '### Web Release Bundle Size (Playground)' } else { '### Web Release Bundle Size' }
     $summaryLines = @(
@@ -338,7 +349,7 @@ console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
       '| Asset | Size | Budget |',
       '| --- | ---: | ---: |',
       ('| `app_bg.wasm` (raw) | {0} | {1} |' -f (& $fmtSize $wasmRawBytes), $rawStatus),
-      ('| `app_bg.wasm.br` (Brotli-11) | {0} | {1} |' -f (& $fmtSize $wasmBrBytes), $brStatus),
+      ('| `app_bg.wasm.br` (Brotli-11) | {0} | {1} |' -f $wasmBrSizeText, $brStatus),
       ('| `highlights.wasm.br` | {0} | - |' -f (& $fmtSize $highlightsBrBytes)),
       ('| Eager fonts (`.woff2`, {0} faces) | {1} | - |' -f $eagerFontFiles.Count, (& $fmtSize $eagerWoff2Bytes)),
       ('| Lazy fonts (`.woff2`, {0} faces) | {1} | - |' -f $lazyFontFiles.Count, (& $fmtSize $lazyWoff2Bytes)),
@@ -351,16 +362,21 @@ console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
     }
 
     $budgetFailures = @()
-    if ($budgetRawBytes -gt 0 -and $wasmRawBytes -gt $budgetRawBytes) {
-      $budgetFailures += [string]::Format($inv, 'app_bg.wasm raw size {0:0.00} MiB ({1:N0} B) exceeded WASM_BUDGET_RAW_MB={2:0.00} MiB', ($wasmRawBytes / 1MB), $wasmRawBytes, $budgetRawMiB)
+    if ($budgetRaw.Bytes -gt 0 -and $wasmRawBytes -gt $budgetRaw.Bytes) {
+      $budgetFailures += [string]::Format($inv, 'app_bg.wasm raw size {0:0.00} MiB ({1:N0} B) exceeded WASM_BUDGET_RAW_MB={2:0.00} MiB', ($wasmRawBytes / 1MB), $wasmRawBytes, $budgetRaw.MiB)
     }
-    if ($budgetBrBytes -gt 0 -and $wasmBrBytes -gt $budgetBrBytes) {
-      $budgetFailures += [string]::Format($inv, 'app_bg.wasm.br size {0:0.00} MiB ({1:N0} B) exceeded WASM_BUDGET_BR_MB={2:0.00} MiB', ($wasmBrBytes / 1MB), $wasmBrBytes, $budgetBrMiB)
+    if ($budgetBr.Bytes -gt 0 -and $wasmWireBytes -gt $budgetBr.Bytes) {
+      $wireLabel = if ($wasmBrPresent) { 'app_bg.wasm.br size' } else { 'app_bg.wasm.br missing; raw transfer size' }
+      $budgetFailures += [string]::Format($inv, '{0} {1:0.00} MiB ({2:N0} B) exceeded WASM_BUDGET_BR_MB={3:0.00} MiB', $wireLabel, ($wasmWireBytes / 1MB), $wasmWireBytes, $budgetBr.MiB)
     }
     if ($budgetFailures.Count -gt 0) {
       throw ("Web bundle size budget exceeded: " + ($budgetFailures -join '; '))
     }
   }
+  Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
+  Move-Item $next $Out
+  $size = (Get-Item (Join-Path $Out 'app_bg.wasm')).Length
+  Write-Host ("Built {0}: app_bg.wasm {1:N0} bytes. Folder: {2}" -f $buildProfile, $size, $Out)
 }
 
 if (-not $NoServe) {
