@@ -14,6 +14,10 @@ command.quote = function quote(value) {
     return "'" + value.replace(/'/g, "'\\''") + "'";
 };
 
+// User-authored connection options allowlisted for `-o` (matches upstream
+// `packages/gui-plugins/src/ssh/command.ts`). `ProxyCommand` (and `-F` below) stay allowlisted
+// for legitimate Cloudflare Access, AWS SSM, and bastion targets; execution-hijack options
+// (`LocalCommand`, `PermitLocalCommand`, `RemoteCommand`) and trailing remote commands stay blocked.
 const OPTIONS = Object.freeze({
     hostname: true,
     user: true,
@@ -449,8 +453,9 @@ function sameRemoteUrl(a, b) {
 }
 
 // The service's registration from `service*.json`: prefers a normalized URL match with
-// `OPENCODE_SSH_STATUS`, falls back to any valid live registration (including passwordless
-// servers or daemons started outside the discovered CLI), and skips confirmed-dead PIDs.
+// `OPENCODE_SSH_STATUS`, connects to a valid loopback `OPENCODE_SSH_STATUS` URL directly rather
+// than hijacking an unrelated `service*.json`, falls back to a live registration only when no
+// loopback status URL was reported, and skips confirmed-dead PIDs.
 command.parseRegistration = function parseRegistration(output) {
     let status = null;
     for (const line of output.split(/[\r\n]+/)) {
@@ -497,14 +502,11 @@ command.parseRegistration = function parseRegistration(output) {
         if (matched) {
             return { url: matched.url, password: matched.password };
         }
-        const fallback = pick(candidates);
-        if (fallback) {
-            return { url: fallback.url, password: fallback.password };
-        }
         if (command.remoteAddress(statusUrl)[0] !== null) {
             return { url: statusUrl, password: "" };
         }
-        return null;
+        const fallback = pick(candidates);
+        return fallback ? { url: fallback.url, password: fallback.password } : null;
     }
     if (statusStopped) {
         const live = candidates.find((c) => c.alive === "1");
