@@ -170,6 +170,7 @@ pub struct Restarts {
     count: std::collections::BTreeMap<String, u32>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Restarts {
     /// The window is closing or the app is quitting: no plugin starts again on the way out.
     pub fn cancel_all(&mut self) { self.due.clear(); }
@@ -211,6 +212,7 @@ fn poll_restarts(app: &mut App, tx: &mut Tx) -> bool {
 }
 
 /// Explicit per-window disposal state machine so `ctx.Disposing` fires at most once per window.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowDisposePhase {
     #[default]
@@ -219,6 +221,7 @@ pub enum WindowDisposePhase {
 }
 
 /// Registered in `PluginHostFeature::register`.
+#[cfg(not(target_arch = "wasm32"))]
 pub static WINDOW_DISPOSE: opencode_kernel::Slot<WindowDisposePhase> = opencode_kernel::Slot::new();
 
 fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: opencode_plugin_spec::DisposeReason) {
@@ -230,6 +233,7 @@ fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: openc
 
 /// Fires `ctx.Disposing(reason)` on every running window-half plugin as the host window closes or
 /// the application quits, then reaps non-detached resources and flushes detached child spawns.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn dispose_window(app: &mut App, reason: opencode_plugin_spec::DisposeReason) {
     let slot = app.kernel.slots.get_mut(&WINDOW_DISPOSE);
     if *slot == WindowDisposePhase::Disposed {

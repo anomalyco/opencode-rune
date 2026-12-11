@@ -91,39 +91,37 @@ fn bump_wake_seq() {
 }
 
 /// Explicit shutdown state machine for the process-wide app halves.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AppQuitPhase {
     #[default]
     Running,
     BeforeQuitFired,
-    #[cfg(not(target_arch = "wasm32"))]
     Disposed,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
 enum AppQuitEvent {
     BeforeQuit,
-    #[cfg(not(target_arch = "wasm32"))]
     FinishQuit,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppQuitEffect {
     None,
     FireBeforeQuit,
-    #[cfg(not(target_arch = "wasm32"))]
     FireBeforeQuitAndDispose,
-    #[cfg(not(target_arch = "wasm32"))]
     Dispose,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AppQuitPhase {
     fn step(self, event: AppQuitEvent) -> (Self, AppQuitEffect) {
         match (self, event) {
             (Self::Running, AppQuitEvent::BeforeQuit) => (Self::BeforeQuitFired, AppQuitEffect::FireBeforeQuit),
-            #[cfg(not(target_arch = "wasm32"))]
             (Self::Running, AppQuitEvent::FinishQuit) => (Self::Disposed, AppQuitEffect::FireBeforeQuitAndDispose),
-            #[cfg(not(target_arch = "wasm32"))]
             (Self::BeforeQuitFired, AppQuitEvent::FinishQuit) => (Self::Disposed, AppQuitEffect::Dispose),
             (state, _) => (state, AppQuitEffect::None),
         }
@@ -152,6 +150,7 @@ thread_local! {
     /// Hash of all app halves' menubar items after the last refresh.
     static MENUBAR_SIG: Cell<u64> = const { Cell::new(0) };
     /// Process-wide shutdown phase so `App.BeforeQuit` and `ctx.Disposing("quit")` fire once.
+    #[cfg(not(target_arch = "wasm32"))]
     static QUIT_PHASE: Cell<AppQuitPhase> = const { Cell::new(AppQuitPhase::Running) };
     /// What the menu bar was last built from (`MenubarEpoch`).
     static MENUBAR_EPOCH: Cell<Option<MenubarEpoch>> = const { Cell::new(None) };
@@ -180,9 +179,11 @@ pub fn ensure(
     sources: Sources,
     compiled: Option<Compiled>,
 ) {
-    if QUIT_PHASE.get() != AppQuitPhase::Running
-        || !opencode_plugin_runtime::boot::runs_here(manifest, services::app::channel())
-    {
+    #[cfg(not(target_arch = "wasm32"))]
+    if QUIT_PHASE.get() != AppQuitPhase::Running {
+        return;
+    }
+    if !opencode_plugin_runtime::boot::runs_here(manifest, services::app::channel()) {
         return;
     }
     if HALVES.with_borrow(|h| h.iter().any(|a| *a.half.id == *manifest.id)) {
@@ -303,6 +304,7 @@ pub fn stop(id: &str) {
 
 /// Fires `App.BeforeQuit` once across all running app halves during shutdown, giving plugins a
 /// bounded synchronous cleanup window and flushing any detached child process spawns.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn before_quit(app: Option<&App>) {
     let (next, effect) = QUIT_PHASE.get().step(AppQuitEvent::BeforeQuit);
     QUIT_PHASE.set(next);
@@ -329,6 +331,7 @@ pub fn finish_quit(app: Option<&App>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_before_quit(app: Option<&App>) {
     HALVES.with_borrow(|halves| {
         let mut any = false;

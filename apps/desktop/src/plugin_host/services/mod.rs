@@ -17,7 +17,7 @@ mod i18n;
 pub mod images;
 mod net;
 pub mod notifications;
-#[cfg(feature = "office")]
+#[cfg(all(feature = "office", not(target_arch = "wasm32")))]
 mod office;
 mod plugins;
 #[cfg(not(target_arch = "wasm32"))]
@@ -154,7 +154,7 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Images" => images::build(ctx, vmx, obj)?,
         "Video" => video::build(ctx, vmx, obj)?,
         "Audio" => audio::build(ctx, vmx, obj)?,
-        #[cfg(feature = "office")]
+        #[cfg(all(feature = "office", not(target_arch = "wasm32")))]
         "Office" => office::build(ctx, vmx, obj)?,
         "Diff" | "Terminal" | "Composer" => super::native::build(ctx, vmx, name, obj)?,
         #[cfg(not(target_arch = "wasm32"))]

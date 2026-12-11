@@ -137,6 +137,7 @@ fn service_names_csv(kind: Kind) -> &'static str {
                         ServiceName::Askpass
                             | ServiceName::Browser
                             | ServiceName::Embeds
+                            | ServiceName::Office
                             | ServiceName::Power
                             | ServiceName::Process
                             | ServiceName::Qr

@@ -32,9 +32,6 @@ pub fn begin_surface_render() -> EmbedSurfaceGuard {
 }
 
 #[inline]
-pub fn close_all(_app: &mut App) {}
-
-#[inline]
 pub fn reap_plugin(_app: &mut App, _plugin_id: &str, _keep_vm: Option<u64>) {}
 
 #[inline]

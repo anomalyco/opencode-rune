@@ -44,6 +44,7 @@ pub use self::export::start_export;
 pub use self::lifecycle::{apply_control, on_close, on_rest, on_visibility, poll, toggle};
 pub(crate) use self::panel::{PluginLiveChart, live_chart_source};
 pub use self::panel::{dep_version, perf_theme, pub_version, render_edge, snapshot_for_window};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use self::pose::on_frame_drawn;
 use self::process::AllocatorStats;
 pub use self::scenes::seed_view_data;

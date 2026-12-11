@@ -104,22 +104,10 @@ impl Shell {
 }
 
 /// The command and arguments that start `program` (shell `shell`) with its marks; `None` when
-/// its script is a file and there's no folder to write it to (or on `wasm32`, where browsers
-/// never inject local shell scripts).
-#[cfg(target_arch = "wasm32")]
-pub fn launch(_shell: Shell, _program: &str, _files: Option<&Path>) -> Option<(String, Vec<String>)> {
-    None
-}
-
-/// The command and arguments that start `program` (shell `shell`) with its marks; `None` when
-/// its script is a file and there's no folder to write it to.
-#[cfg(not(target_arch = "wasm32"))]
+/// its script is a file and there's no folder to write it to (or on `wasm32` for shells whose
+/// desktop integration scripts are omitted from the Wasm module).
 pub fn launch(shell: Shell, program: &str, files: Option<&Path>) -> Option<(String, Vec<String>)> {
     match shell {
-        Shell::Pwsh | Shell::PowerShell => {
-            let utf16: Vec<u8> = PWSH.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            Some((program.to_owned(), vec!["-NoExit".into(), "-EncodedCommand".into(), base64(&utf16)]))
-        }
         // `PROMPT` is the user's prompt (cmd sets `$P$G` when there's none), kept between the marks.
         Shell::Cmd => Some((
             program.to_owned(),
@@ -129,10 +117,17 @@ pub fn launch(shell: Shell, program: &str, files: Option<&Path>) -> Option<(Stri
                 "if defined PROMPT (prompt $e]9;9;$P$e\\$e]133;A$e\\%PROMPT%$e]133;B$e\\) else (prompt $e]9;9;$P$e\\$e]133;A$e\\$P$G$e]133;B$e\\)".into(),
             ],
         )),
+        #[cfg(not(target_arch = "wasm32"))]
+        Shell::Pwsh | Shell::PowerShell => {
+            let utf16: Vec<u8> = PWSH.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            Some((program.to_owned(), vec!["-NoExit".into(), "-EncodedCommand".into(), base64(&utf16)]))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         Shell::GitBash => {
             let file = script_file(files?)?;
             Some((program.to_owned(), vec!["--init-file".into(), file.to_string_lossy().replace('\\', "/")]))
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Shell::Wsl => {
             let file = script_file(files?)?.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
             // `wsl.exe` runs the user's login shell; when that's bash, the same bash with the script.
@@ -141,6 +136,11 @@ pub fn launch(shell: Shell, program: &str, files: Option<&Path>) -> Option<(Stri
                 "s=$(getent passwd \"$(id -un)\" | cut -d: -f7); case \"$s\" in */bash) OC_LOGIN=1 exec bash --init-file \"$(wslpath -u '{file}')\" ;; *) exec \"${{s:-sh}}\" -l ;; esac"
             );
             Some((wsl, vec!["-e".into(), "sh".into(), "-c".into(), sh]))
+        }
+        #[cfg(target_arch = "wasm32")]
+        Shell::Pwsh | Shell::PowerShell | Shell::GitBash | Shell::Wsl => {
+            let _ = files;
+            None
         }
     }
 }

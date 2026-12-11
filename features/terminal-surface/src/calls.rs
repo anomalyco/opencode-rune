@@ -6,17 +6,16 @@
 //! As Desktop (`packages/gui-plugins/src/terminal/machine.ts`): no tab shows while a create is
 //! out, the tab is added when it succeeds, and a second ask joins the one in flight.
 
+use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use opencode_kit::client::Server;
 use opencode_kit::persistent_pty::{PersistentPtyInfo, TerminalCreate};
 use opencode_kit::pty::PtyStatus;
 use rune::Tx;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::integration;
-use crate::{PaneTarget, TerminalJob, TerminalReply, TerminalSurfaceHost, ops, panel_key, persist};
+use crate::{PaneTarget, TerminalJob, TerminalReply, TerminalSurfaceHost, integration, ops, panel_key, persist};
 
 /// The call a session's terminals wait for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,10 +45,8 @@ pub struct Launch {
     #[cfg(not(target_arch = "wasm32"))]
     wslenv: Option<String>,
     /// The shells the user turned marks on for.
-    #[cfg(not(target_arch = "wasm32"))]
     marks: Vec<String>,
     /// The server's shell, when it was asked before.
-    #[cfg(not(target_arch = "wasm32"))]
     shell: Option<Option<String>>,
     #[cfg(not(target_arch = "wasm32"))]
     env_shell: Option<String>,
@@ -57,26 +54,17 @@ pub struct Launch {
     integration_dir: Option<PathBuf>,
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn launch_inputs(_host: &dyn TerminalSurfaceHost, _srv: &Server) -> Launch {
-    Launch::default()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub fn launch_inputs(host: &dyn TerminalSurfaceHost, srv: &Server) -> Launch {
     Launch {
+        #[cfg(not(target_arch = "wasm32"))]
         wslenv: (srv.is_local() && cfg!(windows)).then(|| integration::wslenv(&host.env_var("WSLENV").unwrap_or_default())),
         marks: host.terminal_marks().to_vec(),
         shell: host.terminal().server_shells.borrow().get(&srv.base).cloned(),
+        #[cfg(not(target_arch = "wasm32"))]
         env_shell: host.env_var("SHELL"),
+        #[cfg(not(target_arch = "wasm32"))]
         integration_dir: host.shell_integration_dir(),
     }
-}
-
-/// Browsers never inject desktop shell integration scripts or Windows `WSLENV`.
-#[cfg(target_arch = "wasm32")]
-pub fn launch(_srv: &Server, _l: &Launch, create: TerminalCreate, command: Option<String>, args: Vec<String>) -> (TerminalCreate, Option<Option<String>>) {
-    (create.command(command, args), None)
 }
 
 /// What a new terminal on `srv` runs: `command` with `args`, or the server's own shell, with
@@ -84,8 +72,8 @@ pub fn launch(_srv: &Server, _l: &Launch, create: TerminalCreate, command: Optio
 /// server on this computer, which can read the script's file); and on this Windows computer
 /// `WSLENV` carrying `COLORTERM` into WSL. Also the server's shell when this had to ask for it
 /// (`GET /api/config/shell`), for the host to keep: so not on the UI thread.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn launch(srv: &Server, l: &Launch, create: TerminalCreate, command: Option<String>, args: Vec<String>) -> (TerminalCreate, Option<Option<String>>) {
+    #[cfg(not(target_arch = "wasm32"))]
     let create = match &l.wslenv {
         Some(v) => create.env("WSLENV", v.clone()),
         None => create,
@@ -94,23 +82,31 @@ pub fn launch(srv: &Server, l: &Launch, create: TerminalCreate, command: Option<
         return (create.command(command, args), None);
     }
     let mut asked = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let env_shell = l.env_shell.as_deref();
+    #[cfg(target_arch = "wasm32")]
+    let env_shell = None;
     let program = match &command {
         Some(c) if !c.is_empty() => args.is_empty().then(|| c.clone()),
         _ => match &l.shell {
             Some(known) => known.clone(),
             None => {
-                let shell = server_shell(srv, l.env_shell.as_deref());
+                let shell = server_shell(srv, env_shell);
                 asked = Some(shell.clone());
                 shell
             }
         },
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let integration_dir = l.integration_dir.as_deref();
+    #[cfg(target_arch = "wasm32")]
+    let integration_dir = None;
     let marked = program.as_deref().and_then(|p| {
         let shell = integration::Shell::of(p).filter(|sh| l.marks.iter().any(|m| m == sh.id()))?;
         if shell.reads_a_file() && !srv.is_local() {
             return None;
         }
-        integration::launch(shell, p, l.integration_dir.as_deref())
+        integration::launch(shell, p, integration_dir)
     });
     match marked {
         Some((command, args)) => (create.command(Some(command), args), asked),
@@ -132,7 +128,6 @@ pub fn invalidate_server_shell(host: &dyn TerminalSurfaceHost, base: Option<&str
 
 /// Reads the server's configured global `shell` from `GET /api/config` (the last global document
 /// before the first directory entry, matching `packages/core/src/shell/select.ts:190-200`).
-#[cfg(not(target_arch = "wasm32"))]
 fn configured_shell(srv: &Server) -> Option<String> {
     let v = srv.get("/api/config").ok()?;
     let entries = v["data"].as_array().or_else(|| v.as_array())?;
@@ -151,7 +146,6 @@ fn configured_shell(srv: &Server) -> Option<String> {
 /// the server's configured global `shell` (`GET /api/config`) first, else `SHELL` when it names one
 /// (known only for a local Windows server sharing this process's environment), else the first of
 /// its shells (`GET /api/config/shell`: PowerShell 7, Windows PowerShell, Git Bash, cmd).
-#[cfg(not(target_arch = "wasm32"))]
 fn server_shell(srv: &Server, env_shell: Option<&str>) -> Option<String> {
     let listed = srv.get("/api/config/shell").ok().map(|v| {
         let items = v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
