@@ -188,6 +188,13 @@ pub fn resize_handle<H: PanelsHost + 'static>(host: &H, _p: &Pal, zoomed_w: f32)
         el().key("side-resize")
             .pin(Some(x), Some(host.panel_chrome().top), None, Some(8.0))
             .w(8.0)
+            // The captured divider stays at its press position until release or cancel.
+            // Expose that same chat span for timeline height seeds only; the real
+            // timeline continues to wrap at the live width (session-panel-width.ts).
+            .children(side.chat_resize.dragging().then(|| {
+                let held = (x - host.sidebar_shown_w() - 8.0).max(0.0);
+                el().key("timeline-estimate-width").absolute(-held, 0.0).size(held, 0.0).inert()
+            }))
             .cursor(Cursor::ResizeColumn)
             .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_chat_resize_drag(s, chat, max, d, tx)),
     )
@@ -304,9 +311,10 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
             let side = host.side();
             side.live_size.side_w.snap(next_w);
             side.live_size.side_slot_w.snap(next_w + 8.0);
-            let threshold = !side_open(host) || !toggle_in_strip(host) || prev_w < 96.0 || next_w < 96.0;
-            let crossed = side_needs_bucket_commits(host)
-                && crate::width::drag_bucket_crossed(&side.body_drag_w, next_w);
+            let threshold = !side_open(host) || crate::width::side_bar_hidden(host)
+                || (prev_w < 96.0) != (next_w < 96.0) || (prev_w <= 88.0) != (next_w <= 88.0);
+            let crossed = crate::width::drag_bucket_crossed(&side.body_drag_w, next_w)
+                && side_needs_bucket_commits(host);
             if threshold || crossed { tx.instant(); } else { tx.live_only(); }
         }
         StepOutcome::Unchanged | StepOutcome::LiveMoved(_) | StepOutcome::Committed => {
