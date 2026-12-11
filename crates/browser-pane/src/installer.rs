@@ -20,10 +20,10 @@ pub use crate::ended::Ended;
 pub(crate) use net_trust::sidecar::{debug_env_os as dev_override, is_reparse_or_symlink};
 
 /// The engine programs this build speaks to: an engine's version is CEF's (`158.0.7`) and this
-/// revision (`158.0.7.48`). Bump it when the app needs an engine built from newer engine code (a
+/// revision (`158.0.7.49`). Bump it when the app needs an engine built from newer engine code (a
 /// protocol change); a release of a newer CEF with the same revision is an update for every app
 /// that accepts it.
-pub const ENGINE_REVISION: u32 = 48;
+pub const ENGINE_REVISION: u32 = 49;
 pub const ENGINE_BUNDLE_NAME: &str = if cfg!(any(windows, target_os = "linux")) {
     "OpenCode Browser Engine"
 } else {
@@ -275,7 +275,7 @@ impl PauseReason {
 }
 
 /// An engine's version: CEF's three numbers, then the engine revision (`ENGINE_REVISION`).
-/// Written `158.0.7.48` (its folder) or `158.0.7-48` (the index's release version).
+/// Written `158.0.7.49` (its folder) or `158.0.7-49` (the index's release version).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub cef: [u32; 3],
