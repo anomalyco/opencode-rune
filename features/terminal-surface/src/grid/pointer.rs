@@ -33,6 +33,8 @@ pub(super) struct ViewportInput {
     pub cols_cap: u16,
     pub rows_cap: u16,
     pub reports: bool,
+    /// Whether this viewport is rendered in narrow mobile view rather than a wide side/bottom pane.
+    pub narrow: bool,
     /// Where the text starts in the handling element: the viewport's padding, or zero on the
     /// screen text itself.
     pub origin: (f32, f32),
@@ -61,7 +63,7 @@ fn tab_is_already_focused(
     tab: &crate::TerminalTab,
     tx: &Tx,
 ) -> bool {
-    if tx.focused() != Some(super::SCREEN_KEY) || host.is_composer_focused() || !tab.focused.get() {
+    if tx.focused() != Some(super::SCREEN_KEY) || host.is_composer_focused() {
         return false;
     }
     let pane = host.terminal_untracked();
@@ -71,16 +73,27 @@ fn tab_is_already_focused(
     if host.is_story_stage() {
         return pane.story.is_focused();
     }
-    host.is_side_focused()
+    let active_matches = pane
+        .workspaces
+        .get(&input.ws_key)
+        .and_then(|ws| {
+            ws.active
+                .as_deref()
+                .or_else(|| ws.tabs.first().map(|t| t.id.as_str()))
+        })
+        == Some(input.tab_id.as_str());
+    if !active_matches {
+        return false;
+    }
+    if input.narrow {
+        return !host.is_window_blurred();
+    }
+    tab.focused.get()
+        && host.is_side_focused()
         && host
             .focused_pane_shown_tab()
             .as_deref()
             .and_then(|k| k.strip_prefix(side_ops::PLUGIN)?.strip_prefix(':'))
-            == Some(input.tab_id.as_str())
-        && pane
-            .workspaces
-            .get(&input.ws_key)
-            .and_then(|ws| ws.active.as_deref())
             == Some(input.tab_id.as_str())
 }
 

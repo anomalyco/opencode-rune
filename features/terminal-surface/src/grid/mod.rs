@@ -63,6 +63,37 @@ pub fn render_terminal_pane<H: TerminalSurfaceHost + 'static>(
     focused: bool,
     shown: bool,
 ) -> El {
+    render_terminal_pane_inner(s, p, ws_key, tab_id, pane_size, env_scale, focused, shown, false)
+}
+
+/// Narrow mobile view variant of [`render_terminal_pane`] that marks the viewport and grid cache
+/// as narrow-mode so pointer drag focus checks do not require wide side-pane focus.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_narrow_terminal_pane<H: TerminalSurfaceHost + 'static>(
+    s: &H,
+    p: &Pal,
+    ws_key: &str,
+    tab_id: Option<&str>,
+    pane_size: (f32, f32),
+    env_scale: f32,
+    focused: bool,
+    shown: bool,
+) -> El {
+    render_terminal_pane_inner(s, p, ws_key, tab_id, pane_size, env_scale, focused, shown, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_terminal_pane_inner<H: TerminalSurfaceHost + 'static>(
+    s: &H,
+    p: &Pal,
+    ws_key: &str,
+    tab_id: Option<&str>,
+    pane_size: (f32, f32),
+    env_scale: f32,
+    focused: bool,
+    shown: bool,
+    narrow: bool,
+) -> El {
     let (font_choice, style) = terminal_font_style(s.knobs());
     // ghostty-web's whole-device-pixel cell, the glyphs spaced one cell apart. `env_scale` is the
     // view's, at the app's zoom.
@@ -131,6 +162,7 @@ pub fn render_terminal_pane<H: TerminalSurfaceHost + 'static>(
         body_h,
         focused,
         shown,
+        narrow,
         a11y_active,
     );
 
@@ -206,6 +238,7 @@ struct ScreenIslandCfg {
     avail_h: f32,
     focused: bool,
     shown: bool,
+    narrow: bool,
 }
 
 #[derive(Clone)]
@@ -261,6 +294,7 @@ fn populate_screen_layer(
         cfg.scale,
         slot_rows,
         cfg.shown,
+        cfg.narrow,
     );
 
     let grid_el = rune::grid(cols, cfg.cell_w, cfg.cell_h, rows)
@@ -325,6 +359,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
     body_h: f32,
     focused: bool,
     shown: bool,
+    narrow: bool,
     a11y_active: bool,
 ) -> El {
     let style_key = (font_choice, style.size.to_bits(), cell_w.to_bits(), cell_h.to_bits(), scale.to_bits());
@@ -342,6 +377,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
         cols_cap: snap.cols.max(1),
         rows_cap: snap.rows.max(1),
         reports: snap.mouse_tracking,
+        narrow,
         origin: (PAD_X, PAD_Y),
     };
     let text_input = ViewportInput { origin: (0.0, 0.0), ..input.clone() };
@@ -360,6 +396,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
         avail_h,
         focused,
         shown,
+        narrow,
     };
 
     let canvas_base = el()

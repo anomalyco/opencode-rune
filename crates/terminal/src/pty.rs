@@ -261,8 +261,11 @@ impl TerminalSession {
                 let (tx, rx) = mpsc::channel();
                 if self.inbox.send(WorkerCmd::Show(tx)) {
                     rx.recv_timeout(SHOW_WAIT).ok();
-                    // The fresh snapshot is this read's.
-                    self.shared.handoff.consume_shown(monotonic_ns());
+                    // The fresh snapshot is this read's; if a newer change already marked `WANTED`
+                    // while `Show` was publishing, wake the worker so the final screen never stalls.
+                    if self.shared.handoff.consume_shown(monotonic_ns()) {
+                        self.inbox.nudge();
+                    }
                 }
             } else {
                 self.inbox.nudge();
@@ -615,7 +618,7 @@ impl Screen {
 
     /// Publishes now for a reader that waits (`WorkerCmd::Show`), unless the program holds its frame.
     pub(crate) fn show(&mut self, shared: &SharedState, waker: &Waker, reply: Sender<()>) {
-        if matches!(self.publish, Publish::Behind | Publish::Coalescing { .. }) {
+        if matches!(self.publish, Publish::Behind { .. } | Publish::Coalescing { .. }) {
             let held = self.core.render_held();
             self.step(publish::Event::Show { held }, shared, waker);
         }

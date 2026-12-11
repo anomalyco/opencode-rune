@@ -138,9 +138,10 @@ impl Handoff {
     }
 
     /// Marks a synchronous `WorkerCmd::Show` snapshot consumed without perturbing `lag_ema_us`.
-    pub(crate) fn consume_shown(&self, now_ns: u64) {
-        self.state.store(READ, Ordering::Release);
+    /// Returns `true` if a newer change already marked `WANTED` so the caller must wake the worker.
+    pub(crate) fn consume_shown(&self, now_ns: u64) -> bool {
         self.read_ns.store(now_ns, Ordering::Release);
+        self.state.swap(READ, Ordering::AcqRel) == WANTED
     }
 
     pub(crate) fn last_read_ns(&self) -> u64 {
@@ -191,17 +192,29 @@ pub(crate) enum Urgency {
     Replaceable,
 }
 
+impl Urgency {
+    #[inline]
+    pub(crate) const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Immediate, _) | (_, Self::Immediate) => Self::Immediate,
+            (Self::Replaceable, Self::Replaceable) => Self::Replaceable,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Publish {
     /// The UI has, or can read, the screen as it is.
     Current,
-    /// The screen changed after the snapshot the UI hasn't read yet.
-    Behind,
+    /// The screen changed after the snapshot the UI hasn't read yet; `urgency` remembers whether
+    /// any queued change must publish immediately once the UI reads the parked snapshot.
+    Behind { urgency: Urgency },
     /// Replaceable visual output is coalescing under measured CPU pressure until `until`;
     /// PTY ingestion continues unblocked and the final screen always publishes at `until`.
     Coalescing { until: Instant },
-    /// The program holds its frame (`?2026`) since `since`.
-    Held { since: Instant },
+    /// The program holds its frame (`?2026`) since `since`; `urgency` remembers whether an
+    /// immediate change arrived before or during the hold.
+    Held { since: Instant, urgency: Urgency },
 }
 
 /// What the worker does after a step.
@@ -228,9 +241,9 @@ impl Publish {
     /// When the worker must wake without input: the end of a hold or coalescing window.
     pub(crate) fn deadline(self) -> Option<Instant> {
         match self {
-            Publish::Held { since } => Some(since + RENDER_HOLD_TIMEOUT),
+            Publish::Held { since, .. } => Some(since + RENDER_HOLD_TIMEOUT),
             Publish::Coalescing { until } => Some(until),
-            Publish::Current | Publish::Behind => None,
+            Publish::Current | Publish::Behind { .. } => None,
         }
     }
 
@@ -242,59 +255,91 @@ impl Publish {
         since_anchor: Duration,
         handoff: &Handoff,
     ) -> (Publish, Action) {
-        let show_now = || match handoff.claim() {
+        let show_now = |pending: Urgency| match handoff.claim() {
             Claim::Publish => (Publish::Current, Action::Publish),
-            Claim::Wait => (Publish::Behind, Action::Nothing),
+            Claim::Wait => (Publish::Behind { urgency: pending }, Action::Nothing),
         };
         let show_replaceable = || {
             if pace_window.is_zero() || since_anchor >= pace_window {
-                return show_now();
+                return show_now(Urgency::Replaceable);
             }
             if handoff.mark_wanted_if_unread() {
-                return (Publish::Behind, Action::Nothing);
+                return (Publish::Behind { urgency: Urgency::Replaceable }, Action::Nothing);
             }
             let remaining = pace_window.saturating_sub(since_anchor);
             (Publish::Coalescing { until: now + remaining }, Action::Nothing)
         };
+        let event_urgency = |ev: Event| match ev {
+            Event::Changed { urgency, .. } => urgency,
+            Event::Woke { immediate: true, .. } | Event::Show { .. } => Urgency::Immediate,
+            Event::Woke { immediate: false, .. } => Urgency::Replaceable,
+        };
+        let pending_urgency = |state: Publish| match state {
+            Publish::Behind { urgency } | Publish::Held { urgency, .. } => urgency,
+            Publish::Current | Publish::Coalescing { .. } => Urgency::Replaceable,
+        };
         match (self, event) {
             (
-                Publish::Held { since },
-                Event::Changed { held: true, .. }
+                Publish::Held { since, urgency: prev },
+                ev @ (Event::Changed { held: true, .. }
                 | Event::Woke { held: true, .. }
-                | Event::Show { held: true },
-            ) if now.duration_since(since) < RENDER_HOLD_TIMEOUT => (self, Action::Nothing),
-            (Publish::Held { .. }, Event::Changed { urgency: Urgency::Replaceable, .. })
-            | (Publish::Held { .. }, Event::Woke { immediate: false, .. }) => show_replaceable(),
-            (Publish::Held { .. }, _) => show_now(),
+                | Event::Show { held: true }),
+            ) if now.duration_since(since) < RENDER_HOLD_TIMEOUT => (
+                Publish::Held { since, urgency: prev.merge(event_urgency(ev)) },
+                Action::Nothing,
+            ),
+            (Publish::Held { urgency: prev, .. }, ev) => match prev.merge(event_urgency(ev)) {
+                Urgency::Immediate => show_now(Urgency::Immediate),
+                Urgency::Replaceable => show_replaceable(),
+            },
             // Mid-frame: the screen shows once the program finishes the frame.
-            (_, Event::Changed { held: true, .. })
+            (state, ev @ Event::Changed { held: true, .. })
             | (
-                Publish::Behind | Publish::Coalescing { .. },
-                Event::Woke { held: true, .. } | Event::Show { held: true },
-            ) => (Publish::Held { since: now }, Action::Nothing),
+                state @ (Publish::Behind { .. } | Publish::Coalescing { .. }),
+                ev @ (Event::Woke { held: true, .. } | Event::Show { held: true }),
+            ) => (
+                Publish::Held { since: now, urgency: pending_urgency(state).merge(event_urgency(ev)) },
+                Action::Nothing,
+            ),
             (_, Event::Show { held: false })
-            | (_, Event::Changed { held: false, urgency: Urgency::Immediate }) => show_now(),
+            | (_, Event::Changed { held: false, urgency: Urgency::Immediate })
+            | (
+                Publish::Behind { urgency: Urgency::Immediate },
+                Event::Changed { held: false, urgency: Urgency::Replaceable }
+                | Event::Woke { held: false, .. },
+            )
+            | (
+                Publish::Behind { urgency: Urgency::Replaceable },
+                Event::Woke { held: false, immediate: true },
+            ) => show_now(Urgency::Immediate),
             (Publish::Coalescing { until }, Event::Changed { held: false, urgency: Urgency::Replaceable }) => {
                 if now >= until || pace_window.is_zero() {
-                    show_now()
+                    show_now(Urgency::Replaceable)
                 } else if handoff.mark_wanted_if_unread() {
-                    (Publish::Behind, Action::Nothing)
+                    (Publish::Behind { urgency: Urgency::Replaceable }, Action::Nothing)
                 } else {
                     (Publish::Coalescing { until }, Action::Nothing)
                 }
             }
             (Publish::Coalescing { until }, Event::Woke { held: false, immediate }) => {
-                if immediate || now >= until || pace_window.is_zero() {
-                    show_now()
+                if immediate {
+                    show_now(Urgency::Immediate)
+                } else if now >= until || pace_window.is_zero() {
+                    show_now(Urgency::Replaceable)
                 } else if handoff.mark_wanted_if_unread() {
-                    (Publish::Behind, Action::Nothing)
+                    (Publish::Behind { urgency: Urgency::Replaceable }, Action::Nothing)
                 } else {
                     (Publish::Coalescing { until }, Action::Nothing)
                 }
             }
-            (_, Event::Changed { held: false, urgency: Urgency::Replaceable }) => show_replaceable(),
-            (Publish::Behind, Event::Woke { held: false, immediate: true }) => show_now(),
-            (Publish::Behind, Event::Woke { held: false, immediate: false }) => show_replaceable(),
+            (
+                Publish::Current | Publish::Behind { urgency: Urgency::Replaceable },
+                Event::Changed { held: false, urgency: Urgency::Replaceable },
+            )
+            | (
+                Publish::Behind { urgency: Urgency::Replaceable },
+                Event::Woke { held: false, immediate: false },
+            ) => show_replaceable(),
             (Publish::Current, Event::Woke { .. } | Event::Show { held: true }) => {
                 (self, Action::Nothing)
             }
