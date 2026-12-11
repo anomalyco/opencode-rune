@@ -32,7 +32,8 @@ const PACKAGED_EXE: &str = if feed::STABLE { "/usr/bin/opencode" } else { "/usr/
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InstallKind {
     /// Writable regular AppImage at `$APPIMAGE`: supports full in-app stage, swap, and relaunch.
-    AppImageInPlace(PathBuf),
+    /// Stores the verified parent directory `(dev, ino)` recorded at launch.
+    AppImageInPlace { path: PathBuf, parent_id: (u64, u64) },
     /// Non-writable or symlinked AppImage: offers the direct HTTPS AppImage download link.
     AppImageExternal,
     Deb,
@@ -42,7 +43,7 @@ enum InstallKind {
 impl InstallKind {
     fn suffix(&self) -> &'static str {
         match self {
-            InstallKind::AppImageInPlace(_) | InstallKind::AppImageExternal => "appimage",
+            InstallKind::AppImageInPlace { .. } | InstallKind::AppImageExternal => "appimage",
             InstallKind::Deb => "deb",
             InstallKind::Rpm => "rpm",
         }
@@ -50,7 +51,7 @@ impl InstallKind {
 
     fn label(&self) -> &'static str {
         match self {
-            InstallKind::AppImageInPlace(_) => "AppImage (in-place)",
+            InstallKind::AppImageInPlace { .. } => "AppImage (in-place)",
             InstallKind::AppImageExternal => "AppImage (download link)",
             InstallKind::Deb => "Deb (download link)",
             InstallKind::Rpm => "Rpm (download link)",
@@ -100,7 +101,7 @@ pub fn platform(exe: &Path, version: &str, build_channel: &str, updates: PathBuf
     let target = format!("{}-{}", feed::target_name(), kind.suffix());
     eprintln!("updater: linux {} install, following {target}", kind.label());
     appimage::sweep_old_stages(&updates);
-    if let InstallKind::AppImageInPlace(ref appimage_path) = kind {
+    if let InstallKind::AppImageInPlace { path: ref appimage_path, .. } = kind {
         appimage::sweep_swap_leftovers(appimage_path);
         appimage::sync_installed_receipt(&updates, appimage_path, version);
     }
@@ -128,7 +129,7 @@ fn detect_install(exe: &Path) -> Option<InstallKind> {
             return None;
         }
         return match appimage::check_writable(&path) {
-            Ok(()) => Some(InstallKind::AppImageInPlace(path)),
+            Ok(parent_id) => Some(InstallKind::AppImageInPlace { path, parent_id }),
             Err(why) => {
                 eprintln!(
                     "updater: AppImage at {} is not writable ({why}); using download link",
@@ -163,11 +164,15 @@ fn detect_install(exe: &Path) -> Option<InstallKind> {
 }
 
 impl Linux {
-    fn appimage_path(&self) -> Option<&Path> {
+    fn appimage_target(&self) -> Option<(&Path, (u64, u64))> {
         match &self.kind {
-            InstallKind::AppImageInPlace(path) => Some(path.as_path()),
+            InstallKind::AppImageInPlace { path, parent_id } => Some((path.as_path(), *parent_id)),
             InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => None,
         }
+    }
+
+    fn appimage_path(&self) -> Option<&Path> {
+        self.appimage_target().map(|(path, _)| path)
     }
 
     fn record_fallback(&self, version: &str) {
@@ -187,8 +192,8 @@ impl Linux {
     /// (since `storage::close()` may already be running) and relies on the installed receipt
     /// promoted on next launch.
     fn apply_inner(&self, on_quit: bool) -> Result<(), String> {
-        let appimage_path = self
-            .appimage_path()
+        let (appimage_path, expected_parent) = self
+            .appimage_target()
             .ok_or_else(|| "Linux builds update from a download".to_owned())?;
         let staged = self
             .staged
@@ -197,8 +202,11 @@ impl Linux {
             .and_then(|mut s| s.take())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         let swap_result = (|| -> Result<(), String> {
-            appimage::check_writable(appimage_path)?;
-            appimage::swap_atomic(&staged.path, appimage_path, &staged.sha256)
+            let current_parent = appimage::check_writable(appimage_path)?;
+            if current_parent != expected_parent {
+                return Err("AppImage parent directory changed since launch".into());
+            }
+            appimage::swap_atomic(&staged.path, appimage_path, &staged.sha256, expected_parent)
         })();
         if let Err(e) = swap_result {
             fs::remove_dir_all(&staged.dir).ok();
@@ -241,7 +249,7 @@ impl Platform for Linux {
             version: found.version.clone(),
             url: self.engine.artifact_url(&self.target),
         };
-        let Some(appimage_path) = self.appimage_path() else {
+        let Some((appimage_path, expected_parent)) = self.appimage_target() else {
             return Ok(Some(external()));
         };
         let failed_same = self
@@ -252,19 +260,29 @@ impl Platform for Linux {
         if failed_same {
             return Ok(Some(external()));
         }
-        if let Err(why) = appimage::check_writable(appimage_path) {
-            eprintln!(
-                "updater: AppImage at {} is not writable ({why}); offering download link",
-                appimage_path.display()
-            );
-            return Ok(Some(external()));
+        match appimage::check_writable(appimage_path) {
+            Ok(parent_id) if parent_id == expected_parent => {}
+            Ok(_) => {
+                eprintln!(
+                    "updater: AppImage parent directory for {} changed; offering download link",
+                    appimage_path.display()
+                );
+                return Ok(Some(external()));
+            }
+            Err(why) => {
+                eprintln!(
+                    "updater: AppImage at {} is not writable ({why}); offering download link",
+                    appimage_path.display()
+                );
+                return Ok(Some(external()));
+            }
         }
         Ok(Some(Target::Restart(found.version)))
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
-        let appimage_path = self
-            .appimage_path()
+        let (appimage_path, expected_parent) = self
+            .appimage_target()
             .ok_or_else(|| "Linux builds update from a download".to_owned())?;
         let found = self
             .engine
@@ -277,9 +295,16 @@ impl Platform for Linux {
         if already_staged.is_some_and(|p| p.is_file()) {
             return Ok(());
         }
-        if let Err(e) = appimage::check_writable(appimage_path) {
-            self.record_fallback(&found.version);
-            return Err(e);
+        match appimage::check_writable(appimage_path) {
+            Ok(parent_id) if parent_id == expected_parent => {}
+            Ok(_) => {
+                self.record_fallback(&found.version);
+                return Err("AppImage parent directory changed since launch".into());
+            }
+            Err(e) => {
+                self.record_fallback(&found.version);
+                return Err(e);
+            }
         }
         let stage_dir = match appimage::create_stage_dir(&self.engine.facts.updates, &found.version) {
             Ok(dir) => dir,

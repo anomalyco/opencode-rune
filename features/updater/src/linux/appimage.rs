@@ -2,6 +2,7 @@
 //! `--appimage-extract-and-run --version` verification, single-pass SHA-256 verified atomic swap
 //! via a sibling temp file, detached post-exit relaunch, receipt sync, and stale file sweeping.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{Read as _, Write as _};
@@ -9,7 +10,7 @@ use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,6 +26,7 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 const INSTALLED_RECEIPT: &str = "installed-appimage.json";
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_VERIFY_STDOUT: u64 = 4096;
+const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Detached POSIX shell helper spawned by [`spawn_relaunch_helper`].
 ///
@@ -40,30 +42,185 @@ done
 exec "$@"
 "#;
 
-/// Verifies that `parent` is a real (non-symlink) directory that is not group- or world-writable,
-/// and—when `probe_uid` is known—that it is owned by `probe_uid` (or that `probe_uid == 0`).
-fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(), String> {
-    let parent_meta = fs::symlink_metadata(parent)
-        .map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
-        return Err(format!("{} is not a real directory", parent.display()));
+enum PathStep {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn path_steps(path: &Path) -> Result<Vec<PathStep>, String> {
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => steps.push(PathStep::Root),
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(PathStep::Parent),
+            Component::Normal(seg) => steps.push(PathStep::Normal(seg.to_os_string())),
+            Component::Prefix(_) => {
+                return Err(format!("unsupported path prefix in {}", path.display()));
+            }
+        }
     }
-    if parent_meta.mode() & 0o022 != 0 {
-        return Err(format!("{} is writable by group or others", parent.display()));
+    Ok(steps)
+}
+
+/// Verifies an ancestor directory strictly above the AppImage's parent directory. Rejects
+/// non-directories, directories writable by group or others without the sticky bit (`0o1000`),
+/// and directories owned by a different non-root user.
+fn check_ancestor_meta(
+    path: &Path,
+    meta: &fs::Metadata,
+    probe_uid: Option<u32>,
+) -> Result<(), String> {
+    if !meta.file_type().is_dir() {
+        return Err(format!("ancestor {} is not a directory", path.display()));
+    }
+    let mode = meta.mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(format!(
+            "ancestor {} is writable by group or others without sticky bit",
+            path.display()
+        ));
     }
     if let Some(uid) = probe_uid
-        && parent_meta.uid() != uid
-        && uid != 0
+        && meta.uid() != 0
+        && meta.uid() != uid
     {
-        return Err(format!("{} is owned by another user", parent.display()));
+        return Err(format!("ancestor {} is owned by another user", path.display()));
     }
     Ok(())
 }
 
+/// Verifies the immediate parent directory of the AppImage: must be a real (non-symlink)
+/// directory, never group- or world-writable, and owned by `probe_uid` when known.
+fn check_parent_meta(
+    parent: &Path,
+    meta: &fs::Metadata,
+    probe_uid: Option<u32>,
+) -> Result<(u64, u64), String> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("{} is not a real directory", parent.display()));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{} is writable by group or others", parent.display()));
+    }
+    if let Some(uid) = probe_uid
+        && meta.uid() != uid
+    {
+        return Err(format!("{} is owned by another user", parent.display()));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Verifies that `parent` is a real (non-symlink), non-group/world-writable directory owned by
+/// `probe_uid` (when known), and walks every ancestor directory from `parent` up to `/` via
+/// `symlink_metadata` (resolving any ancestor symlinks step-by-step with a hop limit so symlink
+/// ancestors cannot point into untrusted directories). Rejects any ancestor directory writable by
+/// group or others without the sticky bit (`0o1000`) or owned by a different non-root user.
+/// Returns `parent`'s `(dev, ino)` so callers can re-verify the exact same directory before
+/// `fs::rename`.
+fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64), String> {
+    if !parent.is_absolute()
+        || parent.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("{} is not a normalized absolute directory", parent.display()));
+    }
+    let root = Path::new("/");
+    let root_meta =
+        fs::symlink_metadata(root).map_err(|e| format!("cannot inspect /: {e}"))?;
+    if parent == root {
+        return check_parent_meta(root, &root_meta, probe_uid);
+    }
+    if root_meta.file_type().is_symlink() {
+        return Err("/ is a symlink".into());
+    }
+    check_ancestor_meta(root, &root_meta, probe_uid)?;
+
+    let mut queue: VecDeque<PathStep> = path_steps(parent)?.into();
+    if matches!(queue.front(), Some(PathStep::Root)) {
+        queue.pop_front();
+    }
+    if queue.is_empty() {
+        return check_parent_meta(root, &root_meta, probe_uid);
+    }
+
+    let mut cur = PathBuf::from("/");
+    let mut hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Root => {
+                cur = PathBuf::from("/");
+                let meta = fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("cannot inspect /: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err("/ is a symlink".into());
+                }
+                check_ancestor_meta(&cur, &meta, probe_uid)?;
+            }
+            PathStep::Parent => {
+                cur.pop();
+            }
+            PathStep::Normal(seg) => {
+                let next = cur.join(&seg);
+                let meta = fs::symlink_metadata(&next)
+                    .map_err(|e| format!("cannot inspect {}: {e}", next.display()))?;
+                if queue.is_empty() {
+                    let resolved_id = check_parent_meta(&next, &meta, probe_uid)?;
+                    if hops > 0 {
+                        let direct_meta = fs::symlink_metadata(parent).map_err(|e| {
+                            format!("cannot inspect {}: {e}", parent.display())
+                        })?;
+                        if direct_meta.file_type().is_symlink()
+                            || (direct_meta.dev(), direct_meta.ino()) != resolved_id
+                        {
+                            return Err(format!(
+                                "{} changed during verification",
+                                parent.display()
+                            ));
+                        }
+                    }
+                    return Ok(resolved_id);
+                }
+                if meta.file_type().is_symlink() {
+                    if let Some(uid) = probe_uid
+                        && meta.uid() != 0
+                        && meta.uid() != uid
+                    {
+                        return Err(format!(
+                            "ancestor symlink {} is owned by another user",
+                            next.display()
+                        ));
+                    }
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(format!(
+                            "too many symlinks resolving ancestors of {}",
+                            parent.display()
+                        ));
+                    }
+                    let target = fs::read_link(&next).map_err(|e| {
+                        format!("cannot read ancestor symlink {}: {e}", next.display())
+                    })?;
+                    let target_steps = path_steps(&target)?;
+                    for tstep in target_steps.into_iter().rev() {
+                        queue.push_front(tstep);
+                    }
+                    continue;
+                }
+                check_ancestor_meta(&next, &meta, probe_uid)?;
+                cur = next;
+            }
+        }
+    }
+
+    Err(format!("{} did not resolve to a directory", parent.display()))
+}
+
 /// Verifies that `path` is a regular (non-symlink) AppImage file in a real, non-group/world-
-/// writable parent directory owned by this process's effective user (or that this process is
-/// root), without `unsafe`.
-pub(super) fn check_writable(path: &Path) -> Result<(), String> {
+/// writable parent directory owned by this process's effective user, with safe ancestor
+/// directories up to `/`, without `unsafe`. Returns the verified parent directory's `(dev, ino)`.
+pub(super) fn check_writable(path: &Path) -> Result<(u64, u64), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -75,7 +232,7 @@ pub(super) fn check_writable(path: &Path) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err("AppImage has no file name".into());
     }
-    check_parent_dir(parent, None)?;
+    let parent_id = check_parent_dir(parent, None)?;
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe = parent.join(format!(".opencode-rune-update-probe-{}-{seq}", std::process::id()));
     let probe_file = OpenOptions::new()
@@ -89,11 +246,14 @@ pub(super) fn check_writable(path: &Path) -> Result<(), String> {
     fs::remove_file(&probe).ok();
     let probe_uid =
         probe_uid.map_err(|e| format!("cannot inspect probe in {}: {e}", parent.display()))?;
-    check_parent_dir(parent, Some(probe_uid))?;
+    let verified_parent_id = check_parent_dir(parent, Some(probe_uid))?;
+    if verified_parent_id != parent_id {
+        return Err(format!("{} changed during writability check", parent.display()));
+    }
     if probe_uid != 0 && meta.uid() != probe_uid {
         return Err(format!("{} is owned by another user", path.display()));
     }
-    Ok(())
+    Ok(verified_parent_id)
 }
 
 /// Creates a private `0700` staging directory `<root>/stage-<version>-<pid>-<seq>/`.
@@ -180,11 +340,17 @@ pub(super) fn verify_version(
 
 /// Streams `staged` into a unique hidden sibling temp file in `dest`'s exact parent directory while
 /// recomputing SHA-256 in one pass (TOCTOU-safe and `EXDEV`-safe), re-verifies the parent directory
-/// is a real directory owned by the current user and not group/world-writable, preserves existing
-/// permission bits with owner `rwx` (`(mode & 0o777) | 0o700`), `sync_all`s, verifies
-/// `expected_sha256`, and atomically replaces `dest` with `fs::rename`. Cleans up the sibling temp
-/// file on error only if this attempt created it.
-pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> Result<(), String> {
+/// and all ancestors up to `/` match `expected_parent` `(dev, ino)`, strips group/world write
+/// bits while preserving read/execute bits with owner `rwx` (`(mode & 0o755) | 0o700`),
+/// `sync_all`s, verifies `expected_sha256`, re-verifies the exact same parent `(dev, ino)`, and
+/// atomically replaces `dest` with `fs::rename`. Cleans up the sibling temp file on error only if
+/// this attempt created it.
+pub(super) fn swap_atomic(
+    staged: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+    expected_parent: (u64, u64),
+) -> Result<(), String> {
     let staged_meta = fs::symlink_metadata(staged)
         .map_err(|e| format!("staged AppImage is missing: {e}"))?;
     if staged_meta.file_type().is_symlink() || !staged_meta.file_type().is_file() {
@@ -202,8 +368,10 @@ pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> 
         .file_name()
         .ok_or_else(|| "AppImage has no file name".to_owned())?
         .to_string_lossy();
-    check_parent_dir(parent, None)?;
-    let target_mode = (dest_meta.mode() & 0o777) | 0o700;
+    if check_parent_dir(parent, None)? != expected_parent {
+        return Err(format!("{} changed before AppImage swap", parent.display()));
+    }
+    let target_mode = (dest_meta.mode() & 0o755) | 0o700;
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let sibling_tmp = parent.join(format!(".{name}.update-{}-{seq}.tmp", std::process::id()));
     let mut created_tmp = false;
@@ -224,7 +392,9 @@ pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> 
             .metadata()
             .map_err(|e| format!("cannot inspect sibling temp file in {}: {e}", parent.display()))?
             .uid();
-        check_parent_dir(parent, Some(probe_uid))?;
+        if check_parent_dir(parent, Some(probe_uid))? != expected_parent {
+            return Err(format!("{} changed during AppImage staging", parent.display()));
+        }
         if probe_uid != 0 && dest_meta.uid() != probe_uid {
             return Err(format!("{} is owned by another user", dest.display()));
         }
@@ -251,7 +421,9 @@ pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> 
         if actual_sha != expected_sha256 {
             return Err("staged AppImage SHA-256 mismatch before install".into());
         }
-        check_parent_dir(parent, Some(probe_uid))?;
+        if check_parent_dir(parent, Some(probe_uid))? != expected_parent {
+            return Err(format!("{} changed right before AppImage rename", parent.display()));
+        }
         fs::rename(&sibling_tmp, dest)
             .map_err(|e| format!("could not replace {}: {e}", dest.display()))?;
         File::open(parent).and_then(|d| d.sync_all()).ok();
