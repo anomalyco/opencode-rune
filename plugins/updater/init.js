@@ -331,7 +331,6 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     });
 
-    let highlightIndex = 0;
     ctx.AddDialog({
         id: "release",
         title: I18n.T("releaseNotes.title"),
@@ -346,7 +345,7 @@ module.exports = plugin.defineWindow((ctx) => {
             for (let i = 0; i < highlights.length; i++) {
                 const feature = highlights[i];
                 const media = feature && feature.media;
-                itemsKey.push(`${(feature && feature.title) || ""}\u001e${(feature && feature.description) || ""}\u001e${(media && media.src) || ""}`);
+                itemsKey.push(`${(feature && feature.title) || ""}\u001e${(feature && feature.description) || ""}\u001e${(media && media.type) || ""}\u001e${(media && media.src) || ""}\u001e${(media && media.alt) || ""}`);
                 if (!media) {
                     continue;
                 }
@@ -425,7 +424,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 timer = null;
             }
         } else if (effect.type === "open") {
-            highlightIndex = 0;
             Dialog.Open("release", { highlights: effect.content.highlights });
         } else if (effect.type === "load") {
             timer = task.delay(effect.timeout, () => {
