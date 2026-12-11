@@ -56,6 +56,9 @@ struct Member {
     /// Stream events applied to the copy that it hasn't reacted to yet, in order.
     heard: VecDeque<Rc<Heard>>,
     view: View,
+    /// Whether this window's plugins (or fixture recorder) currently listen for
+    /// `session.tool.progress` metadata; updated on `join`, `leave`, and `heard`.
+    wants_tool_progress_meta: bool,
 }
 
 /// The server's event stream, while windows hold it (`ServerPeer`'s lifecycle: it opens with
@@ -373,9 +376,15 @@ fn sync_rpc_home(vault: &mut Vault, peer: &ServerPeer) {
     let _ = (vault, peer);
 }
 
-fn push_member(peer: &ServerPeer, token: u64, wake: Option<rune::Waker>) {
+fn push_member(peer: &ServerPeer, token: u64, wake: Option<rune::Waker>, wants_tool_progress_meta: bool) {
     if let Some(w) = &wake { peer.wakers.lock().unwrap_or_else(|e| e.into_inner()).push((token, w.clone())); }
-    peer.members.borrow_mut().push(Member { token, wake, heard: VecDeque::new(), view: View::Current });
+    peer.members.borrow_mut().push(Member {
+        token,
+        wake,
+        heard: VecDeque::new(),
+        view: View::Current,
+        wants_tool_progress_meta,
+    });
 }
 
 fn make_wake_all(wakers: Arc<Mutex<Vec<(u64, rune::Waker)>>>) -> rune::Waker {
@@ -415,7 +424,7 @@ pub fn unstash(s: &mut App) { swap_local(s); }
 /// its from the start (a torn-out tab's window, a server the window gets a half of).
 pub fn member(peer: Rc<ServerPeer>, wake: Option<rune::Waker>) -> Link {
     let token = next_token();
-    push_member(&peer, token, wake);
+    push_member(&peer, token, wake, true);
     Link { peer: Some(peer), token, edit: Edit::Clean, ..Default::default() }
 }
 
@@ -441,6 +450,10 @@ pub fn enter(s: &mut App) {
 pub fn leave(s: &mut App) {
     let Some(peer) = s.store.peer.clone() else { return };
     let token = s.store.token;
+    let wants_meta = s.wants_tool_progress_meta();
+    if let Some(m) = peer.members.borrow_mut().iter_mut().find(|m| m.token == token) {
+        m.wants_tool_progress_meta = wants_meta;
+    }
     let mut vault = peer.vault.borrow_mut();
     match vault.at {
         At::Out { token: t } if t == token => {
@@ -519,7 +532,7 @@ pub fn join(s: &mut App, wake: Option<rune::Waker>) {
             peer
         }
     };
-    push_member(&peer, token, wake);
+    push_member(&peer, token, wake, s.wants_tool_progress_meta());
     **s.store = Link { peer: Some(peer), token, edit: Edit::Dirty, ..Default::default() };
 }
 
@@ -618,7 +631,8 @@ pub fn in_turn(s: &mut App, f: impl FnOnce(&mut App)) {
 /// applies popped items to the shared copy inside the frame `deadline` slice, and returns what
 /// this window hasn't reacted to yet in strict FIFO order alongside `has_more`.
 pub fn heard(s: &mut App, deadline: rune::time::Instant, max_react: usize) -> (Vec<Rc<Heard>>, bool) {
-    const MAX_RAW_DRAIN: usize = 2048;
+    const DRAIN_CHUNK: usize = 128;
+    const MAX_RAW_DRAIN: usize = 512;
     const MAX_APPLY: usize = 64;
     const PENDING_SHRINK_TRIGGER: usize = 128;
     const PENDING_SHRINK_FLOOR: usize = 16;
@@ -627,21 +641,46 @@ pub fn heard(s: &mut App, deadline: rune::time::Instant, max_react: usize) -> (V
     let bounded = !crate::headless() || crate::harness_writes();
     let max_react = max_react.max(1);
     let token = s.store.token;
-    let already_queued = peer.members.borrow().iter().find(|m| m.token == token).map_or(0, |m| m.heard.len());
+    let wants_meta = s.wants_tool_progress_meta();
+    let (already_queued, keep_meta) = {
+        let mut members = peer.members.borrow_mut();
+        let mut queued = 0usize;
+        let mut any_meta = wants_meta;
+        for m in members.iter_mut() {
+            if m.token == token {
+                m.wants_tool_progress_meta = wants_meta;
+                queued = m.heard.len();
+            } else {
+                any_meta |= m.wants_tool_progress_meta;
+            }
+        }
+        (queued, any_meta)
+    };
     let mut more = false;
 
-    // Drain available events into `pending` with coalescing on every poll so 10 Hz tool-progress
-    // snapshots collapse immediately and never pile up unboundedly in `peer.stream.events`.
+    // Drain events in bounded chunks with coalescing so lock holds stay short while 10 Hz
+    // tool-progress snapshots collapse immediately instead of backing up.
     let mut dropped = Vec::new();
     {
         let mut pending = peer.stream.pending.borrow_mut();
+        let mut drained_total = 0usize;
         loop {
-            let (n, has_more) = peer.stream.events.drain_coalesced_into(&mut pending, MAX_RAW_DRAIN, &mut dropped);
-            if bounded {
-                more |= has_more;
+            let chunk = if bounded {
+                DRAIN_CHUNK.min(MAX_RAW_DRAIN.saturating_sub(drained_total))
+            } else {
+                DRAIN_CHUNK
+            };
+            if chunk == 0 {
+                more |= peer.stream.events.has_pending();
                 break;
             }
+            let (n, has_more) = peer.stream.events.drain_coalesced_into(&mut pending, chunk, &mut dropped);
+            drained_total += n;
             if !has_more || n == 0 {
+                break;
+            }
+            if bounded && (drained_total >= MAX_RAW_DRAIN || rune::time::Instant::now() >= deadline) {
+                more = true;
                 break;
             }
         }
@@ -656,7 +695,7 @@ pub fn heard(s: &mut App, deadline: rune::time::Instant, max_react: usize) -> (V
     let mut applied: Vec<Rc<Heard>> = Vec::new();
     if !bounded || already_queued < max_react {
         let max_apply = if bounded {
-            max_react.saturating_sub(already_queued).min(MAX_APPLY).max(1)
+            max_react.saturating_sub(already_queued).clamp(1, MAX_APPLY)
         } else {
             usize::MAX
         };
@@ -679,7 +718,7 @@ pub fn heard(s: &mut App, deadline: rune::time::Instant, max_react: usize) -> (V
                 item
             };
             let Some(m) = next else { break };
-            applied.push(Rc::new(s.apply_shared(m)));
+            applied.push(Rc::new(s.apply_shared_for_peer(m, keep_meta)));
         }
     } else if !peer.stream.pending.borrow().is_empty() {
         more = true;

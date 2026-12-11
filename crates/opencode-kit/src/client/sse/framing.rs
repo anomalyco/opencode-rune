@@ -317,12 +317,18 @@ impl DeltaKind {
     }
 }
 
+/// Zero-DOM borrowed representation of top-level `"location"` (`packages/schema/src/location.ts`).
+pub(in crate::client) struct BorrowedLocation<'a> {
+    pub directory: Cow<'a, str>,
+    pub workspace_id: Option<Cow<'a, str>>,
+}
+
 /// Zero-DOM borrowed representation of a standard `session.text.delta` or
 /// `session.reasoning.delta` SSE frame. Any frame carrying unknown, duplicated, or non-standard
 /// fields is rejected by [`try_parse_borrowed`] so the caller falls back losslessly to `Value`.
 pub(in crate::client) struct BorrowedDelta<'a> {
     pub kind: DeltaKind,
-    pub directory: Option<Cow<'a, str>>,
+    pub location: Option<BorrowedLocation<'a>>,
     pub session_id: Cow<'a, str>,
     pub assistant_message_id: Cow<'a, str>,
     pub ordinal: Option<u64>,
@@ -332,7 +338,7 @@ pub(in crate::client) struct BorrowedDelta<'a> {
 
 /// Zero-DOM borrowed representation of a standard `session.step.streamed` SSE frame.
 pub(in crate::client) struct BorrowedStepStreamed<'a> {
-    pub directory: Option<Cow<'a, str>>,
+    pub location: Option<BorrowedLocation<'a>>,
     pub session_id: Cow<'a, str>,
     pub assistant_message_id: Cow<'a, str>,
 }
@@ -340,7 +346,7 @@ pub(in crate::client) struct BorrowedStepStreamed<'a> {
 /// Zero-DOM borrowed representation of a standard `session.tool.progress` SSE frame whose
 /// `data.metadata` is a JSON object kept as a raw JSON slice without building a `Value` DOM.
 pub(in crate::client) struct BorrowedToolProgress<'a> {
-    pub directory: Option<Cow<'a, str>>,
+    pub location: Option<BorrowedLocation<'a>>,
     pub session_id: Cow<'a, str>,
     pub assistant_message_id: Cow<'a, str>,
     pub id: Cow<'a, str>,

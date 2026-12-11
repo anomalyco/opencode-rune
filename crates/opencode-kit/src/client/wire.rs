@@ -10,6 +10,21 @@ use super::Prompt;
 use crate::model::{self, Delivery, EnvSecretScope, Message, ModelRef, Pending, SessionInfo};
 use crate::wire_error::WireError;
 
+/// Wire `eventLocation` payload (`packages/schema/src/location.ts:9-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventLocation {
+    pub directory: String,
+    pub workspace_id: Option<String>,
+}
+
+impl EventLocation {
+    pub fn heap_bytes(&self) -> usize {
+        self.directory
+            .capacity()
+            .saturating_add(self.workspace_id.as_ref().map_or(0, String::capacity))
+    }
+}
+
 /// Outcome of `GET /api/experimental/flag` (`packages/client/src/solid/data.ts:244-252`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlagsOutcome {
@@ -46,7 +61,7 @@ pub enum Incoming {
         session_id: String,
         assistant_message_id: String,
         id: String,
-        directory: Option<String>,
+        location: Option<EventLocation>,
         raw_metadata: Arc<str>,
     },
     /// A line for the debug bar or a toast that isn't a failure (`Saved session to …`).
@@ -117,7 +132,7 @@ impl Incoming {
     /// payloads against `seen` so multi-subscriber/multi-window queues never double-count.
     pub fn heap_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
         match self {
-            Self::ToolProgress { session_id, assistant_message_id, id, directory, raw_metadata } => {
+            Self::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
                 let meta = if seen.insert(Arc::as_ptr(raw_metadata).cast::<()>() as usize) {
                     raw_metadata.len()
                 } else {
@@ -127,7 +142,7 @@ impl Incoming {
                     .capacity()
                     .saturating_add(assistant_message_id.capacity())
                     .saturating_add(id.capacity())
-                    .saturating_add(directory.as_ref().map_or(0, String::capacity))
+                    .saturating_add(location.as_ref().map_or(0, EventLocation::heap_bytes))
                     .saturating_add(meta)
             }
             Self::Event { ty, data } => {

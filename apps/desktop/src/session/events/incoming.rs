@@ -412,13 +412,13 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if crate::motion_log::wanted() { s.diag.motion_events.note(&ty); }
             return s.live_event(ty, data, tx);
         }
-        Incoming::ToolProgress { session_id, assistant_message_id, id, directory, raw_metadata } => {
+        Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
             if crate::motion_log::wanted() { s.diag.motion_events.note("session.tool.progress"); }
             let crate::events::Heard::Event(e) = s.apply_shared(Incoming::ToolProgress {
                 session_id,
                 assistant_message_id,
                 id,
-                directory,
+                location,
                 raw_metadata,
             }) else {
                 return false;
