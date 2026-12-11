@@ -556,7 +556,7 @@ impl App {
                     context: Vec::new(),
                     quotes,
                 };
-                let mut combined = if existing.is_empty() {
+                let mut combined = if existing.is_empty() || existing.same_words(&original) {
                     original
                 } else {
                     let mut out = existing;
