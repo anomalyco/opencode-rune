@@ -604,9 +604,12 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
             base.caret = next.caret;
         }
         (false, false) if base.entry.text == next.entry.text => {
-            if base.entry.pills.is_empty() {
-                base.entry.pills = next.entry.pills;
+            for pill in next.entry.pills {
+                if !base.entry.pills.contains(&pill) {
+                    base.entry.pills.push(pill);
+                }
             }
+            base.entry.pills.sort_by_key(|(r, _)| r.start);
         }
         (false, false) => {
             const SEP: &str = "\n\n";
@@ -621,15 +624,29 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
         (_, true) => {}
     }
     let slot_offset = base.files.len() + base.dehydrated.len();
-    base.files.extend(next.files);
-    base.dehydrated.extend(
-        next.dehydrated.into_iter().map(|(slot, stub)| (slot + slot_offset, stub)),
-    );
+    for f in next.files {
+        if !base.files.contains(&f) {
+            base.files.push(f);
+        }
+    }
+    for (slot, stub) in next.dehydrated {
+        if !base.dehydrated.iter().any(|(_, existing)| existing.blob_id == stub.blob_id) {
+            base.dehydrated.push((slot + slot_offset, stub));
+        }
+    }
     for p in next.paths {
         if !base.paths.iter().any(|x| x.path == p.path) {
             base.paths.push(p);
         }
     }
-    base.context.extend(next.context);
-    base.quotes.extend(next.quotes);
+    for c in next.context {
+        if !base.context.contains(&c) {
+            base.context.push(c);
+        }
+    }
+    for q in next.quotes {
+        if !base.quotes.contains(&q) {
+            base.quotes.push(q);
+        }
+    }
 }
