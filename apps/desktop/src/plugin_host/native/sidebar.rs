@@ -4,6 +4,10 @@
 //! top corner on the sidebar's side. Whether the sidebar shows, how wide it is and which edge it
 //! sits on are one preference every panel shares, as Desktop's `PanelSidebar`
 //! (`createPanelSidebar`, `review-panel-v2`), which ⌘\ toggles.
+//!
+//! Unlike Desktop, whether the tree shows is kept per [`Tree`]: Review's starts open, as
+//! Desktop's, and an open file's starts shut so the file has the panel (Brendan, Dec 11). The
+//! Open file launcher keeps its tree regardless (`locked`).
 
 use std::cell::Cell;
 
@@ -64,9 +68,31 @@ pub enum NarrowPane {
     Sidebar,
 }
 
+/// Which panel's tree: whether it shows is kept apart for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tree {
+    Review,
+    Files,
+}
+
+impl Tree {
+    /// The tree `ui.panelSidebar({ id })` draws: Files' for `files`, Review's otherwise.
+    pub fn of_panel(id: &str) -> Tree {
+        if id == "files" { Tree::Files } else { Tree::Review }
+    }
+
+    /// The tree a plugin's `Layout.PanelSidebar` reads: Files' for the built-in `file` plugin.
+    pub fn of_plugin(plugin: &str) -> Tree {
+        if plugin == "file" { Tree::Files } else { Tree::Review }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelSidebar {
-    pub opened: bool,
+    /// Whether Review's tree shows in a wide panel.
+    pub review_opened: bool,
+    /// Whether an open file's tree shows in a wide panel.
+    pub files_opened: bool,
     /// The width the user dragged it to; the default until then.
     pub width: Option<f32>,
     pub side: Side,
@@ -82,7 +108,8 @@ pub struct PanelSidebar {
 impl Default for PanelSidebar {
     fn default() -> Self {
         Self {
-            opened: true,
+            review_opened: true,
+            files_opened: false,
             width: None,
             side: Side::Start,
             narrow_pane: NarrowPane::Main,
@@ -94,11 +121,13 @@ impl Default for PanelSidebar {
 
 impl PanelSidebar {
     /// The preference kept across launches (Desktop's `Persist.global("review-panel-v2")`:
-    /// `sidebarOpened`, `sidebarWidth` within its bounds, and `sidebarSide`).
+    /// `sidebarOpened`, `sidebarWidth` within its bounds, and `sidebarSide`), plus our own
+    /// `filesSidebarOpened` for an open file's tree.
     pub fn load() -> Self {
         let v = crate::storage::json("opencode.global.dat", "review-panel-v2").unwrap_or_default();
         Self {
-            opened: v["sidebarOpened"].as_bool().unwrap_or(true),
+            review_opened: v["sidebarOpened"].as_bool().unwrap_or(true),
+            files_opened: v["filesSidebarOpened"].as_bool().unwrap_or(false),
             width: v["sidebarWidth"].as_f64().map(|w| (w as f32).clamp(MIN_W, MAX_W)),
             side: Side::parse(v["sidebarSide"].as_str().unwrap_or_default()),
             narrow_pane: NarrowPane::Main,
@@ -111,7 +140,7 @@ impl PanelSidebar {
         // As the app's other preferences: a person's run, or a harness run that may write
         // (`--harness-writes` in a root of its own).
         if crate::attended() {
-            crate::storage::set_json("opencode.global.dat", "review-panel-v2", &serde_json::json!({ "sidebarOpened": self.opened, "sidebarWidth": self.width.unwrap_or(DEFAULT_W), "sidebarSide": self.side.name() }));
+            crate::storage::set_json("opencode.global.dat", "review-panel-v2", &serde_json::json!({ "sidebarOpened": self.review_opened, "filesSidebarOpened": self.files_opened, "sidebarWidth": self.width.unwrap_or(DEFAULT_W), "sidebarSide": self.side.name() }));
         }
     }
 
@@ -120,23 +149,34 @@ impl PanelSidebar {
         pane_w > 0.0 && pane_w < SINGLE_PANE_W
     }
 
-    /// Whether the sidebar shows for a panel of width `pane_w`.
-    pub fn is_opened(&self, pane_w: f32) -> bool {
-        if Self::is_single_pane(pane_w) {
-            self.narrow_pane == NarrowPane::Sidebar
-        } else {
-            self.opened
+    /// Whether `tree` shows in a wide panel (the persisted preference).
+    pub fn opened(&self, tree: Tree) -> bool {
+        match tree {
+            Tree::Review => self.review_opened,
+            Tree::Files => self.files_opened,
         }
     }
 
-    pub fn toggle(&mut self) {
-        self.opened = !self.opened;
+    /// Whether `tree` shows for a panel of width `pane_w`.
+    pub fn is_opened(&self, tree: Tree, pane_w: f32) -> bool {
+        if Self::is_single_pane(pane_w) {
+            self.narrow_pane == NarrowPane::Sidebar
+        } else {
+            self.opened(tree)
+        }
+    }
+
+    pub fn toggle(&mut self, tree: Tree) {
+        match tree {
+            Tree::Review => self.review_opened = !self.review_opened,
+            Tree::Files => self.files_opened = !self.files_opened,
+        }
         self.save();
     }
 
-    /// Toggles the sidebar for a panel of width `pane_w`: flips the transient narrow pane below
+    /// Toggles `tree` for a panel of width `pane_w`: flips the transient narrow pane below
     /// [`SINGLE_PANE_W`] without clobbering the persisted wide-window preference.
-    pub fn toggle_for(&mut self, pane_w: f32) {
+    pub fn toggle_for(&mut self, tree: Tree, pane_w: f32) {
         if Self::is_single_pane(pane_w) {
             self.narrow_pane = match self.narrow_pane {
                 NarrowPane::Main => NarrowPane::Sidebar,
@@ -144,7 +184,7 @@ impl PanelSidebar {
             };
             return;
         }
-        self.toggle();
+        self.toggle(tree);
     }
 
     /// Returns a narrow single-pane sidebar to its main view after picking a file.
@@ -206,14 +246,14 @@ pub(crate) fn current_panel_width(app: &App) -> f32 {
     app.side_width(laid_w)
 }
 
-fn toggle(s: &mut App, tx: &mut Tx) {
+fn toggle(s: &mut App, tree: Tree, tx: &mut Tx) {
     let pane_w = current_panel_width(s);
-    toggle_for_width(s, pane_w, tx);
+    toggle_for_width(s, tree, pane_w, tx);
 }
 
-fn toggle_for_width(s: &mut App, pane_w: f32, tx: &mut Tx) {
+fn toggle_for_width(s: &mut App, tree: Tree, pane_w: f32, tx: &mut Tx) {
     tx.instant();
-    s.workspace_panes.panel_sidebar.toggle_for(pane_w);
+    s.workspace_panes.panel_sidebar.toggle_for(tree, pane_w);
     crate::plugin_host::bump();
 }
 
@@ -253,7 +293,13 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !Bind::TreeToggle.matches_tx(ev, tx) || !(app.is_review_active() || app.active_file_tab().is_some()) || app.new_tab_covers_active() {
         return false;
     }
-    toggle(app, tx);
+    let tree = match app.active_file_tab() {
+        Some((_, Some(_))) => Tree::Files,
+        // The Open file launcher's tree is locked open.
+        Some((_, None)) => return false,
+        None => Tree::Review,
+    };
+    toggle(app, tree, tx);
     true
 }
 
@@ -274,7 +320,8 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
         let single_pane = PanelSidebar::is_single_pane(pane_w);
         // Files' Open file launcher keeps the tree open, its toggle disabled.
         let locked = a.flag("locked");
-        let opened = st.is_opened(pane_w) || locked;
+        let tree = Tree::of_panel(&id);
+        let opened = st.is_opened(tree, pane_w) || locked;
         let w = st.width.unwrap_or(default).clamp(min, max);
         let at = st.side;
         // Official `session-review-v2.css` sets `overflow: hidden` on body, sidebar, and preview
@@ -335,7 +382,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
             .child(body)
             .child(
                 chrome::sidebar_toggle(&pal, toggle_key, opened, locked, at == Side::End, move |s: &mut App, tx: &mut Tx| {
-                    toggle_for_width(s, pane_w, tx);
+                    toggle_for_width(s, tree, pane_w, tx);
                 })
                     // Keyboard `Shift+F10` / Menu key anchors directly to the toggle's start-bottom
                     // corner (`opencode#66372`, `session-file-panel-v2.tsx:96-117`), while pointer

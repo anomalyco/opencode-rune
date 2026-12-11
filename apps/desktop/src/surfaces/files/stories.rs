@@ -70,7 +70,7 @@ const FILES_KEYS: &[Trigger] = &[
         key: 't',
         label: "Toggle file tree",
         run: |s, _| {
-            s.workspace_panes.panel_sidebar.opened = !s.workspace_panes.panel_sidebar.opened;
+            s.workspace_panes.panel_sidebar.files_opened = !s.workspace_panes.panel_sidebar.files_opened;
         },
     },
 ];

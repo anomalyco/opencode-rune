@@ -253,7 +253,7 @@ impl FilesHost for App {
             return Some(sid);
         }
         let pane_w = crate::plugin_host::native::sidebar::current_panel_width(self);
-        self.workspace_panes.panel_sidebar.is_opened(pane_w).then_some(sid)
+        self.workspace_panes.panel_sidebar.is_opened(crate::plugin_host::native::sidebar::Tree::Files, pane_w).then_some(sid)
     }
 
     fn session_open_file_tabs(&self, sid: &str) -> (Vec<String>, Option<String>) {
