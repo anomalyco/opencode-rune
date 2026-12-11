@@ -128,6 +128,25 @@ pub fn set_content_setting(ctx: &RequestContext, origin: &str, kind: PermissionK
     }
 }
 
+/// Queries Chromium's live `HostContentSettingsMap` on `ctx` to verify that `kind` is
+/// explicitly `ALLOW` for `(origin, top_origin)`.
+pub fn is_content_setting_allowed(
+    ctx: &RequestContext,
+    origin: &str,
+    top_origin: &str,
+    kind: PermissionKind,
+) -> bool {
+    let (Some(req_orig), Some(top_orig)) = (origin_of(origin), origin_of(top_origin)) else {
+        return false;
+    };
+    let req_url = CefString::from(req_orig.as_str());
+    let top_url = CefString::from(top_orig.as_str());
+    content_types(kind).iter().all(|&ct| {
+        ctx.content_setting(Some(&req_url), Some(&top_url), ct.into())
+            == cef::ContentSettingValues::ALLOW
+    })
+}
+
 /// Resets Chromium's `HostContentSettingsMap` entry for exact `(origin, origin, kind)` to `DEFAULT`.
 pub fn reset_content_setting(ctx: &RequestContext, origin: &str, kind: PermissionKind) {
     let Some(orig) = origin_of(origin) else { return };
@@ -440,6 +459,22 @@ impl PermissionTracker {
             all_actions
         };
         apply_reset_actions(actions);
+    }
+
+    /// Returns `true` only when `origin` holds a live `ALLOW` grant for `Notifications` in the
+    /// given request-context scope (persistent `Default` allow or active `"Allow this time"` visit).
+    pub fn has_notification_grant(&self, ctx_scope: Option<&str>, origin: &str) -> bool {
+        let Some(orig) = origin_of(origin) else { return false };
+        let Ok(st) = self.state.lock() else { return false };
+        let key = (orig, PermissionKind::Notifications);
+        if ctx_scope.is_none()
+            && let Some(&allow) = st.persistent.get(&key)
+        {
+            return allow;
+        }
+        st.visits
+            .iter()
+            .any(|((scope, _), map)| scope.as_deref() == ctx_scope && map.contains_key(&key))
     }
 
     pub fn has_any_default_inherited_grant(&self) -> bool {

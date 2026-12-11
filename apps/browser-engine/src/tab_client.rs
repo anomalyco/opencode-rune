@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use cef::rc::Rc as _;
 use cef::{
     Browser, CefString, Client, CommandHandler, ContextMenuHandler, DialogHandler, DictionaryValue,
-    DisplayHandler, DownloadHandler, FindHandler, Frame, FrameHandler, ImplBrowser, ImplClient,
-    ImplCommandHandler, ImplDictionaryValue, ImplFrame, ImplFrameHandler, ImplListValue,
-    ImplProcessMessage, JsdialogHandler, LifeSpanHandler, LoadHandler, PermissionHandler,
-    ProcessId, ProcessMessage, RenderHandler, RequestHandler, WindowOpenDisposition, WrapClient,
-    WrapCommandHandler, WrapFrameHandler, sys, wrap_client, wrap_command_handler,
-    wrap_frame_handler,
+    DisplayHandler, DownloadHandler, FindHandler, Frame, FrameHandler, ImplBrowser,
+    ImplBrowserHost, ImplClient, ImplCommandHandler, ImplDictionaryValue, ImplFrame,
+    ImplFrameHandler, ImplListValue, ImplProcessMessage, JsdialogHandler, LifeSpanHandler,
+    ListValue, LoadHandler, PermissionHandler, ProcessId, ProcessMessage, RenderHandler,
+    RequestHandler, ValueType, WindowOpenDisposition, WrapClient, WrapCommandHandler,
+    WrapFrameHandler, sys, wrap_client, wrap_command_handler, wrap_frame_handler,
 };
 
 #[derive(Clone)]
@@ -20,7 +20,17 @@ pub struct TabNativeBridge {
     pub snap: Arc<Mutex<crate::wire::TabSnapshot>>,
     pub passkeys: Arc<crate::passkeys::TabPasskeyGate>,
     pub notification_gate: Arc<crate::notification_gate::TabNotificationGate>,
+    pub permissions: Arc<crate::permissions::PermissionTracker>,
+    pub scope_id: Option<String>,
     pub out_tx: crate::output::Output,
+}
+
+fn read_bounded_ipc_string(list: &ListValue, idx: usize, max_chars: usize) -> String {
+    if idx >= list.size() || list.get_type(idx) != ValueType::STRING {
+        return String::new();
+    }
+    let raw = list.string(idx);
+    crate::notification_gate::decode_bounded_cef_string(&raw, max_chars)
 }
 
 fn frame_origin(frame: &Frame) -> Option<String> {
@@ -253,21 +263,54 @@ wrap_client! {
                 if args.size() < 3 {
                     return 1;
                 }
+                let op = read_bounded_ipc_string(&args, 0, 8);
+                if op != "show" && op != "close" {
+                    return 1;
+                }
+                let ctx_gen = args.int(1);
+                let page_id = args.int(2);
+                if ctx_gen <= 0 || page_id <= 0 {
+                    return 1;
+                }
                 let Some(origin) = frame_origin(frame).filter(|o| crate::prompts::is_secure_origin(o)) else {
                     return 1;
                 };
-                let op = CefString::from(&args.string(0)).to_string();
-                let ctx_gen = args.int(1);
-                let page_id = args.int(2);
-                let title = if args.size() > 3 {
-                    CefString::from(&args.string(3)).to_string()
+                let (permission_granted, title, body) = if op == "show" {
+                    let Some(b) = browser.as_deref() else { return 1 };
+                    let Some(top_origin) = b.main_frame().and_then(|m| frame_origin(&m)) else {
+                        return 1;
+                    };
+                    if top_origin != origin {
+                        return 1;
+                    }
+                    let Some(ctx) = b
+                        .host()
+                        .and_then(|h| h.request_context())
+                        .or_else(|| {
+                            bridge.scope_id.is_none().then(cef::request_context_get_global_context).flatten()
+                        })
+                    else {
+                        return 1;
+                    };
+                    let granted = bridge
+                        .permissions
+                        .has_notification_grant(bridge.scope_id.as_deref(), &origin)
+                        && crate::permissions::is_content_setting_allowed(
+                            &ctx,
+                            &origin,
+                            &top_origin,
+                            crate::wire::PermissionKind::Notifications,
+                        );
+                    if !granted {
+                        return 1;
+                    }
+                    (
+                        true,
+                        read_bounded_ipc_string(&args, 3, crate::notification_gate::MAX_TITLE),
+                        read_bounded_ipc_string(&args, 4, crate::notification_gate::MAX_BODY),
+                    )
                 } else {
-                    String::new()
-                };
-                let body = if args.size() > 4 {
-                    CefString::from(&args.string(4)).to_string()
-                } else {
-                    String::new()
+                    (false, String::new(), String::new())
                 };
                 let fid = CefString::from(&frame.identifier()).to_string();
                 bridge.notification_gate.handle_renderer_msg(
@@ -275,6 +318,7 @@ wrap_client! {
                     fid,
                     origin,
                     &op,
+                    permission_granted,
                     ctx_gen,
                     page_id,
                     title,
@@ -288,7 +332,7 @@ wrap_client! {
                 if args.size() == 0 {
                     return 1;
                 }
-                let kind = CefString::from(&args.string(0)).to_string();
+                let kind = read_bounded_ipc_string(&args, 0, 8);
                 if kind != "get" && kind != "create" {
                     return 1;
                 }

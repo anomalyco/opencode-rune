@@ -147,101 +147,140 @@ fn lockdown_extension_child_frame(
 /// passed in by argument (zero properties added to `globalThis`), and returns the per-context
 /// click/close dispatcher to Rust.
 const NOTIFICATION_BRIDGE_JS: &str = r#"((bridge) => {
-  const Original = globalThis.Notification
+  const global = globalThis
+  const Original = global.Notification
   if (typeof Original !== "function") return null
-  const permDesc = Object.getOwnPropertyDescriptor(Original, "permission")
-  if (!permDesc || typeof permDesc.get !== "function") return null
-  const permission = permDesc.get.bind(Original)
+  const defineProperty = Object.defineProperty, getOwnDesc = Object.getOwnPropertyDescriptor
+  const getPrototypeOf = Object.getPrototypeOf, isProtoOf = Object.prototype.isPrototypeOf
+  const reflectApply = Reflect.apply, reflectGet = Reflect.get, ProxyCtor = Proxy
+  const PromiseCtor = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject
+  const StringFn = String, stringSlice = String.prototype.slice, TypeErrorCtor = TypeError
+  const EventCtor = Event, EventTargetCtor = EventTarget, queueMicrotaskFn = queueMicrotask
+  const addEventListener = EventTarget.prototype.addEventListener, dispatchEvent = EventTarget.prototype.dispatchEvent
+  const hasInstanceSym = Symbol.hasInstance, mapGet = Map.prototype.get, mapSet = Map.prototype.set
+  const mapDelete = Map.prototype.delete, mapKeys = Map.prototype.keys
+  const mapSizeDesc = getOwnDesc(Map.prototype, "size"), mapSizeGet = mapSizeDesc && mapSizeDesc.get
+  const permDesc = getOwnDesc(Original, "permission")
+  if (!permDesc || typeof permDesc.get !== "function" || typeof mapSizeGet !== "function") return null
+  const permGet = permDesc.get, permission = () => reflectApply(permGet, Original, []), origProto = Original.prototype
+  const setOwn = (obj, key, value) =>
+    defineProperty(obj, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
   const origReqPerm = typeof Original.requestPermission === "function"
-    ? new Proxy(Original.requestPermission, { apply: (t, _self, args) => Reflect.apply(t, Original, args) })
+    ? new ProxyCtor(Original.requestPermission, {
+        __proto__: null,
+        apply: (t, _self, args) => reflectApply(t, Original, args),
+      })
     : Original.requestPermission
   const live = new Map()
+  const mapIterNext = getPrototypeOf(reflectApply(mapKeys, live, [])).next
+  const eventTypes = ["click", "show", "close", "error"]
   let next = 0
-  const send = (n, title, options) => {
+  const send = (n, titleStr, bodyStr) => {
     next = (next % 2147483000) + 1
     const id = next
-    live.set(id, n)
-    if (live.size > 64) live.delete(live.keys().next().value)
-    bridge("show", id, String(title).slice(0, 256), String((options && options.body) || "").slice(0, 1024))
+    reflectApply(mapSet, live, [id, n])
+    if (reflectApply(mapSizeGet, live, []) > 64) {
+      const first = reflectApply(mapIterNext, reflectApply(mapKeys, live, []), [])
+      if (first && !first.done) reflectApply(mapDelete, live, [first.value])
+    }
+    bridge("show", id, reflectApply(stringSlice, titleStr, [0, 256]), reflectApply(stringSlice, bodyStr, [0, 1024]))
     return id
   }
-  class BridgeNotification extends EventTarget {
+  class BridgeNotification extends EventTargetCtor {
     #id = 0
     constructor(title, options) {
       super()
-      const opts = options && typeof options === "object" ? options : {}
-      this.title = String(title)
-      this.body = String(opts.body ?? "")
-      this.tag = String(opts.tag ?? "")
-      this.icon = String(opts.icon ?? "")
-      this.data = opts.data ?? null
-      this.onclick = this.onshow = this.onclose = this.onerror = null
-      for (const type of ["click", "show", "close", "error"]) {
-        this.addEventListener(type, (e) => {
-          const f = this["on" + type]
-          if (typeof f === "function") f.call(this, e)
-        })
+      const opts = options && typeof options === "object" ? options : null
+      const titleStr = StringFn(title)
+      const bodyStr = StringFn(opts ? (opts.body ?? "") : "")
+      setOwn(this, "title", titleStr)
+      setOwn(this, "body", bodyStr)
+      setOwn(this, "tag", StringFn(opts ? (opts.tag ?? "") : ""))
+      setOwn(this, "icon", StringFn(opts ? (opts.icon ?? "") : ""))
+      setOwn(this, "data", opts ? (opts.data ?? null) : null)
+      setOwn(this, "onclick", null)
+      setOwn(this, "onshow", null)
+      setOwn(this, "onclose", null)
+      setOwn(this, "onerror", null)
+      for (let i = 0; i < eventTypes.length; i++) {
+        const type = eventTypes[i]
+        const prop = "on" + type
+        reflectApply(addEventListener, this, [type, (e) => {
+          const f = this[prop]
+          if (typeof f === "function") reflectApply(f, this, [e])
+        }])
       }
       if (permission() !== "granted") {
-        queueMicrotask(() => this.dispatchEvent(new Event("error")))
+        reflectApply(queueMicrotaskFn, global, [() => reflectApply(dispatchEvent, this, [new EventCtor("error")])])
         return
       }
-      this.#id = send(this, title, opts)
-      queueMicrotask(() => this.dispatchEvent(new Event("show")))
+      this.#id = send(this, titleStr, bodyStr)
+      reflectApply(queueMicrotaskFn, global, [() => reflectApply(dispatchEvent, this, [new EventCtor("show")])])
     }
     close() {
-      if (!this.#id || !live.delete(this.#id)) return
+      if (!this.#id || !reflectApply(mapDelete, live, [this.#id])) return
       bridge("close", this.#id)
-      this.dispatchEvent(new Event("close"))
+      reflectApply(dispatchEvent, this, [new EventCtor("close")])
     }
   }
-  const hasInstance = (inst) => inst instanceof BridgeNotification || inst instanceof Original
-  const Wrapped = new Proxy(Original, {
-    apply() {
-      throw new TypeError("Failed to construct 'Notification': Please use the 'new' operator.")
-    },
+  const bridgeProto = BridgeNotification.prototype
+  const hasInstance = (inst) =>
+    inst !== null
+    && (typeof inst === "object" || typeof inst === "function")
+    && (reflectApply(isProtoOf, bridgeProto, [inst]) || reflectApply(isProtoOf, origProto, [inst]))
+  const Wrapped = new ProxyCtor(Original, {
+    __proto__: null,
+    apply() { throw new TypeErrorCtor("Failed to construct 'Notification': Please use the 'new' operator.") },
     construct(_target, args) {
-      if (args.length === 0) {
-        throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.")
-      }
+      if (args.length === 0) throw new TypeErrorCtor("Failed to construct 'Notification': 1 argument required, but only 0 present.")
       return new BridgeNotification(args[0], args[1])
     },
     get(target, prop) {
-      if (prop === Symbol.hasInstance) return hasInstance
+      if (prop === hasInstanceSym) return hasInstance
       if (prop === "permission") return permission()
       if (prop === "requestPermission") return origReqPerm
-      return Reflect.get(target, prop, target)
+      return reflectGet(target, prop, target)
     },
   })
-  Object.defineProperty(globalThis, "Notification", { value: Wrapped, writable: true, configurable: true })
-  const reg = globalThis.ServiceWorkerRegistration && ServiceWorkerRegistration.prototype
+  defineProperty(global, "Notification", { __proto__: null, value: Wrapped, writable: true, configurable: true })
+  const reg = global.ServiceWorkerRegistration && global.ServiceWorkerRegistration.prototype
   if (reg && typeof reg.showNotification === "function") {
-    const showNotification = new Proxy(reg.showNotification, {
+    const showNotification = new ProxyCtor(reg.showNotification, {
+      __proto__: null,
       apply(_target, _self, args) {
         if (args.length === 0) {
-          return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."))
+          return reflectApply(promiseReject, PromiseCtor, [
+            new TypeErrorCtor("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."),
+          ])
         }
         if (permission() !== "granted") {
-          return Promise.reject(new TypeError("No notification permission has been granted for this origin."))
+          return reflectApply(promiseReject, PromiseCtor, [
+            new TypeErrorCtor("No notification permission has been granted for this origin."),
+          ])
         }
-        const opts = args[1] && typeof args[1] === "object" ? args[1] : {}
-        send(new EventTarget(), args[0], opts)
-        return Promise.resolve()
+        const opts = args[1] && typeof args[1] === "object" ? args[1] : null
+        send(new EventTargetCtor(), StringFn(args[0]), StringFn(opts ? (opts.body ?? "") : ""))
+        return reflectApply(promiseResolve, PromiseCtor, [])
       },
     })
-    Object.defineProperty(reg, "showNotification", { value: showNotification, writable: true, configurable: true, enumerable: true })
+    defineProperty(reg, "showNotification", {
+      __proto__: null, value: showNotification, writable: true, configurable: true, enumerable: true,
+    })
     if (typeof reg.getNotifications === "function") {
-      const getNotifications = new Proxy(reg.getNotifications, {
-        apply() { return Promise.resolve([]) },
+      const getNotifications = new ProxyCtor(reg.getNotifications, {
+        __proto__: null,
+        apply() { return reflectApply(promiseResolve, PromiseCtor, [[]]) },
       })
-      Object.defineProperty(reg, "getNotifications", { value: getNotifications, writable: true, configurable: true, enumerable: true })
+      defineProperty(reg, "getNotifications", {
+        __proto__: null, value: getNotifications, writable: true, configurable: true, enumerable: true,
+      })
     }
   }
   return (id, type) => {
-    const n = live.get(id)
+    const n = reflectApply(mapGet, live, [id])
     if (!n) return
-    if (type === "close") live.delete(id)
-    n.dispatchEvent(new Event(type))
+    if (type === "close") reflectApply(mapDelete, live, [id])
+    reflectApply(dispatchEvent, n, [new EventCtor(type)])
   }
 })"#;
 
@@ -293,7 +332,7 @@ wrap_v8_handler! {
             if id <= 0 {
                 return 1;
             }
-            let op_str = CefString::from(&op.string_value()).to_string();
+            let op_str = crate::notification_gate::decode_bounded_cef_string(&op.string_value(), 8);
             if op_str != "show" && op_str != "close" {
                 return 1;
             }
@@ -308,24 +347,28 @@ wrap_v8_handler! {
                 list.set_int(1, self.ctx_gen);
                 list.set_int(2, id);
                 if op_str == "show" {
-                    let title: String = args
+                    let title = args
                         .get(2)
                         .and_then(|v| v.as_ref())
                         .filter(|v| v.is_string() != 0)
-                        .map(|v| CefString::from(&v.string_value()).to_string())
-                        .unwrap_or_default()
-                        .chars()
-                        .take(crate::notification_gate::MAX_TITLE)
-                        .collect();
-                    let body: String = args
+                        .map(|v| {
+                            crate::notification_gate::decode_bounded_cef_string(
+                                &v.string_value(),
+                                crate::notification_gate::MAX_TITLE,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let body = args
                         .get(3)
                         .and_then(|v| v.as_ref())
                         .filter(|v| v.is_string() != 0)
-                        .map(|v| CefString::from(&v.string_value()).to_string())
-                        .unwrap_or_default()
-                        .chars()
-                        .take(crate::notification_gate::MAX_BODY)
-                        .collect();
+                        .map(|v| {
+                            crate::notification_gate::decode_bounded_cef_string(
+                                &v.string_value(),
+                                crate::notification_gate::MAX_BODY,
+                            )
+                        })
+                        .unwrap_or_default();
                     list.set_string(3, Some(&CefString::from(title.as_str())));
                     list.set_string(4, Some(&CefString::from(body.as_str())));
                 }
@@ -426,44 +469,82 @@ fn dispatch_notification_event(frame: &Frame, msg: &ProcessMessage) {
 /// exposing any globals on `globalThis` (#2430). Windows human tabs keep native Windows Security.
 #[cfg(not(windows))]
 const PASSKEY_REFUSAL_JS: &str = r#"((report, refusal) => {
-  const proto = globalThis.CredentialsContainer && CredentialsContainer.prototype
-  const credential = globalThis.PublicKeyCredential
+  const global = globalThis
+  const proto = global.CredentialsContainer && global.CredentialsContainer.prototype
+  const credential = global.PublicKeyCredential
   if (!proto) return
-  const apply = Reflect.apply
-  const warn = console.warn
-  const refused = () => new DOMException(refusal, "NotAllowedError")
-  const stopped = (signal) => signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+  const defineProperty = Object.defineProperty, getOwnDesc = Object.getOwnPropertyDescriptor
+  const objectCreate = Object.create, objectKeys = Object.keys, isProtoOf = Object.prototype.isPrototypeOf
+  const reflectApply = Reflect.apply, ProxyCtor = Proxy, StringFn = String, DOMExceptionCtor = DOMException
+  const PromiseCtor = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject
+  const promiseThen = Promise.prototype.then
+  const abortProto = global.AbortSignal ? global.AbortSignal.prototype : null
+  const abortedDesc = abortProto ? getOwnDesc(abortProto, "aborted") : null
+  const reasonDesc = abortProto ? getOwnDesc(abortProto, "reason") : null
+  const abortedGet = abortedDesc && abortedDesc.get, reasonGet = reasonDesc && reasonDesc.get
+  const addEventListener = global.EventTarget && global.EventTarget.prototype && global.EventTarget.prototype.addEventListener
+  const consoleObj = global.console, warn = consoleObj && consoleObj.warn
+  const resolveWith = (val) => reflectApply(promiseResolve, PromiseCtor, [val])
+  const rejectWith = (err) => reflectApply(promiseReject, PromiseCtor, [err])
+  const setOwn = (obj, key, value) =>
+    defineProperty(obj, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
+  const isAbortSignal = (s) =>
+    abortProto !== null
+    && s !== null
+    && (typeof s === "object" || typeof s === "function")
+    && reflectApply(isProtoOf, abortProto, [s])
+  const refused = () => new DOMExceptionCtor(refusal, "NotAllowedError")
+  const stopped = (signal) => {
+    const reason = typeof reasonGet === "function" ? reflectApply(reasonGet, signal, []) : signal.reason
+    return reason ?? new DOMExceptionCtor("The operation was aborted.", "AbortError")
+  }
   const request = (kind, target, self, args) => {
     const options = args[0]
-    if (options === null || (typeof options !== "object" && typeof options !== "function")) return apply(target, self, args)
+    if (options === null || (typeof options !== "object" && typeof options !== "function")) return reflectApply(target, self, args)
     let publicKey, mediation, signal
     try {
       publicKey = options.publicKey
       mediation = options.mediation
       signal = options.signal
     } catch (error) {
-      return Promise.reject(error)
+      return rejectWith(error)
     }
-    const fixed = Object.create(options, {
-      publicKey: { value: publicKey, enumerable: true },
-      mediation: { value: mediation, enumerable: true },
-      signal: { value: signal, enumerable: true },
+    const fixed = objectCreate(options, {
+      __proto__: null,
+      publicKey: { __proto__: null, value: publicKey, enumerable: true },
+      mediation: { __proto__: null, value: mediation, enumerable: true },
+      signal: { __proto__: null, value: signal, enumerable: true },
     })
-    const call = () => apply(target, self, [fixed, ...args.slice(1)])
+    const call = () => {
+      const nextArgs = []
+      setOwn(nextArgs, 0, fixed)
+      for (let i = 1; i < args.length; i++) setOwn(nextArgs, i, args[i])
+      return reflectApply(target, self, nextArgs)
+    }
     if (!publicKey) return call()
-    const abortable = signal instanceof AbortSignal
-    if (abortable && signal.aborted) return Promise.reject(stopped(signal))
-    if (kind === "get" && mediation === "conditional")
-      return new Promise((_, reject) => abortable && signal.addEventListener("abort", () => reject(stopped(signal)), { once: true }))
-    if (kind === "get" && mediation === "immediate") return Promise.reject(new DOMException("No passkey is available here.", "NotAllowedError"))
+    const abortable = isAbortSignal(signal)
+    if (abortable && (typeof abortedGet === "function" ? reflectApply(abortedGet, signal, []) : signal.aborted))
+      return rejectWith(stopped(signal))
+    if (kind === "get" && mediation === "conditional") {
+      return new PromiseCtor((_, reject) => {
+        if (abortable && typeof addEventListener === "function")
+          reflectApply(addEventListener, signal, ["abort", () => reject(stopped(signal)), { __proto__: null, once: true }])
+      })
+    }
+    if (kind === "get" && mediation === "immediate")
+      return rejectWith(new DOMExceptionCtor("No passkey is available here.", "NotAllowedError"))
     report(kind)
-    apply(warn, console, ["navigator.credentials." + kind + ": " + refusal])
-    return Promise.reject(refused())
+    if (typeof warn === "function")
+      reflectApply(warn, consoleObj, ["navigator.credentials." + StringFn(kind) + ": " + StringFn(refusal)])
+    return rejectWith(refused())
   }
-  for (const kind of ["get", "create"]) {
+  const kinds = ["get", "create"]
+  for (let i = 0; i < kinds.length; i++) {
+    const kind = kinds[i]
     if (typeof proto[kind] === "function") {
-      Object.defineProperty(proto, kind, {
-        value: new Proxy(proto[kind], { apply: (target, self, args) => request(kind, target, self, args) }),
+      defineProperty(proto, kind, {
+        __proto__: null,
+        value: new ProxyCtor(proto[kind], { __proto__: null, apply: (target, self, args) => request(kind, target, self, args) }),
         writable: true, configurable: true, enumerable: true,
       })
     }
@@ -471,17 +552,27 @@ const PASSKEY_REFUSAL_JS: &str = r#"((report, refusal) => {
   if (!credential) return
   const answerWith = (name, run) => {
     const original = credential[name]
-    if (typeof original === "function")
-      Object.defineProperty(credential, name, {
-        value: new Proxy(original, { apply: (target, self, args) => run(target, self, args) }),
+    if (typeof original === "function") {
+      defineProperty(credential, name, {
+        __proto__: null,
+        value: new ProxyCtor(original, { __proto__: null, apply: (target, self, args) => run(target, self, args) }),
         writable: true, configurable: true,
       })
+    }
   }
-  answerWith("isConditionalMediationAvailable", () => Promise.resolve(false))
-  answerWith("isUserVerifyingPlatformAuthenticatorAvailable", () => Promise.resolve(false))
+  answerWith("isConditionalMediationAvailable", () => resolveWith(false))
+  answerWith("isUserVerifyingPlatformAuthenticatorAvailable", () => resolveWith(false))
   const unavailable = ["conditionalGet", "conditionalCreate", "immediateGet", "hybridTransport", "passkeyPlatformAuthenticator", "userVerifyingPlatformAuthenticator"]
   answerWith("getClientCapabilities", (target, self, args) =>
-    apply(target, self, args).then((found) => ({ ...found, ...Object.fromEntries(unavailable.map((name) => [name, false])) })),
+    reflectApply(promiseThen, reflectApply(target, self, args), [(found) => {
+      const out = {}
+      if (found && typeof found === "object") {
+        const keys = objectKeys(found)
+        for (let i = 0; i < keys.length; i++) setOwn(out, keys[i], found[keys[i]])
+      }
+      for (let i = 0; i < unavailable.length; i++) setOwn(out, unavailable[i], false)
+      return out
+    }]),
   )
 })"#;
 
@@ -502,7 +593,7 @@ wrap_v8_handler! {
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_ref())
                 .filter(|v| v.is_string() != 0)
-                .map(|v| CefString::from(&v.string_value()).to_string())
+                .map(|v| crate::notification_gate::decode_bounded_cef_string(&v.string_value(), 8))
             else {
                 return 1;
             };
@@ -572,7 +663,8 @@ const PRINT_LOCK_JS: &str = r#"(function(){
   var p = globalThis.print;
   if (typeof p !== "function") return;
   Object.defineProperty(globalThis, "print", {
-    value: new Proxy(p, { apply: function() { return undefined; } }),
+    __proto__: null,
+    value: new Proxy(p, { __proto__: null, apply: function() { return undefined; } }),
     writable: false, configurable: false, enumerable: true
   });
 })();"#;

@@ -253,7 +253,7 @@ impl EngineManager {
             emulation_scale.clone(),
             self.next_cdp_id.clone(),
             self.permissions.clone(),
-            scope_id,
+            scope_id.clone(),
             diagnostics,
             self.out_tx.clone(),
             self.events.clone(),
@@ -319,6 +319,8 @@ impl EngineManager {
                 snap: snap.clone(),
                 passkeys: passkeys.clone(),
                 notification_gate: notification_gate.clone(),
+                permissions: self.permissions.clone(),
+                scope_id,
                 out_tx: self.out_tx.clone(),
             }),
         );

@@ -15,7 +15,10 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cef::{Browser, CefString, ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage, sys};
+use cef::{
+    Browser, CefString, CefStringUserfree, ImplBrowser, ImplFrame, ImplListValue,
+    ImplProcessMessage, sys,
+};
 
 use crate::output::Output;
 use crate::wire::EngineMsg;
@@ -23,6 +26,34 @@ use crate::wire::EngineMsg;
 const MAX_TRACKED: usize = 64;
 pub(crate) const MAX_TITLE: usize = 256;
 pub(crate) const MAX_BODY: usize = 1024;
+
+/// Decodes at most `max_chars` Unicode scalar values directly from a `CefStringUserfree` without
+/// copying the full underlying UTF-16 buffer (bounding IPC allocations before they happen).
+pub(crate) fn decode_bounded_cef_string(raw: &CefStringUserfree, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let Some(raw_ref) = Option::<&sys::_cef_string_utf16_t>::from(raw) else {
+        return String::new();
+    };
+    let borrowed = CefString::from(std::ptr::from_ref(raw_ref));
+    let Some(units) = borrowed.as_slice() else {
+        return String::new();
+    };
+    let prefix = &units[..units.len().min(max_chars.saturating_mul(2))];
+    let mut out = String::with_capacity(prefix.len().min(max_chars));
+    for ch in char::decode_utf16(prefix.iter().copied()).take(max_chars) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    out
+}
+
+fn truncate_chars(mut s: String, max_chars: usize) -> String {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(idx);
+    }
+    s
+}
 
 pub(crate) const MSG_NOTIF: &str = "opencode.notif";
 pub(crate) const MSG_NOTIF_EVENT: &str = "opencode.notif_event";
@@ -87,6 +118,7 @@ impl TabNotificationGate {
         frame_id: String,
         origin: String,
         op: &str,
+        permission_granted: bool,
         ctx_gen: i32,
         page_id: i32,
         title: String,
@@ -99,6 +131,9 @@ impl TabNotificationGate {
         let key = PageNotifKey { frame_id, ctx_gen, page_id };
         match op {
             "show" => {
+                if !permission_granted {
+                    return;
+                }
                 let notif_id = (self.next_notif.fetch_add(1, Ordering::Relaxed) + 1).to_string();
                 {
                     let mut state = self.state.lock().unwrap();
@@ -107,8 +142,8 @@ impl TabNotificationGate {
                     }
                     state.shown.push((notif_id.clone(), key));
                 }
-                let title: String = title.chars().take(MAX_TITLE).collect();
-                let body: String = body.chars().take(MAX_BODY).collect();
+                let title = truncate_chars(title, MAX_TITLE);
+                let body = truncate_chars(body, MAX_BODY);
                 // `page:<tab>` keeps them apart from extensions' own; the origin goes under the
                 // page's text, so a page can't pass for the app or another site.
                 let host = url::Url::parse(&origin)
