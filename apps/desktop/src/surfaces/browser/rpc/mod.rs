@@ -38,6 +38,7 @@ use serde_json::Value;
 pub use self::comes_back::{on_location_shutdown, person_came};
 pub use self::exec::wake::{is_tab_or_session_busy, on_tab_closed, on_tab_hibernated};
 use self::reconcile::{reconcile_sessions, resolve_server, same_handle, session_running_on};
+pub(crate) use self::reconcile::has_active_rpc_work;
 pub use self::reconcile::{dispose_all, on_server_replaced};
 pub(crate) use self::session::trim_cold_captures;
 use self::session::SessionAttachment;
@@ -399,10 +400,7 @@ fn min_wake(cur: &mut Option<Instant>, next: Instant) {
 }
 
 fn finish_poll_wake(app: &App, st: &BrowserRpcState, now: Instant, earliest: Option<Instant>, needs_rearm_wake: bool, tx: &mut Tx) {
-    let combined = match (earliest, idle_prune::next_wake(st)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let combined = [earliest, idle_prune::next_wake(st), st.tunnels.next_wake()].into_iter().flatten().min();
     let mut wake = st.wake.get();
     if let Some(delay) = wake.step(now, combined) {
         tx.wake_after(delay);
@@ -449,8 +447,12 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     rpc_mutated |= worker_changed;
     apply_batch_effects(app, pending_effects, None);
 
-    // 2. Reconcile open sessions across all live servers (active and parked).
+    // 2. Reconcile open sessions across all live servers (active and parked), and enforce any
+    //    expired SSE-disconnect grace deadlines on remote tunnels.
     rpc_mutated |= reconcile_sessions(app, now);
+    if app.kernel.slots.untracked(&BROWSER_RPC).tunnels.next_wake().is_some_and(|due| now >= due) {
+        tunnel::sync_remote_tunnels(app);
+    }
 
     // 3. Route bounded CDP event slices directly to registered tab owners (O(E), not O(E × A)).
     let cdp_out = router::dispatch_cdp_events(app, started, has_waker);
@@ -766,7 +768,7 @@ impl BrowserRpcState {
         for ((srv, key_sid), att) in &self.sessions {
             if !att.host_to_wire.is_empty()
                 && att.host_to_wire.keys().copied().any(&pred)
-                && app.session_busy(&att.session_id)
+                && reconcile::session_busy_on(app, srv, &att.session_id)
             {
                 xor ^= stamp::hash_pair(srv.as_str(), key_sid.as_str());
                 cnt = cnt.wrapping_add(1);
