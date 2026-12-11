@@ -79,10 +79,49 @@ impl Hasher for DigestWriter {
     }
 }
 
+/// Hash JSON structurally, with a representation tag on every number (including nested
+/// ones). Number's own hash normalizes signed zero, but feeds integers and float bits
+/// into the same payload. Without the tag, e.g. 1.0 aliases its IEEE bits as an integer.
+fn hash_value(value: &Value, writer: &mut DigestWriter) {
+    std::mem::discriminant(value).hash(writer);
+    match value {
+        Value::Null => {}
+        Value::Bool(v) => v.hash(writer),
+        Value::Number(v) => {
+            let tag = if v.is_u64() {
+                b'u'
+            } else if v.is_i64() {
+                b'i'
+            } else {
+                b'f'
+            };
+            tag.hash(writer);
+            v.hash(writer);
+        }
+        Value::String(v) => v.hash(writer),
+        Value::Array(values) => {
+            values.len().hash(writer);
+            for item in values {
+                hash_value(item, writer);
+            }
+        }
+        Value::Object(map) => {
+            // Preserve JSON object equality regardless of insertion order.
+            map.len().hash(writer);
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            for (key, value) in entries {
+                key.hash(writer);
+                hash_value(value, writer);
+            }
+        }
+    }
+}
+
 impl ValueDigest for RowDigest {
     fn of(value: &Value) -> Self {
         let mut writer = DigestWriter::new();
-        value.hash(&mut writer);
+        hash_value(value, &mut writer);
         Self(writer.digest())
     }
 }

@@ -282,7 +282,8 @@ fn eval_current_server(
         && matches!(*Tracked::untracked(&s.source), Source::Live { .. })
         && Tracked::untracked(&s.pages).has_pool()
         && !crate::reconnect::down(s);
-    let (active_ids, busy_ids, aux_busy) = collect_protected(s, server, opening_from, &resident);
+    let (active_ids, busy_ids, aux_busy) =
+        collect_protected(s, server, opening_from, &resident, policy);
     let open_tabs: FxHashSet<String> = Tracked::untracked(&s.tabs)
         .iter()
         .filter(|t| !t.is_draft() && t.server == *server)
@@ -446,6 +447,7 @@ fn collect_protected(
     server: &ServerKey,
     opening_from: Option<&SessionKey>,
     resident: &[String],
+    policy: SweepPolicy,
 ) -> (FxHashSet<String>, FxHashSet<String>, FxHashSet<String>) {
     let (mut active, mut busy, mut aux) = (
         FxHashSet::default(),
@@ -474,7 +476,11 @@ fn collect_protected(
             chain(&mut active, id);
         }
     }
-    if let Some(pins) = super::active_pins(s) {
+    // Pins reserve foreground warmth; a hidden browser keeps the pin metadata but
+    // releases the payload unless the session has an independent active or busy hold.
+    if !policy.immediate_idle()
+        && let Some(pins) = super::active_pins(s)
+    {
         for pin in Tracked::untracked(pins)
             .doc
             .refs()

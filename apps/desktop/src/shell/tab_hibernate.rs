@@ -48,6 +48,8 @@ const WARM_BACKGROUND_TABS: usize = 2;
 #[cfg(target_arch = "wasm32")]
 const WARM_BACKGROUND_TABS: usize = 1;
 const CLOCK_EPS: f64 = 1e-6;
+const NAV_DELAY: f64 = 0.25;
+const NAV_MAX_WAIT: f64 = 1.0;
 
 type SessionKey = (ServerKey, String);
 
@@ -206,6 +208,8 @@ pub(crate) enum SweepPhase {
     ScanDue {
         due: f64,
         deadline: f64,
+        /// One outstanding wake can serve an extended trailing deadline.
+        armed: f64,
     },
 }
 
@@ -225,26 +229,56 @@ enum PhaseEffect {
 fn step_phase(phase: &mut SweepPhase, event: PhaseEvent) -> PhaseEffect {
     match (*phase, event) {
         (SweepPhase::ScanDue { deadline, .. }, PhaseEvent::Navigated { now })
-            if now >= deadline =>
+            if now + CLOCK_EPS >= deadline =>
         {
             PhaseEffect::RunSweep
         }
-        (SweepPhase::ScanDue { due, .. }, PhaseEvent::Navigated { now })
-            if now + CLOCK_EPS < due =>
-        {
-            PhaseEffect::None
-        }
-        (old, PhaseEvent::Navigated { now }) => {
-            let deadline = match old {
-                SweepPhase::ScanDue { deadline, .. } => deadline,
-                _ => now + 1.0,
+        (previous, PhaseEvent::Navigated { now }) => {
+            let (deadline, armed) = match previous {
+                SweepPhase::ScanDue {
+                    deadline, armed, ..
+                } => (deadline, armed),
+                _ => (now + NAV_MAX_WAIT, now),
             };
-            let due = (now + 0.25).min(deadline);
-            *phase = SweepPhase::ScanDue { due, deadline };
-            PhaseEffect::WakeAt(due)
+            let due = (now + NAV_DELAY).min(deadline);
+            if armed > now + CLOCK_EPS && armed <= due {
+                *phase = SweepPhase::ScanDue {
+                    due,
+                    deadline,
+                    armed,
+                };
+                PhaseEffect::None
+            } else {
+                *phase = SweepPhase::ScanDue {
+                    due,
+                    deadline,
+                    armed: due,
+                };
+                PhaseEffect::WakeAt(due)
+            }
         }
-        (SweepPhase::ScanDue { due, .. }, PhaseEvent::Tick { now }) if now + CLOCK_EPS >= due => {
-            PhaseEffect::RunSweep
+        // While navigation is settling, the pending full scan owns the deadline. It
+        // samples all servers, so a narrower observation cannot disarm or replace it.
+        (
+            SweepPhase::ScanDue {
+                due,
+                deadline,
+                armed,
+            },
+            PhaseEvent::Tick { now } | PhaseEvent::Observed { now, .. },
+        ) => {
+            if now + CLOCK_EPS >= due {
+                PhaseEffect::RunSweep
+            } else if now + CLOCK_EPS >= armed {
+                *phase = SweepPhase::ScanDue {
+                    due,
+                    deadline,
+                    armed: due,
+                };
+                PhaseEffect::WakeAt(due)
+            } else {
+                PhaseEffect::None
+            }
         }
         (_, PhaseEvent::Observed { next_due: None, .. })
         | (_, PhaseEvent::Swept { next_due: None }) => {
@@ -389,23 +423,23 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
         step_phase(&mut next_phase, PhaseEvent::Tick { now })
     };
 
-    if navigated {
+    if navigated || matches!(effect, PhaseEffect::WakeAt(_)) {
         let state = s.kernel.slots.get_or_default(&HIBERNATE);
-        state.navigation = Some(nav);
         state.phase = next_phase;
-        state.record_visit(Tracked::untracked(&s.route));
-        match effect {
-            PhaseEffect::None => return false,
-            PhaseEffect::WakeAt(at) => {
-                tx.wake_at(at);
-                return false;
-            }
-            PhaseEffect::RunSweep => {}
+        if navigated {
+            state.navigation = Some(nav);
+            state.record_visit(Tracked::untracked(&s.route));
         }
-    } else if matches!(phase, SweepPhase::ScanDue { .. })
-        && !matches!(effect, PhaseEffect::RunSweep)
-    {
-        return false;
+    }
+    match effect {
+        PhaseEffect::WakeAt(at) => {
+            tx.wake_at(at);
+            return false;
+        }
+        PhaseEffect::None if navigated || matches!(phase, SweepPhase::ScanDue { .. }) => {
+            return false;
+        }
+        PhaseEffect::None | PhaseEffect::RunSweep => {}
     }
 
     // Only maintenance reads parked server and peer state. A click just records its route.
@@ -493,6 +527,7 @@ pub fn hibernate_hidden(s: &mut App) {
     // `tx.wake_at(due)`.
     state.phase = SweepPhase::Idle;
     state.observed = next_due.is_none().then(|| Fingerprint::capture(s));
+    state.navigation = Some((Tracked::version(&s.route), Tracked::version(&s.tabs)));
     *s.kernel.slots.get_or_default(&HIBERNATE) = state;
 }
 

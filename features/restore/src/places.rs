@@ -6,8 +6,8 @@
 //! ([`crate::preview`]), or a page's, the timeline holding its loading look until then
 //! (`session_view::returning`).
 //!
-//! Written once a change has held still for [`SETTLE`] (a scroll writes when it stops, not per
-//! frame), through the kill-safe tier like every window row. A session read at its end keeps no
+//! Written after [`SETTLE`] of quiet or [`MAX_WAIT`] of continuous changes,
+//! through the kill-safe tier like every window row. A session read at its end keeps no
 //! place. The disclosures keep the [`OPENED`] most recently toggled. Desktop keeps a detached
 //! timeline only while the app runs (`session/timeline/cache.ts`).
 
@@ -24,6 +24,7 @@ mod settle;
 mod value;
 
 use due::{poll_due, poll_preview_due};
+use settle::{Change, WriteState};
 pub(crate) use settle::{Settle, SettleEffect, SettleEvent};
 use value::{
     StructStamp, arm_wake, build_places_value, collect_places, opened_rows, round_at, same_place,
@@ -33,6 +34,9 @@ use value::{
 const KEY: &str = "rune.timeline";
 /// How long a scroll or disclosure change holds still before `rune.timeline` is written.
 const SETTLE: f64 = 3.0;
+/// Journal a moving timeline at least this often when the UI keeps polling.
+const MAX_WAIT: f64 = 6.0;
+const CLOCK_EPS: f64 = 1e-9;
 /// Total dwell time on a scrolled turn before updating `session_preview` (`preview_place`),
 /// preventing repeated 48 KiB preview rewrites while reading through history.
 const PREVIEW_DWELL: f64 = 10.0;
@@ -46,11 +50,11 @@ const OPENED: usize = 200;
 #[derive(Default)]
 pub struct Kept {
     written: Option<Value>,
-    candidate: Settle<()>,
+    candidate: Cell<WriteState>,
     /// Oldest disclosure first. Update the order on disclosure changes, even before a write.
     order: Vec<String>,
     opened: Vec<(String, bool)>,
-    observed: Option<Observation>,
+    observed: Observation,
     /// Last settle wake timestamp armed via `tx.wake_at`, avoiding duplicate wakes per poll.
     wake_armed: Cell<Option<f64>>,
     /// Deferred `preview_place` call `(session_id, due_at)` armed after `places` settles.
@@ -63,17 +67,14 @@ enum Observation {
     Stamped {
         versions: StructStamp,
         shown: Option<Place>,
-        sampled_at: f64,
+        sampled_at: Cell<f64>,
     },
     Raw(Vec<Place>),
 }
 
-impl Kept {
-    fn arm_preview_due(&self, tx: &mut Tx, now: f64) {
-        let due = self.preview_due.borrow().as_ref().map(|(_, d)| *d);
-        if let Some(due) = due {
-            arm_wake(&self.wake_armed, tx, now, due.max(now));
-        }
+impl Default for Observation {
+    fn default() -> Self {
+        Self::Raw(Vec::new())
     }
 }
 
@@ -111,8 +112,8 @@ pub fn restore_places(host: &mut dyn RestoreHost) {
         .filter_map(|d| Some((d[0].as_str()?.to_owned(), d[1].as_bool()?)))
         .collect();
     host.kept_places_mut().order = touched.iter().map(|(k, _)| k.clone()).collect();
-    host.restore_expanded(touched);
-    host.restore_places(places);
+    host.restore_expanded(touched.clone());
+    host.restore_places(places.clone());
     if let RestoreRoute::Session { id, .. } = host.route() {
         host.reopen_place(&id);
     }
@@ -128,8 +129,11 @@ pub fn restore_places(host: &mut dyn RestoreHost) {
     }
     let kept = host.kept_places_mut();
     kept.written = Some(canonical);
-    kept.observed = None;
-    kept.candidate.step(SettleEvent::Matched);
+    // Compare the first live observation with the data actually restored. Changes between
+    // boot and the first poll are still dirty; establishing a version stamp alone is not.
+    kept.opened = touched;
+    kept.observed = Observation::Raw(places);
+    kept.candidate.set(WriteState::Idle);
     kept.wake_armed.set(None);
     *kept.preview_due.borrow_mut() = None;
 }
@@ -164,10 +168,13 @@ pub fn flush_places(host: &mut dyn RestoreHost) {
         return;
     }
     refresh_opened(host);
-    save_places(host);
+    let places = collect_places(host);
+    save_places(host, &places);
+    let stamp = host.places_stamp();
+    let now = host.clock();
+    record_places(host, stamp, places, now);
     let kept = host.kept_places_mut();
-    kept.observed = None;
-    kept.candidate.step(SettleEvent::Matched);
+    kept.candidate.set(WriteState::Idle);
     kept.wake_armed.set(None);
     *kept.preview_due.borrow_mut() = None;
 }
@@ -183,10 +190,9 @@ fn refresh_opened(host: &mut dyn RestoreHost) -> bool {
 }
 
 /// Materialize the row only on settle or a synchronous flush barrier.
-fn save_places(host: &mut dyn RestoreHost) -> bool {
-    let places = collect_places(host);
+fn save_places(host: &mut dyn RestoreHost, places: &[Place]) -> bool {
     let kept = host.kept_places();
-    let value = build_places_value(&places, &kept.opened);
+    let value = build_places_value(places, &kept.opened);
     if kept.written.as_ref() == Some(&value) {
         return false;
     }
@@ -200,91 +206,111 @@ fn save_places(host: &mut dyn RestoreHost) -> bool {
     shown_changed
 }
 
+fn record_places(
+    host: &mut dyn RestoreHost,
+    stamp: Option<StructStamp>,
+    places: Vec<Place>,
+    now: f64,
+) {
+    let observed = match stamp {
+        Some(versions) => {
+            let active = host.active_session_id();
+            let shown = places
+                .into_iter()
+                .find(|p| Some(p.session.as_str()) == active);
+            Observation::Stamped {
+                versions,
+                shown,
+                sampled_at: Cell::new(now),
+            }
+        }
+        None => Observation::Raw(places),
+    };
+    host.kept_places_mut().observed = observed;
+}
+
+fn observe(host: &mut dyn RestoreHost, now: f64, settle_due: bool) -> Change {
+    let stamp = host.places_stamp();
+    let kept = host.kept_places();
+    let (
+        Some(versions),
+        Observation::Stamped {
+            versions: previous,
+            shown: last,
+            sampled_at,
+        },
+    ) = (stamp, &kept.observed)
+    else {
+        let places = collect_places(host);
+        let moved = !matches!(&kept.observed, Observation::Raw(prev) if same_places(prev, &places));
+        if stamp.is_some() || moved {
+            record_places(host, stamp, places, now);
+        }
+        return if refresh_opened(host) || moved {
+            Change::Moved
+        } else {
+            Change::Stable
+        };
+    };
+
+    let structural = *previous != versions;
+    let (route, tabs, _, expanded, detached) = versions;
+    // Scroll frames provide samples; a quiet detached timeline has no sampling timer.
+    // Always check the live row before deciding whether a due write should trail again.
+    let sample_due =
+        detached && (settle_due || now + CLOCK_EPS >= sampled_at.get() + SAMPLE_INTERVAL);
+    if !structural && !sample_due {
+        return Change::Stable;
+    }
+    let shown = host
+        .active_session_id()
+        .filter(|_| detached)
+        .and_then(|id| host.timeline_places(&[id]).pop());
+    let moved = match (last.as_ref(), shown.as_ref()) {
+        (Some(a), Some(b)) => !same_place(a, b),
+        (None, None) => false,
+        _ => true,
+    };
+    if !structural && !moved {
+        sampled_at.set(now);
+        return Change::Stable;
+    }
+    let navigated = (previous.0, previous.1) != (route, tabs);
+    let expanded_changed = previous.3 != expanded;
+    let opened_changed = expanded_changed && refresh_opened(host);
+    host.kept_places_mut().observed = Observation::Stamped {
+        versions,
+        shown,
+        sampled_at: Cell::new(now),
+    };
+    if moved || navigated || opened_changed {
+        Change::Moved
+    } else {
+        Change::Structural
+    }
+}
+
 fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
     if !host.persists() || host.window_id().is_empty() {
         return;
     }
-    poll_preview_due(host, now, tx);
-    let kept = host.kept_places();
-    let (dirty, moved) = if let Some((route, tabs, ends, expanded, detached)) = host.places_stamp()
-    {
-        let versions = (route, tabs, ends, expanded, detached);
-        let previous = match &kept.observed {
-            Some(Observation::Stamped {
-                versions,
-                shown,
-                sampled_at,
-            }) => Some((*versions, shown, *sampled_at)),
-            _ => None,
-        };
-        let structural = previous.is_none_or(|(prev, _, _)| prev != versions);
-        let sampling = detached
-            && (structural || previous.is_none_or(|(_, _, last)| now >= last + SAMPLE_INTERVAL));
-        if !structural && !sampling {
-            if detached && let Some((_, _, last)) = previous {
-                arm_wake(&kept.wake_armed, tx, now, last + SAMPLE_INTERVAL);
-            }
-            (false, false)
-        } else {
-            let shown = host
-                .active_session_id()
-                .filter(|_| detached)
-                .and_then(|id| host.timeline_places(&[id]).pop());
-            let moved = match (previous.and_then(|(_, p, _)| p.as_ref()), shown.as_ref()) {
-                (Some(a), Some(b)) => !same_place(a, b),
-                (None, None) => false,
-                _ => true,
-            };
-            let navigated = previous.is_none_or(|(prev, _, _)| (prev.0, prev.1) != (route, tabs));
-            let expanded_changed = previous.is_none_or(|(prev, _, _)| prev.3 != expanded);
-            let opened_changed = expanded_changed && refresh_opened(host);
-            host.kept_places_mut().observed = Some(Observation::Stamped {
-                versions,
-                shown,
-                sampled_at: now,
-            });
-            (structural, navigated || moved || opened_changed)
-        }
-    } else {
-        let places = collect_places(host);
-        let moved =
-            !matches!(&kept.observed, Some(Observation::Raw(prev)) if same_places(prev, &places));
-        if moved {
-            host.kept_places_mut().observed = Some(Observation::Raw(places));
-        }
-        (false, refresh_opened(host) || moved)
-    };
-    let kept = host.kept_places();
-    if !moved {
-        if kept.candidate.is_idle() && !dirty {
-            return;
-        }
-        if let Some(at) = kept.candidate.wake_if(|_| true, now, SETTLE) {
-            arm_wake(&kept.wake_armed, tx, now, at);
-            return;
-        }
-    }
-    let candidate = &mut host.kept_places_mut().candidate;
-    if moved {
-        candidate.step(SettleEvent::Matched);
-    }
-    match candidate.step(SettleEvent::Changed {
-        value: (),
-        now,
-        delay: SETTLE,
-    }) {
+    let mut candidate = host.kept_places().candidate.get();
+    let change = observe(host, now, candidate.due(now));
+    let effect = candidate.step(change, now);
+    host.kept_places().candidate.set(candidate);
+    match effect {
         SettleEffect::WakeAt(at) => arm_wake(&host.kept_places().wake_armed, tx, now, at),
         SettleEffect::Ready(()) => {
-            if save_places(host)
+            let places = collect_places(host);
+            if save_places(host, &places)
                 && let Some(id) = host.active_session_id()
             {
                 let due = now + (PREVIEW_DWELL - SETTLE);
                 *host.kept_places().preview_due.borrow_mut() = Some((id.to_owned(), due));
             }
-            let kept = host.kept_places();
-            kept.wake_armed.set(None);
-            kept.arm_preview_due(tx, now);
+            host.kept_places().wake_armed.set(None);
         }
         SettleEffect::None => {}
     }
+    poll_preview_due(host, now, tx);
 }

@@ -27,7 +27,17 @@ pub(super) fn same_place(x: &Place, y: &Place) -> bool {
 }
 
 pub(super) fn same_places(a: &[Place], b: &[Place]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_place(x, y))
+    if a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.session == y.session) {
+        return a.iter().zip(b).all(|(x, y)| same_place(x, y));
+    }
+    // A stored JSON object has no tab order, and two tabs may reference the same session.
+    fn indexed(places: &[Place]) -> HashMap<&str, (&str, i64, bool)> {
+        places
+            .iter()
+            .map(|p| (p.session.as_str(), (p.row.as_str(), round_at(p.at), p.far)))
+            .collect()
+    }
+    indexed(a) == indexed(b)
 }
 
 pub(super) fn build_places_value(places_raw: &[Place], opened: &[(String, bool)]) -> Value {
