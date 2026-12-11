@@ -265,9 +265,10 @@ const TOUCH_TARGET_H: f32 = 44.0;
 /// Conservative lower-bound height of an open file's summary banner on desktop
 /// (`py(8) + h(24) + 0.5 border`).
 const SUMMARY_H_DESKTOP: f32 = 40.5;
-/// Height of an open file's summary banner under `touch_controls()`
-/// (`py(4) + h(44) + 0.5 border`).
-const SUMMARY_H_TOUCH: f32 = 52.5;
+/// Conservative lower-bound height of an open file's summary banner under `touch_controls()`
+/// (`py(4) + h(44) + 0.5 border` snaps down to `52.3333 pt` at `@3x`, so `52.0` stays a strict
+/// lower bound across `@1x..@4x` DPRs).
+const SUMMARY_H_TOUCH: f32 = 52.0;
 
 pub(super) fn trigger_height(touch: bool) -> f32 {
     if touch { TOUCH_TARGET_H } else { TRIGGER_H_DESKTOP }

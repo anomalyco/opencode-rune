@@ -103,12 +103,12 @@ fn ensure_session_with_scope(host: &mut dyn ReviewHost, session_id: &str, scope:
     let active = host.active_session_id().map(str::to_owned);
     let (diff_mode, expand_mode, rev, mode, already_loaded, hydrated) = {
         let review = host.review_mut();
-        let diff_mode = review.effective_diff_mode();
-        let ReviewPane { sessions, cache, vcs_cache, refresh, waiting, expand_mode, revision, session_seq, .. } = review;
+        let ReviewPane { sessions, cache, vcs_cache, refresh, waiting, diff_mode, expand_mode, revision, session_seq, .. } = review;
         refresh.step(RefreshEvent::Clear);
         waiting.remove(session_id);
-        let (expand_mode, rev) = (*expand_mode, *revision);
+        let (preferred_mode, expand_mode, rev) = (*diff_mode, *expand_mode, *revision);
         let sr = touch_session(sessions, session_seq, session_id);
+        let diff_mode = sr.effective_diff_mode(preferred_mode);
         let mode = sr.mode;
         let already_loaded = sr.satisfies_read(mode, rev, scope);
         let mut hydrated = false;
@@ -266,7 +266,7 @@ pub(super) fn apply_fetched_diffs(host: &mut dyn ReviewHost, fetched: FetchedDif
         }
         return (false, None);
     }
-    let (diff_mode, expand_mode) = (host.review().effective_diff_mode(), host.review().expand_mode);
+    let (diff_mode, expand_mode) = (host.review().effective_diff_mode(&fetched.session_id), host.review().expand_mode);
     let wrap = host.wrap_lines();
     let prepared = match fetched.changes {
         Ok(prepared) => prepared,
@@ -348,11 +348,10 @@ pub(super) fn set_session_mode_with_scope(host: &mut dyn ReviewHost, sid: &str, 
     let server_base = host.live_server().map(|s| s.base.clone()).unwrap_or_default();
     let wrap = host.wrap_lines();
     let changed = {
-        let review = host.review_mut();
-        let diff_mode = review.effective_diff_mode();
-        let ReviewPane { sessions, cache, vcs_cache, asked, expand_mode, .. } = review;
-        let expand_mode = *expand_mode;
+        let ReviewPane { sessions, cache, vcs_cache, asked, diff_mode, expand_mode, .. } = host.review_mut();
+        let (preferred_mode, expand_mode) = (*diff_mode, *expand_mode);
         let sr = sessions.entry(sid.to_owned()).or_default();
+        let diff_mode = sr.effective_diff_mode(preferred_mode);
         if sr.mode != mode {
             sr.mode = mode;
             if let Some(cached) = cached_review(cache, &server_base, &directory, sid, mode) {

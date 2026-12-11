@@ -283,7 +283,7 @@ fn list_virtual<H: ReviewHost + 'static>(
     let keys_version = plan.keys_version;
     let renderers = Rc::new(RendererCache::<H>::new(plan.open_count));
 
-    let key_fn = row_keys::<H>(Rc::clone(&plan), id.to_owned());
+    let key_fn = row_keys::<H>(Rc::clone(&plan), id.to_owned(), touch);
 
     let est_plan = Rc::clone(&plan);
     let est_sid = id.to_owned();
@@ -318,7 +318,8 @@ fn list_virtual<H: ReviewHost + 'static>(
         match entry {
             FlatEntry::Trigger { file_pos, meta_idx, open, last, prev_open } => {
                 let Some(m) = sr.meta.get(meta_idx) else { return el() };
-                let row_key = format_row_key('h', &build_plan.slots[file_pos].encoded, None);
+                let density = if touch { "t" } else { "m" };
+                let row_key = format_row_key('h', &build_plan.slots[file_pos].encoded, Some(density));
                 memo(
                     &row_key,
                     (build_sid.as_str(), look.version, m.path.as_str(), m.additions, m.deletions, open, last, prev_open, touch),
@@ -327,7 +328,8 @@ fn list_virtual<H: ReviewHost + 'static>(
             }
             FlatEntry::Summary { file_pos, meta_idx } => {
                 let Some(m) = sr.meta.get(meta_idx) else { return el() };
-                let row_key = format_row_key('s', &build_plan.slots[file_pos].encoded, None);
+                let density = if touch { "t" } else { "m" };
+                let row_key = format_row_key('s', &build_plan.slots[file_pos].encoded, Some(density));
                 memo(
                     &row_key,
                     (build_sid.as_str(), look.version, opencode_i18n::locale().id(), m.path.as_str(), m.status, m.additions, m.deletions, touch),
@@ -371,17 +373,19 @@ fn list_virtual<H: ReviewHost + 'static>(
 fn row_keys<H: ReviewHost + 'static>(
     plan: Rc<NarrowPlan>,
     sid: String,
+    touch: bool,
 ) -> impl for<'a> Fn(&'a H, usize) -> Cow<'a, str> + 'static {
+    let density = if touch { "t" } else { "m" };
     move |s, flat_idx| {
         let Some(entry) = plan.resolve(flat_idx) else {
             return Cow::Owned(format!("nr-stale-{flat_idx}"));
         };
         match entry {
             FlatEntry::Trigger { file_pos, .. } => {
-                Cow::Owned(format_row_key('h', &plan.slots[file_pos].encoded, None))
+                Cow::Owned(format_row_key('h', &plan.slots[file_pos].encoded, Some(density)))
             }
             FlatEntry::Summary { file_pos, .. } => {
-                Cow::Owned(format_row_key('s', &plan.slots[file_pos].encoded, None))
+                Cow::Owned(format_row_key('s', &plan.slots[file_pos].encoded, Some(density)))
             }
             FlatEntry::DiffRow { file_pos, meta_idx, open_idx, row_idx } => {
                 let enc = &plan.slots[file_pos].encoded;

@@ -94,14 +94,16 @@ fn web_viewport_height(zoom: f32) -> f32 {
 /// desktop layout and discarding it.
 pub fn seed_narrow(s: &mut App, css_width: f32) {
     let zoom = s.effective_zoom().clamp(0.25, 4.0);
-    let width = (css_width / zoom).min(crate::narrow::machine::BREAKPOINT);
-    if width.is_finite() && width > 0.0 {
+    let raw_width = css_width / zoom;
+    if raw_width.is_finite() && raw_width > 0.0 {
         let height = web_viewport_height(zoom);
-        let narrow = s.layout.narrow.measure_viewport(
-            width,
-            height,
-            session_view::style::touch_controls(),
-        );
+        let touch = session_view::style::touch_controls();
+        let width = if crate::narrow::machine::is_narrow_viewport(raw_width, height, touch) {
+            raw_width
+        } else {
+            raw_width.min(crate::narrow::machine::BREAKPOINT)
+        };
+        let narrow = s.layout.narrow.measure_viewport(width, height, touch);
         session_view::style::set_narrow(narrow);
     }
 }

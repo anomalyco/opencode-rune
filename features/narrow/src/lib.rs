@@ -24,7 +24,7 @@ pub use host::{NarrowChrome, NarrowHost, NarrowTab, NarrowTabStatus, TabStatus};
 pub use machine::{
     BREAKPOINT, CONVERSATION, LANDSCAPE_HEIGHT_BREAKPOINT, Mode, ModeEffect, ModeEvent, MoreDrawer, MoreEvent, Nested,
     PENDING_TTL, Presence, PresenceEffect, PresenceEvent, SLIDE_OUT, TABS_CLOSE_TIMEOUT, TabsDrawer, TabsEffect,
-    TabsEvent, View, ViewEffect, ViewEvent,
+    TabsEvent, View, ViewEffect, ViewEvent, is_narrow_viewport,
 };
 pub use session::{Kind, MORE_SHEET, NarrowView};
 pub use tabs::SHEET as TABS_SHEET;
@@ -55,22 +55,12 @@ pub struct Narrow {
     pub(crate) pull: sheet::Pull,
 }
 
-/// Clamps the root `"zoom"` rect's height at [`LANDSCAPE_HEIGHT_BREAKPOINT`] so view rebuilds
-/// trigger only when height crosses 500 CSS px (zero-allocation `Same::Static` layout read).
-fn clamp_landscape_height(r: [f32; 4]) -> f32 {
-    r[3].min(LANDSCAPE_HEIGHT_BREAKPOINT)
-}
-
 impl Narrow {
-    /// Hears the shell's width (window points over zoom) from the view, as Desktop's media
-    /// query does, and says whether the window is narrow. Inside a Rune view build, also reads
-    /// the `"zoom"` viewport height clamped to [`LANDSCAPE_HEIGHT_BREAKPOINT`] so touch phones
-    /// rotated to landscape (`932×430`) stay narrow on the first rotated frame; outside a view
-    /// build, reuses the last measured height (`0.0` when unmeasured).
+    /// Hears the shell's width (window points over zoom) without a viewport height, defaulting
+    /// height to `0.0` so width-only callers stay backward-compatible; callers with viewport
+    /// dimensions should call [`Self::measure_viewport`].
     pub fn measure(&self, width: f32) -> bool {
-        let height = rune::memo::layout_with("zoom", clamp_landscape_height)
-            .unwrap_or_else(|| self.height.get());
-        self.measure_viewport(width, height, opencode_ui::style::touch_controls())
+        self.measure_viewport(width, 0.0, false)
     }
 
     /// Hears the shell's viewport `width` × `height` CSS px and touch-pointer state, stepping

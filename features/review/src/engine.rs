@@ -193,33 +193,44 @@ fn event_matches_active(host: &dyn ReviewHost, data: &Value) -> bool {
 }
 
 /// Sets the user's preferred diff layout style (`DiffMode::Unified` or `DiffMode::Split`)
-/// across every session, applying [`ReviewPane::effective_diff_mode`] to each rendered diff.
+/// across every session, applying each session's [`SessionReview::effective_diff_mode`].
 pub fn set_diff_mode(host: &mut dyn ReviewHost, mode: DiffMode) {
     if host.review().diff_mode == mode {
         return;
     }
     host.review_mut().diff_mode = mode;
-    let effective = host.review().effective_diff_mode();
-    stamp_all_sessions(host, |sr| sr.diffs.set_mode(effective));
+    stamp_all_sessions(host, |sr| {
+        let effective = sr.effective_diff_mode(mode);
+        sr.diffs.set_mode(effective);
+    });
 }
 
-/// Records the rendered review diff pane width (in logical points) and switches session diffs
-/// between [`DiffMode::Unified`] (`< 680 pt`) and the user's saved [`ReviewPane::diff_mode`]
-/// (`>= 680 pt`) without mutating `ReviewPane::diff_mode`. Returns `true` when rendered diffs
-/// changed mode and need a redraw.
-pub fn set_pane_width(host: &mut dyn ReviewHost, width: f32) -> bool {
-    let mut next_width = host.review().diff_width;
+/// Records the rendered review diff pane width (in logical points) for session `sid` and switches
+/// only that session's diff between [`DiffMode::Unified`] (`< 680 pt`) and the user's saved
+/// [`ReviewPane::diff_mode`] (`>= 682 pt`) without mutating `ReviewPane::diff_mode` or
+/// interfering with other sessions' panes. Returns `true` when rendered diffs changed mode and
+/// need a redraw.
+pub fn set_pane_width(host: &mut dyn ReviewHost, sid: &str, width: f32) -> bool {
+    let review = host.review();
+    let Some(sr) = review.sessions.get(sid) else {
+        return false;
+    };
+    let mut next_width = sr.diff_width;
     if next_width.step(DiffWidthEvent::Measured { width }) == DiffWidthEffect::Unchanged {
         return false;
     }
-    let prev_effective = host.review().effective_diff_mode();
-    let review = host.review_mut();
-    review.diff_width = next_width;
-    let next_effective = review.effective_diff_mode();
+    let preferred = review.diff_mode;
+    let prev_effective = sr.effective_diff_mode(preferred);
+    let next_effective = next_width.effective(preferred);
+    let Some(sr_mut) = host.review_mut().sessions.get_mut(sid) else {
+        return false;
+    };
+    sr_mut.diff_width = next_width;
     if prev_effective == next_effective {
         return false;
     }
-    stamp_all_sessions(host, |sr| sr.diffs.set_mode(next_effective));
+    sr_mut.diffs.set_mode(next_effective);
+    sr_mut.stamp += 1;
     true
 }
 

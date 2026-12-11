@@ -54,14 +54,19 @@ pub enum ModeEffect {
     Crossed { narrow: bool },
 }
 
+/// Classifies a viewport (`width` × `height` view points, with `touch` indicating touch controls)
+/// as narrow (`width < 768` or touch landscape `0 < height < 500`).
+pub fn is_narrow_viewport(width: f32, height: f32, touch: bool) -> bool {
+    width < BREAKPOINT || (touch && height > 0.0 && height < LANDSCAPE_HEIGHT_BREAKPOINT)
+}
+
 impl Mode {
     pub fn step(self, event: ModeEvent) -> (Mode, Option<ModeEffect>) {
         let ModeEvent::Measured { width, height, touch } = event;
         // No fractional width is both narrow and wide (`host-apis.tsx:135`).
         // Short touch viewports (`height > 0 && height < 500`) stay narrow when a phone rotates
         // to landscape (`932×430`), leaving short desktop windows and tablets strictly wide.
-        let narrow = width < BREAKPOINT || (touch && height > 0.0 && height < LANDSCAPE_HEIGHT_BREAKPOINT);
-        let next = if narrow { Mode::Narrow } else { Mode::Wide };
+        let next = if is_narrow_viewport(width, height, touch) { Mode::Narrow } else { Mode::Wide };
         if next == self {
             return (self, None);
         }
