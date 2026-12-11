@@ -16,6 +16,7 @@ use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
 mod automations;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod browser_rpc;
 mod downloads;
 pub(crate) mod http;
@@ -51,7 +52,7 @@ mod worker;
 
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
-pub use hub::{EventHub, HUB_AT, connect_workers, heard_at, try_coalesce_delta};
+pub use hub::{CoalesceOutcome, EventHub, EventReceiver, EventTryIter, HUB_AT, connect_workers, heard_at, try_coalesce_delta, try_coalesce_stream_event};
 pub use ids::{message_id, session_id};
 pub use jobs::{JobEndpoint, is_job_endpoint_unsupported};
 pub use machine_files::{MachineFileTicket, machine_file_route};
@@ -63,7 +64,7 @@ pub use streams::verify as verify_streams;
 #[cfg(target_arch = "wasm32")]
 pub fn verify_streams() {}
 pub use upload::UploadError;
-pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
+pub use wire::{EventLocation, FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
 pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";

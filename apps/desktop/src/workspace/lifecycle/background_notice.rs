@@ -196,6 +196,7 @@ pub fn holds_quit(s: &mut App, tx: &mut Tx) -> bool {
 
 /// Syncs keep_service_running and marks the notice done on quit if the user already turned
 /// off keeping the service running (e.g. macOS Cmd+Q before ever seeing the notice).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn on_quit(s: &mut App) {
     let keep = s.settings.keep_service_running;
     sync_keep_running(keep);
@@ -283,6 +284,7 @@ impl Feature<App> for BackgroundNoticeFeature {
 }
 
 /// Shows the notice directly for --scene background-notice visual and interactive verification.
+#[cfg(not(target_arch = "wasm32"))]
 fn preview_notice(s: &mut App) {
     crate::open_scene(s);
     s.finish_stream();
@@ -292,6 +294,7 @@ fn preview_notice(s: &mut App) {
     let _ = dispatch(s, Event::QuitRequested { keep_running: true }, &mut Tx::default());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("background-notice", preview_notice),
 ]);

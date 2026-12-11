@@ -174,6 +174,7 @@ thread_local! {
     static POINTER: std::cell::Cell<Pointer> = const { std::cell::Cell::new(Pointer::Hover) };
     static SAFE_AREA: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     static PERMANENT_CPU_CANVAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RENDER_TIER: std::cell::Cell<Option<rune::RenderTier>> = const { std::cell::Cell::new(None) };
     static STICKY_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     // Default true so standalone viewers and wasm32 DOM a11y keep labels until a window sets it.
     static A11Y_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -228,6 +229,52 @@ pub fn set_a11y_active(active: bool) { A11Y_ACTIVE.set(active); }
 pub fn a11y_active() -> bool { A11Y_ACTIVE.get() }
 /// The page draws on `CpuCanvas` permanently (no WebGPU, or hand-over/device failed).
 pub fn permanent_cpu_canvas() -> bool { PERMANENT_CPU_CANVAS.get() }
+/// RAII guard restoring the previous thread-local `RenderTier` when dropped.
+#[must_use = "hold the guard for the duration of the render-tier scope"]
+pub struct RenderTierGuard(Option<rune::RenderTier>);
+
+impl Drop for RenderTierGuard {
+    #[inline]
+    fn drop(&mut self) {
+        RENDER_TIER.set(self.0);
+    }
+}
+
+/// Scopes this window's settled rendering tier (`Cx::render_tier`) for lower UI crates and
+/// restores the previous thread-local tier when the returned guard drops.
+#[inline]
+pub fn enter_render_tier(tier: Option<rune::RenderTier>) -> RenderTierGuard {
+    RenderTierGuard(RENDER_TIER.replace(tier))
+}
+/// Window-scoped settled rendering tier (`Cx::render_tier`), or `None` while probing /
+/// pending CPU-first handover or in an unclassified runtime.
+pub fn render_tier() -> Option<rune::RenderTier> { RENDER_TIER.get() }
+/// Whether this window is settled on a software rendering tier (`SoftwareCpu` or
+/// `SoftwareGpu`) or permanently on the web `CpuCanvas`. Returns `false` on hardware GPUs
+/// and while the tier is still `None` (probing / pending handover), preserving hardware visuals.
+pub fn settled_software() -> bool {
+    PERMANENT_CPU_CANVAS.get() || RENDER_TIER.get().is_some_and(rune::RenderTier::is_software)
+}
+/// Turns an icon element by `radians`: keeps `.rotate(radians)` on hardware GPUs and pending
+/// frames for exact fractional-DPI pixel parity, and switches to glyph-level `.icon_rotation`
+/// only on settled software renderers so chevrons avoid `NeedsGpu::TurnedLayer`.
+#[inline]
+pub fn turn_icon(e: El, radians: f32) -> El {
+    if settled_software() {
+        e.icon_rotation(radians)
+    } else {
+        e.rotate(radians)
+    }
+}
+/// Like [`turn_icon`], with a spring transition (`motion` on software, `rotate_motion` on GPU).
+#[inline]
+pub fn turn_icon_spring(e: El, radians: f32, spring: rune::Spring) -> El {
+    if settled_software() {
+        e.icon_rotation(radians).motion(spring)
+    } else {
+        e.rotate(radians).rotate_motion(spring)
+    }
+}
 /// Sets where the rows built next stick their headers; `timeline` sets it before building rows.
 pub fn set_sticky_top(top: f32) { STICKY_TOP.set(top); }
 /// Where a timeline row's header sticks: under the session header while one shows over the
@@ -538,9 +585,34 @@ pub fn activity_ring(p: &Pal) -> El {
     activity_ring_sized(p, 14.0)
 }
 
+const fn static_radar_dot(x: f32, y: f32, still: f32) -> rune::DotCycleDot {
+    rune::DotCycleDot { x, y, size: 2.0, radius: 0.48, still, cycle: None }
+}
+
+/// Static Soft Radar resting pose (`cycle: None` on every dot -> zero 30 fps frame wakes),
+/// matching `rune_kit::Spinner`'s reduced-motion snapshot dot-for-dot.
+const STATIC_RADAR_DOTS: &[rune::DotCycleDot] = &[
+    static_radar_dot(1.0, 1.0, 0.225), static_radar_dot(4.0, 1.0, 0.254), static_radar_dot(7.0, 1.0, 0.337), static_radar_dot(10.0, 1.0, 0.496), static_radar_dot(13.0, 1.0, 0.591),
+    static_radar_dot(1.0, 4.0, 0.208), static_radar_dot(4.0, 4.0, 0.225), static_radar_dot(7.0, 4.0, 0.337), static_radar_dot(10.0, 4.0, 0.591), static_radar_dot(13.0, 4.0, 0.831),
+    static_radar_dot(1.0, 7.0, 0.2),   static_radar_dot(4.0, 7.0, 0.2),   static_radar_dot(7.0, 7.0, 0.64),  static_radar_dot(10.0, 7.0, 1.0),   static_radar_dot(13.0, 7.0, 1.0),
+    static_radar_dot(1.0, 10.0, 0.2),  static_radar_dot(4.0, 10.0, 0.2),  static_radar_dot(7.0, 10.0, 0.2),  static_radar_dot(10.0, 10.0, 0.2),  static_radar_dot(13.0, 10.0, 0.2),
+    static_radar_dot(1.0, 13.0, 0.2),  static_radar_dot(4.0, 13.0, 0.2),  static_radar_dot(7.0, 13.0, 0.2),  static_radar_dot(10.0, 13.0, 0.2),  static_radar_dot(13.0, 13.0, 0.2),
+];
+
 /// The spinner at `size`: [`busy_glyph`].
 pub fn activity_ring_sized(p: &Pal, size: f32) -> El {
     busy_glyph(&crate::palette::kit(p), size)
+}
+
+/// Static Soft Radar busy glyph at `size` with zero animation wakes, for settled software tiers.
+pub fn activity_ring_static(p: &Pal, size: f32) -> El {
+    let k = crate::palette::kit(p);
+    el().role("progressbar")
+        .label(rune::labels::label(rune::Label::Loading))
+        .size(size, size)
+        .pixel_snap(false)
+        .dot_cycle(rune::DotCycle { view: 16.0, color: busy_ink(&k), fps: 1.0, dots: STATIC_RADAR_DOTS })
+        .key("ring")
 }
 
 /// The one busy glyph, rune-kit's `Spinner` at `size` in [`busy_ink`]: every row, capsule and

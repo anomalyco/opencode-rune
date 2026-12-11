@@ -135,6 +135,7 @@ pub enum Request {
     /// Opens a host confirm/alert/prompt/select modal (`Dialog:*Async`).
     PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest),
     /// Mutation on a plugin-owned isolated web surface (`Embeds`).
+    #[cfg(not(target_arch = "wasm32"))]
     Embed(crate::plugin_host::native::embeds::EmbedAction),
     /// Mutation on a plugin-contributed floating / auxiliary window (`Windows`).
     Window(crate::plugin_host::aux_windows::WindowAction),
@@ -182,6 +183,7 @@ pub fn ask_in(app: &mut App, plugin: &Rc<str>, request: Request) {
 }
 
 /// Takes what plugins asked `app` for since the last call.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn take_asked(app: &mut App) -> Vec<(Rc<str>, Request)> {
     // Borrowed through `&App`, so taking an empty queue does not mark the plugin host changed.
     std::mem::take(&mut *app.plugins.pending_requests.borrow_mut())

@@ -12,6 +12,7 @@ pub(crate) use session_view::timeline::{
     timeline_row_builds,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn markdown_tinted(p: &Pal, src: &str, fade: f32, streaming: bool, color: Color, width: f32) -> El {
     session_view::style::markdown_tinted::<App>(p, src, fade, streaming, color, width)
 }
@@ -52,10 +53,11 @@ pub(crate) fn session_page(s: &App, p: &Pal, id: &str) -> El {
 /// combines `timeline-area` reuse, O(1) `Tracked::version(&s.composer)` hashing, zero-dirty
 /// `ADD_MENU`/`SUGGEST` guards, and a nested `composer-toolbar-items` `region_with`.
 pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, min_h_zero: bool, with_header: bool) -> El {
-    // The column's width is a thread-local the composer reads too: set every build, even
-    // when the region is reused or held.
+    // The column's width and window render tier are thread-locals lower views read too: set
+    // every build, even when the region is reused or held.
     let content_w = session_view::TimelineHost::content_width(s);
     session_view::style::set_content_w(content_w);
+    let _render_tier = session_view::style::enter_render_tier(s.render_tier());
     // Evaluate `toggle_in_strip` outside the regions so panel-resize mutations to `panels::SIDE`
     // do not invalidate the session page while `toggle_in_strip` and `content_w` are unchanged.
     let toggle_in_strip = with_header && crate::panels::view::toggle_in_strip(s);
@@ -68,7 +70,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let chrome_now = super::chrome::chrome();
     let device_scale = session_view::scroller::device_scale().to_bits();
     let hover_none = session_view::style::hover_none();
-    let permanent_cpu = session_view::style::permanent_cpu_canvas();
+    let settled_software = session_view::style::settled_software();
     let session_surfaces_ver = crate::plugin_host::session_surfaces_version(s);
     let session_tip_ver = crate::plugin_host::ui::tooltip::slot_version_any(
         s,
@@ -88,7 +90,11 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
     let shown_extras = displayed.map(|shown| {
         (
-            s.kernel.slots.untracked(&crate::files::FILES).reply_version(shown),
+            {
+                // A landed link check redraws its reply; a landed media check shows or drops a clip's tile.
+                let files = s.kernel.slots.untracked(&crate::files::FILES);
+                (files.reply_version(shown), files.reply_media_version(shown))
+            },
             session_view::TimelineHost::script_file_version(s, shown),
             running_shells_stamp(s),
             session_view::TimelineHost::more_above(s, shown),
@@ -132,13 +138,19 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         knobs_ref.get(&session_view::knobs::JUMP_STYLE),
     ) == session_view::jump::styles::JumpStyle::ComposerTab
         && session_view::TimelineHost::composer_rim_card(s);
+    let loading_older = displayed.is_some_and(|shown| {
+        session_view::TimelineHost::loading_older(s, shown) && {
+            let ends = rune::Tracked::untracked(&s.timeline_fx.ends);
+            !ends.at_end(shown) && !ends.due(shown)
+        }
+    });
     let timeline_area_inputs = (
-        (id, displayed, loading, with_header, opening_inert, opening_err, jump_knobs, composer_rim),
+        (id, displayed, loading, loading_older, with_header, opening_inert, opening_err, jump_knobs, composer_rim),
         palette_key,
         locale_id,
         chrome_now,
         (content_w.to_bits(), session_view::style::dock_w().to_bits(), device_scale),
-        (hover_none, permanent_cpu, speech_listening, session_view::timeline::projection_wanted()),
+        (hover_none, settled_software, speech_listening, session_view::timeline::projection_wanted()),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
         (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, capsule_stamp, (sessions_lineage, children_stamp, id_children_stamp)),
         (session_chrome_id, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
@@ -157,7 +169,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                     // Nor does a session whose folder is gone (`region.tsx`: `above` hides while `missing()`).
                     let goal_wake = crate::plugin_host::dormant::goal_needs_wake(s, id);
                     let pills_inputs = (
-                        (id, palette_key, locale_id, hover_none, device_scale),
+                        (id, palette_key, locale_id, hover_none, settled_software, device_scale),
                         (s.narrow(), s.layout.narrow.sm(), composer_surfaces_ver, pill_tip_ver, goal_wake),
                         (capsule_seen, capsule_stamp, session_chrome_id, sessions_lineage),
                         id_children_stamp.or_else(|| children_stamp.map(|(c, _)| c)),
@@ -191,7 +203,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                         content_w.to_bits(),
                         with_header,
                         hover_none,
-                        permanent_cpu,
+                        settled_software,
                         session_surfaces_ver,
                         session_tip_ver,
                         shown_stamp,
@@ -456,16 +468,19 @@ const PILL_WAIT: f32 = 0.3;
 
 /// The storybook's stages (`stories.rs`): the open session's timeline and what sits under it,
 /// its header, and its composer with the subagent capsule over it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn story_session(s: &App, p: &Pal) -> El {
     let Route::Session { id, .. } = &*s.route else { return el() };
     session_body(s, p, id, "session", true, false)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn story_header(s: &App, p: &Pal) -> El {
     let Route::Session { id, .. } = &*s.route else { return el() };
     header(s, p, s.session(id), s.transcripts.get(id), crate::panels::view::toggle_in_strip(s))
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) fn story_composer(s: &App, p: &Pal) -> El {
     let Route::Session { id, .. } = &*s.route else { return composer_dock(s, p) };
     let pills = if s.session(id).is_some_and(|i| i.parent.is_some()) { Vec::new() } else { pills(s, p, id) };

@@ -111,7 +111,7 @@ pub fn view(s: &App, p: &Pal) -> El {
 }
 
 fn picture() -> Vec<u8> {
-    let image = image::RgbImage::from_fn(640, 360, |x,y| {
+    let image = image::RgbImage::from_fn(640, 360, |x, y| {
         let bar = x > 45 && x < 600 && x % 70 < 38 && y > 310 - (x / 70) * 25 && y < 310;
         image::Rgb(if bar { [92, 171, 190] } else if y % 60 == 10 { [58, 65, 72] } else { [30, 35, 42] })
     });

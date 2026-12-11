@@ -20,12 +20,15 @@ use crate::{
     Route, appearance, background, commands, context_window, demo, dictation, dirs, events, files,
     find, history, inbox_model, jobs, keymap, knobs, launch, layout_state, model_prefs,
     plugin_host, popup, projects, prompt_history, recent_page, restore, send_failed, servers,
-    session_catalog, session_pages, session_status, settings, shortcuts, slash, start_location, status_toast, stop,
+    session_catalog, session_pages, session_status, settings, shortcuts, start_location, status_toast, stop,
     switcher, tabs, telemetry, turn_diffs, view, wall_ms, windows,
 };
 
 // A static, not a const: a const's bytes are copied into every codegen unit that names it.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) static FIXTURE: &str = include_str!("../assets/fixture.json");
+#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+pub(crate) static FIXTURE: &str = "";
 
 pub use opencode_runtime::TabStatus;
 
@@ -46,9 +49,13 @@ pub(crate) struct ViewRuns(pub(crate) std::cell::Cell<u64>);
 /// `TimelineHost::display_hz` to pace streaming text bursts with the display cadence.
 #[derive(Default)]
 pub(crate) struct DisplayHz(pub(crate) std::cell::Cell<Option<f64>>);
-/// Active renderer backing this window (`Cx::renderer_kind`), updated on each root view pass.
+/// Active renderer (`Cx::renderer_kind`) and settled rendering tier (`Cx::render_tier`)
+/// backing this window, updated on each root view pass.
 #[derive(Default)]
-pub(crate) struct ActiveRenderer(pub(crate) std::cell::Cell<rune::RendererKind>);
+pub(crate) struct ActiveRenderer {
+    pub(crate) kind: std::cell::Cell<rune::RendererKind>,
+    pub(crate) tier: std::cell::Cell<Option<rune::RenderTier>>,
+}
 
 pub(crate) static OUTPUT_ERRORS: Slot<OutputErrors> = Slot::new();
 pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
@@ -222,22 +229,11 @@ impl App {
     pub fn mark_copied(&mut self, key: impl Into<String>, tx: &mut Tx) { session_view::copied::mark_copied(self, key, tx); }
     pub fn copied(&self, key: &str) -> bool { session_view::copied::is_copied(self, key) }
     pub(crate) fn view_runs(&self) -> u64 { self.kernel.slots.try_untracked(&VIEW_RUNS).map_or(0, |r| r.0.get()) }
-
-    pub(crate) fn bump_view_runs(&self) {
-        if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) {
-            r.0.set(r.0.get().wrapping_add(1));
-        }
-    }
-
-    pub(crate) fn active_renderer(&self) -> rune::RendererKind {
-        self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.0.get())
-    }
-
-    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) {
-        if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) {
-            r.0.set(kind);
-        }
-    }
+    pub(crate) fn bump_view_runs(&self) { if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) { r.0.set(r.0.get().wrapping_add(1)); } }
+    pub(crate) fn active_renderer(&self) -> rune::RendererKind { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.kind.get()) }
+    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.kind.set(kind); } }
+    pub(crate) fn render_tier(&self) -> Option<rune::RenderTier> { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).and_then(|r| r.tier.get()) }
+    pub(crate) fn set_render_tier(&self, tier: Option<rune::RenderTier>) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.tier.set(tier); } }
 
     pub(crate) fn empty() -> App {
         crate::init_features();
@@ -289,11 +285,11 @@ impl App {
         let deferred = fixture_path.is_none() && launch::deferred();
         let want_live = fixture_path.is_none() && !demo::requested() && (deferred || flag("--live") || (!headless()));
         if want_live && app.load_live(server, false) { return app; }
-        let src = match &fixture_path {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+        app.load_fixture(&match &fixture_path {
             Some(p) => std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}")),
             None => FIXTURE.to_owned(),
-        };
-        app.load_fixture(&src);
+        });
         // The demo plays on Kit's own zoom; a fixture run never saves it.
         if demo::requested() && arg("--zoom").is_none() && !headless() && let Some(z) = tabs::load_zoom() {
             *app.zoom = clamp_zoom(z);
@@ -355,11 +351,12 @@ impl App {
         app
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
     pub(crate) fn load_fixture(&mut self, src: &str) {
         let (v, transcripts) = opencode_kit::model::parse_fixture_json(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
         self.composer_ext.pickers.load(&v);
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).load(&v);
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(slash::commands(&v["commands"]));
+        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(crate::slash::commands(&v["commands"]));
         *self.fixture_run.base_ms = v["now"].as_i64().unwrap_or(0);
         *self.now_ms = *self.fixture_run.base_ms;
         *self.projects = opencode_kit::model::parse_projects(&v["projects"]);
@@ -395,6 +392,8 @@ impl App {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+    pub(crate) fn load_fixture(&mut self, _src: &str) {}
     pub(crate) fn load_live(&mut self, server: Server, fallback_fixture: bool) -> bool {
         *self.settings = settings::load();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
@@ -439,9 +438,16 @@ impl App {
         if !is_settings {
             let saved_tabs = doc.tabs.as_ref().map(|list| list.iter().map(|t| Tab::from_doc(t, doc.info(&t.key()))).collect());
             self.kernel.slots.get_mut(&restore::RESTORE).unread_tabs = doc.unread_tabs.clone();
-            // Desktop's tabs come into a fresh profile's first window only.
-            let beta = !local_disabled && self.window.fresh && server.base == DEFAULT_SERVER;
-            match saved_tabs.or_else(|| (beta && !deferred).then(tabs::from_beta).flatten()) {
+            // Desktop's tabs come into a fresh profile's first window only when no Desktop
+            // profile seed is deferred for retry; deferred launches gate application in
+            // `launch::first_reads` until `storage::is_ready()` reports the seed disposition.
+            let beta = !local_disabled
+                && self.window.fresh
+                && !crate::storage::seed_deferred()
+                && server.base == DEFAULT_SERVER;
+            match saved_tabs
+                .or_else(|| (beta && !deferred && crate::storage::is_ready()).then(tabs::from_beta).flatten())
+            {
                 Some(tabs) => *self.tabs = tabs,
                 None if !local_disabled && deferred => self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: beta, fallback_fixture }),
                 None => {}
@@ -539,22 +545,22 @@ impl App {
         self.projects.sort_by_key(|p| std::cmp::Reverse(key(p)));
     }
 
-    /// Effective UI scale combining window zoom, OS text scale, and `appearance.fontSize`.
-    /// Equals `*self.zoom` bit-for-bit when `system_text_scale == 1.0` and `font_size == 14`.
+    /// Effective UI scale combining window zoom and OS text scale (`packages/app/src/settings/model.tsx`
+    /// stores `appearance.fontSize` passively without applying it to UI zoom).
+    /// Equals `*self.zoom` bit-for-bit when `system_text_scale == 1.0`.
     pub fn effective_zoom(&self) -> f32 {
-        crate::view::active_zoom(*self.zoom, self.settings.font_scale())
+        crate::view::active_zoom(*self.zoom)
     }
 
     /// Effective UI scale using an explicit `cx.system_text_scale()` reading.
     pub(crate) fn effective_zoom_for(&self, system_text_scale: f32) -> f32 {
-        crate::view::effective_zoom(*self.zoom, system_text_scale, self.settings.font_scale())
+        crate::view::effective_zoom(*self.zoom, system_text_scale)
     }
 
     /// Untracked variant of [`App::effective_zoom`] for layout/pose caches that read without tracking.
     pub(crate) fn effective_zoom_untracked(&self) -> f32 {
         let z = *rune::Tracked::untracked(&self.zoom);
-        let settings = rune::Tracked::untracked(&self.settings);
-        crate::view::active_zoom(z, settings.font_scale())
+        crate::view::active_zoom(z)
     }
 
     pub fn set_zoom(&mut self, dir: i32) {
@@ -562,6 +568,9 @@ impl App {
         self.gestures.zoom_pinch.leveled();
         if self.persists() {
             tabs::save_zoom(*self.zoom);
+        }
+        if !self.window.id.is_empty() {
+            crate::windows::sync_zoom(&self.window.id, *self.zoom);
         }
     }
 

@@ -168,7 +168,7 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
         (crate::rows_wrap(), crate::compact()),
         opencode_i18n::locale().id(),
         opencode_ui::scroller::device_scale().to_bits(),
-        (opencode_ui::style::touch_controls(), opencode_ui::style::hover_none()),
+        (opencode_ui::style::touch_controls(), opencode_ui::style::hover_none(), opencode_ui::style::settled_software()),
         page,
     )
         .hash(&mut h);
@@ -201,6 +201,7 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
             opencode_ui::themes::generation(),
             opencode_ui::scroller::gutter("settings-theme-picker-scroll") > 0.0,
             s.active_renderer(),
+            s.is_settled_software(),
         )
             .hash(&mut h),
         Page::Shortcuts => (

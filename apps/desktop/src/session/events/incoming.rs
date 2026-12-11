@@ -12,7 +12,7 @@ use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, 
 
 mod batch;
 
-pub(crate) use batch::{has_backlog, poll};
+pub(crate) use batch::{backlog_bytes, has_backlog, poll};
 
 fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_heard_check: &mut bool, tx: &mut Tx) -> bool {
     let mut changed = false;
@@ -56,6 +56,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 }
                 s.close_browser_tabs_for_session(id);
                 crate::session_menu::unread::set(s, &server, id, false);
+                crate::notifications::seen(s, id);
                 crate::session_menu::preferences::forget(s, &server, id);
                 crate::pickers::saved::forget(s, id);
                 let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
@@ -411,6 +412,19 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::Event { ty, data } => {
             if crate::motion_log::wanted() { s.diag.motion_events.note(&ty); }
             return s.live_event(ty, data, tx);
+        }
+        Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
+            if crate::motion_log::wanted() { s.diag.motion_events.note("session.tool.progress"); }
+            let crate::events::Heard::Event(e) = s.apply_shared(Incoming::ToolProgress {
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+            }) else {
+                return false;
+            };
+            return s.react_live(&e, tx);
         }
         Incoming::Status(e) => status_toast::from_server(s, e),
         Incoming::Failed(e) => failed(s, e, tx),

@@ -346,7 +346,7 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     let Some(first) = calls.first() else { return col() };
     let mut h = std::hash::DefaultHasher::new();
     let shimmer_knobs = cx.live.then(|| crate::knobs::working_shimmer_knobs(s.knobs()));
-    (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none(), s.reduced_motion(), s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
+    (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), [crate::style::hover_none(), s.reduced_motion(), s.software_decorative_reduced()], s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
     shimmer_knobs.hash(&mut h);
     let flatten = s.flatten_code_mode();
     let flat = s.full_codemode(cx.session) && !flatten;
@@ -372,6 +372,7 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
         s.expanded().stamp_parts("tool:", c.id, "").hash(&mut h);
         crate::copied::stamp_containing(s, c.id).hash(&mut h);
     }
+    s.expanded().stamp_parts(crate::disclosure::DIFF_GAP_PREFIX, cx.session, ":").hash(&mut h);
     // The memo keys its root with its own id, so the row keeps its keys one level down.
     rune::memo(format!("tm-{}", first.id), h.finish(), || col().w_full().child(build()))
 }

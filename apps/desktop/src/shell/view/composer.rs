@@ -130,7 +130,7 @@ pub(super) fn composer_dock_hash(
         (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),
         session_view::style::dock_w().to_bits(),
-        (touch, session_view::style::hover_none(), touch_server_ver),
+        (touch, session_view::style::hover_none(), session_view::style::settled_software(), touch_server_ver),
         (s.narrow(), s.layout.narrow.sm()),
         session_view::scroller::device_scale().to_bits(),
         crate::keymap::overrides::version(),
@@ -145,6 +145,7 @@ pub(super) fn composer_dock_hash(
     h.finish()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
     let hash = composer_dock_hash(
         s,
@@ -216,6 +217,7 @@ pub(super) fn composer(s: &App, p: &Pal) -> El {
 }
 
 /// The composer, keyed `{scope}-composer` when `scope` isn't empty (copies on one stage).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
     session_view::composer::composer_in(s, p, scope)
 }
@@ -744,6 +746,7 @@ pub(super) fn status_bar(s: &App, p: &Pal, info: Option<&SessionInfo>) -> El {
         .child(text((*s.diag.status).clone()).font(UI_SMALL).color(p.faint))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod badge_scenes {
     use std::collections::HashMap;
     use serde_json::json;

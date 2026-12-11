@@ -113,7 +113,8 @@ impl RowSpec {
     }
 
     fn gap_el<S: TimelineHost>(s: &S, height: f32, divider: Option<crate::compaction::Beside>) -> El {
-        rune::el().w_full().h(Self::gap_height(s, height, divider)).inert().a11y_hidden().no_scroll_anchor().fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
+        let glide = if s.software_decorative_reduced() { rune::Spring::NONE } else { opencode_ui::roll::SLIDE };
+        rune::el().w_full().h(Self::gap_height(s, height, divider)).inert().a11y_hidden().no_scroll_anchor().fold_glide(glide).fold_feather(0.0)
     }
 
     pub(super) fn apply_shell(&self, p: &Pal, shell: Option<RowShell<'_>>, el: El) -> El {
@@ -191,7 +192,7 @@ impl RowSpec {
         if let RowContent::Gap { height, divider } = &self.content {
             let h_bits = Self::gap_height(s, *height, *divider).to_bits();
             if !eager {
-                return rune::memo(self.key.as_str(), (h_bits, ctx.reduced_motion), || {
+                return rune::memo(self.key.as_str(), (h_bits, ctx.reduced_motion, ctx.software_decorative_reduced), || {
                     ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                     Self::gap_el(s, *height, *divider)
                 });
@@ -601,7 +602,7 @@ impl RowSpec {
                     let ver = (
                         cx.base,
                         (id, &**from, &*diff.files, diff.pt.to_bits()),
-                        (ctx.fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), s.session_directory(&t.session)),
+                        (ctx.fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), expanded.stamp_parts(crate::disclosure::DIFF_GAP_PREFIX, &t.session, ":tool:turn-diff-"), s.session_directory(&t.session)),
                         crate::turn_diff::state_stamp(&state, open || shutting),
                     );
                     return self.memo_row(p, shell, stamp_cache::TAG_TURN_DIFF, ver, || {

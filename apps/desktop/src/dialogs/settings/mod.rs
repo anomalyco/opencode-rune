@@ -4,6 +4,7 @@ pub use opencode_feature_settings::*;
 
 mod feature;
 mod updater_fallback;
+#[cfg(not(target_arch = "wasm32"))]
 mod stories;
 
 pub use feature::SettingsFeature;
@@ -149,6 +150,7 @@ impl SettingsHost for App {
         fn set_text_renderer(&mut self, renderer: TextRenderer);
         fn set_renderer(&mut self, renderer: Renderer);
         fn active_renderer(&self) -> rune::RendererKind;
+        fn render_tier(&self) -> Option<rune::RenderTier>;
         fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]>;
         fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx);
         fn sync_mcp(&mut self, dir: &str);
@@ -559,6 +561,9 @@ impl SettingsHost for App {
     }
 
     fn restore_focus_after_settings_close(&mut self, tx: &mut Tx) {
+        if self.window.focused {
+            crate::notifications::seen_routed(self);
+        }
         if self.has_composer() && crate::auto_focus_composer(tx) {
             self.composer.focused = true;
         } else {

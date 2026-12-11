@@ -26,7 +26,8 @@ pub(crate) mod runtime;
 pub mod services;
 pub(crate) mod ui;
 
-pub use opencode_plugin_runtime::{catalogs, flyout, icons, images, machines, process, tasks};
+#[cfg(not(target_arch = "wasm32"))] pub use opencode_plugin_runtime::process;
+pub use opencode_plugin_runtime::{catalogs, flyout, icons, images, machines, tasks};
 
 pub use bridge::{commands, console, cx, project_request, requests, server_sources, servers, stores};
 pub(crate) use bridge::contrib;
@@ -56,7 +57,8 @@ pub use flyout::{Flyout, FlyoutEvent, Overlay};
 pub use machines::{Hot, HotEffect, Life, LifeEffect, LifeEvent, Trust, TrustEffect, TrustEvent};
 pub use plugin::{Half, Plugin};
 pub use runtime::boot::{boot_builtin, doze_owed, ensure_plugin_running, first_frame, setup};
-pub use runtime::lifecycle::{dispose_window, drive, fire_named, poll, reload, toggle};
+#[cfg(not(target_arch = "wasm32"))] pub use runtime::lifecycle::dispose_window;
+pub use runtime::lifecycle::{drive, fire_named, poll, reload, toggle};
 pub use servers::{
     ServerRec, all as contributed_servers, authenticating as server_authenticating, changed as servers_changed,
     connect as connect_server, cover as server_cover, row as server_row, stage as servers_stage,
@@ -603,12 +605,19 @@ fn notify_picker_inner(app: &mut App, kind: crate::pickers::Kind, only_new: bool
     }
 }
 
+fn has_running_listener(app: &App, ty: &str) -> bool {
+    rune::Tracked::untracked(&app.plugins)
+        .running()
+        .any(|(_, p)| p.half.events.borrow().iter().any(|(_, prefix, _, _)| ty.starts_with(prefix.as_str())))
+}
+
+/// Whether any dormant or currently running plugin listens for server event `ty`.
+pub fn listens_to(app: &App, ty: &str) -> bool { dormant::listens(app, ty) || has_running_listener(app, ty) }
+
 /// Queues a server event for the plugins listening for its type, delivered on the next poll.
 pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
     let dormant_hit = dormant::listens(app, ty);
-    let has_prefix_listener = app.plugins.running().any(|(_, p)| {
-        p.half.events.borrow().iter().any(|(_, prefix, _, _)| ty.starts_with(prefix.as_str()))
-    });
+    let has_prefix_listener = has_running_listener(app, ty);
     if !dormant_hit && !has_prefix_listener {
         return;
     }
@@ -785,5 +794,5 @@ pub(super) fn mark(host: &PluginHost, now: f64) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use feature::finish_app_quit;
-pub use feature::{PluginHostFeature, browser_import_site, dialog_key, on_app_before_quit, on_host_window_closed, popover_key, workspace_removed};
+pub use feature::{finish_app_quit, on_app_before_quit};
+pub use feature::{PluginHostFeature, browser_import_site, dialog_key, on_host_window_closed, popover_key, workspace_removed};

@@ -29,18 +29,21 @@ pub(crate) mod move_recovery;
 pub(crate) mod inbox;
 mod narrow;
 mod narrow_story;
+mod palette_sync;
 mod peek_story;
 mod rhythm_stories;
 mod session;
 mod settings_window;
 pub(crate) mod server_unavailable;
 pub(crate) mod sidebar;
+pub(crate) mod splash;
 pub(crate) mod tab_strip;
 pub(crate) mod tab_preview;
 mod titlebar;
 mod window_slots;
 
 pub(crate) use chrome::*;
+pub(crate) use palette_sync::{WindowPalette, sync_window_palette};
 pub(crate) use settings_window::window_title as settings_window_title;
 pub(crate) use tab_strip::tab_strip;
 pub(super) use window_slots::resolve_window_slots;
@@ -50,7 +53,9 @@ pub(crate) use header::*;
 pub(crate) use home::{home, home_modifiers};
 #[cfg(feature = "stories")]
 pub(crate) use home::session_row;
-pub(crate) use home::list::{Hold as HomeHold, is_automation};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use home::list::Hold as HomeHold;
+pub(crate) use home::list::is_automation;
 pub(crate) use session::*;
 pub use sidebar::*;
 
@@ -60,32 +65,12 @@ pub(crate) use session_view::style::{CODE, DOCK_SIDE, H2, INSTANT, UI, UI_MED, U
 /// What a layout switch flies its tabs and controls on (`layouts-design.md`'s GLIDE).
 pub(crate) const GLIDE: Spring = rune::tok::motion::GLIDE;
 
-/// Syncs per-window DPI, active theme, system contrast, and readability thread-locals for `cx`
-/// and returns the active shared palette. Shared between `view::app` and isolated
-/// `RetainedRegion` builders so cross-window UI-thread splices cannot drift.
-pub(crate) fn sync_window_palette(s: &App, cx: &Cx<App>) -> std::sync::Arc<Pal> {
-    session_view::scroller::set_device_scale(cx.env().scale);
-    opencode_ui::keycap::set_scale(cx.env().scale);
-    // A system contrast theme paints the app in its colours alone, whatever theme is picked.
-    match cx.system_contrast() {
-        Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
-        None => crate::themes::set_active(s.effective_theme_id()),
-    }
-    // macOS's Increase Contrast keeps the theme and draws its highlights as edges.
-    crate::themes::set_raised_contrast(cx.system_increased_contrast());
-    let dilated = matches!(s.settings.text_renderer.mode(), Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil));
-    opencode_ui::readability::set_frame(s.settings.readability(), dilated);
-    opencode_ui::odometer::set_reduced_motion(*s.appearance_state.reduced_motion);
-    opencode_ui::style::set_a11y_active(cx.a11y_active());
-    pal(s.dark(cx))
-}
-
 /// Clamps OS accessibility text scaling (Windows `TextScaleFactor` 1.0..=2.25, GNOME
 /// `text-scaling-factor`) to a safe range where `1.0` is an exact no-op.
 const SYSTEM_TEXT_SCALE_MIN: f32 = 0.5;
 const SYSTEM_TEXT_SCALE_MAX: f32 = 3.0;
-/// Bounds on composited `user_zoom * system_text_scale * font_scale` so combined UI zoom,
-/// OS accessibility scaling, and `appearance.fontSize` stay usable across chrome and surfaces.
+/// Bounds on composited `user_zoom * system_text_scale` so combined UI zoom and OS accessibility
+/// scaling stay usable across chrome and surfaces.
 const EFFECTIVE_ZOOM_MIN: f32 = 0.25;
 const EFFECTIVE_ZOOM_MAX: f32 = 4.0;
 
@@ -105,21 +90,21 @@ pub(crate) fn sanitize_system_text_scale(raw: f32) -> f32 {
     }
 }
 
-/// Composites the user's interface zoom (`App::zoom`), OS text scale (`Cx::system_text_scale`),
-/// and `appearance.fontSize` scale (`Settings::font_scale`). When both `system_text_scale` and
-/// `font_scale` are `1.0` (unscaled OS and default 14 px), returns `user_zoom` untouched.
-pub(crate) fn effective_zoom(user_zoom: f32, system_text_scale: f32, font_scale: f32) -> f32 {
+/// Composites the user's interface zoom (`App::zoom`) and OS text scale (`Cx::system_text_scale`).
+/// When `system_text_scale` is `1.0` (unscaled OS), returns `user_zoom` untouched. Official Desktop
+/// (`packages/app/src/settings/model.tsx`) stores `appearance.fontSize` passively without applying
+/// it to UI zoom.
+pub(crate) fn effective_zoom(user_zoom: f32, system_text_scale: f32) -> f32 {
     let text_scale = sanitize_system_text_scale(system_text_scale);
-    let font = if font_scale.is_finite() && font_scale > 0.0 { font_scale } else { 1.0 };
-    if (text_scale - 1.0).abs() < 1e-4 && (font - 1.0).abs() < 1e-4 {
+    if (text_scale - 1.0).abs() < 1e-4 {
         return user_zoom;
     }
-    (user_zoom * text_scale * font).clamp(EFFECTIVE_ZOOM_MIN, EFFECTIVE_ZOOM_MAX)
+    (user_zoom * text_scale).clamp(EFFECTIVE_ZOOM_MIN, EFFECTIVE_ZOOM_MAX)
 }
 
-/// Effective UI zoom for `user_zoom` and `font_scale` using the latest observed OS text scale.
-pub(crate) fn active_zoom(user_zoom: f32, font_scale: f32) -> f32 {
-    effective_zoom(user_zoom, SYSTEM_TEXT_SCALE.with(std::cell::Cell::get), font_scale)
+/// Effective UI zoom for `user_zoom` using the latest observed OS text scale.
+pub(crate) fn active_zoom(user_zoom: f32) -> f32 {
+    effective_zoom(user_zoom, SYSTEM_TEXT_SCALE.with(std::cell::Cell::get))
 }
 
 /// The window, at the app's zoom (Desktop's `setZoomFactor`) composited with the OS
@@ -129,6 +114,7 @@ pub(crate) fn active_zoom(user_zoom: f32, font_scale: f32) -> f32 {
 pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     s.bump_view_runs();
     s.set_active_renderer(cx.renderer_kind());
+    s.set_render_tier(cx.render_tier());
     rune::Tracked::untracked(&s.plugins).shared.images.borrow().sync_frame(s.view_runs());
     let a11y_active = cx.a11y_active();
     if let Some(term) = s.kernel.slots.try_untracked(&crate::terminal::TERMINAL) {
@@ -136,11 +122,14 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     }
     let text_scale = sanitize_system_text_scale(cx.system_text_scale());
     SYSTEM_TEXT_SCALE.with(|slot| slot.set(text_scale));
-    let zoom = effective_zoom(*s.zoom, text_scale, s.settings.font_scale());
+    let zoom = effective_zoom(*s.zoom, text_scale);
     cx.zoom(zoom);
+    let system_reduced = cx.system_reduced_motion();
+    s.appearance_state.motion.note_system(system_reduced);
+    let reduced = s.effective_reduced_motion(system_reduced);
+    crate::appearance::note_reduced_motion(reduced);
     let p = &sync_window_palette(s, cx);
     session_view::knobs::sync_tables(&s.diag.knobs);
-    s.appearance_state.motion.note_system(cx.system_reduced_motion());
     // Pages draw in the app's scheme and negotiate software OSR when the window settled on CPU/software.
     let browser_host = &rune::Tracked::untracked(&s.workspace_panes.browser).host;
     browser_host.set_color_scheme(s.dark(cx));
@@ -148,6 +137,9 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // Desktop's `(max-width: 767px)`: the shell's width, read once it crosses or while narrow.
     let width = cx.layout_with("zoom", move |r| r[2].min(crate::narrow::machine::BREAKPOINT));
     let was_narrow = s.layout.narrow.is_narrow();
+    #[cfg(target_arch = "wasm32")]
+    let narrow = width.map_or(was_narrow, |w| s.layout.narrow.measure(w)) && s.fixture_run.stage.is_none();
+    #[cfg(not(target_arch = "wasm32"))]
     let narrow = width.is_some_and(|w| s.layout.narrow.measure(w)) && s.fixture_run.stage.is_none();
     if was_narrow != narrow {
         let reading = narrow.then(|| s.active_session_id()).flatten()
@@ -207,10 +199,10 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     crate::icons::prepare(s, cx);
     crate::diagram::prepare(s);
     crate::files::link_tip::prepare(s);
+    cx.reduced_motion(reduced);
     let mut inner = match *s.fixture_run.stage {
         Some(st) => {
             cx.time_scale(crate::knobs::time_scale(s));
-            cx.reduced_motion(*s.appearance_state.reduced_motion);
             crate::stories::page(s, p, st)
         }
         None if s.window.is_settings() => settings_window::shell(s, cx),
@@ -218,7 +210,8 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     };
     inner = inner
         .children(s.kernel.overlay_dispatcher.render_all(s, cx))
-        .children(crate::overlays::target::host_layers());
+        .children(crate::overlays::target::host_layers())
+        .children(splash::view(s, p, cx, zoom, reduced));
     let root = el().key("zoom");
     // The app keeps clear of the safe area and the window's colour runs under it to the screen's
     // edge; the shell's surfaces reach under the side and bottom insets themselves (`shell`).
@@ -365,7 +358,6 @@ pub(crate) fn session_timeline_visible(s: &App) -> bool {
 fn shell(s: &App, cx: &mut Cx<App>) -> El {
     let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
-    cx.reduced_motion(*s.appearance_state.reduced_motion);
     let w = sidebar::effective_w(s);
     let sidebar_drag = *s.gestures.sidebar_drag;
     let sidebar_dragging = matches!(sidebar_drag, sidebar::Resize::Dragging(_));

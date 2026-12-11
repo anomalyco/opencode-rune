@@ -22,6 +22,7 @@ pub mod diagram;
 pub mod disclosure;
 pub mod experiments;
 pub mod dock;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;
 pub mod fold;
 pub mod follow;
@@ -40,6 +41,7 @@ pub mod returning;
 pub mod run_state;
 pub mod session_chips;
 pub mod sources_chip;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod story;
 pub mod style;
 pub mod subagent_card;
@@ -145,6 +147,25 @@ pub trait TimelineHost: Sized + 'static {
     fn display_hz(&self) -> Option<f64> {
         None
     }
+    /// Window-scoped settled rendering tier (`Cx::render_tier`), or `None` while probing /
+    /// awaiting CPU-first handover or in an unclassified runtime.
+    fn render_tier(&self) -> Option<rune::RenderTier> {
+        None
+    }
+    /// Whether this host is settled on a software rendering tier (`SoftwareCpu`, `SoftwareGpu`,
+    /// or permanent web `CpuCanvas`). Returns `false` on hardware GPUs and while the tier is
+    /// still `None` (probing / pending handover).
+    fn is_settled_software(&self) -> bool {
+        crate::style::permanent_cpu_canvas()
+            || self.render_tier().is_some_and(rune::RenderTier::is_software)
+    }
+    /// Whether decorative streaming reveals and incidental shimmer/fade/spring loops should adapt
+    /// for a settled software renderer: `true` only when settled on software and the user has NOT
+    /// explicitly enabled `smoothTimelineV2`. Always `false` on hardware GPUs and pending handover
+    /// frames. Callers must still check [`Self::reduced_motion`] first so reduced motion wins.
+    fn software_decorative_reduced(&self) -> bool {
+        self.is_settled_software() && !self.smooth_timeline()
+    }
     /// Raw wall-clock snapshot, without a reactive subscription. Labels use the coarse clocks.
     fn now_ms(&self) -> i64 {
         0
@@ -165,6 +186,11 @@ pub trait TimelineHost: Sized + 'static {
     /// Animate a live delivery's Pending label in addition to its row geometry.
     fn smooth_timeline(&self) -> bool {
         false
+    }
+    /// Whether scroll-to-bottom glides should animate: preserves scroll physics on default settled
+    /// software renderers while honoring `reduced_motion` and explicit `smoothTimelineV2 = false`.
+    fn smooth_scroll(&self) -> bool {
+        !self.reduced_motion() && (self.smooth_timeline() || self.software_decorative_reduced())
     }
     /// Settings › Experimental › Timeline icon tiles: draw standalone subagents, background
     /// scripts, shells, and notices on unified 22 pt outline icon tiles.
@@ -346,8 +372,13 @@ pub trait TimelineHost: Sized + 'static {
     fn transcript_media(&self) -> bool { false }
     fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
     fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
-    /// Lexical pre-check for a video or audio file named in reply inline code (zero disk/network I/O).
-    fn reply_media_source(&self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool) -> Option<String> { None }
+    /// The display path of each video or audio file a gallery names in reply inline code (its
+    /// path and folder hint), in order, once the host knows the file is there; `None` while it
+    /// checks or when the path names nothing. The call itself does no disk or network I/O.
+    fn reply_media_sources(&self, _session: &str, _files: &[(&str, Option<&str>)], _lookup: bool) -> Vec<Option<String>> { Vec::new() }
+    /// Changes whenever a [`TimelineHost::reply_media_sources`] answer may have, so rows with media
+    /// galleries build again.
+    fn reply_media_version(&self, _session: &str) -> u64 { 0 }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
     fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
 

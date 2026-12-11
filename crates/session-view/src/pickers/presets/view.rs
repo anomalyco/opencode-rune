@@ -5,7 +5,7 @@ mod rows;
 mod sections;
 
 use opencode_kit::model::{Model, effort_label};
-use rune::{Align, Color, El, KeyPlatform, Side, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, KeyPlatform, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
 
 use super::actions::set_view;
 use super::state::{
@@ -96,12 +96,11 @@ fn speed_mark(p: &Pal, speed: &str, offered: &[Speed]) -> El {
 /// Composer trigger for the experimental model preset menu (`ModelPresetControl`).
 pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
     let open = s.pickers().open() == Some(Kind::Model);
-    let cur = current_preset(s);
-    let item = current_model(s);
+    let sel = s.selection().model;
     let pk = s.pickers();
-    let name = item
-        .map(|m| m.name.to_string())
-        .unwrap_or_else(|| opencode_i18n::t!("dialog.model.select.title").to_owned());
+    let item = current_model(s).filter(|_| pk.is_model_available(&sel));
+    let cur = item.and_then(|_| current_preset(s));
+    let name = pk.model_name(&sel);
     let mut words = row().key("preset-trigger-words").shrink().min_w(0.0).gap(6.0).center_y();
     words = words.child(text(name).key("model-name").font(BUTTON).color(p.muted).shrink().truncate_fade());
     if let Some(variant) = cur.as_ref().and_then(|c| c.variant.as_deref()) {
@@ -150,12 +149,12 @@ pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
 
 /// Measured `[no_chevron, chevron]` width of the preset trigger for narrow toolbar folding.
 pub fn trigger_label_w<S: PickerHost>(s: &S, measure: impl Fn(&str) -> f32) -> [f32; 2] {
-    let cur = current_preset(s);
-    let item = current_model(s);
-    let name = item
-        .map(|m| m.name.as_ref())
-        .unwrap_or_else(|| opencode_i18n::t!("dialog.model.select.title"));
-    let mut w = measure(name);
+    let sel = s.selection().model;
+    let pk = s.pickers();
+    let item = current_model(s).filter(|_| pk.is_model_available(&sel));
+    let cur = item.and_then(|_| current_preset(s));
+    let name = pk.model_name(&sel);
+    let mut w = measure(&name);
     if item.is_some() {
         w += 16.0 + 6.0;
     }
@@ -223,7 +222,11 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .children(tune)
         .child(hints);
 
-    let anchored = pop::place(s.knobs(), surface, Kind::Model.key(), Side::Top, Align::Start, 6.0);
+    // One side for as long as it is open. Official's is Kobalte's `placement="top-start"` with
+    // its default flip (`preset-menu.tsx:297`), which is plainly a bug here: on a new session
+    // the short Favorites list fits above the composer and a search's longer one doesn't, so
+    // the menu jumped over its trigger between two keystrokes.
+    let anchored = pop::place_pinned(s.knobs(), surface, Kind::Model.key(), s.picker_presets_side(), Align::Start, 6.0);
     let mut out = vec![scrim, anchored];
 
     if let (Some(sel_idx), Some(row)) = (pk.preset_menu.speeds_open, active.as_ref())

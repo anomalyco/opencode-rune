@@ -121,7 +121,11 @@ impl App {
     }
 
     pub fn toggle_settings(&mut self, tx: &mut Tx) {
+        let was_open = self.settings_open();
         toggle_settings(self, tx);
+        if was_open && !self.settings_open() && self.window.focused {
+            crate::notifications::seen_routed(self);
+        }
     }
 
     pub fn zoom_by(&mut self, dir: i32, tx: &mut Tx) {
@@ -180,6 +184,7 @@ impl App {
     }
 
     /// Initializes a freshly opened dedicated Settings window at `(page, server)`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_settings_window_target(&mut self, page: pages::Page, server: opencode_kit::servers::ServerKey) {
         self.kernel.slots.get_mut(&SETTINGS_PAGES).server.key = server;
         self.open_settings_at(page);
@@ -332,5 +337,22 @@ impl Feature<App> for SettingsFeature {
         builder.schedule(stage::REACT_STATUS, "settings.secrets", |s, _, tx| pages::secrets::poll(s, tx));
         // Precaution: shares `SETTINGS_PAGES.project` with `settings.project`.
         builder.schedule(stage::REACT_STATUS, "settings.projects", |s, _, _| pages::projects::poll(s)).after("settings.project");
+        #[cfg(target_arch = "wasm32")]
+        {
+            builder.add_setup("settings.themes_waker", |_, w| {
+                opencode_ui::themes::register_waker(w);
+            });
+            builder.schedule(stage::REACT_STATUS, "settings.themes_catalog", |_, _, tx| {
+                thread_local! {
+                    static SEEN_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                }
+                let generation = opencode_ui::themes::generation();
+                if SEEN_GENERATION.replace(generation) != generation {
+                    tx.instant();
+                    return true;
+                }
+                false
+            });
+        }
     }
 }

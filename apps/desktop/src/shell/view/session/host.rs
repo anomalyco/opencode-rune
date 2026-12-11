@@ -25,6 +25,7 @@ impl session_view::TimelineHost for App {
     fn display_hz(&self) -> Option<f64> {
         self.kernel.slots.untracked(&crate::app::DISPLAY_HZ).0.get()
     }
+    fn render_tier(&self) -> Option<rune::RenderTier> { App::render_tier(self) }
     fn now_ms(&self) -> i64 {
         *self.now_ms
     }
@@ -41,8 +42,9 @@ impl session_view::TimelineHost for App {
         *self.appearance_state.reduced_motion
     }
     fn smooth_timeline(&self) -> bool {
-        self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
+        self.settings.effective_smooth_timeline(session_view::TimelineHost::is_settled_software(self)) && !*self.appearance_state.reduced_motion
     }
+    fn smooth_scroll(&self) -> bool { self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion }
     fn timeline_tiles(&self) -> bool {
         self.settings.timeline_tiles()
     }
@@ -409,8 +411,8 @@ impl session_view::TimelineHost for App {
     fn load_reply_video(&mut self, session: &str, url: &str, _tx: &mut Tx) -> Option<String> {
         crate::files::reply::load_video(self, session, url)
     }
-    fn reply_media_source(&self, session: &str, path: &str, folder: Option<&str>, lookup: bool) -> Option<String> {
-        crate::files::reply::media_source(self, session, path, folder, lookup)
+    fn reply_media_sources(&self, session: &str, files: &[(&str, Option<&str>)], lookup: bool) -> Vec<Option<String>> {
+        crate::files::reply::media_sources(self, session, files, lookup)
     }
     fn load_reply_media(&mut self, session: &str, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
         crate::files::reply::load_media(self, session, path, folder, lookup)
@@ -424,6 +426,9 @@ impl session_view::TimelineHost for App {
     fn code_links_version(&self, session: &str) -> u64 {
         let sid = if session.is_empty() { self.active_session_id() } else { Some(session) };
         sid.map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
+    }
+    fn reply_media_version(&self, session: &str) -> u64 {
+        crate::files::reply::media_version(self, session)
     }
     fn reply_link_help(url: &str) -> Option<String> {
         crate::files::link_tip::tip(url, "")
@@ -532,9 +537,7 @@ impl session_view::TimelineHost for App {
     fn partial_output(&self, session: &str) -> Option<&str> {
         self.opening.as_ref().filter(|o| o.id == session).and_then(|o| o.partial())
     }
-    fn loading_older(&self, session: &str) -> bool {
-        self.pages.loading_older(session)
-    }
+    fn loading_older(&self, session: &str) -> bool { self.pages.loading_older(session) }
     fn more_above(&self, session: &str) -> bool {
         // The boot record's preview of a longer session: its older messages land above it once
         // its server answers, so it is drawn as it will stand under them from the first frame.

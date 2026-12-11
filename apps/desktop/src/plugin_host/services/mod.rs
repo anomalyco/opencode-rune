@@ -6,6 +6,7 @@
 
 pub(super) mod app;
 pub mod app_meta;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod askpass;
 pub mod audio;
 pub mod browser_contract;
@@ -16,11 +17,14 @@ mod i18n;
 pub mod images;
 mod net;
 pub mod notifications;
-#[cfg(feature = "office")]
+#[cfg(all(feature = "office", not(target_arch = "wasm32")))]
 mod office;
 mod plugins;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod power;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod process;
+#[cfg(not(target_arch = "wasm32"))]
 mod qr;
 mod secrets;
 pub(crate) mod session;
@@ -30,6 +34,7 @@ pub(crate) mod tabs;
 pub mod timeline;
 pub(crate) mod ui;
 mod ui_bindings;
+#[cfg(not(target_arch = "wasm32"))]
 mod updater;
 pub mod video;
 mod watch;
@@ -62,6 +67,7 @@ pub use store::store_version;
 pub use watch::{fire_watched, sync_editor_watches};
 pub(crate) use watch::{CachedSessionSweep, SessionInputs};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use opencode_plugin_runtime::contribs::Held;
 
 /// Per-VM cache of built host service objects, stored in `Session` user data. Keyed by host
@@ -72,21 +78,25 @@ struct ServiceCache(FxHashMap<String, JsObj>);
 /// Lets go of what a half's VMs other than `keep_vm` started or hold: processes, display locks
 /// and prompt endpoints (the half turned off, failed or reloaded).
 pub fn reap(half: &Half, keep_vm: Option<u64>) {
+    #[cfg(not(target_arch = "wasm32"))]
     process::reap(half, keep_vm);
     websocket::reap(half, keep_vm);
     workspace::reap(half, keep_vm);
     app_meta::reap_plugin_badge(Rc::as_ptr(&half.token) as usize, keep_vm);
-    let gone: Vec<Held> = {
-        let mut held = half.held.borrow_mut();
-        let (keep, gone): (Vec<_>, Vec<_>) =
-            held.drain(..).partition(|(vm, _)| Some(*vm) == keep_vm);
-        *held = keep;
-        gone.into_iter().map(|(_, h)| h).collect()
-    };
-    for h in gone {
-        match h {
-            Held::Power(id) => power::release(id),
-            Held::Askpass(id) => askpass::close(id),
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let gone: Vec<Held> = {
+            let mut held = half.held.borrow_mut();
+            let (keep, gone): (Vec<_>, Vec<_>) =
+                held.drain(..).partition(|(vm, _)| Some(*vm) == keep_vm);
+            *held = keep;
+            gone.into_iter().map(|(_, h)| h).collect()
+        };
+        for h in gone {
+            match h {
+                Held::Power(id) => power::release(id),
+                Held::Askpass(id) => askpass::close(id),
+            }
         }
     }
 }
@@ -124,26 +134,32 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Secrets" => secrets::build(ctx, vmx, obj)?,
         "WebSocket" => websocket::build(ctx, vmx, obj)?,
         "Plugins" => plugins::build(ctx, vmx, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
         "Process" => process::build(ctx, vmx, obj)?,
         "Store" | "Contracts" | "Console" => store::build(ctx, vmx, name, obj)?,
         "Diagnostics" => diag::build(ctx, vmx, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
         "Power" => power::build(ctx, vmx, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
         "Qr" => qr::build(ctx, vmx, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
         "Askpass" => askpass::build(ctx, vmx, obj)?,
         "Toast" | "Popover" | "Dialog" | "Menu" | "Layout" | "Links" | "Commands"
         | "Notifications" => ui::build(ctx, vmx, name, obj)?,
         "Tabs" => tabs::build(ctx, vmx, obj)?,
         "App" | "System" => app::build(ctx, vmx, name, obj)?,
         "I18n" => i18n::build(ctx, vmx, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
         "Updater" => updater::build(ctx, vmx, obj)?,
         "Images" => images::build(ctx, vmx, obj)?,
         "Video" => video::build(ctx, vmx, obj)?,
         "Audio" => audio::build(ctx, vmx, obj)?,
-        #[cfg(feature = "office")]
+        #[cfg(all(feature = "office", not(target_arch = "wasm32")))]
         "Office" => office::build(ctx, vmx, obj)?,
-        "Diff" | "Terminal" | "Browser" | "Embeds" | "Composer" => {
-            super::native::build(ctx, vmx, name, obj)?
-        }
+        "Diff" | "Terminal" | "Composer" => super::native::build(ctx, vmx, name, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
+        "Browser" | "Embeds" => super::native::build(ctx, vmx, name, obj)?,
+        #[cfg(not(target_arch = "wasm32"))]
         "Windows" => super::aux_windows::build(ctx, vmx, obj)?,
         "Timeline" => timeline::build(ctx, vmx, obj)?,
         "Comments" => comments::build(ctx, vmx, obj)?,
@@ -395,7 +411,8 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         Dep::Dev(name) => super::ui::surfaces::hash_data(&diag::get(app, name), &mut h),
         Dep::Console => super::console::version().hash(&mut h),
         Dep::Perf => crate::shell::perf::dep_version(app).hash(&mut h),
-        Dep::Diff(session) | Dep::DiffView(session) => super::native::diff::version(app, session).hash(&mut h),
+        Dep::Diff(session) => super::native::diff::version(app, session).hash(&mut h),
+        Dep::DiffView(session) => super::native::diff::view_version(app, session).hash(&mut h),
         Dep::DiffMode => (app.kernel.slots.get(&crate::review::REVIEW).diff_mode
             == rune_kit::diff::DiffMode::Split)
             .hash(&mut h),

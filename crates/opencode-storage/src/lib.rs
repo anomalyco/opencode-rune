@@ -52,6 +52,7 @@ pub mod native;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use boot_packet::{BootPacket, BootSource};
@@ -59,7 +60,7 @@ pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
 pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
-pub use stores::{CacheStore, DocumentStore, PreviewStore, StateStore, WindowStore};
+pub use stores::{CacheStore, DocumentStore, PreviewStore, StateClaim, StateStore, WindowStore};
 
 /// Why writes to the database fail, while they keep failing: the disk is full, or something else
 /// (the error's words). What failed stays in memory and is written again once a write succeeds
@@ -72,6 +73,12 @@ pub enum WriteTrouble {
 }
 
 static TROUBLE: Mutex<Option<WriteTrouble>> = Mutex::new(None);
+static TROUBLE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation bumped whenever [`write_trouble`] transitions.
+pub fn write_trouble_generation() -> u64 {
+    TROUBLE_GEN.load(Ordering::Acquire)
+}
 
 /// The trouble writes are in now: `None` once the last write succeeded.
 pub fn write_trouble() -> Option<WriteTrouble> {
@@ -105,7 +112,18 @@ pub const IN_USE: &str = "another copy of OpenCode has this profile open";
 /// the disk is full.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn note_write(error: Option<(String, bool)>) {
-    *TROUBLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = error.map(|(why, full)| if full { WriteTrouble::DiskFull } else { WriteTrouble::Failed(why) });
+    let next = error.map(|(why, full)| {
+        if full {
+            WriteTrouble::DiskFull
+        } else {
+            WriteTrouble::Failed(why)
+        }
+    });
+    let mut guard = TROUBLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *guard != next {
+        *guard = next;
+        TROUBLE_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
 // The same names on both targets: what differs is behind the backend.
@@ -229,6 +247,22 @@ pub(crate) enum Cmd {
     ClearState { name: String },
     #[cfg(not(target_arch = "wasm32"))]
     GetState { name: String, key: String, done: Box<dyn FnOnce(ColdRead) + Send> },
+    #[cfg(not(target_arch = "wasm32"))]
+    ClaimState {
+        name: String,
+        key: String,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+        gate: Arc<std::sync::atomic::AtomicU8>,
+        done: Box<dyn FnOnce(StateClaim) + Send>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReleaseStateClaim {
+        name: String,
+        key: String,
+        expected: String,
+        done: Box<dyn FnOnce(bool) + Send>,
+    },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
@@ -390,6 +424,27 @@ impl Storage {
 
     pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> ColdRead {
         self.inner.backend.read_state_cold(name, key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_backing(&self) -> bool {
+        self.inner.backend.has_backing()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn claim_state_sync(
+        &self,
+        name: &str,
+        key: &str,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+    ) -> StateClaim {
+        self.inner.backend.claim_state_sync(name, key, value, can_claim)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_state_claim_sync(&self, name: &str, key: &str, expected: &str) -> bool {
+        self.inner.backend.release_state_claim_sync(name, key, expected)
     }
 
     /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when

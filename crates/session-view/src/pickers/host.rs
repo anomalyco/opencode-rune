@@ -6,7 +6,7 @@ mod models;
 mod selection;
 
 use opencode_kit::model::{ModelRef, capitalize, effort_label};
-use rune::{El, KeyEvent, TextEdit, Tx};
+use rune::{El, KeyEvent, Side, TextEdit, Tx};
 
 use super::hover::ModelHover;
 use super::{ADD_PROJECT_KEY, Effort, Item, Kind, ModelAction, PickerItems, Pickers, Selection, hover, menu};
@@ -90,6 +90,10 @@ pub trait PickerHost: ComposerHost {
     }
     /// Whether the preset menu is one list (`presets::list`), with no Favorites and All views.
     fn picker_presets_single_list(&self) -> bool { false }
+    /// The side of its trigger the preset menu opens on: under a new session's composer, which
+    /// sits high on its page with the room below it, and above the composer docked under a
+    /// session.
+    fn picker_presets_side(&self) -> Side { if self.picker_draft() { Side::Bottom } else { Side::Top } }
     /// A provider's mark beside its name in the narrow window's model drawer.
     fn picker_provider_mark(&self, _p: &Pal, _provider: &str) -> Option<El> { None }
     /// The project picker's rows (a host without one lists none).
@@ -108,7 +112,14 @@ pub trait PickerHost: ComposerHost {
         if let Some(model) = info.map(|i| i.model).filter(|m| !m.id.is_empty()) {
             return Selection { model, agent, effort: Effort::Chosen };
         }
-        let model = pk.catalog.agent_models.get(&agent).cloned().or_else(|| self.picker_fallback_model()).unwrap_or_default();
+        let model = pk
+            .catalog
+            .agent_models
+            .get(&agent)
+            .filter(|m| !pk.models_loaded() || pk.is_model_available(m))
+            .cloned()
+            .or_else(|| self.picker_fallback_model())
+            .unwrap_or_default();
         self.with_inherited(Selection { model, agent, effort: Effort::Inherited })
     }
 
@@ -311,7 +322,6 @@ pub trait PickerHost: ComposerHost {
         let opening_agent = kind == Kind::Agent && self.pickers().open() != Some(Kind::Agent);
         if opening_model
             && !self.pickers().has_paid_provider()
-            && self.pickers().catalog.models.iter().any(|m| m.free())
             && self.picker_open_unpaid(tx)
         {
             return;

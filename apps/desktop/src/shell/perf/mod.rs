@@ -23,6 +23,7 @@ mod panel;
 mod pose;
 pub mod process;
 mod residency;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod scenes;
 pub mod snapshot;
 pub mod spans;
@@ -44,9 +45,15 @@ pub use self::export::start_export;
 pub use self::lifecycle::{apply_control, on_close, on_rest, on_visibility, poll, toggle};
 pub(crate) use self::panel::{PluginLiveChart, live_chart_source};
 pub use self::panel::{dep_version, perf_theme, pub_version, render_edge, snapshot_for_window};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use self::pose::on_frame_drawn;
 use self::process::AllocatorStats;
+#[cfg(not(target_arch = "wasm32"))]
 pub use self::scenes::seed_view_data;
+#[cfg(target_arch = "wasm32")]
+pub fn seed_view_data(_app: &App) -> crate::plugin_host::services::Data {
+    crate::plugin_host::services::Data::Nil
+}
 use crate::App;
 use crate::shell::tick_cadence::{
     PERF_POLL_WAKE_KEY, PerfPollClock, PerfPollEffect, PerfPollEvent, WakeEffect, apply_wake,
@@ -66,6 +73,7 @@ enum PanelMode {
     /// Toggled open by the user; survives OS window minimize/hide while capture stays paused.
     Open,
     /// Deterministic headless `--snap` fixture scene (`scenes.rs`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Seeded,
 }
 
@@ -190,8 +198,6 @@ pub struct WindowPerf {
     right_region: RetainedRegion,
     /// Forces one full root rebuild on the next tick when a root-overlay toast was pushed.
     needs_root_rebuild: Cell<bool>,
-    /// Live host sub-spans cached per `win_rev` (or `pub_rev` when frozen) for `RightFull`.
-    cached_spans: RefCell<panel::SpanCache>,
     /// Live per-window residency snapshot cached per `proc_rev` (`1 Hz`, or `pub_rev` during warmup/freeze).
     cached_residency: RefCell<residency::ResidencyCache>,
     /// Live per-window allocator stats cached per shared process-feed revision `(feed_rev, stats)`.
@@ -240,7 +246,6 @@ impl Default for WindowPerf {
             bottom_region: RetainedRegion::default(),
             right_region: RetainedRegion::default(),
             needs_root_rebuild: Cell::new(false),
-            cached_spans: RefCell::new(panel::SpanCache::default()),
             cached_residency: RefCell::new(residency::ResidencyCache::default()),
             cached_allocator: Cell::new(None),
             poll_clock: Cell::new(PerfPollClock::Unpolled),
@@ -328,12 +333,11 @@ impl WindowPerf {
         self.timeline_veto.freeze_if_unset();
     }
 
-    pub(super) fn reset_live_caches(&mut self, clear_spans: bool) {
+    pub(super) fn reset_live_caches(&mut self) {
         self.cache_baseline = CacheBaseline::Unset;
         self.self_draw_filter.set(SelfDrawFilter::Normal);
         self.cached_residency.borrow_mut().clear();
         self.cached_allocator.set(None);
-        if clear_spans { self.cached_spans.borrow_mut().clear(); }
     }
 
     fn sync_plugin_live(&self, force: bool) {
@@ -406,7 +410,7 @@ impl WindowPerf {
             out
         });
         if !self.state.is_frozen() { self.clear_frozen(); }
-        self.reset_live_caches(false);
+        self.reset_live_caches();
         self.reset_poll_clock(Some(tx));
         let _ = self.apply_outcome(outcome, tx);
         self.cancel_wake_now(Some(tx));
@@ -444,7 +448,7 @@ impl WindowPerf {
             shared.sync_lease_state();
         });
         *self.plugin_live.borrow_mut() = None;
-        self.reset_live_caches(true);
+        self.reset_live_caches();
         self.cancel_wake_now(tx);
     }
 

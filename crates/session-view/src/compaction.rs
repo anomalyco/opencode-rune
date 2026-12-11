@@ -84,6 +84,10 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, piece: Piece, run: 
     }
 }
 
+fn settled_software<S: TimelineHost>(s: &S) -> bool {
+    s.is_settled_software()
+}
+
 /// Allocation-free memo stamp for a settled (`status != Running`) compaction row.
 pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, run: Run) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -119,7 +123,7 @@ pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, r
         tokens,
         piece,
         run,
-        ([open, shutting, s.reduced_motion()], async_ver),
+        ([open, shutting, s.reduced_motion(), settled_software(s), s.software_decorative_reduced()], async_ver),
         [
             crate::style::sticky_top().to_bits(),
             crate::disclosure::fold(k).duration.to_bits(),
@@ -389,16 +393,18 @@ pub fn press<S: TimelineHost>(s: &mut S, tx: &mut Tx, id: &str) {
 /// A divider's hairline that brightens when the compaction ends, with a light that gathers
 /// toward the label while it runs. `end`: the line after the label, which mirrors the first.
 fn quiet_line<S: TimelineHost>(s: &S, p: &Pal, lit: bool, start: f64, end: bool) -> El {
+    let sw_quiet = s.software_decorative_reduced();
+    let op_motion: rune::Anim = if sw_quiet { crate::style::INSTANT } else { Curve::tween(0.36, Easing::EASE_OUT).into() };
     let base = el()
         .key("base")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .opacity(if lit { 0.6 } else { 1.0 })
-        .opacity_motion(Curve::tween(0.36, Easing::EASE_OUT));
+        .opacity_motion(op_motion);
     let base = hairline(p, base, end);
     let mut line = el().key(if end { "end" } else { "start" }).h(1.0).grow(1.0).min_w(0.0).clip_soft(0.0).child(base);
-    if lit {
+    if lit && !sw_quiet {
         line = line.child(light(s, p, start, end));
     }
     line
@@ -447,17 +453,21 @@ fn quiet_label<S: TimelineHost>(s: &S, p: &Pal, running: bool, open: bool, start
     let width = |w: &str| rune::text::measure(w, &[], UI, None).0;
     let ending_w = width(ing).max(width(ed)).ceil();
     let calm = s.reduced_motion();
-    let (shift, blur) = if calm { (0.0, 0.0) } else { (3.0, 2.0) };
-    let out = Curve::tween(0.2, Easing::cubic(0.4, 0.0, 1.0, 1.0));
-    let into = Curve::tween(0.28, Easing::cubic(0.2, 0.8, 0.2, 1.0)).delay(0.08);
+    let software = settled_software(s);
+    let sw_quiet = s.software_decorative_reduced();
+    let quiet = calm || sw_quiet;
+    let shift = if quiet { 0.0 } else { 3.0 };
+    let blur = if quiet || software { 0.0 } else { 2.0 };
+    let out: rune::Anim = if sw_quiet { crate::style::INSTANT } else { Curve::tween(0.2, Easing::cubic(0.4, 0.0, 1.0, 1.0)).into() };
+    let into: rune::Anim = if sw_quiet { crate::style::INSTANT } else { Curve::tween(0.28, Easing::cubic(0.2, 0.8, 0.2, 1.0)).delay(0.08) };
     let morph = |t: El, shown: bool, dy: f32, anim: rune::Anim| {
-        t.absolute(0.0, 0.0)
+        let el = t
+            .absolute(0.0, 0.0)
             .opacity(if shown { 1.0 } else { 0.0 })
             .offset(0.0, if shown { 0.0 } else { dy })
-            .blur(if shown { 0.0 } else { blur })
             .opacity_motion(anim)
-            .offset_motion(anim)
-            .blur_motion(anim)
+            .offset_motion(anim);
+        if software { el } else { el.blur(if shown { 0.0 } else { blur }).blur_motion(anim) }
     };
     // The stem and its ending light up as one word, on hover and while open.
     let lit = |t: El| t.font(UI).color(if open { p.muted } else { p.faint }).group_color(p.muted);
@@ -466,10 +476,10 @@ fn quiet_label<S: TimelineHost>(s: &S, p: &Pal, running: bool, open: bool, start
         .key("ending")
         .w(ending_w)
         .h(16.0)
-        .child(morph(text(ing).key("running").font(UI).color(p.faint), running, -shift, out.into()))
+        .child(morph(text(ing).key("running").font(UI).color(p.faint), running, -shift, out))
         .child(morph(done, !running, shift, into));
     let mut label = row().key("label").child(lit(text(stem).key("stem"))).child(ending);
-    if running && !calm {
+    if running && !quiet {
         let glint = row()
             .key("glint")
             .absolute(0.0, 0.0)

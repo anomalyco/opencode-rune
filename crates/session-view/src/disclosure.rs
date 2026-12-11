@@ -27,6 +27,9 @@ pub const FOLD_SPEED: Knob = Knob::new("Fold speed", 0.08, 0.5, 0.20).step(0.01)
 /// that lines dissolve into the rows below rather than being cut, crisp again once it lands.
 pub const FOLD_FEATHER: Knob = Knob::new("Fold edge", 0.0, 64.0, 24.0).step(1.0).about("Points the moving edge fades over");
 
+/// Prefix of expanded inline-diff unchanged-line gap keys stored in [`Disclosures`].
+pub(crate) const DIFF_GAP_PREFIX: &str = "__diff_gap__:";
+
 /// How a timeline disclosure opens and closes: on the fold spring, or at once.
 pub const FOLD_MOTION: Knob = Knob::choice("Timeline disclosures", &["0.20 s spring", "Instant"], 0)
     .about("Spring for opening and closing timeline blocks")
@@ -223,6 +226,7 @@ impl Disclosures {
         !self.0.is_empty()
             && self.0.iter().any(|(k, d)| {
                 (d.is_open() || matches!(d, Disclosure::Shutting { .. }))
+                    && !k.starts_with(DIFF_GAP_PREFIX)
                     && k.contains("-file-")
                     && k.contains("/file:")
             })
@@ -408,7 +412,7 @@ fn shut_or_open<S: TimelineHost>(s: &mut S, key: &str, open: bool, default_open:
 /// Whether timeline disclosures spring open and shut: the `Timeline disclosures` knob says so
 /// and the reader hasn't asked for reduced motion.
 pub fn springing<S: TimelineHost>(s: &S) -> bool {
-    !s.reduced_motion() && s.knobs().get(&FOLD_MOTION) < 0.5
+    !s.reduced_motion() && !s.software_decorative_reduced() && s.knobs().get(&FOLD_MOTION) < 0.5
 }
 
 /// How far closing an open fold `row` would travel across the transcript: its drawn body height

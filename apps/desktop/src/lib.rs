@@ -260,6 +260,7 @@ pub use shell::nav::route::Route;
 pub use shell::panels;
 pub use surfaces::automations;
 pub use surfaces::code_view;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use stories::scenes::open_scene;
 pub(crate) use tick::{poll, setup, visibility};
 #[allow(unused_imports)]
@@ -305,10 +306,17 @@ pub(crate) fn init_features() {
 /// zero-copy `Tx::add_static_font` only when selected. Packaged macOS builds (`bundle_assets`)
 /// `mmap` eager and lazy PUA files from the bundle at launch (with PUA pages unfaulted and
 /// unparsed until first PUA glyph) and open/`mmap` `CommitMono` files only when selected;
-/// browsers embed only the default faces and fetch `LATE_FONTS` / `TERMINAL_FONTS` on demand
-/// (`scripts/web.ps1`).
+/// browsers embed zero font bytes (`FONTS = &[]`), fetch WOFF2 `EAGER_FONT_URLS` before Frame 0
+/// (preloaded in `apps/web/index.html` in parallel with `app_bg.wasm`), and fetch `LATE_FONTS` /
+/// `TERMINAL_FONTS` after Frame 1 or on demand (`scripts/web.ps1`).
 macro_rules! define_fonts {
-    (eager: [$($e:literal),+], italic: [$($i:literal),+], terminal: [$($t:literal),+], commit: [$($c:literal),+]) => {
+    (
+        eager: [$($e:literal),+],
+        eager_web: [$($w:literal),+],
+        italic: [$($i:literal),+],
+        terminal: [$($t:literal),+],
+        commit: [$($c:literal),+]
+    ) => {
         #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
         static FONTS: &[&[u8]] = &[
             $(include_bytes!(concat!("../assets/fonts/", $e)),)+
@@ -325,7 +333,9 @@ macro_rules! define_fonts {
         #[cfg(all(not(target_arch = "wasm32"), bundle_assets))]
         const COMMIT_FONT_FILES: &[&str] = &[$($c,)+];
         #[cfg(target_arch = "wasm32")]
-        static FONTS: &[&[u8]] = &[$(include_bytes!(concat!("../assets/fonts/", $e)),)+];
+        static FONTS: &[&[u8]] = &[];
+        #[cfg(target_arch = "wasm32")]
+        pub(crate) const EAGER_FONT_URLS: &[&str] = &[$(concat!("fonts/", $w),)+];
         #[cfg(target_arch = "wasm32")]
         pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $i),)+ $(concat!("fonts/", $c),)+];
         #[cfg(target_arch = "wasm32")]
@@ -334,6 +344,7 @@ macro_rules! define_fonts {
 }
 define_fonts!(
     eager: ["InterVariable.ttf", "OpenMono-Regular.ttf", "OpenMono-Bold.ttf"],
+    eager_web: ["InterVariable.woff2", "OpenMono-Regular.woff2", "OpenMono-Bold.woff2"],
     italic: ["OpenMono-Italic.ttf"],
     terminal: ["OpenMono-Icons.ttf"],
     commit: ["CommitMono-400-Regular.otf", "CommitMono-700-Regular.otf", "CommitMono-400-Italic.otf", "CommitMono-700-Italic.otf"]
@@ -389,6 +400,7 @@ pub(crate) const AMBIENT_FPS: f32 = 60.0;
 /// secondary displays without spinning unfocused windows at 120–160 Hz.
 pub(crate) const UNFOCUSED_FPS: f32 = 30.0;
 /// Frame cap (Hz) for visible unfocused utility/Settings windows.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SETTINGS_UNFOCUSED_FPS: f32 = 15.0;
 
 /// The app as it runs: its history, its storybook (⌘⇧D), its window chrome, and Rune's native
@@ -436,17 +448,16 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // 2.2.7 Tabs through Home, Search sessions, New session, a reply's buttons and the
             // prompt, where AppKit's rule left only the prompt and the tab strip.
             .tab_visits_controls(true)
-            // The composer's file-drag drop zone blurs what is behind it (the app's only
-            // `backdrop_blur` surface; jump-to-latest uses its 92% `p.frost` tint directly to keep
-            // macOS AFBC active). Rune compiles that pipeline on a low-priority thread once the
-            // window rests (opt-in since rune#2006, per effect since rune#2011), so the first drag
-            // does not wait for the GPU driver (~80-100 ms cold).
+            // Prewarm `BACKDROP_BLUR | ISOLATION | LAYER_BLUR` off the UI thread at rest for
+            // hardware windows, while skipping speculative effect prewarming on explicit CPU-only
+            // launches; on `Auto` Rune only compiles them once a window commits a GPU renderer, so
+            // `SoftwareDeferred` windows do zero speculative prewarming while hardware windows warm.
             // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
             // glibc while Rust uses mimalloc; opt in to Rune's off-UI-thread malloc_trim, which
             // runs both on `App::on_rest` and every 30 s of sustained active drawing via
             // `RestEffect::TrimUnused`.
             .trim_c_heap_at_rest(true)
-            .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
+            .prewarm_effects(appearance::launch_prewarm_effects())
             .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
             .chrome(rune::Chrome {
                 full_size_content: true,
@@ -641,8 +652,9 @@ pub fn run_native() {
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
+    // Inert on Windows/Linux; also skip the startup span when `RUNE_CPU_FIRST=only` or `--renderer cpu`.
     #[cfg(not(target_os = "macos"))]
-    if appearance::explicit_renderer_arg() != Some(settings::Renderer::Cpu) {
+    if appearance::renderer_override().map(settings::RendererOverride::renderer) != Some(settings::Renderer::Cpu) {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     // Windows: no GPU before the first frame. Rune paints it on the CPU and makes the window's GPU
