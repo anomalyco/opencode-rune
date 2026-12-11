@@ -26,7 +26,9 @@ pub(crate) mod runtime;
 pub mod services;
 pub(crate) mod ui;
 
-pub use opencode_plugin_runtime::{catalogs, flyout, icons, images, machines, process, tasks};
+#[cfg(not(target_arch = "wasm32"))]
+pub use opencode_plugin_runtime::process;
+pub use opencode_plugin_runtime::{catalogs, flyout, icons, images, machines, tasks};
 
 pub use bridge::{commands, console, cx, project_request, requests, server_sources, servers, stores};
 pub(crate) use bridge::contrib;

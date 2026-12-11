@@ -13,9 +13,13 @@
 //! Bash reads its script from a file, so Git Bash and WSL get marks only from a server on this
 //! computer, where the app writes it (its data folder, `shell-integration/bash.sh`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
+#[cfg(not(target_arch = "wasm32"))]
 const PWSH: &str = include_str!("integration/pwsh.ps1");
+#[cfg(not(target_arch = "wasm32"))]
 const BASH: &str = include_str!("integration/bash.sh");
 
 /// A shell the user can turn marks on for.
@@ -100,7 +104,16 @@ impl Shell {
 }
 
 /// The command and arguments that start `program` (shell `shell`) with its marks; `None` when
+/// its script is a file and there's no folder to write it to (or on `wasm32`, where browsers
+/// never inject local shell scripts).
+#[cfg(target_arch = "wasm32")]
+pub fn launch(_shell: Shell, _program: &str, _files: Option<&Path>) -> Option<(String, Vec<String>)> {
+    None
+}
+
+/// The command and arguments that start `program` (shell `shell`) with its marks; `None` when
 /// its script is a file and there's no folder to write it to.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn launch(shell: Shell, program: &str, files: Option<&Path>) -> Option<(String, Vec<String>)> {
     match shell {
         Shell::Pwsh | Shell::PowerShell => {
@@ -145,6 +158,7 @@ pub fn wslenv(current: &str) -> String {
 
 /// The bash script in `dir`, written when it's missing or different (with LF line ends, which
 /// bash needs).
+#[cfg(not(target_arch = "wasm32"))]
 fn script_file(dir: &Path) -> Option<PathBuf> {
     let file = dir.join("bash.sh");
     let body = BASH.replace('\r', "");
@@ -164,6 +178,7 @@ fn ends_with_ignore_ascii_case(hay: &str, suffix: &[u8]) -> bool {
         && hay.as_bytes()[hay.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

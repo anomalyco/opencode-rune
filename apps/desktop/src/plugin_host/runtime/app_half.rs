@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use opencode_plugin_spec::{DisposeReason, Manifest};
@@ -353,6 +354,7 @@ fn run_before_quit(app: Option<&App>) {
             }
         }
     });
+    #[cfg(not(target_arch = "wasm32"))]
     opencode_plugin_runtime::process::flush_detached(Duration::from_millis(500));
 }
 
@@ -445,8 +447,11 @@ pub(super) fn probe_idle(
             true
         };
         let mut clean = menubar_clean
-            && APP_HALF_WAKE_SEQ.load(Ordering::Acquire) == LAST_POLLED_WAKE_SEQ.get()
-            && !services::askpass::has_listeners();
+            && APP_HALF_WAKE_SEQ.load(Ordering::Acquire) == LAST_POLLED_WAKE_SEQ.get();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            clean &= !services::askpass::has_listeners();
+        }
         let cur_closed_seq = services::app_meta::host_window_closed_seq();
         let cur_removed_seq = services::app_meta::workspace_removed_seq();
         let mut earliest: Option<f64> = None;
@@ -456,10 +461,14 @@ pub(super) fn probe_idle(
                 clean &= app_now + 1e-6 < t;
             }
             if clean {
+                #[cfg(not(target_arch = "wasm32"))]
+                let procs_clean = !a.half.procs.has_pending();
+                #[cfg(target_arch = "wasm32")]
+                let procs_clean = true;
                 clean = a.updater_rev.get() == updater_rev
                     && a.half.host_window_closed_seq.get() == cur_closed_seq
                     && a.half.workspace_removed_seq.get() == cur_removed_seq
-                    && !a.half.procs.has_pending()
+                    && procs_clean
                     && !a.half.watchers.has_pending()
                     && !a.half.sockets.has_pending()
                     && a.script.version() == a.last_polled_version.get();
@@ -478,6 +487,7 @@ pub fn poll(app: &App, window_now: f64, tx: &mut Tx) -> bool {
     }
     POLLED.set(app_now);
     let updater_rev = crate::updater::revision_untracked(app);
+    #[cfg(not(target_arch = "wasm32"))]
     let any_askpass = services::askpass::has_listeners();
     let cur_closed_seq = services::app_meta::host_window_closed_seq();
     let cur_removed_seq = services::app_meta::workspace_removed_seq();
@@ -485,11 +495,14 @@ pub fn poll(app: &App, window_now: f64, tx: &mut Tx) -> bool {
         halves.iter().fold(false, |changed, a| {
             let before = a.half.epoch.get();
             let vm = a.script.vm_id().unwrap_or(0);
+            #[cfg(not(target_arch = "wasm32"))]
             let mut fired = if a.half.procs.has_pending() {
                 services::process::drain(&a.half, vm)
             } else {
                 Vec::new()
             };
+            #[cfg(target_arch = "wasm32")]
+            let mut fired = Vec::new();
             let watch_more = if a.half.watchers.has_pending() {
                 let (watches, more) = services::workspace::drain(&a.half, vm);
                 fired.extend(watches);
@@ -497,6 +510,7 @@ pub fn poll(app: &App, window_now: f64, tx: &mut Tx) -> bool {
             } else {
                 false
             };
+            #[cfg(not(target_arch = "wasm32"))]
             if any_askpass {
                 for (name, args) in services::askpass::drain(&a.half, vm) {
                     if let Some(sig) = a.half.signals.borrow().get(&(vm, name)).cloned() {
@@ -504,6 +518,7 @@ pub fn poll(app: &App, window_now: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             if a.updater_rev.get() != updater_rev {
                 a.updater_rev.set(updater_rev);
                 if let Some(sig) = a.half.signals.borrow().get(&(vm, "Updater.StateChanged".to_owned())).cloned() {
