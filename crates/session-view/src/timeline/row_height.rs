@@ -151,7 +151,7 @@ pub(super) fn heights_version<S: TimelineHost>(
         (s.transcript_source_id(), session, specs.heights_generation),
         (layout, marks.resting_stamp(), [crate::style::narrow(), s.fold_user_messages(), s.assistive()]),
         (opencode_kit::model::prompt_extras_generation(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation()),
-        (media.markdown.version(), media.videos.version(), math_version()),
+        (media.markdown.version(), media.videos.version(), math_version(), s.session_directory(session)),
         // A clip's tile shows once its file is known to be there, which makes its row taller.
         s.transcript_media().then(|| s.reply_media_version(session)),
     )
@@ -248,6 +248,33 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
             .hash(&mut h);
         return Some(h.finish());
     }
+    if let RowContent::Turn { start, pt, detail, .. } = &r.content {
+        if r.streaming || detail.live { return None; }
+        let super::TurnRowKind::Calls { kind: crate::turns::Calls::Files, after_changes, script_loc, group } = &detail.kind else { return None };
+        let last = group.last()?;
+        let slice = t.messages.get(*start..(*start + last.entry as usize + 1).min(t.messages.len()))?;
+        let script_diffs = s.full_codemode(&t.session);
+        let steps = super::group_hash::steps_from_locs(group, slice, script_diffs)?;
+        if steps.iter().any(|st| st.tool_ref().is_some_and(|tp| *tp.status != opencode_kit::model::ToolStatus::Completed))
+            || crate::tools::script::has_open_fallback(s, &t.session, &steps)
+        {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        (
+            layout, &t.session, &r.key, *start, pt.to_bits(), *after_changes, *script_loc, group.as_ref(),
+            script_diffs, s.flatten_code_mode(), s.session_directory(&t.session),
+            super::group_hash::steps_disclosure_stamp(s.expanded(), &t.session, None, &steps),
+        ).hash(&mut h);
+        for st in &steps {
+            if let Some(tp) = st.tool_ref() {
+                (tp.summary().metadata_hash, tp.summary().input.input_hash).hash(&mut h);
+            } else if let crate::turns::Step::Change { file, .. } = st {
+                (&*file.file, file.additions, file.deletions, file.is_card()).hash(&mut h);
+            }
+        }
+        return Some(h.finish());
+    }
     let RowContent::TurnText { message, part, live: false, pt } = &r.content else { return None };
     if r.streaming || crate::disclosure::is_shutting(s, &r.key) { return None; }
     let Message::Assistant(a) = t.messages.get(*message)? else { return None };
@@ -284,8 +311,8 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
 pub(super) fn estimates_version<S: TimelineHost>(s: &S, session: &str, specs: &super::Projection, layout: u64) -> u64 {
     let _paused = rune::tracked::Paused::new();
     let mut h = DefaultHasher::new();
-    (s.transcript_source_id(), session, specs.heights_generation, layout,
-        crate::style::narrow(), s.fold_user_messages(), s.wrap_code_blocks()).hash(&mut h);
+    (s.transcript_source_id(), session, specs.heights_generation, layout, s.session_directory(session),
+        s.expanded().file_diff_stamp(), crate::style::narrow(), s.fold_user_messages(), s.wrap_code_blocks()).hash(&mut h);
     h.finish()
 }
 
@@ -344,6 +371,13 @@ pub(super) fn estimate<S: TimelineHost>(
             let effective_wrap = wrap_code && !has_unwrap_override(s, &r.key);
             let col_w_tenths = (col_w * 10.0).ceil() as usize;
             (col_w_tenths > 0).then(|| summary::cached_markdown_estimate(a.part_gen(*part), body, col_w_tenths, effective_wrap)).flatten()
+        }
+        RowContent::Turn { start, detail, .. } if !r.streaming && !detail.live => {
+            let super::TurnRowKind::Calls { kind: crate::turns::Calls::Files, group, .. } = &detail.kind else { return None };
+            let last = group.last()?;
+            let slice = t.messages.get(*start..(*start + last.entry as usize + 1).min(t.messages.len()))?;
+            let steps = super::group_hash::steps_from_locs(group, slice, s.full_codemode(&t.session))?;
+            crate::tools::script::estimate_files_row_lower_bound(s, &t.session, &steps).and_then(finalize_estimate)
         }
         _ => None,
     }

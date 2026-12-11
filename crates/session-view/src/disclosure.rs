@@ -248,18 +248,22 @@ impl Disclosures {
     /// Stamp of toggled keys starting with `prefix`.
     pub fn stamp(&self, prefix: &str) -> u64 { self.stamp_parts(prefix, "", "") }
 
-    /// Like [`Self::stamp`] for concatenated `a + b + c` without allocating a temporary `String`.
-    pub fn stamp_parts(&self, a: &str, b: &str, c: &str) -> u64 {
+    /// Order-independent stamp of touched disclosures whose key satisfies `pred`.
+    pub(crate) fn stamp_matching(&self, mut pred: impl FnMut(&str) -> bool) -> u64 {
         if self.0.is_empty() { return 0; }
         use std::hash::{DefaultHasher, Hash, Hasher};
-        self.0.iter()
-            .filter(|(k, _)| key_matches_parts(k, a, b, c))
-            .fold(0, |sum, (key, state)| {
-                let mut h = DefaultHasher::new();
-                (key, std::mem::discriminant(state)).hash(&mut h);
-                sum.wrapping_add(h.finish())
-            })
+        self.0.iter().filter(|(k, _)| pred(k)).fold(0, |sum, (key, state)| {
+            let mut h = DefaultHasher::new();
+            (key, std::mem::discriminant(state)).hash(&mut h);
+            sum.wrapping_add(h.finish())
+        })
     }
+
+    /// Like [`Self::stamp`] for concatenated `a + b + c` without allocating a temporary `String`.
+    pub fn stamp_parts(&self, a: &str, b: &str, c: &str) -> u64 { self.stamp_matching(|k| key_matches_parts(k, a, b, c)) }
+
+    /// Stamp of touched file-diff accordion disclosures (`*/file:*`, excluding diff gaps).
+    pub(crate) fn file_diff_stamp(&self) -> u64 { self.stamp_matching(|k| !k.starts_with(DIFF_GAP_PREFIX) && k.contains("/file:")) }
 
     /// True when any key starting with `a + b + c` is currently springing shut.
     pub fn any_shutting_parts(&self, a: &str, b: &str, c: &str) -> bool {
