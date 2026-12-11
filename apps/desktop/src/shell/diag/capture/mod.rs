@@ -199,7 +199,14 @@ mod native {
             let effect = machine_step(self, Event::Request { destination });
             match effect {
                 Effect::BeginInspectCapture { fence } => {
-                    let armed = machine_step(self, Event::InspectCaptureArmed { fence });
+                    // Showing the waiting toast mutates `self.toast`, guaranteeing a drawn frame
+                    // so `on_frame_drawn` runs promptly even on non-input command invocations.
+                    let waiting_toast =
+                        status_toast::waiting(self, t!("rune.diagCapture.capturing"));
+                    let armed = machine_step(
+                        self,
+                        Event::InspectCaptureArmed { fence, waiting_toast },
+                    );
                     arm_or_dismiss(self, armed);
                     tx.instant();
                 }
@@ -227,12 +234,9 @@ mod native {
 
     fn pulse_busy(s: &mut App, busy: BusyKind) {
         match busy {
-            BusyKind::SaveCapturing { fence } => {
+            BusyKind::Capturing { fence } => {
                 let toast_id = status_toast::waiting(s, t!("rune.diagCapture.capturing"));
                 step_dismiss(s, Event::WaitingToastUpdated { fence, toast_id });
-            }
-            BusyKind::InspectCapturing => {
-                status_toast::say(s, t!("rune.diagCapture.capturing"), "");
             }
             BusyKind::Picking { fence } => {
                 let picking = t!("rune.diagCapture.picking").to_owned();
@@ -374,7 +378,8 @@ mod native {
                 });
                 true
             }
-            Effect::OpenViewer { frozen, return_focus } => {
+            Effect::OpenViewer { frozen, waiting_toast, return_focus } => {
+                status_toast::dismiss_id(s, waiting_toast);
                 if s.window.hidden || s.window.is_settings() {
                     return true;
                 }

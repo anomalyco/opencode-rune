@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{Cx, El, col, el, row};
-use rune_perf_monitor::ui::{PerfAttribution, PerfLayout, PerfPanel, PerfSpanEntry};
+use rune_perf_monitor::ui::{PerfAttribution, PerfLayout, PerfPanel, ProcessStatus};
 
 use super::super::{WindowPerf, process};
 use super::{PANEL_TITLE, PERF, PanelMode, SlotEdge, handle_action, perf_theme, residency};
@@ -124,18 +124,25 @@ fn render_edge_inner(
     let effective = layout.effective_for_viewport(vw, vh);
     let card_w = (vw - 16.0).max(240.0);
     let snap = slot.state.snapshot();
-    let (win_rev, proc_rev, heap_live) = snap.as_ref().map_or((0, 0, None), |s| {
-        (s.window.revision, s.process.revision, s.process.latest().and_then(|m| m.heap_live_bytes))
-    });
+    let (win_rev, proc_rev, heap_live, mem_supported) =
+        snap.as_ref().map_or((0, 0, None, !cfg!(target_arch = "wasm32")), |s| {
+            (
+                s.window.revision,
+                s.process.revision,
+                s.process.latest().and_then(|m| m.heap_live_bytes),
+                s.process.status != ProcessStatus::Unsupported,
+            )
+        });
     let pub_rev = slot.state.pub_rev();
     let is_frozen = slot.state.is_frozen();
     // Expanded Budget Waterfall decks (`BottomFull` / `RightFull`) and wide `BottomTape`
-    // (`card_w >= 980 pt`) render `attribution.gauges` (`GPU` / `CPU atlas`). `RightTape` and
-    // narrow `BottomTape` omit gauges, so skip residency refresh and exclude gauge churn from
-    // `region_with` inputs when hidden.
+    // (`card_w >= 980 pt` when process metrics are supported, matching upstream `layout_tape.rs`)
+    // render `attribution.gauges` (`GPU` / `CPU atlas`). `RightTape`, narrow `BottomTape`, and
+    // unsupported-memory `BottomTape` (`wasm32`) omit gauges, so skip residency refresh and
+    // exclude gauge churn from `region_with` inputs when hidden.
     let show_gauges = match effective {
         PerfLayout::BottomFull | PerfLayout::RightFull => true,
-        PerfLayout::BottomTape => card_w >= 980.0,
+        PerfLayout::BottomTape => mem_supported && card_w >= 980.0,
         PerfLayout::RightTape => false,
     };
     let gauges = show_gauges.then(|| {
@@ -154,28 +161,6 @@ fn render_edge_inner(
     });
     let gauges_slice = gauges.as_ref().map_or(&[][..], residency::MemoryGauges::as_slice);
     let gauges_dig = gauges.as_ref().map_or(0, residency::MemoryGauges::digest);
-    // Show cached host sub-spans across both expanded Budget Waterfall decks (`BottomFull` shows
-    // the top `↳` host span above its `Memo · Paint · App` cache footer; `RightFull` shows up to
-    // 3 spans) and wide `BottomTape` (`card_w >= 900 pt`). Narrow `BottomTape` and `RightTape`
-    // omit spans; `CopySummary` still exports full live `recent_host_spans()`.
-    let show_live_spans = slot.mode != PanelMode::Seeded
-        && match effective {
-            PerfLayout::BottomFull | PerfLayout::RightFull => true,
-            PerfLayout::BottomTape => card_w >= 900.0,
-            PerfLayout::RightTape => false,
-        };
-    if show_live_spans {
-        let spans_key = if is_frozen {
-            residency::CacheKey::Frozen(pub_rev)
-        } else {
-            residency::CacheKey::Live(win_rev)
-        };
-        slot.cached_spans.borrow_mut().refresh(spans_key, &slot.state);
-    }
-    let cached_ref = show_live_spans.then(|| slot.cached_spans.borrow());
-    let spans_slice: &[PerfSpanEntry<'static>] =
-        cached_ref.as_deref().map_or(&[], |c| c.spans.as_slice());
-    let span_dig = cached_ref.as_deref().map_or(0, |c| c.digest);
 
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
     let locale_id = opencode_i18n::locale().id();
@@ -197,12 +182,15 @@ fn render_edge_inner(
         (p.theme, p.generation, p.dark),
         (rtl, locale_id),
         (vw.to_bits(), vh.to_bits()),
-        (gauges_dig, span_dig),
+        gauges_dig,
         close_hint_str,
     );
     rune::region_with(region_key, inputs, || {
         let theme = perf_theme(p);
-        let attr = PerfAttribution { spans: spans_slice, gauges: gauges_slice };
+        // Leave `spans` empty so `PerfPanel` uses the mode-matched `Avg` / `Spike` host spans
+        // published atomically inside `PerfPanelState` on `pub_rev` (zero duplicate cloning or
+        // snapshot-frame skew).
+        let attr = PerfAttribution { spans: &[], gauges: gauges_slice };
         let card = PerfPanel::new(&slot.state)
             .title(PANEL_TITLE)
             .theme(theme)

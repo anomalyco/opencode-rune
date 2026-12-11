@@ -33,7 +33,7 @@ pub(in super::super) enum FailOrigin {
 /// Validated destination state carried while a frame snapshot is being prepared or encoded.
 pub(in super::super) enum ActiveTarget {
     Save { waiting_toast: u64 },
-    Inspect { return_focus: Option<String> },
+    Inspect { waiting_toast: u64, return_focus: Option<String> },
 }
 
 impl ActiveTarget {
@@ -46,15 +46,15 @@ impl ActiveTarget {
 
     pub(super) const fn waiting_toast(&self) -> Option<u64> {
         match self {
-            Self::Save { waiting_toast } => Some(*waiting_toast),
-            Self::Inspect { .. } => None,
+            Self::Save { waiting_toast } | Self::Inspect { waiting_toast, .. } => {
+                Some(*waiting_toast)
+            }
         }
     }
 
     const fn busy_kind(&self, fence: CaptureFence) -> BusyKind {
         match self {
-            Self::Save { .. } => BusyKind::SaveCapturing { fence },
-            Self::Inspect { .. } => BusyKind::InspectCapturing,
+            Self::Save { .. } | Self::Inspect { .. } => BusyKind::Capturing { fence },
         }
     }
 }
@@ -93,8 +93,7 @@ pub(in super::super) enum FailDetail {
 
 #[derive(Clone, Copy)]
 pub(in super::super) enum BusyKind {
-    SaveCapturing { fence: CaptureFence },
-    InspectCapturing,
+    Capturing { fence: CaptureFence },
     Picking { fence: CaptureFence },
     Writing { fence: CaptureFence },
 }
@@ -193,13 +192,17 @@ impl Phase {
 
     pub(super) fn replace_waiting_toast(&mut self, expected: CaptureFence, toast_id: u64) -> Option<Option<u64>> {
         let slot = match self {
-            Self::Capturing { fence, target } if *fence == expected => match &mut **target {
-                ActiveTarget::Save { waiting_toast } => waiting_toast,
-                ActiveTarget::Inspect { .. } => return None,
-            },
+            Self::Capturing { fence, target } | Self::StartingEncode { fence, target }
+                if *fence == expected =>
+            {
+                match &mut **target {
+                    ActiveTarget::Save { waiting_toast }
+                    | ActiveTarget::Inspect { waiting_toast, .. } => waiting_toast,
+                }
+            }
             Self::Encoding(enc) if enc.fence == expected => match &mut enc.target {
-                ActiveTarget::Save { waiting_toast } => waiting_toast,
-                ActiveTarget::Inspect { .. } => return None,
+                ActiveTarget::Save { waiting_toast }
+                | ActiveTarget::Inspect { waiting_toast, .. } => waiting_toast,
             },
             Self::Writing(w) if w.fence == expected => &mut w.waiting_toast,
             _ => return None,

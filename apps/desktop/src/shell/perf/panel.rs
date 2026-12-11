@@ -1,15 +1,14 @@
 //! Native [`rune_perf_monitor::ui::PerfPanel`] shell rendering, action dispatch, theme mapping, and layout persistence.
 
 use std::cell::{Cell, RefCell};
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use opencode_storage::Lookup;
 use rune::{Shape, Tx};
 use rune_perf_monitor::ui::{
     CaptureLease, ChartOpts, ControlSync, IdleTimer, LiveRing, PanelLifecycle, PerfAction,
-    PerfAttribution, PerfChartKind, PerfLayout, PerfPanelState, PerfSpanEntry, PerfTheme,
-    PublishedPhase, build_live_shape, format_summary_text,
+    PerfAttribution, PerfChartKind, PerfLayout, PerfPanelState, PerfTheme, PublishedPhase,
+    build_live_shape, format_summary_text,
 };
 
 mod render;
@@ -255,31 +254,6 @@ pub fn perf_theme(p: &Pal) -> PerfTheme {
     t
 }
 
-/// Per-window live host sub-span snapshot keyed on [`residency::CacheKey`] so rapid encoded
-/// frames and process-only ticks never bust the panel's `rune::region_with` memo cache.
-#[derive(Default)]
-pub(super) struct SpanCache {
-    key: Option<residency::CacheKey>,
-    spans: Vec<PerfSpanEntry<'static>>,
-    digest: u64,
-}
-
-impl SpanCache {
-    pub(super) fn clear(&mut self) {
-        self.key = None;
-        self.spans.clear();
-        self.digest = 0;
-    }
-
-    fn refresh(&mut self, key: residency::CacheKey, state: &rune_perf_monitor::ui::PerfPanelState) {
-        if self.key != Some(key) {
-            self.spans = state.recent_host_spans();
-            self.digest = spans_digest(&self.spans);
-            self.key = Some(key);
-        }
-    }
-}
-
 fn handle_action(app: &mut App, action: PerfAction, tx: &mut Tx) {
     match action {
         PerfAction::SetLayout(layout) => {
@@ -333,16 +307,6 @@ fn handle_action(app: &mut App, action: PerfAction, tx: &mut Tx) {
         }
         PerfAction::ExportTrace => export::start_native_export(app, tx),
     }
-}
-
-fn spans_digest(spans: &[PerfSpanEntry<'_>]) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    spans.len().hash(&mut h);
-    for sp in spans {
-        let pct_bits = sp.share_pct.map(|v| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() });
-        (sp.name, sp.stage, sp.duration_us, pct_bits).hash(&mut h);
-    }
-    h.finish()
 }
 
 fn normalize_edge_right(raw: &str) -> Option<bool> {

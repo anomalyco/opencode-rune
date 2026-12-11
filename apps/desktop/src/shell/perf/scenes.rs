@@ -46,7 +46,7 @@ fn install_seeded(
         shared.sync_lease_state();
     });
     *slot.plugin_live.borrow_mut() = None;
-    slot.reset_live_caches(true);
+    slot.reset_live_caches();
 }
 
 /// Returns the deterministic headless `--snap` view override, or `Data::Nil` during live runs
