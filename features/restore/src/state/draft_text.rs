@@ -59,7 +59,8 @@ enum DraftStorage {
 /// Compact synchronous draft text storage with explicit `Empty` / `Live` / `SettledPlain` /
 /// `Compressed` states (`<= 32 B` inline on 64-bit): uncompressed below 512 B, and `zstd -1`
 /// (native) / fast `flate2` deflate (`wasm32`) once settled for inactive drafts `>= 512 B` only
-/// when total retained bytes (including the `<= 128 B` cached title line and box header) are
+/// when total allocation-layout bytes (including `CompressedDraft`, `SettledProse`, the
+/// alignment-padded `Arc<[u8]>` header + payload, and the `<= 128 B` cached title line) are
 /// strictly smaller than raw UTF-8 bytes.
 #[derive(Clone, Debug, Default)]
 pub struct DraftText(DraftStorage);
@@ -95,12 +96,18 @@ fn try_compress_settled(text: &str) -> Option<Box<CompressedDraft>> {
     if !body.is_compressed() {
         return None;
     }
-    let first_line = extract_first_line(text).map(Box::from);
+    let first_line: Option<Box<str>> = extract_first_line(text).map(Box::from);
     let first_line_bytes = first_line.as_ref().map_or(0, |s| s.len());
-    // Include `Arc<[u8]>`'s strong+weak refcount header so real OS allocation bytes never grow.
-    let settled_bytes = size_of::<CompressedDraft>()
-        .saturating_add(body.heap_bytes())
+    // Account for `Arc<[u8]>`'s alignment-padded allocation layout (`2 * usize` refcount header +
+    // payload rounded up to `align_of::<usize>()`; `SettledProse` is already `usize`-aligned).
+    let align = align_of::<usize>();
+    let body_layout_bytes = body
+        .heap_bytes()
         .saturating_add(2 * size_of::<usize>())
+        .saturating_add(align - 1)
+        & !(align - 1);
+    let settled_bytes = size_of::<CompressedDraft>()
+        .saturating_add(body_layout_bytes)
         .saturating_add(first_line_bytes);
     (settled_bytes < text.len()).then(|| Box::new(CompressedDraft { body, first_line }))
 }
