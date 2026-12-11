@@ -112,6 +112,14 @@ case "$ARCH" in
     ;;
 esac
 
+# cef-dll-sys downloads Spotify's stock build of this CEF version into the same folder when a build
+# runs without this script first. Its archive can carry the same filename as ours, so the SHA-256
+# recorded in archive.json is what tells them apart; anything else has no codecs and must not be
+# packaged in place of the pin.
+pinned_sha256() { # <cef dir>
+  [ -f "$1/archive.json" ] && grep -Eq "\"sha256\"[[:space:]]*:[[:space:]]*\"$CEF_SHA256\"" "$1/archive.json"
+}
+
 prepare_cef() {
   local archive_name="cef_binary_${CEF_FULL_VERSION}_${CEF_PLATFORM}_minimal.tar.bz2"
   local versioned_dir="$CEF_PATH/$CEF_BUILD"
@@ -119,15 +127,12 @@ prepare_cef() {
 
   if [ ! -d "$versioned_dir" ] && [ -f "$CEF_PATH/archive.json" ] &&
      [ -d "$CEF_PATH/Chromium Embedded Framework.framework" ] &&
-     grep -Fq "cef_binary_${CEF_FULL_VERSION}_${CEF_PLATFORM}_minimal.tar.bz2" "$CEF_PATH/archive.json"; then
+     pinned_sha256 "$CEF_PATH"; then
     printf '%s\n' "$CEF_PATH"
     return
   fi
 
-  # cef-dll-sys downloads Spotify's stock 158.0.7 into the same folder when a build runs without
-  # this script first; it has no codecs, so it must not be packaged in place of the pinned build.
-  if [ -f "$cef_dir/archive.json" ] &&
-     ! grep -Fq "cef_binary_${CEF_FULL_VERSION}_${CEF_PLATFORM}_minimal.tar.bz2" "$cef_dir/archive.json"; then
+  if [ -f "$cef_dir/archive.json" ] && ! pinned_sha256 "$cef_dir"; then
     echo "Replacing $cef_dir: not the pinned codec build" >&2
     rm -rf "$cef_dir"
   fi
@@ -161,7 +166,7 @@ prepare_cef() {
         mv "$root/$item" "$stage/"
       fi
     done
-    printf '{\n  "type": "minimal",\n  "name": "%s",\n  "sha1": "%s"\n}\n' "$archive_name" "$sha1" > "$stage/archive.json"
+    printf '{\n  "type": "minimal",\n  "name": "%s",\n  "sha1": "%s",\n  "sha256": "%s"\n}\n' "$archive_name" "$sha1" "$CEF_SHA256" > "$stage/archive.json"
     mkdir -p "$versioned_dir"
     rm -rf "$cef_dir"
     mv "$stage" "$cef_dir"

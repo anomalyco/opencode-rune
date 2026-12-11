@@ -91,14 +91,20 @@ if (-not $ArchiveOnly) {
 $env:CEF_PATH = Join-Path $TargetDir 'cef'
 $cefDir = Join-Path $env:CEF_PATH "$CefBuild\$($T.Dir)"
 $archiveName = "cef_binary_$($T.CefVersion)_$($T.Platform)_minimal.tar.bz2"
-# cef-dll-sys downloads Spotify's stock 158.0.7 into the same folder when a build runs without this
-# script first; it has no codecs, so it must not be packaged in place of the pinned build.
-if ((Test-Path (Join-Path $cefDir 'archive.json')) -and
-    -not (Select-String -Quiet -SimpleMatch -Pattern "cef_binary_$($T.CefVersion)_$($T.Platform)_minimal.tar.bz2" -Path (Join-Path $cefDir 'archive.json'))) {
-  Write-Host "Replacing $cefDir: not the pinned codec build"
-  Remove-Item -Recurse -Force $cefDir
+# cef-dll-sys downloads Spotify's stock build of this CEF version into the same folder when a build
+# runs without this script first. Its archive can carry the same filename as ours, so the SHA-256
+# recorded in archive.json is what tells them apart; anything else has no codecs and must not be
+# packaged in place of the pin.
+$archiveJson = Join-Path $cefDir 'archive.json'
+if (Test-Path $archiveJson) {
+  $cached = $null
+  try { $cached = Get-Content -Raw $archiveJson | ConvertFrom-Json } catch { }
+  if (-not $cached -or "$($cached.sha256)" -ne $T.Sha256) {
+    Write-Host "Replacing ${cefDir}: not the pinned codec build"
+    Remove-Item -Recurse -Force $cefDir
+  }
 }
-if (-not (Test-Path (Join-Path $cefDir 'archive.json'))) {
+if (-not (Test-Path $archiveJson)) {
   $download = Join-Path $env:CEF_PATH $archiveName
   if (-not (Test-Path $download)) {
     New-Item -ItemType Directory -Force $env:CEF_PATH | Out-Null
@@ -120,7 +126,7 @@ if (-not (Test-Path (Join-Path $cefDir 'archive.json'))) {
   Get-ChildItem (Join-Path $root 'Resources') | Move-Item -Destination $cefDir
   foreach ($name in 'CMakeLists.txt', 'cmake', 'include', 'libcef_dll', 'CREDITS.html', 'LICENSE.txt') { Move-Item (Join-Path $root $name) $cefDir }
   $sha1 = (Get-FileHash -Algorithm SHA1 $download).Hash.ToLower()
-  @{ type = 'minimal'; name = $archiveName; sha1 = $sha1 } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $cefDir 'archive.json')
+  @{ type = 'minimal'; name = $archiveName; sha1 = $sha1; sha256 = $sha } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $cefDir 'archive.json')
   Remove-Item -Recurse -Force $unpack
 }
 

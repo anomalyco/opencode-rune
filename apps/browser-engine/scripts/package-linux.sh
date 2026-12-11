@@ -120,15 +120,20 @@ mkdir -p "$CEF_PATH"
 archive_name="cef_binary_${cef_full_version}_${cef_platform}_minimal.tar.bz2"
 versioned_dir="$CEF_PATH/$cef_build"
 cef_dir="$versioned_dir/$cef_dir_name"
-# cef-dll-sys downloads Spotify's stock 158.0.7 into the same folder when a build runs without
-# this script first; it has no codecs, so it must not be packaged in place of the pinned build.
-if [ -f "$cef_dir/archive.json" ] &&
-   ! grep -Fq "cef_binary_${cef_full_version}_${cef_platform}_minimal.tar.bz2" "$cef_dir/archive.json"; then
+# cef-dll-sys downloads Spotify's stock build of this CEF version into the same folder when a build
+# runs without this script first. Its archive can carry the same filename as ours, so the SHA-256
+# recorded in archive.json is what tells them apart; anything else has no codecs and must not be
+# packaged in place of the pin.
+pinned_sha256() { # <cef dir>
+  [ -f "$1/archive.json" ] &&
+    [ "$(jq -r '.sha256 // empty' "$1/archive.json" 2>/dev/null || true)" = "$cef_sha256" ]
+}
+if [ -f "$cef_dir/archive.json" ] && ! pinned_sha256 "$cef_dir"; then
   echo "Replacing $cef_dir: not the pinned codec build" >&2
   rm -rf "$cef_dir"
 fi
 if [ ! -d "$versioned_dir" ] && [ -f "$CEF_PATH/archive.json" ] && [ -f "$CEF_PATH/libcef.so" ] &&
-   grep -Fq "cef_binary_${cef_full_version}_${cef_platform}_minimal.tar.bz2" "$CEF_PATH/archive.json"; then
+   pinned_sha256 "$CEF_PATH"; then
   cef_dir="$CEF_PATH"
 elif [ ! -f "$cef_dir/archive.json" ] || [ ! -f "$cef_dir/libcef.so" ]; then
   download="$CEF_PATH/$archive_name"
@@ -156,7 +161,8 @@ elif [ ! -f "$cef_dir/archive.json" ] || [ ! -f "$cef_dir/libcef.so" ]; then
       mv "$root/$item" "$stage/"
     fi
   done
-  jq -n --arg name "$archive_name" --arg sha1 "$sha1" '{type:"minimal",name:$name,sha1:$sha1}' > "$stage/archive.json"
+  jq -n --arg name "$archive_name" --arg sha1 "$sha1" --arg sha256 "$cef_sha256" \
+    '{type:"minimal",name:$name,sha1:$sha1,sha256:$sha256}' > "$stage/archive.json"
   mkdir -p "$versioned_dir"
   rm -rf "$cef_dir"
   mv "$stage" "$cef_dir"
