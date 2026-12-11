@@ -108,10 +108,10 @@ pub(crate) fn listed(host: &mut dyn SubagentsHost, attempt: u64, reply: JobListR
                         .get(&scope)
                         .into_iter()
                         .flat_map(JobTracker::running)
+                        // Match server `sessionID` tree filtering (`packages/core/src/session/background.ts:101`):
+                        // querying a child session must not erase its parent's running subagent job.
                         .filter(|j| {
                             j.session_id == queried
-                                || j.owner() == queried
-                                || ancestors(host, j.owner()).take(32).any(|a| a == queried)
                                 || ancestors(host, &j.session_id).take(32).any(|a| a == queried)
                         })
                         .map(|j| j.id.clone())
@@ -121,9 +121,7 @@ pub(crate) fn listed(host: &mut dyn SubagentsHost, attempt: u64, reply: JobListR
             };
             if let Some(tracker) = host.shells_mut().jobs.get_mut(&scope) {
                 tracker.listed_with(attempt, jobs, |queried, job| {
-                    job.session_id == queried
-                        || job.owner() == queried
-                        || in_tree.iter().any(|id| id == &job.id)
+                    job.session_id == queried || in_tree.iter().any(|id| id == &job.id)
                 });
             }
         }

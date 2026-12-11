@@ -74,6 +74,10 @@ impl Shells {
                 .saturating_add(tracker.heap_bytes());
         }
 
+        if let Ok(cap) = self.capsule_track.try_borrow() {
+            total = total.saturating_add(cap.heap_bytes());
+        }
+
         if let Ok(followable) = self.followable.try_borrow() {
             total = total.saturating_add(followable.entries.capacity().saturating_mul(size_of::<FollowableEntry>()));
             for e in &followable.entries {

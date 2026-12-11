@@ -412,9 +412,7 @@ impl JobTracker {
                 Vec::new()
             }
             JobTrackerEvent::Listed { attempt, jobs } => {
-                self.listed_with(attempt, jobs, |queried, job| {
-                    job.session_id == queried || job.owner() == queried
-                });
+                self.listed_with(attempt, jobs, |queried, job| job.session_id == queried);
                 Vec::new()
             }
             JobTrackerEvent::Unsupported { attempt } => {
