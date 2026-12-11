@@ -562,6 +562,11 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // Its own ground runs under the insets; its controls stay clear of them.
     let touch_bar = composer::touch::bar(s, p).map(|bar| bar.pl(8.0 + inset_l).pr(8.0 + inset_r).min_h(57.0 + inset_b).h(57.0 + inset_b).pb(inset_b));
     let foot_clear = if touch_bar.is_none() { inset_b } else { 0.0 };
+    // One shape whether the foot holds anything or not: a plugin filling its slot at idle (after
+    // the first frames) mustn't move the window's tree under a new path, which mounts every
+    // element afresh and puts each scroll view back on its start or end.
+    // Floating windows have rounded outer corners on Linux; maximized and full-screen windows stay flush.
+    let corner_radius = if cfg!(target_os = "linux") && !cx.is_maximized() && !cx.is_full_screen() { 12.0 } else { 0.0 };
     // Full-width row hosting `window-main` + optional `window.right` below the pinned titlebar band.
     // `window-main` MUST omit `.w_full()`: in Taffy an explicit `width: 100%` inside a flex row
     // pushes `plugin-window-right` off-screen.
@@ -593,7 +598,17 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .children(right.elements);
     // One unconditional shape whether `window.right` / `window.bottom` hold anything or not: a
     // plugin filling its slot mustn't move `window-main` under a new path and reset scroll views.
-    let window = col().key("window-column").w_full().h_full().fill(p.bg_deep).child(body).children(bottom.elements).children(touch_bar).pb(foot_clear);
+    let window = col()
+        .key("window-column")
+        .w_full()
+        .h_full()
+        .radius(corner_radius)
+        .clip_rounded(corner_radius)
+        .fill(p.bg_deep)
+        .child(body)
+        .children((!bottom.elements.is_empty()).then(|| col().key("plugin-window-bottom").w_full().children(bottom.elements)))
+        .children(touch_bar)
+        .pb(foot_clear);
     // The web app's `#root` is `p-px` (`packages/app/index.html`; Desktop's renderer isn't): the
     // whole shell sits 1 pt in from the page's edges, and the panels' shadows end there, as `<main>`'s
     // overflow clips them. Sheets and menus, fixed to the page, don't.
