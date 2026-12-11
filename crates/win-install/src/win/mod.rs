@@ -10,6 +10,7 @@ mod electron;
 pub(crate) mod folders;
 mod location;
 mod process;
+pub(crate) mod ready;
 mod receipt;
 mod registry;
 mod scheme;
@@ -17,6 +18,10 @@ mod shortcut;
 
 pub use location::InstallLocation;
 pub use process::{close_running, file_sha256, raw_command_line, running_under};
+pub use ready::{
+    LEGACY_READY_GRACE, ReadyOwner, ReadySweepContext, bundle_version, is_superseded_version,
+    parse_ready_owner, process_gone, should_retire_legacy_staged, should_retire_ready, strip_prefix_ci,
+};
 pub use receipt::{RECEIPT, has_receipt, installed_by_setup, write_receipt};
 use scheme::{SchemeWrite, may_write_scheme, same_path};
 

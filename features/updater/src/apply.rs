@@ -140,7 +140,7 @@ fn run(product: &win_install::Product) -> i32 {
         Ok(m) => log(&format!("retired previous bundle ({})", m.label())),
         Err(e) => log(&format!("previous bundle kept intact for a later launch: {e}")),
     }
-    let swept = super::windows::sweep_post_apply(&a.root);
+    let swept = super::windows::sweep_post_apply(&a.root, &a.version);
     if swept > 0 {
         log(&format!("swept {swept} superseded update bundle(s)"));
     }

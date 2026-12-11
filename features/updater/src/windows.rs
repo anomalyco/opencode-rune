@@ -183,8 +183,13 @@ impl Platform for Windows {
     fn check(&self) -> Result<Option<super::machine::Target>, String> {
         // Re-sweep on checks too so bundles deferred while a post-update helper was still
         // retiring `.old-*` at launch (or transiently locked by a scanner) are reclaimed.
-        let active_staged = self.staged.lock().ok().and_then(|s| s.as_ref().map(|st| st.dir.clone()));
-        sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, active_staged.as_deref());
+        let active_staged = self.staged.lock().ok().and_then(|s| s.as_ref().map(|st| (st.dir.clone(), st.version.clone())));
+        sweep::sweep(
+            &self.root,
+            &self.engine.facts.updates,
+            &self.version,
+            active_staged.as_ref().map(|(d, v)| (d.as_path(), v.as_str())),
+        );
         // A racing launch can own the workspace on the old image. That process must never
         // replace the newer tree it is no longer running from, even on an offline check.
         if let Some(installed) = receipt::at(&self.root)
@@ -209,13 +214,13 @@ impl Platform for Windows {
         if let Some((sha256, staged_dir)) = matched_staged {
             self.verify_quick(&staged_dir)?;
             first_start(&staged_dir.join(EXE));
-            let keep = staged_dir.clone();
+            let (keep, keep_ver) = (staged_dir.clone(), found.version.clone());
             let previous = self.staged.lock().unwrap_or_else(|e| e.into_inner()).replace(Staged { version: found.version, sha256, dir: staged_dir });
             // Retire any superseded stage from earlier in this session outside the mutex.
             if let Some(prev) = previous && prev.dir != keep {
                 bundle::retire_retrying(&prev.dir).ok();
             }
-            sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, Some(&keep));
+            sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, Some((&keep, &keep_ver)));
             return Ok(());
         }
         // Only the path is read under the guard; the disk `stat` runs once the mutex is free.
@@ -242,12 +247,12 @@ impl Platform for Windows {
             })
         })?;
         log(&format!("updater: {} staged in {}", staged.version, staged.dir.display()));
-        let keep = staged.dir.clone();
+        let (keep, keep_ver) = (staged.dir.clone(), staged.version.clone());
         let previous = self.staged.lock().ok().and_then(|mut slot| slot.replace(staged));
         if let Some(prev) = previous && prev.dir != keep {
             bundle::retire_retrying(&prev.dir).ok();
         }
-        sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, Some(&keep));
+        sweep::sweep(&self.root, &self.engine.facts.updates, &self.version, Some((&keep, &keep_ver)));
         Ok(())
     }
 

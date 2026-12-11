@@ -50,8 +50,9 @@ impl Job {
             if mode == Mode::Launch && let Some(engine) = installed.as_ref() {
                 rune::marks::mark("browser.engine.probe.installed");
                 self.ctl.end(EngineStatus::Installed);
-                if let Some(version) = engine.version {
-                    installer::pin_active_version(root, version);
+                if let Some(version) = engine.version
+                    && installer::pin_active_version(root, version).is_ok()
+                {
                     installer::remove_old(root, version);
                 }
                 break;
@@ -107,8 +108,7 @@ impl Job {
                 Ok(()) => {
                     rune::marks::mark("browser.engine.installed");
                     log(&format!("browser engine {} installed in {} µs", release.version, started.elapsed().as_micros()));
-                    if mode != Mode::Update {
-                        installer::pin_active_version(root, release.version);
+                    if mode != Mode::Update && installer::pin_active_version(root, release.version).is_ok() {
                         installer::remove_old(root, release.version);
                     } else {
                         installer::sweep_partials(root);
