@@ -4,13 +4,14 @@
 //! Safety invariants:
 //! - Strictly read-only: never writes to, locks, or creates files inside Electron's `userData`
 //!   directory; cookie SQLite databases are read exclusively through `SnapshotScratch`.
-//! - macOS silent path queries Keychain via `SecItemCopyMatching` with
-//!   `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail` so macOS returns
-//!   `errSecInteractionNotAllowed` instead of ever presenting a Keychain authorization dialog.
+//! - macOS silent path verifies the default login Keychain is unlocked (`SecKeychainCopyDefault` +
+//!   `SecKeychainGetStatus`), suppresses legacy Keychain UI (`SecKeychainSetUserInteractionAllowed(0)`
+//!   under a process lock with RAII restore), and queries `SecItemCopyMatching` with
+//!   `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail` so macOS never presents a dialog.
 //! - Windows unwraps `<electron_userData>/Local State` `os_crypt.encrypted_key` in-process via
-//!   DPAPI `CryptUnprotectData` (silent for the same Windows user).
-//! - Linux combines `peanuts` (`v10`) with `/usr/bin/secret-tool` (`v11`) for Electron's
-//!   channel-appropriate Safe Storage keyring attributes.
+//!   DPAPI `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`.
+//! - Linux combines `peanuts` (`v10`) with a headless, 2 s bounded `secret-tool` lookup (`v11`)
+//!   for Electron's channel-appropriate Safe Storage keyring attributes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -213,7 +214,7 @@ fn electron_key_silent(source: &ElectronCookieSource) -> Option<ChromiumKey> {
 fn electron_key_silent(source: &ElectronCookieSource) -> Option<ChromiumKey> {
     use super::chromium::derive_cbc_key;
 
-    let v11 = super::sources::lookup_linux_keyring(linux_keyring_candidates(source.channel));
+    let v11 = super::sources::lookup_linux_keyring_silent(linux_keyring_candidates(source.channel));
     Some(ChromiumKey::Cbc {
         v10: derive_cbc_key(b"peanuts", 1),
         v11,
@@ -225,16 +226,24 @@ fn electron_key_silent(source: &ElectronCookieSource) -> Option<ChromiumKey> {
 mod macos_keychain {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::Mutex;
 
     type CFTypeRef = *const c_void;
     type CFStringRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFDataRef = *const c_void;
+    type SecKeychainRef = CFTypeRef;
+    type SecKeychainStatus = u32;
     type OSStatus = i32;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_SEC_UNLOCK_STATE_STATUS: SecKeychainStatus = 1 << 0;
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+
+    /// Serializes temporary suppression of process-wide legacy `SecKeychain` user interaction.
+    static KEYCHAIN_SILENT_LOCK: Mutex<()> = Mutex::new(());
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -276,13 +285,21 @@ mod macos_keychain {
         static kSecUseAuthenticationUIFail: CFStringRef;
 
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecKeychainCopyDefault(keychain: *mut SecKeychainRef) -> OSStatus;
+        fn SecKeychainGetStatus(keychain: SecKeychainRef, keychain_status: *mut SecKeychainStatus) -> OSStatus;
+        fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> OSStatus;
+        fn SecKeychainSetUserInteractionAllowed(state: u8) -> OSStatus;
     }
 
     struct OwnedCf(CFTypeRef);
 
     impl OwnedCf {
         fn new(ptr: CFTypeRef) -> Option<Self> {
-            (!ptr.is_null()).then_some(Self(ptr))
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
         }
 
         fn as_ptr(&self) -> CFTypeRef {
@@ -292,9 +309,57 @@ mod macos_keychain {
 
     impl Drop for OwnedCf {
         fn drop(&mut self) {
-            // SAFETY: `self.0` is a non-null CoreFoundation object owned by `Self` under the Create Rule.
-            unsafe { CFRelease(self.0) };
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a non-null CoreFoundation object owned by `Self` under the Create Rule.
+                unsafe { CFRelease(self.0) };
+            }
         }
+    }
+
+    /// RAII guard that disables legacy `SecKeychain` user-interaction prompts and restores the
+    /// prior process flag on drop (must be created and dropped while holding `KEYCHAIN_SILENT_LOCK`).
+    struct UserInteractionGuard {
+        previous: u8,
+    }
+
+    impl UserInteractionGuard {
+        fn suppress() -> Option<Self> {
+            let mut previous: u8 = 1;
+            // SAFETY: `previous` is a valid out-pointer for macOS `Boolean` (`u8`).
+            if unsafe { SecKeychainGetUserInteractionAllowed(&mut previous) } != ERR_SEC_SUCCESS {
+                return None;
+            }
+            // SAFETY: `0` (`false`) disables legacy `SecKeychain` UI dialogs; serialized by `KEYCHAIN_SILENT_LOCK`.
+            if unsafe { SecKeychainSetUserInteractionAllowed(0) } != ERR_SEC_SUCCESS {
+                return None;
+            }
+            Some(Self { previous })
+        }
+    }
+
+    impl Drop for UserInteractionGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the prior macOS `Boolean` user-interaction flag before `KEYCHAIN_SILENT_LOCK` unlocks.
+            let _ = unsafe { SecKeychainSetUserInteractionAllowed(self.previous) };
+        }
+    }
+
+    fn default_keychain_unlocked() -> bool {
+        let mut raw_kc: SecKeychainRef = ptr::null();
+        // SAFETY: `raw_kc` is a valid out-pointer; on `ERR_SEC_SUCCESS`, macOS transfers ownership
+        // of a retained `SecKeychainRef` (a CoreFoundation object released via `CFRelease`).
+        let copy_status = unsafe { SecKeychainCopyDefault(&mut raw_kc) };
+        let kc = OwnedCf::new(raw_kc);
+        if copy_status != ERR_SEC_SUCCESS {
+            return false;
+        }
+        let Some(kc) = kc else {
+            return false;
+        };
+        let mut kc_status: SecKeychainStatus = 0;
+        // SAFETY: `kc` is a valid non-null `SecKeychainRef` and `kc_status` is a valid out-pointer.
+        let status = unsafe { SecKeychainGetStatus(kc.as_ptr(), &mut kc_status) };
+        status == ERR_SEC_SUCCESS && (kc_status & K_SEC_UNLOCK_STATE_STATUS) != 0
     }
 
     pub enum SilentLookup {
@@ -303,10 +368,19 @@ mod macos_keychain {
         NotFound,
     }
 
-    /// Queries the macOS login Keychain for `(service, account)` strictly non-interactively using
-    /// `SecItemCopyMatching` with `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail`.
+    /// Queries the macOS login Keychain for `(service, account)` strictly non-interactively:
+    /// checks that the default login Keychain is unlocked, suppresses legacy `SecKeychain` UI
+    /// prompts under `KEYCHAIN_SILENT_LOCK`, and queries `SecItemCopyMatching` with
+    /// `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail`.
     /// Returns `InteractionNotAllowed` instead of ever presenting a macOS Keychain password dialog.
     pub fn get_generic_password_silent(service: &str, account: &str) -> SilentLookup {
+        let _lock = KEYCHAIN_SILENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_no_ui) = UserInteractionGuard::suppress() else {
+            return SilentLookup::InteractionNotAllowed;
+        };
+        if !default_keychain_unlocked() {
+            return SilentLookup::InteractionNotAllowed;
+        }
         let Ok(svc_len) = isize::try_from(service.len()) else {
             return SilentLookup::NotFound;
         };
@@ -373,7 +447,7 @@ mod macos_keychain {
         // SAFETY: `query` is a valid non-null `CFDictionaryRef` and `out` is a valid out-pointer.
         let status = unsafe { SecItemCopyMatching(query.as_ptr(), &mut out) };
         let result = OwnedCf::new(out);
-        if status == ERR_SEC_INTERACTION_NOT_ALLOWED {
+        if matches!(status, ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_AUTH_FAILED) {
             return SilentLookup::InteractionNotAllowed;
         }
         if status != ERR_SEC_SUCCESS {

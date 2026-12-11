@@ -70,6 +70,99 @@ fn is_probe_cookie(c: &WireCookie) -> bool {
         && c.name == PROBE_COOKIE_NAME
 }
 
+fn normalized_cookie_identity(c: &WireCookie) -> (String, String, String) {
+    let host = c.host.trim_start_matches('.').to_ascii_lowercase();
+    let path = if c.path.starts_with('/') {
+        c.path.clone()
+    } else {
+        "/".to_owned()
+    };
+    (host, path, c.name.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_cookie_batch(
+    mgr: CookieManager,
+    cookies: Vec<WireCookie>,
+    skipped_existing: u32,
+    request_id: u64,
+    mark_mirror: bool,
+    dirty_flag: Arc<AtomicBool>,
+    pump: Sender<crate::Event>,
+    out_tx: Output,
+) {
+    let now = now_unix_secs();
+    let overflow = cookies.len().saturating_sub(MAX_IMPORT_COOKIES) as u32;
+    let mut prepared = Vec::with_capacity(cookies.len().min(MAX_IMPORT_COOKIES));
+    let mut pre_failed = overflow;
+    for c in cookies.iter().take(MAX_IMPORT_COOKIES) {
+        if is_probe_cookie(c) {
+            continue;
+        }
+        if let Some(pair) = to_cef_cookie(c, now) {
+            prepared.push(pair);
+        } else {
+            pre_failed = pre_failed.saturating_add(1);
+        }
+    }
+    if prepared.is_empty() {
+        let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
+            request_id,
+            imported: 0,
+            failed: pre_failed,
+            skipped_existing,
+            aborted_nonempty: false,
+            error: None,
+        });
+        return;
+    }
+    let remaining = Arc::new(AtomicUsize::new(prepared.len()));
+    let imported = Arc::new(AtomicU32::new(0));
+    let failed = Arc::new(AtomicU32::new(pre_failed));
+
+    for (url, cef_cookie) in prepared {
+        let rem = remaining.clone();
+        let imp = imported.clone();
+        let fail = failed.clone();
+        let mgr_done = mgr.clone();
+        let out_done = out_tx.clone();
+        let dirty_done = dirty_flag.clone();
+        let pump_done = pump.clone();
+        let mut cb = set_cookie_cb(move |ok| {
+            if ok {
+                imp.fetch_add(1, Ordering::Relaxed);
+            } else {
+                fail.fetch_add(1, Ordering::Relaxed);
+            }
+            if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let imp_total = imp.load(Ordering::Relaxed);
+                let fail_total = fail.load(Ordering::Relaxed);
+                let mut flush = completion_cb(move || {
+                    if mark_mirror {
+                        dirty_done.store(true, Ordering::Release);
+                        let _ = pump_done.send(crate::Event::Pump(0));
+                    }
+                    let _ = out_done.send(EngineMsg::ProfileCookiesImported {
+                        request_id,
+                        imported: imp_total,
+                        failed: fail_total,
+                        skipped_existing,
+                        aborted_nonempty: false,
+                        error: None,
+                    });
+                });
+                if mgr_done.flush_store(Some(&mut flush)) == 0 {
+                    // Drop of `flush` fires `CompletionOnce::drop`.
+                }
+            }
+        });
+        let url_cef = CefString::from(url.as_str());
+        if mgr.set_cookie(Some(&url_cef), Some(&cef_cookie), Some(&mut cb)) == 0 {
+            // Drop of `cb` triggers `SetOnce::drop` (`ok = false`).
+        }
+    }
+}
+
 fn now_unix_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -275,14 +368,19 @@ fn reconcile_cookie(
 struct VisitDone {
     cookies: Mutex<Vec<WireCookie>>,
     include_probe: bool,
-    on_done: Mutex<Option<Box<dyn FnOnce(Vec<WireCookie>) + Send>>>,
+    failed: AtomicBool,
+    on_done: Mutex<Option<Box<dyn FnOnce(Result<Vec<WireCookie>, &'static str>) + Send>>>,
 }
 
 impl Drop for VisitDone {
     fn drop(&mut self) {
         if let Some(cb) = self.on_done.lock().unwrap().take() {
-            let cookies = std::mem::take(&mut *self.cookies.lock().unwrap());
-            cb(cookies);
+            if self.failed.load(Ordering::Acquire) {
+                cb(Err("visit_all_cookies_rejected"));
+            } else {
+                let cookies = std::mem::take(&mut *self.cookies.lock().unwrap());
+                cb(Ok(cookies));
+            }
         }
     }
 }
@@ -313,16 +411,18 @@ wrap_cookie_visitor! {
 
 pub(crate) fn visit_all<F>(mgr: &CookieManager, include_probe: bool, on_done: F)
 where
-    F: FnOnce(Vec<WireCookie>) + Send + 'static,
+    F: FnOnce(Result<Vec<WireCookie>, &'static str>) + Send + 'static,
 {
     let state = Arc::new(VisitDone {
         cookies: Mutex::new(Vec::new()),
         include_probe,
+        failed: AtomicBool::new(false),
         on_done: Mutex::new(Some(Box::new(on_done))),
     });
-    let mut visitor = CollectCookiesVisitor::new(state);
+    let mut visitor = CollectCookiesVisitor::new(state.clone());
     if mgr.visit_all_cookies(Some(&mut visitor)) == 0 {
-        // `visitor` drops immediately and triggers `VisitDone::drop` with an empty list.
+        state.failed.store(true, Ordering::Release);
+        // `visitor` and `state` drop immediately and trigger `VisitDone::drop` with `Err`.
     }
 }
 
@@ -631,19 +731,35 @@ impl CookieController {
             let _ = out_tx.send(EngineMsg::ProfileCookies {
                 request_id,
                 cookies: Vec::new(),
+                error: Some("cookie_manager_unavailable".to_owned()),
             });
             return;
         };
-        visit_all(&mgr, false, move |cookies| {
-            let _ = out_tx.send(EngineMsg::ProfileCookies { request_id, cookies });
+        visit_all(&mgr, false, move |res| {
+            let msg = match res {
+                Ok(cookies) => EngineMsg::ProfileCookies {
+                    request_id,
+                    cookies,
+                    error: None,
+                },
+                Err(err) => EngineMsg::ProfileCookies {
+                    request_id,
+                    cookies: Vec::new(),
+                    error: Some(err.to_owned()),
+                },
+            };
+            let _ = out_tx.send(msg);
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_batch(
         &self,
         contexts: &ContextPool,
         partition: Option<&str>,
         cookies: Vec<WireCookie>,
+        only_if_empty: bool,
+        preserve_existing: bool,
         request_id: u64,
         out_tx: Output,
     ) {
@@ -652,76 +768,77 @@ impl CookieController {
                 request_id,
                 imported: 0,
                 failed: cookies.len() as u32,
+                skipped_existing: 0,
+                aborted_nonempty: false,
+                error: Some("cookie_manager_unavailable".to_owned()),
             });
             return;
         };
-        let now = now_unix_secs();
-        let overflow = cookies.len().saturating_sub(MAX_IMPORT_COOKIES) as u32;
-        let mut prepared = Vec::with_capacity(cookies.len().min(MAX_IMPORT_COOKIES));
-        let mut pre_failed = overflow;
-        for c in cookies.iter().take(MAX_IMPORT_COOKIES) {
-            if is_probe_cookie(c) {
-                continue;
-            }
-            if let Some(pair) = to_cef_cookie(c, now) {
-                prepared.push(pair);
-            } else {
-                pre_failed = pre_failed.saturating_add(1);
-            }
-        }
-        if prepared.is_empty() {
-            let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
-                request_id,
-                imported: 0,
-                failed: pre_failed,
-            });
-            return;
-        }
-        let remaining = Arc::new(AtomicUsize::new(prepared.len()));
-        let imported = Arc::new(AtomicU32::new(0));
-        let failed = Arc::new(AtomicU32::new(pre_failed));
         let mark_mirror = partition.is_none() && self.share_sign_ins;
         let dirty_flag = self.dirty_all_profile.clone();
         let pump = self.pump.clone();
 
-        for (url, cef_cookie) in prepared {
-            let rem = remaining.clone();
-            let imp = imported.clone();
-            let fail = failed.clone();
-            let mgr_done = mgr.clone();
-            let out_done = out_tx.clone();
-            let dirty_done = dirty_flag.clone();
-            let pump_done = pump.clone();
-            let mut cb = set_cookie_cb(move |ok| {
-                if ok {
-                    imp.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    fail.fetch_add(1, Ordering::Relaxed);
-                }
-                if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let imp_total = imp.load(Ordering::Relaxed);
-                    let fail_total = fail.load(Ordering::Relaxed);
-                    let mut flush = completion_cb(move || {
-                        if mark_mirror {
-                            dirty_done.store(true, Ordering::Release);
-                            let _ = pump_done.send(crate::Event::Pump(0));
-                        }
-                        let _ = out_done.send(EngineMsg::ProfileCookiesImported {
-                            request_id,
-                            imported: imp_total,
-                            failed: fail_total,
-                        });
+        if !only_if_empty && !preserve_existing {
+            write_cookie_batch(mgr, cookies, 0, request_id, mark_mirror, dirty_flag, pump, out_tx);
+            return;
+        }
+
+        let mgr_write = mgr.clone();
+        visit_all(&mgr, false, move |existing_res| {
+            let existing = match existing_res {
+                Ok(list) => list,
+                Err(err) => {
+                    let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
+                        request_id,
+                        imported: 0,
+                        failed: cookies.len() as u32,
+                        skipped_existing: 0,
+                        aborted_nonempty: false,
+                        error: Some(err.to_owned()),
                     });
-                    if mgr_done.flush_store(Some(&mut flush)) == 0 {
-                        // Drop of `flush` fires `CompletionOnce::drop`.
+                    return;
+                }
+            };
+            if only_if_empty && !existing.is_empty() {
+                let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
+                    request_id,
+                    imported: 0,
+                    failed: 0,
+                    skipped_existing: 0,
+                    aborted_nonempty: true,
+                    error: None,
+                });
+                return;
+            }
+            let (to_write, skipped_existing) = if preserve_existing && !existing.is_empty() {
+                let existing_keys: HashSet<(String, String, String)> = existing
+                    .iter()
+                    .map(normalized_cookie_identity)
+                    .collect();
+                let mut kept = Vec::with_capacity(cookies.len());
+                let mut skipped = 0u32;
+                for c in cookies {
+                    if existing_keys.contains(&normalized_cookie_identity(&c)) {
+                        skipped = skipped.saturating_add(1);
+                    } else {
+                        kept.push(c);
                     }
                 }
-            });
-            let url_cef = CefString::from(url.as_str());
-            if mgr.set_cookie(Some(&url_cef), Some(&cef_cookie), Some(&mut cb)) == 0 {
-                // Drop of `cb` triggers `SetOnce::drop` (`ok = false`).
-            }
-        }
+                (kept, skipped)
+            } else {
+                (cookies, 0)
+            };
+            write_cookie_batch(
+                mgr_write,
+                to_write,
+                skipped_existing,
+                request_id,
+                mark_mirror,
+                dirty_flag,
+                pump,
+                out_tx,
+            );
+        });
     }
 
     pub fn delete_one(
@@ -1084,8 +1201,8 @@ impl CookieController {
         let remote_mgr_r = remote_mgr.clone();
         let remote_mgr_w = remote_mgr.clone();
 
-        visit_all(&profile_mgr, false, move |profile_list| {
-            visit_all(&remote_mgr_r, false, move |remote_list| {
+        visit_all(&profile_mgr, false, move |profile_res| {
+            visit_all(&remote_mgr_r, false, move |remote_res| {
                 let batch = batch;
                 let initial_guard = initial_guard;
                 if cancel.load(Ordering::Acquire) != LIVE {
@@ -1095,6 +1212,13 @@ impl CookieController {
                     }
                     return;
                 }
+                let (Ok(profile_list), Ok(remote_list)) = (profile_res, remote_res) else {
+                    in_flight.store(false, Ordering::Release);
+                    if let Some((request_id, out_tx)) = notify {
+                        let _ = out_tx.send(EngineMsg::ProfileActionDone { request_id, ok: false });
+                    }
+                    return;
+                };
                 let mut profile_map = HashMap::with_capacity(profile_list.len());
                 for c in profile_list {
                     profile_map.insert(CookieKey::from_cookie(&c), c);

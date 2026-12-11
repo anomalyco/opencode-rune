@@ -8,6 +8,17 @@ use serde::de::DeserializeOwned;
 use crate::cache::{ColdRead, Doc, Lookup, PostLoadGuard};
 use crate::{Cmd, Loaded, Storage, WindowFrame};
 
+/// Outcome of an atomic compare-and-set claim on a `state` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateClaim {
+    /// Claim won; the claim value is now resident in memory and queued for WAL commit.
+    Claimed,
+    /// Predicate declined the claim; carries the existing resident value (if any).
+    Rejected(Option<Arc<str>>),
+    /// Target namespace is not loaded yet or backing storage is unavailable.
+    Unavailable,
+}
+
 /// Namespaced key-value state (`state(name, key, value)`), as Desktop's `platform.storage(name)`.
 /// Values are JSON text.
 pub struct StateStore<'a> {
@@ -67,6 +78,70 @@ impl StateStore<'_> {
 
     pub fn delete(&self, name: &str, key: &str) -> u64 {
         self.put(name, key, None)
+    }
+
+    /// Atomically inspects `(name, key)` under the cache lock and, if the row is resident and
+    /// `can_claim` accepts its current value, writes `claim_value`, queues it for durable commit,
+    /// and returns [`StateClaim::Claimed`]. Serializes concurrent windows sharing one [`Storage`].
+    pub fn try_claim(
+        &self,
+        name: &str,
+        key: &str,
+        claim_value: impl Into<Arc<str>>,
+        can_claim: impl FnOnce(Option<&str>) -> bool,
+    ) -> StateClaim {
+        let claim_value = claim_value.into();
+        let mut cache = self.storage.cache();
+        let current = match cache.get(name, key) {
+            Lookup::Ready(v) => v,
+            Lookup::Pending => return StateClaim::Unavailable,
+        };
+        if !can_claim(current.as_deref()) {
+            return StateClaim::Rejected(current);
+        }
+        cache.set(name, key.to_owned(), Some(claim_value.clone()));
+        let seq = if self.storage.tracks_dirty_state()
+            && (crate::is_lazy_plugin_namespace(name) || crate::cache::is_cold_boot_row(name, key))
+        {
+            cache.mark_state_dirty(name, key)
+        } else {
+            0
+        };
+        self.storage.send(Cmd::State {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value: Some(claim_value),
+            seq,
+        });
+        drop(cache);
+        self.storage.commit_soon();
+        StateClaim::Claimed
+    }
+
+    /// Atomically deletes `(name, key)` only if its current resident value matches `expected`.
+    pub fn release_claim(&self, name: &str, key: &str, expected: &str) -> bool {
+        let mut cache = self.storage.cache();
+        match cache.get(name, key) {
+            Lookup::Ready(Some(cur)) if cur.as_ref() == expected => {}
+            _ => return false,
+        }
+        cache.set(name, key.to_owned(), None);
+        let seq = if self.storage.tracks_dirty_state()
+            && (crate::is_lazy_plugin_namespace(name) || crate::cache::is_cold_boot_row(name, key))
+        {
+            cache.mark_state_dirty(name, key)
+        } else {
+            0
+        };
+        self.storage.send(Cmd::State {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value: None,
+            seq,
+        });
+        drop(cache);
+        self.storage.commit_soon();
+        true
     }
 
     fn put(&self, name: &str, key: &str, value: Option<Arc<str>>) -> u64 {

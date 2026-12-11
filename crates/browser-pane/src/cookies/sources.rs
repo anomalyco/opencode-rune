@@ -612,7 +612,9 @@ fn chromium_key(def: &Definition) -> Option<ChromiumKey> {
 #[allow(unsafe_code)]
 pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
 
     let len = u32::try_from(blob.len()).ok()?;
     let input = CRYPT_INTEGER_BLOB {
@@ -623,7 +625,9 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: `input` points to valid read-only `blob` bytes for the duration of the synchronous
     // Win32 call; `CryptUnprotectData` allocates `output.pbData` with `LocalAlloc` on success,
     // which we copy, zeroize in place, and unconditionally release via `LocalFree` below.
-    let ok = unsafe { CryptUnprotectData(&input, None, None, None, None, 0, &mut output) };
+    let ok = unsafe {
+        CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+    };
     if ok.is_err() || output.pbData.is_null() {
         return None;
     }
@@ -652,8 +656,84 @@ fn chromium_key(def: &Definition) -> Option<ChromiumKey> {
     None
 }
 
+/// Silent, non-interactive Linux Secret Service lookup used by automatic Electron migration:
+/// keeps `DBUS_SESSION_BUS_ADDRESS` so an already-unlocked daemon answers over D-Bus, strips GUI
+/// display/askpass variables, passes null stdin, and bounds total wait to 2 s (killing and reaping
+/// `secret-tool` on timeout so a locked keyring can never hang or pop a prompt).
 #[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn lookup_linux_keyring(candidates: &[&str]) -> Option<[u8; 16]> {
+pub(super) fn lookup_linux_keyring_silent(candidates: &[&str]) -> Option<[u8; 16]> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::chromium::derive_cbc_key;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const POLL: Duration = Duration::from_millis(15);
+    const MAX_SECRET_BYTES: u64 = 4096;
+
+    let tool = ["/usr/bin/secret-tool", "/bin/secret-tool"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())?;
+    let bin_dir = Path::new(tool).parent()?;
+    let deadline = Instant::now() + TIMEOUT;
+
+    for app in candidates {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut child = Command::new(tool)
+            .current_dir(bin_dir)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_ASKPASS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .args(["lookup", "application", app])
+            .spawn()
+            .ok()?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        child.kill().ok();
+                        child.wait().ok();
+                        return None;
+                    }
+                    std::thread::sleep(POLL);
+                }
+                Err(_) => {
+                    child.kill().ok();
+                    child.wait().ok();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status else {
+            continue;
+        };
+        let mut stdout = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            out.take(MAX_SECRET_BYTES).read_to_end(&mut stdout).ok();
+        }
+        if !status.success() {
+            zeroize_bytes(&mut stdout);
+            continue;
+        }
+        let len = trim_trailing_newlines(&stdout).len();
+        let key = (len > 0).then(|| derive_cbc_key(&stdout[..len], 1));
+        zeroize_bytes(&mut stdout);
+        if key.is_some() {
+            return key;
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn lookup_linux_keyring(candidates: &[&str]) -> Option<[u8; 16]> {
     use std::process::{Command, Stdio};
 
     use super::chromium::derive_cbc_key;

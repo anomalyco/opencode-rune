@@ -142,11 +142,15 @@ pub enum ProfileEvent {
     CookiesListed {
         request_id: u64,
         cookies: Vec<WireCookie>,
+        error: Option<String>,
     },
     CookiesImported {
         request_id: u64,
         imported: u32,
         failed: u32,
+        skipped_existing: u32,
+        aborted_nonempty: bool,
+        error: Option<String>,
     },
     ProbeReady {
         request_id: u64,

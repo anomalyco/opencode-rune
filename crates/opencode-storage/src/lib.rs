@@ -59,7 +59,7 @@ pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
 pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
-pub use stores::{CacheStore, DocumentStore, PreviewStore, StateStore, WindowStore};
+pub use stores::{CacheStore, DocumentStore, PreviewStore, StateClaim, StateStore, WindowStore};
 
 /// Why writes to the database fail, while they keep failing: the disk is full, or something else
 /// (the error's words). What failed stays in memory and is written again once a write succeeds
