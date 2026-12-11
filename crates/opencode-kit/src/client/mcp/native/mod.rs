@@ -154,18 +154,18 @@ fn dispatch_initial_dial(ctx: ConnContext) {
 
 fn spawn_dial_dispatcher(state: &mut DialDispatcherState, ctx: ConnContext) -> Option<ConnContext> {
     let (tx, rx) = sync_channel::<ConnContext>(DIAL_DISPATCH_CAP);
-    if let Err(TrySendError::Full(ctx) | TrySendError::Disconnected(ctx)) = tx.try_send(ctx) {
-        return Some(ctx);
-    }
     match std::thread::Builder::new()
         .name("opencode-mcp-dial-dispatch".to_owned())
         .spawn(move || run_dial_dispatcher(rx))
     {
-        Ok(_) => {
-            *state = DialDispatcherState::Running(tx);
-            None
-        }
-        Err(_) => rx.try_recv().ok(),
+        Ok(_) => match tx.try_send(ctx) {
+            Ok(()) => {
+                *state = DialDispatcherState::Running(tx);
+                None
+            }
+            Err(TrySendError::Full(ctx) | TrySendError::Disconnected(ctx)) => Some(ctx),
+        },
+        Err(_) => Some(ctx),
     }
 }
 
