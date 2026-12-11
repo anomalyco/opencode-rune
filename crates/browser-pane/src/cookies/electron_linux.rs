@@ -2,29 +2,38 @@
 //! browser cookie migration.
 //!
 //! Safety invariants:
-//! - Talks directly to the session D-Bus in-process over a single `zbus::Connection` so the
+//! - Talks directly to the session D-Bus in-process over a private `zbus::Connection` so the
 //!   `plain` Secret Service session stays bound to the same unique bus sender across
-//!   `OpenSession` -> `GetSecrets` -> `Session.Close`.
-//! - Queries `org.freedesktop.DBus.NameHasOwner("org.freedesktop.secrets")` first so a dormant
-//!   Secret Service daemon (e.g. disabled KWallet or headless session) is never auto-activated.
+//!   `OpenSession` -> `GetSecrets` -> `Session.Close`, and explicitly closes/drops the connection
+//!   afterward so `dbus-daemon` reclaims any session owned by it.
+//! - Resolves `org.freedesktop.DBus.GetNameOwner("org.freedesktop.secrets")` first and pins every
+//!   subsequent call (`SearchItems`, `OpenSession`, `GetSecrets`, `Session.Close`) to the returned
+//!   unique bus name (`:1.xxx`, verified `starts_with(':')`). Calling a unique bus name can never
+//!   D-Bus-activate a dormant Secret Service daemon even if the owner exits mid-call.
 //! - Calls ONLY `SearchItems`, `OpenSession("plain")`, `GetSecrets`, and `Session.Close` —
 //!   NEVER calls `Service.Unlock` and NEVER spawns `secret-tool`.
 //! - Inspects ONLY the first (`unlocked`) list returned by `SearchItems`; locked items fail
 //!   closed silently. If an unlocked item relocks before `GetSecrets`, `GetSecrets` returns empty
 //!   or `IsLocked` with zero GUI prompt.
-//! - Enforces a strict 2-second total deadline across all D-Bus calls, caps secret payloads at
-//!   4 KiB, and zeroizes all returned secret/parameter byte buffers before returning.
+//! - Enforces a strict 2-second total deadline across all D-Bus calls, reserves tail budget for
+//!   `Session.Close` + `Connection::close` (capping `GetSecrets` to `min(remaining, 1700ms)`),
+//!   caps secret payloads at 4 KiB, and zeroizes all returned secret/parameter byte buffers before
+//!   returning.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use zbus::names::UniqueName;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::chromium::derive_cbc_key;
 use super::sources::{trim_trailing_newlines, zeroize_bytes};
 
 const SECRET_SERVICE_TIMEOUT: Duration = Duration::from_secs(2);
-const SECRET_SERVICE_DEST: &str = "org.freedesktop.secrets";
+const GET_SECRETS_MAX_TIMEOUT: Duration = Duration::from_millis(1700);
+const SESSION_CLOSE_RESERVE: Duration = Duration::from_millis(300);
+const CONN_CLOSE_RESERVE: Duration = Duration::from_millis(50);
+const SECRET_SERVICE_WELL_KNOWN: &str = "org.freedesktop.secrets";
 const SECRET_SERVICE_PATH: &str = "/org/freedesktop/secrets";
 const SECRET_SERVICE_IFACE: &str = "org.freedesktop.secrets.Service";
 const SECRET_SESSION_IFACE: &str = "org.freedesktop.secrets.Session";
@@ -52,26 +61,59 @@ fn is_valid_item_path(path: &str) -> bool {
     is_valid_dbus_object_path(path) && path.starts_with(SECRET_OBJECT_PREFIX)
 }
 
-async fn has_secret_service_owner(conn: &zbus::Connection) -> bool {
-    let Ok(reply) = conn
+async fn with_deadline<T>(
+    deadline: Instant,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    futures_lite::future::or(
+        async move { Some(fut.await) },
+        async move {
+            async_io::Timer::at(deadline).await;
+            None
+        },
+    )
+    .await
+}
+
+async fn run_until(deadline: Instant, fut: impl std::future::Future<Output = ()>) {
+    if Instant::now() >= deadline {
+        return;
+    }
+    futures_lite::future::or(fut, async move {
+        async_io::Timer::at(deadline).await;
+    })
+    .await;
+}
+
+/// Resolves the current unique bus owner (`:1.xxx`) of `org.freedesktop.secrets` without
+/// activating any dormant daemon. Subsequent calls sent directly to this unique bus name can
+/// never trigger D-Bus activation even if the owner exits mid-call.
+async fn get_secret_service_owner(conn: &zbus::Connection) -> Option<String> {
+    let reply = conn
         .call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
-            "NameHasOwner",
-            &SECRET_SERVICE_DEST,
+            "GetNameOwner",
+            &SECRET_SERVICE_WELL_KNOWN,
         )
         .await
-    else {
-        return false;
-    };
-    reply.body().deserialize::<bool>().unwrap_or(false)
+        .ok()?;
+    let owner: String = reply.body().deserialize().ok()?;
+    if owner.starts_with(':') && UniqueName::try_from(owner.as_str()).is_ok() {
+        Some(owner)
+    } else {
+        None
+    }
 }
 
-async fn open_plain_session(conn: &zbus::Connection) -> Option<OwnedObjectPath> {
+async fn open_plain_session(conn: &zbus::Connection, owner: &str) -> Option<OwnedObjectPath> {
     let reply = conn
         .call_method(
-            Some(SECRET_SERVICE_DEST),
+            Some(owner),
             SECRET_SERVICE_PATH,
             Some(SECRET_SERVICE_IFACE),
             "OpenSession",
@@ -84,9 +126,9 @@ async fn open_plain_session(conn: &zbus::Connection) -> Option<OwnedObjectPath> 
     is_valid_session_path(session_path.as_str()).then_some(session_path)
 }
 
-async fn close_session(conn: &zbus::Connection, session_path: &OwnedObjectPath) {
+async fn close_session(conn: &zbus::Connection, owner: &str, session_path: &OwnedObjectPath) {
     conn.call_method(
-        Some(SECRET_SERVICE_DEST),
+        Some(owner),
         session_path,
         Some(SECRET_SESSION_IFACE),
         "Close",
@@ -98,13 +140,14 @@ async fn close_session(conn: &zbus::Connection, session_path: &OwnedObjectPath) 
 
 async fn read_item_secret_key(
     conn: &zbus::Connection,
+    owner: &str,
     item_path: &OwnedObjectPath,
     session_path: &OwnedObjectPath,
 ) -> Option<[u8; 16]> {
     let items = std::slice::from_ref(item_path);
     let reply = conn
         .call_method(
-            Some(SECRET_SERVICE_DEST),
+            Some(owner),
             SECRET_SERVICE_PATH,
             Some(SECRET_SERVICE_IFACE),
             "GetSecrets",
@@ -130,30 +173,33 @@ async fn read_item_secret_key(
 async fn query_secret_service(
     conn: &zbus::Connection,
     candidates: &[&str],
+    work_deadline: Instant,
     deadline: Instant,
 ) -> Option<[u8; 16]> {
-    if !has_secret_service_owner(conn).await {
-        return None;
-    }
+    let owner = with_deadline(work_deadline, get_secret_service_owner(conn))
+        .await
+        .flatten()?;
 
     let mut session_path: Option<OwnedObjectPath> = None;
     let mut found: Option<[u8; 16]> = None;
 
     'outer: for &app in candidates {
-        if Instant::now() >= deadline {
+        if Instant::now() >= work_deadline {
             break;
         }
         let mut attrs: HashMap<&str, &str> = HashMap::with_capacity(1);
         attrs.insert("application", app);
-        let Ok(reply) = conn
-            .call_method(
-                Some(SECRET_SERVICE_DEST),
+        let Some(Ok(reply)) = with_deadline(
+            work_deadline,
+            conn.call_method(
+                Some(owner.as_str()),
                 SECRET_SERVICE_PATH,
                 Some(SECRET_SERVICE_IFACE),
                 "SearchItems",
                 &attrs,
-            )
-            .await
+            ),
+        )
+        .await
         else {
             break;
         };
@@ -174,7 +220,10 @@ async fn query_secret_service(
             continue;
         }
         if session_path.is_none() {
-            let Some(opened) = open_plain_session(conn).await else {
+            let Some(opened) = with_deadline(work_deadline, open_plain_session(conn, &owner))
+                .await
+                .flatten()
+            else {
                 break;
             };
             session_path = Some(opened);
@@ -183,10 +232,22 @@ async fn query_secret_service(
             break;
         };
         for item_path in &valid_unlocked {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            let remaining = work_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
                 break 'outer;
             }
-            if let Some(key) = read_item_secret_key(conn, item_path, session).await {
+            let get_deadline = now + remaining.min(GET_SECRETS_MAX_TIMEOUT);
+            let Some(result) = with_deadline(
+                get_deadline,
+                read_item_secret_key(conn, &owner, item_path, session),
+            )
+            .await
+            else {
+                // GetSecrets hit its timeout margin; break so Session.Close runs cleanly.
+                break 'outer;
+            };
+            if let Some(key) = result {
                 found = Some(key);
                 break 'outer;
             }
@@ -194,37 +255,42 @@ async fn query_secret_service(
     }
 
     if let Some(session) = &session_path {
-        close_session(conn, session).await;
+        let close_deadline = deadline
+            .checked_sub(CONN_CLOSE_RESERVE)
+            .unwrap_or(deadline);
+        run_until(close_deadline, close_session(conn, &owner, session)).await;
     }
     found
 }
 
 async fn lookup_silent_dbus(candidates: &[&str], deadline: Instant) -> Option<[u8; 16]> {
-    let conn = zbus::connection::Builder::session()
+    let work_deadline = deadline
+        .checked_sub(SESSION_CLOSE_RESERVE)
+        .unwrap_or(deadline);
+    let builder = zbus::connection::Builder::session()
         .ok()?
-        .method_timeout(SECRET_SERVICE_TIMEOUT)
-        .build()
+        .method_timeout(SECRET_SERVICE_TIMEOUT);
+    let conn = with_deadline(work_deadline, builder.build())
         .await
-        .ok()?;
-    let key = query_secret_service(&conn, candidates, deadline).await;
-    conn.close().await.ok();
+        .and_then(Result::ok)?;
+    let key = query_secret_service(&conn, candidates, work_deadline, deadline).await;
+    // Explicitly close and drop the private session-bus connection so dbus-daemon reclaims
+    // any Secret Service session owned by this connection even if Session.Close timed out.
+    run_until(deadline, async move {
+        conn.close().await.ok();
+    })
+    .await;
     key
 }
 
 /// Non-unlocking Linux Secret Service lookup for automatic Electron cookie migration.
-/// Uses `org.freedesktop.secrets` directly over the session bus (`SearchItems` ->
-/// `OpenSession("plain")` -> `GetSecrets` -> `Session.Close`) without ever calling `Unlock`
-/// or spawning `secret-tool`.
+/// Resolves `org.freedesktop.secrets` via `GetNameOwner` and pins `SearchItems` ->
+/// `OpenSession("plain")` -> `GetSecrets` -> `Session.Close` to the unique bus name (`:1.xxx`)
+/// without ever calling `Unlock`, activating a dormant daemon, or spawning `secret-tool`.
 pub(super) fn lookup_silent(candidates: &[&str]) -> Option<[u8; 16]> {
     if candidates.is_empty() {
         return None;
     }
     let deadline = Instant::now() + SECRET_SERVICE_TIMEOUT;
-    async_io::block_on(futures_lite::future::or(
-        lookup_silent_dbus(candidates, deadline),
-        async move {
-            async_io::Timer::at(deadline).await;
-            None
-        },
-    ))
+    async_io::block_on(lookup_silent_dbus(candidates, deadline))
 }
