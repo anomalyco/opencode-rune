@@ -80,6 +80,7 @@ pub(crate) fn sync_window_palette(s: &App, cx: &Cx<App>) -> std::sync::Arc<Pal> 
     opencode_ui::readability::set_frame(s.settings.readability(), dilated);
     opencode_ui::odometer::set_reduced_motion(s.effective_reduced_motion(cx.system_reduced_motion()));
     opencode_ui::style::set_a11y_active(cx.a11y_active());
+    opencode_ui::style::set_render_tier(cx.render_tier());
     pal(s.dark(cx))
 }
 
@@ -131,7 +132,10 @@ pub(crate) fn active_zoom(user_zoom: f32) -> f32 {
 /// into the device scale, so every size, border, icon and motion is the zoomed one.
 pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     s.bump_view_runs();
+    let render_tier = cx.render_tier();
     s.set_active_renderer(cx.renderer_kind());
+    s.set_render_tier(render_tier);
+    crate::appearance::note_render_tier(render_tier);
     rune::Tracked::untracked(&s.plugins).shared.images.borrow().sync_frame(s.view_runs());
     let a11y_active = cx.a11y_active();
     if let Some(term) = s.kernel.slots.try_untracked(&crate::terminal::TERMINAL) {

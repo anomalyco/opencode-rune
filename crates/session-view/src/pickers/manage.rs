@@ -445,7 +445,7 @@ fn header<S: PickerHost>(s: &S, p: &Pal, sec: &ManageSection<'_>, open: bool, se
             .child(icon(mark::mark(first), 16.0).color(p.icon))
             .child(text(name.to_owned()).font(UI_MED).color(p.text).truncate().shrink().min_w(0.0))
             .child(icon(&ic::CHEVRON_DOWN, 14.0).key("chevron").color(p.icon_muted).ml(-2.0)
-                .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()));
+                .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()));
     if !searching {
         trigger = trigger.hover(p.hover).press(p.pressed).on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();

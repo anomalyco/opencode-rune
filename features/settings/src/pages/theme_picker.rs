@@ -171,7 +171,7 @@ pub fn trigger<H: SettingsHost + 'static>(s: &H, p: &Pal, committed_id: &str, co
             icon(&ic::CHEVRON_DOWN, 14.0)
                 .color(p.icon_muted)
                 .ml(-2.0)
-                .rotate(if open { std::f32::consts::PI } else { 0.0 }),
+                .icon_rotation(if open { std::f32::consts::PI } else { 0.0 }),
         );
     if let Some((scrim, placed)) = popover_portals(s, p) {
         btn = btn

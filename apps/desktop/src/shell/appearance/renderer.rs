@@ -75,9 +75,38 @@ pub fn launch_renderer() -> Renderer {
 }
 
 /// Effective renderer driving this launch after applying `RUNE_CPU_FIRST` over [`launch_renderer`].
-#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
 pub fn effective_launch_renderer() -> Renderer {
     env_renderer_override().unwrap_or_else(launch_renderer)
+}
+
+/// Latest settled rendering tier observed across this process's windows (`0 = None`, else
+/// `RenderTier::to_u8`), used to defer speculative GPU effect prewarming until real hardware
+/// capability is confirmed.
+static OBSERVED_TIER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records a window's settled rendering tier (`Cx::render_tier`).
+pub fn note_render_tier(tier: Option<rune::RenderTier>) {
+    if let Some(tier) = tier {
+        OBSERVED_TIER.store(tier.to_u8(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Speculative effect-pipeline prewarm for a new window (`App::prewarm_effects`).
+///
+/// Defers speculative `BACKDROP_BLUR` prewarming while hardware capability is still unknown during
+/// launch or whenever software rendering is configured or settled, without disabling actual
+/// hardware `backdrop_blur` effects.
+pub fn launch_prewarm_effects() -> rune::PrewarmEffects {
+    if effective_launch_renderer() == Renderer::Cpu {
+        return rune::PrewarmEffects::NONE;
+    }
+    if OBSERVED_TIER.load(std::sync::atomic::Ordering::Relaxed) == rune::RenderTier::HardwareGpu.to_u8() {
+        rune::PrewarmEffects::BACKDROP_BLUR
+            | rune::PrewarmEffects::ISOLATION
+            | rune::PrewarmEffects::LAYER_BLUR
+    } else {
+        rune::PrewarmEffects::NONE
+    }
 }
 
 /// Rune's [`rune::CpuFirst`] startup policy for this launch, derived from [`launch_renderer`].

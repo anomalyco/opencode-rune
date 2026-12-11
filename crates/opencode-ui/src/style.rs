@@ -174,6 +174,7 @@ thread_local! {
     static POINTER: std::cell::Cell<Pointer> = const { std::cell::Cell::new(Pointer::Hover) };
     static SAFE_AREA: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     static PERMANENT_CPU_CANVAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RENDER_TIER: std::cell::Cell<Option<rune::RenderTier>> = const { std::cell::Cell::new(None) };
     static STICKY_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     // Default true so standalone viewers and wasm32 DOM a11y keep labels until a window sets it.
     static A11Y_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -228,6 +229,17 @@ pub fn set_a11y_active(active: bool) { A11Y_ACTIVE.set(active); }
 pub fn a11y_active() -> bool { A11Y_ACTIVE.get() }
 /// The page draws on `CpuCanvas` permanently (no WebGPU, or hand-over/device failed).
 pub fn permanent_cpu_canvas() -> bool { PERMANENT_CPU_CANVAS.get() }
+/// Pushes this window's settled rendering tier (`Cx::render_tier`) for lower UI crates.
+pub fn set_render_tier(tier: Option<rune::RenderTier>) { RENDER_TIER.set(tier); }
+/// Window-scoped settled rendering tier (`Cx::render_tier`), or `None` while probing /
+/// pending CPU-first handover or in an unclassified runtime.
+pub fn render_tier() -> Option<rune::RenderTier> { RENDER_TIER.get() }
+/// Whether this window is settled on a software rendering tier (`SoftwareCpu` or
+/// `SoftwareGpu`) or permanently on the web `CpuCanvas`. Returns `false` on hardware GPUs
+/// and while the tier is still `None` (probing / pending handover), preserving hardware visuals.
+pub fn settled_software() -> bool {
+    PERMANENT_CPU_CANVAS.get() || RENDER_TIER.get().is_some_and(rune::RenderTier::is_software)
+}
 /// Sets where the rows built next stick their headers; `timeline` sets it before building rows.
 pub fn set_sticky_top(top: f32) { STICKY_TOP.set(top); }
 /// Where a timeline row's header sticks: under the session header while one shows over the

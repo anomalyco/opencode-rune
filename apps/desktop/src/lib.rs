@@ -448,21 +448,15 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // 2.2.7 Tabs through Home, Search sessions, New session, a reply's buttons and the
             // prompt, where AppKit's rule left only the prompt and the tab strip.
             .tab_visits_controls(true)
-            // The composer's file-drag drop zone blurs what is behind it (the app's only
-            // `backdrop_blur` surface; jump-to-latest uses its 92% `p.frost` tint directly to keep
-            // macOS AFBC active). Rune compiles that pipeline on a low-priority thread once the
-            // window rests (opt-in since rune#2006, per effect since rune#2011), so the first drag
-            // does not wait for the GPU driver (~80-100 ms cold).
+            // Defer speculative `BACKDROP_BLUR` prewarming while hardware capability is unknown
+            // during launch or on software renderers; actual hardware effects remain enabled and
+            // compile lazily on first use, while later windows prewarm once `HardwareGpu` settles.
             // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
             // glibc while Rust uses mimalloc; opt in to Rune's off-UI-thread malloc_trim, which
             // runs both on `App::on_rest` and every 30 s of sustained active drawing via
             // `RestEffect::TrimUnused`.
             .trim_c_heap_at_rest(true)
-            .prewarm_effects(
-                rune::PrewarmEffects::BACKDROP_BLUR
-                    | rune::PrewarmEffects::ISOLATION
-                    | rune::PrewarmEffects::LAYER_BLUR,
-            )
+            .prewarm_effects(appearance::launch_prewarm_effects())
             .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
             .chrome(rune::Chrome {
                 full_size_content: true,
@@ -657,8 +651,9 @@ pub fn run_native() {
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
+    // Inert on Windows/Linux; also skip the startup span when `RUNE_CPU_FIRST=only` or `--renderer cpu`.
     #[cfg(not(target_os = "macos"))]
-    if appearance::explicit_renderer_arg() != Some(settings::Renderer::Cpu) {
+    if appearance::renderer_override().map(settings::RendererOverride::renderer) != Some(settings::Renderer::Cpu) {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     // Windows: no GPU before the first frame. Rune paints it on the CPU and makes the window's GPU

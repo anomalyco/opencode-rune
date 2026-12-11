@@ -339,7 +339,7 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
             .child(
                 icon(&ic::CHEVRON_DOWN, 14.0)
                     .color(p.icon_muted)
-                    .rotate(if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
+                    .icon_rotation(if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
                     .mirror_in_rtl(),
             )
     });
@@ -420,7 +420,7 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
                     .child(
                         icon(&ic::CHEVRON_DOWN, 14.0)
                             .color(p.icon)
-                            .rotate(-std::f32::consts::FRAC_PI_2)
+                            .icon_rotation(-std::f32::consts::FRAC_PI_2)
                             .mirror_in_rtl()
                             .group_opacity(0.0, 1.0),
                     ),
