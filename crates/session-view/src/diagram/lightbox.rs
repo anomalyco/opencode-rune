@@ -5,7 +5,7 @@
 //! the window, sized to fit; closing springs it back there before it goes. Mouse wheels, pinches,
 //! trackpad scrolls and drags move or zoom it at once, on the fingers.
 
-use rune::{Cx, Drag, El, GesturePhase, Phase as Pointer, Spring, SpringPair, Transition, Tx, WheelEvent, el};
+use rune::{Cx, Drag, El, Phase as Pointer, Spring, SpringPair, Transition, Tx, WheelEvent, el};
 use rune_kit::image_zoom::math::wheel_zoom_factor;
 
 use super::{Gesture, Open, Phase};
@@ -144,31 +144,13 @@ fn pan_by<S: TimelineHost>(s: &mut S, dx: f32, dy: f32) -> bool {
     true
 }
 
-/// Mouse wheels zoom at the cursor while phased two-finger trackpad scrolls, touchscreen pans,
-/// Shift + wheel, and horizontal-only tilt wheels pan. Always returns `true` so scrolling over
-/// the overlay never leaks to the timeline behind it.
+/// Discrete mouse wheels (`!e.precise`) and Cmd/Ctrl + wheel zoom at the cursor while
+/// pixel-precise trackpad scrolls, touchscreen pans, Shift + wheel, and horizontal-only tilt
+/// wheels pan. Always returns `true` so scrolling over the overlay never leaks to the timeline
+/// behind it.
 fn wheel<S: TimelineHost>(s: &mut S, e: WheelEvent, tx: &mut Tx) -> bool {
-    let prev_phased = s.diagrams().open.as_ref().is_some_and(|o| o.phased_wheel);
-    let next_phased = if !e.precise || e.phase == GesturePhase::Ended || e.cancelled {
-        false
-    } else if e.phase == GesturePhase::Began {
-        true
-    } else {
-        prev_phased
-    };
-    let phased = prev_phased || e.phase != GesturePhase::Moved || e.momentum;
-    if next_phased != prev_phased
-        && let Some(o) = s.diagrams_mut().open.as_mut()
-    {
-        o.phased_wheel = next_phased;
-    }
-
     let mod_zoom = (e.mods.cmd || e.mods.ctrl) && !e.mods.alt;
-    let mouse_zoom = !e.touch
-        && !e.mods.shift
-        && !e.mods.alt
-        && e.dy != 0.0
-        && (!e.precise || (!phased && e.dx == 0.0));
+    let mouse_zoom = !e.touch && !e.precise && !e.momentum && !e.mods.shift && !e.mods.alt && e.dy != 0.0;
 
     let changed = if mod_zoom || mouse_zoom {
         if !e.momentum && e.dy.is_finite() && e.dy != 0.0 {

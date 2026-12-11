@@ -60,9 +60,6 @@ struct Open {
     /// Points from the centred place.
     pan: [f32; 2],
     gesture: Gesture,
-    /// True while a phased trackpad scroll gesture (`Began`..`Ended`) is active so two-finger
-    /// trackpad scrolls pan while mouse wheels zoom at the cursor.
-    phased_wheel: bool,
 }
 
 /// The press under way on the open diagram, as Desktop's preview zoom has it
@@ -171,7 +168,7 @@ pub fn open<S: TimelineHost>(s: &mut S, id: u64, tx: &mut Tx) -> bool {
     let Some(seen) = s.diagrams().seen.get(&id).cloned() else { return false };
     tx.instant();
     let phase = if s.reduced_motion() { Phase::Open } else { Phase::Opening };
-    s.diagrams_mut().open = Some(Open { id, seen, phase, zoom: 1.0, pan: [0.0, 0.0], gesture: Gesture::Idle, phased_wheel: false });
+    s.diagrams_mut().open = Some(Open { id, seen, phase, zoom: 1.0, pan: [0.0, 0.0], gesture: Gesture::Idle });
     true
 }
 
@@ -208,7 +205,6 @@ fn close_later<S: TimelineHost>(s: &mut S) -> Option<f64> {
     }
     o.phase = Phase::Closing { until };
     o.gesture = Gesture::Idle;
-    o.phased_wheel = false;
     Some(left)
 }
 
