@@ -27,6 +27,7 @@ pub mod rename;
 pub mod retained;
 pub mod side_ops;
 pub mod streams;
+pub mod touch_keys;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -63,6 +64,7 @@ pub use side_ops::{
     PLUGIN, apply_pty_event, create_terminal_tab, dispatch_terminal_leader_chrome, ime_terminal,
     key_terminal, on_focus, poll_panel, surface, tab_label, terminal_focus, toggle_terminal,
 };
+pub use touch_keys::{CTRL_DOUBLE_TAP_WINDOW, CtrlEffect, CtrlEvent, CtrlLatch};
 
 use persist::StoredWorkspace;
 
@@ -346,6 +348,8 @@ pub struct TerminalPane {
     pub(crate) grid_trim: memory::GridTrim,
     /// Explicit idle-detach scheduler for cold background `PersistentPty` workspaces.
     pub(crate) idle_detach: idle_detach::IdleDetach,
+    /// Explicit mobile extra-key bar `Ctrl` modifier latch (`touch_keys`).
+    pub ctrl_latch: touch_keys::CtrlLatch,
 }
 
 impl TerminalPane {

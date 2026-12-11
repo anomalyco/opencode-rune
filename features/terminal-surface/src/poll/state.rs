@@ -466,12 +466,21 @@ pub(super) fn compute_poll_stamp(
         painted.generation,
     )
         .hash(&mut h);
+    let ctrl_tag = pane.ctrl_latch.visual_tag();
+    let ctrl_mounted = ctrl_tag != 0
+        && (pane.a11y_active.get()
+            || pane
+                .workspaces
+                .values()
+                .any(|ws| ws.tabs.iter().any(|t| t.retained.screen.is_mounted())));
     (
         pane.connections,
         story_key,
         blink_key,
         detach_key,
         hydrate_key,
+        ctrl_tag,
+        ctrl_mounted,
         pane.lru_order.len(),
         pane.lru_order.back().map(String::as_str),
         pane.workspaces.len(),

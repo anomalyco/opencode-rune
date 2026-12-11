@@ -514,6 +514,18 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
         needs_root_rebuild = true;
     }
 
+    if host.terminal_untracked().ctrl_latch.is_active() {
+        let pane = host.terminal_untracked();
+        let any_mounted = pane.a11y_active.get()
+            || pane
+                .workspaces
+                .values()
+                .any(|ws| ws.tabs.iter().any(|t| t.retained.screen.is_mounted()));
+        if host.is_window_blurred() || host.is_composer_focused() || focus_lost || !any_mounted {
+            needs_root_rebuild |= crate::touch_keys::reset_ctrl_latch(host);
+        }
+    }
+
     if host.terminal_untracked().bell.expired(now) {
         for effect in host.terminal_mut().bell.step(BellEvent::Tick { now }) {
             if matches!(effect, BellEffect::Expired) {

@@ -1,7 +1,7 @@
 //! Keyboard and IME translation from Rune events into `terminal::KeyInput`, copy/paste, and scroll.
 
 use opencode_ui::keymap::{Bind, logo_held, takes_from_pane};
-use rune::{Ime, Key, KeyEvent, Tx};
+use rune::{Ime, Key, KeyEvent, Mods, Tx};
 use terminal::{GhosttyKey, GhosttyKey as G, KeyAction, KeyInput, ScrollOp, SelectionOp, StreamHandle};
 
 use crate::{TabSession, TerminalSurfaceHost, TerminalTab, dir_name};
@@ -11,10 +11,20 @@ pub enum KeyOutcome {
     Ignored,
     Consumed,
     ConsumedResetBlink,
+    /// Dispatched with the mobile touch-bar `Ctrl` latch applied; caller consumes `OneShot` and resets blink.
+    ConsumedCtrlLatch,
     /// Open the terminal's find bar.
     OpenFind,
     /// Read the system clipboard and paste into the active terminal.
     Paste,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImeOutcome {
+    Ignored,
+    Consumed,
+    /// Committed soft-keyboard character dispatched with the mobile touch-bar `Ctrl` latch applied.
+    ConsumedCtrlLatch,
 }
 
 /// How terminal key dispatch treats app/chrome shortcuts relative to the PTY.
@@ -37,6 +47,7 @@ pub struct DispatchCtx {
     pub option_meta: bool,
     pub plugin_takes_chord: bool,
     pub mode: DispatchMode,
+    pub ctrl_latched: bool,
 }
 
 pub fn dispatch_key(
@@ -46,11 +57,21 @@ pub fn dispatch_key(
     ctx: DispatchCtx,
     tx: &mut Tx,
 ) -> KeyOutcome {
-    let DispatchCtx { viewport_rows, option_meta, plugin_takes_chord, mode } = ctx;
+    let DispatchCtx { viewport_rows, option_meta, plugin_takes_chord, mode, ctrl_latched } = ctx;
     // macOS Option as Meta (a setting): the chord is the key it's on, unmodified, with Alt, which
     // the key encoder sends as Esc and the key. A key that types no single character keeps Option.
     let meta = meta_key(ev, option_meta, tx);
     let ev = meta.as_ref().unwrap_or(ev);
+
+    // Mobile touch-bar `Ctrl` latch (`OneShot` / `Locked`): dispatch soft-keyboard character and
+    // navigation keys straight to the PTY with `Mods::CTRL` so `Ctrl+A`, `Ctrl+C`, `Ctrl+F`,
+    // `Ctrl+K`, `Ctrl+W`, `Ctrl+[`, etc. reach the shell instead of desktop shortcuts.
+    if ctrl_latched
+        && let Some(latched) = apply_ctrl_latch(ev)
+        && send_to_terminal(session, fixture, &latched) == KeyOutcome::ConsumedResetBlink
+    {
+        return KeyOutcome::ConsumedCtrlLatch;
+    }
 
     if mode == DispatchMode::ForceTerminal {
         return send_to_terminal(session, fixture, ev);
@@ -219,8 +240,39 @@ fn send_to_terminal(session: &TabSession, fixture: Option<(&StreamHandle, &str)>
     KeyOutcome::ConsumedResetBlink
 }
 
+/// Applies an active mobile `Ctrl` latch to a soft-keyboard key event so single characters and
+/// navigation keys reach the PTY with `Mods::CTRL`, while unmodified `Escape` sends plain `Esc`.
+fn apply_ctrl_latch(ev: &KeyEvent) -> Option<KeyEvent> {
+    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt {
+        return None;
+    }
+    match &ev.key {
+        Key::Escape if ev.mods == Mods::NONE => Some(KeyEvent { key: Key::Escape, mods: Mods::NONE }),
+        Key::Text(s) => {
+            let mut chars = s.chars();
+            let first = chars.next()?;
+            (chars.next().is_none() && !first.is_control())
+                .then(|| KeyEvent { key: ev.key.clone(), mods: ev.mods | Mods::CTRL })
+        }
+        Key::Tab
+        | Key::Enter
+        | Key::Backspace
+        | Key::Delete
+        | Key::Up
+        | Key::Down
+        | Key::Left
+        | Key::Right
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::Function(1..=12) => Some(KeyEvent { key: ev.key.clone(), mods: ev.mods | Mods::CTRL }),
+        _ => None,
+    }
+}
+
 /// Clears the selection and returns to the live screen before input reaches the shell.
-fn reset_view(session: &TabSession) {
+pub(crate) fn reset_view(session: &TabSession) {
     session.select(SelectionOp::Clear);
     if !session.snapshot().scrollbar.at_bottom {
         session.scroll(ScrollOp::Bottom);
@@ -259,18 +311,29 @@ pub struct Preedit {
 /// The input method's events for the terminal that has the keyboard: a composition shows at the
 /// cursor; committed text goes to the shell, a multi-line commit (dictation, clipboard history)
 /// as a paste so a shell that asked for bracketed paste doesn't run it line by line.
-pub fn dispatch_ime(tab: &mut TerminalTab, ime: &Ime) -> bool {
+pub fn dispatch_ime(tab: &mut TerminalTab, ime: &Ime, ctrl_latched: bool) -> ImeOutcome {
     match ime {
         Ime::Preedit(text, cursor, ..) => {
             let next = (!text.is_empty()).then(|| Preedit { text: text.clone(), cursor: *cursor });
             let changed = tab.preedit != next;
             tab.preedit = next;
-            changed || !text.is_empty()
+            if changed || !text.is_empty() { ImeOutcome::Consumed } else { ImeOutcome::Ignored }
         }
         Ime::Commit(text) if !text.is_empty() => {
             tab.preedit = None;
             let session = &tab.session;
             reset_view(session);
+            if ctrl_latched {
+                let mut chars = text.chars();
+                if let Some(ch) = chars.next()
+                    && chars.next().is_none()
+                    && !ch.is_control()
+                    && let Some(ki) = map_key_event(&KeyEvent { key: Key::Text(text.clone()), mods: Mods::CTRL })
+                {
+                    session.send_key(ki);
+                    return ImeOutcome::ConsumedCtrlLatch;
+                }
+            }
             if text.contains(['\n', '\r']) {
                 session.paste(text.clone());
             } else {
@@ -279,13 +342,13 @@ pub fn dispatch_ime(tab: &mut TerminalTab, ime: &Ime) -> bool {
             if let Some(st) = tab.backend.fixture_stream() {
                 st.feed(text.as_bytes());
             }
-            true
+            ImeOutcome::Consumed
         }
         Ime::Disabled => {
             tab.preedit = None;
-            false
+            ImeOutcome::Ignored
         }
-        _ => false,
+        _ => ImeOutcome::Ignored,
     }
 }
 
