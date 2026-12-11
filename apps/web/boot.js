@@ -33,12 +33,35 @@ const readBoundedBody = typeof boundedBody === 'function' ? boundedBody : async 
   for (const chunk of chunks) { body.set(chunk, pos); pos += chunk.length; }
   return { status: response.status, headers: [...response.headers], body };
 };
+// Belt-and-suspenders guard alongside `slash.js` so bare mount paths redirect immediately without
+// kicking off Wasm, module, or API fetches on the doomed pre-redirect document.
+const needsSlash = !/\/$|\.html$/.test(location.pathname);
+if (needsSlash) location.replace(`${location.pathname}/${location.search}${location.hash}`);
 const PAGE = JSON.parse(document.querySelector('#page')?.textContent ?? '{}');
 const isPlayground = PAGE.playground === true;
 let messages = PAGE.en ?? {};
 const say = (key, vars = {}) => (messages[key] ?? PAGE.en?.[key] ?? key).replace(/\{\{(\w+)\}\}/g, (_, name) => vars[name] ?? '');
 const status = document.querySelector('#status');
 const params = new URLSearchParams(location.search);
+// Check JSPI before fetching `app_bg.wasm` so unsupported browsers never waste bandwidth on a
+// module they cannot run.
+const hasJspi = typeof WebAssembly === 'object' && typeof WebAssembly.Suspending === 'function';
+// Explicit `#status` display state:
+// `{ kind: 'idle' } | { kind: 'loading' } | { kind: 'error', key?: string, text: string } | { kind: 'done' }`.
+let statusView = { kind: 'idle' };
+function setStatus(next) {
+  statusView = next;
+  if (!status) return;
+  if (next.kind === 'done') { status.remove(); return; }
+  if (next.kind === 'idle') { status.textContent = ''; return; }
+  if (next.kind === 'loading') { status.textContent = say('rune.web.loading'); return; }
+  status.textContent = next.key ? say(next.key) : next.text;
+}
+// Show "Loading…" immediately from the inlined English `#page` string instead of waiting on
+// `/api/info` and `i18n/<id>.json`.
+if (!needsSlash) {
+  setStatus(hasJspi ? { kind: 'loading' } : { kind: 'error', key: 'rune.web.needsJspi', text: say('rune.web.needsJspi') });
+}
 // The browser's languages in order, as the app picks one when none is chosen: the full tag,
 // then its language alone. `?language=<id>` or a saved choice in localStorage wins, so the
 // catalog fetched here is the one the module's first frame needs (`opencodeInitialLocale`).
@@ -64,6 +87,7 @@ function localeId() {
   return 'en';
 }
 const messagesReady = (async () => {
+  if (needsSlash) return;
   const id = localeId();
   const meta = (PAGE.locales ?? []).find(([k]) => k === id);
   document.documentElement.lang = meta?.[1] ?? id;
@@ -79,6 +103,7 @@ const messagesReady = (async () => {
     } catch {}
   }
   for (const el of document.querySelectorAll('[data-say]')) el.textContent = say(el.dataset.say);
+  if (statusView.kind === 'loading' || (statusView.kind === 'error' && statusView.key)) setStatus(statusView);
 })();
 // How far the page got, for the phone check (`check.js`), which may load after the first ones:
 // the sign-in form shown (and why), signed in (and how), the module compiled, an error. Kinds and
@@ -91,7 +116,7 @@ const stage = (name, value = '') => {
 };
 // `?check=1`: the phone check over the app (`check.js`), started before the app so it reports
 // one that never draws too.
-if (params.has('check')) import('./check.js').then(check => check.start({ say, ready: messagesReady })).catch(error => console.error(error));
+if (!needsSlash && params.has('check')) import('./check.js').then(check => check.start({ say, ready: messagesReady })).catch(error => console.error(error));
 // A password never stays in the address: taken out before anything loads, and kept only in
 // this page's memory (the app sends it as the Authorization header) unless the user asks to
 // stay signed in.
@@ -116,19 +141,20 @@ function decodeAuthToken(raw) {
 const rawPassword = params.get('password');
 const rawAuthToken = params.get('auth_token');
 let password = rawPassword !== null ? rawPassword : decodeAuthToken(rawAuthToken);
-if (rawPassword !== null || rawAuthToken !== null) {
+if (!needsSlash && (rawPassword !== null || rawAuthToken !== null)) {
   params.delete('password');
   params.delete('auth_token');
   history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
 }
-// The module, fetched as the page starts so it downloads while app.js loads. Chrome compiles it
-// as it streams in and keeps the compiled code beside its cached copy for the next visit, both
-// only for the fetch's own response (`instantiateStreaming`). Nothing else reads it: counting
-// its bytes for a progress line took a clone, and the clone's copy of the module stayed in the
-// page's memory until its next garbage collection (about 58 MB).
+// The module, fetched and stream-compiled as the page starts so every supported browser
+// (including Safari/WebKit) compiles Wasm in the background during `/api/info`, sign-in, i18n,
+// and `app.js` loading, while keeping compiled code beside its HTTP cache copy. Nothing else
+// reads or clones the fetch response (a clone kept ~58 MB alive until the next GC).
+const wasmUrl = new URL('app_bg.wasm', import.meta.url);
 const download = url => fetch(url);
-// From the page's start, while it checks its server and asks for a password if it needs one.
-const fetched = download(new URL('app_bg.wasm', import.meta.url));
+const fetched = !needsSlash && hasJspi ? download(wasmUrl) : null;
+const appModule = !needsSlash && hasJspi ? import('./app.js') : null;
+appModule?.catch(() => {});
 // Chromium compiles each function of the module the first time it runs, on the thread that runs
 // it: about 7,000 before the first frame (180 ms of this page's thread) and 700 more under the
 // first click and key. Workers given the same compiled module share its code with the page, so
@@ -138,7 +164,7 @@ const fetched = download(new URL('app_bg.wasm', import.meta.url));
 // memories of their own (8 MB each, gone when they finish) and imports that throw. A lane that
 // stops answering is ended and goes on after the function it stopped in. Safari and Firefox
 // compile ahead of a function's first run, and a module without the lanes (`rune.warm`) has none.
-const warming = !!navigator.userAgentData && !(navigator.deviceMemory < 4);
+const warming = !needsSlash && hasJspi && !!navigator.userAgentData && !(navigator.deviceMemory < 4);
 const warmer = warming && new URL('warm.js', import.meta.url);
 const spawnWarmer = () => {
   try { return new Worker(warmer, { name: 'warm' }); } catch { return null; }
@@ -146,9 +172,16 @@ const spawnWarmer = () => {
 // Started now, so they're up by the time the module is.
 const lanes = warming ? [0, 1, 2].map(spawnWarmer).filter(Boolean) : [];
 const canWarm = lanes.length > 0;
-// A compile that fails (an old server's MIME type) falls back to the app's own load.
-const module = canWarm ? WebAssembly.compileStreaming(fetched).catch(() => download(new URL('app_bg.wasm', import.meta.url))) : fetched;
-if (canWarm) module.then((compiled) => {
+// Enable `WebAssembly.compileStreaming` on all browsers (not only Chromium's warming path);
+// if streaming compilation fails (e.g. an old server's MIME type), fall back to a fresh
+// `Response` for `wasm-bindgen`'s own loader.
+const module = !fetched
+  ? null
+  : typeof WebAssembly.compileStreaming === 'function'
+    ? WebAssembly.compileStreaming(fetched).catch(() => download(wasmUrl))
+    : fetched;
+module?.catch(() => {});
+if (canWarm && module) module.then((compiled) => {
   if (!(compiled instanceof WebAssembly.Module) || !WebAssembly.Module.customSections(compiled, 'rune.warm').length) {
     for (const worker of lanes) worker.terminate();
     return;
@@ -171,31 +204,67 @@ if (canWarm) module.then((compiled) => {
     worker.onerror = () => { clearInterval(watch); worker.terminate(); };
     worker.postMessage({ module: compiled, lane, after });
   });
-}, () => {});
+}, () => { for (const worker of lanes) worker.terminate(); });
 const originOf = url => URL.parse(url)?.origin ?? '';
 const isSameOrigin = url => !!location.origin && location.origin !== 'null' && originOf(url) === location.origin;
-// The app's first reads (`boot.rs`'s FIRST_READS; keep the session path in sync with
-// `opencode_kit::client::SESSION_INDEX_PATH`), asked for now so the server answers while the
-// module downloads; the app takes the answers up via `ureq_web::start_get`, or reads again.
-function startFirstReads() {
-  const base = (server ?? params.get('server') ?? '').trim().replace(/\/+$/, '');
-  if (!base) return;
-  const auth = password?.trim() ? `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`opencode:${password.trim()}`)))}` : '';
-  const headers = auth ? { Authorization: auth } : {};
+const loopback = host => ['localhost', '127.0.0.1', '[::1]'].includes(host);
+const basic = pw => `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`opencode:${pw.trim()}`)))}`;
+const authOf = pw => pw?.trim() ? basic(pw) : '';
+const isBlockedHttp = base => location.protocol === 'https:' && /^http:\/\//i.test(base) && !loopback(URL.parse(base)?.hostname ?? '');
+// Explicit state for pre-started API reads handed off via `window.opencodeStarted`:
+// `{ kind: 'idle' } | { kind: 'active', base, auth, controller, map }`.
+let firstReads = { kind: 'idle' };
+function clearFirstReads() {
+  if (firstReads.kind === 'active') {
+    firstReads.controller.abort();
+    firstReads = { kind: 'idle' };
+  }
+  delete window.opencodeStarted;
+}
+// The app's first reads (`boot.rs`'s FIRST_READS; keep the session list path in sync with
+// `opencode_kit::client::SESSION_INDEX_PATH`, and the `?session=` page size in sync with
+// `session_pages::LATEST` in `crates/opencode-runtime/src/machines/pages.rs` and `newest_page`
+// in `apps/desktop/src/workspace/lifecycle/launch/boot.rs`). Fired speculatively alongside
+// `knockAny()` when the target server is known and reused in `boot()` if auth matches, or
+// aborted and discarded cleanly on 401/error.
+function startFirstReads(targetServer = server ?? params.get('server'), targetPassword = password) {
+  const base = (targetServer ?? '').trim().replace(/\/+$/, '');
+  if (!base || isBlockedHttp(base)) return;
+  const auth = authOf(targetPassword);
+  if (firstReads.kind === 'active' && firstReads.base === base && firstReads.auth === auth && window.opencodeStarted === firstReads.map) {
+    return;
+  }
+  clearFirstReads();
+  const controller = new AbortController();
   const fetchCredentials = isSameOrigin(base) ? 'include' : 'same-origin';
   const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/model', '/api/agent', '/api/provider', '/api/session/active', '/api/config'];
-  window.opencodeStarted = new Map(paths.map(path => {
+  const sid = params.get('session')?.trim() ?? '';
+  const sessionPath = sid && !/[/?#\s]/.test(sid) ? `/api/session/${encodeURIComponent(sid)}/message?limit=12&order=desc` : null;
+  if (sessionPath) paths.push(sessionPath);
+  const map = new Map();
+  for (const path of paths) {
+    const url = base + path;
+    const headers = auth ? { Authorization: auth } : {};
+    // Match `Server::read_message_page(..., explicit_open = true)` (`crates/opencode-kit/src/client/http.rs`).
+    if (path === sessionPath) headers['X-OpenCode-Capabilities'] = 'experimental-media-uri';
     // Read whole as it comes: `done` holds the answer once it's in, so the app takes it at once
     // (`ureq_web::Started`), usually before its first frame.
     const entry = { auth, done: undefined };
-    entry.promise = fetch(base + path, { headers, credentials: fetchCredentials }).then(async (r) => {
-      entry.done = await readBoundedBody(r, base + path);
+    entry.promise = fetch(url, { headers, credentials: fetchCredentials, signal: controller.signal }).then(async (r) => {
+      if (r.status === 401 || r.status === 403) {
+        map.delete(url);
+        throw new Error(`http status: ${r.status}`);
+      }
+      entry.done = await readBoundedBody(r, url);
       return entry.done;
     });
-    // Seen here so one nobody takes up isn't an unhandled rejection; the app's read still sees it fail.
-    entry.promise.catch(() => {});
-    return [base + path, entry];
-  }));
+    // Seen here so one nobody takes up isn't an unhandled rejection; drop failed speculative
+    // entries so Wasm re-fetches cleanly instead of consuming a stale failure.
+    entry.promise.catch(() => { map.delete(url); });
+    map.set(url, entry);
+  }
+  firstReads = { kind: 'active', base, auth, controller, map };
+  window.opencodeStarted = map;
 }
 // True once we know this page is hosted directly by an OpenCode server (same-origin `/api/info`
 // answered as OpenCode, or auth-challenged), rather than the dev static harness (`web-serve.ts`).
@@ -223,29 +292,35 @@ function postDiag(payload) {
 const unstarted = (stage, words) => postDiag({ stage, source: String(words ?? '').slice(0, 300), ua: navigator.userAgent, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true });
 async function boot() {
   stage(isPlayground ? 'playground' : 'signedin', isPlayground ? 'preview' : signIn);
+  setStatus({ kind: 'loading' });
   let drawn = false;
   document.addEventListener('runepresent', () => { drawn = true; }, { once: true });
   if (!isPlayground) {
     setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status.textContent); }, 45000);
-    // Only a head start: the app reads for itself when this can't. It goes out before the page's
-    // messages are in, as the module did: a language other than English fetches its catalog first.
+    // Only a head start: reuses an in-flight speculative batch for the same `(server, auth)` or
+    // starts one now before messages finish loading.
     try { startFirstReads(); } catch {}
   }
-  await messagesReady;
-  status.textContent = say('rune.web.loading');
   try {
     // The app's work waits on the network on fibers (JS Promise Integration).
-    if (!('Suspending' in WebAssembly)) throw new Error(say('rune.web.needsJspi'));
-    const app = await import('./app.js');
+    if (!hasJspi) {
+      await messagesReady;
+      throw new Error(say('rune.web.needsJspi'));
+    }
+    // Load `app.js` and instantiate Wasm in parallel with `messagesReady` so `i18n/<id>.json`
+    // never blocks JS import or Wasm startup; await `messagesReady` right before `app.start()`
+    // reads `window.opencodeInitialLocale` and localized prompts render.
+    const app = await (appModule ?? import('./app.js'));
     // The module's exports, for a measuring harness (its linear memory's size).
     globalThis.__runeWasm = await app.default({ module_or_path: module });
     stage('compiled');
+    await messagesReady;
     // "Loading" stays until the first frame is on screen. Then the page offers to stay signed
     // in, once, if this open came with a password; then the preview notice, until its OK is
     // pressed once (suppressed when hosted directly by an OpenCode server).
     const offer = !isPlayground && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
     document.addEventListener('runepresent', () => {
-      status.remove();
+      setStatus({ kind: 'done' });
       if (isPlayground) {
         document.querySelector('#connect')?.remove();
         document.querySelector('#stay')?.remove();
@@ -283,9 +358,10 @@ async function boot() {
     app.start(isPlayground ? undefined : (password ?? undefined));
     password = null;
   } catch (error) {
-    status.textContent = error instanceof Error ? error.message : String(error);
-    if (!isPlayground) unstarted('start-error', status.textContent);
-    stage('error', status.textContent);
+    const text = error instanceof Error ? error.message : String(error);
+    setStatus({ kind: 'error', text });
+    if (!isPlayground) unstarted('start-error', text);
+    stage('error', text);
     console.error(error);
   }
 }
@@ -352,7 +428,6 @@ async function forget(server) {
   if (credentials) await navigator.credentials.preventSilentAccess().catch(() => {});
 }
 const remembered = () => { try { return localStorage.getItem(SERVER_KEY) ?? readCookie(SERVER_COOKIE); } catch { return readCookie(SERVER_COOKIE); } };
-const basic = pw => `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`opencode:${pw.trim()}`)))}`;
 const hostOf = at => at.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 // What the server says to this credential: 'ok' (an OpenCode server's `/api/info`: 200 JSON with
 // its version), 'password' (401/403: it wants one, or another), 'notServer' (the address answers,
@@ -360,11 +435,10 @@ const hostOf = at => at.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 // http, which the browser won't let a page call) or 'unreachable'. What the last answer looked
 // like stays for `report`.
 let lastKnock = null;
-const loopback = host => ['localhost', '127.0.0.1', '[::1]'].includes(host);
 async function knock(server, pw) {
   const base = server.trim().replace(/\/+$/, '');
   lastKnock = { status: 0, challenge: false, bodyTag: '' };
-  if (location.protocol === 'https:' && /^http:\/\//i.test(base) && !loopback(URL.parse(base)?.hostname ?? '')) return 'insecure';
+  if (isBlockedHttp(base)) return 'insecure';
   try {
     const response = await fetch(`${base}/api/info`, {
       headers: pw?.trim() ? { Authorization: basic(pw) } : {},
@@ -450,10 +524,13 @@ async function probeSameOrigin() {
   }
   const kept = password?.trim() ? null : await keptPassword(origin);
   const given = password?.trim() ? password : kept;
+  try { startFirstReads(origin, given); } catch {}
   const result = await knockAny(origin, given);
+  const nextPassword = result.pw?.trim() ? result.pw : null;
+  if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
   if (result.answer === 'ok') {
     hostedByServer = true;
-    password = result.pw?.trim() ? result.pw : null;
+    password = nextPassword;
     signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
     connect(origin, true);
     return;
@@ -473,6 +550,7 @@ async function probeSameOrigin() {
 // `error` says why it asks: a function of the page's messages, which may not be in yet.
 async function ask(at, error, why) {
   await messagesReady;
+  setStatus({ kind: 'idle' });
   const form = document.querySelector('#connect');
   const url = document.querySelector('#server');
   const field = document.querySelector('#password');
@@ -502,7 +580,10 @@ async function ask(at, error, why) {
     event.preventDefault();
     const next = url.value.trim();
     const typed = field.value || null;
+    try { startFirstReads(next, typed); } catch {}
     const result = await knockAny(next, typed);
+    const nextPassword = result.pw?.trim() ? result.pw : null;
+    if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(typed)) clearFirstReads();
     if (isSameOrigin(next) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
     if (result.answer !== 'ok') {
       if (result.answer === 'password' && typed) report('form', next, typed, 'form');
@@ -513,7 +594,7 @@ async function ask(at, error, why) {
       (result.answer === 'password' ? field : url).focus();
       return;
     }
-    password = result.pw?.trim() ? result.pw : null;
+    password = nextPassword;
     signIn = password ? 'offer' : 'none';
     form.remove();
     connect(next, true);
@@ -526,7 +607,10 @@ async function ask(at, error, why) {
 async function open(at) {
   const kept = password?.trim() ? null : await keptPassword(at);
   const given = password?.trim() ? password : kept;
+  try { startFirstReads(at, given); } catch {}
   const result = await knockAny(at, given);
+  const nextPassword = result.pw?.trim() ? result.pw : null;
+  if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
     if (given) report('open', at, given, kept ? 'kept' : 'address');
@@ -539,10 +623,23 @@ async function open(at) {
     ask(at, () => problem(result.answer), result.answer);
     return;
   }
-  password = result.pw?.trim() ? result.pw : null;
+  password = nextPassword;
   signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
   connect(at, result.answer === 'ok');
 }
-if (isPlayground) boot();
-else if (server) open(server);
-else probeSameOrigin();
+if (!needsSlash) {
+  if (!hasJspi) {
+    messagesReady.then(() => {
+      const text = say('rune.web.needsJspi');
+      setStatus({ kind: 'error', key: 'rune.web.needsJspi', text });
+      if (!isPlayground) unstarted('start-error', text);
+      stage('error', text);
+    });
+  } else if (isPlayground) {
+    boot();
+  } else if (server) {
+    open(server);
+  } else {
+    probeSameOrigin();
+  }
+}

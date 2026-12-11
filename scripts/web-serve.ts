@@ -19,10 +19,26 @@ const types: Record<string, string> = {
   ".wasm": "application/wasm",
   ".ttf": "font/ttf",
   ".otf": "font/otf",
+  ".woff2": "font/woff2",
   ".wav": "audio/wav",
-  ".json": "application/json",
-  ".webmanifest": "application/manifest+json",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".png": "image/png",
+  ".dic": "text/plain; charset=utf-8",
+  ".aff": "text/plain; charset=utf-8",
+}
+
+function acceptsBrotli(header: string | null): boolean {
+  if (!header) return false
+  for (const part of header.split(",")) {
+    const [coding, ...params] = part.trim().toLowerCase().split(";")
+    if (coding.trim() !== "br") continue
+    const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="))
+    if (!q) return true
+    const value = Number(q.slice(2).trim())
+    return Number.isFinite(value) && value > 0
+  }
+  return false
 }
 // What a diagnostic may say, and nothing else: no password, no hash of one.
 const DIAG = { host: "string", status: "number", length: "number", tidied: "boolean", source: "string", ua: "string", standalone: "boolean", bodyTag: "string", challenge: "boolean", bare: "string", stage: "string" } as const
@@ -71,15 +87,23 @@ async function answer(request: Request, url: URL) {
   if (file !== root && !file.startsWith(root + sep)) return new Response("forbidden", { status: 403 })
   const body = Bun.file(file)
   if (!(await body.exists())) return new Response("not found", { status: 404 })
-  const ext = file.slice(file.lastIndexOf("."))
+  const dot = file.lastIndexOf(".")
+  const ext = dot > file.lastIndexOf(sep) ? file.slice(dot).toLowerCase() : ""
   const br = Bun.file(file + ".br")
-  const brotli = /\bbr\b/.test(request.headers.get("accept-encoding") ?? "") && (await br.exists())
-  const tag = `\"${body.size.toString(36)}-${body.lastModified.toString(36)}${brotli ? "-br" : ""}\"`
-  const headers: Record<string, string> = { "content-type": types[ext] ?? "application/octet-stream", "cache-control": "no-cache", etag: tag, vary: "accept-encoding" }
+  const brotli = acceptsBrotli(request.headers.get("accept-encoding")) && (await br.exists())
+  const chosen = brotli ? br : body
+  const tag = `"${chosen.size.toString(36)}-${chosen.lastModified.toString(36)}${brotli ? "-br" : ""}"`
+  const headers: Record<string, string> = {
+    "content-type": types[ext] ?? "application/octet-stream",
+    "cache-control": "no-cache",
+    etag: tag,
+    vary: "Accept-Encoding",
+  }
+  if (brotli) headers["content-encoding"] = "br"
   if (request.headers.get("if-none-match") === tag) return new Response(null, { status: 304, headers })
-  // A release's module and fonts have a Brotli copy beside them: sent to a browser that takes br, as a host would.
-  if (brotli) return new Response(br, { headers: { ...headers, "content-encoding": "br" } })
-  return new Response(body, { headers })
+  if (request.method === "HEAD") return new Response(null, { headers: { ...headers, "content-length": String(chosen.size) } })
+  // A release precompresses Wasm, JS, HTML, manifest, locales, fonts, and dictionaries as `.br` sidecars.
+  return new Response(chosen, { headers })
 }
 
 async function diag(request: Request) {
