@@ -757,10 +757,13 @@ pub fn home_pane(app: &App, plugin: &str) -> Option<SessionPane> {
     })
 }
 
-/// Wakes queued or dormant plugins declaring a mobile (`PanelSpec.mobile`) view for narrow mode.
+pub use crate::plugin_host::runtime::boot::{has_more_mobile_views, wake_narrow_tab_panels};
+
+/// Wakes queued or dormant plugins declaring a mobile (`PanelSpec.mobile`) view when the More
+/// drawer opens (never adopting non-mobile panel plugins such as `btw`, `debug`, or `sources`).
 pub fn wake_mobile_panels(app: &mut App) -> bool {
     crate::plugin_host::runtime::boot::doze_owed(app);
-    let adopted = crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Panel"]);
+    let adopted = crate::plugin_host::runtime::boot::adopt_later_mobile_panels(app);
     let woke = crate::plugin_host::dormant::wake_owners(app, |c| c.panels.iter().any(|p| p.spec.mobile.is_some()));
     adopted || woke
 }
@@ -769,11 +772,12 @@ pub fn wake_mobile_panels(app: &mut App) -> bool {
 /// each keyed by its panel's tab key, `<plugin>:<panel>`.
 pub fn narrow_views(app: &App) -> Vec<(String, opencode_plugin_spec::PanelMobileView)> {
     let session = app.active_session_id().unwrap_or_default();
+    let more_open = app.layout.narrow.more.is_open();
     let plugins = rune::Tracked::untracked(&app.plugins);
     for (_, p) in plugins.listed() {
-        if !p.running()
-            && p.half.contribs.borrow().panels.iter().any(|c| c.spec.mobile.is_some())
-        {
+        if !p.running() && p.half.contribs.borrow().panels.iter().any(|c| {
+            c.spec.mobile.as_ref().is_some_and(|m| more_open || m.kind == opencode_plugin_spec::PanelMobileKind::Tab)
+        }) {
             crate::plugin_host::dormant::want_now(app, &p.manifest.id);
         }
     }

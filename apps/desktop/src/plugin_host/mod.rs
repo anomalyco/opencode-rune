@@ -471,6 +471,8 @@ pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
     let srv = services::session::server_id(crate::servers::runtime::active(app));
     if dormant_hit {
         dormant::buffer_event(app, &srv, ty, data);
+    } else if deferred_goal {
+        dormant::buffer_deferred_event(app, "goal", &srv, ty, data);
     }
     if ty == "session.execution.succeeded" {
         dormant::prune_mismatched_badges(app);

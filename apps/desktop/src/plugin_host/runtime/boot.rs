@@ -5,11 +5,15 @@ mod later;
 #[cfg(target_arch = "wasm32")]
 mod page_later;
 
-pub use later::ensure_plugin_running;
+pub use later::{ensure_plugin_running, has_more_mobile_views, wake_narrow_tab_panels};
 pub(in crate::plugin_host) use later::{
-    adopt_later_id, adopt_later_kinds, adopt_later_panel_commands, adopt_later_signal,
+    adopt_later_for_command, adopt_later_for_key, adopt_later_for_mcp, adopt_later_for_menu,
+    adopt_later_for_panel_key, adopt_later_id, adopt_later_kinds, adopt_later_mobile_panels,
+    adopt_later_signal,
 };
-pub(super) use later::{adopt_asked_later, adopt_later_for_session};
+#[cfg(target_arch = "wasm32")]
+pub(super) use later::merge_fresh_dormant_records;
+pub(super) use later::{adopt_asked_later, adopt_later_for_session, has_ready_asked};
 use later::visible_session_tab_plugins;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use page_later::PageLater;
@@ -382,9 +386,9 @@ fn step_one_later(app: &mut App, tx: &mut Tx) {
 #[cfg(target_arch = "wasm32")]
 fn start_one_later(app: &mut App, tx: &mut Tx, token: u64) {
     let has_more = !rune::Tracked::untracked(&app.plugins).boot.later().is_empty();
-    let defer_for = has_more.then(|| page_later::defer_delay(app, tx)).flatten();
+    let defer = if has_more { page_later::defer_reason(app, tx) } else { page_later::DeferReason::None };
     let effect = rune::Tracked::untracked(&app.plugins).page_later.step(
-        page_later::PageLaterEvent::TimerFired { token, has_more, defer_for },
+        page_later::PageLaterEvent::TimerFired { token, has_more, defer },
     );
     match effect {
         page_later::PageLaterEffect::None => {}
@@ -691,6 +695,9 @@ pub(super) fn adopt_one(
             app.plugins.list.len() - 1
         }
     };
+    if !matches!(first, LifeEvent::Load) {
+        app.plugins.dormant.catch_up.remove(&id);
+    }
     match (first, record) {
         (LifeEvent::Load, Some(record)) => dormant::doze(app, i, record, background(&id)),
         (first, _) => drive(app, i, first),

@@ -36,8 +36,9 @@ use rune::Tx;
 pub(crate) use super::dormant_sweep::poll_active_sleep;
 pub use super::dormant_sweep::{note_in_use, sleep_unused, wake_settings};
 pub(crate) use super::event_wakes::{
-    bump_goal_epoch, goal_epoch, goal_needs_wake, invalidate_goal_server, launchers_visible,
-    note_badge_scope, note_goal_settled, on_server_event, prune_mismatched_badges, wake_for_pane,
+    buffer_deferred_event, bump_goal_epoch, goal_epoch, goal_needs_wake, invalidate_goal_server,
+    launchers_visible, note_badge_scope, note_goal_settled, on_server_event, prune_mismatched_badges,
+    wake_for_pane,
 };
 use super::dormant_sweep::ActiveSleep;
 use super::plugin::Contribs;
@@ -96,7 +97,7 @@ impl Dormant {
 }
 
 /// Where the records are: a state row in a namespace the boot record carries whole.
-const RECORDS: (&str, &str) = (crate::storage::DEV, "plugins.contributions");
+pub(super) const RECORDS: (&str, &str) = (crate::storage::DEV, "plugins.contributions");
 
 /// `record`'s `session.panel` rows.
 fn panel_rows(record: &Record) -> impl Iterator<Item = &opencode_plugin_runtime::dormant::Entry> {
@@ -193,6 +194,8 @@ pub fn save(app: &mut App) {
     if !app.plugins.dormant.records.is_dirty() {
         return;
     }
+    #[cfg(target_arch = "wasm32")]
+    super::boot::merge_fresh_dormant_records(app);
     if let Some(RecordsEffect::Write { json, forget_old_file: clean_old }) = app.plugins.dormant.records.step(RecordsEvent::Save) {
         crate::storage::set(RECORDS.0, RECORDS.1, json);
         if clean_old {
@@ -593,8 +596,8 @@ pub use super::poll_state::DormantReadiness;
 /// Untracked readiness query so `Wait::Idle` plugins waiting on `idle::AFTER` (or deferred while
 /// `input_waiting`) arm a single keyed wake without defeating `PluginPollState::Quiescent`.
 pub fn readiness(app: &App, input_waiting: bool) -> DormantReadiness {
+    if super::boot::has_ready_asked(app) { return DormantReadiness::ReadyNow; }
     let d = &rune::Tracked::untracked(&app.plugins).dormant;
-    if !d.asked.borrow().is_empty() { return DormantReadiness::ReadyNow; }
     let needs_surface = super::dormant_sweep::has_shown_dormant_settings(app)
         || super::event_wakes::has_shown_dormant_pane(app);
     let (mut any_next, mut any_idle) = (false, false);
@@ -717,22 +720,21 @@ fn step_wait(app: &mut App, tx: &mut Tx, wait: Wait, why: Why, now: rune::time::
 /// once quiet for [`crate::idle::AFTER`].
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     // Borrowed untracked so taking an empty queue or re-hovering never marks `app.plugins` dirty.
-    let mut asked = {
+    let asked = {
         let mut q = rune::Tracked::untracked(&app.plugins).dormant.asked.borrow_mut();
         if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) }
     };
-    let adopted_asked = super::boot::adopt_asked_later(app, &mut asked);
-    for (id, to) in asked {
+    for (id, to) in &asked {
         let should_bump = rune::Tracked::untracked(&app.plugins)
             .dormant
             .asleep
-            .get(&id)
-            .is_some_and(|a| a.wait < to);
-        if should_bump && let Some(a) = app.plugins.dormant.asleep.get_mut(&id) {
-            a.wait = to;
+            .get(id)
+            .is_some_and(|a| a.wait < *to);
+        if should_bump && let Some(a) = app.plugins.dormant.asleep.get_mut(id) {
+            a.wait = *to;
         }
     }
-    if adopted_asked {
+    if super::boot::adopt_asked_later(app, asked, tx) {
         arm_next_wake(app, tx, rune::time::now(), Duration::ZERO);
         return true;
     }

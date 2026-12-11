@@ -3,7 +3,8 @@
 //!
 //! Spaces unrecorded built-in JS VM boots across idle browser turns after initial load settles,
 //! preventing back-to-back main-thread freezes on mobile Safari while ensuring duplicate
-//! `plugin-later` timers can never stack across re-entrant calls.
+//! `plugin-later` timers can never stack across re-entrant calls and slow/stalled transcript
+//! loads can never starve deferred recording indefinitely.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -26,13 +27,30 @@ pub(super) const PAGE_IDLE: Duration = Duration::from_millis(1500);
 /// busy-frame deferrals) so browser input, paint, scrolling, and animations stay responsive.
 pub(super) const PAGE_LATER_GAP: Duration = Duration::from_millis(350);
 
+/// Maximum consecutive `PAGE_LATER_GAP` deferrals granted to an in-flight transcript fetch per
+/// boot step (`4 * 350 ms = 1.4 s` past the `2.5 s` initial settle), preventing slow or stalled
+/// servers from starving deferred plugin recording or spinning 350 ms wakes indefinitely.
+const MAX_LOAD_DEFERS: u8 = 4;
+
+/// Why a due `wasm32` deferred-boot timer should defer before stepping the next plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeferReason {
+    /// Page is idle enough to step one deferred plugin now.
+    None,
+    /// Recent user input, waiting input, pointer press/drag, resize drag, or active scroll/inertia.
+    Interactive(Duration),
+    /// Active session transcript fetch is still awaiting its initial page (`!received`).
+    TranscriptLoading,
+}
+
 /// Explicit single-flight pacing state for `wasm32` deferred plugin startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PageLaterState {
     /// No deferred-boot timer is in flight; `next_token` is the next generation to arm.
     Idle { next_token: u64 },
-    /// Exactly one `plugin-later` timer with generation `token` is in flight.
-    Scheduled { token: u64 },
+    /// Exactly one `plugin-later` timer with generation `token` is in flight; `load_defers`
+    /// bounds consecutive transcript-load deferrals before proceeding.
+    Scheduled { token: u64, load_defers: u8 },
     /// Executing one deferred-boot step (`app_half::ensure` or adopting one plugin); re-entrant
     /// `Schedule` events are ignored until `StepFinished` arms the next gap or settles `Idle`.
     Stepping { next_token: u64 },
@@ -53,7 +71,7 @@ pub(super) enum PageLaterEvent {
     TimerFired {
         token: u64,
         has_more: bool,
-        defer_for: Option<Duration>,
+        defer: DeferReason,
     },
     /// One deferred-boot step completed; arm the next [`PAGE_LATER_GAP`] if `has_more` is true.
     StepFinished { has_more: bool },
@@ -79,11 +97,11 @@ pub(super) fn step(state: &mut PageLaterState, event: PageLaterEvent) -> PageLat
             if !has_more {
                 return PageLaterEffect::None;
             }
-            *state = PageLaterState::Scheduled { token: next_token };
+            *state = PageLaterState::Scheduled { token: next_token, load_defers: 0 };
             PageLaterEffect::ArmTimer { token: next_token, after }
         }
         (
-            PageLaterState::Scheduled { token },
+            PageLaterState::Scheduled { token, .. },
             PageLaterEvent::Schedule { has_more: false, .. },
         ) => {
             *state = PageLaterState::Idle { next_token: token.wrapping_add(1) };
@@ -94,20 +112,31 @@ pub(super) fn step(state: &mut PageLaterState, event: PageLaterEvent) -> PageLat
             PageLaterEvent::Schedule { .. },
         ) => PageLaterEffect::None,
         (
-            PageLaterState::Scheduled { token: armed },
-            PageLaterEvent::TimerFired { token, has_more, defer_for },
+            PageLaterState::Scheduled { token: armed, load_defers },
+            PageLaterEvent::TimerFired { token, has_more, defer },
         ) if token == armed => {
             let next_token = armed.wrapping_add(1);
             if !has_more {
                 *state = PageLaterState::Idle { next_token };
                 return PageLaterEffect::None;
             }
-            if let Some(after) = defer_for {
-                *state = PageLaterState::Scheduled { token: next_token };
-                return PageLaterEffect::ArmTimer { token: next_token, after };
+            match defer {
+                DeferReason::Interactive(after) => {
+                    *state = PageLaterState::Scheduled { token: next_token, load_defers };
+                    PageLaterEffect::ArmTimer { token: next_token, after }
+                }
+                DeferReason::TranscriptLoading if load_defers < MAX_LOAD_DEFERS => {
+                    *state = PageLaterState::Scheduled {
+                        token: next_token,
+                        load_defers: load_defers.saturating_add(1),
+                    };
+                    PageLaterEffect::ArmTimer { token: next_token, after: PAGE_LATER_GAP }
+                }
+                DeferReason::None | DeferReason::TranscriptLoading => {
+                    *state = PageLaterState::Stepping { next_token };
+                    PageLaterEffect::RunStep
+                }
             }
-            *state = PageLaterState::Stepping { next_token };
-            PageLaterEffect::RunStep
         }
         (_, PageLaterEvent::TimerFired { .. }) => PageLaterEffect::None,
         (PageLaterState::Stepping { next_token }, PageLaterEvent::StepFinished { has_more }) => {
@@ -115,11 +144,11 @@ pub(super) fn step(state: &mut PageLaterState, event: PageLaterEvent) -> PageLat
                 *state = PageLaterState::Idle { next_token };
                 return PageLaterEffect::None;
             }
-            *state = PageLaterState::Scheduled { token: next_token };
+            *state = PageLaterState::Scheduled { token: next_token, load_defers: 0 };
             PageLaterEffect::ArmTimer { token: next_token, after: PAGE_LATER_GAP }
         }
         (_, PageLaterEvent::StepFinished { .. }) => PageLaterEffect::None,
-        (PageLaterState::Scheduled { token }, PageLaterEvent::Drained) => {
+        (PageLaterState::Scheduled { token, .. }, PageLaterEvent::Drained) => {
             *state = PageLaterState::Idle { next_token: token.wrapping_add(1) };
             PageLaterEffect::None
         }
@@ -144,30 +173,37 @@ impl PageLater {
     }
 }
 
-/// Returns `true` while an active session transcript load (`Opening` in `Held` or `Loading`) is
-/// still in flight (returns `false` once received, failed, partial, or absent).
+/// Returns `true` while an active session transcript fetch is still awaiting its initial page
+/// from a reachable server (false once `received()`, failed/partial, offline/reconnecting, or
+/// absent, so offline retries and received transcripts awaiting attachments never starve boot).
 fn is_transcript_loading(app: &App) -> bool {
-    rune::Tracked::untracked(&app.opening).as_ref().is_some_and(|o| o.error().is_none())
+    if crate::reconnect::down(app) {
+        return false;
+    }
+    rune::Tracked::untracked(&app.opening)
+        .as_ref()
+        .is_some_and(|o| !o.received() && o.error().is_none())
 }
 
-/// Computes how long the next `wasm32` deferred plugin boot must wait when the page is busy:
-/// waits for [`PAGE_IDLE`] after the last user input, and defers by at least [`PAGE_LATER_GAP`]
-/// whenever input is waiting, a pointer is pressed or dragging, a pane/sidebar resize drag is
-/// active, scrolling or timeline animation is active, or a session transcript is still loading.
-pub(super) fn defer_delay(app: &App, tx: &Tx) -> Option<Duration> {
+/// Classifies whether the next `wasm32` deferred plugin boot must defer:
+/// waits for [`PAGE_IDLE`] after the last user input and defers by at least [`PAGE_LATER_GAP`]
+/// on waiting input, pointer press/drag, resize drag, or active scroll/inertia (never
+/// `TimelineQuiet`'s unbounded running/pending/request/lightbox flags); grants bounded
+/// [`DeferReason::TranscriptLoading`] deferrals while an initial session page is in flight.
+pub(super) fn defer_reason(app: &App, tx: &Tx) -> DeferReason {
     let idle_wait = rune::last_input()
         .map(|at| PAGE_IDLE.saturating_sub(at.elapsed()))
         .filter(|w| !w.is_zero());
-    let busy = tx.input_waiting()
+    let interactive = tx.input_waiting()
         || tx.pressing()
         || tx.is_app_dragging()
         || crate::tick::is_resize_dragging(app)
-        || crate::tick::is_scroll_or_anim_active()
-        || is_transcript_loading(app);
-    match (idle_wait, busy) {
-        (Some(wait), true) => Some(wait.max(PAGE_LATER_GAP)),
-        (Some(wait), false) => Some(wait),
-        (None, true) => Some(PAGE_LATER_GAP),
-        (None, false) => None,
+        || crate::tick::is_scroll_or_drag_active();
+    match (idle_wait, interactive) {
+        (Some(wait), true) => DeferReason::Interactive(wait.max(PAGE_LATER_GAP)),
+        (Some(wait), false) => DeferReason::Interactive(wait),
+        (None, true) => DeferReason::Interactive(PAGE_LATER_GAP),
+        (None, false) if is_transcript_loading(app) => DeferReason::TranscriptLoading,
+        (None, false) => DeferReason::None,
     }
 }

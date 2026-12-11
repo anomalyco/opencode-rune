@@ -198,6 +198,16 @@ impl NarrowHost for App {
         crate::session_menu::open(self, target, press, tx);
     }
 
+    fn has_more_views(&self) -> bool {
+        crate::plugin_host::panels::has_more_mobile_views(self)
+    }
+
+    fn on_narrow_entered(&mut self) {
+        if self.active_session_id().is_some() && !self.settings_open() {
+            crate::plugin_host::panels::wake_narrow_tab_panels(self);
+        }
+    }
+
     fn on_narrow_more_open(&mut self) {
         crate::plugin_host::panels::wake_mobile_panels(self);
     }
