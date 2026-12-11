@@ -296,6 +296,9 @@ impl Parts {
         }
         if let PartGens::Uniform(base) = &self.gens {
             let start = base.get();
+            // Clear to `Empty` before running `f` so a panic mid-`retain` leaves `gen_of`
+            // returning `None` rather than stale generations for shifted slots.
+            self.gens = PartGens::Empty;
             let mut read = 0usize;
             // Track a contiguous kept range `[span_start, span_start + span_len)` with zero heap
             // allocation; spill into `spilled` only if a dropped item splits kept items.
@@ -338,7 +341,9 @@ impl Parts {
             };
             return;
         }
-        let gens = Self::ensure_per_part(self.items.len(), &mut self.gens);
+        // Take ownership before running `f` so a panic mid-`retain` leaves `self.gens` empty.
+        let mut taken = std::mem::take(&mut self.gens);
+        let gens = Self::ensure_per_part(self.items.len(), &mut taken);
         let (mut read, mut write) = (0usize, 0usize);
         self.items.retain(|part| {
             let keep = f(part);
@@ -352,6 +357,7 @@ impl Parts {
             keep
         });
         gens.truncate(write);
+        self.gens = taken;
         self.try_collapse_gens();
     }
 
