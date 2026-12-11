@@ -1,6 +1,7 @@
 //! Pure projection engine for New navigation's Sessions list
 //! (`packages/app/src/shell/navigation/view.ts`, `opencode#67793`).
 
+mod dates;
 mod family;
 mod sections;
 
@@ -14,6 +15,7 @@ use super::groups::nav_key_in;
 pub use super::model::*;
 pub use super::source::collect_input;
 
+use dates::{date_sectioner, date_windows};
 use family::{family_requests, resolve_ancestors};
 use sections::finish;
 pub use sections::show_window_days;
@@ -378,6 +380,17 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
                 specs.push(Spec::sessions(id, SectionKind::Group, Some(SectionHeading::Server { name }), build_entries(list, &cmp_recent)));
             }
         }
+        GroupBy::Date => {
+            let section_of = date_sectioner(input.now, opencode_i18n::date::week_start());
+            let mut lists: [Vec<usize>; 6] = Default::default();
+            for idx in ungrouped_sessions {
+                lists[section_of(input.sessions[idx].activity) as usize].push(idx);
+            }
+            for (date, list) in DateSection::ALL.into_iter().zip(lists) {
+                let heading = Some(SectionHeading::Date(date));
+                specs.push(Spec::sessions(format!("date:{}", date.id()), SectionKind::Group, heading, build_entries(list, &cmp_recent)));
+            }
+        }
     }
 
     specs.push(Spec::sessions("archived", SectionKind::Archived, Some(SectionHeading::Archived), archived_entries));
@@ -397,12 +410,22 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
         })
     };
 
+    let is_forced = |idx: usize, s: &NavSession| {
+        selected_key == Some(s.key.as_ref()) || requests.contains_key(&idx) || status_of(idx, s) == Status::Working
+    };
+    let dates = date_windows(&specs, input, settings, &is_forced);
     let mut finished = Vec::with_capacity(specs.len());
     for item in specs {
         if item.entries.is_empty() && !matches!(item.heading, Some(SectionHeading::Group(_))) {
             continue;
         }
-        finished.push(finish(item, input, settings, &requests, &status_of, &make_session_row));
+        // A date section outside Show's window lists only what must show, and drops out when that's nothing.
+        let date = dates.get(&item.id).copied();
+        let sec = finish(item, input, settings, date, &requests, &status_of, &make_session_row);
+        if date.is_some_and(|d| !d.open) && sec.rows.is_empty() {
+            continue;
+        }
+        finished.push(sec);
     }
     // A project or server with nothing inside Show's window drops out, and projects get no Show
     // more, unless none of them would keep a row; then they all stay with Show more so older
