@@ -10,7 +10,7 @@
 //!   never mirroring `IsolatedPreview` contexts. Turning sharing off clears remote partition cookies.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,7 +36,6 @@ pub const PROBE_COOKIE_NAME: &str = "opencode_cookie_check";
 /// Seconds between 1601-01-01 (Chromium's `base::Time` epoch) and 1970-01-01 (Unix epoch).
 const WINDOWS_EPOCH_OFFSET_SECS: f64 = 11_644_473_600.0;
 const MIRROR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
-const MAX_IMPORT_COOKIES: usize = 50_000;
 const MAX_COOKIE_HOST: usize = 255;
 const MAX_COOKIE_NAME: usize = 4096;
 const MAX_COOKIE_VALUE: usize = 8192;
@@ -65,105 +64,12 @@ impl CookieKey {
     }
 }
 
-fn is_probe_cookie(c: &WireCookie) -> bool {
+pub(crate) fn is_probe_cookie(c: &WireCookie) -> bool {
     c.host.trim_start_matches('.').eq_ignore_ascii_case(PROBE_COOKIE_HOST)
         && c.name == PROBE_COOKIE_NAME
 }
 
-fn normalized_cookie_identity(c: &WireCookie) -> (String, String, String) {
-    let host = c.host.trim_start_matches('.').to_ascii_lowercase();
-    let path = if c.path.starts_with('/') {
-        c.path.clone()
-    } else {
-        "/".to_owned()
-    };
-    (host, path, c.name.clone())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_cookie_batch(
-    mgr: CookieManager,
-    cookies: Vec<WireCookie>,
-    skipped_existing: u32,
-    request_id: u64,
-    mark_mirror: bool,
-    dirty_flag: Arc<AtomicBool>,
-    pump: Sender<crate::Event>,
-    out_tx: Output,
-) {
-    let now = now_unix_secs();
-    let overflow = cookies.len().saturating_sub(MAX_IMPORT_COOKIES) as u32;
-    let mut prepared = Vec::with_capacity(cookies.len().min(MAX_IMPORT_COOKIES));
-    let mut pre_failed = overflow;
-    for c in cookies.iter().take(MAX_IMPORT_COOKIES) {
-        if is_probe_cookie(c) {
-            continue;
-        }
-        if let Some(pair) = to_cef_cookie(c, now) {
-            prepared.push(pair);
-        } else {
-            pre_failed = pre_failed.saturating_add(1);
-        }
-    }
-    if prepared.is_empty() {
-        let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
-            request_id,
-            imported: 0,
-            failed: pre_failed,
-            skipped_existing,
-            aborted_nonempty: false,
-            error: None,
-        });
-        return;
-    }
-    let remaining = Arc::new(AtomicUsize::new(prepared.len()));
-    let imported = Arc::new(AtomicU32::new(0));
-    let failed = Arc::new(AtomicU32::new(pre_failed));
-
-    for (url, cef_cookie) in prepared {
-        let rem = remaining.clone();
-        let imp = imported.clone();
-        let fail = failed.clone();
-        let mgr_done = mgr.clone();
-        let out_done = out_tx.clone();
-        let dirty_done = dirty_flag.clone();
-        let pump_done = pump.clone();
-        let mut cb = set_cookie_cb(move |ok| {
-            if ok {
-                imp.fetch_add(1, Ordering::Relaxed);
-            } else {
-                fail.fetch_add(1, Ordering::Relaxed);
-            }
-            if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let imp_total = imp.load(Ordering::Relaxed);
-                let fail_total = fail.load(Ordering::Relaxed);
-                let mut flush = completion_cb(move || {
-                    if mark_mirror {
-                        dirty_done.store(true, Ordering::Release);
-                        let _ = pump_done.send(crate::Event::Pump(0));
-                    }
-                    let _ = out_done.send(EngineMsg::ProfileCookiesImported {
-                        request_id,
-                        imported: imp_total,
-                        failed: fail_total,
-                        skipped_existing,
-                        aborted_nonempty: false,
-                        error: None,
-                    });
-                });
-                if mgr_done.flush_store(Some(&mut flush)) == 0 {
-                    // Drop of `flush` fires `CompletionOnce::drop`.
-                }
-            }
-        });
-        let url_cef = CefString::from(url.as_str());
-        if mgr.set_cookie(Some(&url_cef), Some(&cef_cookie), Some(&mut cb)) == 0 {
-            // Drop of `cb` triggers `SetOnce::drop` (`ok = false`).
-        }
-    }
-}
-
-fn now_unix_secs() -> f64 {
+pub(crate) fn now_unix_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -185,7 +91,7 @@ pub fn cookie_url(cookie: &WireCookie) -> String {
     format!("{scheme}://{bracketed}{path}")
 }
 
-fn to_cef_cookie(cookie: &WireCookie, now_secs: f64) -> Option<(String, Cookie)> {
+pub(crate) fn to_cef_cookie(cookie: &WireCookie, now_secs: f64) -> Option<(String, Cookie)> {
     let bare = cookie.host.trim_start_matches('.');
     if bare.is_empty()
         || bare.len() > MAX_COOKIE_HOST
@@ -484,7 +390,7 @@ wrap_set_cookie_callback! {
     }
 }
 
-fn set_cookie_cb<F: FnOnce(bool) + Send + 'static>(cb: F) -> SetCookieCallback {
+pub(crate) fn set_cookie_cb<F: FnOnce(bool) + Send + 'static>(cb: F) -> SetCookieCallback {
     OnceSetCookie::new(Arc::new(SetOnce {
         cb: Mutex::new(Some(Box::new(cb))),
     }))
@@ -763,82 +669,19 @@ impl CookieController {
         request_id: u64,
         out_tx: Output,
     ) {
-        let Some(mgr) = Self::resolve_manager(contexts, partition) else {
-            let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
-                request_id,
-                imported: 0,
-                failed: cookies.len() as u32,
-                skipped_existing: 0,
-                aborted_nonempty: false,
-                error: Some("cookie_manager_unavailable".to_owned()),
-            });
-            return;
-        };
+        let mgr = Self::resolve_manager(contexts, partition);
         let mark_mirror = partition.is_none() && self.share_sign_ins;
-        let dirty_flag = self.dirty_all_profile.clone();
-        let pump = self.pump.clone();
-
-        if !only_if_empty && !preserve_existing {
-            write_cookie_batch(mgr, cookies, 0, request_id, mark_mirror, dirty_flag, pump, out_tx);
-            return;
-        }
-
-        let mgr_write = mgr.clone();
-        visit_all(&mgr, false, move |existing_res| {
-            let existing = match existing_res {
-                Ok(list) => list,
-                Err(err) => {
-                    let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
-                        request_id,
-                        imported: 0,
-                        failed: cookies.len() as u32,
-                        skipped_existing: 0,
-                        aborted_nonempty: false,
-                        error: Some(err.to_owned()),
-                    });
-                    return;
-                }
-            };
-            if only_if_empty && !existing.is_empty() {
-                let _ = out_tx.send(EngineMsg::ProfileCookiesImported {
-                    request_id,
-                    imported: 0,
-                    failed: 0,
-                    skipped_existing: 0,
-                    aborted_nonempty: true,
-                    error: None,
-                });
-                return;
-            }
-            let (to_write, skipped_existing) = if preserve_existing && !existing.is_empty() {
-                let existing_keys: HashSet<(String, String, String)> = existing
-                    .iter()
-                    .map(normalized_cookie_identity)
-                    .collect();
-                let mut kept = Vec::with_capacity(cookies.len());
-                let mut skipped = 0u32;
-                for c in cookies {
-                    if existing_keys.contains(&normalized_cookie_identity(&c)) {
-                        skipped = skipped.saturating_add(1);
-                    } else {
-                        kept.push(c);
-                    }
-                }
-                (kept, skipped)
-            } else {
-                (cookies, 0)
-            };
-            write_cookie_batch(
-                mgr_write,
-                to_write,
-                skipped_existing,
-                request_id,
-                mark_mirror,
-                dirty_flag,
-                pump,
-                out_tx,
-            );
-        });
+        crate::cookie_batch::set_batch(
+            mgr,
+            cookies,
+            only_if_empty,
+            preserve_existing,
+            request_id,
+            mark_mirror,
+            self.dirty_all_profile.clone(),
+            self.pump.clone(),
+            out_tx,
+        );
     }
 
     pub fn delete_one(

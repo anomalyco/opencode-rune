@@ -24,7 +24,8 @@ b58a42fb56a761fc9fc7b64343c3be78f7831b8f apps/browser-engine/src/clear_storage.r
 63b7c58b98fe6fe033008911cef2ed636b794662 apps/browser-engine/src/context/isolated.rs
 dc62c70cba103c0e68687c6d6a008894c5937d1e apps/browser-engine/src/context/mod.rs
 0c32381a847623eee7d5e9f721ae4e7d7604a3fe apps/browser-engine/src/context/prefs.rs
-c2c3833c85e257393879ba6679505796dcadeec9 apps/browser-engine/src/cookies.rs
+7c2055de15918e09b79a49f20041ff038acc11bc apps/browser-engine/src/cookie_batch.rs
+ad740c4b87a394581adf64553d4ca9392295304b apps/browser-engine/src/cookies.rs
 a03090b65e406afc8a6e2a64f0592a3861f3f9a1 apps/browser-engine/src/d3d_frames.rs
 9e03d178e8e881a53935e1cc53bd2ce1c4bf8085 apps/browser-engine/src/d3d_frames/probe.rs
 28ee51e2c48eb44b7a02101aa0c1c8550891a537 apps/browser-engine/src/diagnostics.rs
@@ -79,7 +80,7 @@ ce863c90590746a29e8434b66f69b47efb1d7bbf apps/browser-engine/src/handlers/render
 028e6577fc2aaf4f547ce7ac4f2dea7942c53cd9 apps/browser-engine/src/input_fps.rs
 6d25cbb05c56bcf17c6a5bdce027a8255c5f1796 apps/browser-engine/src/input_guard.rs
 aaeec3a2055407c8b4472144b0d18e4ea1b1c04d apps/browser-engine/src/keys.rs
-9c7d18f9cd7356190390ff1b67ba8f4aedd1517d apps/browser-engine/src/lib.rs
+5b6d15dbca2c3fffa1d5a32fdf29cde9b4404936 apps/browser-engine/src/lib.rs
 34b5ee96852f365e1b9027a21c2535f2747f0bcd apps/browser-engine/src/linux_gpu.rs
 293e408f815d73eeb5225e3a25acf96863af2312 apps/browser-engine/src/linux_sandbox.rs
 9e878c917baeaa0709aa705107c3935077adb783 apps/browser-engine/src/mac_app.rs
