@@ -88,7 +88,7 @@ impl Track {
             }
             (
                 Self::Active { last_heard, last_heard_wall, .. },
-                TrackEvent::VerifyChecked { started_at, wall, answered: true, quiet_threshold },
+                TrackEvent::VerifyChecked { started_at, wall, answered: true, quiet_threshold, .. },
             ) if started_at.saturating_duration_since(last_heard) <= quiet_threshold
                 && wall.duration_since(last_heard_wall).is_ok_and(|d| d <= quiet_threshold) =>
             {
