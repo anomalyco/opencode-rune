@@ -10,11 +10,11 @@
 #   package-release.sh [--arch arm64|x64] [--component combined|cef|wrapper] --assemble-only <unsigned.zip>
 #   package-release.sh [--arch arm64|x64] [--component combined|cef|wrapper] --sign-zip <unsigned.zip> <out-dir>
 #
-# CEF is the Magnetite prebuilt minimal distribution with the proprietary codecs (H.264, AAC,
-# HEVC) the official builds leave out, fetched once and checked against the SHA-256 pinned below;
-# cef-dll-sys in Cargo.lock must name the same CEF build. CEF_DIST_BASE_URL overrides the release.
-# Bump the pin with apps/browser-engine/scripts/bump-cef.sh <magnetite-release-tag>; it verifies
-# every archive's SHA-256 and provenance, and updates these pins.
+# CEF is our own prebuilt minimal distribution (Brendonovich/cef-builds) with the proprietary
+# codecs (H.264, AAC, HEVC) the official builds leave out, fetched once and checked against the
+# SHA-256 pinned below; cef-dll-sys in Cargo.lock must name the same CEF build. CEF_DIST_BASE_URL
+# overrides the release. Bump the pin with apps/browser-engine/scripts/bump-cef.sh <release-tag>;
+# it verifies every archive's SHA-256 and updates these pins.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,8 +26,8 @@ ENGINE_VERSION="$CEF_BUILD.$ENGINE_REVISION"
 MANIFEST="$ENGINE_DIR/Cargo.toml"
 ENTITLEMENTS="$ENGINE_DIR/entitlements.plist"
 
-CEF_FULL_VERSION="156.0.31+ge603d97+chromium-156.0.8078.146"
-CEF_DIST_BASE_URL="${CEF_DIST_BASE_URL:-https://github.com/magnetite-browser/magnetite-cef/releases/download/156.0.31-19}"
+CEF_FULL_VERSION="158.0.7+g8900448+chromium-158.0.8127.108"
+CEF_DIST_BASE_URL="${CEF_DIST_BASE_URL:-https://github.com/Brendonovich/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108}"
 if [ "$CEF_BUILD" != "${CEF_FULL_VERSION%%+*}" ]; then
   echo "Cargo.lock's cef-dll-sys is CEF $CEF_BUILD, not ${CEF_FULL_VERSION%%+*}: update CEF_FULL_VERSION and the pinned SHA-256s in package-release.sh." >&2
   exit 1
@@ -97,14 +97,14 @@ case "$ARCH" in
     RUST_TARGET="aarch64-apple-darwin"
     CEF_PLATFORM="macosarm64"
     CEF_DIR_NAME="cef_macos_aarch64"
-    CEF_SHA256="37e87f764b46a75f8c9c0ddb18540b70e6d255f87a721a9880e9b56e0a7009b1"
+    CEF_SHA256="cdf694e055f7158de553ce39f71d65f69cba7f315092114ae72fa6dba66a72da"
     ;;
   x64 | x86_64)
     ARCH="x64"
     RUST_TARGET="x86_64-apple-darwin"
     CEF_PLATFORM="macosx64"
     CEF_DIR_NAME="cef_macos_x86_64"
-    CEF_SHA256="26586b101543aec23c72f25438b03afd86e629bfcbdc7f77c97ba0b4004e0b20"
+    CEF_SHA256="6298cc61ccd8778ab3a9ac5e7b7727ccb4db05133f3f3fe7aff8c48c80e51b87"
     ;;
   *)
     echo "Unsupported macOS architecture '$ARCH' (expected arm64 or x64)" >&2
@@ -124,7 +124,7 @@ prepare_cef() {
     return
   fi
 
-  # cef-dll-sys downloads Spotify's stock 156.0.31 into the same folder when a build runs without
+  # cef-dll-sys downloads Spotify's stock 158.0.7 into the same folder when a build runs without
   # this script first; it has no codecs, so it must not be packaged in place of the pinned build.
   if [ -f "$cef_dir/archive.json" ] &&
      ! grep -Fq "cef_binary_${CEF_FULL_VERSION}_${CEF_PLATFORM}_minimal.tar.bz2" "$cef_dir/archive.json"; then

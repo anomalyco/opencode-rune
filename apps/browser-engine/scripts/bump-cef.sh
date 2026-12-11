@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# Verify and bump the pinned CEF build (Magnetite's proprietary-codec releases).
+# Verify and bump the pinned CEF build (our own proprietary-codec releases, Brendonovich/cef-builds).
 #
-#   bump-cef.sh <magnetite-release-tag>       Verify the release, then update every pin.
-#   bump-cef.sh --check                       Verify the currently pinned release; edits nothing.
+#   bump-cef.sh <release-tag>          Verify the release, then update every pin. The tag is the
+#                                      release's CEF full version, e.g.
+#                                      158.0.7+g8900448+chromium-158.0.8127.108.
+#   bump-cef.sh --check                Verify the currently pinned release; edits nothing.
 #
-# The release must carry all five Magnetite minimal archives (macosarm64, macosx64, linux64,
-# linuxarm64, windows64). Every archive is checked against its sibling .sha256, the GitHub asset
-# digest, and its GitHub build-provenance attestation. windows-arm64 has no Magnetite build yet,
-# so the script falls back to Spotify's stock archive for that target (codec-less).
+# The release must carry all six minimal archives (macosarm64, macosx64, linux64, linuxarm64,
+# windows64, windowsarm64). Every archive is checked against its sibling .sha256 and the GitHub
+# asset digest. GitHub build-provenance attestations are verified as well when the release has
+# them (Brendonovich/cef-builds does not attest yet; it is our own repo and workflow).
 #
 # CEF_PATH/CEF_CACHE_DIR choose where archives are cached (default: $CEF_PATH, else
 # ~/.local/share/cef). Existing files are reused when their SHA-256 matches; partial downloads
 # are removed on exit.
 #
-# Set CEF_SOURCE_REF (e.g. refs/heads/magnetite/8078) to additionally require the attested source
-# ref. Without it the script still prints the ref and requires the same ref, commit and workflow
-# run across all five archives.
+# Set CEF_SOURCE_REF (e.g. refs/heads/main) to additionally require the attested source ref.
+# Without it the script still prints the ref and requires the same ref, commit and workflow run
+# across every archive.
 set -euo pipefail
 
-REPO="magnetite-browser/magnetite-cef"
+REPO="Brendonovich/cef-builds"
 WORKFLOW="$REPO/.github/workflows/build.yml"
-SPOTIFY_INDEX="https://cef-builds.spotifycdn.com/index.json"
-PLATFORMS=(macosarm64 macosx64 linux64 linuxarm64 windows64)
-STOCK_PLATFORMS_URL="https://cef-builds.spotifycdn.com"
+PLATFORMS=(macosarm64 macosx64 linux64 linuxarm64 windows64 windowsarm64)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -57,12 +57,12 @@ need() { command -v "$1" >/dev/null 2>&1 || die "needs $1"; }
 
 usage() {
   cat >&2 <<'USAGE'
-usage: bump-cef.sh <magnetite-release-tag>
+usage: bump-cef.sh <release-tag>
        bump-cef.sh --check
 
-  <magnetite-release-tag>  e.g. 156.0.31-22. Verify it, update the pins, and re-record
-                           scripts/guardrails/engine-inputs.txt.
-  --check                  Verify the currently pinned release and every pin; edit nothing.
+  <release-tag>  the release's CEF full version, e.g. 158.0.7+g8900448+chromium-158.0.8127.108.
+                 Verify it, update the pins, and re-record scripts/guardrails/engine-inputs.txt.
+  --check        Verify the currently pinned release and every pin; edit nothing.
 USAGE
   exit 2
 }
@@ -72,14 +72,6 @@ sha256_file() {
     shasum -a 256 "$1" | awk '{print $1}'
   else
     sha256sum "$1" | awk '{print $1}'
-  fi
-}
-
-sha1_file() {
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 1 "$1" | awk '{print $1}'
-  else
-    sha1sum "$1" | awk '{print $1}'
   fi
 }
 
@@ -187,16 +179,16 @@ verify_attestation() {
 
 # Pin readers. Each script keeps its own spelling and quoting, so read each file's own values.
 pin_release_full="$(sed -n 's/^CEF_FULL_VERSION="\(.*\)"$/\1/p' "$PKG_RELEASE")"
-pin_release_tag="$(sed -n 's|.*magnetite-cef/releases/download/\([^"}]*\).*|\1|p' "$PKG_RELEASE" | head -1)"
+pin_release_tag="$(sed -n 's|.*/releases/download/\([^"}]*\).*|\1|p' "$PKG_RELEASE" | head -1)"
 pin_release_mac_arm="$(awk '/CEF_PLATFORM="macosarm64"/ { seen=1; next } seen && /CEF_SHA256=/ { gsub(/.*CEF_SHA256="|".*/, ""); print; exit }' "$PKG_RELEASE")"
 pin_release_mac_x64="$(awk '/CEF_PLATFORM="macosx64"/ { seen=1; next } seen && /CEF_SHA256=/ { gsub(/.*CEF_SHA256="|".*/, ""); print; exit }' "$PKG_RELEASE")"
 
 pin_linux_full="$(sed -n "s/^cef_full_version='\(.*\)'$/\1/p" "$PKG_LINUX")"
-pin_linux_tag="$(sed -n 's|.*magnetite-cef/releases/download/\([^"}]*\).*|\1|p' "$PKG_LINUX" | head -1)"
+pin_linux_tag="$(sed -n 's|.*/releases/download/\([^"}]*\).*|\1|p' "$PKG_LINUX" | head -1)"
 pin_linux_x64="$(awk '/cef_platform=linux64/ { seen=1; next } seen && /cef_sha256=/ { sub(/^[[:space:]]*cef_sha256=/, ""); print; exit }' "$PKG_LINUX")"
 pin_linux_arm64="$(awk '/cef_platform=linuxarm64/ { seen=1; next } seen && /cef_sha256=/ { sub(/^[[:space:]]*cef_sha256=/, ""); print; exit }' "$PKG_LINUX")"
 
-pin_windows_tag="$(sed -n "s/.*else { 'https:\/\/github.com\/magnetite-browser\/magnetite-cef\/releases\/download\/\([^']*\)' }.*/\1/p" "$PKG_WINDOWS" | head -1)"
+pin_windows_tag="$(sed -n "s/.*else { 'https:\/\/github.com\/[^\/]*\/[^\/]*\/releases\/download\/\([^']*\)' }.*/\1/p" "$PKG_WINDOWS" | head -1)"
 pin_windows_x64_line="$(grep -E '^  x64   = ' "$PKG_WINDOWS")"
 pin_windows_arm_line="$(grep -E '^  arm64 = ' "$PKG_WINDOWS")"
 win_field() { sed -n "s/.*$1 = '\([^']*\)'.*/\1/p" <<< "$2"; }
@@ -226,7 +218,7 @@ else
   [ $# -eq 1 ] || usage
   TAG="$1"
 fi
-[[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] || die "invalid Magnetite release tag '$TAG'"
+[[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[^[:space:]]+)?(-[0-9]+)?$ ]] || die "invalid CEF release tag '$TAG'"
 
 need gh
 need curl
@@ -258,13 +250,23 @@ for platform in "${PLATFORMS[@]}"; do
   fi
 done
 new_build="${new_full%%+*}"
-[ "${TAG%-*}" = "$new_build" ] || die "tag $TAG names CEF ${TAG%-*}, but the archives are $new_build"
+if [[ "$TAG" == *+* ]]; then tag_build="${TAG%%+*}"; else tag_build="${TAG%-*}"; fi
+[ "$tag_build" = "$new_build" ] || die "tag $TAG names CEF $tag_build, but the archives are $new_build"
 info "  CEF $new_full"
 info "  Chromium $(printf '%s' "$new_full" | sed 's/.*chromium-//')"
 
 # 2-3. Every archive: SHA-256 against the sibling .sha256, the GitHub digest, and attestation.
 step "Verify archives"
-hash_macosarm64=""; hash_macosx64=""; hash_linux64=""; hash_linuxarm64=""; hash_windows64=""
+# Attestation is optional until Brendonovich/cef-builds publishes build provenance; release
+# digests and sibling .sha256 files are checked either way.
+first_digest="$(asset_field "$(cut -f1 "$ASSETS" | grep -E '_macosarm64_minimal\.tar\.bz2$' | head -1)" 2)"
+first_digest="${first_digest#sha256:}"
+if gh api "repos/$REPO/attestations/sha256:$first_digest" >/dev/null 2>&1; then
+  have_attestations=1
+else
+  have_attestations=0
+fi
+hash_macosarm64=""; hash_macosx64=""; hash_linux64=""; hash_linuxarm64=""; hash_windows64=""; hash_windowsarm64=""
 for platform in "${PLATFORMS[@]}"; do
   name="$(cut -f1 "$ASSETS" | grep -E "_${platform}_minimal\\.tar\\.bz2$" | head -1)"
   digest="$(asset_field "$name" 2)"
@@ -287,31 +289,43 @@ for platform in "${PLATFORMS[@]}"; do
   grep -Fq "$name" "$sha_file" || die "$name.sha256 does not name $name"
   [[ "$published" =~ ^[0-9a-f]{64}$ ]] || die "$name.sha256 has an invalid hash"
   [ "$actual" = "$published" ] || die "$name has SHA-256 $actual, its .sha256 says $published"
-  verify_attestation "$archive"
-  info "  $platform  sha256 ok  attestation ok"
+  if [ "$have_attestations" = 1 ]; then
+    verify_attestation "$archive"
+    info "  $platform  sha256 ok  attestation ok"
+  else
+    info "  $platform  sha256 ok"
+  fi
   case "$platform" in
     macosarm64) hash_macosarm64=$actual ;;
     macosx64) hash_macosx64=$actual ;;
     linux64) hash_linux64=$actual ;;
     linuxarm64) hash_linuxarm64=$actual ;;
     windows64) hash_windows64=$actual ;;
+    windowsarm64) hash_windowsarm64=$actual ;;
   esac
 done
-info "  attested $attested_ref @ $attested_sha"
-info "  workflow run $attested_run"
+if [ "$have_attestations" = 1 ]; then
+  info "  attested $attested_ref @ $attested_sha"
+  info "  workflow run $attested_run"
+else
+  info "  no attestations in $REPO: our own build, pinned by GitHub digest and .sha256"
+fi
 
-# 4. Vendor delta: Chromium point release and the Magnetite patch list.
+# 4. Vendor delta: Chromium point release and the patch list, when the archives carry one.
 step "Vendor delta"
 new_patches="$TMP/patches-new"
-extract_patches() { # <archive> <out>
+extract_patches() { # <archive> <out>; false when the build carries no patch list
   local root
   root="$(basename "$1" .tar.bz2)"
-  tar -xOjf "$1" "$root/Release/magnetite-patches.txt" > "$2" \
-    || die "$(basename "$1") has no Release/magnetite-patches.txt"
-  [ -s "$2" ] || die "$(basename "$1") has an empty Release/magnetite-patches.txt"
+  tar -xOjf "$1" "$root/Release/magnetite-patches.txt" > "$2" 2>/dev/null || return 1
+  [ -s "$2" ] || return 1
 }
-extract_patches "$CACHE_DIR/cef_binary_${new_full}_macosarm64_minimal.tar.bz2" "$new_patches"
-sort -u "$new_patches" -o "$new_patches"
+if extract_patches "$CACHE_DIR/cef_binary_${new_full}_macosarm64_minimal.tar.bz2" "$new_patches"; then
+  have_patches=1
+  sort -u "$new_patches" -o "$new_patches"
+else
+  have_patches=0
+fi
 info "  CEF $(printf '%s' "$new_full" | sed 's/+.*//')"
 if [ "$pin_release_full" = "$new_full" ]; then
   info "  Chromium $(printf '%s' "$new_full" | sed 's/.*chromium-//')"
@@ -323,7 +337,9 @@ if [ "$old_build" = "$new_build" ] && [ "$pin_release_full" != "$new_full" ]; th
   info "  note: same CEF build ($new_build); split CEF runtime caching and release plans key on that build,"
   info "        so a new vendor framework at the same build needs an explicit cache/version decision."
 fi
-if [ "$MODE" = check ] || [ "$TAG" = "$pin_release_tag" ]; then
+if [ "$have_patches" = 0 ]; then
+  info "  the archives carry no patch list; nothing to diff"
+elif [ "$MODE" = check ] || [ "$TAG" = "$pin_release_tag" ]; then
   info "  patches $(wc -l < "$new_patches" | tr -d ' ') (same release; no diff)"
 else
   old_archive_name="cef_binary_${pin_release_full}_macosarm64_minimal.tar.bz2"
@@ -331,74 +347,32 @@ else
   old_url="https://github.com/$REPO/releases/download/$pin_release_tag/${old_archive_name//+/%2B}"
   fetch_url "$old_url" "$old_archive" "$pin_release_mac_arm"
   old_patches="$TMP/patches-old"
-  extract_patches "$old_archive" "$old_patches"
-  sort -u "$old_patches" -o "$old_patches"
-  added="$(comm -13 "$old_patches" "$new_patches" || true)"
-  removed="$(comm -23 "$old_patches" "$new_patches" || true)"
-  old_count="$(wc -l < "$old_patches" | tr -d ' ')"
-  new_count="$(wc -l < "$new_patches" | tr -d ' ')"
-  info "  patches $old_count -> $new_count"
-  if [ -n "$added" ]; then
-    while IFS= read -r p; do info "  + $p"; done <<< "$added"
+  if ! extract_patches "$old_archive" "$old_patches"; then
+    info "  the previously pinned archive carries no patch list; nothing to diff"
+  else
+    sort -u "$old_patches" -o "$old_patches"
+    added="$(comm -13 "$old_patches" "$new_patches" || true)"
+    removed="$(comm -23 "$old_patches" "$new_patches" || true)"
+    old_count="$(wc -l < "$old_patches" | tr -d ' ')"
+    new_count="$(wc -l < "$new_patches" | tr -d ' ')"
+    info "  patches $old_count -> $new_count"
+    if [ -n "$added" ]; then
+      while IFS= read -r p; do info "  + $p"; done <<< "$added"
+    fi
+    if [ -n "$removed" ]; then
+      while IFS= read -r p; do info "  - $p"; done <<< "$removed"
+    fi
+    [ -n "$added" ] || [ -n "$removed" ] || info "  (no patch changes)"
   fi
-  if [ -n "$removed" ]; then
-    while IFS= read -r p; do info "  - $p"; done <<< "$removed"
-  fi
-  [ -n "$added" ] || [ -n "$removed" ] || info "  (no patch changes)"
 fi
 
-# 5. windows-arm64: Magnetite if it publishes one, otherwise Spotify's stock build.
+# 5. windows-arm64 comes from the same release as the other platforms.
 step "windows-arm64"
-arm_full=""; arm_sha=""; arm_base=""
-magnetite_arm_name="$(cut -f1 "$ASSETS" | grep -E '_windowsarm64_minimal\.tar\.bz2$' | head -1 || true)"
-if [ -n "$magnetite_arm_name" ]; then
-  arm_full="${magnetite_arm_name#cef_binary_}"
-  arm_full="${arm_full%_windowsarm64_minimal.tar.bz2}"
-  [ "$arm_full" = "$new_full" ] || die "windowsarm64 asset has CEF full version $arm_full, expected $new_full"
-  digest="$(asset_field "$magnetite_arm_name" 2)"
-  digest="${digest#sha256:}"
-  archive="$CACHE_DIR/$magnetite_arm_name"
-  fetch_url "$(asset_field "$magnetite_arm_name" 3)" "$archive" "$digest"
-  arm_sha="$(sha256_file "$archive")"
-  verify_attestation "$archive"
-  arm_base="\$CefDistBaseUrl"
-  info "  Magnetite publishes windows-arm64: using codec build $arm_full"
-else
-  info "  Magnetite has no windows-arm64 build; pinning stock Spotify (codec-less)"
-  spotify_index="$TMP/spotify-index.json"
-  curl -fsSL --retry 3 --connect-timeout 20 -o "$spotify_index" "$SPOTIFY_INDEX" \
-    || die "could not read $SPOTIFY_INDEX"
-  stock_line="$(python3 - "$spotify_index" "$new_build" <<'PY'
-import json, sys
-index, want = sys.argv[1], sys.argv[2]
-data = json.load(open(index))
-entries = data.get("windowsarm64", {}).get("versions", [])
-found = []
-for entry in entries:
-    if entry.get("cef_version", "").split("+")[0] != want:
-        continue
-    if entry.get("channel") != "stable":
-        continue
-    for f in entry.get("files", []):
-        if f.get("type") == "minimal":
-            found.append((entry["cef_version"], f["name"], f["sha1"]))
-if len(found) != 1:
-    sys.exit(1)
-print(*found[0], sep="\t")
-PY
-)" || die "no single stable Spotify windowsarm64 minimal archive for CEF $new_build"
-  IFS=$'\t' read -r arm_full stock_name stock_sha1 <<< "$stock_line"
-  [ "${arm_full%%+*}" = "$new_build" ] || die "Spotify windowsarm64 archive is $arm_full, expected CEF $new_build"
-  stock_url="$STOCK_PLATFORMS_URL/${stock_name//+/%2B}"
-  archive="$CACHE_DIR/$stock_name"
-  fetch_url "$stock_url" "$archive"
-  actual_sha1="$(sha1_file "$archive")"
-  [ "$actual_sha1" = "$stock_sha1" ] || die "$stock_name has SHA-1 $actual_sha1, Spotify index says $stock_sha1"
-  arm_sha="$(sha256_file "$archive")"
-  arm_base="'$STOCK_PLATFORMS_URL'"
-  info "  stock $arm_full"
-  info "  sha1 ok ($stock_sha1), sha256 $arm_sha"
-fi
+arm_full="$new_full"
+arm_sha="$hash_windowsarm64"
+arm_base='$CefDistBaseUrl'
+info "  codec build $arm_full"
+info "  sha256 $arm_sha"
 
 # 6-8. Compare (--check) or write (bump) every pin.
 step "Pins"
@@ -438,7 +412,7 @@ if [ "$MODE" = check ]; then
   fi
   info "  patch list: $(wc -l < "$new_patches" | tr -d ' ') entries"
   info ""
-  info "OK: $new_full (Magnetite $TAG) and every pin verify."
+  info "OK: $new_full ($REPO $TAG) and every pin verify."
   exit 0
 fi
 
@@ -516,12 +490,12 @@ if [ "$MODE" = bump ]; then
     [ -n "$revision" ] || die "could not read ENGINE_REVISION"
     step "guardrail record"
     ( cd "$ROOT" && node scripts/guardrails/engine-revision.mjs --write --same-revision \
-      "CEF $new_build (Magnetite $TAG) at the same engine protocol revision $revision; revision $revision is not published for $new_build and a newer CEF at the same revision is an update (installer.rs)" ) \
+      "CEF $new_build ($REPO $TAG) at the same engine protocol revision $revision; revision $revision is not published for $new_build and a newer CEF at the same revision is an update (installer.rs)" ) \
       || die "could not re-record scripts/guardrails/engine-inputs.txt"
   fi
 
   step "Next"
-  info "  Review the vendor patch/Chromium diff above (the archives are not Spotify's bytes)."
+  info "  Review the patch/Chromium diff above; the archives are our own build, not Spotify's bytes."
   info "  Run ./scripts/guardrails.sh, then test H.264/AAC playback."
   info "  Commit the pin and the engine-input record together; do not bump ENGINE_REVISION for a CEF update."
   exit 0

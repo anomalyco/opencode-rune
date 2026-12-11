@@ -13,8 +13,8 @@ pub use crate::ended::Ended;
 #[cfg(feature = "engine")]
 use sha2::{Digest, Sha256};
 
-/// The engine programs this build speaks to: an engine's version is CEF's (`156.0.31`) and this
-/// revision (`156.0.31.43`). Bump it when the app needs an engine built from newer engine code (a
+/// The engine programs this build speaks to: an engine's version is CEF's (`158.0.7`) and this
+/// revision (`158.0.7.43`). Bump it when the app needs an engine built from newer engine code (a
 /// protocol change); a release of a newer CEF with the same revision is an update for every app
 /// that accepts it.
 pub const ENGINE_REVISION: u32 = 43;
@@ -295,7 +295,7 @@ impl PauseReason {
 }
 
 /// An engine's version: CEF's three numbers, then the engine revision (`ENGINE_REVISION`).
-/// Written `156.0.31.43` (its folder) or `156.0.31-43` (the index's release version).
+/// Written `158.0.7.43` (its folder) or `158.0.7-43` (the index's release version).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub cef: [u32; 3],

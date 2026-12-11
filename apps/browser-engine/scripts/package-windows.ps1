@@ -30,15 +30,15 @@ if (-not $TargetDir) {
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
 if (-not $Out) { $Out = Join-Path $TargetDir 'package' }
 
-# CEF archives: the Magnetite release carries the proprietary codecs (H.264, AAC, HEVC) the
-# official builds leave out; it publishes no windows-arm64 build, so that target keeps the stock
-# Spotify build, without them. CEF_DIST_BASE_URL overrides the Magnetite release.
-# Bump the pin with apps/browser-engine/scripts/bump-cef.sh <magnetite-release-tag>; it verifies
-# every archive's SHA-256 and provenance, and updates these pins.
-$CefDistBaseUrl = if ($env:CEF_DIST_BASE_URL) { $env:CEF_DIST_BASE_URL } else { 'https://github.com/magnetite-browser/magnetite-cef/releases/download/156.0.31-19' }
+# CEF archives: our own release (Brendonovich/cef-builds) carries the proprietary codecs (H.264,
+# AAC, HEVC) the official builds leave out, for every target including windows-arm64.
+# CEF_DIST_BASE_URL overrides the release. Bump the pin with
+# apps/browser-engine/scripts/bump-cef.sh <release-tag>; it verifies every archive's SHA-256 and
+# updates these pins.
+$CefDistBaseUrl = if ($env:CEF_DIST_BASE_URL) { $env:CEF_DIST_BASE_URL } else { 'https://github.com/Brendonovich/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108' }
 $Targets = @{
-  x64   = @{ Platform = 'windows64'; Dir = 'cef_windows_x86_64'; Triple = 'x86_64-pc-windows-msvc'; Sha256 = '43488fe9b72f25f2d0a22f30d5210f62c07250f5f0954b322d289fa82ff88497'; CefVersion = '156.0.31+ge603d97+chromium-156.0.8078.146'; BaseUrl = $CefDistBaseUrl }
-  arm64 = @{ Platform = 'windowsarm64'; Dir = 'cef_windows_aarch64'; Triple = 'aarch64-pc-windows-msvc'; Sha256 = '2aa778651c3720e9ee1a53e568540d65cabfe94cc371a5cb6b64f5c3ec5b51bc'; CefVersion = '156.0.31+ge603d97+chromium-156.0.8078.100'; BaseUrl = 'https://cef-builds.spotifycdn.com' }
+  x64   = @{ Platform = 'windows64'; Dir = 'cef_windows_x86_64'; Triple = 'x86_64-pc-windows-msvc'; Sha256 = 'c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7'; CefVersion = '158.0.7+g8900448+chromium-158.0.8127.108'; BaseUrl = $CefDistBaseUrl }
+  arm64 = @{ Platform = 'windowsarm64'; Dir = 'cef_windows_aarch64'; Triple = 'aarch64-pc-windows-msvc'; Sha256 = '1ed0a123ae09c412bc4928e10ed6af93694dcd0a48099d6b7ba9214a3d73708e'; CefVersion = '158.0.7+g8900448+chromium-158.0.8127.108'; BaseUrl = $CefDistBaseUrl }
 }
 $T = $Targets[$Arch]
 $CefBuild = $T.CefVersion.Split('+')[0]
@@ -91,7 +91,7 @@ if (-not $ArchiveOnly) {
 $env:CEF_PATH = Join-Path $TargetDir 'cef'
 $cefDir = Join-Path $env:CEF_PATH "$CefBuild\$($T.Dir)"
 $archiveName = "cef_binary_$($T.CefVersion)_$($T.Platform)_minimal.tar.bz2"
-# cef-dll-sys downloads Spotify's stock 156.0.31 into the same folder when a build runs without this
+# cef-dll-sys downloads Spotify's stock 158.0.7 into the same folder when a build runs without this
 # script first; it has no codecs, so it must not be packaged in place of the pinned build.
 if ((Test-Path (Join-Path $cefDir 'archive.json')) -and
     -not (Select-String -Quiet -SimpleMatch -Pattern "cef_binary_$($T.CefVersion)_$($T.Platform)_minimal.tar.bz2" -Path (Join-Path $cefDir 'archive.json'))) {
