@@ -43,8 +43,19 @@ self.addEventListener('install', event => {
       const cached = await fetch(url, { cache: 'only-if-cached', mode: 'same-origin' }).catch(() => null);
       if (cached?.ok) await cache.put(url, cached).catch(() => {});
     }));
-    await self.skipWaiting();
+    // Activate immediately only on first install (no active worker controlling open tabs);
+    // upgrades stay waiting until the user approves reload via `SKIP_WAITING` so an active
+    // session never mixes an older Wasm module with newer lazy assets.
+    if (!self.registration.active) {
+      await self.skipWaiting();
+    }
   })());
+});
+
+self.addEventListener('message', event => {
+  if (event.data?.type !== 'SKIP_WAITING') return;
+  const wait = self.skipWaiting();
+  if (typeof event.waitUntil === 'function') event.waitUntil(wait);
 });
 
 self.addEventListener('activate', event => {
