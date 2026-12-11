@@ -1,7 +1,8 @@
 // What's New after an update (`whats-new-machine.ts`, `whats-new.tsx`): at startup an unchanged
-// version shows nothing; the first run and disabled release notes only remember the version;
-// otherwise the changelog's desktop highlights since the version (or changelog tag) seen last
-// load from `opencode.ai/changelog.json`. It only moves forward, so results match on the phase.
+// version shows nothing; the first run, disabled release notes, and dev builds only remember the
+// version (preserving any prior changelog tag); otherwise the changelog's desktop highlights since
+// the version (or changelog tag) seen last load from `opencode.ai/changelog.json`. It only moves
+// forward, so results match on the phase.
 
 const whatsnew = {};
 
@@ -12,13 +13,27 @@ whatsnew.CHANGELOG_URL = "https://opencode.ai/changelog.json";
 
 const DONE = Object.freeze({ status: "done" });
 
+// Dev and prerelease build versions (such as `0.0.0-dev-<n>`, `0.0.0-pr-<n>`, `-dev`,
+// `-alpha`, `-canary`, `-nightly`) are never listed in `opencode.ai/changelog.json`.
+whatsnew.isDevVersion = function (version) {
+    const v = normalize(version);
+    if (!v) {
+        return false;
+    }
+    const lower = v.toLowerCase();
+    if (lower === "0.0.0" || lower.startsWith("0.0.0-") || lower.startsWith("0.0.0~")) {
+        return true;
+    }
+    return /(?:^|[-.~+])(dev|alpha|canary|nightly)(?:$|[-.~+0-9])/.test(lower);
+};
+
 whatsnew.init = function (input) {
     const version = input.version;
     const previousTag = text(input.previousTag);
     if (!version || input.previousVersion === version) {
         return [DONE, []];
     }
-    if (!input.previousVersion || !input.enabled) {
+    if (!input.previousVersion || !input.enabled || input.channel === "dev" || whatsnew.isDevVersion(version)) {
         return [DONE, [{ type: "mark-seen", version, tag: previousTag }]];
     }
     return [
@@ -170,10 +185,15 @@ function normalize(value) {
     return v.startsWith("v") || v.startsWith("V") ? v.slice(1) : v;
 }
 
-// The desktop highlights of the releases from `current` back to `previous` (or `previousTag` when
-// the running build's version isn't a changelog tag, e.g. `0.0.0-dev-<n>`), at most 5, each once,
-// together with the newest tag covered so subsequent dev builds don't repeat the same highlights.
+// The desktop highlights of the releases from `current` back to `previous` (or `previousTag`),
+// at most 5, each once, together with the newest tag covered. Dev builds never match
+// `opencode.ai/changelog.json` and return no highlights; for non-dev builds where `current` is
+// not yet in the changelog, highlights are only emitted when `previous` or `previousTag` pins a
+// known prior release so unmatched builds never dump stale production highlights.
 whatsnew.resolve = function (changelog, current, previous, previousTag) {
+    if (whatsnew.isDevVersion(current)) {
+        return { highlights: [], tag: text(previousTag) };
+    }
     const releases =
         changelog !== null && typeof changelog === "object" && Array.isArray(changelog.releases)
             ? changelog.releases
@@ -216,28 +236,35 @@ whatsnew.resolve = function (changelog, current, previous, previousTag) {
     const before = normalize(previous);
     const beforeTag = normalize(previousTag);
     let start = 0;
+    let matchedCurrent = false;
     for (let i = 0; i < list.length; i++) {
         if (now && normalize(list[i].tag) === now) {
             start = i;
+            matchedCurrent = true;
             break;
         }
     }
     let finish = list.length;
     let matchedPrevious = false;
-    for (let i = start; i < list.length; i++) {
+    let matchedPreviousTag = false;
+    for (let i = 0; i < list.length; i++) {
         if (before && normalize(list[i].tag) === before) {
-            finish = i;
+            finish = i < start ? start : i;
             matchedPrevious = true;
             break;
         }
     }
     if (!matchedPrevious && beforeTag) {
-        for (let i = start; i < list.length; i++) {
+        for (let i = 0; i < list.length; i++) {
             if (normalize(list[i].tag) === beforeTag) {
-                finish = i;
+                finish = i < start ? start : i;
+                matchedPreviousTag = true;
                 break;
             }
         }
+    }
+    if (!matchedCurrent && !matchedPrevious && !matchedPreviousTag) {
+        return { highlights: [], tag: text(previousTag) };
     }
     const seen = new Set();
     const out = [];
