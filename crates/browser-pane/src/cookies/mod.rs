@@ -14,6 +14,8 @@ pub mod chromium;
 pub mod database;
 #[cfg(feature = "engine")]
 pub mod electron;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+mod electron_linux;
 #[cfg(feature = "engine")]
 pub mod firefox;
 pub mod format;
