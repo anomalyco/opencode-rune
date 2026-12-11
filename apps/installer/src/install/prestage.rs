@@ -31,13 +31,20 @@ pub(super) fn exclusive(root: &Path, name: &str) -> Result<File, String> {
         .map_err(|e| path_error(&path, &e))
 }
 
-fn ready(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE == 0)
-        && fs::symlink_metadata(path.join(EXE)).is_ok_and(|m| m.is_file() && m.file_attributes() & REPARSE == 0)
+pub(super) fn present(root: &Path) -> bool {
+    !matches!(fs::symlink_metadata(beside(root, NAME)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-pub(super) fn present(root: &Path) -> bool {
-    ready(&beside(root, NAME))
+/// Remove a misplaced file or reparse point itself without traversing it; recurse only into a real directory.
+fn remove_entry(path: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    if meta.file_attributes() & DIRECTORY == 0 {
+        fs::remove_file(path)
+    } else if meta.file_attributes() & REPARSE != 0 {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_dir_all(path)
+    }
+    .map_err(|e| path_error(path, &e))
 }
 
 pub(super) fn prepare(p: &Product, args: &Args) -> Result<(), String> {
@@ -58,14 +65,7 @@ pub(super) fn prepare(p: &Product, args: &Args) -> Result<(), String> {
             }
             // The cache name is ours. Remove a misplaced file or junction itself, without
             // traversing it; recurse only into a real stage directory.
-            if meta.file_attributes() & DIRECTORY == 0 {
-                fs::remove_file(&dest)
-            } else if meta.file_attributes() & REPARSE != 0 {
-                fs::remove_dir(&dest)
-            } else {
-                fs::remove_dir_all(&dest)
-            }
-            .map_err(|e| path_error(&dest, &e))?;
+            remove_entry(&dest, &meta)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(path_error(&dest, &e)),
@@ -236,9 +236,10 @@ fn sweep(root: &Path, active_tmp: Option<&Path>) -> Result<(), String> {
         if active_tmp == Some(path.as_path()) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|e| path_error(&path, &e))?;
-        if meta.is_dir() && meta.file_attributes() & REPARSE == 0 {
-            fs::remove_dir_all(&path).map_err(|e| path_error(&path, &e))?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => remove_entry(&path, &meta)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(path_error(&path, &e)),
         }
     }
     Ok(())

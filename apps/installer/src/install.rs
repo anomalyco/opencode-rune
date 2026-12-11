@@ -69,6 +69,7 @@ impl Args {
                 "--dir" => a.dir = it.next().map(PathBuf::from),
                 "--log" => a.log = it.next().map(PathBuf::from),
                 s if s.eq_ignore_ascii_case("/NCRC") => {}
+                s if s.starts_with("--package-file=") => {}
                 s if s.starts_with("/D=") || s.starts_with("/d=") => {
                     a.dir = Some(nsis_path(&s[3..]));
                     nsis_tail = Some((s, it.as_slice()));
@@ -108,7 +109,7 @@ fn raw_nsis_dir(flag: &str, rest: &[OsString]) -> Option<PathBuf> {
         return None;
     }
     let raw = win_install::raw_command_line()?;
-    let tail = raw.trim_end_matches([' ', '\t', '"']);
+    let tail = raw.trim_end_matches([' ', '\t']);
     let before = rest.iter().rev().try_fold(tail, |line, arg| {
         let prefix = line.strip_suffix(arg.to_str()?)?;
         prefix.ends_with([' ', '\t']).then(|| prefix.trim_end_matches([' ', '\t']))
@@ -118,7 +119,11 @@ fn raw_nsis_dir(flag: &str, rest: &[OsString]) -> Option<PathBuf> {
 }
 
 fn nsis_path(value: &str) -> PathBuf {
-    PathBuf::from(value.trim().trim_matches('"').trim())
+    let unquoted = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value);
+    PathBuf::from(unquoted)
 }
 
 pub fn run() -> i32 {
@@ -176,36 +181,54 @@ pub fn install(p: &Product, location: &InstallLocation, desktop_shortcut: bool, 
     // Two installers must not interleave root swaps and registration. Preloading uses a
     // separate lock, so an unfinished stage never prevents a normal install.
     let _setup = prestage::exclusive(root, "setup.lock")?;
-    // Validate a cache hit while Electron is quitting. A miss needs no worker or payload read.
-    let (closed, cached) = std::thread::scope(|scope| {
-        let reader = prestage::present(root).then(|| scope.spawn(|| prestage::cached(root)));
-        let closed = location.close_running(CLOSE_GRACE, !updated);
-        let cached = reader.and_then(|worker| match worker.join() {
-            Ok(Ok(stage)) => Some(stage),
-            Ok(Err(e)) => {
-                log(&format!("ignoring preloaded update: {e}"));
-                None
-            }
-            Err(_) => {
-                log("couldn't inspect preloaded update");
-                None
-            }
-        });
-        (closed, cached)
+    location.revalidate(p)?;
+    let staging = beside(root, &format!("setup-{}", std::process::id()));
+    // Validate a cache hit or unpack the embedded archive while the running app closes.
+    let has_prestage = prestage::present(root);
+    let (closed, prepared) = std::thread::scope(|scope| {
+        if has_prestage {
+            let reader = scope.spawn(|| prestage::cached(root));
+            let closed = location.close_running(CLOSE_GRACE, !updated);
+            let prepared = match reader.join() {
+                Ok(Ok(stage)) => Prepared::Preloaded(stage),
+                Ok(Err(e)) => {
+                    log(&format!("ignoring preloaded update: {e}"));
+                    Prepared::Fallback
+                }
+                Err(_) => {
+                    log("couldn't inspect preloaded update");
+                    Prepared::Fallback
+                }
+            };
+            (closed, prepared)
+        } else {
+            let unpacker = scope.spawn(|| unpack(&staging));
+            let closed = location.close_running(CLOSE_GRACE, !updated);
+            let app = match unpacker.join() {
+                Ok(result) => result,
+                Err(_) => Err("couldn't unpack the app".into()),
+            };
+            (closed, Prepared::Unpacked(app))
+        }
     });
     if !closed {
+        if matches!(prepared, Prepared::Unpacked(_)) {
+            win_install::remove_dir(&staging);
+        }
         return Err(format!("{} is still running. Close it and try again.", p.name()));
     }
     let stable = p.id() == win_install::STABLE_ID;
-    let preloaded = match cached {
-        Some(stage) => swap(root, Source::Preloaded(stage), stable, log)?,
-        None => false,
+    let (preloaded, unpacked_app) = match prepared {
+        Prepared::Preloaded(stage) => (swap(root, Source::Preloaded(stage), stable, log)?, None),
+        Prepared::Unpacked(app) => (false, Some(app)),
+        Prepared::Fallback => (false, None),
     };
     if preloaded {
         log("installed the preloaded update");
     } else {
-        let staging = beside(root, &format!("setup-{}", std::process::id()));
-        let result = unpack(&staging).and_then(|app| swap(root, Source::Unpacked(&app), stable, log));
+        let result = unpacked_app
+            .unwrap_or_else(|| unpack(&staging))
+            .and_then(|app| swap(root, Source::Unpacked(&app), stable, log));
         win_install::remove_dir(&staging);
         result?;
     }
@@ -316,6 +339,12 @@ fn flush(root: &Path) -> Result<(usize, Duration), String> {
         Some(e) => Err(e),
         None => Ok((programs, started.elapsed())),
     }
+}
+
+enum Prepared {
+    Preloaded(prestage::Cached),
+    Unpacked(Result<PathBuf, String>),
+    Fallback,
 }
 
 enum Source<'a> {

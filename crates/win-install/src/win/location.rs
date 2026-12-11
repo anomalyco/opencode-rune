@@ -5,7 +5,7 @@ use std::os::windows::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
-use super::{default_root, electron, folders, installed_root, process, scheme::same_path};
+use super::{default_root, electron, folders, installed_root, process, registry, scheme::same_path};
 use crate::{EXE, Product, STABLE_ID};
 
 /// The destination plus the old stable executable, captured before the swap removes it.
@@ -44,6 +44,9 @@ impl InstallLocation {
             if root.ancestors().any(electron::is_shared) {
                 return Err("Cannot install into the shared Electron directory.".into());
             }
+            if owned_by_other_channel(p, &root) {
+                return Err(format!("{} belongs to another OpenCode install.", root.display()));
+            }
             return Ok(Some(Self {
                 root: target.to_owned(),
                 electron: None,
@@ -60,19 +63,39 @@ impl InstallLocation {
         {
             return Err("The destination overlaps another OpenCode install.".into());
         }
-        // The swap retires the whole old directory. An explicit /D= must not retire an
-        // unrelated application's files (including a directory containing multiple channels).
-        if root.try_exists().map_err(|e| format!("{}: {e}", root.display()))?
-            && !root.join(EXE).is_file()
-            && !root.join(electron::EXE).is_file()
-            && std::fs::read_dir(&root)
-                .map_err(|e| format!("{}: {e}", root.display()))?
-                .next()
-                .is_some()
-        {
-            return Err(format!("{} is not an empty folder or an OpenCode install.", root.display()));
+        if owned_by_other_channel(p, &root) {
+            return Err(format!("{} belongs to another OpenCode install.", root.display()));
         }
+        check_stable_contents(&root)?;
         Ok(Some(Self { root, electron }))
+    }
+
+    /// Re-check path safety and channel ownership under `setup.lock` before closing or swapping,
+    /// in case another channel installed or the folder changed while the wizard was open.
+    pub fn revalidate(&self, p: &Product) -> Result<(), String> {
+        let stable = p.id() == STABLE_ID;
+        let root = checked_path(&self.root)?;
+        if !stable {
+            if root.ancestors().any(electron::is_shared) {
+                return Err("Cannot install into the shared Electron directory.".into());
+            }
+            if owned_by_other_channel(p, &root) {
+                return Err(format!("{} belongs to another OpenCode install.", root.display()));
+            }
+            return Ok(());
+        }
+        let electron = self.electron.as_deref().map(checked_path).transpose()?;
+        if root.ancestors().any(electron::is_shared)
+            || electron
+                .as_deref()
+                .is_some_and(|old| !same_path(old, &root) && (inside(old, &root) || inside(&root, old)))
+        {
+            return Err("The destination overlaps another OpenCode install.".into());
+        }
+        if owned_by_other_channel(p, &root) {
+            return Err(format!("{} belongs to another OpenCode install.", root.display()));
+        }
+        check_stable_contents(&root)
     }
 
     pub fn root(&self) -> &Path {
@@ -107,6 +130,76 @@ fn inside(path: &Path, base: &Path) -> bool {
     path.ancestors().any(|parent| same_path(parent, base))
 }
 
+fn overlaps_path(loc: &Path, actual: Option<&Path>, root: &Path) -> bool {
+    inside(loc, root)
+        || inside(root, loc)
+        || actual.is_some_and(|dir| inside(dir, root) || inside(root, dir))
+}
+
+fn check_stable_contents(root: &Path) -> Result<(), String> {
+    // The swap retires the whole old directory. An explicit /D= must not retire an
+    // unrelated application's files (including a directory containing multiple channels).
+    if root.try_exists().map_err(|e| format!("{}: {e}", root.display()))?
+        && !root.join(EXE).is_file()
+        && !root.join(electron::EXE).is_file()
+        && std::fs::read_dir(root)
+            .map_err(|e| format!("{}: {e}", root.display()))?
+            .next()
+            .is_some()
+    {
+        return Err(format!("{} is not an empty folder or an OpenCode install.", root.display()));
+    }
+    Ok(())
+}
+
+/// Refuse installing into or overlapping another channel's live install
+/// (including a live Electron production install when installing a non-stable channel).
+fn owned_by_other_channel(p: &Product, root: &Path) -> bool {
+    let other_rune = registry::other_entries(p).into_iter().any(|id| {
+        let Some(loc) = registry::entry_root(&id) else {
+            return false;
+        };
+        let actual = physical(&loc).ok();
+        let live = loc.join(EXE).is_file() || actual.as_deref().is_some_and(|dir| dir.join(EXE).is_file());
+        live && overlaps_path(&loc, actual.as_deref(), root)
+    });
+    if other_rune {
+        return true;
+    }
+    if p.id() == STABLE_ID {
+        return false;
+    }
+    if root.join(electron::EXE).is_file() {
+        return true;
+    }
+    electron::find_electron_root(None, Some(root)).is_some_and(|loc| {
+        let actual = physical(&loc).ok();
+        overlaps_path(&loc, actual.as_deref(), root)
+    })
+}
+
+fn has_unsafe_components(path: &Path) -> bool {
+    path.file_name().is_none()
+        || path.components().any(|c| match c {
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                name.ends_with(['.', ' ']) || name.contains(':')
+            }
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    [server, share].into_iter().any(|part| {
+                        let part = part.to_string_lossy();
+                        part.ends_with(['.', ' ']) || part.contains(':')
+                    })
+                }
+                _ => true,
+            },
+            Component::ParentDir => true,
+            _ => false,
+        })
+}
+
 /// Expand existing junctions and short names, including when setup must create the last few
 /// directories. Keep ordinary DOS/UNC paths for process image matching, shortcuts and registry.
 fn physical(path: &Path) -> io::Result<PathBuf> {
@@ -132,26 +225,19 @@ fn physical(path: &Path) -> io::Result<PathBuf> {
 
 /// Never swap, stage into or remove a folder that contains, or is within, Electron's profile.
 /// Compare both the selected spelling and its physical location (a junction or 8.3 alias).
-pub(super) fn checked_path(path: &Path) -> Result<PathBuf, String> {
-    let bad = || format!("Unsafe install folder: {}", path.display());
-    if path.as_os_str().is_empty() {
+pub(super) fn checked_path(raw: &Path) -> Result<PathBuf, String> {
+    let bad = || format!("Unsafe install folder: {}", raw.display());
+    // Reject relative /D=, parent traversal, trailing dots/spaces, and non-drive ADS colons
+    // before std::path::absolute normalizes or resolves them away.
+    if raw.as_os_str().is_empty()
+        || !raw.is_absolute()
+        || has_unsafe_components(raw)
+        || raw.to_string_lossy().trim_end_matches(['\\', '/']).ends_with(['.', ' '])
+    {
         return Err(bad());
     }
-    let path = std::path::absolute(path).map_err(|_| bad())?;
-    if path.file_name().is_none()
-        || path.components().any(|c| match c {
-            Component::Normal(name) => {
-                let name = name.to_string_lossy();
-                name.ends_with(['.', ' ']) || name.contains(':')
-            }
-            Component::Prefix(prefix) => !matches!(
-                prefix.kind(),
-                Prefix::Disk(_) | Prefix::UNC(_, _) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)
-            ),
-            Component::ParentDir => true,
-            _ => false,
-        })
-    {
+    let path = std::path::absolute(raw).map_err(|_| bad())?;
+    if !path.is_absolute() || has_unsafe_components(&path) {
         return Err(bad());
     }
     if std::fs::symlink_metadata(&path)

@@ -3,10 +3,12 @@
 
 use std::{
     fs, io,
+    os::windows::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows::core::HRESULT;
 use windows_registry::CURRENT_USER;
 
@@ -16,9 +18,18 @@ use crate::Product;
 pub(super) const EXE: &str = "OpenCode.exe";
 const UNINSTALLER: &str = "Uninstall OpenCode.exe";
 const GUID: &str = "d074f30d-5f88-5885-b075-be1348cc7676";
+const SHARED: &str = "@opencodedesktop";
 
 pub(super) fn is_shared(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("@opencodedesktop"))
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(SHARED))
+}
+
+fn is_regular_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+}
+
+fn shared_dir() -> Option<PathBuf> {
+    Some(folders::user_programs()?.join(SHARED))
 }
 
 fn location(key: &str, value: &str) -> Option<String> {
@@ -47,7 +58,8 @@ pub(super) fn find_electron_root(default: Option<&Path>, explicit: Option<&Path>
             && (root.join(EXE).is_file() || (root.join(crate::EXE).is_file() && super::has_receipt(root) && !registry::entry_at(root)))
     })
     .or_else(|| {
-        [explicit, default]
+        let shared = shared_dir().filter(|dir| is_regular_dir(dir));
+        [explicit, default, shared.as_deref()]
             .into_iter()
             .flatten()
             .find(|root| root.join(EXE).is_file())
@@ -116,13 +128,18 @@ fn leave_shared(dir: &Path) -> Result<(), String> {
     if !same_path(&checked_path(dir)?, dir) {
         return Err(format!("the shared install directory changed: {}", dir.display()));
     }
+    let mut removed_prod_file = false;
+    let mut errors = Vec::new();
     for name in [UNINSTALLER, EXE] {
         let file = dir.join(name);
         match fs::remove_file(&file) {
-            Ok(()) => {}
+            Ok(()) => removed_prod_file = true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("couldn't remove {}: {e}", file.display())),
+            Err(e) => errors.push(format!("couldn't remove {}: {e}", file.display())),
         }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
     for entry in entries_if_present(dir)? {
         let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().to_ascii_lowercase();
@@ -130,12 +147,28 @@ fn leave_shared(dir: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    // Do not retry a recursive delete on a shared path that another installer could reuse.
-    match fs::remove_dir_all(dir) {
+    // Only recurse when this run actually removed a production executable; an empty-dir retry
+    // uses non-recursive remove_dir so a concurrent sibling installer cannot lose newly dropped files.
+    let retire = if removed_prod_file { fs::remove_dir_all(dir) } else { fs::remove_dir(dir) };
+    match retire {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if !removed_prod_file && e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         Err(e) => Err(format!("couldn't retire {}: {e}", dir.display())),
     }
+}
+
+/// Retry shared-folder retirement on later stable updates when an earlier run left production files
+/// behind (e.g. temporarily locked) or an empty shared directory after the last channel left.
+fn leftover_shared() -> Option<PathBuf> {
+    let dir = shared_dir().filter(|dir| is_regular_dir(dir))?;
+    let needs_cleanup = dir.join(EXE).is_file()
+        || dir.join(UNINSTALLER).is_file()
+        || entries_if_present(&dir).ok().is_some_and(|mut entries| entries.next().is_none());
+    if !needs_cleanup {
+        return None;
+    }
+    checked_path(&dir).ok().filter(|dir| is_shared(dir))
 }
 
 fn remove_stages(root: &Path, warn: &dyn Fn(&str)) {
@@ -173,8 +206,12 @@ pub(super) fn finish(p: &Product, root: &Path, old: Option<&Path>, desktop_writt
     if root.file_name().is_some_and(|name| name.eq_ignore_ascii_case(crate::STABLE_ID)) || old.is_some_and(|old| same_path(old, root)) {
         remove_stages(root, &warn);
     }
-    if let Some(shared) = old.filter(|dir| is_shared(dir))
-        && let Err(e) = leave_shared(shared)
+    let shared = old
+        .filter(|dir| is_shared(dir))
+        .map(Path::to_owned)
+        .or_else(leftover_shared);
+    if let Some(shared) = shared
+        && let Err(e) = leave_shared(&shared)
     {
         warn(&e);
     }
