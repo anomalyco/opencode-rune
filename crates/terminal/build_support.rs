@@ -175,6 +175,7 @@ fn run_single_attempt(
     expected_sha256: Option<&str>,
     policy: &FetchPolicy,
     remaining: Duration,
+    ip_family: ureq::config::IpFamily,
 ) -> AttemptOutcome {
     let mut file = match OpenOptions::new()
         .create(true)
@@ -194,6 +195,7 @@ fn run_single_attempt(
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
+        .ip_family(ip_family)
         .timeout_connect(Some(policy.connect_timeout.min(remaining)))
         .timeout_recv_response(Some(policy.recv_response_timeout.min(remaining)))
         .timeout_per_read(Some(policy.per_read_timeout.min(remaining)))
@@ -381,6 +383,11 @@ fn fetch_archive_inner(
         let index = next % live.len();
         let url = live[index];
         next = index + 1;
+        let ip_family = if attempt == 1 {
+            ureq::config::IpFamily::Any
+        } else {
+            ureq::config::IpFamily::Ipv4Only
+        };
         match run_single_attempt(
             label,
             url,
@@ -388,6 +395,7 @@ fn fetch_archive_inner(
             expected_sha256,
             policy,
             remaining,
+            ip_family,
         ) {
             AttemptOutcome::Done => {
                 if dest_path.exists() {
