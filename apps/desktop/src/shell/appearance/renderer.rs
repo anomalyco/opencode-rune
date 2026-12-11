@@ -47,10 +47,11 @@ pub fn renderer_override() -> Option<RendererOverride> {
 /// headless runs). Cached in a [`OnceLock`] so Settings can compare against what this session
 /// launched with and offer an inline restart action.
 ///
-/// When a real attended launch resolves to a saved [`Renderer::Gpu`] (`CpuFirst::Off`), an
-/// explicit startup probe guard (`gpu_probe`) protects against machines with no usable Metal or
-/// Vulkan GPU: if the previous saved-GPU launch exited before drawing frame 1, this launch
-/// automatically recovers to [`Renderer::Auto`] and persists the reset before clearing the guard.
+/// When a real attended launch resolves to a saved [`Renderer::Gpu`] (`CpuFirst::Gpu`, which
+/// opens on the CPU renderer and hands over to the GPU in the background), an explicit startup
+/// probe guard (`gpu_probe`) still protects against startup crashes: if the previous saved-GPU
+/// launch exited before drawing frame 1, this launch automatically recovers to [`Renderer::Auto`]
+/// and persists the reset before clearing the guard.
 pub fn launch_renderer() -> Renderer {
     static LAUNCH: OnceLock<Renderer> = OnceLock::new();
     *LAUNCH.get_or_init(|| {
@@ -80,6 +81,11 @@ pub fn effective_launch_renderer() -> Renderer {
 }
 
 /// Rune's [`rune::CpuFirst`] startup policy for this launch, derived from [`launch_renderer`].
+///
+/// [`Renderer::Gpu`] passes [`rune::CpuFirst::Gpu`] so startup opens on the CPU renderer until
+/// the GPU is ready in the background. `RUNE_CPU_FIRST` overrides this value inside Rune's
+/// `CpuFirst::resolve`, preserving `0`/`off` as the explicit [`rune::CpuFirst::Off`] debug
+/// opt-out alongside `gpu`/`prefer-gpu`, `auto`, and `only`.
 pub fn launch_cpu_first() -> rune::CpuFirst {
     launch_renderer().cpu_first()
 }
@@ -110,8 +116,8 @@ mod gpu_probe {
     /// flushed on disk).
     const MARKER: &str = "renderer-gpu-probe";
 
-    /// Explicit startup-probe state machine guarding saved `Renderer::Gpu` (`CpuFirst::Off`)
-    /// launches against unrecoverable GPU initialization failures on GPU-less machines.
+    /// Explicit startup-probe state machine guarding saved `Renderer::Gpu` (`CpuFirst::Gpu`)
+    /// launches against startup crashes before frame 1.
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum State {
