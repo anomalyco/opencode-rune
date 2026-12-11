@@ -13,6 +13,8 @@ pub mod chromium;
 #[cfg(feature = "engine")]
 pub mod database;
 #[cfg(feature = "engine")]
+pub mod electron;
+#[cfg(feature = "engine")]
 pub mod firefox;
 pub mod format;
 pub mod host;

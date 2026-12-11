@@ -27,7 +27,7 @@ use rune_psychoscript::{Completer, Data};
 use crate::App;
 use crate::plugin_host::services::map;
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// One `ProfileCookiesSet` line: at most this many cookies ...
 const BATCH_COOKIES: usize = 1_000;
 /// ... and about this many bytes of cookie text.
@@ -66,15 +66,36 @@ enum CookieImportStage {
 #[derive(Default)]
 pub struct CookieJobs {
     pub(super) import: Option<CookieImport>,
-    clear: Option<ClearJob>,
+    pub(super) clear: Option<ClearJob>,
     count: CookieCount,
+    pub(super) migration: super::cookie_migration::State,
 }
 
 impl CookieJobs {
-    /// True when no cookie import, clear, or live engine cookie count request is in flight.
+    /// True when no cookie import, clear, live engine cookie count request, or active Electron
+    /// cookie migration is in flight.
     #[inline]
     pub(crate) fn is_idle(&self) -> bool {
-        self.import.is_none() && self.clear.is_none() && self.count.asked.is_none()
+        self.import.is_none()
+            && self.clear.is_none()
+            && self.count.asked.is_none()
+            && self.migration.is_idle()
+    }
+
+    /// True when the engine is live & ready with cookie support and the one-shot lazy Electron
+    /// cookie migration has not yet checked or started.
+    #[inline]
+    pub(crate) fn needs_migration_start(&self, connected: bool, ready: bool, engine_cookies: bool) -> bool {
+        connected
+            && ready
+            && engine_cookies
+            && self.migration.is_unstarted()
+            && crate::storage::is_ready()
+    }
+
+    #[inline]
+    pub(super) fn mark_count_stale(&mut self) {
+        self.count.stale = true;
     }
 
     /// Lock-free check for whether an on-disk cookie count is cached or still reading on a worker.
@@ -88,7 +109,7 @@ impl CookieJobs {
 /// site's stored data and the HTTP cache, through `ClearProfileData`.
 /// First the profile's cookies are listed (`listed`), so the engine can check afterwards that none of
 /// those sites keeps stored data (`sites`); then the clear is asked (`asked`).
-struct ClearJob {
+pub(super) struct ClearJob {
     done: Completer,
     listed: Option<u64>,
     sites: Option<Vec<String>>,
@@ -170,7 +191,7 @@ pub struct CookieImport {
 /// last engine said and stays true after the last tab closes and the engine is shut down
 /// (`BrowserHost::shutdown_sidecar` keeps `caps`): a clear, an import or the count would then
 /// skip starting it and wait on an engine that is gone.
-fn engine_up(host: &browser_pane::BrowserHost) -> bool {
+pub(super) fn engine_up(host: &browser_pane::BrowserHost) -> bool {
     host.engine_cookies() && host.has_live_sidecar() && host.status() == browser_pane::EngineStatus::Ready
 }
 
@@ -198,7 +219,7 @@ fn reason(f: ImportFailure) -> &'static str {
 }
 
 /// Splits `cookies` into batches of at most `BATCH_COOKIES` cookies and about `BATCH_BYTES` bytes.
-fn batches(cookies: Vec<WireCookie>) -> Vec<Vec<WireCookie>> {
+pub(super) fn batches(cookies: Vec<WireCookie>) -> Vec<Vec<WireCookie>> {
     let mut out: Vec<Vec<WireCookie>> = Vec::new();
     let mut current: Vec<WireCookie> = Vec::new();
     let mut bytes = 0usize;
@@ -248,6 +269,7 @@ impl App {
         if self.workspace_panes.browser.cookies.import.is_some() {
             return done.complete(failure("busy"));
         }
+        self.preempt_electron_cookie_migration();
         let slot: Arc<Mutex<Option<Read>>> = Arc::new(Mutex::new(None));
         let filled = slot.clone();
         let waker = (*self.waker).clone();
@@ -407,6 +429,7 @@ impl App {
         if self.use_mock_browser() || self.browser_unsupported() {
             return done.complete(Data::Bool(false));
         }
+        self.preempt_electron_cookie_migration();
         let pane = &mut self.workspace_panes.browser;
         if !engine_up(&pane.host) {
             if let Some(cleared) = self.clear_without_engine() {
@@ -431,13 +454,22 @@ impl App {
     /// When the clear or an import next needs a look without anything else waking the app.
     pub(crate) fn cookie_jobs_deadline(&self) -> Option<Instant> {
         let jobs = &self.workspace_panes.browser.cookies;
-        [jobs.clear.as_ref().map(|j| j.deadline), jobs.import.as_ref().map(|j| j.deadline)].into_iter().flatten().min()
+        [
+            jobs.clear.as_ref().map(|j| j.deadline),
+            jobs.import.as_ref().map(|j| j.deadline),
+            jobs.migration.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    /// Moves the cookie import, the clear and the count on. True when one of them changed.
+    /// Moves the cookie import, the clear, the one-shot Electron migration and the count on.
+    /// True when one of them changed.
     pub(crate) fn pump_cookie_import_with_engine(&mut self, connected: bool, ready: bool) -> bool {
         let imported = self.pump_import();
         let cleared = self.pump_clear();
+        let migrated = self.pump_electron_cookie_migration(connected, ready);
         let (stale, invalidated_disk) = {
             let pane = rune::Tracked::untracked(&self.workspace_panes.browser);
             let running = pane.host.engine_cookies() && connected && ready;
@@ -456,13 +488,13 @@ impl App {
             }
             (pane.cookies.count.stale, invalidated)
         };
-        if (imported || cleared) && !stale {
+        if (imported || cleared || migrated) && !stale {
             self.workspace_panes.browser.cookies.count.stale = true;
         } else if invalidated_disk {
             rune::Tracked::touch(&self.workspace_panes.browser);
         }
         let counted = self.pump_count();
-        imported || cleared || counted
+        imported || cleared || migrated || counted
     }
 
     fn pump_count(&mut self) -> bool {
