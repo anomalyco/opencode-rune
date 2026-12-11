@@ -63,9 +63,11 @@ pub(super) fn next_reveal_offset(text: &str, target: usize, shown: usize, allow_
         let ls = text[..m].rfind('\n').map_or(0, |i| i + 1);
         let line_rest = text[ls..m].trim_start();
         if line_rest.is_empty() {
-            let mut p = m;
-            while p < len && matches!(bytes[p], b' ' | b'\t') { p += 1; }
-            m = p;
+            let nl = text[m..].find('\n').map_or(len, |off| m + off);
+            m = text[m..nl]
+                .char_indices()
+                .find(|&(_, c)| !c.is_whitespace())
+                .map_or(nl, |(i, _)| m + i);
         } else if !allow_partial_table && line_rest.starts_with('|') {
             let nl = text[m..].find('\n').map_or(len, |off| m + off);
             let lead_ws = (m - ls) - line_rest.len();
@@ -78,7 +80,7 @@ pub(super) fn next_reveal_offset(text: &str, target: usize, shown: usize, allow_
             while probe < nl && !text.is_char_boundary(probe) { probe += 1; }
             if probe < nl
                 && first_row
-                && text[ls + lead_ws..probe].trim_end_matches([' ', '\t']).len() < TABLE_LONG_ROW_BYTES
+                && text[ls + lead_ws..probe].trim_end().len() < TABLE_LONG_ROW_BYTES
             {
                 probe = text[probe..nl]
                     .char_indices()
@@ -93,7 +95,9 @@ pub(super) fn next_reveal_offset(text: &str, target: usize, shown: usize, allow_
         }
         k = m.saturating_add(1);
     }
-    k.min(len)
+    let mut end = k.min(len);
+    while end < len && !text.is_char_boundary(end) { end += 1; }
+    end
 }
 
 /// Snaps `n` back to a clean word boundary and strips any dangling bare block marker (`1. `,
