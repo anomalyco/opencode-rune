@@ -223,7 +223,7 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                     store.videos.pause_prefix(active.as_deref(), &gk);
                     store.audio.pause_prefix(active.as_deref(), &gk);
                 }
-                tx.instant();
+                tx.animated();
             });
         out = out.child(toggle_btn);
     }
@@ -358,7 +358,7 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                 )
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     s.media_store_mut().media_ui.expand(&fk);
-                    tx.instant();
+                    tx.animated();
                 });
             block = block.child(badge);
         }

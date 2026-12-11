@@ -224,7 +224,7 @@ impl Clips {
         .on_press(move |s: &mut S, tx: &mut Tx| {
             if let Some(verified) = s.load_reply_video(&key.0, &click_href, tx) {
                 s.media_store_mut().videos.slots.activate(key.clone(), click_href.clone(), verified);
-                tx.instant();
+                tx.animated();
             }
         })
     }
