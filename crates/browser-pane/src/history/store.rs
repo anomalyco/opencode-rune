@@ -664,7 +664,7 @@ impl HistoryStore {
 
 impl Drop for HistoryStore {
     fn drop(&mut self) {
-        self.wal.checkpoint_on_close(&self.conn, &self.path);
+        self.wal.checkpoint_on_close(&self.path);
     }
 }
 

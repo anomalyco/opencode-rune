@@ -67,16 +67,24 @@ function isSensitivePair(part, requireEquals) {
     return isSensitiveKey(part.slice(0, eq));
 }
 
+function isNestedUrl(decoded) {
+    return /^https?:\/\//i.test(decoded)
+        || (decoded.startsWith("/") && (decoded.includes("?") || decoded.includes("#")));
+}
+
 function sanitizeNestedValue(val, depth) {
-    if (depth >= MAX_NESTED_URL_DEPTH || val.length < 7) {
+    if (depth >= MAX_NESTED_URL_DEPTH || val.length < 2) {
         return null;
     }
     const hasPct = val.includes("%");
-    if (!/^https?:\/\//i.test(val) && !(hasPct && /^[hH%]/.test(val))) {
+    const maybeRelative = val.startsWith("/") && (val.includes("?") || val.includes("#") || hasPct);
+    const maybeAbsolute = /^https?:\/\//i.test(val);
+    const maybeEncoded = hasPct && /^[hH%]/.test(val);
+    if (!maybeRelative && !maybeAbsolute && !maybeEncoded) {
         return null;
     }
     const decoded = hasPct ? percentDecodeSafe(val) : val;
-    if (!/^https?:\/\//i.test(decoded)) {
+    if (!isNestedUrl(decoded)) {
         return null;
     }
     const clean = sanitizeUrlDepth(decoded, depth + 1);

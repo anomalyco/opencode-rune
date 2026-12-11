@@ -137,20 +137,10 @@ impl WalCheckpointer {
         }
     }
 
-    /// Non-blocking close checkpoint on store drop: runs an immediate `busy_timeout = 0`
-    /// `PRAGMA wal_checkpoint(PASSIVE)` so the UI thread never stalls, then schedules
-    /// `PRAGMA wal_checkpoint(TRUNCATE)` strictly on the off-UI background worker thread.
-    pub(super) fn checkpoint_on_close(&mut self, conn: &Connection, path: &Path) {
-        let needs_checkpoint = !matches!(self.state, WalState::InMemory)
-            && (matches!(self.state, WalState::Dirty { .. })
-                || self.job.load(Ordering::Acquire) == JOB_RETRY_TRUNCATE);
-        if !needs_checkpoint {
-            return;
-        }
-        conn.busy_timeout(Duration::ZERO).ok();
-        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).ok();
-        self.state = WalState::Clean;
-        self.dispatch(path, CheckpointMode::Truncate);
+    /// Schedules an off-UI `PRAGMA wal_checkpoint(TRUNCATE)` on store drop when dirty so UI
+    /// close callbacks perform zero synchronous SQLite or disk I/O.
+    pub(super) fn checkpoint_on_close(&mut self, path: &Path) {
+        self.checkpoint_idle(path);
     }
 
     fn dispatch(&mut self, path: &Path, mode: CheckpointMode) {

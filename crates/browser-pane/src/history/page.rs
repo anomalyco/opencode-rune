@@ -153,21 +153,29 @@ fn is_sensitive_pair(part: &str, require_equals: bool) -> bool {
     }
 }
 
-fn could_be_nested_http_url(val: &str) -> bool {
-    if val.len() < 7 {
+fn is_nested_url(decoded: &str) -> bool {
+    has_http_scheme(decoded) || (decoded.starts_with('/') && decoded.contains(['?', '#']))
+}
+
+fn could_be_nested_url(val: &str) -> bool {
+    let Some(&first) = val.as_bytes().first() else {
         return false;
+    };
+    if first == b'/' {
+        return val.contains(['?', '#']) || val.as_bytes().contains(&b'%');
     }
-    has_http_scheme(val)
-        || (val.as_bytes().contains(&b'%')
-            && (val.as_bytes()[0].eq_ignore_ascii_case(&b'h') || val.as_bytes()[0] == b'%'))
+    if val.len() >= 7 && has_http_scheme(val) {
+        return true;
+    }
+    val.as_bytes().contains(&b'%') && (first == b'%' || first.eq_ignore_ascii_case(&b'h'))
 }
 
 fn sanitize_nested_value(val: &str, depth: u8) -> Option<String> {
-    if depth >= MAX_NESTED_URL_DEPTH || !could_be_nested_http_url(val) {
+    if depth >= MAX_NESTED_URL_DEPTH || !could_be_nested_url(val) {
         return None;
     }
     let decoded = percent_decode(val);
-    if !has_http_scheme(&decoded) {
+    if !is_nested_url(&decoded) {
         return None;
     }
     match sanitize_url_depth(&decoded, depth + 1) {
@@ -187,7 +195,7 @@ fn strip_sensitive_pairs(raw: &str, require_equals: bool, depth: u8) -> Cow<'_, 
     let needs_work = raw.split('&').any(|p| {
         is_sensitive_pair(p, require_equals)
             || (depth < MAX_NESTED_URL_DEPTH
-                && p.split_once('=').is_some_and(|(_, v)| could_be_nested_http_url(v)))
+                && p.split_once('=').is_some_and(|(_, v)| could_be_nested_url(v)))
     });
     if !needs_work {
         return Cow::Borrowed(raw);
