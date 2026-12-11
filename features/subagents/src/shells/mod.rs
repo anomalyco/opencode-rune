@@ -5,6 +5,7 @@
 //! `activity.rs`; this runs its effects via [`SubagentJob`] requests on the host and timers on
 //! the host clock.
 
+mod bytes;
 mod capsule;
 pub mod follow;
 pub mod tail;
@@ -156,8 +157,6 @@ struct FollowableCache { tick: u64, entries: Vec<FollowableEntry> }
 impl Shells {
     /// Currently tracked running shells across all locations.
     pub fn running(&self) -> &[Shell] { &self.running }
-    /// Backing `Vec` capacity of tracked running shells (for heap breakdown attribution).
-    pub fn running_capacity(&self) -> usize { self.running.capacity() }
     /// Replaces the tracked running shells (useful for fixture or story setup).
     pub fn set_running(&mut self, shells: Vec<Shell>) { self.running = shells; }
     /// Appends one running shell (useful for fixture or story setup).

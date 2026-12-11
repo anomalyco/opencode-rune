@@ -12,7 +12,6 @@
 
 use std::collections::HashSet;
 
-use opencode_kit::model::{JobInfo, JobKind, JobLoadPhase, JobStatus, JobTracker};
 use rune::Tracked;
 
 use super::{sat_sum, session_heap_bytes, string_set_bytes, table_bytes, vec_bytes};
@@ -45,7 +44,7 @@ pub(super) fn collect(
         push("app.add_menu", add_menu.estimated_bytes());
     }
     if let Some(shells) = app.kernel.slots.try_untracked(&crate::subagents::SHELLS) {
-        push("app.subagents.shells", shells_bytes(shells));
+        push("app.subagents.shells", shells.heap_bytes());
     }
     if let Some(side) = app.kernel.slots.try_untracked(&crate::panels::SIDE) {
         push("app.panels.side", side_panel_bytes(side));
@@ -54,76 +53,6 @@ pub(super) fn collect(
 
 fn opt_cap(s: Option<&String>) -> usize {
     s.map_or(0, String::capacity)
-}
-
-fn shell_bytes(sh: &crate::subagents::Shell) -> usize {
-    sh.id
-        .capacity()
-        .saturating_add(sh.session.capacity())
-        .saturating_add(sh.call.capacity())
-        .saturating_add(sh.command.capacity())
-        .saturating_add(sh.directory.capacity())
-}
-
-fn job_info_bytes(j: &JobInfo) -> usize {
-    let status = match &j.status {
-        JobStatus::Unknown(s) => s.capacity(),
-        _ => 0,
-    };
-    let kind = match &j.kind {
-        JobKind::Shell { shell_id, command } => shell_id.capacity().saturating_add(command.capacity()),
-        JobKind::Subagent { child_session_id, agent, description } => {
-            child_session_id.capacity().saturating_add(agent.capacity()).saturating_add(description.capacity())
-        }
-        JobKind::Image { path, model } => path.capacity().saturating_add(model.capacity()),
-        JobKind::Video { path } => path.capacity(),
-        JobKind::CodeMode => 0,
-        JobKind::Unknown { kind } => kind.capacity(),
-    };
-    j.id.capacity()
-        .saturating_add(j.session_id.capacity())
-        .saturating_add(opt_cap(j.title.as_ref()))
-        .saturating_add(status)
-        .saturating_add(kind)
-}
-
-fn shells_bytes(shells: &crate::subagents::Shells) -> usize {
-    use crate::subagents::activity::Panel;
-    let running = shells.running();
-    let mut total = shells
-        .follow
-        .heap_bytes()
-        .saturating_add(shells.running_capacity().saturating_mul(size_of::<crate::subagents::Shell>()))
-        .saturating_add(sat_sum(running.iter().map(shell_bytes)))
-        .saturating_add(shells.activity.stopping.len().saturating_mul(size_of::<(String, u64)>()))
-        .saturating_add(sat_sum(shells.activity.stopping.keys().map(String::capacity)))
-        .saturating_add(shells.activity.armed.as_ref().map_or(0, |(k, _)| k.capacity()));
-    match &shells.activity.panel {
-        Panel::Shell { shell, tail, .. } => {
-            total = total.saturating_add(shell_bytes(shell)).saturating_add(tail.text().output.capacity());
-        }
-        Panel::Script { script, code, .. } => {
-            total = total
-                .saturating_add(script.id.capacity())
-                .saturating_add(script.session.capacity())
-                .saturating_add(script.label.capacity())
-                .saturating_add(code.capacity());
-        }
-        Panel::Closed | Panel::List => {}
-    }
-    for (scope, tracker) in &shells.jobs {
-        total = total.saturating_add(size_of::<(String, JobTracker)>()).saturating_add(scope.capacity());
-        for job in tracker.running() {
-            total = total.saturating_add(size_of::<(String, JobInfo)>()).saturating_add(job_info_bytes(job));
-        }
-        if let JobLoadPhase::Loading { session, updates, .. } = tracker.phase() {
-            total = total
-                .saturating_add(session.capacity())
-                .saturating_add(updates.len().saturating_mul(size_of::<(String, JobInfo)>()))
-                .saturating_add(sat_sum(updates.iter().map(|(k, j)| k.capacity().saturating_add(job_info_bytes(j)))));
-        }
-    }
-    total
 }
 
 fn compact_drag_bytes(drag: &crate::panels::width::CompactDrag) -> usize {

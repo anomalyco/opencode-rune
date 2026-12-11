@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use opencode_kit::model::{
-    JobInfo, JobStatus, JobTracker, JobTrackerEffect, JobTrackerEvent, Message, Part, ToolStatus, is_job_event,
-    parse_job_updated,
+    JobInfo, JobLoadPhase, JobStatus, JobTracker, JobTrackerEffect, JobTrackerEvent, Message, Part, ToolStatus,
+    is_job_event, parse_job_updated,
 };
 use serde_json::Value;
 
@@ -97,12 +97,39 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
 
 /// Applies the reply to `SubagentRequest::ListJobs`.
 pub(crate) fn listed(host: &mut dyn SubagentsHost, attempt: u64, reply: JobListReply) {
-    let event = match reply {
-        JobListReply::Supported(jobs) => JobTrackerEvent::Listed { attempt, jobs },
-        JobListReply::Unsupported => JobTrackerEvent::Unsupported { attempt },
-        JobListReply::Failed => JobTrackerEvent::ListFailed { attempt },
-    };
-    dispatch(host, event);
+    match reply {
+        JobListReply::Supported(jobs) => {
+            let scope = host.server_scope().to_owned();
+            let in_tree: Vec<String> = match host.shells().jobs.get(&scope).map(JobTracker::phase) {
+                Some(JobLoadPhase::Loading { attempt: active, session, .. }) if *active == attempt => {
+                    let queried = session.as_str();
+                    host.shells()
+                        .jobs
+                        .get(&scope)
+                        .into_iter()
+                        .flat_map(JobTracker::running)
+                        .filter(|j| {
+                            j.session_id == queried
+                                || j.owner() == queried
+                                || ancestors(host, j.owner()).take(32).any(|a| a == queried)
+                                || ancestors(host, &j.session_id).take(32).any(|a| a == queried)
+                        })
+                        .map(|j| j.id.clone())
+                        .collect()
+                }
+                _ => return,
+            };
+            if let Some(tracker) = host.shells_mut().jobs.get_mut(&scope) {
+                tracker.listed_with(attempt, jobs, |queried, job| {
+                    job.session_id == queried
+                        || job.owner() == queried
+                        || in_tree.iter().any(|id| id == &job.id)
+                });
+            }
+        }
+        JobListReply::Unsupported => dispatch(host, JobTrackerEvent::Unsupported { attempt }),
+        JobListReply::Failed => dispatch(host, JobTrackerEvent::ListFailed { attempt }),
+    }
 }
 
 /// Running jobs on the active server.

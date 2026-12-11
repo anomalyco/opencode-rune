@@ -152,6 +152,30 @@ impl JobInfo {
     pub fn is_codemode(&self) -> bool {
         matches!(self.kind, JobKind::CodeMode)
     }
+
+    /// Approximate Rust-heap bytes owned by this job's string buffers.
+    pub fn heap_bytes(&self) -> usize {
+        let status = match &self.status {
+            JobStatus::Unknown(s) => s.capacity(),
+            _ => 0,
+        };
+        let kind = match &self.kind {
+            JobKind::Shell { shell_id, command } => shell_id.capacity().saturating_add(command.capacity()),
+            JobKind::Subagent { child_session_id, agent, description } => {
+                child_session_id.capacity().saturating_add(agent.capacity()).saturating_add(description.capacity())
+            }
+            JobKind::Image { path, model } => path.capacity().saturating_add(model.capacity()),
+            JobKind::Video { path } => path.capacity(),
+            JobKind::CodeMode => 0,
+            JobKind::Unknown { kind } => kind.capacity(),
+        };
+        self.id
+            .capacity()
+            .saturating_add(self.session_id.capacity())
+            .saturating_add(self.title.as_ref().map_or(0, String::capacity))
+            .saturating_add(status)
+            .saturating_add(kind)
+    }
 }
 
 /// Whether SSE event type `ty` is a background job update.
@@ -300,6 +324,55 @@ impl JobTracker {
         matches!(self.phase, JobLoadPhase::Unsupported)
     }
 
+    /// Approximate Rust-heap bytes owned by tracked jobs and any in-flight list buffer.
+    pub fn heap_bytes(&self) -> usize {
+        let mut total = self.running.iter().fold(0usize, |acc, (k, j)| {
+            acc.saturating_add(size_of::<(String, JobInfo)>())
+                .saturating_add(k.capacity())
+                .saturating_add(j.heap_bytes())
+        });
+        if let JobLoadPhase::Loading { session, updates, .. } = &self.phase {
+            total = total.saturating_add(session.capacity());
+            for (k, j) in updates {
+                total = total
+                    .saturating_add(size_of::<(String, JobInfo)>())
+                    .saturating_add(k.capacity())
+                    .saturating_add(j.heap_bytes());
+            }
+        }
+        total
+    }
+
+    /// Applies a completed `GET /api/experimental/job` response for `attempt`, reconciling only
+    /// existing jobs for which `in_queried_tree(queried_session, job)` is true while preserving
+    /// still-running out-of-tree jobs and applying all buffered in-flight SSE updates
+    /// (`anomalyco/opencode#64966`).
+    pub fn listed_with(
+        &mut self,
+        attempt: u64,
+        jobs: Vec<JobInfo>,
+        in_queried_tree: impl Fn(&str, &JobInfo) -> bool,
+    ) {
+        let JobLoadPhase::Loading { attempt: active, session, updates } = &mut self.phase else {
+            return;
+        };
+        if *active != attempt {
+            return;
+        }
+        let queried = std::mem::take(session);
+        let buffered = std::mem::take(updates);
+        self.running.retain(|_, job| !in_queried_tree(&queried, job));
+        for (id, job) in merge_job_list(jobs, &buffered) {
+            self.running.insert(id, job);
+        }
+        for (id, info) in &buffered {
+            if !info.is_running() {
+                self.running.remove(id);
+            }
+        }
+        self.phase = JobLoadPhase::Idle;
+    }
+
     /// Whether applying `info` would mutate running state, buffer an in-flight update, or exit
     /// `Unsupported`. Lets callers avoid dirtying tracked slots on duplicate no-op events.
     pub fn would_change(&self, info: &JobInfo) -> bool {
@@ -339,15 +412,9 @@ impl JobTracker {
                 Vec::new()
             }
             JobTrackerEvent::Listed { attempt, jobs } => {
-                let JobLoadPhase::Loading { attempt: active, updates, .. } = &mut self.phase else {
-                    return Vec::new();
-                };
-                if *active != attempt {
-                    return Vec::new();
-                }
-                let buffered = std::mem::take(updates);
-                self.running = merge_job_list(jobs, &buffered);
-                self.phase = JobLoadPhase::Idle;
+                self.listed_with(attempt, jobs, |queried, job| {
+                    job.session_id == queried || job.owner() == queried
+                });
                 Vec::new()
             }
             JobTrackerEvent::Unsupported { attempt } => {
