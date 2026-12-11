@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use opencode_kit::model::{Message, SessionInfo, Transcript};
+use opencode_kit::model::{JobKind, Message, Part, SessionInfo, ToolPart, Transcript};
 use rune::Tracked;
 use rune::time::Instant;
 
@@ -163,6 +163,56 @@ impl<'a> ColdPackInspector<'a> {
             || job_tracker.is_some_and(|tr| tr.running().any(|j| j.owner() == sid))
     }
 
+    /// Returns the `keep_tail` required to keep the active final turn (`last_user..`) and every
+    /// turn that initiated a running background shell or job for `sid` hot in `t.messages`.
+    /// Returns `None` (blocking packing as `BlockedLive`) when no older completed turn precedes
+    /// the protected boundary or when any running shell/job cannot be matched to a hot tool call.
+    fn live_work_min_keep(&self, sid: &str, t: &Transcript) -> Option<usize> {
+        let last_user = t.messages.iter().rposition(|m| matches!(m, Message::User { .. }))?;
+        if last_user == 0 {
+            return None;
+        }
+        let mut hot_from = last_user;
+        let app = self.app;
+        let active_server = app.checkout.active_untracked();
+        let shells = app.kernel.slots.try_untracked(&crate::subagents::SHELLS);
+        if let Some(sh) = shells {
+            for r in sh.running().iter().filter(|r| r.session.as_str() == sid) {
+                let mi = t.messages.iter().position(|m| {
+                    message_has_tool(m, |tool| {
+                        (!r.call.is_empty() && &*tool.id == r.call.as_str())
+                            || tool.payload.summary().shell_id() == Some(r.id.as_str())
+                    })
+                })?;
+                let turn_start = turn_start_of(&t.messages, mi);
+                if turn_start == 0 || !matches!(t.messages[turn_start], Message::User { .. }) {
+                    return None;
+                }
+                hot_from = hot_from.min(turn_start);
+            }
+            if let Some(tr) = sh.jobs.get(active_server.as_str()) {
+                for j in tr.running().filter(|j| j.owner() == sid) {
+                    let shell_id = match &j.kind {
+                        JobKind::Shell { shell_id, .. } if !shell_id.is_empty() => Some(shell_id.as_str()),
+                        _ => None,
+                    };
+                    let mi = t.messages.iter().position(|m| {
+                        message_has_tool(m, |tool| {
+                            tool.payload.summary().job_id_str() == Some(j.id.as_str())
+                                || shell_id.is_some_and(|s| tool.payload.summary().shell_id() == Some(s))
+                        })
+                    })?;
+                    let turn_start = turn_start_of(&t.messages, mi);
+                    if turn_start == 0 || !matches!(t.messages[turn_start], Message::User { .. }) {
+                        return None;
+                    }
+                    hot_from = hot_from.min(turn_start);
+                }
+            }
+        }
+        Some(t.messages.len().saturating_sub(hot_from))
+    }
+
     fn blocked_structural(&self, sid: &str) -> bool {
         let app = self.app;
         let pages = Tracked::untracked(&app.pages);
@@ -218,18 +268,14 @@ impl<'a> ColdPackInspector<'a> {
         if live_work && (self.modal_open() || self.in_active_family(sid)) {
             return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None);
         }
-        // For busy background sessions (or sessions with a running shell/job), protect the active
-        // final turn (`last_user..`) on multi-turn transcripts so older completed turns may pack.
-        // On single-turn / step-packed transcripts (`last_user == Some(0)` or `None`), protect
-        // from the earliest unsettled message onward (plus `BG_KEEP_TAIL` / `BG_HEAVY_KEEP_TAIL`)
-        // so settled intermediate assistant steps strictly before the hot tail may pack.
+        // For busy background sessions (or sessions with a running shell/job), strictly protect
+        // from `min(last_user, earliest running shell/job turn)` onward so only older completed
+        // turns strictly before the active work may pack.
         let live_min_keep = if live_work {
-            match t.messages.iter().rposition(|m| matches!(m, Message::User { .. })) {
-                Some(last_user) if last_user > 0 => t.messages.len().saturating_sub(last_user),
-                _ => (0..t.messages.len())
-                    .find(|&i| t.has_unsettled_work(i..i + 1))
-                    .map_or(0, |first_unsettled| t.messages.len().saturating_sub(first_unsettled)),
-            }
+            let Some(min_keep) = self.live_work_min_keep(sid, t) else {
+                return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None);
+            };
+            min_keep
         } else {
             0
         };
@@ -244,7 +290,7 @@ impl<'a> ColdPackInspector<'a> {
             normal_keep = normal_keep.max(todo_keep);
         }
         let normal_pick = (t.messages.len() > normal_keep.saturating_add(BG_MIN_PACK_EXTRA))
-            .then(|| t.packable_prefix(normal_keep).map(|avail| (avail, normal_keep)))
+            .then(|| t.packable_turn_prefix(normal_keep).map(|avail| (avail, normal_keep)))
             .flatten();
         let chosen = normal_pick.or_else(|| {
             let heavy_floor = BG_HEAVY_KEEP_TAIL.max(live_min_keep);
@@ -252,7 +298,7 @@ impl<'a> ColdPackInspector<'a> {
             if let Some(todo_keep) = t.unfinished_todo_keep_tail(heavy_keep) {
                 heavy_keep = heavy_keep.max(todo_keep);
             }
-            let avail = t.packable_prefix(heavy_keep)?;
+            let avail = t.packable_turn_prefix(heavy_keep)?;
             (t.prefix_retained_bytes(avail) >= BG_HEAVY_MIN_BYTES).then_some((avail, heavy_keep))
         });
         let Some((avail, keep_tail)) = chosen else {
@@ -470,6 +516,15 @@ fn row_key_has_id(row_key: &str, id: &str) -> bool {
         start = pos + row_key[pos..].chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+fn message_has_tool(m: &Message, mut pred: impl FnMut(&ToolPart) -> bool) -> bool {
+    let parts = match m {
+        Message::Assistant(a) => &a.parts,
+        Message::Note { step, .. } => &step.parts,
+        _ => return false,
+    };
+    parts.iter().any(|p| matches!(p, Part::Tool(t) if pred(t)))
 }
 
 fn turn_start_of(messages: &[Message], idx: usize) -> usize {

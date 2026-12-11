@@ -51,8 +51,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use opencode_kit::model::{
-    Attachment, Inbox, JobInfo, JobKind, JobLoadPhase, JobStatus, JobTracker, ModelRef, Notice,
-    NoticeKind, Project, SessionCold, SessionInfo, SessionRare,
+    Attachment, Inbox, ModelRef, Notice, NoticeKind, Project, SessionCold, SessionInfo,
+    SessionRare,
 };
 use rune::Tracked;
 use rune::time::Instant;
@@ -172,8 +172,6 @@ pub(super) fn collect(app: &App, now: Instant, has_rune_rewind: bool) -> Breakdo
     push("app.connect.catalogs", connect_catalogs);
 
     push("app.prompts.history", slots.try_untracked(&crate::prompt_history::PROMPTS).map_or(0, prompt_history_bytes));
-    push("app.subagents.shells", slots.try_untracked(&crate::subagents::SHELLS).map_or(0, shells_bytes));
-    push("app.panels.side", slots.try_untracked(&crate::panels::SIDE).map_or(0, side_panel_bytes));
     push("app.diag.capture_viewer", slots.try_untracked(&crate::diag_viewer::CAPTURE_VIEWER).map_or(0, |v| v.estimated_bytes()));
     push("app.tab_preview.popup_host", crate::view::tab_preview::estimated_bytes(app));
     stores::collect(app, has_rune_rewind, &mut seen_bytes, &mut push);
@@ -518,12 +516,12 @@ fn session_heap_bytes(s: &SessionInfo, seen_bytes: &mut HashSet<usize>) -> usize
         .saturating_add(cold_bytes)
 }
 
-fn sat_sum(bytes: impl Iterator<Item = usize>) -> usize {
+pub(super) fn sat_sum(bytes: impl Iterator<Item = usize>) -> usize {
     bytes.fold(0, usize::saturating_add)
 }
 
 /// Hash-table bytes for `cap` buckets of `(K, V)` plus one control byte each.
-fn table_bytes<K, V>(cap: usize) -> usize {
+pub(super) fn table_bytes<K, V>(cap: usize) -> usize {
     cap.saturating_mul(size_of::<K>() + size_of::<V>() + 1)
 }
 
@@ -532,11 +530,11 @@ fn string_map_bytes<V, S>(map: &HashMap<String, V, S>) -> usize {
     table_bytes::<String, V>(map.capacity()).saturating_add(sat_sum(map.keys().map(String::capacity)))
 }
 
-fn string_set_bytes(set: &HashSet<String>) -> usize {
+pub(super) fn string_set_bytes(set: &HashSet<String>) -> usize {
     table_bytes::<String, ()>(set.capacity()).saturating_add(sat_sum(set.iter().map(String::capacity)))
 }
 
-fn vec_bytes<T>(v: &Vec<T>) -> usize {
+pub(super) fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(size_of::<T>())
 }
 
@@ -684,92 +682,6 @@ fn prompt_history_bytes(prompts: &crate::prompt_history::PromptHistory) -> usize
                 .saturating_add(e.text.capacity())
                 .saturating_add(e.pills.capacity().saturating_mul(size_of::<(std::ops::Range<usize>, String)>()))
                 .saturating_add(e.pills.iter().fold(0usize, |a, (_, id)| a.saturating_add(id.capacity())));
-        }
-    }
-    total
-}
-
-fn opt_cap(s: Option<&String>) -> usize { s.map_or(0, String::capacity) }
-
-fn shell_bytes(sh: &crate::subagents::Shell) -> usize {
-    sh.id.capacity()
-        .saturating_add(sh.session.capacity())
-        .saturating_add(sh.call.capacity())
-        .saturating_add(sh.command.capacity())
-        .saturating_add(sh.directory.capacity())
-}
-
-fn job_info_bytes(j: &JobInfo) -> usize {
-    let status = match &j.status { JobStatus::Unknown(s) => s.capacity(), _ => 0 };
-    let kind = match &j.kind {
-        JobKind::Shell { shell_id, command } => shell_id.capacity().saturating_add(command.capacity()),
-        JobKind::Subagent { child_session_id, agent, description } => {
-            child_session_id.capacity().saturating_add(agent.capacity()).saturating_add(description.capacity())
-        }
-        JobKind::Image { path, model } => path.capacity().saturating_add(model.capacity()),
-        JobKind::Video { path } => path.capacity(),
-        JobKind::CodeMode => 0,
-        JobKind::Unknown { kind } => kind.capacity(),
-    };
-    j.id.capacity().saturating_add(j.session_id.capacity()).saturating_add(opt_cap(j.title.as_ref())).saturating_add(status).saturating_add(kind)
-}
-
-fn shells_bytes(shells: &crate::subagents::Shells) -> usize {
-    use crate::subagents::activity::Panel;
-    let running = shells.running();
-    let mut total = shells.follow.heap_bytes()
-        .saturating_add(running.len().saturating_mul(size_of::<crate::subagents::Shell>()))
-        .saturating_add(sat_sum(running.iter().map(shell_bytes)))
-        .saturating_add(shells.activity.stopping.len().saturating_mul(size_of::<(String, u64)>()))
-        .saturating_add(sat_sum(shells.activity.stopping.keys().map(String::capacity)))
-        .saturating_add(shells.activity.armed.as_ref().map_or(0, |(k, _)| k.capacity()));
-    match &shells.activity.panel {
-        Panel::Shell { shell, tail, .. } => total = total.saturating_add(shell_bytes(shell)).saturating_add(tail.text().output.capacity()),
-        Panel::Script { script, code, .. } => {
-            total = total.saturating_add(script.id.capacity()).saturating_add(script.session.capacity()).saturating_add(script.label.capacity()).saturating_add(code.capacity());
-        }
-        Panel::Closed | Panel::List => {}
-    }
-    for (scope, tracker) in &shells.jobs {
-        total = total.saturating_add(size_of::<(String, JobTracker)>()).saturating_add(scope.capacity());
-        for job in tracker.running() {
-            total = total.saturating_add(size_of::<(String, JobInfo)>()).saturating_add(job_info_bytes(job));
-        }
-        if let JobLoadPhase::Loading { session, updates, .. } = tracker.phase() {
-            total = total
-                .saturating_add(session.capacity())
-                .saturating_add(updates.len().saturating_mul(size_of::<(String, JobInfo)>()))
-                .saturating_add(sat_sum(updates.iter().map(|(k, j)| k.capacity().saturating_add(job_info_bytes(j)))));
-        }
-    }
-    total
-}
-
-fn side_panel_bytes(side: &crate::panels::SideState) -> usize {
-    use crate::panels::{EmptySpan, SessionPane, SessionSideState, SideMenu};
-    let mut total = table_bytes::<String, SessionSideState>(side.sessions.capacity())
-        .saturating_add(string_set_bytes(&side.shared_mounted))
-        .saturating_add(vec_bytes(&side.adding))
-        .saturating_add(table_bytes::<SessionPane, String>(side.chosen_new_tab.capacity()))
-        .saturating_add(sat_sum(side.chosen_new_tab.values().map(String::capacity)));
-    if let EmptySpan::Within { session } = &side.empty_span { total = total.saturating_add(session.capacity()); }
-    if let SideMenu::Tab { key, .. } = &side.menu { total = total.saturating_add(key.capacity()); }
-    for e in &side.adding {
-        total = total.saturating_add(e.id.capacity()).saturating_add(e.session_id.capacity()).saturating_add(opt_cap(e.over.as_ref()));
-    }
-    for (sid, st) in &side.sessions {
-        let tabs = &st.tab_state.tabs;
-        total = total
-            .saturating_add(sid.capacity()).saturating_add(opt_cap(st.tab_state.preview.as_ref())).saturating_add(opt_cap(tabs.active.as_ref()))
-            .saturating_add(vec_bytes(&tabs.all)).saturating_add(sat_sum(tabs.all.iter().map(String::capacity)))
-            .saturating_add(table_bytes::<String, SessionPane>(tabs.panes.capacity())).saturating_add(sat_sum(tabs.panes.keys().map(String::capacity)))
-            .saturating_add(table_bytes::<SessionPane, String>(tabs.selected.capacity())).saturating_add(sat_sum(tabs.selected.values().map(String::capacity)))
-            .saturating_add(vec_bytes(&st.closed));
-        for c in &st.closed {
-            total = total
-                .saturating_add(c.key.capacity()).saturating_add(c.title.capacity())
-                .saturating_add(opt_cap(c.icon_name.as_ref())).saturating_add(opt_cap(c.file.as_ref()))
-                .saturating_add(opt_cap(c.detail.as_ref())).saturating_add(opt_cap(c.data.as_ref()));
         }
     }
     total

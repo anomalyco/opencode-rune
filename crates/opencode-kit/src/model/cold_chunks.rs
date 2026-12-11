@@ -33,7 +33,7 @@ pub(super) use self::codec::{
 };
 use self::codec::{decode_messages, encode_exact_prefix, encode_turns_prefix};
 use super::preview::{R, W, compress_smaller};
-use super::{Message, Part, Transcript};
+use super::{Message, Transcript};
 
 /// Uncompressed payload target per cold chunk (`~38–79 µs` p50 `zstd -1` decompress on native).
 pub const COLD_CHUNK_TARGET_BYTES: usize = 64 * 1024;
@@ -359,29 +359,6 @@ impl Transcript {
         (1..=raw_avail).rev().find(|&i| matches!(self.messages[i], Message::User { .. }))
     }
 
-    /// Returns the largest packable prefix end `avail` in `1..=raw_avail` leaving at least
-    /// `keep_tail.max(1)` hot messages uncompressed at the tail: prefers a `Message::User` turn
-    /// boundary, falling back to a `Message::Assistant` step boundary on single-turn or long-turn
-    /// prefixes with no `Message::User` in `1..=raw_avail`.
-    pub fn packable_prefix(&self, keep_tail: usize) -> Option<usize> {
-        if let Some(avail) = self.packable_turn_prefix(keep_tail) {
-            return Some(avail);
-        }
-        let raw_avail = self.messages.len().saturating_sub(keep_tail.max(1)).min(usize::from(u16::MAX));
-        (1..=raw_avail).rev().find(|&i| matches!(self.messages[i], Message::Assistant(_)))
-    }
-
-    #[inline]
-    fn is_pack_boundary(&self, count: usize) -> bool {
-        match self.messages.get(count) {
-            Some(Message::User { .. }) => true,
-            Some(Message::Assistant(_)) => {
-                !self.messages[1..count].iter().any(|m| matches!(m, Message::User { .. }))
-            }
-            _ => false,
-        }
-    }
-
     /// Exact encoded-byte `(len, hash)` of `self.messages[..count]` using the lossless cold codec,
     /// verifying every field of every `Message` variant before committing an off-UI [`ColdChunk`].
     pub fn prefix_exact_hash(&self, count: usize, cap_hint: usize) -> Option<(usize, u64)> {
@@ -393,20 +370,10 @@ impl Transcript {
     }
 
     /// Step 1 of two-phase off-UI cold packing: snapshots and binary-encodes one `~64 KiB`
-    /// prefix (preferring complete `Message::User` turns, falling back to `Message::Assistant`
-    /// step boundaries on single-turn / long-turn prefixes) leaving at least `keep_tail` hot
-    /// messages uncompressed (`< 25 µs`).
+    /// complete-turn prefix leaving at least `keep_tail` hot messages uncompressed (`< 25 µs`).
     pub fn prepare_pack_prefix(&self, keep_tail: usize) -> Option<PreparedColdPack> {
-        let (count, raw) = if let Some(avail) = self.packable_turn_prefix(keep_tail) {
-            encode_turns_prefix(&self.messages[..avail])
-        } else {
-            let avail = self.packable_prefix(keep_tail)?;
-            let (count, est) = choose_step_chunk_end(&self.messages, avail);
-            if count == 0 {
-                return None;
-            }
-            (count, encode_exact_prefix(&self.messages[..count], est.max(1024)))
-        };
+        let avail = self.packable_turn_prefix(keep_tail)?;
+        let (count, raw) = encode_turns_prefix(&self.messages[..avail]);
         if count == 0 { return None; }
         let raw_len = u32::try_from(raw.len()).ok()?;
         let raw_hash = hash_raw_bytes(&raw);
@@ -457,7 +424,7 @@ impl Transcript {
             || chunk.last_id() != last_id
             || self.messages[0].id() != first_id
             || self.messages[count - 1].id() != last_id
-            || !self.is_pack_boundary(count)
+            || !matches!(self.messages[count], Message::User { .. })
             || self.has_unsettled_work(0..count)
             || self.prefix_exact_hash(count, chunk.raw_len()) != Some((chunk.raw_len(), chunk.raw_hash()))
         {
@@ -584,49 +551,6 @@ impl Transcript {
         drop(released);
         added
     }
-}
-
-fn approx_encoded_bytes(m: &Message) -> usize {
-    match m {
-        Message::User { id, text } => 16 + id.len() + text.len(),
-        Message::Assistant(a) => {
-            let mut n = 96 + a.id.len();
-            for p in &a.parts {
-                n = n.saturating_add(match p {
-                    Part::Text { text } => 8 + text.len(),
-                    Part::Reasoning { text, .. } => 24 + text.len(),
-                    Part::Tool(t) => 32 + t.id.len() + t.payload.retained_bytes(),
-                });
-            }
-            n
-        }
-        Message::Note { id, text, .. } => 96 + id.len() + text.len(),
-        Message::Compaction(c) => 64 + c.id.len() + c.summary.len(),
-        Message::Notice(n) => 48 + n.id.len(),
-    }
-}
-
-/// Picks a `~64 KiB` step-aligned chunk end `count` in `1..=avail` (with `messages[count]`
-/// guaranteed to be `Message::Assistant(_)`) for single-turn / long-turn prefixes without a
-/// `Message::User` boundary in `1..=avail`.
-fn choose_step_chunk_end(messages: &[Message], avail: usize) -> (usize, usize) {
-    let mut count = 0usize;
-    let mut est = 0usize;
-    let mut chosen_est = 0usize;
-    for i in 1..=avail {
-        est = est.saturating_add(approx_encoded_bytes(&messages[i - 1]));
-        if matches!(messages[i], Message::Assistant(_)) {
-            if count > 0 && est > COLD_CHUNK_MAX_MULTI_BYTES {
-                break;
-            }
-            count = i;
-            chosen_est = est;
-            if est >= COLD_CHUNK_TARGET_BYTES {
-                break;
-            }
-        }
-    }
-    (count, chosen_est)
 }
 
 fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {

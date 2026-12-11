@@ -155,8 +155,7 @@ fn backoff(attempt: u64, text: Text, running: bool, failures: u32) -> (Tail, Vec
 
 fn append_tail(mut existing: String, incoming: &str) -> String {
     if incoming.len() >= TAIL_BYTES {
-        let target = incoming.len() - TAIL_BYTES;
-        let cut = (target..=incoming.len()).find(|&i| incoming.is_char_boundary(i)).unwrap_or(incoming.len());
+        let cut = incoming.ceil_char_boundary(incoming.len() - TAIL_BYTES);
         existing.clear();
         existing.push_str(&incoming[cut..]);
         trim_tail_capacity(&mut existing);
@@ -165,8 +164,7 @@ fn append_tail(mut existing: String, incoming: &str) -> String {
     if !incoming.is_empty() {
         let keep_existing = TAIL_BYTES - incoming.len();
         if existing.len() > keep_existing {
-            let target = existing.len() - keep_existing;
-            let cut = (target..=existing.len()).find(|&i| existing.is_char_boundary(i)).unwrap_or(existing.len());
+            let cut = existing.ceil_char_boundary(existing.len() - keep_existing);
             existing.drain(..cut);
         }
         existing.push_str(incoming);
@@ -176,7 +174,7 @@ fn append_tail(mut existing: String, incoming: &str) -> String {
 
 fn keep_tail(mut s: String) -> String {
     if s.len() > TAIL_BYTES {
-        let cut = (s.len() - TAIL_BYTES..=s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+        let cut = s.ceil_char_boundary(s.len() - TAIL_BYTES);
         s.drain(..cut);
     }
     trim_tail_capacity(&mut s);

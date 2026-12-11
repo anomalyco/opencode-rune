@@ -18,8 +18,9 @@ enum Entry {
     Shown { generation: u64, directory: String, tail: Tail },
     /// Its console is gone; what was read, and whether it was read to the end once the shell stopped.
     Kept { text: Text, complete: bool },
-    /// The server no longer knows the shell (output buffer released to 0 B).
-    Missing,
+    /// The server no longer knows the shell; retains any previously read output within the `KEPT`
+    /// LRU budget and clears `text.output` to `0 B` once evicted while keeping the tombstone.
+    Missing { text: Text },
 }
 
 /// A read or wait the caller runs for shell `id`'s follower in `generation`.
@@ -50,8 +51,7 @@ impl Followers {
     pub fn output(&self, id: &str) -> Option<&str> {
         self.entries.iter().find(|(k, _)| k == id).map(|(_, e)| match e {
             Entry::Shown { tail, .. } => tail.text().output.as_str(),
-            Entry::Kept { text, .. } => text.output.as_str(),
-            Entry::Missing => "",
+            Entry::Kept { text, .. } | Entry::Missing { text } => text.output.as_str(),
         })
     }
 
@@ -66,10 +66,9 @@ impl Followers {
                         .saturating_add(directory.capacity())
                         .saturating_add(tail.text().output.capacity());
                 }
-                Entry::Kept { text, .. } => {
+                Entry::Kept { text, .. } | Entry::Missing { text } => {
                     total = total.saturating_add(text.output.capacity());
                 }
-                Entry::Missing => {}
             }
         }
         total
@@ -88,15 +87,17 @@ impl Followers {
             if let Entry::Shown { tail, .. } = entry
                 && !shown.iter().any(|(s, ..)| s == id)
             {
-                *entry = match tail {
-                    Tail::Missing { .. } => Entry::Missing,
-                    Tail::Complete { text } => {
-                        let mut text = std::mem::take(text);
-                        text.output.shrink_to_fit();
-                        Entry::Kept { text, complete: true }
-                    }
-                    other => Entry::Kept { text: other.text().clone(), complete: false },
+                let complete = matches!(tail, Tail::Complete { .. });
+                let missing = matches!(tail, Tail::Missing { .. });
+                let mut text = match tail {
+                    Tail::Reading { text, .. }
+                    | Tail::Waiting { text, .. }
+                    | Tail::Complete { text }
+                    | Tail::Failed { text }
+                    | Tail::Missing { text } => std::mem::take(text),
                 };
+                text.output.shrink_to_fit();
+                *entry = if missing { Entry::Missing { text } } else { Entry::Kept { text, complete } };
             }
         }
         for (id, directory, running) in shown {
@@ -107,7 +108,7 @@ impl Followers {
                     let (tail, effects) = tail::step(tail, TailEvent::Running(*running));
                     (Entry::Shown { generation, directory, tail }, effects.into_iter().map(|e| (generation, e)).collect())
                 }
-                Some(Entry::Missing) => (Entry::Missing, Vec::new()),
+                Some(Entry::Missing { text }) => (Entry::Missing { text }, Vec::new()),
                 kept => {
                     self.issued += 1;
                     self.version += 1;
@@ -121,13 +122,35 @@ impl Followers {
             out.extend(effects.into_iter().map(|(generation, effect)| Effect { id: id.clone(), generation, directory: directory.clone(), effect }));
             self.entries.push((id.clone(), entry));
         }
-        // Kept output beyond the last 32 goes, oldest first, in one pass; missing shells stay known.
-        let mut over = self.entries.iter().filter(|(_, e)| matches!(e, Entry::Kept { .. })).count().saturating_sub(KEPT);
+        // Keep at most 32 off-screen tails (`Entry::Kept` + nonempty `Entry::Missing`), oldest
+        // first: drop excess `Kept` entries and clear excess `Missing` output buffers to 0 B while
+        // keeping the missing tombstone so 404 shells are never re-fetched.
+        let mut over = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                matches!(e, Entry::Kept { .. })
+                    || matches!(e, Entry::Missing { text } if !text.output.is_empty())
+            })
+            .count()
+            .saturating_sub(KEPT);
         if over > 0 {
-            self.entries.retain(|(_, e)| {
-                let gone = over > 0 && matches!(e, Entry::Kept { .. });
-                over -= usize::from(gone);
-                !gone
+            self.entries.retain_mut(|(_, e)| {
+                if over == 0 {
+                    return true;
+                }
+                match e {
+                    Entry::Kept { .. } => {
+                        over -= 1;
+                        false
+                    }
+                    Entry::Missing { text } if !text.output.is_empty() => {
+                        over -= 1;
+                        text.output = String::new();
+                        true
+                    }
+                    Entry::Shown { .. } | Entry::Missing { .. } => true,
+                }
             });
             if self.entries.capacity() > self.entries.len().saturating_mul(2).saturating_add(16) {
                 self.entries.shrink_to(self.entries.len().saturating_add(8));
