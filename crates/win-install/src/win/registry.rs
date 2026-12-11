@@ -14,7 +14,7 @@ pub const NOTIFICATION_ICON: &str = "notification-icon.png";
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
-fn entry_key(id: &str) -> String {
+pub(super) fn entry_key(id: &str) -> String {
     format!(r"{UNINSTALL}\{id}")
 }
 
