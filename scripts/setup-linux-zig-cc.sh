@@ -78,7 +78,6 @@ zig_folder="zig-${zig_arch}-linux-${zig_ver}"
 zig_dir="$cache_root/$zig_folder"
 zig_bin="$zig_dir/zig"
 zig_stamp="$zig_dir/.zig-verified.sha256"
-zig_cached_archive="$cache_root/${zig_folder}.tar.xz"
 zig_target="${zig_arch}-linux-gnu.${glibc}"
 multiarch_lib="/usr/lib/${zig_arch}-linux-gnu"
 
@@ -91,25 +90,21 @@ cleanup() {
 trap cleanup EXIT
 
 cached_ok=0
-if [ -x "$zig_bin" ] && [ "$("$zig_bin" version 2>/dev/null || true)" = "$zig_ver" ]; then
-  actual_bin_sha=$(sha256sum "$zig_bin" | cut -d' ' -f1)
+if [ -x "$zig_bin" ]; then
   if [ -f "$zig_stamp" ]; then
     stamp_archive=$(sed -n 's/^archive=//p' "$zig_stamp" | head -n1)
     stamp_bin=$(sed -n 's/^bin=//p' "$zig_stamp" | head -n1)
-    if [ "$stamp_archive" = "$zig_sha256" ] && [ -n "$stamp_bin" ] && [ "$actual_bin_sha" = "$stamp_bin" ]; then
-      cached_ok=1
-      echo "setup-linux-zig-cc: reusing verified cached Zig $zig_ver at $zig_bin (sha256=$actual_bin_sha)" >&2
+    if [ "$stamp_archive" = "$zig_sha256" ] \
+      && [[ "$stamp_bin" =~ ^[0-9a-f]{64}$ ]] \
+      && (cd "$zig_dir" && printf '%s  zig\n' "$stamp_bin" | sha256sum -c --status >/dev/null 2>&1); then
+      if [ "$("$zig_bin" version 2>/dev/null || true)" = "$zig_ver" ]; then
+        cached_ok=1
+        echo "setup-linux-zig-cc: reusing verified cached Zig $zig_ver at $zig_bin (sha256=$stamp_bin)" >&2
+      else
+        echo "setup-linux-zig-cc: verified cached Zig at $zig_bin reported unexpected version; re-downloading verified archive" >&2
+      fi
     else
       echo "setup-linux-zig-cc: cached Zig verification stamp mismatch at $zig_dir; re-downloading verified archive" >&2
-    fi
-  elif [ -f "$zig_cached_archive" ]; then
-    cached_archive_sha=$(sha256sum "$zig_cached_archive" | cut -d' ' -f1)
-    if [ "$cached_archive_sha" = "$zig_sha256" ]; then
-      printf 'archive=%s\nbin=%s\n' "$zig_sha256" "$actual_bin_sha" > "$zig_stamp"
-      cached_ok=1
-      echo "setup-linux-zig-cc: verified cached Zig archive and stamped $zig_bin (sha256=$actual_bin_sha)" >&2
-    else
-      echo "setup-linux-zig-cc: cached archive SHA-256 mismatch at $zig_cached_archive; re-downloading verified archive" >&2
     fi
   else
     echo "setup-linux-zig-cc: cached Zig at $zig_dir lacks verification stamp; re-downloading verified archive" >&2

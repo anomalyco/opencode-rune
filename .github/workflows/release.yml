@@ -831,6 +831,7 @@ jobs:
     timeout-minutes: 45
     env:
       CEF_VERSION: ${{ needs.plan.outputs.cef-version }}
+      OPENCODE_RUNE_MAX_GLIBC: "2.31"
     outputs:
       digest-x64: ${{ steps.digest.outputs.digest-x64 }}
       digest-arm64: ${{ steps.digest.outputs.digest-arm64 }}
