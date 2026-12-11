@@ -305,10 +305,7 @@ impl FilesHost for App {
         // shut, as from anywhere else. Only the tree beside an open file keeps itself shown.
         let from_launcher = self.session_open_file_tabs(sid).1.as_deref() == Some(data::OPEN_TAB_ID);
         if origin == crate::files::ops::OpenOrigin::Elsewhere || from_launcher {
-            self.workspace_panes
-                .panel_sidebar
-                .files
-                .step(crate::plugin_host::native::sidebar::FilesTreeEvent::Opened);
+            self.workspace_panes.panel_sidebar.files_tree_shown = false;
         }
     }
 

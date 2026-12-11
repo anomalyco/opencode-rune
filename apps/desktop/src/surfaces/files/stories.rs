@@ -70,7 +70,7 @@ const FILES_KEYS: &[Trigger] = &[
         key: 't',
         label: "Toggle file tree",
         run: |s, _| {
-            s.workspace_panes.panel_sidebar.files.step(crate::plugin_host::native::sidebar::FilesTreeEvent::Toggled);
+            s.workspace_panes.panel_sidebar.files_tree_shown = !s.workspace_panes.panel_sidebar.files_tree_shown;
         },
     },
 ];

@@ -150,7 +150,7 @@ pub(crate) fn pose_chrome_stamp(app: &App) -> u64 {
         view_sid,
         app.effective_zoom_untracked().to_bits(),
         opencode_i18n::direction() == opencode_i18n::Direction::Rtl,
-        ps.files,
+        ps.files_tree_shown,
         ps.side,
         ps.narrow_pane,
         ps.width.map(f32::to_bits),

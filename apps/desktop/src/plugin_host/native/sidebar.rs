@@ -6,8 +6,8 @@
 //! (`createPanelSidebar`, `review-panel-v2`), which ⌘\ toggles.
 //!
 //! Unlike Desktop, an open file's tree is not that preference: with no file picked (the Open file
-//! launcher) the tree shows, locked; with a file picked it starts shut ([`FilesTree`]) so the file
-//! has the panel, and nothing of it is kept across launches. Review's tree keeps Desktop's
+//! launcher) the tree shows, locked; with a file picked it starts shut so the file
+//! has the panel (`files_tree_shown`), and nothing of it is kept across launches. Review's tree keeps Desktop's
 //! persisted preference.
 
 use std::cell::Cell;
@@ -88,39 +88,13 @@ impl Tree {
     }
 }
 
-/// Whether the tree beside an open file shows in a wide panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FilesTree {
-    #[default]
-    Shut,
-    Shown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilesTreeEvent {
-    /// ⌘\ or the toggle.
-    Toggled,
-    /// A file opened from anywhere but the tree beside an open file: Open file (its launcher's
-    /// tree included), quick open, a link, the agent. A pick in the tree beside a file is no event:
-    /// the tree stays as it is while the reader browses it.
-    Opened,
-}
-
-impl FilesTree {
-    pub fn step(&mut self, event: FilesTreeEvent) {
-        *self = match (event, *self) {
-            (FilesTreeEvent::Toggled, FilesTree::Shut) => FilesTree::Shown,
-            (FilesTreeEvent::Toggled, FilesTree::Shown) | (FilesTreeEvent::Opened, _) => FilesTree::Shut,
-        };
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelSidebar {
     /// Whether Review's tree shows in a wide panel (Desktop's persisted `sidebarOpened`).
     pub review_opened: bool,
-    /// The tree beside an open file; never persisted.
-    pub files: FilesTree,
+    /// Whether the tree beside an open file shows in a wide panel; never persisted. Shut again
+    /// whenever a file opens from anywhere but that tree (`App::file_tab_opening`).
+    pub files_tree_shown: bool,
     /// The width the user dragged it to; the default until then.
     pub width: Option<f32>,
     pub side: Side,
@@ -137,7 +111,7 @@ impl Default for PanelSidebar {
     fn default() -> Self {
         Self {
             review_opened: true,
-            files: FilesTree::Shut,
+            files_tree_shown: false,
             width: None,
             side: Side::Start,
             narrow_pane: NarrowPane::Main,
@@ -154,7 +128,7 @@ impl PanelSidebar {
         let v = crate::storage::json("opencode.global.dat", "review-panel-v2").unwrap_or_default();
         Self {
             review_opened: v["sidebarOpened"].as_bool().unwrap_or(true),
-            files: FilesTree::Shut,
+            files_tree_shown: false,
             width: v["sidebarWidth"].as_f64().map(|w| (w as f32).clamp(MIN_W, MAX_W)),
             side: Side::parse(v["sidebarSide"].as_str().unwrap_or_default()),
             narrow_pane: NarrowPane::Main,
@@ -180,7 +154,7 @@ impl PanelSidebar {
     pub fn opened(&self, tree: Tree) -> bool {
         match tree {
             Tree::Review => self.review_opened,
-            Tree::Files => self.files == FilesTree::Shown,
+            Tree::Files => self.files_tree_shown,
         }
     }
 
@@ -199,7 +173,7 @@ impl PanelSidebar {
                 self.review_opened = !self.review_opened;
                 self.save();
             }
-            Tree::Files => self.files.step(FilesTreeEvent::Toggled),
+            Tree::Files => self.files_tree_shown = !self.files_tree_shown,
         }
     }
 
