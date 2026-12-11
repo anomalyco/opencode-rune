@@ -315,6 +315,11 @@ impl ProjectSessions {
         self.state.sessions_for(scope)
     }
 
+    /// True while an initial fetch for `scope` is in flight with no sessions cached yet.
+    pub fn is_loading(&self, scope: &str) -> bool {
+        matches!(&self.state, State::Loading { target, .. } if target.scope == scope)
+    }
+
     /// Whether this cache currently tracks or holds sessions for `server`.
     pub fn affects(&self, server: &ServerKey) -> bool {
         self.state.target().is_some_and(|t| t.server == *server)
