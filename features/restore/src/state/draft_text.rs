@@ -7,7 +7,7 @@ use std::hash::Hash;
 
 use opencode_kit::model::ProseText;
 
-const DRAFT_COMPRESS_MIN_BYTES: usize = 2048;
+const DRAFT_COMPRESS_MIN_BYTES: usize = ProseText::COMPRESS_MIN_BYTES;
 /// Maximum UTF-8 bytes cached for a compressed draft's sidebar title preview line.
 const FIRST_LINE_CACHE_MAX_BYTES: usize = 512;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -34,8 +34,8 @@ fn extract_first_line(text: &str) -> Option<&str> {
 }
 
 /// Compact synchronous draft text storage backed by [`ProseText`]: uncompressed `String` below
-/// 2 KiB, and `zstd -1` (native) / fast `flate2` deflate (`wasm32`) once settled for inactive
-/// drafts `>= 2 KiB`. Reads and writes are 100% synchronous with zero async hydration races.
+/// 512 B, and `zstd -1` (native) / fast `flate2` deflate (`wasm32`) once settled for inactive
+/// drafts `>= 512 B`. Reads and writes are 100% synchronous with zero async hydration races.
 #[derive(Clone, Debug, Default)]
 pub struct DraftText {
     body: ProseText,
@@ -63,7 +63,7 @@ impl DraftText {
         }
     }
 
-    /// Stores `text` settled immediately (compressing `>= 2 KiB` via zstd/deflate).
+    /// Stores `text` settled immediately (compressing `>= 512 B` via zstd/deflate).
     #[inline]
     pub fn settled(text: &str) -> Self {
         let body = ProseText::settled(text);
@@ -74,8 +74,8 @@ impl DraftText {
         Self { body, first_line }
     }
 
-    /// Compresses `>= 2 KiB` live text or shrinks doubling slack on shorter strings.
-    /// Returns `true` when a `>= 2 KiB` compression attempt ran so callers can release TLS zstd
+    /// Compresses `>= 512 B` live text or shrinks doubling slack on shorter strings.
+    /// Returns `true` when a `>= 512 B` compression attempt ran so callers can release TLS zstd
     /// contexts once per batch.
     pub fn settle(&mut self) -> bool {
         if !self.can_trim() {
