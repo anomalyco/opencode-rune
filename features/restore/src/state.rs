@@ -310,6 +310,77 @@ pub(crate) fn digest_value(v: &Value) -> Digest {
     w.finish()
 }
 
+pub(crate) fn map_has_slack<K, V>(map: &HashMap<K, V>) -> bool {
+    if map.is_empty() {
+        map.capacity() > 0
+    } else {
+        map.capacity() > map.len().saturating_mul(2).max(16)
+    }
+}
+
+pub(crate) fn shrink_map_2x<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) -> bool {
+    if !map_has_slack(map) {
+        return false;
+    }
+    if map.is_empty() {
+        map.shrink_to_fit();
+    } else {
+        map.shrink_to(map.len());
+    }
+    true
+}
+
+pub(crate) fn set_has_slack<K>(set: &HashSet<K>) -> bool {
+    if set.is_empty() {
+        set.capacity() > 0
+    } else {
+        set.capacity() > set.len().saturating_mul(2).max(16)
+    }
+}
+
+pub(crate) fn shrink_set_2x<K: Eq + std::hash::Hash>(set: &mut HashSet<K>) -> bool {
+    if !set_has_slack(set) {
+        return false;
+    }
+    if set.is_empty() {
+        set.shrink_to_fit();
+    } else {
+        set.shrink_to(set.len());
+    }
+    true
+}
+
+pub(crate) fn vec_has_slack<T>(vec: &Vec<T>) -> bool {
+    if vec.is_empty() {
+        vec.capacity() > 0
+    } else {
+        vec.capacity() > vec.len().saturating_mul(2).max(8)
+    }
+}
+
+pub(crate) fn shrink_vec_2x<T>(vec: &mut Vec<T>) -> bool {
+    if !vec_has_slack(vec) {
+        return false;
+    }
+    if vec.is_empty() {
+        vec.shrink_to_fit();
+    } else {
+        vec.shrink_to(vec.len().saturating_mul(2));
+    }
+    true
+}
+
+/// Snapshot of structural draft/tab counters settled by the last maintenance trim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DraftTrimSig {
+    tabs_ver: u64,
+    route_ver: u64,
+    drafts: usize,
+    parked: usize,
+    edits: usize,
+    blobs_rev: u64,
+}
+
 /// Content digests of the rows this window last wrote (or read): its keys and each draft document.
 #[derive(Default)]
 pub(crate) struct Written {
@@ -411,6 +482,15 @@ pub struct Restore {
     pub(crate) edits: HashMap<String, rune::TextEdit>,
     /// What each draft's stored undo history was last written as (`undo`).
     pub(crate) undo: undo::Kept,
+    /// Encoded `TabKey`s of non-open persisted drafts whose bodies remain on SQLite disk until
+    /// their tab is opened or a closing window copies them for reopen.
+    pub(crate) cold_drafts: HashSet<String>,
+    /// In-flight lazy SQLite document loads for cold drafts being hydrated on demand.
+    pub(crate) cold_loads: Vec<crate::cold::ColdLoadState>,
+    /// Last settled maintenance-trim signature (`Cell`: zero `RESTORE` slot bumps).
+    pub(crate) trimmed_drafts_sig: Cell<Option<DraftTrimSig>>,
+    /// Last `tabs` version scanned for newly reopened cold drafts (`Cell`: zero slot bumps).
+    pub(crate) cold_tabs_ver: Cell<Option<u64>>,
 }
 
 impl Restore {
@@ -427,6 +507,85 @@ impl Restore {
     /// Saved closed-tab entries this build could not decode, preserved on write.
     pub fn unread_closed(&self) -> &[Value] {
         &self.unread_closed
+    }
+
+    /// Encoded `TabKey`s of non-open drafts still resting cold on SQLite disk (`windows::reopen`).
+    pub fn cold_draft_keys(&self) -> Vec<String> {
+        self.cold_drafts.iter().cloned().collect()
+    }
+
+    pub(crate) fn is_cold_loading(&self, key: &str) -> bool {
+        self.cold_loads.iter().any(|l| l.matches_draft(key))
+    }
+
+    pub(crate) fn is_cold_loading_encoded(&self, encoded: &str) -> bool {
+        self.cold_loads.iter().any(|l| l.matches_encoded(encoded))
+    }
+
+    pub(crate) fn cancel_cold_load_for(&mut self, key: &str, encoded: &str) {
+        if self.cold_loads.is_empty() {
+            return;
+        }
+        for load in &mut self.cold_loads {
+            if load.matches_draft(key) || load.matches_encoded(encoded) {
+                let _ = load.step(crate::cold::ColdLoadEvent::Cancel);
+            }
+        }
+        self.cold_loads.retain(|l| !l.is_done());
+        if self.cold_loads.is_empty() {
+            self.cold_loads.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn cancel_cold_load_encoded(&mut self, encoded: &str) {
+        if self.cold_loads.is_empty() {
+            return;
+        }
+        for load in &mut self.cold_loads {
+            if load.matches_encoded(encoded) {
+                let _ = load.step(crate::cold::ColdLoadEvent::Cancel);
+            }
+        }
+        self.cold_loads.retain(|l| !l.is_done());
+        if self.cold_loads.is_empty() {
+            self.cold_loads.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn draft_trim_sig(&self) -> DraftTrimSig {
+        let v = self.versions.get();
+        DraftTrimSig {
+            tabs_ver: v.map_or(0, |v| v.tabs),
+            route_ver: v.map_or(0, |v| v.route),
+            drafts: self.drafts.len(),
+            parked: self.parked.len(),
+            edits: self.edits.len(),
+            blobs_rev: self.blobs.revision,
+        }
+    }
+
+    pub(crate) fn has_collection_slack(&self) -> bool {
+        map_has_slack(&self.drafts)
+            || map_has_slack(&self.parked)
+            || map_has_slack(&self.edits)
+            || set_has_slack(&self.cold_drafts)
+            || (self.cold_loads.is_empty() && self.cold_loads.capacity() > 0)
+            || self.written.try_borrow().is_ok_and(|w| map_has_slack(&w.drafts))
+            || self.blobs.has_trimmable()
+            || self.undo.has_slack()
+            || self.parked.values().any(Parked::has_vec_slack)
+    }
+
+    fn has_trimmable_drafts(&self) -> bool {
+        let dehydratable = self.parked.iter().any(|(k, p)| {
+            self.shown.as_deref() != Some(k.as_str())
+                && p.files.iter().any(|f| f.media.is_none() && !f.bytes.is_empty() && self.blobs.id(&f.bytes).is_some())
+        });
+        if dehydratable || self.has_collection_slack() {
+            return true;
+        }
+        let has_candidates = !self.drafts.is_empty() || !self.parked.is_empty() || !self.edits.is_empty();
+        has_candidates && self.trimmed_drafts_sig.get() != Some(self.draft_trim_sig())
     }
 
     /// Clears cached poll stamps via `Cell` so the next [`crate::poll_restore`] performs a full
@@ -447,6 +606,8 @@ impl Restore {
         self.side_rest_ver.set(None);
         self.side_deferred.set(false);
         self.drafts_stamp.set(None);
+        self.trimmed_drafts_sig.set(None);
+        self.cold_tabs_ver.set(None);
     }
 
     /// Forces the next [`crate::poll_restore`] to re-check every persistence group.
@@ -470,6 +631,7 @@ impl Restore {
         force_deferred: bool,
         can_drop_boot_preview: Option<&dyn Fn(&ServerKey) -> bool>,
     ) -> bool {
+        let maintenance = can_drop_boot_preview.is_some() || force_deferred;
         let stale_boot = can_drop_boot_preview.is_some_and(|can_drop| {
             self.hydrated()
                 && clock.is_finite()
@@ -477,13 +639,16 @@ impl Restore {
                 && (self.boot_previews.keys().any(|(srv, _)| can_drop(srv))
                     || (self.boot_previews.is_empty() && self.boot_previews.capacity() > 0))
         });
-        stale_boot || self.copies.has_trimmable_deferred(current_route, clock, force_deferred)
+        stale_boot
+            || self.copies.has_trimmable_deferred(current_route, clock, force_deferred)
+            || (maintenance && self.has_trimmable_drafts())
     }
 
     /// Approximate heap bytes retained across `copies` (including `copies.deferred`),
-    /// `boot_previews`, `written`, `previews`, `drafts`, `parked`, `edits`, and `undo`.
+    /// `boot_previews`, `written`, `previews`, `drafts`, `parked`, `edits`, `undo`,
+    /// `blobs`, `cold_drafts`, and `cold_loads`.
     ///
-    /// Intentionally excludes small tracking metadata (`blobs`, `unread_tabs`, `unread_closed`,
+    /// Intentionally excludes tiny static metadata (`unread_tabs`, `unread_closed`,
     /// `inbox_server_cutoffs`, `shown`, shared `ServerKey` `Arc<str>` payloads, and
     /// `Quote::source` JSON values) and approximates private `rune::TextEdit` undo/redo step
     /// payloads at 64 B per step.
@@ -509,9 +674,12 @@ impl Restore {
             .copies
             .estimated_bytes()
             .saturating_add(self.undo.estimated_bytes())
+            .saturating_add(self.blobs.estimated_bytes())
             .saturating_add(written_bytes)
             .saturating_add(active_key_bytes)
             .saturating_add(self.previews.estimated_bytes())
+            .saturating_add(self.cold_drafts.capacity().saturating_mul(size_of::<String>() + 1))
+            .saturating_add(self.cold_loads.capacity().saturating_mul(size_of::<crate::cold::ColdLoadState>()))
             .saturating_add(
                 self.boot_previews
                     .capacity()
@@ -547,6 +715,12 @@ impl Restore {
                 .saturating_add(k.capacity())
                 .saturating_add(e.text.capacity())
                 .saturating_add(undo.saturating_add(redo).saturating_mul(64));
+        }
+        for k in &self.cold_drafts {
+            total = total.saturating_add(k.capacity());
+        }
+        for l in &self.cold_loads {
+            total = total.saturating_add(l.estimated_bytes());
         }
         total
     }

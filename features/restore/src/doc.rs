@@ -2,6 +2,8 @@
 //! from before that shape was migrated once, as the database took the files in
 //! (`opencode_storage::native::import`, MS-1's `migration::window`).
 
+use std::collections::HashSet;
+
 use opencode_kit::servers::TabKey;
 use opencode_servers::tabs::WindowDoc;
 use opencode_storage::Lookup;
@@ -53,6 +55,41 @@ pub fn window_drafts(host: &dyn RestoreHost) -> (Vec<(TabKey, Value)>, Vec<Strin
         }
     }
     (ready, pending)
+}
+
+/// Window drafts partitioned between hot tabs (open tabs / active route) and cold persisted keys.
+pub(crate) struct WindowDrafts {
+    /// Hot drafts already resident in `opencode-storage`'s cache.
+    pub(crate) ready: Vec<(TabKey, Value)>,
+    /// Hot draft document keys still on disk to load via [`RestoreHost::storage_load_docs`].
+    pub(crate) pending: Vec<String>,
+    /// Cold (non-open, non-active) encoded `TabKey`s kept on disk until opened or window-copied.
+    pub(crate) cold: Vec<String>,
+}
+
+/// Like [`window_drafts`], but reads or queues only drafts whose [`TabKey`] is in `hot`; all
+/// other persisted drafts stay untouched on disk and are returned as encoded tab keys in `cold`.
+pub(crate) fn window_drafts_partitioned(host: &dyn RestoreHost, hot: &HashSet<TabKey>) -> WindowDrafts {
+    let window_id = host.window_id();
+    if window_id.is_empty() {
+        return WindowDrafts { ready: Vec::new(), pending: Vec::new(), cold: Vec::new() };
+    }
+    let prefix = format!("{}:draft:", opencode_storage::window_namespace(window_id));
+    let (mut ready, mut pending, mut cold) = (Vec::new(), Vec::new(), Vec::new());
+    for doc in host.storage_doc_keys(&prefix) {
+        let Some(encoded) = doc.strip_prefix(&prefix) else { continue };
+        let Some(key) = TabKey::parse(encoded) else { continue };
+        if hot.contains(&key) {
+            match host.storage_doc(&doc) {
+                Lookup::Ready(Some(text)) => ready.extend(serde_json::from_str(&text).ok().map(|v| (key, v))),
+                Lookup::Ready(None) => {}
+                Lookup::Pending => pending.push(doc),
+            }
+        } else {
+            cold.push(encoded.to_owned());
+        }
+    }
+    WindowDrafts { ready, pending, cold }
 }
 
 /// Sets `key` of window `host`'s namespace (`Null` removes it). An unchanged value writes nothing.

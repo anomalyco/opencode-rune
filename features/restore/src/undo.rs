@@ -163,6 +163,41 @@ impl Kept {
         }
         total
     }
+
+    pub(crate) fn is_candidate(&self, key: &str) -> bool {
+        matches!(&self.candidate, Settle::Waiting { value: (k, _), .. } if k == key)
+    }
+
+    pub(crate) fn has_sent(&self, doc: &str) -> bool {
+        self.sent.contains_key(doc)
+    }
+
+    /// True when draft `key`'s undo history is already persisted (or confirmed empty) and has no
+    /// pending debounced candidate or in-flight worker write for `doc`.
+    pub(crate) fn is_persisted_idle(&self, key: &str, doc: &str) -> bool {
+        matches!(self.drafts.get(key), Some(Draft::Empty | Draft::Written { .. }))
+            && !self.is_candidate(key)
+            && !self.sent.contains_key(doc)
+    }
+
+    /// Drops in-memory undo tracking for `key`/`doc` when its parked `TextEdit` is trimmed,
+    /// so reopening the draft reloads its persisted undo history via `take_back_history`.
+    pub(crate) fn evict_draft(&mut self, key: &str, doc: &str) {
+        self.drafts.remove(key);
+        self.written_fp.remove(doc);
+    }
+
+    pub(crate) fn has_slack(&self) -> bool {
+        crate::state::map_has_slack(&self.drafts)
+            || crate::state::map_has_slack(&self.written_fp)
+            || crate::state::map_has_slack(&self.sent)
+    }
+
+    pub(crate) fn shrink_slack(&mut self) -> bool {
+        crate::state::shrink_map_2x(&mut self.drafts)
+            | crate::state::shrink_map_2x(&mut self.written_fp)
+            | crate::state::shrink_map_2x(&mut self.sent)
+    }
 }
 
 /// The shown draft as its print was last taken: a new print only when its step counts or words

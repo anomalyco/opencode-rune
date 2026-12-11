@@ -76,13 +76,27 @@ fn clear_persisted_draft(host: &mut dyn RestoreHost, tab: &TabKey) {
 
 pub(super) fn sync_all_drafts(host: &mut dyn RestoreHost) {
     let drafts = drafts_now(host);
-    let gone: Vec<String> = host.restore().written.borrow().drafts.keys().filter(|k| !drafts.contains_key(*k)).cloned().collect();
+    let gone: Vec<String> = {
+        let r = host.restore();
+        r.written
+            .borrow()
+            .drafts
+            .keys()
+            .filter(|k| !drafts.contains_key(*k) && !r.cold_drafts.contains(*k))
+            .cloned()
+            .collect()
+    };
     for key in gone {
         host.restore().written.borrow_mut().drafts.remove(&key);
         if let Some(tab) = TabKey::parse(&key) { clear_persisted_draft(host, &tab); }
     }
     for (key, draft) in drafts {
         let digest = digest_str(&draft);
+        if host.restore().cold_drafts.contains(&key) {
+            let r = host.restore_mut();
+            r.cold_drafts.remove(&key);
+            r.cancel_cold_load_encoded(&key);
+        }
         if host.restore().written.borrow().drafts.get(&key) != Some(&digest) {
             if let Some(tab) = TabKey::parse(&key) { doc::save_window_draft(host, &tab, Some(draft)); }
             host.restore().written.borrow_mut().drafts.insert(key, digest);
@@ -115,16 +129,18 @@ pub(super) fn sync_active_draft(host: &mut dyn RestoreHost, key_ver: (u64, u64, 
                 (r.written.borrow().drafts.get(&entry.encoded) != Some(&digest))
                     .then(|| (entry.tab.clone(), entry.encoded.clone(), Some((draft, digest))))
             }
-            None => r
-                .written
-                .borrow()
-                .drafts
-                .contains_key(&entry.encoded)
-                .then(|| (entry.tab.clone(), entry.encoded.clone(), None)),
+            None => (r.written.borrow().drafts.contains_key(&entry.encoded)
+                && !r.cold_drafts.contains(&entry.encoded))
+            .then(|| (entry.tab.clone(), entry.encoded.clone(), None)),
         }
     };
     match action {
         Some((tab, encoded_key, Some((draft, digest)))) => {
+            if host.restore().cold_drafts.contains(&encoded_key) {
+                let r = host.restore_mut();
+                r.cold_drafts.remove(&encoded_key);
+                r.cancel_cold_load_encoded(&encoded_key);
+            }
             doc::save_window_draft(host, &tab, Some(draft));
             let r = host.restore();
             r.written.borrow_mut().drafts.insert(encoded_key, digest);
