@@ -39,15 +39,54 @@ const SENSITIVE_AUTH_PARAMS = new Set([
     "x-amz-credential",
 ]);
 
+const MAX_NESTED_URL_DEPTH = 3;
+
+function percentDecodeSafe(input) {
+    if (!input.includes("%")) {
+        return input;
+    }
+    try {
+        return decodeURIComponent(input);
+    } catch (_) {
+        return input.replace(/%([0-9a-fA-F]{2})/g, (m, hex) => {
+            const code = parseInt(hex, 16);
+            return code <= 0x7f ? String.fromCharCode(code) : m;
+        });
+    }
+}
+
+function isSensitiveKey(key) {
+    return SENSITIVE_AUTH_PARAMS.has(percentDecodeSafe(key).trim().toLowerCase());
+}
+
 function isSensitivePair(part, requireEquals) {
     const eq = part.indexOf("=");
     if (eq === -1) {
-        return !requireEquals && SENSITIVE_AUTH_PARAMS.has(part.trim().toLowerCase());
+        return !requireEquals && isSensitiveKey(part);
     }
-    return SENSITIVE_AUTH_PARAMS.has(part.slice(0, eq).trim().toLowerCase());
+    return isSensitiveKey(part.slice(0, eq));
 }
 
-function stripSensitivePairs(raw, requireEquals) {
+function sanitizeNestedValue(val, depth) {
+    if (depth >= MAX_NESTED_URL_DEPTH || val.length < 7) {
+        return null;
+    }
+    const hasPct = val.includes("%");
+    if (!/^https?:\/\//i.test(val) && !(hasPct && /^[hH%]/.test(val))) {
+        return null;
+    }
+    const decoded = hasPct ? percentDecodeSafe(val) : val;
+    if (!/^https?:\/\//i.test(decoded)) {
+        return null;
+    }
+    const clean = sanitizeUrlDepth(decoded, depth + 1);
+    if (clean === decoded) {
+        return null;
+    }
+    return hasPct ? encodeURIComponent(clean) : clean;
+}
+
+function stripSensitivePairs(raw, requireEquals, depth) {
     if (raw === "") {
         return raw;
     }
@@ -55,23 +94,33 @@ function stripSensitivePairs(raw, requireEquals) {
     let changed = false;
     const kept = [];
     for (const part of parts) {
-        if (part === "" || isSensitivePair(part, requireEquals)) {
-            if (isSensitivePair(part, requireEquals)) {
-                changed = true;
-            }
+        if (part === "") {
             continue;
+        }
+        if (isSensitivePair(part, requireEquals)) {
+            changed = true;
+            continue;
+        }
+        const eq = part.indexOf("=");
+        if (eq !== -1) {
+            const cleanVal = sanitizeNestedValue(part.slice(eq + 1), depth);
+            if (cleanVal !== null) {
+                changed = true;
+                kept.push(`${part.slice(0, eq)}=${cleanVal}`);
+                continue;
+            }
         }
         kept.push(part);
     }
     return changed ? kept.join("&") : raw;
 }
 
-function sanitizeFragment(frag) {
+function sanitizeFragment(frag, depth) {
     const q = frag.indexOf("?");
     if (q !== -1 && (frag.indexOf("=") === -1 || frag.indexOf("=") > q)) {
         const before = frag.slice(0, q);
         const after = frag.slice(q + 1);
-        const clean = stripSensitivePairs(after, false);
+        const clean = stripSensitivePairs(after, false, depth);
         if (clean === after) {
             return frag;
         }
@@ -80,11 +129,10 @@ function sanitizeFragment(frag) {
     if (frag.indexOf("=") === -1) {
         return frag;
     }
-    return stripSensitivePairs(frag, true);
+    return stripSensitivePairs(frag, true, depth);
 }
 
-// Strips sensitive OAuth/SAML/auth query & fragment params matching Rust `history::page::sanitize_url`.
-history.sanitizeUrl = function (url) {
+function sanitizeUrlDepth(url, depth) {
     const q = url.indexOf("?");
     const h = url.indexOf("#");
     if (q === -1 && h === -1) {
@@ -106,8 +154,8 @@ history.sanitizeUrl = function (url) {
     } else if (qf.startsWith("#")) {
         frag = qf.slice(1);
     }
-    const cleanQ = query !== null ? stripSensitivePairs(query, false) : null;
-    const cleanF = frag !== null ? sanitizeFragment(frag) : null;
+    const cleanQ = query !== null ? stripSensitivePairs(query, false, depth) : null;
+    const cleanF = frag !== null ? sanitizeFragment(frag, depth) : null;
     if (cleanQ === query && cleanF === frag) {
         return url;
     }
@@ -119,7 +167,26 @@ history.sanitizeUrl = function (url) {
         out += `#${cleanF}`;
     }
     return out;
+}
+
+// Strips sensitive OAuth/SAML/auth query & fragment params (including percent-encoded keys and
+// nested redirect URLs) matching Rust `history::page::sanitize_url`.
+history.sanitizeUrl = function (url) {
+    return sanitizeUrlDepth(url, 0);
 };
+
+function sanitizeTitle(title, rawUrl) {
+    if (typeof title !== "string" || title === "") {
+        return title;
+    }
+    const trimmed = title.trim();
+    const rawNoScheme = rawUrl.replace(/^https?:\/\//i, "");
+    const rawBare = history.bare(rawUrl);
+    const urlShaped = /^https?:\/\//i.test(trimmed)
+        || ((trimmed.includes("?") || trimmed.includes("#"))
+            && (rawUrl.startsWith(trimmed) || rawNoScheme.startsWith(trimmed) || rawBare.startsWith(trimmed)));
+    return urlShaped ? history.sanitizeUrl(trimmed) : title;
+}
 
 // The pages the history records: web pages only, never blank pages, internal URLs, or isolated
 // workspace/artifact previews (`file://`, `workspace://`, `artifact://`, `oc-preview://`).
@@ -154,7 +221,7 @@ history.pageKey = function (url) {
 
 history.remember = function (visits, visit) {
     const cleanUrl = history.sanitizeUrl(visit.url);
-    let title = visit.title;
+    let title = sanitizeTitle(visit.title, visit.url);
     let icon = visit.icon;
     for (const v of visits) {
         if (v.url === cleanUrl) {

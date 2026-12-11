@@ -9,7 +9,7 @@ use std::time::Duration;
 use rune::time::{Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::page::{FoundPage, MAX_INDEX_PAGES, MAX_PAGES, PageVisit, page_key, page_title, sanitize_url};
+use super::page::{FoundPage, MAX_INDEX_PAGES, MAX_PAGES, PageVisit, page_key, sanitize_page_title, sanitize_url};
 use super::search::{PageIndex, Query, frequency, recency};
 use super::wal::WalCheckpointer;
 
@@ -246,7 +246,7 @@ impl HistoryStore {
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
         let clean_url = sanitize_url(url);
         let Some(key) = page_key(&clean_url) else { return };
-        let clean_title = page_title(title);
+        let clean_title = sanitize_page_title(title, url);
         let typed_inc: i64 = if typed { 1 } else { 0 };
         let now = now_ms();
         let row = self
@@ -343,7 +343,7 @@ impl HistoryStore {
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
         let clean_url = sanitize_url(url);
         let Some(key) = page_key(&clean_url) else { return };
-        let next = page_title(title);
+        let next = sanitize_page_title(title, url);
         if next.is_empty() {
             return;
         }
@@ -386,7 +386,7 @@ impl HistoryStore {
             }
             let next = PageVisit {
                 url: clean_url.into_owned(),
-                title: page_title(&p.title),
+                title: sanitize_page_title(&p.title, &p.url),
                 visits: p.visits,
                 typed: p.typed.max(0).min(p.visits),
                 visited: p.visited.clamp(0, now),
@@ -496,7 +496,7 @@ impl HistoryStore {
                 if let Some(key) = page_key(&clean_url)
                     && let Ok(Some(row)) = stmt
                         .query_row(
-                            params![key, clean_url.as_ref(), page_title(title), now - pos as i64],
+                            params![key, clean_url.as_ref(), sanitize_page_title(title, url), now - pos as i64],
                             row_to_visit,
                         )
                         .optional()
@@ -664,7 +664,7 @@ impl HistoryStore {
 
 impl Drop for HistoryStore {
     fn drop(&mut self) {
-        self.wal.checkpoint_on_close(&self.conn);
+        self.wal.checkpoint_on_close(&self.conn, &self.path);
     }
 }
 

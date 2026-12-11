@@ -12,6 +12,8 @@ pub const MAX_INDEX_PAGES: usize = 10_000;
 pub const MAX_URL_LENGTH: usize = 2_048;
 /// Stored titles are trimmed and capped at 200 UTF-8 characters.
 pub const MAX_TITLE_LENGTH: usize = 200;
+/// Maximum recursion depth when sanitizing nested `http(s)` URLs carried in query/fragment values.
+const MAX_NESTED_URL_DEPTH: u8 = 3;
 
 /// Case-insensitive OAuth, OIDC, SAML, and credential parameter keys stripped from query strings
 /// and auth fragments before persisting URLs to `history.sqlite` or computing dedup keys.
@@ -76,8 +78,70 @@ fn is_forbidden_control_or_bidi(c: char) -> bool {
         )
 }
 
+fn has_http_scheme(s: &str) -> bool {
+    s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+fn strip_http_scheme(url: &str) -> &str {
+    if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        &url[8..]
+    } else if url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        &url[7..]
+    } else {
+        url
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn percent_encode_param_value(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+    out
+}
+
 fn is_sensitive_param_key(key: &str) -> bool {
-    let trimmed = key.trim();
+    let decoded = percent_decode(key);
+    let trimmed = decoded.trim();
     !trimmed.is_empty()
         && SENSITIVE_AUTH_PARAMS.iter().any(|k| trimmed.eq_ignore_ascii_case(k))
 }
@@ -89,13 +153,65 @@ fn is_sensitive_pair(part: &str, require_equals: bool) -> bool {
     }
 }
 
-fn strip_sensitive_pairs(raw: &str, require_equals: bool) -> Cow<'_, str> {
-    if raw.is_empty() || !raw.split('&').any(|p| is_sensitive_pair(p, require_equals)) {
+fn could_be_nested_http_url(val: &str) -> bool {
+    if val.len() < 7 {
+        return false;
+    }
+    has_http_scheme(val)
+        || (val.as_bytes().contains(&b'%')
+            && (val.as_bytes()[0].eq_ignore_ascii_case(&b'h') || val.as_bytes()[0] == b'%'))
+}
+
+fn sanitize_nested_value(val: &str, depth: u8) -> Option<String> {
+    if depth >= MAX_NESTED_URL_DEPTH || !could_be_nested_http_url(val) {
+        return None;
+    }
+    let decoded = percent_decode(val);
+    if !has_http_scheme(&decoded) {
+        return None;
+    }
+    match sanitize_url_depth(&decoded, depth + 1) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(clean) => Some(if matches!(decoded, Cow::Owned(_)) {
+            percent_encode_param_value(&clean)
+        } else {
+            clean
+        }),
+    }
+}
+
+fn strip_sensitive_pairs(raw: &str, require_equals: bool, depth: u8) -> Cow<'_, str> {
+    if raw.is_empty() {
         return Cow::Borrowed(raw);
     }
+    let needs_work = raw.split('&').any(|p| {
+        is_sensitive_pair(p, require_equals)
+            || (depth < MAX_NESTED_URL_DEPTH
+                && p.split_once('=').is_some_and(|(_, v)| could_be_nested_http_url(v)))
+    });
+    if !needs_work {
+        return Cow::Borrowed(raw);
+    }
+    let mut changed = false;
     let mut out = String::with_capacity(raw.len());
     for part in raw.split('&') {
-        if part.is_empty() || is_sensitive_pair(part, require_equals) {
+        if part.is_empty() {
+            continue;
+        }
+        if is_sensitive_pair(part, require_equals) {
+            changed = true;
+            continue;
+        }
+        if let Some((k, v)) = part.split_once('=')
+            && let Some(clean_v) = sanitize_nested_value(v, depth)
+        {
+            changed = true;
+            if !out.is_empty() {
+                out.push('&');
+            }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&clean_v);
             continue;
         }
         if !out.is_empty() {
@@ -103,14 +219,14 @@ fn strip_sensitive_pairs(raw: &str, require_equals: bool) -> Cow<'_, str> {
         }
         out.push_str(part);
     }
-    Cow::Owned(out)
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(raw) }
 }
 
-fn sanitize_fragment(frag: &str) -> Cow<'_, str> {
+fn sanitize_fragment(frag: &str, depth: u8) -> Cow<'_, str> {
     if let Some((before_q, after_q)) = frag.split_once('?')
         && !before_q.contains('=')
     {
-        return match strip_sensitive_pairs(after_q, false) {
+        return match strip_sensitive_pairs(after_q, false, depth) {
             Cow::Borrowed(_) => Cow::Borrowed(frag),
             Cow::Owned(clean_q) if clean_q.is_empty() => Cow::Owned(before_q.to_owned()),
             Cow::Owned(clean_q) => {
@@ -125,10 +241,10 @@ fn sanitize_fragment(frag: &str) -> Cow<'_, str> {
     if !frag.contains('=') {
         return Cow::Borrowed(frag);
     }
-    strip_sensitive_pairs(frag, true)
+    strip_sensitive_pairs(frag, true, depth)
 }
 
-fn sanitize_query_fragment(qf: &str) -> Cow<'_, str> {
+fn sanitize_query_fragment(qf: &str, depth: u8) -> Cow<'_, str> {
     let (query, frag) = if let Some(after_q) = qf.strip_prefix('?') {
         match after_q.find('#') {
             Some(h) => (Some(&after_q[..h]), Some(&after_q[h + 1..])),
@@ -139,8 +255,8 @@ fn sanitize_query_fragment(qf: &str) -> Cow<'_, str> {
     } else {
         return Cow::Borrowed(qf);
     };
-    let clean_q = query.map(|q| strip_sensitive_pairs(q, false));
-    let clean_f = frag.map(sanitize_fragment);
+    let clean_q = query.map(|q| strip_sensitive_pairs(q, false, depth));
+    let clean_f = frag.map(|f| sanitize_fragment(f, depth));
     let unchanged = clean_q.as_ref().is_none_or(|c| matches!(c, Cow::Borrowed(_)))
         && clean_f.as_ref().is_none_or(|c| matches!(c, Cow::Borrowed(_)));
     if unchanged {
@@ -162,15 +278,12 @@ fn sanitize_query_fragment(qf: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Strips sensitive OAuth, OIDC, SAML, and credential query/fragment parameters from `url` while
-/// preserving non-sensitive URL components. Borrows `url` with zero heap allocations when no
-/// sensitive parameters are present.
-pub fn sanitize_url(url: &str) -> Cow<'_, str> {
+fn sanitize_url_depth(url: &str, depth: u8) -> Cow<'_, str> {
     let Some(qf_start) = url.find(['?', '#']) else {
         return Cow::Borrowed(url);
     };
     let (prefix, qf) = url.split_at(qf_start);
-    match sanitize_query_fragment(qf) {
+    match sanitize_query_fragment(qf, depth) {
         Cow::Borrowed(_) => Cow::Borrowed(url),
         Cow::Owned(clean_qf) => {
             let mut out = String::with_capacity(prefix.len() + clean_qf.len());
@@ -179,6 +292,13 @@ pub fn sanitize_url(url: &str) -> Cow<'_, str> {
             Cow::Owned(out)
         }
     }
+}
+
+/// Strips sensitive OAuth, OIDC, SAML, and credential query/fragment parameters (including
+/// percent-encoded keys and nested redirect URLs up to depth 3) from `url` while preserving
+/// non-sensitive URL components. Borrows `url` with zero heap allocations when clean.
+pub fn sanitize_url(url: &str) -> Cow<'_, str> {
+    sanitize_url_depth(url, 0)
 }
 
 /// Canonical `(key, host)` for an `http(s)` web URL without credentials and within [`MAX_URL_LENGTH`].
@@ -213,7 +333,7 @@ pub fn web_page(url: &str) -> Option<(String, String)> {
         None => (tail, ""),
     };
     let clean_path = path_part.trim_end_matches('/');
-    let clean_qf = sanitize_query_fragment(qf_part);
+    let clean_qf = sanitize_query_fragment(qf_part, 0);
     let key = format!("{canon_host}{port_suffix}{clean_path}{clean_qf}");
     Some((key, host_lower))
 }
@@ -223,26 +343,41 @@ pub fn page_key(url: &str) -> Option<String> {
     web_page(url).map(|(k, _)| k)
 }
 
-/// Strips C0/C1 controls and Unicode bidi overrides, trims, and bounds a page title to
-/// [`MAX_TITLE_LENGTH`] Unicode scalar values.
+/// Strips C0/C1 controls and Unicode bidi overrides, sanitizes `http(s)://` URL-shaped titles,
+/// trims, and bounds a page title to [`MAX_TITLE_LENGTH`] Unicode scalar values.
 pub fn page_title(title: &str) -> String {
-    title
+    sanitize_page_title(title, "")
+}
+
+/// Sanitizes a page title against both `http(s)://` URL-shaped titles and bare-URL fallback titles
+/// that Chromium emits from `raw_url` when a document has no `<title>`, then strips C0/C1/bidi
+/// controls and bounds to [`MAX_TITLE_LENGTH`] Unicode scalar values.
+pub fn sanitize_page_title(title: &str, raw_url: &str) -> String {
+    let cleaned: String = title
         .trim()
         .chars()
         .filter(|&c| !is_forbidden_control_or_bidi(c))
-        .take(MAX_TITLE_LENGTH)
-        .collect()
+        .collect();
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    let looks_like_url = has_http_scheme(&cleaned)
+        || (!raw_url.is_empty()
+            && cleaned.contains(['?', '#'])
+            && (raw_url.starts_with(cleaned.as_str())
+                || strip_http_scheme(raw_url).starts_with(cleaned.as_str())
+                || bare(raw_url).starts_with(cleaned.as_str())));
+    let sanitized = if looks_like_url { sanitize_url(&cleaned) } else { Cow::Borrowed(cleaned.as_str()) };
+    if sanitized.chars().count() <= MAX_TITLE_LENGTH {
+        sanitized.into_owned()
+    } else {
+        sanitized.chars().take(MAX_TITLE_LENGTH).collect()
+    }
 }
 
 /// Strips `http://` / `https://` and a leading `www.` (ASCII case-insensitive).
 pub fn bare(url: &str) -> &str {
-    let no_scheme = if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
-        &url[8..]
-    } else if url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
-        &url[7..]
-    } else {
-        url
-    };
+    let no_scheme = strip_http_scheme(url);
     if no_scheme.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www.")) {
         &no_scheme[4..]
     } else {

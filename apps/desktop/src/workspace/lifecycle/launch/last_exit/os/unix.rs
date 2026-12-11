@@ -4,16 +4,16 @@
 //! All NUL-terminated path byte buffers, process PID, main-thread stack bounds, and the baseline
 //! 64-byte `last-exit.bin` payload are pre-computed into static storage once during `init_hooks()`
 //! before `sigaction` arms `on_fatal_signal`. The signal handler performs zero heap allocations,
-//! zero mutex locks, zero Rust formatting, and only async-signal-safe POSIX syscalls (`open` with
-//! `O_NOFOLLOW | O_CLOEXEC`, `read`/`pread`, `write`/`pwrite`, `ftruncate`, `close`, `sigaction`,
-//! `sigprocmask`, `raise`, `_exit`).
+//! zero mutex locks, zero Rust formatting, zero `pthread_*` or `flock` calls, and only strictly
+//! POSIX async-signal-safe syscalls (`open` with `O_NOFOLLOW | O_CLOEXEC`, `lseek`, `read`,
+//! `write`, `ftruncate`, `close`, `kill`, `sigaction`, `sigprocmask`, `raise`, `_exit`).
 #![allow(unsafe_code)]
 
 use std::cell::UnsafeCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use super::super::imp::{TERMINAL_RECORDED, TENTATIVE_PANIC, record_fault};
+use super::super::imp::{TERMINAL_RECORDED, TENTATIVE_PANIC, record_fault_signal};
 use super::super::{
     FLAG_OS_EXCEPTION, RECORD_BYTES, SKIP_BYTES, SKIP_MAGIC, TAG_FATAL, TAG_OUT_OF_MEMORY,
     TAG_STACK_OVERFLOW, encode_record,
@@ -283,26 +283,7 @@ fn is_stack_overflow_addr(addr: usize) -> bool {
     }
     let low = MAIN_STACK_BOUNDS[0].load(Ordering::Acquire);
     let high = MAIN_STACK_BOUNDS[1].load(Ordering::Acquire);
-    if low > 0 && high > low && addr >= low.saturating_sub(65_536) && addr <= low.saturating_add(32_768) {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Worker-thread stack bounds fallback on Darwin (reads thread TSD with no locks/allocs).
-        // SAFETY: `pthread_self` returns the calling thread's live `pthread_t`; Darwin's
-        // `pthread_get_stackaddr_np` and `pthread_get_stacksize_np` read thread-local metadata.
-        unsafe {
-            let th = libc::pthread_self();
-            let t_high = libc::pthread_get_stackaddr_np(th).addr();
-            let t_size = libc::pthread_get_stacksize_np(th);
-            if t_high > 0 && t_size > 0 {
-                let t_low = t_high.saturating_sub(t_size);
-                return addr >= t_low.saturating_sub(65_536)
-                    && addr <= t_low.saturating_add(32_768);
-            }
-        }
-    }
-    false
+    low > 0 && high > low && addr >= low.saturating_sub(65_536) && addr <= low.saturating_add(32_768)
 }
 
 fn siginfo_fault_addr(info: *mut libc::siginfo_t) -> usize {
@@ -340,7 +321,7 @@ extern "C" fn on_fatal_signal(
         } else {
             TAG_FATAL
         };
-        record_fault(tag, FLAG_OS_EXCEPTION, sig as u32, 0, avail, true);
+        record_fault_signal(tag, FLAG_OS_EXCEPTION, sig as u32, 0, avail);
     }
     // Restore default disposition via async-signal-safe `sigaction(sig, SIG_DFL)` (belt-and-
     // suspenders on top of `SA_RESETHAND`). For kernel-generated synchronous faults (positive
@@ -432,16 +413,14 @@ fn write_all_raw(fd: libc::c_int, buf: &[u8]) {
     }
 }
 
-fn pwrite_all_raw(fd: libc::c_int, buf: &[u8]) {
+fn read_all_raw(fd: libc::c_int, buf: &mut [u8]) -> bool {
     let mut offset = 0usize;
     let mut retries = 0u8;
     while offset < buf.len() {
-        let slice = &buf[offset..];
-        // SAFETY: `fd` is a valid open descriptor, `slice` points to initialized stack bytes, and
-        // `pwrite` is POSIX async-signal-safe.
-        let n = unsafe {
-            libc::pwrite(fd, slice.as_ptr().cast(), slice.len(), offset as libc::off_t)
-        };
+        let slice = &mut buf[offset..];
+        // SAFETY: `fd` is a valid open descriptor, `slice` is writable stack storage, and
+        // `read` is POSIX async-signal-safe.
+        let n = unsafe { libc::read(fd, slice.as_mut_ptr().cast(), slice.len()) };
         if n > 0 {
             offset = offset.saturating_add(n as usize);
             continue;
@@ -453,8 +432,9 @@ fn pwrite_all_raw(fd: libc::c_int, buf: &[u8]) {
             retries += 1;
             continue;
         }
-        break;
+        return false;
     }
+    true
 }
 
 pub(in super::super) fn open_raw_emergency() -> isize {
@@ -494,10 +474,13 @@ pub(in super::super) fn read_raw(fd: isize, buf: &mut [u8; RECORD_BYTES]) -> boo
     if fd < 0 {
         return false;
     }
-    // SAFETY: `fd` is a valid open descriptor from `open_raw_emergency`, `buf` is writable for
-    // `RECORD_BYTES` bytes, and `pread` is POSIX async-signal-safe.
-    let got = unsafe { libc::pread(fd as libc::c_int, buf.as_mut_ptr().cast(), RECORD_BYTES, 0) };
-    got == RECORD_BYTES as isize
+    let raw = fd as libc::c_int;
+    // SAFETY: `raw` is a valid open descriptor from `open_raw_emergency`, and `lseek` is POSIX
+    // async-signal-safe.
+    if unsafe { libc::lseek(raw, 0, libc::SEEK_SET) } < 0 {
+        return false;
+    }
+    read_all_raw(raw, buf)
 }
 
 pub(in super::super) fn close_raw(fd: isize) {
@@ -511,6 +494,8 @@ pub(in super::super) fn close_raw(fd: isize) {
     }
 }
 
+/// Non-blocking profile lease probe called strictly outside POSIX signal handlers
+/// (`init_hooks`, `take_skip_restore`, panic/OOM hooks).
 pub(in super::super) fn try_lock_profile_lease() -> LeaseProbe {
     let Some(path) = LEASE_PATH.as_ptr() else { return LeaseProbe::Unchecked };
     // SAFETY: `path` is a frozen `'static` NUL-terminated path published in `init_hooks()`; `open`,
@@ -565,7 +550,12 @@ pub(in super::super) fn write_raw(fd: isize, buf: &[u8; RECORD_BYTES]) {
         return;
     }
     let raw = fd as libc::c_int;
-    pwrite_all_raw(raw, buf);
+    // SAFETY: `raw` is a valid open descriptor owned by `RECORD_FD` or the emergency open, and
+    // `lseek` is POSIX async-signal-safe.
+    if unsafe { libc::lseek(raw, 0, libc::SEEK_SET) } < 0 {
+        return;
+    }
+    write_all_raw(raw, buf);
     // SAFETY: `raw` is a valid open descriptor owned by `RECORD_FD` or the emergency open, and
     // `ftruncate` is POSIX async-signal-safe.
     unsafe {

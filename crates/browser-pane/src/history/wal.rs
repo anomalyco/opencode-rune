@@ -137,23 +137,20 @@ impl WalCheckpointer {
         }
     }
 
-    /// Synchronous `TRUNCATE` on orderly store drop/close when dirty, so `history.sqlite-wal`
-    /// is reclaimed before process exit without spawning a detached thread during teardown.
-    pub(super) fn checkpoint_on_close(&mut self, conn: &Connection) {
-        let needs_truncate = !matches!(self.state, WalState::InMemory)
+    /// Non-blocking close checkpoint on store drop: runs an immediate `busy_timeout = 0`
+    /// `PRAGMA wal_checkpoint(PASSIVE)` so the UI thread never stalls, then schedules
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` strictly on the off-UI background worker thread.
+    pub(super) fn checkpoint_on_close(&mut self, conn: &Connection, path: &Path) {
+        let needs_checkpoint = !matches!(self.state, WalState::InMemory)
             && (matches!(self.state, WalState::Dirty { .. })
                 || self.job.load(Ordering::Acquire) == JOB_RETRY_TRUNCATE);
-        if !needs_truncate {
+        if !needs_checkpoint {
             return;
         }
-        if conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-            })
-            .is_ok_and(|(busy, log, ckpt)| busy == 0 && log == ckpt)
-        {
-            self.state = WalState::Clean;
-        }
+        conn.busy_timeout(Duration::ZERO).ok();
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).ok();
+        self.state = WalState::Clean;
+        self.dispatch(path, CheckpointMode::Truncate);
     }
 
     fn dispatch(&mut self, path: &Path, mode: CheckpointMode) {
