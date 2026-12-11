@@ -72,6 +72,12 @@ function plainText(value) {
     return clean === "" ? null : clean;
 }
 
+// Only allow explicit `https://` URLs with a non-empty host so untrusted changelog media can
+// never resolve to local plugin files or authenticated requests against the active server.
+function isHttpsUrl(value) {
+    return /^https:\/\/[^\s/?#\\]+[^\s]*$/i.test(value);
+}
+
 function parseMedia(value, fallbackAlt) {
     if (value === null || typeof value !== "object") {
         return null;
@@ -79,7 +85,7 @@ function parseMedia(value, fallbackAlt) {
     let kind = text(value.type);
     const src = text(value.src) || text(value.url);
     kind = kind ? kind.toLowerCase() : null;
-    if (!src || (kind !== "image" && kind !== "video")) {
+    if (!src || !isHttpsUrl(src) || (kind !== "image" && kind !== "video")) {
         return null;
     }
     return { type: kind, src, alt: text(value.alt) || fallbackAlt };
@@ -132,11 +138,11 @@ function noteHighlights(release) {
             continue;
         }
         const title = plainText(feature.title);
-        const description =
-            plainText(feature.body) || plainText(feature.description) || plainText(feature.shortDescription);
-        if (!title || !description) {
+        if (!title) {
             continue;
         }
+        const description =
+            plainText(feature.body) || plainText(feature.description) || plainText(feature.shortDescription) || "";
         let media = parseMedia(feature.media, title);
         if (!media && mediaList.length > 0) {
             const titleLower = title.toLowerCase();
