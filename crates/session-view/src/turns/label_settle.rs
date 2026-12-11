@@ -117,15 +117,14 @@ pub(crate) fn group_settling<S: TimelineHost>(s: &S, key: &str, closed_slice_has
     let now = s.working_state().poll_clock();
     SEEN_GROUPS.with_borrow_mut(|cache| {
         let Some(m) = cache.get_mut(&k) else { return false };
-        if m.was_live {
-            m.was_live = false;
-            if m.seen
-                && let Some(sh) = closed_slice_hash
-                && m.slice_hash != 0
-                && sh != m.slice_hash
-            {
+        let active = m.was_live || m.settle_until > now;
+        m.was_live = false;
+        if active && let Some(sh) = closed_slice_hash {
+            if m.seen && m.slice_hash != 0 && sh != m.slice_hash {
                 m.slice_hash = sh;
-                m.settle_until = now + LABEL_SETTLE_SECS;
+                m.settle_until = m.settle_until.max(now + LABEL_SETTLE_SECS);
+            } else if m.slice_hash == 0 {
+                m.slice_hash = sh;
             }
         }
         if m.settle_until > now {
@@ -188,29 +187,70 @@ pub(crate) fn settle_due(clock: f64) -> bool {
     settled_any
 }
 
-/// Records a live label render and returns `true` if this group was already painted once.
-pub(super) fn note_live_label<S: TimelineHost>(s: &S, key: &str, label_hash: u64) -> bool {
-    let now = s.working_state().poll_clock();
+/// Motion state for an activity or summary label during one render.
+#[derive(Clone, Copy)]
+pub(super) struct LabelMotion {
+    pub(super) animate: bool,
+    pub(super) seen_before: bool,
+}
+
+/// Resolves whether a label should stay animated (`live` or settling) and whether its group has
+/// already painted once. Tracks live label hashes and refreshes the settle deadline whenever a
+/// count or noun changes mid-settle window so a new roll/swap is never cut short by static text.
+pub(super) fn label_motion<S: TimelineHost>(
+    s: &S,
+    key: &str,
+    live: bool,
+    label_hash: impl FnOnce() -> u64,
+) -> LabelMotion {
+    if !s.smooth_timeline() || s.reduced_motion() {
+        return LabelMotion { animate: false, seen_before: false };
+    }
     let k = seen_group_key(key);
-    SEEN_GROUPS.with_borrow_mut(|cache| {
-        let (m, _) = cache.get_or_insert_with(k, || GroupMotion {
-            seen: false,
-            was_live: true,
-            label_hash,
-            slice_hash: 0,
-            settle_until: 0.0,
-        });
-        m.was_live = true;
-        if !m.seen {
-            m.seen = true;
-            m.label_hash = label_hash;
-            false
-        } else {
-            if m.label_hash != label_hash {
-                m.label_hash = label_hash;
-                m.settle_until = now + LABEL_SETTLE_SECS;
+    if live {
+        let hash = label_hash();
+        let now = s.working_state().poll_clock();
+        let seen_before = SEEN_GROUPS.with_borrow_mut(|cache| {
+            let (m, _) = cache.get_or_insert_with(k, || GroupMotion {
+                seen: false,
+                was_live: true,
+                label_hash: hash,
+                slice_hash: 0,
+                settle_until: 0.0,
+            });
+            m.was_live = true;
+            if !m.seen {
+                m.seen = true;
+                m.label_hash = hash;
+                false
+            } else {
+                if m.label_hash != hash {
+                    m.label_hash = hash;
+                    m.settle_until = m.settle_until.max(now + LABEL_SETTLE_SECS);
+                }
+                true
             }
-            true
+        });
+        return LabelMotion { animate: true, seen_before };
+    }
+    let has_deadline = SEEN_GROUPS.with_borrow(|cache| cache.get(&k).is_some_and(|m| m.settle_until > 0.0));
+    if !has_deadline {
+        return LabelMotion { animate: false, seen_before: false };
+    }
+    let now = s.working_state().poll_clock();
+    let settling = SEEN_GROUPS.with_borrow_mut(|cache| {
+        let Some(m) = cache.get_mut(&k) else { return false };
+        if m.settle_until <= now {
+            m.settle_until = 0.0;
+            return false;
         }
-    })
+        let hash = label_hash();
+        if m.label_hash != hash {
+            m.label_hash = hash;
+            m.settle_until = m.settle_until.max(now + LABEL_SETTLE_SECS);
+        }
+        arm_settle_due(m.settle_until);
+        true
+    });
+    LabelMotion { animate: settling, seen_before: settling }
 }

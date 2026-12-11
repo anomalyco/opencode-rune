@@ -315,7 +315,7 @@ fn more_chip(p: &Pal, count: usize) -> El {
     )
 }
 
-use super::label_settle::{hash_activity, hash_used_label, is_settling, note_live_label};
+use super::label_settle::{LabelMotion, hash_activity, hash_used_label, label_motion};
 
 fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail: bool, animate: bool) -> El {
     let (count_el, noun_text) = if let Some(count) = c.count {
@@ -448,14 +448,7 @@ fn render_car(
 /// self-verbed train cars gliding on one unified 0.30 s zero-bounce spring while `live`, and
 /// static `PaintKeep`-reusable text once the turn has settled.
 pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key: &str, a: &activity::Activity, live: bool) -> El {
-    let smooth = s.smooth_timeline() && !s.reduced_motion();
-    let settling = !live && smooth && is_settling(s, key);
-    let animate = smooth && (live || settling);
-    let seen_before = if live && smooth {
-        note_live_label(s, key, hash_activity(a))
-    } else {
-        settling
-    };
+    let LabelMotion { animate, seen_before } = label_motion(s, key, live, || hash_activity(a));
 
     // Keep the single-line train-car strip bounded inside the trigger before the disclosure
     // chevron (`packages/session-ui/src/timeline-next/timeline-next.css:31-37`, `opencode#66821`).
@@ -618,12 +611,7 @@ pub fn label(steps: &[Step]) -> Label {
 
 /// "Used 2 Thoughts", "1 Notice", or "Updates" (`UsedTitle`).
 pub(super) fn used_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, l: &Label, live: bool) -> El {
-    let smooth = s.smooth_timeline() && !s.reduced_motion();
-    let settling = !live && smooth && is_settling(s, key);
-    let animate = smooth && (live || settling);
-    if live && smooth {
-        let _ = note_live_label(s, key, hash_used_label(l));
-    }
+    let animate = label_motion(s, key, live, || hash_used_label(l)).animate;
     let words = |key: &'static str, words: &str| (!words.is_empty()).then(|| text(words.to_owned()).key(key).font(UI).color(p.muted));
     let count = |n: usize| {
         let count_key = format!("odo-{key}-count");
