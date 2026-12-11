@@ -167,6 +167,7 @@ fn dispatch_preview_fetch(
     err_tx: std::sync::mpsc::Sender<(u64, u64, String)>,
     waker: Option<rune::Waker>,
 ) {
+    let responder = responder.for_generation(req.engine_gen);
     let method_ok = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
     if !method_ok {
         return reject_head(&responder, req.req_id, 405);

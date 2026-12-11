@@ -1,10 +1,10 @@
 //! App-side `oc-preview://` tab orchestration and async remote/artifact proxy queue on
 //! [`BrowserHost`], with fail-closed fallback for older engines lacking `Ready.preview`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::client::{BrowserHost, BrowserTab};
 use crate::frame::TabSurface;
@@ -17,44 +17,73 @@ use crate::protocol::{ContextKind, CursorKind, HostMsg, PreviewKindTag, PreviewS
 const INITIAL_PREVIEW_CREDIT_BYTES: usize = 1024 * 1024;
 /// Upper ceiling on accumulated credit per proxy (defensive against malformed peer messages).
 const MAX_PREVIEW_CREDIT_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum time a host fetch worker waits for CEF to consume buffered bytes and return credit
-/// before aborting the fetch and releasing its `PreviewFetchPool` worker (`10 min`, keeping
-/// paused or buffered media streams alive while tab close, seek, and cancel wake in < 1 ms).
-const PREVIEW_CREDIT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Periodic liveness poll interval while waiting for CEF credit on a live paused stream.
+/// Credit replenishment, cancel, tab close, and engine disconnect wake immediately via `Condvar`.
+const CREDIT_LIVENESS_POLL: Duration = Duration::from_millis(250);
+/// Cap on FIFO `(engine_gen, req_id)` tags awaiting UI inbox drain.
+const MAX_PENDING_FETCH_GENS: usize = 512;
 
 type CancelHook = Box<dyn FnOnce() + Send>;
+type ProxyKey = (u64, u64);
 
 enum FlowEntry {
     Active { tab_id: u64, credit: usize, on_cancel: Option<CancelHook> },
     Canceled,
 }
 
+#[derive(Default)]
+struct BudgetState {
+    credit_gen: u64,
+    credit_enabled: bool,
+    entries: HashMap<ProxyKey, FlowEntry>,
+    fetch_gens: VecDeque<ProxyKey>,
+}
+
 /// End-to-end per-proxy byte-credit flow control between host `PreviewFetchPool` workers and
-/// engine `ProxyResourceHandler::read`. Control messages NEVER wait on this budget.
+/// engine `ProxyResourceHandler::read`, strictly isolated by `(engine_gen, req_id)` across
+/// engine restarts. Control messages NEVER wait on this budget.
 #[derive(Default)]
 pub(crate) struct PreviewChunkBudget {
-    credit_enabled: AtomicBool,
-    entries: Mutex<HashMap<u64, FlowEntry>>,
+    state: Mutex<BudgetState>,
     ready: Condvar,
 }
 
 impl PreviewChunkBudget {
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) fn set_credit_enabled(&self, enabled: bool) {
-        self.credit_enabled.store(enabled, Ordering::Release);
-        self.ready.notify_all();
+    pub(crate) fn set_credit_enabled(&self, engine_gen: u64, enabled: bool) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if engine_gen >= st.credit_gen {
+            st.credit_gen = engine_gen;
+            st.credit_enabled = enabled;
+            self.ready.notify_all();
+        }
     }
 
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) fn on_fetch(&self, req_id: u64, tab_id: u64) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.insert(req_id, FlowEntry::Active { tab_id, credit: INITIAL_PREVIEW_CREDIT_BYTES, on_cancel: None });
+    pub(crate) fn on_fetch(&self, engine_gen: u64, req_id: u64, tab_id: u64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.entries.insert(
+            (engine_gen, req_id),
+            FlowEntry::Active { tab_id, credit: INITIAL_PREVIEW_CREDIT_BYTES, on_cancel: None },
+        );
+        if st.fetch_gens.len() >= MAX_PENDING_FETCH_GENS {
+            st.fetch_gens.pop_front();
+        }
+        st.fetch_gens.push_back((engine_gen, req_id));
     }
 
-    pub(crate) fn set_cancel_hook(&self, req_id: u64, hook: CancelHook) {
+    /// Pops the FIFO engine generation recorded when `PreviewFetch { req_id }` arrived on the
+    /// transport thread so stale messages queued before a restart never adopt the new generation.
+    pub(crate) fn pop_fetch_gen(&self, req_id: u64) -> Option<u64> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let pos = st.fetch_gens.iter().position(|&(_, r)| r == req_id)?;
+        st.fetch_gens.remove(pos).map(|(g, _)| g)
+    }
+
+    pub(crate) fn set_cancel_hook(&self, engine_gen: u64, req_id: u64, hook: CancelHook) {
         let immediate = {
-            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            match map.get_mut(&req_id) {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match st.entries.get_mut(&(engine_gen, req_id)) {
                 Some(FlowEntry::Active { on_cancel, .. }) => {
                     *on_cancel = Some(hook);
                     None
@@ -67,12 +96,11 @@ impl PreviewChunkBudget {
         }
     }
 
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) fn on_credit(&self, req_id: u64, bytes: usize, cancel: bool) {
+    pub(crate) fn on_credit(&self, engine_gen: u64, req_id: u64, bytes: usize, cancel: bool) {
         let hook = {
-            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut taken = None;
-            if let Some(entry) = map.get_mut(&req_id) {
+            if let Some(entry) = st.entries.get_mut(&(engine_gen, req_id)) {
                 if cancel {
                     if let FlowEntry::Active { on_cancel, .. } = std::mem::replace(entry, FlowEntry::Canceled) {
                         taken = on_cancel;
@@ -92,10 +120,10 @@ impl PreviewChunkBudget {
 
     pub(crate) fn cancel_tab(&self, tab_id: u64) {
         let hooks = {
-            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut hooks = Vec::new();
             let mut woke = false;
-            for entry in map.values_mut() {
+            for entry in st.entries.values_mut() {
                 if matches!(entry, FlowEntry::Active { tab_id: id, .. } if *id == tab_id) {
                     if let FlowEntry::Active { on_cancel: Some(cb), .. } =
                         std::mem::replace(entry, FlowEntry::Canceled)
@@ -115,10 +143,10 @@ impl PreviewChunkBudget {
         }
     }
 
-    pub(crate) fn finish(&self, req_id: u64) {
+    pub(crate) fn finish(&self, engine_gen: u64, req_id: u64) {
         let removed = {
-            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let removed = map.remove(&req_id);
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let removed = st.entries.remove(&(engine_gen, req_id));
             if removed.is_some() {
                 self.ready.notify_all();
             }
@@ -129,20 +157,24 @@ impl PreviewChunkBudget {
 
     pub(crate) fn acquire(
         &self,
+        engine_gen: u64,
         req_id: u64,
         raw_len: usize,
         alive: &AtomicBool,
         shared: &Mutex<SharedEngine>,
     ) -> bool {
         let need = raw_len.max(1);
-        let deadline = Instant::now() + PREVIEW_CREDIT_WAIT_TIMEOUT;
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            let connected = shared.lock().unwrap_or_else(PoisonError::into_inner).is_connected();
-            if !alive.load(Ordering::Acquire) || !connected {
+            let live_engine = {
+                let g = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                g.is_connected() && g.is_current(engine_gen)
+            };
+            if !alive.load(Ordering::Acquire) || !live_engine {
                 return false;
             }
-            let Some(entry) = map.get_mut(&req_id) else {
+            let credit_enabled = st.credit_gen == engine_gen && st.credit_enabled;
+            let Some(entry) = st.entries.get_mut(&(engine_gen, req_id)) else {
                 return false;
             };
             let FlowEntry::Active { credit, .. } = entry else {
@@ -151,31 +183,52 @@ impl PreviewChunkBudget {
             // Pre-credit `#281`-era engines (`Ready.preview == true, preview_credit == false`) do
             // not emit `EngineMsg::PreviewCredit`: skip credit blocking so >1 MiB previews never
             // deadlock (engine's own queue cap + pool caps still bound in-flight data).
-            if !self.credit_enabled.load(Ordering::Acquire) {
+            if !credit_enabled {
                 return true;
             }
             if *credit >= need {
                 *credit -= need;
                 return true;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                let dropped = std::mem::replace(entry, FlowEntry::Canceled);
-                drop(map);
-                drop(dropped);
-                return false;
-            }
-            let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
-            map = self.ready.wait_timeout(map, wait).unwrap_or_else(PoisonError::into_inner).0;
+            // Wait for credit, cancellation, tab close, or engine generation change without a
+            // wall-clock cutoff so long paused or buffered video streams never abort.
+            st = self
+                .ready
+                .wait_timeout(st, CREDIT_LIVENESS_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) fn reset(&self) {
-        self.credit_enabled.store(false, Ordering::Release);
+    pub(crate) fn reset_generation(&self, engine_gen: u64) {
         let hooks: Vec<CancelHook> = {
-            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let hooks = map
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.credit_gen == engine_gen {
+                st.credit_enabled = false;
+            }
+            let keys: Vec<ProxyKey> = st.entries.keys().copied().filter(|&(g, _)| g == engine_gen).collect();
+            let mut hooks = Vec::new();
+            for key in keys {
+                if let Some(FlowEntry::Active { on_cancel: Some(cb), .. }) = st.entries.remove(&key) {
+                    hooks.push(cb);
+                }
+            }
+            self.ready.notify_all();
+            hooks
+        };
+        for cb in hooks {
+            cb();
+        }
+    }
+
+    pub(crate) fn reset_all(&self) {
+        let hooks: Vec<CancelHook> = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.credit_enabled = false;
+            st.fetch_gens.clear();
+            let hooks = st
+                .entries
                 .drain()
                 .filter_map(|(_, entry)| match entry {
                     FlowEntry::Active { on_cancel, .. } => on_cancel,
@@ -193,17 +246,29 @@ impl PreviewChunkBudget {
 
 /// Thread-safe handle allowing background remote/artifact preview HTTP readers to stream
 /// response headers and 64 KiB chunks directly to the engine sidecar with end-to-end byte-credit
-/// back-pressure.
+/// back-pressure, bound strictly to one `engine_gen` so stale workers from a prior engine can
+/// never touch a replacement engine's requests or outbox.
 #[derive(Clone)]
 pub struct PreviewResponder {
     shared: Arc<Mutex<SharedEngine>>,
     budget: Arc<PreviewChunkBudget>,
+    engine_gen: u64,
 }
 
 impl PreviewResponder {
+    /// Returns a responder pinned to `engine_gen` (from `PreviewFetchRequest::engine_gen`).
+    pub fn for_generation(&self, engine_gen: u64) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            budget: Arc::clone(&self.budget),
+            engine_gen,
+        }
+    }
+
     fn send(&self, msg: HostMsg) -> bool {
         let guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.outbox().is_some_and(|tx| tx.send(msg).is_ok())
+        guard.is_current(self.engine_gen)
+            && guard.outbox().is_some_and(|tx| tx.send(msg).is_ok())
     }
 
     pub fn send_head(
@@ -216,7 +281,7 @@ impl PreviewResponder {
         content_range: Option<String>,
     ) -> bool {
         if !ok {
-            self.budget.finish(req_id);
+            self.budget.finish(self.engine_gen, req_id);
         }
         self.send(HostMsg::PreviewResponseHead {
             req_id,
@@ -231,30 +296,30 @@ impl PreviewResponder {
     /// Streams one base64 chunk gated by per-proxy engine byte credits; returns `false`
     /// immediately if `alive` flips `false`, the engine cancels the proxy, or it disconnects.
     pub fn send_chunk(&self, req_id: u64, raw_len: usize, data_b64: String, alive: &AtomicBool) -> bool {
-        if !self.budget.acquire(req_id, raw_len, alive, &self.shared) {
+        if !self.budget.acquire(self.engine_gen, req_id, raw_len, alive, &self.shared) {
             return false;
         }
         if !self.send(HostMsg::PreviewResponseChunk { req_id, data_b64 }) {
-            self.budget.finish(req_id);
+            self.budget.finish(self.engine_gen, req_id);
             return false;
         }
         true
     }
 
     pub fn send_end(&self, req_id: u64, ok: bool) -> bool {
-        self.budget.finish(req_id);
+        self.budget.finish(self.engine_gen, req_id);
         self.send(HostMsg::PreviewResponseEnd { req_id, ok })
     }
 
-    /// Registers a one-shot callback invoked immediately when `req_id` is canceled by the engine
-    /// (`EngineMsg::PreviewCredit { cancel: true }`), its tab closes, or the engine disconnects.
-    /// Invokes `hook` immediately if `req_id` is already canceled or unknown.
+    /// Registers a one-shot callback invoked immediately when `(engine_gen, req_id)` is canceled
+    /// by the engine (`EngineMsg::PreviewCredit { cancel: true }`), its tab closes, or the engine
+    /// disconnects/restarts. Invokes `hook` immediately if already canceled or unknown.
     pub fn on_cancel(&self, req_id: u64, hook: impl FnOnce() + Send + 'static) {
-        self.budget.set_cancel_hook(req_id, Box::new(hook));
+        self.budget.set_cancel_hook(self.engine_gen, req_id, Box::new(hook));
     }
 
     pub fn finish_request(&self, req_id: u64) {
-        self.budget.finish(req_id);
+        self.budget.finish(self.engine_gen, req_id);
     }
 
     pub fn cancel_tab(&self, tab_id: u64) {
@@ -266,6 +331,7 @@ impl PreviewResponder {
 /// answered by the desktop app host using strictly the owning session's server credentials.
 #[derive(Clone, Debug)]
 pub struct PreviewFetchRequest {
+    pub engine_gen: u64,
     pub req_id: u64,
     pub tab_id: u64,
     pub kind: PreviewKindTag,
@@ -510,9 +576,11 @@ impl BrowserHost {
     /// Returns a cloneable responder that streams preview responses directly to the engine outbox
     /// with bounded chunk back-pressure.
     pub fn preview_responder(&self) -> PreviewResponder {
+        let engine_gen = self.shared.lock().unwrap_or_else(PoisonError::into_inner).generation;
         PreviewResponder {
             shared: Arc::clone(&self.shared),
             budget: Arc::clone(&self.preview_chunk_budget),
+            engine_gen,
         }
     }
 

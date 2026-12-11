@@ -599,6 +599,7 @@ impl BrowserHost {
     pub fn shutdown_sidecar(&mut self) {
         self.close_extension_popup_inner(false, false);
         let effect = self.lock_shared().step(EngineEvent::Shutdown);
+        self.preview_chunk_budget.reset_all();
         #[cfg(feature = "engine")]
         if let EngineEffect::Shutdown { outbox, sock, unlink_default, tx_done, sidecar } = effect {
             let target = sock.or_else(|| unlink_default.then(|| self.engine_socket().ok()).flatten());

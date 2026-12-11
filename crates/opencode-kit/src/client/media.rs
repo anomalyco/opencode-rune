@@ -242,7 +242,10 @@ impl Server {
             .call()
             .map_err(|e| WireError::new("GET", path, crate::wire_error::transport(e)).to_string())?;
         let status = resp.status().as_u16();
-        if !(200..=299).contains(&status) {
+        if status == 206 {
+            return Err(format!("GET {path}: unexpected partial content (http status: 206)"));
+        }
+        if status != 200 {
             return Err(format!("GET {path}: http status: {status}"));
         }
         let declared_len = resp

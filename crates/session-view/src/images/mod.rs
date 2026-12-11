@@ -268,6 +268,22 @@ impl MediaStore {
         self.videos.has_active_work() || self.audio.has_active_work()
     }
 
+    /// Completes an asynchronous transcript media load for `(kind, key, token, href)`; discards
+    /// stale completions if the slot was closed, switched away from, or superseded.
+    pub fn finish_reply_media_load(
+        &mut self,
+        kind: crate::media::ClipKind,
+        key: &crate::media::ClipKey,
+        token: u64,
+        href: String,
+        source: Option<String>,
+    ) -> bool {
+        match kind {
+            crate::media::ClipKind::Video => self.videos.slots.finish_loading(key, token, href, source),
+            crate::media::ClipKind::Audio => self.audio.slots.finish_loading(key, token, href, source),
+        }
+    }
+
     /// Rebuild memoized rows when a ref, Markdown image or larger tile lands.
     pub fn poll(&self) -> bool {
         self.media.landed.swap(false, Ordering::AcqRel) | self.markdown.poll() | self.upgrades.poll(self)

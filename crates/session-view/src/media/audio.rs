@@ -10,8 +10,8 @@ use opencode_kit::path::basename;
 use rune::{El, Player, TextStyle, Tx, el, icon, row, text};
 
 use super::{
-    ClipFace, ClipKind, ClipSlots, PAUSE_ICON, PLAY_ICON, failed_clip_button, format_clock,
-    inline_play_pill, parse::middle_truncate, toggle_player,
+    ClipFace, ClipKind, ClipSlots, PAUSE_ICON, PLAY_ICON, ReplyMediaLoad, failed_clip_button,
+    format_clock, inline_play_pill, parse::middle_truncate, toggle_player,
 };
 use crate::TimelineHost;
 use crate::focus::FocusExt as _;
@@ -172,6 +172,7 @@ impl AudioClips {
                 );
         }
 
+        let loading = self.slots.is_loading(&key, path);
         let play = opencode_i18n::t!("lab.play");
         let shown_path = middle_truncate(display_path, 56);
         let click_path = path.to_owned();
@@ -186,11 +187,23 @@ impl AudioClips {
             &PLAY_ICON,
             name,
             shown_path,
+            loading,
         )
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            if let Some(verified) = s.load_reply_media(&key.0, &click_path, click_folder.as_deref(), lookup, tx) {
-                s.media_store_mut().audio.slots.activate(key.clone(), click_path.clone(), verified);
-                tx.instant();
+            let Some(token) = s.media_store_mut().audio.slots.begin_loading(key.clone(), click_path.clone()) else {
+                tx.live_only();
+                return;
+            };
+            match s.load_reply_media(ClipKind::Audio, &key, token, &click_path, click_folder.as_deref(), lookup, tx) {
+                ReplyMediaLoad::Ready(verified) => {
+                    s.media_store_mut().audio.slots.finish_loading(&key, token, click_path.clone(), Some(verified));
+                    tx.instant();
+                }
+                ReplyMediaLoad::Pending => tx.instant(),
+                ReplyMediaLoad::Failed => {
+                    s.media_store_mut().audio.slots.finish_loading(&key, token, click_path.clone(), None);
+                    tx.instant();
+                }
             }
         })
     }

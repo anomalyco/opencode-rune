@@ -565,7 +565,7 @@ pub(crate) fn wire_stream(
                         continue;
                     }
                     EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
-                        link.preview_chunk_budget.on_credit(req_id, bytes as usize, cancel);
+                        link.preview_chunk_budget.on_credit(link.generation, req_id, bytes as usize, cancel);
                         continue;
                     }
                     ref other => match other {
@@ -578,9 +578,11 @@ pub(crate) fn wire_stream(
                                     link.generation,
                                 ),
                             );
-                            link.preview_chunk_budget.set_credit_enabled(*preview_credit);
+                            link.preview_chunk_budget.set_credit_enabled(link.generation, *preview_credit);
                         }
-                        EngineMsg::PreviewFetch { req_id, tab_id, .. } => link.preview_chunk_budget.on_fetch(*req_id, *tab_id),
+                        EngineMsg::PreviewFetch { req_id, tab_id, .. } => {
+                            link.preview_chunk_budget.on_fetch(link.generation, *req_id, *tab_id);
+                        }
                         EngineMsg::TabClosed { tab_id } => {
                             cpu_slots.on_tab_closed(*tab_id);
                             link.preview_chunk_budget.cancel_tab(*tab_id);
@@ -621,7 +623,7 @@ pub(crate) fn wire_stream(
                 drop(retired);
             }
             cpu_slots.clear_all();
-            link.preview_chunk_budget.reset();
+            link.preview_chunk_budget.reset_generation(link.generation);
             answers.end();
             lost(&link, None);
         })

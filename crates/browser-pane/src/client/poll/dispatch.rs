@@ -354,12 +354,28 @@ impl BrowserHost {
                 changed = true;
             }
             EngineMsg::PreviewFetch { req_id, tab_id, kind, path, method, range } => {
-                self.preview_fetches.push(crate::preview::PreviewFetchRequest { req_id, tab_id, kind, path, method, range });
-                changed = true;
+                let (cur_gen, connected) = {
+                    let s = self.lock_shared();
+                    (s.generation, s.is_connected())
+                };
+                let engine_gen = self.preview_chunk_budget.pop_fetch_gen(req_id).unwrap_or(cur_gen);
+                if connected && engine_gen == cur_gen {
+                    self.preview_fetches.push(crate::preview::PreviewFetchRequest {
+                        engine_gen,
+                        req_id,
+                        tab_id,
+                        kind,
+                        path,
+                        method,
+                        range,
+                    });
+                    changed = true;
+                }
             }
             EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
                 mutated = false;
-                self.preview_chunk_budget.on_credit(req_id, bytes as usize, cancel);
+                let engine_gen = self.lock_shared().generation;
+                self.preview_chunk_budget.on_credit(engine_gen, req_id, bytes as usize, cancel);
             }
             EngineMsg::PreviewDenied { tab_id } => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
