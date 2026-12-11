@@ -429,11 +429,23 @@ fn embed_js_plugins(manifest_dir: &std::path::Path, out: &std::path::Path, wasm:
 /// native platforms (for example `os = ["windows"]` or `os = ["macos", "linux", "windows"]`).
 fn manifest_runs_on_web(toml: &str) -> bool {
     let mut in_os_array = false;
+    let mut in_multiline: Option<&'static str> = None;
     let mut array_buf = String::new();
     for raw_line in toml.lines() {
+        if let Some(delim) = in_multiline {
+            if raw_line.contains(delim) {
+                in_multiline = None;
+            }
+            continue;
+        }
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
+        }
+        for delim in ["\"\"\"", "'''"] {
+            if line.matches(delim).count() % 2 == 1 {
+                in_multiline = Some(delim);
+            }
         }
         if !in_os_array {
             if line.starts_with('[') {
