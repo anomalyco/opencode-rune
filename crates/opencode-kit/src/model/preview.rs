@@ -114,7 +114,8 @@ fn pack_body(count: usize, body: &[u8]) -> Vec<u8> {
 
 /// Uncompressed wire-format preview (`[VERSION, count_varint, CODEC_RAW, body...]`) serialized
 /// directly from borrowed `&[Message]` slices without deep-cloning message trees, ready for
-/// off-UI compression via [`RawEncoded::finish`].
+/// off-UI compression (`zstd -1` native, fast deflate on `wasm32`) via [`RawEncoded::finish`].
+#[must_use]
 pub struct RawEncoded {
     raw: Vec<u8>,
     header_len: usize,

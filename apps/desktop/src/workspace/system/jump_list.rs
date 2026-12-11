@@ -29,16 +29,22 @@ mod native {
 
     type JumpStamp = (bool, (u64, u64), u64, u64, u64, u64);
 
-    /// When the jump list was last looked at, the input versions last checked, and the exact
-    /// [`JumpList`] last handed to `rune::set_jump_list` (stored in `App::kernel.slots`).
+    /// When the jump list was last looked at and the input versions last checked (stored per
+    /// window in `App::kernel.slots`).
     #[derive(Default)]
     struct JumpListClock {
         last: std::cell::Cell<f64>,
         stamp: std::cell::Cell<Option<JumpStamp>>,
-        last_list: std::cell::RefCell<Option<JumpList>>,
     }
 
     static JUMP_LIST_CLOCK: opencode_kernel::Slot<JumpListClock> = opencode_kernel::Slot::new();
+
+    thread_local! {
+        /// Process-wide last [`JumpList`] committed to the OS (the macOS Dock menu / Windows jump
+        /// list is shared across all windows, so per-window caching would falsely suppress Window A
+        /// after Window B replaced the OS menu).
+        static LAST_JUMP_LIST: std::cell::RefCell<Option<JumpList>> = const { std::cell::RefCell::new(None) };
+    }
 
     pub(super) fn poll(s: &mut App) {
         let now = *s.clock;
@@ -77,18 +83,18 @@ mod native {
         } else {
             return;
         };
-        // Skip OS menu/jump-list commits when the rendered top-5 list is identical (prevents 2 s
-        // AppKit `NSMenu` rebuilds on macOS while active sessions stream).
-        let changed = {
-            let cell = s.kernel.slots.untracked(&JUMP_LIST_CLOCK);
-            let mut last_list = cell.last_list.borrow_mut();
+        // Skip OS menu/jump-list commits when the rendered top-5 list matches the process-wide
+        // list already installed on the OS (prevents 2 s AppKit `NSMenu` rebuilds on macOS while
+        // streaming without suppressing cross-window updates).
+        let changed = LAST_JUMP_LIST.with(|cell| {
+            let mut last_list = cell.borrow_mut();
             if last_list.as_ref() == Some(&next) {
                 false
             } else {
                 *last_list = Some(next.clone());
                 true
             }
-        };
+        });
         if changed {
             rune::set_jump_list(next);
         }

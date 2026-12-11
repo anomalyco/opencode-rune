@@ -16,7 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use opencode_kit::model::{CompactionStatus, Message, Part, ToolStatus, Transcript, preview};
+use opencode_kit::model::{Assistant, CompactionStatus, Message, Part, ToolStatus, Transcript, preview};
 use opencode_kit::servers::ServerKey;
 
 use crate::state::{PreviewDebounceEffect, PreviewDebounceEvent, PreviewPollStamp, PreviewRouteDebounce};
@@ -31,6 +31,14 @@ use previews::{EncodeGuard, EncodedPreview, KeptOlder, KeptPreview, PreviewEncod
 const BYTES: usize = 48 * 1024;
 /// A place's preview: its turn and a few screens under it, not the whole way to the end.
 const PLACE_BYTES: usize = 12 * 1024;
+/// Per-message uncompressed byte ceiling for synchronous UI-thread raw wire serialization in
+/// [`write_preview_async`]. Larger messages (e.g. multi-MB compressed tool results or long settled
+/// prose) stay on the background worker path so zstd/deflate decompression never stalls a UI frame.
+const UI_RAW_ENCODE_MAX_BYTES: usize = 64 * 1024;
+/// Per-tool resident byte ceiling (`ToolPayload::retained_bytes`) for UI-thread serialization,
+/// catching large compressed `input`/`metadata` blobs whose uncompressed size can exceed
+/// [`UI_RAW_ENCODE_MAX_BYTES`].
+const UI_RAW_ENCODE_COMPRESSED_MAX_BYTES: usize = 16 * 1024;
 /// Maximum open session tabs stashed from the boot packet for synchronous Frame-0 tab switches.
 const MAX_BOOT_PREVIEWS: usize = 16;
 /// Post-launch window (seconds) after which unconsumed boot-packet previews are dropped so tabs
@@ -68,6 +76,60 @@ fn turn_of(messages: &[Message], at: usize) -> usize {
         return 0;
     }
     messages[..=at.min(messages.len() - 1)].iter().rposition(|m| matches!(m, Message::User { .. })).unwrap_or(0)
+}
+
+/// Minimal slice start index and relative `turn` needed for [`encode`] to produce identical bytes.
+fn preview_slice_start(messages: &[Message], turn: Option<usize>) -> (usize, Option<usize>) {
+    let start = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, m)| matches!(m, Message::User { .. }).then_some(i))
+        .nth(1)
+        .unwrap_or(0);
+    if let Some(place) = turn.filter(|&t| t < start) {
+        let base = messages[..place].iter().rposition(|m| matches!(m, Message::User { .. })).unwrap_or(place);
+        return (base, Some(place - base));
+    }
+    (start, None)
+}
+
+fn assistant_has_heavy_payload(a: &Assistant) -> bool {
+    let mut msg_bytes = 0usize;
+    for part in &a.parts {
+        let part_bytes = match part {
+            Part::Text { text } => text.len(),
+            Part::Reasoning { text, .. } => text.len(),
+            Part::Tool(tool) => {
+                if tool.payload.retained_bytes() > UI_RAW_ENCODE_COMPRESSED_MAX_BYTES {
+                    return true;
+                }
+                tool.payload
+                    .output_len(&ToolStatus::Completed)
+                    .max(tool.payload.output_len(&ToolStatus::Running))
+            }
+        };
+        msg_bytes = msg_bytes.saturating_add(part_bytes);
+        if msg_bytes > UI_RAW_ENCODE_MAX_BYTES {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast zero-decompression O(1)-per-part check for whether any candidate message in `slice` holds
+/// a large payload whose wire serialization could decompress multi-hundred-KiB/MB blobs on the UI
+/// thread.
+fn has_heavy_preview_payload(slice: &[Message]) -> bool {
+    slice.iter().any(|m| match m {
+        Message::User { text, .. } => text.len() > UI_RAW_ENCODE_MAX_BYTES,
+        Message::Assistant(a) => assistant_has_heavy_payload(a),
+        Message::Note { text, step, .. } => {
+            text.len() > UI_RAW_ENCODE_MAX_BYTES || assistant_has_heavy_payload(step)
+        }
+        Message::Compaction(c) => c.summary.len() > UI_RAW_ENCODE_MAX_BYTES,
+        Message::Notice(_) => false,
+    })
 }
 
 /// Serializes the preview's uncompressed wire payload directly from borrowed `messages` (zero
@@ -293,10 +355,20 @@ fn write_preview_sync(host: &mut dyn RestoreHost, server: &str, id: &str, msg_st
     commit_preview(host, EncodedPreview { seq: 0, server: server.to_owned(), id: id.to_owned(), stamp: msg_stamp, turn, updated, bytes, sig, older });
 }
 
+enum AsyncPreviewInput {
+    /// Common path: serialized on the UI thread into one raw `Vec<u8>` (zero message-tree clones).
+    Raw { raw: preview::RawEncoded, older: bool },
+    /// Giant-payload fallback: `Arc`-backed clone of the minimal slice so multi-MB compressed
+    /// `ToolPayload` / prose decompression stays completely off the UI thread.
+    Messages { messages: Vec<Message>, rel_turn: Option<usize>, total_messages: usize, more_above: bool },
+}
+
 /// Serializes the session's raw wire preview from borrowed `&[Message]` on the UI thread into one
-/// `Vec<u8>` (zero message-tree deep-clones), then runs `zstd -1` compression and `payload_sig`
-/// off the UI thread on `host.run_background` (used on settled turns, scroll-place dwell, and
-/// window hide when `now == false`), releasing thread-local libzstd contexts before returning.
+/// `Vec<u8>` (zero message-tree deep-clones) unless a candidate message holds a large payload that
+/// could decompress multi-hundred-KiB/MB blobs on the UI thread, then runs compression (`zstd -1`
+/// native, fast deflate on `wasm32`) and `payload_sig` off the UI thread on `host.run_background`
+/// (used on settled turns, scroll-place dwell, and window hide when `now == false`), releasing
+/// thread-local libzstd contexts before returning.
 fn write_preview_async(host: &mut dyn RestoreHost, server: &str, id: &str, msg_stamp: u64, turn: Option<usize>) {
     if host.restore().previews.get(id).is_some_and(|p| p.matches(msg_stamp, turn)) {
         host.restore().previews.cancel_pending(id);
@@ -305,18 +377,38 @@ fn write_preview_async(host: &mut dyn RestoreHost, server: &str, id: &str, msg_s
     if host.restore().previews.is_encoding(id, server, msg_stamp, turn) {
         return;
     }
-    let (raw, older, updated) = {
+    let (input, updated) = {
         let Some(t) = host.transcript(id) else { return };
-        let raw = encode_raw(&t.messages, turn);
-        let older = raw.count() < t.messages.len() || host.more_above(id);
-        (raw, older, host.session_updated(id).unwrap_or(0))
+        let (start, rel_turn) = preview_slice_start(&t.messages, turn);
+        let more_above = host.more_above(id);
+        let slice = &t.messages[start..];
+        let input = if has_heavy_preview_payload(slice) {
+            AsyncPreviewInput::Messages {
+                messages: slice.to_vec(),
+                rel_turn,
+                total_messages: t.messages.len(),
+                more_above,
+            }
+        } else {
+            let raw = encode_raw(slice, rel_turn);
+            let older = raw.count() < t.messages.len() || more_above;
+            AsyncPreviewInput::Raw { raw, older }
+        };
+        (input, host.session_updated(id).unwrap_or(0))
     };
     let wake = host.waker();
     let (server_owned, id_owned) = (server.to_owned(), id.to_owned());
     let (seq, outcomes, has_outcomes) = host.restore().previews.start_encode(&id_owned, server_owned.clone(), msg_stamp, turn);
     let guard = EncodeGuard { id: id_owned.clone(), seq, completed: false, outcomes, has_outcomes, wake };
     host.run_background(Box::new(move || {
-        let bytes = raw.finish();
+        let (bytes, older) = match input {
+            AsyncPreviewInput::Raw { raw, older } => (raw.finish(), older),
+            AsyncPreviewInput::Messages { messages, rel_turn, total_messages, more_above } => {
+                let raw = encode_raw(&messages, rel_turn);
+                let older = raw.count() < total_messages || more_above;
+                (raw.finish(), older)
+            }
+        };
         let sig = payload_sig(&server_owned, &bytes);
         opencode_kit::model::release_tls_zstd_contexts();
         guard.finish(EncodedPreview { seq, server: server_owned, id: id_owned, stamp: msg_stamp, turn, updated, bytes, sig, older });
@@ -520,24 +612,20 @@ fn active_preview_work(
     Some((msg_stamp, turn, needs_preview, copy))
 }
 
-fn compute_preview_poll_stamp(host: &dyn RestoreHost, v: RestoreVersions) -> PreviewPollStamp {
-    let (transcript_ver, busy, cold, has_gap) = match host.active_session_id() {
-        Some(id) => (
-            host.transcript_version(id),
-            host.is_session_busy(id),
-            host.is_cold_transcript(id),
-            host.has_pages_gap(id),
-        ),
-        None => (None, false, false, false),
-    };
-    PreviewPollStamp {
+/// Computes a steady-state poll stamp only when the active session has a tracked
+/// `transcript_version` (`Some`), so hosts without transcript version tracking or unloaded
+/// transcripts never short-circuit on `None`.
+fn compute_preview_poll_stamp(host: &dyn RestoreHost, v: RestoreVersions) -> Option<PreviewPollStamp> {
+    let id = host.active_session_id()?;
+    let transcript_ver = host.transcript_version(id)?;
+    Some(PreviewPollStamp {
         route_ver: v.route,
         checkout_ver: v.checkout,
         transcript_ver,
-        busy,
-        cold,
-        has_gap,
-    }
+        busy: host.is_session_busy(id),
+        cold: host.is_cold_transcript(id),
+        has_gap: host.has_pages_gap(id),
+    })
 }
 
 /// Keeps the shown session's preview current: when it settles, or (`now`) whatever it's doing,
@@ -556,8 +644,8 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         && let Some(v) = versions
         && !host.restore().copies.has_deferred()
         && matches!(host.restore().preview_debounce.get(), PreviewRouteDebounce::Settled { route_ver } if route_ver == v.route)
+        && let Some(poll_stamp) = compute_preview_poll_stamp(host, v)
     {
-        let poll_stamp = compute_preview_poll_stamp(host, v);
         if host.restore().preview_poll_stamp.get() == Some(poll_stamp) {
             return;
         }
@@ -641,7 +729,7 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         && !host.restore().copies.has_deferred()
         && matches!(host.restore().preview_debounce.get(), PreviewRouteDebounce::Settled { route_ver } if route_ver == v.route)
     {
-        let next_stamp = steady_stamp.unwrap_or_else(|| compute_preview_poll_stamp(host, v));
-        host.restore().preview_poll_stamp.set(Some(next_stamp));
+        let next_stamp = steady_stamp.or_else(|| compute_preview_poll_stamp(host, v));
+        host.restore().preview_poll_stamp.set(next_stamp);
     }
 }

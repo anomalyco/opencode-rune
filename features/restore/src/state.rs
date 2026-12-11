@@ -243,7 +243,7 @@ pub struct RestoreVersions {
 pub(crate) struct PreviewPollStamp {
     pub(crate) route_ver: u64,
     pub(crate) checkout_ver: u64,
-    pub(crate) transcript_ver: Option<u64>,
+    pub(crate) transcript_ver: u64,
     pub(crate) busy: bool,
     pub(crate) cold: bool,
     pub(crate) has_gap: bool,
