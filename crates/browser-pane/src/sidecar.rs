@@ -237,6 +237,11 @@ impl BrowserHost {
                 // The launch's quiet download, when it runs, is the one this page joins.
                 return prefetch.start(Mode::Urgent, &link.shared, link.waker.clone());
             };
+            if let Some(version) = engine.version
+                && let Some(root) = installer::try_engines_root()
+            {
+                installer::pin_active_version(&root, version);
+            }
             rune::marks::mark("browser.engine.spawn");
             spawn_and_attach(&engine, &sock, &profile, mach_service, &link);
             // Earlier versions this one replaces, now nothing starts them (for a page only: an

@@ -66,6 +66,10 @@ pub(super) fn staged() -> Option<Release> {
     read(STAGE)
 }
 
+pub(super) fn clear_stage() {
+    opencode_platform::storage::delete(NAMESPACE, STAGE);
+}
+
 fn read(key: &str) -> Option<Release> {
     serde_json::from_value(opencode_platform::storage::read_json(NAMESPACE, key)?).ok()
 }

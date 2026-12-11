@@ -47,9 +47,13 @@ impl Job {
             let Some(mode) = self.ctl.mode() else { break };
             self.pace_thread(mode, false, &low);
             let installed = installer::installed();
-            if mode == Mode::Launch && installed.is_some() {
+            if mode == Mode::Launch && let Some(engine) = installed.as_ref() {
                 rune::marks::mark("browser.engine.probe.installed");
                 self.ctl.end(EngineStatus::Installed);
+                if let Some(version) = engine.version {
+                    installer::pin_active_version(root, version);
+                    installer::remove_old(root, version);
+                }
                 break;
             }
             if mode != Mode::Urgent && let Some(reason) = background::pause_reason(mode == Mode::Update) {
@@ -104,9 +108,11 @@ impl Job {
                     rune::marks::mark("browser.engine.installed");
                     log(&format!("browser engine {} installed in {} µs", release.version, started.elapsed().as_micros()));
                     if mode != Mode::Update {
+                        installer::pin_active_version(root, release.version);
                         installer::remove_old(root, release.version);
+                    } else {
+                        installer::sweep_partials(root);
                     }
-                    installer::sweep_partials(root);
                     let quiet = self.ctl.mode().filter(|&now| now != Mode::Urgent);
                     self.ctl.end(EngineStatus::Installed);
                     if let Some(quiet) = quiet && let Some(engine) = installer::installed() {

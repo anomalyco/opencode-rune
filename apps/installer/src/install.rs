@@ -235,8 +235,8 @@ pub fn install(p: &Product, location: &InstallLocation, desktop_shortcut: bool, 
     if let Err(e) = prestage::cleanup(root) {
         log(&format!("preload cleanup: {e}"));
     }
-    // A version the updater staged for the install it replaced would go back in on the next restart.
-    win_install::remove_dir(&beside(root, "staged"));
+    // Any version the updater staged for the install setup just replaced is now superseded.
+    sweep_superseded_updater_bundles(root);
     // Other channels retain their best-effort receipt; the updater repairs it from registration.
     if !stable && let Err(e) = win_install::write_receipt(root) {
         log(&e);
@@ -421,6 +421,36 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Removes legacy `.<folder>.staged` and superseded `.<folder>.ready-*` updater bundles beside
+/// `root` once setup has placed the new install, never following symlinks or Windows junctions.
+fn sweep_superseded_updater_bundles(root: &Path) {
+    use std::os::windows::fs::MetadataExt as _;
+    let Some(parent) = root.parent() else { return };
+    let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if folder.is_empty() {
+        return;
+    }
+    let staged = format!(".{folder}.staged");
+    let ready_prefix = format!(".{folder}.ready-");
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let ready_bytes = ready_prefix.as_bytes();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_ready = name.as_bytes().get(..ready_bytes.len()).is_some_and(|p| p.eq_ignore_ascii_case(ready_bytes));
+        if !name.eq_ignore_ascii_case(&staged) && !is_ready {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || meta.file_attributes() & 0x0400 != 0 {
+            continue;
+        }
+        if meta.is_dir() {
+            win_install::remove_dir(&path);
+        }
+    }
 }
 
 /// `<parent>\.<folder>.<what>`, beside the install as the updater keeps its folders.
