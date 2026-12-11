@@ -108,15 +108,19 @@ wrap_frame_handler! {
         fn on_main_frame_changed(
             &self,
             _browser: Option<&mut Browser>,
-            _old_frame: Option<&mut Frame>,
+            old_frame: Option<&mut Frame>,
             new_frame: Option<&mut Frame>,
         ) {
+            let old_fid = old_frame
+                .as_deref()
+                .map(|f| CefString::from(&f.identifier()).to_string())
+                .filter(|id| !id.is_empty());
             let fid = new_frame
                 .as_deref()
                 .map(|f| CefString::from(&f.identifier()).to_string())
                 .filter(|id| !id.is_empty());
             if let Some(gate) = &self.notification_gate {
-                gate.on_main_frame_changed(fid.as_deref());
+                gate.on_main_frame_changed(old_fid.as_deref(), fid.as_deref());
             }
             if self.prompts.on_main_frame_changed(fid)
                 && let Some(frame) = new_frame

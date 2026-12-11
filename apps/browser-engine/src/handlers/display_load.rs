@@ -326,7 +326,7 @@ wrap_load_handler! {
                     crate::extensions::web_nav::WebNavKind::ErrorOccurred { error: err_desc.clone() },
                 );
             }
-            if let Some(f) = frame
+            if let Some(f) = frame.as_deref()
                 && f.is_main() != 1
             {
                 if crate::extensions::manifest::is_extension_scheme(&fail_url) {
@@ -336,7 +336,8 @@ wrap_load_handler! {
             }
             self.prompts.set_pending_top_url(None);
             if let Some(gate) = &self.notification_gate {
-                gate.on_main_load_error(&fail_url, code == E::ERR_ABORTED);
+                let fid = frame.as_deref().map(cef_frame_id);
+                gate.on_main_load_error(fid.as_deref(), &fail_url, code == E::ERR_ABORTED);
             }
             if code == E::ERR_ABORTED {
                 return;

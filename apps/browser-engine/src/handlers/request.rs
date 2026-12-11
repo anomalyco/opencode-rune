@@ -106,9 +106,10 @@ wrap_resource_request_handler! {
             response: Option<&mut Response>,
         ) -> ::std::os::raw::c_int {
             if let Some(gate) = &self.notification_gate
+                && let Some(frame) = frame.as_deref()
+                && frame.is_main() == 1
                 && let Some(request) = request.as_deref()
                 && request.resource_type() == ResourceType::MAIN_FRAME
-                && frame.as_deref().is_none_or(|f| f.is_main() == 1)
                 && let Some(response) = response
             {
                 let status = response.status();
@@ -134,13 +135,14 @@ wrap_resource_request_handler! {
                         }
                     }
                     if !is_attachment {
+                        let frame_id = cef_frame_id(frame);
                         let req_url = CefString::from(&request.url()).to_string();
                         let url = if req_url.is_empty() {
                             CefString::from(&response.url()).to_string()
                         } else {
                             req_url
                         };
-                        gate.record_main_response(&url, !sandboxed);
+                        gate.record_main_response(&frame_id, &url, !sandboxed);
                     }
                 }
             }
