@@ -269,35 +269,36 @@ pub(super) fn observe(
     adopted: AdoptedService,
     bundled: Option<String>,
     expected_gen: Option<u64>,
-) -> bool {
+) -> (bool, u64) {
     let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let shared = &mut *guard;
     if expected_gen.is_some_and(|expected| shared.service_gen != expected) {
-        return false;
+        return (false, shared.service_gen);
     }
     let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::Observed { adopted, bundled });
     if tr.changed {
         bump_generation();
     }
-    tr.changed
+    (tr.changed, shared.service_gen)
 }
 
-pub(super) fn on_published(observed: Option<(AdoptedService, Option<String>)>) -> bool {
+pub(super) fn on_published(observed: Option<(AdoptedService, Option<String>)>) -> (bool, u64) {
     let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let shared = &mut *guard;
     shared.retry_notice = None;
     shared.service_gen = shared.service_gen.wrapping_add(1);
+    let service_gen = shared.service_gen;
     let Some((adopted, bundled)) = observed else {
-        return false;
+        return (false, service_gen);
     };
     let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::Observed { adopted, bundled });
     if tr.changed {
         bump_generation();
     }
-    tr.changed
+    (tr.changed, service_gen)
 }
 
-pub(super) fn on_restart_failed(error: RestartError) -> bool {
+pub(super) fn on_restart_failed(error: RestartError) -> (bool, u64) {
     let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let shared = &mut *guard;
     let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::RestartFailed { error });
@@ -305,7 +306,7 @@ pub(super) fn on_restart_failed(error: RestartError) -> bool {
         shared.service_gen = shared.service_gen.wrapping_add(1);
         bump_generation();
     }
-    tr.changed
+    (tr.changed, shared.service_gen)
 }
 
 pub(super) fn on_disabled() -> bool {

@@ -457,9 +457,9 @@ fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
             && discover_sidecar
             && super::sidecar::managed()
         {
-            match super::sidecar::reconnect() {
-                Ok(restarted) => {
-                    (sidecar_gen, notice_gen) = super::sidecar::probe_tokens();
+            match super::sidecar::reconnect_with_tokens() {
+                Ok((restarted, tokens)) => {
+                    (sidecar_gen, notice_gen) = tokens;
                     let (res, pid) = probe_http(&restarted, &conn);
                     (restarted, res, pid)
                 }

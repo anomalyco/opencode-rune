@@ -55,10 +55,12 @@ enum DispatchMeta {
     RestartFailed(version_notice::RestartError),
 }
 
+type WaiterReply = Result<(HttpBase, (u64, u64)), String>;
+
 struct Inner {
     state: machine::State,
     next_reply: ReplyId,
-    waiters: HashMap<ReplyId, mpsc::Sender<Result<HttpBase, String>>>,
+    waiters: HashMap<ReplyId, mpsc::Sender<WaiterReply>>,
     published: Option<HttpBase>,
     published_version: u64,
     cancel: Arc<AtomicBool>,
@@ -127,7 +129,7 @@ pub fn start() {
 /// off the UI thread. Never stops a reused development server.
 pub fn disable() {
     if let Some(m) = MANAGER.get() {
-        let mut replies_err: Vec<(mpsc::Sender<Result<HttpBase, String>>, String)> = Vec::new();
+        let mut replies_err: Vec<(mpsc::Sender<WaiterReply>, String)> = Vec::new();
         let notice_changed = {
             let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.active = false;
@@ -173,11 +175,18 @@ pub fn disable() {
 
 /// Waits for (or starts) the local background service (BackgroundService.connection).
 pub fn connection() -> Result<Server, String> {
-    request(false)
+    request(false).map(|(server, _)| server)
 }
 
 /// Reconnects to (or restarts) the local background service (BackgroundService.reconnect).
 pub fn reconnect() -> Result<Server, String> {
+    request(true).map(|(server, _)| server)
+}
+
+/// Reconnects to (or restarts) the local background service and returns the resolved endpoint
+/// paired with `(published_version, notice_service_gen)` captured atomically from the same lock
+/// acquisition that resolved the waiter.
+pub fn reconnect_with_tokens() -> Result<(Server, (u64, u64)), String> {
     request(true)
 }
 
@@ -265,7 +274,7 @@ pub fn observe_running_service(pid: Option<u32>, version: &str, expected_gen: u6
     }
     let bundled = cli::resolve_version_fast(isolated);
     let adopted = version_notice::AdoptedService { pid, version: version.trim().to_owned() };
-    if version_notice::observe(adopted, bundled, Some(expected_gen)) {
+    if version_notice::observe(adopted, bundled, Some(expected_gen)).0 {
         wake_all();
     }
 }
@@ -311,7 +320,7 @@ fn restart_bundled() {
         return;
     }
     let m = manager();
-    let mut replies_err: Vec<(mpsc::Sender<Result<HttpBase, String>>, String)> = Vec::new();
+    let mut replies_err: Vec<(mpsc::Sender<WaiterReply>, String)> = Vec::new();
     let mut connects: Vec<(Attempt, ConnectMode)> = Vec::new();
     let cancel = {
         let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -427,7 +436,7 @@ fn manager() -> &'static Manager {
     mgr
 }
 
-fn request(is_reconnect: bool) -> Result<Server, String> {
+fn request(is_reconnect: bool) -> Result<(Server, (u64, u64)), String> {
     if !managed() {
         return Err("Local server is disabled".into());
     }
@@ -445,7 +454,7 @@ fn request(is_reconnect: bool) -> Result<Server, String> {
     dispatch(m, event);
     rx.recv()
         .unwrap_or_else(|_| Err(machine::DISPOSED_ERROR.into()))
-        .map(|http| server_from_http(&http))
+        .map(|(http, tokens)| (server_from_http(&http), tokens))
 }
 
 fn dispatch(m: &Manager, event: Event) {
@@ -453,13 +462,13 @@ fn dispatch(m: &Manager, event: Event) {
 }
 
 fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
-    let mut replies_ok: Vec<(mpsc::Sender<Result<HttpBase, String>>, HttpBase)> = Vec::new();
-    let mut replies_err: Vec<(mpsc::Sender<Result<HttpBase, String>>, String)> = Vec::new();
+    let mut replies_ok: Vec<(mpsc::Sender<WaiterReply>, HttpBase)> = Vec::new();
+    let mut replies_err: Vec<(mpsc::Sender<WaiterReply>, String)> = Vec::new();
     let mut connects: Vec<(Attempt, ConnectMode)> = Vec::new();
     let mut verifies: Vec<Attempt> = Vec::new();
     let mut should_wake = false;
 
-    let cancel = {
+    let (cancel, resolved_tokens) = {
         let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut published_now = false;
         let fx = machine::step(&mut inner.state, event);
@@ -489,6 +498,7 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
                 }
             }
         }
+        let mut notice_gen = None;
         let observed = match meta {
             DispatchMeta::Connected(connected) => {
                 if inner.state.data() == Some(&connected.http) {
@@ -498,27 +508,38 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
                 }
             }
             DispatchMeta::RestartFailed(error) => {
-                if version_notice::on_restart_failed(error) {
+                let (changed, service_gen) = version_notice::on_restart_failed(error);
+                if changed {
                     should_wake = true;
                 }
+                notice_gen = Some(service_gen);
                 None
             }
             DispatchMeta::None => None,
         };
         if published_now {
-            if version_notice::on_published(observed) {
+            let (changed, service_gen) = version_notice::on_published(observed);
+            if changed {
                 should_wake = true;
             }
-        } else if let Some((adopted, bundled)) = observed
-            && version_notice::observe(adopted, bundled, None)
-        {
-            should_wake = true;
+            notice_gen = Some(service_gen);
+        } else if let Some((adopted, bundled)) = observed {
+            let (changed, service_gen) = version_notice::observe(adopted, bundled, None);
+            if changed {
+                should_wake = true;
+            }
+            notice_gen = Some(service_gen);
         }
-        inner.cancel.clone()
+        let resolved_tokens = if replies_ok.is_empty() {
+            (0, 0)
+        } else {
+            (inner.published_version, notice_gen.unwrap_or_else(version_notice::service_gen))
+        };
+        (inner.cancel.clone(), resolved_tokens)
     };
 
     for (tx, data) in replies_ok {
-        tx.send(Ok(data)).ok();
+        tx.send(Ok((data, resolved_tokens))).ok();
     }
     for (tx, err) in replies_err {
         tx.send(Err(err)).ok();
