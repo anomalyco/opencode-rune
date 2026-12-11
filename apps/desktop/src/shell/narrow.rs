@@ -154,6 +154,9 @@ impl NarrowHost for App {
             self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
             tx.blur();
         }
+        if let Some((plugin, _)) = crate::panels::split_panel_key(view) {
+            let _ = crate::plugin_host::ensure_plugin_running(self, plugin);
+        }
         if view == "terminal:main" && self.active_session_id() == Some(session_id) {
             self.first_terminal(tx);
         }

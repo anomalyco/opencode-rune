@@ -413,6 +413,7 @@ pub fn recorded_fn(app: &App, id: &str, kind: &str, key: &str, name: &str) -> bo
 /// The side region's New tab view or its `+` menu is opening: any queued or dormant plugins with
 /// entries there (panels, `session.panel` rows) start, so the entries are the ones they offer.
 pub fn wake_launchers(app: &mut App) -> bool {
+    super::boot::doze_owed(app);
     let adopted = super::boot::adopt_later_kinds(app, &["Panel", "MenuItem", "Slot"]);
     // A plugin whose entries there are all in its record (`launcher_needs`) stays asleep: the
     // view lists them from it (`panels::asleep_launchers`), and opening one starts it. A launch
@@ -459,7 +460,9 @@ fn wants(app: &App, id: &str, to: Wait) -> bool {
     if id == "debug" && !super::first_screen::debug_bar_shown() {
         return false;
     }
-    app.plugins.dormant.asleep.get(id).is_some_and(|a| a.wait < to)
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    plugins.dormant.asleep.get(id).is_some_and(|a| a.wait < to)
+        || (to >= Wait::Next && plugins.is_deferred(id))
 }
 
 fn push_once(list: &mut Vec<(String, Wait)>, id: &str, to: Wait) {
@@ -527,9 +530,7 @@ pub fn wake_for_route(app: &mut App, session: &str) {
     {
         note_in_use(app, "goal");
     }
-    if shows_launchers(app, session) {
-        super::boot::adopt_later_kinds(app, &["Panel", "MenuItem"]);
-    }
+    super::boot::adopt_later_for_session(app, session);
     for id in for_session(app, session, false) {
         wake(app, &id, Why::Use);
     }
@@ -716,10 +717,11 @@ fn step_wait(app: &mut App, tx: &mut Tx, wait: Wait, why: Why, now: rune::time::
 /// once quiet for [`crate::idle::AFTER`].
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     // Borrowed untracked so taking an empty queue or re-hovering never marks `app.plugins` dirty.
-    let asked = {
+    let mut asked = {
         let mut q = rune::Tracked::untracked(&app.plugins).dormant.asked.borrow_mut();
         if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) }
     };
+    let adopted_asked = super::boot::adopt_asked_later(app, &mut asked);
     for (id, to) in asked {
         let should_bump = rune::Tracked::untracked(&app.plugins)
             .dormant
@@ -729,6 +731,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         if should_bump && let Some(a) = app.plugins.dormant.asleep.get_mut(&id) {
             a.wait = to;
         }
+    }
+    if adopted_asked {
+        arm_next_wake(app, tx, rune::time::now(), Duration::ZERO);
+        return true;
     }
     let needs_settings = super::dormant_sweep::has_shown_dormant_settings(app);
     if rune::Tracked::untracked(&app.plugins).dormant.asleep.is_empty() && !needs_settings {

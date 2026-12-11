@@ -539,7 +539,7 @@ pub(crate) fn on_server_event(app: &mut App, srv: &str, ty: &str, data: &serde_j
             let sid = payload.get("sessionID").and_then(serde_json::Value::as_str);
             let is_null_goal = matches!(payload.get("goal"), Some(serde_json::Value::Null));
             let plugins = rune::Tracked::untracked(&app.plugins);
-            let goal_asleep = plugins.dormant.asleep.contains_key("goal");
+            let goal_waiting = plugins.dormant.asleep.contains_key("goal") || plugins.is_deferred("goal");
             bump_goal_epoch_host(plugins);
             let event = match (sid, is_null_goal) {
                 (Some(s), true) if connected(app) => {
@@ -549,7 +549,7 @@ pub(crate) fn on_server_event(app: &mut App, srv: &str, ty: &str, data: &serde_j
                 (None, _) => GoalEvent::InvalidateServer { server_id: srv },
             };
             goal_step(plugins, event);
-            if goal_asleep
+            if goal_waiting
                 && !is_null_goal
                 && srv == desired_server_id(app)
                 && sid.is_none_or(|s| app.active_session_id() == Some(s))

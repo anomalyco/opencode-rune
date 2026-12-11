@@ -643,7 +643,7 @@ fn asleep_launchers(app: &App, ctx: &PanelSessionCtx) -> Vec<PanelLauncherDesc> 
 /// Opens entry `id` of plugin `plugin`: runs its `session.panel` item `id` (whose row keys as
 /// Desktop's launcher does, `side-launch-<plugin>-<id>`), else opens panel `id`'s tab in `pane`.
 pub fn open_entry(app: &mut App, plugin: &str, id: &str, pane: SessionPane, tx: &mut Tx) {
-    dormant::wake(app, plugin, dormant::Why::Use);
+    let _ = crate::plugin_host::ensure_plugin_running(app, plugin);
     let session = app.active_session_id().unwrap_or_default().to_owned();
     if !commands::run_menu_item(app, &format!("{plugin}.{id}"), &session, tx) {
         app.open_side_tab(&crate::panels::panel_key(plugin, id), Some(pane), false, false, tx);
@@ -759,6 +759,7 @@ pub fn home_pane(app: &App, plugin: &str) -> Option<SessionPane> {
 
 /// Wakes queued or dormant plugins declaring a mobile (`PanelSpec.mobile`) view for narrow mode.
 pub fn wake_mobile_panels(app: &mut App) -> bool {
+    crate::plugin_host::runtime::boot::doze_owed(app);
     let adopted = crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Panel"]);
     let woke = crate::plugin_host::dormant::wake_owners(app, |c| c.panels.iter().any(|p| p.spec.mobile.is_some()));
     adopted || woke

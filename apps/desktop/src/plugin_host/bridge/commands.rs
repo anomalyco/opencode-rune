@@ -153,7 +153,20 @@ pub fn run(app: &mut App, id: &str, input: Option<&str>, tx: &mut Tx) -> bool {
         tx.animated();
         return true;
     }
-    crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Command"]);
+    crate::plugin_host::runtime::boot::doze_owed(app);
+    let has_listed_cmd = |app: &App| {
+        rune::Tracked::untracked(&app.plugins)
+            .listed()
+            .any(|(_, p)| p.half.contribs.borrow().commands.iter().any(|c| c.key == id))
+    };
+    if !has_listed_cmd(app) {
+        let targeted = id
+            .split_once('.')
+            .is_some_and(|(owner, _)| crate::plugin_host::runtime::boot::adopt_later_id(app, owner));
+        if !targeted || !has_listed_cmd(app) {
+            crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Command"]);
+        }
+    }
     dormant::wake_owners(app, |c| c.commands.iter().any(|c| c.key == id));
     if !all(app).iter().any(|c| c.id == id && offered(app, c)) {
         return false;
@@ -402,9 +415,21 @@ fn run_matching_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx, extra: impl Fn(&C
 
 /// A plugin command's keybind.
 pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, rune::Key::Modifier { .. }) {
+        return false;
+    }
     let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt);
-    if !plain {
+    if !plain || matches!(ev.key, rune::Key::Function(_)) {
         crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Command"]);
+    } else if let Some((id, _)) = crate::keymap::overrides::commands()
+        .into_iter()
+        .find(|(_, k)| k.matches_tx(ev, tx))
+        && app.kernel.commands.get(&id).is_none()
+    {
+        let targeted = id.split_once('.').is_some_and(|(owner, _)| crate::plugin_host::runtime::boot::adopt_later_id(app, owner));
+        if !targeted {
+            crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Command"]);
+        }
     }
     let unfocused = tx.focused().is_none();
     run_matching_key(app, ev, tx, |c| !plain || c.editable || unfocused)
@@ -423,8 +448,11 @@ pub fn takes_chord(app: &App, ev: &KeyEvent, tx: &Tx) -> bool {
 /// pane that has the keyboard, as the side region's own commands are: Toggle terminal and New
 /// terminal answer inside a focused terminal, Open review inside a focused file.
 pub fn panel_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+    if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) || matches!(ev.key, rune::Key::Modifier { .. }) {
         return false;
+    }
+    if app.side_open() || app.bottom_open() {
+        crate::plugin_host::runtime::boot::adopt_later_panel_commands(app);
     }
     let panels: Vec<&str> = panels::providers(app).iter().map(|p| p.plugin).collect();
     run_matching_key(app, ev, tx, |c| panels.iter().any(|p| c.id.strip_prefix(*p).is_some_and(|r| r.starts_with('.'))))
@@ -518,6 +546,14 @@ pub fn message_menu_items(app: &App, session: &str, message_id: &str, role: &str
 }
 
 fn find_menu_fn(app: &mut App, key: &str, name: &str) -> Option<(usize, JsFn)> {
+    crate::plugin_host::runtime::boot::doze_owed(app);
+    if !rune::Tracked::untracked(&app.plugins)
+        .listed()
+        .any(|(_, p)| p.half.contribs.borrow().menu_items.iter().any(|c| c.key == key))
+        && let Some((owner, _)) = key.split_once('.')
+    {
+        crate::plugin_host::runtime::boot::adopt_later_id(app, owner);
+    }
     wake_and_find_fn(app, |c| c.menu_items.iter().any(|c| c.key == key), |c| c.menu_items.iter().find(|c| c.key == key)?.f(name).cloned())
 }
 
@@ -547,6 +583,7 @@ pub fn hover_menu_item(app: &mut App, key: &str, target: &str, tx: &mut Tx) {
 pub fn open_link(app: &mut App, href: &str, tx: &mut Tx) -> bool {
     // Every handler's `match` is asked: the dormant ones start first, and the ones a launch
     // without their record still has queued behind its first frame.
+    crate::plugin_host::runtime::boot::doze_owed(app);
     crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["LinkHandler"]);
     dormant::wake_owners(app, |c| !c.link_handlers.is_empty());
     let mut handlers: Vec<(usize, i64, JsFn, JsFn)> = app
@@ -588,6 +625,13 @@ fn tools(contribs: &plugin::Contribs) -> Vec<(String, String, serde_json::Value)
 /// which answers the call when it returns or resolves, then carries out what it asked for.
 /// Hands the call back when no plugin has the tool.
 pub fn mcp_call(app: &mut App, call: McpCall, session: &str, directory: &str, tx: &mut Tx) -> Option<McpCall> {
+    crate::plugin_host::runtime::boot::doze_owed(app);
+    if !rune::Tracked::untracked(&app.plugins)
+        .listed()
+        .any(|(_, p)| p.half.contribs.borrow().mcp_tools.iter().any(|t| t.spec.name == call.name))
+    {
+        crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["McpTool"]);
+    }
     let Some((i, f)) = wake_and_find_fn(app, |c| c.mcp_tools.iter().any(|t| t.spec.name == call.name), |c| c.mcp_tools.iter().find(|c| c.spec.name == call.name)?.f("call").cloned()) else {
         return Some(call);
     };
