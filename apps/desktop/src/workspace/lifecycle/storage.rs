@@ -599,6 +599,16 @@ pub fn flush(reason: FlushReason, wait: bool) {
     storage.flush(reason, if wait { Duration::from_secs(2) } else { Duration::ZERO });
 }
 
+/// Synchronously flushes queued writes to on-disk storage and returns `true` only when durability
+/// is confirmed (on-disk storage is ready, the flush did not time out, no write trouble occurred,
+/// and the writer confirmed either a clean state or committed rows).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn flush_confirmed(reason: FlushReason) -> bool {
+    let Some(storage) = ready_storage() else { return false };
+    let report = storage.flush(reason, Duration::from_secs(2));
+    !report.timed_out && opencode_storage::write_trouble().is_none() && (report.clean || report.rows > 0)
+}
+
 /// The app is ending: every queued row lands, the WAL is checkpointed when it holds writes, and
 /// the database closes, so its exclusive lock goes now rather than when the process is gone (an
 /// update's helper, the next launch). Later reads and writes stay in memory.

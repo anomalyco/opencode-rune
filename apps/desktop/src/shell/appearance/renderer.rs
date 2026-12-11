@@ -106,7 +106,8 @@ mod gpu_probe {
     use opencode_feature_settings::Renderer;
 
     /// Tiny marker file in `dirs::data()` armed before opening a saved `Renderer::Gpu` window and
-    /// removed as soon as frame 1 draws cleanly (or after a recovered `Auto` reset flushes).
+    /// removed as soon as frame 1 draws cleanly (or after a recovered `Auto` reset is confirmed
+    /// flushed on disk).
     const MARKER: &str = "renderer-gpu-probe";
 
     /// Explicit startup-probe state machine guarding saved `Renderer::Gpu` (`CpuFirst::Off`)
@@ -122,8 +123,13 @@ mod gpu_probe {
         /// Previous saved `Renderer::Gpu` launch died before frame 1; fell back to `Auto` and
         /// keeping the marker on disk until the reset flushes durably to storage.
         Recovered = 2,
-        /// Frame 1 drew cleanly (or recovered reset flushed) and the marker was removed.
-        Cleared = 3,
+        /// Synchronously flushing the recovered `Auto` reset to on-disk storage.
+        FlushingRecovery = 3,
+        /// Flush of the recovered `Auto` reset timed out or reported write trouble; marker stays
+        /// on disk so the next launch still recovers cleanly without spinning on the UI thread.
+        RecoveryUnconfirmed = 4,
+        /// Frame 1 drew cleanly (or recovered reset flushed durably) and the marker was removed.
+        Cleared = 5,
     }
 
     impl State {
@@ -131,7 +137,9 @@ mod gpu_probe {
             match v {
                 1 => Self::Armed,
                 2 => Self::Recovered,
-                3 => Self::Cleared,
+                3 => Self::FlushingRecovery,
+                4 => Self::RecoveryUnconfirmed,
+                5 => Self::Cleared,
                 _ => Self::Inactive,
             }
         }
@@ -142,7 +150,9 @@ mod gpu_probe {
         LaunchSavedGpu { previous_marker_present: bool },
         ArmFailed,
         FirstFrameDrawn,
-        RecoveryPersisted,
+        BeginRecoveryFlush,
+        RecoveryFlushSucceeded,
+        RecoveryFlushFailed,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +160,7 @@ mod gpu_probe {
         None,
         ArmMarker,
         RecoverToAuto,
+        FlushRecovery,
         ClearMarker,
     }
 
@@ -177,10 +188,21 @@ mod gpu_probe {
                 *state = State::Inactive;
                 Effect::None
             }
-            (State::Armed, Event::FirstFrameDrawn)
-            | (State::Recovered, Event::RecoveryPersisted) => {
+            (State::Armed, Event::FirstFrameDrawn) => {
                 *state = State::Cleared;
                 Effect::ClearMarker
+            }
+            (State::Recovered, Event::BeginRecoveryFlush) => {
+                *state = State::FlushingRecovery;
+                Effect::FlushRecovery
+            }
+            (State::FlushingRecovery, Event::RecoveryFlushSucceeded) => {
+                *state = State::Cleared;
+                Effect::ClearMarker
+            }
+            (State::FlushingRecovery, Event::RecoveryFlushFailed) => {
+                *state = State::RecoveryUnconfirmed;
+                Effect::None
             }
             _ => Effect::None,
         }
@@ -235,7 +257,8 @@ mod gpu_probe {
                     Renderer::Gpu
                 } else {
                     let mut failed = state;
-                    debug_assert_eq!(step(&mut failed, Event::ArmFailed), Effect::None);
+                    let _arm_effect = step(&mut failed, Event::ArmFailed);
+                    debug_assert_eq!(_arm_effect, Effect::None);
                     PROBE.store(failed as u8, Ordering::Release);
                     eprintln!(
                         "renderer: could not arm GPU startup guard; falling back to Automatic"
@@ -244,9 +267,9 @@ mod gpu_probe {
                 }
             }
             Effect::RecoverToAuto => {
-                // Keep the marker on disk until the `Auto` reset flushes durably to storage on
-                // frame 1 (`poll_recovered`), so an early exit before write-behind lands cannot
-                // leave `GPU` saved with no guard.
+                // Keep the marker on disk until the `Auto` reset is confirmed flushed to on-disk
+                // storage (`poll_recovered`), so an early exit or failed flush cannot leave `GPU`
+                // saved with no guard.
                 let mut saved = crate::settings::load();
                 saved.renderer = Renderer::Auto;
                 crate::settings::save(&saved);
@@ -255,7 +278,7 @@ mod gpu_probe {
                 );
                 Renderer::Auto
             }
-            Effect::None | Effect::ClearMarker => Renderer::Gpu,
+            Effect::None | Effect::FlushRecovery | Effect::ClearMarker => Renderer::Gpu,
         }
     }
 
@@ -278,7 +301,10 @@ mod gpu_probe {
                 }
             }
             State::Recovered => poll_recovered(),
-            State::Inactive | State::Cleared => {}
+            State::Inactive
+            | State::FlushingRecovery
+            | State::RecoveryUnconfirmed
+            | State::Cleared => {}
         }
     }
 
@@ -286,23 +312,41 @@ mod gpu_probe {
         if State::from_u8(PROBE.load(Ordering::Acquire)) != State::Recovered {
             return;
         }
-        if !crate::storage::is_ready() {
+        if !crate::storage::on_disk() || !crate::storage::is_ready() {
             return;
         }
-        let mut next = State::Recovered;
-        let effect = step(&mut next, Event::RecoveryPersisted);
+        let mut flushing = State::Recovered;
+        if step(&mut flushing, Event::BeginRecoveryFlush) != Effect::FlushRecovery {
+            return;
+        }
         if PROBE
             .compare_exchange(
                 State::Recovered as u8,
-                next as u8,
+                flushing as u8,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
-            && effect == Effect::ClearMarker
+            .is_err()
         {
-            crate::storage::flush(opencode_storage::FlushReason::Close, true);
+            return;
+        }
+        let confirmed = crate::storage::flush_confirmed(opencode_storage::FlushReason::Close);
+        let mut next = flushing;
+        let finish_effect = step(
+            &mut next,
+            if confirmed {
+                Event::RecoveryFlushSucceeded
+            } else {
+                Event::RecoveryFlushFailed
+            },
+        );
+        PROBE.store(next as u8, Ordering::Release);
+        if finish_effect == Effect::ClearMarker {
             remove_marker();
+        } else {
+            eprintln!(
+                "renderer: could not confirm Automatic reset on disk; keeping GPU startup guard"
+            );
         }
     }
 }
