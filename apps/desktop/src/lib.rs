@@ -597,8 +597,10 @@ pub fn run_native() {
     telemetry::startup("launch.icon", launch::apply_app_icon);
     if !headless() {
         launch::defer();
-        // macOS: check saved Renderer::Cpu and RUNE_CPU_FIRST after `launch::defer()` so CPU-only
-        // launches never eagerly warm a Metal device in the background.
+        // macOS: skip the desktop app's early `prewarm_gpu()` call when `Renderer::Cpu` or
+        // `RUNE_CPU_FIRST=only` is active, after `launch::defer()` so the launch cache isn't
+        // frozen early (`rune::run_windows`'s internal `LaunchConfig::for_windows` prewarm awaits
+        // `RunOptions::cpu_first` upstream in `rune`).
         #[cfg(target_os = "macos")]
         if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
             telemetry::startup("launch.gpu", rune::prewarm_gpu);

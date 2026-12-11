@@ -50,7 +50,7 @@ pub fn renderer_override() -> Option<RendererOverride> {
 /// When a real attended launch resolves to a saved [`Renderer::Gpu`] (`CpuFirst::Off`), an
 /// explicit startup probe guard (`gpu_probe`) protects against machines with no usable Metal or
 /// Vulkan GPU: if the previous saved-GPU launch exited before drawing frame 1, this launch
-/// automatically recovers to [`Renderer::Auto`] and resets the saved setting.
+/// automatically recovers to [`Renderer::Auto`] and persists the reset before clearing the guard.
 pub fn launch_renderer() -> Renderer {
     static LAUNCH: OnceLock<Renderer> = OnceLock::new();
     *LAUNCH.get_or_init(|| {
@@ -84,10 +84,18 @@ pub fn launch_cpu_first() -> rune::CpuFirst {
     launch_renderer().cpu_first()
 }
 
-/// Marks that the first window frame drew cleanly, clearing any armed GPU startup probe guard.
+/// Marks that the first window frame drew cleanly, clearing an armed GPU startup probe guard
+/// (and finalizing a recovered `Auto` reset once storage is ready).
 pub fn confirm_renderer_frame() {
     #[cfg(not(target_arch = "wasm32"))]
     gpu_probe::confirm_first_frame();
+}
+
+/// Finalizes a recovered `Auto` reset once backing storage finishes joining, flushing the reset
+/// durably before removing the stale GPU startup probe marker.
+pub fn poll_renderer_recovery() {
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_probe::poll_recovered();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -98,7 +106,7 @@ mod gpu_probe {
     use opencode_feature_settings::Renderer;
 
     /// Tiny marker file in `dirs::data()` armed before opening a saved `Renderer::Gpu` window and
-    /// removed as soon as frame 1 draws cleanly.
+    /// removed as soon as frame 1 draws cleanly (or after a recovered `Auto` reset flushes).
     const MARKER: &str = "renderer-gpu-probe";
 
     /// Explicit startup-probe state machine guarding saved `Renderer::Gpu` (`CpuFirst::Off`)
@@ -106,14 +114,15 @@ mod gpu_probe {
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum State {
-        /// Not launched from a saved `Renderer::Gpu` preference.
+        /// Not launched from a saved `Renderer::Gpu` preference (or arming fell back to `Auto`).
         #[default]
         Inactive = 0,
         /// Marker written to disk; cleared once frame 1 draws cleanly.
         Armed = 1,
-        /// Previous saved `Renderer::Gpu` launch died before frame 1; fell back to `Auto`.
+        /// Previous saved `Renderer::Gpu` launch died before frame 1; fell back to `Auto` and
+        /// keeping the marker on disk until the reset flushes durably to storage.
         Recovered = 2,
-        /// Frame 1 drew cleanly and the marker was removed.
+        /// Frame 1 drew cleanly (or recovered reset flushed) and the marker was removed.
         Cleared = 3,
     }
 
@@ -131,7 +140,9 @@ mod gpu_probe {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Event {
         LaunchSavedGpu { previous_marker_present: bool },
+        ArmFailed,
         FirstFrameDrawn,
+        RecoveryPersisted,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +173,12 @@ mod gpu_probe {
                 *state = State::Recovered;
                 Effect::RecoverToAuto
             }
-            (State::Armed, Event::FirstFrameDrawn) => {
+            (State::Armed, Event::ArmFailed) => {
+                *state = State::Inactive;
+                Effect::None
+            }
+            (State::Armed, Event::FirstFrameDrawn)
+            | (State::Recovered, Event::RecoveryPersisted) => {
                 *state = State::Cleared;
                 Effect::ClearMarker
             }
@@ -180,23 +196,26 @@ mod gpu_probe {
         marker_path().is_some_and(|p| std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()))
     }
 
-    fn write_marker() {
-        let Some(path) = marker_path() else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    fn write_marker() -> bool {
+        let Some(path) = marker_path() else {
+            return false;
+        };
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return false;
         }
         // `create_new(true)` uses O_CREAT|O_EXCL so an existing symlink is never followed.
-        if std::fs::symlink_metadata(&path).is_err() {
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path);
-        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .is_ok()
     }
 
     fn remove_marker() {
         if let Some(path) = marker_path() {
-            let _ = std::fs::remove_file(&path);
+            drop(std::fs::remove_file(&path));
         }
     }
 
@@ -212,11 +231,22 @@ mod gpu_probe {
         PROBE.store(state as u8, Ordering::Release);
         match effect {
             Effect::ArmMarker => {
-                write_marker();
-                Renderer::Gpu
+                if write_marker() {
+                    Renderer::Gpu
+                } else {
+                    let mut failed = state;
+                    debug_assert_eq!(step(&mut failed, Event::ArmFailed), Effect::None);
+                    PROBE.store(failed as u8, Ordering::Release);
+                    eprintln!(
+                        "renderer: could not arm GPU startup guard; falling back to Automatic"
+                    );
+                    Renderer::Auto
+                }
             }
             Effect::RecoverToAuto => {
-                remove_marker();
+                // Keep the marker on disk until the `Auto` reset flushes durably to storage on
+                // frame 1 (`poll_recovered`), so an early exit before write-behind lands cannot
+                // leave `GPU` saved with no guard.
                 let mut saved = crate::settings::load();
                 saved.renderer = Renderer::Auto;
                 crate::settings::save(&saved);
@@ -230,17 +260,48 @@ mod gpu_probe {
     }
 
     pub(super) fn confirm_first_frame() {
-        let cur = State::from_u8(PROBE.load(Ordering::Acquire));
-        if cur != State::Armed {
+        match State::from_u8(PROBE.load(Ordering::Acquire)) {
+            State::Armed => {
+                let mut next = State::Armed;
+                let effect = step(&mut next, Event::FirstFrameDrawn);
+                if PROBE
+                    .compare_exchange(
+                        State::Armed as u8,
+                        next as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                    && effect == Effect::ClearMarker
+                {
+                    remove_marker();
+                }
+            }
+            State::Recovered => poll_recovered(),
+            State::Inactive | State::Cleared => {}
+        }
+    }
+
+    pub(super) fn poll_recovered() {
+        if State::from_u8(PROBE.load(Ordering::Acquire)) != State::Recovered {
             return;
         }
-        let mut next = cur;
-        let effect = step(&mut next, Event::FirstFrameDrawn);
+        if !crate::storage::is_ready() {
+            return;
+        }
+        let mut next = State::Recovered;
+        let effect = step(&mut next, Event::RecoveryPersisted);
         if PROBE
-            .compare_exchange(cur as u8, next as u8, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                State::Recovered as u8,
+                next as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
             && effect == Effect::ClearMarker
         {
+            crate::storage::flush(opencode_storage::FlushReason::Close, true);
             remove_marker();
         }
     }
