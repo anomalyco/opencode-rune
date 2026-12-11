@@ -16,10 +16,14 @@ pub(crate) mod sql;
 mod writer;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+const CLAIM_PENDING: u8 = 0;
+const CLAIM_RUNNING: u8 = 1;
+const CLAIM_CANCELLED: u8 = 2;
 
 pub use boot::{BootReport, Opening};
 pub use import::{ImportConfig, ImportGroup};
@@ -221,7 +225,8 @@ impl Backend {
 
     /// Runs an atomic SQLite compare-and-set claim on `state(name, key)` synchronously on the
     /// storage thread (`BEGIN IMMEDIATE`). Returns `Unavailable` on writer re-entry, offline, or
-    /// 2 s timeout.
+    /// 2 s queue timeout (atomically cancelling before SQLite runs; once the writer enters the
+    /// transaction, waits for its reply so an in-flight commit can never be orphaned).
     pub(crate) fn claim_state_sync(
         &self,
         name: &str,
@@ -232,17 +237,37 @@ impl Backend {
         if std::thread::current().name() == Some(crate::WRITER_THREAD) {
             return crate::StateClaim::Unavailable;
         }
+        let gate = Arc::new(AtomicU8::new(CLAIM_PENDING));
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Cmd::ClaimState {
             name: name.to_owned(),
             key: key.to_owned(),
             value,
             can_claim,
+            gate: gate.clone(),
             done: Box::new(move |outcome| {
                 tx.send(outcome).ok();
             }),
         });
-        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::StateClaim::Unavailable)
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Disconnected) => crate::StateClaim::Unavailable,
+            Err(RecvTimeoutError::Timeout) => {
+                if gate
+                    .compare_exchange(
+                        CLAIM_PENDING,
+                        CLAIM_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    crate::StateClaim::Unavailable
+                } else {
+                    rx.recv().unwrap_or(crate::StateClaim::Unavailable)
+                }
+            }
+        }
     }
 
     /// Runs an atomic conditional SQLite delete of `state(name, key)` synchronously on the

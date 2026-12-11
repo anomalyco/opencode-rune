@@ -235,6 +235,7 @@ pub(crate) enum Cmd {
         key: String,
         value: Arc<str>,
         can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+        gate: Arc<std::sync::atomic::AtomicU8>,
         done: Box<dyn FnOnce(StateClaim) + Send>,
     },
     #[cfg(not(target_arch = "wasm32"))]

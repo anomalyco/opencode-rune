@@ -10,8 +10,9 @@
 //!   `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail` so macOS never presents a dialog.
 //! - Windows unwraps `<electron_userData>/Local State` `os_crypt.encrypted_key` in-process via
 //!   DPAPI `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`.
-//! - Linux combines `peanuts` (`v10`) with a read-only D-Bus `Locked == false` pre-check
-//!   (`busctl`/`gdbus`) gating a headless, 2 s bounded `secret-tool` lookup (`v11`).
+//! - Linux combines `peanuts` (`v10`) with a read-only D-Bus pre-check verifying every
+//!   `org.freedesktop.secrets.Service.Collections` entry reports `Locked == false`
+//!   (`busctl`/`gdbus`, bounded 2 s, max 8 collections) gating a headless `secret-tool` lookup (`v11`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -214,11 +215,264 @@ fn electron_key_silent(source: &ElectronCookieSource) -> Option<ChromiumKey> {
 fn electron_key_silent(source: &ElectronCookieSource) -> Option<ChromiumKey> {
     use super::chromium::derive_cbc_key;
 
-    let v11 = super::sources::lookup_linux_keyring_silent(linux_keyring_candidates(source.channel));
+    let v11 = linux_keyring::lookup_silent(linux_keyring_candidates(source.channel));
     Some(ChromiumKey::Cbc {
         v10: derive_cbc_key(b"peanuts", 1),
         v11,
     })
+}
+
+/// Runs an interactive macOS Keychain lookup under the same lock that guards silent
+/// `SecKeychainSetUserInteractionAllowed(0)` suppression, so manual and silent lookups
+/// never overlap.
+#[cfg(target_os = "macos")]
+pub(super) fn with_interactive_keychain<T>(f: impl FnOnce() -> T) -> T {
+    macos_keychain::with_interactive_keychain(f)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod linux_keyring {
+    use std::io::Read;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::super::chromium::derive_cbc_key;
+    use super::super::sources::{trim_trailing_newlines, zeroize_bytes};
+
+    const SECRET_SERVICE_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_SECRET_COLLECTIONS: usize = 8;
+    const MAX_COLLECTIONS_BYTES: u64 = 4096;
+
+    fn run_silent_command(tool: &str, args: &[&str], deadline: Instant, max_bytes: u64) -> Option<Vec<u8>> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut child = Command::new(tool)
+            .current_dir(Path::new(tool).parent()?)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_ASKPASS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .args(args)
+            .spawn()
+            .ok()?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+                _ => {
+                    child.kill().ok();
+                    child.wait().ok();
+                    return None;
+                }
+            }
+        };
+        let mut stdout = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            out.take(max_bytes).read_to_end(&mut stdout).ok();
+        }
+        if !status.success() {
+            zeroize_bytes(&mut stdout);
+            return None;
+        }
+        Some(stdout)
+    }
+
+    fn is_valid_dbus_object_path(path: &str) -> bool {
+        path.len() > 1
+            && path.starts_with('/')
+            && !path.ends_with('/')
+            && !path.contains("//")
+            && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_'))
+    }
+
+    /// Parses `busctl --user get-property ... Collections` (`ao <N> "/org/..." ...`).
+    /// Fails closed (`None`) on empty, `> MAX_SECRET_COLLECTIONS`, count mismatch, or invalid paths.
+    fn parse_busctl_collections(out: &[u8]) -> Option<Vec<String>> {
+        let s = std::str::from_utf8(out).ok()?.trim();
+        let rest = s.strip_prefix("ao ")?;
+        let (count_str, items) = rest.split_once(' ').unwrap_or((rest, ""));
+        let count: usize = count_str.parse().ok()?;
+        if count == 0 || count > MAX_SECRET_COLLECTIONS {
+            return None;
+        }
+        let mut paths = Vec::with_capacity(count);
+        for token in items.split_ascii_whitespace() {
+            if paths.len() >= count {
+                return None;
+            }
+            let path = token.strip_prefix('"')?.strip_suffix('"')?;
+            if !is_valid_dbus_object_path(path) {
+                return None;
+            }
+            paths.push(path.to_owned());
+        }
+        (paths.len() == count).then_some(paths)
+    }
+
+    /// Parses `gdbus call --session ... Properties.Get org.freedesktop.secrets.Service Collections`
+    /// (`(<[objectpath '/org/...', ...]>,)`). Fails closed on empty, `> MAX_SECRET_COLLECTIONS`,
+    /// or any unparseable syntax.
+    fn parse_gdbus_collections(out: &[u8]) -> Option<Vec<String>> {
+        let s = std::str::from_utf8(out).ok()?.trim();
+        let inner = s.strip_prefix("(<")?.strip_suffix(">,)")?.trim();
+        let inner = inner.strip_prefix("@ao").map_or(inner, str::trim);
+        let list = inner.strip_prefix('[')?.strip_suffix(']')?.trim();
+        if list.is_empty() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        for part in list.split(',') {
+            if paths.len() >= MAX_SECRET_COLLECTIONS {
+                return None;
+            }
+            let item = part.trim();
+            let item = item.strip_prefix("objectpath ").map_or(item, str::trim_start);
+            let path = item.strip_prefix('\'')?.strip_suffix('\'')?;
+            if !is_valid_dbus_object_path(path) {
+                return None;
+            }
+            paths.push(path.to_owned());
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+
+    fn all_collections_unlocked_busctl(bin: &str, deadline: Instant) -> Option<bool> {
+        let out = run_silent_command(
+            bin,
+            &[
+                "--user",
+                "get-property",
+                "org.freedesktop.secrets",
+                "/org/freedesktop/secrets",
+                "org.freedesktop.secrets.Service",
+                "Collections",
+            ],
+            deadline,
+            MAX_COLLECTIONS_BYTES,
+        )?;
+        let Some(paths) = parse_busctl_collections(&out) else {
+            return Some(false);
+        };
+        for path in &paths {
+            let Some(locked_out) = run_silent_command(
+                bin,
+                &[
+                    "--user",
+                    "get-property",
+                    "org.freedesktop.secrets",
+                    path,
+                    "org.freedesktop.secrets.Collection",
+                    "Locked",
+                ],
+                deadline,
+                256,
+            ) else {
+                return Some(false);
+            };
+            if std::str::from_utf8(&locked_out).map(str::trim) != Ok("b false") {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn all_collections_unlocked_gdbus(bin: &str, deadline: Instant) -> Option<bool> {
+        let out = run_silent_command(
+            bin,
+            &[
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.secrets",
+                "--object-path",
+                "/org/freedesktop/secrets",
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.secrets.Service",
+                "Collections",
+            ],
+            deadline,
+            MAX_COLLECTIONS_BYTES,
+        )?;
+        let Some(paths) = parse_gdbus_collections(&out) else {
+            return Some(false);
+        };
+        for path in &paths {
+            let Some(locked_out) = run_silent_command(
+                bin,
+                &[
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.secrets",
+                    "--object-path",
+                    path,
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.freedesktop.secrets.Collection",
+                    "Locked",
+                ],
+                deadline,
+                256,
+            ) else {
+                return Some(false);
+            };
+            if std::str::from_utf8(&locked_out).map(str::trim) != Ok("(<false>,)") {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// Read-only D-Bus check that `org.freedesktop.secrets.Service.Collections` is non-empty,
+    /// has at most `MAX_SECRET_COLLECTIONS` valid object paths, and every collection reports
+    /// `Locked == false`. Fails closed on any missing tool, error, timeout, locked collection,
+    /// empty list, `> 8` collections, or unparseable output so `secret-tool` is never called.
+    fn all_secret_collections_unlocked(deadline: Instant) -> bool {
+        if let Some(bin) = ["/usr/bin/busctl", "/bin/busctl"].into_iter().find(|p| Path::new(p).is_file())
+            && let Some(unlocked) = all_collections_unlocked_busctl(bin, deadline)
+        {
+            return unlocked;
+        }
+        if let Some(bin) = ["/usr/bin/gdbus", "/bin/gdbus"].into_iter().find(|p| Path::new(p).is_file())
+            && let Some(unlocked) = all_collections_unlocked_gdbus(bin, deadline)
+        {
+            return unlocked;
+        }
+        false
+    }
+
+    /// Silent Linux Secret Service lookup for automatic Electron migration: verifies via read-only
+    /// D-Bus check that EVERY Secret Service collection is `Locked == false` before calling
+    /// `secret-tool` (since `secret-tool lookup` searches across all collections).
+    pub fn lookup_silent(candidates: &[&str]) -> Option<[u8; 16]> {
+        let tool = ["/usr/bin/secret-tool", "/bin/secret-tool"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())?;
+        let deadline = Instant::now() + SECRET_SERVICE_TIMEOUT;
+        if !all_secret_collections_unlocked(deadline) {
+            return None;
+        }
+        for app in candidates {
+            let Some(mut stdout) = run_silent_command(tool, &["lookup", "application", app], deadline, 4096) else {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                continue;
+            };
+            let len = trim_trailing_newlines(&stdout).len();
+            let key = (len > 0).then(|| derive_cbc_key(&stdout[..len], 1));
+            zeroize_bytes(&mut stdout);
+            if key.is_some() {
+                return key;
+            }
+        }
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -360,6 +614,12 @@ mod macos_keychain {
         // SAFETY: `kc` is a valid non-null `SecKeychainRef` and `kc_status` is a valid out-pointer.
         let status = unsafe { SecKeychainGetStatus(kc.as_ptr(), &mut kc_status) };
         status == ERR_SEC_SUCCESS && (kc_status & K_SEC_UNLOCK_STATE_STATUS) != 0
+    }
+
+    /// Serializes interactive macOS Keychain lookups against silent `SecKeychain` UI suppression.
+    pub fn with_interactive_keychain<T>(f: impl FnOnce() -> T) -> T {
+        let _lock = KEYCHAIN_SILENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        f()
     }
 
     pub enum SilentLookup {

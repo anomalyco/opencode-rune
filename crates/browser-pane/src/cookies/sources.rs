@@ -645,94 +645,15 @@ fn chromium_key(def: &Definition) -> Option<ChromiumKey> {
     use super::chromium::derive_cbc_key;
 
     for &(service, account) in def.keychain {
-        let Ok(mut password) = security_framework::passwords::get_generic_password(service, account) else {
+        let Ok(mut password) = super::electron::with_interactive_keychain(|| {
+            security_framework::passwords::get_generic_password(service, account)
+        }) else {
             continue;
         };
         let trimmed_len = trim_trailing_newlines(&password).len();
         let v10 = derive_cbc_key(&password[..trimmed_len], 1003);
         zeroize_bytes(&mut password);
         return Some(ChromiumKey::Cbc { v10, v11: None });
-    }
-    None
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn run_silent_command(tool: &str, args: &[&str], deadline: std::time::Instant, max_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    if Instant::now() >= deadline { return None; }
-    let mut child = Command::new(tool)
-        .current_dir(Path::new(tool).parent()?)
-        .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env_remove("SSH_ASKPASS")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .args(args)
-        .spawn()
-        .ok()?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
-            _ => { child.kill().ok(); child.wait().ok(); return None; }
-        }
-    };
-    let mut stdout = Vec::new();
-    if let Some(out) = child.stdout.take() { out.take(max_bytes).read_to_end(&mut stdout).ok(); }
-    if !status.success() { zeroize_bytes(&mut stdout); return None; }
-    Some(stdout)
-}
-
-/// Read-only D-Bus check for `org.freedesktop.secrets.Collection.Locked` on the default keyring.
-/// Returns `true` ONLY when `busctl` or `gdbus` unambiguously reports `Locked == false`; any other
-/// state (`true`, missing tool, error, or timeout) fails closed so `secret-tool` is never called.
-#[cfg(not(any(windows, target_os = "macos")))]
-fn linux_secret_service_unlocked(deadline: std::time::Instant) -> bool {
-    const BUSCTL_ARGS: &[&str] = &[
-        "--user", "get-property", "org.freedesktop.secrets",
-        "/org/freedesktop/secrets/aliases/default", "org.freedesktop.secrets.Collection", "Locked",
-    ];
-    const GDBUS_ARGS: &[&str] = &[
-        "call", "--session", "--dest", "org.freedesktop.secrets",
-        "--object-path", "/org/freedesktop/secrets/aliases/default",
-        "--method", "org.freedesktop.DBus.Properties.Get",
-        "org.freedesktop.secrets.Collection", "Locked",
-    ];
-    if let Some(bin) = ["/usr/bin/busctl", "/bin/busctl"].into_iter().find(|p| Path::new(p).is_file())
-        && let Some(out) = run_silent_command(bin, BUSCTL_ARGS, deadline, 256)
-    {
-        return std::str::from_utf8(&out).map(str::trim) == Ok("b false");
-    }
-    if let Some(bin) = ["/usr/bin/gdbus", "/bin/gdbus"].into_iter().find(|p| Path::new(p).is_file())
-        && let Some(out) = run_silent_command(bin, GDBUS_ARGS, deadline, 256)
-    {
-        return std::str::from_utf8(&out).map(str::trim) == Ok("(<false>,)");
-    }
-    false
-}
-
-/// Silent Linux Secret Service lookup for automatic Electron migration: verifies via read-only
-/// D-Bus check that the default collection is `Locked == false` before calling `secret-tool`.
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn lookup_linux_keyring_silent(candidates: &[&str]) -> Option<[u8; 16]> {
-    use std::time::{Duration, Instant};
-
-    use super::chromium::derive_cbc_key;
-
-    let tool = ["/usr/bin/secret-tool", "/bin/secret-tool"].into_iter().find(|p| Path::new(p).is_file())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    if !linux_secret_service_unlocked(deadline) {
-        return None;
-    }
-    for app in candidates {
-        let Some(mut stdout) = run_silent_command(tool, &["lookup", "application", app], deadline, 4096) else {
-            if Instant::now() >= deadline { return None; }
-            continue;
-        };
-        let len = trim_trailing_newlines(&stdout).len();
-        let key = (len > 0).then(|| derive_cbc_key(&stdout[..len], 1));
-        zeroize_bytes(&mut stdout);
-        if key.is_some() { return key; }
     }
     None
 }

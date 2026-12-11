@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::mpsc::SyncSender;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -387,8 +387,8 @@ impl Writer {
                 };
                 done(res);
             }
-            Cmd::ClaimState { name, key, value, can_claim, done } => {
-                done(self.claim_state(name, key, value, can_claim));
+            Cmd::ClaimState { name, key, value, can_claim, gate, done } => {
+                done(self.claim_state(name, key, value, can_claim, &gate));
             }
             Cmd::ReleaseStateClaim { name, key, expected, done } => {
                 done(self.release_state_claim(name, key, expected));
@@ -429,12 +429,27 @@ impl Writer {
         key: String,
         value: Arc<str>,
         can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+        gate: &AtomicU8,
     ) -> crate::StateClaim {
+        if gate.load(Ordering::Acquire) == super::CLAIM_CANCELLED {
+            return crate::StateClaim::Unavailable;
+        }
         if wb::has_pending(&self.state) {
             self.commit_buffered();
             if wb::has_pending(&self.state) {
                 return crate::StateClaim::Unavailable;
             }
+        }
+        if gate
+            .compare_exchange(
+                super::CLAIM_PENDING,
+                super::CLAIM_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return crate::StateClaim::Unavailable;
         }
         let now = (self.clock)();
         let boot = crate::in_boot_record(&name, &key);
