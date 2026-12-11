@@ -7,7 +7,6 @@
 //! State lives behind `RefCell` inside `Dormant` and is accessed via `Tracked::untracked` so
 //! worker completion never invalidates `Tracked<PluginHost>` before the plugin actually wakes.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use rune_psychoscript::{Compiled, Sources};
@@ -16,21 +15,20 @@ use super::lifecycle;
 use crate::App;
 use crate::plugin_host::{Catalogs, Origin};
 
-/// Precompiled bytecode bundle, assembled script sources, and `Arc`-shared message catalogs
-/// prepared off-thread so `start_app_half` and `start_loaded` do an O(1) `Arc::clone` instead of
-/// building or parsing locale maps on the UI thread.
+/// Precompiled bytecode bundle, assembled script sources, and warmed message catalogs prepared
+/// off-thread so `start_app_half` and `start_loaded` share them via O(1) `Catalogs::clone`
+/// (`Table(&'static [u8]) | Folder(Arc<Folder>)`) without building or parsing locale maps on UI.
 #[derive(Clone)]
 pub(super) struct Prepared {
     pub(super) bundle: Compiled,
     pub(super) sources: Sources,
-    pub(super) catalogs: Arc<Catalogs>,
+    pub(super) catalogs: Catalogs,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use rune::Tx;
@@ -254,7 +252,7 @@ mod imp {
         let embedded = matches!(origin, Origin::Embedded { .. });
         tasks::run(move || {
             let sources = origin.own_scripts(&folder, &entry);
-            let catalogs = Arc::new(origin.own_catalogs());
+            let catalogs = origin.own_catalogs();
             // Warm active locale + English fallback off-thread so `Origin::Dir` plugins never
             // parse locale JSON maps synchronously on the UI thread during wake.
             let _ = catalogs.get(&locale, "");
@@ -315,8 +313,8 @@ fn take(app: &App, id: &str, origin: &Origin) -> Option<Prepared> {
 }
 
 /// Resolves `(catalogs, sources, compiled)` for `lifecycle::start_app_half`, sharing any
-/// off-thread `Prepared` `Arc<Catalogs>`, sources, and compiled bundle without consuming them so
-/// the following `start_loaded` turn reuses the same warmed `Arc<Catalogs>`.
+/// off-thread `Prepared` `Catalogs`, sources, and compiled bundle without consuming them so
+/// the following `start_loaded` turn reuses the same warmed `Catalogs`.
 pub(super) fn resolve_app_half(
     app: &App,
     id: &str,
@@ -327,7 +325,7 @@ pub(super) fn resolve_app_half(
     let prepared = peek(app, id, origin);
     let catalogs = prepared
         .as_ref()
-        .map(|prep| (*prep.catalogs).clone())
+        .map(|prep| prep.catalogs.clone())
         .unwrap_or_else(|| origin.own_catalogs());
     let compiled = precompiled
         .or_else(|| prepared.as_ref().map(|prep| prep.bundle.clone()))
@@ -340,8 +338,7 @@ pub(super) fn resolve_app_half(
 }
 
 /// Takes any off-thread `Prepared` bundle for `lifecycle::start_loaded`, returning `(catalogs,
-/// sources, precompiled)` with an O(1) `Arc`-shared `Catalogs` clone and zero redundant UI-thread
-/// script/catalog setup when precompiled.
+/// sources, precompiled)` with zero redundant UI-thread script/catalog setup when precompiled.
 pub(super) fn take_for_start(
     app: &App,
     id: &str,
@@ -351,8 +348,7 @@ pub(super) fn take_for_start(
     entry: &str,
 ) -> (Catalogs, Sources, Option<Compiled>) {
     if let Some(prep) = take(app, id, origin) {
-        let catalogs = (*prep.catalogs).clone();
-        (catalogs, prep.sources, precompiled.or(Some(prep.bundle)))
+        (prep.catalogs, prep.sources, precompiled.or(Some(prep.bundle)))
     } else {
         (origin.own_catalogs(), origin.own_scripts(folder, entry), precompiled)
     }

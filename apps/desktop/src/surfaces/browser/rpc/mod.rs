@@ -429,6 +429,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let started = Instant::now();
     let now = started;
     let pre_ui_ver = rune::Tracked::version(&app.kernel.slots.untracked(&BROWSER_RPC).ui_tracked);
+    let pre_browser_ver = super::poll_fast::effective_browser_cell(app);
     let pre_side_ver = app.kernel.slots.version(&crate::panels::SIDE);
     let mut rpc_mutated = false;
     let mut ui_changed = false;
@@ -475,7 +476,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
         if let Some(earliest) = stamp::step4_quiet(app, st, now, pre.rpc_ver, tabs_stamp) {
             let digest_changed = rpc_mutated && st.sync_ui_tracked();
-            let ui_dirty = digest_changed || rune::Tracked::version(&st.ui_tracked) != pre_ui_ver;
+            let ui_dirty = digest_changed
+                || rune::Tracked::version(&st.ui_tracked) != pre_ui_ver
+                || super::poll_fast::effective_browser_cell(app) != pre_browser_ver
+                || app.kernel.slots.version(&crate::panels::SIDE) != pre_side_ver;
             finish_poll_wake(app, st, now, earliest, needs_rearm_wake, tx);
             return ui_dirty;
         }
@@ -500,10 +504,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             att.fetch_aborts.remove(&req_id);
             match res {
                 Ok(cmd) => {
-                    if cmd.action_type() == Some("dialog") {
-                        ui_changed = true;
-                    }
-                    exec::start_command(att, app, conn_id, req_id, cmd, now, waker.clone(), tx);
+                    ui_changed |= exec::start_command(att, app, conn_id, req_id, cmd, now, waker.clone(), tx);
                 }
                 Err(err) => match err.into_kind() {
                     RpcCallErrorKind::InvalidInput(msg) => {
@@ -543,7 +544,8 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             att_mutated = true;
         }
         if !att.active_commands.is_empty() {
-            let (_cmd_changed, cmd_wake) = exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
+            let (dialog_mutated, cmd_wake) = exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
+            ui_changed |= dialog_mutated;
             att_mutated = true;
             if let Some(w) = cmd_wake { min_wake(&mut earliest_wake, w); }
         }
@@ -616,10 +618,12 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     if released_pin {
         let _ = reconcile_sessions(app, now);
     }
+    let browser_changed = super::poll_fast::effective_browser_cell(app) != pre_browser_ver;
     let side_changed = app.kernel.slots.version(&crate::panels::SIDE) != pre_side_ver;
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
     let digest_changed = st.sync_ui_tracked();
     let ui_dirty = ui_changed
+        || browser_changed
         || side_changed
         || digest_changed
         || rune::Tracked::version(&st.ui_tracked) != pre_ui_ver;

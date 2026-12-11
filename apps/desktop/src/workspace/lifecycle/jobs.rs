@@ -263,12 +263,12 @@ impl App {
     }
 
     /// Selects adaptive `(max_jobs, budget)` limits: tighter (`2` jobs / `0.5 ms`) during active
-    /// scrolling, dragging, quiet animations, or recent user input, and full (`16` jobs / `2 ms`)
-    /// when idle or during cold boot before first user input.
+    /// scrolling, scroll inertia, dragging, timeline animations, or recent user input, and full
+    /// (`16` jobs / `2 ms`) when idle or during cold boot before first user input.
     #[inline]
     fn job_slice_limits(&self, tx: &Tx) -> (usize, Duration) {
         let interactive = self.live()
-            && (!crate::tick::is_full_poll_mode()
+            && (crate::tick::is_scroll_or_anim_active()
                 || tx.input_waiting()
                 || tx.is_app_dragging()
                 || crate::tick::is_resize_dragging(self)

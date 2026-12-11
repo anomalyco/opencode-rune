@@ -198,6 +198,9 @@ pub(crate) struct PollCadenceDecision {
     pub(crate) mode: PollMode,
     pub(crate) skip_mask: u32,
     pub(crate) wake: WakeEffect,
+    /// True on `Quiet` / `Drag` / `SameFrame` ticks, periodic `80 ms` `Full` flushes mid-scroll-inertia,
+    /// or active timeline animations so `jobs.poll` holds its tight interactive slice budget.
+    pub(crate) interactive_frame: bool,
 }
 
 /// Pre-tick snapshot reused by `finish_poll_cadence` on unchanged `Quiet` / `SameFrame` ticks.
@@ -251,14 +254,15 @@ impl CadenceCells {
             now, throttle, dragging, immediate_input, input_waiting, activity: capture_idle_activity(s), stamp,
         };
         let mut decision = self.step(PollCadenceEvent::Begin(input), tx);
-        let timeline_quiet = if matches!(decision.mode, PollMode::Full | PollMode::Quiet) {
+        let (timeline_quiet, timeline_animating) = if matches!(decision.mode, PollMode::Full | PollMode::Quiet) {
             let mut tq = self.timeline_quiet.get();
-            let quiet = step_timeline_quiet(&mut tq, capture_timeline_quiet_input(s, now));
+            let out = step_timeline_quiet(&mut tq, capture_timeline_quiet_input(s, now));
             self.timeline_quiet.set(tq);
-            quiet
+            out
         } else {
-            false
+            (false, false)
         };
+        decision.interactive_frame |= timeline_animating;
         if decision.mode == PollMode::Quiet {
             decision.skip_mask |= quiet_extra_skip_mask(s, timeline_quiet);
         }
@@ -349,6 +353,9 @@ pub(crate) enum TimelineQuiet {
     Active {
         stamp: TimelineStamp,
         until: f64,
+        /// True when driven by live busy work or a post-boot stamp transition (false during
+        /// silent cold-boot grace so idle startup jobs retain their full slice budget).
+        animating: bool,
     },
     Quiet {
         stamp: TimelineStamp,
@@ -363,23 +370,25 @@ pub(crate) struct TimelineQuietInput {
 }
 
 #[inline]
-pub(crate) fn step_timeline_quiet(state: &mut TimelineQuiet, i: TimelineQuietInput) -> bool {
+pub(crate) fn step_timeline_quiet(state: &mut TimelineQuiet, i: TimelineQuietInput) -> (bool, bool) {
     let next = match *state {
         TimelineQuiet::Initial => TimelineQuiet::Active {
             stamp: i.stamp,
             until: i.now + TIMELINE_QUIET_GRACE_SECS,
+            animating: i.busy,
         },
-        TimelineQuiet::Active { stamp, until } => {
+        TimelineQuiet::Active { stamp, until, animating } => {
             let clock_rewound = i.now + 1e-6 < until - TIMELINE_QUIET_GRACE_SECS;
             if i.busy || i.stamp != stamp || clock_rewound {
                 TimelineQuiet::Active {
                     stamp: i.stamp,
                     until: i.now + TIMELINE_QUIET_GRACE_SECS,
+                    animating: i.busy || i.stamp != stamp || animating,
                 }
             } else if i.now >= until {
                 TimelineQuiet::Quiet { stamp: i.stamp }
             } else {
-                TimelineQuiet::Active { stamp, until }
+                TimelineQuiet::Active { stamp, until, animating }
             }
         }
         TimelineQuiet::Quiet { stamp } => {
@@ -387,6 +396,7 @@ pub(crate) fn step_timeline_quiet(state: &mut TimelineQuiet, i: TimelineQuietInp
                 TimelineQuiet::Active {
                     stamp: i.stamp,
                     until: i.now + TIMELINE_QUIET_GRACE_SECS,
+                    animating: true,
                 }
             } else {
                 TimelineQuiet::Quiet { stamp }
@@ -394,10 +404,14 @@ pub(crate) fn step_timeline_quiet(state: &mut TimelineQuiet, i: TimelineQuietInp
         }
     };
     *state = next;
-    matches!(next, TimelineQuiet::Quiet { .. })
+    match next {
+        TimelineQuiet::Quiet { .. } => (true, false),
+        TimelineQuiet::Active { animating, .. } => (false, animating),
+        TimelineQuiet::Initial => (false, false),
+    }
 }
 
-/// Samples untracked live turn, animation, media, and disclosure versions for [`TimelineQuiet`].
+/// Samples untracked live turn, animation, media, splash, projection, and disclosure versions.
 pub(crate) fn capture_timeline_quiet_input(s: &crate::App, now: f64) -> TimelineQuietInput {
     use rune::Tracked;
     let working = Tracked::untracked(&s.timeline_fx.working);
@@ -408,6 +422,11 @@ pub(crate) fn capture_timeline_quiet_input(s: &crate::App, now: f64) -> Timeline
         .slots
         .try_untracked(&crate::subagents::SHELLS)
         .is_some_and(|sh| !sh.timers_quiet(now_ms, now));
+    let splash_active = s
+        .kernel
+        .slots
+        .try_untracked(&crate::view::splash::SPLASH)
+        .is_some_and(|sp| !sp.is_revealed());
     let busy = !Tracked::untracked(&s.running).is_empty()
         || !Tracked::untracked(&s.pending).is_empty()
         || !Tracked::untracked(&s.requests).is_empty()
@@ -415,6 +434,9 @@ pub(crate) fn capture_timeline_quiet_input(s: &crate::App, now: f64) -> Timeline
         || working.fades.due(now)
         || store.viewing.is_some()
         || store.zoom.gliding()
+        || store.has_active_playback()
+        || session_view::timeline::projection_climbing()
+        || splash_active
         || shells_busy;
     let stamp = TimelineStamp {
         transcripts: Tracked::version(&s.transcripts),
@@ -449,7 +471,7 @@ pub(crate) fn step_poll_cadence(
                 PollCadence::Dragging { wake: armed, .. } => want_wake(armed, want),
                 PollCadence::Initial => want,
             };
-            PollCadenceDecision { mode, skip_mask: 0, wake }
+            PollCadenceDecision { mode, skip_mask: 0, wake, interactive_frame: false }
         }
         PollCadenceEvent::Begin(i) => step_poll_begin(state, i),
     }
@@ -517,8 +539,18 @@ fn step_poll_begin(state: &mut PollCadence, i: PollCadenceInput) -> PollCadenceD
         } else {
             PollCadence::active_now(i, gates, armed)
         };
-        return PollCadenceDecision { mode: PollMode::Full, skip_mask: skip_mask_for(PollMode::Full, idle_mask), wake };
+        return PollCadenceDecision {
+            mode: PollMode::Full,
+            skip_mask: skip_mask_for(PollMode::Full, idle_mask),
+            wake,
+            interactive_frame: false,
+        };
     }
+    let from_active_quiet_run = matches!(
+        *state,
+        PollCadence::Active { last_full_at, last_poll_at, .. }
+            if last_poll_at > last_full_at && i.now >= last_poll_at && (i.now - last_poll_at) <= 0.05
+    );
     let (mode, want, next_state) = match (*state, i.dragging) {
         (PollCadence::Dragging { .. }, false) => (PollMode::Full, WakeEffect::Cancel, PollCadence::active_now(i, gates, armed)),
         (PollCadence::Dragging { last_full_at, .. } | PollCadence::Active { last_full_at, .. }, true)
@@ -555,7 +587,12 @@ fn step_poll_begin(state: &mut PollCadence, i: PollCadenceInput) -> PollCadenceD
     let wake = want_wake(&mut armed, want);
     let idle_mask = gates.step(i.activity, true, mode == PollMode::Drag);
     *state = next_state.with_gates(gates, armed);
-    PollCadenceDecision { mode, skip_mask: skip_mask_for(mode, idle_mask), wake }
+    PollCadenceDecision {
+        mode,
+        skip_mask: skip_mask_for(mode, idle_mask),
+        wake,
+        interactive_frame: mode != PollMode::Full || from_active_quiet_run,
+    }
 }
 
 #[inline]
@@ -617,73 +654,49 @@ pub(crate) fn quiet_extra_skip_mask(s: &crate::App, timeline_quiet: bool) -> u32
     use rune::Tracked;
     let sl = &s.kernel.slots;
     let mut mask = 0u32;
-    if !files_has_pending_work(s) {
-        mask |= SKIP_FILES_QUIET;
-    }
-    if timeline_quiet {
-        mask |= SKIP_TIMELINE_QUIET;
-    }
+    if !files_has_pending_work(s) { mask |= SKIP_FILES_QUIET; }
+    if timeline_quiet { mask |= SKIP_TIMELINE_QUIET; }
     let side_quiet = sl.try_untracked(&crate::panels::SIDE).is_none_or(|side| {
         !side.edge_flight.is_flying()
             && side.closing.session().is_none()
             && matches!(side.empty_span, crate::panels::EmptySpan::Outside)
     });
-    if side_quiet {
-        mask |= SKIP_PANELS_QUIET;
-    }
+    if side_quiet { mask |= SKIP_PANELS_QUIET; }
     let terminal_quiet = sl.try_untracked(&crate::terminal::TERMINAL).is_none_or(|t| {
         if t.focus_claim.is_pending()
             || t.dirty_flag.load(std::sync::atomic::Ordering::Acquire)
             || t.asked.is_some()
             || !matches!(t.bell, crate::terminal::Bell::Quiet)
+            || t.renaming.needs_poll()
         {
             return false;
         }
-        if t.workspaces.is_empty() {
-            return true;
-        }
-        let side_focused = sl
-            .try_untracked(&crate::panels::SIDE)
-            .is_some_and(|side| side.focus.is_focused());
-        !side_focused || Tracked::untracked(&s.composer).focused
+        t.workspaces.is_empty()
+            || !sl.try_untracked(&crate::panels::SIDE).is_some_and(|side| side.focus.is_focused())
+            || Tracked::untracked(&s.composer).focused
     });
-    if terminal_quiet {
-        mask |= SKIP_TERMINAL_QUIET;
-    }
-    let dropzone_quiet = !matches!(
+    if terminal_quiet { mask |= SKIP_TERMINAL_QUIET; }
+    if !matches!(
         Tracked::untracked(s.composer_ext.attach.queue_tracked()).drop,
         crate::dropzone::Dropzone::Landed | crate::dropzone::Dropzone::Leaving { .. }
-    );
-    if dropzone_quiet {
+    ) {
         mask |= SKIP_DROPZONE_QUIET;
     }
-    let history_quiet = sl
-        .try_untracked(&crate::message_nav::MESSAGE_NAV)
+    let history_quiet = sl.try_untracked(&crate::message_nav::MESSAGE_NAV)
         .is_none_or(|m| matches!(m.cursor, crate::message_nav::Cursor::None))
         && sl.try_untracked(&crate::message_nav::JUMP).is_none_or(|j| !j.open())
-        && sl
-            .try_untracked(&crate::fork::FORK)
-            .is_none_or(|f| !f.is_open() && f.forking_session().is_none());
-    if history_quiet {
-        mask |= SKIP_HISTORY_QUIET;
-    }
-    if !crate::launch::onboarding::is_pending() {
-        mask |= SKIP_LAUNCH_QUIET;
-    }
+        && sl.try_untracked(&crate::fork::FORK).is_none_or(|f| !f.is_open() && f.forking_session().is_none());
+    if history_quiet { mask |= SKIP_HISTORY_QUIET; }
+    if !crate::launch::onboarding::is_pending() { mask |= SKIP_LAUNCH_QUIET; }
     let layout_quiet = matches!(
         Tracked::untracked(&s.layout).motion,
         crate::layout_state::LayoutMotionState::AtRest(_)
     ) && (*Tracked::untracked(&s.sidebar_open)
-        || sl.try_untracked(&crate::layout_state::PEEK).is_none_or(|p| p.due().is_none()));
-    if layout_quiet {
-        mask |= SKIP_LAYOUT_QUIET;
-    }
-    if !s.kernel.overlays.contains(crate::diag_viewer::OVERLAY_ID) {
-        mask |= SKIP_DIAG_VIEWER_QUIET;
-    }
-    if !Tracked::untracked(&s.popup).is_open() {
-        mask |= SKIP_POPUP_QUIET;
-    }
+        || (sl.try_untracked(&crate::layout_state::PEEK).is_none_or(|p| p.due().is_none())
+            && sl.try_untracked(&crate::layout_state::PEEK_INPUT).is_none_or(|pi| pi.queued.borrow().is_empty())));
+    if layout_quiet { mask |= SKIP_LAYOUT_QUIET; }
+    if !s.kernel.overlays.contains(crate::diag_viewer::OVERLAY_ID) { mask |= SKIP_DIAG_VIEWER_QUIET; }
+    if !Tracked::untracked(&s.popup).is_open() { mask |= SKIP_POPUP_QUIET; }
     mask
 }
 
