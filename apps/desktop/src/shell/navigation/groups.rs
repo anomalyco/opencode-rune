@@ -483,9 +483,15 @@ fn reveal_grouped(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
                         && !crate::tabs::pins::holds(s, t)
                         && nav_key_in(&mut buf, &t.server, &t.id) == key
                 })
-                .map(|t| format!("t-{}", t.uid()))
-                .unwrap_or_else(|| format!("nav-tabgrp-hdr-{group_id}"));
-            tx.scroll_into_view_in("nav-tabs-scroll", row_key);
+                .map(|t| format!("t-{}", t.uid()));
+            // `t-{uid}` lives inside each group's nested `TabStrip` scroll viewport, so reveal
+            // the outer group heading and block in `nav-tabs-scroll` first (showing the group
+            // label together with its tabs when it fits), then reveal the tab row in its strip.
+            tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tabgrp-hdr-{group_id}"));
+            tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tabgrp-{group_id}"));
+            if let Some(row_key) = row_key {
+                tx.scroll_into_view_in("nav-tabs-scroll", row_key);
+            }
         }
         _ => {}
     }

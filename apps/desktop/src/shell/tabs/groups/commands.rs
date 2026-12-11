@@ -79,9 +79,12 @@ fn unnamed(n: usize) -> String {
     opencode_i18n::t!("tabs.groups.unnamed", number = n)
 }
 
-pub fn create(s: &mut App, seed: Option<&str>) {
-    let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid));
-    let Some(key) = uid.and_then(|uid| s.tab(&uid).map(tab_key)) else { return };
+pub fn create(s: &mut App, seed: Option<&str>) -> Option<String> {
+    let uid = seed
+        .map(str::to_owned)
+        .or_else(|| s.current_tab())
+        .or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid))?;
+    let key = s.tab(&uid).map(tab_key)?;
     push_undo(s, true);
     let id = crate::windows::store::new_id();
     update(s, |d| {
@@ -93,6 +96,7 @@ pub fn create(s: &mut App, seed: Option<&str>) {
         history::prune_manual_meta(d);
     });
     canonicalize_now(s);
+    Some(uid)
 }
 
 pub fn assign(s: &mut App, uid: &str, id: Option<&str>) {
@@ -264,10 +268,13 @@ pub fn tab_menu(s: &App, uid: &str) -> Vec<crate::session_menu::Line> {
     vec![Line::Sub { id: "tab-group:add".into(), title: opencode_i18n::t!("tabs.groups.addToGroup").into(), menu }]
 }
 
-fn reveal_tab(s: &App, uid: &str, tx: &mut Tx) {
+pub fn reveal_tab(s: &App, uid: &str, tx: &mut Tx) {
     if s.nav_surface() == crate::tabs::actions::NavSurface::TabGroups
         && let Some(t) = s.tab(uid)
     {
+        if let Some(gid) = state(s).doc.manual_assignments.get(&tab_key(t)) {
+            tx.scroll_into_view_in("tab-groups-scroll", format!("tg-head-manual:{gid}"));
+        }
         tx.scroll_into_view_in("tab-groups-scroll", format!("tg-tab-{}", t.uid()));
     }
 }
@@ -276,9 +283,8 @@ pub fn run_tab_menu(s: &mut App, uid: &str, id: &str, tx: &mut Tx) -> bool {
     let Some(rest) = id.strip_prefix("tab-group:") else { return false };
     match rest {
         "new" => {
-            create(s, Some(uid));
-            if s.tab(uid).is_some_and(|t| state(s).doc.manual_assignments.contains_key(&tab_key(t))) {
-                reveal_tab(s, uid, tx);
+            if let Some(uid) = create(s, Some(uid)) {
+                reveal_tab(s, &uid, tx);
             }
         }
         "out" => assign(s, uid, None),
