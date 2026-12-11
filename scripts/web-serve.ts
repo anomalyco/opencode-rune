@@ -48,7 +48,7 @@ console.log(`http://127.0.0.1:${port}/`)
 
 async function answer(request: Request, url: URL) {
   const path = url.pathname
-  if (request.method === "POST" && path === "/diag") return diag(request)
+  if (request.method === "POST" && (path === "/diag" || path.endsWith("/diag"))) return diag(request)
   let decoded: string
   try {
     decoded = decodeURIComponent(path)
