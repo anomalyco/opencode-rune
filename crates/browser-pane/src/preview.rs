@@ -1,7 +1,7 @@
 //! App-side `oc-preview://` tab orchestration and async remote/artifact proxy queue on
 //! [`BrowserHost`], with fail-closed fallback for older engines lacking `Ready.preview`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -20,8 +20,6 @@ const MAX_PREVIEW_CREDIT_BYTES: usize = 2 * 1024 * 1024;
 /// Periodic liveness poll interval while waiting for CEF credit on a live paused stream.
 /// Credit replenishment, cancel, tab close, and engine disconnect wake immediately via `Condvar`.
 const CREDIT_LIVENESS_POLL: Duration = Duration::from_millis(250);
-/// Cap on FIFO `(engine_gen, req_id)` tags awaiting UI inbox drain.
-const MAX_PENDING_FETCH_GENS: usize = 512;
 
 type CancelHook = Box<dyn FnOnce() + Send>;
 type ProxyKey = (u64, u64);
@@ -36,7 +34,6 @@ struct BudgetState {
     credit_gen: u64,
     credit_enabled: bool,
     entries: HashMap<ProxyKey, FlowEntry>,
-    fetch_gens: VecDeque<ProxyKey>,
 }
 
 /// End-to-end per-proxy byte-credit flow control between host `PreviewFetchPool` workers and
@@ -66,18 +63,6 @@ impl PreviewChunkBudget {
             (engine_gen, req_id),
             FlowEntry::Active { tab_id, credit: INITIAL_PREVIEW_CREDIT_BYTES, on_cancel: None },
         );
-        if st.fetch_gens.len() >= MAX_PENDING_FETCH_GENS {
-            st.fetch_gens.pop_front();
-        }
-        st.fetch_gens.push_back((engine_gen, req_id));
-    }
-
-    /// Pops the FIFO engine generation recorded when `PreviewFetch { req_id }` arrived on the
-    /// transport thread so stale messages queued before a restart never adopt the new generation.
-    pub(crate) fn pop_fetch_gen(&self, req_id: u64) -> Option<u64> {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let pos = st.fetch_gens.iter().position(|&(_, r)| r == req_id)?;
-        st.fetch_gens.remove(pos).map(|(g, _)| g)
     }
 
     pub(crate) fn set_cancel_hook(&self, engine_gen: u64, req_id: u64, hook: CancelHook) {
@@ -226,7 +211,6 @@ impl PreviewChunkBudget {
         let hooks: Vec<CancelHook> = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.credit_enabled = false;
-            st.fetch_gens.clear();
             let hooks = st
                 .entries
                 .drain()

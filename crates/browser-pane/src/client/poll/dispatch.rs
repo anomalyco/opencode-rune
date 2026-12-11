@@ -8,7 +8,7 @@ use crate::machine::{EngineCaps, EngineEffect, EngineEvent};
 use crate::protocol::{EngineMsg, HostMsg};
 
 impl BrowserHost {
-    pub(super) fn dispatch_engine_msg(&mut self, msg: EngineMsg, flags: &mut PollFlags) {
+    pub(super) fn dispatch_engine_msg(&mut self, engine_gen: u64, msg: EngineMsg, flags: &mut PollFlags) {
         let mut changed = false;
         let mut mutated = true;
         match msg {
@@ -354,12 +354,11 @@ impl BrowserHost {
                 changed = true;
             }
             EngineMsg::PreviewFetch { req_id, tab_id, kind, path, method, range } => {
-                let (cur_gen, connected) = {
+                let live = {
                     let s = self.lock_shared();
-                    (s.generation, s.is_connected())
+                    s.is_connected() && s.is_current(engine_gen)
                 };
-                let engine_gen = self.preview_chunk_budget.pop_fetch_gen(req_id).unwrap_or(cur_gen);
-                if connected && engine_gen == cur_gen {
+                if live {
                     self.preview_fetches.push(crate::preview::PreviewFetchRequest {
                         engine_gen,
                         req_id,
@@ -374,7 +373,6 @@ impl BrowserHost {
             }
             EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
                 mutated = false;
-                let engine_gen = self.lock_shared().generation;
                 self.preview_chunk_budget.on_credit(engine_gen, req_id, bytes as usize, cancel);
             }
             EngineMsg::PreviewDenied { tab_id } => {
