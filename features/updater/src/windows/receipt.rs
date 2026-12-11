@@ -40,6 +40,10 @@ impl Release {
         }
         super::beside(root, &format!("ready-{}", self.sha256))
     }
+
+    fn staged_dir_name(&self, root: &Path) -> Option<String> {
+        self.staged_path(root).file_name().map(|n| n.to_string_lossy().into_owned())
+    }
 }
 
 #[derive(Serialize)]
@@ -67,9 +71,11 @@ pub(super) fn staged() -> Option<Release> {
 }
 
 pub(super) fn clear_stage(root: &Path) {
-    let prev_dir = read(STAGE).and_then(|r| r.dir);
+    let prev_dir = read(STAGE).and_then(|r| r.staged_dir_name(root));
     opencode_platform::storage::delete(NAMESPACE, STAGE);
-    win_install::clear_stage_receipt(root, prev_dir.as_deref());
+    if let Some(dir) = prev_dir.as_deref() {
+        win_install::clear_stage_receipt(root, Some(dir));
+    }
 }
 
 fn read(key: &str) -> Option<Release> {
@@ -107,7 +113,9 @@ pub(super) fn at(root: &Path) -> Option<Release> {
         }
         super::super::engine::record_installed(&r.version, &r.sha256);
         opencode_platform::storage::delete(NAMESPACE, STAGE);
-        win_install::clear_stage_receipt(root, r.dir.as_deref());
+        if let Some(dir) = r.staged_dir_name(root) {
+            win_install::clear_stage_receipt(root, Some(&dir));
+        }
         return Some(r);
     }
     read(INSTALL).filter(|r| bundle::matches_id(root, &r.bundle))
