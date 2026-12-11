@@ -17,10 +17,10 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use super::shrink_string_slack;
-use super::tool::ColdStr;
+use super::tool::{COLD_STR_MIN_BYTES, ColdStr};
 
 /// Minimum UTF-8 byte length before boxing/compressing a settled prose body.
-const PROSE_COMPRESS_MIN_BYTES: usize = 512;
+const PROSE_COMPRESS_MIN_BYTES: usize = COLD_STR_MIN_BYTES;
 
 const FLAG_BLANK: u8 = 1 << 0;
 const FLAG_HAS_FENCE: u8 = 1 << 1;

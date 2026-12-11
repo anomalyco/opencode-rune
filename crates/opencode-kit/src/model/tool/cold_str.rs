@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::codemode::{is_shared_raw_json, shared_raw_json};
 
 /// Minimum uncompressed byte length before attempting compression.
-const COLD_STR_MIN_BYTES: usize = 512;
+pub(crate) const COLD_STR_MIN_BYTES: usize = 512;
 
 /// Compact string slot: `Empty`, zero-copy `Plain`/`Incompressible`, or zstd/deflate `Compressed`.
 #[derive(Clone, Debug)]
