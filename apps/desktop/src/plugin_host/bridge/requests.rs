@@ -62,6 +62,8 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
     DRAINING.set(true);
     let _guard = DrainGuard;
     let max_rounds = if limit.is_some() { 1 } else { MAX_UNBOUNDED_ROUNDS };
+    let (mut bump_panels, mut bump_window) = (false, false);
+    let mut popover_plugins: Vec<std::rc::Rc<str>> = Vec::new();
     for _ in 0..max_rounds {
         let asked = {
             let mut q = app.plugins.pending_requests.borrow_mut();
@@ -79,6 +81,27 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
             crate::popup::dismiss(app, tx);
         }
         for (plugin, request) in asked {
+            match &request {
+                Request::OpenPanel { .. }
+                | Request::TogglePanel { .. }
+                | Request::SetPanelCompact { .. }
+                | Request::ClosePanel { .. }
+                | Request::HidePanel { .. }
+                | Request::ResizeSide(_)
+                | Request::LayoutScroll { .. } => bump_panels = true,
+                #[cfg(not(target_arch = "wasm32"))]
+                Request::Embed(_) => bump_panels = true,
+                Request::PerfControl(_) | Request::Dev { .. } => {
+                    bump_panels = true;
+                    bump_window = true;
+                }
+                Request::OpenPopover { .. } | Request::ClosePopover | Request::Flyout(_) => {
+                    if !popover_plugins.iter().any(|p| p == &plugin) {
+                        popover_plugins.push(plugin.clone());
+                    }
+                }
+                _ => {}
+            }
             dispatch::apply(app, &plugin, request, tx);
         }
     }
@@ -87,6 +110,15 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
         services::comments::clear_in_flight(app);
     } else {
         tx.wake_after(std::time::Duration::ZERO);
+    }
+    if bump_panels {
+        crate::plugin_host::bump_scope(crate::plugin_host::SurfaceScope::Panels);
+    }
+    if bump_window {
+        crate::plugin_host::bump_window_slots();
+    }
+    for plugin in popover_plugins {
+        crate::plugin_host::bump_for_plugin(app, &plugin);
     }
     bump();
 }
