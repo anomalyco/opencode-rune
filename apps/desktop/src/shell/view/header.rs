@@ -21,9 +21,62 @@ const TITLE_GAP: f32 = 2.0;
 /// header's end, 10 down, 28 tall): `session-header-anchor`.
 pub(crate) const ANCHOR: &str = "session-header-anchor";
 
+#[cfg(not(target_arch = "wasm32"))]
+const FIT_KEPT: usize = 16;
+#[cfg(target_arch = "wasm32")]
+const FIT_KEPT: usize = 4;
+
+#[derive(Clone, Copy)]
+struct FitLru {
+    entries: [(u64, HeaderFit); FIT_KEPT],
+    len: u8,
+}
+
+impl FitLru {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, HeaderFit::Full); FIT_KEPT],
+            len: 0,
+        }
+    }
+
+    fn key_of(id: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        id.hash(&mut h);
+        h.finish().max(1)
+    }
+
+    fn get(&self, id: &str) -> HeaderFit {
+        let key = Self::key_of(id);
+        let slice = &self.entries[..usize::from(self.len)];
+        slice.iter().rev().find(|(k, _)| *k == key).map_or(HeaderFit::Full, |(_, fit)| *fit)
+    }
+
+    fn insert(&mut self, id: &str, fit: HeaderFit) {
+        let key = Self::key_of(id);
+        let len = usize::from(self.len);
+        if let Some(pos) = self.entries[..len].iter().position(|(k, _)| *k == key) {
+            self.entries[pos].1 = fit;
+            if pos + 1 < len {
+                self.entries[pos..len].rotate_left(1);
+            }
+            return;
+        }
+        if len < FIT_KEPT {
+            self.entries[len] = (key, fit);
+            self.len += 1;
+        } else {
+            self.entries.copy_within(1.., 0);
+            self.entries[FIT_KEPT - 1] = (key, fit);
+        }
+    }
+}
+
 thread_local! {
-    /// The routed header's fit at the last layout (`createSessionHeaderFit`).
-    static FIT: Cell<HeaderFit> = const { Cell::new(HeaderFit::Full) };
+    /// Per-session settled header fits (`createSessionHeaderFit`), bounded inline to `FIT_KEPT`
+    /// sessions so switching back starts from the settled fit on Pass 1 with zero heap cost.
+    static FITS: Cell<FitLru> = const { Cell::new(FitLru::new()) };
 }
 
 fn ancestors<'a>(s: &'a App, info: &'a SessionInfo) -> Vec<&'a SessionInfo> {
@@ -331,7 +384,7 @@ fn keep_rect(key: &str) {
 /// header keeps its machine's state from one layout to the next; a copy on a stage starts full.
 fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, joint: Crumb, scope: &str) -> HeaderFit {
     let Some(info) = info else { return HeaderFit::Full };
-    let prev = if scope.is_empty() { FIT.get() } else { HeaderFit::Full };
+    let prev = if scope.is_empty() { FITS.get().get(&info.id) } else { HeaderFit::Full };
     let settling = matches!(prev, HeaderFit::Compact { expanded: Some(_), .. });
     let is_subagent = info.parent.is_some();
     let keep_actions = || {
@@ -395,7 +448,9 @@ fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, 
         keep_actions();
     }
     if scope.is_empty() {
-        FIT.set(next);
+        let mut fits = FITS.get();
+        fits.insert(&info.id, next);
+        FITS.set(fits);
     }
     next
 }

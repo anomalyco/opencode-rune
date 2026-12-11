@@ -44,6 +44,24 @@ pub use tls::tls_cache_bytes;
 thread_local! {
     pub static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static EAGER_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CACHE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CACHE_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(super) fn note_cache_hit() {
+    CACHE_HITS.set(CACHE_HITS.get().wrapping_add(1));
+}
+
+#[inline]
+pub(super) fn note_cache_miss() {
+    CACHE_MISSES.set(CACHE_MISSES.get().wrapping_add(1));
+}
+
+/// Cumulative UI-thread `(hits, misses)` across `projection`, `stamp_cache`, and `group_hash`.
+#[inline]
+pub fn timeline_cache_counts() -> (u64, u64) {
+    (CACHE_HITS.get(), CACHE_MISSES.get())
 }
 
 pub fn timeline_reset_row_builds() {

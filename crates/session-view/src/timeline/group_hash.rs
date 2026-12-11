@@ -19,6 +19,9 @@ use crate::TimelineHost;
 use crate::turns::{self, Step};
 
 /// Sessions kept hot in the thread-local cache (matches `projection::KEPT`).
+#[cfg(not(target_arch = "wasm32"))]
+const KEPT: usize = 16;
+#[cfg(target_arch = "wasm32")]
 const KEPT: usize = 8;
 /// Settled tool-part detail hashes kept per session, keyed by authoritative `Assistant::part_gen`.
 const PART_KEPT: usize = 256;
@@ -217,8 +220,10 @@ pub(super) fn of<S: TimelineHost>(
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
             if let Some(v) = entry.get_range(&range, group) {
+                super::note_cache_hit();
                 return v;
             }
+            super::note_cache_miss();
             let last_tool = (!group).then(|| last_tool_in(&t.messages[range.clone()])).flatten();
             let mut h = DefaultHasher::new();
             (range.end - range.start).hash(&mut h);
@@ -261,8 +266,10 @@ pub(super) fn detail_of<S: TimelineHost>(
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
             if let Some(&v) = entry.detail_ranges.get(&(range.start, range.end)) {
+                super::note_cache_hit();
                 return v;
             }
+            super::note_cache_miss();
             let SessionCache { per_msg_detail, part_detail, detail_ranges, .. } = entry;
             let mut h = DefaultHasher::new();
             (range.end - range.start).hash(&mut h);

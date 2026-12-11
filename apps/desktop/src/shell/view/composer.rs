@@ -246,10 +246,10 @@ impl session_view::dock::DockHost for App {
     }
     fn dock_pending_stamp(&self, id: &str) -> Option<u64> {
         let pending = rune::Tracked::untracked(&self.pending);
-        let auto_accept = self.auto_accepts(id);
         if pending.is_empty() {
-            return Some(u64::from(auto_accept));
+            return Some(0);
         }
+        let auto_accept = self.auto_accepts(id);
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         (
