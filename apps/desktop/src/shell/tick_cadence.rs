@@ -402,7 +402,7 @@ pub(crate) fn capture_timeline_quiet_input(s: &crate::App, now: f64) -> Timeline
     use rune::Tracked;
     let working = Tracked::untracked(&s.timeline_fx.working);
     let store = Tracked::untracked(&s.composer_ext.attach.store);
-    let now_ms = *Tracked::untracked(&s.now_ms);
+    let now_ms = *s.now_ms;
     let shells_busy = s
         .kernel
         .slots
