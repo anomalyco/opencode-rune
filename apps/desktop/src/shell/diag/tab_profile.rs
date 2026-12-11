@@ -1,8 +1,8 @@
 //! Opt-in CPU profile of the real numbered-tab shortcut and session-page path.
 //! Run with `--profile-tabs --snap unused.png --fixture FILE` in a frame-profile build.
 
+use rune::time::Instant;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
-use std::time::Instant;
 
 use crate::App;
 
@@ -33,6 +33,8 @@ impl Drop for Scope {
 pub(crate) fn run() {
     assert!(crate::arg("--fixture").is_some(), "--profile-tabs requires --fixture (give --snap its own filename)");
     let spec = crate::spec(App::new);
+    #[cfg(not(target_arch = "wasm32"))]
+    rune::text::register_lazy_pua_fonts(crate::lazy_pua_fonts());
     let text = rune::text::TextSystem::for_window(spec.fonts, spec.families);
     let mut rt = Runtime::with_text((spec.init)(), spec.view, (1280.0, 820.0), Env::new(true, 2.0), text);
     assert_eq!(rt.state.tabs.len(), 3, "expected the generated three-tab workload");
@@ -49,6 +51,7 @@ pub(crate) fn run() {
     // Exercise begin_open/poll_open with an in-process page lane. All three transcripts
     // are hydrated by the fixture; no real server, filesystem writes or network reads.
     let cached = rt.state.tabs.iter().map(|tab| std::sync::Arc::new(crate::session_pages::Page {
+        epoch: 0,
         explicit_open: true,
         key: rt.state.page_key(&tab.id), messages: vec![], cursor: None, stubs: vec![],
         asked: 0, history: false, read_of: Default::default(), images: vec![], bytes: 0, read: Default::default(),

@@ -15,27 +15,30 @@ const LINKS: usize = 10;
 /// Whether session `session`'s clamped timeline column is strictly narrower than `threshold`.
 /// Compares inside `layout_with` so row/tool memos invalidate only on the single pixel where
 /// overflow flips instead of on every 1 px drag step below `content_w + sides`.
-pub fn column_below<S: TimelineHost>(s: &S, session: &str, threshold: f32) -> bool {
+fn column_layout<S: TimelineHost, R: Copy + PartialEq + 'static>(
+    s: &S,
+    session: &str,
+    map: impl Fn(f32) -> R + 'static,
+) -> (f32, Option<R>) {
     let max_w = crate::style::content_w().max(0.0);
     let sides = crate::style::sides();
-    let pred = move |r: [f32; 4]| (r[2] - sides).clamp(0.0, max_w) < threshold;
+    let pred = move |r: [f32; 4]| map((r[2] - sides).clamp(0.0, max_w));
     let hit = match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, pred),
         None => rune::memo::layout_with(&format!("scroll-{session}"), pred),
     };
+    (max_w, hit)
+}
+
+pub fn column_below<S: TimelineHost>(s: &S, session: &str, threshold: f32) -> bool {
+    let (max_w, hit) = column_layout(s, session, move |w| w < threshold);
     hit.unwrap_or(max_w < threshold)
 }
 
 /// Session `session`'s clamped timeline column capped at `cap` inside `layout_with`, so wide
 /// drags above `cap` produce zero memo invalidations.
 pub fn column_min<S: TimelineHost>(s: &S, session: &str, cap: f32) -> f32 {
-    let max_w = crate::style::content_w().max(0.0);
-    let sides = crate::style::sides();
-    let clamp_bits = move |r: [f32; 4]| (r[2] - sides).clamp(0.0, max_w).min(cap).to_bits();
-    let bits = match s.timeline_frame() {
-        Some(frame) => rune::memo::layout_with(frame, clamp_bits),
-        None => rune::memo::layout_with(&format!("scroll-{session}"), clamp_bits),
-    };
+    let (max_w, bits) = column_layout(s, session, move |w| w.min(cap).to_bits());
     bits.map_or_else(|| max_w.min(cap), f32::from_bits)
 }
 
@@ -52,8 +55,8 @@ pub fn read<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         ..Default::default()
     };
     let mut out = still(trigger(s, p, cx, c, d, t, Press::None, None));
-    if *c.status == opencode_kit::model::ToolStatus::Completed && !sum.loaded.is_empty() {
-        let loaded: Vec<&str> = sum.loaded.iter().map(|x| super::session_relative(s, cx.session, x)).collect();
+    if *c.status == opencode_kit::model::ToolStatus::Completed && !sum.loaded().is_empty() {
+        let loaded: Vec<&str> = sum.loaded().iter().map(|x| super::session_relative(s, cx.session, x)).collect();
         out = out.child(loaded_item(s, p, opencode_i18n::t!("ui.tool.loaded"), &[(loaded.join(", "), false)], None).w_full());
     }
     out
@@ -115,7 +118,7 @@ pub fn read_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> E
             .radius(4.0)
             .cursor(rune::Cursor::Pointer)
             .focus_default(p)
-            .on_press_tx(crate::disclosure::toggle::<S>(k, format!("tool-{}", first.id)));
+            .on_press(crate::disclosure::toggle::<S>(k, format!("tool-{}", first.id)));
     }
     match code_act {
         Some(act) => {
@@ -134,7 +137,7 @@ pub fn read_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> E
 }
 
 pub(super) fn read_args_summary(sum: &opencode_kit::model::ToolSummary) -> Vec<String> {
-    [("offset", sum.input.offset), ("limit", sum.input.limit)]
+    [("offset", sum.input.offset()), ("limit", sum.input.limit())]
         .into_iter()
         .filter_map(|(k, v)| v.map(|n| format!("{k}={n}")))
         .collect()
@@ -150,12 +153,12 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
     let (title, count) = match c.name {
         "list" => (opencode_i18n::t!("ui.tool.list"), None),
-        "glob" => (opencode_i18n::t!("ui.tool.glob"), sum.meta_count),
-        _ => (opencode_i18n::t!("ui.tool.grep"), sum.meta_matches),
+        "glob" => (opencode_i18n::t!("ui.tool.glob"), sum.meta_count()),
+        _ => (opencode_i18n::t!("ui.tool.grep"), sum.meta_matches()),
     };
     let mut args = Vec::new();
     if c.name != "list" {
-        args.extend(sum.input.pattern.as_deref().filter(|x| !x.is_empty()).map(|x| format!("pattern={x}")));
+        args.extend(sum.input.pattern().filter(|x| !x.is_empty()).map(|x| format!("pattern={x}")));
     }
     if c.name == "grep" {
         args.extend(sum.include().map(|x| format!("include={x}")));
@@ -169,7 +172,7 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// A web fetch: "Webfetch" and its URL, a link that opens in the browser. It has nothing to open.
 pub fn webfetch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
-    let url = c.summary().input.url.as_deref().filter(|u| !u.is_empty()).filter(|_| d.phase != super::Phase::Pending);
+    let url = c.summary().input.url().filter(|u| !u.is_empty()).filter(|_| d.phase != super::Phase::Pending);
     let t = Trigger { title: opencode_i18n::t!("ui.tool.fetch").into(), link: url.map(|u| webfetch_link::<S>(p, u).key("subtitle")), ..Default::default() };
     still(trigger(s, p, cx, c, d, t, Press::None, None))
 }
@@ -188,7 +191,7 @@ fn webfetch_link<S: TimelineHost>(p: &Pal, url: &str) -> El {
         .focus_default(p)
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.open_link(&to, tx);
         })
@@ -218,7 +221,7 @@ fn link<S: TimelineHost>(p: &Pal, url: &str) -> El {
         .focus_default(p)
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.open_link(&to, tx);
         })
@@ -229,21 +232,22 @@ fn link<S: TimelineHost>(p: &Pal, url: &str) -> El {
 /// A web search: "{Provider} Web Search" and its query; open, the links it found. It opens once
 /// it has finished.
 pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
-    let out = output(c);
+    let out_len = super::output_len(c);
     // Very large search reports use the same virtual result reader as a shell, with links
     // recognised on mounted lines only. Never scan or allocate their URLs in a shut row.
-    let large = out.len() > 8192;
-    let opens = !busy(c.status, cx.live) && (large || !super::plain::urls(out).is_empty());
+    let large = out_len > 8192;
+    let opens = !busy(c.status, cx.live) && (large || super::websearch_has_urls(c));
     let d = Display::of(s, cx, c, opens);
     // Named by what it did rather than the provider (`WebSearchTool`).
     let t = Trigger { title: opencode_i18n::t!("ui.tool.searchWeb").into(), subtitle: c.summary().query().map(str::to_owned), ..Default::default() };
     let press = if opens { Press::Toggle(super::key(c.id)) } else { Press::None };
     disclosure(s, trigger(s, p, cx, c, d, t, press, None), d, || {
+        let out = output(c);
         if large {
-            return body(super::console::capped(super::console::output_view::<S>(p,cx.session,c.id,out,true)),true,4.0);
+            return body(super::console::capped(super::console::output_view::<S>(p,cx.session,c.id,&out,true)),true,4.0);
         }
         let mut links: Vec<&str> = Vec::new();
-        for r in super::plain::urls(out) {
+        for r in super::plain::urls(&out) {
             if !links.contains(&&out[r.clone()]) {
                 links.push(&out[r]);
             }
@@ -264,7 +268,7 @@ pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
                 .radius(4.0)
                 .focus_default(p)
                 .hover_group_focus()
-                .on_press_tx(crate::disclosure::toggle::<S>(more_key, format!("tool-{}", c.id)))
+                .on_press(crate::disclosure::toggle::<S>(more_key, format!("tool-{}", c.id)))
                 .child(text(more.clone()).font(UI).color(p.faint).group_color(p.muted))
                 .child(el().key("underline").pin(Some(0.0), None, Some(0.0), Some(1.0)).h(1.0).fill(p.muted).group_opacity(0.0, 1.0));
             list = list.child(row().key("more-row").w_full().child(words));
@@ -308,7 +312,7 @@ pub fn skill_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> 
     let (before, after) = template.split_once("{{name}}").unwrap_or((opencode_i18n::t!("ui.tool.loaded"), ""));
     let after = after.replace("{{count}}", &names.len().to_string());
     let item = loaded_item(s, p, before.trim(), &names, Some(after.trim()).filter(|a| !a.is_empty()));
-    let repeat = (calls.len() == 1).then(|| first.summary().repeat_count).flatten();
+    let repeat = (calls.len() == 1).then(|| first.summary().repeat_count()).flatten();
     let badge = super::codemode::repeat_badge(p, repeat);
     if badge.is_none() && code_act.is_none() {
         return item.w_full().key(format!("tool-{}", first.id));
@@ -366,8 +370,7 @@ pub fn generic<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let subtitle = sum.generic_subtitle().map(str::to_owned);
     let args = sum
         .input
-        .custom
-        .as_deref()
+        .custom()
         .map(|ci| ci.generic_args.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
     let t = Trigger { title: opencode_i18n::t!("ui.basicTool.called", tool = c.name).into(), subtitle, args, ..Default::default() };

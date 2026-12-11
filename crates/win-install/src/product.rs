@@ -7,10 +7,10 @@ pub const EXE: &str = "opencode-desktop.exe";
 /// the certificate's (`updater::windows::EXPECTED_PUBLISHER` in the app).
 pub const PUBLISHER: &str = "OpenCode";
 pub const HOMEPAGE: &str = "https://opencode.ai";
-/// The scheme OpenCode Desktop registers. The install takes it too, so `opencode://open?project=…`
-/// opens the project here; OpenCode Desktop takes it back each time it starts.
+/// The production scheme and app ID from `packages/desktop/electron-builder.config.ts`.
 pub const OPENCODE_SCHEME: &str = "opencode";
-/// The id every build's own id starts with (`anomaly.opencode-rune.dev`, `….pr.12`).
+pub const STABLE_ID: &str = "ai.opencode.desktop";
+/// The id prefix for Rune builds other than production.
 pub(crate) const FAMILY: &str = "anomaly.opencode-rune";
 
 /// The release channel `channel` names when it is an app of its own beside dev's: `stable` or
@@ -27,13 +27,31 @@ pub fn side_by_side(channel: Option<&str>) -> Option<&'static str> {
 }
 
 /// The name a build of `channel` shows when its title isn't set: `OpenCode (Rune)` for dev and
-/// local builds, with the channel after it for stable and beta, so their Start menu entries,
-/// install folders and Apps & features entries differ from dev's.
+/// local builds, `OpenCode` for stable (the production app), and the channel after the dev name
+/// for beta, so their Start menu entries and Apps & features entries differ from dev's.
 pub fn default_name(channel: Option<&str>) -> &'static str {
     match side_by_side(channel) {
-        Some("stable") => "OpenCode (Rune) Stable",
+        Some("stable") => "OpenCode",
         Some(_) => "OpenCode (Rune) Beta",
         None => "OpenCode (Rune)",
+    }
+}
+
+fn default_id(channel: Option<&str>) -> &'static str {
+    match channel {
+        Some("stable") => STABLE_ID,
+        Some("beta") => "anomaly.opencode-rune.beta",
+        None | Some("" | "local") => "anomaly.opencode-rune.dev",
+        _ => FAMILY,
+    }
+}
+
+fn default_scheme(channel: Option<&str>) -> &'static str {
+    match channel {
+        Some("stable") => OPENCODE_SCHEME,
+        Some("beta") => "opencode-rune-beta",
+        None | Some("" | "local") => "opencode-rune-dev",
+        _ => "opencode-rune",
     }
 }
 
@@ -42,6 +60,7 @@ pub fn default_name(channel: Option<&str>) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Product {
     name: String,
+    folder: String,
     id: String,
     scheme: String,
     version: String,
@@ -57,16 +76,14 @@ impl Product {
         fn set(v: Option<&str>) -> Option<&str> {
             v.filter(|v| !v.is_empty())
         }
-        let local = set(channel).is_none_or(|c| c == "local");
-        let own = |dev: &str, sep: char| match (local, side_by_side(channel)) {
-            (true, _) => format!("{dev}{sep}dev"),
-            (false, Some(c)) => format!("{dev}{sep}{c}"),
-            (false, None) => dev.to_owned(),
-        };
+        let name = set(title).unwrap_or_else(|| default_name(channel));
+        // Electron production installs under its app ID (packages/desktop/resources/windows/installer.nsh).
+        let folder = if channel == Some("stable") { STABLE_ID.to_owned() } else { folder_of(name) };
         Product {
-            name: set(title).unwrap_or(default_name(channel)).to_owned(),
-            id: set(bundle_id).map_or_else(|| own(FAMILY, '.'), str::to_owned),
-            scheme: set(scheme).map_or_else(|| own("opencode-rune", '-'), str::to_owned).to_ascii_lowercase(),
+            name: name.to_owned(),
+            folder,
+            id: set(bundle_id).unwrap_or_else(|| default_id(channel)).to_owned(),
+            scheme: set(scheme).unwrap_or_else(|| default_scheme(channel)).to_ascii_lowercase(),
             version: version.to_owned(),
         }
     }
@@ -86,8 +103,7 @@ impl Product {
         &self.scheme
     }
 
-    /// What every build of the app shares in its id (`anomaly.opencode-rune`), as they share
-    /// the app's data folders.
+    /// The namespace for single-instance locks. The data folder identifies the instance within it.
     pub fn family(&self) -> &str {
         FAMILY
     }
@@ -112,9 +128,28 @@ impl Product {
         let h = (hash & !(0xf << 76) | (0x4 << 76)) & !(0x3 << 62) | (0x2 << 62);
         format!("{{{:08x}-{:04x}-{:04x}-{:04x}-{:012x}}}", h >> 96, (h >> 80) & 0xffff, (h >> 64) & 0xffff, (h >> 48) & 0xffff, h & 0xffff_ffff_ffff)
     }
-    /// The install folder's name: the name without parentheses (`OpenCode Rune`).
+    /// The install folder's name: the production app ID, or the build name without parentheses.
     pub fn folder(&self) -> String {
-        self.name.replace(['(', ')'], "").split_whitespace().collect::<Vec<_>>().join(" ")
+        self.folder.clone()
     }
+}
 
+fn folder_of(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut need_space = false;
+    for ch in name.chars() {
+        if matches!(ch, '(' | ')') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            need_space = !out.is_empty();
+        } else {
+            if need_space {
+                out.push(' ');
+                need_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }

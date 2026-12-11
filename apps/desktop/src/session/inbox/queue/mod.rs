@@ -2,6 +2,7 @@
 
 pub use opencode_feature_inbox::queue::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 mod story;
 
 use std::collections::HashMap;
@@ -9,7 +10,9 @@ use std::collections::HashMap;
 use opencode_feature_inbox::send_failed::SendFailedHost;
 use opencode_kernel::{EscapeLayer, Feature, KernelBuilder, Slot};
 use opencode_kit::client::{PathAttachment, Prompt, Write};
-use opencode_kit::model::{Attachment, Delivery, Inbox, InboxItem, PromptComment, Transcript};
+#[cfg(not(target_arch = "wasm32"))]
+use opencode_kit::model::InboxItem;
+use opencode_kit::model::{Attachment, Delivery, Inbox, PromptComment, Transcript};
 use opencode_kit::wire_error::WireError;
 use rune::{KeyEvent, TextEdit, Tx};
 
@@ -65,7 +68,9 @@ impl QueueHost for App {
     }
 
     fn queue_flights(&self, session: &str) -> bool {
-        session_view::TimelineHost::smooth_timeline(self) && self.timeline_fx.ends.at_end(session)
+        session_view::TimelineHost::smooth_timeline(self)
+            && !session_view::TimelineHost::reduced_motion(self)
+            && self.timeline_fx.ends.at_end(session)
     }
     fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
         Some(session_view::TimelineHost::working_state(self).fades.launch(prompt))
@@ -102,6 +107,10 @@ impl QueueHost for App {
 
     fn composer_mut(&mut self) -> &mut TextEdit {
         &mut self.composer
+    }
+
+    fn has_pending_draft_blobs(&self, session: &str) -> bool {
+        self.kernel.slots.untracked(&crate::restore::RESTORE).has_pending_draft_blobs(session)
     }
 
     fn composer_files(&self) -> &[Attachment] {
@@ -196,10 +205,11 @@ impl QueueHost for App {
     fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
         if let Some(key) = crate::restore::draft_key(&Route::here(session.into())) {
             let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
-            let draft = r.drafts.entry(key.clone()).or_default();
-            *draft = machine::merged_text(draft, &text);
+            let current = r.draft_text_owned(&key).unwrap_or_default();
+            let merged = machine::merged_text(&current, &text);
+            r.set_draft_text(key.clone(), merged);
             let parked = r.parked.entry(key).or_default();
-            parked.files.extend(files);
+            parked.files.extend(files.into_iter().map(crate::restore::ParkedFile::loaded));
             parked.paths.extend(paths);
         }
     }
@@ -217,7 +227,7 @@ impl QueueHost for App {
     }
 
     fn has_staged_revert(&self, session: &str) -> bool {
-        self.session(session).and_then(|i| i.revert.as_ref()).is_some()
+        self.session_untracked(session).is_some_and(opencode_kit::model::SessionInfo::has_revert)
     }
 
     fn dock_shown(&self) -> bool {
@@ -226,6 +236,10 @@ impl QueueHost for App {
 
     fn on_steered(&mut self, session: &str, id: &str) {
         self.steered(session, id);
+    }
+
+    fn on_steer_reverted(&mut self, session: &str, id: &str) {
+        self.steer_reverted(session, id);
     }
 
     fn on_prompt_accepted(&mut self, session: &str, id: &str) -> bool {
@@ -309,8 +323,8 @@ impl App {
         admit(self, session, prompt, delivery);
     }
 
-    pub fn admit_with(&mut self, session: &str, prompt: Prompt, delivery: Delivery, first: bool) {
-        admit_with(self, session, prompt, delivery, first);
+    pub fn admit_with(&mut self, session: &str, prompt: Prompt, delivery: Delivery, first: bool) -> bool {
+        admit_with(self, session, prompt, delivery, first)
     }
 
     pub fn first_queued(&mut self, session: &str, id: &str, after: Vec<String>, force: bool) {
@@ -377,8 +391,8 @@ impl App {
         edit_queued(self, session, id)
     }
 
-    pub fn confirm_queue_edit(&mut self, alternate: bool) {
-        confirm_edit(self, alternate);
+    pub fn confirm_queue_edit(&mut self, alternate: bool) -> ConfirmedEdit {
+        confirm_edit(self, alternate)
     }
 
     pub(crate) fn park_queue_edit(&mut self, session: &str) {
@@ -484,6 +498,7 @@ impl Feature<App> for InboxFeature {
 
 /// The `queue*` scenes: the open session busy with `n` prompts queued, over the question dock
 /// when `ask`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn scene(s: &mut App, n: usize, ask: bool) {
     crate::scenes::busy_scene(s);
     let Route::Session { id, .. } = (*s.route).clone() else { return };
@@ -498,6 +513,7 @@ pub fn scene(s: &mut App, n: usize, ask: bool) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // Busy with prompts queued above the composer or above the question dock;
     // `queue-question-morph` answers the question at 1.5 s and asks again at 2.5 s.
@@ -519,6 +535,7 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
 
 /// Timeline › Sends behind waiting steers: two steers wait, the run stops, and two more sends
 /// join them under Working, in the order the server delivers them all.
+#[cfg(not(target_arch = "wasm32"))]
 mod behind_story {
     use rune::Play;
     use serde_json::json;

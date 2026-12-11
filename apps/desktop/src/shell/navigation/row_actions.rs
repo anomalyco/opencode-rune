@@ -15,13 +15,41 @@ use crate::App;
 use crate::session_menu::{Spot, Target};
 use crate::tabs::pins::{self, PinRef};
 
-pub(super) const ACTION_BTN: f32 = 22.0;
-pub(super) const ACTION_GAP: f32 = 2.0;
-pub(super) const ACTION_CLEAR_GAP: f32 = 4.0;
+const ACTION_BTN: f32 = 22.0;
+const ACTION_GAP: f32 = 2.0;
+const ACTION_CLEAR_GAP: f32 = 4.0;
 pub(super) const ROW_END_PAD: f32 = 6.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArchiveAction {
+    None,
+    Archive,
+    Unarchive,
+    ShowAgain,
+}
+
+impl ArchiveAction {
+    pub(super) fn for_row(sr: &SessionRow) -> Self {
+        if sr.session.parent_id.is_some() {
+            if sr.can_archive() { Self::ShowAgain } else { Self::None }
+        } else if sr.archived {
+            if sr.session.archived { Self::Unarchive } else { Self::ShowAgain }
+        } else {
+            Self::Archive
+        }
+    }
+}
+
+fn action_visible(sr: &SessionRow, act: RowAction) -> bool {
+    match act {
+        RowAction::HideUntilReply => !sr.archived && !sr.session.archived,
+        RowAction::Archive => ArchiveAction::for_row(sr) != ArchiveAction::None,
+        RowAction::Pin | RowAction::MarkRead => true,
+    }
+}
+
 pub(super) fn visible_action_count(sr: &SessionRow, actions: &[RowAction]) -> usize {
-    actions.iter().filter(|&&a| !(a == RowAction::HideUntilReply && (sr.archived || sr.session.archived))).count()
+    actions.iter().filter(|&&a| action_visible(sr, a)).count()
 }
 
 pub(super) fn actions_clear(count: usize) -> f32 {
@@ -42,24 +70,43 @@ static EYE_OFF: rune::Icon = rune::Icon {
     body: r#"<path d="M2.5 2.5L13.5 13.5M6.3 6.3A2 2 0 0 0 9.7 9.7M4.2 5.4C2.9 6.2 2 7.1 1.5 8C2.5 9.5 4.5 12 8 12C9.2 12 10.3 11.7 11.2 11.1M7 4.1C7.3 4 7.7 4 8 4C11.5 4 13.5 6.5 14.5 8C14.1 8.6 13.5 9.3 12.8 10" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
 };
 
+/// Resolves the live `recent_page.time` for `(server, id)` at click time so cached sidebar rows
+/// never write a stale build-time `hidden_at` timestamp into "Hide until reply".
+fn live_activity(s: &mut App, server: &opencode_kit::servers::ServerKey, id: &str, fallback: i64) -> i64 {
+    crate::servers::runtime::with_server(s, server, |s| {
+        s.session_untracked(id)
+            .or_else(|| s.inbox_archived().iter().find(|a| a.id == id))
+            .map(|i| s.recent_page.time(i))
+    })
+    .flatten()
+    .unwrap_or(fallback)
+}
+
 pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], always_show: bool) -> Option<El> {
     let mut bar = row().key("nav-actions").gap(ACTION_GAP).center_y();
     let mut count = 0usize;
+    let archive_act = ArchiveAction::for_row(sr);
     for &act in actions {
-        if act == RowAction::HideUntilReply && (sr.archived || sr.session.archived) {
+        if !action_visible(sr, act) {
             continue;
         }
         count += 1;
-        let (srv, id, uid, activity, pinned, archived) = (
+        let (srv, id, uid, activity, pinned) = (
             sr.session.server.clone(),
             sr.session.id.clone(),
             sr.uid().to_owned(),
             sr.session.activity,
             sr.pinned,
-            sr.archived,
         );
         let (glyph, label) = match act {
-            RowAction::Archive => (&ic::ARCHIVE, if archived { t!("navigation.rowAction.undo.archive") } else { t!("navigation.rowAction.archive") }),
+            RowAction::Archive => (
+                &ic::ARCHIVE,
+                if matches!(archive_act, ArchiveAction::Unarchive | ArchiveAction::ShowAgain) {
+                    t!("navigation.rowAction.undo.archive")
+                } else {
+                    t!("navigation.rowAction.archive")
+                },
+            ),
             RowAction::Pin => (&PIN, if pinned { t!("navigation.rowAction.undo.pin") } else { t!("navigation.rowAction.pin") }),
             RowAction::MarkRead => (&ic::CHECK, if sr.status == Status::Unread { t!("navigation.rowAction.markRead") } else { t!("navigation.rowAction.undo.markRead") }),
             RowAction::HideUntilReply => (&EYE_OFF, t!("navigation.rowAction.hideUntilReply")),
@@ -75,17 +122,22 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
             .center()
             .focus_inset(p)
             .hover(p.layer2)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 match act {
-                    RowAction::Archive => {
-                        if archived {
+                    RowAction::Archive => match archive_act {
+                        ArchiveAction::Unarchive => {
                             crate::session_menu::preferences::show_again(s, &srv, &id);
                             crate::servers::runtime::with_server(s, &srv, |s| s.unarchive_session(&id));
-                        } else {
+                        }
+                        ArchiveAction::ShowAgain => {
+                            crate::session_menu::preferences::show_again(s, &srv, &id);
+                        }
+                        ArchiveAction::Archive => {
                             super::archive::select_next_if_current(s, &uid, tx);
                             crate::servers::runtime::with_server(s, &srv, |s| s.archive_session(&id, tx));
                         }
+                        ArchiveAction::None => {}
                     }
                     RowAction::Pin => {
                         let r = PinRef::new(srv.clone(), id.clone());
@@ -98,7 +150,8 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
                     }
                     RowAction::HideUntilReply => {
                         super::archive::select_next_if_current(s, &uid, tx);
-                        crate::session_menu::preferences::hide_until_reply(s, &srv, &id, activity);
+                        let live = live_activity(s, &srv, &id, activity);
+                        crate::session_menu::preferences::hide_until_reply(s, &srv, &id, live);
                     }
                 }
             })
@@ -108,11 +161,10 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
     if count == 0 {
         return None;
     }
-    if always_show {
-        Some(bar)
-    } else {
-        Some(bar.pin(None, Some(0.0), Some(ROW_END_PAD), Some(0.0)).group_opacity(0.0, 1.0))
-    }
+    // Always pin out of flow so 22 pt action buttons never expand a 28 pt single-line row
+    // (`py(6.0)` -> 34 pt) when the context menu opens or on touch/no-hover devices.
+    let pinned = bar.pin(None, Some(0.0), Some(ROW_END_PAD), Some(0.0));
+    Some(if always_show { pinned } else { pinned.group_opacity(0.0, 1.0) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -124,6 +176,7 @@ pub(super) fn open_session_menu(
     activity: i64,
     pinned: bool,
     archived: bool,
+    archive_action: ArchiveAction,
     press: rune::PointerPress,
     tx: &mut Tx,
 ) {
@@ -140,6 +193,7 @@ pub(super) fn open_session_menu(
     })
     .flatten();
     let copy_sub = crate::servers::runtime::with_server(s, server, |s| crate::session_menu::copy::submenu(s, server, id)).flatten();
+    let muted = crate::session_menu::preferences::muted(server, id);
     let mut menu = Menu::new(t!("command.category.session"))
         .item(Item::new("rename", t!("common.rename")).enabled(!regenerating))
         .item(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(!subagent && !regenerating))
@@ -149,15 +203,23 @@ pub(super) fn open_session_menu(
             menu = menu.submenu(sid, title, sub);
         }
     }
-    menu = menu.items(read).separator();
+    menu = menu
+        .items(read)
+        .items((!id.is_empty()).then(|| Item::new("mute", if muted { t!("sidebar.recent.unmute") } else { t!("sidebar.recent.mute") })))
+        .separator();
     if let Some(crate::session_menu::Line::Sub { id: sid, title, menu: sub }) = copy_sub {
         menu = menu.submenu(sid, title, sub);
     }
+    let archive_item = match archive_action {
+        ArchiveAction::None => None,
+        ArchiveAction::Archive => Some(Item::new("archive", t!("common.archive"))),
+        ArchiveAction::Unarchive | ArchiveAction::ShowAgain => Some(Item::new("unarchive", t!("sidebar.inbox.unarchive"))),
+    };
     menu = menu
         .item(Item::new("export", format!("{}\u{2026}", t!("common.export"))).enabled(!s.exporting(server, id)))
         .separator()
         .items((!archived).then(|| Item::new("hide-until-reply", t!("navigation.rowAction.hideUntilReply"))))
-        .item(if archived { Item::new("unarchive", t!("sidebar.inbox.unarchive")) } else { Item::new("archive", t!("common.archive")) })
+        .items(archive_item)
         .item(Item::new("delete", format!("{}\u{2026}", t!("common.delete"))).danger(true));
     let (srv, sid, row_uid) = (server.clone(), id.to_owned(), uid.to_owned());
     s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = Some(target.clone());
@@ -175,17 +237,33 @@ pub(super) fn open_session_menu(
                 let r = PinRef::new(srv.clone(), sid.clone());
                 pins::update(s, |d| if pinned { d.unpin(&r) } else { d.pin(r) });
             }
+            "mute" => crate::session_menu::preferences::update(
+                s,
+                crate::session_menu::preferences::Kind::Muted,
+                &srv,
+                &sid,
+                !muted,
+            ),
             "hide-until-reply" => {
                 super::archive::select_next_if_current(s, &row_uid, tx);
-                crate::session_menu::preferences::hide_until_reply(s, &srv, &sid, activity);
+                let live = live_activity(s, &srv, &sid, activity);
+                crate::session_menu::preferences::hide_until_reply(s, &srv, &sid, live);
             }
             "archive" => {
-                super::archive::select_next_if_current(s, &row_uid, tx);
-                crate::servers::runtime::with_server(s, &srv, |s| s.archive_session(&sid, tx));
+                if archive_action == ArchiveAction::Archive {
+                    super::archive::select_next_if_current(s, &row_uid, tx);
+                    crate::servers::runtime::with_server(s, &srv, |s| s.archive_session(&sid, tx));
+                }
             }
-            "unarchive" => {
-                crate::session_menu::preferences::show_again(s, &srv, &sid);
-                crate::servers::runtime::with_server(s, &srv, |s| s.unarchive_session(&sid));
+            "unarchive" => match archive_action {
+                ArchiveAction::Unarchive => {
+                    crate::session_menu::preferences::show_again(s, &srv, &sid);
+                    crate::servers::runtime::with_server(s, &srv, |s| s.unarchive_session(&sid));
+                }
+                ArchiveAction::ShowAgain => {
+                    crate::session_menu::preferences::show_again(s, &srv, &sid);
+                }
+                ArchiveAction::Archive | ArchiveAction::None => {}
             }
             "delete" => s.ask_delete_on(&srv, &sid),
             other => crate::session_menu::run(s, &target, other, tx),

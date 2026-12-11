@@ -89,7 +89,7 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool, 
         row()
             .gap(6.0)
             .center_y()
-            .child(rune_kit::Loader::new().size(12.0).build(kit(p)))
+            .child(rune_kit::Loader::new().size(12.0).build(&kit(p)))
             .child(text(t!("automations.status.running")).font(BODY).color(p.text))
     } else if failed {
         status_pill(p.danger, true, text(t!("automations.note.failed")).font(BODY).color(p.danger))
@@ -157,8 +157,8 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool, 
             actions = actions.child(
                 button(t!("automations.action.running"), ButtonVariant::Loading)
                     .control_size(ControlSize::Small)
-                    .leading(rune_kit::Loader::new().size(14.0).build(kit(p)))
-                    .build(kit(p))
+                    .leading(rune_kit::Loader::new().size(14.0).build(&kit(p)))
+                    .build(&kit(p))
                     .key("auto-run-now"),
             );
         } else {
@@ -167,8 +167,8 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool, 
                 button(t!("automations.action.runNow"), ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
                     .disabled(busy)
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, Operation::Run, tx))
-                    .build(kit(p))
+                    .on_press(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, Operation::Run, tx))
+                    .build(&kit(p))
                     .key("auto-run-now"),
             );
         }
@@ -182,8 +182,8 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool, 
             button(label, ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, op, tx))
-                .build(kit(p))
+                .on_press(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, op, tx))
+                .build(&kit(p))
                 .key("auto-pause-resume"),
         );
     }
@@ -192,11 +192,11 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool, 
         button(t!("automations.delete.button"), ButtonVariant::Danger)
             .control_size(ControlSize::Small)
             .disabled(busy)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 super::ask_delete(s, key.clone(), server.clone(), id.clone(), name.clone());
             })
-            .build(kit(p))
+            .build(&kit(p))
             .key("auto-delete"),
     );
 
@@ -249,8 +249,8 @@ fn failure_card(s: &App, p: &Pal, entry: &Entry, busy: bool) -> El {
     let mut btns = row().gap(8.0).center_y().child(
         button(t!("automations.action.fixInSession"), ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| super::fix_in_session(s, &fix_entry, tx))
-            .build(kit(p))
+            .on_press(move |s: &mut App, tx: &mut Tx| super::fix_in_session(s, &fix_entry, tx))
+            .build(&kit(p))
             .key("auto-fix-in-session"),
     );
     if info.status == AutomationStatus::Paused {
@@ -259,8 +259,8 @@ fn failure_card(s: &App, p: &Pal, entry: &Entry, busy: bool) -> El {
             button(t!("automations.action.resume"), ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| source::mutate(s, &resume_entry, Operation::Resume, tx))
-                .build(kit(p))
+                .on_press(move |s: &mut App, tx: &mut Tx| source::mutate(s, &resume_entry, Operation::Resume, tx))
+                .build(&kit(p))
                 .key("auto-failure-resume"),
         );
     }

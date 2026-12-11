@@ -20,28 +20,6 @@ const ADVANCED_ENTRIES = Object.freeze({
     "settings-browser-cookies": true,
 });
 
-const DEFAULT_PREFS = Object.freeze({
-    links: true,
-    agentPages: true,
-    advanced: false,
-    welcomed: false,
-    // `profile/index.ts:118` `remote-sign-ins`: off until the person turns it on.
-    remoteSignIns: false,
-});
-
-settings.normalizePreferences = function (raw) {
-    if (raw == null || typeof raw !== "object") {
-        return { ...DEFAULT_PREFS };
-    }
-    return {
-        links: raw.links !== false,
-        agentPages: raw.agentPages !== false,
-        advanced: raw.advanced === true,
-        welcomed: raw.welcomed === true,
-        remoteSignIns: raw.remoteSignIns === true,
-    };
-};
-
 settings.advancedOpen = function (stored, target, closedOver) {
     if (stored) {
         return true;
@@ -50,57 +28,6 @@ settings.advancedOpen = function (stored, target, closedOver) {
         return true;
     }
     return false;
-};
-
-// Builds Settings search entries reflecting only the currently active capabilities.
-settings.entries = function (i18n, caps) {
-    const out = [
-        {
-            id: "settings-browser-links",
-            title: i18n.T("settings.links.title"),
-            description: i18n.T("settings.links.description"),
-            keywords: "links open system default browser opencode's browser web shift click",
-        },
-        {
-            id: "settings-browser-agent-pages",
-            title: i18n.T("settings.agentPages.title"),
-            description: i18n.T("settings.agentPages.description"),
-            keywords: "open the browser when the agent shows a page agent preview automatic browser pane tab file",
-        },
-        {
-            id: "settings-browser-sites",
-            title: i18n.T("settings.sites.title"),
-            keywords: "site permissions camera microphone location notifications clipboard",
-        },
-        {
-            id: "settings-browser-cookies",
-            title: i18n.T("settings.cookies.title"),
-            keywords: "cookies sign out browsing data history clear",
-        },
-    ];
-    if (caps.import) {
-        out.push({
-            id: "settings-browser-import",
-            title: i18n.T("settings.import.title"),
-            keywords: "import cookies history chrome edge firefox safari helium arc brave sign in",
-        });
-    }
-    if (caps.extensions) {
-        out.push({
-            id: "settings-browser-extensions",
-            title: i18n.T("settings.extensions.title"),
-            keywords: "extensions",
-        });
-    }
-    if (caps.remoteSignIns) {
-        out.push({
-            id: "settings-browser-remote",
-            title: i18n.T("settings.remote.title"),
-            description: i18n.T("settings.remote.description"),
-            keywords: "remote server sign in cookies share",
-        });
-    }
-    return out;
 };
 
 // `settings.tsx` `Note`: 12 / 16 in the faint ink, under a section's card.
@@ -259,22 +186,65 @@ settings.create = function (env, refresh) {
             }
         }
 
-        // 3. Open links in OpenCode (`settings-browser-links`)
+        // 3. Open links in (`settings-browser-links`): where a clicked link opens, kept as the `links` boolean.
+        // `settings.tsx:185-194`: an inline `Select` of OpenCode and Default browser. Official passes
+        // `SETTING_COLUMN` (`w-28`, `settings.tsx:409-410`), which loses to the unlayered
+        // `packages/ui/src/forms/select/select.css:193-195` (`width: fit-content; max-width: 100%`), so
+        // the trigger sizes to its label; a 112 wrapper here truncated "Default browser" to "Default br…".
+        const linksOpenCode = i18n.T("settings.links.opencode");
+        const linksSystem = i18n.T("settings.links.system");
+        const linksLabel = i18n.T("settings.links.title");
         sections.push(ui.settingsList({ key: "settings-browser-links-section" }, [
             ui.settingsRow(
                 {
                     id: "settings-browser-links",
-                    title: i18n.T("settings.links.title"),
+                    title: linksLabel,
                     description: i18n.T("settings.links.description"),
                 },
-                ui.switch({
-                    key: "settings-browser-links-switch",
-                    label: i18n.T("settings.links.title"),
-                    checked: prefs.links,
-                    onChange: (event) => {
-                        env.updatePreferences({ links: event != null && event.checked === true });
+                ui.row({
+                    key: "settings-browser-links-select",
+                    role: "button",
+                    label: linksLabel,
+                    h: 24,
+                    py: 4,
+                    pl: 8,
+                    pr: 4,
+                    gap: 4,
+                    radius: 4,
+                    align: "center",
+                    hover: "surface-hover",
+                    press: "surface-press",
+                    hoverTransition: "instant",
+                    shrink: true,
+                    minW: 0,
+                    menuTrigger: true,
+                    onPress: async () => {
+                        const picked = await env.Menu.OpenAsync({
+                            anchorKey: "settings-browser-links-select",
+                            label: linksLabel,
+                            align: "end",
+                            minWidth: 160,
+                            items: [
+                                { id: "opencode", title: linksOpenCode, checked: prefs.links },
+                                { id: "system", title: linksSystem, checked: !prefs.links },
+                            ],
+                        });
+                        if ((picked === "opencode" || picked === "system") && (picked === "opencode") !== prefs.links) {
+                            env.updatePreferences({ links: picked === "opencode" });
+                        }
                     },
-                })
+                }, [
+                    ui.text(prefs.links ? linksOpenCode : linksSystem, {
+                        size: 13,
+                        weight: "medium",
+                        lineHeight: 16,
+                        color: "text-chrome",
+                        truncate: true,
+                        shrink: true,
+                        minW: 0,
+                    }),
+                    ui.icon("select-chevron", { size: 16, color: "icon-weak" }),
+                ])
             ),
         ]));
 

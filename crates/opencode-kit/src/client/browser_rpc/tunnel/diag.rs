@@ -191,15 +191,29 @@ pub fn prewarm_backoff(attempt: u32) -> Duration {
 /// Clips and sanitizes a short diagnostic token to printable ASCII without control characters.
 pub fn sanitize_token(raw: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_len));
-    for ch in raw.chars() {
+    // Only ASCII bytes survive and no byte of a multi-byte UTF-8 sequence is ASCII, so a byte scan
+    // keeps exactly the chars a `char` scan would, without decoding.
+    for b in raw.bytes() {
         if out.len() >= max_len {
             break;
         }
-        if ch.is_ascii_graphic() || ch == ' ' {
-            out.push(ch);
+        if b.is_ascii_graphic() || b == b' ' {
+            out.push(char::from(b));
         }
     }
-    out.trim().to_owned()
+    // `out` holds only ASCII graphic bytes and `' '`, so `' '` is the only whitespace `trim` would
+    // drop: trim in place instead of copying into a second `String`.
+    let end = out.trim_end_matches(' ').len();
+    out.truncate(end);
+    let lead = out.len() - out.trim_start_matches(' ').len();
+    out.drain(..lead);
+    out
+}
+
+/// `hay.to_ascii_lowercase().contains(needle)` for a lowercase ASCII `needle`, without copying the
+/// message: non-ASCII bytes never fold onto ASCII ones, and an empty needle matches as `contains`.
+fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
+    needle.is_empty() || hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Maps an internal `open_stream` / pooled HTTP error message to a bounded, path-free cause tag.
@@ -207,14 +221,14 @@ pub fn classify_open_error(mode: TransportModeTag, message: &str) -> ProxyReject
     if mode == TransportModeTag::Failed {
         return ProxyRejectCause::TransportFailed;
     }
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
+    let has = |needle: &str| contains_ignore_ascii_case(message, needle);
+    if has("timed out") || has("timeout") {
         ProxyRejectCause::TransportTimeout
-    } else if lower.contains("cancelled") || lower.contains("closed") {
+    } else if has("cancelled") || has("closed") {
         ProxyRejectCause::TransportCancelled
-    } else if lower.contains("stream limit") || lower.contains("pending connect") {
+    } else if has("stream limit") || has("pending connect") {
         ProxyRejectCause::StreamLimit
-    } else if lower.contains("policy") || lower.contains("rebinding") || lower.contains("blocked") {
+    } else if has("policy") || has("rebinding") || has("blocked") {
         ProxyRejectCause::PolicyDenied
     } else {
         ProxyRejectCause::ConnectFailed
@@ -241,18 +255,18 @@ pub fn classify_upgrade_cause(kind: TunnelUpgradeFailureKind, status: Option<u16
             _ => "http_other",
         };
     }
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
+    let has = |needle: &str| contains_ignore_ascii_case(message, needle);
+    if has("timed out") || has("timeout") {
         "timeout"
-    } else if lower.contains("connection refused") {
+    } else if has("connection refused") {
         "connection_refused"
-    } else if lower.contains("reset") || lower.contains("broken pipe") || lower.contains("unexpected eof") {
+    } else if has("reset") || has("broken pipe") || has("unexpected eof") {
         "connection_reset"
-    } else if lower.contains("resolve") || lower.contains("dns") {
+    } else if has("resolve") || has("dns") {
         "dns_failed"
-    } else if lower.contains("cert") || lower.contains("certificate") || lower.contains("verify") {
+    } else if has("cert") || has("certificate") || has("verify") {
         "tls_verify"
-    } else if lower.contains("interrupted") {
+    } else if has("interrupted") {
         "interrupted"
     } else {
         match kind {

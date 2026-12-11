@@ -42,18 +42,19 @@ pub fn redeem(link: &Link) -> Result<String, String> {
         .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .max_redirects(0);
-    let agent: ureq::Agent = if crate::client::http::loopback(&link.server) {
-        config.proxy(None)
-    } else {
-        config
-    }
-    .build()
-    .into();
+    let agent = net_trust::build_agent(
+        if crate::client::http::loopback(&link.server) {
+            config.proxy(None)
+        } else {
+            config
+        }
+        .build(),
+    );
     let mut resp = agent
         .get(format!("{}/auth/connect/{}", link.server, link.code))
         .header("Accept", "application/json")
         .call()
-        .map_err(|e| format!("Can't reach {}: {e}", link.server))?;
+        .map_err(|e| failed(format_args!("Can't reach {}: {e}", link.server)))?;
     match resp.status().as_u16() {
         200 => {}
         300..=399 => return Err(format!("{} redirected unexpectedly ({})", link.server, resp.status().as_u16())),
@@ -70,8 +71,20 @@ pub fn redeem(link: &Link) -> Result<String, String> {
         .with_config()
         .limit(MAX_REDEEM_BYTES)
         .read_to_string()
-        .map_err(|e| format!("Can't read {}'s answer: {e}", link.server))?;
-    let body: Value = serde_json::from_str(&text).map_err(|e| format!("{} sent something unexpected: {e}", link.server))?;
-    body["token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| format!("{} sent no token", link.server))
+        .map_err(|e| failed(format_args!("Can't read {}'s answer: {e}", link.server)))?;
+    let body: Value =
+        serde_json::from_str(&text).map_err(|e| failed(format_args!("{} sent something unexpected: {e}", link.server)))?;
+    body["token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| failed(format_args!("{} sent no token", link.server)))
+}
+
+/// Formats a redeem failure out of line, so the happy path carries no formatting code.
+#[cold]
+#[inline(never)]
+fn failed(message: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(message)
 }
 

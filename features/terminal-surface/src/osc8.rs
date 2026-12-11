@@ -60,15 +60,15 @@ pub fn answer(host: &mut dyn TerminalSurfaceHost, open: bool, tx: &mut Tx) {
 pub fn dialog<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     let Some(pending) = &s.terminal().pending_osc8 else { return Vec::new() };
     let win = dialog_window(cx, s.zoom());
-    let k = kit(p);
+    let k = &kit(p);
     let cancel = button(t!("common.cancel"), ButtonVariant::Ghost)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| answer(s, false, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| answer(s, false, tx))
         .build(k)
         .key("terminal-osc8-cancel")
         .focus_default(p)
         .autofocus();
     let confirm = button(t!("rune.terminal.link.open"), ButtonVariant::Contrast)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| answer(s, true, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| answer(s, true, tx))
         .build(k)
         .key("terminal-osc8-confirm")
         .focus_default(p);

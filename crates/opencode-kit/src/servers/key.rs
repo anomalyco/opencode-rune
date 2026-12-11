@@ -12,9 +12,15 @@ use serde::{Deserialize, Serialize};
 /// - `"sidecar"` for the app's own local service;
 /// - an HTTP server's normalized address (`http://host:4096`, [`normalize_server_url`]);
 /// - `"<plugin>:<id>"` for a server a plugin contributes (`wsl:Ubuntu`, `ssh:prod`).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ServerKey(pub Arc<str>);
+
+impl fmt::Debug for ServerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ServerKey").field(&super::probe::redact_url_userinfo(self.as_str())).finish()
+    }
+}
 
 impl ServerKey {
     pub const SIDECAR: &'static str = "sidecar";
@@ -29,7 +35,7 @@ impl ServerKey {
 
     /// A contributed server's key, `<plugin>:<id>`.
     pub fn plugin(plugin: &str, id: &str) -> ServerKey {
-        ServerKey::new(format!("{plugin}:{id}"))
+        ServerKey(Arc::from([plugin, ":", id].concat()))
     }
 
     pub fn is_sidecar(&self) -> bool {
@@ -61,9 +67,15 @@ impl From<&str> for ServerKey {
 /// The namespace a server's client-side state is stored under: `"local"` for the app's own
 /// server (and the web app's canonical one), the key itself for every other server
 /// (`scope.ts:23-31`). Project use, drafts and side-panel state key by it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ServerScope(pub Arc<str>);
+
+impl fmt::Debug for ServerScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ServerScope").field(&super::probe::redact_url_userinfo(self.as_str())).finish()
+    }
+}
 
 impl ServerScope {
     pub const LOCAL: &'static str = "local";
@@ -107,12 +119,12 @@ pub fn session_route_key(dir: Option<&str>, session_id: Option<&str>) -> String 
 /// `SessionStateKey.from(scope, route)` (`scope.ts:39-45`): `<scope>\0<route>`, the key a
 /// session's side tabs and scroll keep in the global layout.
 pub fn session_state_key(scope: &ServerScope, route: &str) -> String {
-    format!("{}{SCOPE_SEPARATOR}{route}", scope.as_str())
-}
-
-/// `ScopedKey.from(scope, ...parts)` (`scope.ts:62-65`).
-pub fn scoped_key(scope: &ServerScope, parts: &[&str]) -> String {
-    std::iter::once(scope.as_str()).chain(parts.iter().copied()).collect::<Vec<_>>().join(&SCOPE_SEPARATOR.to_string())
+    let scope = scope.as_str();
+    let mut key = String::with_capacity(scope.len() + SCOPE_SEPARATOR.len_utf8() + route.len());
+    key.push_str(scope);
+    key.push(SCOPE_SEPARATOR);
+    key.push_str(route);
+    key
 }
 
 /// A tab's identity across every server a window shows (`tabKey`, `tabs.tsx:70-71`).
@@ -162,7 +174,11 @@ impl TabKey {
 
 impl fmt::Display for TabKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.encode())
+        // Writes `encode`'s parts straight into the formatter instead of a whole-key `String`.
+        match self {
+            TabKey::Draft(id) => write!(f, "draft:{id}"),
+            TabKey::Session { server, session_id } => write!(f, "{server}\n{}", session_href(server, session_id)),
+        }
     }
 }
 
@@ -242,8 +258,15 @@ pub fn normalize_server_url(input: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") { trimmed.to_owned() } else { format!("http://{trimmed}") };
-    Some(with_scheme.trim_end_matches('/').to_owned())
+    let mut url = match trimmed.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => ["https://", rest].concat(),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => ["http://", rest].concat(),
+        _ => ["http://", trimmed].concat(),
+    };
+    // Drops the trailing `/`s in place instead of copying the trimmed slice a second time.
+    let keep = url.trim_end_matches('/').len();
+    url.truncate(keep);
+    Some(url)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -289,6 +312,9 @@ pub fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
 
 /// `decodeURIComponent`, keeping a malformed escape as written.
 fn decode_component(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

@@ -38,7 +38,7 @@ pub fn reconcile(
 
 thread_local! {
     /// Last `(restore_cell_id, runtime_version, restore_version)` reconciled once hydrated.
-    static RECONCILE_STAMP: std::cell::Cell<Option<(u32, u64, u64)>> = const { std::cell::Cell::new(None) };
+    static RECONCILE_STAMP: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Reconciles `App`'s persisted per-server cutoffs once restore has hydrated.
@@ -101,5 +101,5 @@ pub fn archived_passes(session: &SessionInfo, cutoff: Option<i64>) -> bool {
     let Some(cutoff) = cutoff.filter(|&c| c > 0) else {
         return true;
     };
-    session.archived.unwrap_or(0) >= cutoff
+    session.archived().unwrap_or(0) >= cutoff
 }

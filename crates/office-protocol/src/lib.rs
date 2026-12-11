@@ -5,17 +5,26 @@
 //! the installed office engine survives across desktop updates unless `PROTOCOL_VERSION` or
 //! `OFFICE_ENGINE_REVISION` changes.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+#![cfg_attr(target_os = "macos", deny(unsafe_code))]
 
 pub mod cjk;
+pub mod gpu;
 mod links;
+#[cfg(target_os = "macos")]
+pub mod mach;
 
 use std::io::{self, Read, Write};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use links::{HyperlinkRegion, link_location, link_url};
+pub use gpu::{
+    AdapterLuid, GPU_LANE_VERSION, GpuAlphaMode, GpuColorSpace, GpuFrame, GpuLaneCapabilities,
+    GpuLaneOffer, GpuLaneStatus, GpuPixelFormat, GpuPoolSlot, GpuSlotRelease, GpuTransportKind,
+    MACOS_GPU_POOL_SLOTS, MAX_GPU_POOL_BYTES, MAX_GPU_POOL_SLOTS,
+};
+pub use links::{HyperlinkRegion, link_location, link_url, link_url_parts};
 
 /// Wire protocol version verified in the initial `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -131,6 +140,17 @@ pub enum Request {
     Cells { doc_id: u64, sheet: usize, range: Range, ticket: u64, purpose: Purpose },
     /// Query the scroll-coordinate rectangle of a cell.
     Position { doc_id: u64, sheet: usize, cell: [u32; 2], ticket: u64 },
+    /// Opt-in negotiation sent only when `Response::Hello` advertised compatible `gpu_lane`
+    /// capabilities. Requests same-adapter shared GPU frame transport for `offer.epoch`.
+    ConfigureGpuLane { offer: GpuLaneOffer },
+    /// Disables the shared GPU frame lane for `epoch`, reclaiming all pool slots on the engine
+    /// and returning to standard RGBA8 byte frames.
+    DisableGpuLane { epoch: u64, reason: String },
+    /// Host-to-engine release credit retiring a previously published shared GPU pool slot.
+    ReleaseGpuSlot { epoch: u64, slot_id: u32, generation: u64, release: GpuSlotRelease },
+    /// Hints the engine to retire idle shared GPU pool slots (sent only while a GPU lane is
+    /// active, e.g. on `App::on_rest`, never to older byte-only engines).
+    TrimGpuPool,
     /// Shut the engine down cleanly.
     Shutdown,
 }
@@ -140,11 +160,27 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     /// Sent once immediately after startup so the host verifies protocol compatibility.
-    Hello { protocol: u32, engine_version: String },
+    /// Older engines omit `gpu_lane`; older hosts ignore unknown fields.
+    Hello {
+        protocol: u32,
+        engine_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_lane: Option<GpuLaneCapabilities>,
+    },
+    /// Reply to `Request::ConfigureGpuLane` or asynchronous fallback notification on device loss.
+    GpuLane { status: GpuLaneStatus },
+    /// Registers or resizes one bounded shared GPU texture slot before any frame references it.
+    GpuSlotRegistered { slot: GpuPoolSlot },
+    /// Retires an idle shared GPU texture slot so the host updates its active pool byte quota
+    /// while preserving per-slot generation and release-fence monotonicity watermarks.
+    GpuSlotRetired { epoch: u64, slot_id: u32, generation: u64 },
     Opened { doc_id: u64, opened: Opened },
     Failed { doc_id: u64, error: String },
     /// Rendered page bitmap; `pixel_width * pixel_height * 4` RGBA8 bytes follow in binary payload.
     Page { doc_id: u64, page: usize, ticket: u64, css_width: f64, css_height: f64, pixel_width: u32, pixel_height: u32 },
+    /// Rendered page stored in a registered shared GPU texture slot (zero binary payload).
+    /// Carries the exact per-page `ticket` so distinct requested pages are never dropped.
+    PageGpu { doc_id: u64, page: usize, ticket: u64, css_width: f64, css_height: f64, frame: GpuFrame },
     PageFailed { doc_id: u64, page: usize, ticket: u64, error: String },
     Layout { doc_id: u64, sheet: usize, layout: Result<SheetLayout, String> },
     /// Rendered sheet viewport; `pixel_width * pixel_height * 4` RGBA8 bytes follow in binary payload.
@@ -159,6 +195,18 @@ pub enum Response {
         grid: GridMeta,
         links: Vec<HyperlinkRegion>,
         viewport: [f64; 4],
+    },
+    /// Rendered sheet viewport stored in a registered shared GPU texture slot (zero binary payload).
+    FrameGpu {
+        doc_id: u64,
+        sheet: usize,
+        ticket: u64,
+        css_width: f64,
+        css_height: f64,
+        grid: GridMeta,
+        links: Vec<HyperlinkRegion>,
+        viewport: [f64; 4],
+        frame: GpuFrame,
     },
     FrameFailed { doc_id: u64, sheet: usize, ticket: u64, error: String },
     Cells { doc_id: u64, sheet: usize, range: Range, ticket: u64, cells: Result<Vec<Vec<CellText>>, String> },

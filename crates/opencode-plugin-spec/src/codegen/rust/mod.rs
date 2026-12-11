@@ -2,13 +2,19 @@
 //! values through serde (any runtime's serde bridge), and the node
 //! tables let the host read `ui.*` props by key without building intermediate values.
 
+mod bindings;
+mod record_codecs;
+mod service_meta;
 mod types;
+
+pub use bindings::{runtime_files, validate_field_decode, validate_handle_type, validate_service_bindings};
 
 use std::collections::{BTreeSet, HashSet};
 
+use super::Out;
 use super::model::{Contract, TypeDef, TypeKind};
 use super::sig;
-use super::{GENERATED, Out};
+use service_meta::{halves_expr, head, quote_list, upper};
 use types::{RustField, pascal, snake};
 
 pub fn files(c: &Contract) -> Result<Vec<(String, String)>, String> {
@@ -21,29 +27,26 @@ pub fn files(c: &Contract) -> Result<Vec<(String, String)>, String> {
         ("mod.rs".to_owned(), module()),
         ("tokens.rs".to_owned(), tokens(c)),
         ("enums.rs".to_owned(), enums(c)),
-        ("specs.rs".to_owned(), records(c, "Contribution specs and the records nested in them.", &spec_types)?),
-        ("data.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 1).", data_a)?),
-        ("data_ext.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 2).", data_b)?),
+        ("handles.rs".to_owned(), handles(c)),
+        ("specs.rs".to_owned(), records(c, "Contribution specs and the records nested in them.", &spec_types, false)?),
+        ("data.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 1).", data_a, true)?),
+        ("data_ext.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 2).", data_b, true)?),
         ("nodes.rs".to_owned(), nodes(c)),
         ("registry.rs".to_owned(), registry(c)),
+        ("services.rs".to_owned(), service_meta::service_meta(c)?),
         ("manifest.rs".to_owned(), manifest(c)?),
     ])
 }
 
-fn head(o: &mut Out, doc: &str) {
-    o.line(&format!("//! {doc}"));
-    o.line(&format!("//! {GENERATED}"));
-    o.blank();
-}
-
 fn module() -> String {
+    const MODS: &[&str] = &["data", "data_ext", "enums", "handles", "manifest", "nodes", "registry", "services", "specs", "tokens"];
     let mut o = Out::default();
     head(&mut o, "The contract's generated Rust types.");
-    for m in ["data", "data_ext", "enums", "manifest", "nodes", "registry", "specs", "tokens"] {
+    for m in MODS {
         o.line(&format!("mod {m};"));
     }
     o.blank();
-    for m in ["data", "data_ext", "enums", "manifest", "nodes", "registry", "specs", "tokens"] {
+    for m in MODS {
         o.line(&format!("pub use {m}::*;"));
     }
     o.finish()
@@ -99,6 +102,31 @@ fn enums(c: &Contract) -> String {
     o.finish()
 }
 
+fn handles(c: &Contract) -> String {
+    let mut o = Out::default();
+    head(&mut o, "Opaque numeric handles and host-object marker types.");
+    let has_opaque = c.types.iter().any(|t| t.rust && t.kind == TypeKind::Opaque);
+    if has_opaque {
+        o.line("use serde::{Deserialize, Serialize};");
+    }
+    for t in c.types.iter().filter(|t| t.rust && t.kind == TypeKind::Opaque) {
+        if t.rust_repr.as_deref() == Some("u32") {
+            o.blank();
+            o.line(&format!("/// {}", t.doc));
+            o.line("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]");
+            o.line("#[serde(transparent)]");
+            o.line(&format!("pub struct {}(pub u32);", t.name));
+        }
+    }
+    for t in c.types.iter().filter(|t| t.rust && t.kind == TypeKind::Object) {
+        o.blank();
+        o.line(&format!("/// {}", t.doc));
+        o.line("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]");
+        o.line(&format!("pub struct {};", t.name));
+    }
+    o.finish()
+}
+
 /// Contribution specs, and the records only they hold.
 fn spec_records(c: &Contract) -> HashSet<&str> {
     let mut set: HashSet<&str> = c.contributions.iter().map(|k| k.spec.as_str()).collect();
@@ -120,7 +148,7 @@ fn spec_records(c: &Contract) -> HashSet<&str> {
     set
 }
 
-fn records(c: &Contract, doc: &str, list: &[&TypeDef]) -> Result<String, String> {
+fn records(c: &Contract, doc: &str, list: &[&TypeDef], exhaustive: bool) -> Result<String, String> {
     let mut o = Out::default();
     head(&mut o, doc);
     o.line("#![allow(unused_imports)]");
@@ -137,10 +165,13 @@ fn records(c: &Contract, doc: &str, list: &[&TypeDef]) -> Result<String, String>
         o.line(&format!("/// {}", t.doc));
         o.line("#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]");
         o.line("#[serde(rename_all = \"camelCase\")]");
-        o.line("#[non_exhaustive]");
+        if !exhaustive {
+            o.line("#[non_exhaustive]");
+        }
         o.line(&format!("pub struct {} {{", t.name));
+        let fields = c.fields_of(t);
         let (mut data, mut callbacks, mut handles) = (Vec::new(), Vec::new(), Vec::new());
-        for f in c.fields_of(t) {
+        for f in &fields {
             match types::field(c, &f.ty).map_err(|e| format!("{}.{}: {e}", t.name, f.name))? {
                 RustField::Data(ty) => {
                     o.line(&format!("    /// {}", f.doc));
@@ -151,20 +182,26 @@ fn records(c: &Contract, doc: &str, list: &[&TypeDef]) -> Result<String, String>
                         o.line("    #[serde(default, deserialize_with = \"crate::lenient::opt_seq\")]");
                     }
                     o.line(&format!("    pub {}: {ty},", snake(&f.name)));
-                    data.push(format!("\"{}\"", f.name));
+                    data.push(f.name.as_str());
                 }
                 RustField::DataOrCallback(ty) => {
                     o.line(&format!("    /// {}", f.doc));
                     o.line(&format!("    pub {}: {ty},", snake(&f.name)));
-                    data.push(format!("\"{}\"", f.name));
-                    callbacks.push(format!("\"{}\"", f.name));
+                    data.push(f.name.as_str());
+                    callbacks.push(f.name.as_str());
                 }
-                RustField::Callback => callbacks.push(format!("\"{}\"", f.name)),
-                RustField::Handle => handles.push(format!("\"{}\"", f.name)),
+                RustField::Callback => callbacks.push(f.name.as_str()),
+                RustField::Handle => handles.push(f.name.as_str()),
             }
         }
         o.line("}");
-        o.line(&format!("impl_record!({}, [{}], [{}], [{}]);", t.name, data.join(", "), callbacks.join(", "), handles.join(", ")));
+        o.line(&format!(
+            "impl_record!({}, [{}], [{}], [{}]);",
+            t.name,
+            quote_list(&data),
+            quote_list(&callbacks),
+            quote_list(&handles),
+        ));
     }
     Ok(o.finish())
 }
@@ -187,12 +224,7 @@ fn nodes(c: &Contract) -> String {
     o.line("string_enum! {");
     o.line("    /// What a node is for.");
     o.line("    pub enum NodeCategory {");
-    let categories: Vec<&str> = c.nodes.iter().map(|n| n.category.as_str()).fold(Vec::new(), |mut v, x| {
-        if !v.contains(&x) {
-            v.push(x);
-        }
-        v
-    });
+    let categories = unique_order(c.nodes.iter().map(|n| n.category.as_str()));
     for cat in &categories {
         o.line(&format!("        /// `{cat}` nodes."));
         o.line(&format!("        {} = \"{cat}\",", pascal(cat)));
@@ -218,15 +250,10 @@ fn nodes(c: &Contract) -> String {
     o.line("    /// Its props, by key.");
     o.line("    pub fn props(self) -> &'static PropsSpec {");
     o.line("        match self {");
-    let props: Vec<&str> = c.nodes.iter().map(|n| n.props.as_str()).fold(Vec::new(), |mut v, x| {
-        if !v.contains(&x) {
-            v.push(x);
-        }
-        v
-    });
+    let props = unique_order(c.nodes.iter().map(|n| n.props.as_str()));
     for p in &props {
         let names: Vec<String> = c.nodes.iter().filter(|n| n.props == *p).map(|n| format!("Self::{}", pascal(&n.name))).collect();
-        o.line(&format!("            {} => &{},", names.join(" | "), const_name(p)));
+        o.line(&format!("            {} => &{},", names.join(" | "), upper(p)));
     }
     o.line("        }");
     o.line("    }");
@@ -245,10 +272,10 @@ fn nodes(c: &Contract) -> String {
     emitted.sort_unstable();
     for p in emitted {
         let Some(t) = c.type_def(p) else { continue };
-        let base = t.extends.first().map(|b| format!("Some(&{})", const_name(b))).unwrap_or_else(|| "None".to_owned());
+        let base = t.extends.first().map(|b| format!("Some(&{})", upper(b))).unwrap_or_else(|| "None".to_owned());
         o.blank();
         o.line(&format!("/// `{p}`."));
-        o.line(&format!("pub static {}: PropsSpec = PropsSpec::new(\"{p}\", {base}, &[", const_name(p)));
+        o.line(&format!("pub static {}: PropsSpec = PropsSpec::new(\"{p}\", {base}, &[", upper(p)));
         for f in &t.fields {
             let required = !f.ty.trim_end().ends_with('?');
             o.line(&format!("    PropSpec::new(\"{}\", {}, {required}),", f.name, types::prop(c, &f.ty)));
@@ -258,8 +285,14 @@ fn nodes(c: &Contract) -> String {
     o.finish()
 }
 
-fn const_name(props: &str) -> String {
-    snake(props).trim_start_matches("r#").to_ascii_uppercase()
+fn unique_order<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for item in iter {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn registry(c: &Contract) -> String {
@@ -272,10 +305,6 @@ fn registry(c: &Contract) -> String {
     o.line(&format!("pub const CONTRACT: &str = \"{}\";", c.contract));
     o.line(&format!("pub const CONTRACT_MAJOR: u16 = {major};"));
     o.line(&format!("pub const CONTRACT_MINOR: u16 = {minor};"));
-    let halves = |list: &[String]| -> String {
-        let names: Vec<String> = list.iter().map(|h| format!("Half::{}", pascal(h))).collect();
-        format!("&[{}]", names.join(", "))
-    };
     o.blank();
     o.line("string_enum! {");
     o.line("    /// A contribution kind, by its contract name.");
@@ -307,7 +336,7 @@ fn registry(c: &Contract) -> String {
     o.line("    pub fn halves(self) -> &'static [Half] {");
     o.line("        match self {");
     for k in &c.contributions {
-        o.line(&format!("            Self::{} => {},", pascal(&k.kind), halves(&k.halves)));
+        o.line(&format!("            Self::{} => {},", pascal(&k.kind), halves_expr(&k.halves, "Half")));
     }
     o.line("        }");
     o.line("    }");
@@ -328,7 +357,7 @@ fn registry(c: &Contract) -> String {
     o.line("    pub fn halves(self) -> &'static [Half] {");
     o.line("        match self {");
     for s in &c.services {
-        o.line(&format!("            Self::{} => {},", s.name, halves(&s.halves)));
+        o.line(&format!("            Self::{} => {},", s.name, halves_expr(&s.halves, "Half")));
     }
     o.line("        }");
     o.line("    }");
@@ -337,8 +366,8 @@ fn registry(c: &Contract) -> String {
     o.line("    pub fn members(self) -> &'static [&'static str] {");
     o.line("        match self {");
     for s in &c.services {
-        let names: Vec<String> = s.members.iter().map(|m| format!("\"{}\"", m.name)).collect();
-        o.line(&format!("            Self::{} => &[{}],", s.name, names.join(", ")));
+        let names: Vec<&str> = s.members.iter().map(|m| m.name.as_str()).collect();
+        o.line(&format!("            Self::{} => &[{}],", s.name, quote_list(&names)));
     }
     o.line("        }");
     o.line("    }");
@@ -359,7 +388,7 @@ fn registry(c: &Contract) -> String {
     o.line("    pub fn halves(self) -> &'static [Half] {");
     o.line("        match self {");
     for e in &c.events {
-        o.line(&format!("            Self::{} => {},", e.name, halves(&e.halves)));
+        o.line(&format!("            Self::{} => {},", e.name, halves_expr(&e.halves, "Half")));
     }
     o.line("        }");
     o.line("    }");

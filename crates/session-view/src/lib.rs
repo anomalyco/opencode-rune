@@ -7,12 +7,13 @@
 //! reveal, Working/Copy/Interrupted tail), linear bottom fade, two-layer live overlay scroll bar,
 //! and "Jump to latest", with no OpenCode (Rune)-only shell or side-panel assumptions inside.
 
+#![forbid(unsafe_code)]
+
 pub use opencode_runtime::detail;
 pub use opencode_ui::keymap::base as keymap;
-pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, roll, scroller, sheet, themes};
+pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, portal, roll, scroller, sheet, themes};
 
 pub mod activity;
-pub mod agent_start;
 pub mod arrivals;
 pub mod compaction;
 pub mod composer;
@@ -21,11 +22,13 @@ pub mod diagram;
 pub mod disclosure;
 pub mod experiments;
 pub mod dock;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;
 pub mod fold;
 pub mod follow;
 pub mod genui;
 pub mod images;
+pub mod media;
 mod video;
 pub mod jump;
 pub mod knobs;
@@ -38,6 +41,7 @@ pub mod returning;
 pub mod run_state;
 pub mod session_chips;
 pub mod sources_chip;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod story;
 pub mod style;
 pub mod subagent_card;
@@ -49,6 +53,34 @@ pub mod turn_diff;
 pub mod turn_errors;
 pub mod turns;
 pub mod usage;
+pub use timeline::user_markdown;
+pub use tools::fallback::ScriptFileFallback;
+
+/// Trims UI-thread timeline and tool TLS caches to active session(s) (`keep_sessions`), shrinking
+/// map/buffer capacities while keeping active sessions warm for 0 ms resume.
+/// Pass `full_rest = true` on `App::on_rest` idle passes and `false` on periodic maintenance.
+pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
+    timeline::rest_trim(keep_sessions, full_rest);
+    tools::rest_trim(keep_sessions, full_rest);
+}
+
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches and execute-code
+/// `VIEWABLE` sets against all open/kept sessions (preserving 0 ms tab switches and keeping
+/// visible active tool diffs warm; tool byte LRUs trim on 5-minute maintenance and full rest).
+pub fn trim_caches_active(keep_sessions: &[&str]) {
+    timeline::retain_sessions(keep_sessions);
+    tools::plain::retain_viewable_sessions(keep_sessions);
+}
+
+/// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code
+/// TLS caches (`projection`, `turn_cache`, `group_hash`, `stamp_cache`, `turn_of`, `VIEWABLE`).
+pub fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    timeline::forget_sessions(session_ids);
+    tools::plain::forget_viewable_sessions(session_ids);
+}
 pub mod user_parts;
 pub mod user_quotes;
 pub mod working;
@@ -115,6 +147,25 @@ pub trait TimelineHost: Sized + 'static {
     fn display_hz(&self) -> Option<f64> {
         None
     }
+    /// Window-scoped settled rendering tier (`Cx::render_tier`), or `None` while probing /
+    /// awaiting CPU-first handover or in an unclassified runtime.
+    fn render_tier(&self) -> Option<rune::RenderTier> {
+        None
+    }
+    /// Whether this host is settled on a software rendering tier (`SoftwareCpu`, `SoftwareGpu`,
+    /// or permanent web `CpuCanvas`). Returns `false` on hardware GPUs and while the tier is
+    /// still `None` (probing / pending handover).
+    fn is_settled_software(&self) -> bool {
+        crate::style::permanent_cpu_canvas()
+            || self.render_tier().is_some_and(rune::RenderTier::is_software)
+    }
+    /// Whether decorative streaming reveals and incidental shimmer/fade/spring loops should adapt
+    /// for a settled software renderer: `true` only when settled on software and the user has NOT
+    /// explicitly enabled `smoothTimelineV2`. Always `false` on hardware GPUs and pending handover
+    /// frames. Callers must still check [`Self::reduced_motion`] first so reduced motion wins.
+    fn software_decorative_reduced(&self) -> bool {
+        self.is_settled_software() && !self.smooth_timeline()
+    }
     /// Raw wall-clock snapshot, without a reactive subscription. Labels use the coarse clocks.
     fn now_ms(&self) -> i64 {
         0
@@ -136,8 +187,24 @@ pub trait TimelineHost: Sized + 'static {
     fn smooth_timeline(&self) -> bool {
         false
     }
+    /// Whether scroll-to-bottom glides should animate: preserves scroll physics on default settled
+    /// software renderers while honoring `reduced_motion` and explicit `smoothTimelineV2 = false`.
+    fn smooth_scroll(&self) -> bool {
+        !self.reduced_motion() && (self.smooth_timeline() || self.software_decorative_reduced())
+    }
+    /// Settings › Experimental › Timeline icon tiles: draw standalone subagents, background
+    /// scripts, shells, and notices on unified 22 pt outline icon tiles.
+    fn timeline_tiles(&self) -> bool {
+        false
+    }
 
     fn active_session_id(&self) -> Option<&str>;
+    /// Whether `active_session_id()`'s timeline is currently visible on screen (not covered by a
+    /// full-page surface such as Settings), so streaming pacers pause wakes and snap unwatched
+    /// bytes cleanly while occluded.
+    fn is_timeline_visible(&self) -> bool {
+        true
+    }
     fn transcript(&self, _session: &str) -> Option<&Transcript> {
         None
     }
@@ -209,6 +276,12 @@ pub trait TimelineHost: Sized + 'static {
 
     fn is_session_live(&self, session: &str) -> bool {
         Self::with_transcript(self, session, Transcript::busy).unwrap_or(false)
+    }
+    /// Whether `session`'s own server execution is currently active (matching official
+    /// `data.session.status(id) === "running"`), excluding undelivered local inbox prompts and
+    /// descendant subagents.
+    fn is_session_executing(&self, session: &str) -> bool {
+        !self.is_session_stopped(session) && self.is_session_live(session)
     }
     fn is_session_stopped(&self, _session: &str) -> bool {
         false
@@ -295,10 +368,25 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Desktop supplies contextual actions and resolves media on the session's own machine.
     fn reply_link_menu(&mut self, _url: &str, _press: rune::PointerPress, _tx: &mut Tx) -> bool { false }
-    fn reply_video_source(&self, _url: &str) -> Option<String> { None }
-    fn load_reply_video(&mut self, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    /// Settings › Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
+    fn transcript_media(&self) -> bool { false }
+    fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
+    fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    /// The display path of each video or audio file a gallery names in reply inline code (its
+    /// path and folder hint), in order, once the host knows the file is there; `None` while it
+    /// checks or when the path names nothing. The call itself does no disk or network I/O.
+    fn reply_media_sources(&self, _session: &str, _files: &[(&str, Option<&str>)], _lookup: bool) -> Vec<Option<String>> { Vec::new() }
+    /// Changes whenever a [`TimelineHost::reply_media_sources`] answer may have, so rows with media
+    /// galleries build again.
+    fn reply_media_version(&self, _session: &str) -> u64 { 0 }
+    /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
+    fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
 
     fn open_link(&mut self, _url: &str, _tx: &mut Tx) {}
+    /// Opens a validated external URL in the user's browser (`platform.openExternal`, `<a target="_blank">`).
+    fn open_external(&mut self, url: &str, tx: &mut Tx) {
+        self.open_link(url, tx);
+    }
     /// A right-click in the timeline on `at`: a message, an image, or an image in a message.
     /// By default an image gets its own items (`images::menu`) and a message nothing.
     fn context_menu(&mut self, at: images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
@@ -325,14 +413,21 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_link_help(_url: &str) -> Option<String> {
         None
     }
+    /// Changes whenever [`TimelineHost::reply_link_help`] may return a different tooltip for the
+    /// same URL (for example when the open session's directory or known file list changes).
+    /// Returning `None` leaves Markdown link tooltips unkeyed so custom dynamic implementations
+    /// stay fresh without explicit invalidation.
+    fn reply_link_help_version() -> Option<u64> {
+        None
+    }
     /// The inline code in finished reply `body` that names a file the host found, mapped to an
     /// optional hover tooltip shown when the resolved target differs from what was written
     /// (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
-    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+    fn code_links(&self, _session: &str, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         None
     }
     /// Changes whenever a [`TimelineHost::code_links`] answer may have, so rows with code build again.
-    fn code_links_version(&self) -> u64 {
+    fn code_links_version(&self, _session: &str) -> u64 {
         0
     }
     /// A reply's Markdown as the host wants it drawn, e.g. its own ids made links; `None` draws
@@ -360,6 +455,11 @@ pub trait TimelineHost: Sized + 'static {
         } else {
             model.id.clone()
         }
+    }
+    /// If switching from `previous` to `model` is a speed change on the same base model, returns
+    /// `Some(Some(speed_id))` for a named speed or `Some(None)` for standard speed (`opencode#69456`).
+    fn model_speed_switch(&self, _model: &ModelRef, _previous: &ModelRef) -> Option<Option<String>> {
+        None
     }
     /// A button beside call `call`'s row in session `session`: it opens what the call touched in
     /// the host's side panel (a read file at its lines); `None` for none. A press on the row
@@ -389,6 +489,15 @@ pub trait TimelineHost: Sized + 'static {
     }
     fn subagent_run(&self, _parent: &str, _call: &str, _child: Option<&str>, status: &ToolStatus) -> subagent_card::Run {
         subagent_card::Run::from_status(status)
+    }
+    /// Whether child session `child` (or a subagent below it) has an open permission or question
+    /// waiting on the user.
+    fn subagent_waiting(&self, _child: &str) -> bool {
+        false
+    }
+    /// Whether background shell `shell` is currently running on the server.
+    fn shell_running(&self, _shell: &str) -> bool {
+        false
     }
     fn prefetch_subagent(&self, _child: &str) {}
     fn open_subagent(&mut self, _parent: &str, _child: &str, _title: &str, _agent: &str, _tx: &mut Tx) {}
@@ -538,6 +647,33 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Loads that diff again after a failure.
     fn retry_turn_diff(&mut self, _session: &str, _from: &str) {}
+    /// Fallback content for a script file change that arrived without an inline `patch`.
+    /// When `request_load` is true (the row is expanded) and the file is not yet loaded, the host
+    /// may queue an async read and return [`ScriptFileFallback::Loading`].
+    fn script_file_fallback(
+        &self,
+        _session: &str,
+        _msg: &str,
+        _path: &str,
+        _request_load: bool,
+    ) -> ScriptFileFallback<'_> {
+        ScriptFileFallback::Unloaded
+    }
+    /// Monotonic version bumped whenever a script fallback file starts, finishes loading, or
+    /// changes state in `session`, invalidating open fallback rows without idle repaint churn.
+    fn script_file_version(&self, _session: &str) -> u64 {
+        0
+    }
+    /// Starts (or retries) an asynchronous read of `path` for `session`.
+    fn load_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Releases any script-fallback cache pin held for `path` when its row collapses.
+    fn unpin_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Whether [`Self::open_script_file`] can open a script-changed file in the host's file viewer.
+    fn can_open_script_file(&self) -> bool {
+        false
+    }
+    /// Opens `path` (workspace-relative or absolute) in the host's file viewer.
+    fn open_script_file(&mut self, _session: &str, _path: &str, _tx: &mut Tx) {}
     /// The key of the pane the timeline scrolls in, header and composer included: Desktop's
     /// timeline viewport runs under both, and Jump to latest shows past its height from the end.
     /// Rune measures it as the timeline scrolls, so no view reads it. None: the timeline's own.
@@ -548,10 +684,36 @@ pub trait TimelineHost: Sized + 'static {
     fn lane_align(&self) -> jump::Align {
         jump::Align::Start
     }
+    /// Whether a raised composer-surface card (`Pal::ring_out(p.bg_base)` + `p.raised`) sits
+    /// directly below `timeline-area`'s bottom edge, so `JumpStyle::ComposerTab` can dock flush
+    /// onto its top rim; `false` falls back to a self-contained closed capsule.
+    fn composer_rim_card(&self) -> bool {
+        false
+    }
     /// Settings › Preferences › Timeline width: the column the timeline draws at.
     fn content_width(&self) -> f32 {
         style::CONTENT_W
     }
+    /// Pending primary-session `env-secret` form matching `call_id` or `name` (`request_secret`).
+    fn secret_form_pending(&self, _call_id: &str, _name: &str) -> Option<dock::secret::PendingSecretForm> {
+        None
+    }
+    /// Ephemeral masked-input draft for pending `env-secret` form `form_id`.
+    fn secret_draft(&self, _form_id: &str) -> Option<&dock::secret::Draft> {
+        None
+    }
+    /// Mutable ephemeral draft for pending `env-secret` form `form_id`, initializing with `default_scope`.
+    fn secret_draft_mut(
+        &mut self,
+        _form_id: &str,
+        _default_scope: opencode_kit::model::EnvSecretScope,
+    ) -> Option<&mut dock::secret::Draft> {
+        None
+    }
+    /// Saves a write-only environment secret and replies to its `env-secret` form.
+    fn secret_save(&mut self, _req: dock::secret::SaveRequest, _tx: &mut Tx) {}
+    /// Dismisses/cancels a pending `env-secret` form.
+    fn secret_dismiss(&mut self, _form_id: &str, _tx: &mut Tx) {}
 }
 
 /// Full timeline region: virtualized message stack, linear bottom fade, live overlay scroll bar,
@@ -615,9 +777,11 @@ pub fn poll_math<S: TimelineHost>(s: &S) -> bool {
     changed
 }
 
-/// All ⌘⇧K knob groups owned by `session-view`.
+/// All ⌥⇧⌘K knob groups owned by `session-view`.
 pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TIMELINE_GROUP,
+    jump::GROUP,
+    knobs::TILES,
     knobs::TABLES,
     disclosure::GROUP,
     knobs::WORKING,

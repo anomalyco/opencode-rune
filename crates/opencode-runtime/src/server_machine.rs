@@ -4,11 +4,29 @@
 //! keeps the draft so the dialog shows its values as it goes, and ignores every later event, so
 //! the form closes at most once. Desktop has no camera, so the scanner never shows.
 
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use rune::SecretString;
+
 use crate::pairing;
 
 /// A backstop for a check that never answers: above the slowest real path (redeeming a link, then
 /// two 30 s health checks).
 pub const CONNECT_TIMEOUT_MS: u64 = 75_000;
+
+/// Process-scoped monotonic counter for submission attempts so a late async result from a closed
+/// dialog can never collide with a submission started after reopening.
+static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+
+fn next_attempt() -> u64 {
+    NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Overwrites every byte (including spare capacity) of `s` with volatile zeros and empties it.
+pub fn wipe_string(s: &mut String) {
+    drop(SecretString::from(std::mem::take(s)));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -21,30 +39,52 @@ pub enum Field {
     Link,
     Url,
     Name,
-    Password,
 }
 
 /// The saved server an edit started from, as it is now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Original {
     pub url: String,
     pub name: Option<String>,
-    pub password: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<SecretString>,
     pub unauthorized: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for Original {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Original")
+            .field("url", &opencode_kit::servers::redact_url_userinfo(&self.url))
+            .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("password", &self.password)
+            .field("unauthorized", &self.unauthorized)
+            .finish()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Target {
     Add,
     Edit(Original),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Non-secret form fields; the password stays solely in the host's non-`Clone` `SecretInput` until submit.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub link: String,
     pub url: String,
     pub name: String,
-    pub password: String,
+}
+
+impl fmt::Debug for Draft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Draft")
+            .field("link", &if self.link.is_empty() { "" } else { "[REDACTED]" })
+            .field("url", &opencode_kit::servers::redact_url_userinfo(&self.url))
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,28 +94,52 @@ pub enum Error {
     AddressInvalid,
     /// Already worded: why the link didn't redeem.
     Redeem(String),
+    /// The server answered HTTP 401 for the supplied credentials.
+    Unauthorized,
     ConnectionFailed,
 }
 
 /// Where a server lives.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Http {
     pub url: String,
-    pub password: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<SecretString>,
+}
+
+impl fmt::Debug for Http {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Http")
+            .field("url", &opencode_kit::servers::redact_url_userinfo(&self.url))
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("password", &self.password)
+            .finish()
+    }
 }
 
 /// A saved server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Saved {
     pub http: Http,
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Save {
     Add(Saved),
     /// The edit moved the server to another address.
     Replace { original: String, server: Saved },
+}
+
+impl fmt::Debug for Save {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Add(server) => f.debug_tuple("Add").field(server).finish(),
+            Self::Replace { original, server } => f.debug_struct("Replace")
+                .field("original", &opencode_kit::servers::redact_url_userinfo(original))
+                .field("server", server).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,8 +149,10 @@ pub enum Status {
     Closed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct State {
+    /// Most recent submission attempt started by this form (`0` before its first submit); issued
+    /// attempts come from a process-wide monotonic counter starting at `1`.
     pub attempt: u64,
     pub target: Target,
     pub method: Method,
@@ -97,7 +163,8 @@ pub struct State {
 pub enum Event {
     MethodChanged(Method),
     FieldChanged(Field, String),
-    Submitted,
+    /// The host's secure password field was edited; clears any error without cloning the secret.
+    PasswordChanged,
     SubmitSucceeded { attempt: u64, http: Http },
     SubmitFailed { attempt: u64, error: Error },
     SubmitTimedOut { attempt: u64 },
@@ -106,7 +173,7 @@ pub enum Event {
     Disposed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Effect {
     /// Redeem the link, then check the server: the edited address first, since the token works on
     /// every address of its server.
@@ -116,6 +183,19 @@ pub enum Effect {
     TimerStop,
     Save(Save),
     Close { saved: bool },
+}
+
+impl fmt::Debug for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectLink { attempt, .. } => f.debug_struct("ConnectLink").field("attempt", attempt).finish_non_exhaustive(),
+            Self::ConnectHttp { attempt, http } => f.debug_struct("ConnectHttp").field("attempt", attempt).field("http", http).finish(),
+            Self::TimerStart { attempt } => f.debug_struct("TimerStart").field("attempt", attempt).finish(),
+            Self::TimerStop => f.write_str("TimerStop"),
+            Self::Save(save) => f.debug_tuple("Save").field(save).finish(),
+            Self::Close { saved } => f.debug_struct("Close").field("saved", saved).finish(),
+        }
+    }
 }
 
 impl State {
@@ -129,7 +209,6 @@ impl State {
                     link: String::new(),
                     url: o.url.clone(),
                     name: o.name.clone().unwrap_or_default(),
-                    password: o.password.clone().unwrap_or_default(),
                 },
             ),
         };
@@ -143,6 +222,14 @@ impl State {
         }
     }
 
+    fn close(&mut self) {
+        if let Target::Edit(o) = &mut self.target {
+            o.username = None;
+            o.password = None;
+        }
+        self.status = Status::Closed;
+    }
+
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         if self.status == Status::Closed {
             return Vec::new();
@@ -150,7 +237,7 @@ impl State {
         match event {
             Event::Disposed => {
                 let submitting = matches!(self.status, Status::Submitting { .. });
-                self.status = Status::Closed;
+                self.close();
                 if submitting { vec![Effect::TimerStop] } else { Vec::new() }
             }
             Event::OriginalSynced(original) => self.synced(original),
@@ -177,7 +264,6 @@ impl State {
                     Field::Link => &mut self.draft.link,
                     Field::Url => &mut self.draft.url,
                     Field::Name => &mut self.draft.name,
-                    Field::Password => &mut self.draft.password,
                 };
                 if *slot != value || errored {
                     *slot = value;
@@ -185,24 +271,33 @@ impl State {
                 }
                 Vec::new()
             }
-            Event::Submitted => self.submit(),
+            Event::PasswordChanged => {
+                if self.error().is_some() {
+                    self.status = Status::Editing { error: None };
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
 
     /// Where the form points: a pasted pairing link wins, in either field; else the address and
-    /// password.
-    fn submit(&mut self) -> Vec<Effect> {
+    /// password. Reads `password` by borrow (from `SecretInput::expose_secret`) and allocates a
+    /// non-`Clone`, capacity-zeroizing `SecretString` only when starting an HTTP check.
+    pub fn submit(&mut self, password: &str) -> Vec<Effect> {
+        if self.status == Status::Closed || matches!(self.status, Status::Submitting { .. }) {
+            return Vec::new();
+        }
         let value = if self.method == Method::Link { self.draft.link.clone() } else { self.draft.url.clone() };
-        let attempt = self.attempt + 1;
-        let original = match &self.target {
-            Target::Edit(o) => Some(o.clone()),
-            Target::Add => None,
-        };
         if pairing::pairing_link(&value).is_some() {
+            let preferred = match &self.target {
+                Target::Edit(o) => Some(o.url.clone()),
+                Target::Add => None,
+            };
+            let attempt = next_attempt();
             self.attempt = attempt;
             self.status = Status::Submitting { attempt };
-            return vec![Effect::ConnectLink { attempt, link: value, preferred: original.map(|o| o.url) }, Effect::TimerStart { attempt }];
+            return vec![Effect::ConnectLink { attempt, link: value, preferred }, Effect::TimerStart { attempt }];
         }
         if pairing::legacy_pairing_link(&value) {
             self.status = Status::Editing { error: Some(Error::LinkLegacy) };
@@ -224,21 +319,33 @@ impl State {
             self.status = Status::Editing { error: Some(Error::AddressInvalid) };
             return Vec::new();
         };
-        let password = Some(self.draft.password.clone()).filter(|p| !p.is_empty());
+        let password = (!password.is_empty()).then_some(password);
         let name = Some(self.draft.name.trim().to_owned()).filter(|n| !n.is_empty());
         // Nothing changed: close, unless the server rejects these credentials, so saving checks them.
-        if let Some(o) = &original
+        if let Target::Edit(o) = &self.target
             && !o.unauthorized
             && url == o.url
             && name == o.name
-            && password == o.password
+            && match (password, o.password.as_ref()) {
+                (None, None) => true,
+                (Some(pw), Some(orig)) => orig.ct_eq_str(pw),
+                _ => false,
+            }
         {
-            self.status = Status::Closed;
+            self.close();
             return vec![Effect::Close { saved: false }];
         }
+        let username = match &self.target {
+            Target::Edit(o) if password.is_some() && url == o.url => o.username.clone(),
+            _ => None,
+        };
+        let attempt = next_attempt();
         self.attempt = attempt;
         self.status = Status::Submitting { attempt };
-        vec![Effect::ConnectHttp { attempt, http: Http { url, password } }, Effect::TimerStart { attempt }]
+        vec![
+            Effect::ConnectHttp { attempt, http: Http { url, username, password: password.map(SecretString::new) } },
+            Effect::TimerStart { attempt },
+        ]
     }
 
     fn saved(&mut self, http: Http) -> Vec<Effect> {
@@ -251,7 +358,7 @@ impl State {
             Target::Edit(o) if o.url != server.http.url => Save::Replace { original: o.url.clone(), server },
             _ => Save::Add(server),
         };
-        self.status = Status::Closed;
+        self.close();
         vec![Effect::TimerStop, Effect::Save(save), Effect::Close { saved: true }]
     }
 
@@ -260,7 +367,7 @@ impl State {
         // The edited server was removed elsewhere: there is nothing left to save to.
         let Some(original) = original else {
             let submitting = matches!(self.status, Status::Submitting { .. });
-            self.status = Status::Closed;
+            self.close();
             let mut out = if submitting { vec![Effect::TimerStop] } else { Vec::new() };
             out.push(Effect::Close { saved: false });
             return out;

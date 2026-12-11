@@ -5,7 +5,7 @@ use super::*;
 use crate::detail::{Detail, Placement, notice_placement};
 
 fn step_has_job(a: &model::Assistant, id: &str) -> bool {
-    a.parts.iter().any(|p| matches!(p, Part::Tool { payload, .. } if payload.summary().job_id.as_str() == Some(id)))
+    a.parts.iter().any(|p| matches!(p, Part::Tool(t) if t.payload.summary().job_id_str() == Some(id)))
 }
 
 fn turn_owns_job(
@@ -69,7 +69,7 @@ pub(super) fn rows(
     for i in span.clone() {
         if let Message::Notice(n) = &messages[i] && notice_placement(n, detail) == Placement::Separate {
             let pt = if crate::turn_errors::is_divider(n) { 0.0 } else { rhythm::NOTICE_PT };
-            out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: i, alongside: None, from: None, run: Run::default(), pt }, streaming: false, under: 0.0, divider: None });
+            out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: i as u32, alongside: None, from: None, run: Run::default(), pt }, streaming: false });
         }
     }
     let at_end = span.end == messages.len();
@@ -79,10 +79,10 @@ pub(super) fn rows(
         let m = &messages[i];
         let Message::User { id, text } = m else { continue };
         let above = prev.is_some_and(|p| joins(p, m));
-        let below = prompts.peek().map_or_else(|| at_end && pending.is_some_and(|n| prompts_join(text, n)), |n| joins(m, &messages[*n]));
+        let below = prompts.peek().map_or_else(|| at_end && pending.is_some_and(|n| super::parts::prompts_join_prose(text, n)), |n| joins(m, &messages[*n]));
         let top = prompt_images_in(out, id, older || has_prior, above);
-        if !text.trim().is_empty() || !model::user_comments(id).is_empty() {
-            out.push(RowSpec { key: format!("u-{id}"), content: RowContent::User { message: i, above, below, top }, streaming: false, under: 0.0, divider: None });
+        if !text.is_blank() || !model::user_comments(id).is_empty() {
+            out.push(RowSpec { key: format!("u-{id}"), content: RowContent::User { message: i, above, below, top }, streaming: false });
         }
         prev = Some(m);
     }

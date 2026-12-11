@@ -6,21 +6,31 @@
 //! key, up to four: a chord such as Ctrl+K Ctrl+C (opencode#64395). Unbind clears it while
 //! recording; Reset to defaults clears every change.
 
-use opencode_i18n::t;
-use opencode_ui::focus::FocusExt;
-use opencode_ui::keymap::{Section, all, overrides, sequence};
-use rune::{Chord, ChordKey, ChordMod, El, Key, KeyEvent, KeyPlatform, Keybind, TextEdit, TextStyle, Tx, col, icon, row, text};
-use opencode_ui::palette::Pal;
-use rune_theme_opencode::icons as ic;
+mod cache;
+mod render;
 
-use super::{filter_field, ghost_button, header_beside, tab_no_results};
+pub use render::view;
+
+use opencode_i18n::t;
+use opencode_ui::keymap::{overrides, sequence};
+use rune::{Chord, ChordKey, ChordMod, Key, KeyBindings, KeyEvent, KeyPlatform, KeySequence, Keymap, TextEdit, Tx};
+
+use self::cache::entries;
 use crate::change_settings;
 use crate::host::SettingsHost;
 
-const TITLE: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
-const KEYS: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
-const KEYS_BUTTON: TextStyle = KEYS.features("\"tnum\"");
-const UNASSIGNED: TextStyle = TITLE.features("\"tnum\"");
+/// Reserved capture id for the single-chord terminal leader key (`Settings::terminal_leader_key`).
+pub const LEADER_KEY_ID: &str = "terminal.leaderKey";
+
+/// Whether `chord` carries a shortcut modifier suitable for a terminal leader prefix.
+/// Disallows bare and Shift-only keys so normal terminal typing can never be locked out.
+fn has_leader_modifier(chord: Chord) -> bool {
+    chord.has(ChordMod::Primary)
+        || chord.has(ChordMod::Ctrl)
+        || chord.has(ChordMod::Alt)
+        || chord.has(ChordMod::Super)
+        || chord.has(ChordMod::Hyper)
+}
 
 #[derive(Default)]
 pub struct State {
@@ -120,87 +130,27 @@ impl Capture {
                 Vec::new()
             }
             (Event::Stroke { chord, taken }, Some(id)) => {
+                if id == LEADER_KEY_ID {
+                    if !has_leader_modifier(chord) {
+                        return Vec::new();
+                    }
+                    *self = Self::Idle;
+                    return vec![Effect::Bind { id, spec: chord.to_string() }];
+                }
                 let mut strokes = self.prefix().to_vec();
                 strokes.push(chord);
                 // A clashing key keeps recording, so the next press tries again.
                 if !taken.is_empty() {
                     return vec![Effect::Conflict { keys: sequence::label(&strokes), titles: taken }];
                 }
+                let Ok(seq) = KeySequence::from_chords(strokes) else {
+                    return Vec::new();
+                };
                 *self = Self::Saved(id.clone());
-                vec![Effect::Bind { id, spec: sequence::spec(&strokes) }]
+                vec![Effect::Bind { id, spec: seq.to_string() }]
             }
         }
     }
-}
-
-struct Entry {
-    id: String,
-    title: String,
-    section: Section,
-    /// Every combo of its keybind as strokes: one for a plain shortcut, more for a chord.
-    chords: Vec<Vec<Chord>>,
-    /// The combo its row shows (`firstCombo`); empty when it has none.
-    first: Vec<Chord>,
-}
-
-impl Entry {
-    fn new(id: String, title: String, section: Section, keybind: &Keybind, bound: &[sequence::Bound]) -> Self {
-        let mine = bound.iter().filter(|b| b.id == id);
-        let first = mine.clone().find(|b| b.first).map(|b| b.strokes.clone()).or_else(|| keybind.chords().first().map(|c| vec![*c])).unwrap_or_default();
-        let chords = keybind.chords().iter().map(|c| vec![*c]).chain(mine.map(|b| b.strokes.clone())).collect();
-        Self { id, title, section, chords, first }
-    }
-}
-
-/// `groupFor`: a command without a section of its own goes by its id's prefix.
-fn group_for(id: &str) -> Section {
-    let starts = |p: &[&str]| p.iter().any(|x| id.starts_with(x));
-    if starts(&["model.", "agent.", "mcp."]) {
-        Section::Models
-    } else if starts(&["file.", "fileTree."]) {
-        Section::Navigation
-    } else if starts(&["prompt."]) {
-        Section::Prompt
-    } else if starts(&["terminal."]) {
-        Section::Terminal
-    } else if starts(&["session.", "message.", "permissions.", "steps.", "review."]) {
-        Section::Session
-    } else {
-        Section::General
-    }
-}
-
-fn entries(s: &dyn SettingsHost) -> Vec<Entry> {
-    let bound = sequence::all();
-    let mut out: Vec<Entry> = all()
-        .iter()
-        .filter(|b| b.listed)
-        .map(|b| Entry::new(b.id.to_owned(), b.title(), b.section, b.bind.keybind(), &bound))
-        .collect();
-    for c in s.commands_catalog() {
-        if c.has_keys || out.iter().any(|e| e.id == c.id) {
-            continue;
-        }
-        let stored = overrides::command(c.id).cloned();
-        // What official lists, not what its code means to (`keybinds.tsx:171-185` with
-        // `command.tsx:367-376`): the list is read from the persisted command catalog, which keeps
-        // `follows` but not `hidden`, so a hidden command is listed (the updater's Check for
-        // Updates) and one that follows another's keybind isn't (the browser's Close browser tab),
-        // unless the user has bound it itself. Upstream's `if (opt.hidden) continue` over the
-        // catalog never fires: if upstream starts persisting `hidden`, skip hidden ones here too.
-        if c.follows.is_some() && stored.is_none() {
-            continue;
-        }
-        let keybind = stored.or_else(|| c.chord.map(Keybind::from)).unwrap_or_default();
-        let section = c.section.unwrap_or_else(|| group_for(c.id));
-        out.push(Entry::new(c.id.to_owned(), c.title, section, &keybind, &bound));
-    }
-    out
-}
-
-/// A shortcut as its row writes it (`formatKeybind`): "Ctrl+Shift+T", "Ctrl+K Ctrl+C", "".
-fn label(strokes: &[Chord]) -> String {
-    sequence::label(strokes)
 }
 
 /// Steps the recording and carries out what it asks.
@@ -218,18 +168,9 @@ fn dispatch(s: &mut dyn SettingsHost, event: Event) {
     }
 }
 
-fn toggle_capture(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
+fn start_capture(s: &mut dyn SettingsHost, event: Event, tx: &mut Tx) {
     tx.instant();
-    dispatch(s, Event::Toggled(id.to_owned()));
-    let pages = s.settings_pages_mut();
-    pages.shortcuts.filter.focused = false;
-    pages.find.query.focused = false;
-}
-
-/// + on the row just saved: its next key joins the shortcut it has.
-fn extend_capture(s: &mut dyn SettingsHost, id: &str, chord: Vec<Chord>, tx: &mut Tx) {
-    tx.instant();
-    dispatch(s, Event::Extended { id: id.to_owned(), chord });
+    dispatch(s, event);
     let pages = s.settings_pages_mut();
     pages.shortcuts.filter.focused = false;
     pages.find.query.focused = false;
@@ -244,145 +185,15 @@ fn reset_button_pressed(s: &mut dyn SettingsHost, _tx: &mut Tx) {
     dispatch(s, Event::Reset);
 }
 
-pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
-    let st = &s.settings_pages().shortcuts;
-    let query = st.filter.text.trim().to_owned();
-    let list = entries(s);
-    let changed = !s.settings().keybinds.is_empty();
-    let reset = ghost_button::<H>(p, "settings-shortcuts-reset", t!("settings.shortcuts.reset.button"), None, false, changed, reset_button_pressed);
-    let head = col()
-        .w_full()
-        .gap(24.0)
-        .child(header_beside(p, t!("settings.shortcuts.title"), t!("settings.shortcuts.description"), reset))
-        .child(filter_field::<H>(p, "settings-shortcuts-search", t!("settings.shortcuts.search.placeholder"), &st.filter, |st| &mut st.shortcuts.filter));
-    let mut body = col().key("settings-shortcuts").w_full().gap(32.0);
-    let mut any = false;
-    for section in Section::ALL {
-        let mut rows: Vec<&Entry> = list
-            .iter()
-            .filter(|e| e.section == section)
-            .filter(|e| {
-                query.is_empty()
-                    || opencode_search::model_search::score(&query, &[&e.title]).is_some()
-                    || e.chords.iter().any(|c| opencode_search::model_search::score(&query, &[&label(c)]).is_some())
-            })
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
-        any = true;
-        rows.sort_by(|a, b| rune::text::compare_names(&a.title, &b.title).then_with(|| a.id.cmp(&b.id)));
-        let n = rows.len();
-        let mut card = col()
-            .key(format!("settings-shortcuts-{}", section.title()))
-            .w_full()
-            .padding(20.0)
-            .radius(6.0)
-            .fill(p.layer1)
-            .box_shadow(Pal::ring_in(p.border_muted));
-        for (i, e) in rows.into_iter().enumerate() {
-            let target = format!("shortcut-{}", e.id);
-            let ruled = i + 1 < n;
-            let r = row()
-                .key(format!("setting-{target}"))
-                .w_full()
-                .gap(16.0)
-                .center_y()
-                .pb(if ruled { 16.0 } else { 0.0 })
-                .mb(if ruled { 16.0 } else { 0.0 })
-                .border_sides([0.0, 0.0, if ruled { 0.5 } else { 0.0 }, 0.0], p.border)
-                .border_layout()
-                .child(text(e.title.clone()).font(TITLE).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(e.title.clone()).help_above())
-                .child(controls(s, p, e));
-            card = card.child(super::revealable(s, p, &target, 20.0, r));
-        }
-        body = body.child(super::section(p, &format!("settings-shortcuts-section-{}", section.title()), Some(section.title()), card));
-    }
-    if !any && !query.is_empty() {
-        body = body.child(tab_no_results(p, "settings-shortcuts-empty", &query));
-    }
-    super::page(p, "settings-shortcuts-page", head, body)
-}
-
-fn controls<H: SettingsHost + 'static>(s: &H, p: &Pal, e: &Entry) -> El {
-    use opencode_ui::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
-    let capture = &s.settings_pages().shortcuts.capture;
-    let recording = capture.recording() == Some(e.id.as_str());
-    let prefix = if recording { label(capture.prefix()) } else { String::new() };
-    let keys = label(&e.first);
-    let (a11y_words, content, compact_pad) = if recording && !prefix.is_empty() {
-        let caps = sequence::caps(capture.prefix());
-        let el = row()
-            .gap(5.0)
-            .center_y()
-            .child(keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Selected))
-            .child(text("…").font(KEYS_BUTTON).color(p.muted));
-        (format!("{prefix} …"), el, true)
-    } else if recording {
-        let w = t!("settings.shortcuts.pressKeys").to_owned();
-        (w.clone(), text(w).font(KEYS_BUTTON).color(p.text), false)
-    } else if keys.is_empty() {
-        let w = t!("settings.shortcuts.unassigned").to_owned();
-        (w.clone(), text(w).font(UNASSIGNED).color(p.muted), false)
-    } else {
-        let caps = sequence::caps(&e.first);
-        (keys.clone(), keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Row), true)
-    };
-    let id = e.id.clone();
-    let button = row()
-        .key(format!("shortcut-button-{}", e.id))
-        .role("button")
-        .label(format!("{}: {a11y_words}", e.title))
-        .expanded(recording)
-        .h(26.0)
-        .px(if compact_pad { 4.0 } else { 9.0 })
-        .center_y()
-        .radius(6.0)
-        .focus_default(p)
-        .fill(if recording { p.pressed } else { rune::Color::TRANSPARENT })
-        .hover(if recording { p.pressed } else { p.hover })
-        .press(p.pressed)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_capture(s, &id, tx))
-        .child(content);
-    let id = e.id.clone();
-    let unbind = (recording && !keys.is_empty() && prefix.is_empty()).then(|| {
-        row()
-            .key("shortcut-unbind")
-            .role("button")
-            .label_static(t!("settings.shortcuts.unbind"))
-            .h(24.0)
-            .px(9.0)
-            .center_y()
-            .radius(4.0)
-            .focus_default(p)
-            .hover(p.danger_bg)
-            .press(p.pressed)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| unbind_shortcut(s, &id, tx))
-            .child(text(t!("settings.shortcuts.unbind")).font(KEYS).color(p.danger))
-    });
-    // The row just saved offers + while its shortcut has room for another key (`extendable`).
-    let extendable = *capture == Capture::Saved(e.id.clone()) && !e.first.is_empty() && e.first.len() < sequence::MAX_STROKES;
-    let (id, chord) = (e.id.clone(), e.first.clone());
-    let add = extendable.then(|| {
-        row()
-            .key(format!("shortcut-add-key-{}", e.id))
-            .role("button")
-            .label_static(t!("settings.shortcuts.addKey"))
-            .w(24.0)
-            .h(24.0)
-            .center()
-            .radius(4.0)
-            .focus_default(p)
-            .hover(p.hover)
-            .press(p.pressed)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| extend_capture(s, &id, chord.clone(), tx))
-            .child(icon(&ic::PLUS, 16.0).color(p.muted))
-    });
-    row().gap(4.0).center_y().child(row().gap(4.0).center_y().children(unbind).child(button)).children(add)
-}
-
 /// Saves `spec` as command `id`'s keys and puts it to work.
 pub fn bind(s: &mut dyn SettingsHost, id: &str, spec: &str) {
+    if id == LEADER_KEY_ID {
+        let next = (!spec.is_empty() && !spec.eq_ignore_ascii_case("none")).then(|| spec.to_owned());
+        change_settings(s, |x| {
+            x.terminal_leader_key = next;
+        });
+        return;
+    }
     let (id, spec) = (id.to_owned(), spec.to_owned());
     change_settings(s, |x| {
         x.keybinds.insert(id, spec);
@@ -392,7 +203,10 @@ pub fn bind(s: &mut dyn SettingsHost, id: &str, spec: &str) {
 
 pub fn reset(s: &mut dyn SettingsHost) {
     s.settings_pages_mut().shortcuts.capture = Capture::Idle;
-    change_settings(s, |x| x.keybinds.clear());
+    change_settings(s, |x| {
+        x.keybinds.clear();
+        x.terminal_leader_key = None;
+    });
     overrides::apply(&s.settings().keybinds);
     s.toast_say(t!("settings.shortcuts.reset.toast.title").into(), t!("settings.shortcuts.reset.toast.description").into());
 }
@@ -404,7 +218,14 @@ fn chord_of(ev: &KeyEvent, tx: &Tx) -> Option<Chord> {
         Key::Text(t) => {
             let mut chars = t.chars();
             let c = chars.next().filter(|_| chars.next().is_none())?;
-            let c = if c == ' ' { ' ' } else { tx.key_base().filter(|b| b.is_ascii() && !b.is_whitespace()).unwrap_or(c) };
+            let c = if c == ' ' || (c.is_control() && tx.key_base() == Some(' ')) {
+                ' '
+            } else {
+                tx.key_base()
+                    .filter(|b| b.is_ascii() && !b.is_whitespace())
+                    .or_else(|| rune::fold_ctrl_char(ev))
+                    .unwrap_or(c)
+            };
             ChordKey::Char(c.to_ascii_lowercase())
         }
         Key::Enter => ChordKey::Enter,
@@ -471,7 +292,7 @@ pub fn key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    let Some(id) = s.settings_pages().shortcuts.capture.recording().map(str::to_owned) else { return type_to_search(s, ev, tx) };
+    let Some(id) = s.settings_pages().shortcuts.capture.recording().map(str::to_owned) else { return false };
     if tx.key_repeat() {
         return true;
     }
@@ -483,33 +304,44 @@ pub fn key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Modifier { .. } => return true,
         _ => {
             let Some(chord) = chord_of(ev, tx) else { return true };
-            // The commands the chord would clash with (`conflicts`): one starts the other, so the
-            // shorter would run before the longer could finish.
+            // Terminal leader key is a prefix inside the terminal and may intentionally reuse any
+            // single chord without conflicting with app shortcuts.
+            if id == LEADER_KEY_ID {
+                if !has_leader_modifier(chord) {
+                    return true;
+                }
+                dispatch(s, Event::Stroke { chord, taken: Vec::new() });
+                return true;
+            }
+            // Exact duplicates and prefix clashes via `rune::Keymap` (`replace_action_bindings` +
+            // `detect_conflicts`): one starts the other, so the shorter would run before the longer.
             let mut strokes = s.settings_pages().shortcuts.capture.prefix().to_vec();
             strokes.push(chord);
+            let Ok(candidate) = KeySequence::from_chords(strokes) else { return true };
+            let list = entries(s);
+            let mut km = Keymap::new();
+            for e in list.iter() {
+                km.push_alternatives(e.bindings.clone(), e.id.as_str());
+            }
+            km.replace_action_bindings(&id, KeyBindings::from(candidate));
+            let bindings = km.bindings();
             let mut taken: Vec<String> = Vec::new();
-            for e in entries(s) {
-                if e.id != id && e.chords.iter().any(|c| sequence::clashes(&strokes, c)) && !taken.contains(&e.title) {
-                    taken.push(e.title);
+            for conflict in km.detect_conflicts() {
+                let other_id = match (bindings[conflict.first].action(), bindings[conflict.second].action()) {
+                    (Some(a), Some(b)) if a == id && b != id => b,
+                    (Some(a), Some(b)) if b == id && a != id => a,
+                    _ => continue,
+                };
+                if let Some(entry) = list.iter().find(|e| e.id == other_id)
+                    && !taken.contains(&entry.title)
+                {
+                    taken.push(entry.title.clone());
                 }
             }
             Event::Stroke { chord, taken }
         }
     };
     dispatch(s, event);
-    true
-}
-
-fn type_to_search(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let Key::Text(t) = &ev.key else { return false };
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || t.trim().is_empty() || tx.focused().is_some() {
-        return false;
-    }
-    tx.instant();
-    let f = &mut s.settings_pages_mut().shortcuts.filter;
-    let text = format!("{}{t}", f.text);
-    *f = TextEdit::new(&text);
-    f.focused = true;
     true
 }
 

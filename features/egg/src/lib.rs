@@ -15,6 +15,7 @@ pub mod brick;
 mod draw;
 mod ease;
 pub mod gpu;
+mod input;
 pub mod lodger;
 pub mod pins;
 pub mod rng;
@@ -27,6 +28,11 @@ use std::time::Duration;
 
 use rune::Tx;
 
+use input::Auto;
+pub use input::{
+    blur, can_play_command, game_key, grab_at, grip_key, panel_press, panel_release, pointer_entered,
+    pointer_leave, pointer_move, pointer_move_at, release, run_play_command, visibility,
+};
 use lodger::{Ask, BlinkTimer, Lodger, Sender, Stage};
 use pins::Pins;
 use pins::draw::{Colors, Quads, Scratch};
@@ -59,17 +65,6 @@ pub struct Egg {
     pub off_screen: bool,
 }
 
-/// The window went off screen or came back (`App::on_visibility`). Back, the egg carries on from
-/// where its clock is, as Desktop's loops do: timed moves land where they'd be, physics takes one
-/// clamped step.
-pub fn visibility(s: &mut dyn EggHost, shown: bool, tx: &mut Tx) {
-    let egg = s.egg_mut();
-    egg.off_screen = !shown;
-    if shown && egg.live.is_some() {
-        tx.wake_after(Duration::ZERO);
-    }
-}
-
 /// Where things are on the page, in the new-session panel's points, as the last layout put them.
 /// The view writes it; the egg reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -94,6 +89,10 @@ impl Geo {
         let [x, y, w, h] = self.logo;
         let pitch = (w / 78.0).round().max(3.0);
         Stage { x: (x + (w - pitch * 78.0) / 2.0).round(), y: (y + (h - pitch * 14.0) / 2.0).round(), k: pitch / 3.0 }
+    }
+
+    fn composer_span(&self) -> Option<[f64; 3]> {
+        self.composer.map(|[x, y, w, _]| [x, x + w, y])
     }
 }
 
@@ -184,22 +183,6 @@ pub struct Live {
     auto: Auto,
 }
 
-/// The palette's Play Brick Breaker: the egg played as a pointer would, one step a frame. It
-/// pulls the lodger out of the `e` (`Pull`), waits for it to perch (`Perch`), then carries it
-/// onto the composer from where it perched (`Carry`) and lets go there.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Auto {
-    #[default]
-    Off,
-    Pull(u8),
-    Perch,
-    Carry { from: [f64; 2], step: u8 },
-}
-
-/// The pull's and the carry's frames: as long as a quick drag's.
-const PULL: u8 = 12;
-const CARRY: u8 = 18;
-
 /// What the egg changes on the page around it: Desktop sets these on the DOM.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Page {
@@ -228,22 +211,11 @@ impl Live {
         lodger.now = now;
         lodger.render();
         Live {
-            state: State::new(false),
-            lodger,
-            board: None,
-            game: None,
-            rng: rng::Rng::new(now.to_bits()),
-            geo: Cell::new(geo),
-            applied: geo,
-            asks: Vec::with_capacity(8),
-            game_asks: Vec::with_capacity(8),
-            cues: Vec::with_capacity(16),
-            shimmer: Shimmer::Off,
-            sink: ease::Tween::At(0.0),
-            flat_shown: true,
-            page: Page::default(),
-            clock: now,
-            auto: Auto::Off,
+            state: State::new(false), lodger, board: None, game: None,
+            rng: rng::Rng::new(now.to_bits()), geo: Cell::new(geo), applied: geo,
+            asks: Vec::with_capacity(8), game_asks: Vec::with_capacity(8), cues: Vec::with_capacity(16),
+            shimmer: Shimmer::Off, sink: ease::Tween::At(0.0), flat_shown: true,
+            page: Page::default(), clock: now, auto: Auto::Off,
         }
     }
 
@@ -263,12 +235,14 @@ impl Live {
                 if self.board.is_none() {
                     let geo = self.geo.get();
                     let mut pins = Pins::new(if sel.sweep { pins::Entrance::Sweep } else { pins::Entrance::Chain }, now, self.lodger.still);
-                    pins.layout(geo.panel[2], geo.panel[3], geo.logo, geo.composer.map(|[x, y, w, _]| [x, x + w, y]));
+                    pins.layout(geo.panel[2], geo.panel[3], geo.logo, geo.composer_span());
                     if let Some(cue) = pins.mount_cue() {
                         self.cues.extend(sound::ask(cue, now));
                     }
-                    let colors = colors(geo.dark);
-                    self.board = Some(Box::new(Board { pins, colors, back: Quads::default(), front: Quads::default(), front_on: false, scratch: Scratch::default(), frames: FrameLoop::running(now) }));
+                    self.board = Some(Box::new(Board {
+                        pins, colors: colors(geo.dark), back: Quads::default(), front: Quads::default(),
+                        front_on: false, scratch: Scratch::default(), frames: FrameLoop::running(now),
+                    }));
                     wordmark::step(&mut self.state, Event::BoardMounted);
                 }
                 if sel.closing && let Some(b) = self.board.as_deref_mut() && !matches!(b.pins.board, pins::machine::Board::Closing { .. }) {
@@ -282,9 +256,7 @@ impl Live {
                 }
             }
         }
-        if !wordmark::brick_breaker(self.state)
-            && let Some(mut g) = self.game.take()
-        {
+        if !wordmark::brick_breaker(self.state) && let Some(mut g) = self.game.take() {
             g.dispose();
         }
     }
@@ -327,7 +299,7 @@ pub fn poll(s: &mut dyn EggHost, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::ZERO);
     }
     if s.egg().off_screen { return false; }
-    drive(s, tx);
+    input::drive(s, tx);
     if s.egg().live.is_none() { return false; }
     let egg = s.egg_mut();
     let Some(live) = egg.live.as_deref_mut() else { return false };
@@ -342,29 +314,21 @@ pub fn poll(s: &mut dyn EggHost, now: f64, tx: &mut Tx) -> bool {
         }
         live.applied = geo;
         live.lodger.stage = geo.stage();
-        if let Some(b) = live.board.as_deref_mut() && b.pins.layout(geo.panel[2], geo.panel[3], geo.logo, geo.composer.map(|[x, y, w, _]| [x, x + w, y])) {
+        if let Some(b) = live.board.as_deref_mut() && b.pins.layout(geo.panel[2], geo.panel[3], geo.logo, geo.composer_span()) {
             b.wake(now);
         }
         if let (Some(g), Some(c)) = (live.game.as_deref_mut(), geo.composer) {
             g.layout(geo.panel[2], geo.panel[3], Some(geo.logo), brick::Box { x: c[0], y: c[1], w: c[2], h: c[3], r: geo.radius });
         }
     }
-    if let BlinkTimer::Due(due) = live.lodger.blink_timer && now >= due {
-        live.lodger.blink_due(now, live.state, &mut live.rng);
-    }
-    if live.lodger.frames.is_running() {
-        live.with_lodger(now, |l, s| l.frame(now, s));
-    }
+    if let BlinkTimer::Due(due) = live.lodger.blink_timer && now >= due { live.lodger.blink_due(now, live.state, &mut live.rng); }
+    if live.lodger.frames.is_running() { live.with_lodger(now, |l, s| l.frame(now, s)); }
     // Desktop's lodger `render` ends by starting the blink timer when it's idle (`wordmark.tsx:396`):
     // in its own frame, before the board's.
-    if matches!(live.state, State::Idle { .. }) {
-        live.lodger.schedule_blink(live.state, now, &mut live.rng);
-    }
-    if !matches!(live.state, State::Hidden | State::Drag | State::Snap) {
-        egg.found = true;
-    }
+    if matches!(live.state, State::Idle { .. }) { live.lodger.schedule_blink(live.state, now, &mut live.rng); }
+    if !matches!(live.state, State::Hidden | State::Drag | State::Snap) { egg.found = true; }
     if live.game.is_some() {
-        step_game(live, now, tx);
+        with_game(live, now, tx, true, |g, pins, lodger, s, rng, asks| g.frame(now, pins, lodger, s, rng, asks));
     }
     if let Some(b) = live.board.as_deref_mut()
         && let Some(dt) = b.frames.step(FrameLoopEvent::BeginFrame { now })
@@ -378,13 +342,9 @@ pub fn poll(s: &mut dyn EggHost, now: f64, tx: &mut Tx) -> bool {
     // `display` comes back); never on the page's first show.
     live.sink.set(if wordmark::drop_over(live.state) { 1.0 } else { 0.0 }, now, 0.26, view::SINK);
     let flat = wordmark::flat_visible(live.state);
-    if flat && !live.flat_shown && !live.lodger.still {
-        live.shimmer = Shimmer::Running { since: now };
-    }
+    if flat && !live.flat_shown && !live.lodger.still { live.shimmer = Shimmer::Running { since: now }; }
     live.flat_shown = flat;
-    if let Shimmer::Running { since } = live.shimmer && now - since >= SHIMMER {
-        live.shimmer = Shimmer::Off;
-    }
+    if let Shimmer::Running { since } = live.shimmer && now - since >= SHIMMER { live.shimmer = Shimmer::Off; }
     live.lodger.end_blink(now);
     live.page.flat = match (flat, live.state == State::Hidden && live.shimmer == Shimmer::Off) {
         (false, _) => Flat::None,
@@ -399,19 +359,11 @@ pub fn poll(s: &mut dyn EggHost, now: f64, tx: &mut Tx) -> bool {
         }
     }
     // Asked for (and their numbers drawn) where they happened; played together at the frame's end.
-    for s in live.cues.drain(..) {
-        sound::play(s, now);
-    }
+    for s in live.cues.drain(..) { sound::play(s, now); }
     let moving = live.lodger.frames.is_running() || live.board.as_ref().is_some_and(|b| b.frames.is_running()) || live.game.is_some() || live.lodger.blink != lodger::Blink::Open || live.shimmer != Shimmer::Off || live.auto != Auto::Off;
-    if moving {
-        tx.wake_after(Duration::ZERO);
-    } else if let BlinkTimer::Due(due) = live.lodger.blink_timer {
-        tx.wake_at(due);
-    }
+    if moving { tx.wake_after(Duration::ZERO); } else if let BlinkTimer::Due(due) = live.lodger.blink_timer { tx.wake_at(due); }
     gpu::set_animating(moving);
-    if let Some(t) = started {
-        COST.with(|c| c.set([t.elapsed().as_secs_f64() * 1e6, c.get()[1]]));
-    }
+    if let Some(t) = started { COST.with(|c| c.set([t.elapsed().as_secs_f64() * 1e6, c.get()[1]])); }
     trace(live, now);
     let changed = live.state != state || live.page != page;
     if live.spent() {
@@ -421,9 +373,7 @@ pub fn poll(s: &mut dyn EggHost, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     // Brick Breaker gave the keyboard back (`focus.composer`).
-    if focus {
-        s.focus_composer();
-    }
+    if focus { s.focus_composer(); }
     changed || focus
 }
 
@@ -489,15 +439,14 @@ fn trace(live: &Live, now: f64) {
     });
 }
 
-fn step_game(live: &mut Live, now: f64, tx: &mut Tx) {
-    let (Some(game), Some(board)) = (live.game.as_deref_mut(), live.board.as_deref_mut()) else { return };
+fn with_game<R>(
+    live: &mut Live, now: f64, tx: &mut Tx, wake_board: bool,
+    f: impl FnOnce(&mut brick::Game, &mut Pins, &mut Lodger, &mut Sender, &mut rng::Rng, &mut Vec<brick::Ask>) -> R,
+) -> Option<R> {
+    let (Some(g), Some(b)) = (live.game.as_deref_mut(), live.board.as_deref_mut()) else { return None };
     let mut sender = Sender { state: &mut live.state, asks: &mut live.asks };
-    game.frame(now, &mut board.pins, &mut live.lodger, &mut sender, &mut live.rng, &mut live.game_asks);
-    board.wake(now);
-    game_asks(live, now, tx);
-}
-
-fn game_asks(live: &mut Live, now: f64, tx: &mut Tx) {
+    let out = f(g, &mut b.pins, &mut live.lodger, &mut sender, &mut live.rng, &mut live.game_asks);
+    if wake_board { b.wake(now); }
     let mut done = false;
     for a in std::mem::take(&mut live.game_asks) {
         match a {
@@ -516,284 +465,5 @@ fn game_asks(live: &mut Live, now: f64, tx: &mut Tx) {
         live.page.composer_hidden = false;
         live.page.cursor_hidden = false;
     }
-}
-
-/// The game mounts as the lodger lands on the composer (`selectBrickBreaker`): the composer fades
-/// and its focus goes, the pins hurry home, and the ball starts where the lodger is.
-fn start_game(live: &mut Live, now: f64, tx: &mut Tx) {
-    if live.game.is_some() || !wordmark::brick_breaker(live.state) {
-        return;
-    }
-    let geo = live.geo.get();
-    let Some(c) = geo.composer else { return };
-    // The composer as drawn: sunk under the lodger by however far its hint has run (Desktop
-    // reads the form's transformed rect).
-    let p = live.sink.value(now);
-    let [cx, cy] = geo.wrap.map_or([c[0] + c[2] / 2.0, c[1] + c[3] / 2.0], |w| [w[0] + w[2] / 2.0, w[1] + w[3] / 2.0]);
-    let s = 1.0 - 0.015 * p;
-    let composer = brick::Box { x: cx + (c[0] - cx) * s, y: cy + (c[1] - cy) * s + 3.0 * p, w: c[2] * s, h: c[3] * s, r: geo.radius };
-    let game = brick::Game::new(now, geo.panel[2], geo.panel[3], Some(geo.logo), composer, live.lodger.ball_at());
-    live.game = Some(Box::new(game));
-    if let Some(b) = live.board.as_deref_mut() {
-        b.pins.play(now, &mut live.rng);
-        b.wake(now);
-    }
-    live.page.composer_hidden = true;
-    // The composer's focus goes (`wrap.inert`); the game's surface takes the keys.
-    tx.focus("egg-game", false);
-}
-
-// Input, from the page's elements (`view.rs`). Points are the panel's.
-
-/// The pointer moved over the "e"'s reach or the grip, the egg not necessarily out yet: it wakes
-/// once the eyes would show.
-pub fn pointer_move_at(s: &mut dyn EggHost, geo: Geo, x: f64, y: f64, tx: &mut Tx) {
-    if s.egg().live.is_none() {
-        if !gpu::on_gpu() {
-            return;
-        }
-        let stage = geo.stage();
-        let (ux, uy) = ((x - stage.x) / stage.k, (y - stage.y) / stage.k);
-        if (ux - lodger::HOLE[0]).hypot(uy - lodger::HOLE[1]) >= 24.0 {
-            return;
-        }
-        let still = s.reduced_motion();
-        s.egg_mut().live = Some(Box::new(Live::new(tx.clock(), geo, still)));
-        tx.instant();
-    } else {
-        tx.live_only();
-    }
-    pointer_move(s, x, y, tx);
-}
-
-/// The pointer moved over the panel.
-pub fn pointer_move(s: &mut dyn EggHost, x: f64, y: f64, tx: &mut Tx) {
-    let now = tx.clock();
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    let state = live.state;
-    if live.lodger.pointer_move(x, y, now, state) || live.lodger.frames.is_running() {
-        tx.wake_after(Duration::ZERO);
-    }
-    if let Some(g) = live.game.as_deref_mut() {
-        g.pointer_move(x);
-    }
-    if let Some(b) = live.board.as_deref_mut() {
-        b.pins.pointer_move(x, y);
-        b.wake(now);
-        tx.wake_after(Duration::ZERO);
-    }
-}
-
-/// The pointer came into the panel: the board takes its first point as where it was too, so
-/// the entry adds no speed (`onEnter`); the next move gives it.
-pub fn pointer_entered(s: &mut dyn EggHost, tx: &mut Tx) {
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    if let Some(b) = live.board.as_deref_mut() {
-        b.pins.pointer_entered();
-        b.wake(tx.clock());
-        tx.wake_after(Duration::ZERO);
-    }
-    tx.live_only();
-}
-
-/// The pointer left the panel.
-pub fn pointer_leave(s: &mut dyn EggHost, tx: &mut Tx) {
-    let now = tx.clock();
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    let state = live.state;
-    live.lodger.pointer_leave(now, state);
-    if let Some(b) = live.board.as_deref_mut() {
-        b.pins.pointer_leave();
-        b.wake(now);
-    }
-    tx.wake_after(Duration::ZERO);
-    tx.live_only();
-}
-
-/// A press on the grip: the lodger is grabbed.
-pub fn grab_at(s: &mut dyn EggHost, geo: Geo, x: f64, y: f64, tx: &mut Tx) {
-    let now = tx.clock();
-    if s.egg().live.is_none() {
-        if !gpu::on_gpu() {
-            return;
-        }
-        let still = s.reduced_motion();
-        s.egg_mut().live = Some(Box::new(Live::new(now, geo, still)));
-    }
-    tx.instant();
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    let composer = live.geo.get().composer.map(|[x, y, w, h]| [x, y, x + w, y + h]);
-    if live.with_lodger(now, |l, sn| l.grab(x, y, now, composer, sn)) {
-        tx.wake_after(Duration::ZERO);
-    }
-}
-
-/// The grip was let go (or the press was taken away).
-pub fn release(s: &mut dyn EggHost, tx: &mut Tx) {
-    let now = tx.clock();
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    live.with_lodger(now, |l, sn| l.release(now, sn));
-    start_game(live, now, tx);
-    tx.wake_after(Duration::ZERO);
-}
-
-/// A press on the panel off its controls: the board knocks pins out, or the game serves.
-pub fn panel_press(s: &mut dyn EggHost, x: f64, y: f64, tx: &mut Tx) {
-    let now = tx.clock();
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    if let (Some(g), Some(b)) = (live.game.as_deref_mut(), live.board.as_deref_mut()) {
-        let mut sender = Sender { state: &mut live.state, asks: &mut live.asks };
-        g.press(now, &mut b.pins, &mut live.lodger, &mut sender, &mut live.rng, &mut live.game_asks);
-        game_asks(live, now, tx);
-        tx.wake_after(Duration::ZERO);
-        return;
-    }
-    if let Some(b) = live.board.as_deref_mut()
-        && b.pins.pointer_down(x, y, now, &mut live.rng, &mut live.cues)
-    {
-        b.wake(now);
-        tx.wake_after(Duration::ZERO);
-    }
-}
-
-pub fn panel_release(s: &mut dyn EggHost) {
-    if let Some(b) = s.egg_mut().live.as_deref_mut().and_then(|l| l.board.as_deref_mut()) {
-        b.pins.pointer_up();
-    }
-}
-
-/// A key going down or up while Brick Breaker plays, as Desktop reads `KeyboardEvent.key`:
-/// the arrows, `a` and `d`, Space, Escape. True when the game took it.
-pub fn game_key(s: &mut dyn EggHost, ev: &rune::KeyEvent, down: bool, tx: &mut Tx) -> bool {
-    use brick::GameKey;
-    let key = match &ev.key {
-        rune::Key::Escape => GameKey::Escape,
-        rune::Key::Left => GameKey::Left,
-        rune::Key::Right => GameKey::Right,
-        rune::Key::Up => GameKey::Serve,
-        rune::Key::Text(t) if t == "a" => GameKey::Left,
-        rune::Key::Text(t) if t == "d" => GameKey::Right,
-        rune::Key::Text(t) if t == " " => GameKey::Serve,
-        _ => return false,
-    };
-    key_to_game(s, key, down, tx)
-}
-
-fn key_to_game(s: &mut dyn EggHost, key: brick::GameKey, down: bool, tx: &mut Tx) -> bool {
-    let now = tx.clock();
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return false };
-    let (Some(g), Some(b)) = (live.game.as_deref_mut(), live.board.as_deref_mut()) else { return false };
-    let mut sender = Sender { state: &mut live.state, asks: &mut live.asks };
-    let took = g.key(key, down, now, &mut b.pins, &mut live.lodger, &mut sender, &mut live.rng, &mut live.game_asks);
-    game_asks(live, now, tx);
-    tx.wake_after(Duration::ZERO);
-    took
-}
-
-/// The window lost focus: the game lets held keys go, the board ends a drag.
-pub fn blur(s: &mut dyn EggHost) {
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return };
-    if let Some(g) = live.game.as_deref_mut() {
-        g.blur();
-    }
-    if let Some(b) = live.board.as_deref_mut() {
-        b.pins.pointer_up();
-    }
-}
-
-// The keyboard's way in. Desktop has none: the egg is the pointer's alone. Here the palette
-// plays it the way a hand would, and the game then takes the keys as Desktop's does.
-
-/// The draft page shows, the lodger is in the "e" or perched with no game yet, and the egg has
-/// been found in this run: an Easter egg the palette lists isn't hidden. Under Reduce Motion there's
-/// no game to play (`wordmark-machine.ts:209`).
-pub fn can_play_command(s: &dyn EggHost) -> bool {
-    let egg = s.egg();
-    egg.found
-        && !s.reduced_motion()
-        && s.is_draft_route()
-        && egg.live.as_deref().is_none_or(|l| l.auto == Auto::Off && matches!(l.state, State::Hidden | State::Idle { .. }))
-}
-
-/// Runs the palette's "Play Brick Breaker" command: pulls the lodger out and carries it onto the
-/// composer as a hand would.
-pub fn run_play_command(s: &mut dyn EggHost, tx: &mut Tx) {
-    if !gpu::on_gpu() {
-        return;
-    }
-    let now = tx.clock();
-    let still = s.reduced_motion();
-    let egg = s.egg_mut();
-    let live = egg.live.get_or_insert_with(|| Box::new(Live::new(now, egg.rest.get(), still)));
-    live.auto = match live.state {
-        State::Hidden => Auto::Pull(0),
-        State::Idle { .. } => Auto::Perch,
-        _ => return,
-    };
-    tx.instant();
-    tx.wake_after(Duration::ZERO);
-}
-
-/// Enter or Space on the "e" (or the perched lodger): the palette's play.
-pub fn grip_key(s: &mut dyn EggHost, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    let press = matches!(&ev.key, rune::Key::Enter) || matches!(&ev.key, rune::Key::Text(t) if t == " ");
-    if !press {
-        return false;
-    }
-    run_play_command(s, tx);
-    true
-}
-
-/// One step of the palette's play: the pointer's press, move or release for this frame.
-fn drive(s: &mut dyn EggHost, tx: &mut Tx) {
-    let Some(live) = s.egg().live.as_deref() else { return };
-    let (auto, state, geo, still) = (live.auto, live.state, live.geo.get(), live.lodger.still);
-    let grip = live.lodger.to_panel(lodger::HOLE[0], lodger::HOLE[1]);
-    let perch = live.lodger.to_panel(live.lodger.c.x, live.lodger.c.y - 5.0);
-    let next = match auto {
-        Auto::Off => return,
-        Auto::Pull(0) => {
-            grab_at(s, geo, grip[0], grip[1], tx);
-            Auto::Pull(1)
-        }
-        // A long enough pull pops it before the press ends; a short one snaps it back.
-        Auto::Pull(_) if matches!(state, State::Show { .. } | State::Idle { .. }) => {
-            release(s, tx);
-            Auto::Perch
-        }
-        Auto::Pull(_) if state != State::Drag => Auto::Off,
-        Auto::Pull(n) if n <= PULL => {
-            let u = f64::from(n) / f64::from(PULL);
-            pointer_move(s, grip[0] + 160.0 * u, grip[1] + 80.0 * u, tx);
-            Auto::Pull(n + 1)
-        }
-        Auto::Pull(_) => {
-            release(s, tx);
-            Auto::Perch
-        }
-        Auto::Perch => match state {
-            // Under Reduce Motion a drop on the composer plays nothing: the lodger stays perched.
-            State::Idle { .. } if still => Auto::Off,
-            State::Idle { .. } => {
-                grab_at(s, geo, perch[0], perch[1], tx);
-                Auto::Carry { from: perch, step: 1 }
-            }
-            State::Show { .. } | State::Hop { .. } | State::Return { .. } => Auto::Perch,
-            _ => Auto::Off,
-        },
-        Auto::Carry { .. } if !matches!(state, State::Carry { .. }) => Auto::Off,
-        Auto::Carry { from, step } if step <= CARRY => {
-            let to = geo.composer.map_or(from, |[x, y, w, h]| [x + w / 2.0, y + h / 2.0]);
-            let u = f64::from(step) / f64::from(CARRY);
-            pointer_move(s, from[0] + (to[0] - from[0]) * u, from[1] + (to[1] - from[1]) * u, tx);
-            Auto::Carry { from, step: step + 1 }
-        }
-        Auto::Carry { .. } => {
-            release(s, tx);
-            Auto::Off
-        }
-    };
-    if let Some(live) = s.egg_mut().live.as_deref_mut() {
-        live.auto = next;
-    }
+    Some(out)
 }

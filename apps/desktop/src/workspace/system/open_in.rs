@@ -80,7 +80,15 @@ impl OpenInHost for App {
 
     fn active_session_physical_directory(&self) -> Option<String> {
         let dir = self.active_session_directory()?;
-        self.pinned_local_root(dir)
+        if !self.can_reveal_outside() || dir.is_empty() {
+            return None;
+        }
+        // Broad-root confinement (`$HOME`, `Desktop`, `Documents`, `Downloads`) protects browser
+        // HTML previews (`pinned_local_root`), not explicit user-initiated "Open in <app>" clicks;
+        // still pin the verified physical destination once per process so a retargeted local
+        // symlink/junction can never redirect later clicks.
+        let home = (!self.home.is_empty()).then_some(self.home.as_str());
+        opencode_feature_open_in::pinned_open_in_root(dir, home)
     }
 
     fn read_json(&self, ns: &str, key: &str) -> Option<Value> {
@@ -89,6 +97,30 @@ impl OpenInHost for App {
 
     fn write_json(&self, ns: &str, key: &str, val: &Value) {
         crate::storage::set_json(ns, key, val);
+    }
+}
+
+/// Renders the native platform icon (or clean monochrome fallback on Linux) for app mark `id` at
+/// 16 pt when no vector SVG mark exists in `rune_theme_opencode::app_icons` (for example macOS
+/// Finder, Terminal, TextMate, Warp, Xcode, or Linux File Manager and Terminal).
+pub(crate) fn native_icon_el(s: &App, p: &Pal, id: &str) -> Option<El> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let scale = opencode_ui::scroller::device_scale();
+        if let Some(img) = s.kernel.slots.get(&OPEN_IN).native_icon(id, scale) {
+            return Some(el().size(16.0, 16.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fit).a11y_hidden());
+        }
+        let fallback = match id {
+            FINDER => Some(&ic::FOLDER),
+            "terminal" => Some(&ic::TERMINAL),
+            _ => None,
+        }?;
+        Some(icon(fallback, 16.0).color(p.icon))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, p, id);
+        None
     }
 }
 
@@ -169,6 +201,23 @@ impl App {
         #[cfg(target_arch = "wasm32")]
         {
             false
+        }
+    }
+
+    /// Returns the already-cached local workspace root pin status without touching disk or
+    /// network, or `None` if `raw_dir` has not been pinned yet in this process.
+    pub fn cached_pinned_local_root_status(&self, raw_dir: &str) -> Option<browser_policy::LocalWorkspaceRoot> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.can_reveal_outside() || raw_dir.is_empty() {
+                return Some(browser_policy::LocalWorkspaceRoot::Unsafe);
+            }
+            opencode_feature_open_in::cached_pinned_local_root_status(raw_dir)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = raw_dir;
+            Some(browser_policy::LocalWorkspaceRoot::Unsafe)
         }
     }
 
@@ -284,7 +333,7 @@ impl App {
             } else if rel.is_empty() {
                 dir.to_owned()
             } else {
-                format!("{}/{rel}", dir.trim_end_matches(['/', '\\']))
+                [dir.trim_end_matches(['/', '\\']), "/", rel].concat()
             })
         }
     }
@@ -314,11 +363,6 @@ impl App {
         open_at(self, app, path);
         #[cfg(target_arch = "wasm32")]
         let _ = (app, path);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn poll_open_in(&mut self) -> bool {
-        poll(self)
     }
 }
 
@@ -371,91 +415,85 @@ pub fn context(row: El, rel: String) -> El {
 /// 1 pt `border-muted` ring; the remembered app's 16 pt mark opens it, the chevron lists the rest.
 /// While a launch runs both halves fade to half and the mark turns to the loader. Nothing where
 /// opening isn't possible.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn button(s: &App, p: &Pal, key: &'static str, rel: &str) -> Option<El> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (s, p, key, rel);
-        None
+    // No app is handed a file outside the session's folder (#294, #855), here as on the
+    // file's own toolbar (`features/files/src/viewer/toolbar.rs` `open_in_button`). Official
+    // offers Open in for such a file, but not for a skill's virtual file, which is on no disk
+    // (`packages/gui-plugins/src/file/open-in-app.tsx:101-107`): the first is ours' difference
+    // since #294, not a new one.
+    if !s.can_open_in() || crate::files::data::is_outside(rel) {
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // No app is handed a file outside the session's folder (#294, #855), here as on the
-        // file's own toolbar (`features/files/src/viewer/toolbar.rs` `open_in_button`). Official
-        // offers Open in for such a file, but not for a skill's virtual file, which is on no disk
-        // (`packages/gui-plugins/src/file/open-in-app.tsx:101-107`): the first is ours' difference
-        // since #294, not a new one.
-        if !s.can_open_in() || crate::files::data::is_outside(rel) {
-            return None;
-        }
-        let label = s.kernel.slots.get(&OPEN_IN).current_label();
-        let (rel_main, rel_menu) = (rel.to_owned(), rel.to_owned());
-        let busy = s.kernel.slots.get(&OPEN_IN).busy();
-        let chevron_key = format!("{key}-menu");
-        let anchor = chevron_key.clone();
-        let mark = match rune_theme_opencode::app_icons::named(icon_of(s.kernel.slots.get(&OPEN_IN).current()), p.dark) {
-            _ if busy => Loader::new().size(14.0).build(kit(p)),
-            Some(glyph) => icon(glyph, 16.0),
-            None => el().size(16.0, 16.0),
-        };
-        let main = el()
-            .key(format!("{key}-run"))
-            .size(28.0, 28.0)
-            .center()
-            .hover(p.hover)
-            .press(p.pressed)
-            .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .role("button")
-            .label(opencode_i18n::t!("plugin.file.open.ariaLabel", app = label))
-            .help(opencode_i18n::t!("plugin.file.open.ariaLabel", app = label))
-            .layer_opacity(if busy { 0.5 } else { 1.0 })
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    let label = s.kernel.slots.get(&OPEN_IN).current_label();
+    let (rel_main, rel_menu) = (rel.to_owned(), rel.to_owned());
+    let busy = s.kernel.slots.get(&OPEN_IN).busy();
+    let chevron_key = format!("{key}-menu");
+    let anchor = chevron_key.clone();
+    let icon_id = icon_of(s.kernel.slots.get(&OPEN_IN).current());
+    let mark = match rune_theme_opencode::app_icons::named(icon_id, p.dark) {
+        _ if busy => Loader::new().size(14.0).build(&kit(p)),
+        Some(glyph) => icon(glyph, 16.0),
+        None => native_icon_el(s, p, icon_id).unwrap_or_else(|| el().size(16.0, 16.0)),
+    };
+    let main = el()
+        .key(format!("{key}-run"))
+        .size(28.0, 28.0)
+        .center()
+        .hover(p.hover)
+        .press(p.pressed)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .role("button")
+        .label(opencode_i18n::t!("plugin.file.open.ariaLabel", app = label))
+        .help(opencode_i18n::t!("plugin.file.open.ariaLabel", app = label))
+        .layer_opacity(if busy { 0.5 } else { 1.0 })
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            open_current(s, &rel_main, false, false);
+        })
+        .child(mark);
+    let main = opencode_ui::focus::split_half(main, p, 6.0, false);
+    let open = s.popup.open_at(&chevron_key);
+    let menu_anchor = chevron_key.clone();
+    let chev = el()
+        .key(chevron_key)
+        .size(20.0, 28.0)
+        .center()
+        .fill(if open { p.pressed } else { rune::Color::TRANSPARENT })
+        .hover(if open { rune::Color::TRANSPARENT } else { p.hover })
+        .press(if open { rune::Color::TRANSPARENT } else { p.pressed })
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .role("button")
+        .label_static(opencode_i18n::t!("plugin.file.open.menu"))
+        .expanded(open)
+        .layer_opacity(if busy { 0.5 } else { 1.0 })
+        .menu_button(menu_anchor, move |s: &mut App, tx: &mut Tx| {
+            if s.kernel.slots.get(&OPEN_IN).busy() {
+                return;
+            }
+            let rel = rel_menu.clone();
+            tx.instant();
+            popup::open(s, menu(s, true).align(Align::End), anchor.clone(), tx, move |s: &mut App, picked, tx| {
                 tx.instant();
-                open_current(s, &rel_main, false, false);
-            })
-            .child(mark);
-        let main = opencode_ui::focus::split_half(main, p, 6.0, false);
-        let open = s.popup.open_at(&chevron_key);
-        let menu_anchor = chevron_key.clone();
-        let chev = el()
-            .key(chevron_key)
-            .size(20.0, 28.0)
-            .center()
-            .fill(if open { p.pressed } else { rune::Color::TRANSPARENT })
-            .hover(if open { rune::Color::TRANSPARENT } else { p.hover })
-            .press(if open { rune::Color::TRANSPARENT } else { p.pressed })
-            .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .role("button")
-            .label_static(opencode_i18n::t!("plugin.file.open.menu"))
-            .expanded(open)
-            .layer_opacity(if busy { 0.5 } else { 1.0 })
-            .menu_button(menu_anchor, move |s: &mut App, tx: &mut Tx| {
-                if s.kernel.slots.get(&OPEN_IN).busy() {
-                    return;
+                if let Some(id) = picked {
+                    pick(s, &rel, id, false, tx);
                 }
-                let rel = rel_menu.clone();
-                tx.instant();
-                popup::open(s, menu(s, true).align(Align::End), anchor.clone(), tx, move |s: &mut App, picked, tx| {
-                    tx.instant();
-                    if let Some(id) = picked {
-                        pick(s, &rel, id, false, tx);
-                    }
-                });
-            })
-            .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon));
-        let chev = if open { chev } else { chev.help(opencode_i18n::t!("plugin.file.open.menu")) };
-        let chev = opencode_ui::focus::split_half(chev, p, 6.0, true);
-        Some(
-            row()
-                .key(key)
-                .h(28.0)
-                .radius(6.0)
-                .clip_rounded(6.0)
-                .box_shadow(rune::Shadow { spread: 1.0, color: p.border_muted, inset: true, ..rune::Shadow::default() })
-                .center_y()
-                .child(main)
-                .child(chev),
-        )
-    }
+            });
+        })
+        .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon));
+    let chev = if open { chev } else { chev.help(opencode_i18n::t!("plugin.file.open.menu")) };
+    let chev = opencode_ui::focus::split_half(chev, p, 6.0, true);
+    Some(
+        row()
+            .key(key)
+            .h(28.0)
+            .radius(6.0)
+            .clip_rounded(6.0)
+            .box_shadow(rune::Shadow { spread: 1.0, color: p.border_muted, inset: true, ..rune::Shadow::default() })
+            .center_y()
+            .child(main)
+            .child(chev),
+    )
 }
 
 /// Kernel feature registration for Open in app detection and launch polling.
@@ -470,7 +508,14 @@ impl Feature<App> for OpenInFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&OPEN_IN);
-        builder.add_setup("open_in.waker", |s, w| s.kernel.slots.get_mut(&OPEN_IN).set_waker(w));
+        builder.add_setup("open_in.waker", |s, w| {
+            let live = matches!(&*s.source, crate::Source::Live { .. });
+            let open_in = s.kernel.slots.get_mut(&OPEN_IN);
+            open_in.set_waker(w);
+            if live && !crate::headless() {
+                open_in.detect();
+            }
+        });
         // Precaution: shares `App::toast` with `inbox.sends`.
         builder
             .schedule(crate::tick::stage::INGEST_PAGES, "open_in.poll", |s, _, _| poll(s))

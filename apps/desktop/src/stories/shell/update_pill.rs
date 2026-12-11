@@ -18,7 +18,10 @@ const KNOBS: &[rune_knobs::Group] = &[titlebar_pill::GROUP];
 const VARIANTS: &[(&str, usize)] = &[("Ready", 0), ("Installing", 1)];
 
 const KEYS: &[Trigger] = &[
-    replay(|s, _| s.plugins.titlebar_hover = None),
+    replay(|s, _| {
+        s.plugins.titlebar_hover = None;
+        titlebar_pill::reset_attention(s);
+    }),
     Trigger { key: 'h', label: "Hover the sidebar's", run: |s, play| enter(s, SIDE, play) },
     Trigger { key: 't', label: "Hover the titlebar's", run: |s, play| enter(s, TOP, play) },
     Trigger { key: 'l', label: "Leave", run: leave },
@@ -26,12 +29,12 @@ const KEYS: &[Trigger] = &[
 
 fn enter(s: &mut App, key: &'static str, play: &mut Play<App>) {
     leave(s, play);
-    titlebar_pill::hover(s, key, true, busy(s), play);
+    titlebar_pill::hover(s, key, true, play);
 }
 
 fn leave(s: &mut App, play: &mut Play<App>) {
     if let Some(key) = s.plugins.titlebar_hover {
-        titlebar_pill::hover(s, key, false, busy(s), play);
+        titlebar_pill::hover(s, key, false, play);
     }
 }
 
@@ -40,7 +43,7 @@ fn busy(s: &App) -> bool {
 }
 
 fn pill(s: &App, p: &Pal, key: &'static str, vertical: bool) -> El {
-    let pill = Pill { key, label: "Update".into(), title: Some("Restart to update".into()), icon: &DOWNLOAD, busy: busy(s), pressed: false, popover_backed: false, popover_open: false };
+    let pill = Pill { key, label: "Update".into(), title: Some("Restart to update".into()), icon: rune::IconSource::Static(&DOWNLOAD), busy: busy(s), working: false, pressed: false, popover_backed: false, popover_open: false };
     titlebar_pill::view(s, p, vertical, pill, Some(|_: &mut App, _: &mut Tx| {}))
 }
 

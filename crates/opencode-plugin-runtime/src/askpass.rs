@@ -13,17 +13,19 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use opencode_plugin_spec as spec;
 use rune::time::Instant;
 use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Data, JsError, JsFn, JsResult};
 
-use crate::js::{arg_opt_str, arg_str, map, method, random_id, record};
+use crate::bindings::{HostHandle, services::askpass as binding};
+use crate::js::{arg_opt_str, arg_str, map, random_id, record};
 
 /// What the endpoint's thread tells the UI thread.
 enum Note {
@@ -144,13 +146,18 @@ pub struct Bindings {
     pub on_close: Rc<dyn Fn(u64, u64)>,
 }
 
-/// Populates the `Askpass` service object (`Askpass.Listen()`).
-pub fn build(ctx: &mut HostCtx<'_>, obj: Val, b: Bindings) -> JsResult<()> {
-    method(ctx, obj, "Listen", move |ctx, _| {
-        let vm = (b.get_vm)();
-        listen(ctx, &b, vm)
-    });
-    Ok(())
+struct AskpassHost(Bindings);
+
+impl binding::Service for AskpassHost {
+    fn listen(&self, ctx: &mut HostCtx<'_>) -> JsResult<HostHandle<spec::AskpassListener>> {
+        let vm = (self.0.get_vm)();
+        listen(ctx, &self.0, vm).map(HostHandle::new)
+    }
+}
+
+/// Populates the `Askpass` service object (`Askpass.Listen()`) for the given plugin `half`.
+pub fn build(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, b: Bindings) -> JsResult<()> {
+    binding::register(ctx, obj, half, Rc::new(AskpassHost(b)))
 }
 
 fn listen(ctx: &mut HostCtx<'_>, b: &Bindings, vm: u64) -> JsResult<Val> {
@@ -206,9 +213,9 @@ fn listen(ctx: &mut HostCtx<'_>, b: &Bindings, vm: u64) -> JsResult<Val> {
     let respond = ctx.new_local_fn("respond", move |ctx, args| {
         let prompt = arg_str(ctx, args, 0).map_err(|e| e.to_val(ctx))?;
         let answer = arg_opt_str(ctx, args, 1).map_err(|e| e.to_val(ctx))?;
-        if let Ok(mut a) = answers.answers.lock() {
-            a.push((prompt, answer));
-        }
+        // Pushed under the mutex, notified once it is free: `wait` re-checks the list under the
+        // same mutex before every `wait_timeout`, so no wakeup is lost.
+        push_locked(&answers.answers, (prompt, answer));
         answers.answered.notify_all();
         Ok(Val::UNDEFINED)
     });
@@ -293,12 +300,17 @@ pub fn drain(owner: &Rc<()>, vm: u64) -> Vec<(String, Data)> {
     out
 }
 
+/// Pushes `item` under a guard scoped to this call, so callers notify or wake strictly after
+/// the mutex is released.
+fn push_locked<T>(list: &Mutex<Vec<T>>, item: T) {
+    let Ok(mut items) = list.lock() else { return };
+    items.push(item);
+}
+
 fn serve(socket: &TcpListener, token: &str, shared: &Shared, waker: Option<&rune::Waker>) {
     let mut next = 0u64;
     let note = |n: Note| {
-        if let Ok(mut all) = shared.notes.lock() {
-            all.push(n);
-        }
+        push_locked(&shared.notes, n);
         if let Some(w) = waker {
             w();
         }
@@ -333,8 +345,10 @@ fn serve(socket: &TcpListener, token: &str, shared: &Shared, waker: Option<&rune
             text: v["text"].as_str().unwrap_or_default().to_owned(),
             confirm: v["confirm"].as_bool().unwrap_or(false),
         });
-        let answer = wait(shared, &id);
-        if let Some(value) = answer {
+        let nonblocking = stream.set_nonblocking(true).is_ok();
+        let answer = wait(shared, &id, nonblocking.then_some(&stream));
+        let blocking_ok = !nonblocking || stream.set_nonblocking(false).is_ok();
+        if blocking_ok && let Some(value) = answer {
             let mut stream = stream;
             stream
                 .write_all(format!("{}\n", serde_json::json!({ "value": value })).as_bytes())
@@ -344,16 +358,39 @@ fn serve(socket: &TcpListener, token: &str, shared: &Shared, waker: Option<&rune
     }
 }
 
-fn wait(shared: &Shared, id: &str) -> Option<String> {
+/// Non-blocking check for whether the askpass helper exited and closed its socket.
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    match stream.peek(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn wait(shared: &Shared, id: &str, stream: Option<&TcpStream>) -> Option<String> {
     let started = Instant::now();
     let mut answers = shared.answers.lock().ok()?;
     while !shared.closed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(300) {
         if let Some(at) = answers.iter().position(|(p, _)| p == id) {
             return answers.remove(at).1;
         }
+        if stream.is_some_and(peer_disconnected) {
+            return None;
+        }
         answers = shared
             .answered
-            .wait_timeout(answers, Duration::from_millis(500))
+            .wait_timeout(answers, Duration::from_millis(100))
             .ok()?
             .0;
     }

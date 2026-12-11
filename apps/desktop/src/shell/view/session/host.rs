@@ -25,6 +25,7 @@ impl session_view::TimelineHost for App {
     fn display_hz(&self) -> Option<f64> {
         self.kernel.slots.untracked(&crate::app::DISPLAY_HZ).0.get()
     }
+    fn render_tier(&self) -> Option<rune::RenderTier> { App::render_tier(self) }
     fn now_ms(&self) -> i64 {
         *self.now_ms
     }
@@ -41,7 +42,11 @@ impl session_view::TimelineHost for App {
         *self.appearance_state.reduced_motion
     }
     fn smooth_timeline(&self) -> bool {
-        self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
+        self.settings.effective_smooth_timeline(session_view::TimelineHost::is_settled_software(self)) && !*self.appearance_state.reduced_motion
+    }
+    fn smooth_scroll(&self) -> bool { self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion }
+    fn timeline_tiles(&self) -> bool {
+        self.settings.timeline_tiles()
     }
     fn timeline_highlighted_row(&self, session: &str) -> Option<&str> {
         plugin_host::services::timeline::highlighted_row(self, session)
@@ -97,12 +102,150 @@ impl session_view::TimelineHost for App {
     fn retry_turn_diff(&mut self, session: &str, from: &str) {
         self.turn_diffs.retry(session, from);
     }
+    fn script_file_fallback(
+        &self,
+        session: &str,
+        msg: &str,
+        path: &str,
+        request_load: bool,
+    ) -> session_view::ScriptFileFallback<'_> {
+        use opencode_code_view::Content;
+        use session_view::ScriptFileFallback;
+
+        let dir = self.session_untracked(session).map(|i| i.directory.as_str());
+        let turn_diffs = rune::Tracked::untracked(&self.turn_diffs);
+        if !msg.is_empty()
+            && turn_diffs.has_ready_for(session)
+            && let Some(t) = rune::Tracked::untracked(&self.transcripts).get(session)
+            && let Some(from) = turn_prompt_for_msg(t, msg)
+            && let Some(tf) = turn_diffs.file_in_turn(session, from, path, dir)
+        {
+            return ScriptFileFallback::Diff(tf);
+        }
+
+        let Some(key) = script_doc_path(path, dir) else {
+            return ScriptFileFallback::Failed;
+        };
+        let pane = self.kernel.slots.untracked(&crate::files::FILES);
+        if pane.reads.running(session, &key) {
+            return ScriptFileFallback::Loading;
+        }
+        if let Some(ws) = pane.sessions.get(session)
+            && let Some(doc) = ws.docs.get(&key)
+        {
+            return match doc.content() {
+                Content::Text { .. } => {
+                    if request_load {
+                        pane.pin_script_doc(session, &key);
+                    }
+                    ScriptFileFallback::Text(doc.text())
+                }
+                Content::Binary { size } => {
+                    if request_load {
+                        pane.pin_script_doc(session, &key);
+                    }
+                    if ws.pdfs.contains_key(&key) {
+                        ScriptFileFallback::Pdf
+                    } else if ws.images.contains_key(&key)
+                        || ws.has_evicted_image(&key)
+                        || crate::files::image::is_image(&key)
+                    {
+                        ScriptFileFallback::Image
+                    } else {
+                        ScriptFileFallback::Binary(*size)
+                    }
+                }
+                Content::Missing => ScriptFileFallback::Missing,
+                Content::Failed { .. } => ScriptFileFallback::Failed,
+                Content::Loading => {
+                    if request_load && can_auto_read_script_file(self, dir, &key) {
+                        pane.queue_script_read(session, key);
+                        ScriptFileFallback::Loading
+                    } else {
+                        ScriptFileFallback::Unloaded
+                    }
+                }
+            };
+        }
+        if request_load && can_auto_read_script_file(self, dir, &key) {
+            pane.queue_script_read(session, key);
+            return ScriptFileFallback::Loading;
+        }
+        ScriptFileFallback::Unloaded
+    }
+    fn script_file_version(&self, session: &str) -> u64 {
+        let need_docs = rune::Tracked::untracked(&self.settings)
+            .timeline_detail
+            .expanded(session_view::detail::Category::Edit)
+            || rune::Tracked::untracked(&self.timeline_fx.expanded).any_script_file_active();
+        let docs = if need_docs {
+            self.kernel.slots.untracked(&crate::files::FILES).docs_version(session)
+        } else {
+            self.kernel.slots.untracked(&crate::files::FILES).clear_script_pins(session);
+            0
+        };
+        let diffs = rune::Tracked::untracked(&self.turn_diffs).ready_stamp(session);
+        docs.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ diffs
+    }
+    fn load_script_file(&mut self, session: &str, path: &str) {
+        let dir = self.session_untracked(session).map(|i| i.directory.as_str());
+        let Some(key) = script_doc_path(path, dir) else { return };
+        if matches!(*rune::Tracked::untracked(&self.source), Source::Live { .. }) {
+            let force = self
+                .kernel
+                .slots
+                .untracked(&crate::files::FILES)
+                .sessions
+                .get(session)
+                .and_then(|w| w.docs.get(&key))
+                .is_some_and(|d| d.content().is_missing() || d.content().is_failed());
+            crate::files::read_script_file(self, session, &key, force);
+        } else {
+            self.ensure_file_loaded(session, &key);
+        }
+    }
+    fn unpin_script_file(&mut self, session: &str, path: &str) {
+        let dir = self.session_untracked(session).map(|i| i.directory.as_str());
+        let Some(key) = script_doc_path(path, dir) else { return };
+        if has_open_script_disclosure(self, session, dir, &key) {
+            return;
+        }
+        self.kernel
+            .slots
+            .untracked(&crate::files::FILES)
+            .unpin_script_doc(session, &key);
+    }
+    fn can_open_script_file(&self) -> bool {
+        true
+    }
+    fn open_script_file(&mut self, session: &str, path: &str, tx: &mut Tx) {
+        let dir = self.session_untracked(session).map(|i| i.directory.as_str());
+        let Some(key) = script_doc_path(path, dir) else { return };
+        self.open_workspace_file_viewer(session, &key, false, None, true, tx);
+    }
     fn lane_align(&self) -> session_view::jump::Align {
         match self.settings.background_activity {
             settings::BackgroundActivity::Center => session_view::jump::Align::Center,
             settings::BackgroundActivity::Right => session_view::jump::Align::End,
             settings::BackgroundActivity::Left | settings::BackgroundActivity::Off => session_view::jump::Align::Start,
         }
+    }
+    fn composer_rim_card(&self) -> bool {
+        let Route::Session { id, .. } = rune::Tracked::untracked(&self.route) else {
+            return false;
+        };
+        if self.session_untracked(id).is_some_and(|i| i.parent.is_some())
+            || crate::location_missing::replaces_composer(self)
+            || session_view::dock::bare(self)
+        {
+            return false;
+        }
+        let has_queued = rune::Tracked::untracked(&self.inboxes)
+            .get(id)
+            .is_some_and(|i| i.queued().next().is_some());
+        let has_ops = self.kernel.slots.untracked(&crate::queue::QUEUE_OPS).contains_key(id);
+        !((has_queued || has_ops) && !crate::queue::rows(self, id).is_empty())
+            && !crate::go_limit::shown_for(self, id)
     }
     fn content_width(&self) -> f32 {
         narrow::content_width(self).unwrap_or_else(|| self.settings.timeline_width.width().content())
@@ -116,6 +259,9 @@ impl session_view::TimelineHost for App {
             _ => None,
         }
     }
+    fn is_timeline_visible(&self) -> bool {
+        super::super::session_timeline_visible(self)
+    }
     fn transcript(&self, session: &str) -> Option<&Transcript> {
         rune::Tracked::untracked(&self.transcripts).get(session)
     }
@@ -126,16 +272,19 @@ impl session_view::TimelineHost for App {
         App::transcript_changed_from(self, session, since)
     }
     fn transcript_source_id(&self) -> u64 {
-        u64::from(rune::Tracked::id(&self.transcripts))
+        rune::Tracked::id(&self.transcripts)
     }
     fn session_directory(&self, session: &str) -> Option<&str> {
-        self.session(session).map(|i| i.directory.as_str())
+        self.session_untracked(session).map(|i| i.directory.as_str())
     }
     fn session_title(&self, session: &str) -> Option<String> {
         self.mention_title(session)
     }
     fn is_session_live(&self, session: &str) -> bool {
         self.subtree_busy(session)
+    }
+    fn is_session_executing(&self, session: &str) -> bool {
+        self.session_executing(session)
     }
     fn timeline_busy(&self, t: &Transcript) -> bool {
         // Unified busy definition (`App::subtree_busy` / `App::session_busy`): covers server
@@ -175,7 +324,7 @@ impl session_view::TimelineHost for App {
         if self.session_busy(session) { 0 } else { self.running_subagents(session).len() }
     }
     fn session_revert(&self, session: &str) -> Option<&str> {
-        self.session(session).and_then(|i| i.revert.as_deref())
+        self.session_untracked(session).and_then(opencode_kit::model::SessionInfo::revert)
     }
     fn for_each_tracked_session(&self, mut f: impl FnMut(&str)) {
         for id in self.transcripts.keys().chain(self.running.iter()) {
@@ -237,6 +386,9 @@ impl session_view::TimelineHost for App {
         };
         crate::files::click_reply_link(self, url, click, tx);
     }
+    fn open_external(&mut self, url: &str, tx: &mut Tx) {
+        crate::open_in::open_external(tx, url);
+    }
     fn open_file(&mut self, path: std::path::PathBuf) {
         crate::open_in::reveal_abs(self, path.to_string_lossy().into_owned());
     }
@@ -250,23 +402,39 @@ impl session_view::TimelineHost for App {
     fn reply_link_menu(&mut self, url: &str, press: rune::PointerPress, tx: &mut Tx) -> bool {
         crate::files::reply::menu(self, url, press, tx)
     }
-    fn reply_video_source(&self, url: &str) -> Option<String> {
-        crate::files::reply::video(self, url)
+    fn transcript_media(&self) -> bool {
+        self.settings.transcript_media()
     }
-    fn load_reply_video(&mut self, url: &str, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_video(self, url)
+    fn reply_video_source(&self, session: &str, url: &str) -> Option<String> {
+        crate::files::reply::video(self, session, url)
+    }
+    fn load_reply_video(&mut self, session: &str, url: &str, _tx: &mut Tx) -> Option<String> {
+        crate::files::reply::load_video(self, session, url)
+    }
+    fn reply_media_sources(&self, session: &str, files: &[(&str, Option<&str>)], lookup: bool) -> Vec<Option<String>> {
+        crate::files::reply::media_sources(self, session, files, lookup)
+    }
+    fn load_reply_media(&mut self, session: &str, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
+        crate::files::reply::load_media(self, session, path, folder, lookup)
     }
     fn context_menu(&mut self, at: session_view::images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
         popup::context::open(self, at, press, tx);
     }
-    fn code_links(&self, body: &str, live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
-        self.reply_code_links(body, live)
+    fn code_links(&self, session: &str, body: &str, live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        self.reply_code_links(session, body, live)
     }
-    fn code_links_version(&self) -> u64 {
-        self.active_session_id().map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
+    fn code_links_version(&self, session: &str) -> u64 {
+        let sid = if session.is_empty() { self.active_session_id() } else { Some(session) };
+        sid.map_or(0, |sid| self.kernel.slots.untracked(&crate::files::FILES).reply_version(sid))
+    }
+    fn reply_media_version(&self, session: &str) -> u64 {
+        crate::files::reply::media_version(self, session)
     }
     fn reply_link_help(url: &str) -> Option<String> {
         crate::files::link_tip::tip(url, "")
+    }
+    fn reply_link_help_version() -> Option<u64> {
+        Some(crate::files::link_tip::version())
     }
     fn code_block_actions(p: &palette::Pal, language: Option<&str>, source: &str) -> Vec<rune::El> {
         plugin_host::code_block_actions(p, language, source)
@@ -292,6 +460,22 @@ impl session_view::TimelineHost for App {
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.composer_ext.pickers.model_name(model)
     }
+    fn model_speed_switch(
+        &self,
+        model: &opencode_kit::model::ModelRef,
+        previous: &opencode_kit::model::ModelRef,
+    ) -> Option<Option<String>> {
+        if previous.provider != model.provider || previous.id == model.id {
+            return None;
+        }
+        let pk = &self.composer_ext.pickers;
+        let cur_key = model.key();
+        let prev_key = previous.key();
+        pk.catalog.models.find_key(&cur_key)?;
+        pk.catalog.models.find_key(&prev_key)?;
+        (pk.standard_key(&prev_key) == pk.standard_key(&cur_key))
+            .then(|| pk.speed_of(&cur_key).map(str::to_owned))
+    }
     fn tool_row_action(&self, p: &palette::Pal, session: &str, call: &session_view::tools::Call) -> Option<rune::El> {
         tool_open::action(self, p, session, call)
     }
@@ -306,6 +490,19 @@ impl session_view::TimelineHost for App {
     }
     fn subagent_run(&self, parent: &str, call: &str, child: Option<&str>, status: &opencode_kit::model::ToolStatus) -> agent_rows::Run {
         self.agent_run(parent, call, child, status)
+    }
+    fn subagent_waiting(&self, child: &str) -> bool {
+        self.pending.iter().any(|p| self.descends(p.session(), child))
+    }
+    fn shell_running(&self, shell: &str) -> bool {
+        let shells = self.kernel.slots.untracked(&crate::subagents::SHELLS);
+        shells.running().iter().any(|sh| sh.id == shell)
+            || shells
+                .jobs
+                .get(opencode_feature_subagents::SubagentsHost::server_scope(self))
+                .into_iter()
+                .flat_map(opencode_kit::model::JobTracker::running)
+                .any(|j| matches!(&j.kind, opencode_kit::model::JobKind::Shell { shell_id, .. } if shell_id == shell))
     }
     fn prefetch_subagent(&self, child: &str) {
         self.prefetch_session(child);
@@ -340,13 +537,18 @@ impl session_view::TimelineHost for App {
     fn partial_output(&self, session: &str) -> Option<&str> {
         self.opening.as_ref().filter(|o| o.id == session).and_then(|o| o.partial())
     }
-    fn loading_older(&self, session: &str) -> bool {
-        self.pages.loading_older(session)
-    }
+    fn loading_older(&self, session: &str) -> bool { self.pages.loading_older(session) }
     fn more_above(&self, session: &str) -> bool {
         // The boot record's preview of a longer session: its older messages land above it once
         // its server answers, so it is drawn as it will stand under them from the first frame.
-        self.pages.more_above(session) || self.launch.cold_transcript.as_ref().is_some_and(|cold| cold.id == session && cold.older)
+        // Read `self.transcripts` untracked so unrelated background session deltas do not
+        // subscribe `timeline-fade` or `VirtualList::row_reads` to the entire transcripts map;
+        // every view caller already keys on `own_transcript_version` / `shown_transcript_stamp`.
+        self.pages.more_above(session)
+            || rune::Tracked::untracked(&self.transcripts)
+                .get(session)
+                .is_some_and(opencode_kit::model::Transcript::has_cold)
+            || self.launch.cold_transcripts.get(session).copied().unwrap_or(false)
     }
     fn watch_scroll_top(&self, session: &str) -> Option<Box<dyn Fn(rune::ScrollPos)>> {
         // `watch()` only clones an internal `Rc<Cell<f32>>`; read untracked so layout updates to
@@ -418,4 +620,180 @@ impl session_view::TimelineHost for App {
     fn message_footer_version(&self) -> u64 {
         plugin_host::message_footer_version(self)
     }
+    fn secret_form_pending(
+        &self,
+        call_id: &str,
+        name: &str,
+    ) -> Option<session_view::dock::secret::PendingSecretForm> {
+        self.pending_secret_form(call_id, name)
+    }
+    fn secret_draft(&self, form_id: &str) -> Option<&session_view::dock::secret::Draft> {
+        self.kernel.slots.get(&crate::question::QUESTION).secret.get(form_id)
+    }
+    fn secret_draft_mut(
+        &mut self,
+        form_id: &str,
+        default_scope: opencode_kit::model::EnvSecretScope,
+    ) -> Option<&mut session_view::dock::secret::Draft> {
+        Some(self.kernel.slots.get_mut(&crate::question::QUESTION).secret.draft_mut(form_id, default_scope))
+    }
+    fn secret_save(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
+        self.save_secret_form(req);
+    }
+    fn secret_dismiss(&mut self, form_id: &str, _tx: &mut Tx) {
+        self.kernel.slots.get_mut(&crate::question::QUESTION).secret.forget(form_id);
+        self.dismiss_form(form_id);
+    }
+}
+
+/// Returns the first user prompt of the run containing `msg` (matching `TurnDiffs`'s storage key
+/// so mid-run steers still resolve the run's ready diff).
+fn turn_prompt_for_msg<'a>(t: &'a Transcript, msg: &str) -> Option<&'a str> {
+    let pos = t.messages.iter().position(|m| m.id() == msg)?;
+    let run_begin = t.messages[..pos]
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m,
+                opencode_kit::model::Message::Notice(n)
+                    if n.kind == opencode_kit::model::NoticeKind::Idle
+            )
+        })
+        .map_or(0, |i| i + 1);
+    t.messages[run_begin..pos].iter().find_map(|m| match m {
+        opencode_kit::model::Message::User { id, .. } => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// Normalizes a script-reported file path into the exact `SessionFiles::docs` key used by
+/// `opencode-feature-files` for both workspace-relative files and outside absolute paths.
+fn script_doc_path(path: &str, directory: Option<&str>) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || browser_policy::is_raw_unc_href(trimmed) {
+        return None;
+    }
+    if crate::files::data::is_virtual(trimmed) {
+        let key = crate::files::data::document_path(trimmed);
+        return (!key.is_empty()).then_some(key);
+    }
+    if opencode_kit::path::is_absolute(trimmed) {
+        if let Some(dir) = directory.filter(|d| !d.is_empty())
+            && let Some(rel) = crate::files::data::relative_path(trimmed, dir)
+        {
+            return Some(rel);
+        }
+        let key = crate::files::data::document_path(trimmed);
+        return (!key.is_empty()).then_some(key);
+    }
+    let fwd = trimmed.replace('\\', "/");
+    let rel = crate::files::data::normalize_path(fwd.trim_start_matches("./"));
+    (!rel.is_empty()).then_some(rel)
+}
+
+fn can_auto_read_script_file(app: &App, dir: Option<&str>, key: &str) -> bool {
+    match &*rune::Tracked::untracked(&app.source) {
+        Source::Live { .. } => dir.is_some_and(|d| {
+            !d.is_empty() || (!crate::files::data::is_virtual(key) && opencode_kit::path::is_absolute(key))
+        }),
+        Source::Fixture => !rune::Tracked::untracked(&app.fixture_run.fixture).is_null(),
+    }
+}
+
+fn script_change_in_transcript(t: &Transcript, change: &str) -> bool {
+    t.messages.iter().any(|m| {
+        let a: &opencode_kit::model::Assistant = match m {
+            opencode_kit::model::Message::Assistant(a) => a,
+            opencode_kit::model::Message::Note { step, .. } => step,
+            _ => return false,
+        };
+        let Some(rest) = change.strip_prefix(a.id.as_str()).and_then(|r| r.strip_prefix('-')) else {
+            return false;
+        };
+        a.parts.iter().any(|p| {
+            matches!(
+                p,
+                opencode_kit::model::Part::Tool(tp)
+                    if rest.strip_prefix(&*tp.id).is_some_and(|tail| tail.starts_with("-file-"))
+            )
+        })
+    })
+}
+
+/// True when any currently open script file disclosure in `session` still references `key`.
+fn has_open_script_disclosure(app: &App, session: &str, dir: Option<&str>, key: &str) -> bool {
+    let Some(t) = rune::Tracked::untracked(&app.transcripts).get(session) else {
+        return false;
+    };
+    let expanded = rune::Tracked::untracked(&app.timeline_fx.expanded);
+    if expanded.iter().any(|k| {
+        let Some((change, shown)) = k.strip_prefix("tool:").and_then(|r| r.split_once("/file:")) else {
+            return false;
+        };
+        change.contains("-file-")
+            && script_doc_path(shown, dir).as_deref() == Some(key)
+            && script_change_in_transcript(t, change)
+    }) {
+        return true;
+    }
+    if !rune::Tracked::untracked(&app.settings)
+        .timeline_detail
+        .expanded(session_view::detail::Category::Edit)
+    {
+        return false;
+    }
+    let mut run_discs: Vec<(&str, String, bool)> = Vec::new();
+    let flush = |run: &mut Vec<(&str, String, bool)>| {
+        run.drain(..).any(|(_, disc, has_lazy)| {
+            has_lazy && expanded.get(&disc).is_none_or(session_view::disclosure::Disclosure::is_open)
+        })
+    };
+    for m in &t.messages {
+        let a: &opencode_kit::model::Assistant = match m {
+            opencode_kit::model::Message::Assistant(a) => a,
+            opencode_kit::model::Message::Note { step, .. } => step,
+            _ => {
+                if flush(&mut run_discs) {
+                    return true;
+                }
+                continue;
+            }
+        };
+        for p in &a.parts {
+            let opencode_kit::model::Part::Tool(tp) = p else {
+                if flush(&mut run_discs) {
+                    return true;
+                }
+                continue;
+            };
+            let mut had_change = false;
+            for (raw_index, file) in session_view::activity::rules::script_change_summaries(
+                tp.name.as_str(),
+                &tp.status,
+                tp.payload.summary(),
+            ) {
+                had_change = true;
+                let expandable = file.is_card()
+                    || file.status != Some(opencode_kit::model::FileChangeStatus::Deleted);
+                if expandable && script_doc_path(&file.file, dir).as_deref() == Some(key) {
+                    let is_lazy = !file.is_card();
+                    match run_discs.iter_mut().find(|entry| entry.0 == &*file.file) {
+                        Some((_, _, has_lazy)) => *has_lazy |= is_lazy,
+                        None => {
+                            let shown = session_view::tools::relative(&file.file, dir);
+                            let disc = session_view::tools::sub_key(
+                                &session_view::tools::script::change_id(&a.id, &tp.id, raw_index),
+                                format!("file:{shown}"),
+                            );
+                            run_discs.push((&file.file, disc, is_lazy));
+                        }
+                    }
+                }
+            }
+            if (!had_change || tp.payload.summary().has_clean_output()) && flush(&mut run_discs) {
+                return true;
+            }
+        }
+    }
+    flush(&mut run_discs)
 }

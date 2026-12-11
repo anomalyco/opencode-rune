@@ -30,19 +30,22 @@ impl Entry {
 /// only its own.
 pub fn list(s: &App) -> Vec<Entry> {
     let own = crate::servers::runtime::own_server();
-    let own_base = own.as_ref().map(|o| o.base.clone()).unwrap_or_else(|| s.server_base().to_owned());
-    let mut own_http = HttpBase::new(&own_base);
-    if let Some(auth) = own.as_ref().and_then(|o| o.auth_header()) {
-        own_http = own_http.with_password(auth);
+    if !s.live() && own.is_none() {
+        let own_http = HttpBase::new(s.server_base());
+        return vec![Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() }];
     }
-    let mut out = vec![Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() }];
-    if own.is_none() {
-        return out;
+    let mut out = Vec::new();
+    if !crate::servers::local_server_disabled() {
+        let own_base = own.as_ref().map(|o| o.base.clone()).unwrap_or_else(|| s.server_base().to_owned());
+        let mut own_http = HttpBase::new(&own_base);
+        if let Some(auth) = own.as_ref().and_then(|o| o.auth_header()) {
+            own_http = own_http.with_password(auth);
+        }
+        out.push(Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() });
     }
     for x in crate::servers::list() {
-        let Some(ServerConn::Http { http, auth_token, label, .. }) = ServerConn::http_server(&x.url) else { continue };
-        let conn = ServerConn::Http { http: HttpBase { url: http.url, password: x.password.clone() }, auth_token, display_name: x.name.clone(), label };
-        out.push(Entry { conn, name: x.label() });
+        let name = x.label();
+        out.push(Entry { conn: x.into_conn(), name });
     }
     for c in crate::plugin_host::contributed_servers(s).into_iter().filter(|c| !c.by_address() && c.rec.listed) {
         let status = match c.rec.state {
@@ -70,13 +73,15 @@ pub fn list(s: &App) -> Vec<Entry> {
 /// The servers Home, tabs, inbox, and sidebars show: those not hidden, falling back to the
 /// app's own when every server is hidden (`resolveVisibleServers`).
 pub fn visible(s: &App) -> Vec<Entry> {
-    let all = list(s);
+    let mut all = list(s);
     let hidden = crate::projects::home::hidden();
-    let shown: Vec<Entry> = all.iter().filter(|e| !hidden.contains(&e.key())).cloned().collect();
-    if !shown.is_empty() || all.is_empty() {
-        return shown;
+    // Every server hidden (or none listed): keep the first, without cloning the rest.
+    if all.iter().all(|e| hidden.contains(&e.key())) {
+        all.truncate(1);
+        return all;
     }
-    all.into_iter().take(1).collect()
+    all.retain(|e| !hidden.contains(&e.key()));
+    all
 }
 
 /// Whether server `key` is currently hidden (`servers.isHidden`, `opencode#67520`).
@@ -95,16 +100,18 @@ pub fn can_hide(s: &App, key: &ServerKey) -> bool {
     visible(s).iter().any(|e| e.key() != *key)
 }
 
-/// What lists call `conn` (`servers.label`): its own name; the app's own server by the hostname it
-/// last reported, else "This computer"; another by its address.
+/// What lists call `conn` (`servers.label`): its own name; the app's own local server by the
+/// hostname it last reported, else "This computer"; another (including a remote primary server) by
+/// its address.
 pub fn label(conn: &ServerConn) -> String {
-    let hostname = conn.builtin().then(|| crate::servers::health::hostname(&conn.key())).flatten();
-    server_label(conn, conn.builtin(), hostname.as_deref(), opencode_i18n::t!("server.thisComputer"))
+    let local = conn.is_local_builtin();
+    let hostname = local.then(|| crate::servers::health::hostname(&conn.key())).flatten();
+    server_label(conn, local, hostname.as_deref(), opencode_i18n::t!("server.thisComputer"))
 }
 
-/// "This computer" beside the app's own server, unless its name says it (`servers.hint`).
+/// "This computer" beside the app's own local server, unless its name says it (`servers.hint`).
 pub fn hint(conn: &ServerConn) -> Option<String> {
-    server_hint(conn.builtin(), &label(conn), opencode_i18n::t!("server.thisComputer"))
+    server_hint(conn.is_local_builtin(), &label(conn), opencode_i18n::t!("server.thisComputer"))
 }
 
 /// `label` for the server keyed `key`.
@@ -113,26 +120,24 @@ pub fn label_of(s: &App, key: &ServerKey) -> String {
 }
 
 /// `servers.tag(conn)` (`registry.tsx:346-348`, `tab-nav.tsx:202-207`, `opencode#67520`): the
-/// server's label when two or more visible servers are listed and `key` isn't the built-in server.
+/// server's label when two or more visible servers are listed and `key` isn't the local built-in
+/// server.
 pub fn tag_of(s: &App, key: &ServerKey) -> Option<String> {
     if visible(s).len() < 2 {
         return None;
     }
-    list(s).into_iter().find(|e| e.key() == *key).filter(|e| !e.conn.builtin()).map(|e| label(&e.conn))
+    list(s).into_iter().find(|e| e.key() == *key).filter(|e| !e.conn.is_local_builtin()).map(|e| label(&e.conn))
 }
 
 /// The connection to `conn`'s server the probes and the folder picker use: the app's own as
 /// launch found it, another with its password.
 pub fn server_for(conn: &ServerConn) -> Option<opencode_kit::client::Server> {
+    let key = conn.key();
     if conn.builtin() {
-        return crate::servers::runtime::own_server();
+        return crate::servers::runtime::own_server().map(|s| s.with_scope(key.as_str()));
     }
     let http = conn.http()?;
-    let server = opencode_kit::client::Server::anonymous(&http.url);
-    let server = match http.password.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) => server.with_password(p),
-        None => server,
-    };
+    let server = http.apply_auth(opencode_kit::client::Server::anonymous(&http.url)).with_scope(key.as_str());
     let own = crate::servers::runtime::own_server();
     Some(if conn.local(own.as_ref().map(|o| o.base.as_str())) { server } else { server.with_remote_files() })
 }

@@ -174,17 +174,23 @@ where
         let mut distinct = conn.prepare(
             "SELECT DISTINCT host FROM moz_cookies WHERE originAttributes = '' AND typeof(host) = 'text'",
         )?;
-        let hosts: Vec<String> = distinct
+        let mut hosts: Vec<String> = distinct
             .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|h| pred(h))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
+        hosts.retain(|h| pred(h));
 
         let mut all = Vec::new();
+        // One SQL buffer for every chunk: `{columns} AND host IN (?, ?, …)`.
+        let mut sql = String::new();
         for chunk in hosts.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!("{columns} AND host IN ({placeholders})");
+            sql.clear();
+            sql.reserve(columns.len() + " AND host IN ()".len() + chunk.len() * 3);
+            sql.push_str(columns);
+            sql.push_str(" AND host IN (");
+            for i in 0..chunk.len() {
+                sql.push_str(if i == 0 { "?" } else { ", ?" });
+            }
+            sql.push(')');
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(chunk.iter()), map_row)?;
             for item in rows {

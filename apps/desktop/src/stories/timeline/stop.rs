@@ -1,7 +1,10 @@
 //! The storybook's Stop story (Timeline › Stop): a run streams its answer under Working. S
 //! stops it as the composer's Stop does: on the press Stop's square shrinks into Send's arrow
 //! and Interrupted rises into Working's place, the words already on their way still land, and
-//! a moment later the server ends the step as interrupted.
+//! a moment later the server ends the step as interrupted. Its "Retry, steer waiting" variant
+//! is a step the server is retrying beside Working, after a notice, with a steer sent under it:
+//! Stop interrupts it, Interrupted takes Working's place, and the steer the server runs next
+//! lands as a prompt with Working under it.
 
 use rune::Play;
 use serde_json::json;
@@ -11,22 +14,23 @@ use crate::stories::{Trigger, emit, replay, sid};
 
 pub const KEYS: &[Trigger] = &[replay(open), Trigger { key: 's', label: "Stop (Esc)", run: |s, _| s.stop() }];
 
+const VARIANTS: &[(&str, usize)] = &[("Streaming", 0), ("Retry, steer waiting", 1)];
+
 /// The reported state: a finished parent with six detached helpers still working.
 pub fn background(s: &mut App) {
+    let parent = clear_helpers(s);
+    for k in 0..6 {
+        add_helper(s, &parent, k);
+    }
+}
+
+/// The fixture's open session, finished, with no helpers; returns its id.
+fn clear_helpers(s: &mut App) -> String {
     crate::stories::scenes::open_scene(s);
     s.finish_stream();
     s.running.clear();
-    let parent = sid(s);
-    let from = s.session(&parent).cloned().unwrap_or_default();
     s.sessions.retain(|i| !i.id.starts_with("ses_stop_background_"));
-    for k in 0..6 {
-        let id = format!("ses_stop_background_{k}");
-        s.sessions.push(opencode_kit::model::SessionInfo {
-            id: id.clone(), parent: Some(parent.clone()), title: format!("Background helper {}", k + 1),
-            agent: "general".into(), ..from.clone()
-        });
-        s.running.insert(id);
-    }
+    sid(s)
 }
 
 const BG_VARIANTS: &[(&str, usize)] = &[("Six helpers", 0), ("Transitions", 1)];
@@ -36,10 +40,10 @@ fn add_helper(s: &mut App, parent: &str, k: usize) {
     let id = format!("ses_stop_background_{k}");
     if !s.sessions.iter().any(|i| i.id == id) {
         s.sessions.push(opencode_kit::model::SessionInfo {
-            id: id.clone(),
-            parent: Some(parent.to_owned()),
-            title: format!("Background helper {}", k + 1),
-            agent: "general".into(),
+            id: id.as_str().into(),
+            parent: opencode_kit::model::intern_parent(parent),
+            title: format!("Background helper {}", k + 1).into_boxed_str(),
+            agent: opencode_kit::model::intern_agent_opt("general"),
             ..from
         });
     }
@@ -51,11 +55,7 @@ fn bg_open(s: &mut App, tx: &mut Play<App>) {
         background(s);
         return;
     }
-    crate::stories::scenes::open_scene(s);
-    s.finish_stream();
-    s.running.clear();
-    s.sessions.retain(|i| !i.id.starts_with("ses_stop_background_"));
-    let parent = sid(s);
+    let parent = clear_helpers(s);
     add_helper(s, &parent, 0);
     let p1 = parent.clone();
     tx.after(0.8, move |s, tx| { tx.animated(); add_helper(s, &p1, 1); });
@@ -72,8 +72,34 @@ fn bg_open(s: &mut App, tx: &mut Play<App>) {
 const BACKGROUND: &[Trigger] = &[replay(bg_open)];
 
 const REPLY: &str = "msg_zzzzstorystop";
+const RETRY_PROMPT: &str = "msg_zzzzstorystop_u1";
+const RETRY_STEP: &str = "msg_zzzzstorystop_r1";
+const RETRY_STEER: &str = "Has the provider been slow all morning, or only since the deploy?";
+const HOT: &str = "gemini-3-pro is currently experiencing high demand, spikes in demand are usually temporary, please try again in a few minutes or pick another model.";
+
+/// A step the server retries beside Working, after a notice, and a steer sent under it.
+fn retrying(s: &mut App, tx: &mut Play<App>) {
+    s.finish_stream();
+    let id = sid(s);
+    s.running.insert(id);
+    s.composer.focused = true;
+    emit(s, "session.prompted", json!({ "messageID": RETRY_PROMPT, "text": "Read the meeting transcript and suggest what to borrow from it." }), tx);
+    let model = |id: &str| json!({ "id": id, "providerID": "google", "variant": "" });
+    emit(s, "session.model.selected", json!({ "eventID": "evt_storystopnotice", "model": model("gemini-3-pro"), "previous": model("gemini-3-flash") }), tx);
+    emit(s, "session.execution.started", json!({ "assistantMessageID": RETRY_STEP }), tx);
+    emit(s, "session.step.started", json!({ "assistantMessageID": RETRY_STEP, "agent": "build", "model": { "id": "gemini-3-pro", "providerID": "google" } }), tx);
+    let at = *s.now_ms + 60_000;
+    emit(s, "session.retry.scheduled", json!({ "assistantMessageID": RETRY_STEP, "attempt": 2, "at": at, "error": { "type": "provider", "message": HOT } }), tx);
+    tx.after(0.6, |s, tx| {
+        *s.composer = rune::TextEdit::new(RETRY_STEER);
+        s.submit(false, tx);
+    });
+}
 
 fn open(s: &mut App, tx: &mut Play<App>) {
+    if *s.fixture_run.variant == 1 {
+        return retrying(s, tx);
+    }
     s.finish_stream();
     let id = sid(s);
     s.running.insert(id.clone());
@@ -89,7 +115,7 @@ fn open(s: &mut App, tx: &mut Play<App>) {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
-    crate::stories::Story::session("Timeline/Stop", KEYS),
+    crate::stories::Story::session("Timeline/Stop", KEYS).variants(VARIANTS),
     crate::stories::Story::session("Composer/Background helpers", BACKGROUND).variants(BG_VARIANTS),
 ]);
 

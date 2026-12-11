@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use super::installer::{Distrust, ENGINE_BUNDLE_NAME, Fault};
+#[cfg(any(windows, target_os = "macos"))]
+use super::installer::ENGINE_BUNDLE_NAME;
+use super::installer::{Distrust, Fault};
 use super::source::Trust;
 
 pub(crate) fn verify_bundle(trust: &Trust, bundle: &Path) -> Result<(), Fault> {
@@ -39,9 +41,9 @@ fn verify_windows(bundle: &Path, expected_publisher: &str) -> Result<(), Fault> 
             checked += 1;
             let shown = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
             match authenticode::signer(&path) {
-                Ok(signer) if signer == expected_publisher => {}
+                Ok(signer) if authenticode::publisher_matches(&signer, expected_publisher) => {}
                 Ok(signer) => return Err(Fault::Untrusted(Distrust::Signer { file: shown, signer })),
-                Err(_) => return Err(Fault::Untrusted(Distrust::Unsigned { file: shown })),
+                Err(reason) => return Err(Fault::Untrusted(Distrust::VerifyFailed { file: shown, reason })),
             }
         }
     }

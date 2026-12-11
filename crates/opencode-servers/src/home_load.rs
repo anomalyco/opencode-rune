@@ -3,7 +3,7 @@
 //! only the phase. A list already shown stays on screen while its server is away.
 
 use opencode_kit::servers::key::ServerKey;
-use rune::machine::{Attempt, Effects};
+use rune_core::machine::{Attempt, Effects};
 
 /// A cached list younger than this shows without a refetch (`HOME_SESSIONS_STALE_MS`, `:3-4`).
 pub const HOME_SESSIONS_STALE_MS: u64 = 30_000;
@@ -131,11 +131,6 @@ impl State {
             State::Connecting { server, .. } | State::Loading { server, .. } | State::Ready { server, .. } | State::Refreshing { server, .. } | State::Unavailable { server, .. } | State::Error { server, .. } => Some(server),
             State::Idle { .. } | State::Disposed => None,
         }
-    }
-
-    /// `selectHomeSessionsSearchLoading` (`:183-186`).
-    pub fn search_loading(&self) -> bool {
-        matches!(self, State::Connecting { .. } | State::Loading { .. })
     }
 
     /// `selectHomeSessionsListView` (`:188-201`): `has_sessions` is whether the cache or the

@@ -21,7 +21,6 @@ use crate::host::SettingsHost;
 const NAME: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
 /// The fold's title and count (`.settings-models-group-title` `settings.css:1555-1559`, `.project-settings-shared-count` `project.css:178-191`).
 const FOLD: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
-const COUNT: TextStyle = TextStyle::new(11.0, 530.0).lh(16.0);
 
 #[derive(Default)]
 pub struct State {
@@ -40,6 +39,8 @@ pub fn name(p: &Project) -> String {
     if p.name.is_empty() { folder_name(&p.directory) } else { p.name.clone() }
 }
 
+/// Opens the project folder chooser while keeping Settings open, then opens `Page::Project`
+/// (`Tab::General`) for the chosen folder.
 fn open_add_project(s: &mut dyn SettingsHost, tx: &mut Tx) {
     s.open_project_dialog(tx);
 }
@@ -98,7 +99,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         }
         if !rest.is_empty() {
             if query.is_empty() {
-                list = list.child(fold::<H>(p, others.len(), s.settings_pages().projects.others));
+                list = list.child(crate::count_fold_trigger::<H>(p, "settings-projects-others", t!("settings.projects.other"), others.len(), s.settings_pages().projects.others, toggle_others));
             } else {
                 list = list.child(text(t!("settings.projects.other")).font(FOLD).color(p.muted));
             }
@@ -126,39 +127,9 @@ fn empty<H: SettingsHost + 'static>(p: &Pal) -> El {
         .child(icon(&ic::FOLDER, 24.0).color(p.icon_muted).mb(8.0))
         .child(text(t!("settings.projects.empty.title")).font(FOLD).color(p.text).wrap().align(Align::Center))
         .child(text(t!("settings.projects.empty.description")).font(super::NAME_REGULAR).color(p.muted).wrap().align(Align::Center))
-        .child(el().mt(24.0).child(widgets::button(t!("home.project.add"), ButtonVariant::Neutral).icon(&ic::PLUS).on_press_tx(|s: &mut H, tx: &mut Tx| open_add_project(s, tx)).build(kit(p))))
+        .child(el().mt(24.0).child(widgets::button(t!("home.project.add"), ButtonVariant::Neutral).icon(&ic::PLUS).on_press(|s: &mut H, tx: &mut Tx| open_add_project(s, tx)).build(&kit(p))))
 }
 
-/// Other projects' fold: the triangle, its title and the count badge.
-fn fold<H: SettingsHost + 'static>(p: &Pal, count: usize, open: bool) -> El {
-    row()
-        .key("settings-projects-others")
-        .role("button")
-        .label_static(t!("settings.projects.other"))
-        .expanded(open)
-        .h(28.0)
-        .pl(4.0)
-        .pr(8.0)
-        .gap(4.0)
-        .center_y()
-        .radius(4.0)
-        .self_start()
-        .focus_default(p)
-        .hover(p.layer2)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| toggle_others(s, tx))
-        .child(
-            el().size(20.0, 20.0)
-                .center()
-                .child(icon(&ic::FILL_TRIANGLE_DOWN, 16.0).color(p.icon_muted).rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(text(t!("settings.projects.other")).font(FOLD).color(p.text))
-                .child(row().h(16.0).min_w(16.0).px(4.0).center().radius(3.0).fill(p.layer2).child(text(count.to_string()).font(COUNT).color(p.muted))),
-        )
-}
 
 /// `.settings-project-list`: a card of 40 pt rows 4 in, split by inset rules; one row alone is
 /// 48 pt, 16 in.
@@ -192,12 +163,12 @@ fn project_list<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, key: &str
 /// `SettingsProjectRow`: the project's avatar and name, which open its own pages, and its menu.
 fn card<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, x: &Project, _other: bool, alone: bool) -> El {
     let label = name(x);
-    let menu_key = format!("settings-project-menu-{}", x.id);
+    let menu_key = format!("settings-project-menu-{}", x.directory);
     let menu_open = s.popup().open_at(&menu_key);
     let st = &s.settings_pages().project;
     let renaming = st.renaming.as_deref() == Some(x.directory.as_str());
     let card = row()
-        .key(format!("settings-project-{}", x.id))
+        .key(format!("settings-project-{}", x.directory))
         .role("listitem")
         .label(label.clone())
         .w_full()
@@ -242,7 +213,7 @@ fn card<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, x: &Project, _oth
         .focus_inset(p)
         .gap(8.0)
         .center_y()
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| open_project_general(s, &dir, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| open_project_general(s, &dir, tx))
         .child(SettingsHost::project_badge(s, p, Some(x), &label))
         .child(text(label).font(NAME).color(p.text).truncate());
     card.child(open).child(rune::spacer()).child(super::project::options_with(s, p, x, &menu_key, 20.0, true))

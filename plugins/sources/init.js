@@ -5,7 +5,11 @@
 // closes them.
 
 const plugin = require("@opencode/plugin");
-const panel = require("./panel");
+
+let _panel = null;
+function getPanel() {
+    return _panel || (_panel = require("./panel"));
+}
 
 // The links the timeline's chip opens: the turn's user message id after it.
 const LINK = "opencode-sources:";
@@ -14,7 +18,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const I18n = ctx.GetService("I18n");
     const Diagnostics = ctx.GetService("Diagnostics");
     const Layout = ctx.GetService("Layout");
-    let handle = null;
+    // Window-half redraw signal: bumps only this plugin half's epoch without invalidating unrelated plugins.
+    const changed = ctx.CreateSignal();
     const env = {
         Sessions: ctx.GetService("Sessions"),
         Server: ctx.GetService("Server"),
@@ -25,9 +30,7 @@ module.exports = plugin.defineWindow((ctx) => {
         Diagnostics,
         state: { expand: {}, expandOrder: [], parsed: {}, parsedOrder: [], sessionOrder: [] },
         refresh() {
-            if (handle) {
-                handle.Refresh();
-            }
+            changed.Fire();
         },
     };
 
@@ -46,7 +49,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // One tab per turn while the experiment is on, titled "Sources · N" (`tab.count`).
-    handle = ctx.AddPanel({
+    ctx.AddPanel({
         id: "turn",
         title: I18n.T("title"),
         icon: "globe",
@@ -65,10 +68,10 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!enabled()) {
                 return null;
             }
-            return panel.render(env, view, props);
+            return getPanel().render(env, view, props);
         },
         label(view, props) {
-            return panel.label(env, view, props);
+            return getPanel().label(env, view, props);
         },
     });
 });

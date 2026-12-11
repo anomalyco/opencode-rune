@@ -4,11 +4,11 @@
 //! the app) are mirrored by [`sync`] whenever contributions change.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use opencode_kit::client_mcp::{McpCall, McpTool};
-use rune::{El, Icon, Tx, icon, row};
+use rune::{El, Tx, icon, row};
 
 use crate::App;
 use crate::palette::Pal;
@@ -17,7 +17,8 @@ use crate::plugin_host::icons::resolve;
 struct CodeAction {
     key: &'static str,
     label: String,
-    icon: &'static Icon,
+    plugin: String,
+    icon: String,
     languages: Vec<String>,
 }
 
@@ -40,8 +41,13 @@ pub fn epoch() -> u64 {
     CONTRIB_EPOCH.get()
 }
 
-/// The plugins' MCP tools, mirrored by `sync`.
-static MCP_TOOLS: Mutex<Vec<McpTool>> = Mutex::new(Vec::new());
+/// The plugins' MCP tools, mirrored by `sync` behind a shared immutable slice.
+static MCP_TOOLS: Mutex<Option<Arc<[McpTool]>>> = Mutex::new(None);
+
+fn empty_mcp_tools() -> Arc<[McpTool]> {
+    static EMPTY: OnceLock<Arc<[McpTool]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::<[McpTool]>::from([])))
+}
 
 /// Bumped each time the plugins' MCP tools change.
 static MCP_TOOLS_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -56,7 +62,7 @@ pub fn sync(app: &App) {
     let mut all = Vec::new();
     for (_, p) in app.plugins.listed() {
         for c in &p.half.contribs.borrow().code_block_actions {
-            all.push(CodeAction { key: c.key, label: c.spec.title.clone(), icon: resolve(&p.manifest.id, &c.spec.icon), languages: c.spec.languages.clone() });
+            all.push(CodeAction { key: c.key, label: c.spec.title.clone(), plugin: p.manifest.id.clone(), icon: c.spec.icon.clone(), languages: c.spec.languages.clone() });
         }
     }
     CODE_ACTIONS.with(|a| *a.borrow_mut() = all);
@@ -71,18 +77,26 @@ pub fn sync(app: &App) {
     }
     opencode_ui::themes::sync_plugin_themes(plugin_themes);
     let tools: Vec<McpTool> = super::commands::mcp_tools(app).into_iter().map(|(name, description, schema)| McpTool::new(name, description, schema)).collect();
-    if let Ok(mut t) = MCP_TOOLS.lock()
-        && *t != tools
-    {
-        *t = tools;
-        MCP_TOOLS_GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
+    let old = {
+        let Ok(mut t) = MCP_TOOLS.lock() else { return };
+        if t.as_deref().unwrap_or(&[]) != tools.as_slice() {
+            MCP_TOOLS_GENERATION.fetch_add(1, Ordering::Relaxed);
+            t.replace(Arc::from(tools))
+        } else {
+            None
+        }
+    };
+    drop(old);
 }
 
 /// The plugins' tools on the app's client MCP (`rune_mcp::tools::catalog`). Open connections
 /// announce changes through `ClientMcp::set_tools` when `mcp_tools_generation` moves.
-pub fn mcp_tools() -> Vec<McpTool> {
-    MCP_TOOLS.lock().map(|t| t.clone()).unwrap_or_default()
+pub fn mcp_tools() -> Arc<[McpTool]> {
+    MCP_TOOLS
+        .lock()
+        .ok()
+        .and_then(|t| t.as_ref().map(Arc::clone))
+        .unwrap_or_else(empty_mcp_tools)
 }
 
 /// Which list of plugin MCP tools `mcp_tools` returns: it changes when a plugin adds,
@@ -126,8 +140,8 @@ pub fn code_block_actions(p: &Pal, language: Option<&str>, source: &str) -> Vec<
                     .hover(p.hover)
                     .press(p.pressed)
                     .hover_motion(crate::view::INSTANT, crate::view::INSTANT)
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| super::commands::run_code_block_action(s, key, &code, &lang, tx))
-                    .child(icon(a.icon, 16.0).color(p.icon_muted))
+                    .on_press(move |s: &mut App, tx: &mut Tx| super::commands::run_code_block_action(s, key, &code, &lang, tx))
+                    .child(icon(resolve(&a.plugin, &a.icon), 16.0).color(p.icon_muted))
             })
             .collect()
     })
@@ -245,7 +259,7 @@ pub(crate) fn print_index(app: &App) {
             eprintln!("plugin index: {menu} menu item: {key} {title}");
         }
     }
-    for tool in mcp_tools() {
+    for tool in mcp_tools().iter() {
         eprintln!("plugin index: MCP tool: {} – {}", tool.name, tool.description);
     }
 }

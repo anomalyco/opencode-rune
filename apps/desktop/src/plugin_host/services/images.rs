@@ -6,92 +6,130 @@
 
 use std::rc::Rc;
 
+use opencode_plugin_runtime::bindings::{Encoded, services::images as binding};
+use opencode_plugin_spec as spec;
 use rune::{El, SurfaceFit, Transition, el};
 use rune_psychoscript::NodeArgs;
 
-use super::{
-    HostCtx, JsError, JsResult, Val, arg_str, arg_u64, arg_val, bytes_of, method, record, with_app,
-};
+use super::{HostCtx, JsError, JsResult, Val, spec_half, with_app};
 use crate::App;
 use crate::plugin_host::cx::{self, Dep};
 use crate::plugin_host::images::load::{self, Load, Source};
 use crate::plugin_host::sources::Origin;
 use crate::plugin_host::vm::Vmx;
 
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "Load", move |ctx, args| {
-        let src = arg_str(ctx, args, 0)?;
-        let max_size = decode_max_size(ctx, arg_val(args, 1))?;
+struct ImagesHost {
+    vmx: Rc<Vmx>,
+}
+
+impl binding::Service for ImagesHost {
+    fn load(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        src: String,
+        opts: Option<spec::ImageLoadOptions>,
+    ) -> JsResult<spec::ImageId> {
+        let max_size = max_size_from_opts(opts);
         with_app("Images.Load", |app| {
-            Ok(Val::from(load_src_scaled(app, &plugin, &src, max_size)))
+            Ok(spec::ImageId(load_src_scaled(app, &self.vmx.half.id, &src, max_size)))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "LoadWorkspace", move |ctx, args| {
-        let path = arg_str(ctx, args, 0)?;
-        let max_size = decode_max_size(ctx, arg_val(args, 1))?;
+    }
+
+    fn load_workspace(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        path: String,
+        opts: Option<spec::ImageLoadOptions>,
+    ) -> JsResult<Option<spec::ImageId>> {
+        let max_size = max_size_from_opts(opts);
         with_app("Images.LoadWorkspace", |app| {
-            Ok(match load_workspace_image(app, &plugin, &path, max_size) {
-                Some(id) => Val::from(id),
-                None => Val::NULL,
-            })
+            Ok(load_workspace_image(app, &self.vmx.half.id, &path, max_size).map(spec::ImageId))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "State", move |ctx, args| {
-        let id = arg_u64(args, 0)? as u32;
-        cx::read(Dep::Image(plugin.clone(), id));
+    }
+
+    fn state(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        image: spec::ImageId,
+    ) -> JsResult<Encoded<spec::ImageState>> {
+        let plugin = &self.vmx.half.id;
+        cx::read(Dep::Image(plugin.clone(), image.0));
         with_app("Images.State", |app| {
-            let images = app.plugins.shared.images.borrow();
-            let load = images.get(&plugin, id);
-            Ok(record(ctx, 4, |o| match load {
+            let mut images = app.plugins.shared.images.borrow_mut();
+            let state = match images.get(plugin, image.0) {
                 Some(Load::Loaded { size: [w, h], .. } | Load::Surface { size: [w, h], .. }) => {
-                    o.str("status", "loaded");
-                    o.num("width", f64::from(*w));
-                    o.num("height", f64::from(*h));
+                    spec::ImageState {
+                        status: spec::ImageStatus::Loaded,
+                        width: Some(f64::from(*w)),
+                        height: Some(f64::from(*h)),
+                        error: None,
+                    }
                 }
-                Some(Load::Failed(why)) => {
-                    o.str("status", "failed");
-                    o.str("error", why);
+                Some(Load::Failed(why)) => spec::ImageState {
+                    status: spec::ImageStatus::Failed,
+                    width: None,
+                    height: None,
+                    error: Some(why.clone()),
+                },
+                Some(Load::Decoding { size: Some([w, h]), .. } | Load::Dehydrated { size: [w, h], .. }) => {
+                    spec::ImageState {
+                        status: spec::ImageStatus::Loading,
+                        width: Some(f64::from(*w)),
+                        height: Some(f64::from(*h)),
+                        error: None,
+                    }
                 }
-                Some(other) => {
-                    o.str("status", other.status());
-                }
-                None => {
-                    o.str("status", "failed");
-                    o.str("error", "no such image");
-                }
-            }))
+                Some(Load::Fetching | Load::Decoding { size: None, .. }) => spec::ImageState {
+                    status: spec::ImageStatus::Loading,
+                    width: None,
+                    height: None,
+                    error: None,
+                },
+                None => spec::ImageState {
+                    status: spec::ImageStatus::Failed,
+                    width: None,
+                    height: None,
+                    error: Some("no such image".to_owned()),
+                },
+            };
+            Ok(state.into())
         })
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "VideoFailed", move |ctx, args| {
-        let src = arg_str(ctx, args, 0)?;
+    }
+
+    fn video_failed(&self, _ctx: &mut HostCtx<'_>, src: String) -> JsResult<bool> {
+        let plugin = &self.vmx.half.id;
         cx::read(Dep::Video(plugin.clone(), src.clone()));
         with_app("Images.VideoFailed", |app| {
-            Ok(Val::bool(app.plugins.shared.videos.borrow().inline_failed(&plugin, &src)))
+            Ok(app.plugins.shared.videos.borrow().inline_failed(plugin, &src))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "FromEncoded", move |ctx, args| {
-        let data = arg_val(args, 0);
-        let bytes = bytes_of(ctx, data)
-            .ok_or_else(|| JsError::runtime("Images.FromEncoded takes a Uint8Array or a string"))?;
+    }
+
+    fn from_encoded(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        data: Vec<u8>,
+    ) -> JsResult<Option<spec::ImageId>> {
         with_app("Images.FromEncoded", |app| {
-            let id = handed(app.plugins.shared.images.borrow_mut().add(&plugin, &bytes, 0, 0));
-            Ok(id.map_or(Val::NULL, Val::from))
+            let id = handed(
+                app.plugins.shared.images.borrow_mut().add(&self.vmx.half.id, &data, 0, 0),
+            );
+            Ok(id.map(spec::ImageId))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    let vm = vmx.vm.clone();
-    method(ctx, obj, "FromSvg", move |ctx, args| {
-        let svg = arg_str(ctx, args, 0)?;
-        let vm_id = Some(vm.get());
+    }
+
+    fn from_svg(&self, _ctx: &mut HostCtx<'_>, svg: String) -> JsResult<Option<spec::ImageId>> {
+        let vm_id = Some(self.vmx.vm.get());
         with_app("Images.FromSvg", |app| {
-            let id = handed(app.plugins.shared.images.borrow_mut().add_svg_with_vm(&plugin, vm_id, &svg));
+            let id = handed(
+                app.plugins
+                    .shared
+                    .images
+                    .borrow_mut()
+                    .add_svg_with_vm(&self.vmx.half.id, vm_id, &svg),
+            );
             #[cfg(not(target_arch = "wasm32"))]
-            if crate::headless() && !crate::realtime()
+            if crate::headless()
+                && !crate::realtime()
                 && let Some(raw_id) = id
             {
                 let pending = app.plugins.shared.images.borrow().pending_decode(raw_id);
@@ -103,73 +141,89 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                 }
                 app.plugins.shared.images.borrow_mut().settle_decoded(raw_id);
             }
-            Ok(id.map_or(Val::NULL, Val::from))
+            Ok(id.map(spec::ImageId))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "FromRgba", move |ctx, args| {
-        let pixels = arg_val(args, 0);
-        let width = arg_u64(args, 1)? as u32;
-        let height = arg_u64(args, 2)? as u32;
-        let bytes = bytes_of(ctx, pixels)
-            .ok_or_else(|| JsError::runtime("Images.FromRgba takes a Uint8Array or a string"))?;
+    }
+
+    fn from_rgba(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        pixels: Vec<u8>,
+        width: f64,
+        height: f64,
+    ) -> JsResult<Option<spec::ImageId>> {
+        let width = non_neg_u32_f64(width, 2)?;
+        let height = non_neg_u32_f64(height, 3)?;
         if width == 0 || height == 0 {
-            return Ok(Val::NULL);
+            return Ok(None);
         }
         with_app("Images.FromRgba", |app| {
-            let id =
-                handed(app.plugins.shared.images.borrow_mut().add(&plugin, &bytes, width, height));
-            Ok(id.map_or(Val::NULL, Val::from))
-        })
-    });
-    let plugin = vmx.half.id.clone();
-    let vm = vmx.vm.clone();
-    method(ctx, obj, "CreateSurface", move |_, args| {
-        let width = arg_u64(args, 0)? as u32;
-        let height = arg_u64(args, 1)? as u32;
-        if width == 0 || height == 0 {
-            return Ok(Val::NULL);
-        }
-        let vm_id = Some(vm.get());
-        with_app("Images.CreateSurface", |app| {
             let id = handed(
-                app.plugins.shared.images.borrow_mut().create_surface(&plugin, vm_id, width, height),
+                app.plugins.shared.images.borrow_mut().add(&self.vmx.half.id, &pixels, width, height),
             );
-            Ok(id.map_or(Val::NULL, Val::from))
+            Ok(id.map(spec::ImageId))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    let vm = vmx.vm.clone();
-    method(ctx, obj, "UpdateRgba", move |ctx, args| {
-        let id = arg_u64(args, 0)? as u32;
-        let pixels = arg_val(args, 1);
-        let width = arg_u64(args, 2)? as u32;
-        let height = arg_u64(args, 3)? as u32;
-        let bytes = bytes_of(ctx, pixels)
-            .ok_or_else(|| JsError::runtime("Images.UpdateRgba takes a Uint8Array or a string"))?;
+    }
+
+    fn create_surface(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        width: i64,
+        height: i64,
+    ) -> JsResult<Option<spec::ImageId>> {
+        let width = non_neg_u32_i64(width, 1)?;
+        let height = non_neg_u32_i64(height, 2)?;
         if width == 0 || height == 0 {
-            return Ok(Val::bool(false));
+            return Ok(None);
         }
-        let vm_id = Some(vm.get());
+        let vm_id = Some(self.vmx.vm.get());
+        with_app("Images.CreateSurface", |app| {
+            let id = handed(app.plugins.shared.images.borrow_mut().create_surface(
+                &self.vmx.half.id,
+                vm_id,
+                width,
+                height,
+            ));
+            Ok(id.map(spec::ImageId))
+        })
+    }
+
+    fn update_rgba(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        image: spec::ImageId,
+        pixels: Vec<u8>,
+        width: i64,
+        height: i64,
+    ) -> JsResult<bool> {
+        let width = non_neg_u32_i64(width, 3)?;
+        let height = non_neg_u32_i64(height, 4)?;
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let vm_id = Some(self.vmx.vm.get());
         with_app("Images.UpdateRgba", |app| {
-            Ok(Val::bool(
-                app.plugins
-                    .shared
-                    .images
-                    .borrow_mut()
-                    .update_rgba(&plugin, vm_id, id, bytes, width, height),
+            Ok(app.plugins.shared.images.borrow_mut().update_rgba(
+                &self.vmx.half.id,
+                vm_id,
+                image.0,
+                pixels,
+                width,
+                height,
             ))
         })
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "Release", move |_, args| {
-        let id = arg_u64(args, 0)? as u32;
+    }
+
+    fn release(&self, _ctx: &mut HostCtx<'_>, image: spec::ImageId) -> JsResult<()> {
         with_app("Images.Release", |app| {
-            app.plugins.shared.images.borrow_mut().remove(&plugin, id);
-            Ok(Val::UNDEFINED)
+            app.plugins.shared.images.borrow_mut().remove(&self.vmx.half.id, image.0);
+            Ok(())
         })
-    });
-    Ok(())
+    }
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(ImagesHost { vmx: vmx.clone() }))
 }
 
 /// An id the store handed back, None when it refused (0).
@@ -177,16 +231,24 @@ fn handed(id: u32) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
-fn decode_max_size(ctx: &mut HostCtx<'_>, opts_val: Val) -> JsResult<Option<u32>> {
-    if opts_val.is_nullish() {
-        return Ok(None);
+fn non_neg_u32_f64(n: f64, arg: usize) -> JsResult<u32> {
+    if !n.is_finite() || n < 0.0 {
+        return Err(JsError::type_error(format!("argument {arg} must be a non-negative integer")));
     }
-    if !ctx.is_object(opts_val) {
-        return Err(JsError::runtime("ImageLoadOptions: expected object"));
+    Ok(n as u64 as u32)
+}
+
+fn non_neg_u32_i64(n: i64, arg: usize) -> JsResult<u32> {
+    if n < 0 {
+        return Err(JsError::type_error(format!("argument {arg} must be a non-negative integer")));
     }
-    let k = ctx.key("maxSize");
-    let max = ctx.obj_get_f64(opts_val, k).filter(|n| n.is_finite()).map(|n| n as i64);
-    Ok(max.filter(|&n| n > 0).map(|n| u32::try_from(n).unwrap_or(8192)))
+    Ok(n as u64 as u32)
+}
+
+fn max_size_from_opts(opts: Option<spec::ImageLoadOptions>) -> Option<u32> {
+    opts.and_then(|o| o.max_size)
+        .filter(|&n| n > 0)
+        .map(|n| u32::try_from(n).unwrap_or(8192))
 }
 
 /// Plugin `plugin`'s image from `src` (`Images.Load`): the web, the window's server, a data URL
@@ -195,14 +257,20 @@ pub fn load_src(app: &App, plugin: &str, src: &str) -> u32 {
     load_src_scaled(app, plugin, src, None)
 }
 
+/// ASCII case-insensitive prefix test on bytes (same result as lowercasing `s` first).
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn load_src_scaled(app: &App, plugin: &str, src: &str, max_size: Option<u32>) -> u32 {
     let src = src.trim();
-    let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
+    // Scheme checks compare ASCII bytes in place: no lowercased prefix `String` per render.
     let (key, source): (String, Box<dyn FnOnce() -> Option<Source>>) =
-        if lower.starts_with("https://") || lower.starts_with("http://") {
+        if starts_with_ignore_ascii_case(src, "https://") || starts_with_ignore_ascii_case(src, "http://") {
             let url = src.to_owned();
             (format!("web:{src}"), Box::new(move || Some(Source::Web(url))))
-        } else if lower.starts_with("data:") {
+        } else if starts_with_ignore_ascii_case(src, "data:") {
             use sha2::{Digest, Sha256};
             let url = src.to_owned();
             let digest = Sha256::digest(src.as_bytes());
@@ -233,8 +301,13 @@ fn load_workspace_image(app: &App, plugin: &str, path: &str, max_size: Option<u3
         return None;
     }
     let root = super::workspace::resolve_local_workspace_root().ok()?;
-    let norm_path = trimmed.replace('\\', "/");
-    let key = format!("ws:{root}:{norm_path}");
+    // One exact-size buffer: `ws:{root}:{path}` with `\` normalized to `/` in place (same byte
+    // length), instead of a `replace` string plus a `format!` string.
+    let mut key = String::with_capacity(4 + root.len() + trimmed.len());
+    key.push_str("ws:");
+    key.push_str(&root);
+    key.push(':');
+    key.extend(trimmed.chars().map(|c| if c == '\\' { '/' } else { c }));
     let rel = trimmed.to_owned();
     let id = app.plugins.shared.images.borrow_mut().load_scaled(plugin, key, max_size, move || {
         Some(Source::WorkspaceFile { root, path: rel })
@@ -281,7 +354,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
             (None, None) => return Err("give it an image or a src".into()),
         };
         cx::read(Dep::Image(plugin.clone(), id));
-        let images = app.plugins.shared.images.borrow();
+        let mut images = app.plugins.shared.images.borrow_mut();
         let state = images.get(&plugin, id);
         if matches!(state, None | Some(Load::Failed(_))) && !a.children.is_empty() {
             let mut fallback = std::mem::take(&mut a.children);

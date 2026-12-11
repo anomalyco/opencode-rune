@@ -4,16 +4,19 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::{EXE, Product};
+use crate::{EXE, OPENCODE_SCHEME, Product};
 
+mod electron;
 pub(crate) mod folders;
+mod location;
 mod process;
 mod receipt;
 mod registry;
 mod scheme;
 mod shortcut;
 
-pub use process::{close_running, running_under};
+pub use location::InstallLocation;
+pub use process::{close_running, file_sha256, raw_command_line, running_under};
 pub use receipt::{RECEIPT, has_receipt, installed_by_setup, write_receipt};
 use scheme::{SchemeWrite, may_write_scheme, same_path};
 
@@ -29,7 +32,15 @@ pub fn other_installs(p: &Product) -> Vec<String> {
 
 /// The root `p`'s uninstall entry names, when it's installed.
 pub fn installed_root(p: &Product) -> Option<PathBuf> {
-    registry::entry_root(p)
+    registry::entry_root(p.id())
+}
+
+/// Only builds with a separate scheme give up a legacy claim to `opencode://`.
+fn hand_back_legacy_scheme(p: &Product) -> Option<String> {
+    if p.scheme().eq_ignore_ascii_case(OPENCODE_SCHEME) {
+        return None;
+    }
+    registry::hand_back_opencode()
 }
 
 /// Registers the install at `root`: the Start menu shortcut (and, when asked, the desktop
@@ -42,32 +53,49 @@ pub fn register(p: &Product, root: &Path, desktop_shortcut: bool) -> Result<Vec<
     if !exe.is_file() {
         return Err(format!("{} has no {EXE}", root.display()));
     }
+    let clsid = p.toast_activator();
     let workdir = folders::profile().unwrap_or_else(|| root.to_path_buf());
     let start = folders::programs().ok_or("no Start menu folder")?.join(link_name(p));
-    shortcut::create(&start, &exe, p.id(), p.name(), &workdir)?;
+    shortcut::create(&start, &exe, p.id(), Some(clsid.as_str()), p.name(), &workdir)?;
     if desktop_shortcut {
         let desktop = folders::desktop().ok_or("no Desktop folder")?.join(link_name(p));
-        shortcut::create(&desktop, &exe, p.id(), p.name(), &workdir)?;
+        shortcut::create(&desktop, &exe, p.id(), Some(clsid.as_str()), p.name(), &workdir)?;
     }
     registry::write_entry(p, root, size_kb(root))?;
     registry::write_scheme(p.scheme(), p.name(), &exe)?;
     registry::write_identity(p, root)?;
-    let done = registry::hand_back_opencode().into_iter().collect();
+    let done = hand_back_legacy_scheme(p).into_iter().collect();
     folders::associations_changed();
     Ok(done)
 }
 
 /// After an update put a new version in `root`: its version and size in Apps & features, its
-/// notification identity, and `opencode://` handed back if an earlier build took it. Does nothing
-/// when `root` isn't `p`'s registered install (a portable copy, a development build).
+/// notification identity, its existing Start menu / Desktop shortcuts' `ToastActivatorCLSID`,
+/// and `opencode://` handed back if an earlier build took it. Does nothing when `root` isn't
+/// `p`'s registered install (a portable copy, a development build).
 pub fn refresh(p: &Product, root: &Path) -> Result<Vec<String>, String> {
-    if !registry::entry_root(p).is_some_and(|r| same_path(&r, root)) {
+    if !installed_root(p).is_some_and(|r| same_path(&r, root)) {
         return Ok(Vec::new());
     }
     registry::write_entry(p, root, size_kb(root))?;
     registry::write_identity(p, root)?;
-    let done: Vec<String> = registry::hand_back_opencode().into_iter().collect();
-    if !done.is_empty() {
+    let exe = root.join(EXE);
+    let mut refreshed_links = false;
+    if exe.is_file() {
+        let clsid = p.toast_activator();
+        for link in [folders::programs(), folders::desktop()]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join(link_name(p)))
+        {
+            if shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe)) {
+                shortcut::stamp_toast_clsid(&link, clsid.as_str())?;
+                refreshed_links = true;
+            }
+        }
+    }
+    let done: Vec<String> = hand_back_legacy_scheme(p).into_iter().collect();
+    if !done.is_empty() || refreshed_links {
         folders::associations_changed();
     }
     Ok(done)
@@ -78,7 +106,7 @@ pub fn refresh(p: &Product, root: &Path) -> Result<Vec<String>, String> {
 /// launch writes no registration, so a copy's toasts show under whatever the setup (or, for a
 /// proof, its script) registered for its id. Call it off the UI thread, after the first frame.
 pub fn settle_identity(p: &Product, root: &Path) -> Identity {
-    if registry::entry_root(p).is_some_and(|r| same_path(&r, root)) {
+    if installed_root(p).is_some_and(|r| same_path(&r, root)) {
         return Identity::Installed;
     }
     Identity::Copy
@@ -94,7 +122,7 @@ pub fn repair_scheme(p: &Product, root: &Path) -> Option<String> {
     let exe = root.join(EXE);
     let running = std::env::current_exe().ok();
     let dirs_root = std::env::var_os("RUNE_DIRS_ROOT");
-    let entry_root = registry::entry_root(p);
+    let entry_root = installed_root(p);
     let command = registry::scheme_command(p.scheme());
     let write = SchemeWrite {
         exe_name: running.as_deref().and_then(Path::file_name),
@@ -137,7 +165,7 @@ pub fn unregister(p: &Product, root: &Path) -> Vec<String> {
     }
     done.extend(registry::remove_entry(p));
     done.extend(registry::remove_scheme_if_ours(p.scheme(), root));
-    done.extend(registry::hand_back_opencode());
+    done.extend(hand_back_legacy_scheme(p));
     done.extend(registry::remove_identity(p));
     if clear_notifications(p) {
         done.push(format!("cleared {}'s notifications from the notification center", p.id()));
@@ -157,10 +185,11 @@ fn clear_notifications(p: &Product) -> bool {
 /// holds a file. True once it's gone.
 pub fn remove_dir(dir: &Path) -> bool {
     for _ in 0..40 {
-        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
-            return true;
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
     false
 }
@@ -172,11 +201,17 @@ fn link_name(p: &Product) -> String {
 /// What the install takes on disk, for Apps & features.
 fn size_kb(root: &Path) -> u32 {
     fn walk(dir: &Path) -> u64 {
-        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => walk(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        }).sum()
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| match e.file_type() {
+                Ok(ft) if ft.is_symlink() => 0,
+                Ok(ft) if ft.is_dir() => walk(&e.path()),
+                Ok(_) => e.metadata().map_or(0, |m| m.len()),
+                Err(_) => 0,
+            })
+            .sum()
     }
     u32::try_from(walk(root) / 1024).unwrap_or(u32::MAX)
 }

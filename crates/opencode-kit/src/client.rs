@@ -9,16 +9,14 @@
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use rune::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use rune::Waker;
+use rune_core::time::Instant;
 use serde_json::Value;
 
 use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
 mod automations;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod browser_rpc;
 mod downloads;
 pub(crate) mod http;
@@ -34,13 +32,16 @@ pub use media::TempMediaFile;
 mod output_head;
 mod plugins;
 #[cfg(not(target_arch = "wasm32"))]
+mod polled;
+#[cfg(not(target_arch = "wasm32"))]
 mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use preview::{PreviewAbort, PreviewHttpHead};
-#[cfg(not(target_arch = "wasm32"))]
-mod reach;
 pub mod rewrite;
+mod secrets;
 mod sse;
+#[cfg(not(target_arch = "wasm32"))]
+mod sse_reactor;
 #[cfg(not(target_arch = "wasm32"))]
 mod streams;
 mod upload;
@@ -51,36 +52,19 @@ mod worker;
 
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
-pub use hub::{EventHub, HUB_AT, connect_workers, heard_at};
+pub use hub::{CoalesceOutcome, EventHub, EventReceiver, EventTryIter, HUB_AT, connect_workers, heard_at, try_coalesce_delta, try_coalesce_stream_event};
 pub use ids::{message_id, session_id};
 pub use jobs::{JobEndpoint, is_job_endpoint_unsupported};
 pub use machine_files::{MachineFileTicket, machine_file_route};
 pub use plugins::{PluginEndpoint, is_plugin_endpoint_unsupported};
-#[cfg(not(target_arch = "wasm32"))]
-pub use reach::reach_back;
 #[cfg(not(target_arch = "wasm32"))]
 pub use streams::verify as verify_streams;
 
 /// In a browser the page's own connection is the stream: nothing to verify.
 #[cfg(target_arch = "wasm32")]
 pub fn verify_streams() {}
-
-/// In a browser no address is watched: the page's own requests find a server back.
-#[cfg(target_arch = "wasm32")]
-pub fn reach_back(_seen: &mut u64) -> Vec<String> {
-    Vec::new()
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Server {
-    pub fn watch_reach(&self, _wake: Option<Waker>) {}
-
-    pub fn refusing(&self) -> bool {
-        false
-    }
-}
 pub use upload::UploadError;
-pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
+pub use wire::{EventLocation, FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
 pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
@@ -161,20 +145,27 @@ pub enum Prepared {
 
 #[derive(Clone)]
 pub struct Server {
+    /// Server origin URL without trailing slash; expected immutable after construction (mutating
+    /// it bypasses the shared cached agent in [`Server::agent`]).
     pub base: String,
     pub(crate) auth: Option<String>,
     pub(crate) media_refs: bool,
     /// Its files aren't this machine's even on a loopback address (a WSL distro's server, an SSH
     /// tunnel), as Desktop treats a contributed server.
     pub(crate) remote_files: bool,
+    /// Optional server scope key (`ServerKey`) for per-server project/worktree/VCS metadata
+    /// isolation across worker threads.
+    pub(crate) scope: Option<std::sync::Arc<str>>,
     /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
-    /// first request ([`Server::agent`]).
-    pub(crate) agent: std::sync::OnceLock<ureq::Agent>,
+    /// first request ([`Server::agent`]) and shared across clones with the same `base` and `auth`.
+    /// Records the `base` it was initialized for so mutating `pub base` never reuses a mismatched
+    /// agent (e.g. plain-`http://` or loopback proxy bypass).
+    pub(crate) agent: std::sync::Arc<std::sync::OnceLock<(String, ureq::Agent)>>,
 }
 
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Server").field("base", &self.base).finish_non_exhaustive()
+        f.debug_struct("Server").field("base", &crate::servers::redact_url_userinfo(&self.base)).finish_non_exhaustive()
     }
 }
 
@@ -203,22 +194,45 @@ impl Server {
             .ok()
             .or_else(|| crate::local_service::password_for_base(&clean));
         let auth = password
-            .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false, scope: None }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false, scope: None }
+    }
+
+    /// Binds this connection to server scope `scope` (typically `ServerKey::as_str()`) so
+    /// off-thread project/worktree/VCS metadata stays isolated per server.
+    pub fn with_scope(mut self, scope: impl AsRef<str>) -> Server {
+        let s = scope.as_ref();
+        self.scope = (!s.is_empty()).then(|| std::sync::Arc::from(s));
+        self
+    }
+
+    /// Server scope key for per-server project/worktree/VCS metadata isolation.
+    pub fn project_scope(&self) -> &str {
+        self.scope.as_deref().unwrap_or(crate::servers::ServerKey::SIDECAR)
+    }
+
+    /// Uses HTTP Basic credentials (`username`, defaulting to `"opencode"` when absent or empty,
+    /// and `password`) in place of any credentials `new` found.
+    pub fn with_basic_auth(mut self, username: Option<&str>, password: &str) -> Server {
+        let user = username.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("opencode");
+        let next = (!password.is_empty()).then(|| format!("Basic {}", base64(format!("{user}:{password}").as_bytes())));
+        if self.auth != next {
+            self.auth = next;
+            self.agent = std::sync::Arc::new(std::sync::OnceLock::new());
+        }
+        self
     }
 
     /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
-    pub fn with_password(mut self, password: &str) -> Server {
-        self.auth = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
-        self
+    pub fn with_password(self, password: &str) -> Server {
+        self.with_basic_auth(None, password)
     }
 
     /// The `Authorization` header value this connection sends, if any.
@@ -267,12 +281,7 @@ impl Server {
 
     /// The server shares this machine's filesystem, so a local path means the same file there.
     pub fn is_local(&self) -> bool {
-        if self.remote_files {
-            return false;
-        }
-        let host = self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        !self.remote_files && crate::servers::loopback_origin(&self.base).is_some()
     }
 
     pub fn get(&self, path: &str) -> Result<Value, WireError> {
@@ -291,7 +300,7 @@ impl Server {
         let mut wait = Duration::from_millis(250);
         for _ in 0..5 {
             match f() {
-                Err(e) if e.status() == Some(503) => rune::task::sleep(wait),
+                Err(e) if e.status() == Some(503) => rune_core::task::sleep(wait),
                 done => return done,
             }
             wait *= 2;
@@ -300,18 +309,13 @@ impl Server {
     }
 
     fn get_with(&self, path: &str, capabilities: Option<&str>) -> Result<Value, WireError> {
-        self.get_timed(path, capabilities).map(|(v, _)| v)
+        self.get_json(path, capabilities, Duration::from_secs(15)).map(|(v, _)| v)
     }
 
-    /// `get_text`, waiting out a server that answers 503 while it starts, as [`Self::get_ready`]
-    /// does: off the app's thread only.
+    /// `GET path`'s unparsed JSON (its keys in the server's order), waiting out a server that
+    /// answers 503 while it starts, as [`Self::get_ready`] does: off the app's thread only.
     pub fn get_text_ready(&self, path: &str) -> Result<String, WireError> {
         self.ready(|| self.json_text(path))
-    }
-
-    /// `GET path`'s JSON as the server wrote it, unparsed (its keys in the server's order).
-    pub fn get_text(&self, path: &str) -> Result<String, WireError> {
-        self.json_text(path)
     }
 
     fn json_text(&self, path: &str) -> Result<String, WireError> {
@@ -319,15 +323,6 @@ impl Server {
         // Checked as JSON for whom it came from; handed back as the text it was.
         let text = String::from_utf8_lossy(&answer.body).into_owned();
         answer.json("GET", path).map(|_| text)
-    }
-
-    /// `read`, with when its response started, its body size and when parsing started.
-    pub fn read_timed(&self, path: &str) -> Result<(Value, ReadTiming), WireError> {
-        self.get_timed(path, self.media_refs.then_some(MEDIA_CAPABILITY))
-    }
-
-    fn get_timed(&self, path: &str, capabilities: Option<&str>) -> Result<(Value, ReadTiming), WireError> {
-        self.get_json(path, capabilities, Duration::from_secs(15))
     }
 
     /// A GET of OpenCode's JSON within `timeout`.
@@ -366,7 +361,7 @@ impl Server {
     /// answer that proves OpenCode took it: OpenCode's JSON (`http::Answer::json`) of the shape
     /// `expect` names. Anything else is an error, so the prompt's outbox row stays.
     pub(crate) fn write_bytes(&self, path: &str, body: Vec<u8>, expect: Expect) -> Result<Value, WireError> {
-        rune::marks::mark("net.sending");
+        rune_core::marks::mark("net.sending");
         // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
         // only prompt admission carries a cap.
         let timeout = matches!(expect, Expect::Prompt(_)).then(|| admission_timeout(body.len()));
@@ -409,12 +404,12 @@ impl Server {
     /// What [`Server::send`] posts, made before anything is sent: a command's body, or the
     /// prompt's with the files its comments mention (reads only, no change on the server).
     pub fn prepare(&self, session: &str, prompt: &Prompt) -> Prepared {
-        rune::marks::mark("net.prompt");
+        rune_core::marks::mark("net.prompt");
         let request = match prompt.command {
             Some(_) => Prepared::Command(prompt.command_body().to_string().into_bytes()),
             None => Prepared::Prompt(self.with_mentions(None, session, prompt).body_bytes()),
         };
-        rune::marks::mark("net.body");
+        rune_core::marks::mark("net.body");
         request
     }
 
@@ -430,7 +425,7 @@ impl Server {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).map(|_| None),
             Prepared::Prompt(body) => {
                 let v = self.write_bytes(&format!("/api/session/{session}/prompt"), body, Expect::Prompt(prompt.id.as_deref()))?;
-                rune::marks::mark("net.answered");
+                rune_core::marks::mark("net.answered");
                 Ok(v["data"]["id"].as_str().map(str::to_owned))
             }
         }
@@ -473,28 +468,12 @@ impl Server {
         self.write("POST", &path, Some(serde_json::json!({ "decision": decision }))).map(|_| ())
     }
 
-    /// `answer` maps each field key to a string, number, bool or list of strings.
-    pub fn reply_form(&self, session: &str, form: &str, answer: Value) -> Result<(), WireError> {
-        let path = format!("/api/session/{session}/form/{form}/reply");
-        self.write("POST", &path, Some(serde_json::json!({ "answer": answer }))).map(|_| ())
-    }
-
-    pub fn cancel_form(&self, session: &str, form: &str) -> Result<(), WireError> {
-        self.write("DELETE", &format!("/api/session/{session}/form/{form}"), None).map(|_| ())
-    }
-
     /// Stops the session's current run.
     pub fn interrupt(&self, session: &str) -> Result<(), WireError> {
         self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|_| ())
     }
 
-    /// Like `interrupt`, preserving whether a run was interrupted. `false` means idle or
-    /// already stopping; `None` is an older server that doesn't return an acknowledgement.
-    pub fn interrupt_ack(&self, session: &str) -> Result<Option<bool>, WireError> {
-        self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|v| v["interrupted"].as_bool())
-    }
-
-    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt_ack`
+    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt`
     /// with `resume=true`, so the server goes on with the steers already waiting (and manual
     /// compactions and moves) while queued prompts stay parked.
     pub fn stop(&self, session: &str) -> Result<Option<bool>, WireError> {
@@ -600,25 +579,14 @@ impl Server {
 
     /// Lists the server's non-archived projects (`GET /api/project`).
     pub fn projects(&self) -> Result<Vec<model::Project>, WireError> {
-        self.get("/api/project").map(|v| model::parse_projects(&v))
+        self.get("/api/project")
+            .map(|v| crate::project::with_project_scope(self.project_scope(), || model::parse_projects(&v)))
     }
 
     /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
     /// `listChildren`).
     pub fn children(&self, session: &str) -> Result<Vec<model::SessionInfo>, WireError> {
-        const PAGE: usize = 200;
-        let mut out = Vec::new();
-        let mut path = format!("/api/session?parentID={}&order=desc&limit={PAGE}", encode_component(session));
-        loop {
-            let page = self.get(&path)?;
-            let sessions = model::parse_sessions(&page);
-            let full = sessions.len() >= PAGE;
-            out.extend(sessions);
-            match page["cursor"]["next"].as_str() {
-                Some(next) if full => path = format!("/api/session?cursor={}&limit={PAGE}", encode_component(next)),
-                _ => return Ok(out),
-            }
-        }
+        self.fetch_children(session)
     }
 
     /// Registers `directory` as a project on the server and returns its resolved location and the

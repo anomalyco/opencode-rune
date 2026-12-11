@@ -88,6 +88,12 @@ pub struct TypeDef {
     pub generics: Option<String>,
     #[serde(default)]
     pub rust: bool,
+    /// Underlying Rust representation for `kind: "opaque"` types marked `rust: true` (e.g. `"u32"`).
+    #[serde(default, rename = "rustRepr")]
+    pub rust_repr: Option<String>,
+    /// Emit a direct static-key JS object field decoder preserving `"{Type}: unknown {field} {val:?}"`.
+    #[serde(default, rename = "fieldDecode")]
+    pub field_decode: bool,
     /// The official Desktop plugin API's name for the same thing.
     pub official: Option<String>,
     #[serde(default)]
@@ -137,8 +143,22 @@ pub struct Member {
     pub yields: bool,
     #[serde(default)]
     pub halves: Vec<String>,
+    /// Per-method Rust codegen opt-out for `rust: true` services (`Some(false)` keeps the method
+    /// handwritten alongside `binding::register` while still emitting its static `KEY_*`).
+    #[serde(default)]
+    pub rust: Option<bool>,
+    /// Required rationale when a `rust: false` service method has a signature codegen could bind.
+    #[serde(default, rename = "rustReason")]
+    pub rust_reason: Option<String>,
     pub since: Option<String>,
     pub deprecated: Option<String>,
+}
+
+impl Member {
+    /// Whether this member participates in generated Rust service bindings on a `rust: true` service.
+    pub fn is_rust_bound(&self) -> bool {
+        self.rust != Some(false)
+    }
 }
 
 #[derive(Deserialize)]
@@ -171,6 +191,11 @@ impl ContributionDef {
 pub struct Service {
     pub name: String,
     pub halves: Vec<String>,
+    #[serde(default)]
+    pub rust: bool,
+    /// Documented rationale when an entire service remains `rust: false`.
+    #[serde(default, rename = "rustReason")]
+    pub rust_reason: Option<String>,
     pub doc: String,
     pub members: Vec<Member>,
     pub since: Option<String>,

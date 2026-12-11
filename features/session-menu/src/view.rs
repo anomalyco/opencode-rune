@@ -2,7 +2,6 @@
 //! copy of a menu for the storybook and stills (native menus never draw headless).
 
 use opencode_i18n::t;
-use opencode_ui::popup::{self, PopupHost};
 use opencode_ui::widgets::{BODY, DialogSize, Fit, button, dialog_window};
 use rune::{Cx, Direction, El, TextStyle, Tx, col, row, spacer, text};
 use rune_kit::ButtonVariant;
@@ -65,17 +64,17 @@ pub fn confirm<H: SessionMenuHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<
         return vec![];
     };
     let name = asked.title.clone();
-    let k = kit(p);
+    let k = &kit(p);
     // Delete closes the dialog at once (the delete waits for its undo toast), so its buttons are
     // never off waiting for the server, as Desktop's are.
     let cancel = button(t!("common.cancel"), ButtonVariant::Ghost)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| { crate::cancel_delete(s, tx); tx.animated(); })
+        .on_press(|s: &mut H, tx: &mut Tx| { crate::cancel_delete(s, tx); tx.animated(); })
         .build(k)
         .key("delete-cancel")
         .autofocus();
     // The semantic danger surface remains visible at rest in dark mode.
     let delete = button(t!("session.delete.button"), ButtonVariant::Danger)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| { crate::delete_session(s, tx); tx.animated(); })
+        .on_press(|s: &mut H, tx: &mut Tx| { crate::delete_session(s, tx); tx.animated(); })
         .build(k)
         .key("delete-confirm");
     let delete = opencode_ui::widgets::danger_surface(p, delete);
@@ -108,10 +107,4 @@ pub fn confirm<H: SessionMenuHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<
 pub fn preview(host: &dyn SessionMenuHost, p: &Pal, key: &str, lines: &[Line], hot: Option<&str>) -> El {
     let lit = lines.iter().position(|l| matches!(l, Line::Item(i) if hot == Some(i.id)));
     host.popup_surface(p, &crate::menu(lines), lit).key(key.to_owned()).raise()
-}
-
-/// [`preview`] specialized directly to any [`PopupHost`] without needing a [`SessionMenuHost`] reference.
-pub fn preview_for<H: PopupHost + 'static>(p: &Pal, key: &str, lines: &[Line], hot: Option<&str>) -> El {
-    let lit = lines.iter().position(|l| matches!(l, Line::Item(i) if hot == Some(i.id)));
-    popup::surface::<H>(p, &crate::menu(lines), lit).key(key.to_owned()).raise()
 }

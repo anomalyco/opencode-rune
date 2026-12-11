@@ -1,4 +1,4 @@
-//! The connection in a browser. Requests are `fetch`es (through `ureq_web`) on `rune::task` fibers
+//! The connection in a browser. Requests are `fetch`es (through `ureq_web`) on `rune_core::task` fibers
 //! with synchronous `XMLHttpRequest` fallback outside task work. The event stream is a streamed
 //! `fetch`, read asynchronously, so a quiet stream costs the page nothing. A page may call a
 //! server only when the server's CORS rules allow its origin (a local page on `http://localhost:*`
@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use rune::Waker;
-use rune::time::Instant;
+use rune_core::Waker;
+use rune_core::time::Instant;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::sse::{FRAME_LIMIT, FrameAccumulator, FrameOutcome};
-use super::worker::{CONNECT_TIMEOUT, Handshake, StreamEffect, StreamEvent, StreamState, stream_step};
+use super::worker::{CONNECT_TIMEOUT, FrameDelivery, StreamEffect, StreamEvent, StreamState, deliver_frame_effects, stream_step};
 use super::{Incoming, Server};
 use crate::wire_error::{WireError, WireKind};
 
@@ -388,7 +388,8 @@ pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Inc
             match events(&server, idle, &inbox_tx, &wake, &mut state, &control).await {
                 Ok(()) => return,
                 Err(e) => {
-                    for effect in stream_step(&mut state, StreamEvent::Failed { error: e, now: Instant::now() }) {
+                    let loopback = super::http::loopback(&server.base);
+                    for effect in stream_step(&mut state, StreamEvent::Failed { error: e, loopback, now: Instant::now() }) {
                         match effect {
                             StreamEffect::ReportDown { error, wake: news } => {
                                 if inbox_tx.send(Incoming::StreamDown(error)).is_err() {
@@ -403,15 +404,16 @@ pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Inc
                                 if is_suspended(&control) {
                                     wait_until_resumed(&control).await;
                                 } else {
-                                    // Official `reconnectDelay = 1_000`, interruptible by
-                                    // `wake_reconnects` or page lifecycle resync.
+                                    // Official `reconnectDelay = 1_000` (150..1000 ms on loopback),
+                                    // interruptible by `wake_reconnects` or page lifecycle resync.
                                     let until = Instant::now() + Duration::from_millis(delay_ms);
                                     while Instant::now() < until
                                         && RETRY.load(Ordering::Relaxed) == generation
                                         && page_revision(&control) == revision
                                         && !is_suspended(&control)
                                     {
-                                        sleep(Duration::from_millis(100)).await;
+                                        let rem = until.saturating_duration_since(Instant::now());
+                                        sleep(rem.min(Duration::from_millis(100))).await;
                                     }
                                     if is_suspended(&control) {
                                         wait_until_resumed(&control).await;
@@ -467,7 +469,8 @@ async fn events(
         return Err(down(WireKind::Status { status: response.status(), tag: None, message: None }));
     }
     let content_type = response.headers().get("content-type").ok().flatten().unwrap_or_default();
-    if !content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream") {
+    let event_stream = b"text/event-stream";
+    if !content_type.trim_start().as_bytes().get(..event_stream.len()).is_some_and(|head| head.eq_ignore_ascii_case(event_stream)) {
         let what = super::http::kind_of(&content_type, false);
         return Err(down(WireKind::NotOpenCode { status: response.status(), what }));
     }
@@ -509,34 +512,9 @@ async fn events(
                 FrameOutcome::Event(event) => event,
                 FrameOutcome::Error(err) => return Err(err),
             };
-            let connected = matches!(&message, Incoming::Event { ty, .. } if ty == "server.connected");
-            let mut pending_frame = Some(message);
-            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
-                match effect {
-                    StreamEffect::DeliverHandshake(h) => {
-                        guard.mark_connected();
-                        let msg = match h {
-                            Handshake::Opened => Incoming::Opened,
-                            Handshake::Reconnected => Incoming::Reconnected,
-                        };
-                        if inbox.send(msg).is_err() {
-                            stream_step(state, StreamEvent::Closed);
-                            return Ok(());
-                        }
-                        woke = true;
-                    }
-                    StreamEffect::DeliverFrame => {
-                        if let Some(msg) = pending_frame.take() {
-                            if inbox.send(msg).is_err() {
-                                stream_step(state, StreamEvent::Closed);
-                                return Ok(());
-                            }
-                            woke = true;
-                        }
-                    }
-                    StreamEffect::RejectHandshake(err) => return Err(err),
-                    _ => {}
-                }
+            match deliver_frame_effects(state, message, inbox, || guard.mark_connected())? {
+                FrameDelivery::InboxClosed => return Ok(()),
+                FrameDelivery::Delivered(sent) => woke |= sent,
             }
         }
         if woke {

@@ -52,7 +52,7 @@ impl MessageNavHost for App {
     }
 
     fn session_revert(&self, session: &str) -> Option<&str> {
-        self.session(session).and_then(|i| i.revert.as_deref())
+        self.session(session).and_then(opencode_kit::model::SessionInfo::revert)
     }
 
     fn timeline_at_end(&self, session: &str) -> bool {
@@ -64,7 +64,9 @@ impl MessageNavHost for App {
     }
 
     fn all_pages_loaded(&self, session: &str) -> bool {
-        self.pages.first_read_done(session) && !self.pages.more_above(session)
+        self.pages.first_read_done(session)
+            && !self.pages.more_above(session)
+            && !self.transcripts.get(session).is_some_and(Transcript::has_cold)
     }
 
     fn read_toward_place(&mut self, session: &str, tx: &mut Tx) {
@@ -107,7 +109,7 @@ impl MessageNavHost for App {
     }
 
     fn restore_composer_focus(&mut self, focused: bool) {
-        self.composer.focused = focused;
+        self.composer.focused = focused && self.has_composer();
     }
 
     fn handle_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -117,10 +119,18 @@ impl MessageNavHost for App {
 
 impl App {
     pub fn navigate_message(&mut self, offset: i32, tx: &mut Tx) {
+        if offset < 0
+            && let Some(id) = self.displayed_session_id().map(str::to_owned)
+        {
+            self.unpack_all_cold(&id);
+        }
         navigate(self, offset, tx);
     }
 
     pub fn open_jump_dialog(&mut self, tx: &mut Tx) -> bool {
+        if let Some(id) = self.displayed_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         jump::open(self, tx)
     }
 
@@ -229,7 +239,7 @@ impl Feature<App> for HistoryFeature {
             OverlayRegistration::<App>::new(crate::fork::FORK_OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
                     if s.kernel.slots.get(&crate::fork::FORK).is_open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         crate::fork::view(s, p, cx).into()
                     } else {
                         Vec::new()
@@ -245,7 +255,7 @@ impl Feature<App> for HistoryFeature {
             OverlayRegistration::<App>::new(JUMP_OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
                     if s.kernel.slots.get(&JUMP).open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         jump::view(s, p, cx).into()
                     } else {
                         Vec::new()

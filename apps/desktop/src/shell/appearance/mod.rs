@@ -5,11 +5,25 @@
 //! which Rune loads from the system by name.
 
 pub mod background;
+pub mod fonts;
 pub mod knobs;
 pub mod language;
+pub mod renderer;
 pub mod text_rendering;
 
+#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+pub use renderer::effective_launch_renderer;
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+pub use renderer::explicit_renderer_arg;
+#[cfg(not(target_arch = "wasm32"))]
+pub use renderer::confirm_renderer_frame;
+pub use renderer::{
+    disarm_gpu_probe_on_quit, launch_cpu_first, launch_prewarm_effects, launch_renderer,
+    renderer_override,
+};
+
 use std::cell::Cell;
+use std::sync::{Mutex, PoisonError};
 
 use rune::Tx;
 
@@ -26,7 +40,12 @@ pub(crate) fn reduced_motion_global() -> bool {
     REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) || crate::flag("--reduced-motion")
 }
 
-/// Where `App::reduced_motion` comes from: `--reduced-motion`, the setting and macOS's
+/// Updates the process-wide reduced-motion mirror on Frame 1 before `appearance::poll` runs.
+pub(crate) fn note_reduced_motion(on: bool) {
+    REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where `App::reduced_motion` comes from: `--reduced-motion`, the setting and the OS's
 /// Reduce motion, which only the view can read (`note_system`).
 #[derive(Debug, Default)]
 pub struct Motion {
@@ -44,6 +63,21 @@ impl Motion {
     pub fn note_system(&self, on: bool) {
         self.system.set(on);
     }
+
+    /// Most recent system Reduce Motion reading observed by the view.
+    pub fn system_reading(&self) -> bool {
+        self.system.get()
+    }
+
+    /// Effective reduced-motion preference from the CLI flag, user setting, and system reading.
+    pub fn effective(&self, setting: ReduceMotion, system: bool) -> bool {
+        self.flag
+            || match setting {
+                ReduceMotion::System => system,
+                ReduceMotion::On => true,
+                ReduceMotion::Off => false,
+            }
+    }
 }
 
 /// The weights the bundled mono faces answer, as Desktop's `@font-face` rules declare them
@@ -58,15 +92,38 @@ pub const FACE_WEIGHTS: &[rune::text::FaceWeights] = &[
     rune::text::FaceWeights { family: "CommitMono", weight: 700.0, range: (600.0, 900.0) },
 ];
 
+/// Maximum distinct custom font-family lists interned for `AppSpec::families` over a process's
+/// life; beyond this cap, new custom names fall back to the default family list.
+const MAX_INTERNED_FAMILIES: usize = 32;
+
+/// Returns a `'static` slice for `family` without leaking on every new window: built-in presets
+/// borrow directly from `builtins`, and custom family lists are deduplicated in a bounded cache.
+fn intern_family(family: String, builtins: &[opencode_feature_settings::types::Font]) -> &'static str {
+    static CACHE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if let Some(found) = builtins.iter().find(|f| f.family == family.as_str()) {
+        return found.family;
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = cache.iter().copied().find(|&s| s == family.as_str()) {
+        return existing;
+    }
+    if cache.len() >= MAX_INTERNED_FAMILIES {
+        return builtins[0].family;
+    }
+    let interned: &'static str = Box::leak(family.into_boxed_str());
+    cache.push(interned);
+    interned
+}
+
 /// The families a window opens with: the saved settings (a fixture run's are the defaults),
 /// with `--ui-font` and `--code-font` applied as `apply_args` applies them.
 pub fn launch_families() -> (&'static str, &'static str) {
     crate::init_features();
     let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { crate::settings::load() };
     apply_font_args(&mut settings);
+    fonts::ensure_for_settings(&settings, None);
     let (sans, mono) = families(&settings);
-    // Once per launch: the window's spec keeps them for the app's life.
-    (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()))
+    (intern_family(sans, &UI_FONTS), intern_family(mono, &CODE_FONTS))
 }
 
 /// The native window color scheme a window opens with: saved settings (or the default `System`
@@ -100,7 +157,9 @@ fn apply_font_args(settings: &mut crate::settings::Settings) {
 /// `--color-theme <id>` paints a run in one of Desktop's themes (`themes::all`), `--scheme
 /// light|dark|system` in one of its modes; `--ui-font` and `--code-font` pick its fonts;
 /// `--text-renderer <name>` sets Text rendering (`text_rendering::TextRenderer::name`);
-/// `--table-look v2|legacy|flat` sets the Markdown table look.
+/// `--table-look v2|legacy|flat` sets the Markdown table look. `--renderer auto|gpu|cpu` is
+/// applied at window launch in `renderer::launch_renderer` without overriding `settings.renderer`
+/// so Settings continues to display the saved preference alongside the session override note.
 pub fn apply_args(app: &mut App) {
     let args = rune::extra_args();
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
@@ -119,8 +178,12 @@ pub fn apply_args(app: &mut App) {
     apply_font_args(&mut app.settings);
 }
 
-/// Picks up a change in macOS's Reduce motion.
-pub fn poll(s: &mut App) -> bool {
+/// Picks up a change in macOS's Reduce motion, finalizes any pending GPU-recovery settings reset
+/// once storage is ready, and registers on-demand bundled fonts when the `Terminal font` knob
+/// selects Commit Mono (redraw is triggered via `Tx::add_static_font`).
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    renderer::poll_renderer_recovery();
+    fonts::ensure_for_knobs(rune::Tracked::untracked(&s.diag.knobs).as_ref(), Some(tx));
     let system = s.appearance_state.motion.system.get();
     if system == s.appearance_state.motion.applied {
         return false;
@@ -137,21 +200,34 @@ impl App {
         crate::themes::set_active(&self.settings.theme);
         crate::keymap::overrides::apply(&self.settings.keybinds);
         self.apply_reduce_motion();
+        fonts::ensure_for_settings(&self.settings, None);
         self.diag.knobs.set(&crate::terminal::TERM_FONT, self.settings.terminal_font as f32);
         crate::terminal::set_custom_font(&self.settings.terminal_font_name);
         rune::spell::set_languages(&self.settings.spellcheck_languages);
     }
 
-    /// The terminal's font: choice `i`, or `name`, an installed family, before the default.
-    pub fn set_terminal_font(&mut self, i: usize, name: &str, tx: &mut Tx) {
-        tx.instant();
+    fn apply_terminal_font_with(&mut self, i: usize, name: &str, tx: Option<&mut Tx>) {
         let name = name.to_owned();
         crate::terminal::set_custom_font(&name);
         self.change_settings(|s| {
             s.terminal_font = i;
             s.terminal_font_name = name;
         });
+        fonts::ensure_for_settings(&self.settings, tx);
         self.diag.knobs.set(&crate::terminal::TERM_FONT, i as f32);
+    }
+
+    /// Applies the terminal's font: choice `i`, or `name`, an installed family, before the default.
+    /// Called without a `Tx` (e.g. on Settings leave); any on-demand font registration updates
+    /// Rune's process-wide registry so windows adopt it on their next frame.
+    pub fn apply_terminal_font(&mut self, i: usize, name: &str) {
+        self.apply_terminal_font_with(i, name, None);
+    }
+
+    /// The terminal's font: choice `i`, or `name`, an installed family, before the default.
+    pub fn set_terminal_font(&mut self, i: usize, name: &str, tx: &mut Tx) {
+        tx.instant();
+        self.apply_terminal_font_with(i, name, Some(tx));
     }
 
     /// Switches the UI font in this frame: every window lays its text out again in it.
@@ -167,6 +243,7 @@ impl App {
             s.ui_font = i.min(UI_FONTS.len() - 1);
             s.ui_font_name = name;
         });
+        fonts::ensure_for_settings(&self.settings, Some(tx));
         let (sans, mono) = families(&self.settings);
         tx.set_font_families(sans, mono);
     }
@@ -184,18 +261,31 @@ impl App {
             s.code_font = i.min(CODE_FONTS.len() - 1);
             s.code_font_name = name;
         });
+        fonts::ensure_for_settings(&self.settings, Some(tx));
         let (sans, mono) = families(&self.settings);
         tx.set_font_families(sans, mono);
     }
 
+    /// Effective reduced-motion preference on this frame, reading `system`
+    /// (`Cx::system_reduced_motion`) directly so OS Reduce Motion is honoured from Frame 1.
+    pub fn effective_reduced_motion(&self, system: bool) -> bool {
+        rune::Tracked::untracked(&self.appearance_state.motion)
+            .effective(self.settings.reduce_motion, system)
+    }
+
+    /// Effective reduced-motion preference using the most recent view reading of OS Reduce Motion.
+    pub fn effective_reduced_motion_now(&self) -> bool {
+        let motion = rune::Tracked::untracked(&self.appearance_state.motion);
+        let setting = rune::Tracked::untracked(&self.settings).reduce_motion;
+        motion.effective(setting, motion.system_reading())
+    }
+
     /// Sets `reduced_motion` from the flag, the setting and the system; true when it changed.
     pub fn apply_reduce_motion(&mut self) -> bool {
-        let on = self.appearance_state.motion.flag
-            || match self.settings.reduce_motion {
-                ReduceMotion::System => self.appearance_state.motion.applied,
-                ReduceMotion::On => true,
-                ReduceMotion::Off => false,
-            };
+        let on = self.appearance_state.motion.effective(
+            self.settings.reduce_motion,
+            self.appearance_state.motion.applied,
+        );
         REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
         let changed = on != *self.appearance_state.reduced_motion;
         *self.appearance_state.reduced_motion = on;
@@ -205,6 +295,11 @@ impl App {
     pub fn set_reduce_motion(&mut self, m: ReduceMotion) {
         self.change_settings(|s| s.reduce_motion = m);
         self.apply_reduce_motion();
+    }
+
+    /// Saves Settings › Appearance › Renderer (takes effect on next launch).
+    pub fn set_renderer(&mut self, renderer: crate::settings::Renderer) {
+        self.change_settings(|s| s.renderer = renderer);
     }
 
     /// Every theme in a menu from the Theme row's button, the current one checked.

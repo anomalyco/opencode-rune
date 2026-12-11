@@ -58,17 +58,16 @@ pub(crate) fn message_role_and_text(s: &App, session: &str, message_id: &str) ->
         for msg in &t.messages {
             match msg {
                 opencode_kit::model::Message::User { id, text } if id == message_id => {
-                    return Some(("user", text.clone()));
+                    return Some(("user", text.as_cow().into_owned()));
                 }
                 opencode_kit::model::Message::Assistant(a) if a.id == message_id => {
-                    let body: Vec<&str> = a
+                    let body: Vec<String> = a
                         .parts
                         .iter()
                         .filter_map(|p| match p {
-                            opencode_kit::model::Part::Text { text } => Some(text.trim()),
+                            opencode_kit::model::Part::Text { text } if !text.is_blank() => Some(text.with_str(|s| s.trim().to_owned())),
                             _ => None,
                         })
-                        .filter(|t| !t.is_empty())
                         .collect();
                     return Some(("assistant", body.join("\n\n")));
                 }
@@ -110,7 +109,7 @@ pub(crate) fn run_plugin_message_item(s: &mut App, session: &str, message_id: &s
     let Some(key) = id.strip_prefix(PLUGIN_MSG_PREFIX) else {
         return false;
     };
-    let (role, text) = message_role_and_text(s, session, message_id).unwrap_or(("assistant", String::new()));
+    let (role, text) = message_role_and_text(s, session, message_id).unwrap_or_else(|| ("assistant", String::new()));
     crate::plugin_host::commands::run_message_menu_item(s, key, session, message_id, role, &text, tx)
 }
 
@@ -134,9 +133,9 @@ pub fn menu(s: &App, at: &MenuAt) -> Option<Menu> {
     if let (Some(session), Some(message)) = (at.session.as_deref(), at.message.as_deref()) {
         if let Some(sent) = s.unsent.durable(message) {
             use crate::send_failed::State;
-            return Some(menu.item(Item::new("outbox-retry","Retry now").enabled(sent.state() != State::Sending))
-                .item(Item::new("outbox-edit","Edit in composer"))
-                .item(Item::new("outbox-delete","Delete")));
+            return Some(menu.item(Item::new("outbox-retry", opencode_i18n::t!("rune.outbox.retryNow")).enabled(sent.state() != State::Sending))
+                .item(Item::new("outbox-edit", opencode_i18n::t!("rune.outbox.editInComposer")))
+                .item(Item::new("outbox-delete", opencode_i18n::t!("common.delete"))));
         }
         let rest = if any { menu.clone().separator() } else { menu.clone() };
         if let Some(full) = crate::rewind::message_items(s, session, message, rest) {

@@ -12,10 +12,14 @@
 
   Needs: rustup's wasm32-unknown-unknown target, wasm-bindgen-cli at the Cargo.lock version
   (cargo install wasm-bindgen-cli --version <v> --locked), Bun or Node.js 18+ for the build's steps
-  (scripts/web-*.mjs; a CI runner has Node), and Bun for -Check and for the server.
+  (scripts/web-*.mjs; a CI runner has Node), optional Binaryen wasm-opt (on PATH, WASM_OPT, or
+  auto-downloaded into ~/.cache/binaryen on Linux x86_64) for the release -Oz size pass, and Bun
+  for -Check and for the server.
 
 .EXAMPLE
   pwsh scripts/web.ps1                      # release build, serve on 8790
+  pwsh scripts/web.ps1 -Playground          # opt-in zero-backend WebGPU playground (target/web-playground on 8791)
+  pwsh scripts/web.ps1 -Playground -Check   # cargo check the playground feature for wasm32 + web-clock
   pwsh scripts/web.ps1 -Dev -Port 8791      # quicker build, bigger and slower page
   pwsh scripts/web.ps1 -NoServe             # build only (CI)
   pwsh scripts/web.ps1 -NoBuild             # serve the last build
@@ -26,6 +30,7 @@
 #>
 param(
   [int]$Port = 8790,
+  [switch]$Playground,
   [switch]$Dev,
   [switch]$NoBuild,
   [switch]$SkipCargo,
@@ -38,7 +43,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-if (-not $Out) { $Out = Join-Path $root 'target/web' }
+if ($Playground -and -not $PSBoundParameters.ContainsKey('Port')) { $Port = 8791 }
+if (-not $Out) { $Out = Join-Path $root ($(if ($Playground) { 'target/web-playground' } else { 'target/web' })) }
 $buildProfile = if ($Dev) { 'debug' } else { 'release' }
 
 if (-not $NoBuild) {
@@ -53,7 +59,9 @@ if (-not $NoBuild) {
   if ($Check) {
     Push-Location $root
     try {
-      & $runCargo @wrap check -p opencode-web --lib --target wasm32-unknown-unknown
+      $checkArgs = @('check', '-p', 'opencode-web', '--lib', '--target', 'wasm32-unknown-unknown')
+      if ($Playground) { $checkArgs += @('--features', 'playground') }
+      & $runCargo @wrap @checkArgs
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
       # std::time::Instant panics in a browser; clippy can't ban it natively, where rune's is std's.
       & bun (Join-Path $PSScriptRoot 'web-clock.ts')
@@ -71,17 +79,25 @@ if (-not $NoBuild) {
   if (-not $js) { throw 'scripts/web.ps1 needs Bun or Node.js 18 or newer on PATH for its build steps (scripts/web-*.mjs); neither is there.' }
   Write-Host "Build steps run with $js"
   $cargoArgs = @('build', '-p', 'opencode-web', '--lib', '--target', 'wasm32-unknown-unknown')
+  if ($Playground) { $cargoArgs += @('--features', 'playground') }
   if (-not $Dev) {
-    # Small rather than fast to build: one codegen unit, size-optimised, thin LTO, no symbols.
-    $cargoArgs += '--release'
-    $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
-    $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
-    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-    $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
-    $env:CARGO_PROFILE_RELEASE_STRIP = 'debuginfo'
-    $env:CARGO_PROFILE_RELEASE_INCREMENTAL = 'false'
+    # Smallest Wasm bundle: opt-level = "z" + fat LTO + single codegen unit, while keeping hot
+    # CPU-first Frame-0 rasterization crates (`zeno`, `rune-paint`) at opt-level = 3 via Cargo
+    # `--config` (leaving root Cargo.toml untouched for native desktop). Callers may still set
+    # CARGO_PROFILE_RELEASE_* env vars to override defaults for faster local iteration.
+    $cargoArgs += @(
+      '--release',
+      '--config', 'profile.release.package.zeno.opt-level=3',
+      '--config', 'profile.release.package.rune-paint.opt-level=3'
+    )
+    if (-not $env:CARGO_PROFILE_RELEASE_OPT_LEVEL) { $cargoArgs += @('--config', 'profile.release.opt-level="z"') }
+    if (-not $env:CARGO_PROFILE_RELEASE_LTO) { $cargoArgs += @('--config', 'profile.release.lto="fat"') }
+    if (-not $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS) { $cargoArgs += @('--config', 'profile.release.codegen-units=1') }
+    if (-not $env:CARGO_PROFILE_RELEASE_DEBUG) { $cargoArgs += @('--config', 'profile.release.debug=0') }
+    if (-not $env:CARGO_PROFILE_RELEASE_STRIP) { $cargoArgs += @('--config', 'profile.release.strip="debuginfo"') }
+    if (-not $env:CARGO_PROFILE_RELEASE_INCREMENTAL) { $cargoArgs += @('--config', 'profile.release.incremental=false') }
   } else {
-    $env:CARGO_PROFILE_DEV_DEBUG = '0'
+    if (-not $env:CARGO_PROFILE_DEV_DEBUG) { $cargoArgs += @('--config', 'profile.dev.debug=0') }
   }
   if (-not $SkipCargo) {
     Push-Location $root
@@ -101,37 +117,143 @@ if (-not $NoBuild) {
   $bindgen = @('--target', 'web', '--out-dir', $next, '--out-name', 'app')
   & wasm-bindgen @bindgen $wasm
   if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)" }
-  # The functions the page's warming workers compile ahead of it (`web-warm.mjs`, index.html), found
+  $wasmOut = Join-Path $next 'app_bg.wasm'
+  if (-not $Dev) {
+    # JSPI-safe Binaryen -Oz pass, keeping the `name` section (-g) so `web-warm.mjs` can resolve
+    # warming function names and `__stack_pointer` before stripping `name`.
+    $wasmOpt = if (-not [string]::IsNullOrWhiteSpace($env:WASM_OPT)) {
+      $cmd = Get-Command $env:WASM_OPT -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if (-not $cmd) { throw "WASM_OPT '$env:WASM_OPT' not found." }
+      $cmd.Source
+    } else {
+      (Get-Command wasm-opt -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    }
+    if (-not $wasmOpt) {
+      $binaryenVersion = 'version_134.a'
+      $binaryenSha256 = '1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd'
+      $binaryenDir = Join-Path $HOME ".cache/binaryen/$binaryenVersion"
+      $cachedWasmOpt = Join-Path $binaryenDir (if ($IsWindows) { 'bin/wasm-opt.exe' } else { 'bin/wasm-opt' })
+      if (Test-Path -LiteralPath $cachedWasmOpt -PathType Leaf) {
+        $wasmOpt = (Get-Command $cachedWasmOpt -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+      }
+      if (-not $wasmOpt -and $IsLinux -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::X64) {
+        $binaryenUrl = "https://github.com/WebAssembly/binaryen/releases/download/$binaryenVersion/binaryen-$binaryenVersion-x86_64-linux.tar.gz"
+        $archive = Join-Path ([System.IO.Path]::GetTempPath()) "binaryen-$binaryenVersion-x86_64-linux.$PID.tar.gz"
+        $binaryenStage = "$binaryenDir.tmp.$PID"
+        $prevProgress = $ProgressPreference
+        try {
+          Write-Host "Downloading Binaryen $binaryenVersion (wasm-opt)..."
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $binaryenUrl -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 2
+          $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $binaryenSha256) {
+            throw "Binaryen $binaryenVersion SHA-256 mismatch: expected $binaryenSha256, got $actualSha"
+          }
+          Remove-Item -Recurse -Force $binaryenStage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $binaryenStage | Out-Null
+          & tar -xzf $archive --strip-components=1 -C $binaryenStage
+          if ($LASTEXITCODE) { throw "tar failed extracting Binaryen ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $binaryenStage 'bin/wasm-opt') -PathType Leaf)) {
+            throw "Binaryen $binaryenVersion archive did not contain bin/wasm-opt"
+          }
+          New-Item -ItemType Directory -Force (Split-Path $binaryenDir -Parent) | Out-Null
+          Remove-Item -Recurse -Force $binaryenDir -ErrorAction SilentlyContinue
+          Move-Item $binaryenStage $binaryenDir
+          $wasmOpt = (Get-Command $cachedWasmOpt -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $wasmOpt) { throw "Extracted Binaryen wasm-opt at '$cachedWasmOpt' is not executable." }
+        } finally {
+          $ProgressPreference = $prevProgress
+          Remove-Item -Force $archive -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $binaryenStage -ErrorAction SilentlyContinue
+        }
+      }
+    }
+    if ($wasmOpt) {
+      $wasmOptTmp = Join-Path $next 'app_bg.opt.wasm'
+      $beforeBytes = (Get-Item $wasmOut).Length
+      $wasmOptArgs = @(
+        '-Oz', '-g',
+        '--enable-simd',
+        '--enable-bulk-memory',
+        '--enable-nontrapping-float-to-int',
+        '--enable-sign-ext',
+        '--enable-mutable-globals',
+        '--enable-reference-types',
+        '--enable-multivalue',
+        '--enable-extended-const',
+        '--enable-tail-call',
+        '--enable-exception-handling',
+        '-o', $wasmOptTmp,
+        $wasmOut
+      )
+      & $wasmOpt @wasmOptArgs
+      if ($LASTEXITCODE) { throw "wasm-opt failed ($LASTEXITCODE)" }
+      $afterBytes = (Get-Item $wasmOptTmp).Length
+      Move-Item -Force $wasmOptTmp $wasmOut
+      $savedBytes = $beforeBytes - $afterBytes
+      $savedPct = if ($beforeBytes -gt 0) { 100.0 * $savedBytes / $beforeBytes } else { 0.0 }
+      Write-Host ("wasm-opt -Oz: {0:N0} -> {1:N0} bytes ({2:N0} bytes, {3:N2} MB / {4:N1}% saved)" -f $beforeBytes, $afterBytes, $savedBytes, ($savedBytes / 1MB), $savedPct)
+    } else {
+      Write-Warning 'wasm-opt not found on PATH (install Binaryen or set WASM_OPT for the -Oz size pass); skipping wasm-opt.'
+    }
+  }
+  # The functions the page's warming workers compile ahead of it (`web-warm.mjs`, boot.js, warm.js), found
   # by the module's names, which a release then drops.
-  $warm = @((Join-Path $next 'app_bg.wasm'), (Join-Path $root 'apps/web/warm.txt'))
+  $warm = @($wasmOut, (Join-Path $root 'apps/web/warm.txt'))
   if ($Dev -or $Names) { $warm += '--keep-names' }
   & $js (Join-Path $PSScriptRoot 'web-warm.mjs') @warm
   if ($LASTEXITCODE) { throw "web-warm failed ($LASTEXITCODE)" }
-  # The fonts the page fetches after its first frame (apps/desktop/src/lib.rs's LATE_FONTS), and the terminal's when one attaches (TERMINAL_FONTS).
+  # The fonts the page fetches before Frame 0 (apps/desktop/src/lib.rs's EAGER_FONT_URLS from apps/web/fonts/),
+  # after Frame 1 (LATE_FONTS), and when a terminal attaches (TERMINAL_FONTS).
   New-Item -ItemType Directory -Force (Join-Path $next 'fonts') | Out-Null
+  Copy-Item (Join-Path $root 'apps/web/fonts/*') (Join-Path $next 'fonts') -Include '*.woff2'
   Copy-Item (Join-Path $root 'apps/desktop/assets/fonts/*') (Join-Path $next 'fonts') -Include 'OpenMono-Italic.ttf', 'OpenMono-Icons.ttf', 'CommitMono-*.otf', '*-LICENSE.txt', 'OpenMono-OFL.txt'
   # The spell checker's Hunspell dictionaries (SCOWL's en_US, wooorm/dictionaries `dictionary-en`), fetched when a field first checks.
   New-Item -ItemType Directory -Force (Join-Path $next 'spell') | Out-Null
   Copy-Item (Join-Path $root 'apps/web/spell/*') (Join-Path $next 'spell') -Include '*.aff', '*.dic', '*.LICENSE.txt'
   Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') $next
+  # Bundled themes catalog and About's decorative brush SVG, fetched lazily on demand.
+  Copy-Item (Join-Path $root 'apps/desktop/assets/themes.json') $next
+  New-Item -ItemType Directory -Force (Join-Path $next 'assets') | Out-Null
+  Copy-Item (Join-Path $root 'features/settings/assets/anomaly-brush.svg.body') (Join-Path $next 'assets')
   # Every locale's messages but English, which the module carries; the page fetches the one it shows.
   & $js (Join-Path $PSScriptRoot 'web-i18n.mjs') (Join-Path $next 'i18n')
   if ($LASTEXITCODE) { throw "web-i18n failed ($LASTEXITCODE)" }
-  # A release ships the module and the fonts Brotli-compressed beside themselves, as a static host
-  # serves them (`web-serve.ts` sends them to a browser that takes br): the module's 35 MB on the
-  # wire becomes about 10, the terminal's 4.8 MB face about 2.
-  if (-not $Dev) {
-    $packed = @(Join-Path $next 'app_bg.wasm') + @(Get-ChildItem (Join-Path $next 'fonts'), (Join-Path $next 'i18n'), (Join-Path $next 'spell') -File | ForEach-Object FullName)
-    & $js -e "const z = require('node:zlib'); const fs = require('node:fs'); for (const f of process.argv.slice(1)) { const b = fs.readFileSync(f); fs.writeFileSync(f + '.br', z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } })); }" @packed
-    if ($LASTEXITCODE) { throw "brotli failed ($LASTEXITCODE)" }
-  }
   # The sound effects the page plays when they're asked for (apps/desktop/src/workspace/system/sounds.rs).
   Copy-Item -Recurse (Join-Path $root 'apps/desktop/assets/sounds') (Join-Path $next 'sounds')
   # What a phone's Home Screen reads: the web app manifest and the app's icons (`apps/web/pwa`).
   Copy-Item -Recurse (Join-Path $root 'apps/web/pwa/*') $next
-  # The page (with the module's size, the build's id and its English messages) and its service worker.
-  & $js (Join-Path $PSScriptRoot 'web-page.mjs') $next
+  # The page (with its external CSP scripts, the build's id and English messages) and its service worker.
+  $pageArgs = @($next)
+  if ($Playground) { $pageArgs += '--playground' }
+  & $js (Join-Path $PSScriptRoot 'web-page.mjs') @pageArgs
   if ($LASTEXITCODE) { throw "web-page failed ($LASTEXITCODE)" }
+  # A release ships every compressible emitted asset (Wasm, JS bundles + snippets, HTML, manifest,
+  # locales, fonts, and dictionaries) Brotli-11 precompressed beside itself after final page
+  # generation, as a static host serves them (`web-serve.ts` sends `.br` with `Vary: Accept-Encoding`).
+  if (-not $Dev) {
+    $brotliScript = @'
+const z = require('node:zlib'), fs = require('node:fs'), p = require('node:path');
+const exts = new Set(['.wasm', '.js', '.html', '.json', '.webmanifest', '.otf', '.ttf', '.dic', '.aff', '.md', '.body']);
+const text = new Set(['.js', '.html', '.json', '.webmanifest', '.dic', '.aff', '.md', '.body']);
+const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(p.join(d, e.name)) : [p.join(d, e.name)]);
+let count = 0, raw = 0, packed = 0;
+for (const f of walk(process.argv[1]).sort()) {
+  const ext = p.extname(f).toLowerCase();
+  if (!exts.has(ext)) continue;
+  const b = fs.readFileSync(f);
+  const mode = text.has(ext) ? z.constants.BROTLI_MODE_TEXT : z.constants.BROTLI_MODE_GENERIC;
+  const out = z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_MODE]: mode, [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } });
+  if (out.length < b.length) {
+    fs.writeFileSync(f + '.br', out);
+    count++; raw += b.length; packed += out.length;
+  }
+}
+console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
+'@
+    & $js -e $brotliScript $next
+    if ($LASTEXITCODE) { throw "brotli failed ($LASTEXITCODE)" }
+  }
   Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
   Move-Item $next $Out
   $size = (Get-Item (Join-Path $Out 'app_bg.wasm')).Length
@@ -139,7 +261,22 @@ if (-not $NoBuild) {
 }
 
 if (-not $NoServe) {
-  if (-not (Test-Path (Join-Path $Out 'index.html'))) { throw "Nothing built in $Out yet: run without -NoBuild first." }
-  Write-Host "Serving $Out on http://127.0.0.1:$Port/ (Ctrl+C stops it)"
+  $indexPath = Join-Path $Out 'index.html'
+  if (-not (Test-Path $indexPath)) { throw "Nothing built in $Out yet: run without -NoBuild first." }
+  $indexHtml = Get-Content -Raw $indexPath
+  if ($indexHtml -match '<script id="page" type="application/json">(.*?)</script>') {
+    $pageMeta = $Matches[1] | ConvertFrom-Json
+    $stagedPlayground = [bool]($pageMeta.PSObject.Properties['playground'] -and $pageMeta.playground -eq $true)
+    if ($stagedPlayground -ne [bool]$Playground) {
+      $want = if ($Playground) { 'playground' } else { 'production' }
+      $have = if ($stagedPlayground) { 'playground' } else { 'production' }
+      throw "Staged folder $Out was built in $have mode, not $want mode; re-run without -NoBuild or pick the matching folder."
+    }
+  }
+  if ($Playground) {
+    Write-Host "Serving playground $Out on http://127.0.0.1:$Port/ (?scene=streaming | ?story=Composer/Composer; Ctrl+C stops it)"
+  } else {
+    Write-Host "Serving $Out on http://127.0.0.1:$Port/ (Ctrl+C stops it)"
+  }
   & bun (Join-Path $PSScriptRoot 'web-serve.ts') $Out $Port
 }

@@ -4,6 +4,7 @@
 //! repository's `THIRD_PARTY_NOTICES.md`.
 
 use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
 use opencode_i18n::t;
@@ -11,7 +12,7 @@ use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::{Elevate as _, Pal};
 use opencode_ui::scroller::scroller;
 use opencode_ui::widgets::{self, DialogSize, Fit, dialog_window};
-use rune::{Cursor, Cx, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, row, rule, text};
+use rune::{Cursor, Cx, El, Link, LinkPaint, Span, TextStyle, Tx, col, row, rule, text};
 
 use crate::ABOUT_NOTICES_OVERLAY_ID;
 use crate::host::SettingsHost;
@@ -24,6 +25,7 @@ const COMPACT: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
 const META: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 const PRE: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0).mono();
 
+#[cfg(not(target_arch = "wasm32"))]
 const RAW_NOTICES: &str = include_str!("../../../../../THIRD_PARTY_NOTICES.md");
 
 /// Whether the Third-party notices dialog is open and which license disclosures are expanded.
@@ -31,16 +33,30 @@ const RAW_NOTICES: &str = include_str!("../../../../../THIRD_PARTY_NOTICES.md");
 pub struct NoticesState {
     pub open: bool,
     pub expanded: BTreeSet<usize>,
+    #[cfg(target_arch = "wasm32")]
+    rev: u64,
 }
 
 /// Opens the Third-party notices dialog and registers it on the overlay stack.
 pub fn open(host: &mut dyn SettingsHost, tx: &mut Tx) {
     tx.instant();
+    #[cfg(target_arch = "wasm32")]
+    web::request_on_open(host.waker());
     let was_open = host.settings_pages().about_notices.open;
     host.settings_pages_mut().about_notices.open = true;
     if !was_open {
         host.on_overlay_opened(ABOUT_NOTICES_OVERLAY_ID, None);
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn poll(host: &mut dyn SettingsHost) -> bool {
+    let rev = web::revision();
+    if host.settings_pages().about_notices.rev == rev {
+        return false;
+    }
+    host.settings_pages_mut().about_notices.rev = rev;
+    true
 }
 
 /// Closes the Third-party notices dialog if open.
@@ -72,27 +88,167 @@ struct Section {
     blocks: Vec<Block>,
 }
 
+struct NoticeEntry {
+    name: String,
+    url: Option<String>,
+    version: Option<String>,
+    license: Option<String>,
+    notes: Vec<String>,
+}
+
+struct NoticeDisclosure {
+    id: usize,
+    title: String,
+    text: String,
+}
+
 enum Block {
     Subheading(String),
     Paragraph(String),
-    Entry {
-        name: String,
-        url: Option<String>,
-        version: Option<String>,
-        license: Option<String>,
-        notes: Vec<String>,
-    },
+    Entry(Box<NoticeEntry>),
     Pre(String),
-    Disclosure {
-        id: usize,
-        title: String,
-        text: String,
-    },
+    Disclosure(Box<NoticeDisclosure>),
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Block>() == 32);
+
+#[cfg(not(target_arch = "wasm32"))]
 fn sections() -> &'static [Section] {
     static PARSED: OnceLock<Vec<Section>> = OnceLock::new();
     PARSED.get_or_init(|| parse_notices(RAW_NOTICES))
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use rune::Waker;
+
+    use super::{Section, parse_notices};
+
+    const URL: &str = "THIRD_PARTY_NOTICES.md";
+    /// Upper bound on fetched notices markdown (`THIRD_PARTY_NOTICES.md` is ~83 KiB).
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+    pub(super) enum Snapshot {
+        Loading,
+        Ready(Arc<[Section]>),
+        Failed,
+    }
+
+    enum State {
+        Unloaded,
+        Loading(Option<Waker>),
+        Ready(Arc<[Section]>),
+        Failed,
+    }
+
+    enum Event {
+        Request(Option<Waker>),
+        Retry(Option<Waker>),
+        Loaded(Arc<[Section]>),
+        Failed,
+    }
+
+    enum Effect {
+        None,
+        Fetch,
+        Wake(Option<Waker>),
+    }
+
+    fn step(state: &mut State, event: Event) -> Effect {
+        match (std::mem::replace(state, State::Unloaded), event) {
+            (State::Unloaded, Event::Request(waker) | Event::Retry(waker))
+            | (State::Failed, Event::Retry(waker)) => {
+                *state = State::Loading(waker);
+                Effect::Fetch
+            }
+            (State::Loading(existing), Event::Request(waker) | Event::Retry(waker)) => {
+                *state = State::Loading(waker.or(existing));
+                Effect::None
+            }
+            (State::Loading(waker), Event::Loaded(sections)) => {
+                *state = State::Ready(sections);
+                Effect::Wake(waker)
+            }
+            (State::Loading(waker), Event::Failed) => {
+                *state = State::Failed;
+                Effect::Wake(waker)
+            }
+            (cur, _) => {
+                *state = cur;
+                Effect::None
+            }
+        }
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State::Unloaded);
+    static REV: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn revision() -> u64 {
+        REV.load(Ordering::Acquire)
+    }
+
+    pub(super) fn request_on_open(waker: Option<Waker>) {
+        let effect = {
+            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            step(&mut state, Event::Retry(waker))
+        };
+        if matches!(effect, Effect::Fetch) {
+            spawn_fetch();
+        }
+    }
+
+    pub(super) fn snapshot(waker: Option<Waker>) -> Snapshot {
+        let (snap, effect) = {
+            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*state {
+                State::Ready(secs) => return Snapshot::Ready(Arc::clone(secs)),
+                State::Failed => return Snapshot::Failed,
+                State::Unloaded | State::Loading(_) => {
+                    let eff = step(&mut state, Event::Request(waker));
+                    (Snapshot::Loading, eff)
+                }
+            }
+        };
+        if matches!(effect, Effect::Fetch) {
+            spawn_fetch();
+        }
+        snap
+    }
+
+    fn finish(event: Event) {
+        let effect = {
+            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            step(&mut state, event)
+        };
+        if let Effect::Wake(waker) = effect {
+            REV.fetch_add(1, Ordering::Release);
+            if let Some(wake) = waker {
+                wake();
+            }
+        }
+    }
+
+    fn spawn_fetch() {
+        let started = rune::task::spawn("about-notices", || {
+            let fetched = opencode_kit::client::Server::anonymous("")
+                .get_bytes_with_limit(URL, MAX_BYTES)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|raw| Arc::<[Section]>::from(parse_notices(&raw).into_boxed_slice()));
+            let event = match fetched {
+                Some(sections) if !sections.is_empty() => Event::Loaded(sections),
+                _ => Event::Failed,
+            };
+            finish(event);
+        });
+        if started.is_err() {
+            finish(Event::Failed);
+        }
+    }
 }
 
 /// The Third-party notices modal dialog, while open.
@@ -102,11 +258,29 @@ pub fn dialog<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> 
         return Vec::new();
     }
     let mut list = col().key("settings-notices").w_full().px(20.0).pb(20.0).gap(20.0);
+    #[cfg(not(target_arch = "wasm32"))]
     for (idx, sec) in sections().iter().enumerate() {
         if idx > 0 {
             list = list.child(rule(0.5, p.border));
         }
         list = list.child(render_section::<H>(p, idx, sec, &st.expanded));
+    }
+    #[cfg(target_arch = "wasm32")]
+    match web::snapshot(s.waker()) {
+        web::Snapshot::Ready(secs) => {
+            for (idx, sec) in secs.iter().enumerate() {
+                if idx > 0 {
+                    list = list.child(rule(0.5, p.border));
+                }
+                list = list.child(render_section::<H>(p, idx, sec, &st.expanded));
+            }
+        }
+        web::Snapshot::Loading => {
+            list = list.child(text(t!("rune.web.loading")).font(BODY).color(p.muted).wrap().w_full());
+        }
+        web::Snapshot::Failed => {
+            list = list.child(text(t!("settings.about.notices.loadFailed")).font(BODY).color(p.muted).wrap().w_full());
+        }
     }
     let scroll = scroller("settings-about-notices").build::<H>(
         p,
@@ -129,7 +303,7 @@ pub fn dialog<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> 
                 .child(text(title).font(TITLE).color(p.text).wrap().w_full())
                 .child(text(t!("settings.about.notices.description")).font(DESC).color(p.muted).wrap().w_full()),
         )
-        .child(close_button::<H>(p));
+        .child(crate::dialog_close_button::<H>(p, "about-notices-close", |s: &mut H, tx: &mut Tx| close_tx(s, tx)));
     let inner = col().w_full().grow(1.0).shrink().min_h(0.0).clip_rounded(12.0).child(header).child(scroll);
     let card = col()
         .key("about-notices-card")
@@ -143,22 +317,6 @@ pub fn dialog<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> 
     widgets::sized_modal("about-notices", p, DialogSize::XLarge, Fit::Fixed, dialog_window(cx, s.zoom()), card)
 }
 
-fn close_button<H: SettingsHost + 'static>(p: &Pal) -> El {
-    el().key("about-notices-close")
-        .role("button")
-        .label_static(t!("common.close"))
-        .size(20.0, 20.0)
-        .mt(-2.0)
-        .mr(-2.0)
-        .radius(4.0)
-        .center()
-        .focus_default(p)
-        .hover(p.hover)
-        .press(p.pressed)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| close_tx(s, tx))
-        .child(rune::icon(&widgets::DIALOG_CLOSE, 16.0).color(p.icon_muted))
-}
-
 fn render_section<H: SettingsHost + 'static>(p: &Pal, idx: usize, sec: &Section, expanded: &BTreeSet<usize>) -> El {
     let mut out = col().key(format!("notice-sec-{idx}")).w_full().gap(8.0);
     out = out.child(text(sec.title.clone()).font(HEADING).color(p.text).wrap().w_full());
@@ -166,9 +324,9 @@ fn render_section<H: SettingsHost + 'static>(p: &Pal, idx: usize, sec: &Section,
         let el_block = match block {
             Block::Subheading(h) => text(h.clone()).font(HEADING).color(p.text).wrap().w_full().mt(6.0),
             Block::Paragraph(body) => text(body.clone()).font(BODY).color(p.muted).wrap().w_full(),
-            Block::Entry { name, url, version, license, notes } => render_entry::<H>(p, idx, bi, name, url.as_deref(), version.as_deref(), license.as_deref(), notes),
+            Block::Entry(e) => render_entry::<H>(p, idx, bi, &e.name, e.url.as_deref(), e.version.as_deref(), e.license.as_deref(), &e.notes),
             Block::Pre(body) => text(body.clone()).font(PRE).color(p.muted).wrap_anywhere().w_full(),
-            Block::Disclosure { id, title, text: license_text } => render_disclosure::<H>(p, *id, title, license_text, expanded.contains(id)),
+            Block::Disclosure(d) => render_disclosure::<H>(p, d.id, &d.title, &d.text, expanded.contains(&d.id)),
         };
         out = out.child(el_block);
     }
@@ -226,7 +384,7 @@ fn render_entry<H: SettingsHost + 'static>(
 
 fn render_disclosure<H: SettingsHost + 'static>(p: &Pal, id: usize, title: &str, body: &str, open: bool) -> El {
     let glyph = if open { "▾ " } else { "▸ " };
-    let label = format!("{glyph}{title}");
+    let label = [glyph, title].concat();
     let summary = row()
         .key(format!("notice-disclosure-{id}"))
         .role("button")
@@ -236,7 +394,7 @@ fn render_disclosure<H: SettingsHost + 'static>(p: &Pal, id: usize, title: &str,
         .focus_default(p)
         .hover_group_focus()
         .radius(4.0)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_disclosure(s, id, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| toggle_disclosure(s, id, tx))
         .child(text(label).font(BODY).color(p.faint).group_color(p.text));
     let mut out = col().w_full().gap(8.0).child(summary);
     if open {
@@ -295,21 +453,13 @@ fn parse_notices(raw: &str) -> Vec<Section> {
             continue;
         }
         if trimmed.starts_with("```") {
-            let mut body_lines = Vec::new();
-            i += 1;
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                body_lines.push(lines[i]);
-                i += 1;
-            }
-            if i < lines.len() {
-                i += 1;
-            }
+            let body_lines = read_fenced_block(&lines, &mut i);
             let dedented = dedent(&body_lines);
             if body_lines.len() <= 12 && pending_heading.is_none() {
                 sec.blocks.push(Block::Pre(dedented));
             } else {
                 let title = pending_heading.take().unwrap_or_else(|| t!("settings.about.notices.license").to_owned());
-                sec.blocks.push(Block::Disclosure { id: disclosure_id, title, text: dedented });
+                sec.blocks.push(Block::Disclosure(Box::new(NoticeDisclosure { id: disclosure_id, title, text: dedented })));
                 disclosure_id += 1;
             }
             continue;
@@ -323,13 +473,13 @@ fn parse_notices(raw: &str) -> Vec<Section> {
                 let name = clean_inline(cells[0]);
                 let version = clean_inline(cells[1]);
                 let url = extract_url(cells[2]);
-                sec.blocks.push(Block::Entry {
+                sec.blocks.push(Block::Entry(Box::new(NoticeEntry {
                     name,
                     url,
                     version: Some(version),
                     license: Some("MPL-2.0".to_owned()),
                     notes: Vec::new(),
-                });
+                })));
             }
             i += 1;
             continue;
@@ -353,15 +503,7 @@ fn parse_notices(raw: &str) -> Vec<Section> {
                     break;
                 }
                 if st.starts_with("```") {
-                    let mut body_lines = Vec::new();
-                    i += 1;
-                    while i < lines.len() && !lines[i].trim().starts_with("```") {
-                        body_lines.push(lines[i]);
-                        i += 1;
-                    }
-                    if i < lines.len() {
-                        i += 1;
-                    }
+                    let body_lines = read_fenced_block(&lines, &mut i);
                     nested_blocks.push(Block::Pre(dedent(&body_lines)));
                     continue;
                 }
@@ -375,7 +517,7 @@ fn parse_notices(raw: &str) -> Vec<Section> {
                 }
                 i += 1;
             }
-            sec.blocks.push(Block::Entry { name, url, version: None, license, notes });
+            sec.blocks.push(Block::Entry(Box::new(NoticeEntry { name, url, version: None, license, notes })));
             sec.blocks.extend(nested_blocks);
             continue;
         }
@@ -391,28 +533,33 @@ fn parse_notices(raw: &str) -> Vec<Section> {
     sections
 }
 
-fn strip_leading_number(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let mut k = 0;
-    while k < bytes.len() && bytes[k].is_ascii_digit() {
-        k += 1;
+fn read_fenced_block<'a>(lines: &[&'a str], i: &mut usize) -> Vec<&'a str> {
+    let mut body = Vec::new();
+    *i += 1;
+    while *i < lines.len() && !lines[*i].trim().starts_with("```") {
+        body.push(lines[*i]);
+        *i += 1;
     }
-    if k > 0 && s[k..].starts_with(". ") { &s[k + 2..] } else { s }
+    if *i < lines.len() {
+        *i += 1;
+    }
+    body
+}
+
+fn strip_numbered_prefix(s: &str) -> Option<&str> {
+    let k = s.bytes().take_while(u8::is_ascii_digit).count();
+    (k > 0).then(|| s[k..].strip_prefix(". ")).flatten()
+}
+
+fn strip_leading_number(s: &str) -> &str {
+    strip_numbered_prefix(s).unwrap_or(s)
 }
 
 fn strip_top_list_marker(line: &str) -> Option<&str> {
-    if line.starts_with(' ') || line.starts_with('\t') {
+    if line.starts_with([' ', '\t']) {
         return None;
     }
-    if let Some(rest) = line.strip_prefix("- ") {
-        return Some(rest);
-    }
-    let bytes = line.as_bytes();
-    let mut k = 0;
-    while k < bytes.len() && bytes[k].is_ascii_digit() {
-        k += 1;
-    }
-    if k > 0 && line[k..].starts_with(". ") { Some(&line[k + 2..]) } else { None }
+    line.strip_prefix("- ").or_else(|| strip_numbered_prefix(line))
 }
 
 fn parse_entry_head(s: &str) -> (String, Option<String>, Option<String>, Option<String>) {

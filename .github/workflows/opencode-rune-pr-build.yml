@@ -75,6 +75,25 @@ jobs:
       - name: Check standalone office-engine sidecar
         run: cargo check --locked --manifest-path apps/office-engine/Cargo.toml
 
+  check-office-engine-windows:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/office-engine
+          key: office-engine-check-windows
+          save-if: true
+      - name: Check standalone office-engine sidecar (Windows)
+        run: cargo check --locked --manifest-path apps/office-engine/Cargo.toml
+
   plan:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404

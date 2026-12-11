@@ -4,7 +4,7 @@
 use opencode_i18n::t;
 use serde_json::{Value, json};
 
-use crate::prefs::{Navigation, Organize, TabGrouping};
+use crate::prefs::{Navigation, Organize, TabGrouping, named_enum};
 use crate::row_layout::RowLayout;
 use crate::types::TabLayout;
 
@@ -15,89 +15,34 @@ pub fn available() -> bool {
     matches!(channel, "local" | "dev") || channel.starts_with("pr-")
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NavMode {
-    #[default]
-    Tabs,
-    Sessions,
+named_enum! {
+    NavMode {
+        Tabs => "tabs", "navigation.setting.mode.tabs",
+        Sessions => "sessions", "navigation.setting.mode.sessions",
+    } default Tabs
 }
 
-impl NavMode {
-    pub const ALL: [Self; 2] = [Self::Tabs, Self::Sessions];
-
-    pub fn name(self) -> &'static str {
-        match self { Self::Tabs => "tabs", Self::Sessions => "sessions" }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self { Self::Tabs => t!("navigation.setting.mode.tabs"), Self::Sessions => t!("navigation.setting.mode.sessions") }
-    }
-
-    pub fn parse(v: Option<&str>) -> Self {
-        match v { Some("sessions") => Self::Sessions, _ => Self::Tabs }
-    }
+named_enum! {
+    TabPosition {
+        Top => "top", "navigation.setting.tabPosition.top",
+        Side => "side", "navigation.setting.tabPosition.side",
+    } default Side
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TabPosition {
-    Top,
-    #[default]
-    Side,
-}
-
-impl TabPosition {
-    pub const ALL: [Self; 2] = [Self::Top, Self::Side];
-
-    pub fn name(self) -> &'static str {
-        match self { Self::Top => "top", Self::Side => "side" }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self { Self::Top => t!("navigation.setting.tabPosition.top"), Self::Side => t!("navigation.setting.tabPosition.side") }
-    }
-
-    pub fn parse(v: Option<&str>) -> Self {
-        match v { Some("top") => Self::Top, _ => Self::Side }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GroupBy {
-    #[default]
-    None,
-    Status,
-    Project,
-    Server,
+named_enum! {
+    /// Persisted `groupBy`; legacy `"manual"` maps to `None` (`settings/model.tsx:416`).
+    GroupBy {
+        None => "none", "navigation.setting.groupBy.none",
+        Status => "status", "navigation.setting.groupBy.status",
+        Project => "project", "navigation.setting.groupBy.project",
+        Server => "server", "navigation.setting.groupBy.server",
+    } default None
 }
 
 impl GroupBy {
-    pub const ALL: [Self; 4] = [Self::None, Self::Status, Self::Project, Self::Server];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Status => "status",
-            Self::Project => "project",
-            Self::Server => "server",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => t!("navigation.setting.groupBy.none"),
-            Self::Status => t!("navigation.setting.groupBy.status"),
-            Self::Project => t!("navigation.setting.groupBy.project"),
-            Self::Server => t!("navigation.setting.groupBy.server"),
-        }
-    }
-
     /// Group by choices to offer: Server only once there are two servers (`groupBysFor`, `opencode#69103`).
     pub fn for_servers(servers: usize) -> Vec<Self> {
-        if servers > 1 {
-            Self::ALL.to_vec()
-        } else {
-            vec![Self::None, Self::Status, Self::Project]
-        }
+        if servers > 1 { Self::ALL.to_vec() } else { vec![Self::None, Self::Status, Self::Project] }
     }
 
     /// Grouping the list uses: Server with one server reads as None, while the saved choice returns
@@ -105,128 +50,64 @@ impl GroupBy {
     pub fn effective(self, servers: usize) -> Self {
         if self == Self::Server && servers < 2 { Self::None } else { self }
     }
+}
 
-    /// Parses persisted `groupBy`; legacy `"manual"` maps to `None` (`settings/model.tsx:416`).
-    pub fn parse(v: Option<&str>) -> Self {
-        match v {
-            Some("status") => Self::Status,
-            Some("project") => Self::Project,
-            Some("server") => Self::Server,
-            _ => Self::None,
+named_enum! {
+    RowDetails {
+        Compact => "compact", "navigation.setting.rowDetails.compact",
+        Detailed => "detailed", "navigation.setting.rowDetails.detailed",
+        Custom => "custom", "navigation.setting.rowDetails.custom",
+    } default Compact
+}
+
+/// The days a Custom window can reach back, and its default (`SHOW_DAYS`, `opencode#69404`).
+pub const SHOW_DAYS_MIN: u16 = 1;
+pub const SHOW_DAYS_MAX: u16 = 365;
+pub const SHOW_DAYS_DEFAULT: u16 = 14;
+
+pub fn clamp_show_days(days: i64) -> u16 {
+    days.clamp(i64::from(SHOW_DAYS_MIN), i64::from(SHOW_DAYS_MAX)) as u16
+}
+
+fn parse_show_days(v: &Value) -> u16 {
+    if let Some(n) = v.as_i64() {
+        return clamp_show_days(n);
+    }
+    if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+        return clamp_show_days(f.round() as i64);
+    }
+    SHOW_DAYS_DEFAULT
+}
+
+named_enum! {
+    /// Persisted `show`; legacy count values (`"5"`, `"10"`, `"30"`) read as `Week`.
+    ShowWindow {
+        Day => "day", "navigation.setting.show.day",
+        Week => "week", "navigation.setting.show.week",
+        Month => "month", "navigation.setting.show.month",
+        All => "all", "navigation.setting.show.all",
+        Custom => "custom", "navigation.setting.show.custom",
+    } default Week
+}
+
+impl ShowWindow {
+    /// Label shown in the List options menu: names Custom as `Last N days` (`view-menu.tsx`).
+    pub fn menu_label(self, show_days: u16) -> String {
+        if self == Self::Custom {
+            t!("navigation.setting.show.days", count = show_days)
+        } else {
+            self.label().to_owned()
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RowDetails {
-    #[default]
-    Compact,
-    Detailed,
-    Custom,
-}
-
-impl RowDetails {
-    pub const ALL: [Self; 3] = [Self::Compact, Self::Detailed, Self::Custom];
-
-    pub fn name(self) -> &'static str {
-        match self { Self::Compact => "compact", Self::Detailed => "detailed", Self::Custom => "custom" }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Compact => t!("navigation.setting.rowDetails.compact"),
-            Self::Detailed => t!("navigation.setting.rowDetails.detailed"),
-            Self::Custom => t!("navigation.setting.rowDetails.custom"),
-        }
-    }
-
-    pub fn parse(v: Option<&str>) -> Self {
-        match v { Some("detailed") => Self::Detailed, Some("custom") => Self::Custom, _ => Self::Compact }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShowCount {
-    N5,
-    #[default]
-    N10,
-    N30,
-    Week,
-    All,
-}
-
-impl ShowCount {
-    pub const ALL: [Self; 5] = [Self::N5, Self::N10, Self::N30, Self::Week, Self::All];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::N5 => "5",
-            Self::N10 => "10",
-            Self::N30 => "30",
-            Self::Week => "week",
-            Self::All => "all",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::N5 => t!("navigation.setting.show.5"),
-            Self::N10 => t!("navigation.setting.show.10"),
-            Self::N30 => t!("navigation.setting.show.30"),
-            Self::Week => t!("navigation.setting.show.week"),
-            Self::All => t!("navigation.setting.show.all"),
-        }
-    }
-
-    pub fn parse(v: Option<&str>) -> Self {
-        match v {
-            Some("5") => Self::N5,
-            Some("30") => Self::N30,
-            Some("week") => Self::Week,
-            Some("all") => Self::All,
-            _ => Self::N10,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowAction {
-    Archive,
-    Pin,
-    MarkRead,
-    HideUntilReply,
-}
-
-impl RowAction {
-    pub const ALL: [Self; 4] = [Self::Archive, Self::Pin, Self::MarkRead, Self::HideUntilReply];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Archive => "archive",
-            Self::Pin => "pin",
-            Self::MarkRead => "markRead",
-            Self::HideUntilReply => "hideUntilReply",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Archive => t!("navigation.rowAction.archive"),
-            Self::Pin => t!("navigation.rowAction.pin"),
-            Self::MarkRead => t!("navigation.rowAction.markRead"),
-            Self::HideUntilReply => t!("navigation.rowAction.hideUntilReply"),
-        }
-    }
-
-    pub fn parse(v: &str) -> Option<Self> {
-        match v {
-            "archive" => Some(Self::Archive),
-            "pin" => Some(Self::Pin),
-            "markRead" => Some(Self::MarkRead),
-            "hideUntilReply" => Some(Self::HideUntilReply),
-            _ => None,
-        }
-    }
+named_enum! {
+    RowAction {
+        Archive => "archive", "navigation.rowAction.archive",
+        Pin => "pin", "navigation.rowAction.pin",
+        MarkRead => "markRead", "navigation.rowAction.markRead",
+        HideUntilReply => "hideUntilReply", "navigation.rowAction.hideUntilReply",
+    } optional
 }
 
 /// Normalizes row actions to canonical `ROW_ACTIONS` order, deduplicated (`settings/model.tsx:420`).
@@ -245,32 +126,12 @@ pub fn toggle_row_action(list: &[RowAction], action: RowAction, on: bool) -> Vec
     RowAction::ALL.into_iter().filter(|&a| a == action || list.contains(&a)).collect()
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AutoArchive {
-    #[default]
-    Never,
-    Days7,
-    Days30,
-}
-
-impl AutoArchive {
-    pub const ALL: [Self; 3] = [Self::Never, Self::Days7, Self::Days30];
-
-    pub fn name(self) -> &'static str {
-        match self { Self::Never => "never", Self::Days7 => "7", Self::Days30 => "30" }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Never => t!("navigation.setting.autoArchive.never"),
-            Self::Days7 => t!("navigation.setting.autoArchive.7"),
-            Self::Days30 => t!("navigation.setting.autoArchive.30"),
-        }
-    }
-
-    pub fn parse(v: Option<&str>) -> Self {
-        match v { Some("7") => Self::Days7, Some("30") => Self::Days30, _ => Self::Never }
-    }
+named_enum! {
+    AutoArchive {
+        Never => "never", "navigation.setting.autoArchive.never",
+        Days7 => "7", "navigation.setting.autoArchive.7",
+        Days30 => "30", "navigation.setting.autoArchive.30",
+    } default Never
 }
 
 /// Persisted under `settings.v3` -> `navigation` (`NavigationSettings`, `model.ts:81-109`).
@@ -283,7 +144,8 @@ pub struct NavigationSettings {
     pub group_by: GroupBy,
     pub row_details: RowDetails,
     pub row_layout: Option<RowLayout>,
-    pub show: ShowCount,
+    pub show: ShowWindow,
+    pub show_days: u16,
     pub row_actions: Vec<RowAction>,
     pub subagents: bool,
     pub archived: bool,
@@ -301,7 +163,8 @@ impl Default for NavigationSettings {
             group_by: GroupBy::None,
             row_details: RowDetails::Compact,
             row_layout: None,
-            show: ShowCount::N10,
+            show: ShowWindow::Week,
+            show_days: SHOW_DAYS_DEFAULT,
             row_actions: vec![RowAction::Archive],
             subagents: false,
             archived: false,
@@ -330,6 +193,7 @@ impl NavigationSettings {
             "groupBy": self.group_by.name(),
             "rowDetails": self.row_details.name(),
             "show": self.show.name(),
+            "showDays": self.show_days,
             "rowActions": actions,
             "subagents": self.subagents,
             "archived": self.archived,
@@ -359,7 +223,8 @@ impl NavigationSettings {
             group_by: GroupBy::parse(v["groupBy"].as_str()),
             row_details: RowDetails::parse(v["rowDetails"].as_str()),
             row_layout: RowLayout::from_json(&v["rowLayout"]),
-            show: ShowCount::parse(v["show"].as_str()),
+            show: ShowWindow::parse(v["show"].as_str()),
+            show_days: parse_show_days(&v["showDays"]),
             row_actions: actions,
             subagents: v["subagents"].as_bool().unwrap_or(d.subagents),
             archived: v["archived"].as_bool().unwrap_or(d.archived),
@@ -391,7 +256,7 @@ pub fn seed(
                 TabGrouping::Project => GroupBy::Project,
                 TabGrouping::Server => GroupBy::Server,
             };
-            next.show = ShowCount::Week;
+            next.show = ShowWindow::Week;
         }
         return next;
     }
@@ -412,7 +277,7 @@ pub fn seed(
             Organize::Recent => {
                 next.mode = NavMode::Sessions;
                 next.group_by = GroupBy::None;
-                next.show = ShowCount::Week;
+                next.show = ShowWindow::Week;
                 next.row_actions = Vec::new();
             }
             Organize::Customize => {

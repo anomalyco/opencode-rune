@@ -6,10 +6,12 @@
 pub use opencode_ui::toast::{
     ActionMeta, ComposerClearance, DURATION, FailureNotice, ToastButton, ToastHost, dismiss,
     dismiss_id, fail, fail_details, from_server, hotkey, key, noted, plain, poll, retitle, say,
-    show, succeed, uploads_shown, view, visibility, waiting, write_title,
+    show, succeed, update_id, uploads_shown, view, visibility, waiting, write_title,
 };
 
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 use rune::{El, LiveRegion, Tx};
 
@@ -57,6 +59,14 @@ pub enum DesktopToastAction {
     Tip(crate::tips::queue::Tip),
     /// Built-in recovery button (`crate::crash_notice`).
     Native(NativeButton),
+    /// A button of the toast a check for updates ends in (`crate::updater`).
+    Updater(crate::updater::UpdateButton),
+    /// Stops an adopted mismatched local background service and starts the bundled CLI.
+    #[cfg(not(target_arch = "wasm32"))]
+    RestartLocalServer,
+    /// Copies a saved local file to the OS clipboard when the user clicks the toast button.
+    #[cfg(not(target_arch = "wasm32"))]
+    CopyFile(PathBuf),
     /// Plugin toast button.
     Plugin(PluginButton),
 }
@@ -139,9 +149,21 @@ impl ToastHost for App {
                 label: tip.install().to_owned(),
                 dedup: tip.install().to_owned(),
             },
-            DesktopToastAction::Native(_) | DesktopToastAction::Plugin(_) => {
+            DesktopToastAction::Native(_) | DesktopToastAction::Plugin(_) | DesktopToastAction::Updater(_) => {
                 ActionMeta { key: "toast-action", label: String::new(), dedup: String::new() }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            DesktopToastAction::RestartLocalServer => ActionMeta {
+                key: "toast-restart-local-server",
+                label: opencode_i18n::t!("rune.sidecar.versionMismatch.restart").to_owned(),
+                dedup: "restart-local-server".to_owned(),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            DesktopToastAction::CopyFile(_) => ActionMeta {
+                key: "toast-copy-file",
+                label: "Copy file".to_owned(),
+                dedup: "copy-file".to_owned(),
+            },
         }
     }
 
@@ -169,6 +191,14 @@ impl ToastHost for App {
                 NativeButton::OpenSkippedSession => crate::crash_notice::open_anyway(self, id, tx),
                 NativeButton::ExportLogs => self.export_logs(),
             },
+            DesktopToastAction::Updater(button) => crate::updater::toast_pressed(self, id, button, tx),
+            #[cfg(not(target_arch = "wasm32"))]
+            DesktopToastAction::RestartLocalServer => crate::servers::sidecar::restart_from_toast(self, tx),
+            #[cfg(not(target_arch = "wasm32"))]
+            DesktopToastAction::CopyFile(path) => {
+                dismiss_id(self, id);
+                tx.copy_formats(rune::ClipboardOffer::new().files([path]));
+            }
             DesktopToastAction::Plugin(b) => {
                 dismiss_id(self, id);
                 if let Some(url) = &b.url {
@@ -200,6 +230,9 @@ impl ToastHost for App {
     fn on_closed(&mut self, id: u64) {
         crate::undo::toast_closed(self, id);
         crate::crash_notice::toast_closed(self, id);
+        crate::updater::toast_closed(self, id);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::servers::sidecar::toast_closed(self, id);
     }
 
     fn reveal_path(&mut self, path: &Path) {
@@ -231,8 +264,8 @@ pub fn crash_notice(
     native_buttons: Vec<NativeButton>,
 ) -> u64 {
     let summary = match &restored_line {
-        Some(r) => format!("{title}: {description} {r}"),
-        None => format!("{title}: {description}"),
+        Some(r) => [title.as_str(), ": ", description.as_str(), " ", r.as_str()].concat(),
+        None => [title.as_str(), ": ", description.as_str()].concat(),
     };
     *s.diag.status = summary;
     let buttons = native_buttons
@@ -262,6 +295,18 @@ pub fn crash_notice(
     );
     s.kernel.slots.get_mut(&crate::speech::SPEECH).urgent();
     id
+}
+
+/// Shows `title` for [`DURATION`] s with a "Copy file" button that copies `path` to the OS
+/// clipboard when clicked.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn say_copy_file(s: &mut App, title: impl Into<String>, path: PathBuf) -> u64 {
+    let (title, description) = noted(s, title.into(), String::new());
+    let e = Entry {
+        action: Some(ToastAction::Custom(DesktopToastAction::CopyFile(path))),
+        ..Entry::new(title, description, false)
+    };
+    show(s, e, Some(DURATION))
 }
 
 /// Shows `"Reverted"` with an `"Undo"` button bound to `undo`.

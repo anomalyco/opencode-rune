@@ -213,6 +213,9 @@ type OfficeSignature = "zip" | "compound" | "other" | "unreadable";
 /** Where the app updater stands. */
 type UpdaterPhase = "disabled" | "idle" | "checking" | "up-to-date" | "downloading" | "ready" | "download-required" | "installed" | "installing" | "error";
 
+/** The step a staging release is at, while `UpdaterState.progress` says how far it is. */
+type UpdaterStage = "downloading" | "patching" | "unpacking" | "verifying";
+
 /** What a `UiEvent` reports. */
 type UiEventKind = "press" | "middle-press" | "hover" | "submit" | "change" | "select" | "visible-rows" | "pointer-down" | "pointer-move" | "pointer-up" | "scroll" | "key-down" | "key-up" | "drag" | "link";
 
@@ -7044,12 +7047,32 @@ interface UpdaterState {
     phase: UpdaterPhase;
     /** The available version. */
     version?: string;
-    /** Download progress, 0 to 1. */
+    /** How far the staging step (`stage`) is, 0 to 1. Missing while it can't say. */
     progress?: number;
     /** The release notes, as Markdown. */
     notes?: string;
     /** Why it failed. */
     error?: string;
+    /**
+     * The step a release staging now is at: while `downloading`, or behind a `ready` update a newer one replaces.
+     * @since 1.19
+     */
+    stage?: UpdaterStage;
+    /**
+     * While `stage` is `downloading`: the bytes so far.
+     * @since 1.19
+     */
+    bytesDownloaded?: number;
+    /**
+     * While `stage` is `downloading`: the download's size in bytes.
+     * @since 1.19
+     */
+    totalBytes?: number;
+    /**
+     * The release staging now: `version` while downloading, or a newer one behind a `ready` update.
+     * @since 1.19
+     */
+    stagingVersion?: string;
 }
 
 /** Keeps the display awake while held. */
@@ -9995,7 +10018,7 @@ interface TabsService {
      * Opens or focuses a session or draft tab on any connected server, returning its tab id or `null | undefined`.
      * @since 1.14
      */
-    Open(spec: TabOpenSpec): string | null;
+    Open(spec?: TabOpenSpec): string | null;
     /**
      * Focuses the tab with `tabId`.
      * @since 1.14
@@ -10378,7 +10401,7 @@ interface TerminalService {
     /** Reattaches to a running session by id. */
     Attach(id: string): PtySession | null;
     /** Session `sessionId`'s terminals in strip order. Until the server lists them, the stored tabs `open` names, hidden; after a list that failed, those tabs shown. */
-    List(sessionId: string, open: string[]): TerminalInfo[];
+    List(sessionId: string, open?: string[]): TerminalInfo[];
     /** This window can start terminals: its server has them and the window isn't read-only. */
     Available(): boolean;
     /** Starts a terminal in the session (the routed one by default) and opens its tab beside its others, or where Settings place a first one; it takes the keyboard. */
@@ -10388,7 +10411,7 @@ interface TerminalService {
     /** Makes terminal `id` the session's active one, and with `focus` gives it the keyboard. */
     Select(sessionId: string, id: string, focus: boolean): void;
     /** Shows session `sessionId`'s terminal tab, starting a terminal when `newTerminal` or it has none, and leaves the keyboard where it was. Async: returns a Promise (call with `await` from an async handler, task or signal callback). */
-    OpenAsync(sessionId: string, newTerminal: boolean): Promise<TerminalOpened>;
+    OpenAsync(sessionId: string, newTerminal?: boolean): Promise<TerminalOpened>;
 }
 
 /** Pages in this window's embedded browser, each a tab of a session's side region. The window half only: `ctx.GetService("Browser")`. */
@@ -10400,7 +10423,7 @@ interface BrowserService {
     /** An open page by id. */
     Get(id: string): BrowserTab | null;
     /** The pages of the stored tabs `open` names, in that order, for a panel's `list`. */
-    List(sessionId: string, open: string[]): BrowserTabInfo[];
+    List(sessionId: string, open?: string[]): BrowserTabInfo[];
     /** The page a session shows: its selected browser tab, else its newest open page, else the page the engine shows. */
     Active(sessionId: string): BrowserTab | null;
     /** The page whose tab is selected in a session's open side region (the routed session by default). */
@@ -10617,7 +10640,7 @@ interface DiagnosticsService {
 /** Display sleep. Both halves: `ctx.GetService("Power")`. */
 interface PowerService {
     /** Keeps the display awake until the lock is released or the plugin goes away. */
-    KeepAwake(reason: string): PowerLock;
+    KeepAwake(reason?: string): PowerLock;
 }
 
 /** QR codes. Both halves: `ctx.GetService("Qr")`. */

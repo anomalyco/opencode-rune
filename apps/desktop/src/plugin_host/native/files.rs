@@ -5,9 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use opencode_plugin_runtime::js::{
-    HostCtx, JsError, JsResult, Val, arg_opt_decode, arg_str, method,
-};
+use opencode_plugin_runtime::js::{HostCtx, JsError, JsResult, Val, arg_str, method};
 use rune::{El, KeyEvent, Tx, col};
 use rune_psychoscript::NodeArgs;
 
@@ -21,12 +19,16 @@ use crate::App;
 const PLUGIN: &str = "file";
 const FILTER_EDITOR: usize = 0;
 
+fn blur_for_filter(app: &mut App) {
+    app.composer.focused = false;
+    super::super::blur_fields(app);
+}
+
 /// Prefills and optionally focuses the built-in `file` plugin's sidebar filter editor so Rust's
 /// `open_file_picker` lands in the visible Psychoscript field (`plugins/file/panel.js`).
 pub fn sync_picker_filter(app: &mut App, query: &str, focus: bool) {
     if focus {
-        app.composer.focused = false;
-        super::super::blur_fields(app);
+        blur_for_filter(app);
     }
     let edit = super::super::editors::get_mut(app, PLUGIN, FILTER_EDITOR);
     edit.replace_text(query);
@@ -40,8 +42,7 @@ pub fn on_open_picker(app: &mut App, sid: &str, background: bool) {
     let query = super::super::editors::text_in(app, PLUGIN, FILTER_EDITOR);
     let focused = !background && super::super::editors::focused_in(app, PLUGIN, FILTER_EDITOR);
     if focused {
-        app.composer.focused = false;
-        super::super::blur_fields(app);
+        blur_for_filter(app);
         super::super::editors::get_mut(app, PLUGIN, FILTER_EDITOR).focused = true;
     }
     let pane = app.kernel.slots.get_mut(&crate::files::FILES);
@@ -52,225 +53,240 @@ pub fn on_open_picker(app: &mut App, sid: &str, background: bool) {
     ws.narrow = ws.narrow.step(crate::files::narrow::NarrowFilesEvent::AllFiles);
 }
 
-/// `Workspace.OpenTree`, `Workspace.OpenDocument`, `Workspace.OpenFile`, and `Workspace.OpenFileSource`.
-pub fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
-    method(ctx, obj, "OpenTree", |ctx, args| {
-        let directory = arg_str(ctx, args, 0)?;
-        let sid = with_app("Workspace.OpenTree", |app| {
-            let sid = session_for(app, &directory).ok_or_else(|| {
-                JsError::runtime(format!("Workspace.OpenTree: no session is open in {directory}"))
-            })?;
-            // Listed once its session's folder is known (an empty one would list the server's own).
-            let now = rune::time::Instant::now();
-            let can_ask = app
-                .kernel
-                .slots
-                .get(&crate::files::FILES)
-                .sessions
-                .get(&sid)
-                .is_none_or(|w| w.tree_load.can_request_live(now));
-            if can_ask && app.session(&sid).is_some_and(|i| !i.directory.is_empty()) {
-                let id = sid.clone();
-                app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                    tx.instant();
-                    s.ensure_workspace_files(&id);
-                }));
-            }
-            Ok(sid)
-        })?;
-        Ok(super::tree::make_model(
-            ctx,
-            super::tree::TreeKind::Workspace { sid },
-            Some(&directory),
-        ))
+fn capture_tool_scope(ctx: &HostCtx<'_>) -> (Option<Option<String>>, Vec<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        super::super::commands::current_tool_scope(ctx)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        (None, Vec::new())
+    }
+}
+
+fn resolve_confined_session_path(
+    app: &App,
+    what: &str,
+    sid: &str,
+    raw_path: &str,
+    tool_sid: &Option<Option<String>>,
+) -> JsResult<(String, String)> {
+    let dir = app.session(sid).map(|i| i.directory.clone()).unwrap_or_default();
+    let Some(path) = crate::tool_open::relative(raw_path, &dir) else {
+        return Err(JsError::runtime(format!("{what}: path '{raw_path}' is outside the session folder")));
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.can_reveal_outside() && app.live() && !dir.is_empty() {
+        let abs = opencode_kit::path::absolute(&dir, &path);
+        if browser_policy::verify_within_root(&abs, &dir, false).is_none() {
+            return Err(JsError::runtime(format!("{what}: path '{path}' is outside the session folder")));
+        }
+    }
+    if let Some(caller_sid) = tool_sid.as_ref()
+        && caller_sid.as_deref() != Some(sid)
+    {
+        return Err(JsError::runtime(format!("{what} cannot target another session inside a tool call.")));
+    }
+    Ok((dir, path))
+}
+
+/// Contract-bound body of `Workspace.OpenFile(sessionId, path, options?)`.
+pub(crate) fn open_file_spec(
+    ctx: &mut HostCtx<'_>,
+    sid: String,
+    path: String,
+    options: Option<opencode_plugin_spec::OpenFileOptions>,
+) -> JsResult<()> {
+    let o = options.unwrap_or_default();
+    let caller = vmx_of(ctx).map(|v| v.half.id.to_string());
+    let (tool_sid, in_flight) = capture_tool_scope(ctx);
+    let lines = o.start_line.map(|a| {
+        let a = a.max(1) as u32;
+        (a, o.end_line.map_or(a, |b| (b.max(1) as u32).max(a)))
     });
-    method(ctx, obj, "OpenDocument", |ctx, args| {
-        let path = arg_str(ctx, args, 0)?;
-        let (sid, path) = with_app("Workspace.OpenDocument", |app| {
-            let sid = app
-                .active_session_id()
-                .ok_or_else(|| JsError::runtime("Workspace.OpenDocument: no session is open"))?
-                .to_owned();
-            // The path the file's tab carries (`plugins/file/panel.js` `panel.path`): a file
-            // outside the folder keeps the `/` its absolute path starts at, and a skill's virtual
-            // file its `skill://<id>/<file>` whole.
-            let path = crate::files::data::document_path(&path);
-            // A file not read yet, one still loading with no read running (its session's folder
-            // wasn't known), or one a failed refresh left stale, reads as it shows.
-            let files = app.kernel.slots.get(&crate::files::FILES);
-            let ws = files.sessions.get(&sid);
-            // Hidden tabs evicted under `HIDDEN_DOC_BUDGET` reload via `touch_or_restore_doc`
-            // when revealed; skip queueing here so `panel.tabs` / close-slide reads don't loop.
-            let evicted = ws.is_some_and(|w| w.doc_evicted(&path));
-            let doc = ws.and_then(|w| w.docs.get(&path));
-            let known = app.session(&sid).is_some_and(|i| !i.directory.is_empty());
-            let waiting = known
-                && doc.is_some_and(|d| d.content().is_loading())
-                && !files.reads.running(&sid, &path)
-                && !files.video_loading(&sid, &path);
-            if !evicted && (doc.is_none() || waiting || (known && files.reads.stale(&sid, &path))) {
-                let (id, at) = (sid.clone(), path.clone());
-                app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                    tx.instant();
-                    s.ensure_file_loaded(&id, &at);
-                }));
-            }
-            Ok((sid, path))
-        })?;
-        Ok(document(ctx, &sid, &path))
-    });
-    method(ctx, obj, "OpenFile", |ctx, args| {
-        let sid = arg_str(ctx, args, 0)?;
-        let path = arg_str(ctx, args, 1)?;
-        let o: opencode_plugin_spec::OpenFileOptions =
-            arg_opt_decode(ctx, args, 2, "OpenFileOptions")?;
-        let caller = vmx_of(ctx).map(|v| v.half.id.to_string());
+    let preview = o.preview == Some(true);
+    with_app("Workspace.OpenFile", |app| {
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        let (dir, path) = resolve_confined_session_path(app, "Workspace.OpenFile", &sid, &path, &tool_sid)?;
+        let is_builtin = caller.as_deref().is_some_and(|id| app.plugins.is_builtin_plugin(id));
+        let in_tool = tool_sid.is_some() || (!is_builtin && !in_flight.is_empty());
+        // Any tool-scoped call (built-in `file` `open_file` included) is an agent request:
+        // hidden/secret HTML entries are refused synchronously and allowed HTML previews are
+        // marked `agent_driven` (`notes/review-rd281.md` PR 2 2nd read #2). When the session
+        // folder is too broad for browser previews (e.g. `$HOME`), non-hidden HTML files fall
+        // back to the Files source viewer instead of falsely claiming the file is hidden/secret.
         #[cfg(not(target_arch = "wasm32"))]
-        let (tool_sid, in_flight) = super::super::commands::current_tool_scope(ctx);
-        #[cfg(target_arch = "wasm32")]
-        let (tool_sid, in_flight): (Option<Option<String>>, Vec<String>) = (None, Vec::new());
-        let lines = o.start_line.map(|a| {
-            let a = a.max(1) as u32;
-            (a, o.end_line.map_or(a, |b| (b.max(1) as u32).max(a)))
-        });
-        let preview = o.preview == Some(true);
-        with_app("Workspace.OpenFile", |app| {
-            let dir = app.session(&sid).map(|i| i.directory.clone()).unwrap_or_default();
-            let Some(path) = crate::tool_open::relative(&path, &dir) else {
-                return Err(JsError::runtime(format!(
-                    "Workspace.OpenFile: path '{path}' is outside the session folder"
-                )));
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if app.can_reveal_outside() && app.live() && !dir.is_empty() {
-                let abs = opencode_kit::path::absolute(&dir, &path);
-                if browser_policy::verify_within_root(&abs, &dir, false).is_none() {
-                    return Err(JsError::runtime(format!(
-                        "Workspace.OpenFile: path '{path}' is outside the session folder"
-                    )));
-                }
-            }
-            let is_builtin = caller.as_deref().is_some_and(|id| app.plugins.is_builtin_plugin(id));
-            let in_tool = tool_sid.is_some() || (!is_builtin && !in_flight.is_empty());
-            if let Some(ref caller_sid) = tool_sid
-                && caller_sid.as_deref() != Some(sid.as_str())
-            {
+        if is_builtin && in_tool && lines.is_none() && app.opens_as_page(&path) {
+            let win_rules = browser_policy::preview::root_is_windows(&dir);
+            if browser_policy::preview::is_hidden_or_secret_path(&path, win_rules) {
                 return Err(JsError::runtime(
-                    "Workspace.OpenFile cannot target another session inside a tool call.",
+                    "Hidden or secret files cannot be opened as a browser preview by an agent.",
                 ));
             }
-            // Any tool-scoped call (built-in `file` `open_file` included) is an agent request:
-            // hidden/secret HTML entries are refused synchronously and allowed HTML previews are
-            // marked `agent_driven` (`notes/review-rd281.md` PR 2 2nd read #2). When the session
-            // folder is too broad for browser previews (e.g. `$HOME`), non-hidden HTML files fall
-            // back to the Files source viewer instead of falsely claiming the file is hidden/secret.
-            #[cfg(not(target_arch = "wasm32"))]
-            if is_builtin && in_tool && lines.is_none() && app.opens_as_page(&path) {
-                let win_rules = browser_policy::preview::root_is_windows(&dir);
-                if browser_policy::preview::is_hidden_or_secret_path(&path, win_rules) {
+            match app.resolve_workspace_file_target(&sid, &path, true) {
+                crate::browser::preview::PreviewTarget::Preview { display_url, spec } => {
+                    app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                        tx.instant();
+                        s.open_resolved_preview_tab(
+                            Some(&sid),
+                            &display_url,
+                            spec,
+                            None,
+                            true,
+                            Some(browser_pane::TabDriver::Agent),
+                        );
+                    }));
+                    return Ok(());
+                }
+                crate::browser::preview::PreviewTarget::Refused("browser.address.home")
+                | crate::browser::preview::PreviewTarget::Refused("browser.address.broad_workspace") => {
+                    // Broad session folder: fall through to the Files source viewer below.
+                }
+                crate::browser::preview::PreviewTarget::Refused(_)
+                | crate::browser::preview::PreviewTarget::NotPreview => {
                     return Err(JsError::runtime(
                         "Hidden or secret files cannot be opened as a browser preview by an agent.",
                     ));
                 }
-                match app.resolve_workspace_file_target(&sid, &path, true) {
-                    crate::browser::preview::PreviewTarget::Preview { display_url, spec } => {
-                        app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                            tx.instant();
-                            s.open_resolved_preview_tab(
-                                Some(&sid),
-                                &display_url,
-                                spec,
-                                None,
-                                true,
-                                Some(browser_pane::TabDriver::Agent),
-                            );
-                        }));
-                        return Ok(());
-                    }
-                    crate::browser::preview::PreviewTarget::Refused("browser.address.home")
-                    | crate::browser::preview::PreviewTarget::Refused("browser.address.broad_workspace") => {
-                        // Broad session folder: fall through to the Files source viewer below.
-                    }
-                    crate::browser::preview::PreviewTarget::Refused(_)
-                    | crate::browser::preview::PreviewTarget::NotPreview => {
-                        return Err(JsError::runtime(
-                            "Hidden or secret files cannot be opened as a browser preview by an agent.",
-                        ));
-                    }
-                }
             }
+        }
+        app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            let builtin_now = caller.as_deref().is_some_and(|id| s.plugins.is_builtin_plugin(id));
+            if !builtin_now {
+                // Third-party plugins always open workspace files in the Files source viewer
+                // on the allowed session only — never minting an `oc-preview://` grant
+                // (`notes/review-rd281.md` PR 2 Blocker #1).
+                let allowed_sid = tool_sid
+                    .as_ref()
+                    .map(|c| c.as_deref() == Some(sid.as_str()))
+                    .unwrap_or_else(|| s.active_session_id() == Some(sid.as_str()));
+                if allowed_sid {
+                    s.open_workspace_file_source(&sid, &path, preview, lines, false, tx);
+                }
+                return;
+            }
+            if in_tool {
+                // Tool-scoped non-preview open (e.g. non-HTML, line-ranged, or older engine):
+                // open strictly in Files source viewer so it can never mint a non-agent preview.
+                s.open_workspace_file_source(&sid, &path, preview, lines, false, tx);
+                return;
+            }
+            s.open_workspace_file_for_session(&sid, &path, preview, lines, false, tx);
+            // When opened explicitly via Workspace.OpenFile (for example browser's "View source"),
+            // show raw HTML source rather than Rune's simplified static HTML reader.
+            if std::path::Path::new(&path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+                && let Some(ws) = s.kernel.slots.get_mut(&crate::files::FILES).sessions.get_mut(&sid)
+            {
+                ws.md
+                    .entry(path.clone())
+                    .or_default()
+                    .mode
+                    .step(crate::files::markdown::PreviewModeEvent::ShowSource);
+            }
+        }));
+        Ok(())
+    })
+}
+
+/// Contract-bound body of `Workspace.OpenTree(directory)`.
+pub(crate) fn open_tree_spec(ctx: &mut HostCtx<'_>, directory: String) -> JsResult<Val> {
+    let sid = with_app("Workspace.OpenTree", |app| {
+        let sid = session_for(app, &directory).ok_or_else(|| {
+            JsError::runtime(format!("Workspace.OpenTree: no session is open in {directory}"))
+        })?;
+        // Listed once its session's folder is known (an empty one would list the server's own).
+        let now = rune::time::Instant::now();
+        let session_dir = app.session(&sid).map(|i| i.directory.as_str()).filter(|d| !d.is_empty());
+        let live_base = match rune::Tracked::untracked(&app.source) {
+            crate::Source::Live { server, .. } => Some(server.base.as_str()),
+            crate::Source::Fixture => None,
+        };
+        let can_ask = app
+            .kernel
+            .slots
+            .get(&crate::files::FILES)
+            .sessions
+            .get(&sid)
+            .is_none_or(|w| {
+                w.tree_load.can_request_live(now)
+                    || live_base.zip(session_dir).is_some_and(|(base, dir)| !w.matches_live_dir(base, dir))
+            });
+        if can_ask && session_dir.is_some() {
+            let id = sid.clone();
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
-                let builtin_now = caller.as_deref().is_some_and(|id| s.plugins.is_builtin_plugin(id));
-                if !builtin_now {
-                    // Third-party plugins always open workspace files in the Files source viewer
-                    // on the allowed session only — never minting an `oc-preview://` grant
-                    // (`notes/review-rd281.md` PR 2 Blocker #1).
-                    let allowed_sid = tool_sid
-                        .as_ref()
-                        .map(|c| c.as_deref() == Some(sid.as_str()))
-                        .unwrap_or_else(|| s.active_session_id() == Some(sid.as_str()));
-                    if allowed_sid {
-                        s.open_workspace_file_source(&sid, &path, preview, lines, false, tx);
-                    }
-                    return;
-                }
-                if in_tool {
-                    // Tool-scoped non-preview open (e.g. non-HTML, line-ranged, or older engine):
-                    // open strictly in Files source viewer so it can never mint a non-agent preview.
-                    s.open_workspace_file_source(&sid, &path, preview, lines, false, tx);
-                    return;
-                }
-                s.open_workspace_file_for_session(&sid, &path, preview, lines, false, tx);
-                // When opened explicitly via Workspace.OpenFile (for example browser's "View source"),
-                // show raw HTML source rather than Rune's simplified static HTML reader.
-                if std::path::Path::new(&path)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
-                    && let Some(ws) = s.kernel.slots.get_mut(&crate::files::FILES).sessions.get_mut(&sid)
+                s.ensure_workspace_files(&id);
+            }));
+        }
+        Ok(sid)
+    })?;
+    Ok(super::tree::make_model(ctx, super::tree::TreeKind::Workspace { sid }, Some(&directory)))
+}
+
+/// Contract-bound body of `Workspace.OpenDocument(path)`.
+pub(crate) fn open_document_spec(ctx: &mut HostCtx<'_>, path: String) -> JsResult<Val> {
+    let (sid, path) = with_app("Workspace.OpenDocument", |app| {
+        let sid = app
+            .active_session_id()
+            .ok_or_else(|| JsError::runtime("Workspace.OpenDocument: no session is open"))?
+            .to_owned();
+        // The path the file's tab carries (`plugins/file/panel.js` `panel.path`): a file
+        // outside the folder keeps the `/` its absolute path starts at, and a skill's virtual
+        // file its `skill://<id>/<file>` whole.
+        let path = crate::files::data::document_path(&path);
+        // A file not read yet, one still loading with no read running (its session's folder
+        // wasn't known), or one a failed refresh left stale, reads as it shows.
+        let files = app.kernel.slots.get(&crate::files::FILES);
+        let ws = files.sessions.get(&sid);
+        // Hidden tabs evicted under `HIDDEN_DOC_BUDGET` reload via `touch_or_restore_doc`
+        // when revealed; skip queueing here so `panel.tabs` / close-slide reads don't loop.
+        let evicted = ws.is_some_and(|w| w.doc_evicted(&path));
+        let script_loaded = ws.is_some_and(|w| w.is_script_loaded(&path));
+        let doc = ws.and_then(|w| w.docs.get(&path));
+        let known = crate::files::data::read_directory(app, &sid, &path).is_some();
+        let waiting = known
+            && doc.is_some_and(|d| d.content().is_loading())
+            && !files.reads.running(&sid, &path)
+            && !files.video_loading(&sid, &path);
+        let need_load = !evicted && (doc.is_none() || waiting || (known && files.reads.stale(&sid, &path)));
+        if script_loaded || need_load {
+            let (id, at) = (sid.clone(), path.clone());
+            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                if s.kernel
+                    .slots
+                    .untracked(&crate::files::FILES)
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|ws| ws.is_script_loaded(&at))
+                    && let Some(ws) = s.kernel.slots.get_mut(&crate::files::FILES).sessions.get_mut(&id)
                 {
-                    ws.md
-                        .entry(path.clone())
-                        .or_default()
-                        .mode
-                        .step(crate::files::markdown::PreviewModeEvent::ShowSource);
+                    ws.clear_script_loaded(&at);
+                }
+                if need_load {
+                    s.ensure_file_loaded(&id, &at);
                 }
             }));
-            Ok(())
-        })?;
-        Ok(Val::UNDEFINED)
-    });
+        }
+        Ok((sid, path))
+    })?;
+    Ok(document(ctx, &sid, &path))
+}
+
+/// Attaches the internal `Workspace.OpenFileSource` helper (`OpenTree`, `OpenDocument`, and
+/// `OpenFile` are contract-bound in `services::workspace`).
+pub fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
     method(ctx, obj, "OpenFileSource", |ctx, args| {
         let sid = arg_str(ctx, args, 0)?;
         let path = arg_str(ctx, args, 1)?;
         let caller = vmx_of(ctx).map(|v| v.half.id.to_string());
-        #[cfg(not(target_arch = "wasm32"))]
-        let (tool_sid, _) = super::super::commands::current_tool_scope(ctx);
-        #[cfg(target_arch = "wasm32")]
-        let tool_sid: Option<Option<String>> = None;
+        let (tool_sid, _) = capture_tool_scope(ctx);
         with_app("Workspace.OpenFileSource", |app| {
-            let dir = app.session(&sid).map(|i| i.directory.clone()).unwrap_or_default();
-            let Some(path) = crate::tool_open::relative(&path, &dir) else {
-                return Err(JsError::runtime(format!(
-                    "Workspace.OpenFileSource: path '{path}' is outside the session folder"
-                )));
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if app.can_reveal_outside() && app.live() && !dir.is_empty() {
-                let abs = opencode_kit::path::absolute(&dir, &path);
-                if browser_policy::verify_within_root(&abs, &dir, false).is_none() {
-                    return Err(JsError::runtime(format!(
-                        "Workspace.OpenFileSource: path '{path}' is outside the session folder"
-                    )));
-                }
-            }
-            if let Some(ref caller_sid) = tool_sid
-                && caller_sid.as_deref() != Some(sid.as_str())
-            {
-                return Err(JsError::runtime(
-                    "Workspace.OpenFileSource cannot target another session inside a tool call.",
-                ));
-            }
+            let (_, path) = resolve_confined_session_path(app, "Workspace.OpenFileSource", &sid, &path, &tool_sid)?;
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 let is_builtin = caller.as_deref().is_some_and(|id| s.plugins.is_builtin_plugin(id));
                 if !is_builtin && tool_sid.is_none() && s.active_session_id() != Some(sid.as_str()) {
@@ -286,14 +302,18 @@ pub fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
     Ok(())
 }
 
+fn session_doc<'a>(app: &'a App, sid: &str, path: &str) -> Option<&'a opencode_code_view::CodeDocState> {
+    app.kernel.slots.get(&crate::files::FILES).sessions.get(sid).and_then(|w| w.docs.get(path))
+}
+
 fn read_doc<R>(
     sid: &str,
     path: &str,
     what: &str,
-    f: impl FnOnce(&App, &str, &str) -> JsResult<R>,
+    f: impl FnOnce(&App, &str, &str) -> R,
 ) -> JsResult<R> {
     cx::read(Dep::FilesDoc(sid.to_owned(), path.to_owned()));
-    with_app(what, |app| f(app, sid, path))
+    with_app(what, |app| Ok(f(app, sid, path)))
 }
 
 /// Builds a `CodeDocument` handle object for `(sid, path)`.
@@ -305,7 +325,7 @@ fn document(ctx: &mut HostCtx<'_>, sid: &str, path: &str) -> Val {
     let (s_ver, p_ver) = (sid.to_owned(), path.to_owned());
     method(ctx, obj, "Version", move |_, _| {
         let v = read_doc(&s_ver, &p_ver, "CodeDocument.Version", |app, sid, path| {
-            Ok((doc_version(app, sid, path) >> 11) as f64)
+            (doc_version(app, sid, path) >> 11) as f64
         })?;
         Ok(Val::num(v))
     });
@@ -314,14 +334,7 @@ fn document(ctx: &mut HostCtx<'_>, sid: &str, path: &str) -> Val {
     method(ctx, obj, "Missing", move |_, _| {
         cx::read(Dep::FilesMissing(s_miss.clone(), p_miss.clone()));
         let missing = with_app("CodeDocument.Missing", |app| {
-            let doc = app
-                .kernel
-                .slots
-                .get(&crate::files::FILES)
-                .sessions
-                .get(&s_miss)
-                .and_then(|w| w.docs.get(&p_miss));
-            Ok(doc.is_some_and(|d| d.content().is_missing()))
+            Ok(session_doc(app, &s_miss, &p_miss).is_some_and(|d| d.content().is_missing()))
         })?;
         Ok(Val::bool(missing))
     });
@@ -329,14 +342,7 @@ fn document(ctx: &mut HostCtx<'_>, sid: &str, path: &str) -> Val {
     let (s_bin, p_bin) = (sid.to_owned(), path.to_owned());
     method(ctx, obj, "Binary", move |_, _| {
         let binary = read_doc(&s_bin, &p_bin, "CodeDocument.Binary", |app, sid, path| {
-            let doc = app
-                .kernel
-                .slots
-                .get(&crate::files::FILES)
-                .sessions
-                .get(sid)
-                .and_then(|w| w.docs.get(path));
-            Ok(doc.is_some_and(|d| d.content().is_binary()))
+            session_doc(app, sid, path).is_some_and(|d| d.content().is_binary())
         })?;
         Ok(Val::bool(binary))
     });
@@ -348,13 +354,7 @@ fn document(ctx: &mut HostCtx<'_>, sid: &str, path: &str) -> Val {
         with_app("CodeDocument.Reload", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
-                if s.kernel
-                    .slots
-                    .get(&crate::files::FILES)
-                    .sessions
-                    .get(&sid)
-                    .is_some_and(|w| w.docs.contains_key(&path))
-                {
+                if session_doc(s, &sid, &path).is_some() {
                     crate::files::watch::reload(s, &sid, &path);
                 } else {
                     s.ensure_file_loaded(&sid, &path);
@@ -375,7 +375,7 @@ fn session_for(app: &App, directory: &str) -> Option<String> {
     let page = app.active_session_id();
     let routed = page.and_then(|id| app.session(id));
     if let Some(s) = routed.filter(|s| directory.is_empty() || s.directory == directory) {
-        return Some(s.id.clone());
+        return Some(s.id.to_string());
     }
     // The page's session before the server has listed it (a launch on a subagent's page, a slow or
     // absent server): its panel is drawn with no folder yet. The tree is that session's, and
@@ -387,7 +387,7 @@ fn session_for(app: &App, directory: &str) -> Option<String> {
         .iter()
         .filter_map(|t| app.session(&t.id))
         .find(|s| s.directory == directory)
-        .map(|s| s.id.clone())
+        .map(|s| s.id.to_string())
 }
 
 /// Streams `StageZoom`'s `Debug` output directly into `h` without heap allocation (its `zoom`,
@@ -405,69 +405,125 @@ fn hash_stage_zoom(zoom: &rune_kit::StageZoom, h: &mut impl Hasher) {
     h.write_u8(if ok { 0xff } else { 0xfe });
 }
 
+fn hash_tree_header(w: &crate::files::SessionFiles, h: &mut impl Hasher) {
+    (
+        w.tree_load.is_ready(),
+        w.tree_load.is_failed(),
+        w.tree_rev,
+        w.tree.visible_len(),
+        w.known_files.len(),
+        w.known_dirs.len(),
+        w.expanded_dirs.len(),
+        &w.search,
+        &w.highlighted_filter_path,
+    )
+        .hash(h);
+}
+
+fn hash_doc_state(
+    w: &crate::files::SessionFiles,
+    path: &str,
+    d: &opencode_code_view::CodeDocState,
+    h: &mut impl Hasher,
+) {
+    (
+        d.rev,
+        d.content(),
+        d.wrap(),
+        d.line_count(),
+        d.find_open(),
+        d.match_count(),
+        d.active_match_index(),
+        d.text().len(),
+    )
+        .hash(h);
+    (&d.find_input.text, d.find_input.focused).hash(h);
+    if d.find_open() {
+        w.file_matches(path, d).hash(h);
+    }
+}
+
+fn hash_image_state(img: &crate::files::image::FileImage, h: &mut impl Hasher) {
+    let shown = img.shown();
+    (shown.id(), shown.is_ready(), shown.size(), img.shows()).hash(h);
+    hash_stage_zoom(&img.zoom, h);
+}
+
+fn hash_pdf_state(app: &App, session: &str, path: &str, pdf: &opencode_feature_files::pdf::FilePdf, h: &mut impl Hasher) {
+    (pdf.size, pdf.bytes.is_some(), crate::surfaces::files::pdf::doc_version_stamp(app, session, path)).hash(h);
+}
+
+fn hash_path_map<V>(
+    map: &std::collections::HashMap<String, V>,
+    mut f: impl FnMut(&str, &V, &mut std::hash::DefaultHasher),
+    h: &mut impl Hasher,
+) {
+    let mut acc = super::UnorderedHash::default();
+    for (path, val) in map {
+        let mut eh = std::hash::DefaultHasher::new();
+        path.hash(&mut eh);
+        f(path, val, &mut eh);
+        acc.insert_hash(eh.finish());
+    }
+    acc.finish_into(h);
+}
+
+/// The single file path the narrow Files view currently displays for `session`
+/// (`features/files/src/narrow.rs`), or `None` while browsing the tree or with no open file tab.
+fn narrow_active_path(app: &App, files: &crate::files::FilesPane, session: &str) -> Option<String> {
+    fn file_id(k: &str) -> Option<&str> {
+        k.strip_prefix("file:").filter(|id| *id != crate::files::data::OPEN_TAB_ID)
+    }
+    if files
+        .sessions
+        .get(session)
+        .is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse)
+    {
+        return None;
+    }
+    let side = app.kernel.slots.get(&crate::panels::SIDE);
+    let tabs = &side.sessions.get(app.panel_root(session))?.tab_state.tabs;
+    let selected = tabs
+        .active
+        .as_deref()
+        .and_then(file_id)
+        .filter(|act| tabs.all.iter().any(|k| file_id(k) == Some(*act)))
+        .or_else(|| tabs.all.iter().find_map(|k| file_id(k)))?;
+    crate::files::data::file_tab_path(selected)
+}
+
 /// The version of what `Dep::Files(session)` reads: the tree, the finds and every open file's
 /// state, with where its code is scrolled (a scroll asks for the rows it brings into view).
 pub fn version(app: &App, session: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let files = app.kernel.slots.get(&crate::files::FILES);
     if let Some(w) = files.sessions.get(session) {
-        (
-            w.tree_load.is_ready(),
-            w.tree_rev,
-            w.tree.visible_len(),
-            w.known_files.len(),
-            w.known_dirs.len(),
-            w.expanded_dirs.len(),
-            &w.search,
-            &w.highlighted_filter_path,
-        )
-            .hash(&mut h);
-        let mut docs = super::UnorderedHash::default();
-        for (path, d) in &w.docs {
-            let mut eh = std::hash::DefaultHasher::new();
-            (
-                path,
-                d.rev,
-                d.content(),
-                d.wrap(),
-                d.line_count(),
-                d.find_open(),
-                d.match_count(),
-                d.active_match_index(),
-                d.text().len(),
-            )
-                .hash(&mut eh);
-            (&d.find_input.text, d.find_input.focused).hash(&mut eh);
-            if d.find_open() {
-                w.file_matches(path, d).hash(&mut eh);
-            }
-            w.preview_cache_state(path).hash(&mut eh);
-            w.md.get(path).map(|v| (v.mode, v.matches.len(), v.active)).hash(&mut eh);
-            w.code_paths.get(path).map(|c| c.rev).hash(&mut eh);
-            docs.insert_hash(eh.finish());
-        }
-        docs.finish_into(&mut h);
+        hash_tree_header(w, &mut h);
+        hash_path_map(&w.docs, |path, d, eh| {
+            hash_doc_state(w, path, d, eh);
+            w.preview_cache_state(path).hash(eh);
+            w.md.get(path).map(|v| (v.mode, v.matches.len(), v.active)).hash(eh);
+            w.code_paths.get(path).map(|c| c.rev).hash(eh);
+        }, &mut h);
         // A picture's decode, its zoom and pan, and the stage it fits.
-        let mut images = super::UnorderedHash::default();
-        for (path, img) in &w.images {
-            let mut eh = std::hash::DefaultHasher::new();
-            let shown = img.shown();
-            (path, shown.id(), shown.is_ready(), shown.size(), img.shows()).hash(&mut eh);
-            hash_stage_zoom(&img.zoom, &mut eh);
-            images.insert_hash(eh.finish());
-        }
-        images.finish_into(&mut h);
+        hash_path_map(&w.images, |_, img, eh| hash_image_state(img, eh), &mut h);
         // A video's state and controls, and its time at Chromium's `timeupdate` step (0.25 s).
-        let mut videos = super::UnorderedHash::default();
-        for (path, v) in &w.videos {
-            let mut eh = std::hash::DefaultHasher::new();
-            path.hash(&mut eh);
-            v.version_hash(&mut eh);
-            videos.insert_hash(eh.finish());
-        }
-        videos.finish_into(&mut h);
+        hash_path_map(&w.videos, |_, v, eh| v.version_hash(eh), &mut h);
+        hash_path_map(&w.pdfs, |path, pdf, eh| hash_pdf_state(app, session, path, pdf, eh), &mut h);
         files.stage_size.get().map(f32::to_bits).hash(&mut h);
     }
+    // The narrow Files view's `PoseOnly` scroll owner and key (`C9-2`), plus its active file's
+    // line comments.
+    crate::surfaces::files::code_pose_stamp(app, session).hash(&mut h);
+    let active_comments = narrow_active_path(app, files, session).map(|path| {
+        let ver = app
+            .kernel
+            .slots
+            .get(&crate::line_comments::LINE_COMMENTS)
+            .file_version(session, crate::line_comments::Surface::Files, &path);
+        (path, ver)
+    });
+    active_comments.hash(&mut h);
     h.finish()
 }
 
@@ -488,17 +544,7 @@ pub fn missing_version(app: &App, session: &str, path: &str) -> Option<(bool, bo
 pub fn tree_version(app: &App, session: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     if let Some(w) = app.kernel.slots.get(&crate::files::FILES).sessions.get(session) {
-        (
-            w.tree_load.is_ready(),
-            w.tree_rev,
-            w.tree.visible_len(),
-            w.known_files.len(),
-            w.known_dirs.len(),
-            w.expanded_dirs.len(),
-            &w.search,
-            &w.highlighted_filter_path,
-        )
-            .hash(&mut h);
+        hash_tree_header(w, &mut h);
         let mut expanded = super::UnorderedHash::default();
         for dir in &w.expanded_dirs {
             let mut dh = std::hash::DefaultHasher::new();
@@ -514,45 +560,38 @@ pub fn tree_version(app: &App, session: &str) -> u64 {
 /// One open file's version (`Dep::FilesDoc`): its text, find bar, scroll, markdown and media.
 pub fn doc_version(app: &App, session: &str, path: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    if let Some(w) = app.kernel.slots.get(&crate::files::FILES).sessions.get(session) {
+    opencode_ui::style::a11y_active().hash(&mut h);
+    let files = app.kernel.slots.get(&crate::files::FILES);
+    if let Some(w) = files.sessions.get(session) {
         if let Some(d) = w.docs.get(path) {
-            (
-                d.rev,
-                d.content(),
-                d.wrap(),
-                d.line_count(),
-                d.find_open(),
-                d.match_count(),
-                d.active_match_index(),
-                d.text().len(),
-            )
-                .hash(&mut h);
-            (&d.find_input.text, d.find_input.focused).hash(&mut h);
-            if d.find_open() {
-                w.file_matches(path, d).hash(&mut h);
-            }
+            hash_doc_state(w, path, d, &mut h);
         }
-        (w.doc_evicted(path), w.preview_cache_state(path)).hash(&mut h);
+        (
+            w.doc_evicted(path),
+            w.preview_cache_state(path),
+            crate::surfaces::files::html_pose_doc_stamp(app, session, path),
+        )
+            .hash(&mut h);
         w.md.get(path).map(|v| (v.mode, v.matches.len(), v.active)).hash(&mut h);
         w.code_paths.get(path).map(|c| c.rev).hash(&mut h);
         if let Some(img) = w.images.get(path) {
-            let shown = img.shown();
-            (shown.id(), shown.is_ready(), shown.size(), img.shows()).hash(&mut h);
-            hash_stage_zoom(&img.zoom, &mut h);
+            hash_image_state(img, &mut h);
         }
         if let Some(v) = w.videos.get(path) {
             v.version_hash(&mut h);
         }
-        if w.images.contains_key(path) || w.videos.contains_key(path) {
-            app.kernel
-                .slots
-                .get(&crate::files::FILES)
-                .stage_size
-                .get()
-                .map(f32::to_bits)
-                .hash(&mut h);
+        if let Some(pdf) = w.pdfs.get(path) {
+            hash_pdf_state(app, session, path, pdf, &mut h);
+        }
+        if w.images.contains_key(path) || w.videos.contains_key(path) || w.pdfs.contains_key(path) {
+            files.stage_size.get().map(f32::to_bits).hash(&mut h);
         }
     }
+    app.kernel
+        .slots
+        .get(&crate::line_comments::LINE_COMMENTS)
+        .file_version(session, crate::line_comments::Surface::Files, path)
+        .hash(&mut h);
     h.finish()
 }
 
@@ -568,22 +607,43 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
         let ws = app.kernel.slots.get(&crate::files::FILES).sessions.get(&sid).unwrap_or(&empty);
         let notes: std::rc::Rc<dyn crate::code_view::notes::LineNotes<App>> =
             crate::line_comments::host::Notes::new(&sid, crate::line_comments::Surface::Files);
-        Ok(col().w_full().grow(1.0).min_h(0.0).child(crate::files::viewer::code_area(
-            app,
-            &pal,
-            &sid,
-            ws,
-            &path,
-            true,
-            Some(notes),
-        )))
+        Ok(col().key(format!("file-doc-{sid}-{path}")).w_full().grow(1.0).min_h(0.0).child(
+            crate::files::viewer::code_area(app, &pal, &sid, ws, &path, true, Some(notes)),
+        ))
     })
     .ok_or_else(|| "ui.codeView draws only in a render".to_owned())?
 }
 
-/// Lands what the file engine read.
+/// Lands what the file engine read (plus any settled `ui.diffView` highlight chunks).
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    crate::files::poll_files(app, tx)
+    let mut changed = crate::files::poll_files(app, tx);
+    changed |= crate::surfaces::files::pdf::poll(app, tx);
+    if opencode_code_view::any_pending_docs() {
+        changed |= poll_custom_diff_highlights(app, tx);
+    }
+    changed
+}
+
+fn poll_custom_diff_highlights(app: &mut App, tx: &mut Tx) -> bool {
+    let has_pending = app
+        .kernel
+        .slots
+        .try_untracked(&super::custom_diff::CUSTOM_DIFFS)
+        .is_some_and(|st| st.entries.values().any(|e| e.diffs.has_pending_highlights()));
+    if !has_pending {
+        return false;
+    }
+    let mut updated = false;
+    for entry in app.kernel.slots.get_mut(&super::custom_diff::CUSTOM_DIFFS).entries.values_mut() {
+        if entry.diffs.poll_highlights() {
+            entry.stamp = entry.stamp.wrapping_add(1);
+            updated = true;
+        }
+    }
+    if updated {
+        tx.instant();
+    }
+    updated
 }
 
 /// The open file's keys.

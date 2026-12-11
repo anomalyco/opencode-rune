@@ -36,11 +36,21 @@ pub(super) fn field(s: &App, p: &Pal, selected: Option<&model::Project>, width: 
                 .placeholder(placeholder, p.faint)
                 .caret(p.text, p.selection).selection_style(p.field_selection)
                 .on_edit(|s: &mut App| &mut s.search)
-                .on_input_change(|s: &mut App, _: &mut Tx| s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).query_changed())
+                .on_input_change(|s: &mut App, _: &mut Tx| {
+                    super::list::clear_home_search_pending(s);
+                    s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).query_changed();
+                })
                 // The window's command keys first, as from the composer: Alt+Home back to the tab.
                 .on_input_key(|s: &mut App, ev, tx| {
                     crate::tab_hints::key_down(s, ev, tx);
-                    crate::keys::global(s, ev, tx) || s.home_search_key(ev, tx)
+                    if crate::keys::global(s, ev, tx) || crate::knobs::open_key(s, ev, tx) {
+                        return true;
+                    }
+                    let handled = s.home_search_key(ev, tx);
+                    if handled {
+                        super::list::clear_home_search_pending(s);
+                    }
+                    handled
                 }),
         );
     if !s.search.text.is_empty() {
@@ -57,7 +67,7 @@ pub(super) fn field(s: &App, p: &Pal, selected: Option<&model::Project>, width: 
                 .hover(p.hover)
                 .press(p.pressed)
                 .hover_motion(INSTANT, INSTANT)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.clear_home_search(true, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.clear_home_search(true, tx))
                 .child(icon(&ic::CLOSE, glyph).color(p.icon_muted)),
         );
     }
@@ -93,7 +103,7 @@ fn placeholder(s: &App, selected: Option<&model::Project>) -> String {
 /// every side but the bottom; `pt-9` keeps the field's room, then `pt-4` before the results.
 fn panel(s: &App, p: &Pal, selected: Option<&model::Project>, width: f32, window_h: f32, narrow: bool) -> El {
     let results = s.home_search_results(selected);
-    let ids: Vec<String> = results.iter().map(|r| r.id.clone()).collect();
+    let ids: Vec<String> = results.iter().map(|r| r.id.to_string()).collect();
     let active = s.home_search_active(&ids);
     let show_project = selected.is_none();
     // A result: `pl-[18px] pr-6`, the avatar and `gap-1.5`, inside the panel 12 wider than the field.
@@ -103,7 +113,7 @@ fn panel(s: &App, p: &Pal, selected: Option<&model::Project>, width: f32, window
         el()
     } else if s.home_search_loading() && results.is_empty() {
         // `px-4 py-3`, a 16 pt Loader.
-        row().key("home-search-loading").w_full().px(16.0).py(12.0).center().child(rune_kit::Loader::new().size(16.0).build(crate::palette::kit(p)))
+        row().key("home-search-loading").w_full().px(16.0).py(12.0).center().child(rune_kit::Loader::new().size(16.0).build(&crate::palette::kit(p)))
     } else if results.is_empty() {
         // `my-1.5 px-4 pb-2`, 13/16 muted.
         row()
@@ -137,7 +147,7 @@ fn panel(s: &App, p: &Pal, selected: Option<&model::Project>, width: f32, window
                     .pr(24.0)
                     .pb(6.0)
                     .a11y_hidden()
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| s.open_home_result(&id, tx))
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_home_result(&id, tx))
                     .child(crate::switcher::snippet_line_parts(p, hit.kind, &hit.snippet, hit.more));
                 col().key(format!("srf-{}", ses.id)).w_full().child(r).child(line)
             }));
@@ -151,7 +161,15 @@ fn panel(s: &App, p: &Pal, selected: Option<&model::Project>, width: f32, window
             .child(
                 session_view::scroller::scroller("home-search-list").bar(session_view::scroller::Bar::MenuScroll).build::<App>(
                     p,
-                    col().w_full().max_h(320.0f32.min(window_h * 0.4)).clip_soft(0.0),
+                    col()
+                        .w_full()
+                        .max_h(320.0f32.min(window_h * 0.4))
+                        .clip_soft(0.0)
+                        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+                            super::list::on_home_wheel(s, tx);
+                            false
+                        })
+                        .on_scroll_offset(super::list::watch_home_scroll(s, super::list::ScrollTarget::Search)),
                     rows,
                 ),
             )
@@ -191,16 +209,14 @@ fn result_row(s: &App, p: &Pal, ses: &SessionInfo, selected: bool, show_project:
         .hover_group()
         .hover(if selected { rune::Color::TRANSPARENT } else { p.hover })
         .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-            if inside {
-                s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).activate(hover_id.clone());
-            }
-            super::hover_session(s, &hover_id, inside, tx);
-            if inside {
+            if super::list::on_home_row_hover(s, &hover_id, inside, true, tx) {
                 tx.instant();
+            } else {
+                tx.live_only();
             }
         })
         .pointer_buttons([rune::PointerButton::Middle])
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             if s.session(&id).is_none()
                 && let Some(ses) = {
                     let hs = s.kernel.slots.get(&crate::home_search::HOME_SEARCH);

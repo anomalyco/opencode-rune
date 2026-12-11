@@ -34,6 +34,17 @@ fn installed(fonts: &Path) -> bool {
     FILES.iter().all(|(name, size, _)| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() == *size))
 }
 
+/// Lowercase hex of `bytes`, one exact-size allocation instead of a `String` per byte.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 15)]));
+    }
+    out
+}
+
 fn install(fonts: &Path) -> Result<PathBuf, String> {
     let dir = dir(fonts);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -43,12 +54,14 @@ fn install(fonts: &Path) -> Result<PathBuf, String> {
             continue;
         }
         let bytes = fetch(&format!("{BASE_URL}/{name}"))?;
-        let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let digest = hex(&Sha256::digest(&bytes));
         if bytes.len() as u64 != *size || digest != *sha {
             return Err(format!("{name} does not match the pinned font pack"));
         }
         let partial = path.with_extension("part");
         std::fs::write(&partial, &bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
+        #[cfg(windows)]
+        std::fs::remove_file(&path).ok();
         std::fs::rename(&partial, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(dir)
@@ -57,11 +70,12 @@ fn install(fonts: &Path) -> Result<PathBuf, String> {
 /// The CJK pack's folder, when files open with it now.
 pub fn pack_dir() -> Option<PathBuf> {
     PACK.with_borrow_mut(|pack| {
-        if matches!(pack, Pack::Unknown) {
-            *pack = match fonts_dir().filter(|d| installed(d)) {
-                Some(d) => Pack::Ready(dir(&d)),
-                None => Pack::Missing,
-            };
+        if matches!(pack, Pack::Unknown | Pack::Missing | Pack::Failed)
+            && let Some(d) = fonts_dir().filter(|d| installed(d))
+        {
+            *pack = Pack::Ready(dir(&d));
+        } else if matches!(pack, Pack::Unknown) {
+            *pack = Pack::Missing;
         }
         match pack {
             Pack::Ready(d) => Some(d.clone()),
@@ -115,7 +129,11 @@ pub fn poll() -> bool {
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(std::time::Duration::from_secs(300))).build().into();
+    let agent = net_trust::build_agent(
+        net_trust::with_external_buffers(net_trust::agent_config())
+            .timeout_global(Some(std::time::Duration::from_secs(300)))
+            .build(),
+    );
     let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
     resp.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())
 }

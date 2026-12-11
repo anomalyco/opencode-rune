@@ -6,7 +6,7 @@
 
 use std::{io::Read, time::Duration};
 
-use rune::time::Instant;
+use rune_core::time::Instant;
 use serde_json::Value;
 
 use super::Server;
@@ -67,15 +67,21 @@ pub(crate) fn loopback(base: &str) -> bool {
 pub(crate) fn agent_for(base: &str) -> ureq::Agent {
     let config = net_trust::agent_config_for(base).http_status_as_error(false).max_redirects(0).max_idle_age(IDLE_REUSE);
     let config = if loopback(base) { config.proxy(None) } else { config };
-    config.build().into()
+    net_trust::build_agent(config.build())
 }
 
 impl Server {
     /// The agent every request of this server shares, made on the first one: on a worker's
     /// thread, so an `https` server's first use reads the certificate store there, not where the
     /// server was named.
-    pub(crate) fn agent(&self) -> &ureq::Agent {
-        self.agent.get_or_init(|| agent_for(&self.base))
+    pub(crate) fn agent(&self) -> std::borrow::Cow<'_, ureq::Agent> {
+        let (cached_base, agent) = self.agent.get_or_init(|| (self.base.clone(), agent_for(&self.base)));
+        if *cached_base == self.base {
+            std::borrow::Cow::Borrowed(agent)
+        } else {
+            // Defensive fallback if an external embedder mutated `pub base` after construction.
+            std::borrow::Cow::Owned(agent_for(&self.base))
+        }
     }
 
     /// One request: `body` sent as JSON when there is one, `timeout` for the whole exchange.
@@ -192,9 +198,17 @@ impl Server {
         self.get_json(path, None, timeout).map(|(v, _)| v)
     }
 
-    /// Like [`Server::read`], waiting up to `timeout` for the answer.
-    pub fn read_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
-        self.get_json(path, self.media_refs.then_some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    /// `GET path` of OpenCode's JSON within `timeout`, streaming raw response bytes directly into
+    /// `decode` without building an intermediate `serde_json::Value` DOM (preserving `204` / empty
+    /// JSON defaults, strict `Content-Type` validation, and HTTP status reporting on error).
+    pub fn get_json_within_with<T: Default>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, WireError> {
+        let answer = self.exchange("GET", path, None, Some(timeout), &[])?;
+        answer.decode_json_with("GET", path, decode).map(|(v, _, _)| v)
     }
 
     /// Non-speculative message/inbox read for an explicitly opened session: always attaches
@@ -234,7 +248,12 @@ impl Server {
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
-        req.config().timeout_global(timeout).build()
+        // Avoid allocating a request-level config when no timeout override is requested so
+        // `RustlsConnector`'s agent-level `OnceLock` cache populates on the first HTTPS call.
+        match timeout {
+            Some(t) => req.config().timeout_global(Some(t)).build(),
+            None => req,
+        }
     }
 }
 
@@ -259,6 +278,18 @@ impl Answer {
         method: &'static str,
         path: &str,
         decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
+    ) -> Result<(T, usize, Instant), WireError> {
+        self.decode_json_with(method, path, |body| decode(body).map_err(|e| e.to_string()))
+    }
+
+    /// Decodes a 2xx JSON body directly with `decode` returning a parse-failure detail string (or
+    /// `T::default()` on empty `204` / empty JSON), preserving `is_json` validation and exact HTTP
+    /// status reporting.
+    pub(crate) fn decode_json_with<T: Default>(
+        self,
+        method: &'static str,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
     ) -> Result<(T, usize, Instant), WireError> {
         if let Some(e) = self.refusal(method, path) {
             return Err(e);

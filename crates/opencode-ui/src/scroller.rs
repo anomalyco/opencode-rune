@@ -106,7 +106,8 @@ pub fn gutter(key: &str) -> f32 {
 /// hands to [`expect_overflow`] next time.
 pub fn overflowing_keys() -> Vec<String> {
     let mut keys: Vec<String> = FITS.with_borrow(|f| f.iter().filter(|(_, fit)| overflowing(**fit)).map(|(key, _)| key.to_string()).collect());
-    keys.sort();
+    // Map keys are unique, so an unstable sort gives the same order without its scratch buffer.
+    keys.sort_unstable();
     keys
 }
 
@@ -212,7 +213,7 @@ impl Scroller {
                 let bar = if self.always { native_bar(p).always_visible() } else { native_bar(p) };
                 native::<S>(bar, h_start, self.key, self.stable, self.both_axes, viewport, content)
             }
-            Bar::ScrollView => attach(viewport.child(content), ScrollBarStyle::scroll_view(kit(p))),
+            Bar::ScrollView => attach(viewport.child(content), ScrollBarStyle::scroll_view(&kit(p))),
             Bar::MenuScroll => attach(viewport.child(content), ScrollBarStyle::menu_scroll(p.border_muted, p.q.border_strong)),
             Bar::Styled(style) => attach(viewport.child(content), style),
             Bar::Tree { fg, bg } => attach(viewport.child(col().w_full().pr(TREE_GUTTER).child(content)), tree_bar(fg, bg)),

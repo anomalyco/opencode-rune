@@ -4,7 +4,6 @@
 
 use rune::{Color, El, Icon, TextStyle, Transition, col, el, icon, row, text};
 use rune_kit::{Badge, Button, ButtonVariant};
-use rune_theme_opencode::provider_icons;
 use crate::palette::{Elevate as _, Pal, kit};
 
 pub use crate::dialog::DialogSize;
@@ -22,7 +21,7 @@ pub const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04
 /// some letters too (`Check now` 69.375 against 69.281).
 #[allow(deprecated)]
 pub fn button(label: impl Into<String>, variant: ButtonVariant) -> Button {
-    let label = label.into();
+    let label: String = label.into();
     Button::new(label.clone())
         .variant(variant)
         .size(rune_kit::ButtonSize::Normal)
@@ -39,7 +38,7 @@ pub fn not_allowed(control: El, disabled: bool) -> El {
 
 pub fn badge(p: &Pal, label: impl Into<String>) -> El {
     // `badge.css:2-13` uses CSS `border: 0.5px` which snaps to 1 device px in layout (`+2 px` width).
-    Badge::new(label).build(kit(p)).border_layout()
+    Badge::new(label).build(&kit(p)).border_layout()
 }
 
 /// Desktop's `Loader` beside muted words: a sign-in or a check under way.
@@ -50,7 +49,7 @@ pub fn status_row(p: &Pal, key: &str, label: &str) -> El {
         .label(label.to_owned())
         .gap(8.0)
         .center_y()
-        .child(crate::style::busy_glyph(kit(p), 16.0))
+        .child(crate::style::busy_glyph(&kit(p), 16.0))
         .child(text(label.to_owned()).font(BODY).color(p.muted))
 }
 
@@ -78,7 +77,7 @@ pub fn provider_mark(id: &str, color: Color) -> El {
         return icon(&crate::provider_mark::GOOGLE_AI_PLAN, 16.0).color(color);
     }
     let bare = id.strip_prefix("console-").unwrap_or(id);
-    let mark = [id, bare].into_iter().filter(|i| *i != "synthetic").find_map(provider_icons::named);
+    let mark = [id, bare].into_iter().filter(|i| *i != "synthetic").find_map(crate::provider_mark::named);
     match mark {
         Some(m) => icon(m, 16.0).color(color),
         None => icon(&crate::provider_mark::CUSTOM, 16.0),
@@ -152,7 +151,7 @@ pub fn modal(key: &str, p: &Pal, dialog: El, top: Option<f32>) -> Vec<El> {
         Some(t) => layer.absolute(0.0, t),
         None => layer.absolute(0.0, 0.0).h_full().center(),
     };
-    vec![scrim, layer.child(dialog.transition(Transition::none())).raise()]
+    vec![scrim, layer.child(dialog.transition(Transition::none()).escape_band(rune::EscapeBand::MODAL)).raise()]
 }
 
 /// MCP and session service status colours, using the active theme's semantic tokens.

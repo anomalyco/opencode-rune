@@ -1,7 +1,7 @@
 //! A diagram in a reply opens full size: the expand button on its card (shown on hover), a
 //! double-click on it, or Space while the pointer is over it grows the card out of its place in
-//! the reply to fill the window over a scrim. There a pinch, ⌘+ and ⌘− zoom it, two fingers or
-//! a drag pan it, ⌘0 fits it again, and Esc, Space or a click outside shrinks it back into its
+//! the reply to fill the window over a scrim. There a mouse wheel, pinch, ⌘+ and ⌘− zoom it, two
+//! fingers or a drag pan it, ⌘0 fits it again, and Esc, Space or a click outside shrinks it back into its
 //! place. In the column a wide diagram shrinks only as far as `DIAGRAM_MIN_SCALE` (so its labels
 //! stay readable) and past that scrolls sideways, as a wide table or code block does; this is
 //! where it's read whole.
@@ -9,12 +9,12 @@
 pub mod lightbox;
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{El, Icon, Key, KeyEvent, Tx, el, icon};
 use rune_kit::{DiagramFrame, MarkdownStyle};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::TimelineHost;
 use crate::focus::FocusExt;
@@ -76,7 +76,7 @@ enum Gesture {
 /// The diagrams the timeline shows and the one open full size.
 #[derive(Default)]
 pub struct Diagrams {
-    seen: HashMap<u64, Seen>,
+    seen: FxHashMap<u64, Seen>,
     hovered: Option<u64>,
     open: Option<Open>,
     /// What the last view fitted the open diagram to: its scale at zoom 1, the window and the
@@ -101,7 +101,7 @@ pub fn shown_id() -> Option<u64> {
 }
 
 fn id_of(source: &str) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = FxHasher::default();
     source.hash(&mut h);
     h.finish()
 }
@@ -135,6 +135,30 @@ impl Diagrams {
         if self.seen.capacity() > self.seen.len().saturating_mul(2).max(8) {
             self.seen.shrink_to_fit();
         }
+    }
+
+    /// Approximate heap bytes retained by cached diagram snapshots (`seen`) and any open lightbox.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut seen_rc: FxHashSet<usize> = FxHashSet::default();
+        let mut total = self
+            .seen
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<Seen>() + 1);
+        let mut add_seen = |s: &Seen| {
+            if seen_rc.insert(Rc::as_ptr(&s.source).cast::<()>().addr()) {
+                total = total.saturating_add(s.source.len());
+            }
+            if seen_rc.insert(Rc::as_ptr(&s.style).addr()) {
+                total = total.saturating_add(std::mem::size_of::<MarkdownStyle>());
+            }
+        };
+        for s in self.seen.values() {
+            add_seen(s);
+        }
+        if let Some(open) = &self.open {
+            add_seen(&open.seen);
+        }
+        total
     }
 }
 
@@ -240,7 +264,7 @@ pub fn frame<S: TimelineHost>(p: &Pal, card: El, d: &DiagramFrame<'_>, style: &R
             }
             tx.live_only();
         })
-        .on_double_press_tx(move |s: &mut S, tx| {
+        .on_double_press(move |s: &mut S, tx: &mut Tx| {
             open(s, id, tx);
         })
         .child(button::<S>(p, id).pin(None, Some(8.0), Some(8.0), None))
@@ -261,7 +285,7 @@ fn button<S: TimelineHost>(p: &Pal, id: u64) -> El {
             .role("button")
             .label_static(opencode_i18n::t!("rune.diagram.openFullSize"))
             .help(opencode_i18n::t!("rune.diagram.openFullSize"))
-            .on_press_tx(move |s: &mut S, tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 open(s, id, tx);
             })
             .child(icon(&EXPAND_ICON, 13.0).color(p.icon_muted)),

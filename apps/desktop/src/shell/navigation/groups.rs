@@ -2,13 +2,15 @@
 //! (`packages/app/src/shell/navigation/groups.ts`, `opencode#67793`), persisted globally under
 //! `opencode.global.dat` key `"navigation.groups"`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
+use opencode_feature_tab_groups::{Rename, RenameEffect, RenameEvent};
 use opencode_i18n::t;
 use opencode_kit::servers::ServerKey;
 use opencode_ui::palette::Pal;
 use opencode_ui::popup::{Item, Menu};
-use rune::Color;
+use rune::{Color, El, Key, TextEdit, TextStyle, Tx, row};
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
 
 use crate::App;
@@ -17,12 +19,26 @@ use crate::tabs::pins::{AUTO_COLORS, PinColor};
 
 const KEY: &str = "navigation.groups";
 
+/// Element key for the inline manual group rename input.
+pub const RENAME_FIELD: &str = "nav-group-name";
+
 /// Canonical session key used across New navigation: `"<server>\0<session_id>"`.
 pub fn nav_key(server: &ServerKey, session_id: &str) -> String {
-    format!("{}\0{session_id}", server.as_str())
+    let mut key = String::with_capacity(server.as_str().len() + 1 + session_id.len());
+    nav_key_in(&mut key, server, session_id);
+    key
 }
 
-
+/// Writes [`nav_key`] into `buf` (reusing its capacity) and borrows it, so hot lookups that
+/// only read the key allocate once per pass instead of once per probe.
+#[inline]
+pub fn nav_key_in<'a>(buf: &'a mut String, server: &ServerKey, session_id: &str) -> &'a str {
+    buf.clear();
+    buf.push_str(server.as_str());
+    buf.push('\0');
+    buf.push_str(session_id);
+    buf
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavGroup {
@@ -43,8 +59,8 @@ fn without_empty(groups: Vec<NavGroup>, membership: &HashMap<String, String>, le
     if left.is_empty() {
         return groups;
     }
-    let used: HashSet<&str> = membership.values().map(String::as_str).collect();
-    let emptied: HashSet<&str> = left.iter().map(String::as_str).filter(|id| !used.contains(*id)).collect();
+    let used: FxHashSet<&str> = membership.values().map(String::as_str).collect();
+    let emptied: FxHashSet<&str> = left.iter().map(String::as_str).filter(|id| !used.contains(*id)).collect();
     if emptied.is_empty() {
         return groups;
     }
@@ -132,6 +148,19 @@ impl GroupsDoc {
         true
     }
 
+    pub fn rename_group(&mut self, id: &str, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == id) else { return false };
+        if g.name == trimmed {
+            return false;
+        }
+        g.name = trimmed.to_owned();
+        true
+    }
+
     pub fn recolor_group(&mut self, id: &str, color: PinColor) -> bool {
         let Some(g) = self.groups.iter_mut().find(|g| g.id == id) else { return false };
         if g.color == color {
@@ -177,23 +206,196 @@ impl GroupsDoc {
 #[derive(Default)]
 pub struct Store {
     pub doc: GroupsDoc,
+    pub rename: Rename,
 }
 
 pub fn restore(s: &mut App) {
     let doc = crate::storage::json(crate::restore::GLOBAL, KEY)
         .map(|v| GroupsDoc::from_json(&v))
         .unwrap_or_default();
-    super::state_mut(s).groups.doc = doc;
+    let store = &mut super::state_mut(s).groups;
+    store.doc = doc;
+    store.rename = Rename::Idle;
 }
 
 pub fn update(s: &mut App, f: impl FnOnce(&mut GroupsDoc) -> bool) {
-    if !f(&mut super::state_mut(s).groups.doc) {
+    let store = &mut super::state_mut(s).groups;
+    if !f(&mut store.doc) {
         return;
+    }
+    let gone = match &store.rename {
+        Rename::Arming { group, .. } | Rename::Editing { group, .. } => {
+            !store.doc.groups.iter().any(|g| g.id == *group)
+        }
+        Rename::Idle => false,
+    };
+    if gone {
+        store.rename.step(RenameEvent::Done);
     }
     if s.persists() {
         let val = super::state(s).groups.doc.to_json();
         crate::storage::set_json(crate::restore::GLOBAL, KEY, &val);
     }
+}
+
+pub fn editing<'a>(s: &'a App, group_id: &str) -> Option<&'a TextEdit> {
+    super::state(s).groups.rename.editing(group_id)
+}
+
+pub fn is_renaming(s: &App) -> bool {
+    !matches!(super::state(s).groups.rename, Rename::Idle)
+}
+
+pub fn start_rename(s: &mut App, group_id: &str, tx: &mut Tx) {
+    let current = match &super::state(s).groups.rename {
+        Rename::Arming { group, .. } | Rename::Editing { group, .. } => Some(group.clone()),
+        Rename::Idle => None,
+    };
+    if current.as_deref() == Some(group_id) {
+        tx.focus(RENAME_FIELD, false);
+        return;
+    }
+    if current.is_some() {
+        commit_rename(s);
+    }
+    let Some(name) = super::state(s)
+        .groups
+        .doc
+        .groups
+        .iter()
+        .find(|g| g.id == group_id)
+        .map(|g| g.name.clone())
+    else {
+        return;
+    };
+    tx.instant();
+    if super::state_mut(s)
+        .groups
+        .rename
+        .step(RenameEvent::Start { group: group_id, name: &name })
+        == RenameEffect::Focus
+    {
+        tx.focus(RENAME_FIELD, false);
+    }
+}
+
+pub fn commit_rename(s: &mut App) {
+    let pending = match &super::state(s).groups.rename {
+        Rename::Arming { group, field } | Rename::Editing { group, field } => {
+            Some((group.clone(), field.text.clone()))
+        }
+        Rename::Idle => None,
+    };
+    let Some((group, text)) = pending else { return };
+    super::state_mut(s).groups.rename.step(RenameEvent::Done);
+    update(s, |d| d.rename_group(&group, &text));
+}
+
+pub fn cancel_rename(s: &mut App) {
+    if !matches!(super::state(s).groups.rename, Rename::Idle) {
+        super::state_mut(s).groups.rename.step(RenameEvent::Done);
+    }
+}
+
+enum RenamePoll {
+    Focus(bool),
+    Commit,
+    Cancel,
+}
+
+fn surface_active(s: &App) -> bool {
+    use crate::tabs::actions::NavSurface;
+    matches!(s.nav_surface(), NavSurface::NewNavSessions | NavSurface::NewNavTabs)
+}
+
+pub(crate) fn poll_rename(s: &mut App, tx: &mut Tx) -> bool {
+    let action = {
+        let store = &s.kernel.slots.untracked(&super::NEW_NAV).groups;
+        match &store.rename {
+            Rename::Idle => return false,
+            Rename::Arming { group, field } => {
+                let exists = store.doc.groups.iter().any(|g| g.id == *group);
+                if !exists || s.settings_open() || !surface_active(s) {
+                    Some(RenamePoll::Cancel)
+                } else {
+                    Some(RenamePoll::Focus(field.focused))
+                }
+            }
+            Rename::Editing { group, field } => {
+                let exists = store.doc.groups.iter().any(|g| g.id == *group);
+                if !exists {
+                    Some(RenamePoll::Cancel)
+                } else if !field.focused || s.settings_open() || !surface_active(s) {
+                    Some(RenamePoll::Commit)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+    match action {
+        None => false,
+        Some(RenamePoll::Cancel) => {
+            cancel_rename(s);
+            true
+        }
+        Some(RenamePoll::Commit) => {
+            commit_rename(s);
+            true
+        }
+        Some(RenamePoll::Focus(focused)) => {
+            if super::state_mut(s).groups.rename.step(RenameEvent::Focused(focused))
+                == RenameEffect::Focus
+            {
+                tx.focus(RENAME_FIELD, false);
+            }
+            true
+        }
+    }
+}
+
+/// Inline text input rendered inside a manual group header while renaming.
+pub fn rename_field(p: &Pal, field: &TextEdit, style: TextStyle) -> El {
+    let style = style.lh(style.line_px().max(20.0));
+    let input = opencode_ui::style::field(field, style)
+        .key(RENAME_FIELD)
+        .label(t!("navigation.tabGroup.name"))
+        .placeholder(t!("navigation.tabGroup.name"), p.faint)
+        .spellcheck(false)
+        .single_line()
+        .dir(rune::Direction::Auto)
+        .truncate_fade()
+        .h(20.0)
+        .w_full()
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .selection_style(p.field_selection)
+        .on_edit_opt(|s: &mut App| match &mut super::state_mut(s).groups.rename {
+            Rename::Arming { field, .. } | Rename::Editing { field, .. } => Some(field),
+            Rename::Idle => None,
+        })
+        .on_input_key(|s: &mut App, ev, tx| {
+            match ev.key {
+                Key::Enter => commit_rename(s),
+                Key::Escape => cancel_rename(s),
+                _ => return false,
+            }
+            tx.instant();
+            tx.blur();
+            true
+        });
+    row()
+        .key("nav-group-name-box")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(20.0)
+        .px(4.0)
+        .center_y()
+        .radius(4.0)
+        .fill(p.hover)
+        .box_shadow(Pal::ring_in(p.accent.alpha(0.5)))
+        .child(input)
 }
 
 pub fn new_group_for(s: &mut App, key: String) {
@@ -270,28 +472,52 @@ pub fn run_group_menu(s: &mut App, key: &str, menu_id: &str) -> bool {
     true
 }
 
-/// Builds the group options menu (Color submenu + Ungroup) for a manual group header.
-pub fn open_group_options(s: &mut App, group_id: &str, at: rune::PopupAnchor, tx: &mut rune::Tx) {
-    let Some(cur_color) = super::state(s).groups.doc.groups.iter().find(|g| g.id == group_id).map(|g| g.color) else { return };
+/// Builds the group options menu (Rename + Color submenu + Ungroup) for a manual group header.
+pub fn group_options_menu(s: &App, group_id: &str) -> Option<Menu> {
+    let cur_color = super::state(s).groups.doc.groups.iter().find(|g| g.id == group_id).map(|g| g.color)?;
     let mut color_sub = Menu::new(t!("navigation.tabGroup.colorMenu"));
     for c in [PinColor::Gray, PinColor::Blue, PinColor::Green, PinColor::Orange, PinColor::Purple, PinColor::Pink, PinColor::Cyan] {
         color_sub = color_sub.item(Item::new(format!("gopt:color:{}", c.name()), c.label()).checked(c == cur_color));
     }
-    let menu = Menu::new(t!("navigation.group.options"))
-        .submenu("gopt:sub:color", t!("navigation.tabGroup.colorMenu"), color_sub)
-        .separator()
-        .item(Item::new("gopt:ungroup", t!("navigation.tabGroup.ungroup")));
+    Some(
+        Menu::new(t!("navigation.group.options"))
+            .item(Item::new("gopt:rename", t!("common.rename")))
+            .submenu("gopt:sub:color", t!("navigation.tabGroup.colorMenu"), color_sub)
+            .separator()
+            .item(Item::new("gopt:ungroup", t!("navigation.tabGroup.ungroup"))),
+    )
+}
+
+/// Applies a picked item from [`group_options_menu`]; returns true if handled.
+pub fn handle_group_option(s: &mut App, group_id: &str, id: &str, tx: &mut rune::Tx) -> bool {
+    match id {
+        "gopt:rename" => {
+            start_rename(s, group_id, tx);
+            true
+        }
+        "gopt:ungroup" => {
+            update(s, |d| d.ungroup(group_id));
+            true
+        }
+        _ => {
+            if let Some(col) = id.strip_prefix("gopt:color:").and_then(|c| PinColor::parse(Some(c))) {
+                update(s, |d| d.recolor_group(group_id, col));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Opens the group options menu (Rename + Color submenu + Ungroup) for a manual group header.
+pub fn open_group_options(s: &mut App, group_id: &str, at: rune::PopupAnchor, tx: &mut rune::Tx) {
+    let Some(menu) = group_options_menu(s, group_id) else { return };
     let gid = group_id.to_owned();
     crate::popup::open(s, menu, at, tx, move |s: &mut App, picked, tx| {
         let Some(id) = picked else { return };
         tx.instant();
-        if let Some(cname) = id.strip_prefix("gopt:color:") {
-            if let Some(col) = PinColor::parse(Some(cname)) {
-                update(s, |d| d.recolor_group(&gid, col));
-            }
-        } else if id == "gopt:ungroup" {
-            update(s, |d| d.ungroup(&gid));
-        }
+        handle_group_option(s, &gid, id, tx);
     });
 }
 

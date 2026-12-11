@@ -17,15 +17,15 @@ const TITLE: TextStyle = TextStyle::new(13.0, 500.0).lh(16.0);
 
 /// Localized OS window title for the popped-out Settings window (`shell.tsx:99`).
 pub(crate) fn window_title() -> String {
-    format!("{} \u{00b7} OpenCode", t!("sidebar.settings"))
+    [t!("sidebar.settings"), " \u{00b7} OpenCode"].concat()
 }
 
 /// Dedicated Settings window layout (`SettingsWindowShell`).
 pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
-    let p = pal(s.dark(cx));
+    let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
-    cx.reduced_motion(*s.appearance_state.reduced_motion);
-    let zoom = (*s.zoom).clamp(0.25, 4.0);
+    cx.reduced_motion(s.effective_reduced_motion(cx.system_reduced_motion()));
+    let zoom = s.effective_zoom_for(cx.system_text_scale()).clamp(0.25, 4.0);
     let mac = cfg!(target_os = "macos");
     let custom_titlebar = mac || chrome().caption_row;
     let titlebar = custom_titlebar.then(|| {
@@ -64,7 +64,7 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
         titlebar_height(zoom) / zoom
     };
     let top_inset = if custom_titlebar { 0.0 } else { 8.0 };
-    let (bottom, right) = super::resolve_window_slots(s, p, cx, None, top_inset, 0.0, bar_h);
+    let (bottom, right) = super::resolve_window_slots(s, p, cx, false, top_inset, 0.0, bar_h);
     let settings_sz = cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h));
     let panel = col()
         .key("panel")
@@ -100,13 +100,7 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 .pb(8.0)
                 .child(panel),
         )
-        .children((!right.elements.is_empty()).then(|| {
-            row()
-                .key("plugin-window-right")
-                .h_full()
-                .pt(top_inset)
-                .children(right.elements)
-        }));
+        .children(right.elements);
     col()
         .key("window-column")
         .w_full()
@@ -114,10 +108,5 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg_deep)
         .children(titlebar)
         .child(body)
-        .children((!bottom.elements.is_empty()).then(|| {
-            col()
-                .key("plugin-window-bottom")
-                .w_full()
-                .children(bottom.elements)
-        }))
+        .children(bottom.elements)
 }

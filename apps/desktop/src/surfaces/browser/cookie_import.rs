@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browser_pane::cookies::database::SnapshotScratch;
-use browser_pane::cookies::format::prepare_for_import;
+use browser_pane::cookies::format::{chunk_for_wire, prepare_for_import};
 use browser_pane::cookies::sources::{list_source_sites, read_source_cookies};
 use browser_pane::cookies::{CookieRead, ImportFailure, ProfileEvent, SiteList, SiteListOrder, read_cookie_file};
 use browser_pane::protocol::WireCookie;
@@ -27,15 +27,28 @@ use rune_psychoscript::{Completer, Data};
 use crate::App;
 use crate::plugin_host::services::map;
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// One `ProfileCookiesSet` line: at most this many cookies ...
 const BATCH_COOKIES: usize = 1_000;
-/// ... and about this many bytes of cookie text.
+/// ... and at most this many serialized JSON bytes per wire message.
 const BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// A picker title longer than this is cut.
 const MAX_TITLE: usize = 200;
 
 type Read = Result<CookieRead, ImportFailure>;
+type PreparedRead = Result<PreparedImport, ImportFailure>;
+
+#[derive(Clone, Copy)]
+struct ImportCounts {
+    failed: u32,
+    protected: u32,
+    skipped: u32,
+}
+
+struct PreparedImport {
+    batches: Vec<Vec<WireCookie>>,
+    counts: ImportCounts,
+}
 
 /// Removes the working copies of another browser's databases that a read left in the app's own
 /// state folder when the app ended during it, as Desktop does once at its start
@@ -47,10 +60,18 @@ pub(crate) fn sweep_left_copies() {
     });
 }
 
-/// What the import brings: still being read on the worker, or read and waiting to be sent.
-enum Reading {
-    Pending(Arc<Mutex<Option<Read>>>),
-    Ready(CookieRead),
+/// Explicit lifecycle stage of an active cookie import (`Reading` -> `Sending` -> `Draining`).
+enum CookieImportStage {
+    Reading(Arc<Mutex<Option<PreparedRead>>>),
+    Sending {
+        counts: ImportCounts,
+        batches: Vec<Vec<WireCookie>>,
+        waiting: HashSet<u64>,
+    },
+    Draining {
+        counts: ImportCounts,
+        waiting: HashSet<u64>,
+    },
 }
 
 /// Settings > Browser's work on the profile's cookie store: one import, one Clear browsing data,
@@ -58,15 +79,50 @@ enum Reading {
 #[derive(Default)]
 pub struct CookieJobs {
     pub(super) import: Option<CookieImport>,
-    clear: Option<ClearJob>,
+    pub(super) clear: Option<ClearJob>,
     count: CookieCount,
+    pub(super) migration: super::cookie_migration::State,
+}
+
+impl CookieJobs {
+    /// True when no cookie import, clear, live engine cookie count request, or active Electron
+    /// cookie migration is in flight.
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.import.is_none()
+            && self.clear.is_none()
+            && self.count.asked.is_none()
+            && self.migration.is_idle()
+    }
+
+    /// True when the engine is live & ready with cookie support and the one-shot lazy Electron
+    /// cookie migration has not yet checked or started.
+    #[inline]
+    pub(crate) fn needs_migration_start(&self, connected: bool, ready: bool, engine_cookies: bool) -> bool {
+        connected
+            && ready
+            && engine_cookies
+            && self.migration.is_unstarted()
+            && crate::storage::is_ready()
+    }
+
+    #[inline]
+    pub(super) fn mark_count_stale(&mut self) {
+        self.count.stale = true;
+    }
+
+    /// Lock-free check for whether an on-disk cookie count is cached or still reading on a worker.
+    #[inline]
+    pub(crate) fn has_disk_count_active(&self) -> bool {
+        self.count.disk_active.load(Ordering::Acquire)
+    }
 }
 
 /// Clear browsing data's engine half (`profile/index.ts:523-540` `clear`): every cookie, HTTP sign-in,
 /// site's stored data and the HTTP cache, through `ClearProfileData`.
 /// First the profile's cookies are listed (`listed`), so the engine can check afterwards that none of
 /// those sites keeps stored data (`sites`); then the clear is asked (`asked`).
-struct ClearJob {
+pub(super) struct ClearJob {
     done: Completer,
     listed: Option<u64>,
     sites: Option<Vec<String>>,
@@ -136,13 +192,9 @@ impl CookieJobs {
 /// The import the engine has yet to answer.
 pub struct CookieImport {
     done: Completer,
-    read: Reading,
+    stage: CookieImportStage,
     /// Another browser's sign-ins (its read failures keep their own names), not a file.
     browser: bool,
-    /// Batches still to send, the requests the engine has yet to answer, and its answers so far.
-    batches: Vec<Vec<WireCookie>>,
-    waiting: HashSet<u64>,
-    sent: bool,
     imported: u32,
     failed: u32,
     deadline: Instant,
@@ -152,7 +204,7 @@ pub struct CookieImport {
 /// last engine said and stays true after the last tab closes and the engine is shut down
 /// (`BrowserHost::shutdown_sidecar` keeps `caps`): a clear, an import or the count would then
 /// skip starting it and wait on an engine that is gone.
-fn engine_up(host: &browser_pane::BrowserHost) -> bool {
+pub(super) fn engine_up(host: &browser_pane::BrowserHost) -> bool {
     host.engine_cookies() && host.has_live_sidecar() && host.status() == browser_pane::EngineStatus::Ready
 }
 
@@ -179,24 +231,10 @@ fn reason(f: ImportFailure) -> &'static str {
     }
 }
 
-/// Splits `cookies` into batches of at most `BATCH_COOKIES` cookies and about `BATCH_BYTES` bytes.
-fn batches(cookies: Vec<WireCookie>) -> Vec<Vec<WireCookie>> {
-    let mut out: Vec<Vec<WireCookie>> = Vec::new();
-    let mut current: Vec<WireCookie> = Vec::new();
-    let mut bytes = 0usize;
-    for c in cookies {
-        let size = c.host.len() + c.name.len() + c.value.len() + c.path.len() + 128;
-        if !current.is_empty() && (current.len() >= BATCH_COOKIES || bytes + size > BATCH_BYTES) {
-            out.push(std::mem::take(&mut current));
-            bytes = 0;
-        }
-        bytes += size;
-        current.push(c);
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
+/// Splits `cookies` into batches of at most `BATCH_COOKIES` cookies and at most `BATCH_BYTES`
+/// exact serialized JSON bytes (counting framing envelope, commas, and JSON escaping).
+pub(super) fn batches(cookies: Vec<WireCookie>) -> Vec<Vec<WireCookie>> {
+    chunk_for_wire(cookies, BATCH_COOKIES, BATCH_BYTES)
 }
 
 impl App {
@@ -214,41 +252,64 @@ impl App {
                 Ok(None) => return done.complete(map([("cancelled", Data::Bool(true))])),
                 Err(_) => return done.complete(failure("read")),
             };
-            if s.workspace_panes.browser.cookies.import.is_some() {
-                return done.complete(failure("busy"));
-            }
             // Reading and parsing up to 32 MiB happens off the UI thread.
-            let slot: Arc<Mutex<Option<Read>>> = Arc::new(Mutex::new(None));
-            let filled = slot.clone();
-            let waker = (*s.waker).clone();
-            let spawned = std::thread::Builder::new().name("browser-cookie-file".into()).spawn(move || {
-                let read = read_cookie_file(&path);
-                if let Ok(mut s) = filled.lock() {
-                    *s = Some(read);
-                }
-                if let Some(w) = &waker {
-                    w();
+            s.start_import_worker("browser-cookie-file", false, "read", done, move || read_cookie_file(&path));
+        });
+    }
+
+    fn start_import_worker(
+        &mut self,
+        thread_name: &'static str,
+        browser: bool,
+        spawn_err: &'static str,
+        done: Completer,
+        work: impl FnOnce() -> Read + Send + 'static,
+    ) {
+        if self.workspace_panes.browser.cookies.import.is_some() {
+            return done.complete(failure("busy"));
+        }
+        self.preempt_electron_cookie_migration();
+        let slot: Arc<Mutex<Option<PreparedRead>>> = Arc::new(Mutex::new(None));
+        let filled = slot.clone();
+        let waker = (*self.waker).clone();
+        let now_secs = (crate::wall_ms() as f64) / 1000.0;
+        let spawned = std::thread::Builder::new().name(thread_name.into()).spawn(move || {
+            let prepared = work().map(|read| {
+                let (valid, dropped) = prepare_for_import(&read.cookies, now_secs);
+                let mut pending_batches = batches(valid);
+                pending_batches.reverse();
+                PreparedImport {
+                    batches: pending_batches,
+                    counts: ImportCounts {
+                        failed: read.failed,
+                        protected: read.protected,
+                        skipped: read.skipped.saturating_add(dropped),
+                    },
                 }
             });
-            if spawned.is_err() {
-                return done.complete(failure("read"));
+            let guard = filled.lock();
+            if let Ok(mut s) = guard {
+                *s = Some(prepared);
             }
-            let start = !s.use_mock_browser() && !s.browser_unsupported();
-            let pane = &mut s.workspace_panes.browser;
-            if !engine_up(&pane.host) && start {
-                pane.host.prepare(ANSWER_TIMEOUT);
+            if let Some(w) = &waker {
+                w();
             }
-            pane.cookies.import = Some(CookieImport {
-                done,
-                read: Reading::Pending(slot),
-                browser: false,
-                batches: Vec::new(),
-                waiting: HashSet::new(),
-                sent: false,
-                imported: 0,
-                failed: 0,
-                deadline: Instant::now() + ANSWER_TIMEOUT,
-            });
+        });
+        if spawned.is_err() {
+            return done.complete(failure(spawn_err));
+        }
+        let start = !self.use_mock_browser() && !self.browser_unsupported();
+        let pane = &mut self.workspace_panes.browser;
+        if !engine_up(&pane.host) && start {
+            pane.host.prepare(ANSWER_TIMEOUT);
+        }
+        pane.cookies.import = Some(CookieImport {
+            done,
+            stage: CookieImportStage::Reading(slot),
+            browser,
+            imported: 0,
+            failed: 0,
+            deadline: Instant::now() + ANSWER_TIMEOUT,
         });
     }
 
@@ -259,40 +320,9 @@ impl App {
     /// `done` gets what a file import's does, with `error` one of `key`, `access`, `locked`, `read`,
     /// `storage`, `busy`, `failed`.
     pub(crate) fn start_browser_import(&mut self, source: String, profile: String, sites: Option<Vec<String>>, done: Completer) {
-        if self.workspace_panes.browser.cookies.import.is_some() {
-            return done.complete(failure("busy"));
-        }
-        let slot: Arc<Mutex<Option<Read>>> = Arc::new(Mutex::new(None));
-        let filled = slot.clone();
-        let waker = (*self.waker).clone();
-        let spawned = std::thread::Builder::new().name("browser-signin-import".into()).spawn(move || {
+        self.start_import_worker("browser-signin-import", true, "failed", done, move || {
             let scratch = SnapshotScratch::new(SnapshotScratch::default_dir());
-            let read = read_source_cookies(&source, &profile, &scratch, sites.as_deref());
-            if let Ok(mut s) = filled.lock() {
-                *s = Some(read);
-            }
-            if let Some(w) = &waker {
-                w();
-            }
-        });
-        if spawned.is_err() {
-            return done.complete(failure("failed"));
-        }
-        let start = !self.use_mock_browser() && !self.browser_unsupported();
-        let pane = &mut self.workspace_panes.browser;
-        if !engine_up(&pane.host) && start {
-            pane.host.prepare(ANSWER_TIMEOUT);
-        }
-        pane.cookies.import = Some(CookieImport {
-            done,
-            read: Reading::Pending(slot),
-            browser: true,
-            batches: Vec::new(),
-            waiting: HashSet::new(),
-            sent: false,
-            imported: 0,
-            failed: 0,
-            deadline: Instant::now() + ANSWER_TIMEOUT,
+            read_source_cookies(&source, &profile, &scratch, sites.as_deref())
         });
     }
 
@@ -322,14 +352,16 @@ impl App {
                 ]),
                 SiteList::Failed { reason } => failure(browser_reason(reason)),
             };
-            if let Some(done) = filled.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = filled.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(done) = taken {
                 done.complete(data);
             }
         });
-        if spawned.is_err()
-            && let Some(done) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
-            done.complete(failure("read"));
+        if spawned.is_err() {
+            let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(done) = taken {
+                done.complete(failure("read"));
+            }
         }
     }
 
@@ -375,7 +407,8 @@ impl App {
         let active_flag = disk_active.clone();
         let spawned = std::thread::Builder::new().name("browser-cookie-count".into()).spawn(move || {
             let count = read_disk_count(&profile);
-            if let Ok(mut d) = filled.lock() {
+            let guard = filled.lock();
+            if let Ok(mut d) = guard {
                 d.reading = false;
                 if d.generation == generation {
                     d.done = true;
@@ -387,11 +420,12 @@ impl App {
                 w();
             }
         });
-        if spawned.is_err()
-            && let Ok(mut d) = disk.lock()
-        {
-            d.reading = false;
-            disk_active.store(d.done || d.reading || d.value.is_some(), Ordering::Release);
+        if spawned.is_err() {
+            let guard = disk.lock();
+            if let Ok(mut d) = guard {
+                d.reading = false;
+                disk_active.store(d.done || d.reading || d.value.is_some(), Ordering::Release);
+            }
         }
         None
     }
@@ -407,6 +441,7 @@ impl App {
         if self.use_mock_browser() || self.browser_unsupported() {
             return done.complete(Data::Bool(false));
         }
+        self.preempt_electron_cookie_migration();
         let pane = &mut self.workspace_panes.browser;
         if !engine_up(&pane.host) {
             if let Some(cleared) = self.clear_without_engine() {
@@ -431,38 +466,47 @@ impl App {
     /// When the clear or an import next needs a look without anything else waking the app.
     pub(crate) fn cookie_jobs_deadline(&self) -> Option<Instant> {
         let jobs = &self.workspace_panes.browser.cookies;
-        [jobs.clear.as_ref().map(|j| j.deadline), jobs.import.as_ref().map(|j| j.deadline)].into_iter().flatten().min()
+        [
+            jobs.clear.as_ref().map(|j| j.deadline),
+            jobs.import.as_ref().map(|j| j.deadline),
+            jobs.migration.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    /// Moves the cookie import, the clear and the count on. True when one of them changed.
+    /// Moves the cookie import, the clear, the one-shot Electron migration and the count on.
+    /// True when one of them changed.
     pub(crate) fn pump_cookie_import_with_engine(&mut self, connected: bool, ready: bool) -> bool {
         let imported = self.pump_import();
         let cleared = self.pump_clear();
+        let migrated = self.pump_electron_cookie_migration(connected, ready);
         let (stale, invalidated_disk) = {
             let pane = rune::Tracked::untracked(&self.workspace_panes.browser);
             let running = pane.host.engine_cookies() && connected && ready;
             let mut invalidated = false;
             // The engine runs (or a clear ran): what the disk said is old by the time it is idle again.
-            if (cleared || running)
-                && pane.cookies.count.disk_active.load(Ordering::Acquire)
-                && let Ok(mut d) = pane.cookies.count.disk.lock()
-            {
-                if d.done || d.reading {
-                    d.generation += 1;
-                    d.done = false;
-                    invalidated = d.value.take().is_some();
+            if (cleared || running) && pane.cookies.count.disk_active.load(Ordering::Acquire) {
+                let guard = pane.cookies.count.disk.lock();
+                if let Ok(mut d) = guard {
+                    if d.done || d.reading {
+                        d.generation += 1;
+                        d.done = false;
+                        invalidated = d.value.take().is_some();
+                    }
+                    pane.cookies.count.disk_active.store(d.done || d.reading || d.value.is_some(), Ordering::Release);
                 }
-                pane.cookies.count.disk_active.store(d.done || d.reading || d.value.is_some(), Ordering::Release);
             }
             (pane.cookies.count.stale, invalidated)
         };
-        if (imported || cleared) && !stale {
+        if (imported || cleared || migrated) && !stale {
             self.workspace_panes.browser.cookies.count.stale = true;
         } else if invalidated_disk {
             rune::Tracked::touch(&self.workspace_panes.browser);
         }
         let counted = self.pump_count();
-        imported || cleared || counted
+        imported || cleared || migrated || counted
     }
 
     fn pump_count(&mut self) -> bool {
@@ -472,12 +516,15 @@ impl App {
         let pane = &mut self.workspace_panes.browser;
         let Some(asked) = pane.cookies.count.asked else { return false };
         let listed = pane.host.take_profile_events_matching(|ev| matches!(ev, ProfileEvent::CookiesListed { request_id, .. } if *request_id == asked));
-        if let Some(ProfileEvent::CookiesListed { cookies, .. }) = listed.into_iter().next() {
+        if let Some(ProfileEvent::CookiesListed { cookies, error, .. }) = listed.into_iter().next() {
             let count = &mut pane.cookies.count;
-            count.value = Some(cookies.len());
             count.asked = None;
-            count.read_at = Some(Instant::now());
-            return true;
+            if error.is_none() {
+                count.value = Some(cookies.len());
+                count.read_at = Some(Instant::now());
+                return true;
+            }
+            return false;
         }
         if !pane.host.has_live_sidecar() {
             pane.cookies.count.asked = None;
@@ -524,7 +571,8 @@ impl App {
                     let waker = (*self.waker).clone();
                     let spawned = std::thread::Builder::new().name("browser-clear-check".into()).spawn(move || {
                         let clean = local_storage_cleared(&profile);
-                        if let Ok(mut s) = filled.lock() {
+                        let guard = filled.lock();
+                        if let Ok(mut s) = guard {
                             *s = Some(clean);
                         }
                         if let Some(w) = &waker {
@@ -584,14 +632,18 @@ impl App {
         let pane = &mut self.workspace_panes.browser;
         let Some(mut job) = pane.cookies.import.take() else { return false };
         let host = &mut pane.host;
-        if let Reading::Pending(slot) = &job.read {
-            match slot.lock().ok().and_then(|mut s| s.take()) {
-                Some(Ok(read)) => {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-                    let (valid, skipped) = prepare_for_import(&read.cookies, now);
-                    job.batches = batches(valid);
-                    job.batches.reverse();
-                    job.read = Reading::Ready(CookieRead { cookies: Vec::new(), skipped: read.skipped + skipped, ..read });
+        let reading = match &job.stage {
+            CookieImportStage::Reading(slot) => Some(slot.lock().ok().and_then(|mut s| s.take())),
+            _ => None,
+        };
+        if let Some(taken) = reading {
+            match taken {
+                Some(Ok(prepared)) => {
+                    job.stage = CookieImportStage::Sending {
+                        counts: prepared.counts,
+                        batches: prepared.batches,
+                        waiting: HashSet::new(),
+                    };
                 }
                 Some(Err(f)) => {
                     job.done.complete(failure(if job.browser { browser_reason(f) } else { reason(f) }));
@@ -607,41 +659,59 @@ impl App {
                 }
             }
         }
-        let Reading::Ready(read) = &job.read else { return false };
-        if !job.sent && engine_up(host) {
-            while let Some(batch) = job.batches.pop() {
-                match host.import_profile_cookies(None, batch) {
-                    Some(id) => {
-                        job.waiting.insert(id);
-                    }
-                    None => break,
-                }
-            }
-            job.sent = job.batches.is_empty();
-        }
-        let waiting = &job.waiting;
-        for ev in host.take_profile_events_matching(|ev| matches!(ev, ProfileEvent::CookiesImported { request_id, .. } if waiting.contains(request_id))) {
-            if let ProfileEvent::CookiesImported { request_id, imported, failed } = ev {
-                job.waiting.remove(&request_id);
+        let (mut sent, counts, mut batches_opt, mut waiting) = match job.stage {
+            CookieImportStage::Reading(_) => unreachable!(),
+            CookieImportStage::Sending { counts, batches, waiting } => (false, counts, Some(batches), waiting),
+            CookieImportStage::Draining { counts, waiting } => (true, counts, None, waiting),
+        };
+        let events = host.take_profile_events_matching(|ev| {
+            matches!(ev, ProfileEvent::CookiesImported { request_id, .. } if waiting.contains(request_id))
+        });
+        for ev in events {
+            if let ProfileEvent::CookiesImported { request_id, imported, failed, .. } = ev {
+                waiting.remove(&request_id);
                 job.imported += imported;
                 job.failed += failed;
                 // A large file answers batch by batch: the 60 s run from the last answer.
                 job.deadline = Instant::now() + ANSWER_TIMEOUT;
             }
         }
-        let result = if job.sent && job.waiting.is_empty() {
+        let mut drained_batches = false;
+        if let Some(ref mut pending) = batches_opt
+            && waiting.is_empty()
+            && engine_up(host)
+        {
+            match pending.pop() {
+                Some(batch) => {
+                    if let Some(id) = host.import_profile_cookies(None, batch) {
+                        waiting.insert(id);
+                        drained_batches = pending.is_empty();
+                    }
+                }
+                None => drained_batches = true,
+            }
+        }
+        if drained_batches {
+            batches_opt = None;
+            sent = true;
+        }
+        let result = if sent && waiting.is_empty() {
             map([
                 ("imported", Data::Number(f64::from(job.imported))),
-                ("failed", Data::Number(f64::from(job.failed + read.failed))),
-                ("protected", Data::Number(f64::from(read.protected))),
-                ("skipped", Data::Number(f64::from(read.skipped))),
+                ("failed", Data::Number(f64::from(job.failed + counts.failed))),
+                ("protected", Data::Number(f64::from(counts.protected))),
+                ("skipped", Data::Number(f64::from(counts.skipped))),
             ])
-        } else if !job.sent && host.engine_caps_known() && !host.engine_cookies() {
+        } else if !sent && host.engine_caps_known() && !host.engine_cookies() {
             failure("failed")
-        } else if (job.sent && !host.has_live_sidecar()) || Instant::now() >= job.deadline {
+        } else if ((sent || !waiting.is_empty()) && !host.has_live_sidecar()) || Instant::now() >= job.deadline {
             // The engine went away with batches unanswered, or it never answered.
             failure("failed")
         } else {
+            job.stage = match batches_opt {
+                Some(batches) => CookieImportStage::Sending { counts, batches, waiting },
+                None => CookieImportStage::Draining { counts, waiting },
+            };
             pane.cookies.import = Some(job);
             return false;
         };

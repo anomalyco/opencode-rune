@@ -1,11 +1,29 @@
 //! What goes over the connection's channels: reads asked of the fetch thread (`Request`),
 //! writes for the write thread (`Write`), and what comes back to the app (`Incoming`).
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::Prompt;
-use crate::model::{self, Delivery, Message, ModelRef, Pending, SessionInfo};
+use crate::model::{self, Delivery, EnvSecretScope, Message, ModelRef, Pending, SessionInfo};
 use crate::wire_error::WireError;
+
+/// Wire `eventLocation` payload (`packages/schema/src/location.ts:9-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventLocation {
+    pub directory: String,
+    pub workspace_id: Option<String>,
+}
+
+impl EventLocation {
+    pub fn heap_bytes(&self) -> usize {
+        self.directory
+            .capacity()
+            .saturating_add(self.workspace_id.as_ref().map_or(0, String::capacity))
+    }
+}
 
 /// Outcome of `GET /api/experimental/flag` (`packages/client/src/solid/data.ts:244-252`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,11 +48,22 @@ pub enum Incoming {
     InterruptAcknowledged { session: String, interrupted: bool },
     WorktreeCreated { project: String },
     RequestReplied(String),
+    /// Outcome of saving an environment secret and replying to its `env-secret` form.
+    SecretFormSettled { form: String, name: String, error: Option<WireError> },
     PromptAccepted { session: String, id: String },
     /// Every direct subagent session of `parent` (the reply to `Request::Children`).
     Children { parent: String, sessions: Vec<SessionInfo> },
     Messages { session: String, messages: Vec<Message> },
     Event { ty: String, data: Value },
+    /// Zero-DOM `session.tool.progress` SSE fast path carrying raw JSON `metadata` in one
+    /// contiguous `Arc<str>` (`O(1)` coalesce and drop; no `serde_json::Value` DOM tree).
+    ToolProgress {
+        session_id: String,
+        assistant_message_id: String,
+        id: String,
+        location: Option<EventLocation>,
+        raw_metadata: Arc<str>,
+    },
     /// A line for the debug bar or a toast that isn't a failure (`Saved session to …`).
     Status(String),
     /// The event stream dropped, or failed to open, with what it failed with. Its reader tries
@@ -81,9 +110,13 @@ pub enum Incoming {
     /// Resolved UI feature flags for `directory` (the reply to `Request::Flags`).
     /// `req` is the id the request carried.
     Flags { directory: Option<String>, req: u64, outcome: FlagsOutcome },
-    /// A folder resolved and registered as a project (`Write::OpenProject`), with the updated
-    /// project list and, when `start_session` was set, the new session opened in it.
-    ProjectOpened { location: model::LocationInfo, projects: Vec<model::Project>, session: Option<SessionInfo> },
+    /// A folder resolved and registered as a project (`Write::OpenProject`), carrying the
+    /// originally `requested` directory so symlink/subfolder replies still correlate cleanly, with
+    /// the updated project list and, when `start_session` was set, the new session opened in it.
+    ProjectOpened { requested: String, location: model::LocationInfo, projects: Vec<model::Project>, session: Option<SessionInfo> },
+    /// `Write::OpenProject` failed for `directory`, carrying the typed error for normal failure
+    /// reporting while letting Home settle the matching `Adding::Waiting` attempt cleanly.
+    ProjectOpenFailed { directory: String, error: WireError },
     /// A `Write::Tracked` write's outcome, under the ticket it was sent with: `Ok(Some(session))`
     /// for a fork (the session it made), `Ok(None)` for any other write, or the raw error.
     Settled { ticket: Ticket, result: Result<Option<SessionInfo>, WireError> },
@@ -92,6 +125,43 @@ pub enum Incoming {
     /// immediately wakes the worker (which also times out fail-open after `PROMPT_GATE_TIMEOUT_MS`).
     #[cfg(not(target_arch = "wasm32"))]
     PromptGate { session: String, directory: String, release: std::sync::mpsc::Sender<()> },
+}
+
+impl Incoming {
+    /// Approximate heap bytes owned by this queued stream message, deduplicating shared `Arc`
+    /// payloads against `seen` so multi-subscriber/multi-window queues never double-count.
+    pub fn heap_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
+        match self {
+            Self::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
+                let meta = if seen.insert(Arc::as_ptr(raw_metadata).cast::<()>() as usize) {
+                    raw_metadata.len()
+                } else {
+                    0
+                };
+                session_id
+                    .capacity()
+                    .saturating_add(assistant_message_id.capacity())
+                    .saturating_add(id.capacity())
+                    .saturating_add(location.as_ref().map_or(0, EventLocation::heap_bytes))
+                    .saturating_add(meta)
+            }
+            Self::Event { ty, data } => {
+                ty.capacity().saturating_add(crate::json::value_heap_bytes_capped(data, 65_536))
+            }
+            Self::Status(s) | Self::LookupMissing(s) | Self::RequestReplied(s) | Self::DefaultDirectory(s) => {
+                s.capacity()
+            }
+            Self::SessionWrite { data, .. } => crate::json::value_heap_bytes_capped(data, 65_536),
+            Self::Inbox { session, items } => {
+                let items_bytes = items.capacity().saturating_mul(std::mem::size_of::<Value>());
+                let vals = items
+                    .iter()
+                    .fold(0usize, |a, v| a.saturating_add(crate::json::value_heap_bytes_capped(v, 4096)));
+                session.capacity().saturating_add(items_bytes).saturating_add(vals)
+            }
+            _ => 0,
+        }
+    }
 }
 
 /// Which machine asked for a tracked write, for which session, at which attempt: the write's
@@ -161,6 +231,18 @@ pub enum Write {
     Permission { session: String, request: String, decision: String },
     Form { session: String, form: String, answer: Value, directory: Option<String> },
     CancelForm { session: String, form: String, directory: Option<String> },
+    /// Stores a write-only environment secret via `PUT /api/experimental/secret` and replies
+    /// `{ status: "saved", scope }` to the waiting `env-secret` form without ever putting the
+    /// secret value in the form reply or any event.
+    SaveSecretForm {
+        name: String,
+        value: String,
+        scope: EnvSecretScope,
+        project_id: Option<String>,
+        session: String,
+        form: String,
+        directory: Option<String>,
+    },
     /// Stop: interrupts the session's run, which goes on with the steers waiting
     /// (`Server::stop`). `Incoming::InterruptAcknowledged` follows.
     Interrupt(String),
@@ -259,7 +341,8 @@ impl Write {
             | Self::Background { session, .. }
             | Self::Permission { session, .. }
             | Self::Form { session, .. }
-            | Self::CancelForm { session, .. } => WriteLane::Control(session.clone()),
+            | Self::CancelForm { session, .. }
+            | Self::SaveSecretForm { session, .. } => WriteLane::Control(session.clone()),
             Self::Tracked { write, .. } => write.lane(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Gated { write, .. } => write.lane(),
@@ -271,6 +354,7 @@ impl Write {
         match self {
             Self::Prompt { session, .. } | Self::Permission { session, .. }
             | Self::Form { session, .. } | Self::CancelForm { session, .. }
+            | Self::SaveSecretForm { session, .. }
             | Self::Send { session, .. }
             | Self::StartAs { session, .. } | Self::Cancel { session, .. }
             | Self::Deliver { session, .. } | Self::Shell { session, .. }

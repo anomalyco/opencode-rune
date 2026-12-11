@@ -165,10 +165,11 @@ pub fn blocking(s: &App, session: &str) -> Vec<String> {
     }
     let Some(reply) = s.transcripts.get(session).and_then(|t| t.open_reply()) else { return Vec::new() };
     reply.parts.iter().filter_map(|p| match p {
-        Part::Tool { id, name, status: ToolStatus::Running, payload, .. }
-            if name == "shell" || (name == "execute" && payload.summary().meta_background == Some(true)) =>
+        Part::Tool(t)
+            if t.status == ToolStatus::Running
+                && (t.name == "shell" || (t.name == "execute" && t.payload.summary().meta_background == Some(true))) =>
         {
-            Some(id.clone())
+            Some(t.id.to_string())
         }
         _ => None,
     }).collect()
@@ -182,10 +183,11 @@ fn last_blocking<'a>(s: &'a App, session: &str) -> Option<(&'a str, Option<i64>)
         return None;
     }
     rune::Tracked::untracked(&s.transcripts).get(session)?.open_reply()?.parts.iter().rev().find_map(|p| match p {
-        Part::Tool { id, name, status: ToolStatus::Running, payload, .. }
-            if name == "shell" || (name == "execute" && payload.summary().meta_background == Some(true)) =>
+        Part::Tool(t)
+            if t.status == ToolStatus::Running
+                && (t.name == "shell" || (t.name == "execute" && t.payload.summary().meta_background == Some(true))) =>
         {
-            Some((id.as_str(), payload.summary().ran))
+            Some((&*t.id, t.payload.summary().ran()))
         }
         _ => None,
     })
@@ -203,6 +205,10 @@ impl App {
                 self.appearance_state.background.awaiting.insert((session.to_owned(), id.to_owned()));
             }
         }
+    }
+
+    pub fn steer_reverted(&mut self, session: &str, id: &str) {
+        self.appearance_state.background.awaiting.remove(&(session.to_owned(), id.to_owned()));
     }
 
     /// ⌃B and the hint: moves the open session's blocking work, reporting a failure.
@@ -308,7 +314,7 @@ pub fn hint(s: &App, p: &Pal, session: &str, lane: bool) -> Option<El> {
         .press(p.pressed)
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .live_opacity(bg.opacity.smooth_with(rune::Curve::tween(FADE_IN, rune::Easing::EASE_OUT)).rest_with(rune::Curve::tween(FADE_OUT, rune::Easing::EASE_IN)))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             s.move_to_background(tx);
         })
         .child(text(opencode_i18n::t!("session.background.moveRunning")).font(UI_MED).color(p.faint))

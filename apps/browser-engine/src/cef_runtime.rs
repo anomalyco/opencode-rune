@@ -27,6 +27,7 @@ impl CefRuntime {
     pub fn initialize(
         profile: Profile,
         adapter_luid: Option<(i32, u32)>,
+        launch_mode: crate::startup::LaunchMode,
         locale: Option<&str>,
         ext_dirs: &[std::path::PathBuf],
         stub_root: Option<std::path::PathBuf>,
@@ -74,13 +75,23 @@ impl CefRuntime {
         // Windows sandbox requires browser and subprocesses to share one executable (`bootstrap.exe`);
         // macOS finds its helper apps by bundle convention; Linux uses `opencode-browser-engine-helper`.
         #[cfg(target_os = "linux")]
-        let browser_subprocess_path = std::env::current_exe()
+        let helper_path = std::env::current_exe()
             .ok()
             .map(|exe| exe.with_file_name(format!("opencode-browser-engine-helper{}", std::env::consts::EXE_SUFFIX)))
-            .map(|helper| CefString::from(helper.to_string_lossy().as_ref()))
-            .unwrap_or_default();
+            .map(|helper| helper.to_string_lossy().into_owned());
         #[cfg(not(target_os = "linux"))]
-        let browser_subprocess_path = CefString::default();
+        let helper_path: Option<String> = None;
+        let browser_subprocess_path = helper_path
+            .as_deref()
+            .map(CefString::from)
+            .unwrap_or_default();
+
+        #[cfg(target_os = "linux")]
+        let linux_sandbox = crate::linux_sandbox::mode();
+        #[cfg(target_os = "linux")]
+        let no_sandbox = if linux_sandbox.is_enabled() { 0 } else { 1 };
+        #[cfg(not(target_os = "linux"))]
+        let no_sandbox = 0;
 
         let ext_except = (!ext_dirs.is_empty()).then(|| {
             ext_dirs
@@ -89,18 +100,20 @@ impl CefRuntime {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        let software_compositing = launch_mode.is_software();
         let mut app = SidecarCefApp::new(
-            adapter_luid.map(|(high, low)| format!("{high},{low}")),
+            (!software_compositing).then_some(adapter_luid).flatten().map(|(high, low)| format!("{high},{low}")),
+            software_compositing,
             ext_except,
             io_pipes,
+            helper_path,
             pump,
         );
         let settings = Settings {
             browser_subprocess_path,
             windowless_rendering_enabled: 1,
             external_message_pump: 1,
-            // Linux keeps revision 8's unsandboxed setup until a sandboxed Linux engine has run live.
-            no_sandbox: if cfg!(target_os = "linux") { 1 } else { 0 },
+            no_sandbox,
             root_cache_path: CefString::from(profile.root.to_string_lossy().as_ref()),
             cache_path: CefString::from(profile.cache.to_string_lossy().as_ref()),
             persist_session_cookies: 1,
@@ -127,13 +140,14 @@ impl CefRuntime {
         #[cfg(not(windows))]
         let ok = cef::initialize(Some(&main_args), Some(&settings), Some(&mut app), std::ptr::null_mut());
         assert_eq!(ok, 1, "cef::initialize failed");
-        // A stated platform state for this revision, written once where anyone looks.
+        // Record the verified runtime sandbox state once where operators and probes look.
         #[cfg(target_os = "linux")]
         {
             use std::io::Write as _;
-            eprintln!("browser engine: sandbox: off on Linux in this revision");
+            let line = linux_sandbox.diagnostic_line();
+            eprintln!("{line}");
             if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(profile.root.join("debug.log")) {
-                let _ = writeln!(log, "browser engine: sandbox: off on Linux in this revision");
+                let _ = writeln!(log, "{line}");
             }
         }
         if let Some(global) = cef::request_context_get_global_context() {
@@ -182,11 +196,17 @@ wrap_app! {
     struct SidecarCefApp {
         // Chromium's `use-adapter-luid` (`HIGH,LOW`): the GPU the app's frames open on.
         adapter_luid: Option<String>,
+        // Negotiated software OSR mode: uses CEF software compositing without forced GPU/SwiftShader.
+        software_compositing: bool,
         // Managed user-approved extension directories (`--disable-extensions-except`), or None to
         // pass `--disable-extensions`. Never allows host registry or external loaders.
         ext_except: Option<String>,
         // Windows only: anonymous non-inheritable pipe HANDLE pair for `--remote-debugging-pipe`.
         io_pipes: Option<String>,
+        // Linux only: verified sibling `opencode-browser-engine-helper` path, re-applied after
+        // stripping untrusted `browser-subprocess-path` so Chromium never re-execs the browser
+        // binary as its zygote (#683).
+        browser_subprocess_path: Option<String>,
         pump: Sender<crate::Event>,
     }
     impl App {
@@ -209,9 +229,21 @@ wrap_app! {
                     "disable-extensions-except",
                     "disable-extensions",
                     "disable-web-security",
+                    "no-sandbox",
+                    "no-sandbox-and-elevated",
+                    "disable-gpu-sandbox",
+                    "enable-unsafe-swiftshader",
+                    "disable-seccomp-filter-sandbox",
+                    "disable-namespace-sandbox",
+                    "disable-setuid-sandbox",
                     "single-process",
                     "in-process-gpu",
+                    "no-zygote",
                     "gpu-launcher",
+                    "browser-subprocess-path",
+                    "allow-no-sandbox-job",
+                    "disable-win32k-lockdown",
+                    "disable-renderer-code-integrity",
                     "allow-file-access-from-files",
                     "user-data-dir",
                     "disable-site-isolation-trials",
@@ -238,28 +270,48 @@ wrap_app! {
                 ] {
                     cmd.remove_switch(Some(&sw.into()));
                 }
-                // Linux leaves these alone, as revision 8 did: with `no_sandbox` set, CEF itself puts
-                // `--no-sandbox` and `--browser-subprocess-path` (the helper) here before this runs.
-                #[cfg(not(target_os = "linux"))]
+                // Re-apply our verified Linux helper path after stripping untrusted switches; CEF
+                // puts `--browser-subprocess-path` on the command line before this callback, and
+                // leaving it stripped caused Chromium to re-exec `opencode-browser-engine` as its
+                // zygote and hang before `ready` (#683).
+                if let Some(helper) = &self.browser_subprocess_path {
+                    cmd.append_switch_with_value(
+                        Some(&"browser-subprocess-path".into()),
+                        Some(&helper.as_str().into()),
+                    );
+                }
+                // Linux fallback: only when startup preflight proved neither user namespaces nor a
+                // valid root-owned setuid helper can run, re-apply `--no-sandbox` so Chromium does
+                // not abort with `LOG(FATAL) "No usable sandbox!"`.
+                #[cfg(target_os = "linux")]
+                if !crate::linux_sandbox::is_enabled() {
+                    cmd.append_switch(Some(&"no-sandbox".into()));
+                }
+            }
+            // Negotiated software OSR (`--cpu-frames`): strip any ambient GPU-forcing switches
+            // so ANGLE/Vulkan or hardware adapters are never forced when settled CPU mode is active.
+            if self.software_compositing {
                 for sw in [
-                    "no-sandbox",
-                    "no-sandbox-and-elevated",
-                    "disable-gpu-sandbox",
-                    "disable-seccomp-filter-sandbox",
-                    "disable-namespace-sandbox",
-                    "disable-setuid-sandbox",
-                    "no-zygote",
-                    "browser-subprocess-path",
-                    "allow-no-sandbox-job",
-                    "disable-win32k-lockdown",
-                    "disable-renderer-code-integrity",
+                    "use-gl",
+                    "use-angle",
+                    "disable-software-rasterizer",
+                    "render-node-override",
+                    "use-adapter-luid",
+                    "enable-features",
                 ] {
                     cmd.remove_switch(Some(&sw.into()));
                 }
             }
             // Rune owns the window. CEF paints offscreen even when no display server is running.
             #[cfg(target_os = "linux")]
-            crate::linux_gpu::configure(cmd);
+            crate::linux_gpu::configure(cmd, self.software_compositing);
+            // Non-Linux settled software OSR: enable CEF's supported Skia software compositor for
+            // DOM/Canvas2D without enabling unsafe SwiftShader or weakening sandboxing.
+            #[cfg(not(target_os = "linux"))]
+            if self.software_compositing {
+                cmd.append_switch(Some(&"disable-gpu".into()));
+                cmd.append_switch(Some(&"disable-gpu-compositing".into()));
+            }
             // Keep Chrome's host registry, component background extensions, & external loaders off:
             // with 0 user-approved extensions pass `--disable-extensions`; with >= 1 pass
             // `--disable-extensions-except=<inert_stub_dirs>` plus our private in-process CDP pipe.
@@ -353,14 +405,15 @@ wrap_app! {
             // The rest: services the full Chrome runtime brings that official's Electron does not
             // contain at all (READER-7's non-extension audit, `notes/review-rd274.md`), so ours is
             // off as theirs is: Safe Browsing lookups (N1), FedCM's delegation and multi-IdP
-            // extras (N2), password manager and account storage (N3), the Privacy Sandbox APIs and
-            // fenced frames (N6a), payments (N7), Translate and on-device language/model services
-            // (N11). FedCM itself stays: with its content setting blocked
-            // (`permissions::CHROME_SERVICE_SETTINGS`) a page gets `NetworkError` before any
-            // identity-provider fetch, as on official, where Electron has no FedCM delegate. The
-            // built-in AI APIs (`LanguageModel`, `Summarizer`, `Writer`, `Rewriter`, `Proofreader`):
-            // a page saw the first two; official has none.
-            const DISABLED_NET_FEATURES: [&str; 35] = [
+            // extras (N2), password manager and account storage (N3), the ad Privacy Sandbox APIs
+            // and fenced frames (N6a), payments (N7), Translate and on-device language/model
+            // services (N11). `PrivateStateTokens` stays enabled so anti-bot attestation
+            // (Cloudflare Turnstile / Privacy Pass) works in the in-app browser (#2430). FedCM
+            // itself stays: with its content setting blocked (`permissions::CHROME_SERVICE_SETTINGS`)
+            // a page gets `NetworkError` before any identity-provider fetch, as on official, where
+            // Electron has no FedCM delegate. The built-in AI APIs (`LanguageModel`, `Summarizer`,
+            // `Writer`, `Rewriter`, `Proofreader`): a page saw the first two; official has none.
+            const DISABLED_NET_FEATURES: [&str; 34] = [
                 "MediaRouter",
                 "DialMediaRouteProvider",
                 "CastMediaRouteProvider",
@@ -378,7 +431,6 @@ wrap_app! {
                 "AdInterestGroupAPI",
                 "ConversionMeasurement",
                 "SharedStorageAPI",
-                "PrivateStateTokens",
                 "WebPayments",
                 "ServiceWorkerPaymentApps",
                 "TranslationAPI",
@@ -409,13 +461,29 @@ wrap_app! {
                     features.push(feat);
                 }
             }
+            // CEF on Linux compiles out `ChromeMainDelegate::{PreSandboxStartup,ZygoteForked}`'s
+            // Crashpad + `SetFirstChanceExceptionHandler(v8::TryHandleWebAssemblyTrapPosix)` wiring
+            // (`patch/patches/chrome_runtime.patch`), while `ChromeContentRendererClientCef` still
+            // inherits `ContentRendererClient::SetUpWebAssemblyTrapHandler()`, which passes
+            // `use_v8_signal_handler = false` to `v8::V8::EnableWebAssemblyTrapHandler`. V8 then
+            // emits trap-based Wasm bounds checks without any `SIGSEGV` handler installed, so any
+            // out-of-bounds Wasm linear memory access (such as Rune's Wasm warm-up workers) kills
+            // `opencode-browser-engine-helper` with `SIGSEGV` instead of throwing a catchable trap
+            // (#3590). Disabling `WebAssemblyTrapHandler` on Linux falls back to V8's spec-compliant
+            // software bounds checks (Windows and macOS install V8's own trap handler directly).
+            #[cfg(target_os = "linux")]
+            if !features.contains(&"WebAssemblyTrapHandler") {
+                features.push("WebAssemblyTrapHandler");
+            }
             let merged = features.join(",");
             cmd.append_switch_with_value(Some(&"disable-features".into()), Some(&merged.as_str().into()));
             cmd.append_switch_with_value(
                 Some(&"force-webrtc-ip-handling-policy".into()),
                 Some(&"disable_non_proxied_udp".into()),
             );
-            if let Some(luid) = &self.adapter_luid {
+            if !self.software_compositing
+                && let Some(luid) = &self.adapter_luid
+            {
                 cmd.append_switch_with_value(Some(&"use-adapter-luid".into()), Some(&luid.as_str().into()));
             }
         }

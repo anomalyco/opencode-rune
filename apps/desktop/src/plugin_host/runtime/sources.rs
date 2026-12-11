@@ -25,8 +25,9 @@ fn log_rejected_icons(plugin: &str, rejected: Vec<(String, String)>) {
     }
 }
 
-#[cfg(all(debug_assertions, not(disk_builtins)))]
+#[cfg(all(debug_assertions, not(disk_builtins), not(target_arch = "wasm32")))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 #[cfg(not(disk_builtins))]
@@ -50,7 +51,7 @@ mod disk {
         static INDEX: OnceLock<Index> = OnceLock::new();
         INDEX.get_or_init(|| {
             let mut dirs: Vec<_> = std::fs::read_dir(root()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-            dirs.sort();
+            dirs.sort_unstable();
             let mut out = Vec::new();
             for dir in dirs {
                 if !dir.join("plugin.toml").is_file() {
@@ -58,28 +59,25 @@ mod disk {
                 }
                 let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
                 let files = opencode_plugin_runtime::sources::read_files(&dir);
-                let mut kinds: Vec<&'static str> = files
+                // Borrow kinds straight from the sources (no per-match `String` or per-file `Vec`),
+                // then sort + dedup before leaking so only unique names stay resident.
+                let mut kinds: Vec<&str> = files
                     .iter()
                     .filter(|(rel, _)| opencode_plugin_runtime::sources::is_script(rel))
-                    .flat_map(|(_, src)| {
-                        src.split("ctx.Add")
-                            .skip(1)
-                            .filter_map(|rest| rest.split_once('(').map(|(k, _)| k.to_owned()))
-                            .collect::<Vec<_>>()
-                    })
+                    .flat_map(|(_, src)| src.split("ctx.Add").skip(1).filter_map(|rest| rest.split_once('(').map(|(k, _)| k)))
                     .filter(|k| !k.is_empty() && k.chars().all(char::is_alphanumeric))
-                    .map(|k| &*Box::leak(k.into_boxed_str()))
                     .collect();
                 kinds.sort_unstable();
                 kinds.dedup();
-                let mut sigs: Vec<&'static str> = files
+                let kinds: Vec<&'static str> = kinds.into_iter().map(|k| &*Box::leak(Box::<str>::from(k))).collect();
+                let mut sigs: Vec<String> = files
                     .iter()
                     .filter(|(rel, _)| opencode_plugin_runtime::sources::is_script(rel))
                     .flat_map(|(_, src)| extract_signals(src))
-                    .map(|s| &*Box::leak(s.into_boxed_str()))
                     .collect();
                 sigs.sort_unstable();
                 sigs.dedup();
+                let sigs: Vec<&'static str> = sigs.into_iter().map(|s| &*Box::leak(s.into_boxed_str())).collect();
                 let id: &'static str = Box::leak(name.into_boxed_str());
                 let kinds: &'static [&'static str] = Box::leak(kinds.into_boxed_slice());
                 let sigs: &'static [&'static str] = Box::leak(sigs.into_boxed_slice());
@@ -103,7 +101,7 @@ mod disk {
                     if svc.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
                         && sig.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
                     {
-                        out.push(format!("{svc}.{sig}"));
+                        out.push([svc, ".", sig].concat());
                     }
                 }
                 rest = &rest[pos + marker.len()..];
@@ -113,15 +111,18 @@ mod disk {
     }
 
     pub(super) fn message(plugin_id: &str, lang: &str, key: &str) -> Option<&'static str> {
-        use std::collections::HashMap;
+        use rustc_hash::FxHashMap;
         use std::sync::Mutex;
-        type MessageCache = Mutex<HashMap<(String, String, String), Option<&'static str>>>;
+        type LangMessages = FxHashMap<String, Option<&'static str>>;
+        type PluginMessages = FxHashMap<String, LangMessages>;
+        type MessageCache = Mutex<FxHashMap<String, PluginMessages>>;
         static CACHE: OnceLock<MessageCache> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cache_key = (plugin_id.to_owned(), lang.to_owned(), key.to_owned());
-        if let Ok(guard) = cache.lock()
-            && let Some(&cached) = guard.get(&cache_key)
-        {
+        let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+        let cached = cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(plugin_id)?.get(lang)?.get(key).copied());
+        if let Some(cached) = cached {
             return cached;
         }
         let files = opencode_plugin_runtime::sources::read_files(&root().join(plugin_id));
@@ -130,8 +131,16 @@ mod disk {
             let leaked: &'static str = Box::leak(s.into_owned().into_boxed_str());
             leaked
         });
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(cache_key, text);
+        {
+            let lock = cache.lock();
+            if let Ok(mut guard) = lock {
+                guard
+                    .entry(plugin_id.to_owned())
+                    .or_default()
+                    .entry(lang.to_owned())
+                    .or_default()
+                    .insert(key.to_owned(), text);
+            }
         }
         text
     }
@@ -150,9 +159,9 @@ pub fn builtins() -> Vec<Found> {
         let embedded = embedded::BUILTINS
             .iter()
             .filter_map(|(_, files, psbc, catalogs)| opencode_plugin_runtime::sources::read_embedded(files, psbc, catalogs));
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         let repo = opencode_plugin_runtime::sources::scan(Tier::Bundled, Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")));
-        #[cfg(not(debug_assertions))]
+        #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
         let repo = Vec::new();
         repo.into_iter().chain(embedded).collect()
     }
@@ -162,21 +171,28 @@ pub fn builtins() -> Vec<Found> {
 /// installed ones; each that asks for trust with its files' SHA-256. Reads the disk, so it runs
 /// off the app's thread.
 pub fn folders() -> Vec<Found> {
-    let mut tiers = Vec::new();
-    if let Some(dir) = crate::arg("--plugin-dir") {
-        tiers.push((Tier::Dev, PathBuf::from(dir)));
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
     }
-    if let Some(config) = crate::dirs::config() {
-        tiers.push((Tier::Override, config.join("plugins-override")));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut tiers = Vec::new();
+        if let Some(dir) = crate::arg("--plugin-dir") {
+            tiers.push((Tier::Dev, PathBuf::from(dir)));
+        }
+        if let Some(config) = crate::dirs::config() {
+            tiers.push((Tier::Override, config.join("plugins-override")));
+        }
+        if let Some(data) = crate::dirs::data() {
+            tiers.push((Tier::User, data.join("plugins")));
+        }
+        let mut found: Vec<Found> = tiers.iter().flat_map(|(tier, dir)| opencode_plugin_runtime::sources::scan(*tier, dir)).collect();
+        for f in found.iter_mut().filter(|f| f.tier.needs_trust()) {
+            f.hash = Some(f.origin.content_hash());
+        }
+        found
     }
-    if let Some(data) = crate::dirs::data() {
-        tiers.push((Tier::User, data.join("plugins")));
-    }
-    let mut found: Vec<Found> = tiers.iter().flat_map(|(tier, dir)| opencode_plugin_runtime::sources::scan(*tier, dir)).collect();
-    for f in found.iter_mut().filter(|f| f.tier.needs_trust()) {
-        f.hash = Some(f.origin.content_hash());
-    }
-    found
 }
 
 /// What built-in `id` contributes (`Slot`, `Panel`, `ComposerPill`, ...: its `ctx.Add…` calls,
@@ -235,10 +251,7 @@ pub fn files_hash(id: &str, origin: &Origin, tier: Tier) -> Option<String> {
     // The browser plugin registers its MCP tools only on builds with an engine, so an update that
     // adds or removes the engine source invalidates its dormant contribution record.
     #[cfg(not(target_arch = "wasm32"))]
-    let engine_configured = browser_pane::BrowserHost::engine_configured();
-    #[cfg(target_arch = "wasm32")]
-    let engine_configured = false;
-    if id == "browser" && !engine_configured {
+    if id == "browser" && !browser_pane::BrowserHost::engine_configured() {
         return Some(format!("{base}:no-engine"));
     }
     Some(base)

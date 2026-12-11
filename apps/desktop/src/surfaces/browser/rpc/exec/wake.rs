@@ -395,30 +395,33 @@ pub(super) fn reload_or_wake(app: &mut App, host_id: u64, ignore_cache: bool) ->
 }
 
 /// Returns `true` if `tab_id` or its owning session currently has active agent RPC work,
-/// live trace/CPU/heap profiling, or a busy agent turn.
+/// live trace/CPU/heap profiling, or a busy agent turn (O(1) via `EventRouter`).
 pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
     if let Some(sid) = app.browser_tab_session(tab_id)
         && (app.session_busy(sid) || app.subtree_busy(sid))
     {
         return true;
     }
-    let st = app.kernel.slots.get(&super::super::BROWSER_RPC);
+    let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
     if st.active_trace_host == Some(tab_id) {
         return true;
     }
-    st.sessions.values().any(|att| {
-        att.active_commands.iter().any(|c| c.target_host_tab() == tab_id)
-            || att
-                .trace_recording
-                .as_ref()
-                .is_some_and(|r| r.host_id == tab_id && r.auto_stopped.is_none())
-            || att
-                .cpu_started
-                .get(&tab_id)
-                .is_some_and(|r| r.auto_stopped.is_none())
-            || att.heap_chunks.contains_key(&tab_id)
-            || (att.host_to_wire.contains_key(&tab_id)
-                && (app.session_busy(&att.session_id) || app.subtree_busy(&att.session_id)))
+    st.router.owners_of(tab_id).iter().any(|owner| {
+        st.sessions.get(&owner.key).is_some_and(|att| {
+            att.generation == owner.generation
+                && (att.active_commands.iter().any(|c| c.target_host_tab() == tab_id)
+                    || att
+                        .trace_recording
+                        .as_ref()
+                        .is_some_and(|r| r.host_id == tab_id && r.auto_stopped.is_none())
+                    || att
+                        .cpu_started
+                        .get(&tab_id)
+                        .is_some_and(|r| r.auto_stopped.is_none())
+                    || att.heap_chunks.contains_key(&tab_id)
+                    || (att.host_to_wire.contains_key(&tab_id)
+                        && (app.session_busy(&att.session_id) || app.subtree_busy(&att.session_id))))
+        })
     })
 }
 
@@ -430,9 +433,16 @@ pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
 /// computing `target`/`generation`, and direct authorized commands against a hibernated/waking tab
 /// fail `DOCUMENT_CHANGED` for re-inspection.
 pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
+    if app.kernel.slots.untracked(&super::super::BROWSER_RPC).router.owners_of(host_id).is_empty() {
+        return;
+    }
     let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
-    for att in st.sessions.values_mut() {
-        if att.host_to_wire.contains_key(&host_id) {
+    let owners: Vec<_> = st.router.owners_of(host_id).to_vec();
+    for owner in owners {
+        if let Some(att) = st.sessions.get_mut(&owner.key)
+            && att.generation == owner.generation
+            && att.host_to_wire.contains_key(&host_id)
+        {
             att.frames.remove(&host_id);
             att.refs.remove(&host_id);
             att.cdp_bootstrapped.remove(&host_id);
@@ -441,6 +451,34 @@ pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
                 d.release();
             }
             att.bump_generation(host_id);
+            st.router.mark_sync_dirty(owner.key);
+        }
+    }
+}
+
+/// Immediately drops any live or stashed desktop captures owned by closed tab `host_id` to
+/// `0 B` and offloads their `Vec<u8>` buffers via `opencode_ui::drop_off_ui`. Scans
+/// `st.sessions` directly in addition to `preserved_captures` so captures restored before
+/// `sync_tabs` registers `host_to_wire` / `router` are never stranded.
+pub fn on_tab_closed(app: &mut App, host_id: u64) {
+    let has_work = {
+        let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
+        st.preserved_captures.values().any(|e| e.captures.contains_key(&host_id))
+            || st.sessions.values().any(|a| a.captures.contains_key(&host_id))
+    };
+    if !has_work {
+        return;
+    }
+    let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
+    let _ = super::super::session::drop_tab_from_preserved(&mut st.preserved_captures, host_id);
+    for att in st.sessions.values_mut() {
+        if let Some(dropped) = att.captures.remove(&host_id) {
+            super::super::session::offload_files(dropped);
+            att.capture_lru.retain(|(h, _)| *h != host_id);
+            if att.captures.is_empty() {
+                att.captures.shrink_to_fit();
+                att.capture_lru.shrink_to_fit();
+            }
         }
     }
 }

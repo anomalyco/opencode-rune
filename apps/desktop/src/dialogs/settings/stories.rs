@@ -41,7 +41,7 @@ rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
 fn providers_with_accounts(s: &mut App) {
     use crate::connect::catalog::ProviderInfo;
     use opencode_kit::integration::{Connection, Integration};
-    let account = |id: &str, label: &str| Connection { credential: true, id: id.into(), label: label.into(), method: "oauth".into(), status: None };
+    let account = |id: &str, label: &str| Connection { credential: true, id: id.into(), label: label.into(), method: "oauth".into(), status: None, identity: None };
     let integration = |id: &str, name: &str, connections| Integration { id: id.into(), name: name.into(), connections, ..Default::default() };
     let provider = |id: &str, name: &str, via: Option<&str>| ProviderInfo { id: id.into(), name: name.into(), integration: via.map(str::to_owned) };
     s.seed_catalogs(
@@ -82,6 +82,14 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
         providers_with_accounts(s);
     }),
     ("settings-models", |s| on(s, Page::Models)),
+    ("settings-roles", |s| {
+        s.settings.model_roles = Some(true);
+        on(s, Page::Roles);
+    }),
+    ("settings-secrets", |s| {
+        crate::session::meta::flags::set_fixture(s, None, "env_secrets", true);
+        on(s, Page::Secrets);
+    }),
     ("settings-extensions", |s| on(s, Page::Extensions)),
     // Extensions > Plugins matching official `app-dialog-settings--plugins` story (#64511).
     ("settings-extensions-plugins", |s| {
@@ -116,6 +124,16 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
         crate::start_location::answered(s, "/home/me".into());
     }),
     ("settings-appearance", |s| on(s, Page::Appearance)),
+    // Appearance with Renderer changed to CPU (shows the inline "Restart to apply" button).
+    ("settings-appearance-renderer-cpu", |s| {
+        on(s, Page::Appearance);
+        s.settings.renderer = crate::settings::Renderer::Cpu;
+    }),
+    // Appearance with Renderer changed to GPU (shows the inline "Restart to apply" button).
+    ("settings-appearance-renderer-gpu", |s| {
+        on(s, Page::Appearance);
+        s.settings.renderer = crate::settings::Renderer::Gpu;
+    }),
     ("settings-notifications", |s| on(s, Page::Notifications)),
     ("settings-shortcuts", |s| on(s, Page::Shortcuts)),
     ("settings-pairing", |s| on(s, Page::Plugin("pairing.pairing".into()))),

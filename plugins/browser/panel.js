@@ -6,11 +6,24 @@
 
 const ui = require("@opencode/ui");
 const address = require("./address");
-const failure = require("./failure");
-const find = require("./find");
-const history = require("./history");
 const hostDisplay = require("./host_display");
-const refusal = require("./refusal");
+
+let _failure = null;
+function getFailure() {
+    return _failure || (_failure = require("./failure.js"));
+}
+let _find = null;
+function getFind() {
+    return _find || (_find = require("./find.js"));
+}
+let _history = null;
+function getHistory() {
+    return _history || (_history = require("./history.js"));
+}
+let _refusal = null;
+function getRefusal() {
+    return _refusal || (_refusal = require("./refusal.js"));
+}
 
 const panel = {};
 
@@ -219,7 +232,7 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
         }
     }
     const body = [];
-    const textAvail = Math.max(16, fieldWidth - 44 - (zoomed ? 48 : 0));
+    const textAvail = Math.max(16, fieldWidth - 44 - (zoomed ? 52 : 0));
     if (bar.editing) {
         body.push(ui.field({
             key: "browser-address-input",
@@ -242,26 +255,27 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
     ));
     // Any zoom but 100% stays in sight; a click resets it.
     if (zoomed) {
+        const zoomPct = Math.floor(zoom * 100 + 0.5);
+        const zoomHint = env.I18n.T("zoom.resetHint", { percent: zoomPct });
         items.push(ui.row({
             key: "browser-address-zoom",
             role: "button",
             // `bar.css:137`: `cursor: default` inside the field.
             cursor: "default",
-            label: env.I18n.T("zoom.reset"),
-            help: env.I18n.T("zoom.reset"),
+            label: zoomHint,
+            help: zoomHint,
             helpSide: "top",
-            h: 16,
-            px: 4,
-            radius: 2,
+            h: 20, px: 5, radius: 4,
             border: "border-base",
             borderWidth: 0.5,
             fill: "surface-2",
+            hover: "surface-hover",
+            press: "surface-press",
+            hoverTransition: "instant",
             align: "center",
             hoverGroup: true,
-            onPress: () => {
-                env.act("zoom", tab, "reset");
-            },
-        }, [ui.text(env.I18n.T("zoom.percent", { percent: Math.floor(zoom * 100 + 0.5) }), {
+            onPress: () => env.act("zoom", tab, "reset"),
+        }, [ui.text(env.I18n.T("zoom.percent", { percent: zoomPct }), {
             size: 11,
             weight: "medium",
             lineHeight: 12,
@@ -284,7 +298,7 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
         minW: 0,
         h: 28,
         pl: site ? 4 : 8,
-        pr: 8,
+        pr: zoomed ? 4 : 8,
         gap: (site || editingPage) ? 8 : 6,
         radius: 6,
         align: "center",
@@ -292,9 +306,7 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
         hoverTransition: "instant",
         // A press on the edited field's own box (its padding, its icon) keeps the keyboard in the input
         // (`panel.tsx:1000-1006`); at rest a press starts the edit.
-        onPress: () => {
-            env.act(bar.editing ? "focus" : "edit", tab);
-        },
+        onPress: () => env.act(bar.editing ? "focus" : "edit", tab),
     };
     if (bar.editing) {
         rowProps.border = "border-focus";
@@ -306,11 +318,10 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
 }
 
 // The bar (`panel.tsx:910-1325`): 44 tall, 12 in, 8 between groups, hairline under it.
-// Right controls: [Extensions slot for WS-9] -> Comment on part of the page (pressed while picking, accented while
-// the picker or its comment is up) -> '...' Options trigger. The device toolbar's toggle is in Options > More tools.
-function bar(env, view, tab, state, width) {
+// Right controls: [Open in default browser when externalizable HTTP(S)] -> [Extensions slot for WS-9] ->
+// Comment on part of the page -> '...' Options trigger. The device toolbar's toggle is in Options > More tools.
+function bar(env, view, tab, state, width, url, canExternal, showExt, fieldBaseW) {
     const loading = tab.Loading();
-    const url = tab.Url();
     const page = url === "about:blank" ? "" : url;
     const inspectable = page !== "" && tab.LoadError() == null;
     let reload;
@@ -344,11 +355,20 @@ function bar(env, view, tab, state, width) {
         }, { keybind: "browser.reload" });
     }
     const picking = tab.Inspecting() || (typeof tab.OverlayAccent === "function" && tab.OverlayAccent() === true);
-    const showExt = env.hasExtensions != null && env.hasExtensions();
-    const rightCount = 2 + (showExt ? 1 : 0);
-    const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
-    const fieldW = Math.max(40, width - 24 - 92 - 8 - 8 - rightW);
+    const fieldW = Math.max(40, fieldBaseW);
     const rightControls = [];
+    if (canExternal) {
+        rightControls.push(large(
+            view,
+            "browser-external",
+            "outline-square-arrow",
+            env.I18n.T("external.open"),
+            true,
+            () => {
+                env.act("external", tab);
+            }
+        ));
+    }
     if (showExt) {
         rightControls.push(large(
             view,
@@ -412,7 +432,7 @@ function bar(env, view, tab, state, width) {
 
 // A page in the suggestions or the new tab page: its icon, title and address, matches heavier.
 function marked(content, query, color, extra) {
-    const parts = history.highlight(content, query);
+    const parts = getHistory().highlight(content, query);
     if (parts.length === 1) {
         return text(content, color, extra);
     }
@@ -433,7 +453,7 @@ function marked(content, query, color, extra) {
 
 panel.row = function (view, key, visit, query, width, suggestion, selected, open, opts) {
     const textW = Math.max(0, width - 16 - 16 - 8);
-    const detail = (opts && opts.detail != null) ? opts.detail : history.bare(visit.url);
+    const detail = (opts && opts.detail != null) ? opts.detail : getHistory().bare(visit.url);
     const fallback = (opts && opts.fallbackIcon != null && opts.fallbackIcon !== "") ? opts.fallbackIcon : "outline-globe";
     const items = [];
     if (visit.title !== "") {
@@ -482,7 +502,7 @@ function home(env, view, tab, width) {
     const visits = env.visits();
     // `panel.tsx:1474-1477`: the sign-in offer heads the new tab page while it offers. With no offer the page holds
     // nothing above the prompt: a `ui.spacer` stand-in is flexible space and pushed the prompt to the pane's bottom.
-    const offer = env.signIns ? env.signIns(view, tab, "card") : null;
+    const offer = env.signIns ? env.signIns(view, tab, "card", width) : null;
     const items = offer != null ? [offer] : [];
     if (visits.length === 0) {
         items.push(ui.col({ key: "browser-home-prompt", w: "full", maxW: 360, px: 24, pt: 80, gap: 16, align: "center" }, [
@@ -511,6 +531,7 @@ function home(env, view, tab, width) {
 
 // Plain-language failed-load error page (`failure.ts`, `failure-view.tsx`, `story-browser-load-failed-dark.png`).
 function failed(env, view, tab, loadError) {
+    const failure = getFailure();
     const info = failure.load(loadError);
     const actions = [];
     if (info.reload) {
@@ -528,7 +549,7 @@ function failed(env, view, tab, loadError) {
         const bracketMatch = rawHost.match(/^\[[^\]]*\]/);
         const colonMatch = rawHost.match(/^[^:]*/);
         const hostName = bracketMatch ? bracketMatch[0] : (colonMatch ? colonMatch[0] : rawHost);
-        if (address.loopback(hostName) && env.reachable(url, tab)) {
+        if (address.loopback(hostName) && tab.CanOpenExternally()) {
             actions.push({
                 key: "browser-failed-external",
                 label: env.I18n.T("external.open"),
@@ -604,7 +625,7 @@ function omniboxRow(env, view, tab, n, row, query, width, selected) {
     const page = row.page;
     const textW = Math.max(0, width - 16 - 16 - 8 - 28);
     // Render IDN hosts as punycode (`xn--...`) in omnibox suggestions to prevent homograph spoofing.
-    let shownUrl = history.bare(page.url).replace(/^([^/?#]+)\/$/, "$1");
+    let shownUrl = getHistory().bare(page.url).replace(/^([^/?#]+)\/$/, "$1");
     const web = hostDisplay.parts(page.url);
     if (web != null) {
         const hostBare = web.host.replace(/^www\./, "");
@@ -661,14 +682,11 @@ function omniboxRow(env, view, tab, n, row, query, width, selected) {
 }
 
 // The suggestions under the field (`browser-suggestions`).
-function suggestions(env, view, tab, state, width) {
+function suggestions(env, view, tab, state, fieldBaseW) {
     if (!state.listed) {
         return null;
     }
-    // The bar's right controls: the comment button, Options, and Extensions when shown.
-    const rightCount = 2 + (env.hasExtensions != null && env.hasExtensions() ? 1 : 0);
-    const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
-    const fieldW = Math.max(0, width - 24 - 92 - 8 - 8 - rightW);
+    const fieldW = Math.max(0, fieldBaseW);
     const rows = [];
     for (let i = 0; i < state.rows.length; i++) {
         const row = state.rows[i];
@@ -705,7 +723,7 @@ function downloadFailure(env, view, tab) {
     } else {
         words = env.I18n.T("download.failed.other", { name: last.name, reason: last.error || "failed" });
     }
-    return failure.renderBar(view, env.I18n, "browser-download-error", words, null, () => {
+    return getFailure().renderBar(view, env.I18n, "browser-download-error", words, null, () => {
         env.act("dismiss.download", tab);
     });
 }
@@ -722,12 +740,17 @@ panel.render = function (env, view, props) {
     const items = [];
     let chromeH = 0;
 
+    const url = tab.Url();
+    const canExternal = tab.CanOpenExternally();
+    const showExt = env.hasExtensions != null && env.hasExtensions();
+    const rightCount = 2 + (showExt ? 1 : 0) + (canExternal ? 1 : 0);
+    const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
+    const fieldBaseW = props.width - 24 - 92 - 8 - 8 - rightW;
+
     if (engine !== "unsupported") {
-        items.push(bar(env, view, tab, state, props.width));
+        items.push(bar(env, view, tab, state, props.width, url, canExternal, showExt, fieldBaseW));
         chromeH += 45;
     }
-
-    const url = tab.Url();
     const lowerUrl = url.toLowerCase();
     const isServerPreview = lowerUrl.startsWith("workspace://") || lowerUrl.startsWith("artifact://");
     const offline = isServerPreview && env.serverConnected != null && !env.serverConnected();
@@ -744,7 +767,7 @@ panel.render = function (env, view, props) {
     // `empty()` is a tab with no address, loading or not: the new tab page shows the card instead.
     const hasAddress = url !== "" && url !== "about:blank";
     if (env.signIns && hasAddress && !suspended && engine !== "unsupported") {
-        const offer = env.signIns(view, tab, "bar");
+        const offer = env.signIns(view, tab, "bar", props.width);
         if (offer != null) {
             items.push(offer);
             chromeH += 45;
@@ -755,7 +778,7 @@ panel.render = function (env, view, props) {
     const loadErr = tab.LoadError();
     const refNotice = loadErr == null ? env.refusalNotice(tab) : null;
     if (refNotice != null) {
-        items.push(refusal.renderBar(
+        items.push(getRefusal().renderBar(
             view,
             env.I18n,
             refNotice,
@@ -774,7 +797,7 @@ panel.render = function (env, view, props) {
     // 2. Command / download failure bar, or proprietary-video codec notice
     const failNotice = env.failureNotice(tab);
     if (failNotice != null) {
-        items.push(failure.renderBar(view, env.I18n, "browser-failure-bar", failNotice.text, failNotice.retry, () => {
+        items.push(getFailure().renderBar(view, env.I18n, "browser-failure-bar", failNotice.text, failNotice.retry, () => {
             env.act("failure.dismiss", tab, failNotice.id);
         }));
         chromeH += 40;
@@ -786,7 +809,7 @@ panel.render = function (env, view, props) {
         } else if (loadErr == null && env.videoNotice != null) {
             const vNotice = env.videoNotice(tab);
             if (vNotice != null) {
-                items.push(failure.renderActionBar(
+                items.push(getFailure().renderActionBar(
                     view,
                     env.I18n,
                     "browser-video-codec-bar",
@@ -805,7 +828,7 @@ panel.render = function (env, view, props) {
     // 3. Find in page bar (`live-browser-find-dark.png`)
     const findView = (engine !== "unsupported" && loadErr == null) ? env.findView(tab) : null;
     if (findView != null) {
-        items.push(find.render(
+        items.push(getFind().render(
             view,
             env.I18n,
             env.findEditor,
@@ -869,7 +892,7 @@ panel.render = function (env, view, props) {
         items.push(ui.browserSurface(surfaceProps));
     }
 
-    const list = suggestions(env, view, tab, state, props.width);
+    const list = suggestions(env, view, tab, state, fieldBaseW);
     if (list != null) {
         items.push(list);
     }

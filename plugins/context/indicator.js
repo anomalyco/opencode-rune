@@ -1,6 +1,6 @@
-// `SessionContextUsage` (indicator.tsx): the session header's button (its context ring, its token
-// count and, when anything costs, its spend), which opens the Context tab; in a narrow header
-// only the ring, which opens the usage menu; and the ring that leads the tab's title.
+// `SessionContextUsage` (indicator.tsx): the narrow header's usage popover menu and the ring
+// that leads the Context tab's title. The session header button itself is rendered natively by
+// the desktop shell and wakes this plugin on click.
 
 const ui = require("@opencode/ui");
 
@@ -38,129 +38,20 @@ indicator.usage = function (env, s) {
     return { total, percent, cost: s.cost, showCost };
 };
 
-// The ring at `percent`: Desktop's ProgressCircle, the header's look or the tab's.
-function ring(percent, indicatorLook) {
-    if (indicatorLook) {
-        return ui.progressCircle({
-            appearance: "indicator",
-            size: 16,
-            strokeWidth: 2,
-            percentage: percent,
-            overlay: "surface-press",
-        });
-    }
-    return ui.progressCircle({ appearance: "compact", size: 16, percentage: percent });
+// The Context tab label's ring at `percent`: Desktop's ProgressCircle in its indicator look.
+function ring(percent) {
+    return ui.progressCircle({
+        appearance: "indicator",
+        size: 16,
+        strokeWidth: 2,
+        percentage: percent,
+        overlay: "surface-press",
+    });
 }
 
 function themeKey(env) {
     return `${env.Theme.Current().id}:${env.Theme.IsDark()}`;
 }
-
-// The `session.header` slot: the usage button, or in a narrow header the ring alone.
-indicator.header = function (env, view, props) {
-    const sid = props.sessionId || "";
-    const session = env.Sessions.Get(sid);
-    if (session == null || session.id === "") {
-        return null;
-    }
-    const usage = indicator.usage(env, session);
-    const open = env.Popover.IsOpen("usage");
-    const compact = props.compact === true;
-    const version = `${usage.total}:${usage.percent}:${usage.cost}:${usage.showCost}:${compact}:${open}:${themeKey(env)}`;
-    return view.Memo(`header-${sid}`, version, () => {
-        function button(label, children, onPress, pressed) {
-            return ui.row(
-                {
-                    key: "context-usage",
-                    role: "button",
-                    h: 28,
-                    px: 6,
-                    gap: 8,
-                    align: "center",
-                    radius: 6,
-                    hover: "surface-hover",
-                    press: "surface-press",
-                    hoverTransition: "instant",
-                    fill: pressed ? "surface-press" : null,
-                    label,
-                    help: label,
-                    onPress,
-                },
-                children
-            );
-        }
-        const circle = ring(usage.percent ?? 0, false);
-        if (compact) {
-            const label = env.I18n.T("usage.view");
-            // The memo keys its root, so the button's own key sits a level down.
-            return ui.row({}, [
-                button(
-                    label,
-                    [circle],
-                    () => {
-                        env.Popover.Toggle({
-                            id: "usage",
-                            anchorKey: "context-usage",
-                            side: "bottom",
-                            align: "end",
-                            gap: 4,
-                        });
-                    },
-                    open
-                ),
-            ]);
-        }
-        function figure(key, words, value) {
-            return ui.metric({
-                key,
-                value,
-                text: words,
-                // The count sits in a `button-v2`, which sets figures at one width (`button.css:21`).
-                tabular: true,
-                size: 13,
-                weight: "regular",
-                lineHeight: 20,
-                tracking: -0.04,
-                color: "text-faint",
-            });
-        }
-        const children = [
-            circle,
-            figure(`ctx-${sid}`, env.I18n.Number(usage.total, { notation: "compact" }), usage.total),
-        ];
-        if (usage.showCost) {
-            children.push(
-                ui.box({ w: 6, center: true }, [
-                    ui.text("\u00b7", {
-                        size: 13,
-                        weight: "regular",
-                        lineHeight: 20,
-                        tracking: -0.04,
-                        color: "text-faint",
-                    }),
-                ])
-            );
-            children.push(
-                figure(
-                    `cost-${sid}`,
-                    env.I18n.Number(usage.cost, { style: "currency" }),
-                    Math.round(usage.cost * 100)
-                )
-            );
-        }
-        const label = env.I18n.T("usage.toggle");
-        return ui.row({}, [
-            button(
-                label,
-                children,
-                () => {
-                    env.Layout.TogglePanel("main");
-                },
-                false
-            ),
-        ]);
-    });
-};
 
 // The narrow header's usage menu: tokens, cost, context share, then View context usage.
 indicator.menu = function (env, view, _props) {
@@ -250,7 +141,7 @@ indicator.label = function (env, view, props) {
     const percent = session ? (indicator.usage(env, session).percent ?? 0) : 0;
     return view.Memo("tab-label", `${percent}:${themeKey(env)}`, () => {
         return ui.row({ shrink: true, minW: 0, gap: 8, align: "center" }, [
-            ring(percent, true),
+            ring(percent),
             ui.text(env.I18n.T("tab.title"), {
                 size: 13,
                 weight: "regular",

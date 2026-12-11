@@ -302,7 +302,7 @@ fn zoom<H: FilesHost>(s: &mut H) -> &mut StageZoom {
 
 /// The stage for `img`, filling the panel under the toolbar.
 pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, img: &FileImage) -> El {
-    let k = kit(p);
+    let k = &kit(p);
     let natural = img.natural().unwrap_or([1.0, 1.0]);
     let size = s.files().stage_size.get();
     let picture = el().key("artifact-media").pixels_fit(img.shown().pixels(), SurfaceFit::Fill);
@@ -337,7 +337,7 @@ pub fn evicted_stage(p: &Pal) -> El {
         .w_full()
         .fill(p.layer1)
         .center()
-        .child(rune_kit::Loader::new().size(16.0).build(kit(p)))
+        .child(rune_kit::Loader::new().size(16.0).build(&kit(p)))
 }
 
 /// Whether the open file shows as a picture: a decoded image, or an SVG in preview.
@@ -404,6 +404,29 @@ impl SessionFiles {
         }
         false
     }
+
+    /// Whether this session holds any non-error decoded image not protected by `is_pinned`.
+    pub(crate) fn has_evictable_image(&self, is_pinned: impl Fn(&str) -> bool) -> bool {
+        self.images.iter().any(|(path, img)| !img.has_error() && !is_pinned(path))
+    }
+
+    /// Evicts all non-error decoded images not protected by `is_pinned` off the UI thread.
+    pub(crate) fn evict_hidden_images(&mut self, is_pinned: impl Fn(&str) -> bool) -> bool {
+        let victims: Vec<String> = self
+            .images
+            .iter()
+            .filter(|(path, img)| !img.has_error() && !is_pinned(path))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let mut evicted = false;
+        for path in victims {
+            evicted |= self.evict_image(&path);
+        }
+        if evicted {
+            crate::shrink_if_empty(&mut self.images);
+        }
+        evicted
+    }
 }
 
 impl FilesPane {
@@ -457,8 +480,8 @@ impl FilesPane {
             return;
         }
         if self.mounted_image_pins.len() >= 4 {
-            self.mounted_image_pins.remove(0);
+            self.mounted_image_pins.pop_front();
         }
-        self.mounted_image_pins.push((sid.to_owned(), path.to_owned()));
+        self.mounted_image_pins.push_back((sid.to_owned(), path.to_owned()));
     }
 }

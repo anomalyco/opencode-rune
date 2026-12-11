@@ -113,6 +113,9 @@ jobs:
           path: ~/.cache/seer/ghostty-vt/zig-*-${{ steps.zig.outputs.version }}
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
       - if: env.WANTED == 'true'
+        name: Configure Zig C/C++/linker for glibc 2.31
+        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
+      - if: env.WANTED == 'true'
         id: engine
         name: Browser engine pin from the live index
         run: |

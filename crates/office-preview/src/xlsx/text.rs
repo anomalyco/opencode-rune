@@ -8,10 +8,9 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use betteroffice_fonts::LastResortOffice;
+use betteroffice_fonts::{FontFaceHandle, LastResortOffice};
 use rustybuzz::{Face, GlyphBuffer, UnicodeBuffer};
 use vello::kurbo::{Affine, Rect};
 use vello::peniko::{Blob, Color, Fill, FontData};
@@ -49,19 +48,23 @@ pub struct CellFace {
 }
 
 impl CellFace {
-    fn from_bytes(bytes: Vec<u8>, index: u32, bold: bool, italic: bool) -> Option<Arc<Self>> {
-        // Validate the face and snapshot its metrics once at load time.
-        let parsed = Face::from_slice(&bytes, index)?;
-        let em = parsed.units_per_em() as f32;
-        if !em.is_finite() || em <= 0.0 {
-            return None;
-        }
-        let ascender = parsed.ascender() as f32;
-        let descent = -(parsed.descender() as f32);
-        let underline = parsed.underline_metrics();
-        let strike = parsed.strikeout_metrics();
+    fn from_blob(blob: Blob<u8>, index: u32, bold: bool, italic: bool) -> Option<Arc<Self>> {
+        let (em, ascender, descent, underline, strike) = {
+            let parsed = Face::from_slice(blob.data(), index)?;
+            let em = parsed.units_per_em() as f32;
+            if !em.is_finite() || em <= 0.0 {
+                return None;
+            }
+            (
+                em,
+                parsed.ascender() as f32,
+                -(parsed.descender() as f32),
+                parsed.underline_metrics(),
+                parsed.strikeout_metrics(),
+            )
+        };
         Some(Arc::new(Self {
-            font: FontData::new(Blob::from(bytes), index),
+            font: FontData::new(blob, index),
             bold,
             italic,
             units_per_em: em,
@@ -146,22 +149,21 @@ impl<K: Eq + Hash, V: Clone> TwoGenCache<K, V> {
 type ShapedKey = (u32, u32, Box<str>);
 type WrapKey = (u32, u32, u32, Box<str>);
 
+struct ChainEntry {
+    bold: bool,
+    italic: bool,
+    scripts: Vec<String>,
+    chain: FontChain,
+}
+
 struct FontCache {
-    /// Decoded bundled faces keyed by `(family, bold, italic)`.
     faces: HashMap<(String, bool, bool), Arc<CellFace>>,
-    /// Resolved fallback chains keyed by `(requested_lower, bold, italic, scripts)`.
-    chains: HashMap<(String, bool, bool, Vec<String>), FontChain>,
+    chains: HashMap<String, Vec<ChainEntry>>,
     next_chain_id: u32,
-    /// Secondary CJK faces from the CJK pack (when installed) or OS system CJK fonts (while the
-    /// CJK pack is downloading or offline), loaded incrementally only when a character misses `chain`.
-    extra_cjk: Vec<Arc<CellFace>>,
-    /// Candidate index already probed into `extra_cjk`.
-    extra_cjk_cursor: usize,
-    /// Cached `char -> fallback face` (including negative `None` hits for emoji/unsupported glyphs).
-    fallback_glyphs: HashMap<char, Option<Arc<CellFace>>>,
-    /// Cached shaped lines keyed by `(chain_id, font_size_pt.to_bits(), text)`.
+    extra_cjk: [Vec<Arc<CellFace>>; 4],
+    extra_cjk_cursors: [usize; 4],
+    fallback_glyphs: HashMap<(u8, char), Option<Arc<CellFace>>>,
     shaped: TwoGenCache<ShapedKey, Arc<ShapedLine>>,
-    /// Cached wrapped line byte ranges keyed by `(chain_id, font_size_pt.to_bits(), width.to_bits(), text)`.
     wraps: TwoGenCache<WrapKey, Arc<[(usize, usize)]>>,
 }
 
@@ -171,8 +173,8 @@ impl Default for FontCache {
             faces: HashMap::new(),
             chains: HashMap::new(),
             next_chain_id: 1,
-            extra_cjk: Vec::new(),
-            extra_cjk_cursor: 0,
+            extra_cjk: std::array::from_fn(|_| Vec::new()),
+            extra_cjk_cursors: [0; 4],
             fallback_glyphs: HashMap::new(),
             shaped: TwoGenCache::new(SHAPED_CACHE_CAP),
             wraps: TwoGenCache::new(WRAP_CACHE_CAP),
@@ -201,29 +203,50 @@ impl SheetFonts {
         } else {
             ooxml_text::paragraph_scripts_with_han_fallback([text], true)
         };
-        let key = (requested.to_lowercase(), bold, italic, scripts);
+        let mut stack = [0u8; 64];
+        let owned;
+        let family_key: &str = if requested.is_ascii() && requested.len() <= stack.len() {
+            for (dst, &src) in stack.iter_mut().zip(requested.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // All bytes are ASCII, so UTF-8 validation always succeeds.
+            std::str::from_utf8(&stack[..requested.len()]).unwrap_or_default()
+        } else {
+            owned = requested.to_lowercase();
+            owned.as_str()
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(chain) = cache.chains.get(&key) {
-            return chain.clone();
-        }
-        let mut faces = self.resolve_chain(&mut cache, requested, bold, italic, &key.3);
-        if faces.is_empty() && !requested.eq_ignore_ascii_case("Calibri") {
-            faces = self.resolve_chain(&mut cache, "Calibri", bold, italic, &key.3);
-        }
-        // When the optional CJK pack is not installed yet, append the primary OS CJK face directly
-        // to CJK chains so Chinese/Japanese/Korean cells bypass per-character mutex fallback.
-        if !self.packs.has_cjk()
-            && key.3.iter().any(|s| s.starts_with("cjk"))
-            && let Some(sys_cjk) = primary_system_cjk(&mut cache)
-            && !faces.iter().any(|existing| Arc::ptr_eq(existing, &sys_cjk))
+        if let Some(entries) = cache.chains.get(family_key)
+            && let Some(entry) = entries
+                .iter()
+                .find(|e| e.bold == bold && e.italic == italic && e.scripts == scripts)
         {
-            faces.push(sys_cjk);
+            return entry.chain.clone();
+        }
+        let mut faces = self.resolve_chain(&mut cache, requested, bold, italic, &scripts);
+        if faces.is_empty() && !requested.eq_ignore_ascii_case("Calibri") {
+            faces = self.resolve_chain(&mut cache, "Calibri", bold, italic, &scripts);
         }
         let id = cache.next_chain_id;
         cache.next_chain_id = cache.next_chain_id.wrapping_add(1);
         let chain = FontChain { id, faces: Arc::from(faces), bold, italic };
-        cache.chains.insert(key, chain.clone());
+        cache
+            .chains
+            .entry(family_key.to_owned())
+            .or_default()
+            .push(ChainEntry { bold, italic, scripts, chain: chain.clone() });
         chain
+    }
+
+    fn load_pack_face(&self, cache: &mut FontCache, handle: &FontFaceHandle) -> Option<Arc<CellFace>> {
+        let face_key = (handle.family.clone(), handle.bold, handle.italic);
+        if let Some(face) = cache.faces.get(&face_key) {
+            return Some(Arc::clone(face));
+        }
+        let blob = self.packs.load_blob(handle)?;
+        CellFace::from_blob(blob, 0, handle.bold, handle.italic).inspect(|face| {
+            cache.faces.insert(face_key, Arc::clone(face));
+        })
     }
 
     fn resolve_chain(
@@ -236,18 +259,8 @@ impl SheetFonts {
     ) -> Vec<Arc<CellFace>> {
         let mut chain = Vec::new();
         for handle in self.packs.resolve(requested, bold, italic, scripts, LastResortOffice::Word) {
-            let face_key = (handle.family.clone(), handle.bold, handle.italic);
-            let loaded = if let Some(face) = cache.faces.get(&face_key) {
-                Some(Arc::clone(face))
-            } else if let Ok(bytes) = handle.load() {
-                CellFace::from_bytes(bytes, 0, handle.bold, handle.italic).inspect(|face| {
-                    cache.faces.insert(face_key, Arc::clone(face));
-                })
-            } else {
-                None
-            };
-            if let Some(face) = loaded
-                && !chain.iter().any(|existing: &Arc<CellFace>| Arc::ptr_eq(existing, &face))
+            if let Some(face) = self.load_pack_face(cache, &handle)
+                && !chain.iter().any(|existing| Arc::ptr_eq(existing, &face))
             {
                 chain.push(face);
             }
@@ -257,32 +270,30 @@ impl SheetFonts {
 
     /// Returns cached or freshly shaped glyph runs for `text` at `font_size_pt`.
     fn shape_line(&self, chain: &FontChain, text: &str, font_size_pt: f32) -> Arc<ShapedLine> {
-        let cacheable = text.len() <= MAX_CACHED_TEXT_BYTES;
-        if cacheable {
-            let key = (chain.id, font_size_pt.to_bits(), Box::<str>::from(text));
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.shaped.get(&key) {
+        let key = (text.len() <= MAX_CACHED_TEXT_BYTES)
+            .then(|| (chain.id, font_size_pt.to_bits(), Box::<str>::from(text)));
+        if let Some(ref k) = key {
+            let hit = self.cache.lock().unwrap_or_else(|e| e.into_inner()).shaped.get(k);
+            if let Some(hit) = hit {
                 return hit;
             }
-            drop(cache);
-            let parsed: Vec<Option<Face<'_>>> = chain.faces.iter().map(|f| f.face()).collect();
-            let built = Arc::new(build_shaped_line(chain, &parsed, self, text, font_size_pt));
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.shaped.insert(key, Arc::clone(&built));
-            return built;
         }
         let parsed: Vec<Option<Face<'_>>> = chain.faces.iter().map(|f| f.face()).collect();
-        Arc::new(build_shaped_line(chain, &parsed, self, text, font_size_pt))
+        let built = Arc::new(build_shaped_line(chain, &parsed, self, text, font_size_pt));
+        if let Some(k) = key {
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).shaped.insert(k, Arc::clone(&built));
+        }
+        built
     }
 
     /// Wraps `text` to `wrap_width` CSS px, reusing cached byte ranges across scroll frames and
     /// parsing chain faces only once across all line-break measurement probes on a cache miss.
     pub fn wrap_lines(&self, chain: &FontChain, text: &str, font_size_pt: f32, wrap_width: f32) -> Arc<[(usize, usize)]> {
-        let cacheable = text.len() <= MAX_CACHED_TEXT_BYTES;
-        let key = cacheable.then(|| (chain.id, font_size_pt.to_bits(), wrap_width.to_bits(), Box::<str>::from(text)));
+        let key = (text.len() <= MAX_CACHED_TEXT_BYTES)
+            .then(|| (chain.id, font_size_pt.to_bits(), wrap_width.to_bits(), Box::<str>::from(text)));
         if let Some(ref k) = key {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.wraps.get(k) {
+            let hit = self.cache.lock().unwrap_or_else(|e| e.into_inner()).wraps.get(k);
+            if let Some(hit) = hit {
                 return hit;
             }
         }
@@ -300,45 +311,36 @@ impl SheetFonts {
         })
         .collect();
         if let Some(k) = key {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.wraps.insert(k, Arc::clone(&ranges));
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).wraps.insert(k, Arc::clone(&ranges));
         }
         ranges
     }
 
     /// Lazily searches remaining CJK pack faces (when installed) or OS system CJK fonts (when
-    /// the optional CJK pack has not been downloaded yet or the host is offline) for a face that
-    /// carries `ch`, caching both hits and misses per character.
-    fn fallback_face_for(&self, ch: char) -> Option<Arc<CellFace>> {
+    /// the optional CJK pack has not been downloaded yet or the host is offline) ordered for
+    /// `script` to find a face carrying CJK character `ch`, caching hits and misses per
+    /// `(script, char)`.
+    fn fallback_face_for(&self, ch: char, script: &'static str) -> Option<Arc<CellFace>> {
+        let slot = cjk_script_slot(script);
+        let cache_key = (slot as u8, ch);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.fallback_glyphs.get(&ch) {
+        if let Some(cached) = cache.fallback_glyphs.get(&cache_key) {
             return cached.clone();
         }
-        let mut found = cache
-            .extra_cjk
+        let mut found = cache.extra_cjk[slot]
             .iter()
             .find(|face| face.face().is_some_and(|parsed| has_glyph(&parsed, ch)))
             .cloned();
         if found.is_none() {
             if self.packs.has_cjk() {
-                const SCRIPTS: &[&str] = &["cjk-sc", "cjk-tc", "cjk-jp", "cjk-kr"];
-                while cache.extra_cjk_cursor < SCRIPTS.len() {
-                    let script = SCRIPTS[cache.extra_cjk_cursor];
-                    cache.extra_cjk_cursor += 1;
-                    let Some(handle) = self.packs.script_face(script, false) else { continue };
-                    let face_key = (handle.family.clone(), handle.bold, handle.italic);
-                    let loaded = if let Some(face) = cache.faces.get(&face_key) {
-                        Some(Arc::clone(face))
-                    } else if let Ok(bytes) = handle.load() {
-                        CellFace::from_bytes(bytes, 0, handle.bold, handle.italic).inspect(|face| {
-                            cache.faces.insert(face_key, Arc::clone(face));
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(face) = loaded {
-                        if !cache.extra_cjk.iter().any(|existing| Arc::ptr_eq(existing, &face)) {
-                            cache.extra_cjk.push(Arc::clone(&face));
+                let scripts = cjk_script_order(script);
+                while cache.extra_cjk_cursors[slot] < scripts.len() {
+                    let candidate = scripts[cache.extra_cjk_cursors[slot]];
+                    cache.extra_cjk_cursors[slot] += 1;
+                    let Some(handle) = self.packs.script_face(candidate, false) else { continue };
+                    if let Some(face) = self.load_pack_face(&mut cache, &handle) {
+                        if !cache.extra_cjk[slot].iter().any(|existing| Arc::ptr_eq(existing, &face)) {
+                            cache.extra_cjk[slot].push(Arc::clone(&face));
                         }
                         if face.face().is_some_and(|parsed| has_glyph(&parsed, ch)) {
                             found = Some(face);
@@ -347,17 +349,10 @@ impl SheetFonts {
                     }
                 }
             } else {
-                let paths = system_cjk_font_paths();
-                while cache.extra_cjk_cursor < paths.len() {
-                    let path = &paths[cache.extra_cjk_cursor];
-                    cache.extra_cjk_cursor += 1;
-                    let Ok(bytes) = std::fs::read(path) else { continue };
-                    if let Some(face) = CellFace::from_bytes(bytes, 0, false, false) {
-                        cache.extra_cjk.push(Arc::clone(&face));
-                        if face.face().is_some_and(|parsed| has_glyph(&parsed, ch)) {
-                            found = Some(face);
-                            break;
-                        }
+                while let Some(face) = load_next_system_cjk(&mut cache, slot, script) {
+                    if face.face().is_some_and(|parsed| has_glyph(&parsed, ch)) {
+                        found = Some(face);
+                        break;
                     }
                 }
             }
@@ -365,23 +360,45 @@ impl SheetFonts {
         if cache.fallback_glyphs.len() >= FALLBACK_GLYPH_CAP {
             cache.fallback_glyphs.clear();
         }
-        cache.fallback_glyphs.insert(ch, found.clone());
+        cache.fallback_glyphs.insert(cache_key, found.clone());
         found
     }
 }
 
-/// Loads (at most once) the first readable OS CJK font so CJK chains include it directly.
-fn primary_system_cjk(cache: &mut FontCache) -> Option<Arc<CellFace>> {
-    if let Some(first) = cache.extra_cjk.first() {
-        return Some(Arc::clone(first));
+fn cjk_script_slot(script: &str) -> usize {
+    match script {
+        "cjk-tc" => 1,
+        "cjk-jp" => 2,
+        "cjk-kr" => 3,
+        _ => 0,
     }
-    let paths = system_cjk_font_paths();
-    while cache.extra_cjk_cursor < paths.len() {
-        let path = &paths[cache.extra_cjk_cursor];
-        cache.extra_cjk_cursor += 1;
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        if let Some(face) = CellFace::from_bytes(bytes, 0, false, false) {
-            cache.extra_cjk.push(Arc::clone(&face));
+}
+
+fn cjk_script_order(script: &str) -> [&'static str; 4] {
+    match script {
+        "cjk-tc" => ["cjk-tc", "cjk-sc", "cjk-jp", "cjk-kr"],
+        "cjk-jp" => ["cjk-jp", "cjk-sc", "cjk-tc", "cjk-kr"],
+        "cjk-kr" => ["cjk-kr", "cjk-sc", "cjk-tc", "cjk-jp"],
+        _ => ["cjk-sc", "cjk-tc", "cjk-jp", "cjk-kr"],
+    }
+}
+
+fn cjk_script_for_char(ch: char, context: &str) -> &'static str {
+    if let Some(script) = crate::fonts::explicit_cjk_script(ch) {
+        return script;
+    }
+    context
+        .chars()
+        .find_map(crate::fonts::explicit_cjk_script)
+        .unwrap_or("cjk-sc")
+}
+
+fn load_next_system_cjk(cache: &mut FontCache, slot: usize, script: &str) -> Option<Arc<CellFace>> {
+    while let Some(loaded) = crate::system_cjk::load_fallback_at(script, &mut cache.extra_cjk_cursors[slot]) {
+        if let Some(face) = CellFace::from_blob(loaded.blob, 0, loaded.bold, loaded.italic) {
+            if !cache.extra_cjk[slot].iter().any(|existing| Arc::ptr_eq(existing, &face)) {
+                cache.extra_cjk[slot].push(Arc::clone(&face));
+            }
             return Some(face);
         }
     }
@@ -404,10 +421,11 @@ fn has_glyph(face: &Face<'_>, ch: char) -> bool {
     face.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0)
 }
 
-fn is_neutral(ch: char) -> bool {
-    ch.is_control() || ch.is_whitespace() || matches!(ch as u32, 0x200b..=0x200f | 0xfe00..=0xfe0f)
+fn is_invisible_neutral(ch: char) -> bool {
+    ch.is_control() || matches!(ch as u32, 0x200b..=0x200f | 0xfe00..=0xfe0f)
 }
 
+#[derive(Clone)]
 enum ChosenFace {
     Chain(usize),
     Extra(Arc<CellFace>),
@@ -416,57 +434,63 @@ enum ChosenFace {
 impl ChosenFace {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (ChosenFace::Chain(a), ChosenFace::Chain(b)) => a == b,
-            (ChosenFace::Extra(a), ChosenFace::Extra(b)) => Arc::ptr_eq(a, b),
+            (Self::Chain(a), Self::Chain(b)) => a == b,
+            (Self::Extra(a), Self::Extra(b)) => Arc::ptr_eq(a, b),
             _ => false,
+        }
+    }
+
+    fn covers(&self, parsed: &[Option<Face<'_>>], ch: char) -> bool {
+        match self {
+            Self::Chain(idx) => parsed.get(*idx).and_then(Option::as_ref).is_some_and(|f| has_glyph(f, ch)),
+            Self::Extra(face) => face.face().is_some_and(|f| has_glyph(&f, ch)),
+        }
+    }
+
+    fn shape_slice<'a>(&'a self, faces: &'a [Arc<CellFace>], parsed: &[Option<Face<'_>>], slice: &str) -> Option<(&'a Arc<CellFace>, GlyphBuffer)> {
+        match self {
+            Self::Chain(idx) => Some((&faces[*idx], shape(parsed[*idx].as_ref()?, slice))),
+            Self::Extra(extra) => Some((extra, shape(&extra.face()?, slice))),
         }
     }
 }
 
-/// Splits `text` into contiguous slices assigned to the first face in `chain` (using already-parsed
-/// `parsed` faces) or cached lazy fallback that covers each character.
-fn segment_text<'a>(
-    faces: &[Arc<CellFace>],
-    parsed: &[Option<Face<'_>>],
-    fonts: &SheetFonts,
-    text: &'a str,
-) -> Vec<(ChosenFace, &'a str)> {
+/// Splits `text` into contiguous slices assigned to the first face in `chain` or cached fallback.
+fn segment_text<'a>(faces: &[Arc<CellFace>], parsed: &[Option<Face<'_>>], fonts: &SheetFonts, text: &'a str) -> Vec<(ChosenFace, &'a str)> {
     if faces.is_empty() || text.is_empty() {
         return Vec::new();
     }
     if faces.len() == 1 && text.is_ascii() {
         return vec![(ChosenFace::Chain(0), text)];
     }
+    let first_covering = |ch: char| {
+        parsed
+            .iter()
+            .position(|face| face.as_ref().is_some_and(|f| has_glyph(f, ch)))
+            .map(ChosenFace::Chain)
+    };
     let mut segments: Vec<(ChosenFace, usize, usize)> = Vec::new();
     for (offset, ch) in text.char_indices() {
         let end = offset + ch.len_utf8();
-        let chosen = if is_neutral(ch) {
-            let keep_prev = segments.last().is_some_and(|(prev, _, _)| {
-                ch.is_control()
-                    || matches!(ch as u32, 0x200b..=0x200f | 0xfe00..=0xfe0f)
-                    || match prev {
-                        ChosenFace::Chain(idx) => parsed.get(*idx).and_then(Option::as_ref).is_some_and(|f| has_glyph(f, ch)),
-                        ChosenFace::Extra(face) => face.face().is_some_and(|f| has_glyph(&f, ch)),
-                    }
-            });
-            if keep_prev && let Some((prev, _, _)) = segments.last() {
-                match prev {
-                    ChosenFace::Chain(idx) => ChosenFace::Chain(*idx),
-                    ChosenFace::Extra(face) => ChosenFace::Extra(Arc::clone(face)),
-                }
+        let chosen = if is_invisible_neutral(ch) || ch.is_whitespace() {
+            if let Some((prev, _, _)) = segments.last()
+                && (is_invisible_neutral(ch) || prev.covers(parsed, ch))
+            {
+                prev.clone()
             } else {
-                parsed
-                    .iter()
-                    .position(|face| face.as_ref().is_some_and(|face| has_glyph(face, ch)))
-                    .map(ChosenFace::Chain)
-                    .unwrap_or(ChosenFace::Chain(0))
+                first_covering(ch).unwrap_or(ChosenFace::Chain(0))
             }
         } else {
-            parsed
-                .iter()
-                .position(|face| face.as_ref().is_some_and(|face| has_glyph(face, ch)))
-                .map(ChosenFace::Chain)
-                .or_else(|| fonts.fallback_face_for(ch).map(ChosenFace::Extra))
+            first_covering(ch)
+                .or_else(|| {
+                    if crate::fonts::cjk_char(ch) {
+                        fonts
+                            .fallback_face_for(ch, cjk_script_for_char(ch, text))
+                            .map(ChosenFace::Extra)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or(ChosenFace::Chain(0))
         };
         match segments.last_mut() {
@@ -477,13 +501,7 @@ fn segment_text<'a>(
     segments.into_iter().map(|(face, start, end)| (face, &text[start..end])).collect()
 }
 
-fn build_shaped_line(
-    chain: &FontChain,
-    parsed: &[Option<Face<'_>>],
-    fonts: &SheetFonts,
-    text: &str,
-    font_size_pt: f32,
-) -> ShapedLine {
+fn build_shaped_line(chain: &FontChain, parsed: &[Option<Face<'_>>], fonts: &SheetFonts, text: &str, font_size_pt: f32) -> ShapedLine {
     let font_size_px = font_size_pt * PX_PER_PT;
     let mut runs = Vec::new();
     let mut cursor = 0.0_f32;
@@ -492,17 +510,10 @@ fn build_shaped_line(
     let mut max_ascent = 0.0_f32;
     let mut max_descent = 0.0_f32;
     for (chosen, slice) in segment_text(&chain.faces, parsed, fonts, text) {
-        let (face, shaped) = match chosen {
-            ChosenFace::Chain(idx) => {
-                let Some(pf) = parsed[idx].as_ref() else { continue };
-                (Arc::clone(&chain.faces[idx]), shape(pf, slice))
-            }
-            ChosenFace::Extra(extra) => {
-                let Some(pf) = extra.face() else { continue };
-                let buf = shape(&pf, slice);
-                (extra, buf)
-            }
+        let Some((face_ref, shaped)) = chosen.shape_slice(&chain.faces, parsed, slice) else {
+            continue;
         };
+        let face = Arc::clone(face_ref);
         let seg_scale = font_size_px / face.units_per_em;
         let (glyphs, advance) = collect_glyphs(&shaped, seg_scale);
         let seg_bold = chain.bold && !face.bold;
@@ -543,26 +554,13 @@ fn collect_glyphs(shaped: &GlyphBuffer, seg_scale: f32) -> (Arc<[Glyph]>, f32) {
     (glyphs, glyph_pen)
 }
 
-fn measure_slice(
-    chain: &FontChain,
-    parsed: &[Option<Face<'_>>],
-    fonts: &SheetFonts,
-    text: &str,
-    font_size_px: f32,
-) -> f32 {
+fn measure_slice(chain: &FontChain, parsed: &[Option<Face<'_>>], fonts: &SheetFonts, text: &str, font_size_px: f32) -> f32 {
     segment_text(&chain.faces, parsed, fonts, text)
         .into_iter()
-        .filter_map(|(chosen, slice)| match chosen {
-            ChosenFace::Chain(idx) => {
-                let pf = parsed[idx].as_ref()?;
-                let advance: i32 = shape(pf, slice).glyph_positions().iter().map(|p| p.x_advance).sum();
-                Some(advance as f32 * font_size_px / chain.faces[idx].units_per_em)
-            }
-            ChosenFace::Extra(extra) => {
-                let pf = extra.face()?;
-                let advance: i32 = shape(&pf, slice).glyph_positions().iter().map(|p| p.x_advance).sum();
-                Some(advance as f32 * font_size_px / extra.units_per_em)
-            }
+        .filter_map(|(chosen, slice)| {
+            let (face, shaped) = chosen.shape_slice(&chain.faces, parsed, slice)?;
+            let advance: i32 = shaped.glyph_positions().iter().map(|p| p.x_advance).sum();
+            Some(advance as f32 * font_size_px / face.units_per_em)
         })
         .sum()
 }
@@ -629,7 +627,9 @@ impl PreparedText {
     pub fn fits_inside(&self, clip: Rect) -> bool {
         let base_pad = (self.font_size_px * 0.15).max(2.0);
         let ul_descent = if self.underline || self.dashed_underline {
-            (-self.primary.underline_pos * self.scale + (self.primary.underline_thickness * self.scale).max(0.5) * 0.5).max(0.0)
+            (-self.primary.underline_pos * self.scale
+                + (self.primary.underline_thickness * self.scale).max(0.5) * 0.5)
+                .max(0.0)
         } else {
             0.0
         };
@@ -647,51 +647,39 @@ impl PreparedText {
     }
 
     pub fn paint(&self, scene: &mut Scene) {
-        self.paint_highlight(scene);
+        if let Some(color) = self.highlight {
+            let (ascent, descent) = (self.primary.ascender * self.scale, self.primary.descent * self.scale);
+            fill_rect(scene, color, self.pen - 2.0, self.baseline - ascent - 1.0, self.pen + self.shaped.width + 2.0, self.baseline + descent + 1.0);
+        }
         for run in self.shaped.runs.iter() {
-            self.paint_run_glyphs(scene, run, self.pen + run.offset_x);
-            if run.bold {
-                self.paint_run_glyphs(scene, run, self.pen + run.offset_x + BOLD_OFFSET_PX);
+            let glyph_transform = run.italic.then_some(Affine::skew(ITALIC_SHEAR, 0.0));
+            let offsets: &[f32] = if run.bold { &[0.0, BOLD_OFFSET_PX] } else { &[0.0] };
+            for &dx in offsets {
+                scene
+                    .draw_glyphs(&run.face.font)
+                    .font_size(self.font_size_px)
+                    .brush(self.color)
+                    .glyph_transform(glyph_transform)
+                    .transform(Affine::translate((
+                        f64::from(self.pen + run.offset_x + dx),
+                        f64::from(self.baseline),
+                    )))
+                    .draw(Fill::NonZero, run.glyphs.iter().copied());
             }
         }
-        self.paint_decorations(scene);
-    }
-
-    fn paint_highlight(&self, scene: &mut Scene) {
-        let Some(color) = self.highlight else {
-            return;
-        };
-        let ascent = self.primary.ascender * self.scale;
-        let descent = self.primary.descent * self.scale;
-        let rect = Rect::new(
-            f64::from(self.pen - 2.0),
-            f64::from(self.baseline - ascent - 1.0),
-            f64::from(self.pen + self.shaped.width + 2.0),
-            f64::from(self.baseline + descent + 1.0),
-        );
-        scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
-    }
-
-    fn paint_run_glyphs(&self, scene: &mut Scene, run: &ShapedRun, pen: f32) {
-        let glyph_transform = run.italic.then_some(Affine::skew(ITALIC_SHEAR, 0.0));
-        scene
-            .draw_glyphs(&run.face.font)
-            .font_size(self.font_size_px)
-            .brush(self.color)
-            .glyph_transform(glyph_transform)
-            .transform(Affine::translate((f64::from(pen), f64::from(self.baseline))))
-            .draw(Fill::NonZero, run.glyphs.iter().copied());
-    }
-
-    fn paint_decorations(&self, scene: &mut Scene) {
-        if self.shaped.width <= 0.0 || (!self.underline && !self.strike && !self.dashed_underline) {
+        if self.shaped.width <= 0.0 {
             return;
         }
-        if self.underline {
-            self.paint_bar(scene, self.primary.underline_pos, self.primary.underline_thickness);
-        }
-        if self.strike {
-            self.paint_bar(scene, self.primary.strike_pos, self.primary.strike_thickness);
+        let end = self.pen + self.shaped.width;
+        for (on, center_up, thickness) in [
+            (self.underline, self.primary.underline_pos, self.primary.underline_thickness),
+            (self.strike, self.primary.strike_pos, self.primary.strike_thickness),
+        ] {
+            if on {
+                let height = (thickness * self.scale).max(0.5);
+                let center = self.baseline - center_up * self.scale;
+                fill_rect(scene, self.color, self.pen, center - height / 2.0, end, center + height / 2.0);
+            }
         }
         if self.dashed_underline {
             let height = (self.primary.underline_thickness * self.scale).max(0.5);
@@ -699,27 +687,17 @@ impl PreparedText {
             let dash = 3.0_f32.max(height * 2.0);
             let gap = 2.0_f32.max(height);
             let mut x = self.pen;
-            let end = x + self.shaped.width;
             while x < end {
-                let right = x + dash.min(end - x);
-                let rect = Rect::new(f64::from(x), f64::from(y), f64::from(right), f64::from(y + height));
-                scene.fill(Fill::NonZero, Affine::IDENTITY, self.color, None, &rect);
+                fill_rect(scene, self.color, x, y, x + dash.min(end - x), y + height);
                 x += dash + gap;
             }
         }
     }
+}
 
-    fn paint_bar(&self, scene: &mut Scene, center_up: f32, thickness: f32) {
-        let height = (thickness * self.scale).max(0.5);
-        let center = self.baseline - center_up * self.scale;
-        let rect = Rect::new(
-            f64::from(self.pen),
-            f64::from(center - height / 2.0),
-            f64::from(self.pen + self.shaped.width),
-            f64::from(center + height / 2.0),
-        );
-        scene.fill(Fill::NonZero, Affine::IDENTITY, self.color, None, &rect);
-    }
+fn fill_rect(scene: &mut Scene, color: Color, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let rect = Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+    scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
 }
 
 pub fn measure_text(chain: &FontChain, fonts: &SheetFonts, text: &str, font_size_pt: f32) -> f32 {
@@ -730,59 +708,4 @@ fn shape(face: &Face<'_>, text: &str) -> GlyphBuffer {
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
     rustybuzz::shape(face, &[], buffer)
-}
-
-/// Candidate OS CJK font files used as an immediate fallback only when BetterOffice's optional
-/// CJK font pack is not yet installed (downloading or offline).
-fn system_cjk_font_paths() -> &'static [PathBuf] {
-    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    PATHS.get_or_init(|| {
-        #[cfg(target_os = "windows")]
-        {
-            let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) else {
-                return Vec::new();
-            };
-            let fonts = PathBuf::from(root).join("Fonts");
-            ["msyh.ttc", "Deng.ttf", "simsun.ttc", "simhei.ttf", "msjh.ttc", "YuGothR.ttc", "malgun.ttf"]
-                .into_iter()
-                .map(|name| fonts.join(name))
-                .collect()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            [
-                "/System/Library/Fonts/PingFang.ttc",
-                "/System/Library/Fonts/Supplemental/PingFang.ttc",
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/System/Library/Fonts/STHeiti Medium.ttc",
-                "/System/Library/Fonts/STHeiti Light.ttc",
-                "/System/Library/Fonts/Supplemental/Songti.ttc",
-                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-            ]
-            .into_iter()
-            .map(PathBuf::from)
-            .collect()
-        }
-        #[cfg(target_os = "linux")]
-        {
-            [
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
-                "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
-                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-                "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
-                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            ]
-            .into_iter()
-            .map(PathBuf::from)
-            .collect()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        {
-            Vec::new()
-        }
-    })
 }

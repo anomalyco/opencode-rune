@@ -11,8 +11,10 @@ mod fold;
 pub mod format;
 mod list;
 mod parts;
+#[cfg(not(target_arch = "wasm32"))]
 mod samples;
 pub mod source;
+#[cfg(not(target_arch = "wasm32"))]
 mod story;
 pub mod view;
 
@@ -231,7 +233,7 @@ impl Feature<App> for AutomationsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(DELETE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     delete_dialog::view(s, p, cx)
                 })
                 .with_dismiss(|s, tx| { cancel_delete(s, tx); }),

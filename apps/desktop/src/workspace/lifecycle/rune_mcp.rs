@@ -3,20 +3,56 @@
 
 pub use opencode_feature_workspace_tools::rune_mcp::*;
 
+use std::sync::{Arc, Mutex};
+
 use opencode_kit::client::Server;
-use opencode_kit::client_mcp::McpCall;
-use opencode_kit::model::SessionInfo;
+use opencode_kit::client_mcp::{McpCall, McpTool};
+use opencode_kit::model::{Pending, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
+use rustc_hash::FxHashSet;
 
 use crate::{App, Route, Source};
 
-/// Binds desktop's plugin MCP tool catalog and generation counter once per process.
+/// The host's own tools (knobs, settings) ahead of the plugins', so a window without a woken
+/// plugin still serves them. Cached by plugin tool generation so `reconcile_locked` shares one
+/// immutable `Arc<[McpTool]>` instead of deep-cloning tool schemas per folder.
+fn catalog() -> Arc<[McpTool]> {
+    static CACHE: Mutex<Option<(u64, Arc<[McpTool]>)>> = Mutex::new(None);
+    let generation = crate::plugin_host::mcp_tools_generation();
+    let cached = {
+        let guard = CACHE.lock().ok();
+        guard
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .filter(|(cg, _)| *cg == generation)
+            .map(|(_, tools)| Arc::clone(tools))
+    };
+    if let Some(tools) = cached {
+        return tools;
+    }
+    let plugin = crate::plugin_host::mcp_tools();
+    let mut tools = crate::plugin_host::native::app_control::tools();
+    tools.reserve(plugin.len());
+    tools.extend(plugin.iter().cloned());
+    let built: Arc<[McpTool]> = Arc::from(tools);
+    if crate::plugin_host::mcp_tools_generation() == generation {
+        let old = {
+            let Ok(mut guard) = CACHE.lock() else { return built };
+            if guard.as_ref().is_some_and(|(cg, _)| *cg >= generation) {
+                None
+            } else {
+                guard.replace((generation, Arc::clone(&built)))
+            }
+        };
+        drop(old);
+    }
+    built
+}
+
+/// Binds desktop's MCP tool catalog and generation counter once per process.
 pub fn init() {
-    tools::configure(tools::ToolsProvider {
-        catalog: crate::plugin_host::mcp_tools,
-        generation: crate::plugin_host::mcp_tools_generation,
-    });
+    tools::configure(tools::ToolsProvider { catalog, generation: crate::plugin_host::mcp_tools_generation });
 }
 
 pub(crate) static RUNE_MCP: opencode_kernel::Slot<WindowMcp> = opencode_kernel::Slot::new();
@@ -24,17 +60,18 @@ pub(crate) static RUNE_MCP: opencode_kernel::Slot<WindowMcp> = opencode_kernel::
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SyncInputs {
     mcp: u64,
-    source: (u32, u64),
+    source: (u64, u64),
     checkout: u64,
     tools_gen: u64,
     route: u64,
     default_dir: u64,
     tabs: u64,
-    sessions: (u32, u64),
-    running: (u32, u64),
-    inboxes: (u32, u64),
-    pending: (u32, u64),
-    launch: (u32, u64),
+    sessions: (u64, u64),
+    running: (u64, u64),
+    inboxes: (u64, u64),
+    pending: (u64, u64),
+    launch: (u64, u64),
+    busy_live: bool,
     force_enabled: bool,
     stage: bool,
 }
@@ -43,6 +80,18 @@ struct SyncInputs {
 pub(crate) struct PollStamp(std::cell::Cell<Option<SyncInputs>>);
 
 pub(crate) static RUNE_MCP_STAMP: opencode_kernel::Slot<PollStamp> = opencode_kernel::Slot::new();
+
+fn background_busy_ready(s: &App) -> bool {
+    !crate::reconnect::down(s) && rune::Tracked::untracked(&s.stops).active_sync.synced()
+}
+
+fn is_same_machine(s: &App, server_key: &ServerKey) -> bool {
+    server_key.is_sidecar()
+        && match &*s.source {
+            Source::Live { server, .. } => server.is_local(),
+            Source::Fixture => true,
+        }
+}
 
 fn sync_inputs(s: &App) -> SyncInputs {
     use rune::Tracked;
@@ -55,11 +104,12 @@ fn sync_inputs(s: &App) -> SyncInputs {
         route: Tracked::version(&s.route),
         default_dir: Tracked::version(&s.default_dir),
         tabs: Tracked::version(&s.tabs),
-        sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+        sessions: crate::session_cost::sessions_lineage_version(s),
         running: (Tracked::id(&s.running), Tracked::version(&s.running)),
         inboxes: (Tracked::id(&s.inboxes), Tracked::version(&s.inboxes)),
         pending: (Tracked::id(&s.pending), Tracked::version(&s.pending)),
         launch: (Tracked::id(&s.launch), Tracked::version(&s.launch)),
+        busy_live: background_busy_ready(s),
         force_enabled: slots.untracked(&RUNE_MCP).force_enabled(),
         stage: s.fixture_run.stage.is_some(),
     }
@@ -67,7 +117,7 @@ fn sync_inputs(s: &App) -> SyncInputs {
 
 impl RuneMcpHost for App {
     fn rune_mcp(&self) -> &WindowMcp {
-        self.kernel.slots.get(&RUNE_MCP)
+        self.kernel.slots.untracked(&RUNE_MCP)
     }
 
     fn rune_mcp_mut(&mut self) -> &mut WindowMcp {
@@ -111,12 +161,74 @@ impl RuneMcpHost for App {
 
     fn tab_at(&self, index: usize) -> Option<McpTab<'_>> {
         let active = crate::servers::runtime::active(self);
-        self.tabs.get(index).map(|t| McpTab {
-            id: t.id.as_str(),
-            directory: t.directory.as_str(),
-            server: &t.server,
-            busy: !t.is_draft() && t.server == *active && self.family_busy(&t.id),
+        let busy_live = background_busy_ready(self);
+        self.tabs.get(index).map(|t| {
+            let busy = if t.is_draft() {
+                false
+            } else if t.server == *active {
+                busy_live && self.family_busy(&t.id)
+            } else {
+                self.checkout.snap_busy(&t.server, &t.id)
+            };
+            McpTab {
+                id: t.id.as_str(),
+                directory: t.directory.as_str(),
+                server: &t.server,
+                busy,
+            }
         })
+    }
+
+    fn collect_tabs(&self) -> Vec<McpTab<'_>> {
+        let tabs = rune::Tracked::untracked(&self.tabs);
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        let active = crate::servers::runtime::active(self);
+        let busy_live = background_busy_ready(self);
+        let busy_roots: FxHashSet<&str> = if busy_live {
+            let running = rune::Tracked::untracked(&self.running);
+            let inboxes = rune::Tracked::untracked(&self.inboxes);
+            let pending = rune::Tracked::untracked(&self.pending);
+            if running.is_empty() && inboxes.is_empty() && pending.is_empty() {
+                FxHashSet::default()
+            } else {
+                let mut roots = FxHashSet::default();
+                for id in running {
+                    roots.insert(App::root_of(self, id));
+                }
+                for (id, inbox) in inboxes {
+                    if !inbox.items.is_empty() || inbox.compaction.is_some() {
+                        roots.insert(App::root_of(self, id));
+                    }
+                }
+                for p in pending {
+                    if matches!(p, Pending::Permission { .. }) {
+                        roots.insert(App::root_of(self, p.session()));
+                    }
+                }
+                roots
+            }
+        } else {
+            FxHashSet::default()
+        };
+        let mut out = Vec::with_capacity(tabs.len());
+        for t in tabs {
+            let busy = if t.is_draft() {
+                false
+            } else if t.server == *active {
+                busy_live && busy_roots.contains(t.id.as_str())
+            } else {
+                self.checkout.snap_busy(&t.server, &t.id)
+            };
+            out.push(McpTab {
+                id: t.id.as_str(),
+                directory: t.directory.as_str(),
+                server: &t.server,
+                busy,
+            });
+        }
+        out
     }
 
     fn sessions(&self) -> &[SessionInfo] {
@@ -127,8 +239,8 @@ impl RuneMcpHost for App {
         App::session(self, id)
     }
 
-    fn sessions_version(&self) -> (u32, u64) {
-        (rune::Tracked::id(&self.sessions), rune::Tracked::version(&self.sessions))
+    fn sessions_version(&self) -> (u64, u64) {
+        crate::session_cost::sessions_lineage_version(self)
     }
 
     fn root_of<'a>(&'a self, id: &'a str) -> &'a str {
@@ -141,12 +253,7 @@ impl RuneMcpHost for App {
 
     fn browser_mcp_refusal(&self, session_id: &str) -> Option<&'static str> {
         let server_key = crate::servers::runtime::active(self);
-        let same_machine = server_key.is_sidecar()
-            && match &*self.source {
-                Source::Live { server, .. } => server.is_local(),
-                Source::Fixture => true,
-            };
-        if !same_machine {
+        if !is_same_machine(self, server_key) {
             return Some(REMOTE_BROWSER_MCP_ERROR);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -158,7 +265,20 @@ impl RuneMcpHost for App {
         None
     }
 
+    fn host_control_mcp_refusal(&self) -> Option<&'static str> {
+        let server_key = crate::servers::runtime::active(self);
+        (!is_same_machine(self, server_key)).then_some(REMOTE_HOST_CONTROL_MCP_ERROR)
+    }
+
     fn dispatch_mcp_call(&mut self, session_id: &str, call: McpCall, tx: &mut Tx) -> Option<McpCall> {
+        if is_host_control_tool(&call.name)
+            && let Some(reason) = self.host_control_mcp_refusal()
+        {
+            call.respond(opencode_kit::client_mcp::McpResult::error(reason));
+            return None;
+        }
+        // The host's own tools answer before any plugin's, woken or not.
+        let call = crate::plugin_host::native::app_control::call(self, call, tx)?;
         crate::plugin_host::mcp_call(self, session_id, call, tx)
     }
 
@@ -167,19 +287,59 @@ impl RuneMcpHost for App {
     }
 }
 
+fn is_deferring_route_sync(s: &App) -> bool {
+    let active_srv = crate::servers::runtime::active(s);
+    match rune::Tracked::untracked(&s.route) {
+        Route::Session { id, server } if server == active_srv => {
+            crate::session::meta::open::is_side_effects_armed(s, active_srv, id)
+        }
+        _ => false,
+    }
+}
+
+fn run_sync_window(s: &App) {
+    opencode_feature_workspace_tools::rune_mcp::sync_window(s);
+    // Capture post-sync inputs strictly before executing any incoming MCP tool call so
+    // `sync_window`'s own normalizations are cached while any state mutation triggered by an
+    // executed MCP tool call (`dormant::wake_owners`, `NewDraft`, `OpenDraft`, `RunCommand`)
+    // misses next poll.
+    let after = sync_inputs(s);
+    if let Some(cell) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+        cell.0.set(Some(after));
+    }
+}
+
+/// Syncs MCP folder attachments and drains incoming routed calls. During `RapidRepeat` tab
+/// switching, `sync_window` defers while `PENDING_SIDE_EFFECTS` is armed; recovery relies on
+/// `tabs.navigation` (`INGEST_HYDRATE`) disarming `PENDING_SIDE_EFFECTS` on settle/cancel and the
+/// still-stale `RUNE_MCP_STAMP` route version re-triggering `sync_window` in `REACT_PANELS`.
+/// During `PollMode::{Quiet, Drag, SameFrame}` without a route or tab-strip change, `sync_window`
+/// defers to the next `PollMode::Full` tick (at most `QUIET_FULL_INTERVAL_SECS` /
+/// `DRAG_BG_INTERVAL_SECS`), while routed MCP calls always execute immediately (`0 ms` latency)
+/// and flush any deferred window sync before execution.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    let inputs = sync_inputs(s);
-    if !s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).is_some_and(|c| c.0.get() == Some(inputs)) {
-        opencode_feature_workspace_tools::rune_mcp::sync_window(s);
-        // Capture post-sync inputs strictly before `poll_calls_only` so `sync_window`'s own
-        // normalizations are cached while any state mutation triggered by an executed MCP tool
-        // call (`dormant::wake_owners`, `NewDraft`, `OpenDraft`, `RunCommand`) misses next poll.
-        let after = sync_inputs(s);
-        if let Some(cell) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
-            cell.0.set(Some(after));
+    let mut deferred_sync = false;
+    if !is_deferring_route_sync(s) {
+        let inputs = sync_inputs(s);
+        let prev = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).and_then(|c| c.0.get());
+        if prev != Some(inputs) {
+            let routing_changed = prev.is_none_or(|p| p.route != inputs.route || p.tabs != inputs.tabs);
+            if routing_changed || crate::tick::is_full_poll_mode() {
+                run_sync_window(s);
+            } else {
+                deferred_sync = true;
+            }
         }
     }
-    opencode_feature_workspace_tools::rune_mcp::poll_calls_only(s, tx)
+    if deferred_sync {
+        let first = opencode_feature_workspace_tools::rune_mcp::try_recv_call(s);
+        if first.is_some() {
+            run_sync_window(s);
+        }
+        opencode_feature_workspace_tools::rune_mcp::finish_poll_calls(s, first, tx)
+    } else {
+        opencode_feature_workspace_tools::rune_mcp::poll_calls_only(s, tx)
+    }
 }
 
 impl App {

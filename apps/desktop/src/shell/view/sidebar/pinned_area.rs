@@ -95,7 +95,15 @@ pub(crate) fn side_tabs(s: &App, p: &Pal) -> El {
             .child(crate::view::tab_strip::section_strip(s, p, "tabs", &rest, false));
         content = content.child(strip);
     }
-    let viewport = col().grow(1.0).shrink().min_h(0.0);
+    let viewport = col()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            s.preview_scroll_wheel(tx);
+            false
+        })
+        .on_scroll_offset(crate::view::tab_preview::watch_scroll(s, crate::view::tab_preview::ScrollSurface::Consolidated));
     let scroll = session_view::scroller::scroller("consolidated-scroll").build::<App>(p, viewport, content);
     col().key("consolidated").w_full().grow(1.0).shrink().min_h(0.0).child(scroll)
 }
@@ -176,10 +184,10 @@ struct SessionDisplay<'a> {
 
 fn resolve_session<'a>(s: &'a App, r: &PinRef, nav_order: &[String]) -> SessionDisplay<'a> {
     let tab = s.tabs.iter().find(|t| !t.is_draft() && t.is(&r.server, &r.session_id));
-    let info = (r.server == *crate::servers::runtime::active(s)).then(|| s.session(&r.session_id)).flatten();
+    let info = (r.server == *crate::servers::runtime::active(s)).then(|| s.session_untracked(&r.session_id)).flatten();
     let closed = s.gestures.closed.entries().find(|c| c.tab.is(&r.server, &r.session_id));
     let raw_title = info
-        .map(|i| i.title.as_str())
+        .map(|i| &*i.title)
         .or_else(|| tab.map(|t| t.title.as_str()))
         .or_else(|| closed.map(|c| c.tab.title.as_str()))
         .unwrap_or("");
@@ -206,16 +214,18 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let avatar = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints);
     let mark = match d.status {
-        Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0)),
+        Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0)),
         _ if d.muted => Some(super::pins::muted_mark(p)),
         Some(TabItemStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
         Some(TabItemStatus::Unread) if !d.active => Some(status_dot(p, Dot::Unread, DOT)),
         Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
         _ => None,
     };
-    let ink = if d.active || d.status.is_some() { p.text } else { p.muted };
+    let sel_key = format!("pinned:{}", r.key());
+    let multi_selected = super::selection::is_selected(s, &sel_key);
+    let highlighted = d.active || multi_selected;
+    let ink = if highlighted || d.status.is_some() { p.text } else { p.muted };
     let editing_field = crate::session_menu_view::field(s, p, &target, UI_MED);
-    let editing = editing_field.is_some();
     let title_el = match editing_field {
         Some(field) => field,
         None => text(d.title.clone()).font(UI).color(ink).grow(1.0).shrink().min_w(0.0).truncate_fade().dir(rune::Direction::Auto),
@@ -223,6 +233,8 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
     let pin_click = r.clone();
     let pin_ctx = r.clone();
     let pin_close = r.clone();
+    let sel_press = sel_key.clone();
+    let sel_ctx = sel_key;
     let mut item = row()
         .key(format!("pin-{}", r.key()))
         .role("tab")
@@ -236,13 +248,23 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
         .center_y()
         .radius(6.0)
         .focus_inset(p)
-        .fill(if d.active { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
-        .hover(if d.active || marked { Color::TRANSPARENT } else { p.hover })
+        .fill(if highlighted { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
+        .hover(if highlighted || marked { Color::TRANSPARENT } else { p.hover })
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| pins::open_pin(s, &pin_click, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if super::selection::handle_press(s, &sel_press, tx) {
+                return;
+            }
+            pins::open_pin(s, &pin_click, tx);
+        })
         // A middle click unpins it and closes its tab (`onMiddleClick`, opencode#66265).
         .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
-        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_pin_menu(s, &pin_ctx, press, tx))
+        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+            if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
+                return;
+            }
+            open_pin_menu(s, &pin_ctx, press, tx);
+        })
         .child(el().size(16.0, 16.0).center().child(avatar))
         .child(title_el);
     if d.muted {
@@ -252,11 +274,6 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
         // Matches `TabNavItem` (`pinned-area.tsx:545-565`, `tab-nav.css:1-8`): 20×20 slot 4 pt from end.
         item = item.child(el().key("status").size(20.0, 20.0).center().child(m));
     }
-    let renaming = editing || crate::view::tab_strip::is_renaming_tab(s, &r.server, &r.session_id, false);
-    let dragging = crate::view::tab_strip::is_dragging_tab(s, &r.server, &r.session_id, false);
-    if show_hints && d.shortcut.is_none() && !renaming && !dragging {
-        item = item.layer_opacity(0.38);
-    }
     item
 }
 
@@ -265,7 +282,7 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let avatar = if d.status == Some(TabItemStatus::Busy) && !show_hints {
-        session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0)
+        session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0)
     } else {
         crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints)
     };
@@ -295,7 +312,7 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
         .fill(if d.active { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
         .hover(if d.active || marked { Color::TRANSPARENT } else { p.hover })
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| pins::open_pin(s, &pin_click, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| pins::open_pin(s, &pin_click, tx))
         // A middle click unpins it and closes its tab (`onMiddleClick`, opencode#66265).
         .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_pin_menu(s, &pin_ctx, press, tx))
@@ -322,16 +339,16 @@ pub(super) fn group_chevron(p: &Pal, open: bool, toggle: &str) -> El {
     chevron.group_opacity(0.0, 1.0).group_focus_within(toggle.to_owned()).group_motion(INSTANT, INSTANT)
 }
 
-fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
+fn group_marker(s: &App, p: &Pal, g: &PinGroup, vertical: bool) -> (bool, El) {
     let open = !pins::state(s).doc.collapsed.get(&g.id).copied().unwrap_or(false);
-    let mark = pins::hidden_mark(s, g);
-    let marker = el()
-        .key("marker")
-        .mx(3.0)
-        .size(10.0, 10.0)
-        .center()
-        .child(group_square(g.color, p.dark))
-        .children(mark.map(|m| hidden_dot(p, m, true)));
+    let mut marker = el().key("marker").size(10.0, 10.0).center().child(group_square(g.color, p.dark))
+        .children(pins::hidden_mark(s, g).map(|m| hidden_dot(p, m, vertical)));
+    if vertical { marker = marker.mx(3.0); }
+    (open, marker)
+}
+
+fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
+    let (open, marker) = group_marker(s, p, g, true);
 
     let label_el = text(g.name.clone()).font(UI_MED).color(p.text).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto);
 
@@ -361,7 +378,7 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
         .focus_inset(p)
         // Commit without `tx.instant()` so the chevron rotates smoothly over 150 ms (`CHEVRON`,
         // `packages/app/src/shell/titlebar/pinned-area.tsx:376`, `opencode#66265`).
-        .on_press_tx(move |s: &mut App, _tx: &mut Tx| {
+        .on_press(move |s: &mut App, _tx: &mut Tx| {
             pins::update(s, |d| d.toggle_group(&toggle_id));
         })
         // A right-click opens the menu where the row's `⋯` does, as official's `Menu` (`bottom-end`).
@@ -400,15 +417,8 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
 }
 
 fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
-    let open = !pins::state(s).doc.collapsed.get(&g.id).copied().unwrap_or(false);
-    let mark = pins::hidden_mark(s, g);
+    let (open, marker) = group_marker(s, p, g, false);
     let (_, _, outline) = group_colors(g.color, p.dark);
-    let marker = el()
-        .key("marker")
-        .size(10.0, 10.0)
-        .center()
-        .child(group_square(g.color, p.dark))
-        .children(mark.map(|m| hidden_dot(p, m, false)));
     let toggle_id = g.id.clone();
     let ctx_id = g.id.clone();
     let ctx_key = format!("pin-group-h-{}", g.id);
@@ -425,7 +435,7 @@ fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_h
         .hover(if menu_open { Color::TRANSPARENT } else { p.hover })
         // Commit without `tx.instant()` so the chevron rotates smoothly over 150 ms (`CHEVRON`,
         // `packages/app/src/shell/titlebar/pinned-area.tsx:376`, `opencode#66265`).
-        .on_press_tx(move |s: &mut App, _tx: &mut Tx| {
+        .on_press(move |s: &mut App, _tx: &mut Tx| {
             pins::update(s, |d| d.toggle_group(&toggle_id));
         })
         // Top tabs open it under the group's start (official's hidden `Menu.Trigger`, `bottom-start`).
@@ -472,6 +482,13 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     if let Some(read_line) = read {
         lines.push(read_line);
     }
+    let muted = preferences::muted(&server, &id);
+    if !id.is_empty() {
+        lines.push(crate::session_menu::Line::Extra(Item::new(
+            "mute",
+            if muted { t!("sidebar.recent.unmute") } else { t!("sidebar.recent.mute") },
+        )));
+    }
     lines.push(crate::session_menu::Line::Sep);
     if let Some(sub) = copy_sub {
         lines.push(sub);
@@ -489,6 +506,7 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
         tx.instant();
         match picked {
             Some("rename") => crate::session_menu::rename_dialog::open(s, &target),
+            Some("mute") => preferences::update(s, preferences::Kind::Muted, &server, &id, !muted),
             Some("close") => pins::close(s, &pin, tx),
             Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
             Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
@@ -540,45 +558,25 @@ fn open_group_menu(s: &mut App, group_id: &str, at: rune::PopupAnchor, align: ru
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn seed_consolidated_scene(s: &mut App, side: bool) {
+    crate::scenes::open_scene(s);
+    s.finish_stream();
+    if side { crate::scenes::side_tabs(s); } else { s.settings.tab_layout = crate::layout_state::TabLayout::Horizontal; }
+    s.settings.sidebar_organize = crate::settings::Organize::Consolidated;
+    s.settings.navigation = crate::settings::Navigation::Tabs;
+    *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
+    let server = crate::servers::runtime::active(s).clone();
+    let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).take(3).map(|i| i.id.to_string()).collect();
+    if let Some(first) = ids.first() { pins::update(s, |d| d.pin(PinRef::new(server.clone(), first))); }
+    if let Some(second) = ids.get(1) { pins::update(s, |d| d.create_group(PinRef::new(server.clone(), second), "g1".into(), "Focus".into(), PinColor::Blue)); }
+    if let Some(third) = ids.get(2) { pins::update(s, |d| d.move_to_group(PinRef::new(server.clone(), third), "g1")); }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // Consolidated Tabs: one loose pinned session + one colored pin group (2 sessions), side tabs.
-    ("sidebar-consolidated", |s| {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        crate::scenes::side_tabs(s);
-        s.settings.sidebar_organize = crate::settings::Organize::Consolidated;
-        s.settings.navigation = crate::settings::Navigation::Tabs;
-        *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
-        let server = crate::servers::runtime::active(s).clone();
-        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).take(3).map(|i| i.id.clone()).collect();
-        if let Some(first) = ids.first() {
-            pins::update(s, |d| d.pin(PinRef::new(server.clone(), first)));
-        }
-        if let Some(second) = ids.get(1) {
-            pins::update(s, |d| d.create_group(PinRef::new(server.clone(), second), "g1".into(), "Focus".into(), PinColor::Blue));
-        }
-        if let Some(third) = ids.get(2) {
-            pins::update(s, |d| d.move_to_group(PinRef::new(server.clone(), third), "g1"));
-        }
-    }),
+    ("sidebar-consolidated", |s| seed_consolidated_scene(s, true)),
     // Consolidated Tabs in Top tabs with horizontal pinned area & group outline.
-    ("top-consolidated", |s| {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        s.settings.sidebar_organize = crate::settings::Organize::Consolidated;
-        s.settings.navigation = crate::settings::Navigation::Tabs;
-        s.settings.tab_layout = crate::layout_state::TabLayout::Horizontal;
-        *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
-        let server = crate::servers::runtime::active(s).clone();
-        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).take(3).map(|i| i.id.clone()).collect();
-        if let Some(first) = ids.first() {
-            pins::update(s, |d| d.pin(PinRef::new(server.clone(), first)));
-        }
-        if let Some(second) = ids.get(1) {
-            pins::update(s, |d| d.create_group(PinRef::new(server.clone(), second), "g1".into(), "Focus".into(), PinColor::Blue));
-        }
-        if let Some(third) = ids.get(2) {
-            pins::update(s, |d| d.move_to_group(PinRef::new(server.clone(), third), "g1"));
-        }
-    }),
+    ("top-consolidated", |s| seed_consolidated_scene(s, false)),
 ]);

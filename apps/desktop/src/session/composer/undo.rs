@@ -90,7 +90,7 @@ pub enum Event {
 pub enum Effect {
     /// Put `what` back.
     Run(Undoable),
-    /// Do `what` now: its toast went (or the app quits) and it was waiting for that.
+    /// Do `what` now: its toast went, was replaced in place, or the app quits while it was waiting.
     Commit(Undoable),
 }
 
@@ -101,7 +101,12 @@ impl Undos {
     pub fn step(&mut self, event: Event) -> Option<Effect> {
         match event {
             Event::Offered { toast, what } => {
-                self.offers.retain(|o| o.toast != toast);
+                // `status_toast::show` updates a matching toast in place without closing it,
+                // reusing its id. Replacing a pending deferred offer (e.g. consecutive session
+                // deletes) must commit the previous one rather than dropping it while its
+                // sessions remain hidden.
+                let at = self.offers.iter().position(|o| o.toast == toast);
+                let replaced = at.map(|i| self.offers.remove(i).what).filter(Undoable::deferred);
                 self.offers.push(Offer { toast, what });
                 // Kept by count only while nothing waits on them: a deferred one goes when its toast does.
                 let over = self.offers.len().saturating_sub(MAX);
@@ -111,7 +116,7 @@ impl Undos {
                     dropped += usize::from(drop);
                     !drop
                 });
-                None
+                replaced.map(Effect::Commit)
             }
             Event::ToastClosed(toast) => {
                 let at = self.offers.iter().position(|o| o.toast == toast)?;
@@ -134,11 +139,35 @@ impl Undos {
 /// `what` was just done: a toast titled `title` offers it back. A run with no server to undo
 /// against (a story, a fixture) offers nothing and does a deferred `what` at once.
 pub fn offer(s: &mut App, title: &str, what: Undoable) {
+    let _ = offer_tracked(s, title, what);
+}
+
+fn record_offer(s: &mut App, toast: u64, what: Undoable) {
+    if let Some(Effect::Commit(prev)) = s.composer_ext.undos.step(Event::Offered { toast, what }) {
+        commit(s, prev, &mut Tx::default());
+    }
+}
+
+/// Like [`offer`], returning the toast id when a toast was posted so a keyboard undo stack can
+/// dismiss it if ⌘Z runs first.
+pub fn offer_tracked(s: &mut App, title: &str, what: Undoable) -> Option<u64> {
     if !s.live() {
-        return commit(s, what, &mut Tx::default());
+        commit(s, what, &mut Tx::default());
+        return None;
     }
     let toast = crate::status_toast::undoable(s, title);
-    let _ = s.composer_ext.undos.step(Event::Offered { toast, what });
+    if toast == 0 {
+        commit(s, what, &mut Tx::default());
+        return None;
+    }
+    record_offer(s, toast, what);
+    Some(toast)
+}
+
+/// Drops a pending non-deferred offer and closes its toast after keyboard ⌘Z handled it.
+pub fn dismiss_offer(s: &mut App, toast: u64) {
+    let _ = s.composer_ext.undos.step(Event::ToastClosed(toast));
+    crate::status_toast::dismiss_id(s, toast);
 }
 
 /// [`offer`] in every run, a story's too: for what is done at once and put back without a
@@ -146,7 +175,9 @@ pub fn offer(s: &mut App, title: &str, what: Undoable) {
 pub fn offer_now(s: &mut App, title: &str, what: Undoable) {
     debug_assert!(!what.deferred());
     let toast = crate::status_toast::undoable(s, title);
-    let _ = s.composer_ext.undos.step(Event::Offered { toast, what });
+    if toast != 0 {
+        record_offer(s, toast, what);
+    }
 }
 
 /// `session` was just archived (`by`), having shown as `was`: the toast offering the newest
@@ -160,7 +191,9 @@ pub fn archived(s: &mut App, session: Archived, was: TabWas, by: By) {
     let open = s.composer_ext.undos.trail.newest().map(|(t, _)| t).filter(|t| s.composer_ext.undos.offers(*t));
     let toast = open.unwrap_or_else(|| {
         let toast = crate::status_toast::undoable(s, &archived_title(1));
-        let _ = s.composer_ext.undos.step(Event::Offered { toast, what: Undoable::Archived });
+        if toast != 0 {
+            record_offer(s, toast, Undoable::Archived);
+        }
         toast
     });
     let now = *s.clock;
@@ -201,12 +234,19 @@ pub fn pressed(s: &mut App, toast: u64, tx: &mut Tx) {
         }
         return;
     }
-    run(s, what, tx);
+    run(s, what, toast, tx);
 }
 
-/// ⌘Z or ⇧⌘Z (Edit › Undo and Redo send them) with no text field to take it: the newest archives
-/// come back, or the last ones brought back are archived again. A held key's repeats do
-/// nothing, so holding ⌘Z can't empty the trail. Whether it took the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Archive,
+    Sections,
+    TabGroups,
+}
+
+/// ⌘Z or ⇧⌘Z (Edit › Undo and Redo send them) with no text field to take it: runs the newest
+/// undoable action across archived sessions, sidebar sections, and manual tab groups. A held
+/// key's repeats do nothing, so holding ⌘Z can't empty the stack. Whether it took the key.
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(redo) = undo_chord(ev) else { return false };
     // Settings, a dialog, a menu, a model picker, a lightbox, a plugin's popover or Search
@@ -214,34 +254,43 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.settings_open() || !s.kernel.overlays.is_empty() || crate::popup::modal_open_below_popup(s) || s.plugins.overlay.is_open() {
         return false;
     }
-    if !s.composer_ext.undos.trail.can(redo, *s.clock) {
+    let now = *s.clock;
+    let candidates = [
+        s.composer_ext.undos.trail.latest_at(redo, now).map(|at| (at, Source::Archive)),
+        crate::tabs::sections::undo_at(s, redo).map(|at| (at, Source::Sections)),
+        crate::tabs::groups::undo_at(s, redo).map(|at| (at, Source::TabGroups)),
+    ];
+    let Some((_, winner)) = candidates.into_iter().flatten().max_by(|(a, _), (b, _)| a.total_cmp(b)) else {
         return false;
-    }
+    };
     if tx.key_repeat() {
         return true;
     }
-    if redo {
-        if let Some(archive_trail::Effect::Archive(sessions)) = s.composer_ext.undos.trail.step(archive_trail::Event::Redo) {
-            for (server, id) in sessions {
-                crate::servers::runtime::with_server(s, &server, |s| s.archive_session_as(&id, By::Redo, tx));
+    match winner {
+        Source::Sections => crate::tabs::sections::run_undo(s, redo, tx),
+        Source::TabGroups => crate::tabs::groups::run_undo(s, redo, tx),
+        Source::Archive => {
+            if redo {
+                if let Some(archive_trail::Effect::Archive(sessions)) = s.composer_ext.undos.trail.step(archive_trail::Event::Redo) {
+                    for (server, id) in sessions {
+                        crate::servers::runtime::with_server(s, &server, |s| s.archive_session_as(&id, By::Redo, tx));
+                    }
+                }
+                return true;
             }
+            if let Some(archive_trail::Effect::Unarchive(batch)) = s.composer_ext.undos.trail.step(archive_trail::Event::Undo { now }) {
+                dismiss_offer(s, batch.toast);
+                let count = batch.sessions.len();
+                restore(s, batch, tx);
+                let title = match count {
+                    1 => opencode_i18n::t!("rune.undo.sessionRestored").to_owned(),
+                    _ => opencode_i18n::t!("rune.undo.sessionsRestored", count = count),
+                };
+                crate::status_toast::say(s, title, "");
+            }
+            true
         }
-        return true;
     }
-    let now = *s.clock;
-    if let Some(archive_trail::Effect::Unarchive(batch)) = s.composer_ext.undos.trail.step(archive_trail::Event::Undo { now }) {
-        // Its toast, if it still shows, has nothing left to offer.
-        let _ = s.composer_ext.undos.step(Event::ToastClosed(batch.toast));
-        crate::status_toast::dismiss_id(s, batch.toast);
-        let count = batch.sessions.len();
-        restore(s, batch, tx);
-        let title = match count {
-            1 => opencode_i18n::t!("rune.undo.sessionRestored").to_owned(),
-            _ => opencode_i18n::t!("rune.undo.sessionsRestored", count = count),
-        };
-        crate::status_toast::say(s, title, "");
-    }
-    true
 }
 
 /// Whether `ev` is Undo (`Some(false)`) or Redo: ⌘Z and ⇧⌘Z, and Ctrl+Y off macOS.
@@ -308,7 +357,7 @@ fn commit(s: &mut App, what: Undoable, tx: &mut Tx) {
     }
 }
 
-fn run(s: &mut App, what: Undoable, tx: &mut Tx) {
+fn run(s: &mut App, what: Undoable, toast: u64, tx: &mut Tx) {
     match what {
         Undoable::DraftTab { draft } => s.reopen_closed(Some(&draft), false, tx),
         Undoable::Window { id } => crate::windows::reopen(s, &id),
@@ -318,7 +367,7 @@ fn run(s: &mut App, what: Undoable, tx: &mut Tx) {
         Undoable::Deleted { server, hidden, .. } => s.undelete(&server, hidden),
         Undoable::Unqueued { session, removed } => s.unwithdraw(&session, removed),
         Undoable::Comment(discarded) => s.restore_discarded_comment(discarded, tx),
-        Undoable::Sections(doc) => crate::tabs::sections::put_back(s, *doc),
+        Undoable::Sections(doc) => crate::tabs::sections::put_back(s, *doc, toast),
         Undoable::DeletedMany(all) => {
             for (server, _, hidden) in all {
                 s.undelete(&server, hidden);

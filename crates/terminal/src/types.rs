@@ -1,5 +1,7 @@
 //! Shared snapshot, cell, cursor, scrollback, selection, and input types for `crates/terminal`.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::c_int;
 use std::sync::Arc;
 
@@ -27,14 +29,14 @@ impl CursorShape {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorSnapshot {
-    pub in_viewport: bool,
     pub col: u16,
     pub row: u16,
+    pub shape: CursorShape,
+    pub in_viewport: bool,
     pub wide_tail: bool,
     pub visible: bool,
     pub blinking: bool,
     pub password_input: bool,
-    pub shape: CursorShape,
 }
 
 impl Default for CursorSnapshot {
@@ -105,17 +107,23 @@ impl CellFlags {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Packed 16-byte terminal cell (`40 B -> 16 B`, `-60%`, `Copy` with zero drop glue).
+///
+/// Cell backgrounds and selection fills are run-length encoded once per row in
+/// [`TerminalRow::bg_spans`] rather than duplicated in every cell; multi-codepoint grapheme
+/// clusters reference their UTF-8 slice inside [`TerminalRow::text`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderedCell {
     pub grapheme: crate::grapheme::Grapheme,
-    pub width: u8,
-    pub fg: Rgb,
-    pub bg: Option<Rgb>,
     pub underline_color: Option<Rgb>,
-    pub underline: UnderlineKind,
     pub flags: CellFlags,
+    pub fg: Rgb,
+    pub width: u8,
+    pub underline: UnderlineKind,
     pub selected: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<RenderedCell>() == 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BgSpan {
@@ -138,6 +146,38 @@ pub struct TerminalRow {
 impl TerminalRow {
     pub fn trimmed_text(&self) -> &str {
         self.text.trim_end_matches(' ')
+    }
+
+    /// Resolves a multi-codepoint [`crate::Grapheme`] slice stored in [`Self::text`].
+    pub fn cluster_str(&self, grapheme: crate::grapheme::Grapheme) -> &str {
+        grapheme
+            .slice_range()
+            .and_then(|(start, end)| self.text.get(start..end))
+            .unwrap_or_default()
+    }
+
+    /// Appends `cell`'s UTF-8 text (or `' '` when empty) directly to `out`.
+    pub fn push_cell_text(&self, cell: &RenderedCell, out: &mut String) {
+        if cell.grapheme.is_empty() {
+            out.push(' ');
+        } else {
+            cell.grapheme.push_to(&self.text, out);
+        }
+    }
+
+    /// Allocates an owned `String` for `cell`'s grapheme (used for wide/emoji pinned glyphs).
+    pub fn cell_string(&self, cell: &RenderedCell) -> String {
+        let mut out = String::new();
+        cell.grapheme.push_to(&self.text, &mut out);
+        out
+    }
+
+    /// Approximate heap + struct bytes retained by this extracted row.
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.cells.capacity().saturating_mul(std::mem::size_of::<RenderedCell>()))
+            .saturating_add(self.bg_spans.capacity().saturating_mul(std::mem::size_of::<BgSpan>()))
+            .saturating_add(self.text.capacity())
     }
 }
 
@@ -218,12 +258,23 @@ impl TerminalSnapshot {
         self.screen_rows.get(row).map_or("", |r| r.trimmed_text())
     }
 
-    pub fn viewport_text(&self) -> String {
-        let mut lines: Vec<&str> = self.screen_rows.iter().map(|r| r.trimmed_text()).collect();
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
+    /// Approximate heap bytes retained by this published snapshot and its extracted screen rows.
+    pub fn estimated_bytes(&self) -> usize {
+        let rows_bytes = self
+            .screen_rows
+            .iter()
+            .map(|r| r.estimated_bytes())
+            .fold(0usize, usize::saturating_add);
+        let find_bytes = self.find.as_ref().map_or(0, |f| {
+            f.hits.capacity().saturating_mul(std::mem::size_of::<FindHit>())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(self.screen_rows.capacity().saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()))
+            .saturating_add(rows_bytes)
+            .saturating_add(self.title.capacity())
+            .saturating_add(self.pwd.capacity())
+            .saturating_add(self.marks.capacity().saturating_mul(std::mem::size_of::<(u16, crate::CommandMark)>()))
+            .saturating_add(find_bytes)
     }
 }
 
@@ -242,20 +293,6 @@ pub enum GridPoint {
     Viewport { col: u16, row: u16 },
     Screen { col: u16, row: u32 },
     Active { col: u16, row: u16 },
-}
-
-impl GridPoint {
-    pub(crate) fn to_ffi(self) -> GhosttyPoint {
-        match self {
-            Self::Viewport { col, row } => {
-                GhosttyPoint::new(GHOSTTY_POINT_TAG_VIEWPORT, col, u32::from(row))
-            }
-            Self::Screen { col, row } => GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, col, row),
-            Self::Active { col, row } => {
-                GhosttyPoint::new(GHOSTTY_POINT_TAG_ACTIVE, col, u32::from(row))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,14 +322,14 @@ pub enum KeyAction {
 
 #[derive(Clone, Debug)]
 pub struct KeyInput {
+    pub text: Option<String>,
+    pub unshifted_codepoint: Option<u32>,
     pub key: GhosttyKey,
     pub action: KeyAction,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
     pub cmd: bool,
-    pub text: Option<String>,
-    pub unshifted_codepoint: Option<u32>,
 }
 
 impl KeyInput {
@@ -331,10 +368,10 @@ pub enum MouseBtn {
 
 #[derive(Clone, Copy, Debug)]
 pub struct MouseInput {
-    pub kind: MouseKind,
-    pub button: MouseBtn,
     pub x_px: f32,
     pub y_px: f32,
+    pub kind: MouseKind,
+    pub button: MouseBtn,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
@@ -348,3 +385,14 @@ pub enum VtEvent {
     PwdChanged(String),
     RenderHold(bool),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CursorSnapshot>() <= 12);
+    assert!(std::mem::size_of::<ScrollbarSnapshot>() <= 32);
+    assert!(std::mem::size_of::<BgSpan>() <= 10);
+    assert!(std::mem::size_of::<FindHit>() <= 8);
+    assert!(std::mem::size_of::<KeyInput>() <= 48);
+    assert!(std::mem::size_of::<MouseInput>() <= 16);
+    assert!(std::mem::size_of::<VtEvent>() <= 32);
+};

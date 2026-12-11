@@ -6,7 +6,11 @@
 
 const plugin = require("@opencode/plugin");
 const machine = require("./machine");
-const panel = require("./panel");
+
+let _panel = null;
+function getPanel() {
+    return _panel || (_panel = require("./panel"));
+}
 
 const INSTRUCTIONS =
     "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
@@ -21,9 +25,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
     const chats = Store.SessionValue("chats", { chats: [] });
     const state = machine.new();
-    let handle = null;
+    // Window-half redraw signal: bumps only this plugin half's epoch without invalidating unrelated plugins.
+    const changed = ctx.CreateSignal();
     function refresh() {
-        if (handle) handle.Refresh();
+        changed.Fire();
     }
     // Ids handed out by this window, so two asks in one millisecond differ.
     let counter = 0;
@@ -210,7 +215,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // One tab per question, titled by it.
-    handle = ctx.AddPanel({
+    ctx.AddPanel({
         id: "main",
         title: I18n.T("tab.title"),
         icon: "comment",
@@ -235,9 +240,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 delete unread[key];
                 task.defer(refresh);
             }
-            return panel.render(env, view, props);
+            return getPanel().render(env, view, props);
         },
-        label: (view, props) => panel.label(env, view, props),
+        label: (view, props) => getPanel().label(env, view, props),
         onClose: (props) => {
             if (props.instance) {
                 delete env.copied[props.instance];

@@ -10,7 +10,7 @@ use rune::{El, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use session_view::focus::FocusExt;
 use session_view::palette::Pal;
-use session_view::style::{INSTANT, activity_ring_sized};
+use session_view::style::{INSTANT, activity_ring_sized, activity_ring_static};
 
 use crate::{SubagentModel, SubagentsHost, open_parent, run_clock, run_time, subtree_running};
 
@@ -23,11 +23,6 @@ pub fn subagent_page(host: &dyn SubagentsHost) -> Option<&SessionInfo> {
 /// The write that sends `prompt` to `session`, a subagent's as any other.
 pub fn send_write(_host: &dyn SubagentsHost, session: &str, prompt: Prompt) -> Write {
     Write::Send { session: session.to_owned(), prompt }
-}
-
-/// Whether the open page is a subagent's with nothing typed in its composer.
-pub fn composer_empty(host: &dyn SubagentsHost) -> bool {
-    subagent_page(host).is_some() && host.composer_is_empty()
 }
 
 /// Esc on a subagent's page: back to the session that started it
@@ -57,14 +52,14 @@ fn run_ms(host: &dyn SubagentsHost, info: &SessionInfo, running: bool) -> i64 {
     let (end, start) = if running {
         let now = host.now_ms();
         let since_idle = info.idle.unwrap_or(info.created);
-        let start = match info.busy {
+        let start = match info.busy.get() {
             Some(busy) if busy >= info.created && busy >= since_idle && busy <= now => busy,
             _ => host.run_started(&info.id, None),
         };
         (run_clock(host), start)
     } else {
         let end = info.idle.unwrap_or(info.updated);
-        let start = match info.busy {
+        let start = match info.busy.get() {
             Some(busy) if busy >= info.created && busy <= end => busy,
             _ => info.created,
         };
@@ -84,7 +79,7 @@ pub fn status_line<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> O
     if host.session_info(id).is_none_or(|i| i.parent.is_none()) {
         return None;
     }
-    let back = build_back_shell(p, host.shows_esc_keycap()).on_press_tx(|s: &mut H, tx: &mut Tx| back_to_parent(s, tx));
+    let back = build_back_shell(p, host.shows_esc_keycap()).on_press(|s: &mut H, tx: &mut Tx| back_to_parent(s, tx));
     build_status_line(host, p, id, back)
 }
 
@@ -143,7 +138,7 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
     let (glyph, status, (tone, icon_tone)) = if running {
         (None, Some(opencode_i18n::t!("session.child.status.running")), quiet)
     } else {
-        match info.outcome.as_deref() {
+        match info.outcome_str() {
             Some("succeeded") => (Some(&ic::CHECK), Some(opencode_i18n::t!("session.child.status.succeeded")), quiet),
             // Official `subagent-bar.tsx:53-55` uses `close` for both failed and interrupted runs.
             Some("failed") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.failed")), (p.danger, p.danger)),
@@ -192,7 +187,7 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
     let summary = if fits {
         summary
     } else {
-        summary.clip_fade_linear(0.0, 0.0, if overflows { SUMMARY_FADE } else { 0.0 }, 0.0)
+        summary.clip_fade_x_linear(0.0, if overflows { SUMMARY_FADE } else { 0.0 })
     };
     let mut line = row()
         .key("subagent-bar")
@@ -209,7 +204,7 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
         let mark = el().key("status-icon").size(16.0, 16.0).center();
         line = line.child(match glyph {
             Some(g) => mark.child(icon(g, 14.0).color(icon_tone)),
-            None => mark.child(activity_ring_sized(p, 16.0)),
+            None => mark.child(if host.software_decorative_reduced() { activity_ring_static(p, 16.0) } else { activity_ring_sized(p, 16.0) }),
         });
     }
     Some(col().key("subagent-status").w_full().min_w(0.0).center().child(line.child(summary).child(back)))

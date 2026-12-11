@@ -22,12 +22,15 @@ pub struct ModelPrefs {
     /// The effort last chosen for each model, by `provider:id`: one of its efforts, or
     /// `default` for none (`ModelState.variant`, keyed `provider/model` there).
     variants: BTreeMap<String, String>,
+    /// The speed last chosen for each model, by `provider:id` (`ModelState.speed`, keyed
+    /// `provider/model` there; absent means standard speed).
+    speeds: BTreeMap<String, String>,
     write: Option<Write>,
 }
 
 fn keys(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten()
-        .filter_map(|m| Some(format!("{}:{}", m["providerID"].as_str()?, m["modelID"].as_str()?)))
+        .filter_map(|m| Some([m["providerID"].as_str()?, ":", m["modelID"].as_str()?].concat()))
         .collect()
 }
 
@@ -41,12 +44,15 @@ impl ModelPrefs {
         let mut recent = keys(&v["recent"]);
         recent.truncate(RECENT_LIMIT);
         let user = v["user"].as_array().into_iter().flatten()
-            .filter_map(|m| Some((format!("{}:{}", m["providerID"].as_str()?, m["modelID"].as_str()?), m["visibility"].as_str()? == "show")))
+            .filter_map(|m| Some(([m["providerID"].as_str()?, ":", m["modelID"].as_str()?].concat(), m["visibility"].as_str()? == "show")))
             .collect();
         let variants = v["variant"].as_object().into_iter().flatten()
-            .filter_map(|(k, variant)| Some((k.split_once('/').map(|(p, m)| format!("{p}:{m}"))?, variant.as_str()?.to_owned())))
+            .filter_map(|(k, variant)| Some((k.split_once('/').map(|(p, m)| [p, ":", m].concat())?, variant.as_str()?.to_owned())))
             .collect();
-        ModelPrefs { favorites: keys(&v["favorite"]), recent, user, variants, write }
+        let speeds = v["speed"].as_object().into_iter().flatten()
+            .filter_map(|(k, speed)| Some((k.split_once('/').map(|(p, m)| [p, ":", m].concat())?, speed.as_str()?.to_owned())))
+            .collect();
+        ModelPrefs { favorites: keys(&v["favorite"]), recent, user, variants, speeds, write }
     }
 
     pub fn is_favorite(&self, key: &str) -> bool {
@@ -81,8 +87,22 @@ impl ModelPrefs {
 
     /// A pick: first in Recent, once.
     pub fn picked(&mut self, key: &str) {
-        self.recent.retain(|k| k != key);
-        self.recent.insert(0, key.to_owned());
+        match self.recent.iter().position(|k| k == key) {
+            // Already listed: move it first in place, with no allocation and one shift of its
+            // prefix; a stored list that named it twice drops the later copies.
+            Some(at) => {
+                if self.recent[at + 1..].iter().any(|k| k == key) {
+                    let mut seen = false;
+                    self.recent.retain(|k| k != key || !std::mem::replace(&mut seen, true));
+                }
+                self.recent[..=at].rotate_right(1);
+            }
+            // New: drop what falls off the end first, so the insert shifts at most four keys.
+            None => {
+                self.recent.truncate(RECENT_LIMIT - 1);
+                self.recent.insert(0, key.to_owned());
+            }
+        }
         self.recent.truncate(RECENT_LIMIT);
         self.save();
     }
@@ -95,10 +115,56 @@ impl ModelPrefs {
     /// Remembers the model `key`'s effort; "" is its default (`models.tsx` `setVariant`).
     pub fn set_variant(&mut self, key: &str, variant: &str) {
         let variant = if variant.is_empty() { "default" } else { variant };
-        if self.variants.get(key).is_some_and(|v| v == variant) {
-            return;
+        if let Some(cur) = self.variants.get_mut(key) {
+            if cur == variant {
+                return;
+            }
+            cur.clear();
+            cur.push_str(variant);
+        } else {
+            self.variants.insert(key.to_owned(), variant.to_owned());
         }
-        self.variants.insert(key.to_owned(), variant.to_owned());
+        self.save();
+    }
+
+    /// The speed last chosen for the standard model `key`; `None` means standard speed.
+    pub fn speed(&self, key: &str) -> Option<&str> {
+        self.speeds.get(key).map(String::as_str)
+    }
+
+    /// Remembers the speed last chosen for standard model `key` (`models.tsx` `speed.remember`).
+    pub fn set_speed(&mut self, key: &str, speed: Option<&str>) {
+        match speed {
+            Some(s) if !s.is_empty() => {
+                if let Some(cur) = self.speeds.get_mut(key) {
+                    if cur == s {
+                        return;
+                    }
+                    cur.clear();
+                    cur.push_str(s);
+                } else {
+                    self.speeds.insert(key.to_owned(), s.to_owned());
+                }
+            }
+            _ => {
+                if self.speeds.remove(key).is_none() {
+                    return;
+                }
+            }
+        }
+        self.save();
+    }
+
+    /// Stars or unstars `standard_key`, removing any legacy speed-variant entries that map to it.
+    pub fn toggle_favorite_standard(&mut self, standard_key: &str, normalize: impl Fn(&str) -> String) {
+        // One pass and one `normalize` per key: whether any key maps to it is whether `retain`
+        // dropped one.
+        let before = self.favorites.len();
+        self.favorites.retain(|k| normalize(k) != standard_key);
+        let had = self.favorites.len() != before;
+        if !had {
+            self.favorites.insert(0, standard_key.to_owned());
+        }
         self.save();
     }
 
@@ -111,7 +177,13 @@ impl ModelPrefs {
         let variant: serde_json::Map<String, Value> = self.variants.iter()
             .filter_map(|(k, variant)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(variant))))
             .collect();
-        let body = json!({ "favorite": refs(&self.favorites), "recent": refs(&self.recent), "user": user, "variant": variant }).to_string();
-        write(body);
+        let speed: serde_json::Map<String, Value> = self.speeds.iter()
+            .filter_map(|(k, sp)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(sp))))
+            .collect();
+        let mut obj = json!({ "favorite": refs(&self.favorites), "recent": refs(&self.recent), "user": user, "variant": variant });
+        if !speed.is_empty() {
+            obj["speed"] = Value::Object(speed);
+        }
+        write(obj.to_string());
     }
 }

@@ -43,7 +43,7 @@ pub(super) fn detail_row(p: &Pal, look: Look, key: &str, i: &super::menu::Item) 
         .pr(look.pad_r)
         .gap(look.gap)
         .center_y()
-        .children(i.glyph.and_then(super::menu::Glyph::mono).map(|g| icon(g, 16.0).color(p.icon_muted)))
+        .children(i.glyph.as_ref().and_then(super::menu::Glyph::mono).map(|g| icon(g, 16.0).color(p.icon_muted)))
         .child(text(i.title.clone()).font(TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04)).color(p.text).truncate_fade().shrink())
 }
 
@@ -56,7 +56,7 @@ pub(super) fn status_mark(p: &Pal, indicator: Indicator) -> El {
         Indicator::Unreachable => dot(crate::widgets::status_ink(p, "failed")),
         Indicator::Unknown => dot(p.icon_faint),
         Indicator::Auth => slot().label_static(opencode_i18n::t!("server.status.authentication")).child(icon(&ic::LOCK, 12.0).color(p.icon_muted)),
-        Indicator::Connecting => slot().label_static(opencode_i18n::t!("server.status.connecting")).child(rune_kit::Loader::new().size(12.0).build(kit(p))),
+        Indicator::Connecting => slot().label_static(opencode_i18n::t!("server.status.connecting")).child(rune_kit::Loader::new().size(12.0).build(&kit(p))),
         Indicator::Incompatible => icon(&ic::WARNING, 16.0).color(p.v1_icon_warning),
     }
 }

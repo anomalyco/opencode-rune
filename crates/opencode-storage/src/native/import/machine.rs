@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use rune::machine::Effects;
+use rune_core::machine::Effects;
 
 /// Files whose every imported row was read back, after a checkpoint, through a fresh
 /// connection. Built only by [`step`] on [`ImportEvent::Verified`].
@@ -112,7 +112,7 @@ fn transition(state: ImportState, event: ImportEvent) -> (ImportState, Effects<I
         (S::ScanningSources { seed_settled: false }, Ev::NoRuneFiles { fresh: true }) => (S::SeedingFromOfficial, Effects::one(E::Seed)),
         (S::ScanningSources { .. }, Ev::NoRuneFiles { .. }) => (S::Ready, Effects::two(E::MarkGroupsSettled, E::MarkSeedSettled)),
         (S::ImportingLegacyFiles { files }, Ev::CommittedAndCheckpointed) => (S::VerifyingImport { files }, Effects::one(E::Verify)),
-        (S::ImportingLegacyFiles { .. }, Ev::ImportFailed { error }) => (S::Ready, Effects::one(E::Report(format!("legacy import failed, files kept: {error}")))),
+        (S::ScanningSources { .. } | S::ImportingLegacyFiles { .. }, Ev::ImportFailed { error }) => (S::Ready, Effects::one(E::Report(format!("legacy import failed, files kept: {error}")))),
         (S::VerifyingImport { .. }, Ev::Verified { matched, mismatched }) => {
             let kept = mismatched.len();
             let report = (kept > 0).then(|| E::Report(format!("{kept} legacy file(s) didn't verify and stay on disk: {mismatched:?}")));

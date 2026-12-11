@@ -1,5 +1,7 @@
 //! A session's undelivered prompts: queued or steering, as the server delivers them.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 
 /// How the server delivers a prompt sent while the session is busy: `Steer` joins the running
@@ -59,23 +61,49 @@ pub fn parse_inbox_item(v: &Value) -> Option<InboxItem> {
         crate::mention::set_user_path_attachments(&s(id), refs);
         set_user_comments(&s(id), comments);
     }
+    let secrets = parse_attached_secrets(&payload["metadata"]);
     let delivery = Delivery::parse(&item["delivery"])?;
     let id = s(id);
+    if !secrets.is_empty() {
+        set_user_secrets(&id, secrets);
+    }
     {
         let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         store.insert(id.clone(), payload.clone());
         INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
     }
-    Some(InboxItem { id, text, delivery, files: parse_attachments(&payload["files"]) })
+    let files = parse_user_attachments(&payload["files"]);
+    let item = InboxItem { id, text, delivery, files };
+    sync_steer_files(&item);
+    Some(item)
+}
+
+fn sync_steer_files(item: &InboxItem) {
+    if item.delivery == Delivery::Steer && !item.files.is_empty() && user_files(&item.id).is_empty() {
+        set_user_files(&item.id, item.files.clone());
+    }
 }
 
 static INBOX_PAYLOAD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+static INBOX_PAYLOAD_STORE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+
 /// Undelivered prompts' payloads as the server holds them, by inbox id. `InboxItem` has no field
 /// for it, so apps that build one as a literal keep compiling; editing a queued prompt reads it.
 fn inbox_payload_store() -> &'static Mutex<HashMap<String, Value>> {
-    static STORE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
-    STORE.get_or_init(Default::default)
+    INBOX_PAYLOAD_STORE.get_or_init(Default::default)
+}
+
+pub(crate) fn store_bytes() -> usize {
+    let Some(lock) = INBOX_PAYLOAD_STORE.get() else { return 0 };
+    let map = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut total = map.capacity().saturating_mul(size_of::<String>() + size_of::<Value>() + 1);
+    for (id, val) in map.iter() {
+        total = total
+            .saturating_add(id.capacity())
+            .saturating_add(crate::json::value_heap_bytes(val));
+    }
+    total
 }
 
 /// The payload of inbox item `id`, once listed or admitted.
@@ -89,7 +117,7 @@ pub fn inbox_payload(id: &str) -> Option<Value> {
 /// Drops the raw admission payload once a queued/steered prompt is delivered to the transcript:
 /// delivered `Message::User` reuses the inbox item's id, so `retain_user_messages` would otherwise
 /// pin its raw JSON (including inline base64 attachments) for the transcript's entire lifetime.
-pub(crate) fn forget_inbox_payload(id: &str) {
+pub fn forget_inbox_payload(id: &str) {
     if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -196,6 +224,15 @@ impl Inbox {
         std::mem::take(&mut self.notice_effects)
     }
 
+    /// True when the entry holds no items, compaction, notices, pending effects, or sync mark.
+    pub fn is_prunable(&self) -> bool {
+        !self.synced
+            && self.items.is_empty()
+            && self.compaction.is_none()
+            && self.notices.is_empty()
+            && self.notice_effects.is_empty()
+    }
+
     /// Steps the waiting notice `id` (or a new one, when admitted), dropping it once it's done.
     fn step_notice(&mut self, id: &str, event: NoticeEvent) {
         let at = self.notices.iter().position(|n| matches!(n, NoticeState::Waiting(w) if w.id == id));
@@ -223,6 +260,7 @@ impl Inbox {
 
     /// Adds `item`, or replaces the one with its id in place.
     pub fn upsert(&mut self, item: InboxItem) {
+        sync_steer_files(&item);
         match self.items.iter_mut().find(|i| i.id == item.id) {
             Some(slot) => *slot = item,
             None => self.items.push(item),
@@ -235,7 +273,11 @@ impl Inbox {
     }
 
     pub fn set_delivery(&mut self, id: &str, delivery: Delivery) -> bool {
-        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| std::mem::replace(&mut i.delivery, delivery) != delivery)
+        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| {
+            let changed = std::mem::replace(&mut i.delivery, delivery) != delivery;
+            sync_steer_files(i);
+            changed
+        })
     }
 
     /// Reconcile the complete inbox returned by the server.

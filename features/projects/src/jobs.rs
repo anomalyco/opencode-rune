@@ -26,6 +26,13 @@ pub enum ProjectsJob {
         server: Server,
         request: RemoteRequest,
     },
+    /// Local filesystem directory listing fallback (used on Linux when `xdg-desktop-portal` is
+    /// unavailable and no live local server handle is connected).
+    Local {
+        home: String,
+        start: String,
+        request: RemoteRequest,
+    },
 }
 
 /// Off-thread request for the remote directory picker dialog.
@@ -70,12 +77,12 @@ pub fn execute_remote(srv: &Server, request: RemoteRequest) -> ProjectsReply {
         RemoteRequest::Locate { attempt } => {
             // `bootstrapGlobal`: the home is inferred from the server's location or its project's.
             let v = srv.get("/api/location").ok();
-            let location = v.as_ref().and_then(|v| field_text(v, &["directory"]));
+            let location = v.as_ref().and_then(|v| field_text(v, "directory")).map(str::to_owned);
             let home = v.as_ref().and_then(|v| {
-                [location.clone(), field_text(&v["project"], &["directory"])]
+                [location.as_deref(), field_text(&v["project"], "directory")]
                     .into_iter()
                     .flatten()
-                    .map(|d| remote_picker::infer_home(&d))
+                    .map(remote_picker::infer_home)
                     .find(|h| !h.is_empty())
             });
             ProjectsReply::RemoteLocated { attempt, home, location }
@@ -87,12 +94,28 @@ pub fn execute_remote(srv: &Server, request: RemoteRequest) -> ProjectsReply {
     }
 }
 
+/// Executes a local-filesystem directory picker request off the UI thread.
+pub fn execute_local(home: String, start: String, request: RemoteRequest) -> ProjectsReply {
+    match request {
+        RemoteRequest::Locate { attempt } => {
+            let home = (!home.is_empty()).then_some(home);
+            let location = (!start.is_empty()).then_some(start);
+            ProjectsReply::RemoteLocated { attempt, home, location }
+        }
+        RemoteRequest::ListDirs { dir, attempt, .. } => {
+            let dirs = remote_picker::read_local_dirs(&dir);
+            ProjectsReply::RemoteDirsListed { dir, attempt, dirs }
+        }
+    }
+}
+
 /// Executes any [`ProjectsJob`] off the UI thread, returning `None` if an active-server job has no
 /// live server handle.
 pub fn execute_job(active_server: Option<&Server>, job: ProjectsJob) -> Option<ProjectsReply> {
     match job {
         ProjectsJob::ImportSession { attempt, payload } => Some(execute_import(active_server?, attempt, payload)),
         ProjectsJob::Remote { server, request } => Some(execute_remote(&server, request)),
+        ProjectsJob::Local { home, start, request } => Some(execute_local(home, start, request)),
     }
 }
 
@@ -105,6 +128,7 @@ pub fn apply_reply(host: &mut dyn ProjectsHost, reply: ProjectsReply, tx: &mut T
     }
 }
 
-fn field_text(v: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| v[*k].as_str().filter(|t| !t.is_empty()).map(str::to_owned))
+/// The non-empty string at `v[key]`, borrowed from `v`.
+fn field_text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v[key].as_str().filter(|t| !t.is_empty())
 }

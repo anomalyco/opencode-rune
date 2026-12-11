@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use opencode_kit::servers::ServerKey;
 use opencode_ui::go_meter::{self, GoUsage};
 use opencode_ui::palette::Pal;
-use rune::{Align, Cx, El, Key, KeyEvent, Side, Tx, el};
+use rune::{Align, El, EscapeBand, Key, KeyEvent, Side, Tx};
 
 use crate::host::SettingsHost;
 use crate::jobs::{SettingsJob, SettingsRequest};
@@ -18,6 +18,9 @@ const TRIGGER_KEY: &str = "settings-go-usage-trigger";
 #[derive(Default)]
 pub struct State {
     pub by_server: HashMap<ServerKey, GoUsage>,
+    /// Monotonic per-server generation so stale in-flight replies from a prior account or
+    /// sign-out are discarded (`opencode#68413`).
+    pub generation: HashMap<ServerKey, u64>,
     pub open: bool,
     pub view_all_active: bool,
 }
@@ -25,11 +28,66 @@ pub struct State {
 /// Syncs `GET /api/experimental/usage/limits` for the active Settings server.
 pub fn load(host: &mut dyn SettingsHost) {
     let key = host.settings_pages().server.key.clone();
+    load_for(host, key);
+}
+
+fn load_for(host: &mut dyn SettingsHost, key: ServerKey) {
+    let generation = {
+        let g = host.settings_pages_mut().go_usage.generation.entry(key.clone()).or_insert(0);
+        *g = g.wrapping_add(1);
+        *g
+    };
     let active_dir = host.active_session_directory();
     host.spawn_job(SettingsJob::ForServer {
         server: key.clone(),
-        request: SettingsRequest::LoadGoUsage { key, active_dir },
+        request: SettingsRequest::LoadGoUsage { key, active_dir, generation },
     });
+}
+
+/// Drops cached Go usage for `server`, bumps its generation to discard stale in-flight replies,
+/// closes any open Go usage popover on `server`, and reloads while Settings -> Providers is open.
+pub fn invalidate(host: &mut dyn SettingsHost, server: &ServerKey) {
+    let viewing = host.settings_open()
+        && host.settings_pages().page == super::Page::Providers
+        && host.settings_pages().server.key == *server;
+    let close_popover = host.settings_pages().go_usage.open
+        && host.settings_pages().server.key == *server;
+    {
+        let st = &mut host.settings_pages_mut().go_usage;
+        st.by_server.remove(server);
+        if let Some(g) = st.generation.get_mut(server) {
+            *g = g.wrapping_add(1);
+        }
+    }
+    if close_popover {
+        close(host);
+    }
+    if viewing {
+        load_for(host, server.clone());
+    }
+}
+
+/// Applies a completed `LoadGoUsage` reply if its generation still matches the latest request.
+pub(crate) fn apply_loaded(host: &mut dyn SettingsHost, key: ServerKey, generation: u64, go: Option<GoUsage>) {
+    let current = host.settings_pages().go_usage.generation.get(&key).copied().unwrap_or(0);
+    if generation != current {
+        return;
+    }
+    let close_popover = go.is_none()
+        && host.settings_pages().go_usage.open
+        && host.settings_pages().server.key == key;
+    let st = &mut host.settings_pages_mut().go_usage;
+    match go {
+        Some(go) => {
+            st.by_server.insert(key, go);
+        }
+        None => {
+            st.by_server.remove(&key);
+        }
+    }
+    if close_popover {
+        close(host);
+    }
 }
 
 /// Closes the Settings Go usage popover if open.
@@ -91,53 +149,49 @@ pub fn key(host: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Inline Go meter trigger rendered on the connected `opencode-go` row once an allowance is known.
+/// While `State::open` is true, its dismiss scrim and anchored popover portal inline into
+/// `opencode_ui::portal::POPOVERS` so they escape Settings' scrollport without separate overlay
+/// layer rendering.
 pub fn trigger<H: SettingsHost + 'static>(s: &H, p: &Pal) -> Option<El> {
     let key = &s.settings_pages().server.key;
     let go = s.settings_pages().go_usage.by_server.get(key)?;
     let open = s.settings_pages().go_usage.open;
-    Some(go_meter::trigger::<H>(p, TRIGGER_KEY, go, s.now_minute_ms(), open, |s: &mut H, tx: &mut Tx| {
+    let now_ms = s.now_minute_ms();
+    let mut btn = go_meter::trigger::<H>(p, TRIGGER_KEY, go, now_ms, open, |s: &mut H, tx: &mut Tx| {
         toggle(s, tx);
-    }))
-}
-
-/// Anchored Go usage popover overlay mounted at `CHROME_POPUP` while `State::open` is true.
-pub fn overlay<H: SettingsHost + 'static>(s: &H, p: &Pal, _cx: &Cx<H>) -> Vec<El> {
-    if !s.settings_open() || !s.settings_pages().go_usage.open {
-        return Vec::new();
-    }
-    let key = &s.settings_pages().server.key;
-    let Some(go) = s.settings_pages().go_usage.by_server.get(key) else {
-        return Vec::new();
-    };
-    let active = s.settings_pages().go_usage.view_all_active;
-    let surface = go_meter::popover::<H>(
-        p,
-        "settings-go-usage-popover",
-        go,
-        s.now_minute_ms(),
-        active,
-        |s: &mut H| {
-            s.settings_pages_mut().go_usage.view_all_active = true;
-        },
-        |s: &mut H, tx: &mut Tx| {
-            open_all(s, tx);
-        },
-    )
-    .on_press(|_: &mut H| {});
-
-    let scrim = el()
-        .key("settings-go-usage-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .focusable(false)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| {
+    });
+    if open {
+        let active = s.settings_pages().go_usage.view_all_active;
+        let surface = go_meter::popover::<H>(
+            p,
+            "settings-go-usage-popover",
+            go,
+            now_ms,
+            active,
+            |s: &mut H| {
+                s.settings_pages_mut().go_usage.view_all_active = true;
+            },
+            |s: &mut H, tx: &mut Tx| {
+                open_all(s, tx);
+            },
+        )
+        .on_press(|_: &mut H| {})
+        .escape_band(EscapeBand::POPOVER)
+        .on_escape(|s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            close(s);
+            tx.focus(TRIGGER_KEY, true);
+        });
+        let scrim = crate::dismiss_scrim::<H>("settings-go-usage-scrim", |s: &mut H, tx: &mut Tx| {
             tx.instant();
             close(s);
         });
-
-    let placed = surface
-        .anchored_fit(TRIGGER_KEY.to_owned(), Side::Bottom, Align::End, 6.0)
-        .anchored_round();
-    vec![scrim, placed]
+        let placed = surface
+            .anchored_fit(TRIGGER_KEY, Side::Bottom, Align::End, 6.0)
+            .anchored_round();
+        btn = btn
+            .portal(opencode_ui::portal::POPOVERS, scrim)
+            .portal(opencode_ui::portal::POPOVERS, placed);
+    }
+    Some(btn)
 }

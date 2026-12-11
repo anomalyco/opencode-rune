@@ -4,11 +4,12 @@
 //! Decouples background rendering unthrottle from security-sticky `agent_driven` so idle
 //! agent tabs return to 1 FPS + `was_hidden(1)` + released GPU textures once work finishes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use opencode_kit::servers::ServerKey;
 use rune::time::Instant;
+use rustc_hash::FxHashSet;
 
 use super::session::SessionAttachment;
 use crate::App;
@@ -120,6 +121,11 @@ pub(super) struct RpcHoldManager {
 }
 
 impl RpcHoldManager {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
     /// Returns `Some(earliest_cooldown_wake)` when every tracked hold and busy-session agent tab
     /// is already in its steady state (`Active` while ongoing, `Cooldown` with `now < until` while
     /// idle), avoiding per-frame `get_mut(&BROWSER_RPC)` churn during 30 s cooldowns and busy turns.
@@ -132,34 +138,31 @@ impl RpcHoldManager {
         now: Instant,
     ) -> Option<Option<Instant>> {
         let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
-        let is_ongoing = |hid: u64| {
-            sessions.values().any(|att| {
-                att.agent_tab_id.as_deref().and_then(|wid| att.wire_to_host.get(wid).copied()) == Some(hid)
-                    && super::reconcile::session_busy_on(app, &att.server_key, &att.session_id)
-            })
-        };
+        let mut busy_agent_tabs: Vec<u64> = Vec::new();
+        for att in sessions.values() {
+            if let Some(wid) = att.agent_tab_id.as_deref()
+                && let Some(&hid) = att.wire_to_host.get(wid)
+                && host.tab(hid).is_some()
+                && super::reconcile::session_busy_on(app, &att.server_key, &att.session_id)
+            {
+                if !self.states.contains_key(&hid) {
+                    return None;
+                }
+                busy_agent_tabs.push(hid);
+            }
+        }
         let mut earliest: Option<Instant> = None;
         for (&hid, &state) in &self.states {
             if host.tab(hid).is_none() {
                 return None;
             }
-            let ongoing = is_ongoing(hid);
+            let ongoing = busy_agent_tabs.contains(&hid);
             match (state, ongoing) {
                 (HoldState::Active, true) => {}
                 (HoldState::Cooldown { until }, false) if now < until => {
                     earliest = Some(earliest.map_or(until, |cur| cur.min(until)));
                 }
                 _ => return None,
-            }
-        }
-        for att in sessions.values() {
-            if let Some(wid) = att.agent_tab_id.as_deref()
-                && let Some(&hid) = att.wire_to_host.get(wid)
-                && !self.states.contains_key(&hid)
-                && host.tab(hid).is_some()
-                && super::reconcile::session_busy_on(app, &att.server_key, &att.session_id)
-            {
-                return None;
             }
         }
         Some(earliest)
@@ -174,8 +177,21 @@ impl RpcHoldManager {
         sessions: &mut BTreeMap<(ServerKey, String), SessionAttachment>,
         now: Instant,
     ) -> Option<Instant> {
-        let mut ongoing_tabs: HashSet<u64> = HashSet::new();
-        let mut touched_tabs: HashSet<u64> = HashSet::new();
+        if self.states.is_empty()
+            && sessions.values().all(|att| {
+                att.hold_touched.is_empty()
+                    && att.active_commands.is_empty()
+                    && att.trace_recording.as_ref().is_none_or(|r| r.auto_stopped.is_some())
+                    && att.cpu_started.values().all(|r| r.auto_stopped.is_some())
+                    && att.heap_chunks.is_empty()
+                    && att.agent_tab_id.is_none()
+            })
+        {
+            return None;
+        }
+        // Host tab ids are host-minted `u64`s: `FxHashSet` skips SipHash on every sync.
+        let mut ongoing_tabs: FxHashSet<u64> = FxHashSet::default();
+        let mut touched_tabs: FxHashSet<u64> = FxHashSet::default();
         for att in sessions.values_mut() {
             for hid in att.hold_touched.drain(..) {
                 if app.workspace_panes.browser.host.tab(hid).is_some() {

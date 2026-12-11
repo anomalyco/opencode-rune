@@ -19,13 +19,13 @@ pub mod view_model;
 use std::collections::{HashMap, HashSet};
 
 use opencode_feature_settings::row_layout::RowLayout;
-use opencode_kernel::{Feature, KernelBuilder, OverlayRegistration, Slot};
+use opencode_kernel::{EscapeLayer, Feature, KernelBuilder, OverlayRegistration, Slot};
 
 use crate::App;
 
 pub(crate) static NEW_NAV: Slot<NavState> = Slot::new();
 
-type CellVer = (u32, u64);
+type CellVer = (u64, u64);
 
 #[derive(PartialEq, Eq)]
 struct NavCacheStamp {
@@ -43,7 +43,7 @@ struct NavCacheStamp {
     route: CellVer,
     settings: CellVer,
     checkout: CellVer,
-    plugins: CellVer,
+    project_closed: CellVer,
     new_nav: CellVer,
     pins: CellVer,
     restore: CellVer,
@@ -84,6 +84,7 @@ pub struct NavState {
     pub groups: groups::Store,
     pub collapsed: HashSet<String>,
     pub expanded: HashMap<String, usize>,
+    pub expanded_subagents: HashSet<String>,
     pub layout_editor: Option<RowLayout>,
     pub last_auto_archive: f64,
     pub(crate) session_cache: std::cell::RefCell<source::SessionCache>,
@@ -106,6 +107,7 @@ fn focus_in_panes(tx: &rune::Tx) -> bool {
             || f.starts_with("nav-draft-")
             || f.starts_with("nav-sec-hdr-")
             || f.starts_with("nav-more-")
+            || f.starts_with("nav-sub-more-")
     })
 }
 
@@ -132,32 +134,48 @@ impl Feature<App> for NewNavigationFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(layout_editor::OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     layout_editor::view(s, p, cx)
                 })
                 .with_dismiss(layout_editor::close),
         );
+        builder.register_escape_layer(EscapeLayer::<App>::new(
+            "escape.new_nav_group_rename",
+            crate::overlays::escape_band::CHROME,
+            groups::is_renaming,
+            |s, _, tx| {
+                groups::cancel_rename(s);
+                tx.instant();
+                tx.blur();
+            },
+        ));
         builder.schedule(crate::tick::stage::REACT_SHELL, "new_navigation.poll", |s, now, tx| {
             let mut changed = false;
             if !tx.input_waiting()
                 && let DeferredFocus::Row(key) = std::mem::take(&mut *state(s).deferred_focus.borrow_mut())
             {
-                if focus_in_panes(tx) && !s.composer.focused && !s.settings_open() && !s.popup.is_open() {
+                if focus_in_panes(tx)
+                    && !groups::is_renaming(s)
+                    && !s.composer.focused
+                    && !s.settings_open()
+                    && !s.popup.is_open()
+                {
                     tx.focus(key, true);
                     changed = true;
                 }
             }
+            changed |= groups::poll_rename(s, tx);
             changed | archive::poll(s, now, tx)
         });
     }
 }
 
-fn tracked<T>(t: &rune::Tracked<T>) -> (u32, u64) {
+fn tracked<T>(t: &rune::Tracked<T>) -> (u64, u64) {
     let _ = &**t;
     (rune::Tracked::id(t), rune::Tracked::version(t))
 }
 
-fn slot<T: 'static>(s: &App, k: &'static Slot<T>) -> (u32, u64) {
+fn slot<T: 'static>(s: &App, k: &'static Slot<T>) -> (u64, u64) {
     let _ = s.kernel.slots.get(k);
     (s.kernel.slots.cell_id(k), s.kernel.slots.version(k))
 }
@@ -165,9 +183,13 @@ fn slot<T: 'static>(s: &App, k: &'static Slot<T>) -> (u32, u64) {
 /// Shared per-window cached `(ViewInput, ListView)` for `list::view` and `list::visible_uids`,
 /// touching every `Tracked` and `Slot` dependency (`collect_input` + `project`) up front through
 /// [`tracked`] and [`slot`] so Rune's region invalidation set and the cache stamp can never drift.
+///
+/// `recent_page` and `RESTORE` stay untracked here (their visible effects enter `sidebar::region_inputs`
+/// via `sidebar_sessions_stamp` and `inbox::restore_stamp`), and `s.plugins` is omitted because
+/// navigation reads only `server_sources::version()` (never `PluginHost` itself).
 pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<view_model::ListView>) {
     let nav_state = state(s);
-    let restore_ref = s.kernel.slots.get(&crate::restore::RESTORE);
+    let restore_ref = s.kernel.slots.untracked(&crate::restore::RESTORE);
     let now_min = s.now_minute_ms();
     let settings_open = s.settings_open();
     let shown_draft = matches!(&*s.route, crate::Route::Draft(_))
@@ -179,7 +201,7 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
     ]);
     let stamp = NavCacheStamp {
         source: tracked(&s.source),
-        sessions: tracked(&s.sessions),
+        sessions: crate::session_cost::sessions_structural_version(s),
         projects: tracked(&s.projects),
         running: tracked(&s.running),
         requests: tracked(&s.requests),
@@ -187,15 +209,15 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
         inboxes: tracked(&s.inboxes),
         sidebar_inbox: tracked(s.sidebar_inbox.state_tracked()),
         sidebar_inbox_branches: tracked(&s.sidebar_inbox.branches),
-        recent_page: tracked(&s.recent_page),
+        recent_page: (rune::Tracked::id(&s.recent_page), rune::Tracked::version(&s.recent_page)),
         tabs: tracked(&s.tabs),
         route: tracked(&s.route),
         settings: tracked(&s.settings),
         checkout: tracked(s.checkout.tracked()),
-        plugins: tracked(&s.plugins),
+        project_closed: tracked(&s.project_state.closed),
         new_nav: slot(s, &NEW_NAV),
         pins: slot(s, &crate::tabs::pins::PINS),
-        restore: slot(s, &crate::restore::RESTORE),
+        restore: (s.kernel.slots.cell_id(&crate::restore::RESTORE), s.kernel.slots.version(&crate::restore::RESTORE)),
         permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
         menus: slot(s, &crate::session_menu::MENUS),
         new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
@@ -220,7 +242,12 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
             return (std::rc::Rc::clone(input), std::rc::Rc::clone(list));
         }
     }
-    let input = std::rc::Rc::new(view_model::collect_input(s));
+    // All tracked dependencies were touched above; pause tracking across `collect_input` so
+    // cache-miss builds cannot subscribe `sidebar-list` to `s.recent_page` or `RESTORE`.
+    let input = {
+        let _paused = rune::tracked::Paused::new();
+        std::rc::Rc::new(view_model::collect_input(s))
+    };
     let nav_settings = &s.settings.new_navigation;
     {
         let mut cache = nav_state.view_cache.borrow_mut();

@@ -10,6 +10,7 @@
 //! A snoozed session opened again by hand is no longer snoozed, and turning the Lab off brings
 //! every snoozed tab back.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod story;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
@@ -194,10 +195,18 @@ impl Snoozed {
                 let before = self.away.len();
                 // Opened again by hand: no longer snoozed.
                 self.away.retain(|a| !shown.holds(&a.tab));
-                let (mut due, away): (Vec<Away>, Vec<Away>) = std::mem::take(&mut self.away).into_iter().partition(|a| !on || a.until_ms <= now_ms);
+                let mut due: Vec<(usize, Away)> = Vec::new();
+                let mut away: Vec<Away> = Vec::new();
+                for (seq, item) in std::mem::take(&mut self.away).into_iter().enumerate() {
+                    if !on || item.until_ms <= now_ms {
+                        due.push((seq, item));
+                    } else {
+                        away.push(item);
+                    }
+                }
                 self.away = away;
-                due.sort_by_key(|a| a.until_ms);
-                let mut out: Vec<Effect> = due.into_iter().map(|a| Effect::Back(a, How::Due)).collect();
+                due.sort_unstable_by_key(|(seq, a)| (a.until_ms, *seq));
+                let mut out: Vec<Effect> = due.into_iter().map(|(_, a)| Effect::Back(a, How::Due)).collect();
                 if self.away.len() != before {
                     out.push(Effect::Save);
                 }
@@ -246,7 +255,7 @@ impl Snoozed {
     /// The snoozed tabs, soonest back first.
     pub fn list(&self) -> Vec<&Away> {
         let mut list: Vec<&Away> = self.away.iter().collect();
-        list.sort_by_key(|a| a.until_ms);
+        list.sort_unstable_by_key(|&a| (a.until_ms, std::ptr::from_ref(a).addr()));
         list
     }
 
@@ -453,7 +462,7 @@ pub fn rows(s: &App, keep: impl Fn(&str) -> bool) -> Vec<Item> {
 /// A snoozed tab's title and folder, read as its tab would.
 fn title(s: &App, away: &Away) -> (String, String) {
     let info = (away.tab.server == *crate::servers::runtime::active(s)).then(|| s.session(&away.tab.id)).flatten();
-    let title = info.map_or(away.tab.title.as_str(), |i| i.title.as_str());
+    let title = info.map_or(away.tab.title.as_str(), |i| &*i.title);
     let dir = if away.tab.directory.is_empty() { info.map_or("", |i| i.directory.as_str()) } else { away.tab.directory.as_str() };
     (title.to_owned(), dir.to_owned())
 }

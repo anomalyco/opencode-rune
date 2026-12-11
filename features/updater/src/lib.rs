@@ -3,21 +3,24 @@
 //! The update engine is a host service ([`service::UpdaterService`]: a state machine, download
 //! progress, and check and install actions) over a platform updater:
 //!
-//! - **macOS** (`mac.rs`): team builds (`anomaly.opencode-rune`) download and verify a signed
+//! - **macOS** (`mac.rs`): team builds download and verify a signed
 //!   bundle (code signature, signing team, Gatekeeper) into a private folder under
-//!   `~/Library/Caches/anomaly.opencode-rune/Updates`, and swap it in atomically on Restart to
+//!   `~/Library/Caches/<bundle id>/Updates`, and swap it in atomically on Restart to
 //!   update, or on quit when the opt-in "Install updates on quit" setting is on (`opencode#66501`).
 //!   Local dev bundles and bare `cargo` binaries never update.
 //! - **Windows** (`windows.rs`): a per-user install verifies the download (size, SHA-256,
 //!   Authenticode), stages it beside the install folder, and swaps the folders once the app exits
 //!   (`apply.rs`, the app's own executable as the helper) on Restart to update, or without
 //!   relaunching on quit when the opt-in "Install updates on quit" setting is on (`opencode#66501`).
-//! - **Linux** (`linux.rs`): AppImage, `.deb` and `.rpm` builds check the release feed and open
-//!   the direct package download link via `xdg-open`, never staging or replacing packages in-app
-//!   or on quit. Snap, Flatpak, distro packages and bare binaries disable the updater.
+//! - **Linux** (`linux.rs`): writable AppImages download, verify (size, SHA-256, and
+//!   `--appimage-extract-and-run --version`), atomically replace the running AppImage in place,
+//!   and relaunch (or swap in place on quit when "Install updates on quit" is enabled), falling
+//!   back to the direct HTTPS download link on failure. `.deb`, `.rpm`, and non-writable
+//!   AppImages open the direct download link via `xdg-open`. Snap, Flatpak, distro packages,
+//!   and bare binaries disable the updater.
 //!
-//! All follow the one channel this app ships on, `dev` (`https://anoma.ly/release/opencode/desktop-rune/dev.json`),
-//! and check ten seconds after launch and every ten minutes, also while an update is staged so a
+//! Stable builds follow `stable.json`; other builds with the updater enabled follow `dev.json`.
+//! They check ten seconds after launch and every ten minutes, also while an update is staged so a
 //! newer release replaces it. Only an install that is ours to replace updates itself (macOS: a
 //! writable, non-translocated team bundle; Windows: the setup's `install.json` receipt); any
 //! other copy keeps checking and links to the download. An administrator's `DisableUpdates`
@@ -92,7 +95,7 @@ const DEFAULT_BUILD: BuildInfo = BuildInfo {
     channel: "local",
     version: "0.0.0",
     commit: None,
-    product_name: "OpenCode (Rune)",
+    product_name: if feed::STABLE { "OpenCode" } else { "OpenCode (Rune)" },
 };
 
 /// Registers the host build identity, updates directory and error formatter.
@@ -144,8 +147,22 @@ pub(crate) fn plain_error(e: &str) -> String {
 pub struct StateView {
     pub phase: &'static str,
     pub version: Option<String>,
+    /// How far the staging step is, 0 to 1, when it can say.
     pub progress: Option<f64>,
     pub error: Option<String>,
+    /// The staging step while a release stages.
+    pub stage: Option<platform::StagePhase>,
+    /// A download's bytes so far and total.
+    pub bytes_downloaded: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// The release staging now: `version`'s while downloading, a newer one behind a ready update.
+    pub staging_version: Option<String>,
+}
+
+impl StateView {
+    fn plain(phase: &'static str, error: Option<String>) -> Self {
+        StateView { phase, version: None, progress: None, error, stage: None, bytes_downloaded: None, total_bytes: None, staging_version: None }
+    }
 }
 
 /// Per-window updater lifecycle: idle before startup or when another copy holds the profile,
@@ -156,17 +173,20 @@ enum Lifecycle {
     Idle,
     /// Its start waits for storage to say whether this copy holds the profile.
     WaitingProfile,
-    /// Attached to the shared updater service; `seen` is the revision this window last showed.
+    /// Attached to the shared updater service; `seen` is the revision this window last showed and
+    /// `progress_seen` the progress revision, kept in a `Cell` so a progress-only tick never
+    /// writes through the tracked slot.
     Running {
         service: Rc<RefCell<UpdaterService>>,
         seen: u64,
+        progress_seen: Cell<u64>,
     },
 }
 
 enum LifecycleEvent {
     StartRequested { allowed: bool, holds_profile: Option<bool> },
     ProfileDecided { allowed: bool, holds_profile: bool },
-    Attached { service: Rc<RefCell<UpdaterService>>, seen: u64 },
+    Attached { service: Rc<RefCell<UpdaterService>>, seen: u64, progress_seen: u64 },
     RevisionSeen(u64),
     Closing,
 }
@@ -197,12 +217,12 @@ fn step(state: &mut Lifecycle, event: LifecycleEvent) -> LifecycleEffect {
             LifecycleEffect::Attach
         }
         (Lifecycle::WaitingProfile, LifecycleEvent::ProfileDecided { .. }) => LifecycleEffect::None,
-        (Lifecycle::Idle, LifecycleEvent::Attached { service, seen }) => {
-            *state = Lifecycle::Running { service, seen };
+        (Lifecycle::Idle, LifecycleEvent::Attached { service, seen, progress_seen }) => {
+            *state = Lifecycle::Running { service, seen, progress_seen: Cell::new(progress_seen) };
             LifecycleEffect::None
         }
-        (Lifecycle::Running { service, .. }, LifecycleEvent::RevisionSeen(seen)) => {
-            *state = Lifecycle::Running { service, seen };
+        (Lifecycle::Running { service, progress_seen, .. }, LifecycleEvent::RevisionSeen(seen)) => {
+            *state = Lifecycle::Running { service, seen, progress_seen };
             LifecycleEffect::None
         }
         (Lifecycle::Running { service, .. }, LifecycleEvent::Closing) => LifecycleEffect::Detach(service),
@@ -250,9 +270,19 @@ impl Updater {
         self.service_ref().cloned()
     }
 
-    /// The service's revision: grows whenever what a UI draws of it changes.
+    /// The service's revision: grows whenever its view changes or an answer lands.
     pub fn revision(&self) -> u64 {
         self.service_ref().map_or(0, |s| s.borrow().revision())
+    }
+
+    /// The service's progress revision: grows as a check someone waits on stages its release.
+    pub fn progress_revision(&self) -> u64 {
+        self.service_ref().map_or(0, |s| s.borrow().progress_revision())
+    }
+
+    /// Whether someone asked for the check under way and waits on its answer.
+    pub fn manual_check_active(&self) -> bool {
+        self.service_ref().is_some_and(|s| s.borrow().is_manual_check_active())
     }
 
     /// This window closes. When it's the last, the app quits, and a ready update installs on the
@@ -317,6 +347,14 @@ pub fn installs_on_quit() -> bool {
     QUIT_INSTALL.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// Whether the active platform updater supports installing staged updates on quit (macOS, owned
+/// Windows installs, and writable Linux AppImages).
+pub fn supports_install_on_quit(s: &dyn UpdaterHost) -> bool {
+    s.updater()
+        .service_ref()
+        .is_some_and(|svc| svc.borrow().supports_install_on_quit())
+}
+
 /// Whether an updater handoff triggered this quit or relaunch.
 pub fn handoff_quit() -> bool {
     HANDOFF_QUIT.load(std::sync::atomic::Ordering::Acquire)
@@ -369,7 +407,7 @@ pub const ISOLATED: &str = "isolated";
 
 fn disabled_view() -> StateView {
     let isolated = matches!(start_decision(), policy::Decision::HarnessWindowSuppressed | policy::Decision::ScratchRootSuppressed);
-    StateView { phase: "disabled", version: None, progress: None, error: isolated.then(|| ISOLATED.to_owned()) }
+    StateView::plain("disabled", isolated.then(|| ISOLATED.to_owned()))
 }
 
 fn log_suppressed_once(decision: policy::Decision) {
@@ -448,14 +486,14 @@ fn attach_service(s: &mut dyn UpdaterHost) {
         }
     };
     WINDOWS.set(WINDOWS.get() + 1);
-    let (version, channel, seen) = {
+    let (version, channel, seen, progress_seen) = {
         let service = service.borrow();
-        (service.snapshot().version.clone(), service.snapshot().channel.clone(), service.revision())
+        (service.snapshot().version.clone(), service.snapshot().channel.clone(), service.revision(), service.progress_revision())
     };
     let updater = s.updater_mut();
     updater.version = version;
     updater.channel = channel;
-    step(&mut updater.state, LifecycleEvent::Attached { service, seen });
+    step(&mut updater.state, LifecycleEvent::Attached { service, seen, progress_seen });
 }
 
 /// This build's platform updater, on the updater's worker thread.
@@ -464,18 +502,35 @@ fn make_platform() -> Option<std::sync::Arc<dyn platform::Platform>> {
     platform::make(&exe, build_version(), build_channel(), updates)
 }
 
+/// What [`poll`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polled {
+    Unchanged,
+    /// Only a check someone waits on moved on: its toast, pill and Settings row redraw, and
+    /// nothing tracked changes.
+    Progress,
+    /// The view changed or an answer landed.
+    Changed,
+}
+
 /// Feeds the service's results to this window on the app's thread, and answers the plugins'
 /// checks and installs that settled; zero allocations when idle. An install that handed off
 /// quits the app, which saves every window first (`App::on_quit`), so the update opens each of
 /// them again.
-pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
-    let Lifecycle::Running { service, seen } = &s.updater().state else { return false };
+pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> Polled {
+    let Lifecycle::Running { service, seen, progress_seen } = &s.updater().state else { return Polled::Unchanged };
     let (service, seen) = (service.clone(), *seen);
     let (quit, relaunch, revision, version) = {
         let mut service = service.borrow_mut();
         service.poll();
+        let progressed = progress_seen.replace(service.progress_revision()) != service.progress_revision();
         if service.revision() == seen && !service.quit_pending() {
-            return false;
+            if progressed {
+                // Through `&`, untracked: progress wakes no `Dep::Updater` reader.
+                tx.animated();
+                return Polled::Progress;
+            }
+            return Polled::Unchanged;
         }
         // The worker names the running version once it's up (the bundle's, on macOS).
         (service.take_quit(), service.relaunches(), service.revision(), service.snapshot().version.clone())
@@ -502,7 +557,7 @@ pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
     }
     // Worker progress can share a frame with a dock or toast transition.
     tx.animated();
-    true
+    Polled::Changed
 }
 
 fn answer_waiting(service: &Rc<RefCell<UpdaterService>>) {
@@ -558,29 +613,57 @@ fn view_state(view: &View, snapshot: &Snapshot) -> StateView {
         View::Installing(v) => ("installing", Some(v), None),
         View::Error(e) => ("error", None, Some(e.as_str())),
     };
-    let progress = snapshot.progress.filter(|p| p.total > 0).map(|p| p.downloaded as f64 / p.total as f64);
+    let staging = snapshot.progress;
+    let downloads = staging.filter(|p| p.phase.downloads() && p.total > 0);
     StateView {
         phase,
         version: version.cloned(),
-        progress,
+        progress: staging.and_then(|p| p.fraction()),
         error: error.map(str::to_owned),
+        stage: staging.map(|p| p.phase),
+        bytes_downloaded: downloads.map(|p| p.downloaded),
+        total_bytes: downloads.map(|p| p.total),
+        staging_version: snapshot.staging.clone(),
     }
 }
 
-/// Checks for updates now and passes the resulting [`StateView`] to `done`.
-pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 'static) {
+/// The shared service's snapshot, read by `f`, while one runs (the app menu reads it with no
+/// window open).
+pub fn with_shared_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+    SHARED.with(|shared| shared.borrow().as_ref().map(|svc| f(svc.borrow().snapshot())))
+}
+
+/// Checks for updates now and passes the resulting [`StateView`] to `done`; the check's ticket,
+/// for [`forget_check`], while it still waits (`None` when it answered at once: no updater
+/// here, or an installation under way).
+pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 'static) -> Option<Ticket> {
     let Some(service) = s.updater().service_ref() else {
         let view = if is_suppressed() {
             disabled_view()
         } else {
-            StateView { phase: "error", version: None, progress: None, error: Some(NO_UPDATER.into()) }
+            StateView::plain("error", Some(NO_UPDATER.into()))
         };
         done(Some(view));
-        return;
+        return None;
     };
     let ticket = service.borrow_mut().check();
     WAITING.with_borrow_mut(|w| w.push(Waiting::Check(ticket, Box::new(done))));
     answer_waiting(service);
+    let waits = WAITING.with_borrow(|w| w.iter().any(|x| matches!(x, Waiting::Check(t, _) if *t == ticket)));
+    waits.then_some(ticket)
+}
+
+/// Stops waiting on check `ticket` (its window closes): `done` is dropped unanswered, and the
+/// check, shared with everyone else, carries on without waking anyone for its progress.
+pub fn forget_check(s: &dyn UpdaterHost, ticket: Ticket) {
+    let waiting = WAITING.with_borrow_mut(|w| {
+        let at = w.iter().position(|x| matches!(x, Waiting::Check(t, _) if *t == ticket))?;
+        Some(w.remove(at))
+    });
+    drop(waiting);
+    if let Some(service) = s.updater().service_ref() {
+        service.borrow_mut().forget(ticket);
+    }
 }
 
 /// Restarts into the ready version, or opens a required download; passes `None` on hand-off or an

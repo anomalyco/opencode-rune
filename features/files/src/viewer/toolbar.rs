@@ -41,7 +41,7 @@ pub(super) fn tool<H: 'static>(
     help: &str,
     press: impl Fn(&mut H, &mut Tx) + 'static,
 ) -> El {
-    tool_shell(p, key, glyph, on, label, help).on_press_tx(press)
+    tool_shell(p, key, glyph, on, label, help).on_press(press)
 }
 
 /// A picture's details in the toolbar (`artifact-metadata`): 12 pt `text-faint` tabular figures,
@@ -84,6 +84,18 @@ fn open_in_toolbar_menu(host: &mut dyn FilesHost, rel: &str, anchor: &str, tx: &
     );
 }
 
+/// Looks up a bundled desktop "Open in …" app mark; gated off `wasm32` (where `can_open_in()`
+/// is always `false`) so `--gc-sections` drops `rune_theme_opencode::app_icons` (~75 KB).
+#[cfg(not(target_arch = "wasm32"))]
+fn named_app_icon(id: &str, dark: bool) -> Option<&'static Icon> {
+    rune_theme_opencode::app_icons::named(id, dark)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn named_app_icon(_id: &str, _dark: bool) -> Option<&'static Icon> {
+    None
+}
+
 /// The toolbar's split button for `rel` (`split-button-v2`): 28 pt tall with 6 pt corners and a
 /// 1 pt `border-muted` ring; the remembered app's 16 pt mark opens it, the chevron lists the rest.
 pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
@@ -101,10 +113,10 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
     let (rel_main, rel_menu) = (rel.to_owned(), rel.to_owned());
     let chevron_key = format!("{key}-menu");
     let anchor = chevron_key.clone();
-    let mark = match rune_theme_opencode::app_icons::named(cur.icon, p.dark) {
-        _ if cur.busy => Loader::new().size(14.0).build(kit(p)),
+    let mark = match named_app_icon(cur.icon, p.dark) {
+        _ if cur.busy => Loader::new().size(14.0).build(&kit(p)),
         Some(glyph) => icon(glyph, 16.0),
-        None => el().size(16.0, 16.0),
+        None => s.app_icon(p, cur.icon).unwrap_or_else(|| el().size(16.0, 16.0)),
     };
     let main = el()
         .key(format!("{key}-run"))
@@ -117,7 +129,7 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
         .label(opencode_i18n::t!("plugin.file.open.ariaLabel", app = cur.label))
         .help(opencode_i18n::t!("plugin.file.open.ariaLabel", app = cur.label))
         .layer_opacity(if cur.busy { 0.5 } else { 1.0 })
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+        .on_press(move |s: &mut H, tx: &mut Tx| {
             tx.instant();
             s.open_in_launch_current(&rel_main, false, false);
         })
@@ -169,6 +181,8 @@ fn on_copy_content(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx)
     host.toast_succeed(opencode_i18n::t!("common.copied").to_owned(), String::new());
 }
 
+#[cold]
+#[inline(never)]
 fn plain_error(raw: &str) -> String {
     let e = raw.trim();
     let e = match e.rfind(" (os error ") {
@@ -409,7 +423,7 @@ fn action<H: 'static>(
     label: &'static str,
     press: impl Fn(&mut H, &mut Tx) + 'static,
 ) -> El {
-    tool_shell(p, key, glyph, false, label, label).on_press_tx(press)
+    tool_shell(p, key, glyph, false, label, label).on_press(press)
 }
 
 /// [`action`] as a menu button: its menu opens as the mouse button goes down.

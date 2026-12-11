@@ -32,8 +32,20 @@ pub fn answers(input: &Value, metadata: &Value) -> (Vec<String>, Option<Vec<Stri
 
 /// The error a failed call shows, without its "Error: " prefix.
 fn error(status: &ToolStatus, payload: &ToolPayload) -> Option<String> {
-    let e = payload.summary().error.as_deref().filter(|_| *status == ToolStatus::Error)?;
+    let e = payload.summary().error().filter(|_| *status == ToolStatus::Error)?;
     Some(e.replace("Error: ", "").trim().to_owned()).filter(|e| !e.is_empty())
+}
+
+/// Whether the question row renders an expanded body below its 28 pt header line.
+pub(crate) fn is_open<S: TimelineHost>(s: &S, id: &str, status: &ToolStatus, payload: &ToolPayload) -> bool {
+    match error(status, payload) {
+        Some(e) if e.contains("dismissed this question") => false,
+        Some(_) => {
+            let call = crate::tools::Call::from_payload(id, "question", status, payload);
+            crate::disclosure::is_open(s, &crate::tools::key(id), crate::tools::default_open(s, &call))
+        }
+        None => cached_answers(payload).1.is_some() && crate::disclosure::is_open(s, &format!("question-{id}"), true),
+    }
 }
 
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, status: &ToolStatus, payload: &ToolPayload) -> El {
@@ -55,7 +67,8 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, status: &T
 fn cached_answers(payload: &ToolPayload) -> std::rc::Rc<(Vec<String>, Option<Vec<String>>)> {
     type Qa = std::rc::Rc<(Vec<String>, Option<Vec<String>>)>;
     thread_local! {
-        static CACHE: std::cell::RefCell<Vec<((u64, u64), Qa)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CACHE: std::cell::RefCell<std::collections::VecDeque<((u64, u64), Qa)>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     }
     let key = (payload.summary().input.input_hash, payload.summary().metadata_hash);
     crate::tools::fifo_cache(&CACHE, 16, |k| *k == key, || {
@@ -98,7 +111,7 @@ fn answered<S: TimelineHost>(s: &S, p: &Pal, key: &str, payload: &ToolPayload) -
             .focus_default(p)
             .hover_group_focus()
             .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
-            .on_press_tx(set::<S>(key.to_owned(), true, format!("{key}/trigger")))
+            .on_press(set::<S>(key.to_owned(), true, format!("{key}/trigger")))
             .child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
     }
     let mut c = col().key(key.to_owned()).w_full().child(trigger);
@@ -108,8 +121,8 @@ fn answered<S: TimelineHost>(s: &S, p: &Pal, key: &str, payload: &ToolPayload) -
                 .key(format!("qa-{i}"))
                 .w_full()
                 .gap(2.0)
-                .child(readable(p, text(q.clone()).key("q").font(UI.lh(20.0)).color(p.muted).wrap().w_full()))
-                .child(readable(p, text(a.clone()).key("a").font(UI.lh(20.0)).color(p.text).wrap_anywhere().w_full()))
+                .child(readable(p, text(q.clone()).key("q").dir(rune::Direction::Auto).font(UI.lh(20.0)).color(p.muted).wrap().w_full()))
+                .child(readable(p, text(a.clone()).key("a").dir(rune::Direction::Auto).font(UI.lh(20.0)).color(p.text).wrap_anywhere().w_full()))
         });
         // 8 under the header; 4 under the last answer, whose 20 pt line ends 2 under its words,
         // so the words end 6 over the row's foot as a closed header's do (`rhythm::block_edges`).

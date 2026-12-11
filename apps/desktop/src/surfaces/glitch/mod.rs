@@ -21,6 +21,7 @@ use opencode_kit::model::Transcript;
 
 use crate::{App, Route, Source};
 
+#[cfg(not(target_arch = "wasm32"))]
 mod story;
 
 #[derive(Default)]
@@ -119,10 +120,19 @@ impl Glitch {
         self.state.step(Event::Close);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn scrub_mut(&mut self) -> Option<&mut Scrub> {
         match &mut self.state {
             State::Scrubbing { scrub, .. } => Some(scrub),
             State::Detached | State::Recording { .. } => None,
+        }
+    }
+
+    /// Approximate heap bytes retained by the attached [`Rewind`] tape (`0` when detached).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match &self.state {
+            State::Detached => 0,
+            State::Recording { rewind } | State::Scrubbing { rewind, .. } => rewind.bytes(),
         }
     }
 }
@@ -314,8 +324,8 @@ fn send(s: &mut App, sent: Sent, _: &mut Tx) {
             return close(s, &session);
         }
     }
-    let t = s.transcripts.entry(session.clone()).or_insert_with(|| Transcript { session: session.clone(), messages: vec![] });
-    t.messages.push(Message::User { id: local, text: display });
+    let t = s.transcripts.entry(session.clone()).or_insert_with(|| Transcript::new(session.clone(), vec![]));
+    t.messages.push(Message::User { id: local, text: display.into() });
     close(s, &session);
 }
 

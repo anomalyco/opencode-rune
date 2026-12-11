@@ -11,208 +11,97 @@ use serde_json::Value;
 use super::*;
 use crate::{ColorSpec, impl_record};
 
-/// One changed file.
+/// Initial playback options for `Video.Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct DiffFile {
-    /// Its path.
-    pub path: String,
-    /// `added`, `modified`, `deleted` or `renamed`.
-    pub status: String,
-    /// Added lines.
-    pub added: i64,
-    /// Removed lines.
-    pub removed: i64,
+pub struct VideoOpenOptions {
+    /// Start playing immediately. Defaults to false.
+    pub playing: Option<bool>,
+    /// Start muted. Defaults to false.
+    pub muted: Option<bool>,
+    /// Loop playback at end-of-stream. Defaults to false.
+    pub r#loop: Option<bool>,
+    /// Initial audio gain in `[0, 1]`. Defaults to 1.
+    pub volume: Option<f64>,
 }
-impl_record!(DiffFile, ["path", "status", "added", "removed"], [], []);
+impl_record!(VideoOpenOptions, ["playing", "muted", "loop", "volume"], [], []);
 
-/// Which changes to open.
+/// Playback state and metadata of a video handle, from `Video.State`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct DiffOpenSpec {
-    /// The session.
-    pub session_id: String,
-    /// What to compare.
-    pub source: DiffSource,
-    /// A `turn` source's user message.
-    pub message_id: Option<String>,
-}
-impl_record!(DiffOpenSpec, ["sessionId", "source", "messageId"], [], []);
-
-/// A terminal session to start on the server.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TerminalSpec {
-    /// The workspace folder.
-    pub directory: String,
-    /// The shell's working folder. Defaults to `directory`.
-    pub cwd: Option<String>,
-    /// Its initial title.
-    pub title: Option<String>,
-    /// A program to run instead of the user's shell.
-    pub command: Option<String>,
-    /// Its arguments.
-    #[serde(default, deserialize_with = "crate::lenient::opt_seq")]
-    pub args: Option<Vec<String>>,
-}
-impl_record!(TerminalSpec, ["directory", "cwd", "title", "command", "args"], [], []);
-
-/// One terminal of a session, as its tab lists it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TerminalInfo {
-    /// The server's id for it.
-    pub id: String,
-    /// Its title, as the shell or a rename set it. Empty before the server names it.
-    pub title: String,
-    /// Its place among the session's terminals, from 1: what a default title says.
-    pub number: i64,
-    /// Listed only to hold a restored tab until the server lists the session's terminals.
-    pub hidden: bool,
-}
-impl_record!(TerminalInfo, ["id", "title", "number", "hidden"], [], []);
-
-/// How `Workspace.OpenFile` opens a file.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct OpenFileOptions {
-    /// Opens it in the preview tab, which the next preview replaces, instead of a kept one.
-    pub preview: Option<bool>,
-    /// The first line to select and scroll into view, from 1.
-    pub start_line: Option<i64>,
-    /// The last line to select. Defaults to `startLine`.
-    pub end_line: Option<i64>,
-}
-impl_record!(OpenFileOptions, ["preview", "startLine", "endLine"], [], []);
-
-/// The terminal tab `Terminal.OpenAsync` showed.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TerminalOpened {
-    /// The terminal's id; `null | undefined` when the session has none and can't start one.
-    pub id: Option<String>,
-    /// Where a session's first terminal opens (Settings > Terminal): `side` or `bottom`.
-    pub placement: String,
-}
-impl_record!(TerminalOpened, ["id", "placement"], [], []);
-
-/// A page to open.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserOpenSpec {
-    /// The URL, or a local `:port`. Defaults to `about:blank`.
-    pub url: String,
-    /// The session whose side region gets the page's tab. Defaults to the routed session.
-    pub session_id: Option<String>,
-    /// Opens the tab without moving the keyboard: focus stays where it is.
-    pub background: Option<bool>,
-    /// The side-region pane (`side`, `split`, or `bottom`) to open the page's tab in.
-    pub pane: Option<String>,
-}
-impl_record!(BrowserOpenSpec, ["url", "sessionId", "background", "pane"], [], []);
-
-/// Where to show a page's tab.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserShowOptions {
-    /// The session whose side region shows it. Defaults to the routed session.
-    pub session_id: Option<String>,
-    /// Selects the tab without moving the keyboard.
-    pub background: Option<bool>,
-}
-impl_record!(BrowserShowOptions, ["sessionId", "background"], [], []);
-
-/// One page of a session, as its tab lists it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserTabInfo {
-    /// The host's id for it.
-    pub id: String,
-    /// Its address; empty for a blank page.
-    pub url: String,
-    /// Its title; empty before the page names itself.
-    pub title: String,
-    /// The page exists. A stored tab the engine never opened in this run is listed, not open.
-    pub open: bool,
-}
-impl_record!(BrowserTabInfo, ["id", "url", "title", "open"], [], []);
-
-/// Where the browser engine stands.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserEngine {
-    /// Its state.
-    pub state: BrowserEngineState,
-    /// Why it failed, for `failed`.
-    pub message: Option<String>,
-    /// The engine that runs (or last ran) keeps a page's downloads for `BrowserTab.Files`; false before one has run, and for an engine from before downloads.
-    pub downloads: bool,
-    /// The engine that runs (or last ran) confines frame and sub-resource requests to the page's URL policy; false before one has run, and for an engine from before URL policy.
-    pub policy: bool,
-}
-impl_record!(BrowserEngine, ["state", "message", "downloads", "policy"], [], []);
-
-/// An element the user picked in a page with the element picker.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserPick {
-    /// The page.
-    pub tab_id: String,
-    /// The element's `@eN` reference.
-    pub r#ref: String,
-    /// A CSS selector for it.
-    pub selector: String,
-}
-impl_record!(BrowserPick, ["tabId", "ref", "selector"], [], []);
-
-/// Where the app updater stands.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct UpdaterState {
-    /// The phase.
-    pub phase: UpdaterPhase,
-    /// The available version.
-    pub version: Option<String>,
-    /// Download progress, 0 to 1.
-    pub progress: Option<f64>,
-    /// The release notes, as Markdown.
-    pub notes: Option<String>,
-    /// Why it failed.
+pub struct VideoState {
+    /// Explicit playback lifecycle state.
+    pub status: VideoStatus,
+    /// Whether the player is currently playing.
+    pub playing: bool,
+    /// Whether audio is muted.
+    pub muted: bool,
+    /// Whether playback loops.
+    pub r#loop: bool,
+    /// Current audio gain in `[0, 1]`.
+    pub volume: f64,
+    /// Current playback position in seconds.
+    pub time: f64,
+    /// Total duration in seconds, or 0 until known.
+    pub duration: f64,
+    /// Natural video width in pixels, or 0 until known.
+    pub width: i64,
+    /// Natural video height in pixels, or 0 until known.
+    pub height: i64,
+    /// Failure message when `status` is `failed`.
     pub error: Option<String>,
 }
-impl_record!(UpdaterState, ["phase", "version", "progress", "notes", "error"], [], []);
+impl_record!(VideoState, ["status", "playing", "muted", "loop", "volume", "time", "duration", "width", "height", "error"], [], []);
 
-/// A QR code's module matrix.
+/// Options for `Audio.SpeakAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct QrCode {
-    /// Modules per side.
-    pub size: i64,
-    /// `size * size` modules, row by row: true is dark.
-    #[serde(deserialize_with = "crate::lenient::seq")]
-    pub modules: Vec<bool>,
-    /// Its dark modules inside a 4-module quiet zone, as an icon `ui.icon` draws crisp at any size in its color.
-    pub icon: String,
+pub struct AudioSpeakOptions {
+    /// Optional platform voice name.
+    pub voice: Option<String>,
+    /// Speech rate multiplier (1.0 is normal speed).
+    pub rate: Option<f64>,
 }
-impl_record!(QrCode, ["size", "modules", "icon"], [], []);
+impl_record!(AudioSpeakOptions, ["voice", "rate"], [], []);
+
+/// Options for `Audio.PlayFileAsync` and `Audio.PlayBytesAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPlayOptions {
+    /// Audio gain in `[0, 1]`. Defaults to 1.
+    pub volume: Option<f64>,
+}
+impl_record!(AudioPlayOptions, ["volume"], [], []);
+
+/// An installed OS text-to-speech voice returned by `Audio.VoicesAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioVoice {
+    /// Platform voice identifier accepted by `Audio.SpeakAsync`.
+    pub id: String,
+    /// Human-readable voice name.
+    pub name: String,
+    /// Voice locale tag, such as `en-US` or `en_US`.
+    pub locale: String,
+}
+impl_record!(AudioVoice, ["id", "name", "locale"], [], []);
+
+/// An audio capture device returned by `Audio.ListInputDevicesAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInputDevice {
+    /// Device identifier accepted by `Audio.StartCaptureAsync`.
+    pub id: String,
+    /// Human-readable microphone name.
+    pub name: String,
+    /// Whether this is the system default input device.
+    pub is_default: bool,
+}
+impl_record!(AudioInputDevice, ["id", "name", "isDefault"], [], []);
 
 /// Options for `Audio.StartCaptureAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct AudioCaptureOptions {
     /// Optional input device id from `Audio.ListInputDevicesAsync`. Defaults to the system default microphone.
     pub device_id: Option<String>,
@@ -230,7 +119,6 @@ impl_record!(AudioCaptureOptions, ["deviceId", "sampleRate", "channels", "format
 /// One line of the plugin console.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ConsoleLine {
     /// The plugin that wrote it.
     pub plugin: String,
@@ -252,7 +140,6 @@ impl_record!(ConsoleLine, ["plugin", "level", "message", "file", "line", "href",
 /// What `Console.Eval` gave back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ConsoleEvalResult {
     /// It ran without an error.
     pub ok: bool,
@@ -266,7 +153,6 @@ impl_record!(ConsoleEvalResult, ["ok", "value", "error"], [], []);
 /// A plugin's live costs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct PluginMetrics {
     /// JavaScript heap in KB.
     pub memory_kb: f64,
@@ -280,7 +166,6 @@ impl_record!(PluginMetrics, ["memoryKb", "renderUs", "memoHitRate"], [], []);
 /// One tab an instance panel lists.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct PanelTab {
     /// The instance id.
     pub instance: String,
@@ -308,7 +193,6 @@ impl_record!(PanelTab, ["instance", "title", "pinned", "missing", "file", "icon"
 /// What a titlebar item shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct TitlebarItemView {
     /// The visible label.
     pub label: String,
@@ -326,7 +210,6 @@ impl_record!(TitlebarItemView, ["label", "title", "icon", "busy", "pressed"], []
 /// One row of the menu a composer pill opens.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ComposerPillRow {
     /// Its id within the pill.
     pub id: String,
@@ -344,7 +227,6 @@ impl_record!(ComposerPillRow, ["id", "label", "icon", "tone", "detail"], ["run"]
 /// What a composer pill shows above one session's composer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ComposerPillView {
     /// The capsule's text.
     pub label: String,
@@ -363,7 +245,6 @@ impl_record!(ComposerPillView, ["label", "icon", "tone", "title", "rows"], [], [
 /// An MCP tool result with an image: a text part and the image.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct McpImage {
     /// The text part, such as JSON metadata.
     pub text: String,
@@ -377,7 +258,6 @@ impl_record!(McpImage, ["text", "image", "mimeType"], [], []);
 /// Where an MCP tool call comes from.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct McpCallContext {
     /// The session whose agent called it.
     pub session_id: String,
@@ -389,7 +269,6 @@ impl_record!(McpCallContext, ["sessionId", "directory"], [], []);
 /// A window tab (session or draft).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct TabInfo {
     /// The tab's unique id in this window.
     pub id: String,
@@ -411,7 +290,6 @@ impl_record!(TabInfo, ["id", "kind", "title", "server", "directory", "sessionId"
 /// Which session or draft tab to open with `Tabs.Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct TabOpenSpec {
     /// Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's current server.
     pub server: Option<String>,
@@ -427,7 +305,6 @@ impl_record!(TabOpenSpec, ["server", "sessionId", "directory", "focus"], [], [])
 /// Options for `Server.RequestAsync`, `Server.PairAsync`, and `Server.RpcAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ServerRequestOptions {
     /// Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server.
     pub server: Option<String>,
@@ -443,7 +320,6 @@ impl_record!(ServerRequestOptions, ["server", "directory", "headers", "timeout"]
 /// Options for `Server.Resource`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ServerResourceOptions {
     /// Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server.
     pub server: Option<String>,
@@ -453,7 +329,6 @@ impl_record!(ServerResourceOptions, ["server"], [], []);
 /// Options for `Server.OnEvent`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ServerEventOptions {
     /// Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire.
     pub server: Option<String>,
@@ -463,7 +338,6 @@ impl_record!(ServerEventOptions, ["server"], [], []);
 /// Options for `Sessions.List`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct SessionListOptions {
     /// Filter to sessions on this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). Defaults to the active server.
     pub server: Option<String>,
@@ -475,7 +349,6 @@ impl_record!(SessionListOptions, ["server", "directory"], [], []);
 /// A quote card attached to the active composer with `Composer.AttachQuote`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct ComposerQuoteSpec {
     /// The quoted text.
     pub text: String,
@@ -493,7 +366,6 @@ impl_record!(ComposerQuoteSpec, ["text", "label", "source", "messageId", "focus"
 /// Options for `Dialog.ConfirmAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct DialogConfirmSpec {
     /// The dialog heading.
     pub title: String,
@@ -511,7 +383,6 @@ impl_record!(DialogConfirmSpec, ["title", "body", "confirmLabel", "cancelLabel",
 /// Options for `Dialog.AlertAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct DialogAlertSpec {
     /// The dialog heading.
     pub title: String,
@@ -525,7 +396,6 @@ impl_record!(DialogAlertSpec, ["title", "body", "okLabel"], [], []);
 /// Options for `Dialog.PromptAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct DialogPromptSpec {
     /// The dialog heading.
     pub title: String,
@@ -547,7 +417,6 @@ impl_record!(DialogPromptSpec, ["title", "body", "initial", "placeholder", "conf
 /// One choice in `Dialog.SelectAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct DialogSelectOption {
     /// The value returned when picked.
     pub value: String,
@@ -563,7 +432,6 @@ impl_record!(DialogSelectOption, ["value", "label", "description", "group"], [],
 /// Options for `Dialog.SelectAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct DialogSelectSpec {
     /// The dialog heading.
     pub title: String,
@@ -582,7 +450,6 @@ impl_record!(DialogSelectSpec, ["title", "body", "options", "value", "placeholde
 /// Read-only summary of a session's workspace changes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct DiffSummary {
     /// The session whose changes are reported, or `null | undefined` when no session is active.
     pub session_id: Option<String>,
@@ -604,7 +471,6 @@ impl_record!(DiffSummary, ["sessionId", "status", "source", "files", "added", "r
 /// Options for `WebSocket.Connect`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct WsConnectOptions {
     /// Additional HTTP headers sent on the upgrade handshake.
     pub headers: Option<BTreeMap<String, String>>,
@@ -617,17 +483,58 @@ impl_record!(WsConnectOptions, ["headers", "protocols"], [], []);
 /// Options for `Workspace.WriteFileAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct WriteFileOptions {
     /// Create missing parent directories inside the workspace before writing.
     pub create_dirs: Option<bool>,
 }
 impl_record!(WriteFileOptions, ["createDirs"], [], []);
 
+/// Outcome of `Workspace.WriteFileAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteFileResult {
+    /// True when the file was written atomically.
+    pub ok: bool,
+    /// Why the write failed or was refused.
+    pub error: Option<String>,
+}
+impl_record!(WriteFileResult, ["ok", "error"], [], []);
+
+/// One directory entry returned by `Workspace.ListDirAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntry {
+    /// File or directory name.
+    pub name: String,
+    /// Workspace-relative path using `/` separators.
+    pub path: String,
+    /// True when the entry is a directory.
+    pub is_dir: bool,
+    /// File size in bytes (0 for directories).
+    pub size: f64,
+    /// Last modified timestamp in milliseconds since Unix epoch.
+    pub modified: f64,
+}
+impl_record!(DirEntry, ["name", "path", "isDir", "size", "modified"], [], []);
+
+/// Metadata returned by `Workspace.StatAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatResult {
+    /// True when the path exists inside the active workspace.
+    pub exists: bool,
+    /// True when the path is a directory.
+    pub is_dir: bool,
+    /// File size in bytes.
+    pub size: f64,
+    /// Last modified timestamp in milliseconds since Unix epoch.
+    pub modified: f64,
+}
+impl_record!(StatResult, ["exists", "isDir", "size", "modified"], [], []);
+
 /// Options for `Workspace.SearchFilesAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct SearchFilesOptions {
     /// Maximum number of matching paths to return (defaults to 100).
     pub limit: Option<i64>,
@@ -637,7 +544,6 @@ impl_record!(SearchFilesOptions, ["limit"], [], []);
 /// Options for `Workspace.PickFileAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct PickFileOptions {
     /// Native dialog title.
     pub title: Option<String>,
@@ -652,17 +558,57 @@ impl_record!(PickFileOptions, ["title", "multiple", "extensions"], [], []);
 /// Options for `Workspace.PickDirectoryAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct PickDirectoryOptions {
     /// Native dialog title.
     pub title: Option<String>,
 }
 impl_record!(PickDirectoryOptions, ["title"], [], []);
 
+/// Capabilities declared by a server-managed plugin.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerPluginFeatures {
+    /// Runs server-side hooks or tools.
+    pub server: bool,
+    /// Contributes TUI surfaces.
+    pub tui: bool,
+    /// Exposes RPC endpoints.
+    pub rpc: bool,
+    /// Contributes desktop/web GUI plugins.
+    pub gui: bool,
+}
+impl_record!(ServerPluginFeatures, ["server", "tui", "rpc", "gui"], [], []);
+
+/// One server plugin entry returned by `Plugins.ListAsync` or `Plugins.CheckUpdatesAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerPluginInfo {
+    /// Plugin identifier.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind).
+    pub source: String,
+    /// Package target specifier to pass to `Plugins.UpdateAsync`, when sourced from a package.
+    pub target: Option<String>,
+    /// Installed package version, when sourced from a package.
+    pub version: Option<String>,
+    /// True when a newer package version is available.
+    pub outdated: bool,
+    /// True while the server is updating this package.
+    pub updating: Option<bool>,
+    /// Runtime status (`active`, `failed`, or server-provided status).
+    pub state: String,
+    /// Failure description when `state` is `failed`.
+    pub error: Option<String>,
+    /// Capabilities declared by the plugin.
+    pub features: ServerPluginFeatures,
+}
+impl_record!(ServerPluginInfo, ["id", "label", "source", "target", "version", "outdated", "updating", "state", "error", "features"], [], []);
+
 /// Options for `Embeds.CreateAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct EmbedCreateOptions {
     /// Initial URL (`https://`, loopback `http://127.0.0.1` / `http://localhost`, `about:blank`, or `data:text/html`).
     pub url: Option<String>,
@@ -681,10 +627,30 @@ pub struct EmbedCreateOptions {
 }
 impl_record!(EmbedCreateOptions, ["url", "html", "title", "width", "height", "backgroundColor", "css"], [], []);
 
+/// Current state of an embedded web surface returned by `Embeds.State`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedState {
+    /// Embed lifecycle phase.
+    pub status: String,
+    /// Current document URL.
+    pub url: String,
+    /// Current document title.
+    pub title: String,
+    /// Whether a navigation or reload is currently in progress.
+    pub loading: bool,
+    /// Whether back history navigation is available.
+    pub can_go_back: bool,
+    /// Whether forward history navigation is available.
+    pub can_go_forward: bool,
+    /// Last policy refusal or page load error, when present.
+    pub error: Option<String>,
+}
+impl_record!(EmbedState, ["status", "url", "title", "loading", "canGoBack", "canGoForward", "error"], [], []);
+
 /// Optional placement and chrome overrides for `Windows.Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub struct WindowOpenOptions {
     /// Overrides the window title when opening.
     pub title: Option<String>,
@@ -702,3 +668,225 @@ pub struct WindowOpenOptions {
     pub click_through: Option<bool>,
 }
 impl_record!(WindowOpenOptions, ["title", "x", "y", "width", "height", "alwaysOnTop", "clickThrough"], [], []);
+
+/// Status entry for one contributed window returned by `Windows.List`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    /// Window contribution id.
+    pub id: String,
+    /// Current window title.
+    pub title: String,
+    /// Whether the window is currently open.
+    pub open: bool,
+    /// Whether the window currently holds OS focus.
+    pub focused: bool,
+}
+impl_record!(WindowInfo, ["id", "title", "open", "focused"], [], []);
+
+/// One ordered user or assistant turn returned by `Timeline.Turns`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnSummary {
+    /// Stable turn identifier.
+    pub id: String,
+    /// Message id anchoring this turn in the session transcript.
+    pub message_id: String,
+    /// Whether this turn is a user prompt or an assistant reply.
+    pub role: TurnRole,
+    /// Plain text summary of the turn.
+    pub text: String,
+    /// Epoch timestamp in milliseconds, or 0 when unknown.
+    pub timestamp: f64,
+    /// Number of steps in this turn.
+    pub steps: i64,
+    /// Whether this turn has finished.
+    pub completed: bool,
+}
+impl_record!(TurnSummary, ["id", "messageId", "role", "text", "timestamp", "steps", "completed"], [], []);
+
+/// Options for `Timeline.ScrollToMessage`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineScrollOptions {
+    /// When true, briefly pulse-highlights the target message after scrolling.
+    pub highlight: Option<bool>,
+}
+impl_record!(TimelineScrollOptions, ["highlight"], [], []);
+
+/// Options for `Composer.SetGhostText`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostTextOptions {
+    /// Visual style for the ghost text. Defaults to `"suggestion"`.
+    pub kind: Option<GhostTextKind>,
+}
+impl_record!(GhostTextOptions, ["kind"], [], []);
+
+/// File line-range attachment passed to `Composer.AttachFile`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerFileAttachmentSpec {
+    /// Workspace-relative or absolute file path.
+    pub path: String,
+    /// Optional 1-based starting line number.
+    pub start_line: Option<i64>,
+    /// Optional 1-based ending line number.
+    pub stop_line: Option<i64>,
+    /// Optional comment attached to the file reference.
+    pub comment: Option<String>,
+    /// Optional short snippet preview shown on the attachment card.
+    pub preview: Option<String>,
+    /// Origin label (`"file"` or `"review"`).
+    pub origin: Option<String>,
+}
+impl_record!(ComposerFileAttachmentSpec, ["path", "startLine", "stopLine", "comment", "preview", "origin"], [], []);
+
+/// Structured note attachment passed to `Composer.AttachNote`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerNoteAttachmentSpec {
+    /// Note comment body sent to the model.
+    pub text: String,
+    /// Optional short card title.
+    pub title: Option<String>,
+    /// Optional link target revealed when clicking the card.
+    pub href: Option<String>,
+    /// Optional origin identifier (defaults to the plugin id).
+    pub origin: Option<String>,
+}
+impl_record!(ComposerNoteAttachmentSpec, ["text", "title", "href", "origin"], [], []);
+
+/// Fields updated by `Composer.UpdateAttachment`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerAttachmentPatch {
+    /// Replacement comment text.
+    pub comment: Option<String>,
+    /// Replacement preview snippet.
+    pub preview: Option<String>,
+}
+impl_record!(ComposerAttachmentPatch, ["comment", "preview"], [], []);
+
+/// An inline draft comment stored on the active session (`Comments.List`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftComment {
+    /// Unique draft comment id.
+    pub id: String,
+    /// Workspace-relative file path.
+    pub file: String,
+    /// 1-based starting line number.
+    pub start_line: i64,
+    /// 1-based ending line number.
+    pub stop_line: i64,
+    /// Draft comment body.
+    pub comment: String,
+    /// Diff side (`"old"` or `"new"`), when attached to a diff.
+    pub side: Option<CommentSide>,
+}
+impl_record!(DraftComment, ["id", "file", "startLine", "stopLine", "comment", "side"], [], []);
+
+/// Input for `Comments.Add`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftCommentSpec {
+    /// Workspace-relative file path.
+    pub file: String,
+    /// 1-based starting line number.
+    pub start_line: i64,
+    /// 1-based ending line number.
+    pub stop_line: i64,
+    /// Draft comment body.
+    pub comment: String,
+    /// Optional diff side (`"old"` or `"new"`).
+    pub side: Option<CommentSide>,
+}
+impl_record!(DraftCommentSpec, ["file", "startLine", "stopLine", "comment", "side"], [], []);
+
+/// One file entry passed to `Diff.FromFiles`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomDiffFile {
+    /// Display file path.
+    pub path: String,
+    /// Original file text before changes.
+    pub before: Option<String>,
+    /// Modified file text after changes.
+    pub after: Option<String>,
+    /// Optional explicit file status; inferred from `before` and `after` when omitted.
+    pub status: Option<CustomDiffFileStatus>,
+}
+impl_record!(CustomDiffFile, ["path", "before", "after", "status"], [], []);
+
+/// The host-resolved OpenCode CLI command and leading arguments (`App.CliCommand`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCommand {
+    /// Executable path or command name.
+    pub program: String,
+    /// Leading arguments to pass before subcommands.
+    #[serde(deserialize_with = "crate::lenient::seq")]
+    pub args: Vec<String>,
+}
+impl_record!(CliCommand, ["program", "args"], [], []);
+
+/// A server's network endpoint without credentials (`Servers.Endpoint`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEndpointInfo {
+    /// The server's key (`local`, `<plugin>:<id>`, or address).
+    pub key: String,
+    /// The server's base URL (never includes credentials).
+    pub url: String,
+    /// True when the server runs on this machine and shares its local filesystem.
+    pub same_machine: bool,
+}
+impl_record!(ServerEndpointInfo, ["key", "url", "sameMachine"], [], []);
+
+/// A short-lived device pairing code returned by `Server.PairAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCode {
+    /// Single-use pairing code.
+    pub code: String,
+    /// Lifetime of the code in seconds.
+    pub expires_in: i64,
+}
+impl_record!(PairingCode, ["code", "expiresIn"], [], []);
+
+/// Options for `Workspace.CreateDirAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDirOptions {
+    /// Create missing parent directories inside the workspace.
+    pub recursive: Option<bool>,
+}
+impl_record!(CreateDirOptions, ["recursive"], [], []);
+
+/// Options for `Workspace.DeleteFileAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFileOptions {
+    /// Recursively delete a directory and its contents.
+    pub recursive: Option<bool>,
+}
+impl_record!(DeleteFileOptions, ["recursive"], [], []);
+
+/// Options for `Workspace.RenameFileAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameFileOptions {
+    /// Allow overwriting an existing file at the destination path.
+    pub overwrite: Option<bool>,
+}
+impl_record!(RenameFileOptions, ["overwrite"], [], []);
+
+/// Options for `Images.Load` and `Images.LoadWorkspace`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageLoadOptions {
+    /// Optional maximum width or height in pixels; larger raster images are downscaled off the UI thread.
+    pub max_size: Option<i64>,
+}
+impl_record!(ImageLoadOptions, ["maxSize"], [], []);

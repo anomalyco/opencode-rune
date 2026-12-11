@@ -38,24 +38,45 @@ impl PickerHost for App {
     }
     fn picker_running(&self) -> Option<Selection> {
         let Route::Session { id, .. } = &*self.route else { return None };
-        self.session(id).map(|i| Selection { model: i.model.clone(), agent: i.agent.clone(), effort: Effort::Chosen })
+        self.session_untracked(id).map(|i| Selection {
+            model: i.model.as_deref().cloned().unwrap_or_default(),
+            agent: i.agent.as_str().to_owned(),
+            effort: Effort::Chosen,
+        })
     }
     fn picker_reverted(&self) -> bool {
         let Route::Session { id, .. } = &*self.route else { return false };
-        self.session(id).and_then(|i| i.revert.as_ref()).is_some()
+        self.session_untracked(id).is_some_and(opencode_kit::model::SessionInfo::has_revert)
     }
     /// Desktop's order, not another session's model: a server with no sessions still names one.
     fn picker_fallback_model(&self) -> Option<ModelRef> {
         self.composer_ext.pickers.fallback_model()
     }
     fn picker_subagent(&self) -> Option<(String, Selection)> {
-        self.subagent_page().map(|i| (i.id.clone(), Selection { model: i.model.clone(), agent: i.agent.clone(), effort: Effort::Chosen }))
+        self.subagent_page().map(|i| (
+            i.id.to_string(),
+            Selection {
+                model: i.model.as_deref().cloned().unwrap_or_default(),
+                agent: i.agent.as_str().to_owned(),
+                effort: Effort::Chosen,
+            },
+        ))
     }
     fn picker_changed(&mut self, scope: &str) {
         saved::save(self, scope);
+        crate::go_limit::on_model_changed(self, scope);
     }
-    fn picker_show_agent(&self) -> bool {
+    fn picker_agent_enabled(&self) -> bool {
         self.settings.show_agent || self.subagent_page().is_some()
+    }
+    fn picker_model_presets(&self) -> bool {
+        self.settings.model_presets()
+            && !self.narrow()
+            && !self.composer_ext.pickers.catalog.models.is_empty()
+            && self.composer_ext.pickers.has_paid_provider()
+    }
+    fn picker_presets_single_list(&self) -> bool {
+        self.settings.model_presets_list()
     }
     fn picker_search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.shortcut(ev, tx)
@@ -73,7 +94,7 @@ impl PickerHost for App {
         // a chance to ask again, without polling a genuinely empty server at rest.
         let selected = self.selection().model;
         if self.live() && (self.composer_ext.pickers.catalog.models.is_empty() || (!selected.id.is_empty()
-            && !self.composer_ext.pickers.catalog.models.iter().any(|m| m.id == selected.id && m.provider == selected.provider))) {
+            && !self.composer_ext.pickers.catalog.models.iter().any(|m| m.id() == selected.id && m.provider() == selected.provider))) {
             crate::connect::picker_reads::refresh(self);
         } else {
             crate::connect::picker_reads::ensure_active(
@@ -93,15 +114,15 @@ impl PickerHost for App {
     }
     /// `+` connects an integration (`select-dialog.tsx:1010-1034`), then the sliders.
     fn model_budget(&self, key: &str) -> Option<(String, bool)> {
-        self.plugins.model_badge(key)
+        rune::Tracked::untracked(&self.plugins).model_badge(key)
     }
     fn model_budget_left(&self, key: &str) -> Option<f64> {
-        self.plugins.model_budget_left(key)
+        rune::Tracked::untracked(&self.plugins).model_budget_left(key)
     }
     fn picker_workspace_header(&self) -> Option<WorkspaceHeaderInfo> {
         let group = session_view::pickers::workspace::console_provider_group(&self.composer_ext.pickers)?;
         let dir = match &*self.route {
-            Route::Session { id, .. } => self.session(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty()),
+            Route::Session { id, .. } => self.session_untracked(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty()),
             _ => Some(self.draft_dir()).filter(|d| !d.is_empty()),
         };
         let creds = self.integrations(dir)?.iter().find(|i| i.id == CONSOLE_INTEGRATION)?.accounts();
@@ -120,7 +141,7 @@ impl PickerHost for App {
             workspace,
             accounts,
             has_go: group.has_go(),
-            go_usage: self.plugins.go_usage(),
+            go_usage: rune::Tracked::untracked(&self.plugins).go_usage(),
         })
     }
     fn picker_activate_account(&mut self, account_id: &str, label: &str, _tx: &mut Tx) {
@@ -199,45 +220,76 @@ impl SentPicks {
     fn release(&mut self, id: &str) -> Option<(String, Arc<Selection>)> {
         self.0.remove(id)
     }
-
-    /// Prompt `id` never reached the outbox: there is nothing to release.
-    fn forget(&mut self, id: &str) {
-        self.0.remove(id);
-    }
 }
 
 impl App {
     /// `session.agent.selected` and `session.model.selected`: what the session runs with now,
     /// in the server's copy (`App::apply_shared`).
-    pub fn apply_selected(&mut self, ty: &str, data: &Value, sid: &str) -> Option<Box<Selection>> {
-        if !matches!(ty, "session.agent.selected" | "session.model.selected") { return None; }
-        let info = self.sessions.iter_mut().find(|s| s.id == sid)?;
-        if ty == "session.agent.selected" {
-            info.agent = data["agent"].as_str().unwrap_or("").to_owned();
-        } else {
-            let m = &data["model"];
-            let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
-            info.model = ModelRef { id: s(&m["id"]), provider: s(&m["providerID"]), variant: s(&m["variant"]) };
+    pub fn apply_selected(&mut self, ty: &str, data: &Value, sid: &str) -> Option<Box<SelectedEvent>> {
+        let kind = match ty {
+            "session.agent.selected" => SelectedKind::Agent,
+            "session.model.selected" => SelectedKind::Model,
+            _ => return None,
+        };
+        if sid.is_empty() {
+            return None;
         }
-        Some(Box::new(Selection { model: info.model.clone(), agent: info.agent.clone(), effort: Effort::Chosen }))
+        let (has_durable, event_agent, event_model) = match kind {
+            SelectedKind::Agent => {
+                let agent = data["agent"].as_str().unwrap_or("");
+                (!agent.is_empty(), Some(agent.to_owned()), None)
+            }
+            SelectedKind::Model => {
+                let m = &data["model"];
+                let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
+                let model = ModelRef {
+                    id: s(&m["id"]),
+                    provider: s(&m["providerID"]),
+                    variant: normalized_variant(m["variant"].as_str().unwrap_or("")).to_owned(),
+                };
+                (!model.id.is_empty(), None, Some(model))
+            }
+        };
+        let (agent, model) = if let Some(idx) = self.session_index(sid) {
+            let set_agent = event_agent.as_deref().filter(|a| !a.is_empty());
+            let set_model = event_model.filter(|m| !m.id.is_empty());
+            if set_agent.is_some() || set_model.is_some() {
+                self.write_session_meta_at(idx, |info| {
+                    if let Some(a) = set_agent {
+                        info.agent = opencode_kit::model::intern_agent_opt(a);
+                    }
+                    if let Some(m) = set_model {
+                        info.model = opencode_kit::model::intern_model_opt(m);
+                    }
+                });
+            }
+            let info = &rune::Tracked::untracked(&self.sessions)[idx];
+            (info.agent.as_str().to_owned(), info.model.as_deref().cloned().unwrap_or_default())
+        } else if has_durable {
+            (event_agent.unwrap_or_default(), event_model.unwrap_or_default())
+        } else {
+            return None;
+        };
+        Some(Box::new(SelectedEvent {
+            kind,
+            durable: Selection { model, agent, effort: Effort::Chosen },
+            has_durable,
+        }))
     }
 
-    /// After `apply_selected`, in each window: a pick it now runs with is forgotten, so the
-    /// session follows changes made elsewhere. A picker records the agent a session leaves
-    /// unnamed, so both sides compare through the same default.
-    pub fn selected_landed(&mut self, sid: &str, confirmed: &Selection) {
-        if !confirmed.model.id.is_empty() {
-            self.composer_ext.pickers.confirm_switched(sid, &confirmed.model);
+    /// After `apply_selected`, in each window: clears the cached local switch on durable model
+    /// reports and reconciles any local override against the confirmed selection so external
+    /// switches update the composer immediately while preserving per-agent memory and ignoring
+    /// partial or delayed echoes of local commits (`providers/models/selection.tsx` `reconcile`).
+    pub fn selected_landed(&mut self, sid: &str, event: &SelectedEvent) {
+        if event.kind == SelectedKind::Model && event.has_durable {
+            self.composer_ext.pickers.clear_switched(sid);
         }
-        let show_agent = self.settings.show_agent || self.session(sid).is_some_and(|s| s.parent.is_some());
-        let pickers = &self.composer_ext.pickers;
-        let agent = pickers.effective_agent(&confirmed.agent, show_agent);
-        let landed = pickers.selections.get(sid).is_some_and(|held| {
-            let resolved = pickers.resolve_selection(held.clone());
-            resolved.agent == agent && same_model(&resolved.model, &confirmed.model)
-        });
-        if landed {
-            self.composer_ext.pickers.selections.remove(sid);
+        let agent_enabled = self.settings.show_agent || self.session(sid).is_some_and(|s| s.parent.is_some());
+        let visible = matches!(&*self.route, Route::Session { id, .. } if id == sid)
+            || self.subagent_page().is_some_and(|i| i.id == sid);
+        let durable_agent = self.composer_ext.pickers.effective_agent(&event.durable.agent, agent_enabled).to_owned();
+        if self.composer_ext.pickers.reconcile_selection(sid, event, &durable_agent, visible) {
             saved::save(self, sid);
         }
     }
@@ -247,6 +299,20 @@ impl App {
     pub(crate) fn note_pick(&mut self, id: &str, prompt: &Prompt) {
         let scope = self.picker_scope();
         let pick = self.composer_ext.pickers.selections.submitted(&scope, prompt.agent.as_deref(), prompt.model.as_ref());
+        if let Some(held) = &pick
+            && prompt.delivery != Some(opencode_kit::model::Delivery::Queue)
+            && matches!(*self.route, Route::Session { .. })
+        {
+            let resolved = self.composer_ext.pickers.resolve_selection((**held).clone());
+            let agent_enabled = self.settings.show_agent || self.subagent_page().is_some();
+            let agent = match prompt.agent.as_deref().filter(|a| !a.is_empty()) {
+                Some(a) => a.to_owned(),
+                None => self.composer_ext.pickers.effective_agent(&resolved.agent, agent_enabled).to_owned(),
+            };
+            let mut model = prompt.model.clone().filter(|m| !m.id.is_empty()).unwrap_or(resolved.model);
+            model.variant = normalized_variant(&model.variant).to_owned();
+            self.composer_ext.pickers.selections.track_commit(&scope, CommitTarget { agent, model });
+        }
         self.kernel.slots.get_or_default(&SENT_PICKS).record(id, &scope, pick);
         self.note_switched(&scope, prompt);
     }
@@ -285,8 +351,12 @@ impl App {
                         landed = true;
                     }
                 }
-                // A refused send, a story's, or another server's: nothing to release here.
-                None => self.kernel.slots.get_or_default(&SENT_PICKS).forget(&id),
+                // A refused send, a story's, or another server's: stop awaiting its echo.
+                None => {
+                    if let Some((scope, pick)) = self.kernel.slots.get_or_default(&SENT_PICKS).release(&id) {
+                        self.composer_ext.pickers.selections.cancel_commit(&scope, &pick);
+                    }
+                }
                 // Still on its way, or failed and waiting on its retry: the edit stays.
                 Some(_) => {}
             }
@@ -313,4 +383,5 @@ impl App {
 }
 
 pub(crate) mod saved;
+#[cfg(not(target_arch = "wasm32"))]
 mod stories;

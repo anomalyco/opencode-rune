@@ -5,14 +5,20 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use opencode_plugin_spec as spec;
 use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Data, JsError, JsFn, JsResult, JsVal};
 
 use crate::Kind;
-use crate::js::{arg_str, arg_val, call_fn_val, method};
+use crate::bindings::{
+    Encoded, HostHandle,
+    records::{contribution as contrib_keys, live as live_keys},
+    services::contracts as binding,
+};
+use crate::js::{call_fn_val, method};
 
 /// Host callbacks used by [`build`] to record contract reads, bump surface epochs, trace calls,
 /// and invoke a pinned [`JsFn`] inside another plugin VM.
@@ -58,6 +64,88 @@ pub fn withdraw_owner(owner: &str, kind: Kind, keep: Option<u64>) -> bool {
     })
 }
 
+/// Forgets what plugin `owner`'s `kind` half provided specifically from `vm`, leaving sibling
+/// windows' contracts untouched. Returns `true` when at least one contract was removed.
+pub fn withdraw_vm(owner: &str, kind: Kind, vm: u64) -> bool {
+    CONTRACTS.with_borrow_mut(|c| {
+        let before = c.len();
+        c.retain(|_, p| !(&*p.owner == owner && p.kind == kind && p.vm == vm));
+        before != c.len()
+    })
+}
+
+/// Whether plugin `owner`'s `kind` half currently provides any contract from `vm`.
+pub fn owns_any_from_vm(owner: &str, kind: Kind, vm: u64) -> bool {
+    CONTRACTS.with_borrow(|c| c.values().any(|p| &*p.owner == owner && p.kind == kind && p.vm == vm))
+}
+
+struct ContractsHost<M> {
+    owner: Rc<str>,
+    kind: Kind,
+    get_vm: Rc<dyn Fn() -> u64>,
+    make_signal: M,
+    hooks: Hooks,
+}
+
+impl<M: Fn(&mut HostCtx<'_>, &str) -> JsResult<Val> + 'static> binding::Service
+    for ContractsHost<M>
+{
+    fn provide(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        id: String,
+        value: Val,
+    ) -> JsResult<HostHandle<spec::Contribution>> {
+        let mut fns = Vec::new();
+        let data = split(ctx, value, &mut Vec::new(), &mut fns, 0);
+        let gen_next = generation(&id) + 1;
+        let vm = (self.get_vm)();
+        CONTRACTS.with_borrow_mut(|c| {
+            c.insert(
+                id.clone(),
+                Provided {
+                    owner: self.owner.clone(),
+                    kind: self.kind,
+                    vm,
+                    data,
+                    fns,
+                    generation: gen_next,
+                },
+            );
+        });
+        (self.hooks.on_change)();
+        let handle = ctx.new_object(2);
+        let gone = id;
+        let owner = self.owner.clone();
+        let on_change = self.hooks.on_change;
+        method(ctx, handle, contrib_keys::KEY_WITHDRAW.as_str(), move |_, _| {
+            CONTRACTS.with_borrow_mut(|c| {
+                if c.get(&gone).is_some_and(|p| p.owner == owner) {
+                    c.remove(&gone);
+                }
+            });
+            on_change();
+            Ok(Val::UNDEFINED)
+        });
+        method(ctx, handle, contrib_keys::KEY_REFRESH.as_str(), |_, _| Ok(Val::UNDEFINED));
+        Ok(HostHandle::new(handle))
+    }
+
+    fn r#use(&self, ctx: &mut HostCtx<'_>, id: String) -> JsResult<HostHandle<spec::Live>> {
+        live(ctx, id, self.get_vm.clone(), &self.make_signal, self.hooks).map(HostHandle::new)
+    }
+
+    fn summary(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+    ) -> JsResult<Encoded<BTreeMap<String, spec::LiveState>>> {
+        let out: BTreeMap<String, spec::LiveState> = CONTRACTS.with_borrow(|c| {
+            c.keys().map(|id| (id.clone(), spec::LiveState::Active)).collect()
+        });
+        Ok(Encoded::Value(out))
+    }
+}
+
 /// Populates the `Contracts` service object (`Provide`, `Use`, `Summary`).
 pub fn build(
     ctx: &mut HostCtx<'_>,
@@ -68,61 +156,17 @@ pub fn build(
     make_signal: impl Fn(&mut HostCtx<'_>, &str) -> JsResult<Val> + 'static,
     hooks: Hooks,
 ) -> JsResult<()> {
-    let provide_owner = owner;
-    let provide_vm = get_vm.clone();
-    method(ctx, obj, "Provide", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let value = arg_val(args, 1);
-        let mut fns = Vec::new();
-        let data = split(ctx, value, &mut Vec::new(), &mut fns, 0);
-        let gen_next = generation(&id) + 1;
-        let vm = provide_vm();
-        CONTRACTS.with_borrow_mut(|c| {
-            c.insert(
-                id.clone(),
-                Provided {
-                    owner: provide_owner.clone(),
-                    kind,
-                    vm,
-                    data,
-                    fns,
-                    generation: gen_next,
-                },
-            );
-        });
-        (hooks.on_change)();
-        let handle = ctx.new_object(2);
-        let gone = id;
-        let owner = provide_owner.clone();
-        method(ctx, handle, "Withdraw", move |_, _| {
-            CONTRACTS.with_borrow_mut(|c| {
-                if c.get(&gone).is_some_and(|p| p.owner == owner) {
-                    c.remove(&gone);
-                }
-            });
-            (hooks.on_change)();
-            Ok(Val::UNDEFINED)
-        });
-        method(ctx, handle, "Refresh", |_, _| Ok(Val::UNDEFINED));
-        Ok(handle)
-    });
-    let use_vm = Rc::new(get_vm);
-    method(ctx, obj, "Use", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        live(ctx, id, use_vm.clone(), &make_signal, hooks)
-    });
-    method(ctx, obj, "Summary", |ctx, _| {
-        let out = ctx.new_object(8);
-        let active = ctx.new_str("active");
-        CONTRACTS.with_borrow(|c| {
-            for id in c.keys() {
-                let k = ctx.key(id);
-                ctx.obj_set(out, k, active);
-            }
-        });
-        Ok(out)
-    });
-    Ok(())
+    let half = match kind {
+        Kind::Window => spec::Half::Window,
+        Kind::App => spec::Half::App,
+    };
+    let get_vm: Rc<dyn Fn() -> u64> = Rc::new(get_vm);
+    binding::register(
+        ctx,
+        obj,
+        half,
+        Rc::new(ContractsHost { owner, kind, get_vm, make_signal, hooks }),
+    )
 }
 
 /// Splits a provided value into plain data and its functions by path.
@@ -196,21 +240,23 @@ fn live(
 ) -> JsResult<Val> {
     let o = ctx.new_object(4);
     let i = id.clone();
-    method(ctx, o, "State", move |ctx, _| {
+    method(ctx, o, live_keys::KEY_STATE.as_str(), move |ctx, _| {
         (hooks.on_read)(&i);
         Ok(ctx.new_str(if generation(&i) > 0 { "active" } else { "pending" }))
     });
     let i = id.clone();
-    method(ctx, o, "Generation", move |_, _| {
+    method(ctx, o, live_keys::KEY_GENERATION.as_str(), move |_, _| {
         (hooks.on_read)(&i);
         Ok(Val::num(generation(&i) as f64))
     });
     let i = id.clone();
     let cached: RefCell<Option<(u64, JsVal)>> = RefCell::new(None);
-    method(ctx, o, "Get", move |ctx, _| {
+    method(ctx, o, live_keys::KEY_GET.as_str(), move |ctx, _| {
         (hooks.on_read)(&i);
         let gen_now = generation(&i);
-        if let Some((_, val)) = cached.borrow().as_ref().filter(|(g, _)| *g == gen_now) {
+        // The `Ref` drops at the end of this statement, before `val` re-enters the VM.
+        let hit = cached.borrow().as_ref().filter(|(g, _)| *g == gen_now).map(|(_, val)| val.clone());
+        if let Some(val) = hit {
             return Ok(val.val(ctx));
         }
         let Some((provider_vm, data, fns)) =
@@ -257,8 +303,7 @@ fn live(
         Ok(value)
     });
     let sig = make_signal(ctx, &format!("Contracts.{id}.Changed"))?;
-    let k_changed = ctx.key("Changed");
-    ctx.obj_set(o, k_changed, sig);
+    ctx.obj_set(o, live_keys::KEY_CHANGED, sig);
     Ok(o)
 }
 

@@ -8,10 +8,12 @@
 //! other one is a [`Remote`]: the root sessions it had loaded when the search opened, and what its
 //! server finds for the query.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use opencode_kit::client::Server;
-use opencode_kit::model::{self, Project, SessionInfo};
+use opencode_kit::model::{self, OptTimestamp, Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use opencode_search::query::upsert_latest;
 use rune::{Latest, Tx};
@@ -28,7 +30,7 @@ pub struct RemoteSeed {
     /// Its root sessions loaded when the search opened.
     pub known: Vec<SessionInfo>,
     /// Clamped recency `(active_ms, idle)` indexed per session id from that server's `recent_page`.
-    pub indexed: HashMap<String, (i64, i64)>,
+    pub indexed: HashMap<Arc<str>, (i64, i64)>,
     /// Its projects, for each row's name and avatar.
     pub projects: Vec<Project>,
     /// What Quick Open lists of them: this client's used projects, most recently active first,
@@ -46,7 +48,7 @@ pub(crate) struct Remote {
     /// Its root sessions loaded when the search opened, and those its server found since.
     known: Vec<SessionInfo>,
     /// Clamped recency `(active_ms, idle)` indexed per session id (`mergeRootSessionIndex`).
-    indexed: HashMap<String, (i64, i64)>,
+    indexed: HashMap<Arc<str>, (i64, i64)>,
     /// Its projects, for each row's name and avatar.
     pub projects: Vec<Project>,
     /// Its used projects and the others, for Quick Open.
@@ -67,10 +69,37 @@ impl Remote {
         self.known.iter().find(|s| s.id == id)
     }
 
+    pub(crate) fn estimated_bytes(
+        &self,
+        seen_bytes: &mut std::collections::HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut std::collections::HashSet<usize>) -> usize,
+    ) -> usize {
+        let mut total = self.tag.as_ref().map_or(0, String::capacity);
+        total = total.saturating_add(self.known.capacity().saturating_mul(size_of::<SessionInfo>()));
+        for s in &self.known {
+            total = total.saturating_add(session_bytes(s, seen_bytes));
+        }
+        total = total.saturating_add(
+            self.indexed
+                .capacity()
+                .saturating_mul(size_of::<Arc<str>>() + size_of::<(i64, i64)>() + 1),
+        );
+        for id in self.indexed.keys() {
+            if !id.is_empty() && seen_bytes.insert(Arc::as_ptr(id).cast::<()>().addr()) {
+                total = total.saturating_add(id.len());
+            }
+        }
+        total
+            .saturating_add(crate::bytes::projects_vec_bytes(&self.projects, seen_bytes))
+            .saturating_add(crate::bytes::projects_vec_bytes(&self.used, seen_bytes))
+            .saturating_add(crate::bytes::projects_vec_bytes(&self.other, seen_bytes))
+            .saturating_add(self.source.estimated_bytes(|_| 0))
+    }
+
     /// Its copy of session `id` says `archived` now.
     pub(crate) fn set_archived(&mut self, id: &str, archived: Option<i64>) {
         for s in self.known.iter_mut().filter(|s| s.id == id) {
-            s.archived = archived;
+            s.set_archived(OptTimestamp::from_option(archived));
         }
     }
 
@@ -79,7 +108,7 @@ impl Remote {
     }
 
     fn active_ms(&self, s: &SessionInfo) -> i64 {
-        match self.indexed.get(&s.id) {
+        match self.indexed.get(s.id.as_str()) {
             Some(&(indexed_updated, indexed_idle)) if s.idle.unwrap_or(0) <= indexed_idle => indexed_updated,
             _ => s.active_ms(),
         }
@@ -88,7 +117,8 @@ impl Remote {
 
 /// The searches take two servers or more to show a server's name.
 pub fn tag(host: &dyn SwitcherHost, key: &ServerKey, servers: usize) -> Option<String> {
-    (servers >= 2 && !key.is_sidecar()).then(|| host.server_label(key))
+    let local = key.is_sidecar() && host.live_server().is_none_or(|s| s.is_local());
+    (servers >= 2 && !local).then(|| host.server_label(key))
 }
 
 /// The servers the search reads besides the window's own: the visible ones that aren't down and
@@ -152,21 +182,25 @@ pub(crate) fn remote_matches(host: &dyn SwitcherHost, q: &str, group: &'static s
             .iter()
             .filter(|i| {
                 let exact = exact_id == Some(i.id.as_str());
-                (listed.has(i.archived.is_some()) || exact) && !(needle.is_empty() && is_automation(&i.title))
+                (listed.has(i.is_archived()) || exact) && !(needle.is_empty() && is_automation(&i.title))
             })
             .collect();
-        rows.sort_by_key(|a| std::cmp::Reverse(r.active_ms(a)));
+        rows.sort_unstable_by_key(|&a| (Reverse(r.active_ms(a)), a.id.as_str()));
         for ses in rows {
             let (project_id, project) = project_of(r, ses);
             let title = title_of(ses);
             // Match title or session ID (`shell/commands/palette.ts:412-416`, `opencode#67779`).
             let exact = exact_id == Some(ses.id.as_str());
-            if !needle.is_empty() && !exact && !title.to_lowercase().contains(&needle) && !ses.id.to_lowercase().contains(&needle) {
+            if !needle.is_empty()
+                && !exact
+                && !contains_fold(&title, &needle)
+                && !contains_fold(ses.id.as_str(), &needle)
+            {
                 continue;
             }
             out.push(Entry {
                 key: format!("session:{}:{}", r.server, ses.id),
-                action: Action::RemoteSession { server: r.server.clone(), id: ses.id.clone() },
+                action: Action::RemoteSession { server: r.server.clone(), id: ses.id.to_string() },
                 title,
                 project: project_id,
                 description: located(&project, r.tag.as_deref()),
@@ -175,7 +209,7 @@ pub(crate) fn remote_matches(host: &dyn SwitcherHost, q: &str, group: &'static s
                 group,
                 updated: Some(r.active_ms(ses)),
                 open: host.is_tab_open(Some(&r.server), &ses.id),
-                archived: ses.archived.is_some(),
+                archived: ses.is_archived(),
             });
             if out.len() >= if needle.is_empty() { RECENT_SESSIONS } else { MATCHES } * remotes.len() {
                 break;
@@ -211,7 +245,7 @@ pub(crate) fn poll_remotes(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -
                     for s in &roots {
                         let next_idle = s.idle.unwrap_or(0);
                         r.indexed
-                            .entry(s.id.clone())
+                            .entry(s.id.clone_arc())
                             .and_modify(|(t, idle)| {
                                 if next_idle > *idle {
                                     *t = s.active_ms();
@@ -307,4 +341,17 @@ fn project_of(r: &Remote, ses: &SessionInfo) -> (String, String) {
     let dir = clean_dir(&ses.directory);
     let project = r.projects.iter().find(|p| clean_dir(&p.directory) == dir).or_else(|| r.project(&ses.project).filter(|_| ses.project != "global"));
     (project.map(|p| p.id.clone()).unwrap_or_default(), project_or_dir(project, &ses.directory))
+}
+
+fn contains_fold(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        hay.as_bytes()
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()))
+    } else {
+        hay.to_lowercase().contains(needle_lower)
+    }
 }

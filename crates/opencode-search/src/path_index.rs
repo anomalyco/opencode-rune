@@ -3,7 +3,12 @@
 
 use std::sync::Arc;
 
-use crate::SearchArena;
+use crate::packed_paths::slice_at;
+pub use crate::packed_paths::{
+    BTreeDirectChildren, DirectChildren, PackedPaths, btree_has_prefix, direct_dir_children,
+    remove_dir_subtree,
+};
+use crate::{SearchArena, checked_packed_end};
 
 /// Wake callback invoked when a background path-index build lands.
 /// Type-identical to `rune::Waker` without depending on Rune.
@@ -12,12 +17,42 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 /// The most rows any surface asks of a path query (Ctrl+P's file search).
 const MOST: usize = 100;
 
+enum PathStorage {
+    /// Caller-ordered snapshot packed into two exact-sized allocations (`u32` byte ends).
+    Owned { data: Box<str>, ends: Box<[u32]> },
+    /// Shared sorted snapshot reused directly from a workspace's `Arc<PackedPaths>`.
+    Shared(Arc<PackedPaths>),
+}
+
+impl PathStorage {
+    #[inline]
+    fn path(&self, index: usize) -> &str {
+        match self {
+            Self::Owned { data, ends } => slice_at(data, ends, index),
+            Self::Shared(paths) => paths.at(index),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { ends, .. } => ends.len(),
+            Self::Shared(paths) => paths.len(),
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Owned { data, ends } => {
+                data.len().saturating_add(ends.len().saturating_mul(size_of::<u32>()))
+            }
+            Self::Shared(paths) => paths.estimated_bytes(),
+        }
+    }
+}
+
 pub struct PathIndex {
-    /// All paths packed end-to-end into a single exact-sized allocation (zero per-path heap
-    /// blocks or `Vec`/`String` slack, O(1) drop).
-    data: Box<str>,
-    /// Byte end offset in `data` for each path (`start` is `ends[i - 1]` or `0`).
-    ends: Box<[usize]>,
+    storage: PathStorage,
     arena: SearchArena,
 }
 
@@ -28,45 +63,81 @@ impl PathIndex {
         let mut data = String::new();
         let mut ends = Vec::with_capacity(lower);
         for p in paths {
+            let Some(end) = checked_packed_end(data.len(), p.len()) else {
+                continue;
+            };
             arena.push(&p);
             data.push_str(&p);
-            ends.push(data.len());
+            ends.push(end);
         }
-        // A first letter answers from a list made here, not by ranking every path on the key.
+        // Cache up to MOST top rows per first ASCII letter lazily on first single-letter query.
         arena.prepare_first_letters(MOST);
         arena.compact();
-        Self {
+        let storage = PathStorage::Owned {
             data: data.into_boxed_str(),
             ends: ends.into_boxed_slice(),
-            arena,
-        }
+        };
+        Self { storage, arena }
     }
 
-    #[inline]
-    fn path(&self, index: usize) -> &str {
-        let start = index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
-        &self.data[start..self.ends[index]]
+    /// Builds a search index sharing `paths` directly (zero duplicate path-text copy in either
+    /// `PathStorage` or `SearchArena`).
+    pub fn from_packed(paths: Arc<PackedPaths>) -> Self {
+        let mut arena = SearchArena::from_packed(Arc::clone(&paths));
+        arena.prepare_first_letters(MOST);
+        Self { storage: PathStorage::Shared(paths), arena }
     }
 
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.storage.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.storage.len() == 0
+    }
+
+    /// Approximate heap bytes owned by this packed path snapshot and its search arena.
+    pub fn estimated_bytes(&self) -> usize {
+        self.storage.estimated_bytes().saturating_add(self.arena.allocated_bytes())
+    }
+
+    /// Approximate heap bytes deduplicating shared [`Arc<PackedPaths>`] via `count_packed`.
+    pub fn estimated_bytes_with(
+        &self,
+        count_packed: &mut dyn FnMut(&Arc<PackedPaths>) -> usize,
+    ) -> usize {
+        let path_bytes = match &self.storage {
+            PathStorage::Owned { .. } => self.storage.estimated_bytes(),
+            PathStorage::Shared(paths) => count_packed(paths),
+        };
+        path_bytes.saturating_add(self.arena.allocated_bytes())
     }
 
     pub fn query(&self, query: &str, limit: usize) -> Vec<String> {
         if query.is_empty() {
-            return (0..self.ends.len().min(limit))
-                .map(|i| self.path(i).to_owned())
+            return (0..self.storage.len().min(limit))
+                .map(|i| self.storage.path(i).to_owned())
                 .collect();
         }
         self.arena
             .query(query, limit)
             .into_iter()
-            .map(|i| self.path(i).to_owned())
+            .map(|i| self.storage.path(i).to_owned())
             .collect()
+    }
+}
+
+enum BuildInput {
+    Owned(Vec<String>),
+    Packed(Arc<PackedPaths>),
+}
+
+impl BuildInput {
+    fn build(self) -> PathIndex {
+        match self {
+            Self::Owned(paths) => PathIndex::new(paths.into_iter()),
+            Self::Packed(paths) => PathIndex::from_packed(paths),
+        }
     }
 }
 
@@ -141,14 +212,24 @@ impl LivePaths {
         self.worker.set_waker(waker);
     }
 
-    /// The list is now `paths`: its index builds on a worker.
-    pub fn changed(&mut self, paths: Vec<String>) {
+    fn request(&mut self, input: BuildInput) {
         self.asked += 1;
         if let Some(PathsEffect::Build(generation)) =
             self.state.step(PathsEvent::Changed(self.asked))
         {
-            self.worker.request(generation, paths);
+            self.worker.request(generation, input);
         }
+    }
+
+    /// The list is now `paths`: its index builds on a worker.
+    pub fn changed(&mut self, paths: Vec<String>) {
+        self.request(BuildInput::Owned(paths));
+    }
+
+    /// The list is now the shared packed snapshot `paths`: its index builds on a worker and
+    /// shares `paths` directly without cloning strings or duplicating raw path bytes.
+    pub fn changed_packed(&mut self, paths: Arc<PackedPaths>) {
+        self.request(BuildInput::Packed(paths));
     }
 
     /// Whether a background index build is in flight.
@@ -177,6 +258,21 @@ impl LivePaths {
         }
     }
 
+    /// Approximate heap bytes owned by the currently retained [`PathIndex`] (`0` when empty).
+    pub fn estimated_bytes(&self) -> usize {
+        self.state.index().map_or(0, |i| i.estimated_bytes())
+    }
+
+    /// Approximate heap bytes deduplicating shared [`Arc<PackedPaths>`] via `count_packed`.
+    pub fn estimated_bytes_with(
+        &self,
+        count_packed: &mut dyn FnMut(&Arc<PackedPaths>) -> usize,
+    ) -> usize {
+        self.state
+            .index()
+            .map_or(0, |i| i.estimated_bytes_with(count_packed))
+    }
+
     /// The paths matching `query` in the index built last; none before the first lands.
     pub fn query(&self, query: &str, limit: usize) -> Vec<String> {
         self.state
@@ -191,7 +287,7 @@ mod worker {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex};
 
-    use super::{PathIndex, Waker};
+    use super::{BuildInput, PathIndex, Waker};
 
     /// Active worker phase. At most one worker thread exists at any time: none in `Idle` or
     /// `Ready`, and one in `Queued`, `Building`, or `Draining`. A queued job always supersedes
@@ -205,7 +301,7 @@ mod worker {
         Ready(u64, Arc<PathIndex>),
         /// A worker thread exists and a newer job is queued (either freshly spawned before its
         /// first dequeue, or currently building a stale generation whose result will be discarded).
-        Queued(u64, Vec<String>),
+        Queued(u64, BuildInput),
         /// The worker thread is actively building `generation` with no newer request queued.
         Building(u64),
         /// The worker finished its current build (storing `landed` if it succeeded and has not
@@ -231,7 +327,7 @@ mod worker {
 
     enum SlotEvent {
         SetWaker(Waker),
-        Request { generation: u64, paths: Vec<String> },
+        Request { generation: u64, paths: BuildInput },
         Take,
         Cancel,
         WorkerNext,
@@ -243,11 +339,11 @@ mod worker {
         Requested {
             spawn: bool,
             drop_landed: Option<(u64, Arc<PathIndex>)>,
-            drop_pending: Option<(u64, Vec<String>)>,
+            drop_pending: Option<(u64, BuildInput)>,
         },
         Taken(Option<(u64, Arc<PathIndex>)>),
         DropSlot(Slot),
-        Run(Option<(u64, Vec<String>)>),
+        Run(Option<(u64, BuildInput)>),
         Finished {
             wake: Option<Waker>,
             drop_index: Option<Arc<PathIndex>>,
@@ -373,7 +469,7 @@ mod worker {
             }
         }
 
-        pub(super) fn request(&mut self, generation: u64, paths: Vec<String>) {
+        pub(super) fn request(&mut self, generation: u64, paths: BuildInput) {
             let SlotEffect::Requested {
                 spawn,
                 drop_landed,
@@ -418,7 +514,7 @@ mod worker {
             else {
                 return;
             };
-            let built = catch_unwind(AssertUnwindSafe(|| Arc::new(PathIndex::new(paths.into_iter())))).ok();
+            let built = catch_unwind(AssertUnwindSafe(|| Arc::new(paths.build()))).ok();
             let SlotEffect::Finished { wake, drop_index } =
                 inner.step(SlotEvent::WorkerFinished { generation, built })
             else {
@@ -436,7 +532,7 @@ mod worker {
 mod worker {
     use std::sync::Arc;
 
-    use super::{PathIndex, Waker};
+    use super::{BuildInput, PathIndex, Waker};
 
     #[derive(Default)]
     pub(super) struct PathWorker {
@@ -449,8 +545,8 @@ mod worker {
             self.waker = Some(waker);
         }
 
-        pub(super) fn request(&mut self, generation: u64, paths: Vec<String>) {
-            self.landed = Some((generation, Arc::new(PathIndex::new(paths.into_iter()))));
+        pub(super) fn request(&mut self, generation: u64, paths: BuildInput) {
+            self.landed = Some((generation, Arc::new(paths.build())));
             if let Some(waker) = self.waker.clone() {
                 waker();
             }

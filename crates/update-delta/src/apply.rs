@@ -7,6 +7,7 @@
 //! SHA-256 digest.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -129,14 +130,51 @@ pub struct ApplyStats {
     pub total_bytes: u64,
 }
 
+impl ApplyStats {
+    fn add_bytes(&mut self, size: u64) -> Result<(), String> {
+        self.total_bytes = self.total_bytes.checked_add(size).ok_or_else(overflow)?;
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn overflow() -> String {
+    "total byte count overflow".to_owned()
+}
+
+/// An error message, outlined so each error edge in the entry writers keeps only a call.
+#[cold]
+#[inline(never)]
+fn failed(args: fmt::Arguments<'_>) -> String {
+    fmt::format(args)
+}
+
 pub fn inspect_patch(patch_path: &Path) -> Result<PatchManifest, String> {
     let file = File::open(patch_path).map_err(|e| format!("could not open patch {}: {e}", patch_path.display()))?;
     let mut reader = BufReader::with_capacity(IO_BUF_BYTES, file);
     format::read_header(&mut reader)
 }
 
+/// Counts the bytes written so far of the reconstructed bundle for [`apply_patch`]'s `progress`.
+struct Tally<'p> {
+    done: u64,
+    total: u64,
+    progress: Option<&'p mut dyn FnMut(u64, u64)>,
+}
+
+impl Tally<'_> {
+    fn add(&mut self, n: u64) {
+        self.done = self.done.saturating_add(n);
+        if let Some(progress) = self.progress.as_deref_mut() {
+            progress(self.done.min(self.total), self.total);
+        }
+    }
+}
+
 /// Applies `patch_path` using `base_dir` as the installed base bundle and writes the
-/// reconstructed target bundle into `out_dir`.
+/// reconstructed target bundle into `out_dir`; `progress`, when given, hears the bundle's bytes
+/// written so far and its total as each chunk lands.
 ///
 /// Both `expected_from_sha256` and `expected_to_sha256` fail closed: when `Some(want)` is passed,
 /// the patch manifest must carry a matching digest (a missing field is rejected).
@@ -146,6 +184,7 @@ pub fn apply_patch(
     out_dir: &Path,
     expected_from_sha256: Option<&str>,
     expected_to_sha256: Option<&str>,
+    progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<ApplyStats, String> {
     let patch_file = File::open(patch_path).map_err(|e| format!("could not open patch {}: {e}", patch_path.display()))?;
     let mut patch_reader = BufReader::with_capacity(IO_BUF_BYTES, patch_file);
@@ -154,15 +193,15 @@ pub fn apply_patch(
     if let Some(want) = expected_from_sha256 {
         match manifest.from_sha256.as_deref() {
             Some(got) if got.eq_ignore_ascii_case(want) => {}
-            Some(got) => return Err(format!("patch base SHA-256 {got} does not match expected {want}")),
-            None => return Err(format!("patch manifest missing required from_sha256 (expected {want})")),
+            Some(got) => return Err(failed(format_args!("patch base SHA-256 {got} does not match expected {want}"))),
+            None => return Err(failed(format_args!("patch manifest missing required from_sha256 (expected {want})"))),
         }
     }
     if let Some(want) = expected_to_sha256 {
         match manifest.to_sha256.as_deref() {
             Some(got) if got.eq_ignore_ascii_case(want) => {}
-            Some(got) => return Err(format!("patch target SHA-256 {got} does not match expected {want}")),
-            None => return Err(format!("patch manifest missing required to_sha256 (expected {want})")),
+            Some(got) => return Err(failed(format_args!("patch target SHA-256 {got} does not match expected {want}"))),
+            None => return Err(failed(format_args!("patch manifest missing required to_sha256 (expected {want})"))),
         }
     }
 
@@ -180,6 +219,11 @@ pub fn apply_patch(
         .window_log_max(format::MAX_WINDOW_LOG)
         .map_err(|e| format!("could not cap zstd window: {e}"))?;
 
+    let total = manifest.entries.iter().fold(0u64, |sum, entry| match entry {
+        Entry::Copy { size, .. } | Entry::Patch { size, .. } | Entry::Replace { size, .. } => sum.saturating_add(*size),
+        Entry::Symlink { .. } => sum,
+    });
+    let mut tally = Tally { done: 0, total, progress };
     let mut buf = vec![0u8; IO_BUF_BYTES];
     let mut page_cache: Option<PageCache> = None;
     let mut deferred_symlinks: Vec<(&str, &str)> = Vec::new();
@@ -189,9 +233,9 @@ pub fn apply_patch(
     for entry in &manifest.entries {
         match entry {
             Entry::Copy { path, source, size, sha256, mode } => {
-                copy_entry(base_dir, out_dir, &mut made_dirs, path, source, *size, sha256, *mode, &mut buf)?;
+                copy_entry(base_dir, out_dir, &mut made_dirs, path, source, *size, sha256, *mode, &mut buf, &mut tally)?;
                 stats.copied_files += 1;
-                stats.total_bytes = stats.total_bytes.checked_add(*size).ok_or_else(|| "total byte count overflow".to_owned())?;
+                stats.add_bytes(*size)?;
             }
             Entry::Patch { path, source, base_size, base_sha256, size, sha256, payload_size, mode } => {
                 let cache = page_cache.get_or_insert_with(PageCache::new);
@@ -210,14 +254,15 @@ pub fn apply_patch(
                     *mode,
                     cache,
                     &mut buf,
+                    &mut tally,
                 )?;
                 stats.patched_files += 1;
-                stats.total_bytes = stats.total_bytes.checked_add(*size).ok_or_else(|| "total byte count overflow".to_owned())?;
+                stats.add_bytes(*size)?;
             }
             Entry::Replace { path, size, sha256, mode } => {
-                replace_entry(out_dir, &mut made_dirs, &mut decoder, path, *size, sha256, *mode, &mut buf)?;
+                replace_entry(out_dir, &mut made_dirs, &mut decoder, path, *size, sha256, *mode, &mut buf, &mut tally)?;
                 stats.replaced_files += 1;
-                stats.total_bytes = stats.total_bytes.checked_add(*size).ok_or_else(|| "total byte count overflow".to_owned())?;
+                stats.add_bytes(*size)?;
             }
             Entry::Symlink { path, target } => {
                 deferred_symlinks.push((path.as_str(), target.as_str()));
@@ -249,14 +294,14 @@ fn prepare_out_root(out_dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(out_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!("output root {} is not a real directory", out_dir.display()));
+                return Err(failed(format_args!("output root {} is not a real directory", out_dir.display())));
             }
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(out_dir).map_err(|err| format!("could not create output dir {}: {err}", out_dir.display()))
         }
-        Err(e) => Err(format!("could not inspect output dir {}: {e}", out_dir.display())),
+        Err(e) => Err(failed(format_args!("could not inspect output dir {}: {e}", out_dir.display()))),
     }
 }
 
@@ -267,10 +312,10 @@ fn make_dir(path: &Path, root: &Path, made: &mut HashSet<PathBuf>) -> Result<(),
         return Ok(());
     }
     let Some(parent) = path.parent() else {
-        return Err(format!("directory {} has no parent", path.display()));
+        return Err(failed(format_args!("directory {} has no parent", path.display())));
     };
     if !parent.starts_with(root) {
-        return Err(format!("directory {} escapes output root", path.display()));
+        return Err(failed(format_args!("directory {} escapes output root", path.display())));
     }
     make_dir(parent, root, made)?;
     let mut builder = DirBuilder::new();
@@ -292,7 +337,7 @@ fn open_base_regular_file(base_dir: &Path, source: &str) -> Result<(PathBuf, Fil
     let meta = fs::symlink_metadata(&src_path)
         .map_err(|e| format!("base file {source} unavailable: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("base file {source} is not a regular file"));
+        return Err(failed(format_args!("base file {source} is not a regular file")));
     }
     let file = File::open(&src_path).map_err(|e| format!("could not open base file {source}: {e}"))?;
     Ok((src_path, file, meta.len()))
@@ -332,19 +377,20 @@ fn copy_entry(
     expected_sha256: &str,
     mode: u32,
     buf: &mut [u8],
+    tally: &mut Tally<'_>,
 ) -> Result<(), String> {
     let (_, file, actual_len) = open_base_regular_file(base_dir, source)?;
     if actual_len != expected_size {
-        return Err(format!("base file {source} size {actual_len} differs from expected {expected_size}"));
+        return Err(failed(format_args!("base file {source} size {actual_len} differs from expected {expected_size}")));
     }
     let mut reader = BufReader::with_capacity(IO_BUF_BYTES, file);
     let mut writer = create_new_output_file(out_dir, made_dirs, path, mode)?;
-    let (written, digest) = stream_hash_write(&mut reader, &mut writer, expected_size, path, buf)?;
+    let (written, digest) = stream_hash_write(&mut reader, &mut writer, expected_size, path, buf, tally)?;
     if written != expected_size {
-        return Err(format!("{path}: copied {written} bytes, expected {expected_size}"));
+        return Err(failed(format_args!("{path}: copied {written} bytes, expected {expected_size}")));
     }
     if digest != expected_sha256 {
-        return Err(format!("{path}: SHA-256 mismatch after copy from base"));
+        return Err(failed(format_args!("{path}: SHA-256 mismatch after copy from base")));
     }
     Ok(())
 }
@@ -365,30 +411,31 @@ fn patch_entry(
     mode: u32,
     cache: &mut PageCache,
     buf: &mut [u8],
+    tally: &mut Tally<'_>,
 ) -> Result<(), String> {
     let (src_path, old_file, actual_base_len) = open_base_regular_file(base_dir, source)?;
     if actual_base_len != expected_base_size {
-        return Err(format!("base file {source} size {actual_base_len} differs from expected {expected_base_size}"));
+        return Err(failed(format_args!("base file {source} size {actual_base_len} differs from expected {expected_base_size}")));
     }
     let old_reader = PagedBaseReader::new(old_file, actual_base_len, cache);
     let mut limited = decoder.take(payload_size);
     let mut patcher = bipatch::Reader::new(&mut limited, old_reader)
         .map_err(|e| format!("{path}: invalid binary patch stream: {e}"))?;
     let mut writer = create_new_output_file(out_dir, made_dirs, path, mode)?;
-    let (written, digest) = stream_hash_write(&mut patcher, &mut writer, expected_size, path, buf)?;
+    let (written, digest) = stream_hash_write(&mut patcher, &mut writer, expected_size, path, buf, tally)?;
     if limited.limit() != 0 {
-        return Err(format!("{path}: {} unread bytes left in patch payload", limited.limit()));
+        return Err(failed(format_args!("{path}: {} unread bytes left in patch payload", limited.limit())));
     }
     if written != expected_size {
-        return Err(format!("{path}: patched {written} bytes, expected {expected_size}"));
+        return Err(failed(format_args!("{path}: patched {written} bytes, expected {expected_size}")));
     }
     if digest != expected_sha256 {
         if let Ok((_, actual_base_sha)) = format::sha256_file(&src_path)
             && actual_base_sha != expected_base_sha256
         {
-            return Err(format!("{path}: installed base file {source} does not match expected SHA-256"));
+            return Err(failed(format_args!("{path}: installed base file {source} does not match expected SHA-256")));
         }
-        return Err(format!("{path}: SHA-256 mismatch after binary patch"));
+        return Err(failed(format_args!("{path}: SHA-256 mismatch after binary patch")));
     }
     Ok(())
 }
@@ -403,17 +450,26 @@ fn replace_entry(
     expected_sha256: &str,
     mode: u32,
     buf: &mut [u8],
+    tally: &mut Tally<'_>,
 ) -> Result<(), String> {
     let mut limited = decoder.take(expected_size);
     let mut writer = create_new_output_file(out_dir, made_dirs, path, mode)?;
-    let (written, digest) = stream_hash_write(&mut limited, &mut writer, expected_size, path, buf)?;
+    let (written, digest) = stream_hash_write(&mut limited, &mut writer, expected_size, path, buf, tally)?;
     if written != expected_size {
-        return Err(format!("{path}: replaced {written} bytes, expected {expected_size}"));
+        return Err(failed(format_args!("{path}: replaced {written} bytes, expected {expected_size}")));
     }
     if digest != expected_sha256 {
-        return Err(format!("{path}: SHA-256 mismatch after literal extraction"));
+        return Err(failed(format_args!("{path}: SHA-256 mismatch after literal extraction")));
     }
     Ok(())
+}
+
+/// `"{path}: {op} failed: {e}"`, outlined so the per-chunk copy loop in [`stream_hash_write`]
+/// keeps only a call on its error edges.
+#[cold]
+#[inline(never)]
+fn io_failed(path: &str, op: &str, e: io::Error) -> String {
+    format!("{path}: {op} failed: {e}")
 }
 
 fn stream_hash_write(
@@ -422,11 +478,12 @@ fn stream_hash_write(
     max_bytes: u64,
     path: &str,
     buf: &mut [u8],
+    tally: &mut Tally<'_>,
 ) -> Result<(u64, String), String> {
     let mut hasher = Sha256::new();
     let mut written = 0u64;
     loop {
-        let n = reader.read(buf).map_err(|e| format!("{path}: read failed: {e}"))?;
+        let n = reader.read(buf).map_err(|e| io_failed(path, "read", e))?;
         if n == 0 {
             break;
         }
@@ -434,12 +491,13 @@ fn stream_hash_write(
             .checked_add(n as u64)
             .ok_or_else(|| format!("{path}: output size overflow"))?;
         if written > max_bytes {
-            return Err(format!("{path}: output exceeded expected {max_bytes} bytes"));
+            return Err(failed(format_args!("{path}: output exceeded expected {max_bytes} bytes")));
         }
         hasher.update(&buf[..n]);
-        writer.write_all(&buf[..n]).map_err(|e| format!("{path}: write failed: {e}"))?;
+        writer.write_all(&buf[..n]).map_err(|e| io_failed(path, "write", e))?;
+        tally.add(n as u64);
     }
-    writer.flush().map_err(|e| format!("{path}: flush failed: {e}"))?;
+    writer.flush().map_err(|e| io_failed(path, "flush", e))?;
     Ok((written, format::hex_encode(&hasher.finalize())))
 }
 
@@ -454,5 +512,5 @@ fn symlink_entry(out_dir: &Path, made_dirs: &mut HashSet<PathBuf>, path: &str, t
 
 #[cfg(not(unix))]
 fn symlink_entry(_out_dir: &Path, _made_dirs: &mut HashSet<PathBuf>, path: &str, _target: &str) -> Result<(), String> {
-    Err(format!("symlinks are unsupported on this platform: {path}"))
+    Err(failed(format_args!("symlinks are unsupported on this platform: {path}")))
 }

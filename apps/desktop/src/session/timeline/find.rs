@@ -32,12 +32,16 @@ impl FindHost for App {
         self.transcripts.get(session)
     }
 
+    fn prepare_full_transcript(&mut self, session: &str) {
+        self.unpack_all_cold(session);
+    }
+
     fn transcript_version(&self, session: &str) -> u64 {
         self.own_transcript_version(session)
     }
 
     fn session_revert(&self, session: &str) -> Option<&str> {
-        self.session(session).and_then(|i| i.revert.as_deref())
+        self.session_untracked(session).and_then(opencode_kit::model::SessionInfo::revert)
     }
 
     fn is_session_stopped(&self, session: &str) -> bool {
@@ -64,6 +68,10 @@ impl FindHost for App {
         self.settings.fold_user
     }
 
+    fn user_markdown_enabled(&self) -> bool {
+        self.diag.knobs.get(&session_view::knobs::USER_MARKDOWN) > 0.5
+    }
+
     fn composer_focused_mut(&mut self) -> &mut bool {
         crate::panels::blur_side_focus(self);
         &mut self.composer.focused
@@ -81,12 +89,29 @@ impl FindHost for App {
         self.kernel.slots.untracked(&crate::message_nav::MESSAGE_NAV).page.get()
     }
 
-    fn is_narrow(&self) -> bool {
-        self.narrow()
+    fn timeline_visible(&self) -> bool {
+        !self.narrow() || self.narrow_view() == crate::narrow::CONVERSATION
+    }
+
+    fn reveal_timeline(&mut self, session: &str, tx: &mut Tx) {
+        if !self.narrow() {
+            return;
+        }
+        if self.layout.narrow.tabs.is_open() {
+            self.tabs_drawer(crate::narrow::TabsEvent::Changed { open: false }, tx);
+        }
+        if self.layout.narrow.more.is_open() {
+            self.more_drawer(crate::narrow::MoreEvent::Close, tx);
+        }
+        if self.narrow_view() != crate::narrow::CONVERSATION {
+            self.select_narrow_view(session, crate::narrow::CONVERSATION, tx);
+        }
     }
 
     fn has_unloaded_older_messages(&self, session: &str) -> bool {
-        !self.pages.first_read_done(session) || self.pages.more_above(session)
+        !self.pages.first_read_done(session)
+            || self.pages.more_above(session)
+            || self.transcripts.get(session).is_some_and(Transcript::has_cold)
     }
 
     fn read_older_messages(&mut self, session: &str, tx: &mut Tx) {
@@ -160,7 +185,11 @@ impl Feature<App> for FindFeature {
             EscapeLayer::<App>::new(
                 "escape.find",
                 crate::overlays::escape_band::PAGE_POPOVER,
-                |s| s.kernel.slots.get(&FIND).is_open() && matches!(*s.route, Route::Session { .. }),
+                |s| {
+                    s.kernel.slots.get(&FIND).is_open()
+                        && matches!(*s.route, Route::Session { .. })
+                        && (!s.narrow() || s.narrow_view() == crate::narrow::CONVERSATION)
+                },
                 |s, ev, tx| {
                     dismiss_key(s, ev, tx);
                 },

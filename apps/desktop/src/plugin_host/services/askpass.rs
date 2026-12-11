@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 pub use opencode_plugin_runtime::askpass::{close, has_listeners};
 
-use super::{Data, Held, HostCtx, JsResult, Val, make_signal};
+use super::{Data, Held, HostCtx, JsResult, Val, make_signal, spec_half};
 use crate::plugin_host::cx;
 use crate::plugin_host::plugin::Half;
 use crate::plugin_host::vm::Vmx;
@@ -17,6 +17,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     opencode_plugin_runtime::askpass::build(
         ctx,
         obj,
+        spec_half(vmx.half.kind),
         opencode_plugin_runtime::askpass::Bindings {
             owner: vmx.half.token.clone(),
             get_vm: Box::new(move || v_vm.vm.get()),
@@ -28,9 +29,12 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             }),
             on_close: Rc::new(move |vm, id| {
                 let mut signals = v_close.half.signals.borrow_mut();
-                signals.remove(&(vm, format!("Askpass.{id}.Prompted")));
-                signals.remove(&(vm, format!("Askpass.{id}.Cleared")));
+                let removed = signals.remove(&(vm, format!("Askpass.{id}.Prompted"))).is_some()
+                    | signals.remove(&(vm, format!("Askpass.{id}.Cleared"))).is_some();
                 drop(signals);
+                if removed {
+                    crate::plugin_host::bump_signal_epoch();
+                }
                 v_close
                     .half
                     .held

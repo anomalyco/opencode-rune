@@ -121,16 +121,80 @@ fn queue<S: DockHost>(s: &S) -> Vec<Pending> {
     if pending.is_empty() {
         return pending;
     }
-    let auto_accept = s.dock_auto_accept();
     let mut child = None;
     // `model.ts:154-156` (`opencode#67687`): requests with `metadata.required === true` bypass auto-accept.
     pending
         .into_iter()
         .filter(|p| {
-            matches!(p, Pending::Permission { required, .. } if !auto_accept || *required)
+            matches!(p, Pending::Permission { session, required, .. } if *required || !s.dock_auto_accept(session))
                 && (!*child.get_or_insert_with(|| s.dock_parent(id).is_some()) || under(s, p.session(), id))
         })
         .collect()
+}
+
+/// Last reconciled permission-sync inputs stored directly on `Dock` (interior-mutable so
+/// settled-frame updates never dirty the tracked `Dock` slot, with full per-host isolation).
+pub(super) struct SettledSync {
+    session: String,
+    stamp: u64,
+    auto_accept: bool,
+    pinned: Option<String>,
+}
+
+fn queue_matches(state: &QueueState, session: &str, pinned: Option<&str>) -> bool {
+    match (state, pinned) {
+        (QueueState::Empty, None) => true,
+        (QueueState::Showing { session: cur, request_id }, Some(id)) => {
+            cur == session && request_id == id
+        }
+        _ => false,
+    }
+}
+
+fn sync_str(slot: &mut String, value: &str) {
+    if slot != value {
+        slot.clear();
+        slot.push_str(value);
+    }
+}
+
+fn is_settled(dock: &super::Dock, session: &str, stamp: u64, auto_accept: bool) -> bool {
+    dock.permission_sync.borrow().as_ref().is_some_and(|e| {
+        e.stamp == stamp
+            && e.auto_accept == auto_accept
+            && e.session == session
+            && queue_matches(&dock.permission, session, e.pinned.as_deref())
+    })
+}
+
+fn record_settled(
+    dock: &super::Dock,
+    session: &str,
+    stamp: u64,
+    auto_accept: bool,
+    pinned: Option<&str>,
+) {
+    let mut slot = dock.permission_sync.borrow_mut();
+    if let Some(entry) = slot.as_mut() {
+        sync_str(&mut entry.session, session);
+        entry.stamp = stamp;
+        entry.auto_accept = auto_accept;
+        match (&mut entry.pinned, pinned) {
+            (Some(cur), Some(val)) => sync_str(cur, val),
+            (p, val) => *p = val.map(str::to_owned),
+        }
+        return;
+    }
+    *slot = Some(SettledSync {
+        session: session.to_owned(),
+        stamp,
+        auto_accept,
+        pinned: pinned.map(str::to_owned),
+    });
+}
+
+fn clear_settled(dock: &super::Dock) {
+    *dock.permission_sync.borrow_mut() = None;
 }
 
 /// Reconciles the pinned permission request with the active session's FIFO queue. Only writes to
@@ -140,18 +204,28 @@ pub fn sync<S: DockHost>(s: &mut S) -> bool {
         if matches!(s.dock().permission, QueueState::Empty) {
             return false;
         }
+        clear_settled(s.dock());
         s.dock_mut().permission = QueueState::Empty;
         return true;
     };
+    let auto_accept = s.dock_auto_accept(session);
+    let stamp = s.dock_pending_stamp(session);
+    if let Some(stamp) = stamp
+        && is_settled(s.dock(), session, stamp, auto_accept)
+    {
+        return false;
+    }
     let pending = s.dock_pending(session);
     if pending.is_empty() {
+        if let Some(stamp) = stamp {
+            record_settled(s.dock(), session, stamp, auto_accept, None);
+        }
         if matches!(s.dock().permission, QueueState::Empty) {
             return false;
         }
         s.dock_mut().permission = QueueState::Empty;
         return true;
     }
-    let auto_accept = s.dock_auto_accept();
     let mut child = None;
     let pinned = match &s.dock().permission {
         QueueState::Showing { session: cur, request_id } if cur == session => Some(request_id.as_str()),
@@ -159,13 +233,16 @@ pub fn sync<S: DockHost>(s: &mut S) -> bool {
     };
     let mut first: Option<&str> = None;
     for p in &pending {
-        if !matches!(p, Pending::Permission { required, .. } if !auto_accept || *required) {
+        if !matches!(p, Pending::Permission { session: req_session, required, .. } if *required || !s.dock_auto_accept(req_session)) {
             continue;
         }
         if *child.get_or_insert_with(|| s.dock_parent(session).is_some()) && !under(s, p.session(), session) {
             continue;
         }
         if pinned == Some(p.id()) {
+            if let Some(stamp) = stamp {
+                record_settled(s.dock(), session, stamp, auto_accept, pinned);
+            }
             return false;
         }
         if first.is_none() {
@@ -176,11 +253,21 @@ pub fn sync<S: DockHost>(s: &mut S) -> bool {
         Some(request_id) => QueueState::Showing { session: session.to_owned(), request_id: request_id.to_owned() },
         None => {
             if matches!(s.dock().permission, QueueState::Empty) {
+                if let Some(stamp) = stamp {
+                    record_settled(s.dock(), session, stamp, auto_accept, None);
+                }
                 return false;
             }
             QueueState::Empty
         }
     };
+    if let Some(stamp) = stamp {
+        let next_pinned = match &next {
+            QueueState::Empty => None,
+            QueueState::Showing { request_id, .. } => Some(request_id.as_str()),
+        };
+        record_settled(s.dock(), session, stamp, auto_accept, next_pinned);
+    }
     s.dock_mut().permission = next;
     true
 }
@@ -229,7 +316,7 @@ pub fn origin<S: DockHost>(s: &S, request_session: &str) -> Option<String> {
 }
 
 /// Whether `session` is `top` or a subagent somewhere under it.
-fn under<S: DockHost>(s: &S, session: &str, top: &str) -> bool {
+pub(super) fn under<S: DockHost>(s: &S, session: &str, top: &str) -> bool {
     let mut at = Some(session.to_owned());
     for _ in 0..32 {
         match at {
@@ -330,7 +417,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let answer = |key: &str, label: &str, variant: Variant, decision: &'static str| {
         let id = id.clone();
         let b = button(p, key, label, variant, None, live);
-        if live { b.on_press_tx(move |s: &mut S, tx: &mut Tx| decide(s, &id, decision, tx)) } else { b }
+        if live { b.on_press(move |s: &mut S, tx: &mut Tx| decide(s, &id, decision, tx)) } else { b }
     };
     let footer = row()
         .key("permission-footer")

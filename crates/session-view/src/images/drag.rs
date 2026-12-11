@@ -89,11 +89,21 @@ pub fn is_own(path: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write(root: &Path, bytes: &[u8], hint: &str) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
+    /// Lowercase hex of `bytes`, one exact-size allocation instead of a `String` per byte.
+    fn hex(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(char::from(DIGITS[usize::from(b >> 4)]));
+            out.push(char::from(DIGITS[usize::from(b & 15)]));
+        }
+        out
+    }
     if bytes.is_empty() || sniff_image_ext(bytes).is_none() {
         return None;
     }
     let digest = Sha256::digest(bytes);
-    let dir = root.join(digest[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let dir = root.join(hex(&digest[..8]));
     let path = dir.join(file_name(hint, bytes));
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
         return Some(path);
@@ -106,24 +116,7 @@ pub(crate) fn write(root: &Path, bytes: &[u8], hint: &str) -> Option<PathBuf> {
 /// Sniffs `bytes` against an explicit allow-list of safe raster image formats. Never trusts a
 /// URL or attachment extension.
 pub(crate) fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
-    match image::guess_format(bytes) {
-        Ok(image::ImageFormat::Png) => Some("png"),
-        Ok(image::ImageFormat::Jpeg) => Some("jpg"),
-        Ok(image::ImageFormat::Gif) => Some("gif"),
-        Ok(image::ImageFormat::WebP) => Some("webp"),
-        Ok(image::ImageFormat::Bmp) => Some("bmp"),
-        Ok(image::ImageFormat::Ico) => Some("ico"),
-        _ => {
-            if bytes.len() >= 12
-                && &bytes[4..8] == b"ftyp"
-                && matches!(&bytes[8..12], b"avif" | b"avis")
-            {
-                Some("avif")
-            } else {
-                None
-            }
-        }
-    }
+    super::sniff::image_ext(bytes)
 }
 
 fn sanitize_stem(hint: &str) -> String {

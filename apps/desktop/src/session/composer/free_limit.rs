@@ -61,6 +61,7 @@ pub enum Event {
     LimitHit { created_ms: i64, retry_after_ms: Option<i64> },
     Tick { now_ms: i64 },
     /// Used by scenes/stories to force a specific panel state without persisting.
+    #[cfg(not(target_arch = "wasm32"))]
     Seed(State),
 }
 
@@ -100,6 +101,7 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
             Effects::one(Effect::Persist(None))
         }
         (_, Event::Tick { .. }) => Effects::none(),
+        #[cfg(not(target_arch = "wasm32"))]
         (_, Event::Seed(next)) => {
             *state = next;
             Effects::none()
@@ -235,7 +237,7 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
         .hover(p.hover)
         .press(p.pressed)
         .focus_inset(p)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             crate::open_in::open_external(tx, GO_URL);
             s.open_connect(Some("opencode"), false, tx);
         })
@@ -253,7 +255,7 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
         p,
         true,
     )
-    .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_connect(None, false, tx))
+    .on_press(|s: &mut App, tx: &mut Tx| s.open_connect(None, false, tx))
     .child(text(connect_label).font(UI_MED.features("\"tnum\"")).color(p.q.submit_text));
 
     col()
@@ -294,26 +296,20 @@ impl Feature<App> for FreeLimitFeature {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn scene(s: &mut App, reset_at: Option<i64>) {
     crate::scenes::open_scene(s);
     // Keep only a free OpenCode model so `has_paid_provider()` stays false in the scene.
-    s.composer_ext.pickers.catalog.provider_order = vec!["opencode".into()];
-    s.composer_ext.pickers.catalog.models = vec![crate::pickers::Model {
-        key: "opencode:big-pickle".into(),
-        id: "big-pickle".into(),
-        provider: "opencode".into(),
-        group: "OpenCode".into(),
-        name: "Big Pickle".into(),
-        variants: Vec::new(),
-        hidden: false,
-        free: true,
-        latest: false,
-        inputs: Default::default(),
-        tools: true,
-    }];
+    s.composer_ext.pickers.catalog.set_provider_order(vec!["opencode".into()]);
+    s.composer_ext.pickers.catalog.set_models(vec![
+        crate::pickers::Model::new("opencode", "big-pickle", "OpenCode", "Big Pickle")
+            .with_free(true)
+            .with_tools(true),
+    ]);
     dispatch(s, Event::Seed(State::Active { reset_at }));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("free-limit", |s| {
         let at = *s.now_ms + 3 * 3_600_000;

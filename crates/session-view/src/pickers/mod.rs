@@ -15,14 +15,20 @@ pub mod dialog;
 pub mod drawer;
 pub mod effort;
 pub mod flyout;
+pub mod go_badge;
 pub mod go_meter;
 mod host;
 pub mod hover;
+mod items_cache;
 pub mod manage;
 pub use opencode_ui::provider_mark as mark;
 pub mod menu;
+mod order;
 pub mod prefs;
+pub mod presets;
+pub mod provider_box;
 pub use opencode_search::model_search as search;
+mod shared;
 pub mod view;
 pub mod workspace;
 
@@ -37,17 +43,23 @@ use serde_json::Value;
 
 use crate::popover::Highlight;
 
-pub use choices::{Choice, DRAFT};
+pub use choices::{Choice, CommitTarget, DRAFT, SelectedEvent, SelectedKind, Selection, Selections};
 pub use effort::Effort;
 pub use flyout::EffortFlyout;
 pub use go_meter::{GoMeterStatus, GoRow, GoUsage, GoWindow, GoWindowKind};
 pub use host::PickerHost;
 pub use hover::ModelHover;
+pub use items_cache::{PickerItems, PickerItemsIntoIter};
 pub use prefs::ModelPrefs;
+pub use presets::store::ModelPresetsStore;
+pub use shared::{
+    SharedAgentModels, SharedAgents, SharedModelInputCosts, SharedModelLimits, SharedModelPaid,
+    SharedModels, SharedProviderIntegrations, SharedProviderOrder, SharedProviders,
+};
 pub use workspace::{CONSOLE_INTEGRATION, WorkspaceAccount, WorkspaceHeaderInfo, WorkspaceRole};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Agent, Model, Effort, Project }
+pub enum Kind { Agent, Model, Effort, Speed, Project }
 
 pub const ADD_PROJECT_KEY: &str = "+add";
 
@@ -68,15 +80,16 @@ impl ModelAction {
 
 impl Kind {
     pub fn key(self) -> &'static str {
-        match self { Self::Agent => "agent", Self::Model => "model", Self::Effort => "effort", Self::Project => "project" }
+        match self { Self::Agent => "agent", Self::Model => "model", Self::Effort => "effort", Self::Speed => "speed", Self::Project => "project" }
     }
 
-    /// Its trigger's and menu's name: Choose model, Choose agent, Choose model variant.
+    /// Its trigger's and menu's name: Choose model, Choose agent, Choose model variant, Choose model speed.
     pub fn choose_label(self) -> &'static str {
         match self {
             Self::Agent => opencode_i18n::t!("ui.promptInput.chooseAgent"),
             Self::Model => opencode_i18n::t!("ui.promptInput.chooseModel"),
             Self::Effort => opencode_i18n::t!("ui.promptInput.chooseVariant"),
+            Self::Speed => opencode_i18n::t!("ui.promptInput.chooseSpeed"),
             Self::Project => opencode_i18n::t!("session.new.project.trigger.tooltip"),
         }
     }
@@ -91,58 +104,6 @@ pub fn normalized_variant(variant: &str) -> &str {
 /// (`packages/core/src/session/session.ts` `switchModel`: `variant ?? "default"`).
 pub fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
     a.id == b.id && a.provider == b.provider && normalized_variant(&a.variant) == normalized_variant(&b.variant)
-}
-
-/// An agent and its model. `effort` says whether the model's `variant` was chosen or is the one
-/// the model inherits.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Selection { pub model: ModelRef, pub agent: String, pub effort: Effort }
-
-/// Picks by session ("draft" for a new one), each installed as its own edit: picking again
-/// starts a new one even when it revisits the same model and effort, so a send can release the
-/// edit it carried and leave a later pick, or the same pick again, alone.
-#[derive(Default)]
-pub struct Selections(HashMap<String, Arc<Selection>>);
-
-impl Selections {
-    pub fn insert(&mut self, scope: String, pick: Selection) {
-        self.0.insert(scope, Arc::new(pick));
-    }
-
-    pub fn get(&self, scope: &str) -> Option<&Selection> {
-        self.0.get(scope).map(Arc::as_ref)
-    }
-
-    pub fn remove(&mut self, scope: &str) {
-        self.0.remove(scope);
-    }
-
-    /// The edit a prompt carries, for its admission to release: only when the prompt names the
-    /// agent or model this session's pick holds. A pick that chose no effort holds its model at
-    /// whichever effort the prompt went out with.
-    pub fn submitted(&self, scope: &str, agent: Option<&str>, model: Option<&ModelRef>) -> Option<Arc<Selection>> {
-        let pick = self.0.get(scope)?;
-        let holds = |m: &ModelRef| {
-            m.id == pick.model.id
-                && m.provider == pick.model.provider
-                && (pick.effort == Effort::Inherited || normalized_variant(&m.variant) == normalized_variant(&pick.model.variant))
-        };
-        ((agent.is_some() || model.is_some())
-            && agent.is_none_or(|a| a == pick.agent)
-            && model.is_none_or(holds))
-            .then(|| Arc::clone(pick))
-    }
-
-    /// The edit `edit` is still the one held: the server runs with it, so it goes and the
-    /// session follows changes made elsewhere. A later pick stays, even one that chose the same
-    /// model again.
-    pub fn admitted(&mut self, scope: &str, edit: &Arc<Selection>) -> bool {
-        if !self.0.get(scope).is_some_and(|held| Arc::ptr_eq(held, edit)) {
-            return false;
-        }
-        self.0.remove(scope);
-        true
-    }
 }
 
 #[derive(Clone, Default)]
@@ -173,31 +134,36 @@ pub const RECENT: &str = "Recent";
 pub const FREE: &str = "Free";
 
 /// Server-scoped picker catalog (models, providers, integrations, limits, pricing, config, and
-/// agents). Stored inside its own [`Tracked`] cell on [`Pickers`] so per-server checkout swaps
-/// trade whole cells with `std::mem::swap` without bumping window-scoped UI state or itself.
+/// agents). Active slices hold immutable `Arc` views directly so identical catalogs stay shared
+/// across all simultaneously connected servers without cloning, and `limits`/`input_costs`/`paid`
+/// read straight from the shared models slice with zero duplicate `HashMap<String, _>`s.
 #[derive(Default)]
 pub struct PickerCatalog {
-    pub models: Vec<Model>,
+    pub models: SharedModels,
     /// Provider names by id from the server's `/api/provider` (`console-openai-test` is
     /// "Anomaly / RITB"): what a model's group header says, and what a search matches.
-    pub providers: HashMap<String, String>,
+    pub providers: SharedProviders,
     /// `/api/provider`'s ids in its order: the connected providers (`global-sync/utils.ts`
     /// `normalizeProviderList`).
-    pub provider_order: Vec<String>,
+    pub provider_order: SharedProviderOrder,
     /// Each provider's `integrationID` from `/api/provider`, used to group Console workspace
     /// providers together (`providers/catalog/console.ts` `consoleProviderGroup`).
-    pub provider_integrations: HashMap<String, String>,
+    pub provider_integrations: SharedProviderIntegrations,
     /// The `model` the config names (`/api/config`, `configured.ts`).
     pub configured: Option<ModelRef>,
-    /// Context windows in tokens by `provider:id`, from the fixture or the server's `/api/model`.
-    pub limits: HashMap<String, u64>,
+    /// Context windows in tokens by `provider:id`, backed by the shared models slice.
+    pub limits: SharedModelLimits,
     /// Input token prices per 1M tokens by `provider:id` (`model.cost.input`, `usage/limits.ts`, `opencode#66845`).
-    pub input_costs: HashMap<String, f64>,
-    /// The `provider:id` of models whose tokens cost money (any `cost` tier above 0).
-    pub paid: HashSet<String>,
-    pub agents: Vec<String>,
+    pub input_costs: SharedModelInputCosts,
+    /// Models whose tokens cost money (any `cost` tier above 0), backed by the shared models slice.
+    pub paid: SharedModelPaid,
+    pub agents: SharedAgents,
     /// Each agent's configured model (`/api/agent`'s `model`), which it switches to when picked.
-    pub agent_models: HashMap<String, ModelRef>,
+    pub agent_models: SharedAgentModels,
+    /// Whether an authoritative live `/api/model` response has installed into this catalog at
+    /// least once (remains `false` for the provisional 16-model startup snapshot so fast sends and
+    /// labels never falsely treat uncached models as unavailable before the server answers).
+    pub(crate) models_loaded: bool,
     /// Per-server bounded LRU of pre-parsed catalog slices keyed by `content_id`.
     pub(crate) cache: cache::ParsedCache,
 }
@@ -209,6 +175,9 @@ pub struct PickersState {
     pub header_menu: workspace::HeaderMenu,
     /// Explicit state machine for the open overlay (`Closed | Model | Menu`).
     pub menu: menu::State,
+    /// Optional provider id restricting the open model dialog (`DialogSelectModel provider="..."`,
+    /// `opencode#69823`). Cleared on close and normal opens.
+    pub provider_filter: Option<String>,
     pub search: TextEdit,
     pub(crate) active: Highlight,
     /// Picks by session id ("draft" for a new session), until the server runs with them.
@@ -227,12 +196,17 @@ pub struct PickersState {
     /// pointer lights in them.
     pub hover: hover::Hover,
     pub prefs: ModelPrefs,
+    /// Saved presets for the experimental model preset menu (`model.presets`).
+    pub presets_store: ModelPresetsStore,
+    /// Open state of the experimental model preset menu.
+    pub preset_menu: presets::state::PresetMenuState,
     /// Manage models, while it's open.
     pub manage: Option<manage::Manage>,
-    manage_scratch: TextEdit,
     /// Whether the pointer is currently over the composer box (used to reveal the default effort
     /// chip without lighting on prompt keyboard focus, `editor.css:87`).
     pub composer_hovered: bool,
+    /// Memoized model-picker items (`Rc<[Item]>`), cleared on close so zero bytes stay retained.
+    pub(crate) items_cache: items_cache::ModelItemsCache,
 }
 
 /// Per-server [`PickerCatalog`] and window-scoped [`PickersState`], split into two [`Tracked`]
@@ -279,9 +253,10 @@ impl Pickers {
         self.last_switched.insert(session.to_owned(), model);
     }
 
-    /// Clears `last_switched` for `session` once the server echoes that same model.
-    pub fn confirm_switched(&mut self, session: &str, model: &ModelRef) {
-        if self.last_switched.get(session).is_some_and(|last| same_model(last, model)) {
+    /// Clears the cached local switch for `session` once the server reports its durable model
+    /// (`packages/app/src/composer/submit.ts` `clearSwitchedModel`).
+    pub fn clear_switched(&mut self, session: &str) {
+        if Tracked::untracked(&self.state).last_switched.contains_key(session) {
             self.last_switched.remove(session);
         }
     }
@@ -298,25 +273,28 @@ impl Pickers {
     /// through the same default (`packages/app/src/providers/models/selection.tsx:425-430`,
     /// `packages/app/src/providers/models/agent.ts:5-7`). The server puts the configured
     /// `default_agent` first in `/api/agent` (`packages/core/src/agent.ts:53-70`), falling back
-    /// to `build` and then the first selectable primary agent; when the agent picker is hidden,
+    /// to `build` and then the first selectable primary agent; when agent switching is disabled,
     /// `build` is preferred when available.
-    pub fn effective_agent<'a>(&'a self, agent: &'a str, show_agent: bool) -> &'a str {
+    pub fn effective_agent<'a>(&'a self, agent: &'a str, agent_enabled: bool) -> &'a str {
         if !agent.is_empty() {
             return agent;
         }
         let cat = &*self.catalog;
-        if !show_agent && cat.agents.iter().any(|a| a == "build") {
+        if !agent_enabled && cat.agents.iter().any(|a| a == "build") {
             return "build";
         }
         cat.agents.first().map_or("build", String::as_str)
     }
 
-    pub(crate) fn manage_search_mut(&mut self) -> &mut TextEdit {
-        let st = &mut *self.state;
-        match &mut st.manage {
-            Some(m) => &mut m.search,
-            None => &mut st.manage_scratch,
-        }
+    pub(crate) fn manage_search_mut(&mut self) -> Option<&mut TextEdit> {
+        Tracked::untracked(&self.state).manage.as_ref()?;
+        self.state.manage.as_mut().map(|m| &mut m.search)
+    }
+
+    pub(crate) fn toggle_favorite_key(&mut self, key: &str) {
+        let std_key = self.standard_key(key);
+        let map: HashMap<String, String> = self.prefs.favorites.iter().map(|k| (k.clone(), self.standard_key(k))).collect();
+        self.prefs.toggle_favorite_standard(&std_key, |k| map.get(k).cloned().unwrap_or_else(|| k.to_owned()));
     }
 
     /// Which picker overlay is currently open (`None` when `State::Closed`).
@@ -328,18 +306,32 @@ impl Pickers {
         {
             let cat = &mut *self.catalog;
             cat.cache = cache::ParsedCache::default();
-            cat.models = fixture["models"].as_array().into_iter().flatten().map(|v| {
-                let s = |key: &str| v[key].as_str().unwrap_or("").to_owned();
-                Model { key: format!("{}:{}", s("provider"), s("id")), id: s("id"), provider: s("provider"),
-                    group: s("group"), name: s("name"), variants: v["variants"].as_array().into_iter().flatten()
-                        .filter_map(Value::as_str).map(str::to_owned).collect(), hidden: false, free: false, latest: false,
-                    inputs: inputs(v), tools: v["capabilities"]["tools"].as_bool().unwrap_or(false) }
+            let mut groups: HashMap<String, opencode_kit::model::ModelGroupName> = HashMap::new();
+            let mut variant_pool = Vec::new();
+            let parsed: Vec<Model> = fixture["models"].as_array().into_iter().flatten().map(|v| {
+                let id = v["id"].as_str().unwrap_or("");
+                let provider = v["provider"].as_str().unwrap_or("");
+                let raw_group = v["group"].as_str().unwrap_or("");
+                let group = intern_group(&mut groups, raw_group);
+                let variants = Model::intern_variants(
+                    &mut variant_pool,
+                    v["variants"].as_array().into_iter().flatten().filter_map(Value::as_str).map(tight_string).collect(),
+                );
+                let input = &v["capabilities"]["input"];
+                let has = |kind: &str| input.as_array().map_or_else(|| input[kind].as_bool().unwrap_or(false), |list| list.iter().any(|x| x == kind));
+                Model::new(provider, id, group, v["name"].as_str().unwrap_or(""))
+                    .with_variants(variants)
+                    .with_released(v["time"]["released"].as_f64().map_or(0, |r| r as i64))
+                    .with_inputs(Model::inputs_from_flags(has("text"), has("image"), has("pdf"), has("audio"), has("video")))
+                    .with_tools(v["capabilities"]["tools"].as_bool().unwrap_or(false))
             }).collect();
+            cat.set_models_arc(Arc::new(shared::ParsedModels::from_models_with_limits(parsed, &fixture["models"], 0)));
         }
-        self.load_limits(&fixture["models"]);
         // A fixture may name its providers too, as the server's `/api/provider` does.
         self.load_providers(&fixture["providers"]);
-        self.catalog.agents = fixture["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let agents: Box<[String]> = fixture["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(tight_string).collect();
+        let cat = &mut *self.catalog;
+        cat.set_agents_arc(Arc::new(shared::ParsedAgents { agents, agent_models: HashMap::new() }));
     }
 
     /// The server's `/api/provider`: the name a model's group header says, where `/api/model`
@@ -348,18 +340,23 @@ impl Pickers {
     /// the headers as they are, and a fixture may give one too.
     pub fn load_providers(&mut self, providers: &Value) {
         let (names, order, integrations) = parse_providers_parts(providers);
+        let empty = names.is_empty();
         let cat = &mut *self.catalog;
-        cat.provider_order = order;
-        cat.providers = names;
-        cat.provider_integrations = integrations;
+        cat.set_providers_arc(Arc::new(shared::ParsedProviders {
+            providers: names,
+            provider_order: order,
+            provider_integrations: integrations,
+        }));
         cat.cache.active_providers = 0;
-        if cat.providers.is_empty() {
+        if empty || cat.models.is_empty() {
             return;
         }
         // The provider list may land after the models do.
-        for m in &mut cat.models {
-            m.group = cat.providers.get(&m.provider).cloned().unwrap_or_else(|| m.provider.clone());
-        }
+        let mut arc = cat.take_models_arc();
+        let inner = Arc::make_mut(&mut arc);
+        intern_model_groups(&mut inner.models, &cat.providers);
+        inner.providers_cid = 0;
+        cat.set_models_arc(arc);
         cat.cache.active_models_providers = 0;
     }
 
@@ -373,25 +370,24 @@ impl Pickers {
     /// Deprecated models are left out, as Desktop leaves them out of its catalog.
     pub fn load_live(&mut self, models: &Value, agents: &Value) {
         self.load_models(models);
+        self.catalog.models_loaded = true;
         self.load_agents(agents);
     }
 
     pub fn load_models(&mut self, models: &Value) {
         let now = wall_ms();
-        {
-            let cat = &mut *self.catalog;
-            cat.models = parse_model_list(models, &cat.providers, now);
-            cat.cache.active_models = 0;
-            cat.cache.active_models_providers = cat.cache.active_providers;
-        }
-        self.load_limits(models);
+        let cat = &mut *self.catalog;
+        let parsed = parse_model_list(models, &cat.providers, now);
+        let p_cid = cat.cache.active_providers;
+        cat.set_models_arc(Arc::new(shared::ParsedModels::from_models_with_limits(parsed, models, p_cid)));
+        cat.cache.active_models = 0;
+        cat.cache.active_models_providers = p_cid;
     }
 
     pub fn load_agents(&mut self, agents: &Value) {
-        let (list, agent_models) = parse_agents_parts(agents);
+        let (agents, agent_models) = parse_agents_parts(agents);
         let cat = &mut *self.catalog;
-        cat.agents = list;
-        cat.agent_models = agent_models;
+        cat.set_agents_arc(Arc::new(shared::ParsedAgents { agents, agent_models }));
         cat.cache.active_agents = 0;
     }
 
@@ -410,7 +406,7 @@ impl Pickers {
         let cat = &*self.catalog;
         let connected = |id: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == id);
         cat.provider_order.iter().any(|id| id != "opencode")
-            || cat.models.iter().any(|m| connected(&m.provider) && (m.provider != "opencode" || !m.free))
+            || cat.models.iter().any(|m| connected(m.provider()) && (m.provider() != "opencode" || !m.free()))
     }
 
     /// Desktop's model when neither the session nor its agent names one (`selection.tsx:366-404`):
@@ -419,21 +415,15 @@ impl Pickers {
     pub fn fallback_model(&self) -> Option<ModelRef> {
         let cat = &*self.catalog;
         let connected = |provider: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == provider);
-        let find = |provider: &str, id: &str| cat.models.iter().find(|m| m.provider == provider && m.id == id && connected(provider));
-        let pick = |m: &Model| ModelRef { id: m.id.clone(), provider: m.provider.clone(), variant: String::new() };
+        let find = |provider: &str, id: &str| cat.models.iter().find(|m| m.provider() == provider && m.id() == id && connected(provider));
+        let pick = |m: &Model| ModelRef { id: m.id().to_owned(), provider: m.provider().to_owned(), variant: String::new() };
         let configured = cat.configured.clone().filter(|c| find(&c.provider, &c.id).is_some());
         configured
             .or_else(|| self.prefs.recent.iter().find_map(|k| k.split_once(':').and_then(|(p, id)| find(p, id))).map(pick))
             .or_else(|| match cat.provider_order.is_empty() {
                 true => cat.models.first().map(pick),
-                false => cat.provider_order.iter().find_map(|p| cat.models.iter().find(|m| m.provider == *p)).map(pick),
+                false => cat.provider_order.iter().find_map(|p| cat.models.iter().find(|m| m.provider() == p.as_str())).map(pick),
             })
-    }
-
-    /// Reads `limit.context` from a list of models, keyed by `provider` or `providerID`.
-    pub fn load_limits(&mut self, models: &Value) {
-        let cat = &mut *self.catalog;
-        accumulate_limits(models, &mut cat.limits, &mut cat.input_costs, &mut cat.paid);
     }
 
     /// Lights the row `key` (Desktop's `list.setActive`).
@@ -450,6 +440,9 @@ impl Pickers {
     /// `query.change`, whose answer opens on `keys[0]`).
     pub fn query_changed(&mut self) {
         self.active.step(crate::popover::HighlightEvent::QueryChanged);
+        // Close any inline-portaled header menu so filtering out its trigger never leaves stale
+        // menu state intercepting keyboard navigation or Escape.
+        self.header_menu.close();
     }
 
     /// Picking the model `key` now runs it with `effort` ("" for its default).
@@ -460,7 +453,7 @@ impl Pickers {
     /// Whether the model is listed: as Manage models set it, else as Desktop lists it by default
     /// (`models.tsx:128-140`).
     pub fn visible(&self, m: &Model) -> bool {
-        self.prefs.visibility(&m.key).unwrap_or(!m.hidden)
+        self.prefs.visibility(&m.key).unwrap_or(!m.hidden())
     }
 
     /// Whether the model reads images and PDFs itself (`capabilities.input`), as Desktop's composer
@@ -468,12 +461,101 @@ impl Pickers {
     /// for a model the server doesn't list.
     pub fn attachment_input(&self, m: &ModelRef) -> AttachmentInput {
         let models = &self.catalog.models;
-        let has = |kind: &str| models.iter().any(|x| x.id == m.id && x.provider == m.provider && x.inputs.iter().any(|i| i == kind));
-        AttachmentInput { image: has("image"), pdf: has("pdf") }
+        let mut image = false;
+        let mut pdf = false;
+        for x in models {
+            if x.id() == m.id && x.provider() == m.provider {
+                image |= x.inputs.supports_image();
+                pdf |= x.inputs.supports_pdf();
+            }
+        }
+        AttachmentInput { image, pdf }
     }
 
+    /// The standard catalog key (`provider:base_id`) standing in for `key` when `key` is a speed variant.
+    pub fn standard_key(&self, key: &str) -> String {
+        if let Some(sp) = self.catalog.models.speed(key)
+            && let Some((prov, _)) = key.split_once(':')
+            && let Some(base) = self.catalog.models.find_ref(prov, &sp.base)
+        {
+            return base.key.to_string();
+        }
+        key.to_owned()
+    }
+
+    /// The speed ID `key` runs at, or `None` for its standard speed.
+    pub fn speed_of(&self, key: &str) -> Option<&str> {
+        let sp = self.catalog.models.speed(key)?;
+        let (prov, _) = key.split_once(':')?;
+        self.catalog.models.find_ref(prov, &sp.base)?;
+        Some(sp.id.as_str())
+    }
+
+    /// Non-standard speeds offered for `key` (and its base model), with price factor and promotion.
+    pub fn speeds_for(&self, key: &str) -> Vec<presets::Speed> {
+        let base_key = self.standard_key(key);
+        let base_cost = self.catalog.input_costs.get(&base_key).copied().filter(|&c| c > 0.0);
+        self.catalog.models.speeds_for_base(&base_key).into_iter().filter_map(|item| {
+            let sp = self.catalog.models.speed(&item.key)?;
+            let factor = base_cost.zip(self.catalog.input_costs.get(item.key.as_ref()).copied().filter(|&c| c > 0.0)).map(|(b, c)| c / b);
+            Some(presets::Speed { id: sp.id.clone(), faster: sp.faster, factor, promotion: self.catalog.models.promotion(&item.key).cloned() })
+        }).collect()
+    }
+
+    /// Resolves `key` at `speed` (`None` for standard) to its catalog `provider:id` key.
+    pub fn speed_model_key(&self, key: &str, speed: Option<&str>) -> Option<String> {
+        let base_key = self.standard_key(key);
+        let Some(target) = speed else { return Some(base_key); };
+        self.catalog.models.speeds_for_base(&base_key).into_iter()
+            .find(|item| self.catalog.models.speed(&item.key).is_some_and(|sp| sp.id == target))
+            .map(|item| item.key.to_string())
+    }
+
+    /// Applies the speed last remembered for `key` when `key` itself is not a speed variant.
+    pub fn remembered_speed_key(&self, key: &str) -> String {
+        if self.speed_of(key).is_some() { return key.to_owned(); }
+        self.prefs.speed(key).and_then(|sp| self.speed_model_key(key, Some(sp))).unwrap_or_else(|| key.to_owned())
+    }
+
+    /// Speed a favorite was originally starred at (for legacy speed-variant favorites).
+    pub fn favorite_speed(&self, std_key: &str) -> Option<String> {
+        self.prefs.favorites.iter().find(|k| self.standard_key(k) == std_key)
+            .and_then(|saved| self.speed_of(saved)).map(str::to_owned)
+    }
+
+    /// Whether an authoritative live `/api/model` response has installed into this catalog.
+    #[inline]
+    pub fn models_loaded(&self) -> bool {
+        self.catalog.models_loaded
+    }
+
+    /// Whether `m` is currently listed in the loaded catalog for a connected provider.
+    pub fn is_model_available(&self, m: &ModelRef) -> bool {
+        if m.id.is_empty() || m.provider.is_empty() {
+            return false;
+        }
+        let cat = &*self.catalog;
+        let connected = cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == m.provider.as_str());
+        connected && cat.models.find_ref(&m.provider, &m.id).is_some()
+    }
+
+    /// Display label for `m` (`packages/app/src/composer/composer.tsx:72-78`): `"Select model"`
+    /// when empty, its catalog name when available, `"<id> (unavailable)"` once the catalog has
+    /// loaded without it, or a formatted fallback before the catalog loads.
     pub fn model_name(&self, m: &ModelRef) -> String {
-        self.catalog.models.iter().find(|x| x.id == m.id && x.provider == m.provider).map_or_else(|| m.display(), |x| x.name.clone())
+        if m.id.is_empty() {
+            return opencode_i18n::t!("dialog.model.select.title").to_owned();
+        }
+        let std_key = self.standard_key(&m.key());
+        let connected = self.catalog.provider_order.is_empty()
+            || self.catalog.provider_order.iter().any(|p| p == m.provider.as_str());
+        if connected && let Some(x) = self.catalog.models.find_key(&std_key) {
+            return x.name.to_string();
+        }
+        if self.catalog.models_loaded {
+            return opencode_i18n::t!("dialog.model.unavailable", model = m.id);
+        }
+        m.display()
     }
 
     /// The provider before the model's name in the composer (`composerProviderName`): its
@@ -488,7 +570,7 @@ impl Pickers {
 
 fn parse_providers_parts(
     providers: &Value,
-) -> (HashMap<String, String>, Vec<String>, HashMap<String, String>) {
+) -> (HashMap<String, String>, Box<[String]>, HashMap<String, String>) {
     let items = providers.as_array().map_or(&[][..], Vec::as_slice);
     let order = items.iter().filter_map(|p| p["id"].as_str()).map(str::to_owned).collect();
     let names = items.iter().filter_map(|p| {
@@ -502,41 +584,83 @@ fn parse_providers_parts(
     (names, order, integrations)
 }
 
+fn tight_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    out.push_str(s);
+    out
+}
+
+fn intern_group(
+    cache: &mut HashMap<String, opencode_kit::model::ModelGroupName>,
+    label: &str,
+) -> opencode_kit::model::ModelGroupName {
+    if let Some(shared) = cache.get(label) {
+        return shared.clone();
+    }
+    let shared = opencode_kit::model::ModelGroupName::new(label);
+    cache.insert(label.to_owned(), shared.clone());
+    shared
+}
+
+fn intern_model_groups(models: &mut [Model], names: &HashMap<String, String>) {
+    let mut cache: HashMap<String, opencode_kit::model::ModelGroupName> = HashMap::with_capacity(names.len().max(8));
+    for m in models {
+        let label = names.get(m.provider()).map_or(m.provider(), String::as_str);
+        m.group = intern_group(&mut cache, label);
+    }
+}
+
 fn parse_model_list(models: &Value, names: &HashMap<String, String>, now: i64) -> Vec<Model> {
-    let s = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_owned();
     let listed: Vec<&Value> = models.as_array().into_iter().flatten()
         .filter(|v| v["enabled"].as_bool().unwrap_or(true) && v["status"].as_str() != Some("deprecated")).collect();
     let shown = shown_models(&listed, now);
+    let mut groups: HashMap<String, opencode_kit::model::ModelGroupName> = HashMap::with_capacity(names.len().max(8));
+    let mut variant_pool = Vec::new();
     listed.iter().map(|v| {
-        let (id, provider) = (s(v, "id"), s(v, "providerID"));
-        let key = format!("{provider}:{id}");
-        let name = s(v, "name");
-        Model {
-            hidden: !shown.contains(&key),
-            free: is_free(v),
-            latest: name.contains("(latest)"),
-            inputs: inputs(v),
-            tools: v["capabilities"]["tools"].as_bool().unwrap_or(false),
-            key,
-            id,
-            group: names.get(&provider).cloned().unwrap_or_else(|| provider.clone()),
-            provider,
-            name: name.replace("(latest)", "").trim().to_owned(),
-            variants: v["variants"].as_array().into_iter().flatten()
-                .filter_map(|x| x["id"].as_str().or(x.as_str())).map(str::to_owned).collect(),
-        }
+        let id = v["id"].as_str().unwrap_or("");
+        let provider = v["providerID"].as_str().unwrap_or("");
+        let raw_name = v["name"].as_str().unwrap_or("");
+        let latest = raw_name.contains("(latest)");
+        let name: Box<str> = if latest {
+            raw_name.replace("(latest)", "").trim().into()
+        } else {
+            raw_name.trim().into()
+        };
+        let group_label = names.get(provider).map_or(provider, String::as_str);
+        let group = intern_group(&mut groups, group_label);
+        let input = &v["capabilities"]["input"];
+        let has_in = |kind: &str| input.as_array().map_or_else(|| input[kind].as_bool().unwrap_or(false), |list| list.iter().any(|x| x == kind));
+        let variants = Model::intern_variants(
+            &mut variant_pool,
+            v["variants"].as_array().into_iter().flatten()
+                .filter_map(|x| x["id"].as_str().or(x.as_str())).map(tight_string).collect(),
+        );
+        let model = Model::new(provider, id, group, name);
+        let hidden = !shown.contains(model.key.as_ref());
+        model
+            .with_variants(variants)
+            .with_hidden(hidden)
+            .with_free(is_free(v))
+            .with_latest(latest)
+            .with_released(v["time"]["released"].as_f64().map_or(0, |r| r as i64))
+            .with_inputs(Model::inputs_from_flags(has_in("text"), has_in("image"), has_in("pdf"), has_in("audio"), has_in("video")))
+            .with_tools(v["capabilities"]["tools"].as_bool().unwrap_or(false))
     }).collect()
 }
 
-fn parse_agents_parts(agents: &Value) -> (Vec<String>, HashMap<String, ModelRef>) {
+fn parse_agents_parts(agents: &Value) -> (Box<[String]>, HashMap<String, ModelRef>) {
     let s = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_owned();
     let agents: Vec<&Value> = agents.as_array().into_iter().flatten()
         .filter(|a| a["mode"].as_str() != Some("subagent") && !a["hidden"].as_bool().unwrap_or(false)).collect();
-    let list = agents.iter().filter_map(|a| a["id"].as_str()).map(str::to_owned).collect();
+    fn id_of(a: &Value) -> Option<&str> {
+        a["id"].as_str().or_else(|| a["name"].as_str())
+    }
+    let list = agents.iter().copied().filter_map(id_of).map(str::to_owned).collect();
     let agent_models = agents.iter().filter_map(|a| {
+        let id = id_of(a)?;
         let m = &a["model"];
-        let model = ModelRef { id: s(m, "id"), provider: s(m, "providerID"), variant: s(m, "variant") };
-        (!model.id.is_empty()).then(|| (s(a, "id"), model))
+        let model = ModelRef { id: s(m, "id"), provider: s(m, "providerID"), variant: normalized_variant(m["variant"].as_str().unwrap_or("")).to_owned() };
+        (!model.id.is_empty()).then(|| (id.to_owned(), model))
     }).collect();
     (list, agent_models)
 }
@@ -549,42 +673,9 @@ fn parse_config_value(config: &Value) -> Option<ModelRef> {
         None => Some(ModelRef {
             id: m["model"].as_str().unwrap_or("").to_owned(),
             provider: m["providerID"].as_str().unwrap_or("").to_owned(),
-            variant: m["variant"].as_str().unwrap_or("").to_owned(),
+            variant: normalized_variant(m["variant"].as_str().unwrap_or("")).to_owned(),
         }),
     })
-}
-
-fn accumulate_limits(
-    models: &Value,
-    limits: &mut HashMap<String, u64>,
-    input_costs: &mut HashMap<String, f64>,
-    paid: &mut HashSet<String>,
-) {
-    for m in models.as_array().into_iter().flatten() {
-        let Some(id) = m["id"].as_str() else { continue };
-        let provider = m["providerID"].as_str().or(m["provider"].as_str()).unwrap_or("");
-        if let Some(n) = m["limit"]["context"].as_u64() {
-            limits.insert(format!("{provider}:{id}"), n);
-        }
-        // Desktop's `showCost`: any tier's input, output or cache costs something.
-        let cost = &m["cost"];
-        let costs = cost.as_array().map_or(std::slice::from_ref(cost), Vec::as_slice);
-        if let Some(input) = costs.iter().find(|c| c.get("tier").is_none()).or(costs.first()).and_then(|c| c["input"].as_f64()) {
-            input_costs.insert(format!("{provider}:{id}"), input);
-        }
-        let is_paid = costs.iter().any(|c| [&c["input"], &c["output"], &c["cache"]["read"], &c["cache"]["write"]].iter().any(|v| v.as_f64().is_some_and(|x| x > 0.0)));
-        if is_paid {
-            paid.insert(format!("{provider}:{id}"));
-        }
-    }
-}
-
-/// The server's `capabilities.input` (a list, or Desktop's `{ text: true, … }`) in Desktop's
-/// order (`details.tsx:13`).
-fn inputs(m: &Value) -> Vec<String> {
-    let input = &m["capabilities"]["input"];
-    let has = |kind: &str| input.as_array().map_or_else(|| input[kind].as_bool().unwrap_or(false), |list| list.iter().any(|v| v == kind));
-    ["text", "image", "pdf", "audio", "video"].into_iter().filter(|k| has(k)).map(str::to_owned).collect()
 }
 
 /// OpenCode's models that cost nothing (Desktop's `isFreeModel`): the untiered cost's input is 0.

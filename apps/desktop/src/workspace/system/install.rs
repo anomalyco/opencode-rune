@@ -300,10 +300,16 @@ fn check_tree(target: &Path, base: &Path) -> Result<(), String> {
 }
 
 /// What follows `base` in `path`, compared without regard to case; none when it isn't inside.
+/// Walks both paths' components once, folding each pair in place: no lowered copy of either.
 fn inside(path: &Path, base: &Path) -> Option<PathBuf> {
-    let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let (p, b) = (lower(path), lower(base));
-    (p.len() >= b.len() && p[..b.len()] == b[..]).then(|| path.components().skip(b.len()).collect())
+    let mut rest = path.components();
+    for b in base.components() {
+        let p = rest.next()?;
+        if !fold_eq(&p.as_os_str().to_string_lossy(), &b.as_os_str().to_string_lossy()) {
+            return None;
+        }
+    }
+    Some(rest.collect())
 }
 
 /// Refuses while a copy of the app holds this build's profile (its lease, `opencode.sqlite-boot`,
@@ -328,6 +334,9 @@ fn data_free(exe: &Path) -> Result<(), String> {
 fn folder_of(id: &str) -> String {
     if crate::dirs::rooted() {
         return "rune-opencode".to_owned();
+    }
+    if id == win_install::STABLE_ID {
+        return "rune-opencode.stable".to_owned();
     }
     match id.strip_prefix("anomaly.opencode-rune.") {
         Some(own @ ("stable" | "beta")) => format!("rune-opencode.{own}"),
@@ -436,8 +445,14 @@ fn wait_for_exit(pid: u32) {
 }
 
 fn same(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b)
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    fold_eq(a.trim_end_matches('\\'), b.trim_end_matches('\\'))
+}
+
+/// `a` and `b` are the same text without regard to case. ASCII folds in place; anything else
+/// keeps `str::to_lowercase`'s Unicode comparison.
+fn fold_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
 }
 
 mod dialog {
@@ -463,10 +478,10 @@ mod dialog {
     pub fn confirm(p: &Product, own_data: bool) -> Option<bool> {
         let title = wide(&format!("Uninstall {}", p.name()));
         let instruction = wide(&format!("Uninstall {}?", p.name()));
-        let content = wide(if own_data {
-            "This removes the app and its Start menu and desktop shortcuts. Your OpenCode sessions stay on the server."
+        let content = wide(&if own_data {
+            "This removes the app and its Start menu and desktop shortcuts. Your OpenCode sessions stay on the server.".to_owned()
         } else {
-            "This removes the app and its Start menu and desktop shortcuts. Its settings stay for the other OpenCode (Rune) installed, and your OpenCode sessions stay on the server."
+            format!("This removes the app and its Start menu and desktop shortcuts. Its settings stay for the other {} installed, and your OpenCode sessions stay on the server.", p.name())
         });
         let verification = wide("Also delete my settings, tabs, drafts and caches");
         let label = wide("Uninstall");

@@ -1,111 +1,41 @@
 //! Pure row-layout model and operations for New navigation's Detailed and Custom rows
 //! (`packages/app/src/shell/navigation/{model,row-layout}.ts`, `opencode#67795`).
 
-use opencode_i18n::t;
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RowItem {
-    ProjectIcon,
-    Title,
-    Time,
-    ProjectName,
-    Branch,
-    Worktree,
-    Server,
-    Subagents,
+use crate::prefs::named_enum;
+
+named_enum! {
+    RowItem {
+        Title => "title", "navigation.layout.item.title",
+        Time => "time", "navigation.layout.item.time",
+        ProjectName => "projectName", "navigation.layout.item.projectName",
+        Branch => "branch", "navigation.layout.item.branch",
+        Worktree => "worktree", "navigation.layout.item.worktree",
+        Server => "server", "navigation.layout.item.server",
+        Subagents => "subagents", "navigation.layout.item.subagents",
+    } optional
 }
 
 impl RowItem {
-    pub const ALL: [Self; 8] = [
-        Self::ProjectIcon,
-        Self::Title,
-        Self::Time,
-        Self::ProjectName,
-        Self::Branch,
-        Self::Worktree,
-        Self::Server,
-        Self::Subagents,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ProjectIcon => "projectIcon",
-            Self::Title => "title",
-            Self::Time => "time",
-            Self::ProjectName => "projectName",
-            Self::Branch => "branch",
-            Self::Worktree => "worktree",
-            Self::Server => "server",
-            Self::Subagents => "subagents",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ProjectIcon => t!("navigation.layout.item.projectIcon"),
-            Self::Title => t!("navigation.layout.item.title"),
-            Self::Time => t!("navigation.layout.item.time"),
-            Self::ProjectName => t!("navigation.layout.item.projectName"),
-            Self::Branch => t!("navigation.layout.item.branch"),
-            Self::Worktree => t!("navigation.layout.item.worktree"),
-            Self::Server => t!("navigation.layout.item.server"),
-            Self::Subagents => t!("navigation.layout.item.subagents"),
-        }
-    }
-
-    pub fn parse(v: &str) -> Option<Self> {
-        match v {
-            "projectIcon" => Some(Self::ProjectIcon),
-            "title" => Some(Self::Title),
-            "time" => Some(Self::Time),
-            "projectName" => Some(Self::ProjectName),
-            "branch" => Some(Self::Branch),
-            "worktree" => Some(Self::Worktree),
-            "server" => Some(Self::Server),
-            "subagents" => Some(Self::Subagents),
-            _ => None,
-        }
-    }
-
     pub fn form_item(self) -> Option<FormItem> {
         match self {
             Self::Branch => Some(FormItem::Branch),
             Self::Worktree => Some(FormItem::Worktree),
             Self::Server => Some(FormItem::Server),
+            Self::ProjectName => Some(FormItem::ProjectName),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lane {
-    Line1,
-    Line2,
-    Line3,
-    Hidden,
-}
-
-impl Lane {
-    pub const ALL: [Self; 4] = [Self::Line1, Self::Line2, Self::Line3, Self::Hidden];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Line1 => "line1",
-            Self::Line2 => "line2",
-            Self::Line3 => "line3",
-            Self::Hidden => "hidden",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Line1 => t!("navigation.layout.lane.line1"),
-            Self::Line2 => t!("navigation.layout.lane.line2"),
-            Self::Line3 => t!("navigation.layout.lane.line3"),
-            Self::Hidden => t!("navigation.layout.lane.hidden"),
-        }
-    }
+named_enum! {
+    Lane {
+        Line1 => "line1", "navigation.layout.lane.line1",
+        Line2 => "line2", "navigation.layout.lane.line2",
+        Line3 => "line3", "navigation.layout.lane.line3",
+        Hidden => "hidden", "navigation.layout.lane.hidden",
+    } no_parse
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,53 +43,50 @@ pub enum FormItem {
     Branch,
     Worktree,
     Server,
+    ProjectName,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ItemForm {
-    Icon,
-    #[default]
-    Name,
-}
-
-impl ItemForm {
-    pub fn name(self) -> &'static str {
+impl FormItem {
+    pub fn allowed_forms(self) -> &'static [ItemForm] {
         match self {
-            Self::Icon => "icon",
-            Self::Name => "name",
+            Self::ProjectName => &[ItemForm::Icon, ItemForm::Name, ItemForm::Text],
+            Self::Branch | Self::Worktree | Self::Server => &[ItemForm::Icon, ItemForm::Name],
         }
     }
+}
 
-    pub fn parse(v: Option<&str>) -> Self {
-        match v {
-            Some("icon") => Self::Icon,
-            _ => Self::Name,
-        }
-    }
+named_enum! {
+    ItemForm {
+        Icon => "icon", "navigation.layout.form.icon",
+        Name => "name", "navigation.layout.form.name",
+        Text => "text", "navigation.layout.form.text",
+    } default Name
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowLayout {
     pub line1: Vec<RowItem>,
     pub line2: Vec<RowItem>,
-    /// Empty by default; only a Custom layout places items here (`opencode#68891`).
+    /// The server's line by default (`opencode#69404`).
     pub line3: Vec<RowItem>,
     pub hidden: Vec<RowItem>,
     pub branch_form: ItemForm,
     pub worktree_form: ItemForm,
     pub server_form: ItemForm,
+    pub project_name_form: ItemForm,
 }
 
 impl Default for RowLayout {
     fn default() -> Self {
         Self {
-            line1: vec![RowItem::ProjectIcon, RowItem::Title, RowItem::Time],
-            line2: vec![RowItem::ProjectName, RowItem::Worktree, RowItem::Branch, RowItem::Server],
-            line3: Vec::new(),
+            line1: vec![RowItem::Title, RowItem::Time],
+            line2: vec![RowItem::ProjectName, RowItem::Worktree, RowItem::Branch],
+            line3: vec![RowItem::Server],
             hidden: vec![RowItem::Subagents],
             branch_form: ItemForm::Name,
             worktree_form: ItemForm::Icon,
             server_form: ItemForm::Name,
+            project_name_form: ItemForm::Name,
         }
     }
 }
@@ -171,22 +98,12 @@ impl RowLayout {
         Self { branch_form: ItemForm::Icon, ..Self::default() }
     }
 
-    /// Subagents sit under their parent, which already names project, branch, and server, so one
-    /// line is enough (`oneLine`, `row.tsx`, `opencode#68891`).
-    pub fn one_line(&self) -> Self {
-        let mut line1 = self.line1.clone();
-        if !line1.contains(&RowItem::Title) {
-            line1.push(RowItem::Title);
-        }
-        Self {
-            line1,
-            line2: Vec::new(),
-            line3: Vec::new(),
-            hidden: self.hidden.clone(),
-            branch_form: self.branch_form,
-            worktree_form: self.worktree_form,
-            server_form: self.server_form,
-        }
+    /// Non-empty lines in order (`layoutLines`, `row-layout.ts`).
+    pub fn visible_lines(&self) -> Vec<&[RowItem]> {
+        [self.line1.as_slice(), self.line2.as_slice(), self.line3.as_slice()]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect()
     }
 
     pub fn lane(&self, lane: Lane) -> &[RowItem] {
@@ -216,15 +133,20 @@ impl RowLayout {
             FormItem::Branch => self.branch_form,
             FormItem::Worktree => self.worktree_form,
             FormItem::Server => self.server_form,
+            FormItem::ProjectName => self.project_name_form,
         }
     }
 
     pub fn set_form(&self, item: FormItem, form: ItemForm) -> Self {
+        if !item.allowed_forms().contains(&form) {
+            return self.clone();
+        }
         let mut next = self.clone();
         match item {
             FormItem::Branch => next.branch_form = form,
             FormItem::Worktree => next.worktree_form = form,
             FormItem::Server => next.server_form = form,
+            FormItem::ProjectName => next.project_name_form = form,
         }
         next
     }
@@ -280,7 +202,16 @@ impl RowLayout {
             hidden.remove(pos);
             line1.push(RowItem::Title);
         }
-        Self { line1, line2, line3, hidden, branch_form: self.branch_form, worktree_form: self.worktree_form, server_form: self.server_form }
+        Self {
+            line1,
+            line2,
+            line3,
+            hidden,
+            branch_form: self.branch_form,
+            worktree_form: self.worktree_form,
+            server_form: self.server_form,
+            project_name_form: self.project_name_form,
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -294,6 +225,7 @@ impl RowLayout {
                 "branch": self.branch_form.name(),
                 "worktree": self.worktree_form.name(),
                 "server": self.server_form.name(),
+                "projectName": self.project_name_form.name(),
             },
         })
     }
@@ -309,18 +241,23 @@ impl RowLayout {
                 .filter_map(|x| RowItem::parse(x.as_str()?))
                 .collect()
         };
+        let icon_or_name = |s: Option<&str>| match s {
+            Some("icon") => ItemForm::Icon,
+            _ => ItemForm::Name,
+        };
         Some(
             Self {
                 line1: parse_list(&v["line1"]),
                 line2: parse_list(&v["line2"]),
                 line3: parse_list(&v["line3"]),
                 hidden: parse_list(&v["hidden"]),
-                branch_form: ItemForm::parse(v["forms"]["branch"].as_str()),
+                branch_form: icon_or_name(v["forms"]["branch"].as_str()),
                 worktree_form: match v["forms"]["worktree"].as_str() {
                     Some("name") => ItemForm::Name,
                     _ => ItemForm::Icon,
                 },
-                server_form: ItemForm::parse(v["forms"]["server"].as_str()),
+                server_form: icon_or_name(v["forms"]["server"].as_str()),
+                project_name_form: ItemForm::parse(v["forms"]["projectName"].as_str()),
             }
             .normalize(),
         )

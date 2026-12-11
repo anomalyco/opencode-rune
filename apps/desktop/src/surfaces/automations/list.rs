@@ -93,7 +93,7 @@ fn done_toggle(p: &Pal, open: bool) -> El {
         .radius(6.0)
         .focus_inset(p)
         .hover_group()
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             let st = s.kernel.slots.get_mut(&AUTOMATIONS);
             st.show_done = !st.show_done;
@@ -127,7 +127,7 @@ fn list_row(p: &Pal, entry: &Entry, running: bool, selected: bool) -> El {
     let icon_color = if selected { p.icon } else { p.icon_muted };
     let ring = if selected { p.layer3 } else { p.bg_base };
     let mut glyph_box = row().size(16.0, 16.0).center().child(if running {
-        rune_kit::Loader::new().size(14.0).build(opencode_ui::palette::kit(p))
+        rune_kit::Loader::new().size(14.0).build(&opencode_ui::palette::kit(p))
     } else {
         icon(action_icon(&info.action), 16.0).color(icon_color).group_color(p.icon)
     });
@@ -177,7 +177,7 @@ fn list_row(p: &Pal, entry: &Entry, running: bool, selected: bool) -> El {
         .hover_group()
         .fill(if selected { p.layer3 } else { Color::TRANSPARENT })
         .hover(if selected { Color::TRANSPARENT } else { p.layer1 })
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.kernel.slots.get_mut(&AUTOMATIONS).selected = Some(key.clone());
         })

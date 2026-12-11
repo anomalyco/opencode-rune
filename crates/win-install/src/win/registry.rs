@@ -6,22 +6,23 @@ use std::path::{Path, PathBuf};
 use windows_registry::CURRENT_USER;
 
 use crate::product::FAMILY;
-use crate::{EXE, HOMEPAGE, OPENCODE_SCHEME, PUBLISHER, Product};
+use crate::{EXE, HOMEPAGE, OPENCODE_SCHEME, PUBLISHER, Product, STABLE_ID};
+use super::scheme::same_path;
 
 /// The toast icon the install folder ships (the release zip carries it beside the app).
 pub const NOTIFICATION_ICON: &str = "notification-icon.png";
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
-fn entry_key(p: &Product) -> String {
-    format!(r"{UNINSTALL}\{}", p.id())
+pub(super) fn entry_key(id: &str) -> String {
+    format!(r"{UNINSTALL}\{id}")
 }
 
 /// Apps & features' entry: the name, version, publisher, icon and size, and the app itself as
 /// the uninstaller (`--uninstall`; `--quiet` for a silent one). The entry has no Modify or
 /// Repair: the setup installs over an install.
 pub fn write_entry(p: &Product, root: &Path, size_kb: u32) -> Result<(), String> {
-    let key = CURRENT_USER.create(entry_key(p)).map_err(|e| format!("uninstall entry: {e}"))?;
+    let key = CURRENT_USER.create(entry_key(p.id())).map_err(|e| format!("uninstall entry: {e}"))?;
     let exe = root.join(EXE);
     let exe = exe.to_string_lossy();
     let strings = [
@@ -43,13 +44,16 @@ pub fn write_entry(p: &Product, root: &Path, size_kb: u32) -> Result<(), String>
     Ok(())
 }
 
-/// The other builds of the app installed for the user (another channel, a pull request's build):
-/// their uninstall entries' keys, which share the product's id up to its first channel suffix.
+/// The production ID, the Rune dev ID, or a suffixed Rune build (including older stable builds).
+fn in_family(name: &str) -> bool {
+    name == STABLE_ID || name.strip_prefix(FAMILY).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The uninstall entry keys for other builds installed for the user.
 pub fn other_entries(p: &Product) -> Vec<String> {
-    let family = p.family();
     let Ok(key) = CURRENT_USER.open(UNINSTALL) else { return Vec::new() };
     let Ok(names) = key.keys() else { return Vec::new() };
-    names.filter(|name| name != p.id() && (name == family || name.starts_with(&format!("{family}.")))).collect()
+    names.filter(|name| name != p.id() && in_family(name)).collect()
 }
 
 /// Whether an uninstall entry of any build of the app names `root` as its install location.
@@ -57,17 +61,17 @@ pub fn entry_at(root: &Path) -> bool {
     let Ok(key) = CURRENT_USER.open(UNINSTALL) else { return false };
     let Ok(names) = key.keys() else { return false };
     names
-        .filter(|name| name == FAMILY || name.starts_with(&format!("{FAMILY}.")))
-        .any(|name| key.open(&name).and_then(|entry| entry.get_string("InstallLocation")).is_ok_and(|location| super::scheme::same_path(Path::new(&location), root)))
+        .filter(|name| in_family(name))
+        .any(|name| key.open(&name).and_then(|entry| entry.get_string("InstallLocation")).is_ok_and(|location| same_path(Path::new(&location), root)))
 }
 
-pub fn entry_root(p: &Product) -> Option<PathBuf> {
-    let location = CURRENT_USER.open(entry_key(p)).ok()?.get_string("InstallLocation").ok()?;
+pub fn entry_root(id: &str) -> Option<PathBuf> {
+    let location = CURRENT_USER.open(entry_key(id)).ok()?.get_string("InstallLocation").ok()?;
     (!location.is_empty()).then(|| PathBuf::from(location))
 }
 
 pub fn remove_entry(p: &Product) -> Option<String> {
-    let key = entry_key(p);
+    let key = entry_key(p.id());
     CURRENT_USER.open(&key).ok()?;
     CURRENT_USER.remove_tree(&key).ok().map(|()| format!("removed HKCU\\{key}"))
 }
@@ -98,61 +102,98 @@ pub fn remove_scheme_if_ours(scheme: &str, root: &Path) -> Option<String> {
     let path = format!(r"Software\Classes\{scheme}");
     let command = CURRENT_USER.open(format!(r"{path}\shell\open\command")).ok()?.get_string("").ok()?;
     let root = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    if !command.to_lowercase().trim_start_matches('"').starts_with(&format!("{root}\\")) {
+    // `starts_with(&format!("{root}\\"))` without building the prefix.
+    if !command.to_lowercase().trim_start_matches('"').strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\')) {
         return None;
     }
     CURRENT_USER.remove_tree(&path).ok().map(|()| format!("removed HKCU\\{path}"))
 }
 
-/// The name and icon Windows shows on the install's toasts (`AppUserModelId\<id>`), which the app
-/// takes without writing (`rune_notify::adopt`).
+/// The name, icon, and COM toast activator Windows uses for the install's toasts
+/// (`AppUserModelId\<id>` and `CLSID\<clsid>\LocalServer32`), which the app takes without
+/// writing (`rune_notify::adopt`, `rune_notify::serve_activations`).
 pub fn write_identity(p: &Product, root: &Path) -> Result<(), String> {
+    let clsid = p.toast_activator();
     let key = CURRENT_USER.create(identity_key(p)).map_err(|e| format!("notification identity: {e}"))?;
     key.set_string("DisplayName", p.name()).map_err(|e| format!("notification identity name: {e}"))?;
+    key.set_string("CustomActivator", clsid.as_str())
+        .map_err(|e| format!("notification identity activator: {e}"))?;
     let icon = root.join(NOTIFICATION_ICON);
     if icon.is_file() {
         key.set_string("IconUri", icon.to_string_lossy()).map_err(|e| format!("notification identity icon: {e}"))?;
     } else {
         key.remove_value("IconUri").ok();
     }
+    let exe = root.join(EXE);
+    let exe = exe.to_string_lossy();
+    CURRENT_USER
+        .create(format!(r"Software\Classes\CLSID\{clsid}\LocalServer32"))
+        .and_then(|k| k.set_string("", format!("\"{exe}\" --toast-activated")))
+        .map_err(|e| format!("notification activator server: {e}"))?;
     Ok(())
 }
-
 
 fn identity_key(p: &Product) -> String {
     format!(r"Software\Classes\AppUserModelId\{}", p.id())
 }
 
-/// Gives `opencode://` back to OpenCode Desktop when an earlier Rune build took it: the scheme
-/// still starts an `opencode-desktop.exe` (any Rune build, in any folder) or a program that's
-/// gone. It points at OpenCode Desktop's executable when OpenCode Desktop is installed (found from
-/// its own Apps & features entry: OpenCode, then Beta, then Dev), as OpenCode Desktop registers it
-/// (`app.setAsDefaultProtocolClient`), and is removed otherwise. Any other program's stays.
+fn clsid_key(p: &Product) -> String {
+    format!(r"Software\Classes\CLSID\{}", p.toast_activator())
+}
+
+/// Gives `opencode://` back to the registered stable install or OpenCode Desktop when an earlier
+/// Rune build took it: the scheme still starts an `opencode-desktop.exe` outside the registered
+/// stable install or a program that's gone. It prefers a live registered `STABLE_ID` install, then
+/// falls back to OpenCode Desktop's executable (found from its own Apps & features entry: OpenCode,
+/// then Beta, then Dev), as OpenCode Desktop registers it (`app.setAsDefaultProtocolClient`), and
+/// removes the key otherwise. Any other program's stays.
 pub fn hand_back_opencode() -> Option<String> {
     let path = format!(r"Software\Classes\{OPENCODE_SCHEME}");
     let command = CURRENT_USER.open(format!(r"{path}\shell\open\command")).ok()?.get_string("").ok()?;
     let program = PathBuf::from(command.trim_start().trim_start_matches('"').split('"').next().unwrap_or_default().trim());
     let ours = program.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(EXE));
-    if !ours && program.is_file() {
-        return None;
+    let stable_exe = entry_root(STABLE_ID)
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join(EXE))
+        .filter(|exe| exe.is_file());
+    if program.is_file() {
+        if !ours {
+            return None;
+        }
+        if stable_exe.as_deref().is_some_and(|exe| same_path(&program, exe)) {
+            return None;
+        }
     }
     CURRENT_USER.remove_tree(&path).ok()?;
-    let Some(official) = opencode_desktop() else { return Some(format!("removed HKCU\\{path} (it started {})", program.display())) };
-    let key = CURRENT_USER.create(&path).ok()?;
-    let written = key.set_string("", format!("URL:{OPENCODE_SCHEME}")).is_ok()
-        && key.set_string("URL Protocol", "").is_ok()
-        && key.create(r"shell\open\command").and_then(|k| k.set_string("", format!("\"{}\" \"%1\"", official.display()))).is_ok();
-    Some(if written { format!("handed HKCU\\{path} back to {} (it started {})", official.display(), program.display()) } else { format!("removed HKCU\\{path}; couldn't point it at {}", official.display()) })
+    let (target, written) = match stable_exe {
+        Some(exe) => {
+            let ok = write_scheme(OPENCODE_SCHEME, crate::default_name(Some("stable")), &exe).is_ok();
+            (exe, ok)
+        }
+        None => {
+            let Some(official) = opencode_desktop() else {
+                return Some(format!("removed HKCU\\{path} (it started {})", program.display()));
+            };
+            let key = CURRENT_USER.create(&path).ok()?;
+            let ok = key.set_string("", format!("URL:{OPENCODE_SCHEME}")).is_ok()
+                && key.set_string("URL Protocol", "").is_ok()
+                && key.create(r"shell\open\command").and_then(|k| k.set_string("", format!("\"{}\" \"%1\"", official.display()))).is_ok();
+            (official, ok)
+        }
+    };
+    Some(if written {
+        format!("handed HKCU\\{path} back to {} (it started {})", target.display(), program.display())
+    } else {
+        format!("removed HKCU\\{path}; couldn't point it at {}", target.display())
+    })
 }
 
 /// OpenCode Desktop's executable, from its Apps & features entry: OpenCode, then Beta, then Dev.
 fn opencode_desktop() -> Option<PathBuf> {
     let uninstall = CURRENT_USER.open(UNINSTALL).ok()?;
-    let rank = |exe: &Path| match exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).as_deref() {
-        Some("opencode.exe") => Some(0),
-        Some("opencode beta.exe") => Some(1),
-        Some("opencode dev.exe") => Some(2),
-        _ => None,
+    let rank = |exe: &Path| {
+        let name = exe.file_name()?.to_str()?;
+        ["opencode.exe", "opencode beta.exe", "opencode dev.exe"].iter().position(|known| name.eq_ignore_ascii_case(known))
     };
     uninstall
         .keys()
@@ -169,7 +210,8 @@ fn opencode_desktop() -> Option<PathBuf> {
 /// keeps for it.
 pub fn remove_identity(p: &Product) -> Vec<String> {
     [
-        format!(r"Software\Classes\AppUserModelId\{}", p.id()),
+        identity_key(p),
+        clsid_key(p),
         format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{}", p.id()),
     ]
     .into_iter()

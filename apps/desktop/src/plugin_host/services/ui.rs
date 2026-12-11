@@ -2,22 +2,26 @@
 //! Commands and Notifications. Reads answer at once; changes are queued and carried out with the
 //! transaction the entry came with.
 
-use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
+use opencode_plugin_runtime::bindings::{
+    HostHandle, RecordWithRaw,
+    records::{toast_action, toast_handle as toast_handle_keys, toast_spec},
+    services::toast as toast_binding,
+};
 use opencode_plugin_spec as spec;
+use rustc_hash::FxHashMap;
 
 use super::{
-    Completer, Data, DirectArgs, HostCtx, JsError, JsFn, JsResult, Val, arg_data, arg_decode, arg_f64,
-    arg_opt_decode, arg_opt_str, arg_str, arg_val, async_method, data_to_val, method, with_app,
+    Completer, Data, HostCtx, JsError, JsFn, JsResult, Val, arg_val, method, spec_half, with_app,
 };
 use crate::App;
-use crate::plugin_host::cx::{self, Dep, Request};
+use crate::plugin_host::cx::{self, Request};
 use crate::plugin_host::vm::Vmx;
 
 const MAX_SCROLL_KEYS_PER_PLUGIN: usize = 512;
-const MAX_SCROLL_KEY_LEN: usize = 256;
+pub(super) const MAX_SCROLL_KEY_LEN: usize = 256;
 const MAX_MENU_SUBMENU_DEPTH: usize = 8;
 
 /// Kernel slot holding per-window plugin scroll offsets (`Layout.ScrollGet` / `Layout.ScrollSet`).
@@ -26,7 +30,9 @@ pub(crate) static LAYOUT_SCROLL: opencode_kernel::Slot<LayoutScrollSlot> =
 
 #[derive(Default)]
 pub(crate) struct LayoutScrollSlot {
-    pub offsets: HashMap<Rc<str>, HashMap<String, f64>>,
+    /// Plugin id -> scroll key -> offset; keys are plugin-chosen and capped at
+    /// `MAX_SCROLL_KEYS_PER_PLUGIN` x `MAX_SCROLL_KEY_LEN` per plugin.
+    pub offsets: FxHashMap<Rc<str>, FxHashMap<String, f64>>,
 }
 
 /// Resolves a plugin's panel argument into a canonical `"<plugin>:<tab>"` key, supporting both
@@ -82,201 +88,55 @@ fn decode<T: serde::de::DeserializeOwned>(ctx: &HostCtx<'_>, v: Val, what: &str)
 
 pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsResult<()> {
     let p = vmx.half.id.clone();
+    let half = spec_half(vmx.half.kind);
     match name {
-        "Toast" => toast(ctx, &p, obj),
-        "Popover" => {
-            for (method_name, toggle) in [("Open", false), ("Toggle", true)] {
-                let p = p.clone();
-                method(ctx, obj, method_name, move |ctx, args| {
-                    let s: spec::PopoverOpenSpec = arg_decode(ctx, args, 0, "PopoverOpenSpec")?;
-                    let side = match s.side {
-                        Some(spec::Side::Top) => rune::Side::Top,
-                        Some(spec::Side::Left) => rune::Side::Left,
-                        Some(spec::Side::Right) => rune::Side::Right,
-                        _ => rune::Side::Bottom,
-                    };
-                    let align = match s.align {
-                        Some(spec::Align::Center) => rune::Align::Center,
-                        Some(spec::Align::End) => rune::Align::End,
-                        _ => rune::Align::Start,
-                    };
-                    let data = s.data.map_or(Data::Nil, |d| {
-                        super::json_to_data(&serde_json::Value::Object(d.into_iter().collect()))
-                    });
-                    cx::ask(
-                        &p,
-                        Request::OpenPopover {
-                            id: s.id,
-                            anchor: s.anchor_key,
-                            trigger: s.trigger_key,
-                            side,
-                            align,
-                            gap: s.gap.unwrap_or(4.0) as f32,
-                            data,
-                            toggle,
-                        },
-                    );
-                    Ok(Val::UNDEFINED)
-                });
-            }
-            let q = p.clone();
-            method(ctx, obj, "Close", move |_, _| {
-                cx::ask(&q, Request::ClosePopover);
-                Ok(Val::UNDEFINED)
-            });
-            method(ctx, obj, "IsOpen", move |ctx, args| {
-                let id = arg_str(ctx, args, 0)?;
-                cx::read(Dep::Popover(p.clone(), id.clone()));
-                with_app("Popover.IsOpen", |app| {
-                    Ok(Val::bool(app.plugins.overlay.popover_open(&p, &id)))
-                })
-            });
-            Ok(())
-        }
-        "Dialog" => {
-            let q = p.clone();
-            method(ctx, obj, "Open", move |ctx, args| {
-                let id = arg_str(ctx, args, 0)?;
-                let data = arg_data(ctx, args, 1)?;
-                cx::ask(&q, Request::OpenDialog { id, data });
-                Ok(Val::UNDEFINED)
-            });
-            let q = p.clone();
-            method(ctx, obj, "Close", move |_, _| {
-                cx::ask(&q, Request::CloseDialog);
-                Ok(Val::UNDEFINED)
-            });
-            let q = p.clone();
-            method(ctx, obj, "IsOpen", move |ctx, args| {
-                let id = arg_str(ctx, args, 0)?;
-                cx::read(Dep::Dialog(q.clone(), id.clone()));
-                with_app("Dialog.IsOpen", |app| {
-                    Ok(Val::bool(
-                        app.plugins.dialog.as_ref().is_some_and(|o| o.plugin == q && o.id == id),
-                    ))
-                })
-            });
-            method(ctx, obj, "AnyOpen", move |_, _| {
-                cx::read(Dep::AnyDialog);
-                with_app("Dialog.AnyOpen", |app| Ok(Val::bool(any_dialog_open(app))))
-            });
-            let q = p.clone();
-            async_method(ctx, obj, "ConfirmAsync", move |ctx, a, d| dialog_confirm(ctx, &q, a, d))?;
-            let q = p.clone();
-            async_method(ctx, obj, "AlertAsync", move |ctx, a, d| dialog_alert(ctx, &q, a, d))?;
-            let q = p.clone();
-            async_method(ctx, obj, "PromptAsync", move |ctx, a, d| dialog_prompt(ctx, &q, a, d))?;
-            async_method(ctx, obj, "SelectAsync", move |ctx, a, d| dialog_select(ctx, &p, a, d))
-        }
-        "Menu" => async_method(ctx, obj, "OpenAsync", move |ctx, args, done| {
-            open_menu(ctx, &p, args, done)
-        }),
-        "Layout" => layout(ctx, &p, obj),
-        "Links" => {
-            let q = p.clone();
-            method(ctx, obj, "Open", move |ctx, args| {
-                let link: spec::Link = arg_decode(ctx, args, 0, "Link")?;
-                #[cfg(not(target_arch = "wasm32"))]
-                let (tool_sid, in_flight) = super::super::commands::current_tool_scope(ctx);
-                #[cfg(target_arch = "wasm32")]
-                let (tool_sid, in_flight): (Option<Option<String>>, Vec<String>) = (None, Vec::new());
-                let in_tool = tool_sid.is_some() || !in_flight.is_empty();
-                cx::ask(&q, Request::OpenLink { href: link.href, tool_sid, in_tool });
-                Ok(Val::bool(true))
-            });
-            method(ctx, obj, "Exists", |ctx, args| {
-                let link: spec::Link = arg_decode(ctx, args, 0, "Link")?;
-                if browser_policy::is_raw_unc_href(&link.href) {
-                    return Ok(Val::bool(false));
-                }
-                let path = if browser_policy::is_file_scheme(&link.href) {
-                    let Some(p) = browser_policy::local_file_path(&link.href) else {
-                        return Ok(Val::bool(false));
-                    };
-                    p
-                } else {
-                    link.href
-                };
-                Ok(Val::bool(browser_policy::verify_local_path(&path).is_ok()))
-            });
-            Ok(())
-        }
-        "Commands" => {
-            let q = p.clone();
-            method(ctx, obj, "Run", move |ctx, args| {
-                let id = arg_str(ctx, args, 0)?;
-                let input = arg_opt_str(ctx, args, 1)?;
-                let known = with_app("Commands.Run", |app| {
-                    let builtin = app.kernel.commands.iter_with_chords().any(|(c, _)| c.id == id);
-                    let plugin = !builtin
-                        && app.plugins.listed().any(|(_, p)| {
-                            p.half.contribs.borrow().commands.iter().any(|c| c.key == id)
-                        });
-                    Ok(builtin || plugin)
-                })?;
-                if known {
-                    cx::ask(&q, Request::RunCommand { id, input });
-                }
-                Ok(Val::bool(known))
-            });
-            method(ctx, obj, "Keybind", |ctx, args| {
-                let id = arg_str(ctx, args, 0)?;
-                let label = with_app("Commands.Keybind", |app| {
-                    // A chord Settings bound it reads stroke by stroke ("Ctrl+K Ctrl+C", opencode#64395).
-                    if let Some(strokes) = crate::keymap::sequence::first(&id) {
-                        return Ok(Some(crate::keymap::sequence::label(&strokes)));
-                    }
-                    let chord = crate::keymap::overrides::command(&id)
-                        .and_then(|k| k.chords().first().copied())
-                        .or_else(|| {
-                            app.kernel
-                                .commands
-                                .iter_with_chords()
-                                .find(|(c, _)| c.id == id)
-                                .and_then(|(c, chord)| {
-                                    if c.bind_id.and_then(crate::keymap::Bind::by_id).is_some() {
-                                        None
-                                    } else {
-                                        chord
-                                    }
-                                })
-                        })
-                        .or_else(|| {
-                            app.plugins.listed().find_map(|(_, p)| {
-                                p.half
-                                    .contribs
-                                    .borrow()
-                                    .commands
-                                    .iter()
-                                    .find(|c| c.key == id)
-                                    .and_then(|c| c.spec.bind.as_deref())
-                                    .and_then(|b| b.parse::<rune::Keybind>().ok())
-                                    .and_then(|k| k.chords().first().copied())
-                            })
-                        });
-                    Ok(chord.map(crate::keymap::label))
-                })?;
-                Ok(match label {
-                    Some(s) => ctx.new_str(&s),
-                    None => Val::NULL,
-                })
-            });
-            Ok(())
-        }
+        "Toast" => toast_binding::register(ctx, obj, half, Rc::new(ToastHost(p))),
+        "Popover" => super::ui_bindings::register_popover(ctx, obj, half, p),
+        "Dialog" => super::ui_bindings::register_dialog(ctx, obj, half, p),
+        "Menu" => super::ui_bindings::register_menu(ctx, obj, half, p),
+        "Layout" => super::ui_bindings::register_layout(ctx, obj, half, p),
+        "Links" => super::ui_bindings::register_links(ctx, obj, half, p),
+        "Commands" => super::ui_bindings::register_commands(ctx, obj, half, p),
         _ => super::notifications::build(ctx, vmx, obj),
     }
 }
 
-fn toast(ctx: &mut HostCtx<'_>, p: &Rc<str>, obj: Val) -> JsResult<()> {
-    let q = p.clone();
-    method(ctx, obj, "Show", move |ctx, args| {
-        let spec_val = arg_val(args, 0);
-        let buttons = buttons(ctx, &q, spec_val);
-        let s: spec::ToastSpec = decode(ctx, spec_val, "ToastSpec")?;
+struct ToastHost(Rc<str>);
+
+impl ToastHost {
+    fn simple(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        variant: &str,
+        title: String,
+        description: Option<String>,
+    ) -> HostHandle<spec::ToastHandle> {
+        let handle = next_handle();
+        cx::ask(&self.0, Request::Toast {
+            variant: variant.to_owned(),
+            title,
+            description: description.unwrap_or_default(),
+            reveal: None,
+            persistent: variant == "error",
+            buttons: Vec::new(),
+            handle,
+        });
+        HostHandle::new(toast_handle(ctx, &self.0, handle))
+    }
+}
+
+impl toast_binding::Service for ToastHost {
+    fn show(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        req: RecordWithRaw<spec::ToastSpec>,
+    ) -> JsResult<HostHandle<spec::ToastHandle>> {
+        let buttons = buttons(ctx, &self.0, req.raw);
+        let s = req.data;
         let reveal =
             s.actions.iter().flatten().find_map(|a| Some((a.label.clone(), a.reveal_path.clone()?)));
         let handle = next_handle();
-        cx::ask(&q, Request::Toast {
+        cx::ask(&self.0, Request::Toast {
             variant: s.variant.unwrap_or_default().as_str().to_owned(),
             title: s.title,
             description: s.description.unwrap_or_default(),
@@ -285,27 +145,35 @@ fn toast(ctx: &mut HostCtx<'_>, p: &Rc<str>, obj: Val) -> JsResult<()> {
             buttons,
             handle,
         });
-        Ok(toast_handle(ctx, &q, handle))
-    });
-    for (name, variant) in [("Info", "default"), ("Success", "success"), ("Error", "error")] {
-        let q = p.clone();
-        method(ctx, obj, name, move |ctx, args| {
-            let title = arg_str(ctx, args, 0)?;
-            let description = arg_opt_str(ctx, args, 1)?;
-            let handle = next_handle();
-            cx::ask(&q, Request::Toast {
-                variant: variant.to_owned(),
-                title,
-                description: description.unwrap_or_default(),
-                reveal: None,
-                persistent: variant == "error",
-                buttons: Vec::new(),
-                handle,
-            });
-            Ok(toast_handle(ctx, &q, handle))
-        });
+        Ok(HostHandle::new(toast_handle(ctx, &self.0, handle)))
     }
-    Ok(())
+
+    fn info(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        title: String,
+        description: Option<String>,
+    ) -> JsResult<HostHandle<spec::ToastHandle>> {
+        Ok(self.simple(ctx, "default", title, description))
+    }
+
+    fn success(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        title: String,
+        description: Option<String>,
+    ) -> JsResult<HostHandle<spec::ToastHandle>> {
+        Ok(self.simple(ctx, "success", title, description))
+    }
+
+    fn error(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        title: String,
+        description: Option<String>,
+    ) -> JsResult<HostHandle<spec::ToastHandle>> {
+        Ok(self.simple(ctx, "error", title, description))
+    }
 }
 
 fn next_handle() -> u64 {
@@ -321,33 +189,25 @@ fn buttons(ctx: &mut HostCtx<'_>, plugin: &Rc<str>, spec: Val) -> Vec<crate::sta
     if !ctx.is_object(spec) {
         return Vec::new();
     }
-    let k_actions = ctx.key("actions");
-    let Some(actions) = ctx.obj_get(spec, k_actions) else {
+    let Some(actions) = ctx.obj_get(spec, toast_spec::KEY_ACTIONS) else {
         return Vec::new();
     };
     let Some(len) = ctx.array_len(actions) else {
         return Vec::new();
     };
-    let (k_reveal, k_label, k_variant, k_run, k_url) = (
-        ctx.key("revealPath"),
-        ctx.key("label"),
-        ctx.key("variant"),
-        ctx.key("run"),
-        ctx.key("openUrl"),
-    );
     let mut out = Vec::new();
     for i in 0..len {
         let action = ctx.array_get(actions, i).unwrap_or(Val::UNDEFINED);
         if !ctx.is_object(action) {
             continue;
         }
-        if ctx.obj_get(action, k_reveal).and_then(|v| ctx.as_str(v)).is_some() {
+        if ctx.obj_get(action, toast_action::KEY_REVEAL_PATH).and_then(|v| ctx.as_str(v)).is_some() {
             continue;
         }
-        let label = ctx.obj_get(action, k_label).and_then(|v| ctx.as_str(v)).unwrap_or_default();
-        let secondary = ctx.obj_get(action, k_variant).and_then(|v| ctx.as_str(v)).as_deref() == Some("secondary");
-        let run = ctx.obj_get(action, k_run).filter(|v| !v.is_nullish()).and_then(|v| JsFn::pin(ctx, v));
-        let url = ctx.obj_get(action, k_url).and_then(|v| ctx.as_str(v));
+        let label = ctx.obj_get(action, toast_action::KEY_LABEL).and_then(|v| ctx.as_str(v)).unwrap_or_default();
+        let secondary = ctx.obj_get(action, toast_action::KEY_VARIANT).and_then(|v| ctx.as_str(v)).as_deref() == Some("secondary");
+        let run = ctx.obj_get(action, toast_action::KEY_RUN).filter(|v| !v.is_nullish()).and_then(|v| JsFn::pin(ctx, v));
+        let url = ctx.obj_get(action, toast_action::KEY_OPEN_URL).and_then(|v| ctx.as_str(v));
         out.push(crate::status_toast::PluginButton { label, secondary, plugin: plugin.clone(), run, url });
     }
     out
@@ -357,12 +217,12 @@ fn buttons(ctx: &mut HostCtx<'_>, plugin: &Rc<str>, spec: Val) -> Vec<crate::sta
 fn toast_handle(ctx: &mut HostCtx<'_>, plugin: &Rc<str>, handle: u64) -> Val {
     let h = ctx.new_object(2);
     let q = plugin.clone();
-    method(ctx, h, "Dismiss", move |_, _| {
+    method(ctx, h, toast_handle_keys::KEY_DISMISS.as_str(), move |_, _| {
         cx::ask(&q, Request::DismissToast(handle));
         Ok(Val::UNDEFINED)
     });
     let q = plugin.clone();
-    method(ctx, h, "Update", move |ctx, args| {
+    method(ctx, h, toast_handle_keys::KEY_UPDATE.as_str(), move |ctx, args| {
         let spec_val = arg_val(args, 0);
         let buttons = buttons(ctx, &q, spec_val);
         let s: spec::ToastSpec = decode(ctx, spec_val, "ToastSpec")?;
@@ -382,218 +242,6 @@ fn toast_handle(ctx: &mut HostCtx<'_>, plugin: &Rc<str>, handle: u64) -> Val {
     h
 }
 
-fn layout(ctx: &mut HostCtx<'_>, p: &Rc<str>, obj: Val) -> JsResult<()> {
-    let q = p.clone();
-    method(ctx, obj, "OpenPanel", move |ctx, args| {
-        let panel = arg_str(ctx, args, 0)?;
-        let o: spec::OpenPanelOptions = arg_opt_decode(ctx, args, 1, "OpenPanelOptions")?;
-        cx::ask(&q, Request::OpenPanel {
-            panel,
-            session: o.session_id,
-            instance: o.instance,
-            pane: o.pane,
-            background: o.background == Some(true),
-            mode: o.mode,
-            instant: o.transition == Some(spec::Transition::None),
-        });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "TogglePanel", move |ctx, args| {
-        let panel = arg_str(ctx, args, 0)?;
-        let o: spec::OpenPanelOptions = arg_opt_decode(ctx, args, 1, "OpenPanelOptions")?;
-        cx::ask(&q, Request::TogglePanel { panel, session: o.session_id, instance: o.instance, pane: o.pane, instant: o.transition == Some(spec::Transition::None) });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "ClosePanel", move |ctx, args| {
-        let panel = arg_str(ctx, args, 0)?;
-        let o: spec::OpenPanelOptions = arg_opt_decode(ctx, args, 1, "OpenPanelOptions")?;
-        cx::ask(&q, Request::ClosePanel { panel, instance: o.instance });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "HidePanel", move |ctx, args| {
-        let panel = arg_str(ctx, args, 0)?;
-        let o: spec::OpenPanelOptions = arg_opt_decode(ctx, args, 1, "OpenPanelOptions")?;
-        cx::ask(&q, Request::HidePanel {
-            panel,
-            session: o.session_id,
-            instance: o.instance,
-            instant: o.transition == Some(spec::Transition::None),
-        });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "PanelState", move |ctx, args| {
-        let panel = arg_str(ctx, args, 0)?;
-        let session = arg_opt_str(ctx, args, 1)?;
-        cx::read(Dep::Panel(q.clone(), panel.clone()));
-        let state = with_app("Layout.PanelState", |app| {
-            let session = session.as_deref().or(app.active_session_id()).unwrap_or_default();
-            Ok(["closed", "listed", "selected", "visible"][panel_state(app, &q, &panel, session) as usize])
-        })?;
-        Ok(ctx.new_str(state))
-    });
-    method(ctx, obj, "SideWidth", |_, _| {
-        cx::read(Dep::SideWidth);
-        with_app("Layout.SideWidth", |app| {
-            Ok(Val::num(f64::from(crate::plugin_host::ui::panels::side_width_for_plugin(app))))
-        })
-    });
-    let q = p.clone();
-    method(ctx, obj, "ResizeSide", move |_, args| {
-        let width = arg_f64(args, 0)?;
-        if width.is_finite() { cx::ask(&q, Request::ResizeSide(width as f32)); }
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "SetPanelCompact", move |ctx, args| {
-        cx::ask(&q, Request::SetPanelCompact { panel: arg_str(ctx, args, 0)?, compact: super::arg_bool(args, 1)? });
-        Ok(Val::UNDEFINED)
-    });
-    method(ctx, obj, "StoredPanels", |ctx, args| {
-        let session = arg_opt_str(ctx, args, 0)?;
-        with_app("Layout.StoredPanels", |app| {
-            let sid = session.as_deref().or(app.active_session_id()).unwrap_or_default().to_owned();
-            cx::read(Dep::StoredPanels(sid.clone()));
-            let root = app.panel_root(&sid);
-            let list: Vec<Data> = app
-                .kernel
-                .slots
-                .get(&crate::panels::SIDE)
-                .sessions
-                .get(root)
-                .map(|st| st.tab_state.tabs.all.iter().cloned().map(Data::String).collect())
-                .unwrap_or_default();
-            Ok(data_to_val(ctx, &Data::List(list)))
-        })
-    });
-    let q = p.clone();
-    method(ctx, obj, "ScrollGet", move |ctx, args| {
-        let key = arg_str(ctx, args, 0)?;
-        cx::read(Dep::LayoutScroll(q.clone(), key.clone()));
-        with_app("Layout.ScrollGet", |app| {
-            let off = app.kernel.slots.untracked(&LAYOUT_SCROLL).offsets.get(q.as_ref()).and_then(|m| m.get(&key)).copied();
-            Ok(off.map_or(Val::NULL, Val::num))
-        })
-    });
-    let q = p.clone();
-    method(ctx, obj, "ScrollSet", move |ctx, args| {
-        let key = arg_str(ctx, args, 0)?;
-        let offset = arg_f64(args, 1)?;
-        if offset.is_finite() && !key.is_empty() && key.len() <= MAX_SCROLL_KEY_LEN {
-            cx::ask(&q, Request::LayoutScroll { key, offset: offset.max(0.0) });
-        }
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "OpenSettings", move |ctx, args| {
-        let page = arg_opt_str(ctx, args, 0)?;
-        cx::ask(&q, Request::OpenSettings(page));
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "NewDraft", move |ctx, args| {
-        let directory = arg_str(ctx, args, 0)?;
-        let prompt = arg_opt_str(ctx, args, 1)?;
-        cx::ask(&q, Request::NewDraft { directory, prompt: prompt.unwrap_or_default() });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "OpenDraft", move |ctx, args| {
-        let spec: opencode_plugin_spec::DraftSpec = arg_decode(ctx, args, 0, "DraftSpec")?;
-        cx::ask(&q, Request::OpenDraft {
-            server: spec.server_key,
-            directory: spec.directory,
-            prompt: spec.prompt.unwrap_or_default(),
-        });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "OpenProject", move |ctx, args| {
-        let server = arg_str(ctx, args, 0)?;
-        let title = arg_opt_str(ctx, args, 1)?;
-        cx::ask(&q, Request::OpenProject { server, title: title.unwrap_or_default() });
-        Ok(Val::UNDEFINED)
-    });
-    let q = p.clone();
-    method(ctx, obj, "OpenDrawerView", move |ctx, args| {
-        let title = arg_str(ctx, args, 0)?;
-        let data = arg_data(ctx, args, 1)?;
-        cx::ask(&q, Request::DrawerView { title, data });
-        Ok(Val::UNDEFINED)
-    });
-    method(ctx, obj, "Narrow", |_, _| {
-        cx::read(Dep::Narrow);
-        with_app("Layout.Narrow", |app| Ok(Val::bool(narrow(app))))
-    });
-    method(ctx, obj, "PanelSidebar", |ctx, _| {
-        cx::read(Dep::Sidebar);
-        with_app("Layout.PanelSidebar", |app| {
-            let pane_w = crate::plugin_host::native::sidebar::current_panel_width(app);
-            let s = &app.workspace_panes.panel_sidebar;
-            let width = s.width.unwrap_or(crate::plugin_host::native::sidebar::DEFAULT_W);
-            let data = super::map([
-                ("opened", Data::Bool(s.is_opened(pane_w))),
-                ("width", Data::Number(f64::from(width))),
-                ("side", Data::String(s.side.name().into())),
-            ]);
-            Ok(data_to_val(ctx, &data))
-        })
-    });
-    method(ctx, obj, "RegionOpen", |ctx, args| {
-        let session = arg_opt_str(ctx, args, 0)?;
-        cx::read(Dep::Browser);
-        with_app("Layout.RegionOpen", |app| {
-            let session = session.as_deref().or(app.active_session_id()).unwrap_or_default();
-            let open = app.kernel.slots.get(&crate::panels::SIDE).sessions.get(app.panel_root(session)).is_some_and(|st| st.visibility.open());
-            Ok(Val::bool(open))
-        })
-    });
-    method(ctx, obj, "RegionFocused", |_, _| {
-        with_app("Layout.RegionFocused", |app| {
-            Ok(Val::bool(
-                app.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
-                    && !app.composer.focused
-                    && !app.popup.holds_focus(),
-            ))
-        })
-    });
-    let q = p.clone();
-    method(ctx, obj, "Focus", move |ctx, args| {
-        let key = arg_str(ctx, args, 0)?;
-        cx::ask(&q, Request::Focus(key));
-        Ok(Val::UNDEFINED)
-    });
-    method(ctx, obj, "TogglePanelSidebar", |_, _| {
-        with_app("Layout.TogglePanelSidebar", |app| {
-            app.later(Box::new(|s: &mut App, tx: &mut rune::Tx| {
-                tx.instant();
-                let pane_w = crate::plugin_host::native::sidebar::current_panel_width(s);
-                s.workspace_panes.panel_sidebar.toggle_for(pane_w);
-                crate::plugin_host::bump();
-            }));
-            Ok(Val::UNDEFINED)
-        })
-    });
-    // `PanelSidebar.move` (`packages/plugin/src/gui/solid.ts`): one edge for every side panel.
-    method(ctx, obj, "MovePanelSidebar", |ctx, args| {
-        let side = arg_str(ctx, args, 0)?;
-        with_app("Layout.MovePanelSidebar", |app| {
-            app.later(Box::new(move |s: &mut App, tx: &mut rune::Tx| {
-                tx.instant();
-                s.workspace_panes
-                    .panel_sidebar
-                    .move_to(crate::plugin_host::native::sidebar::Side::parse(&side));
-                crate::plugin_host::bump();
-            }));
-            Ok(Val::UNDEFINED)
-        })
-    });
-    Ok(())
-}
-
 /// Where a plugin's panel is in a session: 0 closed, 1 listed, 2 selected, 3 on screen.
 pub fn panel_state(app: &App, plugin: &str, panel: &str, session: &str) -> u64 {
     if panel.contains(':') { return app.tab_state(session, panel); }
@@ -610,84 +258,6 @@ pub fn panel_state(app: &App, plugin: &str, panel: &str, session: &str) -> u64 {
 /// Whether the window lays out narrow (Desktop's `layout.narrow()`, under 768).
 pub fn narrow(app: &App) -> bool {
     app.narrow()
-}
-
-fn dialog_confirm(ctx: &mut HostCtx<'_>, p: &Rc<str>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let s: spec::DialogConfirmSpec = arg_decode(ctx, args, 0, "DialogConfirmSpec")?;
-    cx::ask(
-        p,
-        Request::PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest::Confirm {
-            plugin: p.clone(),
-            title: s.title,
-            body: s.body,
-            confirm_label: s.confirm_label.unwrap_or_else(|| opencode_i18n::t!("ui.common.confirm").to_owned()),
-            cancel_label: s.cancel_label.unwrap_or_else(|| opencode_i18n::t!("common.cancel").to_owned()),
-            destructive: s.destructive == Some(true),
-            done,
-        }),
-    );
-    Ok(())
-}
-
-fn dialog_alert(ctx: &mut HostCtx<'_>, p: &Rc<str>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let s: spec::DialogAlertSpec = arg_decode(ctx, args, 0, "DialogAlertSpec")?;
-    cx::ask(
-        p,
-        Request::PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest::Alert {
-            plugin: p.clone(),
-            title: s.title,
-            body: s.body,
-            ok_label: s.ok_label.unwrap_or_else(|| opencode_i18n::t!("common.ok").to_owned()),
-            done,
-        }),
-    );
-    Ok(())
-}
-
-fn dialog_prompt(ctx: &mut HostCtx<'_>, p: &Rc<str>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let s: spec::DialogPromptSpec = arg_decode(ctx, args, 0, "DialogPromptSpec")?;
-    cx::ask(
-        p,
-        Request::PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest::Prompt {
-            plugin: p.clone(),
-            title: s.title,
-            body: s.body,
-            initial: s.initial.unwrap_or_default(),
-            placeholder: s.placeholder.unwrap_or_default(),
-            confirm_label: s.confirm_label.unwrap_or_else(|| opencode_i18n::t!("common.ok").to_owned()),
-            cancel_label: s.cancel_label.unwrap_or_else(|| opencode_i18n::t!("common.cancel").to_owned()),
-            secret: s.secret == Some(true),
-            done,
-        }),
-    );
-    Ok(())
-}
-
-fn dialog_select(ctx: &mut HostCtx<'_>, p: &Rc<str>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let s: spec::DialogSelectSpec = arg_decode(ctx, args, 0, "DialogSelectSpec")?;
-    let options = s
-        .options
-        .into_iter()
-        .map(|o| crate::plugin_host::ui::prompt_dialog::SelectOption {
-            value: o.value,
-            label: o.label,
-            description: o.description,
-            group: o.group,
-        })
-        .collect();
-    cx::ask(
-        p,
-        Request::PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest::Select {
-            plugin: p.clone(),
-            title: s.title,
-            body: s.body,
-            options,
-            initial_value: s.value,
-            placeholder: s.placeholder,
-            done,
-        }),
-    );
-    Ok(())
 }
 
 fn build_menu_entries(
@@ -767,8 +337,7 @@ fn build_menu_entries(
     menu
 }
 
-fn open_menu(ctx: &mut HostCtx<'_>, p: &Rc<str>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let s: spec::MenuOpenSpec = arg_decode(ctx, args, 0, "MenuOpenSpec")?;
+pub(super) fn open_menu_spec(p: &Rc<str>, s: spec::MenuOpenSpec, done: Completer) -> JsResult<()> {
     let anchor = if let Some(key) = s.anchor_key.filter(|k| !k.is_empty()) {
         crate::popup::PopupAnchor::Key(key)
     } else if let (Some(x), Some(y)) = (s.x, s.y) {

@@ -29,15 +29,18 @@ pub struct SessionTabs {
 
 impl SessionTabs {
     pub fn to_json(&self) -> Value {
-        let panes: serde_json::Map<String, Value> = self
-            .panes
-            .iter()
-            .map(|(k, p)| (k.clone(), Value::String(p.name().into())))
+        // Key-sorted so JSON output stays deterministic across launches under `serde_json`'s
+        // `preserve_order` (matching `SideState::to_json_where` and `hash_session_side_entry`).
+        let mut pane_entries: Vec<(&str, SessionPane)> =
+            self.panes.iter().map(|(k, &p)| (k.as_str(), p)).collect();
+        pane_entries.sort_unstable_by_key(|&(k, _)| k);
+        let panes: serde_json::Map<String, Value> = pane_entries
+            .into_iter()
+            .map(|(k, p)| (k.to_owned(), Value::String(p.name().into())))
             .collect();
-        let selected: serde_json::Map<String, Value> = self
-            .selected
-            .iter()
-            .map(|(p, k)| (p.name().into(), Value::String(k.clone())))
+        let selected: serde_json::Map<String, Value> = SESSION_PANES
+            .into_iter()
+            .filter_map(|p| self.selected.get(&p).map(|k| (p.name().into(), Value::String(k.clone()))))
             .collect();
         json!({
             "active": self.active,
@@ -504,11 +507,23 @@ pub fn close_session_tab(current: &SessionTabState, tab: &str) -> SessionTabStat
 }
 
 pub fn push_closed_tab(list: &mut Vec<ClosedSideTab>, entry: ClosedSideTab) {
-    list.retain(|x| x.key != entry.key);
-    list.insert(0, entry);
-    if list.len() > CLOSED_TABS_LIMIT {
-        list.truncate(CLOSED_TABS_LIMIT);
+    match list.iter().position(|x| x.key == entry.key) {
+        // Closed again: replace it in place and move it first with one shift of its prefix.
+        Some(at) => {
+            if list[at + 1..].iter().any(|x| x.key == entry.key) {
+                let mut seen = false;
+                list.retain(|x| x.key != entry.key || !std::mem::replace(&mut seen, true));
+            }
+            list[at] = entry;
+            list[..=at].rotate_right(1);
+        }
+        // New: drop what falls off the end first, so the list never grows past the limit.
+        None => {
+            list.truncate(CLOSED_TABS_LIMIT.saturating_sub(1));
+            list.insert(0, entry);
+        }
     }
+    list.truncate(CLOSED_TABS_LIMIT);
 }
 
 pub fn take_closed_tab(list: &mut Vec<ClosedSideTab>, key: Option<&str>) -> Option<ClosedSideTab> {

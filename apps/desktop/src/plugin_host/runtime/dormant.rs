@@ -11,7 +11,7 @@
 //! - **Ahead of a use:** a session row is hovered or highlighted ([`near_session`]): the ones a
 //!   session draws start one per turn, none while input waits.
 //! - **When idle:** the window has had no input for [`crate::idle::AFTER`] and none waits; one per
-//!   turn. Background duties (the updater's check and pill, Keep screen active) and anything a surface on screen
+//!   turn. Background duties (the updater's check and pill) and anything a surface on screen
 //!   asked of a dormant plugin ([`want`]) start this way.
 //!
 //! Nothing is missed meanwhile: the server events it listened for ([`Record::events`]) are kept
@@ -34,7 +34,11 @@ use opencode_plugin_runtime::dormant::{Records, RecordsEffect, RecordsEvent, con
 use rune::Tx;
 
 pub(crate) use super::dormant_sweep::poll_active_sleep;
-pub use super::dormant_sweep::{note_in_use, sleep_unused};
+pub use super::dormant_sweep::{note_in_use, sleep_unused, wake_settings};
+pub(crate) use super::event_wakes::{
+    bump_goal_epoch, goal_epoch, goal_needs_wake, invalidate_goal_server, launchers_visible,
+    note_badge_scope, note_goal_settled, on_server_event, prune_mismatched_badges, wake_for_pane,
+};
 use super::dormant_sweep::ActiveSleep;
 use super::plugin::Contribs;
 use crate::App;
@@ -50,17 +54,19 @@ const MAX_WAKE_MARKS: usize = 128;
 pub struct Dormant {
     pub asleep: BTreeMap<String, Asleep>,
     /// Every record read or made this launch; written back when one changed.
-    records: Records,
+    pub(super) records: Records,
     /// Events kept for a plugin that started, handed to it at the next poll: `(server_id, ty, data)`.
     pub catch_up: BTreeMap<String, Vec<(String, String, serde_json::Value)>>,
     /// Wake requests queued by views of this window since the last poll.
-    asked: RefCell<Vec<(String, Wait)>>,
+    pub(super) asked: RefCell<Vec<(String, Wait)>>,
     /// Count of settings-open retries for bundled settings plugins killed by a startup watchdog.
-    watchdog_retries: BTreeMap<String, u8>,
+    pub(super) watchdog_retries: BTreeMap<String, u8>,
     /// Periodic active-window dormancy cadence and per-plugin warmth table.
     pub(super) active: ActiveSleep,
     /// Off-thread precompile state for speculative wakes (cleared on wake/doze/forget).
     pub(super) precompile: super::precompile::Precompiler,
+    /// Per-instance keyed wake state machine for deferred `Wait::Idle` / hold deadlines.
+    pub(super) idle_wake: super::poll_state::DormantWake,
 }
 
 impl Dormant {
@@ -82,6 +88,10 @@ impl Dormant {
         self.ensure_read();
         let locale = opencode_i18n::locale().id();
         self.records.get(id).filter(|r| r.hash == hash && r.locale == locale).cloned()
+    }
+
+    pub(crate) fn clear_badge_scope(&self, id: &str) {
+        self.active.clear_badge_scope(id);
     }
 }
 
@@ -107,38 +117,6 @@ pub(super) fn launcher_needs(record: &Record) -> bool {
     let panel = record.window.get("panels").is_some_and(|es| es.iter().any(|e| !asks(e, "list") && asks(e, "enabled") && e.spec.get("launcher").and_then(|v| v.as_bool()) != Some(false)));
     let new_tab_slot = record.window.get("slots").is_some_and(|es| es.iter().any(is_new_tab_slot));
     panel || new_tab_slot || panel_rows(record).any(|e| asks(e, "when"))
-}
-
-/// Whether `record`'s recorded `file_viewers` match any open `file://<path>` tab instance.
-/// Returns `true` conservatively when a viewer entry lacks a plain non-empty `extensions` list
-/// and at least one file path tab is open.
-pub(super) fn needs_file_viewer(record: &Record, file_instances: &[&str]) -> bool {
-    let Some(viewers) = record.window.get("file_viewers").filter(|es| !es.is_empty()) else {
-        return false;
-    };
-    let paths: Vec<&str> = file_instances.iter().filter_map(|inst| inst.strip_prefix("//").filter(|p| !p.is_empty())).collect();
-    if paths.is_empty() {
-        return false;
-    }
-    for entry in viewers {
-        let Some(exts) = entry.spec.get("extensions").and_then(serde_json::Value::as_array).filter(|a| !a.is_empty()) else {
-            return true;
-        };
-        for ext_val in exts {
-            let Some(wanted) = ext_val.as_str().map(|s| s.trim_start_matches('.')).filter(|s| !s.is_empty()) else {
-                return true;
-            };
-            if paths.iter().any(|path| {
-                std::path::Path::new(path)
-                    .extension()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
-            }) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Recorded `code_blocks` languages in `record`. Returns `Some(empty)` when the plugin registers
@@ -298,7 +276,7 @@ pub fn each_app_half<R>(mut f: impl FnMut(&str, &Contribs) -> Option<R>) -> Vec<
 }
 
 /// Debug-only scratch-root hold used to keep `updater` dormant while proving the Settings fallback.
-fn debug_held(id: &str) -> bool {
+pub(super) fn debug_held(id: &str) -> bool {
     #[cfg(debug_assertions)]
     {
         id == "updater"
@@ -347,6 +325,7 @@ pub fn forget(app: &mut App, id: &str) {
     super::precompile::clear(app, id);
     app.plugins.dormant.catch_up.remove(id);
     app.plugins.dormant.active.forget(id);
+    app.plugins.clear_model_badges(id, None);
     if app.plugins.dormant.asleep.remove(id).is_some() {
         if let Some(half) = app.plugins.half(id) {
             *half.contribs.borrow_mut() = Contribs::default();
@@ -356,15 +335,19 @@ pub fn forget(app: &mut App, id: &str) {
     }
 }
 
-/// Wakes, now, each dormant plugin whose recorded contributions `owns` picks; true when one woke.
-pub fn wake_owners(app: &mut App, owns: impl Fn(&Contribs) -> bool) -> bool {
-    let ids: Vec<String> = app.plugins.dormant.asleep.keys().filter(|id| app.plugins.half(id).is_some_and(|h| owns(&h.contribs.borrow()))).cloned().collect();
-    let app_ids: Vec<String> = each_app_half(|id, c| owns(c).then(|| id.to_owned()));
+pub(super) fn wake_owners_with_id(app: &mut App, owns: impl Fn(&str, &Contribs) -> bool) -> bool {
+    let ids: Vec<String> = app.plugins.dormant.asleep.keys().filter(|id| app.plugins.half(id).is_some_and(|h| owns(id, &h.contribs.borrow()))).cloned().collect();
+    let app_ids: Vec<String> = each_app_half(|id, c| owns(id, c).then(|| id.to_owned()));
     let mut any = false;
     for id in ids.into_iter().chain(app_ids) {
         any |= wake(app, &id, Why::Use);
     }
     any
+}
+
+/// Wakes, now, each dormant plugin whose recorded contributions `owns` picks; true when one woke.
+pub fn wake_owners(app: &mut App, owns: impl Fn(&Contribs) -> bool) -> bool {
+    wake_owners_with_id(app, |_, c| owns(c))
 }
 
 /// Wakes, now, each dormant plugin whose recorded signals contain `signal`; true when one woke.
@@ -394,55 +377,22 @@ pub fn wake_kind(app: &mut App, kind: &str, fns: &[&str]) -> bool {
         "menu_items" => super::boot::adopt_later_kinds(app, &["MenuItem"]),
         _ => false,
     };
-    let ids: Vec<String> = app.plugins.dormant.asleep.iter().filter(|(_, a)| a.record.window.get(kind).is_some_and(|es| es.iter().any(|e| e.fns.iter().any(|f| fns.contains(&f.as_str()))))).map(|(id, _)| id.clone()).collect();
+    let ids: Vec<String> = app
+        .plugins
+        .dormant
+        .asleep
+        .iter()
+        .filter(|(id, a)| {
+            let bundled = app.plugins.find(id).is_some_and(|i| app.plugins.list[i].tier == Tier::Bundled);
+            crate::plugin_host::bridge::command_flags::record_needs_wake(id, bundled, kind, &a.record, fns)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     let mut woke = false;
     for id in ids {
         woke |= wake(app, &id, Why::Use);
     }
     adopted || woke
-}
-
-/// Settings is opening: adopts any queued built-ins contributing commands or settings surfaces,
-/// wakes dormant ones, and retries any bundled settings plugin killed by a startup watchdog so
-/// Settings › Preferences, Shortcuts and plugin pages are complete immediately.
-pub fn wake_settings(app: &mut App) -> bool {
-    super::boot::doze_owed(app);
-    let adopted = super::boot::adopt_later_kinds(app, &["Command", "Setting", "SettingsPage"]);
-    let woke = wake_owners(app, |c| !c.settings.is_empty() || !c.settings_pages.is_empty());
-    let retried = retry_timed_out_settings(app);
-    adopted || woke || retried
-}
-
-/// Retries bundled settings plugins that hit a transient startup watchdog timeout (at most once
-/// per launch), so a CPU burst during boot never permanently drops a built-in Settings section.
-/// It runs beside the general restart (`lifecycle::restart_later`, one restart 2 s after a timed-out
-/// start): this one comes later, when Settings opens, which still matters where the watchdog's
-/// budget is wall time (Windows on ARM, web).
-fn retry_timed_out_settings(app: &mut App) -> bool {
-    const MAX_RETRIES: u8 = 1;
-    let ids: Vec<(usize, String)> = app
-        .plugins
-        .list
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            p.tier == Tier::Bundled
-                && !app.plugins.disabled.contains(&p.manifest.id)
-                && matches!(&p.life, Life::Errored { error, .. } if error.contains("watchdog"))
-                && super::sources::contributions(&p.manifest.id).iter().any(|k| matches!(*k, "Setting" | "SettingsPage"))
-                && app.plugins.dormant.watchdog_retries.get(&p.manifest.id).copied().unwrap_or(0) < MAX_RETRIES
-        })
-        .map(|(i, p)| (i, p.manifest.id.clone()))
-        .collect();
-    let mut any = false;
-    for (i, id) in ids {
-        let n = app.plugins.dormant.watchdog_retries.entry(id.clone()).or_insert(0);
-        *n += 1;
-        eprintln!("plugins: retrying {id} on Settings open after startup watchdog (attempt {n}/{MAX_RETRIES})");
-        drive(app, i, LifeEvent::Load);
-        any = true;
-    }
-    any
 }
 
 /// Whether dormant plugin `id`'s recorded contribution `key` of `kind` handed over function `name`.
@@ -468,45 +418,35 @@ pub fn wake_launchers(app: &mut App) -> bool {
 
 /// A surface on screen asked dormant plugin `id` something only its VM answers: it starts in idle
 /// time. Called from views, so it only marks and nudges the window's waker for the next poll.
-pub fn want(app: &App, id: &str) {
-    if wants(app, id, Wait::Idle) {
+fn want_at(app: &App, id: &str, to: Wait) {
+    if wants(app, id, to) {
         let first = {
             let mut w = app.plugins.dormant.asked.borrow_mut();
             let empty = w.is_empty();
-            push_once(&mut w, id, Wait::Idle);
+            push_once(&mut w, id, to);
             empty
         };
         if first && let Some(wake) = &*app.waker {
             wake();
         }
     }
+}
+
+pub fn want(app: &App, id: &str) {
+    want_at(app, id, Wait::Idle);
 }
 
 /// [`want`] for a surface that shows dormant plugin `id`'s part now (a slot, a code block, a file
 /// view, or an open New tab launcher list): it starts at the next turn, so the surface draws
 /// without it for one frame at most.
 pub fn want_now(app: &App, id: &str) {
-    if wants(app, id, Wait::Next) {
-        let first = {
-            let mut w = app.plugins.dormant.asked.borrow_mut();
-            let empty = w.is_empty();
-            push_once(&mut w, id, Wait::Next);
-            empty
-        };
-        if first && let Some(wake) = &*app.waker {
-            wake();
-        }
-    }
+    want_at(app, id, Wait::Next);
 }
 
 /// Whether asking dormant plugin `id` to start at `to` moves it.
 fn wants(app: &App, id: &str, to: Wait) -> bool {
     // The debug plugin's slot is its bar, which draws nothing while it's hidden.
     if id == "debug" && !super::first_screen::debug_bar_shown() {
-        return false;
-    }
-    // The perf plugin always starts closed on launch and wakes only when `perf.toggle` runs.
-    if id == "perf" {
         return false;
     }
     app.plugins.dormant.asleep.get(id).is_some_and(|a| a.wait < to)
@@ -543,14 +483,12 @@ pub(super) fn shows_launchers(app: &App, session: &str) -> bool {
 /// header slots (the debug bar's only while shown), its composer pills, the plugins with a tab in
 /// the session, and the file viewers when it has a Files tab. A code block a plugin draws asks for
 /// it as it shows ([`want_now`]); a link handler answers when a link is opened.
-fn for_session(app: &App, session: &str) -> Vec<String> {
-    let side = app.kernel.slots.get(&crate::panels::SIDE).sessions.get(app.panel_root(session));
-    let split_tabs: Vec<(&str, &str)> = side
-        .map(|side| side.tab_state.tabs.all.iter().filter_map(|k| crate::panels::tabs::split_panel_key(k)).collect())
-        .unwrap_or_default();
+fn for_session(app: &App, session: &str, include_goal: bool) -> Vec<String> {
+    let split_tabs = super::first_screen::shown_panel_tabs(app, session);
     let with_tabs: Vec<&str> = split_tabs.iter().map(|&(plugin, _)| plugin).collect();
     let file_instances: Vec<&str> = split_tabs.iter().filter_map(|&(plugin, inst)| (plugin == "file").then_some(inst)).collect();
     let on_new_tab = shows_launchers(app, session);
+    let mobile = app.narrow();
     let has = |a: &Asleep, kind: &str| a.record.window.get(kind).is_some_and(|es| !es.is_empty());
 
     app.plugins
@@ -559,20 +497,30 @@ fn for_session(app: &App, session: &str) -> Vec<String> {
         .iter()
         .filter(|(id, a)| {
             let non_new_tab_slot = a.record.window.get("slots").is_some_and(|es| es.iter().any(|e| !is_new_tab_slot(e)));
-            let slot = non_new_tab_slot && id.as_str() != "perf" && (id.as_str() != "debug" || super::first_screen::debug_bar_shown());
+            let slot = non_new_tab_slot && (id.as_str() != "debug" || super::first_screen::debug_bar_shown());
             let launcher = on_new_tab && launcher_needs(&a.record);
-            slot || has(a, "composer_pills") || with_tabs.contains(&id.as_str()) || needs_file_viewer(&a.record, &file_instances) || launcher
+            let mobile_panel = mobile && a.record.window.get("panels").is_some_and(|es| es.iter().any(|e| e.spec.get("mobile").is_some_and(|v| !v.is_null())));
+            let pills = has(a, "composer_pills") && (id.as_str() != "goal" || (include_goal && super::event_wakes::goal_needs_wake(app, session)));
+            slot || pills || with_tabs.contains(&id.as_str()) || super::first_screen::needs_file_viewer(&a.record, &file_instances) || launcher || mobile_panel
         })
         .map(|(id, _)| id.clone())
         .collect()
 }
 
-/// The window routes to session `session`: what its screen draws starts before its frame.
+/// The window routes to session `session`: what its screen draws starts before its frame
+/// (dormant `goal` wakes after `*app.route` commits `session`, or when `RapidRepeat` settles;
+/// an already-running `goal` refreshes warmth for unconfirmed sessions).
 pub fn wake_for_route(app: &mut App, session: &str) {
+    super::event_wakes::prune_mismatched_badges(app);
+    if !rune::Tracked::untracked(&app.plugins).dormant.asleep.contains_key("goal")
+        && super::event_wakes::goal_needs_wake(app, session)
+    {
+        note_in_use(app, "goal");
+    }
     if shows_launchers(app, session) {
         super::boot::adopt_later_kinds(app, &["Panel", "MenuItem"]);
     }
-    for id in for_session(app, session) {
+    for id in for_session(app, session, false) {
         wake(app, &id, Why::Use);
     }
 }
@@ -581,7 +529,7 @@ pub fn wake_for_route(app: &mut App, session: &str) {
 /// click, one per turn ([`poll`]).
 pub fn near_session(app: &App, session: &str) {
     let mut asked = app.plugins.dormant.asked.borrow_mut();
-    for id in for_session(app, session) {
+    for id in for_session(app, session, true) {
         push_once(&mut asked, &id, Wait::Next);
     }
 }
@@ -590,7 +538,19 @@ pub fn near_session(app: &App, session: &str) {
 /// leaves them out of its first frame (`first_screen`). True when one was asked for.
 pub fn want_pills(app: &App) -> bool {
     let mut asked = app.plugins.dormant.asked.borrow_mut();
-    let ids: Vec<&String> = app.plugins.dormant.asleep.iter().filter(|(_, a)| a.wait < Wait::Next && a.record.window.get("composer_pills").is_some_and(|es| !es.is_empty())).map(|(id, _)| id).collect();
+    let session = app.active_session_id();
+    let ids: Vec<&String> = app
+        .plugins
+        .dormant
+        .asleep
+        .iter()
+        .filter(|(id, a)| {
+            a.wait < Wait::Next
+                && a.record.window.get("composer_pills").is_some_and(|es| !es.is_empty())
+                && (id.as_str() != "goal" || session.is_some_and(|s| super::event_wakes::goal_needs_wake(app, s)))
+        })
+        .map(|(id, _)| id)
+        .collect();
     for id in &ids {
         push_once(&mut asked, id, Wait::Next);
     }
@@ -610,17 +570,43 @@ pub fn buffer_event(app: &App, server_id: &str, ty: &str, data: &serde_json::Val
 
 /// Whether a dormant plugin listened for server event `ty`.
 pub fn listens(app: &App, ty: &str) -> bool {
-    app.plugins.dormant.asleep.values().any(|a| a.record.events.iter().any(|p| ty.starts_with(p.as_str())))
+    rune::Tracked::untracked(&app.plugins)
+        .dormant
+        .asleep
+        .values()
+        .any(|a| a.record.events.iter().any(|p| ty.starts_with(p.as_str())))
 }
 
 pub(super) fn peek_precompiled(app: &App, id: &str, origin: &crate::plugin_host::Origin) -> Option<rune_psychoscript::Compiled> {
     super::precompile::peek(app, id, origin)
 }
 
-/// Fast untracked check for whether [`poll`] has queued wake requests or scheduled sleeping plugins.
-pub fn has_work(app: &App) -> bool {
+pub use super::poll_state::DormantReadiness;
+
+/// Untracked readiness query so `Wait::Idle` plugins waiting on `idle::AFTER` (or deferred while
+/// `input_waiting`) arm a single keyed wake without defeating `PluginPollState::Quiescent`.
+pub fn readiness(app: &App, input_waiting: bool) -> DormantReadiness {
     let d = &rune::Tracked::untracked(&app.plugins).dormant;
-    !d.asked.borrow().is_empty() || d.asleep.values().any(|a| a.wait > Wait::FirstUse)
+    if !d.asked.borrow().is_empty() { return DormantReadiness::ReadyNow; }
+    let needs_surface = super::dormant_sweep::has_shown_dormant_settings(app)
+        || super::event_wakes::has_shown_dormant_pane(app);
+    let (mut any_next, mut any_idle) = (false, false);
+    for (id, a) in &d.asleep {
+        if a.wait == Wait::FirstUse || debug_held(id) { continue; }
+        if a.wait == Wait::Next { any_next = true; break; }
+        any_idle = true;
+    }
+    if !needs_surface && !any_next && !any_idle { return DormantReadiness::Idle; }
+    if let Some(left) = crate::launch::trace::held() { return DormantReadiness::DueAfter(left.as_secs_f64()); }
+    if needs_surface || any_next { return DormantReadiness::ReadyNow; }
+    if input_waiting { return DormantReadiness::DueAfter(crate::idle::AFTER.as_secs_f64()); }
+    let quiet = crate::idle::quiet_for();
+    if quiet < crate::idle::AFTER { DormantReadiness::DueAfter((crate::idle::AFTER - quiet).as_secs_f64()) } else { DormantReadiness::ReadyNow }
+}
+
+/// Syncs this window's unique keyed dormant wake for `readiness` and returns the armed `tx.clock()` deadline.
+pub(crate) fn sync_idle_wake(app: &App, readiness: DormantReadiness, tx: &mut Tx) -> Option<f64> {
+    rune::Tracked::untracked(&app.plugins).dormant.idle_wake.sync(readiness, tx)
 }
 
 fn kick_precompiles(app: &App, wait: Wait, now: rune::time::Instant) {
@@ -662,12 +648,12 @@ fn arm_next_wake(app: &App, tx: &mut Tx, now: rune::time::Instant, idle_delay: D
             idle_ready = true;
         }
     }
-    if next_ready {
+    let deferred_idle = !next_ready && min_wait.is_none() && idle_ready && !idle_delay.is_zero();
+    let _ = sync_idle_wake(app, if deferred_idle { DormantReadiness::DueAfter(idle_delay.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
+    if next_ready || (min_wait.is_none() && idle_ready && idle_delay.is_zero()) {
         tx.wake_after(Duration::ZERO);
     } else if let Some(rem) = min_wait {
         tx.wake_after(rem);
-    } else if idle_ready {
-        tx.wake_after(idle_delay);
     }
 }
 
@@ -738,17 +724,28 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             a.wait = to;
         }
     }
-    if rune::Tracked::untracked(&app.plugins).dormant.asleep.is_empty() {
+    let needs_settings = super::dormant_sweep::has_shown_dormant_settings(app);
+    if rune::Tracked::untracked(&app.plugins).dormant.asleep.is_empty() && !needs_settings {
+        let _ = sync_idle_wake(app, DormantReadiness::Idle, tx);
         return false;
     }
     // A launch trace's hold (`--launch-trace-hold`): nothing sleeping starts until it's over.
     if let Some(left) = crate::launch::trace::held() {
-        if rune::Tracked::untracked(&app.plugins).dormant.asleep.values().any(|a| a.wait > Wait::FirstUse) {
-            tx.wake_after(left);
-        }
+        let held_work = needs_settings
+            || super::event_wakes::has_shown_dormant_pane(app)
+            || rune::Tracked::untracked(&app.plugins).dormant.asleep.iter().any(|(id, a)| a.wait > Wait::FirstUse && !debug_held(id));
+        let _ = sync_idle_wake(app, if held_work { DormantReadiness::DueAfter(left.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
         return false;
     }
     let now = rune::time::now();
+    if needs_settings && wake_settings(app) {
+        arm_next_wake(app, tx, now, Duration::ZERO);
+        return true;
+    }
+    if super::event_wakes::wake_shown_pane_plugins(app) {
+        arm_next_wake(app, tx, now, Duration::ZERO);
+        return true;
+    }
     // Kick off speculative off-thread precompiles even while pointer input is active so hovered
     // sessions' bundles are already decoded before the user stops moving the cursor.
     kick_precompiles(app, Wait::Next, now);
@@ -766,13 +763,15 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         .iter()
         .any(|(id, a)| a.wait == Wait::Idle && !debug_held(id));
     if !any_idle {
+        let _ = sync_idle_wake(app, DormantReadiness::Idle, tx);
         return false;
     }
     let quiet = crate::idle::quiet_for();
     if quiet < crate::idle::AFTER {
-        tx.wake_after(crate::idle::AFTER - quiet);
+        let _ = sync_idle_wake(app, DormantReadiness::DueAfter((crate::idle::AFTER - quiet).as_secs_f64()), tx);
         return false;
     }
+    let _ = sync_idle_wake(app, DormantReadiness::Idle, tx);
     step_wait(app, tx, Wait::Idle, Why::Idle, now).1
 }
 

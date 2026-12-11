@@ -10,9 +10,9 @@ use rune::{Tx, Waker};
 use terminal::{RestoreState, TerminalConfig, TerminalSession};
 
 use crate::{
-    FocusClaimEvent, HoverLink, StoryStageEvent, TabBackend, TerminalJob, TerminalReply, TerminalSurfaceHost,
-    TerminalTab, TerminalWorkspace, calls, dir_name, grid, links, mount, panel_key, persist, rename, side_ops,
-    workspace_key,
+    FocusClaimEvent, HoverLink, StoryStageEvent, TabBackend, TabSession, TerminalJob, TerminalReply,
+    TerminalSurfaceHost, TerminalTab, TerminalWorkspace, calls, dir_name, grid, links, mount, panel_key,
+    persist, rename, side_ops, workspace_key,
 };
 
 pub fn server_id_str(host: &dyn TerminalSurfaceHost) -> &str {
@@ -159,6 +159,15 @@ pub fn focus_terminal_surface(host: &mut dyn TerminalSurfaceHost) {
     pane.reset_blink(now);
 }
 
+pub(crate) fn terminal_tab_untracked<'a>(host: &'a dyn TerminalSurfaceHost, ws_key: &str, tab_id: &str) -> Option<&'a TerminalTab> {
+    host.terminal_untracked()
+        .workspaces
+        .get(ws_key)?
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+}
+
 pub fn terminal_tab_mut<'a>(host: &'a mut dyn TerminalSurfaceHost, ws_key: &str, tab_id: &str) -> Option<&'a mut TerminalTab> {
     host.terminal_mut()
         .workspaces
@@ -236,6 +245,7 @@ pub fn close_terminal_tab(host: &mut dyn TerminalSurfaceHost, ws_key: &str, tab_
         host.spawn_job(TerminalJob::Remove { pty_id: tab_id.to_owned() });
     }
 
+    grid::evict_tab_rows(tab_id);
     tx.instant();
     persist::queue_terminal_save(host);
 }
@@ -266,13 +276,14 @@ pub fn new_terminal_in(host: &mut dyn TerminalSurfaceHost, ws_key: &str, after: 
         }
         // Reuse the shown terminal's cwd report, or its own server-side launch folder
         // (e.g. WSL reports /home/me). Only the first tab needs the session folder.
+        let is_local = srv.is_local();
         let directory = {
             let shown = host.terminal().workspaces.get(ws_key).and_then(|ws| {
                 ws.active.as_deref().and_then(|id| ws.tabs.iter().find(|t| t.id == id))
             });
             shown.map_or_else(
                 || directory.clone(),
-                |t| links::shell_folder(&t.session.peek(), if t.cwd.is_empty() { &directory } else { &t.cwd }),
+                |t| links::shell_folder(&t.session.peek(), if t.cwd.is_empty() { &directory } else { &t.cwd }, is_local),
             )
         };
         // The server starts it off this thread: its tab shows when it has (`calls::created`).
@@ -372,8 +383,9 @@ pub fn adopt_terminal(host: &mut dyn TerminalSurfaceHost, sid: &str, info: Persi
     let directory = host.session_directory(sid).unwrap_or_default().to_owned();
     let id = info.id.clone();
     let exists = {
-        let ws = host
-            .terminal_mut()
+        let pane = host.terminal_mut();
+        pane.touch_lru(&wk);
+        let ws = pane
             .workspaces
             .entry(wk.clone())
             .or_insert_with(|| TerminalWorkspace { directory, ..TerminalWorkspace::default() });
@@ -419,19 +431,20 @@ pub fn persistent_tab(
         custom_title: info.user_title.is_some(),
         id: info.id,
         title: info.title,
-        session,
+        session: TabSession::attached(session),
         backend: TabBackend::PersistentPty,
-        scroll_px_accum: 0.0,
-        drag: mount::TextDrag::Idle,
-        edge_scroll: None,
+        scroll_px_accum: Cell::new(0.0),
+        drag: Cell::new(mount::TextDrag::Idle),
+        edge_scroll: Cell::new(None),
         mount: mount::Mount::Live { connection: host.terminal().connections },
         fit: Cell::new(mount::Fit::Unmeasured),
         preedit: None,
         cwd: info.cwd.clone(),
         find: None,
         focused: Cell::new(false),
-        hover: HoverLink::None,
+        hover: Cell::new(HoverLink::None),
         quote_source: Cell::new(None),
+        retained: crate::retained::TabRetained::default(),
     })
 }
 
@@ -479,19 +492,20 @@ fn insert_stream_with(
         title: title.to_owned(),
         title_number,
         custom_title: false,
-        session,
+        session: TabSession::attached(session),
         backend: wrap(handle),
-        scroll_px_accum: 0.0,
-        drag: mount::TextDrag::Idle,
-        edge_scroll: None,
+        scroll_px_accum: Cell::new(0.0),
+        drag: Cell::new(mount::TextDrag::Idle),
+        edge_scroll: Cell::new(None),
         mount: mount::Mount::Live { connection },
         fit: Cell::new(mount::Fit::Unmeasured),
         preedit: None,
         cwd: directory,
         find: None,
         focused: Cell::new(false),
-        hover: HoverLink::None,
+        hover: Cell::new(HoverLink::None),
         quote_source: Cell::new(None),
+        retained: crate::retained::TabRetained::default(),
     });
     ws.active = Some(id.to_owned());
     Some(id.to_owned())

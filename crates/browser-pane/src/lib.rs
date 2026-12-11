@@ -69,9 +69,9 @@ mod trust;
 #[cfg(feature = "engine")]
 mod unpack;
 
-pub use address::{bare_url, host_of, resolve_address};
+pub use address::{bare_url, resolve_address};
 pub use client::{BrowserHost, BrowserTab, CdpEvent};
-pub use surface::EmbedKeyOutcome;
+pub use surface::{EmbedKeyOutcome, SurfaceImeStamp};
 pub use extensions::{
     ExtensionLifecycleEvent, ExtensionOpenRequest, FILTER_READY_DEADLINE, FilterGateState,
     OpenExtensionPopup, POPUP_MAX_H, POPUP_MAX_W, POPUP_MIN_H, POPUP_MIN_W, PopupAnchor,

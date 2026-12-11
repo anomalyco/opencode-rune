@@ -7,12 +7,13 @@
 
 mod cache;
 
+pub(crate) use cache::{cache_bytes, rest_trim};
 pub(super) use cache::flatten as shared_execute_parts;
 
 use std::rc::Rc;
 
 pub use opencode_kit::model::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, FLATTEN_THRESHOLD, split_tool_namespace};
-use opencode_kit::model::{Attachment, CollapsedCallSummary, ToolPayload, ToolStatus};
+use opencode_kit::model::{Attachment, CollapsedCallStatus, CollapsedCallSummary, ToolPayload, ToolStatus};
 
 use crate::activity::rules;
 use crate::tools::strip_ansi;
@@ -31,7 +32,7 @@ struct VisibleCollapsed<I> {
     len: usize,
     calls: I,
     error: Option<String>,
-    last_failed: bool,
+    error_owner: Option<usize>,
 }
 
 fn visible_collapsed<'a>(
@@ -44,18 +45,21 @@ fn visible_collapsed<'a>(
         return None;
     }
     let summary = payload.summary();
-    let collapsed = summary.execute.as_deref()?.collapsed.as_deref()?;
+    let collapsed = summary.execute()?.collapsed.as_deref()?;
     if collapsed.is_empty() || collapsed.len() > FLATTEN_THRESHOLD {
         return None;
     }
     let has_script_files = script_diffs
         && rules::script_change_summaries("execute", status, summary).next().is_some();
-    let last_failed = collapsed.last().is_some_and(|c| c.status == ToolStatus::Error);
+    let error_owner = collapsed
+        .iter()
+        .rposition(|c| c.status != CollapsedCallStatus::Interrupted)
+        .filter(|&i| collapsed[i].status == CollapsedCallStatus::Error);
     let error = script_runtime_error_payload(status, payload);
     let calls = collapsed.iter().enumerate().filter(move |(_, call)| {
-        !(has_script_files && is_edit_tool(&call.tool) && call.status != ToolStatus::Error)
+        !(has_script_files && is_edit_tool(&call.tool) && call.status != CollapsedCallStatus::Error)
     });
-    Some(VisibleCollapsed { len: collapsed.len(), calls, error, last_failed })
+    Some(VisibleCollapsed { len: collapsed.len(), calls, error, error_owner })
 }
 
 /// Flattens an `execute` part into synthetic timeline tool parts when 1..=K collapsed calls are
@@ -74,19 +78,23 @@ pub fn flatten_execute_parts(
     let mut parts: Vec<SyntheticTool> = Vec::with_capacity(vis.len + 1);
     for (index, call) in vis.calls {
         let part_id = format!("{parent_id}:call:{index}");
-        let call_error = (call.status == ToolStatus::Error).then(|| {
-            if index + 1 == vis.len
-                && let Some(err) = &vis.error
-            {
-                err.clone()
-            } else {
-                format!("{} failed", call.tool)
-            }
-        });
+        let call_error = match call.status {
+            CollapsedCallStatus::Error => Some(
+                if Some(index) == vis.error_owner
+                    && let Some(err) = &vis.error
+                {
+                    err.clone()
+                } else {
+                    opencode_i18n::t!("rune.tool.failed", tool = &*call.tool)
+                },
+            ),
+            CollapsedCallStatus::Interrupted => Some(opencode_i18n::t!("rune.codemode.interrupted").to_owned()),
+            CollapsedCallStatus::Running | CollapsedCallStatus::Completed => None,
+        };
         parts.push(SyntheticTool {
             id: part_id,
             name: call.tool.to_string(),
-            status: call.status.clone(),
+            status: call.status.tool_status(),
             payload: ToolPayload::from_synthetic(call, parent_id, call_error),
             files: Vec::new(),
         });
@@ -97,7 +105,7 @@ pub fn flatten_execute_parts(
         target.files = images;
     }
     if let Some(err) = vis.error
-        && !vis.last_failed
+        && vis.error_owner.is_none()
     {
         parts.push(SyntheticTool {
             id: format!("{parent_id}:error"),
@@ -146,7 +154,7 @@ pub(crate) fn hash_execute_flattened_signature(
     for (index, call) in vis.calls {
         (0u8, parent_id, index, call.tool.as_ref(), std::mem::discriminant(&call.status)).hash(h);
     }
-    if !vis.last_failed && vis.error.is_some() {
+    if vis.error_owner.is_none() && vis.error.is_some() {
         (1u8, parent_id).hash(h);
     }
 }
@@ -160,12 +168,11 @@ pub fn script_runtime_error_payload(status: &ToolStatus, payload: &ToolPayload) 
     if *status != ToolStatus::Error && summary.meta_error != Some(true) {
         return None;
     }
-    let raw = summary
-        .error
-        .as_deref()
-        .filter(|_| *status == ToolStatus::Error)
-        .or_else(|| payload.output(status))?;
-    clean_runtime_error(raw)
+    if let Some(err) = summary.error().filter(|_| *status == ToolStatus::Error) {
+        return clean_runtime_error(err);
+    }
+    let out = payload.output(status)?;
+    clean_runtime_error(&out)
 }
 
 fn clean_runtime_error(raw: &str) -> Option<String> {

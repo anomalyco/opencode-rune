@@ -21,9 +21,7 @@ use crate::jobs::{SettingsJob, SettingsRequest};
 /// `dialog-title`: 15 on 20 at 530, -0.13 tracking.
 const DIALOG_TITLE: TextStyle = TextStyle::new(15.0, 530.0).lh(20.0).tracking(-0.13);
 
-/// Desktop's popular providers, in its order (`catalog/order.ts`).
-// `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
-const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+use super::models::POPULAR;
 
 /// The Connected rows' account rename/removal state. At most one row's rename field or removal
 /// confirmation is open.
@@ -38,7 +36,7 @@ pub enum Accounts {
 #[derive(Clone, Debug)]
 pub enum Removal {
     Provider { id: String, name: String, description: String },
-    Account { credential: String, provider: String, label: String, last: bool },
+    Account { credential: String, provider: String, label: String, last: bool, identity: Option<String> },
 }
 
 pub enum Event {
@@ -126,7 +124,7 @@ pub fn step_accounts(s: &mut dyn SettingsHost, event: Event, tx: &mut Tx) {
     for effect in effects {
         match effect {
             Effect::Remove(Removal::Provider { id, name, .. }) => disconnect_provider(s, &id, &name),
-            Effect::Remove(Removal::Account { credential, provider, .. }) => remove_account(s, &credential, &provider, tx),
+            Effect::Remove(Removal::Account { credential, provider, last, .. }) => remove_account(s, &credential, &provider, last, tx),
             Effect::Rename { credential, label } => rename_account(s, credential, label),
         }
     }
@@ -172,8 +170,11 @@ pub fn confirmation<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Ve
     let Accounts::Confirm(target) = &s.settings_pages().accounts else { return vec![] };
     let (title, description, action) = match target {
         Removal::Provider { name, description, .. } => (t!("settings.providers.disconnect.title", provider = name), description.clone(), t!("common.disconnect")),
-        Removal::Account { label, provider, last, .. } => {
-            let description = if *last {
+        Removal::Account { label, provider, last, identity, .. } => {
+            // An identity's sign-in is shared, so removing it signs out everything that uses the identity.
+            let description = if let Some(identity) = identity.as_deref().filter(|id| !id.is_empty()) {
+                t!("settings.providers.account.remove.identityDescription", identity = identity)
+            } else if *last {
                 t!("settings.providers.account.remove.finalDescription", provider = provider)
             } else {
                 t!("settings.providers.account.remove.description", provider = provider)
@@ -191,8 +192,8 @@ pub fn confirmation<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Ve
                 .padding(16.0)
                 .gap(8.0)
                 .child(spacer())
-                .child(button(t!("common.cancel"), ButtonVariant::Ghost).on_press_tx(cancel).build(kit(p)).autofocus())
-                .child(button(action, ButtonVariant::Danger).on_press_tx(|s: &mut H, tx| step_accounts(s, Event::Submit, tx)).build(kit(p))),
+                .child(button(t!("common.cancel"), ButtonVariant::Ghost).on_press(cancel).build(&kit(p)).autofocus())
+                .child(button(action, ButtonVariant::Danger).on_press(|s: &mut H, tx: &mut Tx| step_accounts(s, Event::Submit, tx)).build(&kit(p))),
         );
     let card = widgets::overlay(p, col())
         .key("provider-removal")
@@ -217,19 +218,25 @@ fn source(i: Option<&Integration>) -> &'static str {
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let integrations = s.integrations(None).unwrap_or_default();
-    let integration = |pi: &ProviderRow| integrations.iter().find(|i| i.id == pi.integration.as_deref().unwrap_or(&pi.id));
+    let integration = |pi: &ProviderRow| integrations.iter().find(|i| i.id == pi.integration.as_deref().unwrap_or(&pi.id)).map(std::sync::Arc::as_ref);
     let console = integrations.iter().find(|i| i.id == "opencode");
     let console_connected = console.is_some_and(|i| !i.connections.is_empty());
-    let paid = |id: &str| s.models().iter().any(|m| m.provider == id && !m.free);
+    let paid = |id: &str| s.models().iter().any(|m| m.provider() == id && !m.free());
     let provider_rows = s.provider_rows(None);
     let managed = super::models::console_group(s);
     let mut connected: Vec<&ProviderRow> = provider_rows
         .iter()
         .filter(|pi| pi.id != "opencode" || managed.is_some() || console_connected || paid(&pi.id))
         .collect();
-    connected.sort_by_key(|pi| pi.id != "opencode-go");
+    if let Some(pos) = connected.iter().position(|pi| pi.id == "opencode-go") {
+        connected[..=pos].rotate_right(1);
+    }
     let displayed: Vec<&ProviderRow> = match &managed {
-        Some(cg) => connected.iter().copied().filter(|pi| pi.id == cg.root_id || !cg.ids.contains(&pi.id)).collect(),
+        Some(cg) => connected
+            .iter()
+            .copied()
+            .filter(|pi| pi.id == cg.root_id || pi.id == "opencode-go" || !cg.ids.contains(&pi.id))
+            .collect(),
         None => connected.clone(),
     };
     let rows: Vec<El> = displayed
@@ -245,7 +252,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         catalog(p, "connected-providers", rows)
     };
     let ids: Vec<&str> = connected.iter().map(|pi| pi.id.as_str()).collect();
-    let mut popular: Vec<(String, String)> = integrations
+    let mut popular: Vec<(usize, String, String)> = integrations
         .iter()
         .filter(|i| POPULAR.contains(&i.id.as_str()))
         // OpenCode Go connects through OpenCode, so it is listed only for someone who has saved a Go
@@ -258,9 +265,10 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 !ids.contains(&i.id.as_str())
             }
         })
-        .map(|i| (i.id.clone(), i.name.clone()))
+        .enumerate()
+        .map(|(seq, i)| (seq, i.id.clone(), i.name.clone()))
         .collect();
-    popular.sort_by_key(|(id, _)| POPULAR.iter().position(|p| p == id));
+    popular.sort_unstable_by_key(|(seq, id, _)| (POPULAR.iter().position(|p| p == id), *seq));
     let more_words = t!("dialog.provider.viewAll");
     let more = text(more_words)
         .key("settings-providers-view-all")
@@ -285,7 +293,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                     p,
                     "popular-providers-section",
                     Some(t!("settings.providers.section.popular")),
-                    catalog(p, "popular-providers", popular.iter().map(|(id, name)| popular_row::<H>(p, id, name)).collect()),
+                    catalog(p, "popular-providers", popular.iter().map(|(_, id, name)| popular_row::<H>(p, id, name)).collect()),
                 ))
                 .child(more),
         );
@@ -326,13 +334,14 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
             .focus_default(p)
             .hover_group_focus()
             .hover(p.hover)
-            .on_press_tx(|s: &mut H, tx: &mut Tx| toggle_console_providers(s, tx))
+            .on_press(|s: &mut H, tx: &mut Tx| toggle_console_providers(s, tx))
             .child(text(count_label).font(super::NAME_REGULAR).color(p.muted).group_color(p.text))
             .child(
-                icon(&ic::CHEVRON_DOWN, 14.0)
-                    .color(p.icon_muted)
-                    .rotate(if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
-                    .mirror_in_rtl(),
+                opencode_ui::style::turn_icon(
+                    icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon_muted),
+                    if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 },
+                )
+                .mirror_in_rtl(),
             )
     });
     let summary = row()
@@ -362,12 +371,12 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
     let accounts = integration.map(Integration::accounts).unwrap_or_default();
     let id = pi.integration.clone().unwrap_or_else(|| pi.id.clone());
     let trailing = if !accounts.is_empty() {
-        account_menu(s, p, &pi.id, &id, display, integration)
+        account_trailing(s, p, &pi.id, &id, display, integration)
     } else {
         let id_owned = id.clone();
         button(t!("common.disconnect"), ButtonVariant::GhostMuted)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| ask_disconnect_provider(s, &id_owned, display, tx))
-            .build(kit(p))
+            .on_press(move |s: &mut H, tx: &mut Tx| ask_disconnect_provider(s, &id_owned, display, tx))
+            .build(&kit(p))
     };
     let mut header = row()
         .key("settings-provider-console-header")
@@ -407,20 +416,46 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
                     .focus_default(p)
                     .hover(p.hover)
                     .hover_group_focus()
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| super::models::open_for_provider(s, &pid, tx))
+                    .on_press(move |s: &mut H, tx: &mut Tx| super::models::open_for_provider(s, &pid, tx))
                     .child(text(label).font(super::NAME_REGULAR).color(p.text).truncate())
                     .child(
-                        icon(&ic::CHEVRON_DOWN, 14.0)
-                            .color(p.icon)
-                            .rotate(-std::f32::consts::FRAC_PI_2)
-                            .mirror_in_rtl()
-                            .group_opacity(0.0, 1.0),
+                        opencode_ui::style::turn_icon(
+                            icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon),
+                            -std::f32::consts::FRAC_PI_2,
+                        )
+                        .mirror_in_rtl()
+                        .group_opacity(0.0, 1.0),
                     ),
             );
         }
         block = block.child(list);
     }
     block
+}
+
+fn account_trailing<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    provider: &str,
+    id: &str,
+    name: &str,
+    integration: Option<&Integration>,
+) -> El {
+    let accounts = integration.map(Integration::accounts).unwrap_or_default();
+    let mut e = row().gap(0.0).center_y();
+    if let Some(status) = accounts.first().and_then(|a| a.status.as_ref()) {
+        let (again, warning) = (id.to_owned(), p.warning);
+        let mut btn = button(t!("dialog.provider.needsSignIn"), ButtonVariant::GhostMuted)
+            .label_with(move |font, _| text(t!("dialog.provider.needsSignIn")).font(font).color(warning))
+            .on_press(move |s: &mut H, tx: &mut Tx| open_connect_from_settings(s, Some(&again), tx))
+            .build(&kit(p))
+            .key("settings-provider-sign-in");
+        if !status.message.is_empty() {
+            btn = btn.help(status.message.clone()).help_above();
+        }
+        e = e.child(btn);
+    }
+    e.child(account_menu(s, p, provider, id, name, integration))
 }
 
 fn connected_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, pi: &ProviderRow, integration: Option<&Integration>) -> El {
@@ -444,25 +479,12 @@ fn connected_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, pi: &Pro
     let can_disconnect = integration.is_some_and(|i| i.connections.iter().any(|c| c.credential));
     let id = pi.integration.clone().unwrap_or_else(|| pi.id.clone());
     let trailing = if !accounts.is_empty() {
-        let mut e = row().gap(0.0).center_y();
-        if let Some(status) = accounts.first().and_then(|a| a.status.as_ref()) {
-            let (again, warning) = (id.clone(), p.warning);
-            let mut btn = button(t!("dialog.provider.needsSignIn"), ButtonVariant::GhostMuted)
-                .label_with(move |font, _| text(t!("dialog.provider.needsSignIn")).font(font).color(warning))
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| open_connect_from_settings(s, Some(&again), tx))
-                .build(kit(p))
-                .key("settings-provider-sign-in");
-            if !status.message.is_empty() {
-                btn = btn.help(status.message.clone()).help_above();
-            }
-            e = e.child(btn);
-        }
-        e.child(account_menu(s, p, &pi.id, &id, &pi.name, integration))
+        account_trailing(s, p, &pi.id, &id, &pi.name, integration)
     } else if can_disconnect {
         let (id, name) = (id.clone(), pi.name.clone());
         button(t!("common.disconnect"), ButtonVariant::GhostMuted)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| ask_disconnect_provider(s, &id, &name, tx))
-            .build(kit(p))
+            .on_press(move |s: &mut H, tx: &mut Tx| ask_disconnect_provider(s, &id, &name, tx))
+            .build(&kit(p))
     } else {
         text(t!("settings.providers.connected.environmentDescription"))
             .key("settings-provider-env-hint")
@@ -510,16 +532,17 @@ fn popular_row<H: SettingsHost + 'static>(p: &Pal, id: &str, name: &str) -> El {
         .child(
             button(t!("common.connect"), ButtonVariant::Neutral)
                 .icon(&ic::PLUS)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| open_connect_from_settings(s, Some(&open), tx))
-                .build(kit(p))
+                .on_press(move |s: &mut H, tx: &mut Tx| open_connect_from_settings(s, Some(&open), tx))
+                .build(&kit(p))
                 .key(format!("settings-connect-{id}")),
         )
 }
 
 fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider: &str, id: &str, name: &str, integration: Option<&Integration>) -> El {
     let accounts = integration.map(Integration::accounts).unwrap_or_default();
-    let active = accounts.first().map(|a| (a.id.clone(), a.label.clone()));
-    if let (Accounts::Renaming { provider: row, credential, field }, Some((active_id, _))) = (&s.settings_pages().accounts, &active)
+    let has_identity = integration.and_then(Integration::identity_account).is_some();
+    let active = accounts.first().map(|a| (a.id.clone(), a.label.clone(), a.identity.clone()));
+    if let (Accounts::Renaming { provider: row, credential, field }, Some((active_id, ..))) = (&s.settings_pages().accounts, &active)
         && row == provider
         && credential == active_id
     {
@@ -528,40 +551,50 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             .width(Some(240.0))
             .spellcheck(s.settings().spellcheck)
             .dir(rune::Direction::Auto)
-            .on_edit(|s: &mut H| s.settings_pages_mut().account_rename_field_mut())
+            .on_edit_opt(|s: &mut H| s.settings_pages_mut().accounts.field_mut())
             .on_submit(|s: &mut H, tx: &mut Tx| step_accounts(s, Event::Submit, tx))
             .on_key(|s: &mut H, ev: &KeyEvent, tx: &mut Tx| rename_key(s, ev, tx))
-            .build(kit(p));
+            .build(&kit(p));
     }
     let label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
     let accounts_anchor = format!("settings-provider-accounts-{provider}");
     let options_anchor = format!("settings-provider-options-{provider}");
     let accounts_open = s.popup().open_at(&accounts_anchor);
     let options_open = s.popup().open_at(&options_anchor);
-    let account_list: Vec<(String, String)> = accounts.iter().map(|a| (a.id.clone(), a.label.clone())).collect();
+    let active_id = active.as_ref().map(|a| a.0.clone());
+    let mut account_list: Vec<(String, String)> = accounts.iter().map(|a| (a.id.clone(), a.label.clone())).collect();
+    account_list.sort_unstable_by(|a, b| rune::text::compare_names(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
     let add_id = id.to_owned();
     let provider_name = name.to_owned();
     let accounts_anchor_click = accounts_anchor.clone();
     let trigger = button(label.clone(), ButtonVariant::GhostMuted)
         .label_with(move |font, ink| row().gap(6.0).center_y().child(text(label.clone()).font(font).color(ink).truncate()).child(icon(&ic::CHEVRON_DOWN, 16.0).color(ink)))
         .expanded(accounts_open)
-        .build(kit(p))
+        .build(&kit(p))
         .key(accounts_anchor.clone())
         .menu_button(accounts_anchor, move |s: &mut H, tx: &mut Tx| {
-            let items = account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0));
-            let menu = PopupMenu::new(t!("settings.providers.account.group"))
+            let items = account_list.iter().map(|(cid, clabel)| {
+                Item::new(format!("acct:{cid}"), clabel.clone()).checked(active_id.as_deref() == Some(cid.as_str()))
+            });
+            let mut menu = PopupMenu::new(t!("settings.providers.account.group"))
                 .align(Align::End)
                 .gap(6.0)
                 .min_width(220.0)
                 .group(t!("settings.providers.account.group"))
-                .items(items)
-                .separator()
-                .item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
-            let (account_list, add_id, provider_name) = (account_list.clone(), add_id.clone(), provider_name.clone());
+                .items(items);
+            // An identity has one sign-in, so there is no other account to add.
+            if !has_identity {
+                menu = menu
+                    .separator()
+                    .item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
+            }
+            let (account_list, active_id, add_id, provider_name) =
+                (account_list.clone(), active_id.clone(), add_id.clone(), provider_name.clone());
             popup::open(s, menu, accounts_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
                 Some("add") => add_account(s, &add_id, tx),
                 Some(raw) => {
                     if let Some(cid) = raw.strip_prefix("acct:")
+                        && active_id.as_deref() != Some(cid)
                         && let Some((_, clabel)) = account_list.iter().find(|(id, _)| id == cid)
                     {
                         activate_account(s, cid, &provider_name, clabel, tx);
@@ -585,18 +618,25 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
         .hover(if options_open { p.pressed } else { p.hover })
         .press(p.pressed)
         .menu_button(options_anchor, move |s: &mut H, tx: &mut Tx| {
-            let Some((cid, clabel)) = opt_active.clone() else { return };
-            let menu = PopupMenu::new(t!("common.moreOptions"))
-                .align(Align::End)
-                .gap(6.0)
-                .item(Item::new("rename", t!("common.rename")))
-                .item(Item::new("remove", t!("dialog.provider.accounts.remove")));
+            let Some((cid, clabel, cidentity)) = opt_active.clone() else { return };
+            let mut menu = PopupMenu::new(t!("common.moreOptions")).align(Align::End).gap(6.0);
+            // An identity's sign-in is shared, and its label with it.
+            if cidentity.as_deref().is_none_or(str::is_empty) {
+                menu = menu.item(Item::new("rename", t!("common.rename")));
+            }
+            menu = menu.item(Item::new("remove", t!("dialog.provider.accounts.remove")));
             let (opt_provider, opt_name) = (opt_provider.clone(), opt_name.clone());
             popup::open(s, menu, options_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
                 Some("rename") => step_accounts(s, Event::Rename { provider: opt_provider.clone(), credential: cid.clone(), label: clabel.clone() }, tx),
                 Some("remove") => step_accounts(
                     s,
-                    Event::Ask(Removal::Account { credential: cid.clone(), provider: opt_name.clone(), label: clabel.clone(), last: opt_last }),
+                    Event::Ask(Removal::Account {
+                        credential: cid.clone(),
+                        provider: opt_name.clone(),
+                        label: clabel.clone(),
+                        last: opt_last,
+                        identity: cidentity.clone(),
+                    }),
                     tx,
                 ),
                 _ => {}
@@ -618,7 +658,9 @@ fn disconnect_provider(s: &mut dyn SettingsHost, id: &str, name: &str) {
     if !require_writable(s) {
         return;
     }
+    let server = s.settings_pages().server.key.clone();
     s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::DisconnectProvider {
+        server,
         id: id.to_owned(),
         name: name.to_owned(),
     }));
@@ -630,14 +672,16 @@ fn activate_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, 
     if !require_writable(s) {
         return;
     }
+    let server = s.settings_pages().server.key.clone();
     s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::ActivateAccount {
+        server,
         credential: credential.to_owned(),
         provider: provider.to_owned(),
         label: label.to_owned(),
     }));
 }
 
-fn remove_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, tx: &mut Tx) {
+fn remove_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, last: bool, tx: &mut Tx) {
     tx.instant();
     let _ = s.settings_pages_mut().accounts.step(Event::Close);
     if !require_writable(s) {
@@ -651,10 +695,13 @@ fn remove_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, tx
         .find(|c| c.id == credential)
         .map(|c| c.label.clone())
         .unwrap_or_default();
+    let server = s.settings_pages().server.key.clone();
     s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::RemoveAccount {
+        server,
         credential: credential.to_owned(),
         provider: provider.to_owned(),
         label,
+        last,
     }));
 }
 
@@ -662,5 +709,6 @@ fn rename_account(s: &mut dyn SettingsHost, credential: String, label: String) {
     if !require_writable(s) {
         return;
     }
-    s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::RenameAccount { credential, label }));
+    let server = s.settings_pages().server.key.clone();
+    s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::RenameAccount { server, credential, label }));
 }

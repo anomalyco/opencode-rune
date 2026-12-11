@@ -24,6 +24,12 @@ pub(super) struct StartWaiter {
     release: Sender<()>,
 }
 
+impl StartWaiter {
+    pub(super) fn matches(&self, server_key: &ServerKey, session_id: &str) -> bool {
+        self.server_key == *server_key && self.session_id == session_id
+    }
+}
+
 impl Drop for StartWaiter {
     fn drop(&mut self) {
         let _ = self.release.send(());
@@ -90,6 +96,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
                 st.next_diag_scope = st.next_diag_scope.saturating_add(1);
                 st.next_diag_scope
             };
+            let waker = st.waker.clone();
             let att = st.sessions.entry(key.clone()).or_insert_with(|| {
                 SessionAttachment::new(
                     active_server.clone(),
@@ -97,6 +104,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
                     LocationRef::new(dir.clone(), None),
                     server.clone(),
                     scope_seed,
+                    waker,
                 )
             });
             if att.location.directory != dir {
@@ -110,7 +118,11 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
             hold = !att.attach.prompt_gate_settled();
         }
     }
-    apply_batch_effects(app, pending_effects, None);
+    if !pending_effects.is_empty() {
+        apply_batch_effects(app, pending_effects, None);
+    } else {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
     if hold {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let still_waiting = st

@@ -1,99 +1,107 @@
-//! Per-window live performance monitor glue over `rune-perf-monitor`.
+//! Per-window native performance monitor adapter over [`rune_perf_monitor::ui::PerfPanel`].
 //!
-//! Zero duplicated histogram, stage-unwind, cache, or OS memory math: every statistic comes
-//! directly from [`rune_perf_monitor::WindowMonitor`] and the shared [`process`] sampler.
+//! Replaces the retired bundled JS plugin (`plugins/perf/`) and duplicated chart/ring/state code
+//! with upstream `rune-perf-monitor`'s native GPU vector panel across all four docked layouts
+//! (`BottomTape`, `BottomFull`, `RightTape`, `RightFull`).
 //!
-//! - Stored per-window in [`PERF`] (`opencode_kernel::StateSlots`), never in a thread-local
-//!   singleton, so multi-window freeze/clear/input stay completely isolated.
-//! - Managed by explicit state machines: [`PerfState`] (`IdleTimer`, `PendingImageDecode`),
-//!   [`live_ring::CeilState`], and [`SelfDraw`].
-//! - Live bar charts (`histogram`, `alloc`, `tapeH`, `tapeV`) update every accepted `Drawn` frame
-//!   via `El::shape_with_rev` keyed on a per-window passive `drawn_gen` cell backed by an
-//!   L1D-resident [`live_ring::LiveBarRing`].
-//! - JS scalar publication is capped at `<= 4 Hz` (`250 ms`) with one non-rearming trailing flush
-//!   and one non-rearming idle-settle wake so `App::on_rest` runs undisturbed at 10 s. Immediate
-//!   publication triggers on upward `CeilState` step-up so Y-axis labels and `opts.ceil_ms` stay
-//!   atomically synchronized.
+//! - Stored per-window in [`PERF`] (`opencode_kernel::StateSlots`), adding zero fields to `App`.
+//! - Zero idle overhead invariant: every window starts closed with zero `SamplingLease`s, a
+//!   disabled `FrameGate`, zero timers, zero wakes, zero mutex locks, and zero allocations.
+//! - Retains app-specific [`spans`] (15 `HOST_SPAN_NAMES`), export-only `breakdown` (21 `app.*`
+//!   keys), conditional Linux `mimalloc` arena gauges via `PerfAttribution`, `rune.perf.v1` JSON
+//!   trace export, and `ui.perfChart` / `Diagnostics.Perf*` compatibility for third-party plugins.
 
-// Keep unsafe denied across `shell::perf`; only `process::native::mimalloc_stats::sample` opts in
-// with `#[allow(unsafe_code)]` for version- and size-checked `mi_stats_get` on macOS/Linux builds.
+// Keep unsafe denied across `shell::perf`; only `process::mimalloc_stats::sample` opts in on
+// Linux builds with `#[allow(unsafe_code)]` for version- and size-checked `mi_stats_get`.
 #![deny(unsafe_code)]
 
-pub mod charts;
+mod breakdown;
 pub mod export;
-mod live_ring;
+mod fast_paths;
+mod lifecycle;
+mod panel;
+mod pose;
 pub mod process;
+mod residency;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod scenes;
 pub mod snapshot;
 pub mod spans;
-mod state;
+mod timeline_veto;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use opencode_kernel::Slot;
-use opencode_plugin_spec::PerfChartKind;
+use rune::render::residency::ResidencySample;
 use rune::time::Instant;
-use rune::{FrameGate, FrameObservation, FrameOutcome, Shape, Tx};
-use rune_perf_monitor::{
-    CacheCounts, Capture, Control, HostSpanHandle, MonitorConfig, Quantile, WindowMonitor,
+use rune::{FrameGate, FrameObservation, FrameOutcome, RetainedRegion, Tx, Waker};
+use rune_perf_monitor::ui::{
+    PERF_WAKE_KEY, PanelPollOutcome, PerfObserverHandle, PerfPanelState, launch_origin,
 };
-use rune_psychoscript::Data;
+use rune_perf_monitor::{CacheCounts, HostSpanHandle, MonitorConfig};
 
 pub use self::export::start_export;
-use self::live_ring::{CeilEvent, CeilState, LiveBar, LiveBarRing, base_ceil_for_budget, step_ceil};
-use self::process::ProcessLease;
-use self::snapshot::{PerfProcess, PerfSnapshot, dur_ms, project_window};
-use self::state::{
-    CaptureLease, Effect, Event, PendingImageDecode, PerfState, PublishedView, step,
-};
+pub use self::lifecycle::{apply_control, on_close, on_rest, on_visibility, poll, toggle};
+pub(crate) use self::panel::{PluginLiveChart, live_chart_source};
+pub use self::panel::{dep_version, perf_theme, pub_version, render_edge, snapshot_for_window};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use self::pose::on_frame_drawn;
+use self::process::AllocatorStats;
+#[cfg(not(target_arch = "wasm32"))]
+pub use self::scenes::seed_view_data;
+#[cfg(target_arch = "wasm32")]
+pub fn seed_view_data(_app: &App) -> crate::plugin_host::services::Data {
+    crate::plugin_host::services::Data::Nil
+}
 use crate::App;
+use crate::shell::tick_cadence::{
+    PERF_POLL_WAKE_KEY, PerfPollClock, PerfPollEffect, PerfPollEvent, WakeEffect, apply_wake,
+    step_perf_poll_clock,
+};
 
-/// Which global window slot (if any) currently displays the live bundled `perf` monitor in this
-/// window, committed once per view after resolving both `window.bottom` and `window.right`.
+/// Which global window edge hosts the native [`rune_perf_monitor::ui::PerfPanel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotEdge { Bottom, Right }
+
+/// Explicit per-window user display mode (isolated per window; never persisted as open).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SlotDisplay {
+enum PanelMode {
+    /// Closed by user or at launch: zero leases, disabled gate, zero wakes.
     #[default]
-    Hidden,
-    Bottom,
-    Right,
+    Closed,
+    /// Toggled open by the user; survives OS window minimize/hide while capture stays paused.
+    Open,
+    /// Deterministic headless `--snap` fixture scene (`scenes.rs`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Seeded,
 }
 
-impl SlotDisplay {
-    #[inline]
-    pub const fn is_visible(self) -> bool {
-        !matches!(self, Self::Hidden)
-    }
+/// Explicit baseline tracker feeding plugin surface memo hit/miss deltas into app cache slot 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CacheBaseline {
+    #[default]
+    Unset,
+    Synced { hits: u64, renders: u64 },
 }
 
-/// Deterministic edge selection for headless `--snap` scenes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedEdge {
-    Bottom,
-    Right,
-}
+/// Deferred `tx.cancel_wake(PERF_WAKE_KEY)` for lifecycle hooks without `&mut Tx`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WakeSlot { #[default] Synced, CancelPending }
 
-/// Deterministic stage breakdown mode for headless `--snap` scenes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedStageMode {
-    Avg,
-    Spike,
-}
+/// Explicit filter preventing a panel-only redraw (`!app_changed && perf_changed`) from
+/// self-arming `PERF_POLL_WAKE_KEY` on the following idle tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelfDrawFilter { #[default] Normal, IgnoreNextUnprompted }
 
-/// Headless `--snap` display override installed strictly by `scenes.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SeedView {
-    pub edge: SeedEdge,
-    pub compact: bool,
-    pub stage_mode: SeedStageMode,
-}
-
-/// Per-window slot holding this window's isolated performance monitor state.
+/// Per-window slot holding this window's isolated native performance monitor state.
 pub static PERF: Slot<WindowPerf> = Slot::new();
 
-fn build_default_monitor(config: MonitorConfig) -> WindowMonitor {
-    match WindowMonitor::new(config) {
-        Ok(monitor) => monitor,
+fn new_panel_state() -> PerfPanelState {
+    let config = MonitorConfig::default();
+    let origin = launch_origin();
+    match PerfPanelState::new(config) {
+        Ok(state) => state.with_host_span_table(spans::table()).with_origin(origin),
         Err(err) => {
             #[allow(clippy::unreachable)]
             {
@@ -103,136 +111,49 @@ fn build_default_monitor(config: MonitorConfig) -> WindowMonitor {
     }
 }
 
-/// Filter preventing an unprompted repaint caused solely by `perf`'s own trailing flush, idle
-/// settle, 1 Hz memory refresh, or SVG decode completion from bumping `raw_gen` into a loop.
-/// Consumed strictly on `FrameOutcome::Drawn`; bypassed when `input_to_frame` or `just_froze`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SelfDraw {
-    #[default]
-    Normal,
-    IgnoreNextUnprompted,
-}
-
-/// Shared UI-thread handle connecting a window's `.on_frame_observation_when` closure directly
-/// to that exact window's [`WindowPerf`] slot and passive `El::shape_with_rev` bar charts.
+/// Shared UI-thread handle connecting a window's `.on_frame_observation_when` callback directly
+/// to that window's [`WindowPerf`] slot.
 #[derive(Clone)]
 pub struct WindowHandle {
-    core: Rc<RefCell<MonitorCore>>,
-    /// Monotonically increasing live bar revision (never reset; bumped on accepted `Drawn` and `Clear`).
-    drawn_gen: Rc<Cell<u64>>,
-    spans: HostSpanHandle,
-}
-
-/// Live chart binding returned to `plugin_host::native::perf` for non-seeded frame bar charts.
-pub(crate) struct LiveChartSource {
-    pub(crate) drawn_gen: Rc<Cell<u64>>,
-    pub(crate) handle: WindowHandle,
-    pub(crate) budget_ms: f32,
-}
-
-struct MonitorCore {
-    config: MonitorConfig,
-    monitor: WindowMonitor,
-    live_ring: LiveBarRing,
-    ceil_state: CeilState,
-    raw_gen: u64,
-    self_draw: SelfDraw,
+    observer: PerfObserverHandle,
+    pending_state: Rc<RefCell<Option<PerfPanelState>>>,
+    drawn_seq: Rc<Cell<u64>>,
+    activity_seq: Rc<Cell<u64>>,
+    self_draw_filter: Rc<Cell<SelfDrawFilter>>,
 }
 
 impl WindowHandle {
     pub fn new() -> Self {
-        let config = MonitorConfig::default();
-        let budget_ms = dur_ms(config.work_budget) as f32;
-        let monitor = build_default_monitor(config).with_host_span_table(spans::table());
-        let spans = monitor.host_spans();
+        let state = new_panel_state();
+        let observer = state.observer();
         Self {
-            core: Rc::new(RefCell::new(MonitorCore {
-                config,
-                monitor,
-                live_ring: LiveBarRing::new(),
-                ceil_state: CeilState::new(budget_ms),
-                raw_gen: 0,
-                self_draw: SelfDraw::Normal,
-            })),
-            drawn_gen: Rc::new(Cell::new(0)),
-            spans,
+            observer,
+            pending_state: Rc::new(RefCell::new(Some(state))),
+            drawn_seq: Rc::new(Cell::new(0)),
+            activity_seq: Rc::new(Cell::new(0)),
+            self_draw_filter: Rc::new(Cell::new(SelfDrawFilter::Normal)),
         }
     }
 
     pub fn gate(&self) -> FrameGate {
-        self.core.borrow().monitor.gate()
-    }
-
-    #[inline]
-    fn bump_drawn_gen(&self) {
-        self.drawn_gen.set(self.drawn_gen.get().wrapping_add(1));
+        self.observer.gate()
     }
 
     /// Invoked from Rune's `.on_frame_observation_when` callback on the UI thread.
-    /// Zero allocations, zero JS/JSON, zero redraw requests.
+    /// Zero allocations and skipped completely while hidden (`FrameGate` disabled).
     pub fn observe(&self, event: FrameObservation<'_>) {
-        let Ok(mut core) = self.core.try_borrow_mut() else {
-            return;
-        };
-        let FrameObservation::Encoded(enc) = event else {
-            core.monitor.observe(event);
-            return;
-        };
-        let has_input = enc.input_to_frame().is_some();
-        let is_drawn = enc.outcome() == FrameOutcome::Drawn;
-        let at = enc.at();
-        let was_frozen = core.monitor.snapshot(at).capture() == Capture::Frozen;
-
-        // Always feed `WindowMonitor` so `AttemptReducer` and `HostSpanHandle` drain cleanly.
-        core.monitor.observe(event);
-
-        // Keep `LiveBarRing` 1:1 with `WindowMonitor` on every accepted `Drawn` frame (including
-        // self-draws and the triggering breach on `ArmedTrigger -> Frozen`). `drawn_gen` is passive.
-        if is_drawn && !was_frozen {
-            if let Some(sample) = core.monitor.latest_frame().copied() {
-                core.live_ring.push(LiveBar::from_sample(&sample));
-                let budget_ms = dur_ms(core.config.work_budget) as f32;
-                let latest_p995 = core.monitor.snapshot(at).latency().quantile(Quantile::P995).map(|b| dur_ms(b.lower) as f32);
-                let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
-                step_ceil(&mut core.ceil_state, CeilEvent::Sample { raw_rung, now: at });
-                self.bump_drawn_gen();
-            }
-        } else if was_frozen {
-            step_ceil(&mut core.ceil_state, CeilEvent::Frozen);
-        }
-
-        let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
-        if core.self_draw == SelfDraw::IgnoreNextUnprompted {
-            if is_drawn {
-                core.self_draw = SelfDraw::Normal;
-                if !has_input && !just_froze {
-                    return;
-                }
-            } else if !has_input {
-                return;
+        if let FrameObservation::Encoded(enc) = &event
+            && enc.outcome() == FrameOutcome::Drawn
+        {
+            self.drawn_seq.set(self.drawn_seq.get().wrapping_add(1));
+            let suppressed = self.self_draw_filter.replace(SelfDrawFilter::Normal)
+                == SelfDrawFilter::IgnoreNextUnprompted
+                && enc.input_to_frame().is_none();
+            if !suppressed {
+                self.activity_seq.set(self.activity_seq.get().wrapping_add(1));
             }
         }
-
-        core.raw_gen = core.raw_gen.wrapping_add(1);
-    }
-
-    /// Paints a live frame chart into Rune's recycled [`Shape`] buffer. On an unexpected
-    /// re-entrant borrow (`try_borrow` fails), returns the empty cleared buffer without panicking.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_live_chart(
-        &self,
-        kind: PerfChartKind,
-        budget_ms: f32,
-        dark: bool,
-        sz: [f32; 2],
-        scale: f32,
-        opts: &charts::ChartOpts,
-        shape: Shape,
-    ) -> Shape {
-        let Ok(core) = self.core.try_borrow() else {
-            return shape;
-        };
-        charts::build_live_shape(kind, &core.live_ring, budget_ms, core.ceil_state.rung_ms(), dark, sz, scale, opts, shape)
+        self.observer.observe(event);
     }
 }
 
@@ -242,537 +163,388 @@ impl Default for WindowHandle {
     }
 }
 
-/// Returns the passive `El::shape_with_rev` source strictly for live (non-`Seeded`) frame bar
-/// charts (`Histogram`, `Alloc`, `TapeH`, `TapeV`).
-pub(crate) fn live_chart_source(app: &App, kind: PerfChartKind) -> Option<LiveChartSource> {
-    if !matches!(kind, PerfChartKind::Histogram | PerfChartKind::Alloc | PerfChartKind::TapeH | PerfChartKind::TapeV) {
-        return None;
-    }
-    let slot = app.kernel.slots.try_untracked(&PERF)?;
-    if matches!(slot.state, PerfState::Seeded { .. }) {
-        return None;
-    }
-    let budget_ms = {
-        let core = slot.handle.core.try_borrow().ok()?;
-        dur_ms(core.config.work_budget) as f32
-    };
-    Some(LiveChartSource {
-        drawn_gen: Rc::clone(&slot.handle.drawn_gen),
-        handle: slot.handle.clone(),
-        budget_ms,
-    })
-}
-
 /// Per-window performance monitor state kept inside [`PERF`] (`opencode_kernel::StateSlots`).
-#[derive(Default)]
 pub struct WindowPerf {
-    handle: WindowHandle,
-    state: PerfState,
-    /// Which global edge slot this window has open (retained across minimize/hide so Home rest
-    /// preserves the user's open monitor state while sampling and `ProcessLease` remain paused).
-    slot_open: Cell<SlotDisplay>,
+    state: PerfPanelState,
+    spans: HostSpanHandle,
+    drawn_seq: Rc<Cell<u64>>,
+    activity_seq: Rc<Cell<u64>>,
+    self_draw_filter: Rc<Cell<SelfDrawFilter>>,
+    mode: PanelMode,
+    cache_baseline: CacheBaseline,
+    /// Retained allocator reading captured at freeze time so frozen panels stay accurate after
+    /// the last live lease drops and clears shared history.
+    frozen_allocator: Option<AllocatorStats>,
+    /// Freeze-time residency pair (owner totals + optional `LayerSurfaces` breakdown from one
+    /// walk), kept as one unit and boxed because it is cold.
+    frozen_residency: Option<Box<ResidencySample>>,
+    /// Upstream `ResidencyDetail::LayerPools` opt-in, held only while this panel has a lease.
+    detail: residency::DetailLease,
+    pose_telemetry: pose::WindowPoseTelemetry,
+    /// Opt-in timeline fast-scroll veto-blocker counters (`diagnostics.timelineVeto`).
+    timeline_veto: timeline_veto::WindowTimelineVeto,
+    /// Deferred `tx.cancel_wake(PERF_WAKE_KEY)` for hooks executed without `&mut Tx`.
+    wake_slot: Cell<WakeSlot>,
     /// Last measured logical window viewport in points (used strictly for `ExportMeta`).
     viewport: Cell<[u32; 2]>,
     /// Explicit per-window in-flight export job gate (`Idle | Saving`).
     export_gate: export::ExportGate,
-    /// Owned strictly by the effect executor in lockstep with `CaptureLease::Live`.
-    lease: Option<ProcessLease>,
-    /// Consumed by the next [`poll`] when `lifecycle::poll` settled exclusively `perf` images.
-    pending_image: Cell<PendingImageDecode>,
-    /// Monotonic per-window counter bumped when exclusively `perf` SVG images finish decoding so
-    /// `Dep::Perf` refreshes `perf`'s active window slot without touching `app.plugins`.
-    img_rev: Cell<u64>,
-    /// Non-`None` strictly inside deterministic headless `--snap` scenes.
-    seed_view: Option<SeedView>,
+    /// Async completion slot for native `PerfAction::ExportTrace` writes.
+    native_export: export::NativeExportSlot,
+    /// Lazy mirror for third-party `ui.perfChart` callers (`None` when unused).
+    plugin_live: RefCell<Option<Rc<PluginLiveChart>>>,
+    /// Dedicated per-edge retained region handles preserving `CommitKind::Retained` root skips.
+    bottom_region: RetainedRegion,
+    right_region: RetainedRegion,
+    /// Forces one full root rebuild on the next tick when a root-overlay toast was pushed.
+    needs_root_rebuild: Cell<bool>,
+    /// Live per-window residency snapshot cached per `proc_rev` (`1 Hz`, or `pub_rev` during warmup/freeze).
+    cached_residency: RefCell<residency::ResidencyCache>,
+    /// Live per-window allocator stats cached per shared process-feed revision `(feed_rev, stats)`.
+    cached_allocator: Cell<Option<(u64, Option<AllocatorStats>)>>,
+    poll_clock: Cell<PerfPollClock>,
+    budget_ms: f32,
 }
 
-struct PublishReq {
-    next_win_rev: u64,
-    has_new_win: bool,
-    settle_due: bool,
-    only_settle: bool,
-    self_only_draw: bool,
+impl Drop for WindowPerf {
+    fn drop(&mut self) {
+        if let Some(effect) = residency::step_detail(&mut self.detail, residency::DetailEvent::Released) {
+            effect.run();
+        }
+        if self.state.has_active_lease() {
+            process::with_feed(|shared| {
+                self.state.close();
+                shared.sync_lease_state();
+            });
+        }
+    }
+}
+
+impl Default for WindowPerf {
+    fn default() -> Self {
+        let state = new_panel_state();
+        let spans = state.host_spans();
+        let budget_ms = (MonitorConfig::default().work_budget.as_secs_f64() * 1_000.0) as f32;
+        Self {
+            state,
+            spans,
+            drawn_seq: Rc::new(Cell::new(0)),
+            activity_seq: Rc::new(Cell::new(0)),
+            self_draw_filter: Rc::new(Cell::new(SelfDrawFilter::Normal)),
+            mode: PanelMode::Closed,
+            cache_baseline: CacheBaseline::Unset,
+            frozen_allocator: None,
+            frozen_residency: None,
+            detail: residency::DetailLease::Owners,
+            pose_telemetry: pose::WindowPoseTelemetry::default(),
+            timeline_veto: timeline_veto::WindowTimelineVeto::default(),
+            wake_slot: Cell::new(WakeSlot::Synced),
+            viewport: Cell::new([0, 0]),
+            export_gate: export::ExportGate::default(),
+            native_export: export::NativeExportSlot::default(),
+            plugin_live: RefCell::new(None),
+            bottom_region: RetainedRegion::default(),
+            right_region: RetainedRegion::default(),
+            needs_root_rebuild: Cell::new(false),
+            cached_residency: RefCell::new(residency::ResidencyCache::default()),
+            cached_allocator: Cell::new(None),
+            poll_clock: Cell::new(PerfPollClock::Unpolled),
+            budget_ms,
+        }
+    }
 }
 
 impl WindowPerf {
-    fn execute_effects(
-        &mut self,
-        effects: Vec<Effect>,
-        now: Instant,
-        mut tx: Option<&mut Tx>,
-    ) -> Option<PublishReq> {
-        let mut publish_req = None;
-        for eff in effects {
-            match eff {
-                Effect::SetGateVisible(v) => {
-                    let mut core = self.handle.core.borrow_mut();
-                    core.monitor.set_visible(v);
-                    core.monitor.set_export_recording(v);
+    fn apply_outcome(&self, outcome: PanelPollOutcome, tx: &mut Tx) -> bool {
+        if self.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending {
+            tx.cancel_wake(PERF_POLL_WAKE_KEY);
+            if outcome.wake_at.is_none() && !outcome.cancel_wake {
+                tx.cancel_wake(PERF_WAKE_KEY);
+            }
+        }
+        outcome.apply_tx(tx)
+    }
+
+    fn reset_poll_clock(&self, tx: Option<&mut Tx>) {
+        let mut clock = self.poll_clock.get();
+        let effect = step_perf_poll_clock(&mut clock, PerfPollEvent::Reset);
+        self.poll_clock.set(clock);
+        if let PerfPollEffect::Done(wake) = effect {
+            match tx {
+                Some(tx) => apply_wake(tx, PERF_POLL_WAKE_KEY, wake),
+                None if matches!(wake, WakeEffect::Cancel) => {
+                    self.wake_slot.set(WakeSlot::CancelPending);
                 }
-                Effect::AcquireLease => {
-                    if self.lease.is_none() {
-                        self.lease = Some(process::subscribe());
-                    }
-                }
-                Effect::DropLease => self.lease = None,
-                Effect::FeedCache { hits, misses } => {
-                    self.handle.core.borrow_mut().monitor.record_cache(0, CacheCounts::new(hits, misses));
-                }
-                Effect::NoteRest => process::note_rest(self.lease.as_ref(), now),
-                Effect::SuppressNextSelfDraw => {
-                    self.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextUnprompted;
-                }
-                Effect::WakeAt(due) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.wake_at(due);
-                    }
-                }
-                Effect::Publish {
-                    next_win_rev,
-                    has_new_win,
-                    settle_due,
-                    only_settle,
-                    self_only_draw,
-                } => {
-                    publish_req = Some(PublishReq {
-                        next_win_rev,
-                        has_new_win,
-                        settle_due,
-                        only_settle,
-                        self_only_draw,
-                    });
+                None => {}
+            }
+        }
+    }
+
+    fn flush_cache_delta(&mut self, hits: u64, renders: u64) {
+        if self.state.is_frozen() {
+            return;
+        }
+        match self.cache_baseline {
+            CacheBaseline::Unset => self.cache_baseline = CacheBaseline::Synced { hits, renders },
+            CacheBaseline::Synced { hits: prev_h, renders: prev_r } => {
+                let (dh, dr) = (hits.saturating_sub(prev_h), renders.saturating_sub(prev_r));
+                self.cache_baseline = CacheBaseline::Synced { hits, renders };
+                if dh > 0 || dr > 0 {
+                    self.state.record_cache(0, CacheCounts::new(dh, dr));
                 }
             }
         }
-        publish_req
     }
 
-    fn project_unseeded(&self, win_rev: u64, allow_observed: bool, process: PerfProcess) -> Rc<PerfSnapshot> {
-        let now = rune::time::now();
-        let core = self.handle.core.borrow();
-        let snap = core.monitor.snapshot(now);
-        let observed = allow_observed && snap.capture() != Capture::Frozen;
-        let window = project_window(&snap, win_rev, observed, core.config.minimum_samples, process::launch_origin(), Some(core.ceil_state.rung_ms()));
-        Rc::new(PerfSnapshot { window, process })
+    fn cancel_wake_now(&self, tx: Option<&mut Tx>) {
+        match tx {
+            Some(tx) => {
+                self.wake_slot.set(WakeSlot::Synced);
+                tx.cancel_wake(PERF_WAKE_KEY);
+                tx.cancel_wake(PERF_POLL_WAKE_KEY);
+            }
+            None => self.wake_slot.set(WakeSlot::CancelPending),
+        }
+    }
+
+    fn flush_pending_cancel(&self, tx: &mut Tx) {
+        if self.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending {
+            tx.cancel_wake(PERF_WAKE_KEY);
+            tx.cancel_wake(PERF_POLL_WAKE_KEY);
+        }
+    }
+
+    pub(super) fn clear_frozen(&mut self) {
+        self.frozen_allocator = None;
+        self.frozen_residency = None;
+        self.pose_telemetry.clear_frozen();
+        self.timeline_veto.clear_frozen();
+    }
+
+    fn fill_frozen(
+        &mut self,
+        alloc: impl FnOnce() -> Option<AllocatorStats>,
+        residency_snap: Option<ResidencySample>,
+    ) {
+        if self.frozen_allocator.is_none() { self.frozen_allocator = alloc(); }
+        // The pair is taken whole or not at all: never add pool detail to a frozen owner snapshot.
+        if self.frozen_residency.is_none() { self.frozen_residency = residency_snap.map(Box::new); }
+        self.pose_telemetry.freeze_if_unset();
+        self.timeline_veto.freeze_if_unset();
+    }
+
+    pub(super) fn reset_live_caches(&mut self) {
+        self.cache_baseline = CacheBaseline::Unset;
+        self.self_draw_filter.set(SelfDrawFilter::Normal);
+        self.cached_residency.borrow_mut().clear();
+        self.cached_allocator.set(None);
+    }
+
+    fn sync_plugin_live(&self, force: bool) {
+        if let Ok(slot) = self.plugin_live.try_borrow()
+            && let Some(live) = slot.as_ref()
+        {
+            live.sync(&self.state, self.drawn_seq.get(), force);
+        }
+    }
+
+    fn current_allocator(&self) -> Option<AllocatorStats> {
+        match self.mode {
+            PanelMode::Seeded => None,
+            PanelMode::Closed | PanelMode::Open => {
+                if self.state.is_frozen() {
+                    self.frozen_allocator
+                } else {
+                    process::latest_allocator()
+                }
+            }
+        }
+    }
+
+    fn open_capture(
+        &mut self,
+        waker: Option<Waker>,
+        now: Instant,
+        clock: f64,
+        hits: u64,
+        renders: u64,
+        tx: &mut Tx,
+    ) -> bool {
+        self.state.observer().set_waker(waker);
+        self.state.set_export_recording(true);
+        self.cache_baseline = CacheBaseline::Synced { hits, renders };
+        self.reset_poll_clock(Some(tx));
+        process::ingest_outside_lock();
+        let outcome = process::with_feed(|shared| {
+            let out = self.state.show(&mut shared.feed, now, clock);
+            shared.sync_lease_state();
+            out
+        });
+        let changed = self.apply_outcome(outcome, tx);
+        self.sync_plugin_live(true);
+        changed
+    }
+
+    fn pause_capture(
+        &mut self,
+        now: Instant,
+        clock: f64,
+        residency_snap: Option<ResidencySample>,
+        tx: &mut Tx,
+    ) {
+        if self.mode == PanelMode::Seeded || !self.state.is_visible() { return; }
+        process::ingest_outside_lock();
+        let outcome = process::with_feed(|shared| {
+            // If an armed trigger auto-froze before `poll()`, retain frozen process history,
+            // allocator stats, and residency before `set_visible(false)` drops the final lease.
+            if self.state.is_frozen() {
+                self.fill_frozen(|| shared.latest_allocator_for_history(), residency_snap);
+                if self.state.poll_with_clock(&mut shared.feed, now, clock, false).cancel_wake {
+                    self.wake_slot.set(WakeSlot::CancelPending);
+                }
+            }
+            let out = self.state.set_visible(false, &mut shared.feed, now, clock);
+            // Preserves the rolling export ring while `Capture::Frozen`, drops it otherwise.
+            self.state.set_export_recording(false);
+            shared.sync_lease_state();
+            out
+        });
+        if !self.state.is_frozen() { self.clear_frozen(); }
+        self.reset_live_caches();
+        self.reset_poll_clock(Some(tx));
+        let _ = self.apply_outcome(outcome, tx);
+        self.cancel_wake_now(Some(tx));
+    }
+
+    /// Hides the panel on user close / toggle while preserving any frozen capture ring,
+    /// retained process history, and freeze-time allocator/residency readings for reopen or export.
+    fn hide_capture(
+        &mut self,
+        now: Instant,
+        clock: f64,
+        residency_snap: Option<ResidencySample>,
+        tx: &mut Tx,
+    ) {
+        if self.mode == PanelMode::Seeded { return; }
+        self.mode = PanelMode::Closed;
+        self.pause_capture(now, clock, residency_snap, tx);
+        self.state.observer().set_waker(None);
+        if !self.state.is_frozen() { self.clear_frozen(); }
+        self.cancel_wake_now(Some(tx));
+    }
+
+    /// Unconditionally releases leases, retained history, export ring, and span scratch on
+    /// OS window teardown.
+    fn close_capture(&mut self, tx: Option<&mut Tx>) {
+        if self.mode == PanelMode::Seeded { return; }
+        self.mode = PanelMode::Closed;
+        self.reset_poll_clock(None);
+        self.clear_frozen();
+        self.state.observer().set_waker(None);
+        process::with_feed(|shared| {
+            self.state.close();
+            self.state.set_export_recording(false);
+            self.state.release_export_ring();
+            shared.sync_lease_state();
+        });
+        *self.plugin_live.borrow_mut() = None;
+        self.reset_live_caches();
+        self.cancel_wake_now(tx);
+    }
+
+    fn is_idle_closed(&self) -> bool {
+        self.mode == PanelMode::Closed
+            && !self.state.is_visible()
+            && !self.state.is_frozen()
+            && self.state.snapshot().is_none()
+            && self.frozen_allocator.is_none()
+            && self.frozen_residency.is_none()
+            && !self.detail.is_held()
+            && !self.pose_telemetry.has_frozen()
+            && !self.timeline_veto.has_frozen()
+            && self.plugin_live.try_borrow().is_ok_and(|p| p.is_none())
     }
 }
 
-/// Installs `handle` into `app`'s [`PERF`] slot during window initialization so the window's
-/// `on_frame_observation_when` closure and `Diagnostics.Perf*` services share one `WindowMonitor`.
+/// Installs `handle`'s [`PerfPanelState`] into `app`'s [`PERF`] slot during window initialization.
 pub fn install(app: &mut App, handle: WindowHandle) {
     let slot = app.kernel.slots.get_or_default(&PERF);
-    slot.handle = handle;
+    if let Some(state) = handle.pending_state.borrow_mut().take() {
+        slot.spans = state.host_spans();
+        slot.state = state;
+        slot.drawn_seq = handle.drawn_seq;
+        slot.activity_seq = handle.activity_seq;
+        slot.self_draw_filter = handle.self_draw_filter;
+    }
 }
 
-fn pause_capture(slot: &mut WindowPerf) {
-    let now = rune::time::now();
-    // If an armed trigger auto-froze on `Encoded` before the next displayed poll, snapshot
-    // shared `ProcessHistory` before `Effect::DropLease` clears it on last-lease drop.
-    let auto_froze = matches!(
-        slot.state,
-        PerfState::Visible { capture_lease: CaptureLease::Live, .. }
-    ) && slot.handle.core.borrow().monitor.snapshot(now).capture() == Capture::Frozen;
-    let fallback_history = if auto_froze { process::clone_history() } else { None };
-    let fx = step(&mut slot.state, Event::Hide { fallback_history });
-    slot.pending_image.set(PendingImageDecode::None);
-    slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
-    let _ = slot.execute_effects(fx, now, None);
-}
+#[inline]
+fn perf_slot(app: &App) -> Option<&WindowPerf> { app.kernel.slots.try_untracked(&PERF) }
+
+#[inline]
+fn plugin_cache_counts(app: &App) -> (u64, u64) { (app.plugins.hits.get(), app.plugins.renders.get()) }
 
 /// Returns a cloned [`HostSpanHandle`] strictly when this window's `FrameGate` is enabled.
 ///
-/// Closed fast path: `try_untracked` + 1 relaxed atomic load, zero `RefCell` borrows, zero
-/// clock reads, zero allocations, and zero `Tracked` touches.
+/// Closed fast path: `try_untracked` + 1 relaxed atomic load, zero borrows, zero clock reads,
+/// zero allocations, and zero `Tracked` touches.
 #[inline]
 pub fn active_span_handle(app: &App) -> Option<HostSpanHandle> {
-    let slot = app.kernel.slots.try_untracked(&PERF)?;
-    slot.handle.spans.is_enabled().then(|| slot.handle.spans.clone())
+    let slot = perf_slot(app)?;
+    slot.spans.is_enabled().then(|| slot.spans.clone())
 }
 
-/// Immediately drops `ProcessLease`, sets `FrameGate = false`, and pauses export recording
-/// (preserving the ring while `Capture::Frozen`) when the window hides or minimizes, **without**
-/// clearing `slot_open` so an open monitor survives a 10 s Home `App::on_rest` while minimized.
-pub fn on_visibility_hidden(app: &mut App) {
-    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
-        return;
-    };
-    if matches!(slot.state, PerfState::Seeded { .. }) {
-        return;
-    }
-    pause_capture(slot);
-}
-
-/// Immediately clears `slot_open`, drops `ProcessLease`, releases the export ring and span
-/// scratch, and sets `FrameGate = false` when the window closes or when the bundled `perf` plugin
-/// leaves `Running`.
-pub fn on_close(app: &mut App) {
-    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
-        return;
-    };
-    if matches!(slot.state, PerfState::Seeded { .. }) {
-        return;
-    }
-    slot.slot_open.set(SlotDisplay::Hidden);
-    let fx = step(&mut slot.state, Event::Close);
-    slot.pending_image.set(PendingImageDecode::None);
-    slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
-    let _ = slot.execute_effects(fx, rune::time::now(), None);
-    slot.handle.core.borrow_mut().monitor.release_export_ring();
-}
-
-/// Commits this window's resolved [`SlotDisplay`] after rendering both `window.bottom` and
-/// `window.right` (or `SlotDisplay::Hidden` on fixture stages). Nudges `app.waker` strictly on
-/// `Hidden <-> Bottom|Right` visibility transitions so [`poll`] flips `FrameGate` and acquires or
-/// drops `ProcessLease` immediately even on an idle Home or Settings screen.
-pub fn note_slot_display(app: &App, next: SlotDisplay, viewport: Option<[f32; 2]>) {
-    let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
-        return;
-    };
-    if let Some([w, h]) = viewport
-        && w.is_finite()
-        && h.is_finite()
-        && w > 0.0
-        && h > 0.0
-    {
-        slot.viewport.set([w.round() as u32, h.round() as u32]);
-    }
-    let prev = slot.slot_open.replace(next);
-    if prev.is_visible() != next.is_visible()
-        && let Some(wake) = &*app.waker
-    {
-        wake();
-    }
-}
-
-/// Notes that `plugin_host::runtime::lifecycle::poll` changed solely because `perf`'s own SVG
-/// image finished decoding. Uses `try_untracked` so neither `app.plugins` nor `PERF` invalidates
-/// unrelated shell regions; `img_rev` routes the refresh strictly to `Dep::Perf`.
-pub fn note_self_image_decode(app: &mut App) {
-    let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
-        return;
-    };
-    slot.pending_image.set(PendingImageDecode::SelfOnly);
-    slot.img_rev.set(slot.img_rev.get().wrapping_add(1));
-}
-
-/// Returns whether the bundled `perf` monitor is currently toggled open in `app`'s window,
-/// even while the window is minimized/hidden (used by `dormant::busy`).
-pub fn is_slot_open(app: &App) -> bool {
-    if app.fixture_run.stage.is_some() || !app.plugins.is_builtin_plugin("perf") {
-        return false;
-    }
-    app.kernel
-        .slots
-        .try_untracked(&PERF)
-        .is_some_and(|slot| slot.slot_open.get().is_visible())
-}
-
-/// Returns whether the live bundled `perf` monitor is actively displayed in a visible global
-/// window slot (`window.bottom` or `window.right`) of `app`'s window.
-pub fn is_slot_displayed(app: &App) -> bool {
-    crate::plugin_host::services::app_meta::window_visible(app) && is_slot_open(app)
-}
-
-/// Applies a validated `Diagnostics.PerfControl` command to `app`'s window monitor only.
-/// Never starts a hidden sampler, resets process history, or touches another window.
-pub fn apply_control(app: &mut App, control: Control) {
-    let now = rune::time::now();
-    let hits = app.plugins.hits.get();
-    let renders = app.plugins.renders.get();
-    let slot = app.kernel.slots.get_or_default(&PERF);
-    if matches!(slot.state, PerfState::Seeded { .. }) {
-        return;
-    }
-    let capture_after = {
-        let mut core = slot.handle.core.borrow_mut();
-        core.monitor.control(control, now);
-        if matches!(control, Control::Clear) {
-            core.live_ring.clear();
-            let base_ceil = base_ceil_for_budget(dur_ms(core.config.work_budget) as f32);
-            step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil });
-            slot.handle.bump_drawn_gen();
-        }
-        core.monitor.snapshot(now).capture()
-    };
-    let entering_frozen = capture_after == Capture::Frozen
-        && matches!(
-            slot.state,
-            PerfState::Visible { capture_lease: CaptureLease::Live, .. }
-        );
-    let fallback_process = entering_frozen.then(process::snapshot);
-    let fallback_history = if entering_frozen { process::clone_history() } else { None };
-    let fx = step(
-        &mut slot.state,
-        Event::ControlApplied {
-            capture_after,
-            reset_cache_baseline: matches!(control, Control::Clear | Control::Resume | Control::Arm),
-            hits,
-            renders,
-            fallback_process,
-            fallback_history,
-        },
-    );
-    let _ = slot.execute_effects(fx, now, None);
-}
-
-/// Called from `shell/memory_reclaim::rest_all` (`App::on_rest`).
-/// Marks lifecycle rest on this window's monitor and brackets an async post-rest OS memory read
-/// only if this window currently holds a [`ProcessLease`]. Never requests a frame.
-pub fn on_rest(app: &mut App) {
-    let now = rune::time::now();
-    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
-        return;
-    };
-    if matches!(slot.state, PerfState::Seeded { .. }) {
-        return;
-    }
-    slot.handle.core.borrow_mut().monitor.rest(now);
-    let fx = step(&mut slot.state, Event::Rest);
-    let _ = slot.execute_effects(fx, now, None);
-}
-
-struct PollInputs {
-    pending_image: PendingImageDecode,
-    now: Instant,
-    capture: Capture,
-    raw_gen: u64,
-    ceil_ms: f32,
-    proc_rev: u64,
-}
-
-fn sample_poll_inputs(slot: &WindowPerf, app_changed: bool) -> PollInputs {
-    let pending_image = slot.pending_image.replace(PendingImageDecode::None);
-    let now = rune::time::now();
-    let (capture, raw_gen, ceil_ms) = {
-        let mut core = slot.handle.core.borrow_mut();
-        if app_changed && pending_image == PendingImageDecode::None {
-            core.self_draw = SelfDraw::Normal;
-        }
-        (core.monitor.snapshot(now).capture(), core.raw_gen, core.ceil_state.rung_ms())
-    };
-    let proc_rev = slot
-        .lease
-        .as_ref()
-        .map_or(u64::MAX, |lease| process::poll_sample(lease, now));
-    PollInputs { pending_image, now, capture, raw_gen, ceil_ms, proc_rev }
-}
-
-/// Piggybacked per-window poll (`tick::poll`): reconciles true displayed visibility, feeds plugin
-/// surface cache hit/miss deltas into slot 0, polls shared process memory at `<= 1 Hz`, and
-/// publishes immutable snapshots at `<= 4 Hz` (immediately on upward ceiling step-up) with at most
-/// one non-rearming trailing flush and one non-rearming idle settle wake.
-pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
-    let clock = *app.clock;
-    let hits = app.plugins.hits.get();
-    let renders = app.plugins.renders.get();
-    let displayed = is_slot_displayed(app);
-
-    let pre = if let Some(slot) = app.kernel.slots.try_untracked(&PERF) {
-        if matches!(slot.state, PerfState::Seeded { .. })
-            || (!displayed && matches!(slot.state, PerfState::Hidden { .. }))
-        {
-            slot.pending_image.set(PendingImageDecode::None);
-            return false;
-        }
-        let sampled = sample_poll_inputs(slot, app_changed);
-        if !slot.state.needs_poll_step(displayed, clock, sampled.now, sampled.capture, sampled.raw_gen, sampled.ceil_ms, sampled.proc_rev) {
-            if sampled.pending_image == PendingImageDecode::SelfOnly {
-                slot.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextUnprompted;
-            }
-            return false;
-        }
-        Some(sampled)
-    } else if !displayed {
-        return false;
-    } else {
-        None
-    };
-
-    let slot = app.kernel.slots.get_or_default(&PERF);
-    if matches!(slot.state, PerfState::Seeded { .. }) {
-        slot.pending_image.set(PendingImageDecode::None);
-        return false;
-    }
-    let PollInputs { pending_image, now, capture, raw_gen, ceil_ms, proc_rev } =
-        pre.unwrap_or_else(|| sample_poll_inputs(slot, app_changed));
-    let already_frozen = matches!(
-        slot.state,
-        PerfState::Visible { capture_lease: CaptureLease::Frozen { .. }, .. }
-            | PerfState::Hidden { retained_history: Some(_), .. }
-    );
-    let capture_freeze_proc = capture == Capture::Frozen
-        && !already_frozen
-        && (displayed
-            || matches!(
-                slot.state,
-                PerfState::Visible { capture_lease: CaptureLease::Live, .. }
-            ));
-    let fallback_process = capture_freeze_proc.then(process::snapshot);
-    let fallback_history = if capture_freeze_proc { process::clone_history() } else { None };
-
-    let fx = step(
-        &mut slot.state,
-        Event::Poll {
-            displayed,
-            app_changed,
-            pending_image,
-            clock,
-            now,
-            capture,
-            raw_gen,
-            ceil_ms,
-            proc_rev,
-            hits,
-            renders,
-            fallback_process,
-            fallback_history,
-        },
-    );
-
-    let Some(PublishReq { next_win_rev, has_new_win, settle_due, only_settle, self_only_draw }) =
-        slot.execute_effects(fx, now, Some(tx))
-    else {
-        return false;
-    };
-
-    if let Some(lease) = slot.lease.as_ref() {
-        let _ = process::poll_sample(lease, now);
-    }
-
-    let process_view = match &slot.state {
-        PerfState::Visible {
-            capture_lease: CaptureLease::Frozen { retained_process, .. },
-            ..
-        } => retained_process.clone(),
-        _ => process::snapshot(),
-    };
-    let origin = process::launch_origin();
-    let win_view = {
-        let core = slot.handle.core.borrow();
-        let snap = core.monitor.snapshot(now);
-        let observed = snap.capture() != Capture::Frozen;
-        project_window(&snap, next_win_rev, observed, core.config.minimum_samples, origin, Some(core.ceil_state.rung_ms()))
-    };
-
-    if only_settle
-        && let PerfState::Visible { published: PublishedView::Ready { snapshot: prev, .. }, .. } =
-            &slot.state
-        && prev.window.activity == win_view.activity
-    {
-        let _ = step(&mut slot.state, Event::SettleNoChange);
-        if pending_image == PendingImageDecode::SelfOnly {
-            slot.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextUnprompted;
-        }
-        return false;
-    }
-
-    let snapshot = Rc::new(PerfSnapshot { window: win_view, process: process_view });
-    let post_fx = step(
-        &mut slot.state,
-        Event::Published {
-            snapshot,
-            now,
-            clock,
-            raw_gen,
-            win_rev: next_win_rev,
-            has_new_win,
-            settle_due,
-            self_only_draw,
-        },
-    );
-    let _ = slot.execute_effects(post_fx, now, Some(tx));
-    true
-}
-
-/// Returns this window's immutable published snapshot without starting collection or sampling OS.
-pub fn snapshot_for_window(app: &App) -> Rc<PerfSnapshot> {
-    if let Some(slot) = app.kernel.slots.try_untracked(&PERF) {
-        match &slot.state {
-            PerfState::Seeded { snapshot, .. } => return Rc::clone(snapshot),
-            PerfState::Visible { published: PublishedView::Ready { snapshot, .. }, .. } => {
-                return Rc::clone(snapshot);
-            }
-            PerfState::Hidden { retained: Some(snapshot), .. } => {
-                return Rc::clone(snapshot);
-            }
-            PerfState::Visible { capture_lease, counters, .. } => {
-                let proc_view = match capture_lease {
-                    CaptureLease::Frozen { retained_process, .. } => retained_process.clone(),
-                    CaptureLease::Live => PerfProcess::empty(),
-                };
-                return slot.project_unseeded(counters.win_rev, true, proc_view);
-            }
-            PerfState::Hidden { retained: None, counters, .. } => {
-                return slot.project_unseeded(counters.win_rev, false, PerfProcess::empty());
-            }
-        }
-    }
-    let cfg = MonitorConfig::default();
-    Rc::new(PerfSnapshot::empty(cfg.work_budget, cfg.minimum_samples))
-}
-
+/// Returns the edge currently displaying the native panel, or `None` while closed / on a fixture stage.
 #[inline]
-fn combine_rev(pub_rev: u64, img_rev: u64) -> u64 {
-    if img_rev == 0 {
-        pub_rev
-    } else {
-        pub_rev ^ img_rev.rotate_left(32)
-    }
+pub fn active_edge(app: &App) -> Option<SlotEdge> {
+    if app.fixture_run.stage.is_some() { return None; }
+    let slot = perf_slot(app).filter(|s| s.state.is_visible())?;
+    Some(if slot.state.layout().is_bottom() { SlotEdge::Bottom } else { SlotEdge::Right })
 }
 
-/// Snapshot publication revision only (excludes self-image decode completions).
-pub fn pub_version(app: &App) -> u64 {
-    let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
-        return 0;
-    };
-    match &slot.state {
-        PerfState::Seeded { pub_rev, .. } => (*pub_rev).max(1),
-        PerfState::Hidden { counters, .. } | PerfState::Visible { counters, .. } => counters.pub_rev,
-    }
+/// Returns the native panel's mounted [`RetainedRegion`] for `edge` when an isolated
+/// `CommitKind::Retained` splice can serve this tick (returns `None` if a root-overlay toast
+/// was pushed or the region is not yet mounted).
+pub(crate) fn try_mounted_region(app: &App, edge: SlotEdge) -> Option<&RetainedRegion> {
+    let slot = perf_slot(app)?;
+    if slot.needs_root_rebuild.replace(false) { return None; }
+    let region = match edge { SlotEdge::Bottom => &slot.bottom_region, SlotEdge::Right => &slot.right_region };
+    region.is_mounted().then_some(region)
 }
 
-/// Per-window dependency revision read by `Dep::Perf`.
-pub fn dep_version(app: &App) -> u64 {
-    let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
-        return 0;
-    };
-    let img_rev = slot.img_rev.get();
-    match &slot.state {
-        PerfState::Seeded { pub_rev, .. } => combine_rev((*pub_rev).max(1), img_rev).max(1),
-        PerfState::Hidden { counters, .. } | PerfState::Visible { counters, .. } => {
-            combine_rev(counters.pub_rev, img_rev)
-        }
-    }
+/// Clears and returns whether a prior poll queued a root-overlay toast while closed.
+pub(crate) fn take_needs_root_rebuild(app: &App) -> bool {
+    perf_slot(app).is_some_and(|s| s.needs_root_rebuild.replace(false))
 }
 
-/// Returns the deterministic headless `--snap` view override, or `Data::Nil` during live runs.
-pub fn seed_view_data(app: &App) -> Data {
-    let Some(seed) = app.kernel.slots.try_untracked(&PERF).and_then(|s| s.seed_view) else {
-        return Data::Nil;
-    };
-    let edge = match seed.edge {
-        SeedEdge::Bottom => "bottom",
-        SeedEdge::Right => "right",
-    };
-    let stage_mode = match seed.stage_mode {
-        SeedStageMode::Avg => "avg",
-        SeedStageMode::Spike => "spike",
-    };
-    crate::plugin_host::services::map([
-        ("edge", Data::String(edge.to_owned())),
-        ("compact", Data::Bool(seed.compact)),
-        ("stageMode", Data::String(stage_mode.to_owned())),
-    ])
+/// Samples the window's residency handle only when already frozen without a captured snapshot.
+fn pending_frozen_residency(app: &App) -> Option<ResidencySample> {
+    perf_slot(app)
+        .is_some_and(|s| s.state.is_frozen() && s.frozen_residency.is_none())
+        .then(|| residency::window_snapshot(app))
+        .flatten()
 }
 
-/// Installs a deterministic frozen snapshot and slot view state (used strictly by `--snap` scenes).
-pub(crate) fn install_seeded(app: &mut App, snap: PerfSnapshot, seed_view: SeedView) {
-    let slot = app.kernel.slots.get_or_default(&PERF);
-    slot.seed_view = Some(seed_view);
-    slot.slot_open.set(match seed_view.edge {
-        SeedEdge::Bottom => SlotDisplay::Bottom,
-        SeedEdge::Right => SlotDisplay::Right,
+/// Hides the native panel for `app`'s window while preserving any frozen capture trace.
+fn hide_panel(app: &mut App, tx: &mut Tx) {
+    let needs_hide = perf_slot(app).is_some_and(|s| {
+        s.mode != PanelMode::Seeded && (s.mode != PanelMode::Closed || s.state.is_visible())
     });
-    let fx = step(&mut slot.state, Event::InstallSeeded(Rc::new(snap)));
-    let _ = slot.execute_effects(fx, rune::time::now(), None);
+    if !needs_hide { return; }
+    let (now, clock, res_snap) = (rune::time::now(), *app.clock, pending_frozen_residency(app));
+    if let Some(slot) = app.kernel.slots.try_get_mut(&PERF) {
+        slot.hide_capture(now, clock, res_snap, tx);
+    }
+    residency::sync_detail(app);
+    tx.instant();
+}
+
+/// Borrows this window's raw `WindowSnapshot` and shared launch origin on live (non-seeded)
+/// windows so `Diagnostics.Perf()` projects raw `exclusiveMs`, `uiAllocRequests`, and breach stages.
+fn with_live_snapshot<R>(
+    app: &App,
+    f: impl FnOnce(&rune_perf_monitor::WindowSnapshot<'_>, Instant) -> R,
+) -> Option<R> {
+    let slot = perf_slot(app).filter(|s| s.mode != PanelMode::Seeded)?;
+    slot.state.with_window_snapshot(rune::time::now(), f)
 }

@@ -6,6 +6,41 @@ use std::sync::Arc;
 
 use super::machine::Target;
 
+/// The step of staging an update the worker is at, reported to [`Platform::stage`]'s caller with
+/// that step's bytes so far and total (`0, 0` while it can't say how far it is).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagePhase {
+    /// Downloading the release: a delta patch against the running build (`delta`) or the full
+    /// archive.
+    Downloading { delta: bool },
+    /// Rebuilding the release from the running build and the delta patch.
+    Patching,
+    /// Unpacking the downloaded archive.
+    Unpacking,
+    /// Checking the staged release (signature, Gatekeeper, its first run).
+    Verifying,
+}
+
+impl StagePhase {
+    /// The contract's `UpdaterStage` name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StagePhase::Downloading { .. } => "downloading",
+            StagePhase::Patching => "patching",
+            StagePhase::Unpacking => "unpacking",
+            StagePhase::Verifying => "verifying",
+        }
+    }
+
+    /// Whether this step moves bytes over the network.
+    pub fn downloads(self) -> bool {
+        matches!(self, StagePhase::Downloading { .. })
+    }
+}
+
+/// Hears staging's step and that step's bytes so far and total.
+pub type Report<'a> = &'a dyn Fn(StagePhase, u64, u64);
+
 pub trait Platform: Send + Sync + 'static {
     /// The running build's version, as the feed names releases.
     fn version(&self) -> &str;
@@ -13,9 +48,9 @@ pub trait Platform: Send + Sync + 'static {
     /// The release to install, `None` when the running build is current.
     fn check(&self) -> Result<Option<Target>, String>;
 
-    /// Downloads, verifies and stages the release the last check found; `progress` hears the
-    /// download's bytes so far and its total.
-    fn stage(&self, progress: &dyn Fn(u64, u64)) -> Result<(), String>;
+    /// Downloads, verifies and stages the release the last check found; `report` hears each step
+    /// (download, patch or unpack, verification) and how far it is.
+    fn stage(&self, report: Report<'_>) -> Result<(), String>;
 
     /// Hands off to the staged update; once this returns `Ok` the app must quit.
     fn install(&self) -> Result<(), String>;
@@ -28,8 +63,14 @@ pub trait Platform: Send + Sync + 'static {
         false
     }
 
-    /// Whether quitting with an update staged installs it on the way out (`platform.ts:30`:
-    /// `autoInstallOnAppQuit = process.platform === "darwin"` — macOS only).
+    /// Whether this platform install supports installing a staged update on quit (macOS, owned
+    /// Windows installs, and writable Linux AppImages). Reflects platform capability, independent
+    /// of whether the user opted in.
+    fn supports_install_on_quit(&self) -> bool {
+        false
+    }
+
+    /// Whether quitting with an update staged installs it on the way out (`opencode#66501`).
     fn installs_on_quit(&self) -> bool {
         false
     }
@@ -64,7 +105,8 @@ pub trait Platform: Send + Sync + 'static {
 }
 
 /// This build's updater, or `None` where none runs (a development build, a build without a
-/// release feed, a bare `cargo` binary on macOS). Linux only checks: it offers the download.
+/// release feed, a bare `cargo` binary on macOS). On Linux, writable AppImages update in-app;
+/// `.deb`, `.rpm`, and non-writable AppImages offer the direct download link.
 pub fn make(exe: &Path, version: &str, build_channel: &str, updates: PathBuf) -> Option<Arc<dyn Platform>> {
     #[cfg(target_os = "macos")]
     {

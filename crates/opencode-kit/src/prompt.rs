@@ -1,5 +1,7 @@
 //! What a prompt carries and how it goes on the wire: `POST …/prompt`'s body, or a command's.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +41,9 @@ pub struct Prompt {
     /// to first (`POST …/model`, which takes them together); None leaves them as they are. Also
     /// kept in `metadata.model`.
     pub model: Option<model::ModelRef>,
+    /// Write-only environment secrets attached to this prompt (`metadata.secrets`, names + scopes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<model::AttachedSecret>,
 }
 
 /// MIME type used by OpenCode for directory mentions and path-referenced folders
@@ -147,13 +152,22 @@ impl Prompt {
         let size = inline.iter().map(|i| i.bytes.len().div_ceil(3) * 4 + i.mime.len() + 16).sum::<usize>();
         let mut out = Vec::with_capacity(json.len() + size);
         let mut rest = json.as_str();
+        let mut marker = String::with_capacity(24);
         for (n, i) in inline.iter().enumerate() {
-            let marker = format!("\\u0001inline{n}\\u0001");
-            let Some(at) = rest.find(&marker) else { break };
+            marker.clear();
+            write!(marker, "\\u0001inline{n}\\u0001").ok();
+            let Some(at) = rest.find(marker.as_str()) else { break };
             out.extend_from_slice(&rest.as_bytes()[..at]);
-            let mime = serde_json::to_string(&i.mime).unwrap_or_default();
             out.extend_from_slice(b"data:");
-            out.extend_from_slice(mime.trim_matches('"').as_bytes());
+            let mime_start = out.len();
+            if serde_json::to_writer(&mut out, &i.mime).is_ok() && out.len() >= mime_start + 2 {
+                // Strip the surrounding quotes written by `serde_json::to_writer` in place.
+                out.pop();
+                out.copy_within(mime_start + 1.., mime_start);
+                out.pop();
+            } else {
+                out.truncate(mime_start);
+            }
             out.extend_from_slice(b";base64,");
             crate::client::base64_into(&i.bytes, &mut out);
             rest = &rest[at + marker.len()..];
@@ -188,6 +202,14 @@ impl Prompt {
                 v["variant"] = m.variant.clone().into();
             }
             metadata.insert("model".into(), v);
+        }
+        if !self.secrets.is_empty() {
+            let list: Vec<Value> = self
+                .secrets
+                .iter()
+                .map(|s| serde_json::json!({ "name": s.name, "scope": s.scope.as_str() }))
+                .collect();
+            metadata.insert("secrets".into(), list.into());
         }
         if !metadata.is_empty() {
             body["metadata"] = Value::Object(metadata);
@@ -294,7 +316,7 @@ pub fn path_lines(text: &str, refs: &[PathAttachment]) -> String {
 pub fn inline_attachment_key(f: &model::Attachment) -> String {
     match &f.media {
         Some(hash) => format!("media:{hash}"),
-        None => format!("bytes:{:x}:{}", f.bytes.as_ptr() as usize, f.bytes.len()),
+        None => format!("bytes:{:x}:{}", f.bytes.as_ptr().addr(), f.bytes.len()),
     }
 }
 

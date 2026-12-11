@@ -4,7 +4,7 @@
 //! it up again. Opening is instant, so nothing plays on its own.
 
 use opencode_kit::model::{Message, Part};
-use rune::{El, Play, el, row};
+use rune::{El, el, row};
 
 use crate::App;
 use crate::palette::Pal;
@@ -14,21 +14,14 @@ const EDIT: &str = "call_edit_50000";
 const READ: &str = "call_read_28000";
 
 const KEYS: &[Trigger] = &[
-    replay(open),
-    Trigger { key: 'e', label: "Open the edit step", run: |s, tx| s.press_tool_step(EDIT, tx) },
-    Trigger { key: 'f', label: "Open the read step", run: |s, tx| s.press_tool_step(READ, tx) },
-    Trigger {
-        key: 'x',
-        label: "Esc",
-        run: |s, tx| {
-            s.dismiss_tool_step(tx);
-        },
-    },
+    replay(|s, _| setup(s)),
+    Trigger::key('e', "Open the edit step", |s, tx| s.press_tool_step(EDIT, tx)),
+    Trigger::key('f', "Open the read step", |s, tx| s.press_tool_step(READ, tx)),
+    Trigger::key('x', "Esc", |s, tx| { s.dismiss_tool_step(tx); }),
 ];
 
 fn setup(s: &mut App) {
-    crate::stories::scenes::open_scene(s);
-    s.finish_stream();
+    crate::stories::scenes::open_settled(s);
     *s.kernel.slots.get_mut(&crate::panels::SIDE) = Default::default();
     *s.kernel.slots.get_mut(&crate::review::REVIEW) = Default::default();
     *s.workspace_panes.tool_open = None;
@@ -37,14 +30,10 @@ fn setup(s: &mut App) {
     // The timeline ends on the turn that made the edit, so both steps show at its foot.
     let sid = crate::stories::sid(s);
     if let Some(t) = s.transcripts.get_mut(&sid)
-        && let Some(at) = t.messages.iter().position(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(|p| matches!(p, Part::Tool { id, .. } if id == EDIT))))
+        && let Some(at) = t.messages.iter().position(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(|p| matches!(p, Part::Tool(t) if &*t.id == EDIT))))
     {
         t.messages.truncate(at + 1);
     }
-}
-
-fn open(s: &mut App, _: &mut Play<App>) {
-    setup(s);
 }
 
 fn view(s: &App, p: &Pal) -> El {

@@ -1,9 +1,8 @@
 //! Unpaid free-model picker (`packages/app/src/providers/models/unpaid.tsx`, `#64927`).
 //!
-//! Shown instead of the full model dialog when the user has no paid provider connected and at
-//! least one free OpenCode model is available: lists free models above a card grid of popular
-//! providers (OpenCode Go, OpenCode Console, OpenAI, Anthropic, Google, GitHub Copilot) and a
-//! link to view all providers in the Connect dialog.
+//! Shown instead of the full model dialog when the user has no paid provider connected: lists
+//! available free models (if any) above a card grid of popular providers (OpenCode, OpenAI,
+//! Anthropic, Google, GitHub Copilot) and a link to view all providers in the Connect dialog.
 
 use opencode_ui::focus::FocusExt;
 use opencode_i18n::t;
@@ -79,13 +78,13 @@ fn featured_providers(host: &dyn ConnectHost) -> Vec<(String, String)> {
 }
 
 fn free_models(host: &dyn ConnectHost) -> Vec<Model> {
-    host.models().iter().filter(|m| m.free).cloned().collect()
+    host.models().iter().filter(|m| m.free()).cloned().collect()
 }
 
 fn targets(host: &dyn ConnectHost) -> Vec<Target> {
     let mut out: Vec<Target> = free_models(host)
         .into_iter()
-        .map(|m| Target::Model { provider: m.provider, id: m.id })
+        .map(|m| Target::Model { provider: m.provider().to_owned(), id: m.id().to_owned() })
         .collect();
     for (id, _) in featured_providers(host) {
         out.push(Target::Provider(id));
@@ -187,7 +186,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         .center()
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| close(s, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| close(s, tx))
         .child(icon(&DIALOG_CLOSE, 16.0).color(p.icon_muted));
 
     // `unpaid.tsx:87` (`#64927`): `px-5 pb-1` header with 15px 530 title.
@@ -201,53 +200,56 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         .child(text(t!("dialog.model.select.title")).font(TITLE).color(p.text).grow(1.0).shrink())
         .child(close_btn);
 
-    let mut free_section = col()
-        .key("unpaid-free-models")
-        .w_full()
-        .pb(12.0)
-        .child(
-            row()
-                .w_full()
-                .h(32.0)
-                .px(12.0)
-                .pb(8.0)
-                .center_y()
-                .child(text(t!("dialog.model.unpaid.freeModels.title")).font(BODY.features("\"tnum\"")).color(p.muted)),
-        );
-
-    for (idx, m) in models.iter().enumerate() {
-        let display = display_model_name(&m.name);
-        let is_current = current_key.as_deref() == Some(m.key.as_str());
-        let is_active = active == Some(idx);
-        let (provider, id) = (m.provider.clone(), m.id.clone());
-        let mut r = row()
-            .key(format!("unpaid-model-{}", m.key))
-            .role("button")
-            .label(display.clone())
+    let free_section = (!models.is_empty()).then(|| {
+        let mut free_section = col()
+            .key("unpaid-free-models")
             .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if is_active { p.hover } else { Color::TRANSPARENT })
-            .hover(p.hover)
-            .press(p.pressed)
-            .focus_inset(p)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| {
-                s.select_free_model(&provider, &id, tx);
-                close(s, tx);
-            })
-            .child(text(display).font(BODY_MED).color(p.text).shrink().min_w(0.0).truncate())
-            .child(ui::badge(p, t!("model.tag.free")));
-        if m.latest {
-            r = r.child(ui::badge(p, t!("model.tag.latest")));
+            .pb(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .h(32.0)
+                    .px(12.0)
+                    .pb(8.0)
+                    .center_y()
+                    .child(text(t!("dialog.model.unpaid.freeModels.title")).font(BODY.features("\"tnum\"")).color(p.muted)),
+            );
+
+        for (idx, m) in models.iter().enumerate() {
+            let display = display_model_name(&m.name);
+            let is_current = current_key.as_deref() == Some(m.key.as_ref());
+            let is_active = active == Some(idx);
+            let (provider, id) = (m.provider().to_owned(), m.id().to_owned());
+            let mut r = row()
+                .key(format!("unpaid-model-{}", m.key))
+                .role("button")
+                .label(display.clone())
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if is_active { p.hover } else { Color::TRANSPARENT })
+                .hover(p.hover)
+                .press(p.pressed)
+                .focus_inset(p)
+                .on_press(move |s: &mut H, tx: &mut Tx| {
+                    s.select_free_model(&provider, &id, tx);
+                    close(s, tx);
+                })
+                .child(text(display).font(BODY_MED).color(p.text).shrink().min_w(0.0).truncate())
+                .child(ui::badge(p, t!("model.tag.free")));
+            if m.latest() {
+                r = r.child(ui::badge(p, t!("model.tag.latest")));
+            }
+            if is_current {
+                r = r.child(spacer()).child(icon(&ic::CHECK_SMALL, 16.0).color(p.icon));
+            }
+            free_section = free_section.child(r);
         }
-        if is_current {
-            r = r.child(spacer()).child(icon(&ic::CHECK_SMALL, 16.0).color(p.icon));
-        }
-        free_section = free_section.child(r);
-    }
+        free_section
+    });
 
     // `unpaid.tsx:138-190` (`#64927`): light uses `layer2` container + elevated `bg_base` cards;
     // dark uses `layer1` container + `bg_base` cards with `inset 0 0 0 0.5px border-strong`.
@@ -278,7 +280,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
             .hover(p.layer1)
             .press(p.pressed)
             .focus_inset(p)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::open(s, Some(&pick_id), false, tx))
+            .on_press(move |s: &mut H, tx: &mut Tx| crate::open(s, Some(&pick_id), false, tx))
             .child(el().mt(2.0).child(ui::provider_mark(&id, p.icon)))
             .child(label_col);
         if p.dark {
@@ -327,7 +329,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         .hover(p.hover)
         .press(p.pressed)
         .focus_inset(p)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| crate::open(s, None, false, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| crate::open(s, None, false, tx))
         .child(text(t!("dialog.model.unpaid.viewMoreProviders")).font(BODY).color(p.muted));
 
     let add_more = col()
@@ -350,7 +352,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         )
         .child(grid.child(more_btn));
 
-    let body_content = col().w_full().px(8.0).pb(8.0).child(free_section).child(add_more);
+    let body_content = col().w_full().px(8.0).pb(8.0).children(free_section).child(add_more);
     let body = opencode_ui::scroller::scroller("unpaid-models-scroll").build::<H>(
         p,
         col().w_full().shrink().min_h(0.0),
@@ -368,7 +370,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         .motion(Spring::NONE)
         .child(header)
         .child(body)
-        .modal(true, |s: &mut H| close(s, &mut Tx::default()));
+        .modal_tx(true, |s: &mut H, tx: &mut Tx| close(s, tx));
 
     ui::sized_modal("unpaid-models", p, DialogSize::Large, Fit::Content, win, surface)
 }

@@ -8,7 +8,6 @@
 //! save takes an attempt (`machine.ts` `Mutations.renames`), so only the newest answer for a
 //! terminal lands.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use opencode_i18n::t;
@@ -17,6 +16,7 @@ use rune::machine::{Attempt, Effects, Seq};
 use rune::{El, Key, KeyEvent, PointerPress, TextEdit, Tx};
 use opencode_ui::palette::Pal;
 use opencode_ui::style::UI;
+use rustc_hash::FxHashMap;
 
 use crate::{ContextMenuEntry, ContextMenuSpec, TerminalJob, TerminalSurfaceHost, ops, panel_key, persist};
 
@@ -51,7 +51,7 @@ pub enum Edit {
 pub struct Renames {
     seq: Seq,
     edit: Edit,
-    saving: HashMap<String, (Attempt, (String, bool))>,
+    saving: FxHashMap<String, (Attempt, (String, bool))>,
 }
 
 enum Event {
@@ -83,6 +83,10 @@ impl Renames {
             Edit::Idle => None,
             Edit::Arming { at, .. } | Edit::Editing { at } => Some(at),
         }
+    }
+
+    pub(crate) fn is_renaming_tab(&self, ws: &str, id: &str) -> bool {
+        self.field().is_some_and(|f| f.ws == ws && f.id == id) || self.saving.contains_key(id)
     }
 
     pub(crate) fn on_typed_field_mut(&mut self) -> Option<&mut TextEdit> {
@@ -283,7 +287,7 @@ fn save(host: &mut dyn TerminalSurfaceHost, r: Field, tx: &mut Tx) {
         }
         let before = (tab.title.clone(), tab.custom_title);
         if let Some(t) = &title {
-            tab.title = t.clone();
+            tab.title.clone_from(t);
             tab.custom_title = true;
         }
         before

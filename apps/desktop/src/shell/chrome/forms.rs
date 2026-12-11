@@ -13,15 +13,18 @@ impl App {
     /// `packages/app/src/session/requests/model.ts:121-141`,
     /// `packages/client/src/solid/data.ts:2310`).
     pub fn pending_for(&self, id: &str) -> Vec<&Pending> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         let root = self.root_of(id);
-        let dir = self.session(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty());
         let mut out: Vec<&Pending> = self
             .pending
             .iter()
             .filter(|p| self.root_of(p.session()) == root)
             .collect();
         if root != "global"
-            && let Some(sdir) = dir
+            && self.pending.iter().any(|p| p.session() == "global")
+            && let Some(sdir) = self.session_untracked(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty())
         {
             let sdir = opencode_kit::path::trim(sdir);
             out.extend(self.pending.iter().filter(|p| {
@@ -32,6 +35,98 @@ impl App {
             }));
         }
         out
+    }
+
+    /// Whether `session` is `top` or a subagent somewhere under it (zero-allocation counterpart to
+    /// `session_view::dock::permission::under`).
+    fn is_under_session(&self, session: &str, top: &str) -> bool {
+        let mut at = Some(session);
+        for _ in 0..32 {
+            match at {
+                Some(x) if x == top => return true,
+                Some(x) => at = self.session(x).and_then(|i| i.parent.as_deref()),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation equivalent of `session_view::dock::shown(self)`: returns the active dock
+    /// face's request ID borrowed from `self.pending`, preserving `question > secret > permission`
+    /// precedence and FIFO / pinned-permission ordering.
+    pub fn dock_face_str(&self) -> Option<&str> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let crate::Route::Session { id: active, .. } = &*self.route else {
+            return None;
+        };
+        let active = active.as_str();
+        let is_child = self.session(active).and_then(|i| i.parent.as_deref()).is_some();
+        let root = self.root_of(active);
+        let global_dir = (root != "global" && self.pending.iter().any(|p| p.session() == "global"))
+            .then(|| {
+                self.session(active)
+                    .map(|s| s.directory.as_str())
+                    .filter(|d| !d.is_empty())
+                    .map(opencode_kit::path::trim)
+            })
+            .flatten();
+
+        let mut first_secret: Option<&str> = None;
+        let mut first_perm: Option<&str> = None;
+        let mut pinned_perm: Option<&str> = None;
+        let mut pinned_slot: Option<Option<&str>> = None;
+
+        let family = self.pending.iter().filter(|p| self.root_of(p.session()) == root);
+        let globals = global_dir.into_iter().flat_map(|sdir| {
+            self.pending.iter().filter(move |p| {
+                p.session() == "global"
+                    && p.directory().is_some_and(|fdir| {
+                        opencode_kit::path::same(opencode_kit::path::trim(fdir), sdir)
+                    })
+            })
+        });
+        for p in family.chain(globals) {
+            match p {
+                Pending::Form { id, session, fields, secret: None, .. }
+                    if !fields.is_empty()
+                        && (!is_child || self.is_under_session(session, active)) =>
+                {
+                    return Some(id.as_str());
+                }
+                Pending::Form { id, session, secret: Some(_), .. }
+                    if session.as_str() != active
+                        && (!is_child || self.is_under_session(session, active))
+                        && first_secret.is_none() =>
+                {
+                    first_secret = Some(id.as_str());
+                }
+                Pending::Permission { id, session, required, .. } => {
+                    let pinned = *pinned_slot.get_or_insert_with(|| {
+                        match &self.kernel.slots.get(&crate::question::QUESTION).permission {
+                            session_view::dock::permission::QueueState::Showing {
+                                session: cur,
+                                request_id,
+                            } if cur.as_str() == active => Some(request_id.as_str()),
+                            _ => None,
+                        }
+                    });
+                    if (!self.auto_accepts(session) || *required)
+                        && (!is_child || self.is_under_session(session, active))
+                    {
+                        if first_perm.is_none() {
+                            first_perm = Some(id.as_str());
+                        }
+                        if pinned == Some(id.as_str()) {
+                            pinned_perm = Some(id.as_str());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        first_secret.or(pinned_perm).or(first_perm)
     }
 
     pub(crate) fn add_pending(&mut self, p: Pending) -> bool {
@@ -80,5 +175,87 @@ impl App {
 
     pub fn dismiss_form(&mut self, id: &str) {
         self.send_form(id, Action::Dismiss);
+    }
+
+    /// Pending primary-session `env-secret` form matching `call_id` or `name` (`request_secret`).
+    pub fn pending_secret_form(
+        &self,
+        call_id: &str,
+        name: &str,
+    ) -> Option<session_view::dock::secret::PendingSecretForm> {
+        let crate::Route::Session { id: active, .. } = &*self.route else {
+            return None;
+        };
+        let mut by_name = None;
+        for p in &self.pending {
+            let Pending::Form { id, session, directory, secret: Some(meta), .. } = p else {
+                continue;
+            };
+            if session != active {
+                continue;
+            }
+            let make = || session_view::dock::secret::PendingSecretForm {
+                form_id: id.clone(),
+                session_id: session.clone(),
+                directory: directory.clone(),
+                name: meta.name.clone(),
+                reason: meta.reason.clone(),
+                default_scope: meta.default_scope,
+                project_id: meta.project_id.clone(),
+                call_id: meta.call_id.clone(),
+            };
+            if !call_id.is_empty() && meta.call_id.as_deref() == Some(call_id) {
+                return Some(make());
+            }
+            if by_name.is_none() && !name.is_empty() && meta.name == name {
+                by_name = Some(make());
+            }
+        }
+        by_name
+    }
+
+    /// Writes a secret via `PUT /api/experimental/secret` and replies to its `env-secret` form.
+    pub fn save_secret_form(&mut self, req: session_view::dock::secret::SaveRequest) {
+        let form = req.form_id.clone();
+        let sent = self.write(opencode_kit::client::Write::SaveSecretForm {
+            name: req.name,
+            value: req.value,
+            scope: req.scope,
+            project_id: req.project_id,
+            session: req.session_id,
+            form: req.form_id,
+            directory: req.directory,
+        });
+        if !sent && let Some(d) = self.kernel.slots.get_mut(&crate::question::QUESTION).secret.get_mut(&form) {
+            d.busy = false;
+            d.error = Some(opencode_i18n::t!("common.requestFailed").to_owned());
+        }
+    }
+
+    /// Applies the worker outcome of `Write::SaveSecretForm` (`Incoming::SecretFormSettled`).
+    pub fn secret_form_settled(
+        &mut self,
+        form: &str,
+        name: &str,
+        error: Option<opencode_kit::wire_error::WireError>,
+    ) {
+        match error {
+            None => {
+                self.forget(form);
+                crate::status_toast::succeed(
+                    self,
+                    opencode_i18n::t!("settings.secrets.toast.saved", name = name),
+                    "",
+                );
+            }
+            Some(err) => {
+                if let Some(d) = self.kernel.slots.get_mut(&crate::question::QUESTION).secret.get_mut(form) {
+                    d.busy = false;
+                    d.error = Some(err.to_string());
+                } else {
+                    crate::status_toast::failed_wire(self, opencode_i18n::t!("common.requestFailed"), &err);
+                }
+            }
+        }
     }
 }

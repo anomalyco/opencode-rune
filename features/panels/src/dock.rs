@@ -8,7 +8,7 @@ use opencode_ui::palette::{Elevate as _, Pal};
 
 use crate::SessionPane;
 use crate::host::PanelsHost;
-use crate::resize::{DragAxis, ResizeEvent, StepOutcome, step_resize_drag};
+use crate::resize::{DragAxis, DragDirection, ResizeEvent, StepOutcome, split_drag, step_resize_drag};
 use crate::state::{BOTTOM_MIN_H, ResolvedRegion, bottom_open, session_side_mut};
 use crate::tabs::session_tab_pane;
 use crate::view::{SIDE_SPRING, pane_box};
@@ -96,7 +96,7 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
     for e in &entries {
         let active = focused_key == Some(e.key.as_str());
         (
-            (&e.key, e.plugin, e.pane as u8, &e.tab.id, &e.tab.title, e.tab.icon.map(|ic| ic.name), &e.tab.file),
+            (&e.key, e.plugin, e.pane as u8, &e.tab.id, &e.tab.title, e.tab.icon.as_ref().map(|ic| (ic.name(), ic.as_dynamic().map(rune::OwnedIcon::id))), &e.tab.file),
             (&e.tab.badge, e.tab.group, e.tab.pinned, e.tab.first, e.tab.fallback, e.tab.closable as u8),
             (e.tab.missing, e.tab.hidden, e.tab.transient, e.tab.draggable),
             e.provider.lead_stamp(host, p, &e.tab, active),
@@ -109,15 +109,17 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
     let bucket_step = host.needs_drag_bucket_commits(SessionPane::Bottom);
     let body_w = crate::width::quantize_drag_w(&side.bottom_drag_w, pane_w, resizing_w, compact.is_some(), bucket_step);
     let body_h = crate::width::quantize_drag_w(&side.bottom_drag_h, h, resizing_h, compact.is_some(), bucket_step);
+    let pose_scroll = crate::menus::launcher_pose_scroll(host.knobs());
     let body_inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
-        opencode_ui::keymap::overrides::version(),
+        (opencode_ui::keymap::overrides::version(), pose_scroll),
         (open, resizing_w, resizing_h, body_w.to_bits(), body_h.to_bits(), scale.to_bits()),
         compact,
+        (host.panel_tabs_stamp(), host.pose_chrome_stamp()),
         host.plugin_surfaces_version(),
         host.plugin_tooltip_version(),
-        (host.composer_focused_untracked(), host.stage_active(), host.narrow()),
+        (host.composer_focused_untracked(), host.stage_active(), host.narrow(), opencode_ui::style::a11y_active()),
         eh.finish(),
     );
     let body = rune::region_with("bottom-body", body_inputs, || {
@@ -125,14 +127,46 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
         let Some(live_reg) = crate::state::resolve_side_region(host) else {
             return col().key("bottom-body").w_full().grow(1.0).min_h(0.0);
         };
-        col()
+        let geom_known = open
+            && !resizing_w
+            && !resizing_h
+            && body_w.is_finite()
+            && body_w > 0.0
+            && body_h.is_finite()
+            && body_h > 0.0
+            && scale.is_finite()
+            && scale > 0.0;
+        let side_w = crate::width::side_width(host, host.side().laid_w.get());
+        let pose_target =
+            crate::menus::designated_pose_pane(host, &live_reg, side_w, body_w, geom_known);
+        let pose_owner = pose_target
+            .and_then(|(p, t)| (t == crate::menus::PosePaneTarget::Launcher).then_some(p));
+        let bottom_corners = pose_target
+            .and_then(|(p, t)| (p == SessionPane::Bottom).then_some(t.bottom_corners()));
+        let mut frame = col()
             .key("bottom-body")
             .w_full()
             .grow(1.0)
-            .min_h(0.0)
-            .clip_rounded(10.0)
-            // The dock spans the window past the sidebar, 8 in from each side.
-            .child(pane_box(host, p, &live_reg, SessionPane::Bottom, (body_w, body_h), scale, false).grow(1.0).min_h(0.0))
+            .min_h(0.0);
+        frame = match bottom_corners {
+            Some([br, bl]) => frame.clip_corners([10.0, 10.0, br, bl]),
+            None => frame.clip_rounded(10.0),
+        };
+        // The dock spans the window past the sidebar, 8 in from each side.
+        frame.child(
+            pane_box(
+                host,
+                p,
+                &live_reg,
+                SessionPane::Bottom,
+                (body_w, body_h),
+                scale,
+                false,
+                pose_owner,
+            )
+            .grow(1.0)
+            .min_h(0.0),
+        )
     });
     let handle = rune::el()
         .key("bottom-resize")
@@ -142,6 +176,11 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_bottom_resize_drag(s, h, max_h, d, tx));
     let mut card = col()
         .key("bottom-panel")
+        .role("region")
+        .label_static(opencode_i18n::t!("session.panel.bottom"))
+        .focusable(open)
+        .tab_index(-1)
+        .no_focus_ring()
         .w_full()
         .h(h)
         .paint_contained_self()
@@ -202,8 +241,8 @@ fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag
                 // zero dead drag zone and zero 1-frame flash while keeping original `stored`.
                 let promoted_h = min_h.min(hi_h);
                 {
-                    let side = host.side_mut();
-                    side.bottom_resize.step(ResizeEvent::Reanchor { size: promoted_h });
+                    let side = host.side();
+                    side.bottom_resize.reanchor(promoted_h, min_h, hi_h);
                     side.live_drag.clear(DragAxis::Bottom);
                 }
                 if stored.map(f32::to_bits) != Some(promoted_h.to_bits()) {
@@ -224,18 +263,18 @@ fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag
         }
     }
     let event = match d.phase {
-        Phase::Down => ResizeEvent::Down { size: h, stored, clicks: d.clicks },
-        Phase::Move => ResizeEvent::Move { by: -d.dy },
+        Phase::Down => ResizeEvent::Down { size: h, min: min_h, max: hi_h, stored, clicks: d.clicks },
+        Phase::Move => ResizeEvent::Move { position: d.dy, direction: DragDirection::Reversed },
         Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
     };
     let outcome = step_resize_drag(
         host,
         DragAxis::Bottom,
         event,
-        |s| s.bottom_resize,
-        |s, r| s.bottom_resize = r,
+        |s| &s.bottom_resize,
+        |s| &mut s.bottom_resize,
         stored,
-        |next_h| Some(next_h.clamp(min_h, hi_h)),
+        |next_h| split_drag::clamp_value(next_h, min_h, hi_h),
         |st, v| st.bottom_height = v,
     );
     let sync_live = |host: &dyn PanelsHost| -> (f32, Option<f32>) {

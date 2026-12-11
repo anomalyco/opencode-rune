@@ -6,39 +6,31 @@ use rune::{FontSmoothing, SmoothingSupport};
 
 pub use opencode_runtime::{DockPlacement, NotifyKind, NotifyKinds, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN, step_zoom};
 
-/// Desktop's colour scheme preference (`appearance`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Scheme {
-    #[default]
-    System,
-    Light,
-    Dark,
+/// Default, minimum, and maximum UI font size in px (`settings.v3` -> `appearance.fontSize`).
+pub const FONT_SIZE_DEFAULT: u16 = 14;
+pub const FONT_SIZE_MIN: u16 = 10;
+pub const FONT_SIZE_MAX: u16 = 24;
+
+/// Clamps a finite font size in px to safe bounds (`FONT_SIZE_MIN..=FONT_SIZE_MAX`).
+pub fn clamp_font_size(px: f64) -> u16 {
+    if !px.is_finite() {
+        return FONT_SIZE_DEFAULT;
+    }
+    px.round().clamp(f64::from(FONT_SIZE_MIN), f64::from(FONT_SIZE_MAX)) as u16
+}
+
+use crate::prefs::named_enum;
+
+named_enum! {
+    /// Desktop's colour scheme preference (`appearance`).
+    Scheme {
+        System => "system", "theme.scheme.system",
+        Light => "light", "theme.scheme.light",
+        Dark => "dark", "theme.scheme.dark",
+    } default_str System
 }
 
 impl Scheme {
-    pub const ALL: [Scheme; 3] = [Scheme::System, Scheme::Light, Scheme::Dark];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => opencode_i18n::t!("theme.scheme.system"),
-            Self::Light => opencode_i18n::t!("theme.scheme.light"),
-            Self::Dark => opencode_i18n::t!("theme.scheme.dark"),
-        }
-    }
-
-    /// `"system"`, `"light"` or `"dark"`; the system's otherwise.
-    pub fn parse(name: &str) -> Scheme {
-        Self::ALL.into_iter().find(|s| s.name() == name).unwrap_or_default()
-    }
-
     /// Maps this preference to Rune's native window color scheme (`App::color_scheme`,
     /// `Tx::set_color_scheme`).
     pub const fn color_scheme(self) -> rune::ColorScheme {
@@ -50,77 +42,107 @@ impl Scheme {
     }
 }
 
-/// Where the tabs live (`settings.json`'s `"tabLayout"`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TabLayout {
-    /// "Top tabs": a strip in the titlebar. Desktop's default.
-    #[default]
-    Horizontal,
-    /// "Side tabs": a list in the sidebar.
-    Vertical,
-    /// "Inbox": the sidebar sorts sessions by what needs you.
-    Inbox,
+named_enum! {
+    /// Where the tabs live (`settings.json`'s `"tabLayout"`).
+    TabLayout {
+        /// "Top tabs": a strip in the titlebar. Desktop's default.
+        Horizontal => "horizontal", "settings.general.row.interfaceMode.top",
+        /// "Side tabs": a list in the sidebar.
+        Vertical => "vertical", "settings.general.row.interfaceMode.side",
+        /// "Inbox": the sidebar sorts sessions by what needs you.
+        Inbox => "inbox", "settings.general.row.interfaceMode.inbox",
+    } default Horizontal
 }
 
 impl TabLayout {
-    pub const ALL: [TabLayout; 3] = [TabLayout::Horizontal, TabLayout::Vertical, TabLayout::Inbox];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Horizontal => "horizontal",
-            Self::Vertical => "vertical",
-            Self::Inbox => "inbox",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Horizontal => opencode_i18n::t!("settings.general.row.interfaceMode.top"),
-            Self::Vertical => opencode_i18n::t!("settings.general.row.interfaceMode.side"),
-            Self::Inbox => opencode_i18n::t!("settings.general.row.interfaceMode.inbox"),
-        }
-    }
-
-    pub fn parse(s: Option<&str>) -> TabLayout {
-        Self::ALL.into_iter().find(|l| Some(l.name()) == s).unwrap_or_default()
-    }
-
     /// Side tabs and Inbox have a sidebar; top tabs have none, so ⇧⌘B does nothing there.
     pub fn has_sidebar(self) -> bool {
         matches!(self, Self::Vertical | Self::Inbox)
     }
 }
 
-/// Settings › Appearance › Reduce motion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ReduceMotion {
-    #[default]
-    System,
-    On,
-    Off,
+named_enum! {
+    /// Settings › Appearance › Reduce motion.
+    ReduceMotion {
+        System => "system", "settings.appearance.row.reduceMotion.system",
+        On => "on", "settings.appearance.row.reduceMotion.on",
+        Off => "off", "settings.appearance.row.reduceMotion.off",
+    } default System
 }
 
-impl ReduceMotion {
-    pub const ALL: [ReduceMotion; 3] = [ReduceMotion::System, ReduceMotion::On, ReduceMotion::Off];
+named_enum! {
+    /// Settings › Appearance › Renderer (`rune.settings`'s `"renderer"`).
+    Renderer {
+        Auto => "auto", "rune.renderer.auto",
+        Gpu => "gpu", "rune.renderer.gpu",
+        Cpu => "cpu", "rune.renderer.cpu",
+    } default Auto
+}
 
-    pub fn name(self) -> &'static str {
+impl Renderer {
+    /// Maps this preference to Rune's CPU-first startup and handover policy (`App::cpu_first`).
+    ///
+    /// `Self::Gpu` maps to [`rune::CpuFirst::Gpu`] so startup still opens on the CPU renderer
+    /// (`CpuPainter` on desktop, 2D canvas on web) instead of blocking on synchronous GPU
+    /// initialization, then hands over to the GPU in the background once ready—including
+    /// software/fallback adapters (WARP, lavapipe/llvmpipe, software WebGPU/WebGL2).
+    pub const fn cpu_first(self) -> rune::CpuFirst {
         match self {
-            Self::System => "system",
-            Self::On => "on",
-            Self::Off => "off",
+            Self::Auto => rune::CpuFirst::Auto,
+            Self::Gpu => rune::CpuFirst::Gpu,
+            Self::Cpu => rune::CpuFirst::Only,
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => opencode_i18n::t!("settings.appearance.row.reduceMotion.system"),
-            Self::On => opencode_i18n::t!("settings.appearance.row.reduceMotion.on"),
-            Self::Off => opencode_i18n::t!("settings.appearance.row.reduceMotion.off"),
+    /// Parses a `--renderer auto|gpu|cpu` CLI flag value (case-insensitive).
+    pub fn parse_flag(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("gpu") {
+            Some(Self::Gpu)
+        } else if trimmed.eq_ignore_ascii_case("cpu") {
+            Some(Self::Cpu)
+        } else {
+            None
         }
     }
 
-    pub fn parse(s: Option<&str>) -> ReduceMotion {
-        Self::ALL.into_iter().find(|m| Some(m.name()) == s).unwrap_or_default()
+    /// Parses a `RUNE_CPU_FIRST` environment override (`"auto"`, `"gpu"`/`"prefer-gpu"`,
+    /// `"0"`/`"off"`, `"only"`), matching Rune's `CpuFirst::parse_env`.
+    pub fn from_cpu_first_env(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("gpu")
+            || trimmed.eq_ignore_ascii_case("prefer-gpu")
+        {
+            Some(Self::Gpu)
+        } else if trimmed.eq_ignore_ascii_case("only") {
+            Some(Self::Cpu)
+        } else if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else {
+            None
+        }
+    }
+}
+
+/// External session override forcing a renderer mode independent of saved settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RendererOverride {
+    /// Forced by `RUNE_CPU_FIRST` (process env on desktop, `globalThis.RUNE_CPU_FIRST` on web).
+    Env(Renderer),
+    /// Forced by the `--renderer` command-line flag.
+    Flag(Renderer),
+}
+
+impl RendererOverride {
+    /// The renderer mode active under this override.
+    pub const fn renderer(self) -> Renderer {
+        match self {
+            Self::Env(r) | Self::Flag(r) => r,
+        }
     }
 }
 

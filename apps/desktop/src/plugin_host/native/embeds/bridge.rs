@@ -11,9 +11,7 @@ use std::time::Duration;
 use base64::Engine as _;
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_plugin_runtime::js::json_to_data;
-use opencode_plugin_runtime::js::{
-    Completer, Data, DirectArgs, HostCtx, JsResult, Val, arg_i64, arg_str,
-};
+use opencode_plugin_runtime::js::{Completer, Data, HostCtx, JsResult, Val, arg_i64};
 use opencode_plugin_spec::ColorSpec;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
@@ -83,34 +81,54 @@ fn eval_fire_and_forget(app: &mut App, tab_id: u64, expr: String) {
 /// Injects or updates a scoped `<style data-opencode-embed-css="...">` tag inside embed tab `tab_id`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_insert_css(app: &mut App, tab_id: u64, css_key: &str, css: &str) {
-    let (Ok(key_js), Ok(css_js)) = (serde_json::to_string(css_key), serde_json::to_string(css)) else {
-        return;
-    };
-    let expr = format!(
-        "(() => {{            const k = {key_js};            const css = {css_js};            let el = null;            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {{                if (n.getAttribute('data-opencode-embed-css') === k) {{ el = n; break; }}            }}            if (!el) {{                el = document.createElement('style');                el.setAttribute('data-opencode-embed-css', k);                (document.head || document.documentElement).appendChild(el);            }}            el.textContent = css;            return true;        }})()"
+    const PREFIX: &[u8] = b"(() => {            const k = ";
+    const MID: &[u8] = b";            const css = ";
+    const SUFFIX: &[u8] = b";            let el = null;            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {                if (n.getAttribute('data-opencode-embed-css') === k) { el = n; break; }            }            if (!el) {                el = document.createElement('style');                el.setAttribute('data-opencode-embed-css', k);                (document.head || document.documentElement).appendChild(el);            }            el.textContent = css;            return true;        })()";
+    let mut buf = Vec::with_capacity(
+        PREFIX.len() + MID.len() + SUFFIX.len() + css_key.len() + css.len() + 16,
     );
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, css_key).is_err() {
+        return;
+    }
+    buf.extend_from_slice(MID);
+    if serde_json::to_writer(&mut buf, css).is_err() {
+        return;
+    }
+    buf.extend_from_slice(SUFFIX);
+    let Ok(expr) = String::from_utf8(buf) else { return };
     eval_fire_and_forget(app, tab_id, expr);
 }
 
 /// Removes a previously injected `<style data-opencode-embed-css="...">` tag from embed tab `tab_id`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_remove_css(app: &mut App, tab_id: u64, css_key: &str) {
-    let Ok(key_js) = serde_json::to_string(css_key) else { return };
-    let expr = format!(
-        "(() => {{            const k = {key_js};            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {{                if (n.getAttribute('data-opencode-embed-css') === k) n.remove();            }}            return true;        }})()"
-    );
+    const PREFIX: &[u8] = b"(() => {            const k = ";
+    const SUFFIX: &[u8] = b";            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {                if (n.getAttribute('data-opencode-embed-css') === k) n.remove();            }            return true;        })()";
+    let mut buf = Vec::with_capacity(PREFIX.len() + SUFFIX.len() + css_key.len() + 8);
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, css_key).is_err() {
+        return;
+    }
+    buf.extend_from_slice(SUFFIX);
+    let Ok(expr) = String::from_utf8(buf) else { return };
     eval_fire_and_forget(app, tab_id, expr);
 }
 
 /// Applies `opts.backgroundColor` to the embed document root to prevent Chromium's default white canvas.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_background_color(app: &mut App, tab_id: u64, color: ColorSpec) {
+    const PREFIX: &[u8] = b"(() => {            const bg = ";
+    const SUFFIX: &[u8] = b";            if (document.documentElement && !document.documentElement.style.backgroundColor) {                document.documentElement.style.backgroundColor = bg;            }            return true;        })()";
     let dark = app.plugins.dark.get();
     let css = resolve_bg_color(color, dark).hex();
-    let Ok(css_js) = serde_json::to_string(&css) else { return };
-    let expr = format!(
-        "(() => {{            const bg = {css_js};            if (document.documentElement && !document.documentElement.style.backgroundColor) {{                document.documentElement.style.backgroundColor = bg;            }}            return true;        }})()"
-    );
+    let mut buf = Vec::with_capacity(PREFIX.len() + SUFFIX.len() + css.len() + 4);
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, &css).is_err() {
+        return;
+    }
+    buf.extend_from_slice(SUFFIX);
+    let Ok(expr) = String::from_utf8(buf) else { return };
     eval_fire_and_forget(app, tab_id, expr);
 }
 
@@ -372,11 +390,10 @@ pub fn take_messages(app: &mut App) -> Vec<(std::rc::Rc<str>, Option<u64>, Strin
 }
 
 /// Async handler for `Embeds.CaptureAsync(id) -> ImageId?`.
-pub fn capture_async(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let embed_id = arg_str(ctx, args, 0)?;
+pub fn capture_async(ctx: &mut HostCtx<'_>, embed_id: String, done: Completer) -> JsResult<()> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = embed_id;
+        let _ = (ctx, embed_id);
         done.complete(Data::Nil);
         Ok(())
     }

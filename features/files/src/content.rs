@@ -5,7 +5,7 @@
 //! session is off screen isn't read when it changes, only marked stale (`Outdated`), and reads
 //! when its session shows.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -13,6 +13,7 @@ use opencode_code_view::prepared::{Prepared, Prior};
 use opencode_kit::client::Server;
 use rune::Waker;
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 
 use super::data::{FilePayload, fetch_live_file_payload};
 use super::{delimited, html};
@@ -100,6 +101,8 @@ pub(crate) enum Body {
     /// A raster picture whose `Vec<u8> -> Arc<[u8]>` conversion, BLAKE3 hash, and decoder queue
     /// admission already ran off the UI thread (dropping this handle cancels any queued decode).
     Image { len: usize, image: Option<rune::Image> },
+    /// A PDF document's size and bounded bytes (`None` when larger than `pdf::MAX_PDF_BYTES`).
+    Pdf { len: usize, data: Option<Arc<[u8]>> },
     Missing,
     Failed(opencode_kit::wire_error::WireError),
 }
@@ -128,6 +131,12 @@ impl Body {
                 let image = image_cache.map(|c| c.load(bytes));
                 Body::Image { len, image }
             }
+            FilePayload::Pdf(bytes) => {
+                let len = bytes.len();
+                let data = (len <= super::pdf::MAX_PDF_BYTES).then(|| Arc::<[u8]>::from(bytes));
+                Body::Pdf { len, data }
+            }
+            FilePayload::PdfTooLarge(len) => Body::Pdf { len, data: None },
             FilePayload::Missing => Body::Missing,
             FilePayload::Failed(e) => Body::Failed(e),
         }
@@ -151,7 +160,7 @@ pub(crate) struct Landed {
 
 /// Every file's reads in this window.
 pub struct Reads {
-    states: HashMap<(String, String), Read>,
+    states: FxHashMap<(String, String), Read>,
     next: u64,
     sender: Sender<Landed>,
     landed: Receiver<Landed>,
@@ -161,7 +170,7 @@ pub struct Reads {
 impl Default for Reads {
     fn default() -> Self {
         let (sender, landed) = channel();
-        Self { states: HashMap::new(), next: 0, sender, landed, waker: None }
+        Self { states: FxHashMap::default(), next: 0, sender, landed, waker: None }
     }
 }
 
@@ -172,14 +181,27 @@ impl Reads {
 
     fn step(&mut self, sid: &str, path: &str, event: ReadEvent) -> ReadEffect {
         let key = (sid.to_owned(), path.to_owned());
-        let (state, effect) = step(self.states.get(&key).copied(), event, self.next + 1);
+        let entry = self.states.entry(key);
+        let cur = match &entry {
+            Entry::Occupied(e) => Some(*e.get()),
+            Entry::Vacant(_) => None,
+        };
+        let (state, effect) = step(cur, event, self.next + 1);
         if matches!(effect, ReadEffect::Start { .. } | ReadEffect::ShowThenStart { .. }) {
             self.next += 1;
         }
-        match state {
-            Some(s) => self.states.insert(key, s),
-            None => self.states.remove(&key),
-        };
+        match (entry, state) {
+            (Entry::Occupied(mut e), Some(s)) => {
+                e.insert(s);
+            }
+            (Entry::Vacant(v), Some(s)) => {
+                v.insert(s);
+            }
+            (Entry::Occupied(e), None) => {
+                e.remove();
+            }
+            (Entry::Vacant(_), None) => {}
+        }
         effect
     }
 
@@ -223,7 +245,28 @@ impl Reads {
     }
 
     pub fn running(&self, sid: &str, path: &str) -> bool {
-        matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
+        if !self.has_active() {
+            return false;
+        }
+        if self.states.len() <= 32 {
+            self.states
+                .iter()
+                .any(|((s, p), r)| s == sid && p == path && matches!(r, Read::Reading { .. }))
+        } else {
+            matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
+        }
+    }
+
+    /// True when any file read is currently in flight on a background worker.
+    pub fn has_active(&self) -> bool {
+        self.states.values().any(|r| matches!(r, Read::Reading { .. }))
+    }
+
+    pub(crate) fn running_in<'a>(&'a self, sid: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.states
+            .iter()
+            .filter(move |((s, _), r)| s == sid && matches!(r, Read::Reading { .. }))
+            .map(|((_, p), _)| p.as_str())
     }
 
     pub fn stale(&self, sid: &str, path: &str) -> bool {
@@ -253,13 +296,26 @@ impl Reads {
         find: Option<String>,
         prior: Prior,
         image_cache: Option<Arc<rune::ImageCache>>,
+        local_pdf: Option<String>,
     ) {
         let key = (sid.to_owned(), path.to_owned());
         let (server, directory, sid, path) = (server.clone(), directory.to_owned(), sid.to_owned(), path.to_owned());
         let (sender, waker) = (self.sender.clone(), self.waker.clone());
         let spawned = rune::task::spawn("file-read", move || {
             let started = Instant::now();
-            let payload = fetch_live_file_payload(&server, &directory, &path);
+            let payload = {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(local_path) = local_pdf {
+                    super::pdf::read_verified_local(&local_path)
+                } else {
+                    fetch_live_file_payload(&server, &directory, &path)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = local_pdf;
+                    fetch_live_file_payload(&server, &directory, &path)
+                }
+            };
             let fetched = Instant::now();
             let body = Body::prepare(&path, payload, find, prior, image_cache);
             let times = [started, fetched, Instant::now()];

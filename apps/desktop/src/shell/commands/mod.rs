@@ -104,7 +104,7 @@ impl App {
     }
 
     fn listing(&self, offered: bool) -> Vec<Command> {
-        let mut all: Vec<(i64, Command)> = self
+        let mut all: Vec<(i64, usize, Command)> = self
             .kernel
             .commands
             .iter_with_chords()
@@ -130,9 +130,11 @@ impl App {
                 )
             })
             .chain(crate::plugin_host::commands(self, offered).into_iter().map(|(order, cmd)| (order.unwrap_or(i64::MAX), cmd)))
+            .enumerate()
+            .map(|(seq, (order, cmd))| (order, seq, cmd))
             .collect();
-        all.sort_by_key(|(order, _)| *order);
-        all.into_iter().map(|(_, cmd)| cmd).collect()
+        all.sort_unstable_by_key(|(order, seq, _)| (*order, *seq));
+        all.into_iter().map(|(_, _, cmd)| cmd).collect()
     }
 
     pub fn run_command(&mut self, id: &str, tx: &mut Tx) {
@@ -178,7 +180,7 @@ impl App {
     pub(crate) fn open_root_archived(&self) -> Option<(String, bool)> {
         let id = self.open_root_session()?;
         let info = self.session(&id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id))?;
-        let archived = info.archived.is_some();
+        let archived = info.is_archived();
         Some((id, archived))
     }
 
@@ -300,6 +302,18 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
             .when(is_live),
     );
     b.add_command(
+        CommandEntry::<App>::from_key(
+            "secret.set",
+            opencode_i18n::key!("command.secret.set"),
+            order::SECRET_SET,
+            |s, tx| crate::session::composer::secrets::open_add(s, "", tx),
+        )
+        .describe(opencode_i18n::key!("command.secret.set.description"))
+        .slash("secret")
+        .slash_words(|s, args, tx| crate::session::composer::secrets::open_from_command(s, args, tx))
+        .when(|s| s.has_composer() && crate::session::meta::flags::env_secrets_for_composer(s)),
+    );
+    b.add_command(
         CommandEntry::<App>::from_key("session.compact", opencode_i18n::key!("command.session.compact"), order::COMPACT, compact)
             .describe(opencode_i18n::key!("command.session.compact.description"))
             .slash("compact")
@@ -339,7 +353,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
     b.add_command(
         CommandEntry::<App>::from_key("close-tab", opencode_i18n::key!("command.tab.close"), order::CLOSE_TAB, |s, tx| {
             if let Some(id) = s.current_tab() {
-                s.close_tab(&id, tx);
+                s.close_tab_animated(&id, tx);
             }
         })
         .bind_id(Bind::TabClose.id())
@@ -356,7 +370,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
             order::CLOSE_SESSION_TAB,
             |s, tx| {
                 if let Some(id) = s.current_tab() {
-                    s.close_tab(&id, tx);
+                    s.close_tab_animated(&id, tx);
                 }
             },
         )
@@ -390,6 +404,14 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         CommandEntry::<App>::from_key("zoom-reset", opencode_i18n::key!("desktop.menu.actualSize"), order::ZOOM_RESET, |s, tx| s.zoom_by(0, tx))
             .bind_id(Bind::ZoomReset.id()),
     );
+    // Beyond Desktop: the same link as Help & feedback (`settings/general/general.tsx`), from the composer.
+    b.add_command(
+        CommandEntry::<App>::from_key("feedback", opencode_i18n::key!("rune.command.feedback"), order::FEEDBACK, |_, tx| {
+            crate::open_in::open_external(tx, "https://opencode.ai/desktop-feedback");
+        })
+        .describe(opencode_i18n::key!("rune.command.feedback.description"))
+        .slash("feedback"),
+    );
     // Desktop's `logs.export` (`shell/commands/desktop.tsx`), beside the app menu's Export Logs….
     #[cfg(not(target_arch = "wasm32"))]
     b.add_command(CommandEntry::<App>::from_key(
@@ -398,4 +420,50 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         order::LOGS_EXPORT,
         |s, _| s.export_logs(),
     ));
+    // Privacy-safe `.runecap` v1 diagnostic capture (`docs/diagnostic-capture.md`).
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "diag.save_capture",
+            opencode_i18n::key!("rune.command.diag.saveCapture"),
+            order::DIAG_SAVE_CAPTURE,
+            |s, _| s.save_diagnostic_capture(),
+        )
+        .describe(opencode_i18n::key!("rune.command.diag.saveCapture.description")),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "diag.inspect_capture",
+            opencode_i18n::key!("rune.diagCapture.inspectLive"),
+            order::DIAG_INSPECT_CAPTURE,
+            |s, tx| {
+                // Carry the palette's focus-return origin across Open/Dispatching instead of
+                // capturing the soon-to-be-unmounted `switcher-input` (`projects.rs:200-201`,
+                // `timeline/fork.rs:88`).
+                let sw = s.kernel.slots.get(&crate::switcher::SWITCHER);
+                let from_palette = !matches!(sw.phase, crate::switcher::SwitcherPhase::Closed)
+                    || tx.focused() == Some("switcher-input");
+                let return_focus = if from_palette {
+                    sw.restore_composer().then(|| "prompt".to_owned())
+                } else {
+                    tx.focused().map(str::to_owned)
+                };
+                s.inspect_diagnostic_capture(return_focus, tx);
+            },
+        )
+        .describe(opencode_i18n::key!("rune.diagCapture.inspectLiveHelp"))
+        .when(|s| !s.window.is_settings()),
+    );
+    b.add_command(
+        CommandEntry::<App>::new(
+            "perf.toggle",
+            "Toggle Performance",
+            order::PERF_TOGGLE,
+            crate::shell::perf::toggle,
+        )
+        .describe("Show or hide the live Performance monitor")
+        .section("general")
+        .keybind("mod+shift+f3"),
+    );
 }

@@ -143,7 +143,7 @@ pub fn project_of<'a>(s: &'a App, t: &'a Tab) -> Option<&'a Project> {
     if t.is_draft() {
         return s.project_at(&t.directory);
     }
-    match s.session(&t.id) {
+    match s.session_untracked(&t.id) {
         Some(info) => s.project_for_session(info),
         None if t.directory.is_empty() => None,
         None => s.project_at(&t.directory),
@@ -232,8 +232,11 @@ pub fn restore(s: &mut App) {
 /// A press on a group's header: it collapses, or opens again.
 pub fn toggle(s: &mut App, key: &str) {
     let collapsed = &mut s.kernel.slots.get_mut(&AUTO_GROUPS).collapsed;
-    let next = !collapsed.get(key).copied().unwrap_or(false);
-    collapsed.insert(key.to_owned(), next);
+    if let Some(v) = collapsed.get_mut(key) {
+        *v = !*v;
+    } else {
+        collapsed.insert(key.to_owned(), true);
+    }
     if s.persists() {
         crate::windows::store::save(&s.window, ROW, &json!({ "collapsed": s.kernel.slots.get(&AUTO_GROUPS).collapsed }));
     }

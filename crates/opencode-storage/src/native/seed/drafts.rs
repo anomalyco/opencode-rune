@@ -117,14 +117,16 @@ fn decode_text_chunks_strict(
         let mut joined = String::new();
         for id_val in ids {
             let id = id_val.as_str().filter(|s| !s.is_empty()).ok_or_else(|| "invalid text chunk id".to_owned())?;
-            let bytes: Option<Vec<u8>> = official
-                .prepare_cached("SELECT data FROM blob WHERE id = ?1")
-                .and_then(|mut s| s.query_row([id], |r| r.get(0)).optional())
+            let cap = i64::try_from(*budget).unwrap_or(i64::MAX);
+            let hit: Option<Option<Vec<u8>>> = official
+                .prepare_cached("SELECT CASE WHEN LENGTH(data) <= ?2 THEN data ELSE NULL END FROM blob WHERE id = ?1")
+                .and_then(|mut s| s.query_row((id, cap), |r| r.get(0)).optional())
                 .map_err(|e| format!("read text chunk blob {id}: {e}"))?;
-            let bytes = bytes.ok_or_else(|| format!("missing text chunk blob {id}"))?;
-            if bytes.len() > *budget {
-                return Err(format!("decoded document exceeds {MAX_SEED_DOC_BYTES} B cap"));
-            }
+            let bytes = match hit {
+                None => return Err(format!("missing text chunk blob {id}")),
+                Some(None) => return Err(format!("decoded document exceeds {MAX_SEED_DOC_BYTES} B cap")),
+                Some(Some(b)) => b,
+            };
             let piece = String::from_utf8(bytes).map_err(|_| format!("non-utf8 text chunk blob {id}"))?;
             *budget -= piece.len();
             joined.push_str(&piece);
@@ -157,29 +159,44 @@ pub(super) fn parse_official_doc_strict(raw: &str, official: &Connection, has_bl
         return Err(format!("document exceeds {MAX_SEED_DOC_BYTES} B cap"));
     }
     let parsed: Value = serde_json::from_str(raw).map_err(|e| format!("invalid document JSON: {e}"))?;
-    if !raw.contains("\"kind\":\"text\"") {
+    if !has_text_chunk(&parsed) {
         return Ok(parsed);
     }
     let mut budget = MAX_SEED_DOC_BYTES.saturating_sub(raw.len());
     decode_text_chunks_strict(&parsed, official, has_blobs, &mut budget)
 }
 
-/// Reads an Official document by key (checking UTF-8 byte length in SQL first), parses JSON once,
-/// and strictly resolves all text chunks.
-pub(super) fn read_official_doc(official: &Connection, key: &str, has_blobs: bool) -> Result<Option<Value>, String> {
-    let cap = i64::try_from(MAX_SEED_DOC_BYTES).unwrap_or(i64::MAX);
-    let hit: Option<Option<String>> = official
-        .prepare_cached(
-            "SELECT CASE WHEN LENGTH(CAST(value AS BLOB)) <= ?2 THEN value ELSE NULL END              FROM document WHERE key = ?1",
-        )
-        .and_then(|mut s| s.query_row((key, cap), |r| r.get(0)).optional())
-        .map_err(|e| format!("read document {key}: {e}"))?;
-    let stored = match hit {
-        None => return Ok(None),
-        Some(None) => return Err(format!("document {key} exceeds {MAX_SEED_DOC_BYTES} B cap")),
-        Some(Some(s)) => s,
-    };
-    parse_official_doc_strict(&stored, official, has_blobs).map(Some)
+/// Never materialize an oversized document. A non-text or invalid UTF-8 row is local
+/// damage: keep looking at the other aliases and importing the other drafts.
+fn document_text(conn: &Connection, key: &str, notes: &mut Vec<String>) -> Result<Option<String>, String> {
+    use rusqlite::types::ValueRef;
+    enum Text { Valid(String), Invalid, Oversized }
+    let hit = conn.prepare_cached(
+        "SELECT CASE WHEN typeof(value) != 'text' THEN 0 WHEN length(CAST(value AS BLOB)) <= ?2 THEN value END \
+         FROM document WHERE key = ?1"
+    ).and_then(|mut s| s.query_row((key, MAX_SEED_DOC_BYTES as i64), |r| {
+        Ok(match r.get_ref(0)? {
+            ValueRef::Null => Text::Oversized,
+            ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(s) => Text::Valid(s.to_owned()),
+                Err(_) => Text::Invalid,
+            },
+            _ => Text::Invalid,
+        })
+    }).optional()).map_err(|e| format!("read document {key}: {e}"))?;
+    match hit {
+        Some(Text::Valid(raw)) => Ok(Some(raw)),
+        Some(Text::Oversized) => Err(format!("document {key} exceeds {MAX_SEED_DOC_BYTES} B cap")),
+        Some(Text::Invalid) => {
+            notes.push(format!("skipped non-text or invalid UTF-8 document {key}"));
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+pub(super) fn read_official_doc(official: &Connection, key: &str, has_blobs: bool, notes: &mut Vec<String>) -> Result<Option<Value>, String> {
+    document_text(official, key, notes)?.map(|s| parse_official_doc_strict(&s, official, has_blobs)).transpose()
 }
 
 /// Parses an Official document JSON string strictly without a SQLite connection (for legacy
@@ -188,10 +205,19 @@ pub(super) fn parse_legacy_doc_strict(raw: &str) -> Result<Value, String> {
     if raw.len() > MAX_SEED_DOC_BYTES {
         return Err(format!("document exceeds {MAX_SEED_DOC_BYTES} B cap"));
     }
-    if raw.contains("\"kind\":\"text\"") {
+    let parsed = serde_json::from_str(raw).map_err(|e| format!("invalid document JSON: {e}"))?;
+    if has_text_chunk(&parsed) {
         return Err("legacy draft references external text chunk blob without drafts.sqlite".into());
     }
-    serde_json::from_str(raw).map_err(|e| format!("invalid document JSON: {e}"))
+    Ok(parsed)
+}
+
+fn has_text_chunk(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => (m.len() == 1 && v["blob"]["kind"] == "text") || m.values().any(has_text_chunk),
+        Value::Array(a) => a.iter().any(has_text_chunk),
+        _ => false,
+    }
 }
 
 /// Reads Official Desktop's unsent prompt document for ONE specific `(scope, directory, sid)`
@@ -208,6 +234,7 @@ pub(super) fn read_session_doc_exact(
     scope: &str,
     directory: &str,
     sid: &str,
+    notes: &mut Vec<String>,
 ) -> Result<Option<String>, String> {
     if sid.is_empty() || sid.contains(':') || directory.is_empty() {
         return Ok(None);
@@ -215,7 +242,6 @@ pub(super) fn read_session_doc_exact(
     let namespaces = workspace_namespace_candidates(scope, directory, true);
     let mut found: Option<String> = None;
     let state_key = format!("session:{sid}:prompt");
-    let cap = i64::try_from(MAX_SEED_DOC_BYTES).unwrap_or(i64::MAX);
 
     for ns in &namespaces {
         let mut raw: Option<String> = None;
@@ -223,17 +249,7 @@ pub(super) fn read_session_doc_exact(
             && has_doc
         {
             let doc_key = format!("{ns}:{state_key}");
-            let hit: Option<Option<String>> = conn
-                .prepare_cached(
-                    "SELECT CASE WHEN LENGTH(CAST(value AS BLOB)) <= ?2 THEN value ELSE NULL END                      FROM document WHERE key = ?1",
-                )
-                .and_then(|mut s| s.query_row((&doc_key, cap), |r| r.get(0)).optional())
-                .map_err(|e| format!("read session document {doc_key}: {e}"))?;
-            match hit {
-                Some(Some(v)) => raw = Some(v),
-                Some(None) => return Err(format!("document {doc_key} exceeds {MAX_SEED_DOC_BYTES} B cap")),
-                None => {}
-            }
+            raw = document_text(conn, &doc_key, notes)?;
         }
         if raw.is_none() {
             raw = state.get_legacy_draft_state(ns, &state_key, MAX_SEED_DOC_BYTES);
@@ -360,14 +376,16 @@ fn convert_prompt_parts(
                     let id = hex_sha256(&b);
                     (id, b)
                 } else if !blob_id.is_empty() && has_blobs && let Some(official) = official {
-                    let b: Option<Vec<u8>> = official
-                        .prepare_cached("SELECT data FROM blob WHERE id = ?1")
-                        .and_then(|mut s| s.query_row([blob_id], |r| r.get(0)).optional())
+                    let cap = i64::try_from(MAX_SEED_BLOB_BYTES.min(*blob_budget)).unwrap_or(i64::MAX);
+                    let hit: Option<Option<Vec<u8>>> = official
+                        .prepare_cached("SELECT CASE WHEN LENGTH(data) <= ?2 THEN data ELSE NULL END FROM blob WHERE id = ?1")
+                        .and_then(|mut s| s.query_row((blob_id, cap), |r| r.get(0)).optional())
                         .map_err(|e| format!("read blob {blob_id}: {e}"))?;
-                    let b = b.ok_or_else(|| format!("missing blob {blob_id} for {name}"))?;
-                    if b.len() > MAX_SEED_BLOB_BYTES {
-                        return Err(format!("blob {blob_id} exceeds {MAX_SEED_BLOB_BYTES} B cap"));
-                    }
+                    let b = match hit {
+                        None => return Err(format!("missing blob {blob_id} for {name}")),
+                        Some(None) => return Err(format!("blob {blob_id} exceeds {MAX_SEED_BLOB_BYTES} B / total blob cap")),
+                        Some(Some(b)) => b,
+                    };
                     (blob_id.to_owned(), b)
                 } else {
                     return Err(format!("image attachment {name} has no resolvable blob"));
@@ -482,9 +500,16 @@ pub(super) fn convert_composer_value(
 
 /// Converts Official Desktop's `opencode.global.dat:prompt-history` and `prompt-history-shell`
 /// into Rune's `opencode.global.dat:prompt-history.v1` JSON (`{"normal":[...],"shell":[...]}`).
-pub(super) fn convert_prompt_history(official: &Connection, has_blobs: bool) -> Option<String> {
-    let parse_list = |key: &str| -> Vec<Value> {
-        let Ok(Some(val)) = read_official_doc(official, key, has_blobs) else { return Vec::new() };
+pub(super) fn convert_prompt_history(official: &Connection, has_blobs: bool, notes: &mut Vec<String>) -> Option<String> {
+    let mut parse_list = |key: &str| -> Vec<Value> {
+        let val = match read_official_doc(official, key, has_blobs, notes) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Vec::new(),
+            Err(why) => {
+                notes.push(format!("skipped {key}: {why}"));
+                return Vec::new();
+            }
+        };
         let mut out = Vec::new();
         for entry in val["entries"].as_array().into_iter().flatten().take(MAX_HISTORY_ENTRIES) {
             let parts = entry["prompt"].as_array().or_else(|| entry.as_array());

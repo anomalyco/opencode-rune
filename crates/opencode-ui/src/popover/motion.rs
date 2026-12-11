@@ -1,4 +1,4 @@
-//! How every popover opens and closes: the ⌘⇧K Popover knobs. [`super::place`] gives the surface
+//! How every popover opens and closes: the ⌥⇧⌘K Popover knobs. [`super::place`] gives the surface
 //! its entrance and exit from them, and the commits that open and close a popover go through
 //! [`opening`] and [`closing`]. By default a popover grows out of the control that opened it
 //! in 0.12 s and is gone in the frame it closes (Kit, t1150).
@@ -29,6 +29,12 @@ pub const GROUP: Group = Group::new("Popover", "popover", &[OPEN, CLOSE, DURATIO
         Preset { name: "Grow and shrink", values: &[("Popover open", 2.0), ("Popover close", 2.0), ("Popover duration", 0.2)] },
         Preset { name: "Slide", values: &[("Popover open", 3.0), ("Popover close", 1.0), ("Popover duration", 0.2)] },
     ]);
+
+/// Highlight slide spring (`SLIDE` knob, default `0.10 s` critical).
+pub fn slide(k: &Knobs) -> Spring {
+    let secs = k.get(&SLIDE);
+    if secs <= 0.0 { Spring::NONE } else { Spring::new(secs, 0.0) }
+}
 
 /// Whether a popover plays an entrance.
 pub fn opens(k: &Knobs) -> bool {

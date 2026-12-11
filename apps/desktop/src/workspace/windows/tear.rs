@@ -196,8 +196,9 @@ impl App {
         let strip = self.window.strip.unwrap_or([0.0; 4]);
         let scale = p.scale as f32;
         let inset = (p.content_position.0 - p.position.0, p.content_position.1 - p.position.1);
-        let x = ((strip[0] + grab[0] * *self.zoom) * scale).round() as i32 + inset.0;
-        let y = ((strip[1] + grab[1] * *self.zoom) * scale).round() as i32 + inset.1;
+        let zoom = self.effective_zoom();
+        let x = ((strip[0] + grab[0] * zoom) * scale).round() as i32 + inset.0;
+        let y = ((strip[1] + grab[1] * zoom) * scale).round() as i32 + inset.1;
         let frame = Frame { x: Some(point.0 - x), y: Some(point.1 - y), width: p.content_size.0, height: p.content_size.1, ..Frame::default() };
         Some((frame, (x, y)))
     }
@@ -232,7 +233,8 @@ impl App {
     pub(crate) fn tab_incoming(&mut self, at: Option<[f32; 2]>, tx: &mut Tx) -> bool {
         let open = self.gestures.tab_drag.incoming_slot().is_some();
         // The strip lays out in the view's points, the window's over its zoom.
-        self.gestures.tab_drag.set_incoming(at.map(|a| a.map(|v| v / *self.zoom)));
+        let zoom = self.effective_zoom();
+        self.gestures.tab_drag.set_incoming(at.map(|a| a.map(|v| v / zoom)));
         if !open && at.is_none() {
             tx.live_only();
             return false;
@@ -246,7 +248,7 @@ impl App {
     pub(crate) fn receive_tab(&mut self, tab: Tab, draft: (Option<String>, Option<crate::restore::Parked>), at: Option<[f32; 2]>, tx: &mut Tx) {
         let (text, parked) = draft;
         if let Some(text) = text {
-            self.kernel.slots.get_mut(&crate::restore::RESTORE).drafts.insert(tab.id.clone(), text);
+            self.kernel.slots.get_mut(&crate::restore::RESTORE).set_draft_text(tab.id.clone(), text);
         }
         if let Some(parked) = parked {
             self.kernel.slots.get_mut(&crate::restore::RESTORE).parked.insert(tab.id.clone(), parked);
@@ -268,7 +270,7 @@ impl App {
         let Some(r) = self.window.strip.filter(|_| n > 0) else { return n };
         let vertical = self.tab_layout().has_sidebar();
         let (from, span, most) = if vertical { (r[1], r[3], 31.0) } else { (r[0], r[2], 230.0) };
-        let pitch = (span / n as f32).min(most * *self.zoom).max(1.0);
+        let pitch = (span / n as f32).min(most * self.effective_zoom()).max(1.0);
         let along = if vertical { at[1] } else { at[0] };
         (((along - from) / pitch).round().max(0.0) as usize).min(n)
     }
@@ -302,9 +304,7 @@ impl App {
         }
         let id = self.tabs.remove(i).id;
         self.leave_session_queue_edit(&id);
-        let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
-        r.drafts.remove(&id);
-        r.parked.remove(&id);
+        self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&id);
         self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(id, session_view::composer::mode::Mode::Normal);
         if shown {
             self.drop_shown_draft();

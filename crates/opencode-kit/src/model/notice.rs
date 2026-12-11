@@ -2,9 +2,11 @@
 //! moved, instructions updated, continuing after a restart), as OpenCode's message updater
 //! records them: parsed from messages and kept current by their `session.*` events.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
-use super::{Message, ModelRef, Transcript, s};
+use super::{Message, ModelRef, Transcript, intern_model, s};
 
 /// A step's structured error (`Session.StructuredError`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,7 +30,9 @@ impl StepError {
             kind: s(&v["type"]),
             message: message.to_owned(),
             status: v["status"].as_u64().filter(|n| (100..=599).contains(n)).map(|n| n as u16),
-            retry_after_ms: v["retryAfterMs"].as_i64(),
+            retry_after_ms: v["retryAfterMs"].as_i64().or_else(|| {
+                v["retryAfterMs"].as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x as i64)
+            }),
             body: v["response"]["body"].as_str().map(str::to_owned),
         })
     }
@@ -63,7 +67,7 @@ pub struct Notice {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoticeKind {
     Agent { agent: String, previous: Option<String> },
-    Model { model: ModelRef, previous: Option<ModelRef> },
+    Model { model: Arc<ModelRef>, previous: Option<Arc<ModelRef>> },
     /// The session's working directory changed.
     Moved { directory: String, previous: Option<String> },
     /// Instruction files changed, by their sources.
@@ -74,7 +78,9 @@ pub enum NoticeKind {
     /// A background tool report, linked to the initiating call by its job ID. `script`: a
     /// finished background Code Mode script's outcome (`source == "codemode"`,
     /// anomalyco/opencode#64741). `required`: true when the job errored (`timelineNoticeRequired`).
-    Job { id: String, description: String, script: Option<Outcome>, required: bool },
+    /// `body`: trimmed report output/error for a finished Code Mode script (bounded at
+    /// `MAX_JOB_BODY_BYTES`; stays smaller than `Finished` so `size_of::<NoticeKind>()` is unchanged).
+    Job { id: String, description: String, script: Option<Outcome>, required: bool, body: Option<Box<str>> },
     Text(String),
     /// The run ended (an `idle` message): never shown, it closes the turn whose changed files
     /// Changed files lists.
@@ -96,6 +102,40 @@ pub struct Finished {
     /// The shell (`metadata.shellID`) or child session (`metadata.childID`) it came from.
     pub shell: Option<String>,
     pub child: Option<String>,
+}
+
+/// Hard ceiling on retained background Code Mode script notice output bytes in memory.
+const MAX_JOB_BODY_BYTES: usize = 256 * 1024;
+const JOB_BODY_ELLIPSIS: &str = "\n\u{2026}";
+
+pub(super) fn cap_job_body(raw: &str) -> Option<Box<str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "undefined" {
+        return None;
+    }
+    if trimmed.len() <= MAX_JOB_BODY_BYTES {
+        return Some(trimmed.into());
+    }
+    let end = trimmed.floor_char_boundary(MAX_JOB_BODY_BYTES - JOB_BODY_ELLIPSIS.len());
+    let prefix = trimmed[..end].trim_end();
+    let mut capped = String::with_capacity(prefix.len() + JOB_BODY_ELLIPSIS.len());
+    capped.push_str(prefix);
+    capped.push_str(JOB_BODY_ELLIPSIS);
+    Some(capped.into_boxed_str())
+}
+
+fn script_notice_body(bg: Option<&super::BackgroundResult>, raw_text: Option<&str>) -> Option<Box<str>> {
+    let raw = match bg {
+        Some(b) => b.body.as_str(),
+        None => {
+            let t = raw_text?.trim();
+            if matches!(t, "" | "Script finished" | "Script failed" | "Script cancelled") {
+                return None;
+            }
+            t
+        }
+    };
+    cap_job_body(raw)
 }
 
 /// How a background shell or subagent ended (`metadata.state`).
@@ -159,8 +199,8 @@ pub fn parse_inbox_notice(v: &Value) -> Option<Notice> {
     Some(Notice { id: s(id), kind })
 }
 
-fn model_ref(v: &Value) -> Option<ModelRef> {
-    v.is_object().then(|| ModelRef::parse(v))
+fn model_ref(v: &Value) -> Option<Arc<ModelRef>> {
+    v.is_object().then(|| intern_model(ModelRef::parse(v)))
 }
 
 fn instructions(sources: Vec<String>) -> NoticeKind {
@@ -179,7 +219,7 @@ fn kind(ty: &str, m: &Value) -> Option<NoticeKind> {
     Some(match ty {
         "idle" => NoticeKind::Idle,
         "agent-switched" => NoticeKind::Agent { agent: s(&m["agent"]), previous: m["previous"].as_str().map(str::to_owned) },
-        "model-switched" => NoticeKind::Model { model: ModelRef::parse(&m["model"]), previous: model_ref(&m["previous"]) },
+        "model-switched" => NoticeKind::Model { model: intern_model(ModelRef::parse(&m["model"])), previous: model_ref(&m["previous"]) },
         "location-switched" => NoticeKind::Moved {
             directory: s(&m["location"]["directory"]),
             previous: m["previous"]["location"]["directory"].as_str().map(str::to_owned),
@@ -217,11 +257,13 @@ fn kind(ty: &str, m: &Value) -> Option<NoticeKind> {
                     .or_else(|| bg.as_ref().and_then(super::BackgroundResult::target_id))
                     .unwrap_or("");
                 let outcome = outcome_of(m["metadata"]["state"].as_str().or_else(|| bg.as_ref().and_then(|b| b.state.as_deref())));
+                let body = script_notice_body(bg.as_ref(), m["text"].as_str());
                 return Some(NoticeKind::Job {
                     id: id.to_owned(),
                     description: description.unwrap_or("Script").to_owned(),
                     script: Some(outcome),
                     required: outcome == Outcome::Error,
+                    body,
                 });
             }
             // Image, video, or unknown future `<background-result kind="...">` notices: tolerated
@@ -237,7 +279,7 @@ fn kind(ty: &str, m: &Value) -> Option<NoticeKind> {
                     .map(str::to_owned)
                     .or_else(|| bg.as_ref().and_then(super::BackgroundResult::fallback_description))
                     .unwrap_or_else(|| id.to_owned());
-                return Some(NoticeKind::Job { id: id.to_owned(), description: label, script: None, required });
+                return Some(NoticeKind::Job { id: id.to_owned(), description: label, script: None, required, body: None });
             }
             let text = description
                 .map(str::to_owned)
@@ -275,7 +317,7 @@ impl Transcript {
     /// Applies a notice event; returns whether it added one.
     pub(super) fn apply_notice(&mut self, ty: &str, d: &Value) -> bool {
         let Some(n) = from_event(ty, d) else { return false };
-        if self.messages.iter().any(|m| m.id() == n.id) {
+        if self.contains_id(&n.id) {
             return false;
         }
         self.messages.push(Message::Notice(n));
@@ -284,8 +326,15 @@ impl Transcript {
 
     /// The run ended (`session.execution.*`): its idle marker, under the id its message takes.
     pub(super) fn apply_idle(&mut self, d: &Value) -> bool {
-        let Some(id) = d["eventID"].as_str().map(|e| e.replacen("evt_", "msg_", 1)) else { return false };
-        if self.messages.iter().any(|m| m.id() == id) {
+        let Some(id) = d["executionEventID"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .or_else(|| d["eventID"].as_str().filter(|e| !e.is_empty()))
+            .map(|e| e.replacen("evt_", "msg_", 1))
+        else {
+            return false;
+        };
+        if self.contains_id(&id) {
             return false;
         }
         self.messages.push(Message::Notice(Notice { id, kind: NoticeKind::Idle }));
@@ -297,6 +346,6 @@ impl Transcript {
         self.messages.iter().rev().find_map(|m| match m {
             Message::Assistant(a) => Some(a),
             _ => None,
-        })?.retry.as_ref()
+        })?.retry()
     }
 }

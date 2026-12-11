@@ -61,6 +61,25 @@ struct Key {
     directory: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlagsPollStamp {
+    source: (u64, u64),
+    checkout: (u64, u64),
+    route: (u64, u64),
+    tabs: (u64, u64),
+    sessions_lineage: (u64, u64),
+    default_dir: (u64, u64),
+    flags_slot: (u64, u64),
+    shows_sidebar: bool,
+    settings_open: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlagsPollCache {
+    stamp: FlagsPollStamp,
+    retry_due: Option<f64>,
+}
+
 #[derive(Default)]
 pub(crate) struct LocationFlags {
     entries: HashMap<Key, FlagEntry>,
@@ -75,6 +94,8 @@ pub(crate) struct LocationFlags {
     shown: HashMap<ServerKey, Key>,
     /// The id the next fetch carries.
     next_req: u64,
+    /// Untracked O(1) short-circuit cache for [`poll`].
+    poll_stamp: std::cell::Cell<Option<FlagsPollCache>>,
 }
 
 impl LocationFlags {
@@ -110,6 +131,14 @@ impl LocationFlags {
         self.entries.iter().any(|(k, v)| k.server == *server && pick(v))
     }
 
+    fn retry_due(&self, server: &ServerKey, raw_dir: Option<&str>) -> Option<f64> {
+        let key = self.resolve_key(server, raw_dir);
+        match self.entries.get(&key) {
+            Some(FlagEntry::Retry { due, .. }) => Some(*due),
+            _ => None,
+        }
+    }
+
     /// What `Event::Ensure` would do, without changing anything.
     fn plan(&self, server: &ServerKey, raw_dir: Option<&str>, now: f64) -> (Key, bool, Plan) {
         let key = self.resolve_key(server, raw_dir);
@@ -124,6 +153,18 @@ impl LocationFlags {
         (key, reopened, plan)
     }
 
+    /// What `Event::EnsureDefault` would do for `server`'s default location, without touching `shown`.
+    fn plan_default(&self, server: &ServerKey, now: f64) -> (Key, Plan) {
+        let key = self.resolve_key(server, None);
+        let plan = match self.entries.get(&key) {
+            None => Plan::Fetch(0),
+            Some(FlagEntry::Retry { due, attempt, .. }) if now >= *due => Plan::Fetch(*attempt),
+            Some(FlagEntry::Dormant(_)) => Plan::Fetch(0),
+            Some(_) => Plan::Nothing,
+        };
+        (key, plan)
+    }
+
     /// Whether `event` would change anything, so callers only take the tracked slot then.
     fn touches(&self, event: &Event, now: f64) -> bool {
         let pending = |e: &FlagEntry| matches!(e, FlagEntry::Pending { .. });
@@ -133,13 +174,17 @@ impl LocationFlags {
                 let (_, reopened, plan) = self.plan(server, raw_dir.as_deref(), now);
                 reopened || plan != Plan::Nothing
             }
+            Event::EnsureDefault(server) => self.plan_default(server, now).1 != Plan::Nothing,
             Event::Hidden(server) => self.shown.contains_key(server),
             Event::Answered { .. } => true,
             Event::ConfigUpdated { server, raw_dir: Some(raw) } => {
                 self.entries.contains_key(&self.resolve_key(server, Some(raw))) || self.any(server, pending)
             }
-            Event::ConfigUpdated { server, raw_dir: None } | Event::ServerReconnected(server) | Event::ConnectionReplaced(server) => {
+            Event::ConfigUpdated { server, raw_dir: None } | Event::ConnectionReplaced(server) => {
                 self.any(server, active)
+            }
+            Event::ServerReconnected(server) => {
+                self.shown.contains_key(server) || self.any(server, active)
             }
             Event::LocationShutdown { server, raw_dir } => {
                 self.entries.contains_key(&self.resolve_key(server, Some(raw_dir))) || self.any(server, pending)
@@ -157,6 +202,8 @@ enum Plan {
 
 enum Event {
     Ensure { server: ServerKey, raw_dir: Option<String> },
+    /// Ensures `server`'s default-location flags are loaded without changing `shown`.
+    EnsureDefault(ServerKey),
     /// The window shows no location on `server` (Home, Automations, a tab not known yet).
     Hidden(ServerKey),
     Answered { server: ServerKey, req: u64, raw_dir: Option<String>, outcome: FlagsOutcome },
@@ -193,6 +240,17 @@ fn step(state: &mut LocationFlags, event: Event, now: f64) -> Vec<Effect> {
                     }
                     let dir = raw_dir.or_else(|| state.raw_dirs.get(&key).cloned());
                     vec![state.fetch(key, dir, attempt, previous, Vec::new())]
+                }
+            }
+        }
+        Event::EnsureDefault(server) => {
+            let (key, plan) = state.plan_default(&server, now);
+            match plan {
+                Plan::Nothing => Vec::new(),
+                Plan::Wake(due) => vec![Effect::WakeAt(due)],
+                Plan::Fetch(attempt) => {
+                    let previous = state.entries.remove(&key).and_then(FlagEntry::take_previous);
+                    vec![state.fetch(key, None, attempt, previous, Vec::new())]
                 }
             }
         }
@@ -267,11 +325,32 @@ fn step(state: &mut LocationFlags, event: Event, now: f64) -> Vec<Effect> {
             }
             keys.into_iter().map(|key| state.refresh(key)).collect()
         }
-        Event::ConfigUpdated { server, raw_dir: None } | Event::ServerReconnected(server) => {
+        Event::ConfigUpdated { server, raw_dir: None } => {
             // Refetch active entries, keeping their last values meanwhile; Dormant entries stay
             // untouched so an evicted location is not booted again (`solid-flag.test.ts:95-113`).
             let keys = state.keys(&server, |e| !matches!(e, FlagEntry::Dormant(_)));
             keys.into_iter().map(|key| state.refresh(key)).collect()
+        }
+        Event::ServerReconnected(server) => {
+            // After a server restart/reconnect, refresh the currently shown location (even if
+            // previously parked `Dormant`) and park off-screen locations into `Dormant` so
+            // background tab directories do not boot cold server Locations.
+            let shown = state.shown.get(&server).cloned();
+            let mut effects = Vec::new();
+            for key in state.keys(&server, |e| !matches!(e, FlagEntry::Dormant(_))) {
+                if shown.as_ref() != Some(&key)
+                    && let Some(entry) = state.entries.remove(&key)
+                {
+                    state.entries.insert(key, FlagEntry::Dormant(entry.take_previous()));
+                }
+            }
+            if let Some(key) = shown {
+                if let Some(FlagEntry::Pending { shut, .. }) = state.entries.get_mut(&key) {
+                    shut.clear();
+                }
+                effects.push(state.refresh(key));
+            }
+            effects
         }
         Event::LocationShutdown { server, raw_dir } => {
             let key = state.resolve_key(&server, Some(&raw_dir));
@@ -352,22 +431,74 @@ fn apply(s: &mut App, event: Event, tx: Option<&mut rune::Tx>) {
 
 /// Polls flag loading (and backoff retries) for the routed location on the active live server.
 pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
-    if !matches!(&*s.source, Source::Live { requests: Some(_), .. }) || s.settings_open() {
+    if !matches!(rune::Tracked::untracked(&s.source), Source::Live { requests: Some(_), .. }) {
         return false;
     }
+    let shows_sidebar = s.shows_sidebar();
+    let settings_open = s.settings_open();
+    let stamp = FlagsPollStamp {
+        source: (rune::Tracked::id(&s.source), rune::Tracked::version(&s.source)),
+        checkout: (rune::Tracked::id(s.checkout.tracked()), rune::Tracked::version(s.checkout.tracked())),
+        route: (rune::Tracked::id(&s.route), rune::Tracked::version(&s.route)),
+        tabs: (rune::Tracked::id(&s.tabs), rune::Tracked::version(&s.tabs)),
+        sessions_lineage: crate::session_cost::sessions_lineage_version(s),
+        default_dir: (rune::Tracked::id(&s.default_dir), rune::Tracked::version(&s.default_dir)),
+        flags_slot: (s.kernel.slots.cell_id(&FLAGS), s.kernel.slots.version(&FLAGS)),
+        shows_sidebar,
+        settings_open,
+    };
+    let now = *s.clock;
+    if let Some(cached) = s.kernel.slots.untracked(&FLAGS).poll_stamp.get()
+        && cached.stamp == stamp
+        && cached.retry_due.is_none_or(|due| now < due)
+    {
+        return false;
+    }
+    let finish = |s: &App, mut stamp: FlagsPollStamp, check_shown: bool| {
+        let store = s.kernel.slots.untracked(&FLAGS);
+        let srv = crate::servers::runtime::active(s);
+        let default_due = (stamp.shows_sidebar || stamp.settings_open)
+            .then(|| store.retry_due(srv, None))
+            .flatten();
+        let shown_due = check_shown
+            .then(|| store.shown.get(srv))
+            .flatten()
+            .and_then(|k| match store.entries.get(k) {
+                Some(FlagEntry::Retry { due, .. }) => Some(*due),
+                _ => None,
+            });
+        let retry_due = match (default_due, shown_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        stamp.flags_slot = (s.kernel.slots.cell_id(&FLAGS), s.kernel.slots.version(&FLAGS));
+        store.poll_stamp.set(Some(FlagsPollCache { stamp, retry_due }));
+    };
     let server = crate::servers::runtime::active(s).clone();
+    if shows_sidebar {
+        // Sidebar multi-select reads default-location flags (`createSidebarMultiSelectEnabled`).
+        apply(s, Event::EnsureDefault(server.clone()), Some(tx));
+    }
+    if settings_open {
+        // Settings > Secrets is gated on the server's default-location `env_secrets` flag.
+        apply(s, Event::Ensure { server, raw_dir: None }, Some(tx));
+        finish(s, stamp, false);
+        return false;
+    }
     let raw_dir = match &*s.route {
         Route::Session { id, server: routed } => {
             if *routed != server {
+                finish(s, stamp, false);
                 return false;
             }
-            match s.session(id) {
+            match s.session_untracked(id) {
                 Some(info) => Some((!info.directory.is_empty()).then(|| info.directory.clone())),
                 None => s.tab(id).map(|t| t.directory.clone()).filter(|d| !d.is_empty()).map(Some),
             }
         }
         Route::Draft(id) => {
             if s.tab(id).is_some_and(|t| t.server != server) {
+                finish(s, stamp, false);
                 return false;
             }
             let d = s.draft_dir();
@@ -380,6 +511,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
         None => Event::Hidden(server),
     };
     apply(s, event, Some(tx));
+    finish(s, stamp, true);
     false
 }
 
@@ -417,6 +549,7 @@ pub(crate) fn connection_replaced(s: &mut App, server: &ServerKey) {
 }
 
 /// Sets a feature flag directly for stories and headless verification scenes.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_fixture(s: &mut App, directory: Option<String>, name: &str, enabled: bool) {
     let server = crate::servers::runtime::active(s).clone();
     let store = s.kernel.slots.get_mut(&FLAGS);
@@ -437,7 +570,7 @@ pub(crate) fn set_fixture(s: &mut App, directory: Option<String>, name: &str, en
 /// Before the session loads its tab's directory stands in; with neither known it reads `false`
 /// rather than the default location's flags.
 pub(crate) fn flag(s: &App, session: &str, name: &str) -> bool {
-    let directory = match s.session(session) {
+    let directory = match s.session_untracked(session) {
         Some(info) => (!info.directory.is_empty()).then_some(info.directory.as_str()),
         None => match s.tab(session).map(|t| t.directory.as_str()).filter(|d| !d.is_empty()) {
             Some(dir) => Some(dir),
@@ -453,4 +586,46 @@ pub(crate) fn flag(s: &App, session: &str, name: &str) -> bool {
 /// The server's `full_codemode` flag (`packages/app/src/session/timeline/message-timeline.tsx:126`).
 pub(crate) fn full_codemode(s: &App, session: &str) -> bool {
     flag(s, session, "full_codemode")
+}
+
+/// State of boolean flag `name` at `server`'s default location: `None` while loading,
+/// `Some(enabled)` once loaded (matches `createEnvSecretsEnabled` / `flags.list() !== undefined`).
+pub(crate) fn server_flag_state(s: &App, server: &ServerKey, name: &str) -> Option<bool> {
+    let store = s.kernel.slots.get(&FLAGS);
+    let key = store.resolve_key(server, None);
+    let map = store.entries.get(&key).and_then(FlagEntry::map)?;
+    Some(map.get(name).copied().unwrap_or(false))
+}
+
+/// Whether any listed server (or the active server) reports boolean flag `name` at its default
+/// location (`createSidebarMultiSelectEnabled`, `sidebar-selection.tsx:167-175`).
+pub(crate) fn any_server_flag(s: &App, name: &str) -> bool {
+    let store = s.kernel.slots.get(&FLAGS);
+    if store.entries.is_empty() {
+        return false;
+    }
+    let check = |server: &ServerKey| {
+        let key = store.resolve_key(server, None);
+        store.entries.get(&key).and_then(FlagEntry::map).and_then(|m| m.get(name).copied()).unwrap_or(false)
+    };
+    if check(crate::servers::runtime::active(s)) {
+        return true;
+    }
+    crate::servers::registry::list(s).iter().any(|e| check(&e.key()))
+}
+
+/// The server's opt-in `env_secrets` flag at the active composer's workspace directory
+/// (`packages/app/src/secrets/enabled.ts`).
+pub(crate) fn env_secrets_for_composer(s: &App) -> bool {
+    let dir = s.composer_directory();
+    let raw = (!dir.is_empty()).then_some(dir.as_str());
+    let server = crate::servers::runtime::active(s);
+    let store = s.kernel.slots.get(&FLAGS);
+    let key = store.resolve_key(server, raw);
+    store
+        .entries
+        .get(&key)
+        .and_then(FlagEntry::map)
+        .and_then(|m| m.get("env_secrets").copied())
+        .unwrap_or(false)
 }

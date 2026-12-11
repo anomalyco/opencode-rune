@@ -626,6 +626,34 @@ string_enum! {
 }
 
 string_enum! {
+    /// Where an image stands (`Images.State`): an explicit machine, loading then loaded or failed.
+    pub enum ImageStatus {
+        /// Its bytes are on their way or decoding, off the UI thread.
+        Loading = "loading",
+        /// Decoded, with a size.
+        Loaded = "loaded",
+        /// It could not be read or decoded, or it has no pixels. It stays failed for the window's life, so later loads of the same source fail at once, as a browser remembers a broken image.
+        Failed = "failed",
+    }
+}
+
+string_enum! {
+    /// Where a video handle stands (`Video.State`): an explicit machine.
+    pub enum VideoStatus {
+        /// Opening the source or decoding its first frame.
+        Loading = "loading",
+        /// Loaded and paused.
+        Ready = "ready",
+        /// Actively playing frames.
+        Playing = "playing",
+        /// Reached the end without looping.
+        Ended = "ended",
+        /// The source could not be opened or decoded.
+        Failed = "failed",
+    }
+}
+
+string_enum! {
     /// An Office document's format.
     pub enum OfficeKind {
         /// Word.
@@ -684,6 +712,20 @@ string_enum! {
         Installing = "installing",
         /// Failed. `error` says why.
         Error = "error",
+    }
+}
+
+string_enum! {
+    /// The step a staging release is at, while `UpdaterState.progress` says how far it is.
+    pub enum UpdaterStage {
+        /// Downloading it: a delta patch or the full archive. `bytesDownloaded` and `totalBytes` say how much.
+        Downloading = "downloading",
+        /// Rebuilding it from the running version and a delta patch.
+        Patching = "patching",
+        /// Unpacking the downloaded archive.
+        Unpacking = "unpacking",
+        /// Checking its signature before it can install.
+        Verifying = "verifying",
     }
 }
 

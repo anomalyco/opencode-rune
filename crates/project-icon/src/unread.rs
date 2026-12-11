@@ -3,6 +3,7 @@
 //! transparent, including over a selected row. The dot and the letter remain native elements.
 
 use super::*;
+use crate::pixels::{Buf, RgbaImage};
 use rune::Pixels;
 
 #[derive(Hash, PartialEq, Eq)]
@@ -22,23 +23,41 @@ struct Key {
 #[derive(Default)]
 pub(super) struct Tiles(HashMap<Key, Pixels>);
 
+impl Tiles {
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .0
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Key>() + std::mem::size_of::<Pixels>() + 1);
+        for px in self.0.values() {
+            let (w, h) = px.size();
+            total = total.saturating_add((w as usize).saturating_mul(h as usize).saturating_mul(4));
+        }
+        total
+    }
+}
+
 fn color(c: Color) -> [u32; 4] { [c.r, c.g, c.b, c.a].map(f32::to_bits) }
 
 impl Icons {
     /// Desktop's session badge (`project-avatar.css`, `[data-unread]`). Letter tiles of the
     /// same colour share their notched face, independent of the letter. Logos keep their art.
+    #[inline]
     pub fn unread_face<'a>(&self, pal: &Palette, project: impl Into<Project<'a>>) -> El {
+        self.unread_face_inner(pal, project.into())
+    }
+
+    fn unread_face_inner(&self, pal: &Palette, p: Project<'_>) -> El {
         const PT: f32 = 16.0;
-        let p = project.into();
         let size = (PT * self.scale()).round().clamp(1.0, 256.0) as u32;
         let variant = chosen_color(p.color).unwrap_or(8);
         let chosen = (variant < 8).then_some(variant);
         let image = self.found(&p);
         let (art, src) = match &image {
-            None => (Art::Letter, None),
-            Some(Shown::Tile(i, src)) => (Art::Tile(i.id()), Some(src)),
-            Some(Shown::Mark(i, src)) => (Art::Mark(i.id()), Some(src)),
-            Some(Shown::Vector(_, hash, src)) => (Art::Vector(*hash), Some(src)),
+            Some(Shown::Tile(i, src)) if src.width() > 0 && src.height() > 0 => (Art::Tile(i.id()), Some(src)),
+            Some(Shown::Mark(i, src)) if src.width() > 0 && src.height() > 0 => (Art::Mark(i.id()), Some(src)),
+            Some(Shown::Vector(_, hash, src)) if src.width() > 0 && src.height() > 0 => (Art::Vector(*hash), Some(src)),
+            _ => (Art::Letter, None),
         };
         let mark = matches!(art, Art::Mark(_));
         let (bg, border) = if mark { (pal.tile, pal.ring) } else { pal.avatars[variant] };
@@ -52,7 +71,7 @@ impl Icons {
                 let logo_buf = src.map(|s| {
                     let side = if mark { (size as f32 * 0.75).round().max(1.0) as u32 } else { size };
                     let adapted = keycap::adapt_monochrome(s, pal.dark)
-                        .and_then(|px| image::RgbaImage::from_raw(s.width(), s.height(), px));
+                        .and_then(|px| RgbaImage::from_raw(s.width(), s.height(), px));
                     let buf = Buf::from_rgba8(adapted.as_ref().unwrap_or(s)).resize(side, side).to_rgba8();
                     (buf, side, (size - side) / 2)
                 });
@@ -122,7 +141,7 @@ impl Icons {
 
 /// A small, centre-cropped copy of a vector logo for the notched tile. Decode on the existing
 /// icon worker, never on the key that first puts an unread project on screen.
-pub(super) fn svg_miniature(bytes: &[u8]) -> Option<image::RgbaImage> {
+pub(super) fn svg_miniature(bytes: &[u8]) -> Option<RgbaImage> {
     let rgba = rune::image::svg_rgba_cover(bytes, PX).ok()?;
-    image::RgbaImage::from_raw(PX, PX, rgba)
+    RgbaImage::from_raw(PX, PX, rgba)
 }

@@ -33,9 +33,26 @@ pub(crate) use crate::boot_packet::from_cache;
 use crate::WindowFrame;
 use crate::boot_packet::{DOC_CAP, HEAD, LAZY_KEYS, PREVIEW_CAP, Writer, encode_frame};
 
+/// Maximum open session tabs whose `session_preview` rows are packed into the boot record.
+const BOOT_PREVIEW_TABS: usize = 16;
+/// Cumulative byte cap for non-primary open-tab previews in the boot record (`< 2 ms` cold read).
+const BOOT_PREVIEW_TOTAL_CAP: usize = 512 * 1024;
+
+fn push_preview_target(targets: &mut Vec<(String, String, bool)>, server: &str, session: &str, primary: bool) {
+    if server.is_empty() || session.is_empty() {
+        return;
+    }
+    if let Some(existing) = targets.iter_mut().find(|(s, id, _)| s == server && id == session) {
+        existing.2 |= primary;
+        return;
+    }
+    targets.push((server.to_owned(), session.to_owned(), primary));
+}
+
 pub fn rebuild(tx: &Connection) -> rusqlite::Result<usize> {
     let mut w = Writer { buf: vec![0u8; HEAD], count: 0 };
     let mut recent: Vec<(String, String)> = Vec::new();
+    let mut preview_targets: Vec<(String, String, bool)> = Vec::new();
     {
         let mut stmt = tx.prepare_cached(
             crate::boot_state_query(),
@@ -43,13 +60,37 @@ pub fn rebuild(tx: &Connection) -> rusqlite::Result<usize> {
         let mut q = stmt.query([])?;
         while let Some(r) = q.next()? {
             let (name, key, value) = (r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_str()?);
-            if name.starts_with("opencode.window.") && LAZY_KEYS.contains(&key) {
+            let is_window = name.starts_with("opencode.window.");
+            if is_window && LAZY_KEYS.contains(&key) {
                 continue;
             }
-            if key == "tabs.recent"
-                && let Some(k) = serde_json::from_str::<serde_json::Value>(value).ok().and_then(|v| v["key"].as_str().map(str::to_owned))
+            if is_window && key == "lastActiveUrl"
+                && let Some(opencode_kit::servers::key::Route::Session { server, session_id }) =
+                    serde_json::from_str::<String>(value).ok().as_deref().and_then(opencode_kit::servers::key::Route::parse)
             {
-                recent.push((name.to_owned(), k));
+                push_preview_target(&mut preview_targets, server.as_str(), &session_id, true);
+            } else if key == "tabs.recent"
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(value)
+                && let Some(k) = v["key"].as_str()
+            {
+                recent.push((name.to_owned(), k.to_owned()));
+                if let Some((server, session)) = session_of(k) {
+                    if let Some(routed) = v["routeSessionId"].as_str() {
+                        push_preview_target(&mut preview_targets, server, routed, true);
+                    }
+                    push_preview_target(&mut preview_targets, server, session, true);
+                }
+            } else if is_window && key == "tabs"
+                && let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(value)
+            {
+                for item in &items {
+                    if let Some(t) = opencode_servers::tabs::SessionTab::from_json(item) {
+                        if let Some(routed) = t.route_session_id.as_deref() {
+                            push_preview_target(&mut preview_targets, t.server.as_str(), routed, false);
+                        }
+                        push_preview_target(&mut preview_targets, t.server.as_str(), &t.session_id, false);
+                    }
+                }
             }
             w.push(Kind::State, name, key, value.as_bytes());
         }
@@ -64,14 +105,27 @@ pub fn rebuild(tx: &Connection) -> rusqlite::Result<usize> {
             let rev: i64 = tx.prepare_cached("SELECT rev FROM draft_rev WHERE key = ?1")?.query_row([&key], |r| r.get(0)).optional()?.unwrap_or(0);
             w.push(Kind::DraftRev, &key, "", &rev.to_le_bytes());
         }
-        if let Some((server, session)) = session_of(tab) {
-            let row: Option<(i64, Vec<u8>)> = tx.prepare_cached("SELECT updated_at, data FROM session_preview WHERE server = ?1 AND session = ?2")?.query_row([server, session], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            if let Some((at, data)) = row.filter(|(_, d)| d.len() <= PREVIEW_CAP) {
-                let mut v = at.to_le_bytes().to_vec();
-                v.extend_from_slice(&data);
-                w.push(Kind::Preview, server, session, &v);
-            }
+    }
+    preview_targets.sort_by_key(|(_, _, primary)| !*primary);
+    let mut packed_previews = 0usize;
+    let mut preview_bytes = 0usize;
+    for (server, session, primary) in &preview_targets {
+        if !primary && packed_previews >= BOOT_PREVIEW_TABS {
+            continue;
         }
+        let row: Option<(i64, Vec<u8>)> = tx
+            .prepare_cached("SELECT updated_at, data FROM session_preview WHERE server = ?1 AND session = ?2")?
+            .query_row([server.as_str(), session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((at, data)) = row.filter(|(_, d)| d.len() <= PREVIEW_CAP) else { continue };
+        if !primary && preview_bytes.saturating_add(data.len()) > BOOT_PREVIEW_TOTAL_CAP {
+            continue;
+        }
+        preview_bytes = preview_bytes.saturating_add(data.len());
+        packed_previews += 1;
+        let mut v = at.to_le_bytes().to_vec();
+        v.extend_from_slice(&data);
+        w.push(Kind::Preview, server, session, &v);
     }
     let frames: Vec<(String, WindowFrame)> = tx
         .prepare_cached("SELECT id, x, y, width, height, maximized, full_screen, display_x, display_y, display_w, display_h FROM window_state")?
@@ -110,6 +164,7 @@ pub fn rebuild(tx: &Connection) -> rusqlite::Result<usize> {
     tx.prepare_cached("INSERT INTO boot (id, data) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET data = excluded.data")?.execute([&bytes])?;
     // application_id is a signed 32-bit header field: the same bits.
     tx.execute_batch(&format!("PRAGMA application_id = {}", generation as i32))?;
+    super::writer::stats::record_boot_rebuild(bytes.len());
     Ok(bytes.len())
 }
 
@@ -188,16 +243,26 @@ pub fn read_raw(db: &Path) -> FastBoot {
     // The first 128 KiB: the header, page 2 and, with small pages, most of a record's overflow.
     let mut first = vec![0u8; FIRST_READ];
     let Some(n) = read_some(&file, &mut first, 0) else { return FastBoot::UseSqlite("unreadable") };
-    if n < 100 || &first[..16] != b"SQLite format 3\0" {
+    let Some(first) = first.get(..n) else { return FastBoot::UseSqlite("unreadable") };
+    let Some(hdr) = first.first_chunk::<100>() else {
+        return FastBoot::UseSqlite("not a database");
+    };
+    if &hdr[..16] != b"SQLite format 3\0" {
         return FastBoot::UseSqlite("not a database");
     }
-    let page_size = match u16::from_be_bytes([first[16], first[17]]) {
+    let page_size = match u16::from_be_bytes([hdr[16], hdr[17]]) {
         1 => 65536,
         n => usize::from(n),
     };
-    let usable = page_size - usize::from(first[20]);
-    let version = u32::from_be_bytes([first[60], first[61], first[62], first[63]]);
-    let generation = u32::from_be_bytes([first[68], first[69], first[70], first[71]]);
+    if !page_size.is_power_of_two() || !(512..=65536).contains(&page_size) {
+        return FastBoot::UseSqlite("invalid page size");
+    }
+    // SQLite fileformat2 §1.3.2: usable page size must be at least 480 bytes.
+    let Some(usable) = page_size.checked_sub(usize::from(hdr[20])).filter(|&u| u >= 480) else {
+        return FastBoot::UseSqlite("invalid usable size");
+    };
+    let version = u32::from_be_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+    let generation = u32::from_be_bytes([hdr[68], hdr[69], hdr[70], hdr[71]]);
     if !(super::schema::BASE_SCHEMA..=SCHEMA_VERSION).contains(&(version >> FLAG_BITS)) || version & FLAG_BOOT_PAGE2 == 0 {
         return FastBoot::UseSqlite("boot isn't on page 2");
     }
@@ -205,10 +270,9 @@ pub fn read_raw(db: &Path) -> FastBoot {
         return FastBoot::UseSqlite("seed unsettled");
     }
     // Pages smaller than 64 KiB: page 2 is already in the first read.
-    if n < 2 * page_size {
+    if first.len() < 2 * page_size {
         return FastBoot::UseSqlite("short read");
     }
-    let first = &first[..n];
     let Some(record) = leaf_blob(&file, first, page_size, usable) else { return FastBoot::UseSqlite("unexpected page layout") };
     let stamped = record.get(4..8).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
     if stamped != Some(generation) {
@@ -263,44 +327,52 @@ pub(super) fn read_some(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Op
 /// The boot row's `data` from page 2, following its overflow pages: from `first` (the file's
 /// start, already read) when they're in it, one positioned read each when not.
 fn leaf_blob(file: &std::fs::File, first: &[u8], page_size: usize, usable: usize) -> Option<Vec<u8>> {
-    let page = first.get(page_size..2 * page_size)?;
-    if page[0] != 0x0D || u16::from_be_bytes([page[3], page[4]]) == 0 {
+    let page = first.get(page_size..page_size.checked_mul(2)?)?;
+    let phdr = page.first_chunk::<10>()?;
+    if phdr[0] != 0x0D || u16::from_be_bytes([phdr[3], phdr[4]]) == 0 {
         return None;
     }
-    let at = usize::from(u16::from_be_bytes([page[8], page[9]]));
+    let at = usize::from(u16::from_be_bytes([phdr[8], phdr[9]]));
     let (payload, n) = varint(page.get(at..)?)?;
-    let (rowid, m) = varint(page.get(at + n..)?)?;
+    let (rowid, m) = varint(page.get(at.checked_add(n)?..)?)?;
     if rowid != 1 {
         return None;
     }
     let payload = usize::try_from(payload).ok()?;
-    let start = at + n + m;
+    let start = at.checked_add(n)?.checked_add(m)?;
     let local = local_size(payload, usable);
-    let cell = page.get(start..start + local)?;
+    let cell_end = start.checked_add(local)?;
+    let cell = page.get(start..cell_end)?;
     // The usual case: the whole record on the page, its value copied out once.
     if local == payload {
         let (from, len) = data_column(cell)?;
-        return Some(cell.get(from..from + len)?.to_vec());
+        return Some(cell.get(from..from.checked_add(len)?)?.to_vec());
     }
     let mut bytes = Vec::with_capacity(payload);
     bytes.extend_from_slice(cell);
     {
-        let mut next = u32::from_be_bytes(page.get(start + local..start + local + 4)?.try_into().ok()?);
+        let mut next = u32::from_be_bytes(*page.get(cell_end..)?.first_chunk::<4>()?);
+        let max_chunk = usable.checked_sub(4)?;
         let mut overflow = vec![0u8; page_size];
         while bytes.len() < payload {
-            let at = usize::try_from(next).ok()?.checked_sub(1)? * page_size;
-            let page: &[u8] = match first.get(at..at + page_size) {
+            let at = usize::try_from(next).ok()?.checked_sub(1)?.checked_mul(page_size)?;
+            let page: &[u8] = match at.checked_add(page_size).and_then(|end| first.get(at..end)) {
                 Some(p) => p,
                 None if read_some(file, &mut overflow, at as u64)? == page_size => &overflow,
                 None => return None,
             };
-            next = u32::from_be_bytes(page[..4].try_into().ok()?);
-            let take = (payload - bytes.len()).min(usable - 4);
-            bytes.extend_from_slice(&page[4..4 + take]);
+            let (next_hdr, rest) = page.split_first_chunk::<4>()?;
+            next = u32::from_be_bytes(*next_hdr);
+            let take = (payload - bytes.len()).min(max_chunk);
+            bytes.extend_from_slice(rest.get(..take)?);
         }
     }
     let (from, len) = data_column(&bytes)?;
-    bytes.truncate(from + len);
+    let end = from.checked_add(len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    bytes.truncate(end);
     bytes.drain(..from);
     Some(bytes)
 }
@@ -311,15 +383,18 @@ fn data_column(record: &[u8]) -> Option<(usize, usize)> {
     let (header, h) = varint(record)?;
     let header = usize::try_from(header).ok()?;
     let (t0, k0) = varint(record.get(h..)?)?;
-    let (t1, _) = varint(record.get(h + k0..)?)?;
+    let (t1, _) = varint(record.get(h.checked_add(k0)?..)?)?;
     if t1 < 12 || t1 % 2 != 0 {
         return None;
     }
-    Some((header + serial_len(t0)?, usize::try_from((t1 - 12) / 2).ok()?))
+    Some((header.checked_add(serial_len(t0)?)?, usize::try_from((t1 - 12) / 2).ok()?))
 }
 
 /// How much of a table leaf cell's payload stays on the page (fileformat2 §1.6).
 pub(super) fn local_size(payload: usize, usable: usize) -> usize {
+    if usable < 480 {
+        return 0;
+    }
     let max = usable - 35;
     if payload <= max {
         return payload;

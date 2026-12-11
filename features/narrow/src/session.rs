@@ -37,7 +37,7 @@ pub struct NarrowView {
     pub title: String,
     pub order: f64,
     pub kind: Kind,
-    pub icon: &'static rune::Icon,
+    pub icon: rune::IconSource,
 }
 
 /// Every narrow view the window offers, in ascending order.
@@ -155,7 +155,7 @@ fn tab<H: NarrowHost + 'static>(p: &Pal, key: &str, label: &str, selected: bool,
         .pb(6.0 + hairline)
         .center()
         .hover_group()
-        .on_press_tx(press)
+        .on_press(press)
         .border_sides([0.0, 0.0, 1.0, 0.0], if selected { p.faint } else { rune::Color::TRANSPARENT })
         .child(text(label.to_owned()).font(TAB).color(if selected { p.text } else { p.muted }).group_color(p.text).truncate())
 }
@@ -201,12 +201,12 @@ pub fn more<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
         // after the panel's view (`mb-2 !justify-start`), then what the panel draws for it.
         let back = s.narrow_state().more.nested().map(|_| {
             let title = all.iter().find(|v| v.id == view).map(|v| v.title.clone()).unwrap_or_default();
-            let button = opencode_ui::widgets::button(title, rune_kit::ButtonVariant::Ghost).icon(&ic::ARROW_LEFT).build(kit(p));
+            let button = opencode_ui::widgets::button(title, rune_kit::ButtonVariant::Ghost).icon(&ic::ARROW_LEFT).build(&kit(p));
             row().key("narrow-more-back").w_full().mb(8.0).child(
                 button
                     .key("narrow-more-back-button")
                     .label_static(t!("common.goBack"))
-                    .on_press_tx(|s: &mut H, tx: &mut Tx| more_back(s, tx)),
+                    .on_press(|s: &mut H, tx: &mut Tx| more_back(s, tx)),
             )
         });
         let body = col().key(format!("narrow-more-{view}-body")).w_full().min_h(0.0);
@@ -245,8 +245,8 @@ pub fn more<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
             .radius(4.0)
             .hover(if current && !drawer { rune::Color::TRANSPARENT } else { p.hover })
             .hover_motion(INSTANT, INSTANT)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| pick_more_row(s, &view, drawer, tx))
-            .child(icon(v.icon, 16.0).color(p.icon_muted))
+            .on_press(move |s: &mut H, tx: &mut Tx| pick_more_row(s, &view, drawer, tx))
+            .child(icon(&v.icon, 16.0).color(p.icon_muted))
             .child(text(v.title.clone()).font(MENU).color(p.text).truncate().grow(1.0).shrink().min_w(0.0));
         if current && !drawer {
             r = r.fill(p.pressed).child(icon(&ic::CHECK, 16.0).color(p.icon_muted).ml(4.0));

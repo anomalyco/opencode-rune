@@ -24,11 +24,15 @@ pub mod view;
 pub mod width;
 
 use opencode_ui::keymap::Bind;
-use rune::{El, Icon, Tx};
+use rune::{El, Icon, IconSource, Tx};
 use opencode_ui::palette::Pal;
 
 pub use host::{PanelChrome, PanelsHost};
 pub use keys::{closing_side_entry, panels_ime, panels_key, poll_panels, select_adjacent_side_tab};
+pub use menus::{
+    LAUNCHER_POSE_SCROLL, PANELS_KNOB_GROUP, PosePaneTarget, designated_pose_pane,
+    launcher_pose_scroll,
+};
 pub use opencode_runtime::DockPlacement;
 pub use state::{
     BackgroundOpen, BackgroundOpenEvent, CloseTabGuard, CloseTabGuardEffect, CloseTabGuardEvent, EdgeFlight,
@@ -37,7 +41,7 @@ pub use state::{
     adopt_child_strip, all_panels, bottom_open, bottom_stored_open, close_side_tab, dismiss_side_new_tab, find_panel,
     hide_side_tab,
     keeping_keyboard, live_new_tabs, move_side_tab, open_side_new_tab, open_side_tab, open_side_tab_for_session,
-    pane_shown_tab, panes_shown, promote_preview_tab, release_strip_width_holds, reopen_closed_side_tab, resolve_side_region, select_side_tab,
+    pane_shown_tab, panes_shown, peek_resolved_side_region, promote_preview_tab, release_strip_width_holds, reopen_closed_side_tab, resolve_side_region, select_side_tab,
     session_side, session_side_mut, show_pane_tab, show_side_tab, shown_new_tab, side_mounted, side_open,
     side_stored_open, side_tab_visible, tab_state, toggle_bottom_region, toggle_side_region,
 };
@@ -108,7 +112,7 @@ pub struct PanelTabDesc {
     /// Accessible title and visible label in the tab strip.
     pub title: String,
     /// Leading 14pt icon in the tab trigger.
-    pub icon: Option<&'static Icon>,
+    pub icon: Option<IconSource>,
     /// Optional short count or status badge after the title (e.g. changed file count).
     pub badge: Option<String>,
     /// Listed before stored tabs without being opened, never closed or dragged.
@@ -153,8 +157,8 @@ impl PanelTabDesc {
         }
     }
 
-    pub fn icon(mut self, icon: &'static Icon) -> Self {
-        self.icon = Some(icon);
+    pub fn icon(mut self, icon: impl Into<IconSource>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 
@@ -228,7 +232,7 @@ pub struct PanelLauncherDesc {
     pub id: &'static str,
     pub title: String,
     pub description: Option<String>,
-    pub icon: &'static Icon,
+    pub icon: IconSource,
     /// The commands whose chord the entry shows: the first one bound on this platform.
     pub shortcut: &'static [Bind],
     /// Ascending display order (Desktop: Review = 10, Browser = 15, Terminal = 20, Open file = 30).
@@ -240,8 +244,8 @@ pub struct PanelLauncherDesc {
 }
 
 impl PanelLauncherDesc {
-    pub fn new(id: &'static str, title: impl Into<String>, icon: &'static Icon, order: i32) -> Self {
-        Self { id, title: title.into(), description: None, icon, shortcut: &[], order, opened: false, command: None }
+    pub fn new(id: &'static str, title: impl Into<String>, icon: impl Into<IconSource>, order: i32) -> Self {
+        Self { id, title: title.into(), description: None, icon: icon.into(), shortcut: &[], order, opened: false, command: None }
     }
 
     pub fn description(mut self, description: Option<String>) -> Self {

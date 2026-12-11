@@ -199,12 +199,7 @@ fn apply_render_effect(
     if effect == RenderModeEffect::None {
         return None;
     }
-    #[cfg(target_os = "linux")]
-    {
-        t.shown = visible;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = visible;
+    t.shown = visible;
 
     match effect {
         RenderModeEffect::None => None,
@@ -237,10 +232,11 @@ fn apply_render_effect(
                 );
             }
             t.awake.store(true, Ordering::Release);
+            let base = crate::input_fps::pane_fps(id);
             let fps = if crate::input_fps::is_boosted(id) {
-                crate::input_fps::AGENT_INPUT_FPS.max(crate::input_fps::pane_fps())
+                crate::input_fps::AGENT_INPUT_FPS.max(base)
             } else {
-                crate::input_fps::pane_fps()
+                base
             };
             t.host.set_windowless_frame_rate(fps);
             t.host.was_hidden(0);
@@ -259,21 +255,21 @@ fn apply_render_effect(
                 }
             }
             if visible && focused {
-                t.host.set_focus(1);
+                t.set_focus(true);
             }
             t.host.invalidate(PaintElementType::default());
             unfreeze.then_some(false)
         }
         RenderModeEffect::BecameVisible => {
             if focused {
-                t.host.set_focus(1);
+                t.set_focus(true);
             }
             t.host.invalidate(PaintElementType::default());
             None
         }
         RenderModeEffect::BecameBackground => {
             if !t.is_popup {
-                t.host.set_focus(0);
+                t.set_focus(false);
             }
             None
         }
@@ -287,7 +283,7 @@ fn apply_render_effect(
             t.awake.store(false, Ordering::Release);
             t.screen_info_sync.step(crate::frame_crop::ScreenInfoEvent::Cleared);
             crate::input_fps::clear(id);
-            t.host.set_focus(0);
+            t.set_focus(false);
             t.host.was_hidden(1);
             t.host.set_windowless_frame_rate(1);
             // On Windows trim the 5-slot ring down to 1 last-frame snapshot (80% freed at once);
@@ -354,7 +350,9 @@ impl EngineManager {
         if self.focused_tab == Some(tab_id) {
             self.focused_tab = None;
         }
-        crate::input_fps::clear(tab_id);
+        crate::input_fps::remove_pane(tab_id);
+        #[cfg(target_os = "macos")]
+        crate::handlers::clear_macos_tab_accepted_frame(tab_id);
     }
 
     /// Host-authoritative eviction of a hidden tab's retained GPU snapshot (`HostMsg::DropHiddenFrame`).
@@ -535,7 +533,7 @@ impl EngineManager {
             self.visible_tabs.insert(tab_id);
         }
         for (&id, t) in &self.tabs {
-            t.host.set_focus(i32::from(id == tab_id));
+            t.set_focus(id == tab_id);
         }
         self.sync_tab_visibility();
         // If already visible, `sync_tab_visibility` emitted `None`; keep legacy repaint on FocusTab.
@@ -555,17 +553,22 @@ impl EngineManager {
             self.visible_tabs.insert(engine_tab_id);
         }
         for (&id, t) in &self.tabs {
-            t.host.set_focus(i32::from(id == engine_tab_id));
+            t.set_focus(id == engine_tab_id);
         }
         self.sync_tab_visibility();
     }
 
     pub(super) fn on_tab_opened(&mut self, tab_id: u64, focused: bool, is_popup: bool) {
         if is_popup {
-            self.focused_tab = Some(tab_id);
+            if let Some(prev) = self.focused_tab.replace(tab_id)
+                && prev != tab_id
+                && let Some(old) = self.tabs.get(&prev)
+            {
+                old.clipboard_gate.set_focused(false);
+            }
             if let Some(t) = self.tabs.get(&tab_id) {
                 t.host.was_hidden(0);
-                t.host.set_focus(1);
+                t.set_focus(true);
             }
         } else if focused {
             self.focused_tab = Some(tab_id);
@@ -575,7 +578,7 @@ impl EngineManager {
             }
             for (&id, existing) in &self.tabs {
                 if !existing.is_popup {
-                    existing.host.set_focus(i32::from(id == tab_id));
+                    existing.set_focus(id == tab_id);
                 }
             }
         } else if self.lifecycle_mode == LifecycleMode::Legacy {

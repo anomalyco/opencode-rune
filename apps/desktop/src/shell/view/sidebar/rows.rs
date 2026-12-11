@@ -30,6 +30,8 @@ pub(super) struct SessionRow<'a> {
     pub depth: usize,
     /// The project avatar at its start, where no project header names it.
     pub project: Option<&'a model::Project>,
+    /// Multi-select key override (`ProjectSessionRow`'s `selectionKey`).
+    pub selection_key: Option<String>,
 }
 
 /// `ProjectSessionRow`: 28 tall, 32 in (14 more per step), its title in the text colour while
@@ -37,6 +39,9 @@ pub(super) struct SessionRow<'a> {
 /// its menu on a right-click. A press opens it.
 pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     let id = r.session.id.clone();
+    let sel_key = r.selection_key.unwrap_or_else(|| format!("project:{}\0{}", r.server.as_str(), id));
+    let multi_selected = super::selection::is_selected(s, &sel_key);
+    let highlighted = r.active || multi_selected;
     let mark = match s.tab_status(&id) {
         Some(crate::TabStatus::Busy) => Some(activity_ring(p).key("ring")),
         _ if crate::session_menu::preferences::muted(r.server, &id) => Some(super::pins::muted_mark(p)),
@@ -48,6 +53,8 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     let start = 32.0 + 14.0 * r.depth as f32;
     let title = crate::tabs::tab_title(&r.session.title);
     let open = id.clone();
+    let sel_press = sel_key.clone();
+    let sel_ctx = sel_key;
     let mut row = row()
         .key(key)
         .role("button")
@@ -60,11 +67,16 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
         .center_y()
         .radius(6.0)
         .focus_inset(p)
-        .hover(if r.active { Color::TRANSPARENT } else { p.hover })
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.open(&open, tx));
+        .hover(if highlighted { Color::TRANSPARENT } else { p.hover })
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if super::selection::handle_press(s, &sel_press, tx) {
+                return;
+            }
+            s.open(&open, tx);
+        });
     // Rename from its menu opens the Rename dialog (`project-session-row.tsx:185-197`).
     let target = Target::on(r.server, &id, Spot::Row);
-    row = row.child(text(title).key("title").font(UI_MED).color(if r.active { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
+    row = row.child(text(title).key("title").font(UI_MED).color(if highlighted { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
     if let Some(label) = r.label {
         row = row.child(text(label).key("server").font(LABEL).color(p.faint).shrink().truncate());
     }
@@ -76,10 +88,15 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     } else if let Some(proj) = r.project {
         row = row.child(el().key("avatar").pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(crate::icons::badge(s, p, Some(proj), &proj.name)));
     }
-    if r.active {
+    if highlighted {
         row = row.fill(p.pressed);
     }
-    crate::session_menu::on_dialog(row, target)
+    row.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+        if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
+            return;
+        }
+        crate::session_menu::open_dialog(s, target.clone(), press, tx);
+    })
 }
 
 /// A group's lead: a project's avatar, a server's glyph, or Other's dots.
@@ -115,7 +132,7 @@ pub(super) fn group_header(s: &App, p: &Pal, key: &str, label: String, lead: Lea
         .center_y()
         .radius(6.0)
         .focus_inset(p)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             let c = &mut s.project_state.customize.collapsed;
             let next = !c.get(&toggle_key).copied().unwrap_or(false);
@@ -152,7 +169,7 @@ pub(super) fn group_header(s: &App, p: &Pal, key: &str, label: String, lead: Lea
     if let Some((dir, server)) = new_session {
         let b = super::super::home::projects::icon_button(p, &format!("{key}-new"), t!("command.session.new"), &ic::EDIT, false)
             .absolute(0.0, 0.0)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 if server != *crate::servers::runtime::active(s) {
                     crate::servers::runtime::switch(s, &server);
                 }
@@ -266,9 +283,9 @@ pub(super) struct RecentTabRow<'a> {
     pub mark: Option<rune_kit::shell::TabItemStatus>,
     pub subtitle: Option<String>,
     pub editor: Option<El>,
-    pub dragging: bool,
     pub hide_avatar: bool,
     pub show_hints: bool,
+    pub selection_key: String,
 }
 
 /// One virtualized Recent / Consolidated List session row, matching vertical `TabStrip`
@@ -282,6 +299,8 @@ pub(super) fn recent_tab_row(
 ) -> El {
     use rune_kit::shell::TabItemStatus;
     let id = &row_data.info.id;
+    let multi_selected = super::selection::is_selected(s, &row_data.selection_key);
+    let highlighted = row_data.active || multi_selected;
     let title = crate::tabs::tab_title(&row_data.info.title);
     let editing = row_data.editor.is_some();
     let two_line = row_data.subtitle.is_some();
@@ -293,7 +312,7 @@ pub(super) fn recent_tab_row(
     };
     let lead = row().key("avatar").size(16.0, 16.0).center().a11y_hidden().child(avatar);
     let font = TextStyle { weight: UI_MED.weight, tracking: 0.0, ..UI };
-    let ink = if row_data.active || editing { p.text } else { p.faint };
+    let ink = if highlighted || editing { p.text } else { p.faint };
     let title_el = match row_data.editor {
         Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).mr(4.0).child(field),
         None if row_data.mark.is_some() => row()
@@ -301,12 +320,9 @@ pub(super) fn recent_tab_row(
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .py(2.0)
-            .mt(-2.0)
-            .mb(-2.0)
             .mr(24.0)
             .dir(rune::Direction::Auto)
-            .clip_fade_linear(0.0, 0.0, 16.0, 0.0)
+            .clip_fade_x_linear(0.0, 16.0)
             .child(text(title.clone()).key("label").font(font).color(ink).grow(1.0).shrink().truncate_fade_width(0.0).a11y_hidden()),
         None => row()
             .key("title")
@@ -330,8 +346,8 @@ pub(super) fn recent_tab_row(
         .focus_inset(p)
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
-        .fill(if row_data.active || editing { p.pressed } else if row_data.marked { p.hover } else { Color::TRANSPARENT });
-    if !row_data.active && !editing && !row_data.marked {
+        .fill(if highlighted || editing { p.pressed } else if row_data.marked { p.hover } else { Color::TRANSPARENT });
+    if !highlighted && !editing && !row_data.marked {
         r = r.hover(p.hover);
     }
     if let Some(sub) = row_data.subtitle {
@@ -348,19 +364,27 @@ pub(super) fn recent_tab_row(
     }
     if !editing {
         let (open_id, hover_id) = (id.clone(), id.clone());
+        let sel_press = row_data.selection_key.clone();
+        let sel_ctx = row_data.selection_key;
         r = r
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                if super::selection::handle_press(s, &sel_press, tx) {
+                    return;
+                }
                 s.open(&open_id, tx);
                 tx.scroll_into_view_in("recent-scroll", format!("rg-row-{open_id}"));
             })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 tx.live_only();
-                if inside {
-                    s.prefetch_session(&hover_id);
-                }
+                s.hover_prefetch(&hover_id, inside, tx);
             })
             .non_closable_tab::<App>()
-            .on_secondary_press(on_menu);
+            .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+                if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
+                    return;
+                }
+                on_menu(s, press, tx);
+            });
     }
     r = if row_data.muted {
         super::pins::marked_slot(r, super::pins::muted_mark(p), row_data.raw_mark)
@@ -374,10 +398,30 @@ pub(super) fn recent_tab_row(
             None => r.description_static(""),
         }
     };
-    let renaming = editing || crate::view::tab_strip::is_renaming_tab(s, crate::servers::runtime::active(s), id, false);
-    if row_data.show_hints && row_data.shortcut.is_none() && !renaming && !row_data.dragging {
-        r = r.layer_opacity(0.38);
-    }
     // After the handlers, which would make it a button.
     r.role("tab")
+}
+
+/// Side tab entering (⇧⌘T reopen) or closing: smoothly collapses height in lockstep with siblings
+/// gliding up (0 bounce, quick fade + subtle 0.96 scale), or instant under Reduce Motion.
+pub(crate) fn tab_transition(reduced_motion: bool) -> rune::Transition {
+    if reduced_motion {
+        rune::Transition::none()
+    } else {
+        rune::Transition::scale(0.96)
+            .springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.20, 0.0)))
+            .hold_layout()
+    }
+}
+
+/// Section or tab-group block mounting or dissolving: holds flex layout height while collapsing so
+/// sibling rows never glide on top of an exiting header/row.
+pub(crate) fn block_transition(reduced_motion: bool) -> rune::Transition {
+    if reduced_motion {
+        rune::Transition::none()
+    } else {
+        rune::Transition::opacity()
+            .springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.18, 0.0)))
+            .hold_layout()
+    }
 }

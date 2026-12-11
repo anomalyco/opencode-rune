@@ -28,7 +28,6 @@ struct Panel {
     list: Option<JsFn>,
     on_focus: Option<JsFn>,
     on_close: Option<JsFn>,
-    is_wide: Option<JsFn>,
     tab_title: Option<JsFn>,
     enabled: Option<JsFn>,
     closed_tab: Option<JsFn>,
@@ -86,8 +85,9 @@ pub fn providers(app: &App) -> Vec<PanelRegistration> {
                 return None;
             }
             let order = c.panels.iter().filter_map(|c| c.spec.order).min().unwrap_or(40) as i32;
-            // A transient panel's tabs leave the strip once its `list` no longer names them.
-            let transient = c.panels.iter().any(|c| c.spec.transient == Some(true));
+            // A transient panel's tabs leave the strip once its `list` no longer names them;
+            // a dormant plugin cannot answer `list`, so never mark it transient until it runs.
+            let transient = p.running() && c.panels.iter().any(|c| c.spec.transient == Some(true));
             Some(PanelRegistration::new(intern(&p.manifest.id), order, pane(c.panels.first().and_then(|f| f.spec.pane)), transient))
         })
         .collect()
@@ -158,7 +158,6 @@ fn panels(app: &App, plugin: &str) -> Option<(usize, Vec<Panel>)> {
             list: c.f("list").cloned(),
             on_focus: c.f("onFocus").cloned(),
             on_close: c.f("onClose").cloned(),
-            is_wide: c.f("isWide").cloned(),
             tab_title: c.f("tabTitle").cloned(),
             enabled: c.f("enabled").cloned(),
             closed_tab: c.f("closedTab").cloned(),
@@ -180,7 +179,7 @@ fn owner(all: &[Panel], tab: &str) -> Option<usize> {
     all.iter().position(|p| p.list.is_none() && p.spec.id == tab).or_else(|| all.iter().position(|p| p.list.is_some()))
 }
 
-fn icon_of(plugin: &str, spec: &PanelSpec) -> &'static rune::Icon {
+fn icon_of(plugin: &str, spec: &PanelSpec) -> rune::IconSource {
     resolve(plugin, spec.icon.as_deref().unwrap_or("window-analytics"))
 }
 
@@ -270,7 +269,7 @@ fn listed(app: &App, owner: &Plugin, list: &JsFn, plugin: &str, panel: &str, ses
 fn instance_tab(plugin: &str, spec: &PanelSpec, group: &'static str, t: &PanelTab) -> PanelTabDesc {
     let icon = match (&t.icon, &t.file) {
         (Some(name), _) => resolve(plugin, name),
-        (None, Some(file)) => rune_theme_opencode::file_icons::file(opencode_kit::path::basename(file)),
+        (None, Some(file)) => rune_theme_opencode::file_icons::file(opencode_kit::path::basename(file)).into(),
         (None, None) => icon_of(plugin, spec),
     };
     let mut tab = PanelTabDesc::new(t.instance.clone(), t.title.clone()).icon(icon).group(group).missing(t.missing == Some(true));
@@ -297,7 +296,7 @@ fn instance_tab(plugin: &str, spec: &PanelSpec, group: &'static str, t: &PanelTa
 
 /// What a panel's functions receive about tab `tab` of `session`.
 fn props(app: &App, panel: &Panel, session: &str, tab: &str, active: bool, placement: &str, size: (f32, f32)) -> Data {
-    let directory = app.session(session).map_or("", |s| s.directory.as_str()).to_owned();
+    let directory = app.session_untracked(session).map_or("", |s| s.directory.as_str()).to_owned();
     let instance = if panel.list.is_some() { Data::String(tab.to_owned()) } else { Data::Nil };
     map([
         ("sessionId", Data::String(session.to_owned())),
@@ -453,7 +452,15 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     let instance_opt = is_instance.then_some(ctx.tab.id.as_str());
     let instance = instance_opt.unwrap_or("");
     let suffix = if ctx.mobile { ":mobile" } else { "" };
-    let surface = format!("panel:{spec_id}:{}:{instance}{suffix}", ctx.session_id);
+    // Built-in Files tabs share one sidebar tree/filter across `file:open` and `file://<path>`;
+    // keying the surface by pane and the wrapper without `instance` keeps the sidebar mounted
+    // (preserving its scroll position) while keeping split panes independent.
+    let shared_file = is_instance && !ctx.mobile && ctx.plugin == "file" && plugins.is_builtin_plugin(ctx.plugin);
+    let surface = if shared_file {
+        format!("panel:{spec_id}:{}:{}", ctx.session_id, ctx.pane.name())
+    } else {
+        format!("panel:{spec_id}:{}:{instance}{suffix}", ctx.session_id)
+    };
     let compact = if !ctx.mobile {
         let tab_key = crate::panels::panel_key(ctx.plugin, &ctx.tab.id);
         let root = app.panel_root(ctx.session_id);
@@ -468,7 +475,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     let active_panel_w = if !compact && resize_w { w_px as f32 } else { ctx.pane_size.0 };
     let _restore_scale = RestoreScale(&plugins.panel_scale, plugins.panel_scale.replace(ctx.env_scale));
     let _restore_width = RestoreWidth(&plugins.panel_width, plugins.panel_width.replace(active_panel_w));
-    let directory = app.session(ctx.session_id).map_or("", |s| s.directory.as_str());
+    let directory = app.session_untracked(ctx.session_id).map_or("", |s| s.directory.as_str());
     // The nested view it opened in the More drawer (`Layout:OpenDrawerView`).
     let more = &app.layout.narrow.more;
     let nested_data = ctx
@@ -522,7 +529,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
             plugins.renders.get() != renders_before,
         );
     }
-    let key = if instance.is_empty() { format!("plugin-{}-{spec_id}", ctx.plugin) } else { format!("plugin-{}-{spec_id}-{instance}", ctx.plugin) };
+    let key = if instance.is_empty() || shared_file { format!("plugin-{}-{spec_id}", ctx.plugin) } else { format!("plugin-{}-{spec_id}-{instance}", ctx.plugin) };
     #[cfg(not(target_arch = "wasm32"))]
     let review_bar = if ctx.plugin == crate::surfaces::browser::PLUGIN
         && plugins.is_builtin_plugin(ctx.plugin)
@@ -614,7 +621,9 @@ fn asleep_launchers(app: &App, ctx: &PanelSessionCtx) -> Vec<PanelLauncherDesc> 
     let id = p.manifest.id.as_str();
     let fns = |key: &str, name: &str| dormant::recorded_fn(app, id, "panels", key, name);
     let c = p.half.contribs.borrow();
-    if c.panels.iter().any(|q| fns(q.key, "enabled")) || c.menu_items.iter().any(|m| dormant::recorded_fn(app, id, "menu_items", m.key, "when")) {
+    if dormant::launchers_visible(app, ctx.session_id)
+        && (c.panels.iter().any(|q| fns(q.key, "enabled")) || c.menu_items.iter().any(|m| dormant::recorded_fn(app, id, "menu_items", m.key, "when")))
+    {
         dormant::want_now(app, id);
     }
     let mut out: Vec<PanelLauncherDesc> = c
@@ -711,6 +720,7 @@ pub fn closed_info(app: &App, plugin: &str, session: &str, tab: &PanelTabDesc) -
 /// Brings `tab` of `session` back from Recently closed with its panel's `restore`; false when
 /// the panel has none, so its key opens again.
 pub fn restore(app: &mut App, plugin: &str, session: &str, tab: &str, data: Option<&str>, tx: &mut Tx) -> bool {
+    let _ = crate::plugin_host::ensure_plugin_running(app, plugin);
     let Some((i, all)) = panels(app, plugin) else { return false };
     let Some(k) = owner(&all, tab) else { return false };
     let Some(f) = all[k].restore.clone() else { return false };
@@ -747,10 +757,25 @@ pub fn home_pane(app: &App, plugin: &str) -> Option<SessionPane> {
     })
 }
 
+/// Wakes queued or dormant plugins declaring a mobile (`PanelSpec.mobile`) view for narrow mode.
+pub fn wake_mobile_panels(app: &mut App) -> bool {
+    let adopted = crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Panel"]);
+    let woke = crate::plugin_host::dormant::wake_owners(app, |c| c.panels.iter().any(|p| p.spec.mobile.is_some()));
+    adopted || woke
+}
+
 /// The narrow-window views the plugins' panels offer the routed session (`PanelSpec.mobile`),
 /// each keyed by its panel's tab key, `<plugin>:<panel>`.
 pub fn narrow_views(app: &App) -> Vec<(String, opencode_plugin_spec::PanelMobileView)> {
     let session = app.active_session_id().unwrap_or_default();
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    for (_, p) in plugins.listed() {
+        if !p.running()
+            && p.half.contribs.borrow().panels.iter().any(|c| c.spec.mobile.is_some())
+        {
+            crate::plugin_host::dormant::want_now(app, &p.manifest.id);
+        }
+    }
     let ids: Vec<String> = app.plugins.running().map(|(_, p)| p.manifest.id.clone()).collect();
     ids.iter()
         .filter_map(|id| panels(app, id).map(|(i, all)| (id, i, all)))

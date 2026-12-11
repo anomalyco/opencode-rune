@@ -20,11 +20,17 @@ pub const KEYS: &[Trigger] = &[
 pub const GROUP: &str = "c-call_fold_00";
 const TOOLS: usize = 40;
 const LIVE_TOOLS: usize = 50;
+/// The tall group's first tool id, and so its row key (`turns::fold`).
+const TALL_GROUP: &str = "c-call_tall_00";
+/// A group as long as Kit's capture (64 rows), most a flat Code Mode `execute` drawing its
+/// nested calls and output under the trigger.
+const TALL_TOOLS: usize = 64;
 
 const GROUP_VARIANTS: &[(&str, usize)] = &[
     ("Settled (40 tools)", 0),
     ("In progress (50 actions)", 1),
     ("Interactive (50 in progress)", 2),
+    ("Tall Code Mode (64 actions)", 3),
 ];
 
 /// Ends session `session` with a prompt, a turn that used [`TOOLS`] tools, and its answer.
@@ -34,33 +40,72 @@ pub fn add_long_group(s: &mut App, session: &str) {
     let parts: Vec<Part> = (0..TOOLS)
         .map(|k| {
             let name = names[k % names.len()];
-            Part::Tool {
-                id: format!("call_fold_{k:02}"),
-                name: name.into(),
-                status: ToolStatus::Completed,
-                title: format!("src/net/stream_{k:02}.rs"),
-                files: vec![],
-                payload: ToolPayload::new(name, serde_json::Value::Null, serde_json::Value::Null),
-            }
+            Part::tool(
+                format!("call_fold_{k:02}"),
+                name,
+                ToolStatus::Completed,
+                vec![],
+                ToolPayload::new(name, serde_json::Value::Null, serde_json::Value::Null),
+            )
         })
         .collect();
     t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Look through the reconnect code again before you merge.".into() });
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: Some(1), parts: parts.into(), ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: Some(1).into(), parts: parts.into(), ..Default::default() }));
     let answer = vec![Part::Text { text: "Read it all again: the watchdog and the backoff hold up.".into() }];
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold2".into(), completed: Some(2), parts: answer.into(), ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold2".into(), completed: Some(2).into(), parts: answer.into(), ..Default::default() }));
+}
+
+/// One row of the tall group, keyed `call_tall_{k:02}`: every eighth a compact read, the rest a
+/// flat Code Mode `execute` with six nested calls and a dozen output lines.
+fn tall_tool_part(k: usize) -> Part {
+    let id = format!("call_tall_{k:02}");
+    if k % 8 == 7 {
+        let input = serde_json::json!({ "path": format!("src/module_{k:02}.rs") });
+        return Part::tool(id, "read", ToolStatus::Completed, vec![], ToolPayload::new("read", input, serde_json::Value::Null));
+    }
+    let calls: Vec<serde_json::Value> = (0..6)
+        .map(|n| serde_json::json!({ "tool": "read", "status": "completed", "input": { "path": format!("src/step_{k:02}_{n}.rs") } }))
+        .collect();
+    let output = (0..12).map(|n| format!("read src/step_{k:02}_{n}.rs")).collect::<Vec<_>>().join("\n");
+    let input = serde_json::json!({ "code": format!("for (let n = 0; n < 6; n++) await tools.read({{ path: \"src/step_{k:02}.rs\" }});") });
+    let metadata = serde_json::json!({ "toolCalls": calls, "output": output });
+    Part::tool(id, "execute", ToolStatus::Completed, vec![], ToolPayload::new("execute", input, metadata))
+}
+
+/// Ends `session` with a long history, then the turn whose [`TALL_TOOLS`] rows are mostly flat
+/// Code Mode `execute` blocks, as in Kit's capture (Hex annotation `1796882700705`): a group of
+/// 64 rows that used to open with a 1-2 frame slam to the top.
+fn add_tall_group(s: &mut App, session: &str) {
+    let dir = s.session(session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    let Some(t) = s.transcripts.get_mut(session) else { return };
+    for n in 0..8 {
+        t.messages.push(Message::User { id: format!("msg_zztallu{n}"), text: format!("Keep going through the reconnect work, pass {n}.").into() });
+        t.messages.push(Message::Assistant(Assistant {
+            id: format!("msg_zztalla{n}"),
+            completed: Some(n as i64 + 1).into(),
+            parts: vec![Part::Text { text: "The watchdog and the backoff hold up; moving on to the next file.".into() }].into(),
+            ..Default::default()
+        }));
+    }
+    let parts: Vec<Part> = (0..TALL_TOOLS).map(tall_tool_part).collect();
+    t.messages.push(Message::User { id: "msg_zztall0".into(), text: "Now scan and read the rest in one pass.".into() });
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zztall1".into(), completed: Some(9).into(), parts: parts.into(), ..Default::default() }));
+    let answer = vec![Part::Text { text: "Read them all: nothing else points at the reconnect bug.".into() }];
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zztall2".into(), completed: Some(10).into(), parts: answer.into(), ..Default::default() }));
 }
 
 fn live_tool_part(k: usize, status: ToolStatus) -> Part {
-    let (name, title, input) = match k % 6 {
-        0 => ("shell", String::new(), serde_json::json!({ "command": format!("cargo check -p crate_{k:02} --all-targets") })),
-        1 => ("read", String::new(), serde_json::json!({ "filePath": format!("crates/session-view/src/module_{k:02}.rs") })),
-        2 => ("grep", String::new(), serde_json::json!({ "pattern": format!("scroll_to_bottom_{k:02}") })),
-        3 => ("glob", String::new(), serde_json::json!({ "pattern": format!("crates/**/step_{k:02}*.rs") })),
-        4 => ("execute", format!("Inspect layout pass {k:02}"), serde_json::json!({ "code": format!("await tools.read({{ path: \"src/step_{k:02}.rs\" }});") })),
-        _ => ("skill", String::new(), serde_json::json!({ "name": format!("check-{k:02}") })),
+    let (name, input) = match k % 6 {
+        0 => ("shell", serde_json::json!({ "command": format!("cargo check -p crate_{k:02} --all-targets") })),
+        1 => ("read", serde_json::json!({ "filePath": format!("crates/session-view/src/module_{k:02}.rs") })),
+        2 => ("grep", serde_json::json!({ "pattern": format!("scroll_to_bottom_{k:02}") })),
+        3 => ("glob", serde_json::json!({ "pattern": format!("crates/**/step_{k:02}*.rs") })),
+        4 => ("execute", serde_json::json!({ "code": format!("await tools.read({{ path: \"src/step_{k:02}.rs\" }});") })),
+        _ => ("skill", serde_json::json!({ "name": format!("check-{k:02}") })),
     };
     let payload = ToolPayload::new(name, input, serde_json::Value::Null);
-    Part::Tool { id: format!("call_fold_{k:02}"), name: name.into(), status, title, files: vec![], payload }
+    Part::tool(format!("call_fold_{k:02}"), name, status, vec![], payload)
 }
 
 /// Ends session `session` with an in-progress turn that has already run [`LIVE_TOOLS`] actions
@@ -71,7 +116,7 @@ fn add_live_long_group(s: &mut App, session: &str) {
         .map(|k| live_tool_part(k, if k + 1 == LIVE_TOOLS { ToolStatus::Running } else { ToolStatus::Completed }))
         .collect();
     t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Audit every scroll anchor and fold transition across the timeline crates.".into() });
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: None, parts: parts.into(), ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: None.into(), parts: parts.into(), ..Default::default() }));
     s.running.insert(session.to_owned());
 }
 
@@ -79,8 +124,8 @@ fn push_live_step(s: &mut App, session: &str) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
     let Some(Message::Assistant(a)) = t.messages.last_mut() else { return };
     let mut parts = a.parts.to_vec();
-    if let Some(Part::Tool { status, .. }) = parts.last_mut() {
-        *status = ToolStatus::Completed;
+    if let Some(Part::Tool(t)) = parts.last_mut() {
+        t.status = ToolStatus::Completed;
     }
     let next = parts.len();
     parts.push(live_tool_part(next, ToolStatus::Running));
@@ -105,6 +150,11 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(3.9, |s, tx| flip(s, tx));
         }
         2 => add_live_long_group(s, &id),
+        3 => {
+            add_tall_group(s, &id);
+            tx.after(0.8, |s, tx| flip(s, tx));
+            tx.after(2.2, |s, tx| flip(s, tx));
+        }
         _ => {
             add_long_group(s, &id);
             tx.after(0.6, |s, tx| flip(s, tx));
@@ -114,16 +164,24 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     }
 }
 
-/// Opens or shuts the group, as a press on its header does.
+/// Opens or shuts the group, as a press on its header does. The tall variant calls
+/// [`session_view::turns::press_group`] directly so the story exercises the real lazy backward
+/// row-height estimator on the session's transcript.
 fn flip(s: &mut App, tx: &mut Tx) {
+    if *s.fixture_run.variant == 3 {
+        let id = sid(s);
+        crate::turns::press_group(s, tx, &id, TALL_GROUP);
+        return;
+    }
     let count = if *s.fixture_run.variant >= 1 { LIVE_TOOLS } else { TOOLS };
     crate::disclosure::toggle_group_rows(GROUP.into(), count as f32 * 32.0, count)(s, tx);
 }
 
 /// Scrolls the open group's twentieth step to the middle of the timeline, under its stuck header.
 fn scroll(s: &mut App, tx: &mut Tx) {
-    if s.timeline_fx.expanded.contains(GROUP) {
-        tx.scroll_key_to("tool-call_fold_20", 160.0);
+    let (group, step) = if *s.fixture_run.variant == 3 { (TALL_GROUP, "tool-call_tall_20") } else { (GROUP, "tool-call_fold_20") };
+    if s.timeline_fx.expanded.contains(group) {
+        tx.scroll_key_to(step, 160.0);
     }
 }
 
@@ -186,7 +244,7 @@ fn tour(s: &mut App, group: Option<&str>, open: &[&str]) {
     s.timeline_fx.expanded.extend(groups.iter().chain(open).map(|k| (*k).to_owned()));
     let Some(first) = group.and_then(|g| g.strip_prefix("c-")) else { return };
     if let Some(t) = s.transcripts.get_mut(crate::stories::fixture_ids::TOUR)
-        && let Some(at) = t.messages.iter().position(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(|p| matches!(p, Part::Tool { id, .. } if id == first))))
+        && let Some(at) = t.messages.iter().position(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(|p| matches!(p, Part::Tool(t) if &*t.id == first))))
     {
         t.messages.truncate(at + 1);
     }
@@ -197,13 +255,8 @@ fn tour(s: &mut App, group: Option<&str>, open: &[&str]) {
 fn tour_running(s: &mut App) {
     tour(s, Some("c-call_shell_tour"), &[]);
     let Some(t) = s.transcripts.get_mut(crate::stories::fixture_ids::TOUR) else { return };
-    let tool = |id: &str, name: &str, status, input: serde_json::Value, metadata: serde_json::Value| Part::Tool {
-        id: id.into(),
-        name: name.into(),
-        status,
-        title: String::new(),
-        files: vec![],
-        payload: ToolPayload::new(name, input, metadata),
+    let tool = |id: &str, name: &str, status, input: serde_json::Value, metadata: serde_json::Value| {
+        Part::tool(id, name, status, vec![], ToolPayload::new(name, input, metadata))
     };
     let parts = vec![
         tool("call_live_shell", "shell", ToolStatus::Running, serde_json::json!({ "command": "kiln test --all" }), serde_json::json!({ "output": "running 126 tests\ntest cache::tests::evicts_oldest ... ok\ntest graph::tests::cycles_are_errors ... ok\n" })),
@@ -223,12 +276,12 @@ fn long_command(s: &mut App) {
     for m in &mut t.messages {
         let Message::Assistant(a) = m else { continue };
         a.parts.update_each(|_, part| {
-            if let Part::Tool { id, name, payload, .. } = part
-                && id == "call_shell_tour"
+            if let Part::Tool(t) = part
+                && &*t.id == "call_shell_tour"
             {
-                let mut input = payload.input();
+                let mut input = t.payload.input();
                 input["command"] = command.into();
-                *payload = ToolPayload::new(name, input, payload.metadata());
+                t.payload = ToolPayload::new(&t.name, input, t.payload.metadata());
                 return true;
             }
             false
@@ -241,14 +294,13 @@ fn long_command(s: &mut App) {
 fn shell_link(s: &mut App) {
     tour(s, Some("c-call_shell_tour"), &[]);
     let Some(t) = s.transcripts.get_mut(crate::stories::fixture_ids::TOUR) else { return };
-    let part = Part::Tool {
-        id: "call_link_shell".into(),
-        name: "shell".into(),
-        status: ToolStatus::Running,
-        title: String::new(),
-        files: vec![],
-        payload: ToolPayload::new("shell", serde_json::json!({ "command": "kiln publish --notes" }), serde_json::json!({ "output": "https://kiln.example.com/releases/2026.1.0\npublished kiln 2026.1.0, the notes are at the address above\n" })),
-    };
+    let part = Part::tool(
+        "call_link_shell",
+        "shell",
+        ToolStatus::Running,
+        vec![],
+        ToolPayload::new("shell", serde_json::json!({ "command": "kiln publish --notes" }), serde_json::json!({ "output": "https://kiln.example.com/releases/2026.1.0\npublished kiln 2026.1.0, the notes are at the address above\n" })),
+    );
     t.messages.push(Message::Assistant(Assistant { id: "msg_zztourlink".into(), parts: vec![part].into(), ..Default::default() }));
     s.running.insert(crate::stories::fixture_ids::TOUR.into());
     s.timeline_fx.expanded.extend(["c-call_link_shell".to_owned(), "tool:call_link_shell".to_owned()]);
@@ -262,17 +314,17 @@ fn codemode_scene(s: &mut App, full_codemode: bool, separate: bool) {
     let session = crate::stories::sid(s);
     let dir = s.session(&session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", full_codemode);
+    s.settings.new_code_mode_timeline = Some(false);
     if separate {
         s.settings.timeline_detail = session_view::detail::PRESETS[0].2;
     }
     let patch = "@@ -1,2 +1,3 @@\n fn main() {\n+    println!(\"flat codemode\");\n }\n";
-    let call = Part::Tool {
-        id: "call_exec_cm".into(),
-        name: "execute".into(),
-        status: ToolStatus::Completed,
-        title: String::new(),
-        files: vec![],
-        payload: ToolPayload::new(
+    let call = Part::tool(
+        "call_exec_cm",
+        "execute",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new(
             "execute",
             serde_json::json!({ "code": "await tools.read({ path: \"src/main.rs\" });\nreturn \"ok\";" }),
             serde_json::json!({
@@ -286,10 +338,10 @@ fn codemode_scene(s: &mut App, full_codemode: bool, separate: bool) {
                 "output": "updated src/main.rs\ndone"
             }),
         ),
-    };
+    );
     let reply = Assistant {
         id: "msg_zzcodemode".into(),
-        completed: Some(1),
+        completed: Some(1).into(),
         parts: vec![call].into(),
         ..Default::default()
     };
@@ -311,13 +363,12 @@ fn codemode_bun_scene(s: &mut App) {
     let session = crate::stories::sid(s);
     let dir = s.session(&session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
-    let call = Part::Tool {
-        id: "call_exec_bun".into(),
-        name: "execute".into(),
-        status: ToolStatus::Completed,
-        title: String::new(),
-        files: vec![],
-        payload: ToolPayload::new(
+    let call = Part::tool(
+        "call_exec_bun",
+        "execute",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new(
             "execute",
             serde_json::json!({ "code": "await Bun.file(\"Cargo.toml\").text();" }),
             serde_json::json!({
@@ -329,10 +380,10 @@ fn codemode_bun_scene(s: &mut App) {
                 "output": "done"
             }),
         ),
-    };
+    );
     let reply = Assistant {
         id: "msg_zzcodemode_bun".into(),
-        completed: Some(1),
+        completed: Some(1).into(),
         parts: vec![call].into(),
         ..Default::default()
     };
@@ -351,21 +402,11 @@ fn long_summary_scene(s: &mut App) {
     s.finish_stream();
     let session = crate::stories::sid(s);
     let Some(t) = s.transcripts.get_mut(&session) else { return };
-    let edit_part = |id: &str, path: &str| Part::Tool {
-        id: id.into(),
-        name: "edit".into(),
-        status: ToolStatus::Completed,
-        title: String::new(),
-        files: vec![],
-        payload: ToolPayload::new("edit", serde_json::json!({ "filePath": path }), serde_json::Value::Null),
+    let edit_part = |id: &str, path: &str| {
+        Part::tool(id, "edit", ToolStatus::Completed, vec![], ToolPayload::new("edit", serde_json::json!({ "filePath": path }), serde_json::Value::Null))
     };
-    let tool_part = |id: &str, name: &str| Part::Tool {
-        id: id.into(),
-        name: name.into(),
-        status: ToolStatus::Completed,
-        title: String::new(),
-        files: vec![],
-        payload: ToolPayload::new(name, serde_json::Value::Null, serde_json::Value::Null),
+    let tool_part = |id: &str, name: &str| {
+        Part::tool(id, name, ToolStatus::Completed, vec![], ToolPayload::new(name, serde_json::Value::Null, serde_json::Value::Null))
     };
     let mut short_parts: Vec<Part> = (0..3).map(|i| edit_part(&format!("call_ls_a_{i}"), &format!("src/a_{i}.rs"))).collect();
     short_parts.extend((0..2).map(|i| tool_part(&format!("call_ls_ac_{i}"), "shell")));
@@ -386,14 +427,14 @@ fn long_summary_scene(s: &mut App) {
 
     t.messages = vec![
         Message::User { id: "msg_ls_u1".into(), text: "Check collapsed summary headers.".into() },
-        Message::Assistant(Assistant { id: "msg_ls_a1".into(), completed: Some(1), parts: short_parts.into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_ls_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Short header baseline above.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a1".into(), completed: Some(1).into(), parts: short_parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a2".into(), completed: Some(2).into(), parts: vec![Part::Text { text: "Short header baseline above.".into() }].into(), ..Default::default() }),
         Message::User { id: "msg_ls_u2".into(), text: "Run the full browser verification pass.".into() },
-        Message::Assistant(Assistant { id: "msg_ls_a3".into(), completed: Some(3), parts: overflow_parts.into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_ls_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Overflowing secondary tool list above.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a3".into(), completed: Some(3).into(), parts: overflow_parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a4".into(), completed: Some(4).into(), parts: vec![Part::Text { text: "Overflowing secondary tool list above.".into() }].into(), ..Default::default() }),
         Message::User { id: "msg_ls_u3".into(), text: "Update the long filenames too.".into() },
-        Message::Assistant(Assistant { id: "msg_ls_a5".into(), completed: Some(5), parts: long_main_parts.into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_ls_a6".into(), completed: Some(6), parts: vec![Part::Text { text: "Long main filenames plus secondary tools above.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a5".into(), completed: Some(5).into(), parts: long_main_parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a6".into(), completed: Some(6).into(), parts: vec![Part::Text { text: "Long main filenames plus secondary tools above.".into() }].into(), ..Default::default() }),
     ];
 }
 
@@ -438,13 +479,12 @@ fn codemode_flattened_scene(s: &mut App) {
     let sid = crate::stories::fixture_ids::TOUR;
     tour(s, None, &[]);
     let Some(t) = s.transcripts.get_mut(sid) else { return };
-    let flat_exec = Part::Tool {
-        id: "call_cm_flat".into(),
-        name: "execute".into(),
-        title: String::new(),
-        status: ToolStatus::Error,
-        files: vec![],
-        payload: ToolPayload::new(
+    let flat_exec = Part::tool(
+        "call_cm_flat",
+        "execute",
+        ToolStatus::Error,
+        vec![],
+        ToolPayload::new(
             "execute",
             json!({ "code": "await search({ namespace: \"figma\" }); await tools.figma.get_frame({ id: \"1:2\" });" }),
             json!({
@@ -474,25 +514,24 @@ fn codemode_flattened_scene(s: &mut App) {
                 ]
             }),
         ),
-    };
+    );
     let fanout_calls: Vec<_> = (1..=12)
         .map(|i| json!({ "tool": "read", "status": "completed", "input": { "path": format!("src/file_{i}.rs") } }))
         .collect();
-    let fanout_exec = Part::Tool {
-        id: "call_cm_fanout".into(),
-        name: "execute".into(),
-        title: String::new(),
-        status: ToolStatus::Completed,
-        files: vec![],
-        payload: ToolPayload::new("execute", json!({ "code": "for (const f of files) await tools.read({ path: f })" }), json!({ "toolCalls": fanout_calls })),
-    };
+    let fanout_exec = Part::tool(
+        "call_cm_fanout",
+        "execute",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new("execute", json!({ "code": "for (const f of files) await tools.read({ path: f })" }), json!({ "toolCalls": fanout_calls })),
+    );
     t.messages = vec![
         Message::User { id: "msg_cm_u1".into(), text: "Inspect Figma frame and scan 12 files.".into() },
-        Message::Assistant(Assistant { id: "msg_cm_a1".into(), completed: Some(1), parts: vec![flat_exec].into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_cm_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Flattened Code Mode calls above.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a1".into(), completed: Some(1).into(), parts: vec![flat_exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a2".into(), completed: Some(2).into(), parts: vec![Part::Text { text: "Flattened Code Mode calls above.".into() }].into(), ..Default::default() }),
         Message::User { id: "msg_cm_u2".into(), text: "Scan all 12 files in a fan-out loop.".into() },
-        Message::Assistant(Assistant { id: "msg_cm_a3".into(), completed: Some(3), parts: vec![fanout_exec].into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_cm_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Unflattened fan-out Script row above.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a3".into(), completed: Some(3).into(), parts: vec![fanout_exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a4".into(), completed: Some(4).into(), parts: vec![Part::Text { text: "Unflattened fan-out Script row above.".into() }].into(), ..Default::default() }),
     ];
     s.timeline_fx.expanded.insert("c-call_cm_flat:call:0".into());
     s.timeline_fx.expanded.insert("tool:call_cm_flat:call:1".into());
@@ -509,17 +548,17 @@ fn codemode_script_cards_scene(s: &mut App) {
     tour(s, None, &[]);
     let dir = s.session(sid).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    s.settings.new_code_mode_timeline = Some(false);
     let Some(t) = s.transcripts.get_mut(sid) else { return };
     let patch_a = "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,3 @@\n export const timeout = 5000;\n+export const retries = 3;\n export const host = \"api\";\n";
     let patch_b = "--- a/src/client.ts\n+++ b/src/client.ts\n@@ -1,2 +1,2 @@\n-export const mode = \"old\";\n+export const mode = \"next\";\n export const ready = true;\n";
     let patch_add = "--- /dev/null\n+++ b/src/helper.ts\n@@ -0,0 +1,2 @@\n+export const version = 2;\n+export const ok = true;\n";
-    let exec = Part::Tool {
-        id: "call_cm_cards".into(),
-        name: "execute".into(),
-        title: String::new(),
-        status: ToolStatus::Completed,
-        files: vec![],
-        payload: ToolPayload::new(
+    let exec = Part::tool(
+        "call_cm_cards",
+        "execute",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new(
             "execute",
             json!({ "code": "await tools.figma.export_assets(...); await updateFiles();" }),
             json!({
@@ -559,11 +598,11 @@ fn codemode_script_cards_scene(s: &mut App) {
                 ]
             }),
         ),
-    };
+    );
     t.messages = vec![
         Message::User { id: "msg_cmsc_u1".into(), text: "Export assets and update config, client, banner, and bundle.".into() },
-        Message::Assistant(Assistant { id: "msg_cmsc_a1".into(), completed: Some(1), parts: vec![exec].into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_cmsc_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated all four files.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmsc_a1".into(), completed: Some(1).into(), parts: vec![exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmsc_a2".into(), completed: Some(2).into(), parts: vec![Part::Text { text: "Updated all four files.".into() }].into(), ..Default::default() }),
     ];
     s.timeline_fx.expanded.insert("c-call_cm_cards".into());
 }
@@ -574,30 +613,28 @@ fn codemode_waiting_shell_scene(s: &mut App) {
     let sid = crate::stories::fixture_ids::TOUR;
     tour(s, None, &[]);
     let Some(t) = s.transcripts.get_mut(sid) else { return };
-    let exec = Part::Tool {
-        id: "call_cm_wait_shell".into(),
-        name: "execute".into(),
-        title: String::new(),
-        status: ToolStatus::Running,
-        files: vec![],
-        payload: ToolPayload::new("execute", json!({ "code": "await tools.shell({ command: \"bun test\" })" }), json!({
+    let exec = Part::tool(
+        "call_cm_wait_shell",
+        "execute",
+        ToolStatus::Running,
+        vec![],
+        ToolPayload::new("execute", json!({ "code": "await tools.shell({ command: \"bun test\" })" }), json!({
             "toolCalls": [
                 { "tool": "read", "status": "completed", "input": { "path": "src/a.ts" } },
                 { "tool": "shell", "status": "running", "input": { "command": "bun test" } }
             ]
         })),
-    };
-    let trailing_read = Part::Tool {
-        id: "call_cm_read_done".into(),
-        name: "read".into(),
-        title: String::new(),
-        status: ToolStatus::Completed,
-        files: vec![],
-        payload: ToolPayload::new("read", json!({ "path": "src/c.ts" }), json!({})),
-    };
+    );
+    let trailing_read = Part::tool(
+        "call_cm_read_done",
+        "read",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new("read", json!({ "path": "src/c.ts" }), json!({})),
+    );
     t.messages = vec![
         Message::User { id: "msg_cmws_u1".into(), text: "Run the test suite via Code Mode.".into() },
-        Message::Assistant(Assistant { id: "msg_cmws_a1".into(), completed: None, parts: vec![exec, trailing_read].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmws_a1".into(), completed: None.into(), parts: vec![exec, trailing_read].into(), ..Default::default() }),
     ];
     s.running.insert(sid.into());
     s.timeline_fx.expanded.insert("c-call_cm_wait_shell:call:0".into());
@@ -616,13 +653,12 @@ fn codemode_flattened_experiment_scene(s: &mut App) {
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
     s.settings.new_code_mode_timeline = Some(true);
     let Some(t) = s.transcripts.get_mut(sid) else { return };
-    let exec = Part::Tool {
-        id: "call_cm_exp".into(),
-        name: "execute".into(),
-        title: String::new(),
-        status: ToolStatus::Completed,
-        files: vec![],
-        payload: ToolPayload::new(
+    let exec = Part::tool(
+        "call_cm_exp",
+        "execute",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new(
             "execute",
             json!({
                 "code": "const cfg = await tools.read({ path: \"src/config.ts\" });\nawait tools.grep({ pattern: \"newCodeModeTimeline\" });\nawait tools.edit({ path: \"src/config.ts\", oldString: \"false\", newString: \"true\" });\nawait tools.linear.get_issue({ id: \"ENG-42\" });"
@@ -646,11 +682,11 @@ fn codemode_flattened_experiment_scene(s: &mut App) {
                 ]
             }),
         ),
-    };
+    );
     t.messages = vec![
         Message::User { id: "msg_cmexp_u1".into(), text: "Enable the Code Mode timeline flag and check ENG-42.".into() },
-        Message::Assistant(Assistant { id: "msg_cmexp_a1".into(), completed: Some(1), parts: vec![exec].into(), ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_cmexp_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated src/config.ts and fetched ENG-42.".into() }].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmexp_a1".into(), completed: Some(1).into(), parts: vec![exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmexp_a2".into(), completed: Some(2).into(), parts: vec![Part::Text { text: "Updated src/config.ts and fetched ENG-42.".into() }].into(), ..Default::default() }),
     ];
     s.timeline_fx.expanded.insert("c-call_cm_exp:call:0".into());
 }
@@ -666,8 +702,8 @@ fn execute_sheet_variant(s: &mut App, variant: usize) {
     for m in &mut t.messages {
         let Message::Assistant(a) = m else { continue };
         a.parts.update_each(|_, part| {
-            let Part::Tool { id, name, status, payload, .. } = part else { return false };
-            if id != "call_execute_tour" {
+            let Part::Tool(t) = part else { return false };
+            if &*t.id != "call_execute_tour" {
                 return false;
             }
             let (next_status, input, metadata) = match variant {
@@ -736,8 +772,8 @@ fn execute_sheet_variant(s: &mut App, variant: usize) {
                     json!({}),
                 ),
             };
-            *status = next_status;
-            *payload = ToolPayload::new(name, input, metadata);
+            t.status = next_status;
+            t.payload = ToolPayload::new(&t.name, input, metadata);
             true
         });
     }

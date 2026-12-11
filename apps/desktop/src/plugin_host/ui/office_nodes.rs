@@ -17,10 +17,10 @@ pub fn all() -> Vec<HostNode> {
 fn pages(a: &mut NodeArgs) -> Result<El, String> {
     let id = document(a)?;
     cx::read(Dep::Office(id));
-    let p = pal(a.dark());
+    let p = &pal(a.dark());
     if let Some(snap) = office::registry::snapshot(id) {
         if let Some(status) = snap.engine_status {
-            return Ok(office::status::view::<crate::App>(p, &status));
+            return Ok(office::status::view::<crate::App>(p, &status, crate::updater::shared_enabled()));
         }
         if let Some(reason) = snap.render_error {
             return Ok(render_failed(p, &reason));
@@ -47,10 +47,10 @@ fn pages(a: &mut NodeArgs) -> Result<El, String> {
 fn sheet(a: &mut NodeArgs) -> Result<El, String> {
     let id = document(a)?;
     cx::read(Dep::Office(id));
-    let p = pal(a.dark());
+    let p = &pal(a.dark());
     if let Some(snap) = office::registry::snapshot(id) {
         if let Some(status) = snap.engine_status {
-            return Ok(office::status::view::<crate::App>(p, &status));
+            return Ok(office::status::view::<crate::App>(p, &status, crate::updater::shared_enabled()));
         }
         if let Some(reason) = snap.render_error {
             return Ok(render_failed(p, &reason));
@@ -67,7 +67,7 @@ fn sheet(a: &mut NodeArgs) -> Result<El, String> {
 
 fn render_failed(p: &Pal, reason: &str) -> El {
     let lang = opencode_i18n::locale().id();
-    let title = builtin_message("microsoft-office", lang, "problem.openFailed").unwrap_or("This file could not be shown.");
+    let title = builtin_message("microsoft-office", lang, "problem.openFailed").unwrap_or_else(|| opencode_i18n::t!("rune.office.openFailed"));
     col()
         .key("office-render-failed")
         .role("status")

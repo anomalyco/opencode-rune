@@ -1,6 +1,7 @@
 //! Lenient JSON parsing for projects, sessions, message parts, and transcript pages.
 
 pub(in crate::model) mod lenient;
+mod session_wire;
 mod wire;
 
 pub use wire::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_wire_page};
@@ -8,10 +9,12 @@ pub use wire::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json
 use serde_json::Value;
 
 use super::{
-    Assistant, BrowserGrant, Compaction, Message, ModelRef, Part, Project, Retry, SessionInfo,
-    StepError, TextPhase, Tokens, ToolPayload, ToolStatus, i, inbox, model_of, notice,
+    Assistant, AssistantCold, BrowserGrant, Compaction, Message, ModelRef, OptTimestamp,
+    PackedTokens, Part, Project, ProseText, ReasoningText, Retry, SessionCold, SessionInfo, SessionMetadata, SessionOutcome,
+    SharedStr, StepError, TextPhase, Tokens, ToolPayload, ToolStatus, i, inbox, intern_agent,
+    intern_agent_opt, intern_directory, intern_model_opt, intern_parent_opt, intern_project, model_of, notice,
     parse_attachments, parse_user_attachments, s, set_user_comments, set_user_created,
-    set_user_files, shrink_string_slack, strings, tool,
+    set_user_files, strings, tool,
 };
 
 pub fn parse_projects(v: &Value) -> Vec<Project> {
@@ -20,30 +23,39 @@ pub fn parse_projects(v: &Value) -> Vec<Project> {
 }
 
 pub fn parse_session(p: &Value) -> SessionInfo {
+    let (outcome, custom_outcome) = SessionOutcome::parse(p["outcome"].as_str());
+    let revert = p["revert"]["messageID"].as_str().map(Box::<str>::from);
+    let archived = OptTimestamp::from_option(p["time"]["archived"].as_i64());
+    let metadata = SessionMetadata::from_ref(&p["metadata"]);
     SessionInfo {
-        id: s(&p["id"]),
-        parent: p["parentID"].as_str().map(str::to_owned),
-        project: s(&p["projectID"]),
-        title: s(&p["title"]),
-        directory: s(&p["location"]["directory"]),
+        id: SharedStr::new(p["id"].as_str().unwrap_or("")),
+        parent: intern_parent_opt(p["parentID"].as_str()),
+        project: intern_project(p["projectID"].as_str().unwrap_or("")),
+        title: Box::from(p["title"].as_str().unwrap_or("")),
+        directory: intern_directory(p["location"]["directory"].as_str().unwrap_or("")),
         updated: i(&p["time"]["updated"]),
-        model: ModelRef::parse(&p["model"]),
+        model: intern_model_opt(ModelRef::parse(&p["model"])),
         cost: p["cost"].as_f64().unwrap_or(0.0),
-        idle: p["time"]["idle"].as_i64(),
-        viewed: p["time"]["viewed"].as_i64(),
-        busy: p["time"]["busy"].as_i64(),
-        agent: s(&p["agent"]),
+        idle: OptTimestamp::from_option(p["time"]["idle"].as_i64()),
+        viewed: OptTimestamp::from_option(p["time"]["viewed"].as_i64()),
+        busy: OptTimestamp::from_option(p["time"]["busy"].as_i64()),
+        agent: intern_agent_opt(p["agent"].as_str().unwrap_or("")),
         created: i(&p["time"]["created"]),
-        outcome: p["outcome"].as_str().map(str::to_owned),
-        revert: p["revert"]["messageID"].as_str().map(str::to_owned),
-        archived: p["time"]["archived"].as_i64(),
-        metadata: p["metadata"].clone(),
+        outcome,
+        cold: SessionCold::pack(revert, custom_outcome, archived, metadata),
         browser: BrowserGrant::of(&p["permissions"]),
     }
 }
 
 pub fn parse_sessions(v: &Value) -> Vec<SessionInfo> {
-    v["data"].as_array().or_else(|| v.as_array()).into_iter().flatten().map(parse_session).collect()
+    let Some(arr) = v["data"].as_array().or_else(|| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_session(item));
+    }
+    out
 }
 
 pub(super) fn tool_status_str(s: &str) -> ToolStatus {
@@ -61,34 +73,45 @@ fn tool_status(v: &Value) -> ToolStatus {
 
 fn parse_part(c: &Value) -> Option<Part> {
     Some(match c["type"].as_str()? {
-        "text" => Part::Text { text: s(&c["text"]) },
-        "reasoning" => Part::Reasoning {
-            text: s(&c["text"]),
-            started: i(&c["time"]["created"]),
-            completed: c["time"]["completed"].as_i64(),
-        },
+        "text" => Part::Text { text: ProseText::live(s(&c["text"])) },
+        "reasoning" => {
+            let completed = OptTimestamp::from_option(c["time"]["completed"].as_i64());
+            let raw = c["text"].as_str().unwrap_or("");
+            let text = if completed.is_some() {
+                ReasoningText::settled(raw)
+            } else {
+                ReasoningText::live(raw.to_owned())
+            };
+            Part::Reasoning {
+                text,
+                started: i(&c["time"]["created"]),
+                completed,
+            }
+        }
         "tool" => {
-            let name = s(&c["name"]);
+            let name = c["name"].as_str().unwrap_or("");
             let state = &c["state"];
             let content = &state["content"];
             let err = state["error"]["message"].as_str().or_else(|| state["error"].as_str()).map(Box::from);
             let ran = c["time"]["ran"].as_i64().or_else(|| c["time"]["created"].as_i64());
-            let (title, payload) = ToolPayload::from_values(
-                &name,
+            let status = tool_status(&state["status"]);
+            let settled = matches!(status, ToolStatus::Completed | ToolStatus::Error);
+            let payload = ToolPayload::from_values_settled(
+                name,
                 &state["input"],
                 &state["metadata"],
                 tool::extract_tool_output(content),
                 err,
                 ran,
+                settled,
             );
-            Part::Tool {
-                id: s(&c["id"]),
-                title,
+            Part::tool(
+                c["id"].as_str().unwrap_or(""),
                 name,
-                status: tool_status(&state["status"]),
-                files: parse_attachments(content),
+                status,
+                parse_attachments(content),
                 payload,
-            }
+            )
         }
         _ => return None,
     })
@@ -103,6 +126,10 @@ pub fn parse_message(m: &Value) -> Option<Message> {
             if !files.is_empty() {
                 set_user_files(&id, files);
             }
+            let secrets = super::parse_attached_secrets(&m["metadata"]);
+            if !secrets.is_empty() {
+                super::set_user_secrets(&id, secrets);
+            }
             let text = s(&m["text"]);
             // The mentions' offsets count from the user's own words (`request.ts`), which quotes
             // lead since opencode#66247.
@@ -114,7 +141,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
             if let Some(at) = m["time"]["created"].as_i64() {
                 set_user_created(&id, at);
             }
-            Message::User { text, id }
+            Message::User { text: ProseText::live(text), id }
         }
         "assistant" => {
             let content = m["content"].as_array().map_or(&[][..], Vec::as_slice);
@@ -153,27 +180,37 @@ pub(super) fn assistant_of(
     let completed = m["time"]["completed"].as_i64();
     if completed.is_some() {
         for p in &mut parts {
-            if let Part::Text { text } | Part::Reasoning { text, .. } = p {
-                shrink_string_slack(text);
+            match p {
+                Part::Text { text } => text.settle(),
+                Part::Reasoning { text, .. } => text.settle(),
+                Part::Tool(_) => {}
             }
         }
     }
-    Assistant {
-        id: s(&m["id"]),
-        completed,
-        parts: parts.into(),
+    let mut cold = AssistantCold {
         text_phases,
-        cost: m["cost"].as_f64().unwrap_or(0.0),
-        tokens: m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
         error: m["error"]["message"].as_str().map(str::to_owned),
         failure: StepError::parse(&m["error"]),
         retry: Retry::parse(&m["retry"]),
-        created: i(&m["time"]["created"]),
-        first_token: m["time"]["firstToken"].as_i64(),
-        streamed: m["time"]["streamed"].as_i64(),
-        model: model_of(&m["model"]),
-        agent: m["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned),
         changed: strings(&m["snapshot"]["files"]),
+        tokens_overflow: None,
+    };
+    let tokens = PackedTokens::pack_with_cold(
+        m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
+        &mut cold,
+    );
+    Assistant {
+        id: s(&m["id"]),
+        completed: OptTimestamp::from_option(completed),
+        parts: parts.into(),
+        cost: m["cost"].as_f64().unwrap_or(0.0),
+        tokens,
+        created: i(&m["time"]["created"]),
+        first_token: OptTimestamp::from_option(m["time"]["firstToken"].as_i64()),
+        streamed: OptTimestamp::from_option(m["time"]["streamed"].as_i64()),
+        model: model_of(&m["model"]),
+        agent: m["agent"].as_str().filter(|a| !a.is_empty()).map(intern_agent),
+        cold: Assistant::box_cold(cold),
     }
 }
 
@@ -204,5 +241,12 @@ pub fn parse_messages(v: &Value) -> Vec<Message> {
         (i(&a["time"]["created"]), a["id"].as_str())
             .cmp(&(i(&b["time"]["created"]), b["id"].as_str()))
     });
-    list.into_iter().filter_map(parse_message).collect()
+    let mut out: Vec<Message> = list.into_iter().filter_map(parse_message).collect();
+    let last = out.len().saturating_sub(1);
+    for (idx, m) in out.iter_mut().enumerate() {
+        if idx < last && let Message::User { text, .. } = m {
+            text.settle();
+        }
+    }
+    out
 }

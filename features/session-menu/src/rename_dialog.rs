@@ -124,7 +124,7 @@ pub fn open(host: &mut dyn SessionMenuHost, t: &Target) {
     if host.menus().generating(&t.server, &t.id) {
         return;
     }
-    let Some(title) = on_server(host, &t.server, |h| h.session(&t.id).map(|i| i.title.clone())).flatten() else {
+    let Some(title) = on_server(host, &t.server, |h| h.session(&t.id).map(|i| i.title.to_string())).flatten() else {
         return;
     };
     crate::finish_rename(host, true);
@@ -224,7 +224,7 @@ pub fn view<H: SessionMenuHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El>
         State::Editing { .. } => false,
         State::Saving { .. } => true,
     };
-    let k = kit(p);
+    let k = &kit(p);
     let title = t!("command.session.rename");
     let input = TextInput::new(&s.menus().dialog_edit)
         .large()
@@ -236,13 +236,13 @@ pub fn view<H: SessionMenuHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El>
         .build(k)
         .key("rename-dialog-input");
     let cancel_btn = button(t!("common.cancel"), ButtonVariant::Ghost)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| cancel(s, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| cancel(s, tx))
         .build(k)
         .key("rename-dialog-cancel");
     let can_submit = !saving && !s.menus().dialog_edit.text.trim().is_empty();
     let save_btn = opencode_ui::widgets::not_allowed(button(t!("common.save"), if saving { ButtonVariant::Loading } else { ButtonVariant::Contrast })
         .disabled(!can_submit)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| submit_from_ui(s, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| submit_from_ui(s, tx))
         .build(k)
         .key("rename-dialog-save"), !can_submit && !saving);
     let card = col()

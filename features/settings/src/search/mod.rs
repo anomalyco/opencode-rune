@@ -141,6 +141,16 @@ pub fn reveal_of(s: &dyn SettingsHost, target: &str) -> Option<bool> {
     }
 }
 
+/// Active search-reveal target and phase (`Some((target, lit))`, or `None` when idle) for
+/// invalidating memoized plugin Settings sections across `Idle -> Lit -> Fading -> Idle`.
+pub fn reveal_stamp(s: &dyn SettingsHost) -> Option<(&str, bool)> {
+    match &s.settings_pages().find.reveal {
+        Reveal::Lit { target, .. } => Some((target.as_str(), true)),
+        Reveal::Fading { target, .. } => Some((target.as_str(), false)),
+        Reveal::Idle => None,
+    }
+}
+
 /// Clears the search, as Escape or closing Settings does.
 pub fn clear(s: &mut dyn SettingsHost) {
     let find = &mut s.settings_pages_mut().find;
@@ -192,6 +202,8 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
             Page::Worktrees => "workspaces disk usage cleanup delete",
             Page::Providers => "connect api key credentials",
             Page::Models => "model picker visibility",
+            Page::Roles => "subagents agents general explore title model",
+            Page::Secrets => "env environment api key secret token",
             _ => "",
         };
         out.push(entry(&page, &label, &label, None, keywords, "", true));
@@ -210,49 +222,66 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
     // A server's own rows are indexed only for the server its pages show, while they can load
     // (`canIndexServerSettings`).
     let servers = pages::servers::inventory::list(s);
-    let selected = servers
-        .iter()
-        .find(|x| x.key == s.settings_pages().server.key)
-        .or_else(|| servers.first())
-        .cloned()
-        .unwrap_or_else(pages::servers::inventory::fallback_own);
+    let selected = pages::servers::inventory::selected(s);
     let new_nav = s.settings().new_navigation_enabled();
     let proto = !new_nav && s.settings().navigation_prototype();
-    for (page, target, title, section, description, keywords) in ROWS {
-        if matches!(page, Page::Servers | Page::Models) && !selected.availability.can_index() {
+    // Single-source switch and choice rows share titles, descriptions, keywords, and visibility
+    // predicates with their page renderers (`crate::preferences`).
+    for row in crate::preferences::all() {
+        let Some(meta) = row.search else { continue };
+        if !row.is_visible(s) {
+            continue;
+        }
+        add(row.page.to_page(), row.key.target, row.title, row.section, row.search_description_key(), meta.keywords);
+    }
+    for (page, target, title, section, description, keywords) in CUSTOM_ROWS {
+        if matches!(page, Page::Servers) && !selected.availability.can_index() {
             continue;
         }
         if (proto || new_nav) && *target == "settings-tab-layout" {
             continue;
         }
-        if s.settings().question_composer() && *target == "settings-question-submit-key" {
-            continue;
-        }
         add(page.clone(), target, *title, *section, *description, keywords);
     }
-    if crate::new_navigation::available() {
+    if selected.availability.can_index() {
+        if s.settings().model_roles() {
+            add(
+                Page::Roles,
+                "settings-subagent-model-general",
+                key!("settings.roles.subagent.general.title"),
+                Some(key!("settings.roles.section.subagents")),
+                Some(key!("settings.roles.subagent.general.description")),
+                "subagent general agent model override default session",
+            );
+            add(
+                Page::Roles,
+                "settings-subagent-model-explore",
+                key!("settings.roles.subagent.explore.title"),
+                Some(key!("settings.roles.section.subagents")),
+                Some(key!("settings.roles.subagent.explore.description")),
+                "subagent explore search agent model override default session",
+            );
+        }
+        let (title_page, title_section) = if s.settings().model_roles() {
+            (Page::Roles, Some(key!("settings.roles.section.background")))
+        } else {
+            (Page::Models, None)
+        };
         add(
-            Page::Experimental,
-            "settings-new-navigation",
-            key!("navigation.experiment.title"),
-            None,
-            Some(key!("navigation.experiment.description")),
-            "new navigation sidebar tabs sessions experiment",
+            title_page,
+            "settings-title-model",
+            key!("settings.models.titleModel.title"),
+            title_section,
+            Some(key!("settings.models.titleModel.description")),
+            "title name thread regenerate ai model automatic small",
         );
     }
     if new_nav {
         add(Page::General, "settings-navigation-mode", key!("navigation.setting.mode.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.mode.description")), "tabs sessions navigation sidebar");
-        if s.settings().new_navigation.mode == crate::new_navigation::NavMode::Tabs {
-            add(Page::General, "settings-navigation-tab-position", key!("navigation.setting.tabPosition.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.tabPosition.description")), "top side tabs position");
-        } else {
-            add(Page::General, "settings-navigation-group-by", key!("navigation.setting.groupBy.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.groupBy.description")), "group status project server");
+        if s.settings().new_navigation.mode != crate::new_navigation::NavMode::Tabs {
             add(Page::General, "settings-navigation-row-details", key!("navigation.setting.rowDetails.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.rowDetails.description")), "compact detailed custom row details layout");
-            add(Page::General, "settings-navigation-show", key!("navigation.setting.show.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.show.description")), "show count sessions week all");
+            add(Page::General, "settings-navigation-show", key!("navigation.setting.show.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.show.description")), "show sessions window day week month custom days all");
             add(Page::General, "settings-navigation-row-actions", key!("navigation.setting.rowActions.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.rowActions.description")), "hover actions archive pin read hide");
-            add(Page::General, "settings-navigation-subagents", key!("navigation.setting.subagents.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.subagents.description")), "subagents children nested");
-            add(Page::General, "settings-navigation-archived", key!("navigation.setting.archived.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.archived.description")), "archived hidden sessions");
-            add(Page::General, "settings-navigation-runningAtBottom", key!("navigation.setting.runningAtBottom.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.runningAtBottom.description")), "running working bottom shelf");
-            add(Page::General, "settings-navigation-auto-archive", key!("navigation.setting.autoArchive.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.autoArchive.description")), "auto archive days inactive");
         }
     }
     if proto {
@@ -264,32 +293,19 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
             Some(key!("settings.general.row.navigation.description")),
             "tabs list navigation sidebar mode layout vertical horizontal",
         );
-        if s.settings().navigation() == crate::Navigation::Tabs {
-            add(
-                Page::General,
-                "settings-tab-position",
-                key!("settings.general.row.tabPosition.title"),
-                None,
-                None,
-                "top side tabs position vertical horizontal",
-            );
-            add(
-                Page::General,
-                "settings-tab-grouping",
-                key!("settings.general.row.tabGrouping.title"),
-                None,
-                None,
-                "group tabs project server none",
-            );
-        }
-    }
-    if cfg!(target_os = "macos") {
-        add(Page::General, "terminal-option-meta", key!("rune.settings.general.row.terminalOptionMeta.title"), None, None, "terminal option alt meta esc keyboard");
     }
     if cfg!(windows) {
         add(Page::General, "terminal-marks-pwsh", key!("rune.settings.general.row.terminalMarks.search"), None, None, "terminal shell integration prompt marks osc 133 powershell pwsh cmd git bash wsl");
     }
     add(Page::General, "terminal-placement", key!("rune.settings.general.row.terminalPlacement.title"), None, Some(key!("rune.settings.general.row.terminalPlacement.description")), "terminal dock side bottom");
+    add(
+        Page::Shortcuts,
+        "terminal-leader-key",
+        key!("rune.settings.shortcuts.leader.title"),
+        None,
+        Some(key!("rune.settings.shortcuts.leader.description")),
+        "leader terminal prefix shortcuts keybind chord tmux",
+    );
     add(Page::Experimental, "record-glitches", key!("rune.settings.developer.rewind.title"), Some(key!("rune.settings.developer.title")), None, "glitch record frames developer");
     for (tab, id, title, keywords) in [
         (ExtensionsTab::Mcps, "mcps", t!("settings.extensions.tab.mcps"), "model context protocol tools"),
@@ -384,65 +400,25 @@ fn plugin_entries(s: &dyn SettingsHost, out: &mut Vec<Entry>) {
     }
 }
 
-/// Desktop's rows, by page (`search-catalog.ts`).
+/// Handwritten rows whose controls are custom widgets rather than [`crate::PreferenceRow`]s
+/// (radio cards, scale sliders, font inputs, theme picker, server-scoped controls).
 type Row = (Page, &'static str, opencode_i18n::Key, Option<opencode_i18n::Key>, Option<opencode_i18n::Key>, &'static str);
 
 const TIMELINE: Option<opencode_i18n::Key> = Some(key!("settings.timeline.title"));
-const NOTIFICATIONS: Option<opencode_i18n::Key> = Some(key!("settings.general.section.notifications"));
-const SOUNDS: Option<opencode_i18n::Key> = Some(key!("settings.general.section.sounds"));
 
-const ROWS: &[Row] = &[
-    (Page::General, "settings-language", key!("settings.general.row.language.title"), None, None, ""),
+const CUSTOM_ROWS: &[Row] = &[
     (Page::General, "settings-tab-layout", key!("settings.general.row.interfaceMode.title"), None, None, "top side tabs inbox sidebar mode layout vertical horizontal focus pro"),
-    (Page::General, "settings-shared-side-panel", key!("settings.general.row.sharedSidePanel.title"), Some(key!("settings.general.section.general")), Some(key!("settings.general.row.sharedSidePanel.description")), "right side panel review sidebar persist keep open sessions switch"),
-    (Page::General, "settings-new-session-start", key!("rune.settings.newSession.startIn.title"), None, Some(key!("rune.settings.newSession.startIn.description")), "new session start project default directory folder"),
-    (Page::General, "settings-new-session-worktree", key!("rune.settings.newSession.worktree.title"), None, Some(key!("rune.settings.newSession.worktree.defaultDescription")), "worktree workspace checkout new last used"),
-    (Page::General, "settings-auto-accept-permissions", key!("command.permissions.autoaccept.enable"), None, Some(key!("settings.permissions.autoAccept.default.description")), "permissions approve allow auto accept default"),
     (Page::General, "settings-timeline-detail", key!("settings.timeline.detail"), TIMELINE, None, "thinking reasoning tools timeline summary detailed"),
-    (Page::General, "settings-background-activity", key!("settings.timeline.row.backgroundActivity.title"), TIMELINE, Some(key!("settings.timeline.row.backgroundActivity.description")), "capsule panel subagent shell background activity position alignment hidden left center right"),
-    (Page::General, "settings-timeline-width", key!("settings.timeline.row.width.title"), TIMELINE, Some(key!("settings.timeline.row.width.description")), "column line length measure narrow focused comfortable wide readability"),
-    (Page::General, "settings-fold-user-messages", key!("settings.timeline.row.foldUserMessages.title"), TIMELINE, Some(key!("settings.timeline.row.foldUserMessages.description")), "fold collapse long messages prompts read more"),
-    (Page::General, "settings-show-turn-diffs", key!("settings.timeline.row.turnDiffs.title"), TIMELINE, Some(key!("settings.timeline.row.turnDiffs.description")), ""),
-    (Page::General, "settings-wrap-code-blocks", key!("settings.timeline.row.wrapCodeBlocks.title"), TIMELINE, Some(key!("settings.timeline.row.wrapCodeBlocks.description")), "code wrap lines horizontal scroll"),
-    (Page::General, "settings-scroll-to-bottom-on-submit", key!("rune.settings.timeline.row.scrollToBottomOnSubmit.title"), TIMELINE, Some(key!("rune.settings.timeline.row.scrollToBottomOnSubmit.description")), "scroll bottom jump submit send stay in place"),
-    #[cfg(not(target_arch = "wasm32"))]
-    (Page::General, "settings-file-links", key!("rune.settings.timeline.row.fileLinks.title"), TIMELINE, Some(key!("rune.settings.timeline.row.fileLinks.description")), "file link click open reveal finder explorer folder side panel viewer"),
-    (Page::General, "settings-show-custom-agents", key!("settings.general.row.showCustomAgents.title"), Some(key!("settings.general.section.general")), None, ""),
-    (Page::General, "settings-follow-up-behavior", key!("settings.general.row.followUpBehavior.title"), None, None, "queue steer follow up"),
-    (Page::General, "settings-question-submit-key", key!("settings.general.row.questionSubmitKey.title"), None, None, "question answer enter shift submit send keyboard newline multiline custom"),
-    (Page::General, "settings-pinch-zoom", key!("settings.general.row.pinchZoom.title"), None, None, ""),
-    (Page::General, "settings-spellcheck", key!("settings.general.row.spellcheck.title"), None, None, "spelling spell check dictionary"),
-    #[cfg(not(target_arch = "wasm32"))]
-    (Page::General, "settings-keep-service-running", key!("settings.general.row.keepServiceRunning.title"), None, None, "background service server quit exit close tray stop"),
-    (Page::General, "settings-mobile-diff-wrap", key!("plugin.review.settings.wrapLines.title"), None, None, "diff wrap lines"),
-    (Page::Experimental, "settings-tab-groups", key!("settings.experimental.row.tabGroups.title"), None, Some(key!("settings.experimental.row.tabGroups.description")), "tab groups server project colors drag organize search sessions"),
-    (Page::Experimental, "settings-sidebar-sections", key!("rune.settings.experimental.row.sidebarSections.title"), None, Some(key!("rune.settings.experimental.row.sidebarSections.description")), "sections select multiple batch group headers collapse side tabs"),
-    (Page::Experimental, "settings-question-composer", key!("settings.experimental.row.questionComposer.title"), None, Some(key!("settings.experimental.row.questionComposer.description")), "question answers composer dock redesign"),
-    (Page::Experimental, "settings-new-code-mode-timeline", key!("settings.experimental.row.newCodeModeTimeline.title"), None, Some(key!("settings.experimental.row.newCodeModeTimeline.description")), "new code mode timeline flatten execute scripts tools"),
-    (Page::Experimental, "settings-readability", key!("rune.settings.experimental.row.readability.title"), None, Some(key!("rune.settings.experimental.row.readability.description")), "readability contrast line width measure typography halation font"),
-    (Page::Experimental, "settings-snooze-tabs", key!("rune.settings.experimental.row.snoozeTabs.title"), None, Some(key!("rune.settings.experimental.row.snoozeTabs.description")), "snooze later remind hide tabs away come back timer"),
-    #[cfg(target_os = "macos")]
-    (Page::Experimental, "settings-styled-menus", key!("rune.settings.experimental.row.styledMenus.title"), None, Some(key!("rune.settings.experimental.row.styledMenus.description")), "styled menus drawn popover native nsmenu context menu"),
-    (Page::Experimental, "settings-sidebar-organize", key!("settings.experimental.row.sidebarOrganize.title"), None, Some(key!("settings.experimental.row.sidebarOrganize.description")), "vertical side tabs projects recents organize sidebar"),
-    (Page::Appearance, "settings-color-scheme", key!("settings.general.row.colorScheme.title"), None, None, "dark mode light mode system"),
     (Page::Appearance, "settings-theme", key!("settings.general.row.theme.title"), None, None, ""),
     (Page::Appearance, "settings-ui-font", key!("settings.general.row.uiFont.title"), None, None, "interface typeface"),
     (Page::Appearance, "settings-code-font", key!("settings.general.row.font.title"), None, None, "code typeface"),
     (Page::Appearance, "settings-terminal-font", key!("settings.general.row.terminalFont.title"), None, None, "terminal typeface"),
     (Page::Appearance, "settings-zoom", key!("settings.appearance.row.zoom.title"), None, None, "scale size text font larger bigger accessibility"),
-    (Page::Appearance, "settings-reduce-motion", key!("settings.appearance.row.reduceMotion.title"), None, None, "animation accessibility"),
-    (Page::Appearance, "settings-smooth-timeline", key!("rune.settings.experimental.row.smoothTimeline.title"), None, Some(key!("rune.settings.experimental.row.smoothTimeline.description")), "motion animation pending working queue steer tray delivery"),
     (Page::Appearance, "settings-text-renderer", key!("rune.textRendering.title"), None, Some(key!("rune.textRendering.description")), "font antialiasing smoothing windfoil directwrite cleartype retina"),
-    (Page::Notifications, "settings-notifications-agent", key!("settings.general.notifications.agent.title"), NOTIFICATIONS, Some(key!("settings.general.notifications.agent.description")), "desktop notifications agent"),
-    (Page::Notifications, "settings-notifications-permissions", key!("settings.general.notifications.permissions.title"), NOTIFICATIONS, Some(key!("settings.general.notifications.permissions.description")), "desktop notifications permissions"),
-    (Page::Notifications, "settings-notifications-questions", key!("settings.general.notifications.questions.title"), NOTIFICATIONS, Some(key!("settings.general.notifications.questions.description")), "desktop notifications questions mcp elicitation input"),
-    (Page::Notifications, "settings-notifications-errors", key!("settings.general.notifications.errors.title"), NOTIFICATIONS, Some(key!("settings.general.notifications.errors.description")), "desktop notifications errors"),
-    (Page::Notifications, "settings-sounds-agent", key!("settings.general.sounds.agent.title"), SOUNDS, Some(key!("settings.general.sounds.agent.description")), "sound audio agent"),
-    (Page::Notifications, "settings-sounds-permissions", key!("settings.general.sounds.permissions.title"), SOUNDS, Some(key!("settings.general.sounds.permissions.description")), "sound audio permissions"),
-    (Page::Notifications, "settings-sounds-questions", key!("settings.general.sounds.questions.title"), SOUNDS, Some(key!("settings.general.sounds.questions.description")), "sound audio questions mcp elicitation input"),
-    (Page::Notifications, "settings-sounds-errors", key!("settings.general.sounds.errors.title"), SOUNDS, Some(key!("settings.general.sounds.errors.description")), "sound audio errors"),
-    (Page::Notifications, "settings-sounds-interface", key!("settings.general.sounds.interface.title"), SOUNDS, Some(key!("settings.general.sounds.interface.description")), "sound audio interface effects wordmark logo"),
-    (Page::Models, "settings-title-model", key!("settings.models.titleModel.title"), None, Some(key!("settings.models.titleModel.description")), "title name thread regenerate ai model automatic small"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (Page::Appearance, "settings-renderer", key!("rune.renderer.title"), None, Some(key!("rune.renderer.description")), "graphics gpu cpu software hardware acceleration memory remote desktop rdp vm restart"),
+    #[cfg(target_arch = "wasm32")]
+    (Page::Appearance, "settings-renderer", key!("rune.renderer.title"), None, Some(key!("rune.renderer.description.web")), "graphics gpu cpu software hardware acceleration memory webgpu canvas reload"),
     (Page::Servers, "settings-shell", key!("settings.general.row.shell.title"), None, Some(key!("settings.general.row.shell.description")), "bash zsh powershell"),
 ];
 
@@ -453,32 +429,45 @@ pub fn rank(query: &str, items: Vec<Entry>) -> Vec<Entry> {
     if value.is_empty() {
         return Vec::new();
     }
+    let mut title = String::new();
+    let mut primary = String::new();
+    let mut description = String::new();
+    let mut context = String::new();
     let mut scored: Vec<(Entry, u8)> = items
         .into_iter()
         .filter_map(|item| {
-            let tokens: Vec<&str> = value.split(' ').collect();
-            let title = normalize(&item.title);
-            let primary = normalize(&format!("{} {}", item.title, item.keywords));
-            let description = normalize(&item.description);
-            let context = normalize(&format!("{} {}", item.owner, if item.entity { "" } else { &item.where_ }));
-            let fuzzy = fuzzy(&value, &title);
-            let named = tokens.iter().any(|t| format!("{primary} {description}").contains(t));
-            if !named && !fuzzy {
+            title.clear();
+            normalize_into(&mut title, &item.title);
+            primary.clear();
+            primary.push_str(&title);
+            normalize_into(&mut primary, &item.keywords);
+            description.clear();
+            normalize_into(&mut description, &item.description);
+            let is_fuzzy = fuzzy(&value, &title);
+            let named = value.split(' ').any(|t| primary.contains(t) || description.contains(t));
+            if !named && !is_fuzzy {
                 return None;
             }
-            let all = |hay: &str| tokens.iter().all(|t| hay.contains(t));
+            let all_in = |hay: &str| value.split(' ').all(|t| hay.contains(t));
             let score = if title == value {
                 5
-            } else if all(&title) {
+            } else if all_in(&title) {
                 4
-            } else if all(&primary) {
+            } else if all_in(&primary) {
                 3
-            } else if all(&format!("{primary} {description} {context}")) {
-                2
-            } else if fuzzy {
-                1
             } else {
-                0
+                context.clear();
+                normalize_into(&mut context, &item.owner);
+                if !item.entity {
+                    normalize_into(&mut context, &item.where_);
+                }
+                if value.split(' ').all(|t| primary.contains(t) || description.contains(t) || context.contains(t)) {
+                    2
+                } else if is_fuzzy {
+                    1
+                } else {
+                    0
+                }
             };
             (score > 0).then_some((item, score))
         })
@@ -493,8 +482,27 @@ fn fuzzy(query: &str, title: &str) -> bool {
     opencode_search::model_search::score(query, &[title]).is_some_and(|s| s >= 18 * len)
 }
 
+fn normalize_into(out: &mut String, value: &str) {
+    for word in value.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.is_ascii() {
+            let start = out.len();
+            out.push_str(word);
+            out[start..].make_ascii_lowercase();
+        } else {
+            for ch in word.chars() {
+                out.extend(ch.to_lowercase());
+            }
+        }
+    }
+}
+
 fn normalize(value: &str) -> String {
-    value.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    normalize_into(&mut out, value);
+    out
 }
 
 /// A result's group (`category`): Pages, Settings, Projects or Servers.
@@ -565,6 +573,8 @@ fn reveal_entry(s: &mut dyn SettingsHost, e: &Entry, tx: &mut Tx) {
     }
     if s.settings_pages().page != e.page || moved {
         pages::show_page(s, e.page.clone());
+    } else if s.settings_open() {
+        s.wake_settings_plugins();
     }
     if let Some(tab) = e.subtab {
         s.settings_pages_mut().tab = tab;

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use opencode_kit::model::{Message, Part, Transcript};
+use opencode_kit::model::{Message, Part, ReasoningText, Transcript};
 use serde_json::{Value, json};
 
 /// How long after a step starts its page refresh lands.
@@ -51,22 +51,32 @@ fn stored(log: &[(String, Value)], app: &[Part]) -> Vec<Part> {
         match ty.as_str() {
             "session.text.started" | "session.reasoning.started" => {
                 at.insert(key, parts.len());
-                parts.push(if text { Part::Text { text: String::new() } } else { Part::Reasoning { text: String::new(), started: 0, completed: None } });
+                parts.push(if text { Part::Text { text: opencode_kit::model::ProseText::default() } } else { Part::Reasoning { text: ReasoningText::default(), started: 0, completed: None.into() } });
             }
             "session.text.delta" | "session.reasoning.delta" | "session.text.ended" | "session.reasoning.ended" => {
-                let Some(Part::Text { text: body } | Part::Reasoning { text: body, .. }) = at.get(&key).and_then(|&i| parts.get_mut(i)) else { continue };
-                match d["delta"].as_str() {
-                    Some(delta) => body.push_str(delta),
-                    None => if let Some(full) = d["text"].as_str() { *body = full.to_owned() },
-                }
-                if let (true, Part::Reasoning { completed, .. }) = (ty.ends_with(".ended"), &mut parts[at[&key]]) {
-                    *completed = Some(1000);
+                let Some(part) = at.get(&key).and_then(|&i| parts.get_mut(i)) else { continue };
+                match part {
+                    Part::Text { text: body } => match d["delta"].as_str() {
+                        Some(delta) => body.push_str(delta),
+                        None => if let Some(full) = d["text"].as_str() { body.replace_live(full.to_owned()) },
+                    },
+                    Part::Reasoning { text: body, completed, .. } => {
+                        match d["delta"].as_str() {
+                            Some(delta) => body.push_str(delta),
+                            None => if let Some(full) = d["text"].as_str() { body.replace_live(full.to_owned()) },
+                        }
+                        if ty.ends_with(".ended") {
+                            *completed = Some(1000).into();
+                            body.settle();
+                        }
+                    }
+                    Part::Tool(_) => {}
                 }
             }
             "session.tool.input.started" | "session.tool.called" => {
                 let id = d["id"].as_str().unwrap_or("");
-                let seen = parts.iter().any(|p| matches!(p, Part::Tool { id: t, .. } if t == id));
-                if let (false, Some(tool)) = (seen, app.iter().find(|p| matches!(p, Part::Tool { id: t, .. } if t == id))) {
+                let seen = parts.iter().any(|p| matches!(p, Part::Tool(t) if &*t.id == id));
+                if let (false, Some(tool)) = (seen, app.iter().find(|p| matches!(p, Part::Tool(t) if &*t.id == id))) {
                     parts.push(tool.clone());
                 }
             }
@@ -99,11 +109,11 @@ impl crate::App {
             .parts
             .iter()
             .filter_map(|p| match p {
-                Part::Tool { id, payload, .. } if parts.contains(id) => {
-                    let mut metadata = payload.metadata();
+                Part::Tool(t) if parts.iter().any(|id| id == &*t.id) => {
+                    let mut metadata = t.payload.metadata();
                     if !metadata.is_object() { metadata = json!({}); }
                     metadata["background"] = true.into();
-                    Some(json!({ "sessionID": sid, "assistantMessageID": a.id, "id": id, "metadata": metadata }))
+                    Some(json!({ "sessionID": sid, "assistantMessageID": a.id, "id": &*t.id, "metadata": metadata }))
                 }
                 _ => None,
             })
@@ -117,7 +127,7 @@ impl crate::App {
     pub(crate) fn show_fixture_page(&mut self, sid: &str, tx: &mut rune::Tx) {
         let Some(t) = self.transcripts.get(sid) else { return };
         let messages = self.fixture_run.served.page(t);
-        let page = crate::session_pages::Page { explicit_open: true, key: self.page_key(sid), messages, cursor: None, stubs: Vec::new(), asked: 0, history: false, read_of: Default::default(), images: Vec::new(), bytes: 0, read: Default::default() };
+        let page = crate::session_pages::Page { epoch: 0, explicit_open: true, key: self.page_key(sid), messages, cursor: None, stubs: Vec::new(), asked: 0, history: false, read_of: Default::default(), images: Vec::new(), bytes: 0, read: Default::default() };
         self.show_page(&page, tx);
     }
 }

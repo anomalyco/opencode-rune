@@ -43,11 +43,22 @@ impl Signin {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryError {
     Required,
-    Rejected(String),
+    Rejected(Box<str>),
 }
+
+impl EntryError {
+    #[cold]
+    #[inline(never)]
+    pub fn rejected(msg: impl Into<Box<str>>) -> Self {
+        Self::Rejected(msg.into())
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EntryError>() == 16);
 
 /// `ProviderPaste` (`providers/connect/machine.ts`). The editor owns the transient URL; queued
 /// status polls need the attempt ID but must not retain a copy of the URL the user pasted.
@@ -269,6 +280,7 @@ fn selected(state: &State, event: Event, catalog: Rc<Catalog>, at: u32) -> Trans
             Event::EntrySubmitted(value) if value.trim().is_empty() => (State::Entering(s.clone(), signin.clone(), Some(EntryError::Required)), vec![]),
             Event::EntrySubmitted(value) => {
                 let attempt = s.attempt + 1;
+                let value = value.trim().to_owned();
                 let effect = Effect::Submit { attempt, signin: signin.clone(), value, answer: s.answer.clone() };
                 (State::Submitting(s.at(attempt), signin.clone()), vec![effect])
             }
@@ -276,7 +288,7 @@ fn selected(state: &State, event: Event, catalog: Rc<Catalog>, at: u32) -> Trans
         },
         State::Submitting(s, signin) => match event {
             Event::SubmitSucceeded { .. } => refresh(s, signin.clone()),
-            Event::SubmitFailed { error, .. } => (State::Entering(s.clone(), signin.clone(), Some(EntryError::Rejected(error))), vec![]),
+            Event::SubmitFailed { error, .. } => (State::Entering(s.clone(), signin.clone(), Some(EntryError::rejected(error))), vec![]),
             _ => same(state, vec![]),
         },
         State::Waiting(s, signin) => polled(s, signin, event),
@@ -463,7 +475,7 @@ fn polled(s: &Sel, signin: &Signin, event: Event) -> Transition {
                 (Paste::Sending, Event::PasteResult { result, .. }) => {
                     *paste = match result {
                         Ok(()) => Paste::Accepted,
-                        Err(message) => Paste::Editing { open: Some(true), error: Some(EntryError::Rejected(message)) },
+                        Err(message) => Paste::Editing { open: Some(true), error: Some(EntryError::rejected(message)) },
                     }
                 }
                 _ => {}

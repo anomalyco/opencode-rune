@@ -11,7 +11,7 @@
 
 
 use opencode_kit::model::ToolStatus;
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::{El, TextStyle, col, el, row, text};
 use serde_json::Value;
 
 use super::lists::{loaded_item, read_args_summary};
@@ -54,12 +54,12 @@ fn badge_optical_offset(label: &str, style: TextStyle) -> (f32, f32) {
     (snap(snap(w) / 2.0 - cx), snap(snap(h) / 2.0 - cy))
 }
 
-type BadgeOffsetCache = (u64, std::collections::HashMap<(u64, u32, &'static str), (f32, f32)>);
+type BadgeOffsetCache = (u64, rustc_hash::FxHashMap<(u64, u32, &'static str), (f32, f32)>);
 
 fn cached_badge_offset(n: u64, label: &str) -> (f32, f32) {
     thread_local! {
         static OFFSETS: std::cell::RefCell<BadgeOffsetCache> =
-            std::cell::RefCell::new((0, std::collections::HashMap::new()));
+            std::cell::RefCell::new((0, rustc_hash::FxHashMap::default()));
     }
     let epoch = rune::text::font_epoch();
     let key = (n, crate::scroller::device_scale().max(1.0).to_bits(), opencode_i18n::locale().id());
@@ -98,15 +98,16 @@ pub fn repeat_badge(p: &Pal, count: Option<u64>) -> Option<El> {
     )
 }
 
-/// Collapsed activity summary server chip: borderless whisper-tint pill in proportional `UI` font
-/// with `p.text` ink and an `"MCP tool"` hover tooltip.
+/// Collapsed activity summary server chip: borderless whisper-tint `20 pt` pill in proportional
+/// `13/20` `UI` font (keeping `g/p/y` descenders clear across fractional scales, matching
+/// `pickers/view.rs`) with `p.text` ink and an `"MCP tool"` hover tooltip.
 pub fn namespace_chip(p: &Pal, name: &str) -> El {
     micro_badge(
         p,
         format!("ns-{name}"),
         whisper_tint(p),
         p.border,
-        text(name.to_owned()).font(UI).color(p.text),
+        text(name.to_owned()).font(UI.lh(crate::activity::BADGE_H)).color(p.text),
     )
     .help(opencode_i18n::t!("rune.timeline.mcpTool"))
     .help_above()
@@ -171,10 +172,10 @@ fn format_script_counts(sc: &opencode_kit::model::ExecuteScriptCounts) -> Option
 }
 
 fn script_summary_from(sum: &opencode_kit::model::ToolSummary, status: &ToolStatus) -> Option<String> {
-    if matches!(sum.job_id, opencode_kit::model::JobIdField::NonNull(_)) || (*status == ToolStatus::Completed && sum.meta_background == Some(true)) {
+    if sum.job_id_is_non_null() || (*status == ToolStatus::Completed && sum.meta_background == Some(true)) {
         return Some(opencode_i18n::t!("ui.timeline.script.backgrounded").to_owned());
     }
-    format_script_counts(&sum.execute.as_deref()?.script)
+    format_script_counts(&sum.execute()?.script)
 }
 
 /// Minimum column width needed to keep `mcp_tool`'s inline preview on one line without expanding,
@@ -182,7 +183,7 @@ fn script_summary_from(sum: &opencode_kit::model::ToolSummary, status: &ToolStat
 /// Returns `None` when there are no args (never expands), `Some(INFINITY)` when args always
 /// expand (> 3 entries or long/multiline/nested values), or the exact overflow threshold.
 fn mcp_min_width(sum: &opencode_kit::model::ToolSummary, tool_name: &str, repeat: Option<u64>) -> Option<f32> {
-    let ci = sum.input.custom.as_deref()?;
+    let ci = sum.input.custom()?;
     if ci.arg_count == 0 {
         return None;
     }
@@ -245,9 +246,9 @@ fn is_primitive_array(v: &Value) -> Option<&[Value]> {
 /// when args overflow or contain nested values.
 pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
-    let ci = sum.input.custom.as_deref();
+    let ci = sum.input.custom();
     let arg_count = ci.map_or(0, |x| x.arg_count);
-    let repeat = sum.repeat_count;
+    let repeat = sum.repeat_count();
     let expandable = mcp_expandable(s, cx.session, sum, c.name, repeat);
     let d = Display::of(s, cx, c, expandable);
     let id = format!("tool-{}", c.id);
@@ -322,17 +323,13 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
             .focus_default(p)
             .hover_group_focus()
             .hover_motion(HOVER_FADE, HOVER_FADE)
-            .on_press_tx(crate::disclosure::set::<S>(k, super::default_open(s, c), id));
+            .on_press(crate::disclosure::set::<S>(k, super::default_open(s, c), id));
     }
     let actions: Vec<El> = super::source_execute_code_action(s, p, cx.session, c)
         .into_iter()
         .chain(s.tool_row_action(p, cx.session, c))
         .collect();
-    let line = if actions.is_empty() {
-        row().key("line").w_full().h(28.0).gap(2.0).center_y().child(button.grow(1.0))
-    } else {
-        row().key("line").w_full().h(28.0).gap(2.0).center_y().justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
-    };
+    let line = super::action_line(row().key("line").w_full().h(28.0).gap(2.0).center_y(), button, actions);
     if !expandable {
         return still(line);
     }
@@ -341,30 +338,11 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         let entries: Vec<(&String, &Value)> = inp.as_object().map(|m| m.iter().collect()).unwrap_or_default();
         let raw_json = serde_json::to_string_pretty(&inp).unwrap_or_else(|_| "{}".into());
         let copy_id = format!("codemode-params-{}", c.id);
-        let done = crate::copied::is_copied(s, &copy_id);
-        let copy_label = if done { opencode_i18n::t!("ui.message.copied") } else { opencode_i18n::t!("ui.message.copy") };
-        let copy_btn = row()
-            .key("copy-btn")
-            .role("button")
-            .label(copy_label)
-            .help(copy_label)
-            .help_above()
-            .help_open(done)
-            .size(24.0, 24.0)
-            .center()
-            .radius(6.0)
-            .focus_default(p)
-            .hover(p.hover)
-            .press(p.pressed)
-            .hover_motion(INSTANT, INSTANT)
-            .on_press_tx({
-                let copy_id = copy_id.clone();
-                move |s: &mut S, tx: &mut Tx| {
-                    tx.copy(raw_json.clone());
-                    crate::copied::mark_copied(s, copy_id.clone(), tx);
-                }
-            })
-            .child(crate::copied::glyph_of(s, &copy_id, 14.0, p.text, &rune_theme_opencode::icons::COPY));
+        let glyph = crate::copied::glyph_of(s, &copy_id, 14.0, p.text, &rune_theme_opencode::icons::COPY);
+        let copy_btn = crate::copied::icon_button::<S>(
+            p, "copy-btn", copy_id.clone(), crate::copied::is_copied(s, &copy_id),
+            opencode_i18n::t!("ui.message.copy"), true, glyph, raw_json,
+        );
         // Match `grid-template-columns: auto minmax(0, 1fr); gap: 5px 14px;` (`timeline-next.css:811-815`)
         // by sizing every key cell to the widest measured key in this card.
         let key_w = entries
@@ -376,7 +354,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         for (k, v) in &entries {
             let mut key_el = text((*k).clone()).w(key_w).font(CHIP_FONT).color(p.muted);
             let val_el = if let Some(items) = is_primitive_array(v) {
-                key_el = key_el.pt(1.0);
+                key_el = key_el.pt(2.0);
                 let mut pills = row().key("pills").flex_wrap().gap(4.0).grow(1.0).shrink().min_w(0.0);
                 for (idx, item) in items.iter().enumerate() {
                     let s = match item {
@@ -448,35 +426,29 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// `Loaded <namespace> tools` when filtering by namespace, or `Searched tools <query>`.
 pub fn codemode_search_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
-    let repeat = repeat_badge(p, c.summary().repeat_count);
+    let repeat = repeat_badge(p, c.summary().repeat_count());
     let code_act = super::source_execute_code_action(s, p, cx.session, c);
     let sum = c.summary();
-    if let Some(ns) = sum.namespace() {
+    let mut left = if let Some(ns) = sum.namespace() {
         let marker = "__OPENCODE_LOADED_TOOLS__";
         let template = opencode_i18n::t!("ui.timeline.codemode.loadedTools", name = marker);
         let (before, after) = template.split_once(marker).unwrap_or(("Loaded", "tools"));
         let item = loaded_item(s, p, before.trim(), &[(ns.to_owned(), d.busy())], Some(after.trim()).filter(|a| !a.is_empty()));
-        let mut left = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(item);
-        if let Some(b) = repeat {
-            left = left.child(b);
-        }
-        let mut r = row().key(format!("tool-{}", c.id)).w_full().min_h(28.0).gap(6.0).center_y().child(left);
-        if let Some(act) = code_act {
-            r = r.justify_between().child(row().key("actions").gap(2.0).center_y().child(act));
-        }
-        return still(r);
-    }
-    let query = sum.query().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let label = opencode_i18n::t!("ui.timeline.codemode.searchedTools");
-    let title = if d.busy() {
-        crate::working::shimmer(s, p, label, UI).key("title")
+        row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(item)
     } else {
-        text(label).key("title").font(UI).color(p.muted)
+        let query = sum.query().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let label = opencode_i18n::t!("ui.timeline.codemode.searchedTools");
+        let title = if d.busy() {
+            crate::working::shimmer(s, p, label, UI).key("title")
+        } else {
+            text(label).key("title").font(UI).color(p.muted)
+        };
+        let mut w = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(title);
+        if let Some(q) = query {
+            w = w.child(readable(p, text(q).key("value").font(UI).color(p.text).truncate_fade()).shrink().min_w(0.0));
+        }
+        w
     };
-    let mut left = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(title);
-    if let Some(q) = query {
-        left = left.child(readable(p, text(q).key("value").font(UI).color(p.text).truncate_fade()).shrink().min_w(0.0));
-    }
     if let Some(b) = repeat {
         left = left.child(b);
     }

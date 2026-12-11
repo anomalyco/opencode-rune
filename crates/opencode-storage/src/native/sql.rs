@@ -79,6 +79,61 @@ pub fn read_namespace(conn: &Connection, name: &str) -> rusqlite::Result<BTreeMa
     rows.collect()
 }
 
+pub fn read_state_row(conn: &Connection, name: &str, key: &str) -> rusqlite::Result<Option<Arc<str>>> {
+    conn.prepare_cached("SELECT value FROM state WHERE name = ?1 AND key = ?2")?
+        .query_row([name, key], |r| r.get::<_, String>(0).map(Arc::<str>::from))
+        .optional()
+}
+
+/// Atomic SQLite compare-and-set on `state(name, key)` inside an active `BEGIN IMMEDIATE`
+/// transaction: reads the committed row, checks `can_claim`, and performs an explicit conditional
+/// write (`INSERT OR IGNORE` when absent, `UPDATE ... WHERE value = ?` when replacing), winning
+/// only when SQLite reports `changes == 1`.
+pub fn claim_state_cas(
+    tx: &Connection,
+    name: &str,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+    can_claim: impl FnOnce(Option<&str>) -> bool,
+) -> rusqlite::Result<crate::StateClaim> {
+    let existing = read_state_row(tx, name, key)?;
+    if !can_claim(existing.as_deref()) {
+        return Ok(crate::StateClaim::Rejected(existing));
+    }
+    let changed = match existing.as_deref() {
+        None => tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO state (name, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![name, key, value, now_ms])?,
+        Some(prev) => tx
+            .prepare_cached(
+                "UPDATE state SET value = ?3, updated_at = ?4 WHERE name = ?1 AND key = ?2 AND value = ?5",
+            )?
+            .execute(params![name, key, value, now_ms, prev])?,
+    };
+    if changed == 1 {
+        Ok(crate::StateClaim::Claimed)
+    } else {
+        Ok(crate::StateClaim::Rejected(read_state_row(tx, name, key)?))
+    }
+}
+
+/// Atomically deletes `state(name, key)` inside an active `BEGIN IMMEDIATE` transaction only
+/// when its committed `value` still matches `expected`. Returns `true` iff `changes == 1`.
+pub fn release_state_claim_cas(
+    tx: &Connection,
+    name: &str,
+    key: &str,
+    expected: &str,
+) -> rusqlite::Result<bool> {
+    let changed = tx
+        .prepare_cached("DELETE FROM state WHERE name = ?1 AND key = ?2 AND value = ?3")?
+        .execute(params![name, key, expected])?;
+    Ok(changed == 1)
+}
+
 pub fn put_document(conn: &Connection, key: &str, value: Option<&str>) -> rusqlite::Result<bool> {
     let changed = match value {
         Some(v) => conn
@@ -98,7 +153,12 @@ pub fn put_window(conn: &Connection, id: &str, frame: Option<&WindowFrame>, now_
         "INSERT INTO window_state (id, x, y, width, height, maximized, full_screen, display_x, display_y, display_w, display_h, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT (id) DO UPDATE SET x = excluded.x, y = excluded.y, width = excluded.width, \
          height = excluded.height, maximized = excluded.maximized, full_screen = excluded.full_screen, display_x = excluded.display_x, \
-         display_y = excluded.display_y, display_w = excluded.display_w, display_h = excluded.display_h, updated_at = excluded.updated_at",
+         display_y = excluded.display_y, display_w = excluded.display_w, display_h = excluded.display_h, updated_at = excluded.updated_at \
+         WHERE window_state.x IS NOT excluded.x OR window_state.y IS NOT excluded.y OR window_state.width IS NOT excluded.width \
+            OR window_state.height IS NOT excluded.height OR window_state.maximized IS NOT excluded.maximized \
+            OR window_state.full_screen IS NOT excluded.full_screen OR window_state.display_x IS NOT excluded.display_x \
+            OR window_state.display_y IS NOT excluded.display_y OR window_state.display_w IS NOT excluded.display_w \
+            OR window_state.display_h IS NOT excluded.display_h",
     )?
     .execute(params![id, f.x, f.y, f.width, f.height, f.maximized, f.full_screen, d.map(|d| d[0]), d.map(|d| d[1]), d.map(|d| d[2]), d.map(|d| d[3]), now_ms])
     .map(drop)
@@ -112,7 +172,13 @@ pub fn put_outbox(conn: &Connection, row: &OutboxRow, now_ms: i64, upsert: bool)
         "DO UPDATE SET seq = excluded.seq, session = excluded.session, state = excluded.state, operation_json = excluded.operation_json, \
          draft_json = excluded.draft_json, prompt_json = excluded.prompt_json, attachment_blobs_json = excluded.attachment_blobs_json, \
          paths_json = excluded.paths_json, inbox = excluded.inbox, why = excluded.why, after_check = excluded.after_check, \
-         restored = excluded.restored, durable = excluded.durable, legacy_json = excluded.legacy_json, updated_at = excluded.updated_at"
+         restored = excluded.restored, durable = excluded.durable, legacy_json = excluded.legacy_json, updated_at = excluded.updated_at \
+         WHERE outbox.seq IS NOT excluded.seq OR outbox.session IS NOT excluded.session OR outbox.state IS NOT excluded.state \
+            OR outbox.operation_json IS NOT excluded.operation_json OR outbox.draft_json IS NOT excluded.draft_json \
+            OR outbox.prompt_json IS NOT excluded.prompt_json OR outbox.attachment_blobs_json IS NOT excluded.attachment_blobs_json \
+            OR outbox.paths_json IS NOT excluded.paths_json OR outbox.inbox IS NOT excluded.inbox OR outbox.why IS NOT excluded.why \
+            OR outbox.after_check IS NOT excluded.after_check OR outbox.restored IS NOT excluded.restored \
+            OR outbox.durable IS NOT excluded.durable OR outbox.legacy_json IS NOT excluded.legacy_json"
     } else {
         "DO NOTHING"
     };

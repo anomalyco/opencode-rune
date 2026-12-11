@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags};
@@ -18,13 +17,14 @@ use crate::native::writer::OpenJournal;
 use crate::native::{EarlyCache, StorageConfig, journal, sql};
 use crate::WindowFrame;
 
-/// Cap memory-mapped SQLite I/O at 4 MiB so small/fresh profiles stay fully mapped while larger
-/// databases (`opencode.sqlite` > 10–40 MiB) rely on the OS file cache instead of inflating
-/// process RSS with cold preview/FTS5/terminal pages. Hot reads live in the in-memory `Cache`.
-const MMAP_SIZE: i64 = 4 * 1024 * 1024;
-/// SQLite private page cache limit in KiB (negative = KiB): 2 MiB (128 × 16 KiB pages), down from
-/// 8 MiB because hot reads hit the Rust `Cache` rather than SQLite's pager.
-const CACHE_SIZE_KIB: i64 = -2048;
+/// Disable memory-mapped SQLite I/O (`mmap_size = 0`, matching `history.sqlite`) so cold
+/// preview/FTS5/glyph-mask pages are never pinned in OS RSS (`PRAGMA shrink_memory` does not
+/// unmap `mmap` views). Stage A reads raw `BootRecord` directly, Stage B hydrates off-UI, and
+/// hot reads hit the in-memory `Cache`.
+const MMAP_SIZE: i64 = 0;
+/// SQLite private page cache limit in KiB (negative = KiB): 512 KiB (32 × 16 KiB pages), down
+/// from 2 MiB because hot reads hit the Rust `Cache` rather than SQLite's pager.
+const CACHE_SIZE_KIB: i64 = -512;
 
 /// How stage B meets another process's lock: wait `busy_timeout`, or answer busy at once.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub(super) fn stage_b(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let new = version >> FLAG_BITS < schema::BASE_SCHEMA;
-    rune::marks::mark("storage.sqlite");
+    rune_core::marks::mark("storage.sqlite");
     if new {
         // A new file's first tables and the journal's pages go straight into it: no WAL to write
         // them to and checkpoint them out of before the windows can have their packet. A kill
@@ -116,7 +116,7 @@ pub(super) fn stage_b(
                 // The first launch after the update that brought it: reserved after the first frame
                 // (`writer::reserve`); the keys meanwhile go to the database, and are held for it.
                 owe.journal = OpenJournal::Owed;
-                rune::marks::mark("journal.owed");
+                rune_core::marks::mark("journal.owed");
             } else {
                 match journal::provision(&conn, &config.path, config.clock) {
                     Ok((loc, fresh)) => {
@@ -151,7 +151,7 @@ pub(super) fn stage_b(
     if new {
         // Nothing of the user's is in a new file yet: its switch to WAL needn't sync either.
         conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        rune::marks::mark("storage.wal");
+        rune_core::marks::mark("storage.wal");
         let (migrated, page2) = schema::migrate(&mut conn, (config.clock)())?;
         report.migrated = migrated;
         flags = if page2 { flags | FLAG_BOOT_PAGE2 } else { flags & !FLAG_BOOT_PAGE2 };
@@ -333,7 +333,7 @@ fn configure(conn: &Connection, wait: bool) -> rusqlite::Result<()> {
 fn read(conn: &Connection, report: &mut BootReport) -> rusqlite::Result<Cache> {
     let tx = conn.unchecked_transaction()?;
     let mut cache = Cache::default();
-    let mut rows: HashMap<String, BTreeMap<String, Arc<str>>> = HashMap::new();
+    let mut rows: HashMap<String, BTreeMap<String, crate::cache::StateVal>> = HashMap::new();
     let mut recent: Vec<String> = Vec::new();
     {
         let mut stmt = tx.prepare_cached(
@@ -349,10 +349,15 @@ fn read(conn: &Connection, report: &mut BootReport) -> rusqlite::Result<Cache> {
             {
                 recent.push(format!("{name}:draft:{k}"));
             }
-            rows.entry(name.to_owned()).or_default().insert(key.to_owned(), value.into());
+            rows.entry(name.to_owned()).or_default().insert(key.to_owned(), crate::cache::StateVal::Present(value.into()));
         }
     }
     {
+        // `document` holds only drafts, undo histories, prompt history, and kept closed-window
+        // drafts (previews, caches, and lazy state namespaces live in separate tables). Hydrating
+        // its key index into `cache.docs` keeps `DocsIndex::Ready` exact for synchronous
+        // `DocumentStore::keys`, absent-doc fast paths in `get`, delete elision in `set_rev`,
+        // and `load_docs`'s `Doc::Stored` guard against resurrecting deleted rows.
         let mut stmt = tx.prepare_cached("SELECT key FROM document")?;
         let mut q = stmt.query([])?;
         while let Some(r) = q.next()? {
@@ -397,6 +402,7 @@ fn read(conn: &Connection, report: &mut BootReport) -> rusqlite::Result<Cache> {
         }
     }
     tx.commit()?;
+    cache.state.reserve(rows.len());
     for (name, rows) in rows {
         cache.state.insert(name, Namespace::Loaded { rows, revision: 1 });
     }

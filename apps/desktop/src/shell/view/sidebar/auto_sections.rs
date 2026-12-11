@@ -96,7 +96,7 @@ fn header(s: &App, p: &Pal, g: &Group, first: bool) -> El {
         .hover(p.hover)
         // The header is the chevron's hover group, which the keyboard's focus on it lights too.
         .hover_group()
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             auto_groups::toggle(s, &key);
         })
@@ -111,6 +111,7 @@ fn header(s: &App, p: &Pal, g: &Group, first: bool) -> El {
 
 /// Consolidated tabs grouped by project over the fixture's tabs: one session pinned, which no
 /// group holds, and one tab with no project, which comes last.
+#[cfg(not(target_arch = "wasm32"))]
 fn grouped_scene(s: &mut App, layout: crate::layout_state::TabLayout) {
     crate::scenes::open_scene(s);
     s.finish_stream();
@@ -125,6 +126,7 @@ fn grouped_scene(s: &mut App, layout: crate::layout_state::TabLayout) {
     s.tabs.push(crate::tabs::Tab::session("ses_grouped_other", "A session with no project", "/Users/demo/notes"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // Settings › Group tabs › By project, side tabs: a header over each project's tabs.
     ("sidebar-grouped", |s| grouped_scene(s, crate::layout_state::TabLayout::Vertical)),

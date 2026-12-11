@@ -16,14 +16,14 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         return vec![];
     };
     let (key, server, id, name) = (key.clone(), server.clone(), id.clone(), name.clone());
-    let k = kit(p);
+    let k = &kit(p);
     let cancel = button(t!("common.cancel"), ButtonVariant::Ghost)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| { super::cancel_delete(s, tx); tx.animated(); })
+        .on_press(|s: &mut App, tx: &mut Tx| { super::cancel_delete(s, tx); tx.animated(); })
         .build(k)
         .key("auto-delete-cancel")
         .autofocus();
     let delete = button(t!("automations.delete.button"), ButtonVariant::Danger)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| { super::confirm_delete(s, &key, &server, &id, tx); tx.animated(); })
+        .on_press(move |s: &mut App, tx: &mut Tx| { super::confirm_delete(s, &key, &server, &id, tx); tx.animated(); })
         .build(k)
         .key("auto-delete-confirm");
     let delete = opencode_ui::widgets::danger_surface(p, delete);
@@ -43,5 +43,5 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                 .child(text(t!("automations.delete.confirm", name = name)).font(BODY).color(p.muted).wrap().w_full()),
         )
         .child(row().key("auto-delete-footer").w_full().padding(16.0).gap(8.0).child(spacer()).child(cancel).child(delete));
-    sized_modal("auto-delete-dialog", p, DialogSize::Normal, Fit::Content, dialog_window(cx, *s.zoom), card)
+    sized_modal("auto-delete-dialog", p, DialogSize::Normal, Fit::Content, dialog_window(cx, s.effective_zoom()), card)
 }

@@ -2,17 +2,26 @@
 //! `normalizeServerUrl`): pure URL/link parsing lives in `opencode_runtime::pairing`, while this
 //! module handles HTTP redemption of a link's single-use code for the server token.
 
+use std::fmt;
 use std::time::Duration;
 
-use serde_json::Value;
-
 pub use opencode_runtime::pairing::*;
+use opencode_runtime::server_machine::{SecretString, wipe_string};
 
 /// A redeemed pairing: the address it reached and the token that signs in there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Pairing {
     pub url: String,
-    pub password: String,
+    pub password: SecretString,
+}
+
+impl fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pairing")
+            .field("url", &self.url)
+            .field("password", &self.password)
+            .finish()
+    }
 }
 
 /// What redeeming a link came to.
@@ -51,7 +60,7 @@ fn redeem_in_turn(link: &Link) -> Redeemed {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn redeem_at_once(link: &Link) -> Redeemed {
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<String, bool>)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<SecretString, bool>)>();
     for (i, url) in link.urls.iter().enumerate() {
         let (tx, url, code) = (tx.clone(), url.clone(), link.code.clone());
         std::thread::spawn(move || {
@@ -59,7 +68,7 @@ fn redeem_at_once(link: &Link) -> Redeemed {
         });
     }
     drop(tx);
-    let mut paired: Option<(usize, String)> = None;
+    let mut paired: Option<(usize, SecretString)> = None;
     let mut expired = false;
     let mut first_answered: Option<bool> = None;
     let mut deadline: Option<rune::time::Instant> = None;
@@ -90,24 +99,71 @@ fn redeem_at_once(link: &Link) -> Redeemed {
     let Some((i, token)) = paired else { return if expired { Redeemed::Expired } else { Redeemed::Unreachable } };
     // The token works on every address: keep the first one when it answers.
     if i != 0 && first_answered == Some(true) {
-        let first = Pairing { url: link.urls[0].clone(), password: token.clone() };
-        if crate::servers::check(&first.url, Some(&first.password), Duration::from_secs(5)) == crate::servers::Health::Healthy {
-            return Redeemed::Paired(first);
+        let first_url = &link.urls[0];
+        let first_ok = token.expose_secret(|pw| {
+            crate::servers::check(first_url, None, Some(pw), Duration::from_secs(5))
+        }) == crate::servers::Health::Healthy;
+        if first_ok {
+            return Redeemed::Paired(Pairing { url: first_url.clone(), password: token });
         }
     }
     Redeemed::Paired(Pairing { url: link.urls[i].clone(), password: token })
 }
 
+/// Maximum response body accepted from `/auth/connect/<code>` (matching `opencode_kit::pairing`).
+const MAX_REDEEM_BYTES: u64 = 64 << 10;
+
+#[derive(serde::Deserialize)]
+struct TokenResponse {
+    token: Option<String>,
+}
+
+fn is_loopback(base: &str) -> bool {
+    let authority = base.trim().split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(authority, |(h, _)| h)
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, p)| if p.parse::<u16>().is_ok() { h } else { authority })
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_json_content_type(content_type: &str) -> bool {
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("application/json")
+        || (media.len() >= 5 && media.as_bytes()[media.len() - 5..].eq_ignore_ascii_case(b"+json"))
+}
+
 /// `GET /auth/connect/<code>` on `url`: the session token, or whether the server refused it (401).
-fn connect(url: &str, code: &str) -> Result<String, bool> {
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(Duration::from_secs(5))).http_status_as_error(false).build().into();
-    let mut resp = agent.get(format!("{url}/auth/connect/{code}")).call().map_err(|_| false)?;
+/// Never follows redirects so the single-use code cannot leak to another host.
+fn connect(url: &str, code: &str) -> Result<SecretString, bool> {
+    let config = net_trust::agent_config_for(url)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .max_redirects(0);
+    let agent = net_trust::build_agent(if is_loopback(url) { config.proxy(None) } else { config }.build());
+    let mut resp = agent
+        .get([url, "/auth/connect/", code].concat())
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|_| false)?;
     if resp.status().as_u16() == 401 {
         return Err(true);
     }
-    if !resp.status().is_success() {
+    if resp.status().as_u16() != 200 {
         return Err(false);
     }
-    let v: Value = resp.body_mut().read_to_string().ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or(false)?;
-    v["token"].as_str().map(str::to_owned).ok_or(false)
+    let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !is_json_content_type(content_type) {
+        return Err(false);
+    }
+    let mut body = resp.body_mut().with_config().limit(MAX_REDEEM_BYTES).read_to_string().map_err(|_| false)?;
+    let parsed = serde_json::from_str::<TokenResponse>(&body)
+        .ok()
+        .and_then(|r| r.token)
+        .filter(|t| !t.is_empty())
+        .map(SecretString::new);
+    wipe_string(&mut body);
+    parsed.ok_or(false)
 }

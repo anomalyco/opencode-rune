@@ -203,15 +203,6 @@ pub fn layer(p: &Pal, (w, h): (f32, f32), zone: Dropzone, label: &str, reduced: 
         .elevate(p.floating)
         .center()
         .child(icon(&ic::ARROW_UP, 20.0).color(p.icon_muted));
-    // Desktop's mask: 0→1 over the outer 25% across and 28% down, the two multiplied.
-    let frost = el()
-        .key("drop-frost")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .clip_fade(0.25 * w, 0.28 * h, 0.25 * w, 0.28 * h)
-        .transition(hold)
-        .child(el().w_full().h_full().backdrop_blur(BLUR));
     let words = col()
         .key("drop-content")
         .gap(20.0)
@@ -232,9 +223,18 @@ pub fn layer(p: &Pal, (w, h): (f32, f32), zone: Dropzone, label: &str, reduced: 
         .child(el().absolute(0.0, 0.0).w_full().h_full().fill(p.bg_base.alpha(0.25)).shape(stripes(w, h, p.text.alpha(stripe * 0.6))))
         .center()
         .child(words);
-    if session_view::style::permanent_cpu_canvas() {
+    if session_view::style::settled_software() {
         return layer.child(content);
     }
+    // Desktop's mask: 0→1 over the outer 25% across and 28% down, the two multiplied.
+    let frost = el()
+        .key("drop-frost")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .clip_fade(0.25 * w, 0.28 * h, 0.25 * w, 0.28 * h)
+        .transition(hold)
+        .child(el().w_full().h_full().backdrop_blur(BLUR));
     layer.child(frost).child(content)
 }
 
@@ -251,7 +251,8 @@ fn stripes(w: f32, h: f32, ink: Color) -> rune::Shape {
     let mask = |[x, y]: [f32; 2]| {
         let fx = (x - (cx - cw / 2.0)) / cw;
         let side = (fx / 0.12).min((1.0 - fx) / 0.12).clamp(0.0, 1.0);
-        let r = (((x - cx) / (0.59 * cw)).powi(2) + ((y - cy) / (0.4 * h)).powi(2)).sqrt();
+        let (rx, ry) = ((x - cx) / (0.59 * cw), (y - cy) / (0.4 * h));
+        let r = (rx * rx + ry * ry).sqrt();
         let radial = if r < 0.58 { 1.0 - 0.28 * r / 0.58 } else { (0.72 * (1.0 - r) / 0.42).max(0.0) };
         side * radial
     };

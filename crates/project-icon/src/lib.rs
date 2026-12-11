@@ -13,6 +13,9 @@
 //! premultiplied alpha, so 16 pt at 2× uses an exact mip; SVGs and marks are drawn at the size
 //! they show at.
 
+#![forbid(unsafe_code)]
+
+mod bytes;
 mod find;
 mod finish;
 mod funky;
@@ -21,10 +24,12 @@ mod retro;
 mod sprites;
 mod pixels;
 mod styles;
+mod tint;
 mod unread;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use rune::task::Queue;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +40,9 @@ use rune::time::Instant;
 use rune::{Color, El, Image, ImageCache, SurfaceFit, TextStyle, Waker, el, text};
 
 use find::{Data, Key};
+#[cfg(not(target_arch = "wasm32"))]
 use pixels::Buf;
+use pixels::RgbaImage;
 pub use finish::Finish;
 pub use keycap::shortcut;
 pub use styles::{Family, Look, Style};
@@ -96,12 +103,23 @@ const MAX_LIGHTS: usize = 64;
 const MAX_VECTORS: usize = 128;
 const MAX_FOUND: usize = 256;
 
-fn insert_capped<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, cap: usize, key: K, val: V) {
+fn cached_or<K: Eq + std::hash::Hash, V: Clone>(cell: &RefCell<HashMap<K, V>>, cap: usize, key: K, build: impl FnOnce() -> V) -> V {
+    let existing = cell.borrow().get(&key).cloned();
+    if let Some(v) = existing {
+        return v;
+    }
+    let val = build();
+    let mut map = cell.borrow_mut();
     if map.len() >= cap && !map.contains_key(&key) {
         map.clear();
         map.shrink_to(cap / 4);
     }
-    map.insert(key, val);
+    map.insert(key, val.clone());
+    val
+}
+
+fn lock_found(found: &Mutex<HashMap<String, Found>>) -> std::sync::MutexGuard<'_, HashMap<String, Found>> {
+    found.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn trim_found(found: &mut HashMap<String, Found>, incoming: &str) {
@@ -131,8 +149,8 @@ fn trim_found(found: &mut HashMap<String, Found>, incoming: &str) {
 /// Seed (empty for Desktop), dark, colour, pixels, look, finish, and whether its ring is left off.
 type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish, bool);
 
-/// Content-addressed identity for theme-adapted monochrome icons (`Image::id()` BLAKE3 digest for
-/// rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
+/// Content-addressed identity for theme-adapted monochrome icons and icon hues (`Image::id()`
+/// BLAKE3 digest for rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum AdaptedKey {
     Raster([u8; 32]),
@@ -151,6 +169,7 @@ pub struct Icons {
     marks: RefCell<HashMap<MarkKey, Image>>,
     lights: RefCell<HashMap<(Finish, bool, u32, u32), Image>>,
     adapted: RefCell<HashMap<(AdaptedKey, bool), Option<Image>>>,
+    hues: RefCell<HashMap<AdaptedKey, Option<f32>>>,
     vectors: RefCell<HashMap<(u64, u32), Image>>,
     unread: RefCell<unread::Tiles>,
 }
@@ -246,23 +265,17 @@ impl Found {
                     Self::Unchecked => ((0, 0), None),
                     Self::Checking { server, cached } | Self::Settled { server, cached, .. } => (server, cached),
                 };
-                match done {
+                let (next_cached, changed) = match done {
                     // The same source as before: keep its pixels.
-                    Some((key, None)) if cached.as_ref().is_some_and(|(k, _)| *k == key) => {
-                        *self = Self::Settled { checked: now, server, cached };
-                        FoundEffect::Settled { changed: false }
-                    }
+                    Some((key, None)) if cached.as_ref().is_some_and(|(k, _)| *k == key) => (cached, false),
                     Some((key, shown)) => {
                         let changed = shown.is_some() || cached.as_ref().is_some_and(|(_, i)| i.is_some());
-                        *self = Self::Settled { checked: now, server, cached: Some((key, shown)) };
-                        FoundEffect::Settled { changed }
+                        (Some((key, shown)), changed)
                     }
-                    None => {
-                        let changed = cached.is_some_and(|(_, i)| i.is_some());
-                        *self = Self::Settled { checked: now, server, cached: None };
-                        FoundEffect::Settled { changed }
-                    }
-                }
+                    None => (None, cached.is_some_and(|(_, i)| i.is_some())),
+                };
+                *self = Self::Settled { checked: now, server, cached: next_cached };
+                FoundEffect::Settled { changed }
             }
         }
     }
@@ -271,19 +284,23 @@ impl Found {
 #[derive(Clone)]
 enum Shown {
     /// A full tile.
-    Tile(Image, Arc<image::RgbaImage>),
+    Tile(Image, Arc<RgbaImage>),
     /// A transparent mark (a logo), drawn small on a neutral tile.
-    Mark(Image, Arc<image::RgbaImage>),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Mark(Image, Arc<RgbaImage>),
     /// An SVG, rasterized at each size it shows at, over the avatar colour as Desktop draws it.
-    Vector(Arc<[u8]>, u64, Arc<image::RgbaImage>),
+    Vector(Arc<[u8]>, u64, Arc<RgbaImage>),
 }
 
 struct Job {
     /// The entry in `found` it settles.
     entry: String,
+    #[cfg(not(target_arch = "wasm32"))]
     dir: String,
+    #[cfg(not(target_arch = "wasm32"))]
     name: String,
     server: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     repo: bool,
     previous: Option<Key>,
 }
@@ -302,55 +319,57 @@ impl Icons {
     }
 
     /// Call from `AppSpec::setup`, before the first view.
-    pub fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
-    }
-
+    pub fn set_waker(&mut self, waker: Waker) { self.waker = Some(waker); }
     /// Resolve and decode in the view, so a headless snapshot's first frame shows icons.
-    pub fn set_sync(&mut self, sync: bool) {
-        self.sync = sync;
-    }
-
+    pub fn set_sync(&mut self, sync: bool) { self.sync = sync; }
     /// Whether to look for an icon file in the project's directory when the server has none
     /// (default on). OpenCode Desktop never does: it shows the server's image or the letter.
-    pub fn set_repo_icons(&mut self, on: bool) {
-        self.no_repo = !on;
-    }
-
+    pub fn set_repo_icons(&mut self, on: bool) { self.no_repo = !on; }
     /// Device pixels per point that marks and SVGs rasterize for (default 2).
-    pub fn set_scale(&self, scale: f32) {
-        self.scale.set(scale);
-    }
-
+    pub fn set_scale(&self, scale: f32) { self.scale.set(scale); }
     /// The mark for projects without an image (default: Gradient).
-    pub fn set_look(&self, look: Look) {
-        self.look.set(look);
-    }
-
-    pub fn look(&self) -> Look {
-        self.look.get()
-    }
-
+    pub fn set_look(&self, look: Look) { self.look.set(look); }
+    pub fn look(&self) -> Look { self.look.get() }
     /// How images and letter tiles catch the light (default: Soft candy dome).
-    pub fn set_finish(&self, finish: Finish) {
-        self.finish.set(finish);
-    }
-
-    pub fn finish(&self) -> Finish {
-        self.finish.get()
-    }
+    pub fn set_finish(&self, finish: Finish) { self.finish.set(finish); }
+    pub fn finish(&self) -> Finish { self.finish.get() }
 
     fn scale(&self) -> f32 {
         let s = self.scale.get();
         if s > 0.0 { s } else { 2.0 }
     }
 
+    fn pixel_size(&self, size_pt: f32) -> u32 {
+        (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32
+    }
+
+    fn wait_sync(&self, img: Image) -> Image {
+        if self.sync { img.wait().ok(); }
+        img
+    }
+
+    fn rgba_image(&self, w: u32, h: u32, rgba: Vec<u8>) -> Image {
+        let img = self.with(|inner| inner.cache.rgba(w, h, rgba));
+        self.wait_sync(img)
+    }
+
     fn with<R>(&self, f: impl FnOnce(&Inner) -> R) -> R {
         let mut inner = self.inner.borrow_mut();
         let inner = inner.get_or_insert_with(|| {
             let wake = self.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
-            let cache = Arc::new(ImageCache::new(wake.clone()));
-            Inner { cache, jobs: std::cell::OnceCell::new(), found: Default::default(), changed: Default::default(), wake }
+            let changed = Arc::new(AtomicBool::new(false));
+            #[cfg(target_arch = "wasm32")]
+            let cache_wake: Waker = {
+                let (changed, wake) = (changed.clone(), wake.clone());
+                Arc::new(move || {
+                    changed.store(true, Ordering::Release);
+                    wake();
+                })
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let cache_wake = wake.clone();
+            let cache = Arc::new(ImageCache::new(cache_wake));
+            Inner { cache, jobs: std::cell::OnceCell::new(), found: Default::default(), changed, wake }
         });
         f(inner)
     }
@@ -361,21 +380,28 @@ impl Icons {
         if server.is_none() && (p.directory.is_empty() || self.no_repo) {
             return None;
         }
+        #[cfg(target_arch = "wasm32")]
+        if server.is_none() {
+            return None;
+        }
         let stamp = server.map_or((0, 0), stamp);
         let dir = if p.directory.is_empty() { format!("id:{}", p.id) } else { p.directory.to_owned() };
         // Two servers can hold the same folder with different images: each image is its own entry.
         let entry = if server.is_some() { format!("{dir}\n{stamp:?}") } else { dir.clone() };
         self.with(|inner| {
             let job = {
-                let mut found = inner.found.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut found = lock_found(&inner.found);
                 trim_found(&mut found, &entry);
                 let f = found.entry(entry.clone()).or_default();
                 match f.step(FoundEvent::Check { stamp, now: Instant::now() }) {
                     FoundEffect::Run { previous } => Some(Job {
                         entry: entry.clone(),
+                        #[cfg(not(target_arch = "wasm32"))]
                         dir,
+                        #[cfg(not(target_arch = "wasm32"))]
                         name: p.name.to_owned(),
                         server: server.map(str::to_owned),
+                        #[cfg(not(target_arch = "wasm32"))]
                         repo: !self.no_repo,
                         previous,
                     }),
@@ -385,16 +411,13 @@ impl Icons {
             if let Some(job) = job {
                 if self.sync {
                     let done = run(&inner.cache, &job);
-                    if let Some((_, Some(Shown::Tile(i, _) | Shown::Mark(i, _)))) = &done {
-                        i.wait().ok();
-                    }
+                    if let Some((_, Some(Shown::Tile(i, _) | Shown::Mark(i, _)))) = &done { i.wait().ok(); }
                     settle(&inner.found, &entry, done);
                 } else {
                     inner.jobs().send(job).ok();
                 }
             }
-            let found = inner.found.lock().unwrap_or_else(PoisonError::into_inner);
-            found.get(&entry)?.icon().cloned().filter(|s| match s {
+            lock_found(&inner.found).get(&entry)?.icon().cloned().filter(|s| match s {
                 Shown::Tile(i, _) | Shown::Mark(i, _) => i.is_ready() && i.error().is_none(),
                 Shown::Vector(..) => true,
             })
@@ -403,15 +426,10 @@ impl Icons {
 
     fn vector(&self, bytes: &Arc<[u8]>, hash: u64, size_pt: f32) -> Image {
         let px = (size_pt * self.scale()).ceil() as u32;
-        if let Some(img) = self.vectors.borrow().get(&(hash, px)) {
-            return img.clone();
-        }
-        let img = self.with(|inner| inner.cache.svg(bytes.clone(), size_pt, self.scale()));
-        if self.sync {
-            img.wait().ok();
-        }
-        insert_capped(&mut self.vectors.borrow_mut(), MAX_VECTORS, (hash, px), img.clone());
-        img
+        cached_or(&self.vectors, MAX_VECTORS, (hash, px), || {
+            let img = self.with(|inner| inner.cache.svg(bytes.clone(), size_pt, self.scale()));
+            self.wait_sync(img)
+        })
     }
 
     /// The project's icon at `size_pt` square: its image, else a mark in the current look.
@@ -448,16 +466,10 @@ impl Icons {
         if !finish.lit() {
             return top;
         }
-        let px = (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32;
+        let px = self.pixel_size(size_pt);
         let key = (finish, image, px, (size_pt * 4.0).round() as u32);
-        let cached = self.lights.borrow().get(&key).cloned();
-        let img = cached.unwrap_or_else(|| {
-            let img = self.with(|inner| inner.cache.rgba(px, px, finish::light(finish, image, size_pt, px)));
-            if self.sync {
-                img.wait().ok();
-            }
-            insert_capped(&mut self.lights.borrow_mut(), MAX_LIGHTS, key, img.clone());
-            img
+        let img = cached_or(&self.lights, MAX_LIGHTS, key, || {
+            self.rgba_image(px, px, finish::light(finish, image, size_pt, px))
         });
         let light = el().key("light").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
         top.child(light)
@@ -477,20 +489,10 @@ impl Icons {
         self.found_view(pal, &project.into(), size_pt, None)
     }
 
-    fn adapted_image(&self, id: AdaptedKey, src: &image::RgbaImage, dark: bool) -> Option<Image> {
-        let key = (id, dark);
-        if let Some(cached) = self.adapted.borrow().get(&key) {
-            return cached.clone();
-        }
-        let img = keycap::adapt_monochrome(src, dark).map(|rgba| {
-            let img = self.with(|inner| inner.cache.rgba(src.width(), src.height(), rgba));
-            if self.sync {
-                img.wait().ok();
-            }
-            img
-        });
-        insert_capped(&mut self.adapted.borrow_mut(), MAX_LIGHTS, key, img.clone());
-        img
+    fn adapted_image(&self, id: AdaptedKey, src: &RgbaImage, dark: bool) -> Option<Image> {
+        cached_or(&self.adapted, MAX_LIGHTS, (id, dark), || {
+            keycap::adapt_monochrome(src, dark).map(|rgba| self.rgba_image(src.width(), src.height(), rgba))
+        })
     }
 
     fn found_view(&self, pal: &Palette, project: &Project, size_pt: f32, held: Option<&str>) -> Option<El> {
@@ -499,20 +501,13 @@ impl Icons {
             if let Some(num) = held {
                 return Some(keycap::shortcut(pal, num, size_pt));
             }
+            let img_el = |img: Image, fit: SurfaceFit| el().key("image").pixels_fit(img.pixels(), fit);
             let body = match shown {
-                Shown::Tile(img, src) => {
-                    let use_img = self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img);
-                    keycap::Body::Full(el().key("image").pixels_fit(use_img.pixels(), SurfaceFit::Fill))
-                }
-                Shown::Mark(img, src) => {
-                    let use_img = self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img);
-                    keycap::Body::Mark(el().key("image").pixels_fit(use_img.pixels(), SurfaceFit::Fit))
-                }
+                Shown::Tile(img, src) => keycap::Body::Full(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fill)),
+                Shown::Mark(img, src) => keycap::Body::Mark(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fit)),
                 Shown::Vector(bytes, hash, src) => {
-                    let use_img = self
-                        .adapted_image(AdaptedKey::Vector(hash), &src, pal.dark)
-                        .unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
-                    keycap::Body::Full(el().key("image").pixels_fit(use_img.pixels(), SurfaceFit::Fill))
+                    let use_img = self.adapted_image(AdaptedKey::Vector(hash), &src, pal.dark).unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
+                    keycap::Body::Full(img_el(use_img, SurfaceFit::Fill))
                 }
             };
             return Some(keycap::tile(pal, body, size_pt));
@@ -559,13 +554,12 @@ impl Icons {
         let ringless = ringless && desktop;
         // Desktop's letter tile under a light that draws its own edge gets a ringless body.
         let lit_body = desktop && !finish.ringed();
-        let px = (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32;
+        let px = self.pixel_size(size_pt);
         // Desktop's tile is its colour, size and finish alone (the letter is text over it): every
         // project of a colour shares one image, so a list of projects draws one tile, not one each.
         let named = if desktop { String::new() } else { seed.to_owned() };
         let key = (named, pal.dark, variant, px, look.key(), if desktop { finish } else { Finish::Flat }, ringless && !lit_body);
-        let cached = self.marks.borrow().get(&key).cloned();
-        let img = cached.unwrap_or_else(|| {
+        let img = cached_or(&self.marks, MAX_MARKS, key, || {
             let rgba = if lit_body {
                 finish::body(pal, variant, finish, px)
             } else if ringless {
@@ -573,12 +567,7 @@ impl Icons {
             } else {
                 styles::draw(pal, seed, variant, &look, size_pt, px)
             };
-            let img = self.with(|inner| inner.cache.rgba(px, px, rgba));
-            if self.sync {
-                img.wait().ok();
-            }
-            insert_capped(&mut self.marks.borrow_mut(), MAX_MARKS, key, img.clone());
-            img
+            self.rgba_image(px, px, rgba)
         });
         let radius = size_pt * styles::RADIUS;
         if img.is_ready() {
@@ -604,10 +593,7 @@ impl Icons {
             if let Some(num) = held {
                 return keycap::shortcut(pal, num, size_pt);
             }
-            let folder = opencode_kit::path::basename(project.directory);
-            let first = (if project.name.is_empty() { folder } else { project.name }).chars().next().or_else(|| seed.chars().next());
-            let letter = first.map_or("?".into(), |c| c.to_uppercase().to_string());
-            return keycap::tile(pal, keycap::Body::Letter(letter, chosen.filter(|&v| v < 8)), size_pt);
+            return keycap::tile(pal, keycap::Body::Letter(desktop_initial(&project, seed), chosen.filter(|&v| v < 8)), size_pt);
         }
         // Desktop shows gray unless a colour is chosen; the others pick one from the name.
         let variant = match look.style {
@@ -620,18 +606,12 @@ impl Icons {
         if look.style.lettered() {
             // Desktop: the first character of the name (an unnamed project's folder), upper-cased;
             // the others skip punctuation.
-            let first = if look.style == Style::Desktop {
-                let folder = opencode_kit::path::basename(project.directory);
-                (if project.name.is_empty() { folder } else { project.name }).chars().next().or_else(|| seed.chars().next())
-            } else {
-                seed.chars().find(|c| c.is_alphanumeric())
-            };
-            let letter = first.map_or("?".into(), |c| c.to_uppercase().to_string());
+            let letter = if look.style == Style::Desktop { desktop_initial(&project, seed) } else { initial_letter(seed.chars().find(|c| c.is_alphanumeric())) };
             // Desktop's 11 px semibold letter in a 16 px tile.
             content.push(text(letter).key("avatar-initial").font(TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt)).color(pal.fg));
         }
         if look.style == Style::Pop {
-            let letter = seed.chars().find(|c| c.is_alphanumeric()).map_or("?".into(), |c| c.to_uppercase().to_string());
+            let letter = initial_letter(seed.chars().find(|c| c.is_alphanumeric()));
             let font = TextStyle::new(size_pt * 0.74, 860.0).lh(size_pt);
             let (ink, shadow) = funky::pop_ink();
             let off = (size_pt * 0.07).max(1.0);
@@ -664,26 +644,27 @@ fn swap(pal: &Palette, tile: El, content: Vec<El>, held: Option<&str>, label_bg:
     }
     tile.child(layer.child(text(num).font(font).color(pal.fg)))
 }
+fn initial_letter(first: Option<char>) -> String { first.map_or_else(|| "?".to_owned(), |c| c.to_uppercase().to_string()) }
+
+fn desktop_initial(project: &Project, seed: &str) -> String {
+    let source = if project.name.is_empty() { opencode_kit::path::basename(project.directory) } else { project.name };
+    initial_letter(source.chars().next().or_else(|| seed.chars().next()))
+}
+
 /// Records what the lookup found for `dir`; true when what its tile shows changed.
 fn settle(found: &Mutex<HashMap<String, Found>>, dir: &str, done: Option<(Key, Option<Shown>)>) -> bool {
-    let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut found = lock_found(found);
     let f = found.entry(dir.to_owned()).or_default();
     matches!(f.step(FoundEvent::Settled { done, now: Instant::now() }), FoundEffect::Settled { changed: true })
 }
 
 /// Desktop's `box-shadow: inset 0 0 0 0.5px` (`project-avatar.css`): a ring just inside the tile,
 /// at its fractional width.
-fn ring(c: Color) -> rune::Shadow {
-    rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() }
-}
+fn ring(c: Color) -> rune::Shadow { rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() } }
 
 /// Desktop's avatar colour names, as indices into `Palette::avatars`.
 fn chosen_color(name: &str) -> Option<usize> {
-    let name = match name {
-        "mint" => "cyan",
-        "lime" => "green",
-        n => n,
-    };
+    let name = match name { "mint" => "cyan", "lime" => "green", n => n };
     ["orange", "yellow", "cyan", "green", "red", "pink", "blue", "purple", "gray"].iter().position(|n| *n == name)
 }
 
@@ -708,55 +689,73 @@ fn run(cache: &ImageCache, job: &Job) -> Option<(Key, Option<Shown>)> {
                 return Some((key, Some(Shown::Vector(bytes.into(), hash, Arc::new(miniature)))));
             }
             Some(Data::Raster(bytes)) => {
-                // Desktop's `<img>` fills the tile as it is (`object-fit: cover`), never trimmed or
-                // set small on a plate as a found repo icon is. Pre-crop/downscale before `Buf`
-                // (16 B/px f32) so a 4K server icon never spikes hundreds of megabytes for a 64 px tile.
-                if let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    limits.max_alloc = Some(64 * 1024 * 1024);
-                    reader.limits(limits);
-                    if let Ok(icon) = reader.decode() {
-                        let rgba = if icon.width().max(icon.height()) > PX * 4 {
-                            icon.resize_to_fill(PX * 2, PX * 2, image::imageops::FilterType::Triangle).into_rgba8()
-                        } else {
-                            icon.into_rgba8()
-                        };
-                        let buf = Buf::from_rgba8(&rgba).cover();
-                        return Some((key, Some(raster(cache, buf, false))));
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // Desktop's `<img>` fills the tile as it is (`object-fit: cover`), never trimmed or
+                    // set small on a plate as a found repo icon is. Pre-crop/downscale before `Buf`
+                    // (16 B/px f32) so a 4K server icon never spikes hundreds of megabytes for a 64 px tile.
+                    if let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
+                        let mut limits = image::Limits::default();
+                        limits.max_image_width = Some(4096);
+                        limits.max_image_height = Some(4096);
+                        limits.max_alloc = Some(64 * 1024 * 1024);
+                        reader.limits(limits);
+                        if let Ok(icon) = reader.decode() {
+                            let rgba = if icon.width().max(icon.height()) > PX * 4 {
+                                icon.resize_to_fill(PX * 2, PX * 2, image::imageops::FilterType::Triangle).into_rgba8()
+                            } else {
+                                icon.into_rgba8()
+                            };
+                            let buf = Buf::from_rgba8(&rgba).cover();
+                            return Some((key, Some(raster(cache, buf, false))));
+                        }
                     }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // Browser builds omit pure-Rust image codecs and decode server rasters natively
+                    // through `ImageCache::load_scaled` (`createImageBitmap`), capped at `PX` (64 px)
+                    // to match native's tile budget. Leave CPU pixel mirror empty so monochrome
+                    // adaptation, hue extraction, and unread-notch fallback stay clean.
+                    let image = cache.load_scaled(Arc::<[u8]>::from(bytes), (PX / 2) as f32, 2.0);
+                    let src = Arc::new(RgbaImage::empty());
+                    return Some((key, Some(Shown::Tile(image, src))));
                 }
             }
             None => {}
         }
     }
-    if !job.repo || job.dir.is_empty() || job.dir.starts_with("id:") {
-        return None;
-    }
-    let mut cands = find::candidates(Path::new(&job.dir), &job.name);
-    cands.sort_by_key(|c| c.rank());
-    for c in cands {
-        let Some(key) = c.key() else { continue };
-        if job.previous.as_ref() == Some(&key) {
-            return Some((key, None));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !job.repo || job.dir.is_empty() || job.dir.starts_with("id:") {
+            return None;
         }
-        if let Some((buf, trim)) = find::decode(&c) {
-            return Some((key, Some(finish(cache, buf, trim))));
+        let mut cands = find::candidates(Path::new(&job.dir), &job.name);
+        cands.sort_by_key(|c| c.rank());
+        for c in cands {
+            let Some(key) = c.key() else { continue };
+            if job.previous.as_ref() == Some(&key) {
+                return Some((key, None));
+            }
+            if let Some((buf, trim)) = find::decode(&c) {
+                return Some((key, Some(finish(cache, buf, trim))));
+            }
         }
     }
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn finish(cache: &ImageCache, buf: Buf, trim: bool) -> Shown {
     let buf = if trim { buf.trim() } else { buf };
     let mark = buf.coverage() < 0.6;
     raster(cache, buf, mark)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn raster(cache: &ImageCache, buf: Buf, mark: bool) -> Shown {
     let rgba = buf.resize(PX, PX).to_rgba8();
     let image = cache.rgba(PX, PX, rgba.as_slice());
-    let src = Arc::new(image::RgbaImage::from_raw(PX, PX, rgba).unwrap_or_else(|| image::RgbaImage::new(PX, PX)));
+    let src = Arc::new(RgbaImage::from_raw(PX, PX, rgba).unwrap_or_else(|| RgbaImage::new(PX, PX)));
     if mark { Shown::Mark(image, src) } else { Shown::Tile(image, src) }
 }

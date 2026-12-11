@@ -6,7 +6,7 @@
 //! composer's text to `POST …/shell` and can't wait in the queue.
 
 use opencode_ui::focus::FocusExt;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use rune::{Color, El, Key, KeyEvent, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
@@ -24,17 +24,25 @@ use opencode_i18n::t;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Attach,
+    Secret,
     Commands,
     Context,
     Shell,
 }
 
 impl Item {
-    pub const ALL: [Item; 4] = [Item::Attach, Item::Commands, Item::Context, Item::Shell];
+    fn visible(env_secrets: bool) -> Vec<Item> {
+        if env_secrets {
+            vec![Item::Attach, Item::Secret, Item::Commands, Item::Context, Item::Shell]
+        } else {
+            vec![Item::Attach, Item::Commands, Item::Context, Item::Shell]
+        }
+    }
 
     fn key(self) -> &'static str {
         match self {
             Item::Attach => "attach",
+            Item::Secret => "secret",
             Item::Commands => "commands",
             Item::Context => "context",
             Item::Shell => "shell",
@@ -44,6 +52,7 @@ impl Item {
     fn label(self) -> &'static str {
         match self {
             Item::Attach => t!("ui.promptInput.attachments"),
+            Item::Secret => t!("settings.secrets.action.add"),
             Item::Commands => t!("ui.promptInput.commands"),
             Item::Context => t!("ui.promptInput.context"),
             Item::Shell => t!("ui.promptInput.shell"),
@@ -53,6 +62,7 @@ impl Item {
     fn keycaps(self) -> Vec<String> {
         match self {
             Item::Attach => crate::keymap::Bind::Attach.keycaps(),
+            Item::Secret => Vec::new(),
             Item::Commands => vec!["/".into()],
             Item::Context => vec!["@".into()],
             Item::Shell => vec!["!".into()],
@@ -94,7 +104,7 @@ pub enum MenuEffect {
     FocusTrigger { ring: bool },
 }
 
-pub fn step_menu(menu: &mut Menu, event: MenuEvent) -> Option<MenuEffect> {
+pub fn step_menu(menu: &mut Menu, items: &[Item], event: MenuEvent) -> Option<MenuEffect> {
     match (*menu, event) {
         (Menu::Closed, MenuEvent::Opened { keyboard }) => {
             *menu = Menu::Open { active: None, keyboard };
@@ -104,10 +114,10 @@ pub fn step_menu(menu: &mut Menu, event: MenuEvent) -> Option<MenuEffect> {
             *menu = Menu::Open { active: Some(item), keyboard };
             None
         }
-        (Menu::Open { active, keyboard }, MenuEvent::Step(d)) => {
-            let n = Item::ALL.len() as i64;
-            let at = active.and_then(|i| Item::ALL.iter().position(|x| *x == i)).map_or(if d > 0 { -1 } else { 0 }, |p| p as i64);
-            *menu = Menu::Open { active: Some(Item::ALL[(at + d).rem_euclid(n) as usize]), keyboard };
+        (Menu::Open { active, keyboard }, MenuEvent::Step(d)) if !items.is_empty() => {
+            let n = items.len() as i64;
+            let at = active.and_then(|i| items.iter().position(|x| *x == i)).map_or(if d > 0 { -1 } else { 0 }, |p| p as i64);
+            *menu = Menu::Open { active: Some(items[(at + d).rem_euclid(n) as usize]), keyboard };
             None
         }
         (Menu::Open { keyboard, .. }, MenuEvent::Closed(why)) => {
@@ -123,8 +133,9 @@ pub struct AddMenu {
     pub menu: Menu,
     /// The open draft's mode: prompts or shell commands (see [`mode`]).
     pub mode: Mode,
-    /// The other drafts' shell modes, by draft key: Desktop keeps the mode in each draft.
-    parked: HashMap<String, Mode>,
+    /// The other drafts' shell modes, by draft key: Desktop keeps the mode in each draft. Draft
+    /// keys are the app's own ids, so Fx.
+    parked: FxHashMap<String, Mode>,
     pub slash: Slash,
 }
 
@@ -165,6 +176,19 @@ impl AddMenu {
         let next = to.and_then(|k| self.parked.remove(k)).unwrap_or_default();
         mode::step(&mut self.mode, Event::Synced(next));
     }
+
+    /// Approximate heap bytes retained by parked draft shell modes (`Slash`'s internal command
+    /// slots and projection buffers live inside `features/composer-input`).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .parked
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<Mode>() + 1);
+        for key in self.parked.keys() {
+            total = total.saturating_add(key.capacity());
+        }
+        total
+    }
 }
 
 impl App {
@@ -178,7 +202,8 @@ impl App {
     }
 
     pub fn add_menu(&mut self, event: MenuEvent, tx: &mut Tx) {
-        if let Some(MenuEffect::FocusTrigger { ring }) = step_menu(&mut self.kernel.slots.get_mut(&ADD_MENU).menu, event) {
+        let items = Item::visible(crate::session::meta::flags::env_secrets_for_composer(self));
+        if let Some(MenuEffect::FocusTrigger { ring }) = step_menu(&mut self.kernel.slots.get_mut(&ADD_MENU).menu, &items, event) {
             self.composer.focused = false;
             tx.focus("add", ring);
         }
@@ -201,6 +226,7 @@ impl App {
         self.close_add_menu(Close::Picked, tx);
         match item {
             Item::Attach => self.pick_attachment(tx),
+            Item::Secret => crate::session::composer::secrets::open_add(self, "", tx),
             Item::Commands => self.open_commands(tx),
             Item::Context => self.open_context(tx),
             Item::Shell => {
@@ -302,7 +328,7 @@ impl App {
                     prompt.delivery = Some(if queue { Delivery::Queue } else { Delivery::Steer });
                 }
                 let switched = (prompt.delivery != Some(Delivery::Queue)).then(|| prompt.model.clone()).flatten();
-                let staged = self.session(&id).and_then(|i| i.revert.as_ref()).is_some();
+                let staged = self.session(&id).is_some_and(opencode_kit::model::SessionInfo::has_revert);
                 let w = if staged {
                     Write::SendFromRevert { session: id.clone(), prompt }
                 } else {
@@ -338,6 +364,9 @@ impl App {
         }
         self.composer.clear();
         self.composer_ext.attach.files.clear();
+        if let Some(key) = crate::restore::draft_key(&self.route) {
+            self.cancel_pending_draft_blobs(&key);
+        }
     }
 
     /// Sends shell mode's command: now, in the open session, never queued.
@@ -392,7 +421,7 @@ pub fn trigger(s: &App, p: &Pal) -> El {
         .focus_inset(p)
         .hover_motion(session_view::style::INSTANT, session_view::style::INSTANT)
         .child(icon(&ic::PLUS, 16.0).color(if open { p.icon } else { p.icon_muted }))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             if s.kernel.slots.get(&ADD_MENU).open() { s.close_add_menu(Close::Outside, tx) } else { s.open_add_menu(tx) }
             crate::popover::motion::toggled(&s.diag.knobs, tx, s.kernel.slots.get(&ADD_MENU).open());
         });
@@ -444,7 +473,7 @@ pub fn exit_shell_button(p: &Pal, wide: bool) -> El {
         // It shows and goes at once with all it holds, as Desktop's `<Show>` does.
         .transition(rune::Transition::none())
         .instant_changes()
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             s.exit_shell();
             if crate::auto_focus_composer(tx) {
                 s.composer.focused = true;
@@ -476,10 +505,11 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
         // What it holds comes in with it, not on fades of its own.
         .instant_changes()
         .on_press(|_: &mut App| {});
-    for item in Item::ALL {
+    for item in Item::visible(crate::session::meta::flags::env_secrets_for_composer(s)) {
         if item == Item::Commands {
-            // `menu-v2-separator`: edge to edge, through the menu's 2 pt inset.
-            menu = menu.child(el().key("add-separator").h(1.0).mt(2.0).mb(2.0).ml(-2.0).mr(-2.0).fill(p.border_muted));
+            // Edge-to-edge hairline through the menu's 2 pt inset with 4 pt vertical breathing room
+            // so a hovered neighbor row does not visually double against a 1 pt bar.
+            menu = menu.child(rune::hairline(p.border_muted).key("add-separator").my(4.0).mx(-2.0));
         }
         let active = s.kernel.slots.get(&ADD_MENU).active() == Some(item);
         menu = menu.child(
@@ -502,12 +532,15 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
                         s.add_menu(MenuEvent::Lit(item), tx);
                     }
                 })
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.choose_add(item, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.choose_add(item, tx))
                 .child(text(item.label()).font(UI).color(p.text))
                 .child(spacer())
-                .child({
-                    let tone = if active { opencode_ui::keycap::Tone::Selected } else { opencode_ui::keycap::Tone::Row };
-                    opencode_ui::keycap::chord(p, item.keycaps(), opencode_ui::keycap::Size::Md, tone).key("shortcut")
+                .children({
+                    let caps = item.keycaps();
+                    (!caps.is_empty()).then(|| {
+                        let tone = if active { opencode_ui::keycap::Tone::Selected } else { opencode_ui::keycap::Tone::Row };
+                        opencode_ui::keycap::chord(p, caps, opencode_ui::keycap::Size::Md, tone).key("shortcut")
+                    })
                 }),
         );
     }
@@ -517,7 +550,7 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
         .w_full()
         .h_full()
         .focusable(false)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.close_add_menu(Close::Outside, tx);
         });

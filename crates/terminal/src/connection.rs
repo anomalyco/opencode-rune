@@ -4,10 +4,12 @@
 //! the socket's messages, the pane's measurements and the user's input, and carries out what
 //! they return; an attachment never reconnects (the panel mounts a new one, `surface-machine.ts`).
 
-use std::time::Duration;
-use rune::time::Instant;
+#![forbid(unsafe_code)]
 
-use rune::machine::Effects;
+use std::time::Duration;
+use rune_core::time::Instant;
+
+use rune_core::machine::Effects;
 
 /// Columns and rows.
 pub(crate) type Size = (u16, u16);

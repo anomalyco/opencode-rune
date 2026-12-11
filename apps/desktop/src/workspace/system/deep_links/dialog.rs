@@ -73,24 +73,35 @@ fn is_bidi_formatting(c: char) -> bool {
 /// The prompt preview shown in `DialogOpenDeepLink`, stripped of bidi formatting controls and
 /// capped at 240 characters and 4 lines (`prompt-preview.ts:13-26`, `opencode#67170`).
 pub(crate) fn prompt_preview(raw: Option<&str>) -> Option<String> {
-    let cleaned: String = raw?.chars().filter(|c| !is_bidi_formatting(*c)).collect();
-    let prompt = cleaned.trim();
-    if prompt.is_empty() {
-        return None;
+    let raw = raw?;
+    let mut iter = raw.chars().filter(|c| !is_bidi_formatting(*c)).skip_while(|c| c.is_whitespace());
+    let first = iter.next()?;
+    let mut out = String::with_capacity(raw.len().min(PREVIEW_LENGTH) + 3);
+    out.push(first);
+    let mut chars = 1usize;
+    let mut newlines = 0usize;
+    let mut truncated = false;
+    while let Some(c) = iter.next() {
+        if chars == PREVIEW_LENGTH {
+            truncated = !c.is_whitespace() || iter.any(|ch| !ch.is_whitespace());
+            break;
+        }
+        if c == '\n' {
+            if newlines + 1 == PREVIEW_LINES {
+                truncated = iter.any(|ch| !ch.is_whitespace());
+                break;
+            }
+            newlines += 1;
+        }
+        out.push(c);
+        chars += 1;
     }
-    let preview: String = if prompt.chars().count() > PREVIEW_LENGTH {
-        prompt.chars().take(PREVIEW_LENGTH).collect::<String>().trim_end().to_owned()
-    } else {
-        prompt.to_owned()
-    };
-    let lines: Vec<&str> = preview.split('\n').collect();
-    let text = if lines.len() > PREVIEW_LINES {
-        lines[..PREVIEW_LINES].join("\n")
-    } else {
-        lines.join("\n")
-    };
-    let text = text.trim_end();
-    Some(if text == prompt { prompt.to_owned() } else { format!("{text}\u{2026}") })
+    let end = out.trim_end().len();
+    out.truncate(end);
+    if truncated {
+        out.push('\u{2026}');
+    }
+    Some(out)
 }
 
 /// `DialogOpenDeepLink` (`packages/app/src/shell/deep-links/deep-links.tsx:96-153`, `opencode#65803`, `#67170`):
@@ -103,15 +114,15 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let dir = link.dir.clone();
     let prompt = prompt_preview(link.prompt.as_deref());
     let name = folder_name(&dir);
-    let k = kit(p);
+    let k = &kit(p);
     // Cancel has autofocus so a link cannot open a folder on a stray Enter (`deep-links.tsx:129`).
     let cancel = button(t!("common.cancel"), ButtonVariant::Neutral)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| decline(s, attempt, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| decline(s, attempt, tx))
         .build(k)
         .key("deep-link-cancel")
         .autofocus();
     let open_btn = button(t!("deepLink.open.button"), ButtonVariant::Contrast)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| accept(s, attempt, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| accept(s, attempt, tx))
         .build(k)
         .key("deep-link-open");
     let title = t!("deepLink.open.title", name = name);
@@ -173,7 +184,7 @@ pub(crate) fn dialog(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                 .child(text(t!("deepLink.open.warning")).font(BODY).color(p.muted).wrap().w_full()),
         )
         .child(row().key("deep-link-footer").w_full().padding(16.0).gap(8.0).child(spacer()).child(cancel).child(open_btn));
-    opencode_ui::widgets::sized_modal("deep-link", p, DialogSize::Normal, Fit::Content, dialog_window(cx, *s.zoom), card)
+    opencode_ui::widgets::sized_modal("deep-link", p, DialogSize::Normal, Fit::Content, dialog_window(cx, s.effective_zoom()), card)
 }
 
 fn folder_name(dir: &str) -> String {

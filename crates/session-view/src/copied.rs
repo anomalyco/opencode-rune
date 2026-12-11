@@ -10,13 +10,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rune::machine::Effects;
-use rune::{El, Spring, SpringPair, Transition, Tx, icon};
+use rune::{El, Spring, SpringPair, Transition, Tx, icon, row};
 use rune_knobs::{Group, Knob, Knobs};
 use rune_theme_opencode::icons as ic;
 
 use crate::TimelineHost;
+use crate::focus::FocusExt as _;
+use crate::palette::Pal;
 
 /// `COPY_FEEDBACK_MS`: how long the tick stays.
 pub const SHOW: Knob = Knob::new("Copied tick", 0.4, 3.0, 2.0).step(0.1).label("Tick shows").about("Seconds the tick stays after Copy");
@@ -113,31 +116,77 @@ impl ZoneClicks {
     }
 }
 
+thread_local! {
+    static EMPTY_KEYS: Rc<[String]> = Rc::from([]);
+}
+
+#[inline]
+fn empty_keys() -> Rc<[String]> {
+    EMPTY_KEYS.with(Rc::clone)
+}
+
 /// Every copy button showing its tick, by key, plus passive triple-click state for code/output zones.
-#[derive(Default)]
 pub struct Copied {
     ticks: HashMap<String, Feedback>,
+    /// Cached sorted snapshot of active tick keys, rebuilt only when `ticks` membership changes.
+    keys: Rc<[String]>,
+    /// Precomputed order-independent hash stamp of all active tick keys.
+    stamp: u64,
     /// Interior-mutable so clicks 1-2 and non-primary resets never bump `Tracked<Copied>`.
     clicks: RefCell<ZoneClicks>,
 }
 
+impl Default for Copied {
+    fn default() -> Self {
+        Self {
+            ticks: HashMap::new(),
+            keys: empty_keys(),
+            stamp: 0,
+            clicks: RefCell::new(ZoneClicks::default()),
+        }
+    }
+}
+
 impl Copied {
+    fn refresh_cache(&mut self) {
+        if self.ticks.is_empty() {
+            self.keys = empty_keys();
+            self.stamp = 0;
+            return;
+        }
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut keys: Vec<String> = self.ticks.keys().cloned().collect();
+        keys.sort();
+        self.stamp = keys.iter().fold(0u64, |sum, key| {
+            let mut h = DefaultHasher::new();
+            key.hash(&mut h);
+            sum.wrapping_add(h.finish())
+        });
+        self.keys = Rc::from(keys);
+    }
+
     /// `transitionCopyFeedback` for button `key` (any key for [`Event::Tick`], which steps all).
     pub fn step(&mut self, key: &str, event: Event) -> Effects<Effect> {
         match event {
             Event::Copied { now, secs } => {
                 let until = now + secs;
-                self.ticks.insert(key.to_owned(), Feedback::Copied { until });
+                let existed = self.ticks.insert(key.to_owned(), Feedback::Copied { until }).is_some();
+                if !existed {
+                    self.refresh_cache();
+                }
                 Effects::one(Effect::WakeAt(until))
             }
             Event::Tick { now } => {
+                let before = self.ticks.len();
                 self.ticks.retain(|_, Feedback::Copied { until }| *until > now + 1e-9);
+                if self.ticks.len() != before {
+                    self.refresh_cache();
+                }
                 let next = self.ticks.values().map(|Feedback::Copied { until }| *until).reduce(f64::min);
                 next.map_or(Effects::none(), |due| Effects::one(Effect::WakeAt(due)))
             }
         }
     }
-
 }
 
 /// Passively observes a button-down inside zone `key` and copies `copy` on triple-click, calling
@@ -192,42 +241,36 @@ pub fn is_copied_prefixed<S: TimelineHost>(s: &S, prefix: &str, suffix: &str) ->
     ticks.keys().any(|k| k.len() == len && k.starts_with(prefix) && k.ends_with(suffix))
 }
 
-/// Order-independent hash stamp of all active copy ticks without allocating or sorting a `Vec`.
-pub fn stamp<S: TimelineHost>(s: &S) -> u64 {
-    let ticks = &s.copied_state().ticks;
-    if ticks.is_empty() {
+fn stamp_filter<S: TimelineHost>(s: &S, keep: impl Fn(&str) -> bool) -> u64 {
+    let keys = &s.copied_state().keys;
+    if keys.is_empty() {
         return 0;
     }
     use std::hash::{DefaultHasher, Hash, Hasher};
-    ticks.keys().fold(0u64, |sum, key| {
+    keys.iter().filter(|k| keep(k)).fold(0u64, |sum, key| {
         let mut h = DefaultHasher::new();
         key.hash(&mut h);
         sum.wrapping_add(h.finish())
     })
+}
+
+/// Order-independent hash stamp of all active copy ticks in O(1) without allocating or hashing.
+pub fn stamp<S: TimelineHost>(s: &S) -> u64 {
+    s.copied_state().stamp
 }
 
 /// Order-independent hash stamp of active copy ticks whose key contains `needle`.
 pub fn stamp_containing<S: TimelineHost>(s: &S, needle: &str) -> u64 {
-    let ticks = &s.copied_state().ticks;
-    if ticks.is_empty() {
-        return 0;
-    }
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    ticks.keys().filter(|k| k.contains(needle)).fold(0u64, |sum, key| {
-        let mut h = DefaultHasher::new();
-        key.hash(&mut h);
-        sum.wrapping_add(h.finish())
-    })
+    stamp_filter(s, |k| k.contains(needle))
 }
 
 /// The copy buttons showing their ticks now, in order (`poll` evicts expired entries before view).
 pub fn current<S: TimelineHost>(s: &S) -> Vec<String> {
-    if s.copied_state().ticks.is_empty() {
+    let keys = &s.copied_state().keys;
+    if keys.is_empty() {
         return Vec::new();
     }
-    let mut keys: Vec<String> = s.copied_state().ticks.keys().cloned().collect();
-    keys.sort();
-    keys
+    keys.to_vec()
 }
 
 /// The button's glyph, `size` pt in `color`: the copy icon, or the tick growing in.
@@ -248,6 +291,57 @@ fn grow(k: &Knobs) -> Transition {
     let enter = Spring::new(k.get(&GROW).max(0.01), 0.0);
     Transition::asymmetric(Transition::scale(k.get(&FROM)).combined(Transition::opacity()).allow_small_scale(), Transition::none())
         .springs(SpringPair::new(enter, Spring::NONE))
+}
+
+/// Shared 24 pt ghost copy icon button: shows `"Copied"` with `help_open(done)` while `done`
+/// holds, else `idle_label`, and marks `copy_key` copied whenever `copy(s)` yields text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icon_button_with<S: TimelineHost>(
+    p: &Pal,
+    slot_key: &'static str,
+    copy_key: String,
+    done: bool,
+    idle_label: &'static str,
+    help_above: bool,
+    glyph: El,
+    copy: impl Fn(&mut S) -> Option<String> + 'static,
+) -> El {
+    let label = if done { opencode_i18n::t!("ui.message.copied") } else { idle_label };
+    let b = row()
+        .key(slot_key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .help_open(done)
+        .size(24.0, 24.0)
+        .center()
+        .radius(6.0)
+        .focus_default(p)
+        .hover(p.hover)
+        .press(p.pressed)
+        .hover_motion(crate::style::INSTANT, crate::style::INSTANT)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(copied) = copy(s) {
+                tx.copy(copied);
+                mark_copied(s, copy_key.clone(), tx);
+            }
+        })
+        .child(glyph);
+    if help_above { b.help_above() } else { b }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icon_button<S: TimelineHost>(
+    p: &Pal,
+    slot_key: &'static str,
+    copy_key: String,
+    done: bool,
+    idle_label: &'static str,
+    help_above: bool,
+    glyph: El,
+    text: String,
+) -> El {
+    icon_button_with::<S>(p, slot_key, copy_key, done, idle_label, help_above, glyph, move |_| Some(text.clone()))
 }
 
 /// Drops the ticks whose time is up, and wakes for the next.

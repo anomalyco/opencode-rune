@@ -39,6 +39,10 @@ impl AttachmentsHost for App {
         App::composer_directory(self)
     }
 
+    fn home_directory(&self) -> Option<&str> {
+        (!self.home.is_empty()).then_some(self.home.as_str())
+    }
+
     fn draft_key(&self) -> Option<String> {
         crate::restore::draft_key(&self.route)
     }
@@ -71,7 +75,9 @@ impl AttachmentsHost for App {
     }
 
     fn focus_composer(&mut self) {
-        self.composer.focused = true;
+        if self.has_composer() {
+            self.composer.focused = true;
+        }
     }
 }
 
@@ -97,6 +103,7 @@ pub(crate) fn remove_button(p: &Pal, name: &str, w: f32, on: impl Fn(&mut App) +
     session_view::composer::attachments::remove_button(p, name, w, on)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("reply-image", |s| {
         crate::open_scene(s);
@@ -109,8 +116,8 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     }),
 ]);
 
-fn agent_shown(s: &App) -> bool {
-    s.has_composer() && s.picker_show_agent()
+fn agent_enabled(s: &App) -> bool {
+    s.has_composer() && s.picker_agent_enabled()
 }
 
 /// Live Shift key state for `Shift+Click` on the composer's Send button.
@@ -154,7 +161,49 @@ impl Feature<App> for ComposerInputFeature {
             .bind_id(Bind::Variant.id())
             .when(|s| s.has_composer() && s.has_effort()),
         );
-        // Offered while the agent shows, as Desktop's `disabled: !local.agent.visible()` (`composer/commands.tsx:145-161`).
+        fn run_preset<const N: usize>(s: &mut App, _: &mut Tx) {
+            session_view::pickers::presets::actions::switch_to_slot(s, N);
+        }
+        fn has_preset<const N: usize>(s: &App) -> bool {
+            s.has_composer()
+                && s.picker_model_presets()
+                && session_view::pickers::presets::state::valid_presets(s).len() >= N
+        }
+        builder.add_command(CommandEntry::<App>::new("model.preset.1", "Switch to favorite 1", crate::commands::order::MODEL_PRESET_1, run_preset::<1>).describe("Use favorite 1 at the effort and speed saved with it").keybind("alt+1").section("models").when(has_preset::<1>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.2", "Switch to favorite 2", crate::commands::order::MODEL_PRESET_2, run_preset::<2>).describe("Use favorite 2 at the effort and speed saved with it").keybind("alt+2").section("models").when(has_preset::<2>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.3", "Switch to favorite 3", crate::commands::order::MODEL_PRESET_3, run_preset::<3>).describe("Use favorite 3 at the effort and speed saved with it").keybind("alt+3").section("models").when(has_preset::<3>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.4", "Switch to favorite 4", crate::commands::order::MODEL_PRESET_4, run_preset::<4>).describe("Use favorite 4 at the effort and speed saved with it").keybind("alt+4").section("models").when(has_preset::<4>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.5", "Switch to favorite 5", crate::commands::order::MODEL_PRESET_5, run_preset::<5>).describe("Use favorite 5 at the effort and speed saved with it").keybind("alt+5").section("models").when(has_preset::<5>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.6", "Switch to favorite 6", crate::commands::order::MODEL_PRESET_6, run_preset::<6>).describe("Use favorite 6 at the effort and speed saved with it").keybind("alt+6").section("models").when(has_preset::<6>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.7", "Switch to favorite 7", crate::commands::order::MODEL_PRESET_7, run_preset::<7>).describe("Use favorite 7 at the effort and speed saved with it").keybind("alt+7").section("models").when(has_preset::<7>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.8", "Switch to favorite 8", crate::commands::order::MODEL_PRESET_8, run_preset::<8>).describe("Use favorite 8 at the effort and speed saved with it").keybind("alt+8").section("models").when(has_preset::<8>));
+        builder.add_command(CommandEntry::<App>::new("model.preset.9", "Switch to favorite 9", crate::commands::order::MODEL_PRESET_9, run_preset::<9>).describe("Use favorite 9 at the effort and speed saved with it").keybind("alt+9").section("models").when(has_preset::<9>));
+        builder.add_command(
+            CommandEntry::<App>::from_key(
+                "model.speed.fast",
+                opencode_i18n::key!("command.model.speed.fast"),
+                crate::commands::order::MODEL_SPEED_FAST,
+                |s, _| s.toggle_fast_speed(),
+            )
+            .describe(opencode_i18n::key!("command.model.speed.fast.description"))
+            .slash("fast")
+            .section("models")
+            .when(|s| s.has_composer() && s.picker_model_presets() && s.has_faster_speed()),
+        );
+        builder.add_command(
+            CommandEntry::<App>::from_key(
+                "model.speed.cycle",
+                opencode_i18n::key!("command.model.speed.cycle"),
+                crate::commands::order::MODEL_SPEED_CYCLE,
+                |s, tx| s.cycle_picker(Kind::Speed, false, tx),
+            )
+            .describe(opencode_i18n::key!("command.model.speed.cycle.description"))
+            .slash("speed")
+            .section("models")
+            .when(|s| s.has_composer() && s.has_speeds()),
+        );
+        // Offered while agent switching is enabled (`settings.show_agent` or a subagent page),
+        // matching Desktop's `disabled: !local.agent.visible()` (`composer/commands.tsx:145-161`).
         builder.add_command(
             CommandEntry::<App>::from_key(
                 "agent",
@@ -165,7 +214,7 @@ impl Feature<App> for ComposerInputFeature {
             .describe(opencode_i18n::key!("command.agent.cycle.description"))
             .slash("agent")
             .bind_id(Bind::Agent.id())
-            .when(agent_shown),
+            .when(agent_enabled),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(
@@ -176,7 +225,7 @@ impl Feature<App> for ComposerInputFeature {
             )
             .describe(opencode_i18n::key!("command.agent.cycle.reverse.description"))
             .bind_id(Bind::AgentBack.id())
-            .when(agent_shown),
+            .when(agent_enabled),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(
@@ -254,7 +303,7 @@ impl Feature<App> for ComposerInputFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.slash")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::slash::commands_view(s, p, cx).into_iter().collect()
                 })
                 .above("overlay.mentions"),
@@ -262,7 +311,7 @@ impl Feature<App> for ComposerInputFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.directory")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     opencode_feature_composer_input::suggestions::directory::view::<App>(s, p, cx).into_iter().collect()
                 })
                 .above("overlay.slash"),
@@ -270,7 +319,7 @@ impl Feature<App> for ComposerInputFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.history_suggestions")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::suggestions::history::view(s, p, cx).into_iter().collect()
                 })
                 .above("overlay.directory"),
@@ -278,7 +327,7 @@ impl Feature<App> for ComposerInputFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.add_menu")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::add_menu::menu(s, p).into_iter().flatten().collect()
                 })
                 .above("overlay.history_suggestions"),
@@ -286,7 +335,7 @@ impl Feature<App> for ComposerInputFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.attachments.viewer")
                 .with_render(crate::overlays::layer::MEDIA_LIGHTBOX, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     viewer(s, p, cx)
                 }),
         );
@@ -318,7 +367,11 @@ impl Feature<App> for ComposerInputFeature {
             .schedule(
                 crate::tick::stage::DERIVE_COMPOSER,
                 "composer_input.commands",
-                |s, _, tx| s.poll_commands(tx),
+                |s, _, tx| {
+                    let changed = s.poll_commands(tx);
+                    crate::tick::record_slash_poll_stamp(s);
+                    changed
+                },
             )
             .after("mentions.poll");
         // Known: shares `suggestions::SUGGEST` with `composer_input.commands` (and reads
@@ -336,11 +389,9 @@ impl Feature<App> for ComposerInputFeature {
                 crate::tick::stage::DERIVE_COMPOSER,
                 "composer_input.uploads",
                 |s, _, tx| {
-                    let mut changed = s.poll_uploads(tx);
+                    let changed = s.poll_uploads(tx);
                     #[cfg(target_os = "windows")]
-                    {
-                        changed |= crate::session::composer::win_clipboard::poll(s, tx);
-                    }
+                    let changed = changed | crate::session::composer::win_clipboard::poll(s, tx);
                     changed
                 },
             )

@@ -30,8 +30,20 @@ impl DropzoneHost for App {
     }
 }
 
+/// Whether the composer may currently accept dropped files or pasted binary/file attachments:
+/// blocked when no composer is visible, Settings is open, any modal dialog is open, or Shell
+/// Mode (`!`) is active.
+pub(crate) fn accepts_attachments(s: &App) -> bool {
+    s.has_composer()
+        && !s.settings_open()
+        && !crate::free_limit::replaces_composer(s)
+        && !crate::location_missing::replaces_composer(s)
+        && !crate::plugin_host::services::ui::any_dialog_open(s)
+        && !s.composer_shell_mode()
+}
+
 pub fn hover(s: &mut App, over: bool, tx: &mut Tx) {
-    if !s.has_composer() {
+    if !accepts_attachments(s) {
         opencode_feature_composer_input::dropzone::hover(s, false, tx);
         return;
     }
@@ -51,15 +63,16 @@ fn take_dragged_tree_file(s: &App, path: &Path) -> Option<String> {
 }
 
 pub fn drop(s: &mut App, paths: &[PathBuf], tx: &mut Tx) {
-    if !s.has_composer() {
-        opencode_feature_composer_input::dropzone::hover(s, false, tx);
-        return;
-    }
     // A workspace file dragged from the Files/Review tree drops as an inline `@<path>` mention pill
     // and focuses the composer (`packages/app/src/composer/attachments/attachments.ts:217-223`).
+    // Check this before external `.runecap` routing so an internal tree drag keeps its mention route.
     if paths.len() == 1
         && let Some(rel) = take_dragged_tree_file(s, &paths[0])
     {
+        if !accepts_attachments(s) {
+            opencode_feature_composer_input::dropzone::hover(s, false, tx);
+            return;
+        }
         opencode_feature_composer_input::dropzone::drop(s, &[], tx);
         let shown = crate::mentions::shown_path(&rel);
         let caret = s.composer.focus.min(s.composer.text.len());
@@ -70,6 +83,17 @@ pub fn drop(s: &mut App, paths: &[PathBuf], tx: &mut Tx) {
         s.composer_on_change(tx);
         tx.focus("prompt", false);
         tx.instant();
+        return;
+    }
+    // Route a single external `.runecap` (case-insensitive) to the offline time-travel viewer drawer
+    // before the no-composer exit, clearing drag hover on consumption without attaching to chat.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::diag_viewer::try_open_dropped_paths(s, paths, tx) {
+        opencode_feature_composer_input::dropzone::hover(s, false, tx);
+        return;
+    }
+    if !accepts_attachments(s) {
+        opencode_feature_composer_input::dropzone::hover(s, false, tx);
         return;
     }
     opencode_feature_composer_input::dropzone::drop(s, paths, tx);

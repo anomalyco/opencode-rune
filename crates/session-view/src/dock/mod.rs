@@ -10,9 +10,11 @@ use crate::composer::ComposerHost;
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 
+pub mod compact;
 pub mod knobs;
 pub mod permission;
 pub mod question;
+pub mod secret;
 
 pub use question::Dock;
 
@@ -25,6 +27,13 @@ pub trait DockHost: ComposerHost {
     fn dock_mut(&mut self) -> &mut Dock;
     /// The open requests in session `id`'s family (a subagent's show on its root).
     fn dock_pending(&self, id: &str) -> Vec<Pending>;
+    /// O(1) stamp covering pending requests for `id` and session lineage affecting them.
+    /// Returning `Some(stamp)` lets `permission::sync` skip `dock_pending(id)` on settled frames
+    /// when `(active_session, stamp, auto_accept)` is unchanged. Defaults to `None` so external
+    /// embedders without a versioned stamp always reconcile directly.
+    fn dock_pending_stamp(&self, _id: &str) -> Option<u64> {
+        None
+    }
     /// Session `id`'s parent, when it's a subagent.
     fn dock_parent(&self, id: &str) -> Option<String>;
     /// Display label for session `id` (title, else agent name), shown on the permission dock when
@@ -32,8 +41,8 @@ pub trait DockHost: ComposerHost {
     fn dock_session_label(&self, _id: &str) -> Option<String> {
         None
     }
-    /// Whether permissions are answered without asking.
-    fn dock_auto_accept(&self) -> bool {
+    /// Whether permissions for `session` are answered without asking.
+    fn dock_auto_accept(&self, _session: &str) -> bool {
         false
     }
     /// Whether questions answer from the composer (Desktop's Settings › Experimental ›
@@ -51,6 +60,8 @@ pub trait DockHost: ComposerHost {
     /// Sends form `id`'s answer (`Dock::answer`).
     fn dock_submit_form(&mut self, id: &str);
     fn dock_dismiss_form(&mut self, id: &str);
+    /// Saves a write-only environment secret and replies to its waiting `env-secret` form.
+    fn dock_save_secret(&mut self, _req: secret::SaveRequest, _tx: &mut Tx) {}
     /// Whether request `id` still waits.
     fn dock_waiting(&self, id: &str) -> bool;
     /// Whether request `id`'s reply is on its way or taken (Desktop's `isPermissionResponding`,
@@ -74,20 +85,20 @@ pub trait DockHost: ComposerHost {
 
 /// The composer's face while a request waits: the question's form, else the permission.
 pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
-    question::face(s, p).or_else(|| permission::face(s, p))
+    question::face(s, p).or_else(|| secret::face(s, p)).or_else(|| permission::face(s, p))
 }
 
 /// Whether the face draws its own surfaces instead of the composer's card: both the Classic and
 /// composer-integrated question docks (`opencode#66825`) and the permission dock draw their own cards.
 pub fn bare<S: DockHost>(s: &S) -> bool {
-    question::id(s).is_some() || permission::asked(s).is_some()
+    question::id(s).is_some() || secret::id(s).is_some() || permission::asked(s).is_some()
 }
 
 pub use opencode_ui::palette::flat;
 
 /// What stands in the composer's place, by id: the question's form, else a permission.
 pub fn shown<S: DockHost>(s: &S) -> Option<String> {
-    question::id(s).or_else(|| permission::asked(s).map(|p| p.id().to_owned()))
+    question::id(s).or_else(|| secret::id(s)).or_else(|| permission::asked(s).map(|p| p.id().to_owned()))
 }
 
 /// A dock (a question or a permission) opened or closed: the surface springs to its new face,
@@ -105,7 +116,10 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
     } else {
         // The dock replaces the composer (`session-composer-region.tsx` unmounts the composer while
         // `blocked()`), so the hidden editor must not retain focus and intercept Escape/Stop.
+        let from_composer = s.composer_edit().focused;
         s.composer_edit_mut().focused = false;
+        question::focus_on_morph(s, from_composer, tx);
+        secret::focus_on_morph(s, tx);
     }
 }
 
@@ -113,7 +127,7 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
 /// fades out quickly, the one that arrives rises and fades up with the morph. The morph is
 /// shared by opening and closing, so the dock leaves the way it came.
 pub fn face_transition(k: &rune_knobs::Knobs) -> Transition {
-    Transition::asymmetric(Transition::offset(0.0, k.get(&knobs::FACE_RISE)).combined(Transition::opacity()), Transition::opacity())
+    Transition::asymmetric(Transition::offset(0.0, knobs::value(k, &knobs::FACE_RISE)).combined(Transition::opacity()), Transition::opacity())
         .springs(SpringPair { enter: knobs::spring(k, &knobs::FACE_IN), exit: knobs::spring(k, &knobs::FADE_OUT) })
 }
 

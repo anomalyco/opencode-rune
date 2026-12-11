@@ -274,7 +274,7 @@ fn jump_by(host: &mut dyn MessageNavHost, sid: &str, current: Option<String>, of
     let scroll = format!("scroll-{sid}");
     if target == end {
         drop(step(&mut host.message_nav_mut().cursor, Event::Cleared));
-        tx.scroll_to_bottom_instant(scroll);
+        tx.scroll_to_y(scroll, f32::MAX);
         return;
     }
     let (prompt, row) = list[target as usize].clone();
@@ -284,7 +284,7 @@ fn jump_by(host: &mut dyn MessageNavHost, sid: &str, current: Option<String>, of
     let more = host.more_above(sid);
     let words = host.transcript(sid).and_then(|t| {
         t.messages.iter().enumerate().find_map(|(i, m)| match m {
-            Message::User { id, text } if *id == prompt => Some(turn_words(turn_of(t, i), more, text)),
+            Message::User { id, text } if *id == prompt => Some(text.with_str(|s| turn_words(turn_of(t, i), more, s))),
             _ => None,
         })
     });

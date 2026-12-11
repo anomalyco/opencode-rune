@@ -21,6 +21,7 @@ pub(super) struct ServerKeep<'a> {
     sessions_tracked: &'a Tracked<Vec<SessionInfo>>,
     sessions: &'a [SessionInfo],
     catalog: Option<&'a crate::session_catalog::Catalog>,
+    lineage: (u64, u64),
     parents: OnceCell<HashMap<&'a str, Option<&'a str>>>,
 }
 
@@ -31,6 +32,7 @@ impl<'a> ServerKeep<'a> {
         opening: Option<&'a crate::session_pages::Opening>, running: &'a HashSet<String>,
         other_shown: &'a [String], starts: &'a crate::new_session::Starts,
         sessions_tracked: &'a Tracked<Vec<SessionInfo>>, catalog: Option<&'a crate::session_catalog::Catalog>,
+        lineage: (u64, u64),
     ) -> Self {
         let route_id = match route { Route::Session { server, id } if server == srv => Some(id.as_str()), _ => None };
         let open_id = opening.and_then(|o| match &o.from { Route::Session { server, id } if server == srv => Some(id.as_str()), _ => None });
@@ -39,14 +41,14 @@ impl<'a> ServerKeep<'a> {
             .chain(running.iter().map(String::as_str))
             .chain(other_shown.iter().map(String::as_str))
             .collect();
-        Self { shown, starts, sessions_tracked, sessions: Tracked::untracked(sessions_tracked), catalog, parents: OnceCell::new() }
+        Self { shown, starts, sessions_tracked, sessions: Tracked::untracked(sessions_tracked), catalog, lineage, parents: OnceCell::new() }
     }
 
     fn parent_of(&self, id: &str) -> Option<&'a str> {
         if self.sessions.len() < crate::session_catalog::THRESHOLD {
             return self.sessions.iter().find(|s| s.id == id)?.parent.as_deref();
         }
-        if let Some(hit) = self.catalog.and_then(|c| c.lookup_cached_index(self.sessions_tracked, id)) {
+        if let Some(hit) = self.catalog.and_then(|c| c.lookup_cached_index(self.sessions_tracked, id, self.lineage)) {
             return hit.and_then(|i| self.sessions[i].parent.as_deref());
         }
         let map = self.parents.get_or_init(|| {
@@ -77,6 +79,16 @@ impl<'a> ServerKeep<'a> {
         ))
     }
 
+    pub(super) fn push_kept_dirs(&self, out: &mut Vec<&'a str>) {
+        if self.shown.is_empty() && self.starts.is_empty() { return; }
+        for sess in self.sessions {
+            let d = sess.directory.as_str();
+            if !d.is_empty() && self.is_session_kept(sess) && !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+
     pub(super) fn extend_all(&self, kept_ids: &mut HashSet<String>, mut keep_dirs: Option<&mut HashSet<String>>) {
         if self.shown.is_empty() && self.starts.is_empty() { return; }
         for &id in &self.shown {
@@ -85,7 +97,7 @@ impl<'a> ServerKeep<'a> {
         let mut seen_raw_dirs: HashSet<&str> = HashSet::new();
         for sess in self.sessions {
             if !self.is_session_kept(sess) { continue; }
-            if !kept_ids.contains(sess.id.as_str()) { kept_ids.insert(sess.id.clone()); }
+            if !kept_ids.contains(sess.id.as_str()) { kept_ids.insert(sess.id.to_string()); }
             if let Some(dirs) = keep_dirs.as_deref_mut() && seen_raw_dirs.insert(sess.directory.as_str()) {
                 let d = crate::review::dir_key(&sess.directory);
                 if !d.is_empty() { dirs.insert(d); }
@@ -98,7 +110,9 @@ pub(super) fn collect_active_candidates(s: &App) -> HashSet<String> {
     let mut out = HashSet::new();
     if let Some(r) = s.kernel.slots.try_untracked(&crate::review::REVIEW) { out.extend(r.sessions.keys().cloned()); }
     if let Some(f) = s.kernel.slots.try_untracked(&files::FILES) {
-        for id in f.sessions.keys() { if !out.contains(id) { out.insert(id.clone()); } }
+        for id in f.sessions.keys().map(String::as_str).chain(files::watch::holder_sessions(&f.watches)) {
+            if !out.contains(id) { out.insert(id.to_owned()); }
+        }
     }
     crate::plugin_host::PluginHostFeature::collect_cache_session_ids(s, &mut out);
     out
@@ -115,6 +129,7 @@ pub(super) fn collect_all_kept(s: &mut App, keys: &[ServerKey], need_dirs: bool)
                 Tracked::untracked(&s.opening).as_ref(), Tracked::untracked(&s.running), &other,
                 Tracked::untracked(&s.queue.starts), &s.sessions,
                 s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
+                crate::session_cost::sessions_lineage_version(s),
             );
             keep.extend_all(&mut kept_ids, need_dirs.then_some(&mut keep_dirs));
         });
@@ -125,8 +140,15 @@ pub(super) fn collect_all_kept(s: &mut App, keys: &[ServerKey], need_dirs: bool)
 pub(super) fn stale_slot_keys(s: &App, kept: &HashSet<String>) -> (Vec<String>, Vec<String>) {
     let review_gone = s.kernel.slots.try_untracked(&crate::review::REVIEW)
         .map_or_else(Vec::new, |r| r.sessions.keys().filter(|id| !kept.contains(*id)).cloned().collect());
-    let files_gone = s.kernel.slots.try_untracked(&files::FILES)
-        .map_or_else(Vec::new, |f| f.sessions.keys().filter(|id| !kept.contains(*id)).cloned().collect());
+    let files_gone = s.kernel.slots.try_untracked(&files::FILES).map_or_else(Vec::new, |f| {
+        let mut gone = Vec::new();
+        for id in f.sessions.keys().map(String::as_str).chain(files::watch::holder_sessions(&f.watches)) {
+            if !kept.contains(id) && !gone.iter().any(|g| g == id) {
+                gone.push(id.to_owned());
+            }
+        }
+        gone
+    });
     (review_gone, files_gone)
 }
 
@@ -146,8 +168,8 @@ fn with_live_user_messages<R>(s: &App, f: impl FnOnce(&HashSet<&str>) -> R) -> R
     let parked = crate::servers::runtime::parked_user_message_ids(s);
     let other_cached = windows::other_windows_cached_user_messages(&Tracked::untracked(&s.window).id);
     let other_peer_msgs = crate::servers::runtime::other_peer_user_message_ids(&active_server);
-    let inboxes = Tracked::untracked(&s.inboxes);
-    let inbox_ids: Vec<&str> = inboxes.values().flat_map(|i| i.items.iter().map(|it| it.id.as_str())).collect();
+    // Chained straight into the set below (no intermediate `Vec<&str>` of inbox item ids).
+    let inbox_ids = Tracked::untracked(&s.inboxes).values().flat_map(|i| i.items.iter().map(|it| it.id.as_str()));
     let messages: HashSet<&str> = Tracked::untracked(&s.transcripts)
         .values()
         .flat_map(|t| t.messages.iter())
@@ -168,9 +190,8 @@ fn with_live_user_messages<R>(s: &App, f: impl FnOnce(&HashSet<&str>) -> R) -> R
 /// mentions, comments, inbox payloads) to IDs still held across transcripts, pages, peers, and
 /// active inboxes (`App::on_rest` and `on_tab_closed`).
 pub(super) fn retain_global_user_messages(s: &App) {
-    with_live_user_messages(s, |messages| {
-        opencode_kit::model::retain_user_messages(&|id| messages.contains(id));
-    });
+    let evicted = with_live_user_messages(s, |messages| opencode_kit::model::retain_user_messages_detached(&|id| messages.contains(id)));
+    if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
 }
 
 /// Two-sweep grace retention for `USER_FILES` during active 30 s sweeps (single-window only):
@@ -180,28 +201,20 @@ fn retain_global_user_files_grace(s: &App) -> bool {
     if !opencode_kit::model::has_user_files() {
         return false;
     }
-    with_live_user_messages(s, |messages| {
-        opencode_kit::model::retain_user_files_grace(&|id| messages.contains(id))
-    })
+    let (has_graced, evicted) =
+        with_live_user_messages(s, |messages| opencode_kit::model::retain_user_files_grace_detached(&|id| messages.contains(id)));
+    if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
+    has_graced
 }
 
 /// Pushes FNV-1a fingerprints of every transcript key on `srv` not present in `gone` in O(N + M).
 pub(super) fn push_surviving_hashes(
-    srv: &ServerKey,
-    transcripts: &HashMap<String, opencode_kit::model::Transcript>,
-    gone: &[String],
-    out: &mut Vec<u64>,
+    srv: &ServerKey, transcripts: &HashMap<String, opencode_kit::model::Transcript>, gone: &[String], out: &mut Vec<u64>,
 ) {
-    if gone.is_empty() {
-        out.extend(transcripts.keys().map(|id| hash_transcript_key(srv, id)));
-        return;
-    }
+    // An empty `gone` collects into an unallocated set and skips every probe.
     let gone_set: HashSet<&str> = gone.iter().map(String::as_str).collect();
-    for id in transcripts.keys() {
-        if !gone_set.contains(id.as_str()) {
-            out.push(hash_transcript_key(srv, id));
-        }
-    }
+    let survives = |id: &&String| gone_set.is_empty() || !gone_set.contains(id.as_str());
+    out.extend(transcripts.keys().filter(survives).map(|id| hash_transcript_key(srv, id)));
 }
 
 /// Deterministic 64-bit FNV-1a fingerprint for one `(server, session_id)` resident transcript key.
@@ -254,12 +267,7 @@ pub(super) enum UserRetainAction {
 /// Steps the per-window `UserRetainState` machine and executes immediate (`full_rest`) or
 /// two-sweep grace (`USER_FILES`, single-window active sweep) retention.
 pub(super) fn run_user_retain(
-    s: &mut App,
-    current: Vec<u64>,
-    removed_any: bool,
-    full_rest: bool,
-    other_unreported: bool,
-    input_waiting: bool,
+    s: &mut App, current: Vec<u64>, removed_any: bool, full_rest: bool, other_unreported: bool, input_waiting: bool,
 ) {
     let now = *s.clock;
     let safe = !other_unreported && (full_rest || (!s.any_other_live_window() && !input_waiting));
@@ -268,11 +276,8 @@ pub(super) fn run_user_retain(
         UserRetainAction::None => {}
         UserRetainAction::FullRetain => retain_global_user_messages(s),
         UserRetainAction::GraceRetain => {
-            let has_graced = retain_global_user_files_grace(s);
-            let _ = step_user_retain(
-                &mut s.kernel.slots.get_or_default(&super::SWEEP).user_retain,
-                UserRetainEvent::GraceDone { has_graced, now },
-            );
+            let ev = UserRetainEvent::GraceDone { has_graced: retain_global_user_files_grace(s), now };
+            step_user_retain(&mut s.kernel.slots.get_or_default(&super::SWEEP).user_retain, ev);
         }
     }
 }
@@ -280,21 +285,16 @@ pub(super) fn run_user_retain(
 pub(super) fn step_user_retain(state: &mut UserRetainState, event: UserRetainEvent) -> UserRetainAction {
     match event {
         UserRetainEvent::ExternalRetained { dropped } => {
-            let mut seen = match std::mem::take(state) {
-                UserRetainState::Unprimed | UserRetainState::Pending => {
-                    *state = UserRetainState::Unprimed;
-                    return UserRetainAction::None;
-                }
-                UserRetainState::Clean { seen, .. } | UserRetainState::Gracing { seen, .. } => seen,
+            // `take` leaves `Unprimed` behind when nothing was seen yet (`Unprimed` or `Pending`).
+            let (UserRetainState::Clean { mut seen, .. } | UserRetainState::Gracing { mut seen, .. }) = std::mem::take(state) else {
+                return UserRetainAction::None;
             };
             seen.retain(|h| !dropped.contains(h));
             *state = UserRetainState::Clean { seen, quiet_sweeps: 0 };
             UserRetainAction::None
         }
         UserRetainEvent::GraceDone { has_graced, now } => {
-            if let UserRetainState::Clean { seen, .. } | UserRetainState::Gracing { seen, .. } =
-                std::mem::take(state)
-            {
+            if let UserRetainState::Clean { seen, .. } | UserRetainState::Gracing { seen, .. } = std::mem::take(state) {
                 *state = if has_graced {
                     UserRetainState::Gracing { seen, since: now }
                 } else {
@@ -308,49 +308,37 @@ pub(super) fn step_user_retain(state: &mut UserRetainState, event: UserRetainEve
             current.dedup();
             let prev = std::mem::take(state);
             if full_rest {
-                if safe {
-                    *state = UserRetainState::Clean { seen: current, quiet_sweeps: 0 };
-                    return UserRetainAction::FullRetain;
-                }
-                *state = UserRetainState::Pending;
-                return UserRetainAction::None;
+                return retain_due(state, current, safe, UserRetainAction::FullRetain);
             }
             match prev {
+                UserRetainState::Gracing { since, .. } if now - since >= GRACE_MIN_SECS - 1e-6 && safe => {
+                    retain_due(state, current, safe, UserRetainAction::GraceRetain)
+                }
                 UserRetainState::Gracing { since, .. } => {
-                    if now - since >= GRACE_MIN_SECS - 1e-6 && safe {
-                        *state = UserRetainState::Clean { seen: current, quiet_sweeps: 0 };
-                        UserRetainAction::GraceRetain
-                    } else {
-                        *state = UserRetainState::Gracing { seen: current, since };
-                        UserRetainAction::None
-                    }
+                    *state = UserRetainState::Gracing { seen: current, since };
+                    UserRetainAction::None
                 }
-                UserRetainState::Unprimed | UserRetainState::Pending => {
-                    if safe {
-                        *state = UserRetainState::Clean { seen: current, quiet_sweeps: 0 };
-                        UserRetainAction::GraceRetain
-                    } else {
-                        *state = UserRetainState::Pending;
-                        UserRetainAction::None
-                    }
-                }
+                UserRetainState::Unprimed | UserRetainState::Pending => retain_due(state, current, safe, UserRetainAction::GraceRetain),
                 UserRetainState::Clean { seen, quiet_sweeps } => {
                     let dropped = removed_any || seen.iter().any(|h| current.binary_search(h).is_err());
                     let elapsed = quiet_sweeps.saturating_add(1);
                     if dropped || elapsed >= PERIODIC_USER_RETAIN_SWEEPS {
-                        if safe {
-                            *state = UserRetainState::Clean { seen: current, quiet_sweeps: 0 };
-                            UserRetainAction::GraceRetain
-                        } else {
-                            *state = UserRetainState::Pending;
-                            UserRetainAction::None
-                        }
-                    } else {
-                        *state = UserRetainState::Clean { seen: current, quiet_sweeps: elapsed };
-                        UserRetainAction::None
+                        return retain_due(state, current, safe, UserRetainAction::GraceRetain);
                     }
+                    *state = UserRetainState::Clean { seen: current, quiet_sweeps: elapsed };
+                    UserRetainAction::None
                 }
             }
         }
     }
+}
+
+/// A retention that came due: `action` now against `seen` when `safe`, else `Pending` until it is.
+fn retain_due(state: &mut UserRetainState, seen: Vec<u64>, safe: bool, action: UserRetainAction) -> UserRetainAction {
+    if !safe {
+        *state = UserRetainState::Pending;
+        return UserRetainAction::None;
+    }
+    *state = UserRetainState::Clean { seen, quiet_sweeps: 0 };
+    action
 }

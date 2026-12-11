@@ -3,14 +3,98 @@ use opencode_kit::model::Attachment;
 use rune::{KeyEvent, TextEdit, Transition};
 pub use session_view::composer::ComposerHost;
 
-use super::narrow::{self, Agent};
 use super::*;
 use opencode_i18n::t;
 
+mod toolbar;
 pub(super) mod touch;
 
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
+
+/// Narrow stamp for untracked `SessionInfo` reads performed by `DockHost` (`dock_parent`,
+/// `dock_session_label`, and `pending_for` family lineage) while permission/question requests
+/// are pending. Returns `0` immediately when no pending requests exist, replacing coarse
+/// `sessions_structural_version` across all loaded sessions.
+fn pending_requests_stamp(s: &App) -> u64 {
+    let pending = rune::Tracked::untracked(&s.pending);
+    let requests = rune::Tracked::untracked(&s.requests);
+    if pending.is_empty() && requests.is_empty() {
+        return 0;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    crate::session_cost::sessions_lineage_version(s).hash(&mut h);
+    s.auto_accepting().hash(&mut h);
+    for p in pending {
+        let sid = p.session();
+        let info = s.session_untracked(sid);
+        (
+            sid,
+            s.auto_accepts(sid),
+            info.and_then(|i| i.parent.as_deref()),
+            info.map(|i| &*i.title),
+            info.map(|i| i.agent.as_str()),
+        )
+            .hash(&mut h);
+    }
+    if !requests.is_empty() {
+        let mut req_sum = 0u64;
+        for (sid, _) in requests {
+            let mut rh = std::hash::DefaultHasher::new();
+            let info = s.session_untracked(sid);
+            (
+                sid.as_str(),
+                info.and_then(|i| i.parent.as_deref()),
+                info.map(|i| &*i.title),
+                info.map(|i| i.agent.as_str()),
+            )
+                .hash(&mut rh);
+            req_sum = req_sum.wrapping_add(rh.finish());
+        }
+        req_sum.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Compact untracked badge stamp `(free, budget_left_bits)` for `(provider, model_id)` via
+/// binary-search `SharedModels::find_key` and stack-buffered `with_colon_key`, avoiding per-frame
+/// linear catalog scans and translated badge `String` formatting.
+pub(super) fn model_badge_stamp_for(s: &App, provider: &str, model_id: &str) -> Option<(bool, Option<u64>)> {
+    if model_id.is_empty() {
+        return None;
+    }
+    super::header::plugins::with_colon_key(provider, model_id, |key| {
+        let model = s.composer_ext.pickers.catalog_untracked().models.find_key(key)?;
+        let left = (!model.free())
+            .then(|| s.model_budget_left(key).map(f64::to_bits))
+            .flatten();
+        Some((model.free(), left))
+    })
+}
+
+/// Compact untracked stamp `(model_key_hash, budget_left_bits, free)` for the currently selected
+/// model so `composer-dock`, `session`, and `draft` stay live on budget badge changes without
+/// subscribing to coarse `Tracked<PluginHost>` or formatting translated badge strings per frame.
+pub(super) fn selected_model_badge(s: &App) -> Option<(u64, Option<u64>, bool)> {
+    if s.picker_model_presets() {
+        return None;
+    }
+    let model = s.selection().model;
+    if model.id.is_empty() {
+        return None;
+    }
+    super::header::plugins::with_colon_key(&model.provider, &model.id, |key| {
+        let free = s.composer_ext.pickers.catalog_untracked().models.find_key(key)?.free();
+        let left = (!free)
+            .then(|| s.model_budget_left(key).map(f64::to_bits))
+            .flatten();
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        key.hash(&mut h);
+        Some((h.finish(), left, free))
+    })
+}
 
 /// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
 /// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
@@ -20,41 +104,48 @@ pub(super) fn composer_dock_hash(
     p: &Pal,
     composer_surfaces_ver: u64,
     pill_tip_ver: u64,
-    known_session_ver: Option<(&str, u64)>,
+    known_session_chrome: Option<(&str, u64)>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let (session_ver, is_child) = match &*s.route {
+    let (session_chrome, is_child) = match &*s.route {
         Route::Session { id, .. } => (
-            Some(known_session_ver.filter(|(k, _)| *k == id).map_or_else(
-                || crate::plugin_host::services::session_version(s, id),
+            Some(known_session_chrome.filter(|(k, _)| *k == id).map_or_else(
+                || super::session::session_chrome_stamp(s, id),
                 |(_, v)| v,
             )),
-            s.session(id).is_some_and(|i| i.parent.is_some()),
+            s.session_untracked(id).is_some_and(|i| i.parent.is_some()),
         ),
         _ => (None, false),
     };
     // Native desktop never uses the touch composer dock (`packages/app/src/composer/editor/editor.tsx:121-124`).
     let touch = cfg!(target_arch = "wasm32") && session_view::style::touch_controls();
     let touch_server_ver = touch.then(|| (crate::servers::runtime::version(), crate::servers::health::version()));
+    // Stamp `s.composer` via O(1) `(Tracked::id, Tracked::version)` instead of hashing the full
+    // draft buffer on every frame; `TextEdit` has no interior-mutable visual state and every edit
+    // goes through `DerefMut`. `composer-dock` stays `region_with` (not `RetainedRegion`) because
+    // Rune's retained splicer rejects focused subtrees, `text_input`, `scroll`, and variable-height
+    // multiline auto-grow (`FocusOrIme` / `UnsupportedSubtree` / `LayoutBoundsChanged`), and a
+    // nested `RetainedRegion` would clear `reusable` on the enclosing `session` page cache.
     let inputs = (
-        (p.theme, p.generation, p.dark),
+        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),
         session_view::style::dock_w().to_bits(),
-        (touch, session_view::style::hover_none(), touch_server_ver),
+        (touch, session_view::style::hover_none(), session_view::style::settled_software(), touch_server_ver),
         (s.narrow(), s.layout.narrow.sm()),
         session_view::scroller::device_scale().to_bits(),
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_ver, is_child),
-        rune::Tracked::untracked(&s.composer),
+        (session_chrome, is_child, (!is_child).then(|| selected_model_badge(s)), crate::go_limit::dock_stamp(s), pending_requests_stamp(s)),
+        (rune::Tracked::id(&s.composer), rune::Tracked::version(&s.composer), composer_launch_token(s)),
     );
     let mut h = std::hash::DefaultHasher::new();
     inputs.hash(&mut h);
     h.finish()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
     let hash = composer_dock_hash(
         s,
@@ -72,12 +163,13 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
         // (`packages/app/src/session/composer/session-composer-region.tsx:41,68-111`).
         if let Route::Session { id, .. } = &*s.route
-            && s.session(id).is_some_and(|i| i.parent.is_some())
+            && s.session_untracked(id).is_some_and(|i| i.parent.is_some())
         {
             let dock = session_view::composer::request_dock(s, p).map(|el| el.mb(8.0));
             let status = crate::subagents::reply::status_line(s, p, id);
             return col()
                 .key("composer-dock")
+                .transition(Transition::none())
                 .w_full()
                 .center()
                 .px(crate::view::DOCK_SIDE)
@@ -88,11 +180,12 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         // A session whose folder is gone shows its card in the composer's place, and nothing
         // over it (`region.tsx`: `above` hides while `missing()`).
         let missing = crate::location_missing::replaces_composer(s);
-        let queue = match &*s.route {
-            Route::Session { id, .. } => {
-                (!missing).then(|| col().key("queue-room").w_full().items_center().child(crate::queue::panel(s, p, id, s.busy(id))))
-            }
-            _ => None,
+        let (queue, go_tray) = match &*s.route {
+            Route::Session { id, .. } if !missing => (
+                Some(col().key("queue-room").transition(Transition::none()).w_full().items_center().child(crate::queue::panel(s, p, id, s.busy(id)))),
+                crate::go_limit::tray(s, p, id),
+            ),
+            _ => (None, None),
         };
         let body = if missing {
             crate::location_missing::panel(s, p)
@@ -103,11 +196,13 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         };
         col()
             .key("composer-dock")
+            .transition(Transition::none())
             .w_full()
             .center()
             .px(crate::view::DOCK_SIDE)
             .pb(crate::view::DOCK_SIDE)
             .children(queue)
+            .children(go_tray)
             .child(body)
     })
 }
@@ -122,6 +217,7 @@ pub(super) fn composer(s: &App, p: &Pal) -> El {
 }
 
 /// The composer, keyed `{scope}-composer` when `scope` isn't empty (copies on one stage).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
     session_view::composer::composer_in(s, p, scope)
 }
@@ -146,11 +242,33 @@ impl session_view::dock::DockHost for App {
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
         self.pending_for(id).into_iter().cloned().collect()
     }
+    fn dock_pending_stamp(&self, id: &str) -> Option<u64> {
+        let pending = rune::Tracked::untracked(&self.pending);
+        let auto_accept = self.auto_accepts(id);
+        if pending.is_empty() {
+            return Some(u64::from(auto_accept));
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        (
+            rune::Tracked::id(&self.pending),
+            rune::Tracked::version(&self.pending),
+            crate::session_cost::sessions_lineage_version(self),
+            auto_accept,
+        )
+            .hash(&mut h);
+        for p in pending {
+            if let opencode_kit::model::Pending::Permission { session, .. } = p {
+                (session.as_str(), self.auto_accepts(session)).hash(&mut h);
+            }
+        }
+        Some(h.finish() | 2)
+    }
     fn dock_parent(&self, id: &str) -> Option<String> {
-        self.session(id).and_then(|i| i.parent.clone())
+        self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
     }
     fn dock_session_label(&self, id: &str) -> Option<String> {
-        let info = self.session(id)?;
+        let info = self.session_untracked(id)?;
         let title = info.title.trim();
         if !title.is_empty() {
             return Some(title.to_owned());
@@ -158,8 +276,8 @@ impl session_view::dock::DockHost for App {
         let agent = info.agent.trim();
         (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
     }
-    fn dock_auto_accept(&self) -> bool {
-        self.settings.auto_accept
+    fn dock_auto_accept(&self, session: &str) -> bool {
+        self.auto_accepts(session)
     }
     fn dock_question_composer(&self) -> bool {
         // On by default in every build (`settings/model.tsx`, `opencode#68047`).
@@ -180,6 +298,9 @@ impl session_view::dock::DockHost for App {
     fn dock_dismiss_form(&mut self, id: &str) {
         self.dismiss_form(id);
     }
+    fn dock_save_secret(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
+        self.save_secret_form(req);
+    }
     fn dock_waiting(&self, id: &str) -> bool {
         self.pending.iter().any(|p| p.id() == id)
     }
@@ -194,8 +315,30 @@ impl session_view::dock::DockHost for App {
     }
 }
 
+/// Zero-allocation lookup of the active draft-to-session launch token for `draft_region` and
+/// `composer_dock_hash`, returning `Some(draft_id)` only on `Route::Draft(draft_id)` or a
+/// `Route::Session` promoted directly from `Route::Draft(draft_id)` on this window (and
+/// skipping `Direction::Rtl` where `matched_crop` anchors cropped children to physical `x = 0`).
+pub(super) fn composer_launch_token(s: &App) -> Option<&str> {
+    if !session_view::TimelineHost::smooth_timeline(s)
+        || opencode_i18n::direction() == opencode_i18n::Direction::Rtl
+    {
+        return None;
+    }
+    match rune::Tracked::untracked(&s.route) {
+        Route::Draft(draft) => Some(draft.as_str()),
+        Route::Session { id, server } if server == crate::servers::runtime::active(s) => {
+            rune::Tracked::untracked(&s.queue.starts).launch_token(id)
+        }
+        _ => None,
+    }
+}
+
 impl ComposerHost for App {
     fn composer_docked_actions(&self) -> bool { touch::mounted(self) }
+    fn composer_flight_key(&self) -> Option<String> {
+        composer_launch_token(self).map(|draft| format!("draft-composer-launch:{draft}"))
+    }
     fn composer_active_option(&self) -> Option<String> {
         // When the commands popover's own search input is active, that combobox carries `active_descendant`
         // (`suggestionsOpen` in `packages/app/src/composer/editor/editor.tsx:121-122`, `opencode#67958`).
@@ -265,7 +408,16 @@ impl ComposerHost for App {
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         self.suggest_edited();
     }
+    fn composer_accepts_images(&self) -> bool {
+        !self.composer_ext.pickers.models_loaded() || self.attachment_input().image
+    }
+    fn composer_paste_rejected(&mut self, title: &str, description: &str) {
+        crate::status_toast::fail(self, title, description);
+    }
     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
+        if !crate::dropzone::accepts_attachments(self) {
+            return false;
+        }
         let is_image = a.mime.starts_with("image/");
         let should_mention = is_image && !self.composer_shell_mode();
         let existing_key = self
@@ -299,6 +451,9 @@ impl ComposerHost for App {
         true
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        if !crate::dropzone::accepts_attachments(self) {
+            return false;
+        }
         let normal = !self.composer_shell_mode();
         for path in files {
             let before_inline = self.composer_ext.attach.files.len();
@@ -386,6 +541,12 @@ impl ComposerHost for App {
     fn composer_quote_chips(&self, p: &Pal) -> Vec<El> {
         crate::quote_cards::chips(self, p).into_iter().chain(crate::add_selection::chips(self, p)).collect()
     }
+    fn composer_secret_chips(&self, p: &Pal) -> Vec<El> {
+        crate::session::composer::secrets::chips(self, p)
+    }
+    fn composer_secret_editor(&self, p: &Pal) -> Option<El> {
+        crate::session::composer::secrets::bar_view(self, p)
+    }
     fn composer_has_extra_payload(&self) -> bool {
         self.kernel.slots.get(&crate::quote::QUOTE).any()
     }
@@ -434,7 +595,13 @@ impl ComposerHost for App {
         if scope.is_empty() && self.composer_docked_actions() {
             return session_view::pickers::view::triggers(self, p);
         }
-        toolbar_items(self, p, scope, queues)
+        toolbar::items(self, p, scope, queues)
+    }
+    fn composer_toolbar_trailing(&self, p: &Pal, scope: &str) -> Vec<El> {
+        if scope.is_empty() && self.composer_docked_actions() {
+            return Vec::new();
+        }
+        toolbar::trailing(self, p, scope)
     }
     fn composer_below_toolbar(&self, p: &Pal) -> Option<El> {
         crate::dictation::status(self, p)
@@ -447,7 +614,14 @@ impl ComposerHost for App {
         crate::dictation::dismiss_error(self);
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         crate::tab_hints::cancel(self, tx);
-        if self.composer_typed() {
+        // Only `!` in normal mode without IME preedit transitions `ADD_MENU` to shell mode;
+        // skip `composer_typed()` otherwise so plain typing never bumps `ADD_MENU`'s `Tracked`
+        // version and preserves `composer-toolbar-items` cache hits.
+        if !self.kernel.slots.untracked(&crate::add_menu::ADD_MENU).shell()
+            && self.composer.text == "!"
+            && self.composer.preedit().is_none()
+            && self.composer_typed()
+        {
             // The + button and the pickers fade out over 200 ms (`editor.tsx:178-182`).
             tx.animated();
             return;
@@ -491,6 +665,7 @@ impl ComposerHost for App {
             || self.suggest_key(ev, tx)
             || self.add_key(ev, tx)
             || self.draft_location_key(ev, tx)
+            || crate::knobs::open_key(self, ev, tx)
             || crate::subagents::reply::esc(self, ev, tx)
             || self.queue_edit_key(ev, tx)
             || crate::stop::key(self, ev, tx)
@@ -551,136 +726,6 @@ impl ComposerHost for App {
     }
 }
 
-/// The items before `submit` in the bar under the editor. In a narrow window its pickers fold, a
-/// step at a time (`narrow::Toolbar`), so Send never clips (p263).
-fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
-    let selected = s.selection();
-    let model = selected.model;
-    let effort = if model::is_default_effort(&model.variant) {
-        t!("common.default").into()
-    } else {
-        model::effort_label(&model.variant)
-    };
-    let agent = (s.settings.show_agent || s.subagent_page().is_some()).then(|| model::capitalize(&selected.agent));
-    let model_name = s.composer_ext.pickers.model_name(&model);
-    let provider = s.composer_ext.pickers.provider_label(&model);
-    // What the model's button measures to: the provider, its slash's 6 pt either side, the name.
-    let model_label = match &provider {
-        Some(provider) => (format!("{provider} / {model_name}"), true),
-        None => (model_name.clone(), false),
-    };
-    let mic = crate::dictation::toolbar(s, p);
-    let dictating = crate::dictation::is_active(s);
-    // Desktop's `Default` shows only under the pointer and otherwise keeps its room past the
-    // row's end, which scrolls (`editor.tsx`, `overflow-x-auto`): it folds nothing. The row folds as
-    // if it weren't there, and it shows where it fits without folding anything.
-    let default_effort = model.variant.is_empty() || model.variant == "default";
-    let badge = session_view::pickers::view::model_trigger_badge(s, &model.key());
-    let badge_text = badge.as_ref().map(|(l, _)| l.as_str());
-    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), (&model_label.0, model_label.1), badge_text, effort, mic.is_some(), dictating);
-    let fold = fold_with(s.has_effort().then_some(effort.as_str()).filter(|_| !default_effort));
-    let effort_shows = s.has_effort() && fold.effort && (!default_effort || fold_with(Some(effort.as_str())) == fold);
-    let agent = agent.and_then(|name| match fold.agent {
-        Agent::Name => Some(picker_trigger(s, p, Kind::Agent, &name, p.muted, fold.chevrons)),
-        Agent::Icon => Some(agent_icon(s, p, &name)),
-        Agent::Gone => None,
-    });
-    let hidden = |el: El| crate::add_menu::shell_hidden(s, el);
-    let mut out = vec![crate::add_menu::trigger(s, p)];
-    out.extend(agent.map(hidden));
-    out.push(hidden(session_view::pickers::view::model_trigger(s, p, provider.as_deref(), &model_name, badge.as_ref().map(|(l, d)| (l.as_str(), *d)), fold.chevrons).shrink().min_w(0.0)));
-    if effort_shows {
-        out.push(hidden(session_view::pickers::view::effort_trigger(s, p, &model.variant, fold.chevrons)));
-    }
-    // Shell mode has no other delivery, and its Exit stands where that hint would.
-    let actions = if s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
-        Some(crate::add_menu::exit_shell_button(p, s.layout.narrow.sm()))
-    } else {
-        // An open queued prompt's other delivery steers it, whether or not a turn runs
-        // (`editor.tsx:1430-1440`).
-        let editing = s.queue_editing().is_some() && session_view::composer::ready(s);
-        let steer = editing || s.settings.follow_up == crate::settings::FollowUp::Queue;
-        let has_queue = !editing
-            && matches!(&*s.route, Route::Session { id, .. } if !crate::queue::rows(s, id).is_empty());
-        (queues || editing)
-            .then(|| crate::queue::alternate_hint_for_room::<App>(p, "room", s.layout.narrow.sm(), steer, has_queue))
-            .flatten()
-    };
-    out.push(spacer().key("room").h(28.0).min_w(0.0).justify_end().center_y().children(actions));
-    // Shell mode keeps only Exit beside Send (`editor.tsx:491-528`), unless a dictation runs.
-    // It goes and comes back at once, so Exit never lands over it; while it shows, it rides the
-    // composer's edge as Send does (an instant-changes slot would jump to where it lands).
-    out.extend(mic.filter(|_| (fold.mic && !s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()) || dictating).map(|m| m.transition(rune::Transition::none())));
-    out
-}
-
-/// How far the toolbar folds to fit the width the composer had at the last layout.
-#[allow(clippy::too_many_arguments)]
-fn folds(
-    s: &App,
-    scope: &str,
-    agent: Option<&str>,
-    // The model's label and whether a provider and its slash lead it.
-    model: (&str, bool),
-    badge: Option<&str>,
-    effort: Option<&str>,
-    mic: bool,
-    dictating: bool,
-) -> narrow::Toolbar {
-    // Pre-measure every toolbar label once so building the 7-entry fold table is pure arithmetic.
-    let shell_w = s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell().then(|| {
-        // Exit and its keys (from 640 wide), 6 in and 6 apart, and 10 before Send.
-        let keys = if s.layout.narrow.sm() { 6.0 + narrow::text_w(t!("common.key.esc"), UI_SMALL) + 8.0 } else { 0.0 };
-        narrow::text_w(t!("ui.promptInput.exitShell"), UI_MED) + keys + 12.0 + 10.0
-    });
-    let agent_w = agent.map(|name| narrow::text_w(name, UI));
-    // The slash takes its 6 pt either side, a little more than the spaces measured.
-    let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
-    let model_w = narrow::text_w(model.0, UI) + if model.1 { 4.0 } else { 0.0 } + badge_w;
-    let effort_w = effort.map(|e| narrow::text_w(e, UI));
-    // A ghost button: 11 in, then the chevron 4 after the label and 7 from the end, or 11.
-    let chip = |text_w: f32, chevron: bool| 11.0 + text_w + if chevron { 27.0 } else { 11.0 };
-    let need = |k: usize| {
-        let t = narrow::Toolbar::after(k);
-        // The add button and its 2 pt margin, the room, and Send.
-        let (mut sum, mut count) = (30.0 + 0.0 + 28.0_f32, 3usize);
-        let mut push = |w: f32| {
-            sum += w;
-            count += 1;
-        };
-        if let Some(w) = shell_w {
-            push(w);
-        }
-        if mic && (t.mic || dictating) {
-            push(28.0);
-        }
-        match (agent_w, t.agent) {
-            (Some(w), Agent::Name) => push(chip(w, t.chevrons)),
-            (Some(_), Agent::Icon) => push(28.0),
-            _ => {}
-        }
-        let whole = chip(model_w, t.chevrons);
-        push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
-        if let Some(w) = effort_w.filter(|_| t.effort) {
-            push(chip(w, t.chevrons));
-        }
-        sum + 2.0 * (count - 1) as f32
-    };
-    // Compare against the 7 fold thresholds inside `layout_with` so continuous pane-resize drags
-    // return an unchanged step `0..=6` instead of a raw width, avoiding per-pixel `composer-dock`
-    // invalidations and extra Rune layout-convergence view passes (`PASSES = 2`).
-    let needs: [f32; narrow::Toolbar::FOLDS + 1] = std::array::from_fn(need);
-    let step = rune::memo::layout_with(&super::header::scoped(scope, "composer"), move |r| {
-        narrow::steps(Some(r[2] - 16.0), narrow::Toolbar::FOLDS, |k| needs[k])
-    })
-    .unwrap_or(0);
-    narrow::Toolbar::after(step)
-}
-
-fn agent_icon(s: &App, p: &Pal, name: &str) -> El {
-    session_view::pickers::view::agent_icon(s, p, name)
-}
-
 pub(super) fn picker_trigger(s: &App, p: &Pal, kind: Kind, label: &str, color: Color, chevron: bool) -> El {
     session_view::pickers::view::trigger(s, p, kind, label, color, chevron)
 }
@@ -701,6 +746,7 @@ pub(super) fn status_bar(s: &App, p: &Pal, info: Option<&SessionInfo>) -> El {
         .child(text((*s.diag.status).clone()).font(UI_SMALL).color(p.faint))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod badge_scenes {
     use std::collections::HashMap;
     use serde_json::json;

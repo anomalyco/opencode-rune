@@ -44,6 +44,8 @@ pub trait FindHost: opencode_kernel::AppEnv {
 
     /// Loaded transcript for `session`, if any.
     fn transcript(&self, session: &str) -> Option<&Transcript>;
+    /// Unpacks any local cold transcript chunks before scanning `session` (Ctrl/Cmd+F, Edit › Find).
+    fn prepare_full_transcript(&mut self, _session: &str) {}
     /// Monotonic version that changes whenever `session`'s transcript changes.
     fn transcript_version(&self, session: &str) -> u64;
     /// Revert point message ID for `session`, if any (`SessionInfo::revert`).
@@ -71,6 +73,10 @@ pub trait FindHost: opencode_kernel::AppEnv {
     fn fold_user_messages(&self) -> bool {
         true
     }
+    /// Whether `User message Markdown` (`⌘⇧K` › Timeline) is enabled.
+    fn user_markdown_enabled(&self) -> bool {
+        session_view::user_markdown::enabled()
+    }
 
     /// Mutable access to the composer's focused flag (cleared when Find opens and focuses its input).
     fn composer_focused_mut(&mut self) -> &mut bool;
@@ -87,10 +93,14 @@ pub trait FindHost: opencode_kernel::AppEnv {
     fn timeline_page_rect(&self) -> Option<[f32; 4]> {
         None
     }
-    /// Whether the window is in its narrow/mobile layout.
-    fn is_narrow(&self) -> bool {
-        false
+    /// Whether the active session's timeline (and its Find bar) is currently shown.
+    /// In narrow windows this is false while a panel tab (such as Changes or Terminal) is active.
+    fn timeline_visible(&self) -> bool {
+        true
     }
+    /// Ensures the active session's timeline is visible before Find opens (for example switching
+    /// back from a narrow-window panel tab and closing narrow drawers covering the conversation).
+    fn reveal_timeline(&mut self, _session: &str, _tx: &mut Tx) {}
 
     /// Whether `session` may still have older unloaded transcript pages above the loaded slice.
     fn has_unloaded_older_messages(&self, _session: &str) -> bool {
@@ -184,6 +194,52 @@ impl Find {
         let active = self.open().map_or(0, |o| o.active);
         active.min(self.count().saturating_sub(1))
     }
+
+    /// Approximate owned heap bytes retained by Find (query input, open source copy, transcript
+    /// search index, and current match results, deduplicating shared `Arc<Source>`).
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = self.input.text.capacity();
+        let Some(open) = self.open() else { return total };
+        total = total
+            .saturating_add(std::mem::size_of::<OpenFind>())
+            .saturating_add(open.session.capacity())
+            .saturating_add(open.checked.as_ref().map_or(0, |((s, _, _), _)| s.capacity()));
+        match &open.copying {
+            Copying::Idle => {}
+            Copying::Running { next, .. } | Copying::Done(next) => {
+                total = total.saturating_add(next.estimated_bytes());
+            }
+        }
+        if let Some(idx) = &open.index {
+            total = total
+                .saturating_add(std::mem::size_of::<Index>())
+                .saturating_add(idx.estimated_bytes());
+        }
+        if let Some(src) = &open.source
+            && !open.index.as_ref().is_some_and(|idx| Arc::ptr_eq(src, &idx.source))
+        {
+            total = total
+                .saturating_add(std::mem::size_of::<Source>())
+                .saturating_add(src.estimated_bytes());
+        }
+        match &open.answer {
+            Answer::None => {}
+            Answer::Waiting { query, .. } => total = total.saturating_add(query.capacity()),
+            Answer::Partial { query, results, .. } | Answer::Complete { query, results, .. } => {
+                total = total
+                    .saturating_add(query.capacity())
+                    .saturating_add(std::mem::size_of::<Results>())
+                    .saturating_add(results.estimated_bytes());
+            }
+        }
+        if let scan::Matching::Running { query, .. } = &open.matching {
+            total = total.saturating_add(query.capacity());
+        }
+        if let Target::Message(m) = &open.target {
+            total = total.saturating_add(m.capacity());
+        }
+        total
+    }
 }
 
 /// Connects the window waker to Find's background index and match workers.
@@ -227,6 +283,8 @@ fn apply_event(s: &mut dyn FindHost, event: Event<'_>, tx: &mut Tx) {
 /// Opens Find in the active session (or focuses and selects its query when already open).
 pub fn open(s: &mut dyn FindHost, tx: &mut Tx) {
     let Some(id) = s.active_session_id().map(str::to_owned) else { return };
+    s.reveal_timeline(&id, tx);
+    s.prepare_full_transcript(&id);
     s.close_picker();
     sync_index(s);
     apply_event(s, Event::Open { session: &id }, tx);
@@ -281,6 +339,9 @@ pub fn close(s: &mut dyn FindHost, tx: &mut Tx) {
 
 /// Steps forward (`1`) or backward (`-1`) through the session's matches, wrapping around.
 pub fn step(s: &mut dyn FindHost, delta: i32, tx: &mut Tx) {
+    if !s.timeline_visible() {
+        return;
+    }
     sync_index(s);
     let count = s.find().count();
     apply_event(s, Event::Move { delta, count }, tx);
@@ -347,11 +408,6 @@ pub fn shortcut(s: &mut dyn FindHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if Bind::Find.matches_tx(ev, tx) {
-        // The narrow session has no inline Find bar. Leave the editor as the input destination;
-        // the explicit Find command remains available independently of this shortcut.
-        if s.is_narrow() && s.active_session_id().is_some() {
-            return false;
-        }
         if s.active_session_id().is_some() {
             open(s, tx);
             return true;
@@ -363,7 +419,7 @@ pub fn shortcut(s: &mut dyn FindHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let delta = [(Bind::FindNext, 1), (Bind::FindPrev, -1)].into_iter().find(|(b, _)| b.matches_tx(ev, tx));
-    if let Some((_, d)) = delta.filter(|_| s.active_session_id().is_some() && s.find().is_open()) {
+    if let Some((_, d)) = delta.filter(|_| s.active_session_id().is_some() && s.find().is_open() && s.timeline_visible()) {
         step(s, d, tx);
         return true;
     }
@@ -372,7 +428,7 @@ pub fn shortcut(s: &mut dyn FindHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Escape when Find is open (outside a busy composer's stop).
 pub fn dismiss_key(s: &mut dyn FindHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let take = ev.key == Key::Escape && s.find().is_open() && s.active_session_id().is_some();
+    let take = ev.key == Key::Escape && s.find().is_open() && s.active_session_id().is_some() && s.timeline_visible();
     // Desktop leaves nothing focused once Escape closes the bar (`esc-find`).
     if take {
         close(s, tx);

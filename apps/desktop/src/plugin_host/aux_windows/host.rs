@@ -3,12 +3,12 @@
 //! any field to `struct App` (all per-window state lives in `opencode_kernel::Slot`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{AppSpec, Cx, WindowHandle, WindowSpec, col, el};
 use rune::{AppHandle, El, Tx};
+use rustc_hash::FxHashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::machine::AuxWindowEvent;
@@ -42,12 +42,12 @@ pub static AUX_HOST: opencode_kernel::Slot<AuxHostSlot> = opencode_kernel::Slot:
 
 thread_local! {
     /// UI-thread mailbox of freshly rendered `El` subtrees keyed by process-wide unique `mailbox_key`.
-    static MAILBOX: RefCell<HashMap<u64, El>> = RefCell::new(HashMap::new());
+    static MAILBOX: RefCell<FxHashMap<u64, El>> = RefCell::new(FxHashMap::default());
     /// Active `(parent_app, optional_aux_waker)` while rendering an auxiliary window's JS `render`.
     static AUX_RENDER_CTX: RefCell<Option<(AppHandle<App>, Option<rune::Waker>)>> = const { RefCell::new(None) };
     /// UI-thread fallback queue for any `cx::Request`s raised outside the native event router.
-    static PENDING_FORWARD: RefCell<HashMap<u64, Vec<(Rc<str>, crate::plugin_host::cx::Request)>>> =
-        RefCell::new(HashMap::new());
+    static PENDING_FORWARD: RefCell<FxHashMap<u64, Vec<(Rc<str>, crate::plugin_host::cx::Request)>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 /// Stores a freshly rendered `El` subtree for auxiliary window `mailbox_key`.
@@ -163,15 +163,18 @@ pub(super) fn poll_aux(s: &mut App, now: f64, _tx: &mut Tx) -> bool {
 /// View function for a lightweight plugin auxiliary window.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let _render_tier = opencode_ui::style::enter_render_tier(cx.render_tier());
     match cx.system_contrast() {
         Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
         None => crate::themes::set_active(&s.settings.theme),
     }
+    cx.reduced_motion(*s.appearance_state.reduced_motion);
     let dark = s.dark(cx);
     let p = pal(dark);
     let env_scale = cx.env().scale;
+    let instant = opencode_ui::style::INSTANT;
     let Some(cfg) = s.kernel.slots.try_get(&AUX_HOST).and_then(|slot| slot.config.as_ref()) else {
-        return el().w_full().h_full();
+        return el().w_full().h_full().hover_motion_within(instant, instant);
     };
     let mailbox_key = cfg.mailbox_key;
     let generation = cfg.generation;
@@ -197,6 +200,7 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
         .key(format!("plugin-aux-root-{mailbox_key}"))
         .w_full()
         .h_full()
+        .hover_motion_within(instant, instant)
         .on_layout_tx(move |aux: &mut App, [_, _, w, h], tx| {
             let changed = aux
                 .kernel
@@ -227,7 +231,8 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
             }
             tx.live_only();
         })
-        .child(body);
+        .child(body)
+        .children(crate::overlays::target::host_layers());
     if !transparent {
         root = root.fill(p.bg_base);
     }
@@ -254,6 +259,7 @@ pub(super) struct SpawnParams {
     pub position: Option<(f64, f64)>,
     pub theme: String,
     pub scheme: crate::settings::Scheme,
+    pub reduced_motion: bool,
     pub generation: u64,
 }
 
@@ -296,7 +302,12 @@ fn on_aux_ime(s: &mut App, ime: &rune::Ime, _: &mut Tx) -> bool {
     let parent = cfg.parent_app.clone();
     let ime = ime.clone();
     parent.update_if(move |p: &mut App, _| {
-        let _ = p.workspace_panes.browser.host.embed_ime(tab_id, &ime);
+        if rune::Tracked::untracked(&p.workspace_panes.browser)
+            .host
+            .tab_ime_needs_dispatch(tab_id, &ime)
+        {
+            let _ = p.workspace_panes.browser.host.embed_ime(tab_id, &ime);
+        }
         false
     });
     true
@@ -323,6 +334,7 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
         position,
         theme,
         scheme,
+        reduced_motion,
         generation,
     } = params;
     let initial_title: &'static str = if title.is_empty() {
@@ -343,11 +355,13 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
     let mut rune_app = rune::App::new(app_spec)
         .gpu_backend(rune::GpuBackend::Metal)
         .color_scheme(scheme.color_scheme())
+        .cpu_first(crate::appearance::launch_cpu_first())
         .init(move || {
             let mut app = App { kernel: crate::kernel::build(), ..App::default() };
             *app.window = crate::windows::Window::unsaved();
             app.settings.theme = init_theme;
             app.settings.scheme = scheme;
+            *app.appearance_state.reduced_motion = reduced_motion;
             app.kernel.slots.insert(
                 &AUX_HOST,
                 AuxHostSlot {
@@ -375,7 +389,12 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
     }
     let rune_app = rune_app.on_focus(on_aux_focus).on_close(on_aux_close).on_ime(on_aux_ime);
     let app_handle = rune_app.handle();
-    let mut spec = WindowSpec::from_app(format!("plugin-aux-{mailbox_key}"), rune_app);
+    let mut spec = WindowSpec::from_app(format!("plugin-aux-{mailbox_key}"), rune_app)
+        .ambient_fps(crate::AMBIENT_FPS)
+        .unfocused_fps(crate::UNFOCUSED_FPS)
+        // Cap auxiliary plugin windows to 2 CAMetalLayer drawables on macOS (main windows keep 3
+        // for 120 Hz ProMotion smoothness). Ignored on Windows, Linux, and the web.
+        .frame_latency(1);
     if let Some(pos) = position {
         spec = spec.logical_position(pos);
     }
