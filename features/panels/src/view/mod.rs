@@ -161,12 +161,26 @@ fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
 /// leaves the side region `SIDE_PANE_MIN_W`; the side region takes the rest. A double press
 /// does nothing, as Desktop's handle ignores one.
 pub fn resize_handle<H: PanelsHost + 'static>(host: &H, _p: &Pal, zoomed_w: f32) -> Option<El> {
-    if host.active_session_id().is_none() || host.settings_open() || !side_open(host) || zoomed_w <= 0.0 {
+    if host.active_session_id().is_none() || host.settings_open() {
         return None;
     }
-    let exact_x = (zoomed_w - side_width(host, zoomed_w) - 16.0).max(0.0);
     let side = host.side();
     let resizing_w = side.chat_resize.dragging() || host.sidebar_resizing();
+    // Capture the pre-drag timeline once, then read only the fixed marker across
+    // subsequent builds. Its removal on release or cancel restores live estimates.
+    let estimate = if resizing_w {
+        let key = "timeline-estimate-width";
+        rune::memo::layout_with(key, |r| r[2])
+            .or_else(|| rune::memo::layout_with("timeline", |r| r[2]))
+            .map(|held| el().key(key).absolute(0.0, 0.0).size(held, 0.0).inert())
+    } else {
+        None
+    };
+    // The left sidebar can resize the timeline without a mounted side region.
+    if !side_open(host) || zoomed_w <= 0.0 {
+        return estimate;
+    }
+    let exact_x = (zoomed_w - side_width(host, zoomed_w) - 16.0).max(0.0);
     // Hold the invisible captured handle's laid-out `x` steady while a horizontal drag runs via
     // `El::live_width` + `Tx::live_only()` so debug `live_only` verification sees matching rects;
     // lands on the exact new edge on `Phase::Up`.
@@ -188,13 +202,7 @@ pub fn resize_handle<H: PanelsHost + 'static>(host: &H, _p: &Pal, zoomed_w: f32)
         el().key("side-resize")
             .pin(Some(x), Some(host.panel_chrome().top), None, Some(8.0))
             .w(8.0)
-            // The captured divider stays at its press position until release or cancel.
-            // Expose that same chat span for timeline height seeds only; the real
-            // timeline continues to wrap at the live width (session-panel-width.ts).
-            .children(side.chat_resize.dragging().then(|| {
-                let held = (x - host.sidebar_shown_w() - 8.0).max(0.0);
-                el().key("timeline-estimate-width").absolute(-held, 0.0).size(held, 0.0).inert()
-            }))
+            .children(estimate)
             .cursor(Cursor::ResizeColumn)
             .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_chat_resize_drag(s, chat, max, d, tx)),
     )

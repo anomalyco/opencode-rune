@@ -75,8 +75,8 @@ fn col_width_from_bucket(bucket: Option<u32>, max_w: f32) -> Option<f32> {
 
 pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> LayoutInfo {
     let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
-    // hold_landing_width covers springs, not live_width. Use the captured divider's
-    // span and isolate provisional height stamps until release/cancel.
+    // Both horizontal dividers publish the same fixed estimate width during a drag.
+    // Keep the live rect available for release/cancel without tracking its changes.
     let held = rune::memo::layout_with("timeline-estimate-width", col_bucket);
     if held.is_some() { let _ = rune::memo::layout_with("timeline", |_| ()); }
     let bucket = held.or_else(|| rune::memo::layout_with("timeline", col_bucket))

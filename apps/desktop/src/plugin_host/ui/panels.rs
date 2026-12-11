@@ -400,7 +400,7 @@ fn active_resize_axes(app: &App, pane: SessionPane, mobile: bool) -> (bool, bool
 /// plugins/file/panel.js only consumes width for the native single-pane switch and
 /// a visible tree's 60% cap. The default 240 pt tree never hits it in two-pane mode.
 fn files_drag_width(app: &App, ctx: &PanelViewCtx, surface: &str) -> f32 {
-    use crate::plugin_host::native::sidebar::{DEFAULT_W, PanelSidebar};
+    use crate::plugin_host::native::sidebar::{DEFAULT_W, PanelSidebar, SINGLE_PANE_W};
     let tree = &app.workspace_panes.panel_sidebar;
     let tree_w = if tree.files_tree_shown || !ctx.tab.id.starts_with("//") {
         tree.width.unwrap_or(DEFAULT_W)
@@ -411,20 +411,23 @@ fn files_drag_width(app: &App, ctx: &PanelViewCtx, surface: &str) -> f32 {
     enum FilesWidth { Single, Split, Capped(f32) }
     let mode = move |w: f32| {
         if PanelSidebar::is_single_pane(w) { FilesWidth::Single }
-        else if w.round() * 0.6 < tree_w { FilesWidth::Capped(quantize_bucket(w)) }
+        else if w * 0.6 < tree_w { FilesWidth::Capped(quantize_bucket(w).max(SINGLE_PANE_W)) }
         else { FilesWidth::Split }
     };
-    // Subscribe to the real pane, not the held body size. Read the live value on
-    // rebuild so a sibling's bucket commit never delays the 420 pt switch.
+    // Read the live pane so a sibling's bucket cannot delay the 420 pt switch.
     let _ = rune::memo::layout_with(&format!("pane-{}", ctx.pane.name()), move |r| mode(r[2]));
     let side = app.kernel.slots.untracked(&crate::panels::SIDE);
     let w = match ctx.pane {
         SessionPane::Bottom => side.laid_w.get() - app.sidebar_shown_w() - 16.0,
         _ => side.live_size.side_w.get(),
     };
+    // Use the bucket floor even on entry so shrinking within it never exceeds
+    // the cap. The first split bucket starts at 420, not its nominal 416.
+    let current = mode(w);
+    if let FilesWidth::Capped(floor) = current { return floor; }
     let plugins = rune::Tracked::untracked(&app.plugins);
     let held = plugins.panel_drag_sizes.borrow().get(surface).map_or(ctx.pane_size.0, |&(w, _)| w as f32);
-    if mode(held) == mode(w) { held } else { w }
+    if mode(held) == current { held } else { w }
 }
 
 /// A tab's content.

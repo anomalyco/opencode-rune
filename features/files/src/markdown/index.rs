@@ -53,6 +53,7 @@ fn virtual_row_floor(bytes: usize, blocks: &[Block]) -> usize {
 }
 
 /// Avoid indexing a document dominated by one giant indivisible block.
+const GIANT_BLOCK_GUARD_ROWS: usize = 128;
 const GIANT_BLOCK_NUM: usize = 15;
 const GIANT_BLOCK_DEN: usize = 16;
 
@@ -435,7 +436,7 @@ fn try_build_virtual(
     if bi != full_blocks.len() || raw_rows.len() < floor {
         return None;
     }
-    if raw_rows.len() < MIN_VIRTUAL_BLOCKS * 2 {
+    if raw_rows.len() < GIANT_BLOCK_GUARD_ROWS {
         let max_row_len = raw_rows.iter().map(|(r, _, _)| r.len()).max().unwrap_or(0);
         if max_row_len.saturating_mul(GIANT_BLOCK_DEN) > src.len().saturating_mul(GIANT_BLOCK_NUM) {
             return None;
