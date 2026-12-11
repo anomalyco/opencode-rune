@@ -312,7 +312,7 @@ mod gpu_probe {
         if State::from_u8(PROBE.load(Ordering::Acquire)) != State::Recovered {
             return;
         }
-        if !crate::storage::on_disk() || !crate::storage::is_ready() {
+        if !crate::storage::on_disk() || !crate::storage::boot_writes_drained() {
             return;
         }
         let mut flushing = State::Recovered;
