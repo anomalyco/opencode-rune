@@ -210,6 +210,7 @@ impl BrowserHost {
             cpu_pixels_mode: self.cpu_pixels_mode.clone(),
             #[cfg(target_os = "linux")]
             dmabuf_pools: self.dmabuf_pools.clone(),
+            cpu_slots: self.cpu_slots.clone(),
         };
         let prefetch = self.prefetch.clone();
         let spawned = std::thread::Builder::new().name("opencode-browser-connect".into()).spawn(move || {

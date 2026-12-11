@@ -149,6 +149,12 @@ impl TabSurface {
         !self.cpu_pixels_mode.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when this surface presents via pure-CPU `rune::Pixels`.
+    #[cfg(feature = "engine")]
+    pub(crate) fn is_cpu_pixels_mode(&self) -> bool {
+        self.cpu_pixels_mode.load(Ordering::Acquire)
+    }
+
     /// Runs a fallible GPU frame push into the underlying `NativeSurface` while serialized against
     /// CPU backing transitions and `cpu_frame_bytes` accounting.
     ///
@@ -355,7 +361,7 @@ fn publish_cpu_frame(
             if !surface.cpu_pixels_mode.load(Ordering::Acquire) {
                 return false;
             }
-            if state.backing == CpuBacking::Native {
+            if state.backing != CpuBacking::Pixels {
                 surface.surface.clear();
             }
             surface.cpu_pixels.set(out_w, out_h, rgba);
@@ -377,7 +383,7 @@ fn publish_cpu_frame(
             let (out_w, out_h, rgba, pixels_downscaled) = prepare_pixels_rgba(width, height, raw);
             let rgba_cap = rgba.capacity();
             let next_downscaled = wire_downscaled || pixels_downscaled;
-            if state.backing == CpuBacking::Native {
+            if state.backing != CpuBacking::Pixels {
                 surface.surface.clear();
             }
             surface.cpu_pixels.set(out_w, out_h, rgba);
@@ -445,4 +451,59 @@ pub(crate) fn push_bgra(
     downscaled: bool,
 ) -> bool {
     publish_cpu_frame(surface, width, height, bgra, frame_id, downscaled)
+}
+
+/// Publishes a full straight-alpha sRGB RGBA8 frame and clipped `[x, y, w, h]` dirty rectangles
+/// into `surface.cpu_pixels` via [`rune::Pixels::update_rects`], clearing any inactive
+/// `NativeSurface` backing so software mode never retains dual CPU+GPU full frames.
+#[cfg(feature = "engine")]
+pub(crate) fn push_shm_rgba(
+    surface: &TabSurface,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    rects: &[[u32; 4]],
+    frame_id: u64,
+    full: bool,
+) -> bool {
+    let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return false;
+    }
+    let limit = rune::image::pixels::max_side().max(1);
+    let (downscaled_buf, out_w, out_h, downscaled) = if width <= limit && height <= limit {
+        (None, width, height, false)
+    } else {
+        let (dw, dh) = fit_within_max_side(width, height, limit);
+        (Some(downscale_bgra(rgba, width, height, dw, dh)), dw, dh, true)
+    };
+    let full_rect = [[0, 0, out_w, out_h]];
+    let wake_needed = {
+        let mut state = surface.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        if !surface.cpu_pixels_mode.load(Ordering::Acquire) {
+            return false;
+        }
+        if state.backing != CpuBacking::Pixels {
+            surface.surface.clear();
+        }
+        let retained_bytes = if let Some(scaled) = downscaled_buf {
+            let cap = scaled.capacity();
+            surface.cpu_pixels.set(out_w, out_h, scaled);
+            cap
+        } else if full {
+            surface.cpu_pixels.update_rects(out_w, out_h, rgba, &full_rect);
+            expected
+        } else {
+            surface.cpu_pixels.update_rects(out_w, out_h, rgba, rects);
+            expected
+        };
+        *state = CpuFrameState { frame_id, bytes: retained_bytes, backing: CpuBacking::Pixels };
+        surface.downscaled.swap(downscaled, Ordering::AcqRel) != downscaled
+    };
+    if wake_needed {
+        surface.wake_if_set();
+    }
+    true
 }

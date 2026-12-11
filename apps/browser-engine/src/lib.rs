@@ -36,6 +36,7 @@ mod clear_storage;
 mod clipboard_gate;
 mod cookie_batch;
 mod cookies;
+mod cpu_transport;
 mod diagnostics;
 mod favicon;
 mod frame_authority;
@@ -124,6 +125,8 @@ pub enum Event {
     /// Linux: a tab's frames can't come the way they do.
     #[cfg(target_os = "linux")]
     FramesFailed(dmabuf_frames::Failure),
+    /// Host granted bounded shared-memory ring slots for a tab's software OSR frames.
+    CpuShmGrant(cpu_transport::ShmGrantPayload),
 }
 
 /// Explicit state machine governing the sidecar's safety fallback pump cadence.
@@ -545,6 +548,13 @@ pub fn run_browser(
                 #[cfg(target_os = "linux")]
                 Event::FramesFailed(failure) => {
                     manager.frames_failed(failure);
+                    true
+                }
+                Event::CpuShmGrant(grant) => {
+                    let now = Instant::now();
+                    step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
+                    pump_at = Some(now);
+                    manager.handle_cpu_shm_grant(grant);
                     true
                 }
                 Event::Pump(delay_ms) => {
