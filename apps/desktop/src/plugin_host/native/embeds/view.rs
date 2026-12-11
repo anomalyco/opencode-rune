@@ -135,7 +135,7 @@ fn aux_embed_surface(app: &App, embed_id: &str, tab_id: u64, parent: rune::AppHa
                 .focusable(true),
         )
         .surface_anchor(Align::Start, Align::Start)
-        .surface_unscaled(true)
+        .surface_unscaled(!tab.surface.is_downscaled())
         .on_layout_tx(move |aux: &mut App, [_, _, w, h], tx| {
             let live_scale = crate::plugin_host::aux_windows::aux_live_scale(aux);
             on_parent(&p_layout, move |host| host.embed_resize(tab_id, w, h, live_scale));

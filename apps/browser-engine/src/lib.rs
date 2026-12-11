@@ -123,6 +123,9 @@ pub enum Event {
     /// Linux: a tab's frames can't come the way they do.
     #[cfg(target_os = "linux")]
     FramesFailed(dmabuf_frames::Failure),
+    /// Linux: `engine-sock-tx` finished writing a `CpuFrame` over connection `conn_id`.
+    #[cfg(target_os = "linux")]
+    BgraFrameSent { conn_id: u64, tab_id: u64 },
 }
 
 /// Explicit state machine governing the sidecar's safety fallback pump cadence.
@@ -433,11 +436,18 @@ pub fn run_browser(
     let (out_tx, out_rx) = output::Output::channel();
     {
         let writer_slot = client_writer.clone();
+        #[cfg(target_os = "linux")]
+        let bgra_events = events.clone();
         std::thread::Builder::new()
             .name("engine-sock-tx".into())
             .spawn(move || {
                 for (msg, fds) in out_rx {
                     let Some((id, stream)) = writer_slot.lock().unwrap().clone() else { continue };
+                    #[cfg(target_os = "linux")]
+                    let bgra_tab = match &msg {
+                        crate::wire::EngineMsg::CpuFrame { tab_id, .. } => Some(*tab_id),
+                        _ => None,
+                    };
                     let Ok(mut line) = serde_json::to_vec(&msg) else { continue };
                     line.push(b'\n');
                     #[cfg(unix)]
@@ -453,6 +463,11 @@ pub fn run_browser(
                         if guard.as_ref().is_some_and(|(current, _)| *current == id) {
                             *guard = None;
                         }
+                        continue;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(tab_id) = bgra_tab {
+                        let _ = bgra_events.send(Event::BgraFrameSent { conn_id: id, tab_id });
                     }
                 }
             })
@@ -544,6 +559,13 @@ pub fn run_browser(
                 #[cfg(target_os = "linux")]
                 Event::FramesFailed(failure) => {
                     manager.frames_failed(failure);
+                    true
+                }
+                #[cfg(target_os = "linux")]
+                Event::BgraFrameSent { conn_id, tab_id } => {
+                    if client_writer.lock().unwrap().as_ref().is_some_and(|(current, _)| *current == conn_id) {
+                        manager.note_bgra_frame_sent(tab_id);
+                    }
                     true
                 }
                 Event::Pump(delay_ms) => {

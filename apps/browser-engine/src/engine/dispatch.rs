@@ -212,9 +212,17 @@ impl EngineManager {
                     self.run_frames(tab_id, effects);
                 }
             }
+            #[cfg(target_os = "macos")]
+            HostMsg::FrameRead { tab_id, .. } => {
+                if self.tabs.contains_key(&tab_id) {
+                    crate::handlers::note_macos_tab_accepted_frame(tab_id);
+                }
+            }
             #[cfg(target_os = "linux")]
             HostMsg::DmabufFailed { reason } => self.frames_failed(crate::dmabuf_frames::Failure::Share(format!("the app: {reason}"))),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            HostMsg::DmabufFailed { .. } => {}
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             HostMsg::FrameRead { .. } | HostMsg::DmabufFailed { .. } => {}
             HostMsg::AnswerDialog { tab_id, id, accept, text } => {
                 if let Some(t) = self.tabs.get(&tab_id) { t.prompts.answer_dialog(id, accept, &text); }

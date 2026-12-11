@@ -171,7 +171,15 @@ pub enum EngineMsg {
     InspectState { tab_id: u64, active: bool, picked: Option<PickedElement> },
     CdpResponse { tab_id: u64, request_id: u64, ok: bool, result: Value },
     CdpEvent { tab_id: u64, method: String, params: Value, session_id: Option<String> },
-    CpuFrame { tab_id: u64, frame_id: u64, width: u32, height: u32, bgra_b64: String },
+    CpuFrame {
+        tab_id: u64,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        bgra_b64: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        downscaled: bool,
+    },
     /// Windows: a finished BGRA frame in the named D3D11 shared texture. The app signals the
     /// named shared fence to `frame_id` once it has read it (`rune::native_surface::windows`).
     SharedFrame {

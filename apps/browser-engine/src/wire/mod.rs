@@ -280,6 +280,8 @@ pub enum HostMsg {
     },
     /// Linux: the app's GPU has finished reading `frame_id` (and every frame before it) of
     /// buffer set `pool`; a read of a set the tab no longer has frees nothing.
+    /// macOS: confirms the host received, imported, and pushed an accelerated `IOSurface` frame
+    /// for `tab_id` (`pool == 0`).
     FrameRead { tab_id: u64, pool: u64, frame_id: u64 },
     /// Linux: the app can't import the engine's dmabufs; frames come as BGRA paints from now on.
     DmabufFailed { reason: String },
@@ -512,7 +514,15 @@ pub enum EngineMsg {
     InspectState { tab_id: u64, active: bool, picked: Option<PickedElement> },
     CdpResponse { tab_id: u64, request_id: u64, ok: bool, result: Value },
     CdpEvent { tab_id: u64, method: String, params: Value, session_id: Option<String> },
-    CpuFrame { tab_id: u64, frame_id: u64, width: u32, height: u32, bgra_b64: String },
+    CpuFrame {
+        tab_id: u64,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        bgra_b64: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        downscaled: bool,
+    },
     /// Windows: a finished BGRA frame in the named D3D11 shared texture. The app signals the
     /// named shared fence to `frame_id` once it has read it, and the engine reuses the texture
     /// only after that.

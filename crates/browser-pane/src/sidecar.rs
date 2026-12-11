@@ -135,7 +135,12 @@ impl BrowserHost {
         {
             if self.mach.is_none() {
                 let tag = NEXT_RECEIVER_TAG.fetch_add(1, Ordering::Relaxed);
-                self.mach = MachReceiver::start(self.surfaces.clone(), tag).ok();
+                self.mach = MachReceiver::start_with_ack(
+                    self.surfaces.clone(),
+                    Some((self.shared.clone(), self.shared_probe.clone())),
+                    tag,
+                )
+                .ok();
             }
             self.mach.as_ref().map(|m| m.service_name.clone())
         }

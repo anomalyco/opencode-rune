@@ -395,7 +395,7 @@ pub(crate) fn wire_stream(
                         frames.step(crate::dmabuf::Frames::Dmabuf);
                         paint_event(PaintEvent::Frame);
                         let surface = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
-                        let target = surface.as_ref().filter(|s| s.note_gpu_frame());
+                        let target = surface.as_ref().filter(|s| s.allows_gpu_frame());
                         pools.settle(|p| {
                             p.show(target, tab_id, frame_id, pool, slot);
                             None
@@ -411,13 +411,21 @@ pub(crate) fn wire_stream(
                         push_shared(&link.surfaces, tab_id, frame_id, width, height, texture, release_fence);
                         continue;
                     }
-                    EngineMsg::CpuFrame { tab_id, frame_id, width, height, bgra_b64 } => {
+                    EngineMsg::CpuFrame { tab_id, frame_id, width, height, bgra_b64, downscaled } => {
                         #[cfg(target_os = "linux")]
                         {
                             frames.step(crate::dmabuf::Frames::Bgra);
                             pools.settle(|p| p.forget(tab_id));
                         }
-                        WirePaintBytes { tab_id, frame_id, width, height, bgra_b64: bgra_b64.as_bytes() }.push(&link.surfaces);
+                        WirePaintBytes {
+                            tab_id,
+                            frame_id,
+                            width,
+                            height,
+                            bgra_b64: bgra_b64.as_bytes(),
+                            downscaled,
+                        }
+                        .push(&link.surfaces);
                         continue;
                     }
                     EngineMsg::PreviewCredit { req_id, bytes, cancel } => {

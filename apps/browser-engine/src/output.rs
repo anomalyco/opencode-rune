@@ -27,14 +27,15 @@ pub struct Paint {
 
 /// Downscales an oversized BGRA software frame via integer box sampling when its base64 wire
 /// line would exceed the 32 MiB NDJSON cap (removed once C5.2 switches CPU frames to SHM).
-fn fit_paint_for_base64_wire(paint: Paint) -> Paint {
+/// Returns the wire-ready paint plus `true` when the dimensions were reduced.
+fn fit_paint_for_base64_wire(paint: Paint) -> (Paint, bool) {
     let expected = (paint.width as usize).saturating_mul(paint.height as usize).saturating_mul(4);
     if paint.width == 0 || paint.height == 0 || paint.bgra.len() != expected {
-        return paint;
+        return (paint, false);
     }
     let pixels = (paint.width as usize).saturating_mul(paint.height as usize);
     if pixels <= MAX_BASE64_CPU_PIXELS {
-        return paint;
+        return (paint, false);
     }
     let scale = (MAX_BASE64_CPU_PIXELS as f64 / pixels as f64).sqrt();
     let mut dst_w = ((f64::from(paint.width) * scale).floor() as u32).clamp(1, paint.width);
@@ -84,7 +85,8 @@ fn fit_paint_for_base64_wire(paint: Paint) -> Paint {
             dst_row[dst_off + 3] = ((a + half) / n) as u8;
         }
     }
-    Paint { frame_id: paint.frame_id, width: dst_w, height: dst_h, bgra: out }
+    let downscaled = dst_w < paint.width || dst_h < paint.height;
+    (Paint { frame_id: paint.frame_id, width: dst_w, height: dst_h, bgra: out }, downscaled)
 }
 
 enum Entry {
@@ -106,7 +108,7 @@ impl Output {
         let messages = rx.into_iter().filter_map(move |entry| match entry {
             Entry::Message(msg, fds) => Some((*msg, fds)),
             Entry::Paint(tab_id) => {
-                let paint = fit_paint_for_base64_wire(pending.lock().unwrap().remove(&tab_id)?);
+                let (paint, downscaled) = fit_paint_for_base64_wire(pending.lock().unwrap().remove(&tab_id)?);
                 Some((
                     EngineMsg::CpuFrame {
                         tab_id,
@@ -114,6 +116,7 @@ impl Output {
                         width: paint.width,
                         height: paint.height,
                         bgra_b64: base64::engine::general_purpose::STANDARD.encode(paint.bgra),
+                        downscaled,
                     },
                     Vec::new(),
                 ))
@@ -141,10 +144,13 @@ impl Output {
         self.entries.send(Entry::Message(Box::new(msg), fds)).map_err(|_| ())
     }
 
-    pub fn paint(&self, tab_id: u64, paint: Paint) {
-        if self.pending.lock().unwrap().insert(tab_id, paint).is_none() {
-            let _ = self.entries.send(Entry::Paint(tab_id));
+    pub fn paint(&self, tab_id: u64, paint: Paint) -> Result<(), ()> {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.insert(tab_id, paint).is_none() && self.entries.send(Entry::Paint(tab_id)).is_err() {
+            pending.remove(&tab_id);
+            return Err(());
         }
+        Ok(())
     }
 }
 

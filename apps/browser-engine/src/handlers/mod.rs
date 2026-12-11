@@ -17,8 +17,8 @@ pub use display_load::{TabDisplayHandler, TabLoadHandler};
 pub use input::{ascii_vk, cef_mods, event_flag, mac_key_code, native_key_code, wheel_delta};
 #[cfg(target_os = "macos")]
 pub use render::{
-    clear_macos_tab_accepted_frame, lookup_mach_port, reset_macos_accepted_frames,
-    seen_macos_tab_accepted_frame,
+    clear_macos_tab_accepted_frame, lookup_mach_port, note_macos_tab_accepted_frame,
+    reset_macos_accepted_frames, seen_macos_tab_accepted_frame,
 };
 pub use render::{Failures, FrameRing, TabRenderHandler, ViewRectState};
 pub use request::{TabExtPolicy, TabRequestHandler, TabResourceRequestHandler};

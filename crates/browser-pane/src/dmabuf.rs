@@ -156,14 +156,19 @@ impl Pools {
             }
             return fail(&tx, format!("frame {frame_id} names buffer {slot} of pool {pool}, which the app doesn't have"));
         };
+        let tx_read = tx.clone();
         let frame = Dmabuf::new(buffer.clone()).on_read(move |read| match read {
             Ok(()) => {
+                tx_read.send(HostMsg::FrameRead { tab_id, pool, frame_id }).ok();
+            }
+            Err(reason) => fail(&tx_read, reason),
+        });
+        match surface.push_gpu_frame(|ns| ns.push_dmabuf(frame, frame_id)) {
+            Ok(true) => {}
+            Ok(false) => {
                 tx.send(HostMsg::FrameRead { tab_id, pool, frame_id }).ok();
             }
-            Err(reason) => fail(&tx, reason),
-        });
-        if let Err(reason) = surface.push_dmabuf(frame, frame_id) {
-            fail(&self.tx, reason);
+            Err(reason) => fail(&self.tx, reason),
         }
     }
 

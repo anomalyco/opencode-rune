@@ -139,6 +139,8 @@ pub enum HostMsg {
     ClearSite { tab_id: u64, request_id: u64 },
     /// Linux: this app's GPU has finished reading `frame_id` (and every frame before it) of
     /// buffer set `pool`.
+    /// macOS: confirms the host received, imported, and pushed an accelerated `IOSurface` frame
+    /// for `tab_id` (`pool == 0`).
     FrameRead { tab_id: u64, pool: u64, frame_id: u64 },
     /// Linux: this app can't import the engine's dmabufs; it paints BGRA from now on.
     DmabufFailed { reason: String },

@@ -529,8 +529,8 @@ pub struct TabFrames {
     gpu: Arc<Gpu>,
     state: State,
     repaint: RepaintNeed,
-    /// True once this tab has either host-confirmed `Event::Read` (`Dmabuf`) or delivered a
-    /// `Readback` BGRA frame since creation / last host `Event::Released` reset.
+    /// True once this tab has either host-confirmed `Event::Read` (`Dmabuf`) or a confirmed
+    /// socket write of a `State::Readback` BGRA frame since creation / last reset.
     accepted_frame: bool,
     last_trace: Option<trace::FrameSignature>,
 }
@@ -550,6 +550,13 @@ impl TabFrames {
         self.accepted_frame
     }
 
+    /// Confirms delivery of a Linux `State::Readback` BGRA frame after its socket write succeeds.
+    pub fn note_readback_sent(&mut self) {
+        if matches!(self.state, State::Readback) {
+            self.accepted_frame = true;
+        }
+    }
+
     pub fn on_resize(&mut self) { step_repaint(&mut self.repaint, RepaintEvent::Resized); }
     pub fn clear_repaint(&mut self) { step_repaint(&mut self.repaint, RepaintEvent::Cleared); }
 
@@ -564,7 +571,7 @@ impl TabFrames {
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Read { .. } => self.accepted_frame = true,
-            Event::Released => self.accepted_frame = false,
+            Event::Released | Event::ReadBack => self.accepted_frame = false,
             _ => {}
         }
         if matches!(event, Event::Released | Event::ReadBack | Event::SourceFailed(_) | Event::ProducerFailed(_)) {
@@ -611,7 +618,6 @@ impl TabFrames {
             State::Readback => {
                 return match source.read_back(frame_id) {
                     Ok(paint) => {
-                        self.accepted_frame = true;
                         if !was_fallback {
                             step_repaint(&mut self.repaint, RepaintEvent::Delivered);
                         }
@@ -669,7 +675,9 @@ pub fn run(effects: Vec<Effect>, tab_id: u64, out: &Output, host: Option<&Browse
             Effect::SendFrame { pool, slot, frame_id } => {
                 let _ = out.send(EngineMsg::DmabufFrame { tab_id, frame_id, pool, slot: slot as u32 });
             }
-            Effect::SendBgra(paint) => out.paint(tab_id, paint),
+            Effect::SendBgra(paint) => {
+                let _ = out.paint(tab_id, paint);
+            }
             Effect::Repaint => {
                 if let Some(host) = host {
                     host.invalidate(PaintElementType::default());

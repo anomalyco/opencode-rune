@@ -26,15 +26,17 @@ fn mac_accepted_tabs() -> &'static Mutex<std::collections::HashSet<u64>> {
     MAC_ACCEPTED_TABS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+/// macOS: records host-confirmed receipt/import (`HostMsg::FrameRead`) of an accelerated
+/// `IOSurface` frame for `tab_id`.
 #[cfg(target_os = "macos")]
-fn note_macos_tab_accepted_frame(tab_id: u64) {
+pub(crate) fn note_macos_tab_accepted_frame(tab_id: u64) {
     if let Ok(mut set) = mac_accepted_tabs().lock() {
         set.insert(tab_id);
     }
 }
 
-/// macOS: true once `tab_id` has transmitted an accelerated `IOSurface` frame over Mach since its
-/// creation or the most recent host reconnect.
+/// macOS: true once the host has confirmed receipt/import of an accelerated `IOSurface` frame for
+/// `tab_id` (`HostMsg::FrameRead`) since its creation or the most recent host reconnect.
 #[cfg(target_os = "macos")]
 pub(crate) fn seen_macos_tab_accepted_frame(tab_id: u64) -> bool {
     mac_accepted_tabs().lock().is_ok_and(|set| set.contains(&tab_id))
@@ -415,14 +417,11 @@ wrap_render_handler! {
                 };
                 if present {
                     let port = self.mach_port.load(Ordering::Relaxed);
-                    let sent = unsafe {
+                    let _ = unsafe {
                         mach_tx::send_surface(
                             port, self.tab_id, id, tex_w, tex_h, info.shared_texture_io_surface,
                         )
                     };
-                    if sent && self.tab_id != u64::MAX {
-                        note_macos_tab_accepted_frame(self.tab_id);
-                    }
                 }
             }
             #[cfg(windows)]
