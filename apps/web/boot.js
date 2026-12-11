@@ -64,20 +64,18 @@ function applyInitialAppearance() {
   const root = document.documentElement;
   const queryTheme = params.get('theme');
   let explicitScheme = queryTheme === 'light' || queryTheme === 'dark' ? queryTheme : null;
-  let sidebarOpen = true;
+  let sidebarOpen = false;
   let sidebarWidth = null;
   let mobileTitlebar = 'top';
 
   const sidebarClosedArg = params.get('sidebar-closed');
-  if (sidebarClosedArg !== null && sidebarClosedArg !== '0' && sidebarClosedArg !== 'false') {
-    sidebarOpen = false;
-  }
+  const sidebarForcedClosed = sidebarClosedArg !== null && sidebarClosedArg !== '0' && sidebarClosedArg !== 'false';
   const queryTabLayout = params.get('tab-layout');
-  if (queryTabLayout === 'horizontal') {
-    sidebarOpen = false;
-  }
 
-  if (!isPlayground) {
+  if (isPlayground) {
+    // Default layout is Horizontal Top Tabs; only show the sidebar skeleton when explicitly asked.
+    sidebarOpen = !sidebarForcedClosed && (queryTabLayout === 'vertical' || queryTabLayout === 'inbox');
+  } else {
     const runeSettings = readStoredObject('opencode.global.dat:rune.settings');
     const settingsV3 = readStoredObject('opencode.global.dat:settings.v3');
     const layout = readStoredObject('opencode.global.dat:layout');
@@ -94,24 +92,24 @@ function applyInitialAppearance() {
       }
     }
 
-    if (sidebarOpen) {
-      const navObj = settingsV3?.navigation ?? runeSettings?.newNavigation;
-      const newNavOn = navObj?.enabled === true;
-      const tabLayout = queryTabLayout ?? settingsV3?.appearance?.tabLayout ?? runeSettings?.tabLayout;
-      const navMode = settingsV3?.appearance?.navigation ?? runeSettings?.navigation;
-      const hasSidebarLayout = newNavOn
-        ? !(navObj?.mode === 'tabs' && navObj?.tabPosition === 'top')
-        : tabLayout === 'vertical' || tabLayout === 'inbox' || navMode === 'list';
-      if ((newNavOn || tabLayout) && !hasSidebarLayout) {
-        sidebarOpen = false;
-      } else if (typeof layout?.sidebar?.opened === 'boolean') {
-        sidebarOpen = layout.sidebar.opened;
-      } else if (typeof settingsV3?.appearance?.sidebarOpen === 'boolean') {
-        sidebarOpen = settingsV3.appearance.sidebarOpen;
-      } else if (typeof runeSettings?.sidebar_open === 'boolean') {
-        sidebarOpen = runeSettings.sidebar_open;
-      }
-    }
+    // Match `Settings::effective_tab_layout` (`features/settings/src/lib.rs:496`), excluding
+    // `Organize::Consolidated` which is disabled on `wasm32` (`features/settings/src/prefs.rs:227`).
+    // Default `TabLayout` is `Horizontal` (top tabs, no sidebar), so only open the sidebar
+    // skeleton when a sidebar layout is explicitly active and not closed by flag or saved state.
+    const navObj = settingsV3?.navigation ?? runeSettings?.newNavigation;
+    const newNavOn = navObj?.enabled === true;
+    const tabLayout = queryTabLayout ?? settingsV3?.appearance?.tabLayout ?? runeSettings?.tabLayout;
+    const hasSidebarLayout = newNavOn
+      ? !(navObj?.mode === 'tabs' && navObj?.tabPosition === 'top')
+      : (tabLayout === 'vertical' || tabLayout === 'inbox');
+    const storedOpen = typeof layout?.sidebar?.opened === 'boolean'
+      ? layout.sidebar.opened
+      : typeof settingsV3?.appearance?.sidebarOpen === 'boolean'
+        ? settingsV3.appearance.sidebarOpen
+        : typeof runeSettings?.sidebar_open === 'boolean'
+          ? runeSettings.sidebar_open
+          : true;
+    sidebarOpen = hasSidebarLayout && !sidebarForcedClosed && storedOpen;
 
     const savedWidth = layout?.tabsSidebarWidth;
     if (typeof savedWidth === 'number' && Number.isFinite(savedWidth) && savedWidth >= 136 && savedWidth <= 640) {
@@ -152,7 +150,7 @@ function applyInitialAppearance() {
   }
 
   root.dataset.sidebar = sidebarOpen ? 'open' : 'closed';
-  if (sidebarWidth !== null) root.style.setProperty('--sk-side-w', `${sidebarWidth}px`);
+  if (sidebarOpen && sidebarWidth !== null) root.style.setProperty('--sk-side-w', `${sidebarWidth}px`);
   root.dataset.mobileTitlebar = mobileTitlebar;
 }
 let stopSchemeWatch = null;
@@ -742,7 +740,7 @@ async function knockAny(server, pw) {
   lastKnock = seen;
   return { answer: first, pw };
 }
-async function knockWithStoredAuth(at) {
+async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
   const fromUrl = password?.trim() || null;
   const triedSilent = !fromUrl && credentials && authHinted(at);
   let kept = fromUrl ? null : await keptPassword(at);
@@ -767,6 +765,14 @@ async function knockWithStoredAuth(at) {
     setAuthHint(at, true);
   } else if (result.answer === 'ok' && !result.pw?.trim()) {
     setAuthHint(at, false);
+  } else if (recoverOnUnreachable && result.answer === 'unreachable' && !given && credentials && !triedSilent) {
+    // Transient `503`/`502`/`504` (server restarting) or brief disconnect before Wasm starts:
+    // check the browser password store once so Wasm's reconnect loop keeps any saved credential.
+    const silent = await keptPassword(at, { allowSilent: true });
+    if (silent) {
+      kept = silent;
+      result = { answer: result.answer, pw: silent };
+    }
   }
   const nextPassword = result.pw?.trim() || null;
   if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
@@ -903,7 +909,7 @@ async function ask(at, error, why) {
 // kept one it turned down is forgotten). A server that doesn't answer starts too: the app says
 // it can't reach it, and keeps trying.
 async function open(at) {
-  const { result, given, kept, nextPassword } = await knockWithStoredAuth(at);
+  const { result, given, kept, nextPassword } = await knockWithStoredAuth(at, { recoverOnUnreachable: true });
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
     if (given) report('open', at, given, kept ? 'kept' : 'address');

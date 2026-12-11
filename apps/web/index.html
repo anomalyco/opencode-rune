@@ -2,16 +2,17 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="referrer" content="no-referrer">
+<link rel="modulepreload" href="boot.js">
 <link rel="preload" href="fonts/InterVariable.woff2" as="fetch" crossorigin>
 <link rel="preload" href="fonts/OpenMono-Regular.woff2" as="fetch" crossorigin>
 <link rel="preload" href="fonts/OpenMono-Bold.woff2" as="fetch" crossorigin>
-<link rel="modulepreload" href="boot.js">
 <link rel="modulepreload" href="app.js">
 <!-- modulepreload -->
 <!-- Every URL here is relative to the page, so it runs wherever it's mounted (`/rune/` behind a
      proxy that strips it). Under strict CSP (no inline scripts), subpath servers perform an HTTP
      redirect for bare mount paths (`/rune` -> `/rune/`) before serving HTML, and `boot.js` checks
-     trailing-slash normalization synchronously at top-of-module before starting any fetches. -->
+     trailing-slash normalization and stamps saved theme/layout synchronously before first paint. -->
+<script type="module" blocking="render" src="boot.js"></script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-visual">
 <meta name="color-scheme" content="light dark">
 <!-- On a phone's Home Screen: the app's icon and name, opened without the browser's bars, its
@@ -62,16 +63,19 @@
   html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; }
   html { background: var(--bg-deep); }
   body { font: 13px/18px system-ui, sans-serif; color: CanvasText; background: var(--bg-deep); }
-  /* While the sign-in form is showing, let touch viewports (including iPhone landscape with the
-     soft keyboard up) scroll freely so the inputs and submit button are never clipped. */
-  html[data-connect], html[data-connect] body { height: auto; min-height: 100%; overflow-y: auto; touch-action: manipulation; }
+  /* While the sign-in form is showing, keep `html[data-connect]` as the sole scroll container
+     so iPhone landscape sign-in scrolls cleanly when the soft keyboard shrinks visualViewport. */
+  html[data-connect] { height: auto; min-height: 100%; overflow-y: auto; touch-action: manipulation; }
+  html[data-connect] body { height: auto; min-height: 100%; overflow: visible; touch-action: manipulation; }
 
   /* Pure-CSS 0 ms FCP shell skeleton matching desktop sidebar + header + composer and mobile bars. */
   #shell-skeleton {
     position: fixed;
     inset: 0;
     z-index: 1;
+    box-sizing: border-box;
     display: flex;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     background: var(--bg-deep);
     pointer-events: none;
     user-select: none;
@@ -81,12 +85,12 @@
     box-sizing: border-box;
     width: var(--sk-side-w, 240px);
     flex: 0 0 auto;
-    display: flex;
+    display: none;
     flex-direction: column;
     gap: 10px;
     padding: 16px 12px 12px;
   }
-  :root[data-sidebar="closed"] .sk-side { display: none; }
+  :root[data-sidebar="open"] .sk-side { display: flex; }
   .sk-side-top { display: flex; align-items: center; justify-content: space-between; height: 28px; margin-bottom: 6px; padding: 0 4px; }
   .sk-side-icons { display: flex; gap: 8px; }
   .sk-dot { width: 18px; height: 18px; border-radius: 5px; background: var(--sk-ink); }
@@ -101,9 +105,8 @@
     display: flex;
     flex-direction: column;
     padding: 8px;
-    padding-inline-start: 0;
   }
-  :root[data-sidebar="closed"] .sk-main { padding-inline-start: 8px; }
+  :root[data-sidebar="open"] .sk-main { padding-inline-start: 0; }
   .sk-panel {
     flex: 1;
     min-height: 0;
@@ -161,11 +164,8 @@
     z-index: 5;
     display: none;
     max-width: 380px;
-    max-height: calc(100dvh - max(32px, env(safe-area-inset-top)) - max(24px, env(safe-area-inset-bottom)));
     margin: max(min(96px, 12dvh), env(safe-area-inset-top)) auto max(16px, env(safe-area-inset-bottom));
     padding: 16px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
     touch-action: manipulation;
   }
   #connect h1 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
@@ -176,9 +176,7 @@
   .limits { margin: 12px 0 0; color: color-mix(in srgb, CanvasText 60%, transparent); }
   #status {
     position: fixed;
-    inset-block: 0;
-    inset-inline-end: 0;
-    inset-inline-start: var(--sk-side-w, 240px);
+    inset: 0;
     z-index: 2;
     box-sizing: border-box;
     display: grid;
@@ -191,12 +189,14 @@
     color: var(--fg-muted);
     pointer-events: none;
   }
-  :root[data-sidebar="closed"] #status,
-  #status[data-kind="error"] {
-    inset: 0;
-    padding-bottom: 24px;
+  :root[data-sidebar="open"] #status:not([data-kind="error"]) {
+    inset-inline-start: var(--sk-side-w, 240px);
   }
-  #status[data-kind="error"] { font-size: 13px; color: CanvasText; }
+  #status[data-kind="error"] {
+    padding-bottom: 24px;
+    font-size: 13px;
+    color: CanvasText;
+  }
   #notice, #stay { position: fixed; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 10; display: none; max-width: 360px; padding: 8px 12px; }
   #notice button { margin-top: 8px; height: 24px; }
   #stay h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
@@ -205,8 +205,9 @@
   button.quiet { border-color: color-mix(in srgb, CanvasText 20%, transparent); background: var(--bg-deep); color: CanvasText; }
 
   @media (max-width: 767px) {
-    .sk-side { display: none; }
-    .sk-main, :root[data-sidebar="closed"] .sk-main { padding: 0; }
+    #shell-skeleton { padding: 0; }
+    .sk-side, :root[data-sidebar="open"] .sk-side { display: none; }
+    .sk-main, :root[data-sidebar="open"] .sk-main { padding: 0; }
     .sk-panel { border: 0; border-radius: 0; background: var(--bg-surface); }
     .sk-head {
       background: var(--bg-deep);
@@ -229,7 +230,7 @@
     :root[data-mobile-titlebar="bottom"] .sk-foot {
       padding-bottom: 8px;
     }
-    #status { inset: 0; padding-bottom: 72px; }
+    #status, :root[data-sidebar="open"] #status:not([data-kind="error"]) { inset: 0; padding-bottom: 72px; }
   }
 
   /* A finger: 44 px targets, and 16 px text so iOS doesn't zoom into a field it focuses. */
@@ -237,7 +238,6 @@
     #connect {
       margin: max(min(48px, 6dvh), env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
       max-width: none;
-      max-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - max(16px, env(safe-area-inset-bottom)));
     }
     #connect input { height: 44px; font-size: 16px; }
     #connect button { width: 100%; height: 44px; margin-top: 16px; font-size: 16px; }
@@ -292,5 +292,4 @@
 <div id="notice" class="box" role="status"><span data-say="rune.web.limits"></span><br><button type="button" data-say="common.ok"></button></div>
 <div id="status" role="status" aria-live="polite"></div>
 <script id="page" type="application/json">{}</script>
-<script type="module" src="boot.js"></script>
 </html>
