@@ -145,6 +145,7 @@ pub(super) fn composer_dock_hash(
     h.finish()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
     let hash = composer_dock_hash(
         s,
@@ -216,6 +217,7 @@ pub(super) fn composer(s: &App, p: &Pal) -> El {
 }
 
 /// The composer, keyed `{scope}-composer` when `scope` isn't empty (copies on one stage).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
     session_view::composer::composer_in(s, p, scope)
 }

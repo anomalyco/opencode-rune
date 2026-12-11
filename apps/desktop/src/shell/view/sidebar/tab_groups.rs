@@ -7,9 +7,7 @@ use rune_kit::shell::{TabItemStatus, TabOrientation};
 
 use super::*;
 use crate::popup::{self, Item, Menu, MenuButton as _};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::tabs::groups::Color as Hue;
-use crate::tabs::groups::{self as tg, Group, Kind, Mode, RenameEvent, drag};
+use crate::tabs::groups::{self as tg, Color as Hue, Group, Kind, Mode, RenameEvent, drag};
 use opencode_i18n::t;
 
 pub(crate) mod look;

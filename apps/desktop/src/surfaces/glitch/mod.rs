@@ -120,6 +120,7 @@ impl Glitch {
         self.state.step(Event::Close);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn scrub_mut(&mut self) -> Option<&mut Scrub> {
         match &mut self.state {
             State::Scrubbing { scrub, .. } => Some(scrub),

@@ -1,12 +1,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kit::model::Message;
 
-use crate::App;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
-use crate::Route;
-
-#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
-pub(crate) fn open_scene(_s: &mut App) {}
+use crate::{App, Route};
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) fn open_scene(s: &mut App) {

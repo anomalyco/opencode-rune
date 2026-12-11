@@ -52,6 +52,7 @@ impl rune::Compositor<App> for AppCompositor {
                 #[cfg(not(target_arch = "wasm32"))]
                 if crate::egg::gpu::is_mark(site.mark) {
                     egg.draw(pass, site, queue, device);
+                    #[cfg(feature = "office")]
                     return;
                 }
                 #[cfg(feature = "office")]
