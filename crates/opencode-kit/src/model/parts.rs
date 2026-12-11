@@ -40,8 +40,8 @@ enum PartGens {
     /// Contiguous monotonic block `[base, base + items.len())` allocated with one atomic add and
     /// zero heap allocation (covers all parsed, merged, restamped, and single-part steps).
     Uniform(NonZeroU64),
-    /// Per-slot generations spilled to a boxed `Vec<u64>` only when an individual slot in a
-    /// multi-part step is mutated or non-contiguous.
+    // Boxed so `PartGens` stays 16 B inline and `Parts` stays 40 B (`Assistant <= 160 B`).
+    #[allow(clippy::box_collection)]
     PerPart(Box<Vec<u64>>),
 }
 
@@ -105,18 +105,23 @@ impl Parts {
         }
     }
 
+    fn uniform_base(items_len: usize, gens: &[u64]) -> Option<NonZeroU64> {
+        if items_len == 0 || gens.len() != items_len {
+            return None;
+        }
+        let first = *gens.first()?;
+        let base = NonZeroU64::new(first)?;
+        gens.iter()
+            .enumerate()
+            .all(|(i, &g)| first.checked_add(i as u64) == Some(g))
+            .then_some(base)
+    }
+
     fn pack_gens(items_len: usize, gens: &mut Vec<u64>) -> PartGens {
         if items_len == 0 && gens.is_empty() {
             return PartGens::Empty;
         }
-        if gens.len() == items_len
-            && let Some(&first) = gens.first()
-            && let Some(base) = NonZeroU64::new(first)
-            && gens
-                .iter()
-                .enumerate()
-                .all(|(i, &g)| first.checked_add(i as u64) == Some(g))
-        {
+        if let Some(base) = Self::uniform_base(items_len, gens) {
             return PartGens::Uniform(base);
         }
         gens.shrink_to_fit();
@@ -168,17 +173,8 @@ impl Parts {
             PartGens::PerPart(gens) => {
                 if items_len == 0 && gens.is_empty() {
                     Some(PartGens::Empty)
-                } else if gens.len() == items_len
-                    && let Some(&first) = gens.first()
-                    && let Some(base) = NonZeroU64::new(first)
-                    && gens
-                        .iter()
-                        .enumerate()
-                        .all(|(i, &g)| first.checked_add(i as u64) == Some(g))
-                {
-                    Some(PartGens::Uniform(base))
                 } else {
-                    None
+                    Self::uniform_base(items_len, gens).map(PartGens::Uniform)
                 }
             }
         };
@@ -296,6 +292,50 @@ impl Parts {
     pub fn retain(&mut self, mut f: impl FnMut(&Part) -> bool) {
         if self.items.is_empty() {
             self.gens = PartGens::Empty;
+            return;
+        }
+        if let PartGens::Uniform(base) = &self.gens {
+            let start = base.get();
+            let mut read = 0usize;
+            // Track a contiguous kept range `[span_start, span_start + span_len)` with zero heap
+            // allocation; spill into `spilled` only if a dropped item splits kept items.
+            let mut span: Option<(usize, usize)> = None;
+            let mut spilled: Option<Vec<u64>> = None;
+            self.items.retain(|part| {
+                let keep = f(part);
+                if keep {
+                    if let Some(v) = &mut spilled {
+                        v.push(start.wrapping_add(read as u64));
+                    } else if let Some((s, len)) = span {
+                        if read == s + len {
+                            span = Some((s, len + 1));
+                        } else {
+                            let mut v = Vec::with_capacity(len + 1);
+                            for idx in s..s + len {
+                                v.push(start.wrapping_add(idx as u64));
+                            }
+                            v.push(start.wrapping_add(read as u64));
+                            spilled = Some(v);
+                        }
+                    } else {
+                        span = Some((read, 1));
+                    }
+                }
+                read += 1;
+                keep
+            });
+            self.gens = if self.items.is_empty() {
+                PartGens::Empty
+            } else if let Some(mut v) = spilled {
+                v.shrink_to_fit();
+                PartGens::PerPart(Box::new(v))
+            } else if let Some((s, _)) = span
+                && let Some(new_base) = start.checked_add(s as u64).and_then(NonZeroU64::new)
+            {
+                PartGens::Uniform(new_base)
+            } else {
+                PartGens::Empty
+            };
             return;
         }
         let gens = Self::ensure_per_part(self.items.len(), &mut self.gens);

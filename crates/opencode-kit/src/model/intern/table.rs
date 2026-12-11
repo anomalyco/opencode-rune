@@ -1,16 +1,22 @@
 //! O(1) hash-indexed weak-reference intern table.
 //!
-//! Retains every live (`strong_count() > 0`) interned value without fixed-slot round-robin
-//! eviction thrash, automatically sweeping dead weak slots on table growth (`>= 25%` dead) and
-//! on explicit [`WeakInterner::prune`] sweeps (called by memory reclaim).
+//! Retains live (`strong_count() > 0`) interned values up to [`MAX_LIVE_ENTRIES`] without
+//! fixed-slot round-robin eviction thrash. Sweeps dead weak slots when `len == capacity`
+//! (shrinking with hysteresis when `>= 25%` are dead, or reserving headroom to keep churn
+//! amortized O(1)) and on explicit [`WeakInterner::prune`] sweeps (called by memory reclaim).
 
 use std::collections::HashMap;
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+/// Hard ceiling on live interned entries per table so adversarial or pathological inputs cannot
+/// grow weak-table backing memory without bound.
+const MAX_LIVE_ENTRIES: usize = 65_536;
+
 enum Bucket<T> {
     One(Weak<T>),
-    /// Rare 64-bit hash collision chain, boxed so the common single-entry bucket stays `16 B`.
+    // Boxed so `Bucket<T>` stays 16 B inline (rare 64-bit hash collision chain).
+    #[allow(clippy::box_collection)]
     Many(Box<Vec<Weak<T>>>),
 }
 
@@ -43,52 +49,76 @@ impl<T> WeakInterner<T> {
         matches: impl Fn(&T, &V) -> bool,
         make: impl FnOnce(V) -> T,
     ) -> Arc<T> {
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        let map = table.map.get_or_insert_default();
-        if let Some(bucket) = map.get_mut(&hash) {
-            let (prev, new_arc) = match bucket {
-                Bucket::One(weak) => {
-                    if let Some(arc) = weak.upgrade() {
-                        if matches(&arc, &value) {
-                            return arc;
-                        }
-                        let new_arc = Arc::new(make(value));
-                        let prev = mem::replace(weak, Weak::new());
-                        (prev, new_arc)
-                    } else {
-                        let new_arc = Arc::new(make(value));
-                        *weak = Arc::downgrade(&new_arc);
-                        return new_arc;
-                    }
-                }
-                Bucket::Many(slots) => {
-                    let mut first_dead: Option<usize> = None;
-                    for (i, weak) in slots.iter().enumerate() {
+        // Declared before the mutex guard so any non-matching upgraded `Arc<T>` drops strictly
+        // after the lock is released (zero heap allocation unless a hash collision occurs).
+        let mut deferred: Vec<Arc<T>> = Vec::new();
+        let out = {
+            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let map = table.map.get_or_insert_default();
+            if let Some(bucket) = map.get_mut(&hash) {
+                let mut hit: Option<Arc<T>> = None;
+                let mut promote: Option<(Weak<T>, Arc<T>)> = None;
+                match bucket {
+                    Bucket::One(weak) => {
                         if let Some(arc) = weak.upgrade() {
                             if matches(&arc, &value) {
-                                return arc;
+                                hit = Some(arc);
+                            } else {
+                                deferred.push(arc);
+                                let new_arc = Arc::new(make(value));
+                                let prev = mem::replace(weak, Weak::new());
+                                promote = Some((prev, new_arc));
                             }
-                        } else if first_dead.is_none() {
-                            first_dead = Some(i);
+                        } else {
+                            let new_arc = Arc::new(make(value));
+                            *weak = Arc::downgrade(&new_arc);
+                            hit = Some(new_arc);
                         }
                     }
-                    let new_arc = Arc::new(make(value));
-                    let downgraded = Arc::downgrade(&new_arc);
-                    if let Some(i) = first_dead {
-                        slots[i] = downgraded;
-                    } else {
-                        slots.push(downgraded);
+                    Bucket::Many(slots) => {
+                        let mut first_dead: Option<usize> = None;
+                        for (i, weak) in slots.iter().enumerate() {
+                            if let Some(arc) = weak.upgrade() {
+                                if matches(&arc, &value) {
+                                    hit = Some(arc);
+                                    break;
+                                }
+                                deferred.push(arc);
+                            } else if first_dead.is_none() {
+                                first_dead = Some(i);
+                            }
+                        }
+                        if hit.is_none() {
+                            let new_arc = Arc::new(make(value));
+                            let downgraded = Arc::downgrade(&new_arc);
+                            if let Some(i) = first_dead {
+                                slots[i] = downgraded;
+                            } else {
+                                slots.push(downgraded);
+                            }
+                            hit = Some(new_arc);
+                        }
                     }
-                    return new_arc;
                 }
-            };
-            *bucket = Bucket::Many(Box::new(vec![prev, Arc::downgrade(&new_arc)]));
-            return new_arc;
-        }
-        Self::prune_before_grow(map);
-        let new_arc = Arc::new(make(value));
-        map.insert(hash, Bucket::One(Arc::downgrade(&new_arc)));
-        new_arc
+                if let Some((prev, new_arc)) = promote {
+                    *bucket = Bucket::Many(Box::new(vec![prev, Arc::downgrade(&new_arc)]));
+                    new_arc
+                } else if let Some(arc) = hit {
+                    arc
+                } else {
+                    unreachable!()
+                }
+            } else {
+                let admit = Self::prepare_insert(map);
+                let new_arc = Arc::new(make(value));
+                if admit {
+                    map.insert(hash, Bucket::One(Arc::downgrade(&new_arc)));
+                }
+                new_arc
+            }
+        };
+        drop(deferred);
+        out
     }
 
     /// Collects live candidates sharing `hash` under the lock without running comparisons
@@ -125,6 +155,7 @@ impl<T> WeakInterner<T> {
         arc: Arc<T>,
         matches: impl Fn(&T, &T) -> bool,
     ) -> Arc<T> {
+        let mut deferred: Vec<Arc<T>> = Vec::new();
         let existing = {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
             let map = table.map.get_or_insert_default();
@@ -137,6 +168,7 @@ impl<T> WeakInterner<T> {
                                 found = Some(existing);
                                 None
                             } else {
+                                deferred.push(existing);
                                 Some(mem::replace(weak, Weak::new()))
                             }
                         } else {
@@ -152,6 +184,7 @@ impl<T> WeakInterner<T> {
                                     found = Some(existing);
                                     break;
                                 }
+                                deferred.push(existing);
                             } else if first_dead.is_none() {
                                 first_dead = Some(i);
                             }
@@ -172,11 +205,13 @@ impl<T> WeakInterner<T> {
                 }
                 found
             } else {
-                Self::prune_before_grow(map);
-                map.insert(hash, Bucket::One(Arc::downgrade(&arc)));
+                if Self::prepare_insert(map) {
+                    map.insert(hash, Bucket::One(Arc::downgrade(&arc)));
+                }
                 None
             }
         };
+        drop(deferred);
         existing.unwrap_or(arc)
     }
 
@@ -207,18 +242,34 @@ impl<T> WeakInterner<T> {
         });
     }
 
-    fn prune_before_grow(map: &mut HashMap<u64, Bucket<T>>) {
+    /// Sweeps dead entries at capacity or at [`MAX_LIVE_ENTRIES`], reserving headroom on low-yield
+    /// sweeps (`< 25%` dead) so churn stays amortized O(1). Returns `false` when the table remains
+    /// at [`MAX_LIVE_ENTRIES`] live entries and the new entry should bypass table admission.
+    fn prepare_insert(map: &mut HashMap<u64, Bucket<T>>) -> bool {
+        if map.len() >= MAX_LIVE_ENTRIES {
+            Self::prune_dead(map);
+            return map.len() < MAX_LIVE_ENTRIES;
+        }
         let before = map.len();
         if before == 0 || before < map.capacity() {
-            return;
+            return true;
         }
         Self::prune_dead(map);
         let dead = before.saturating_sub(map.len());
-        if dead.saturating_mul(4) >= before
-            && map.capacity() > map.len().saturating_mul(2).saturating_add(32)
-        {
-            map.shrink_to(map.len().saturating_add(16));
+        if dead.saturating_mul(4) >= before {
+            if map.capacity() > map.len().saturating_mul(2).saturating_add(32) {
+                map.shrink_to(map.len().saturating_add(16));
+            }
+        } else {
+            let headroom = before
+                .saturating_div(4)
+                .max(1)
+                .min(MAX_LIVE_ENTRIES.saturating_sub(map.len()));
+            if headroom > 0 {
+                map.reserve(headroom);
+            }
         }
+        map.len() < MAX_LIVE_ENTRIES
     }
 
     pub(super) fn prune(&self) {
