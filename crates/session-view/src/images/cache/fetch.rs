@@ -2,7 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -134,17 +134,29 @@ pub struct Media {
     fetcher: std::cell::RefCell<FetcherState>,
     pub(in crate::images) state: Arc<Mutex<FxHashMap<String, Fetched>>>,
     pub(in crate::images) landed: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
 }
 
 impl Media {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, FxHashMap<String, Fetched>> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Monotonic revision bumped whenever a `media:` ref fetch lands, retries, or demotes/evicts.
+    pub fn version(&self) -> u64 { self.version.load(Ordering::Acquire) }
+
+    pub(in crate::images) fn bump_version(&self) { self.version.fetch_add(1, Ordering::AcqRel); }
 
     pub(in crate::images) fn set_fetch(&mut self, fetch: Fetch) {
         let mut f = self.fetcher.borrow_mut();
         *f = step_fetcher(std::mem::take(&mut *f), FetcherEvent::SetFetch(fetch));
         // Clear any in-flight `Loading` markers whose old worker was retired on reconnect so the
         // next ask re-queues them against the new fetch callback instead of stalling forever.
-        self.lock_state().retain(|_, v| !matches!(v, Fetched::Loading));
+        let cleared = {
+            let mut state = self.lock_state();
+            let before = state.len();
+            state.retain(|_, v| !matches!(v, Fetched::Loading));
+            state.len() != before
+        };
+        if cleared { self.bump_version(); }
     }
 
     pub fn get(&self, hash: &str, waker: Option<&Waker>) -> Fetched {
@@ -161,9 +173,9 @@ impl Media {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let (state, landed, hash) = (self.state.clone(), self.landed.clone(), hash.to_owned());
+            let (state, landed, version, hash) = (self.state.clone(), self.landed.clone(), self.version.clone(), hash.to_owned());
             let wake = waker.cloned().unwrap_or_else(|| Arc::new(|| {}));
-            rune::task::spawn("opencode-media", move || fetch_into_state(&fetch, hash, &state, &landed, &wake)).ok();
+            rune::task::spawn("opencode-media", move || fetch_into_state(&fetch, hash, &state, &landed, &version, &wake)).ok();
             Fetched::Loading
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -182,7 +194,7 @@ impl Media {
             }
             let q = Arc::new((Mutex::new(QueueState::Running(vec![hash.to_owned()])), Condvar::new()));
             let wake = waker.cloned().unwrap_or_else(|| Arc::new(|| {}));
-            if spawn_fetcher(q.clone(), self.state.clone(), self.landed.clone(), fetch, wake) {
+            if spawn_fetcher(q.clone(), self.state.clone(), self.landed.clone(), self.version.clone(), fetch, wake) {
                 *f = step_fetcher(std::mem::take(&mut *f), FetcherEvent::Start(FetcherQueue(q)));
                 Fetched::Loading
             } else {
@@ -218,7 +230,7 @@ impl Drop for MediaExitGuard<'_> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_fetcher(queue: Arc<FetchQueue>, state: Arc<Mutex<FxHashMap<String, Fetched>>>, landed: Arc<AtomicBool>, fetch: Fetch, wake: Waker) -> bool {
+fn spawn_fetcher(queue: Arc<FetchQueue>, state: Arc<Mutex<FxHashMap<String, Fetched>>>, landed: Arc<AtomicBool>, version: Arc<AtomicU64>, fetch: Fetch, wake: Waker) -> bool {
     std::thread::Builder::new().name("opencode-media".into()).spawn(move || {
         let _exit_guard = MediaExitGuard(&queue);
         let mut idle = MediaIdle::Clean { last: None, exit_at: rune::time::now() + IDLE_EXIT_DELAY };
@@ -252,18 +264,19 @@ fn spawn_fetcher(queue: Arc<FetchQueue>, state: Arc<Mutex<FxHashMap<String, Fetc
                     }
                 }
             };
-            fetch_into_state(&fetch, hash, &state, &landed, &wake);
+            fetch_into_state(&fetch, hash, &state, &landed, &version, &wake);
         }
     }).is_ok()
 }
 
-fn fetch_into_state(fetch: &Fetch, hash: String, state: &Mutex<FxHashMap<String, Fetched>>, landed: &AtomicBool, wake: &Waker) {
+fn fetch_into_state(fetch: &Fetch, hash: String, state: &Mutex<FxHashMap<String, Fetched>>, landed: &AtomicBool, version: &AtomicU64, wake: &Waker) {
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch(&hash))) {
         Ok(Ok(bytes)) => Fetched::Ready(bytes.into()),
         Ok(Err(e)) => Fetched::Failed(e),
         Err(_) => Fetched::Failed("image fetch panicked".into()),
     };
     state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
+    version.fetch_add(1, Ordering::AcqRel);
     landed.store(true, Ordering::Release);
     wake();
 }

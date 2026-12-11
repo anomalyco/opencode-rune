@@ -12,6 +12,8 @@ use crate::images::cache::{self, shrink_store_tables};
 use crate::images::markdown::MdStore;
 use crate::images::{Fetched, MediaGarbage, MediaStore, drop_media_garbage};
 
+#[cfg(target_arch = "wasm32")]
+use super::{HIDDEN_MD_BYTES_BUDGET, HIDDEN_REF_BYTES_BUDGET};
 use super::{
     GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET,
     GLOBAL_REST_PIXEL_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, GLOBAL_TAB_SWITCH_PIXEL_BUDGET,
@@ -221,6 +223,75 @@ impl StoreSlot {
         self.markdown.rest();
         self.shrink_tables(0);
         drop_media_garbage(garbage);
+    }
+
+    /// Aggressive `wasm32` tab-hide reclaim: demotes all decoded CPU thumbnail pixels to `0 B`
+    /// (`images` drained, every `RefSlot::Decoded -> RefSlot::Held`, markdown pixels to `0 B`),
+    /// drops non-active refetchable `ref_bytes`, caps active-session compressed `ref_bytes` at
+    /// [`HIDDEN_REF_BYTES_BUDGET`] (`1 MiB`), and drops evicted buffers synchronously before
+    /// iOS Safari suspends the page.
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::images) fn rest_hidden(
+        &self,
+        media: &cache::Media,
+        viewing: ViewingPin<'_>,
+        pinned: &[Attachment],
+        active_ref_hashes: &HashSet<String>,
+        keep_active_bytes: bool,
+    ) {
+        let mut garbage = MediaGarbage::default();
+        let mut changed = false;
+        {
+            let mut images = self.images.borrow_mut();
+            if !images.is_empty() {
+                garbage.inlines.extend(images.drain().map(|(_, e)| e));
+                changed = true;
+            }
+        }
+        self.shas.borrow_mut().clear();
+
+        let mut dropped_non_active = Vec::new();
+        let mut demoted = Vec::new();
+        {
+            let mut refs = self.refs.borrow_mut();
+            if self.can_refetch.get() {
+                let active_pin = viewing.with_attachments_and_refs(pinned, active_ref_hashes);
+                for (hash, slot) in refs.extract_if(|hash, _| !active_pin.matches_ref(hash.as_str())) {
+                    garbage.refs.push(slot);
+                    dropped_non_active.push(hash);
+                }
+            }
+            for (hash, slot) in refs.iter_mut() {
+                if let Some((_, image)) = slot.demote() {
+                    garbage.images.push(image);
+                    demoted.push((hash.clone(), slot.bytes().clone()));
+                }
+            }
+        }
+        changed |= !dropped_non_active.is_empty() || !demoted.is_empty();
+        self.sync_dropped(dropped_non_active, true, &mut garbage);
+        self.sync_demoted(demoted);
+
+        let hard_pin = viewing.with_attachments(pinned);
+        let active_surface = keep_active_bytes && !self.is_parked();
+        let ref_budget = if active_surface { HIDDEN_REF_BYTES_BUDGET } else { 0 };
+        let before_refs = self.ref_bytes();
+        self.evict_local_and_global_ref_bytes(
+            ref_budget,
+            HIDDEN_REF_BYTES_BUDGET,
+            hard_pin,
+            false,
+            &mut garbage,
+        );
+        changed |= self.ref_bytes() < before_refs;
+        media.prune_orphaned_ready(&self.refs.borrow(), hard_pin, &mut garbage);
+        if changed {
+            media.bump_version();
+        }
+        let md_budget = if active_surface { HIDDEN_MD_BYTES_BUDGET } else { 0 };
+        self.markdown.rest_hidden(md_budget, viewing.md());
+        self.shrink_tables(0);
+        drop(garbage);
     }
 
     pub(in crate::images) fn trim_parked(&self, media: &cache::Media) {

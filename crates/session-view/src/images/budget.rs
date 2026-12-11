@@ -125,6 +125,15 @@ pub(super) const MD_BYTES_BUDGET: usize = 6 << 20;
 pub(super) const MD_REST_BYTES_BUDGET: usize = 4 << 20;
 #[cfg(target_arch = "wasm32")]
 pub(super) const MD_REST_BYTES_BUDGET: usize = 2 << 20;
+/// Tight compressed `media:` ref byte ceiling kept for the active session on `wasm32` hidden
+/// rest (all decoded pixels drop to `0 B` via `RefSlot::Decoded -> RefSlot::Held`, non-active
+/// sessions' refetchable refs drop immediately, and active-session refs stay within `1 MiB`).
+#[cfg(target_arch = "wasm32")]
+pub(super) const HIDDEN_REF_BYTES_BUDGET: usize = 1 << 20;
+/// Tight compressed markdown image byte ceiling kept for the active server on `wasm32` hidden
+/// rest (`0 B` decoded pixels; `0 B` encoded bytes on parked or no-surface servers).
+#[cfg(target_arch = "wasm32")]
+pub(super) const HIDDEN_MD_BYTES_BUDGET: usize = 1 << 20;
 /// Cap on cached `Slot::Failed` records (e.g. dead favicons / missing paths).
 pub(super) const MD_MAX_FAILED_ENTRIES: usize = 256;
 

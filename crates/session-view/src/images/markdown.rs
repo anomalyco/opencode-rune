@@ -386,6 +386,33 @@ impl MdStore {
         shrink_map(&mut self.slots.borrow_mut(), 0);
     }
 
+    /// `wasm32` tab-hide reclaim: demotes all decoded markdown CPU pixels to `0 B`
+    /// (`Slot::Decoding -> Slot::Held`) and caps encoded bytes to `bytes_budget` (`1 MiB` active /
+    /// `0 B` parked), bumping `version` so visible rows re-decode cleanly on resume.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn rest_hidden(&self, bytes_budget: usize, pin: Option<(Option<&str>, &str)>) {
+        let _ = self.land_no_trim();
+        let mut demoted = false;
+        for slot in self.slots.borrow_mut().values_mut() {
+            demoted |= slot.demote().is_some();
+        }
+        let pin_src = pin.and_then(|(d, s)| image_source(d, s));
+        let bumped = self.trim_with_global(
+            0,
+            bytes_budget,
+            pin_src.as_ref(),
+            0,
+            budget::HIDDEN_MD_BYTES_BUDGET,
+            false,
+            PeerScope::ParkedOnly,
+            true,
+        );
+        if demoted && !bumped {
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
+        shrink_map(&mut self.slots.borrow_mut(), 0);
+    }
+
     /// Trims decoded pixels and offscreen encoded bytes down to rest ceilings while preserving
     /// recent-frame entries, mounted memoized rows (`live`), and any open lightbox image (`pin`).
     pub(super) fn trim_rest(&self, pin: Option<(Option<&str>, &str)>) {
