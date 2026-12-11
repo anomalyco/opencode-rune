@@ -377,19 +377,36 @@ fn seed_failed_zig_packages(
         let Some(name) = zig_fallback_archive_name(&url) else {
             continue;
         };
-        let archive = scratch.join(format!("fallback-{}-{name}", seeded.len()));
+        let idx = seeded.len();
+        let archive = scratch.join(format!("fallback-{idx}-{name}"));
         if let Err(e) = fetch_https_archive(name, &url, &archive, &policy) {
             println!("cargo:warning=terminal build: HTTPS fallback failed for {url}: {e}");
             fs::remove_file(&archive).ok();
             continue;
         }
+        // Extract first and strip any single top-level directory before calling `zig fetch <dir>`:
+        // Zig 0.17.0's `zig fetch <tarball>` has a bug where `recompress` packs the parent temp dir
+        // instead of the stripped package root, causing a hash mismatch on the subsequent `zig build`.
+        let unpacked = scratch.join(format!("fallback-{idx}-unpacked"));
+        fs::remove_dir_all(&unpacked).ok();
+        if let Err(e) = fs::create_dir_all(&unpacked)
+            .map_err(|err| format!("mkdir failed ({err})"))
+            .and_then(|()| extract_tar(&archive, &unpacked, false))
+        {
+            println!("cargo:warning=terminal build: extract failed for fallback {name}: {e}");
+            fs::remove_file(&archive).ok();
+            fs::remove_dir_all(&unpacked).ok();
+            continue;
+        }
+        fs::remove_file(&archive).ok();
+        let pkg_dir = single_subdir(&unpacked).unwrap_or_else(|| unpacked.clone());
         let mut cmd = Command::new(zig);
         cmd.arg("fetch")
-            .arg(&archive)
+            .arg(&pkg_dir)
             .env("ZIG_GLOBAL_CACHE_DIR", global_cache)
             .current_dir(global_cache);
         let res = run_command_with_timeout(&mut cmd, AROCC_FETCH_TIMEOUT, "`zig fetch <local>`");
-        fs::remove_file(&archive).ok();
+        fs::remove_dir_all(&unpacked).ok();
         match res {
             Ok(out) if out.status.success() => {
                 let hash = String::from_utf8_lossy(&out.stdout)
@@ -412,6 +429,21 @@ fn seed_failed_zig_packages(
         }
     }
     count
+}
+
+fn single_subdir(dir: &Path) -> Option<PathBuf> {
+    let mut only: Option<PathBuf> = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        if only.is_some() {
+            return None;
+        }
+        if !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        only = Some(entry.path());
+    }
+    only
 }
 
 // A second source, not a replacement, for the one package Ghostty's build fetches from codeberg.org: `arocc`, named
