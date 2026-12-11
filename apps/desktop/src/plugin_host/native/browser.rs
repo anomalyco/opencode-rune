@@ -507,9 +507,10 @@ pub fn version(app: &App) -> u64 {
             t.rejected,
         )
             .hash(&mut h);
+        // `t.cursor` is intentionally omitted: `plugins/browser/panel.js` never reads it, and
+        // `browser-surface` pushes engine cursor changes straight to Rune via `Tx::set_cursor`.
         (
             browser.openers.is_unnamed(t.id),
-            t.cursor as u8,
             host.surface_ime_stamp("browser-surface", t.id),
             t.preview.map(|p| p as u8),
         )
@@ -652,6 +653,13 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         | crate::surfaces::browser::comment::poll(app, tx)
         | crate::surfaces::browser::extensions::poll_popup_focus(app, tx);
     let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
+    let cursor_occluded = !matches!(browser.overlay.state, crate::surfaces::browser::comment::Overlay::Idle)
+        || browser.host.popup_tab_id().is_some();
+    browser.host.sync_hovered_cursor(tx, cursor_occluded, |tid| {
+        browser.host.visible_tabs().contains(&tid)
+            || super::embeds::is_embed_tab(app, tid)
+            || !crate::surfaces::files::pdf::is_empty(app)
+    });
     let earliest = [
         prompts_wake,
         browser.host.filter_gate_deadline(),
