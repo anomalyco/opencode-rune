@@ -106,6 +106,26 @@ const MAX_INLINE_ANIM_PIXELS: u64 = 2_000_000;
 /// Current display scale factor for thumbnail sizing, clamped to a safe range.
 pub(crate) fn display_scale() -> f32 { crate::scroller::device_scale().clamp(1.0, 4.0) }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl super::MediaStore {
+    /// A newly landed ref has no slot yet. Read its header before choosing the
+    /// decode bucket, so the first frame uses the real aspect rather than the placeholder.
+    pub(super) fn gallery_size(&self, f: &opencode_kit::model::Attachment) -> (f32, f32) {
+        let Some(hash) = &f.media else { return self.thumbnail_size(f) };
+        if self.slot.ref_sizes.borrow().contains_key(hash) || self.slot.refs.borrow().contains_key(hash) {
+            return self.thumbnail_size(f);
+        }
+        if let Some(Fetched::Ready(bytes)) = self.fetched(f)
+            && let Some(size) = dimensions(&bytes)
+        {
+            let mut sizes = self.slot.ref_sizes.borrow_mut();
+            cap_map(&mut sizes);
+            sizes.insert(hash.clone(), size);
+        }
+        self.thumbnail_size(f)
+    }
+}
+
 /// Cover the actual crop, not just the long side of the slot. Round up to
 /// 32-point steps so dragging a divider doesn't request a decode per pixel.
 #[cfg(not(target_arch = "wasm32"))]
@@ -217,39 +237,173 @@ impl WindowCache {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Thumb {
+struct Decode {
     max_px: u32,
     estimate: usize,
     retention: Retention,
+    // A cache hit can return the same image for a different allocation.
+    retained_by_rune: bool,
 }
 
-impl Thumb {
-    pub(super) fn supports(self, display: Retention) -> bool {
+impl Decode {
+    fn supports(self, display: Retention) -> bool {
         self.retention == Retention::Fixed || self.retention == display
     }
 
-    pub(super) fn covers(self, wanted_px: u32, display: Retention) -> bool {
-        self.max_px >= wanted_px && self.supports(display)
-    }
-
-    pub(super) fn weight(self, image: &Image, bytes: usize) -> usize {
+    fn weight(self, image: &Image, bytes: usize) -> usize {
         live_weight(image, bytes, self.estimate)
     }
 
-    pub(super) fn reload_charge(self, bytes: usize) -> usize {
+    fn reload_charge(self, bytes: usize) -> usize {
         if self.retention == Retention::Gpu { bytes.max(super::budget::RELOAD_MIN_CHARGE) } else { 0 }
     }
 
     fn holds_source(self, image: &Image) -> bool {
         // Rune takes ReloadSpec at request time and drops it on decode failure.
-        (self.retention == Retention::Gpu && image.error().is_none()) || is_streamed_anim(image)
+        self.retained_by_rune && ((self.retention == Retention::Gpu && image.error().is_none()) || is_streamed_anim(image))
+    }
+}
+
+/// Keep just the last usable bucket during a resize, even across rapid retargets.
+#[derive(Clone)]
+enum Resize {
+    Direct,
+    Replacing(Box<(Image, Decode)>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Thumb {
+    target: Decode,
+    resize: Resize,
+}
+
+enum ResizeEvent<'a> {
+    Request(&'a Image, &'a Thumb),
+    Completed,
+}
+
+impl Thumb {
+    pub(super) fn supports(&self, display: Retention) -> bool { self.target.supports(display) }
+
+    pub(super) fn covers(&self, wanted_px: u32, display: Retention) -> bool {
+        self.target.max_px >= wanted_px && self.supports(display)
+    }
+
+    fn step(&mut self, image: &mut Image, event: ResizeEvent<'_>) {
+        self.resize = match event {
+            ResizeEvent::Request(previous, thumb) => {
+                if cfg!(target_arch = "wasm32") || !thumb.supports(self.target.retention)
+                    || (image.is_ready() && image.error().is_none()) {
+                    return;
+                }
+                if previous.is_ready() && previous.error().is_none() {
+                    Resize::Replacing(Box::new((previous.clone(), thumb.target)))
+                } else {
+                    thumb.resize.clone()
+                }
+            }
+            ResizeEvent::Completed => {
+                // A failed upgrade must not replace a good thumbnail with an error tile.
+                if image.error().is_some() && let Resize::Replacing(old) = &self.resize {
+                    *image = old.0.clone();
+                    self.target = Decode { max_px: self.target.max_px, ..old.1 };
+                }
+                Resize::Direct
+            }
+        };
+    }
+
+    pub(super) fn shown(&self, image: &Image) -> Image {
+        match &self.resize {
+            Resize::Replacing(old) if !image.is_ready() || image.error().is_some() => old.0.clone(),
+            _ => image.clone(),
+        }
+    }
+
+    pub(super) fn weight(&self, image: &Image, bytes: usize) -> usize {
+        self.target.weight(image, bytes).saturating_add(match &self.resize {
+            Resize::Direct => 0,
+            Resize::Replacing(old) => old.1.weight(&old.0, bytes),
+        })
+    }
+
+    pub(super) fn reload_charge(&self, bytes: usize) -> usize {
+        self.target.reload_charge(bytes).saturating_add(match &self.resize {
+            Resize::Direct => 0,
+            Resize::Replacing(old) => old.1.reload_charge(bytes),
+        })
+    }
+
+    fn sources<'a>(&'a self, image: &'a Image) -> impl Iterator<Item = &'a Image> {
+        let old = match &self.resize {
+            Resize::Direct => None,
+            Resize::Replacing(old) => Some((&old.0, old.1)),
+        };
+        std::iter::once((image, self.target)).chain(old)
+            .filter_map(|(img, decode)| decode.holds_source(img).then_some(img))
+    }
+
+    pub(super) fn owns_stream(&self, image: &Image) -> bool {
+        (self.target.retained_by_rune && is_streamed_anim(image))
+            || matches!(&self.resize, Resize::Replacing(old) if old.1.retained_by_rune && is_streamed_anim(&old.0))
+    }
+}
+
+/// Only poll upgraded tiles. Keys don't keep evicted handles or sources alive.
+#[derive(Hash, PartialEq, Eq)]
+pub(super) enum TileKey {
+    Inline((usize, usize)),
+    Ref(String),
+}
+
+#[derive(Default)]
+pub(super) struct Upgrades(std::cell::RefCell<rustc_hash::FxHashSet<TileKey>>);
+
+impl Upgrades {
+    pub(super) fn request(&self, key: impl FnOnce() -> TileKey, image: &mut Image, thumb: &mut Thumb, old: &Image, prior: &Thumb) {
+        thumb.step(image, ResizeEvent::Request(old, prior));
+        if matches!(thumb.resize, Resize::Replacing(_)) {
+            if image.is_ready() {
+                thumb.step(image, ResizeEvent::Completed);
+            } else {
+                self.0.borrow_mut().insert(key());
+            }
+        }
+    }
+
+    pub(super) fn poll(&self, store: &super::MediaStore) -> bool {
+        let mut keys = self.0.borrow_mut();
+        if keys.is_empty() { return false; }
+        let mut images = store.slot.images.borrow_mut();
+        let mut refs = store.slot.refs.borrow_mut();
+        let mut changed = false;
+        keys.retain(|key| {
+            let (image, thumb) = match key {
+                TileKey::Inline(key) => {
+                    let Some(entry) = images.get_mut(key) else { return false };
+                    (&mut entry.prepared.image, &mut entry.prepared.thumb)
+                }
+                TileKey::Ref(hash) => {
+                    let Some(RefSlot::Decoded { image, thumb, .. }) = refs.get_mut(hash) else { return false };
+                    (image, thumb)
+                }
+            };
+            if matches!(thumb.resize, Resize::Direct) { return false; }
+            if !image.is_ready() { return true; }
+            thumb.step(image, ResizeEvent::Completed);
+            changed = true;
+            false
+        });
+        // A memoized row holds the old Pixels; waking the window alone won't replace them.
+        if changed { store.media.bump_version(); }
+        changed
     }
 }
 
 impl super::PreparedImage {
-    /// The inline byte field plus at most one shared StreamMotion or GPU reload source.
+    /// The inline byte field plus this allocation's actual reload/stream sources.
     pub(super) fn self_byte_refs(&self) -> usize {
-        1 + usize::from(self.thumb.holds_source(&self.image))
+        1 + self.thumb.sources(&self.image).count()
     }
 
     fn reload_charge(&self) -> usize { self.thumb.reload_charge(self.bytes.len()) }
@@ -315,23 +469,32 @@ pub(crate) fn md_effective_pt(size: Option<[u32; 2]>, max_pt: f32) -> f32 {
 
 /// Only still display rasters may release their CPU mips. Keep SVG badges at natural
 /// size and preserve both the streaming and frame-zero-only animation paths.
-pub(super) fn decode_thumb(cache: &ImageCache, bytes: Arc<[u8]>, mime: &str, size: Option<[u32; 2]>, max_pt: f32, scale: f32, display: Retention) -> (Image, Thumb) {
+pub(super) fn decode_thumb(cache: &ImageCache, bytes: &Arc<[u8]>, mime: &str, size: Option<[u32; 2]>, max_pt: f32, scale: f32, display: Retention) -> (Image, Thumb) {
     let max_px = target_px(max_pt, scale);
-    let (image, retention) = if mime == "image/svg+xml" || is_svg_bytes(&bytes) {
-        (cache.load(bytes), Retention::Fixed)
-    } else if is_animated_bytes(&bytes, mime) {
-        let image = if size.is_some_and(|[w, h]| u64::from(w) * u64::from(h) <= MAX_INLINE_ANIM_PIXELS) {
-            cache.load_scaled_with_limits(bytes, max_pt, scale, ANIM_STREAM_LIMITS)
-        } else {
-            cache.load_scaled(bytes, max_pt, scale)
-        };
-        (image, Retention::Fixed)
-    } else if display == Retention::Gpu {
-        (cache.load_scaled_with_limits(bytes, max_pt, scale, ImageLimits::new().with_gpu_only(true)), display)
-    } else {
-        (cache.load_scaled(bytes, max_pt, scale), display)
+    // A content hit returns the existing handle without adopting this allocation.
+    // Sample immediately around the request, not across sniffing or later polling.
+    let limited = |limits| {
+        let before = Arc::strong_count(bytes);
+        let image = cache.load_scaled_with_limits(bytes.clone(), max_pt, scale, limits);
+        (image, Arc::strong_count(bytes) > before)
     };
-    (image, Thumb { max_px, estimate: scaled_weight(size, max_px), retention })
+    let (image, retention, retained_by_rune) = if mime == "image/svg+xml" || is_svg_bytes(bytes) {
+        (cache.load(bytes.clone()), Retention::Fixed, false)
+    } else if is_animated_bytes(bytes, mime) {
+        let (image, retained) = if size.is_some_and(|[w, h]| u64::from(w) * u64::from(h) <= MAX_INLINE_ANIM_PIXELS) {
+            limited(ANIM_STREAM_LIMITS)
+        } else {
+            (cache.load_scaled(bytes.clone(), max_pt, scale), false)
+        };
+        (image, Retention::Fixed, retained)
+    } else if display == Retention::Gpu {
+        let (image, retained) = limited(ImageLimits::new().with_gpu_only(true));
+        (image, display, retained)
+    } else {
+        (cache.load_scaled(bytes.clone(), max_pt, scale), display, false)
+    };
+    let target = Decode { max_px, estimate: scaled_weight(size, max_px), retention, retained_by_rune };
+    (image, Thumb { target, resize: Resize::Direct })
 }
 
 /// Decodes an image at full source resolution for the lightbox viewer. Animated GIF/WebP/APNG
@@ -443,11 +606,12 @@ pub(crate) fn prune_orphan_inline(
         let mut sources = rustc_hash::FxHashSet::default();
         for s in refs.values().filter(|s| Arc::ptr_eq(s.bytes(), &e.prepared.bytes)) {
             in_refs += 1;
-            if let RefSlot::Decoded { image, thumb, .. } = s
-                && image.id() != e.prepared.image.id() && thumb.holds_source(image)
-            {
-                // Multiple handles for one ImageId share a single reload/stream Arc.
-                sources.insert(image.id());
+            if let RefSlot::Decoded { image, thumb, .. } = s {
+                for source in thumb.sources(image) {
+                    if !e.prepared.thumb.sources(&e.prepared.image).any(|img| img.id() == source.id()) {
+                        sources.insert(source.id());
+                    }
+                }
             }
         }
         if in_refs == 0 { return false; }
@@ -512,6 +676,13 @@ pub(crate) fn pixel_bytes(images: &FxHashMap<(usize, usize), super::InlineEntry>
         .saturating_add(refs.values().map(RefSlot::pixel_weight).fold(0usize, usize::saturating_add))
 }
 
+/// The tab switch fast path must use the same byte and minimum-handle charges as eviction.
+pub(super) fn reload_bytes(images: &FxHashMap<(usize, usize), super::InlineEntry>, refs: &FxHashMap<String, RefSlot>) -> usize {
+    if cfg!(target_arch = "wasm32") { return 0; }
+    images.values().map(|e| e.prepared.reload_charge())
+        .chain(refs.values().map(RefSlot::reload_charge)).fold(0usize, usize::saturating_add)
+}
+
 /// Total retained encoded bytes across `media:` ref slots.
 pub(crate) fn ref_bytes(refs: &FxHashMap<String, RefSlot>) -> usize { refs.values().map(|s| s.bytes().len()).sum() }
 
@@ -522,10 +693,7 @@ pub(crate) fn evict_pixels(
     budget: usize, pin: super::budget::Pin<'_>, cur_frame: Option<u64>, garbage: &mut MediaGarbage,
 ) -> Vec<(String, Arc<[u8]>)> {
     let (mut total, mut demoted) = (pixel_bytes(images, refs), Vec::new());
-    let mut reload = if cfg!(target_arch = "wasm32") { 0 } else {
-        images.values().map(|e| e.prepared.reload_charge())
-            .chain(refs.values().map(RefSlot::reload_charge)).fold(0usize, usize::saturating_add)
-    };
+    let mut reload = reload_bytes(images, refs);
     let reload_limit = if budget == 0 { 0 } else { super::budget::RELOAD_BYTES };
     while total > budget || reload > reload_limit {
         let trim_reload = reload > reload_limit;

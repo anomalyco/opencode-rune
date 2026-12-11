@@ -233,18 +233,14 @@ impl MdStore {
         self.landed.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn id(&self) -> u64 {
-        self.id
-    }
+    pub(super) fn id(&self) -> u64 { self.id }
 
     /// Memo key for [`Self::favicon`]: identifies this store, its revision, and display scale.
     pub(crate) fn favicon_key(&self) -> (u64, u64, u32) {
         (self.id, self.version(), display_scale().to_bits())
     }
 
-    pub(super) fn last_active(&self) -> u64 {
-        self.clock.last_active()
-    }
+    pub(super) fn last_active(&self) -> u64 { self.clock.last_active() }
 
     pub(super) fn set_residency(&self, residency: Residency) {
         self.clock.set_residency(residency);
@@ -383,7 +379,7 @@ impl MdStore {
             let scale = display_scale();
             let eff_pt = md_effective_pt(size, max_pt);
             let cache = self.cache()?;
-            let (image, thumb) = decode_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale, display);
+            let (image, thumb) = decode_thumb(&cache, &bytes, source_mime(&source), size, eff_pt, scale, display);
             self.slots.borrow_mut().insert(source.clone(), Slot::Decoding { image: image.clone(), bytes, size, thumb, last_used: now, last_frame: cur_frame, live });
             self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true, PeerScope::ParkedThenActive, false);
             return Some(image);
@@ -460,20 +456,20 @@ impl MdStore {
         self.trim_with_global(pixel_budget, local, pin.and_then(|(dir, src)| image_source(dir, src)).as_ref(), global_px, global, protect_frame, pixel_scope, native);
     }
 
-    pub(super) fn measure_bytes(&self) -> (usize, usize) {
-        self.slots.try_borrow().map_or((0, 0), |slots| slot_totals(&slots))
+    pub(super) fn export_bytes(&self) -> (usize, usize) {
+        self.slots.try_borrow().map_or((0, 0), |slots| slot_totals(&slots, true))
     }
 
     pub(super) fn drain_and_measure(&self) -> (usize, usize) {
         let _ = self.land_no_trim();
-        self.measure_bytes()
+        self.slots.try_borrow().map_or((0, 0), |slots| slot_totals(&slots, false))
     }
 
     /// Evicts up to `px_excess` pixels and (only when `Parked`) `byte_excess` encoded bytes.
     pub(super) fn evict_as_peer(&self, px_excess: usize, byte_excess: usize) -> (usize, usize) {
         let Ok(mut slots) = self.slots.try_borrow_mut() else { return (0, 0) };
         let parked = self.clock.is_parked();
-        let (before_px, before_bytes) = slot_totals(&slots);
+        let (before_px, before_bytes) = slot_totals(&slots, false);
         // Never drop encoded bytes from an Active peer (memoized TurnText rows skip `get()`).
         let bytes_target = if parked { before_bytes.saturating_sub(byte_excess) } else { usize::MAX };
         let (after_px, after_bytes, trim) = trim_slots(&mut slots, before_px.saturating_sub(px_excess), bytes_target, None, self.clock.protect_frame(), if parked { 0 } else { 16 });
@@ -624,7 +620,7 @@ impl MdStore {
                     let bytes: Arc<[u8]> = bytes.into();
                     let size = dimensions(&bytes);
                     let eff_pt = md_effective_pt(size, max_pt);
-                    let (image, thumb) = decode_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale, display);
+                    let (image, thumb) = decode_thumb(&cache, &bytes, source_mime(&source), size, eff_pt, scale, display);
                     Landed { image, bytes, size, thumb }
                 });
                 fetched.lock().unwrap_or_else(|e| e.into_inner()).push((source, read));
@@ -648,13 +644,14 @@ impl MdStore {
     }
 }
 
-fn slot_totals(slots: &HashMap<Source, Slot>) -> (usize, usize) {
+fn slot_totals(slots: &HashMap<Source, Slot>, export: bool) -> (usize, usize) {
     let (mut pixels, mut bytes_total) = (0usize, 0usize);
     for s in slots.values() {
         match s {
             Slot::Decoding { image, bytes, thumb, .. } => {
                 pixels = pixels.saturating_add(thumb.weight(image, bytes.len()));
-                bytes_total = bytes_total.saturating_add(bytes.len());
+                // Only export excludes Rune's stream lease. LRU budgets still charge every source.
+                if !export || !thumb.owns_stream(image) { bytes_total = bytes_total.saturating_add(bytes.len()); }
             }
             Slot::Held { bytes, .. } => bytes_total = bytes_total.saturating_add(bytes.len()),
             Slot::Fetching | Slot::Failed(_) => {}
@@ -671,7 +668,7 @@ fn trim_slots(
     cur_frame: Option<u64>,
     shrink_floor: usize,
 ) -> (usize, usize, TrimOutcome) {
-    let (mut pixels, mut bytes_total) = slot_totals(slots);
+    let (mut pixels, mut bytes_total) = slot_totals(slots, false);
     let mut out = TrimOutcome::default();
     let mut reload = if cfg!(target_arch = "wasm32") { 0 } else {
         slots.values().map(Slot::reload_charge).fold(0usize, usize::saturating_add)

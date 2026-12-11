@@ -506,6 +506,32 @@ pub struct MediaBytes {
     pub md_bytes: usize,
 }
 
+/// Seed export-time pointer deduplication before walking transcripts: Rune's
+/// StreamMotion lease already covers the exact allocation backing each stream.
+/// Other allocations with identical content are still charged to their owners.
+pub fn stream_sources() -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    REGISTRY.with(|reg| {
+        let Ok(list) = reg.try_borrow() else { return };
+        for slot in list.iter().filter_map(Weak::upgrade) {
+            if let Ok(images) = slot.images.try_borrow() {
+                for e in images.values() {
+                    let p = &e.prepared;
+                    if p.thumb.owns_stream(&p.image) { seen.insert(p.bytes.as_ptr().addr()); }
+                }
+            }
+            if let Ok(refs) = slot.refs.try_borrow() {
+                for r in refs.values() {
+                    if let RefSlot::Decoded { image, thumb, bytes, .. } = r && thumb.owns_stream(image) {
+                        seen.insert(bytes.as_ptr().addr());
+                    }
+                }
+            }
+        }
+    });
+    seen
+}
+
 /// Sums decoded pixel bytes and encoded ref/markdown bytes across all live [`MediaStore`](super::MediaStore)s
 /// registered on this UI thread without mutating or evicting any cache.
 ///
@@ -532,10 +558,11 @@ pub fn total_bytes(seen_bytes: &mut std::collections::HashSet<usize>) -> MediaBy
             }
             if let Ok(refs) = slot.refs.try_borrow() {
                 for r in refs.values() {
-                    if let RefSlot::Decoded { image, .. } = r
-                        && seen_images.insert(image.id())
-                    {
-                        out.pixels = out.pixels.saturating_add(r.pixel_weight());
+                    if let RefSlot::Decoded { image, thumb, .. } = r {
+                        if seen_images.insert(image.id()) {
+                            out.pixels = out.pixels.saturating_add(r.pixel_weight());
+                        }
+                        if thumb.owns_stream(image) { continue; }
                     }
                     let bytes = r.bytes();
                     if !bytes.is_empty() && seen_bytes.insert(Arc::as_ptr(bytes).cast::<()>().addr()) {
@@ -543,7 +570,7 @@ pub fn total_bytes(seen_bytes: &mut std::collections::HashSet<usize>) -> MediaBy
                     }
                 }
             }
-            let (md_px, md_b) = slot.markdown.measure_bytes();
+            let (md_px, md_b) = slot.markdown.export_bytes();
             out.md_pixels = out.md_pixels.saturating_add(md_px);
             out.md_bytes = out.md_bytes.saturating_add(md_b);
         }
