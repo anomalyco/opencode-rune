@@ -284,6 +284,9 @@ impl App {
             {
                 return None;
             }
+            if self.has_direct_pending_request(&info.id) {
+                return Some(info.title.to_string());
+            }
             let child_pinned = crate::tabs::pins::state(self)
                 .doc
                 .is_pinned(&crate::tabs::pins::PinRef::new(server.clone(), info.id.clone()));
@@ -299,9 +302,7 @@ impl App {
                 .or_else(|| self.inbox_archived().iter().find(|a| a.id == root_id))?;
             if root_info.parent.is_some()
                 || crate::view::is_automation(&root_info.title)
-                || ((info.is_archived() || root_info.is_archived())
-                    && !self.settings.new_navigation.archived
-                    && !self.has_direct_pending_request(&info.id))
+                || ((info.is_archived() || root_info.is_archived()) && !self.settings.new_navigation.archived)
             {
                 return None;
             }
