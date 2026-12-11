@@ -840,10 +840,9 @@ function watchServiceWorkerRegistration(reg) {
   }
 }
 const WASM_MISMATCH_RELOAD_KEY = 'opencode-rune.wasm-mismatch-reload';
-const WASM_MISMATCH_COOLDOWN_MS = 60000;
 const WASM_MISMATCH_UPDATE_TIMEOUT_MS = 3000;
 const WASM_MISMATCH_ACTIVATE_TIMEOUT_MS = 2000;
-const LEGACY_SW_CACHE_RE = /^rune-v2-/;
+const LEGACY_SW_CACHE_RE = /^rune-v2-[0-9a-f]{12}$/;
 let wasmMismatchRecovering = false;
 
 function isWasmMismatchError(error) {
@@ -854,7 +853,7 @@ function isWasmMismatchError(error) {
     return true;
   }
   const text = error instanceof Error ? error.message : String(error ?? '');
-  return /import function .* must be callable|function import requires a callable|import object field .* is not a function|WebAssembly\.instantiate/i.test(text);
+  return /import function .* must be callable|function import requires a callable|WebAssembly\.instantiate(?:Streaming)?\(\): Import #|incompatible import type|import object field .* is not a function/i.test(text);
 }
 
 function isScopedOrLegacySwCache(name, scopeUrl = expectedSwScope) {
@@ -864,23 +863,17 @@ function isScopedOrLegacySwCache(name, scopeUrl = expectedSwScope) {
   return name.startsWith(prefix) || LEGACY_SW_CACHE_RE.test(name);
 }
 
-function canAttemptWasmMismatchReload(now = Date.now()) {
+function canAttemptWasmMismatchReload() {
   try {
-    const raw = sessionStorage.getItem(WASM_MISMATCH_RELOAD_KEY);
-    if (raw === null) return true;
-    const lastAt = Number(raw);
-    if (Number.isFinite(lastAt) && Math.abs(now - lastAt) < WASM_MISMATCH_COOLDOWN_MS) {
-      return false;
-    }
-    return true;
+    return sessionStorage.getItem(WASM_MISMATCH_RELOAD_KEY) === null;
   } catch {
     return false;
   }
 }
 
-function recordWasmMismatchReload(now = Date.now()) {
+function recordWasmMismatchReload() {
   try {
-    sessionStorage.setItem(WASM_MISMATCH_RELOAD_KEY, String(now));
+    sessionStorage.setItem(WASM_MISMATCH_RELOAD_KEY, '1');
     return true;
   } catch {
     return false;
@@ -927,6 +920,7 @@ async function clearScopedSwCaches(scopeUrl = expectedSwScope) {
 }
 
 function waitForWaitingWorker(reg, sw, timeoutMs = WASM_MISMATCH_UPDATE_TIMEOUT_MS) {
+  const initialController = sw.controller ?? null;
   return new Promise(resolve => {
     let settled = false;
     let updateDone = false;
@@ -969,7 +963,12 @@ function waitForWaitingWorker(reg, sw, timeoutMs = WASM_MISMATCH_UPDATE_TIMEOUT_
     const timer = setTimeout(() => {
       finish(reg.waiting ? { kind: 'waiting', worker: reg.waiting } : { kind: 'timeout', worker: null });
     }, timeoutMs);
-    addListener(sw, 'controllerchange', () => finish({ kind: 'controllerchange' }));
+    addListener(sw, 'controllerchange', () => {
+      const controller = sw.controller ?? null;
+      if (controller && controller !== initialController && (controller === reg.active || tracked.has(controller) || controller.state === 'activated')) {
+        finish({ kind: 'controllerchange' });
+      }
+    });
     addListener(reg, 'updatefound', () => watchWorker(reg.installing));
     if (reg.installing) watchWorker(reg.installing);
     Promise.resolve()
@@ -996,7 +995,9 @@ function activateWaitingWorker(worker, sw, timeoutMs = WASM_MISMATCH_ACTIVATE_TI
       worker.removeEventListener?.('statechange', onStateChange);
       resolve(activated);
     };
-    const onControllerChange = () => finish(true);
+    const onControllerChange = () => {
+      if (sw.controller === worker || worker.state === 'activated') finish(true);
+    };
     const onStateChange = () => {
       if (worker.state === 'activated' && sw.controller === worker) finish(true);
       else if (worker.state === 'redundant') finish(false);
@@ -1013,8 +1014,9 @@ function activateWaitingWorker(worker, sw, timeoutMs = WASM_MISMATCH_ACTIVATE_TI
 }
 
 // One-shot self-healing recovery when an active Service Worker serves a stale `app.js` paired
-// with a newer `app_bg.wasm` (throwing `WebAssembly.LinkError`). Bounded by a 60 s
-// `sessionStorage` cooldown so a genuinely broken server build never reload-loops.
+// with a newer `app_bg.wasm` (throwing `WebAssembly.LinkError`). Guarded by a session-scoped
+// `sessionStorage` sentinel cleared only on `runepresent` so a genuinely broken server build
+// never reload-loops.
 async function recoverFromWasmMismatch(error) {
   if (needsSlash || isPlayground || wasmMismatchRecovering) return false;
   if (!navigator.onLine || !isWasmMismatchError(error)) return false;
@@ -1023,9 +1025,8 @@ async function recoverFromWasmMismatch(error) {
   const reg = await getScopedSwRegistration();
   if (!reg) return false;
   watchServiceWorkerRegistration(reg);
-  const now = Date.now();
-  if (!canAttemptWasmMismatchReload(now)) return false;
-  if (!recordWasmMismatchReload(now)) return false;
+  if (!canAttemptWasmMismatchReload()) return false;
+  if (!recordWasmMismatchReload()) return false;
   wasmMismatchRecovering = true;
   stage('recover', 'wasm-mismatch');
   try {
