@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify and bump the pinned CEF build (our own proprietary-codec releases, Brendonovich/cef-builds).
+# Verify and bump the pinned CEF build (our own proprietary-codec releases, anomalyco/cef-builds).
 #
 #   bump-cef.sh <release-tag>          Verify the release, then update every pin. The tag is the
 #                                      release's CEF full version, e.g.
@@ -9,7 +9,7 @@
 # The release must carry all six minimal archives (macosarm64, macosx64, linux64, linuxarm64,
 # windows64, windowsarm64). Every archive is checked against its sibling .sha256 and the GitHub
 # asset digest. GitHub build-provenance attestations are verified as well when the release has
-# them (Brendonovich/cef-builds does not attest yet; it is our own repo and workflow).
+# them (anomalyco/cef-builds does not attest yet; it is our own repo and workflow).
 #
 # CEF_PATH/CEF_CACHE_DIR choose where archives are cached (default: $CEF_PATH, else
 # ~/.local/share/cef). Existing files are reused when their SHA-256 matches; partial downloads
@@ -20,7 +20,7 @@
 # across every archive.
 set -euo pipefail
 
-REPO="Brendonovich/cef-builds"
+REPO="anomalyco/cef-builds"
 WORKFLOW="$REPO/.github/workflows/build.yml"
 PLATFORMS=(macosarm64 macosx64 linux64 linuxarm64 windows64 windowsarm64)
 
@@ -257,7 +257,7 @@ info "  Chromium $(printf '%s' "$new_full" | sed 's/.*chromium-//')"
 
 # 2-3. Every archive: SHA-256 against the sibling .sha256, the GitHub digest, and attestation.
 step "Verify archives"
-# Attestation is optional until Brendonovich/cef-builds publishes build provenance; release
+# Attestation is optional until anomalyco/cef-builds publishes build provenance; release
 # digests and sibling .sha256 files are checked either way.
 first_digest="$(asset_field "$(cut -f1 "$ASSETS" | grep -E '_macosarm64_minimal\.tar\.bz2$' | head -1)" 2)"
 first_digest="${first_digest#sha256:}"

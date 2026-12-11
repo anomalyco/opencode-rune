@@ -8,7 +8,7 @@
 #   cef:                OpenCode-Browser-CEF-<cef>-linux-<arch>.tar.zst (target linux-<arch>-cef; no Cargo build)
 #   wrapper:            OpenCode-Browser-Engine-Wrapper-<cef>.<rev>-linux-<arch>.tar.zst (target linux-<arch>-wrapper)
 #
-# CEF is our own prebuilt minimal distribution (Brendonovich/cef-builds) with the proprietary
+# CEF is our own prebuilt minimal distribution (anomalyco/cef-builds) with the proprietary
 # codecs (H.264, AAC, HEVC) the official builds leave out, fetched once and checked against the
 # SHA-256 pinned below; cef-dll-sys in Cargo.lock must name the same CEF build. CEF_DIST_BASE_URL
 # overrides the release. Bump the pin with apps/browser-engine/scripts/bump-cef.sh <release-tag>;
@@ -108,7 +108,7 @@ esac
 }
 
 cef_full_version='158.0.7+g8900448+chromium-158.0.8127.108'
-cef_dist_base_url="${CEF_DIST_BASE_URL:-https://github.com/Brendonovich/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108}"
+cef_dist_base_url="${CEF_DIST_BASE_URL:-https://github.com/anomalyco/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108}"
 cef_build=$(grep -A1 '^name = "cef-dll-sys"$' "$engine/Cargo.lock" | sed -n 's/^version = ".*+\(.*\)"$/\1/p')
 if [ "$cef_build" != "${cef_full_version%%+*}" ]; then
   echo "Cargo.lock's cef-dll-sys is CEF $cef_build, not ${cef_full_version%%+*}: update cef_full_version and the pinned SHA-256s in package-linux.sh." >&2

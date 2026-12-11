@@ -30,12 +30,12 @@ if (-not $TargetDir) {
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
 if (-not $Out) { $Out = Join-Path $TargetDir 'package' }
 
-# CEF archives: our own release (Brendonovich/cef-builds) carries the proprietary codecs (H.264,
+# CEF archives: our own release (anomalyco/cef-builds) carries the proprietary codecs (H.264,
 # AAC, HEVC) the official builds leave out, for every target including windows-arm64.
 # CEF_DIST_BASE_URL overrides the release. Bump the pin with
 # apps/browser-engine/scripts/bump-cef.sh <release-tag>; it verifies every archive's SHA-256 and
 # updates these pins.
-$CefDistBaseUrl = if ($env:CEF_DIST_BASE_URL) { $env:CEF_DIST_BASE_URL } else { 'https://github.com/Brendonovich/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108' }
+$CefDistBaseUrl = if ($env:CEF_DIST_BASE_URL) { $env:CEF_DIST_BASE_URL } else { 'https://github.com/anomalyco/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108' }
 $Targets = @{
   x64   = @{ Platform = 'windows64'; Dir = 'cef_windows_x86_64'; Triple = 'x86_64-pc-windows-msvc'; Sha256 = 'c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7'; CefVersion = '158.0.7+g8900448+chromium-158.0.8127.108'; BaseUrl = $CefDistBaseUrl }
   arm64 = @{ Platform = 'windowsarm64'; Dir = 'cef_windows_aarch64'; Triple = 'aarch64-pc-windows-msvc'; Sha256 = '1ed0a123ae09c412bc4928e10ed6af93694dcd0a48099d6b7ba9214a3d73708e'; CefVersion = '158.0.7+g8900448+chromium-158.0.8127.108'; BaseUrl = $CefDistBaseUrl }

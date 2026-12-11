@@ -10,7 +10,7 @@
 #   package-release.sh [--arch arm64|x64] [--component combined|cef|wrapper] --assemble-only <unsigned.zip>
 #   package-release.sh [--arch arm64|x64] [--component combined|cef|wrapper] --sign-zip <unsigned.zip> <out-dir>
 #
-# CEF is our own prebuilt minimal distribution (Brendonovich/cef-builds) with the proprietary
+# CEF is our own prebuilt minimal distribution (anomalyco/cef-builds) with the proprietary
 # codecs (H.264, AAC, HEVC) the official builds leave out, fetched once and checked against the
 # SHA-256 pinned below; cef-dll-sys in Cargo.lock must name the same CEF build. CEF_DIST_BASE_URL
 # overrides the release. Bump the pin with apps/browser-engine/scripts/bump-cef.sh <release-tag>;
@@ -27,7 +27,7 @@ MANIFEST="$ENGINE_DIR/Cargo.toml"
 ENTITLEMENTS="$ENGINE_DIR/entitlements.plist"
 
 CEF_FULL_VERSION="158.0.7+g8900448+chromium-158.0.8127.108"
-CEF_DIST_BASE_URL="${CEF_DIST_BASE_URL:-https://github.com/Brendonovich/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108}"
+CEF_DIST_BASE_URL="${CEF_DIST_BASE_URL:-https://github.com/anomalyco/cef-builds/releases/download/158.0.7+g8900448+chromium-158.0.8127.108}"
 if [ "$CEF_BUILD" != "${CEF_FULL_VERSION%%+*}" ]; then
   echo "Cargo.lock's cef-dll-sys is CEF $CEF_BUILD, not ${CEF_FULL_VERSION%%+*}: update CEF_FULL_VERSION and the pinned SHA-256s in package-release.sh." >&2
   exit 1

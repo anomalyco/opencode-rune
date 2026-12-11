@@ -1,16 +1,16 @@
 # Written by scripts/guardrails/engine-revision.mjs --write: the engine's inputs at this ENGINE_REVISION.
 # Inputs: apps/browser-engine, crates/browser-policy, crates/browser-extensions/src/icon.rs, crates/browser-extensions/src/integrity.rs, crates/browser-extensions/src/manifest.rs, crates/browser-pane/src/device.rs
-# same-revision: CEF 158.0.7 (Brendonovich/cef-builds 158.0.7+g8900448+chromium-158.0.8127.108) at the same engine protocol revision 47; a newer CEF at the same revision is an update (installer.rs)
+# same-revision: CEF 158.0.7 (anomalyco/cef-builds 158.0.7+g8900448+chromium-158.0.8127.108) at the same engine protocol revision 47; a newer CEF at the same revision is an update (installer.rs)
 revision 47
 8687a88fbeedbb2fae93fb890b478664013e66db apps/browser-engine/Cargo.lock
 b032efd005e398d0d90058c082a95d56951f0896 apps/browser-engine/Cargo.toml
 528bfc2bc7bfcd5183505505f91f9750e57e325b apps/browser-engine/build.rs
 a3defc5f8cfad8908ac2e1962ed06586ca21e7ae apps/browser-engine/entitlements.plist
-fdbbc907637e1cef92fbf33ffe1cacdcb7442079 apps/browser-engine/scripts/bump-cef.sh
+e66825be2d63836b6663b78e09c3d7c26a94b9ce apps/browser-engine/scripts/bump-cef.sh
 fc5316f797979a98a2eeeebe7bbade28b4231c51 apps/browser-engine/scripts/install-local.sh
-abf9e4ea09d3cc316796bd41befb770b487fb20f apps/browser-engine/scripts/package-linux.sh
-bdf03b8bb9a33fc2c9f010633346c46ab5da4eca apps/browser-engine/scripts/package-release.sh
-f3f215adae8108bad9bb63a29faea1caa777d5ba apps/browser-engine/scripts/package-windows.ps1
+5ab168736063dcf06970e75e40c7abb8a4eb7ff0 apps/browser-engine/scripts/package-linux.sh
+de1f5bde486b4f0b4b9cd2a7e7fc2e83b9a4f9b6 apps/browser-engine/scripts/package-release.sh
+b7584a38276a408c4fc865f133a7724e73c92b62 apps/browser-engine/scripts/package-windows.ps1
 8aece42a321c1111250fd4792fe938853f8cca63 apps/browser-engine/scripts/serve.ts
 ca1eb1771d3fa17ab0fdf8c400ea1ac0abd3c81a apps/browser-engine/src/agent.rs
 dd3064014c9a9eddda7f7f3faaa7ced684ace92e apps/browser-engine/src/bin/opencode_browser_engine_helper.rs
