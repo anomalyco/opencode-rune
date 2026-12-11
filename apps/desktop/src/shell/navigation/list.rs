@@ -122,19 +122,20 @@ pub fn reveal_in_group(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
         return;
     }
     // If the newly grouped session sits outside the group's current Show window, widen Show more
-    // steps until it appears so adding an older session to a group doesn't immediately hide it.
-    for _ in 0..4 {
-        let has_more = super::cached_view(s)
-            .1
-            .sections
-            .iter()
-            .any(|sec| sec.id == sec_id && sec.more > 0);
-        if !has_more {
-            break;
+    // steps until it appears so adding an older session to a group doesn't immediately hide it
+    // (even when the group was initially filtered out as inactive under the time window).
+    if super::view_model::show_window_days(&s.settings.new_navigation).is_some() {
+        let prev = super::state(s).expanded.get(&sec_id).copied();
+        for _ in 0..4 {
+            *super::state_mut(s).expanded.entry(sec_id.clone()).or_insert(0) += 1;
+            if scroll_to_key(s, key, tx) {
+                return;
+            }
         }
-        *super::state_mut(s).expanded.entry(sec_id.clone()).or_insert(0) += 1;
-        if scroll_to_key(s, key, tx) {
-            return;
+        let expanded = &mut super::state_mut(s).expanded;
+        match prev {
+            Some(n) => _ = expanded.insert(sec_id.clone(), n),
+            None => _ = expanded.remove(&sec_id),
         }
     }
     if super::cached_view(s).1.sections.iter().any(|sec| sec.id == sec_id) {

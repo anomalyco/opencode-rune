@@ -264,9 +264,11 @@ pub fn tab_menu(s: &App, uid: &str) -> Vec<crate::session_menu::Line> {
     vec![Line::Sub { id: "tab-group:add".into(), title: opencode_i18n::t!("tabs.groups.addToGroup").into(), menu }]
 }
 
-fn reveal_manual_group(s: &App, gid: &str, tx: &mut Tx) {
-    if s.nav_surface() == crate::tabs::actions::NavSurface::TabGroups {
-        tx.scroll_into_view_in("tab-groups-scroll", format!("tg-head-manual:{gid}"));
+fn reveal_tab(s: &App, uid: &str, tx: &mut Tx) {
+    if s.nav_surface() == crate::tabs::actions::NavSurface::TabGroups
+        && let Some(t) = s.tab(uid)
+    {
+        tx.scroll_into_view_in("tab-groups-scroll", format!("tg-tab-{}", t.uid()));
     }
 }
 
@@ -275,8 +277,8 @@ pub fn run_tab_menu(s: &mut App, uid: &str, id: &str, tx: &mut Tx) -> bool {
     match rest {
         "new" => {
             create(s, Some(uid));
-            if let Some(gid) = s.tab(uid).and_then(|t| state(s).doc.manual_assignments.get(&tab_key(t)).cloned()) {
-                reveal_manual_group(s, &gid, tx);
+            if s.tab(uid).is_some_and(|t| state(s).doc.manual_assignments.contains_key(&tab_key(t))) {
+                reveal_tab(s, uid, tx);
             }
         }
         "out" => assign(s, uid, None),
@@ -285,8 +287,8 @@ pub fn run_tab_menu(s: &mut App, uid: &str, id: &str, tx: &mut Tx) -> bool {
                 let current = s.tab(uid).and_then(|t| state(s).doc.manual_assignments.get(&tab_key(t)).cloned());
                 let next = (current.as_deref() != Some(g)).then_some(g);
                 assign(s, uid, next);
-                if let Some(gid) = next {
-                    reveal_manual_group(s, gid, tx);
+                if next.is_some() {
+                    reveal_tab(s, uid, tx);
                 }
             }
             None => return false,

@@ -186,8 +186,8 @@ impl SessionMenuHost for App {
         crate::tabs::pins::menu_lines(self, server, id)
     }
 
-    fn run_pin_menu_extra(&mut self, server: &ServerKey, id: &str, menu_id: &str, _tx: &mut Tx) -> bool {
-        crate::tabs::pins::run_menu(self, server, id, menu_id)
+    fn run_pin_menu_extra(&mut self, server: &ServerKey, id: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        crate::tabs::pins::run_menu(self, server, id, menu_id, tx)
     }
 
     fn tab_menu_extra(&self, uid: &str) -> Vec<crate::session_menu::Line> {
@@ -217,7 +217,7 @@ impl SessionMenuHost for App {
         if self.settings.new_navigation_enabled() {
             if let Some(t) = self.tab(uid)
                 && !t.is_draft()
-                && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id)
+                && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id, tx)
             {
                 return true;
             }
