@@ -22,7 +22,7 @@ mod story {
     const FIRST: &str = "New session";
     const RENAMED: &str = "Add dark mode to the settings page";
 
-    pub const KEYS: &[Trigger] = &[replay(open), Trigger { key: 't', label: "Rename", run: toggle }];
+    const KEYS: &[Trigger] = &[replay(open), Trigger { key: 't', label: "Rename", run: toggle }];
 
     /// "New session", renamed 0.6 s later, as the server does a few seconds into a turn.
     fn open(s: &mut App, tx: &mut Play<App>) {
@@ -52,6 +52,3 @@ mod story {
         crate::stories::Story { path: "Header/Title change", scene: |s| crate::stories::stage(s, crate::stories::header_view), knobs: &[TITLE], keys: KEYS, variants: &[] },
     ]);
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-pub use story::KEYS;

@@ -111,4 +111,4 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{Pace, REPLY, queue, script, times};
+pub use native::{Pace, queue};

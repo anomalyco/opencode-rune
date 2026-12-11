@@ -65,7 +65,7 @@ mod disabled {
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
-pub use disabled::{SceneEntry, Stage, page, playground, scenes};
+pub use disabled::{Stage, page, playground, scenes};
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 mod enabled {
@@ -534,7 +534,7 @@ mod enabled {
 
         fn send(s: &mut App, tx: &mut Play<App>) { prompt(s, SEND_TEXT, false, tx); }
 
-        fn prompt(s: &mut App, text: &str, queue: bool, tx: &mut Tx) {
+        pub(crate) fn prompt(s: &mut App, text: &str, queue: bool, tx: &mut Tx) {
             *s.composer = TextEdit::new(text);
             s.submit(queue, tx);
         }
@@ -693,17 +693,20 @@ mod enabled {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
-pub use enabled::{SceneEntry, Stage, Story, Trigger, page, playground, replay, scenes, stories};
+pub use enabled::{Stage, page, playground, scenes};
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 #[allow(unused_imports)]
 pub(crate) use enabled::{COMPOSER_STORY_PATH, composer_view, frame, long_paste, sid, stage};
+#[cfg(not(target_arch = "wasm32"))]
+pub use enabled::{Story, Trigger, replay};
 #[cfg(not(target_arch = "wasm32"))]
 pub use enabled::native::STORY_LIST;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use enabled::native::{
     ROW_KNOBS, add_picture_reply, deliver_queued, emit, header_view, last_tool_group_key,
-    opening_view, ordered, queue, scroll_key, serve_pictures, session_view, stream_open, watch,
+    opening_view, ordered, prompt, queue, scroll_key, serve_pictures, session_view, stream_open,
+    watch,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub(crate) use enabled::native::{history_view, ticking_view};
