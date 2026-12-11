@@ -3,28 +3,71 @@
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use super::machine::{ClockSample, PageEffect, PageEvent, PageState, page_step};
+use super::machine::{ClockSample, PageEffect, PageEvent, PageState, Visibility, page_step};
 use super::{ClearTimeout, with_idle};
 use crate::client::Server;
 use crate::client::worker::CONNECT_TIMEOUT;
 
 /// Hard bound for the non-disruptive `/api/info` resume probe.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Probe latency above which silence on the existing SSE stream counts as suspicious (e.g. fresh
-/// TCP/TLS renegotiation over cellular while the old Wi-Fi SSE socket stays hung).
-const PROBE_SUSPECT_MS: u64 = 900;
 
 static RETRY: AtomicU64 = AtomicU64::new(0);
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static CONTROLS: RefCell<Vec<Weak<RefCell<PageControl>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `Send + Sync` shutdown handle for one spawned `wasm32` SSE stream task. Calling [`close`]
+/// marks the stream closed, aborts any active fetch or probe, and wakes any parked
+/// `wait_until_resumed` or sleeping `wait_retry` promise so DOM listeners drop immediately.
+pub(in crate::client) struct WebStreamHandle {
+    id: u64,
+    closed: Arc<AtomicBool>,
+}
+
+impl WebStreamHandle {
+    pub(super) fn new() -> (Self, u64, Arc<AtomicBool>) {
+        let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let closed = Arc::new(AtomicBool::new(false));
+        (Self { id, closed: Arc::clone(&closed) }, id, closed)
+    }
+
+    pub(in crate::client) fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            shutdown_control(self.id);
+        }
+    }
+}
+
+fn shutdown_control(id: u64) {
+    let target = CONTROLS.with(|list| {
+        let mut list = list.borrow_mut();
+        let mut found = None;
+        list.retain(|weak| {
+            let Some(ctrl) = weak.upgrade() else { return false };
+            if ctrl.try_borrow().is_ok_and(|c| c.id == id) {
+                found = Some(ctrl);
+                return false;
+            }
+            true
+        });
+        if list.capacity() > 16 && list.len() <= 4 {
+            list.shrink_to(8);
+        }
+        found
+    });
+    if let Some(ctrl) = target {
+        apply_page_event_inner(&ctrl, PageEvent::Close, false);
+    }
 }
 
 pub(super) fn current_retry_generation() -> u64 {
@@ -128,6 +171,8 @@ struct ProbeLaunch {
 }
 
 pub(super) struct PageControl {
+    id: u64,
+    closed: Arc<AtomicBool>,
     server: Server,
     loopback: bool,
     state: PageState,
@@ -141,13 +186,24 @@ pub(super) struct PageControl {
 }
 
 impl PageControl {
-    pub(super) fn new(server: Server, loopback: bool) -> Rc<RefCell<Self>> {
+    pub(super) fn new(id: u64, closed: Arc<AtomicBool>, server: Server, loopback: bool) -> Rc<RefCell<Self>> {
         let now = ClockSample::now();
-        let initial_page = match web_sys::window().and_then(|w| w.document()) {
-            Some(doc) if doc.hidden() => PageState::Background { last_activity: now },
-            _ => PageState::Foreground { last_activity: now },
+        let initial_page = match web_sys::window() {
+            Some(win) => {
+                let hidden = win.document().is_some_and(|doc| doc.hidden());
+                if !is_window_online(&win, loopback) {
+                    PageState::Offline { visibility: Visibility::from_visible(!hidden), wake: None }
+                } else if hidden {
+                    PageState::Background { last_activity: now }
+                } else {
+                    PageState::Foreground { last_activity: now }
+                }
+            }
+            None => PageState::Foreground { last_activity: now },
         };
         let control = Rc::new(RefCell::new(Self {
+            id,
+            closed,
             server,
             loopback,
             state: initial_page,
@@ -186,7 +242,7 @@ fn apply_page_event_inner(control: &Rc<RefCell<PageControl>>, event: PageEvent, 
                 let retry_wake = ctrl.retry_wake.take();
                 (true, None, None, retry_wake, parked_wake, None)
             }
-            PageEffect::Suspend => {
+            PageEffect::Suspend | PageEffect::Close => {
                 ctrl.revision = ctrl.revision.wrapping_add(1);
                 let stream_abort = ctrl.active.take().map(ActiveStream::into_abort);
                 let probe_abort = cancel_probe(&mut ctrl.probe);
@@ -282,9 +338,7 @@ fn apply_page_event_inner(control: &Rc<RefCell<PageControl>>, event: PageEvent, 
 }
 
 async fn run_probe(control: Rc<RefCell<PageControl>>, launch: ProbeLaunch) {
-    let started = ClockSample::now();
     let ok = probe_info(&launch.server, &launch.abort).await;
-    let probe_ms = ClockSample::now().elapsed_ms_since(started);
 
     let (stream_abort, retry_wake) = {
         let mut ctrl = control.borrow_mut();
@@ -302,8 +356,7 @@ async fn run_probe(control: Rc<RefCell<PageControl>>, launch: ProbeLaunch) {
         }
         let sse_spoke = ctrl.activity_seq != launch.start_activity_seq;
         let net_changed = ctrl.network_epoch != launch.start_network_epoch;
-        let suspect = !ok || (!sse_spoke && (probe_ms >= PROBE_SUSPECT_MS || net_changed));
-        if !suspect {
+        if sse_spoke || (ok && !net_changed) {
             return;
         }
         ctrl.revision = ctrl.revision.wrapping_add(1);
@@ -340,7 +393,9 @@ async fn probe_info(server: &Server, abort: &web_sys::AbortController) -> bool {
     let Ok(resp) = resp.dyn_into::<web_sys::Response>() else {
         return false;
     };
-    let ok = resp.ok();
+    // Require a JSON content-type so a captive-portal `200 OK` HTML login page does not pass.
+    let content_type = resp.headers().get("content-type").ok().flatten().unwrap_or_default();
+    let ok = resp.ok() && content_type.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"json"));
     if let Some(body) = resp.body() {
         let cancel = body.cancel();
         wasm_bindgen_futures::spawn_local(async move {
@@ -352,6 +407,11 @@ async fn probe_info(server: &Server, abort: &web_sys::AbortController) -> bool {
 
 pub(super) fn is_parked(control: &Rc<RefCell<PageControl>>) -> bool {
     control.borrow().state.is_parked()
+}
+
+pub(super) fn is_closed(control: &Rc<RefCell<PageControl>>) -> bool {
+    let ctrl = control.borrow();
+    ctrl.state.is_closed() || ctrl.closed.load(Ordering::Acquire)
 }
 
 pub(super) fn page_revision(control: &Rc<RefCell<PageControl>>) -> u64 {
@@ -570,9 +630,17 @@ impl Drop for StreamGuard {
 }
 
 pub(super) async fn wait_until_resumed(control: &Rc<RefCell<PageControl>>) {
-    while is_parked(control) {
+    while is_parked(control) && !is_closed(control) {
         let promise = js_sys::Promise::new(&mut |resolve, _| {
-            if let Err(resolve) = control.borrow_mut().state.set_parked_wake(resolve) {
+            let immediate = {
+                let mut ctrl = control.borrow_mut();
+                if ctrl.closed.load(Ordering::Acquire) {
+                    Some(resolve)
+                } else {
+                    ctrl.state.set_parked_wake(resolve).err()
+                }
+            };
+            if let Some(resolve) = immediate {
                 resolve.call0(&JsValue::NULL).ok();
             }
         });
@@ -588,13 +656,16 @@ pub(super) enum WaitOutcome {
 
 /// Sleeps up to `delay_ms` using one browser `setTimeout` raced against an event-driven wake
 /// promise (zero periodic polling wakeups), returning immediately on `wake_reconnects()`, page
-/// lifecycle resyncs, or suspension.
+/// lifecycle resyncs, suspension, or hub shutdown.
 pub(super) async fn wait_retry(
     control: &Rc<RefCell<PageControl>>,
     delay_ms: u64,
     generation: u64,
     revision: u64,
 ) -> WaitOutcome {
+    if is_closed(control) {
+        return WaitOutcome::Interrupted;
+    }
     if is_parked(control) {
         wait_until_resumed(control).await;
         return WaitOutcome::Interrupted;
@@ -616,11 +687,22 @@ pub(super) async fn wait_retry(
     let _clear = ClearTimeout(handle);
 
     let wake_promise = js_sys::Promise::new(&mut |resolve, _| {
-        let mut ctrl = control.borrow_mut();
-        if current_retry_generation() != generation || ctrl.revision != revision || ctrl.state.is_parked() {
+        let immediate = {
+            let mut ctrl = control.borrow_mut();
+            if current_retry_generation() != generation
+                || ctrl.revision != revision
+                || ctrl.state.is_parked()
+                || ctrl.state.is_closed()
+                || ctrl.closed.load(Ordering::Acquire)
+            {
+                Some(resolve)
+            } else {
+                ctrl.retry_wake = Some(resolve);
+                None
+            }
+        };
+        if let Some(resolve) = immediate {
             resolve.call0(&JsValue::NULL).ok();
-        } else {
-            ctrl.retry_wake = Some(resolve);
         }
     });
 
@@ -629,6 +711,9 @@ pub(super) async fn wait_retry(
     control.borrow_mut().retry_wake = None;
     drop(_clear);
 
+    if is_closed(control) {
+        return WaitOutcome::Interrupted;
+    }
     if is_parked(control) {
         wait_until_resumed(control).await;
         return WaitOutcome::Interrupted;

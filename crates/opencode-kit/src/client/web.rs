@@ -17,10 +17,12 @@ use rune_core::time::Instant;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-pub(super) use self::lifecycle::wake_reconnects;
+use std::sync::atomic::Ordering;
+
+pub(super) use self::lifecycle::{WebStreamHandle, wake_reconnects};
 use self::lifecycle::{
     PageControl, PageListeners, StreamGuard, WaitOutcome, apply_page_event,
-    current_retry_generation, is_parked, page_revision, wait_retry, wait_until_resumed,
+    current_retry_generation, is_closed, is_parked, page_revision, wait_retry, wait_until_resumed,
 };
 use self::machine::{ClockSample, PageEvent};
 use super::sse::{FRAME_LIMIT, FrameAccumulator, LINE_SHRINK_FLOOR, LINE_SHRINK_TRIGGER, OwnedDelta, ParsedFrame};
@@ -60,15 +62,29 @@ impl Server {
 /// The event stream, reopened with backoff after each drop, until `inbox` closes: a task on the
 /// page's event loop that waits on the network, never on the main thread.
 pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Incoming>, wake: &Waker) {
+    drop(start_events(server, idle, inbox_tx, wake));
+}
+
+/// Starts a browser event stream and returns a [`WebStreamHandle`] whose [`WebStreamHandle::close`]
+/// wakes parked or retrying tasks immediately so DOM listeners release on hub teardown.
+pub(super) fn start_events(server: &Server, idle: Duration, inbox_tx: &Sender<Incoming>, wake: &Waker) -> WebStreamHandle {
+    let (handle, id, closed) = WebStreamHandle::new();
     let (server, inbox_tx, wake) = (server.clone(), inbox_tx.clone(), wake.clone());
     wasm_bindgen_futures::spawn_local(async move {
+        if closed.load(Ordering::Acquire) {
+            return;
+        }
         let loopback = super::http::loopback(&server.base);
-        let control = PageControl::new(server.clone(), loopback);
+        let control = PageControl::new(id, closed, server.clone(), loopback);
         let _listeners = PageListeners::attach(&control);
         let mut state = StreamState::Initial;
-        while !matches!(state, StreamState::Closed) {
+        while !matches!(state, StreamState::Closed) && !is_closed(&control) {
             if is_parked(&control) {
                 wait_until_resumed(&control).await;
+                if is_closed(&control) {
+                    stream_step(&mut state, StreamEvent::Closed);
+                    return;
+                }
                 continue;
             }
             let generation = current_retry_generation();
@@ -76,6 +92,10 @@ pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Inc
             match events(&server, idle, &inbox_tx, &wake, &mut state, &control).await {
                 Ok(()) => return,
                 Err(e) => {
+                    if is_closed(&control) {
+                        stream_step(&mut state, StreamEvent::Closed);
+                        return;
+                    }
                     for effect in stream_step(&mut state, StreamEvent::Failed { error: e, loopback, now: Instant::now() }) {
                         match effect {
                             StreamEffect::ReportDown { error, wake: news } => {
@@ -89,6 +109,10 @@ pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Inc
                             }
                             StreamEffect::Wait { delay_ms } => {
                                 let outcome = wait_retry(&control, delay_ms, generation, revision).await;
+                                if is_closed(&control) {
+                                    stream_step(&mut state, StreamEvent::Closed);
+                                    return;
+                                }
                                 let ev = match outcome {
                                     WaitOutcome::Elapsed => StreamEvent::WaitElapsed,
                                     WaitOutcome::Interrupted => StreamEvent::Woken,
@@ -102,6 +126,7 @@ pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Inc
             }
         }
     });
+    handle
 }
 
 /// Per-chunk SSE frame sink for the browser stream: coalesces consecutive same-key text/reasoning
@@ -218,6 +243,7 @@ async fn events(
         response.body().ok_or_else(|| page("no body"))?.get_reader().dyn_into().map_err(|_| page("no reader"))?;
     guard.set_reader(reader);
     let mut pending: Vec<u8> = Vec::new();
+    let mut scan_from: usize = 0;
     let mut accumulator = FrameAccumulator::new();
     loop {
         let read_timeout = if matches!(state, StreamState::Open { .. }) {
@@ -237,17 +263,8 @@ async fn events(
         }
         apply_page_event(control, PageEvent::Activity { now: ClockSample::now() });
         let data: js_sys::Uint8Array = js_sys::Reflect::get(&chunk, &"value".into()).map_err(|_| page("no event bytes"))?.unchecked_into();
-        let chunk_len = data.length() as usize;
-        if pending.len().saturating_add(chunk_len) > FRAME_LIMIT {
-            return Err(down(WireKind::TooLarge { limit: FRAME_LIMIT as u64, length: None }));
-        }
-        if chunk_len > 0 {
-            let start = pending.len();
-            pending.resize(start + chunk_len, 0);
-            data.copy_to(&mut pending[start..]);
-        }
+        let total_len = data.length() as usize;
 
-        let mut cursor = 0usize;
         let mut sink = WebChunkSink {
             state,
             inbox,
@@ -257,18 +274,59 @@ async fn events(
             pending_delta: None,
         };
         let mut parse_err: Option<WireError> = None;
-        while let Some(rel) = pending[cursor..].iter().position(|&b| b == b'\n') {
-            let line_bytes = &pending[cursor..cursor + rel];
-            cursor += rel + 1;
-            let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-            let line = String::from_utf8_lossy(line_bytes);
-            match accumulator.step_borrowed(&line, |frame| sink.push_frame(frame)) {
-                Ok(Some(false)) => break,
-                Ok(_) => {}
-                Err(err) => {
-                    parse_err = Some(err);
+        let mut off: usize = 0;
+        while off < total_len && !sink.inbox_closed && parse_err.is_none() {
+            let avail = FRAME_LIMIT.saturating_sub(pending.len());
+            if avail == 0 {
+                parse_err = Some(down(WireKind::TooLarge { limit: FRAME_LIMIT as u64, length: None }));
+                break;
+            }
+            let take = (total_len - off).min(avail);
+            let start = pending.len();
+            pending.resize(start + take, 0);
+            if off == 0 && take == total_len {
+                data.copy_to(&mut pending[start..]);
+            } else {
+                data.subarray(off as u32, (off + take) as u32).copy_to(&mut pending[start..]);
+            }
+            off += take;
+
+            let mut cursor = 0usize;
+            while let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+                let nl = scan_from + rel;
+                let line_bytes = &pending[cursor..nl];
+                // `+ 1` counts the terminating `\n`, matching `SseLineBuffer::feed`.
+                if line_bytes.len().saturating_add(1) > FRAME_LIMIT {
+                    parse_err = Some(down(WireKind::TooLarge { limit: FRAME_LIMIT as u64, length: None }));
                     break;
                 }
+                cursor = nl + 1;
+                scan_from = cursor;
+                let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                let line = String::from_utf8_lossy(line_bytes);
+                match accumulator.step_borrowed(&line, |frame| sink.push_frame(frame)) {
+                    Ok(Some(false)) => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        parse_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if cursor > 0 {
+                if cursor == pending.len() {
+                    pending.clear();
+                    scan_from = 0;
+                } else {
+                    pending.drain(..cursor);
+                    scan_from = pending.len();
+                }
+            } else {
+                scan_from = pending.len();
+            }
+            if parse_err.is_none() && !sink.inbox_closed && pending.len() >= FRAME_LIMIT {
+                parse_err = Some(down(WireKind::TooLarge { limit: FRAME_LIMIT as u64, length: None }));
+                break;
             }
         }
         if !sink.inbox_closed
@@ -277,14 +335,7 @@ async fn events(
         {
             parse_err = Some(err);
         }
-        if cursor > 0 {
-            if cursor == pending.len() {
-                pending.clear();
-            } else {
-                pending.drain(..cursor);
-            }
-        }
-        if pending.is_empty() && pending.capacity() > LINE_SHRINK_TRIGGER {
+        if pending.len() <= LINE_SHRINK_FLOOR && pending.capacity() > LINE_SHRINK_TRIGGER {
             pending.shrink_to(LINE_SHRINK_FLOOR);
         }
         if sink.woke {
