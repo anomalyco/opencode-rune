@@ -11,8 +11,8 @@
 //!
 //! Restored and maintenance-trimmed parked drafts keep only durable [`DehydratedFile`] stubs in
 //! their original attachment order until the draft is activated in the composer; only then are
-//! its bytes read on the storage thread and delivered into the composer, while in-flight and
-//! unhydrated stubs continue to encode verbatim so saves never drop attachments.
+//! its bytes read on the storage thread and inserted back at their original slots, while
+//! in-flight and unhydrated stubs continue to encode verbatim so saves never drop attachments.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -26,6 +26,21 @@ use serde_json::Value;
 
 use crate::state::{map_has_slack, set_has_slack, shrink_map_2x, shrink_set_2x};
 use crate::{ContextFile, DehydratedFile, Parked, ParkedFile, RestoreHost};
+
+/// An in-flight or retained-unhydrated attachment stub tagged with its original attachment slot
+/// index so out-of-order SQLite blob arrivals reinsert at their exact original positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobStub {
+    pub slot: usize,
+    pub meta: DehydratedFile,
+    pub(crate) retried: bool,
+}
+
+impl BlobStub {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.meta.estimated_bytes()
+    }
+}
 
 /// Which blob holds which attachment's bytes, as far as this run knows.
 #[derive(Default)]
@@ -41,17 +56,17 @@ pub struct Blobs {
     /// Lock-free flag set after pushing into `arrived` so idle polls skip locking the mutex.
     has_arrived: Arc<AtomicBool>,
     /// Active-tab files whose bytes are currently being hydrated from SQLite, by draft key.
-    pending: HashMap<String, Vec<DehydratedFile>>,
-    /// Active-tab durable stubs whose `get_blob` returned `None`: kept verbatim in saves and
-    /// folded back into `Parked::files` on park so a read miss never silently drops metadata.
-    unhydrated: HashMap<String, Vec<DehydratedFile>>,
+    pending: HashMap<String, Vec<BlobStub>>,
+    /// Active-tab durable stubs retained after a read miss or deferred while editing a queued
+    /// prompt: kept verbatim in saves and folded back into `Parked::files` on park.
+    unhydrated: HashMap<String, Vec<BlobStub>>,
     /// Grows when what the drafts' documents name changes (an id known, a file in).
     pub revision: u64,
 }
 
 enum Arrival {
     Stored { at: usize, bytes: Weak<[u8]>, id: String },
-    Read { draft: String, meta: DehydratedFile, bytes: Option<Vec<u8>> },
+    Read { draft: String, slot: usize, meta: DehydratedFile, retried: bool, bytes: Option<Vec<u8>> },
 }
 
 fn address(bytes: &Arc<[u8]>) -> usize {
@@ -73,18 +88,23 @@ impl Blobs {
     }
 
     /// Draft `key`'s files currently hydrating from SQLite.
-    pub fn pending_for(&self, key: &str) -> Option<&[DehydratedFile]> {
+    pub fn pending_for(&self, key: &str) -> Option<&[BlobStub]> {
         self.pending.get(key).map(Vec::as_slice)
     }
 
-    /// Draft `key`'s durable stubs retained after an unsuccessful `get_blob` read.
-    pub fn unhydrated_for(&self, key: &str) -> Option<&[DehydratedFile]> {
+    /// Draft `key`'s durable stubs retained after a read miss or queue-edit defer.
+    pub fn unhydrated_for(&self, key: &str) -> Option<&[BlobStub]> {
         self.unhydrated.get(key).map(Vec::as_slice)
     }
 
     /// Whether draft `key` has in-flight SQLite blob reads.
     pub fn has_pending_for(&self, key: &str) -> bool {
         self.pending.get(key).is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether draft `key` has retained unhydrated stubs that have not yet been retried.
+    pub fn has_retryable_unhydrated(&self, key: &str) -> bool {
+        self.unhydrated.get(key).is_some_and(|v| v.iter().any(|s| !s.retried))
     }
 
     /// Whether draft `key` has either in-flight blob reads or retained unhydrated stubs.
@@ -98,7 +118,7 @@ impl Blobs {
             .into_iter()
             .flatten()
             .chain(self.unhydrated_for(key).into_iter().flatten())
-            .cloned()
+            .map(|s| s.meta.clone())
             .collect()
     }
 
@@ -107,9 +127,47 @@ impl Blobs {
         self.pending.keys().chain(self.unhydrated.keys())
     }
 
-    /// Removes and returns retained unhydrated stubs for `key` (when parking a shown draft).
-    pub(crate) fn take_unhydrated(&mut self, key: &str) -> Vec<DehydratedFile> {
-        self.unhydrated.remove(key).unwrap_or_default()
+    /// Count of still-missing (`pending` + `unhydrated`) stubs positioned before `slot`.
+    pub(crate) fn count_earlier_stubs(&self, key: &str, slot: usize) -> usize {
+        self.pending_for(key)
+            .into_iter()
+            .flatten()
+            .chain(self.unhydrated_for(key).into_iter().flatten())
+            .filter(|s| s.slot < slot)
+            .count()
+    }
+
+    /// Removes and returns retained unhydrated `(slot, meta)` stubs for `key` (when parking).
+    pub(crate) fn take_unhydrated(&mut self, key: &str) -> Vec<(usize, DehydratedFile)> {
+        self.unhydrated
+            .remove(key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.slot, s.meta))
+            .collect()
+    }
+
+    /// Removes and returns unhydrated stubs with `retried == false` for retry/re-hydration,
+    /// leaving already-retried stubs intact in `unhydrated`.
+    pub(crate) fn take_retryable_unhydrated(&mut self, key: &str) -> Vec<(usize, DehydratedFile)> {
+        let Some(list) = self.unhydrated.get_mut(key) else {
+            return Vec::new();
+        };
+        let mut retry = Vec::new();
+        let mut keep = Vec::new();
+        for stub in std::mem::take(list) {
+            if !stub.retried {
+                retry.push((stub.slot, stub.meta));
+            } else {
+                keep.push(stub);
+            }
+        }
+        if keep.is_empty() {
+            self.unhydrated.remove(key);
+        } else {
+            *list = keep;
+        }
+        retry
     }
 
     /// Lock-free check whether storage answers are queued (avoids atomic writes on idle frames).
@@ -117,8 +175,14 @@ impl Blobs {
         self.has_arrived.load(Ordering::Acquire)
     }
 
-    /// Cancels in-flight reads and clears retained unhydrated stubs for `key` (on send, promote,
-    /// clear, or tab tear) so late arrivals never resurrect a cleared draft.
+    /// Cancels only in-flight reads for `key`, preserving any retained `unhydrated` stubs so
+    /// Send after an exhausted retry never silently wipes durable attachment metadata.
+    pub(crate) fn clear_pending(&mut self, key: &str) -> bool {
+        self.pending.remove(key).is_some()
+    }
+
+    /// Cancels in-flight reads and clears retained unhydrated stubs for `key` (on discard,
+    /// promote, or tab tear) so late arrivals never resurrect a cleared draft.
     pub(crate) fn clear_draft(&mut self, key: &str) -> bool {
         self.pending.remove(key).is_some() | self.unhydrated.remove(key).is_some()
     }
@@ -152,12 +216,12 @@ impl Blobs {
             .saturating_add(
                 self.pending
                     .capacity()
-                    .saturating_mul(size_of::<String>() + size_of::<Vec<DehydratedFile>>() + 1),
+                    .saturating_mul(size_of::<String>() + size_of::<Vec<BlobStub>>() + 1),
             )
             .saturating_add(
                 self.unhydrated
                     .capacity()
-                    .saturating_mul(size_of::<String>() + size_of::<Vec<DehydratedFile>>() + 1),
+                    .saturating_mul(size_of::<String>() + size_of::<Vec<BlobStub>>() + 1),
             );
         for (_, id, _) in self.ids.values() {
             total = total.saturating_add(id.capacity());
@@ -165,9 +229,9 @@ impl Blobs {
         for (k, list) in self.pending.iter().chain(&self.unhydrated) {
             total = total
                 .saturating_add(k.capacity())
-                .saturating_add(list.capacity().saturating_mul(size_of::<DehydratedFile>()));
-            for d in list {
-                total = total.saturating_add(d.estimated_bytes());
+                .saturating_add(list.capacity().saturating_mul(size_of::<BlobStub>()));
+            for s in list {
+                total = total.saturating_add(s.estimated_bytes());
             }
         }
         let arrived = self.arrived.try_lock();
@@ -176,7 +240,7 @@ impl Blobs {
             for item in arrived.iter() {
                 match item {
                     Arrival::Stored { id, .. } => total = total.saturating_add(id.capacity()),
-                    Arrival::Read { draft, meta, bytes } => {
+                    Arrival::Read { draft, meta, bytes, .. } => {
                         total = total
                             .saturating_add(draft.capacity())
                             .saturating_add(meta.estimated_bytes())
@@ -192,8 +256,8 @@ impl Blobs {
         if self.ids.len() >= 64 {
             self.ids.retain(|_, (w, _, _)| w.strong_count() > 0);
         }
-        let keep_confirmed = confirmed
-            || self.ids.get(&at).is_some_and(|(w, _, c)| *c && w.strong_count() > 0);
+        let keep_confirmed =
+            confirmed || self.ids.get(&at).is_some_and(|(w, _, c)| *c && w.strong_count() > 0);
         self.ids.insert(at, (weak, id, keep_confirmed));
     }
 }
@@ -213,7 +277,7 @@ impl Default for PartsFiles<'_> {
 }
 
 impl PartsFiles<'_> {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Loaded(f) => f.is_empty(),
             Self::Parked(f) => f.is_empty(),
@@ -327,8 +391,8 @@ pub fn encode(
     shell: bool,
     parts: Option<Parts<'_>>,
     blobs: &Blobs,
-    pending: Option<&[DehydratedFile]>,
-    unhydrated: Option<&[DehydratedFile]>,
+    pending: Option<&[BlobStub]>,
+    unhydrated: Option<&[BlobStub]>,
 ) -> Option<String> {
     let rich = parts.filter(|p| p.any(text));
     let has_stubs = !pending.is_none_or(<[_]>::is_empty) || !unhydrated.is_none_or(<[_]>::is_empty);
@@ -363,7 +427,8 @@ pub fn encode(
             }
         }
     }
-    for d in pending.into_iter().flatten().chain(unhydrated.into_iter().flatten()) {
+    for stub in pending.into_iter().flatten().chain(unhydrated.into_iter().flatten()) {
+        let d = &stub.meta;
         files.push(FileDoc::Blob {
             name: &d.name,
             mime: &d.mime,
@@ -451,21 +516,26 @@ pub fn decode(d: &Value) -> Decoded {
     Decoded { text, shell: d["mode"].as_str() == Some("shell"), parked }
 }
 
-/// Starts async SQLite blob reads for `files` when draft `key` becomes active in the composer;
-/// bytes arrive on a later poll via [`poll_draft_files`].
-pub fn hydrate_draft_files(host: &mut dyn RestoreHost, key: &str, files: Vec<DehydratedFile>) {
+fn dispatch_blob_reads(
+    host: &mut dyn RestoreHost,
+    key: &str,
+    files: Vec<(usize, DehydratedFile)>,
+    retried: bool,
+) {
     if files.is_empty() {
         return;
     }
     let (arrived, has_arrived) = {
         let blobs = &mut host.restore_mut().blobs;
-        blobs.pending.entry(key.to_owned()).or_default().extend(files.iter().cloned());
+        blobs.pending.entry(key.to_owned()).or_default().extend(
+            files.iter().map(|(slot, meta)| BlobStub { slot: *slot, meta: meta.clone(), retried }),
+        );
         (blobs.arrived.clone(), blobs.has_arrived.clone())
     };
     let wake = host.waker();
     let key = key.to_owned();
     host.with_storage(Box::new(move |s| {
-        for meta in files {
+        for (slot, meta) in files {
             let (arrived, has_arrived, wake, draft) =
                 (arrived.clone(), has_arrived.clone(), wake.clone(), key.clone());
             let id = meta.blob_id.clone();
@@ -475,7 +545,7 @@ pub fn hydrate_draft_files(host: &mut dyn RestoreHost, key: &str, files: Vec<Deh
                     arrived
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(Arrival::Read { draft, meta, bytes });
+                        .push(Arrival::Read { draft, slot, meta, retried, bytes });
                     has_arrived.store(true, Ordering::Release);
                     if let Some(w) = wake {
                         w();
@@ -484,6 +554,47 @@ pub fn hydrate_draft_files(host: &mut dyn RestoreHost, key: &str, files: Vec<Deh
             );
         }
     }));
+}
+
+/// Starts async SQLite blob reads for `files` at their original attachment slots.
+pub(crate) fn hydrate_draft_files_indexed(
+    host: &mut dyn RestoreHost,
+    key: &str,
+    files: Vec<(usize, DehydratedFile)>,
+) {
+    dispatch_blob_reads(host, key, files, false);
+}
+
+/// Starts async SQLite blob reads for `files` appended after the composer's current attachments.
+pub fn hydrate_draft_files(host: &mut dyn RestoreHost, key: &str, files: Vec<DehydratedFile>) {
+    let base = host.attach_files().len();
+    let indexed = files.into_iter().enumerate().map(|(i, m)| (base + i, m)).collect();
+    dispatch_blob_reads(host, key, indexed, false);
+}
+
+/// Re-queues any non-retried retained `unhydrated` stubs for `key` into `pending` (used on Send
+/// to retry transient read misses once, or on leaving a queue edit to hydrate deferred stubs).
+/// Returns `true` when at least one blob read was queued.
+pub fn retry_unhydrated_draft_files(
+    host: &mut dyn RestoreHost,
+    key: &str,
+    mark_retried: bool,
+) -> bool {
+    if !host.restore().blobs.has_retryable_unhydrated(key) {
+        return false;
+    }
+    let files = host.restore_mut().blobs.take_retryable_unhydrated(key);
+    if files.is_empty() {
+        return false;
+    }
+    dispatch_blob_reads(host, key, files, mark_retried);
+    true
+}
+
+fn park_dehydrated_at(host: &mut dyn RestoreHost, draft: String, slot: usize, meta: DehydratedFile) {
+    let files = &mut host.restore_mut().parked.entry(draft).or_default().files;
+    let idx = slot.min(files.len());
+    files.insert(idx, ParkedFile::Dehydrated(meta));
 }
 
 /// Every poll: drafts' new files go to be stored (and hashed) off the UI thread, and what the
@@ -541,11 +652,11 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
                 // Speculative `put_blob` enqueue is NOT confirmed durable on disk (`confirmed = false`).
                 blobs.insert_id(at, bytes, id, false);
             }
-            Arrival::Read { draft, mut meta, bytes } => {
+            Arrival::Read { draft, slot, mut meta, retried, bytes } => {
                 let still_pending = {
                     let blobs = &mut host.restore_mut().blobs;
                     if let Some(list) = blobs.pending.get_mut(&draft)
-                        && let Some(pos) = list.iter().position(|e| e == &meta)
+                        && let Some(pos) = list.iter().position(|e| e.slot == slot && e.meta == meta)
                     {
                         list.remove(pos);
                         if list.is_empty() {
@@ -559,49 +670,58 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
                 if !still_pending {
                     continue;
                 }
+                let holds = crate::parked::composer_holds(host, &draft);
+                let queue_editing = holds && host.active_queue_edit_stash(&draft).is_some();
                 match bytes {
-                    Some(b) => {
-                        if crate::parked::composer_holds(host, &draft) {
-                            let file = Attachment {
-                                mime: meta.mime,
-                                name: meta.name,
-                                bytes: Arc::from(b),
-                                media: None,
-                            };
-                            // Confirmed durable on SQLite disk (`confirmed = true`).
-                            host.restore_mut().blobs.insert_id(
-                                address(&file.bytes),
-                                Arc::downgrade(&file.bytes),
-                                meta.blob_id,
-                                true,
-                            );
-                            host.push_attach_file(file);
-                            shown = true;
-                        } else {
-                            // User switched away while reading: keep dehydrated and drop `b` now.
-                            if meta.size == 0 {
-                                meta.size = b.len();
-                            }
-                            host.restore_mut()
-                                .parked
-                                .entry(draft)
-                                .or_default()
-                                .files
-                                .push(ParkedFile::Dehydrated(meta));
+                    Some(b) if holds && !queue_editing => {
+                        let earlier = host.restore().blobs.count_earlier_stubs(&draft, slot);
+                        let insert_at = slot.saturating_sub(earlier);
+                        let file = Attachment {
+                            mime: meta.mime,
+                            name: meta.name,
+                            bytes: Arc::from(b),
+                            media: None,
+                        };
+                        // Confirmed durable on SQLite disk (`confirmed = true`).
+                        host.restore_mut().blobs.insert_id(
+                            address(&file.bytes),
+                            Arc::downgrade(&file.bytes),
+                            meta.blob_id,
+                            true,
+                        );
+                        host.insert_attach_file_at(insert_at, file);
+                        shown = true;
+                    }
+                    Some(b) if holds => {
+                        // A queued prompt edit owns the composer right now: never attach a draft's
+                        // hydrating blob to the queued prompt; hold as unhydrated until edit ends.
+                        if meta.size == 0 {
+                            meta.size = b.len();
                         }
+                        host.restore_mut().blobs.unhydrated.entry(draft).or_default().push(BlobStub {
+                            slot,
+                            meta,
+                            retried: false,
+                        });
+                    }
+                    Some(b) => {
+                        // User switched away while reading: keep dehydrated at original slot.
+                        if meta.size == 0 {
+                            meta.size = b.len();
+                        }
+                        park_dehydrated_at(host, draft, slot, meta);
                     }
                     None => {
                         // Never drop durable attachment metadata on a read miss/failure: preserve
-                        // the stub so saves keep `{ blob: { id } }` intact and future opens retry.
-                        if crate::parked::composer_holds(host, &draft) {
-                            host.restore_mut().blobs.unhydrated.entry(draft).or_default().push(meta);
+                        // the stub so saves keep `{ blob: { id } }` intact and future opens/sends retry.
+                        if holds {
+                            host.restore_mut().blobs.unhydrated.entry(draft).or_default().push(BlobStub {
+                                slot,
+                                meta,
+                                retried,
+                            });
                         } else {
-                            host.restore_mut()
-                                .parked
-                                .entry(draft)
-                                .or_default()
-                                .files
-                                .push(ParkedFile::Dehydrated(meta));
+                            park_dehydrated_at(host, draft, slot, meta);
                         }
                     }
                 }

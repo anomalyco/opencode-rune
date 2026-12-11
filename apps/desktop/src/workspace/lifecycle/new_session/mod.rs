@@ -515,7 +515,15 @@ impl App {
         self.demote_session(session, &draft, &directory);
         self.forget_history(|_, id| id == session);
         if let Some(key) = crate::restore::draft_key(&Route::here(session.to_owned())) {
-            self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&key);
+            let follow_up = (!on_session && self.capture_draft(&draft).is_empty())
+                .then(|| self.capture_draft(&key))
+                .filter(|d| !d.is_empty());
+            self.cancel_draft_blobs(&key);
+            self.kernel.slots.get_mut(&crate::restore::RESTORE).drafts.remove(&key);
+            if let Some(follow_up) = follow_up {
+                self.kernel.slots.get_mut(&crate::restore::RESTORE).parked.remove(&key);
+                self.apply_draft(&draft, follow_up);
+            }
         }
         if on_session {
             self.composer.clear();

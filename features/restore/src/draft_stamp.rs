@@ -10,9 +10,9 @@ use opencode_kit::model::{Attachment, PromptComment};
 use opencode_kit::servers::{ServerKey, TabKey};
 use opencode_runtime::composer_mode::Mode;
 
-use crate::draft_doc::PartsFiles;
+use crate::draft_doc::{BlobStub, PartsFiles};
 use crate::state::{DraftText, fnv1a64};
-use crate::{ContextFile, DehydratedFile, Parked, ParkedFile, RestoreHost, RestoreRoute, draft_doc};
+use crate::{ContextFile, Parked, ParkedFile, RestoreHost, RestoreRoute, draft_doc};
 
 struct HashWriter<'a, H>(&'a mut H);
 
@@ -93,8 +93,8 @@ struct DraftEntry<'a, P, Q> {
     context: &'a [ContextFile],
     quotes: Q,
     blobs: &'a draft_doc::Blobs,
-    pending: Option<&'a [DehydratedFile]>,
-    unhydrated: Option<&'a [DehydratedFile]>,
+    pending: Option<&'a [BlobStub]>,
+    unhydrated: Option<&'a [BlobStub]>,
 }
 
 struct DraftStampAcc {
@@ -187,7 +187,8 @@ impl DraftStampAcc {
                 // Matches `draft_doc::encode`'s `rich.unwrap_or_default()` when only stubs exist.
                 (Option::<usize>::None, 0usize, 0usize, 0usize, 0usize).hash(&mut eh);
             }
-            for f in pending_slice.iter().chain(unhydrated_slice) {
+            for stub in pending_slice.iter().chain(unhydrated_slice) {
+                let f = &stub.meta;
                 file_count += 1;
                 (2u8, &f.name, &f.mime, f.size, &f.blob_id).hash(&mut eh);
             }

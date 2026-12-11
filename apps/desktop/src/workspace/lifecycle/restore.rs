@@ -152,6 +152,10 @@ impl RestoreHost for App {
     fn attach_paths(&self) -> &[PathAttachment] { &self.composer_ext.attach.paths }
     fn attach_context(&self) -> &[ContextFile] { &self.composer_ext.attach.context }
     fn push_attach_file(&mut self, file: Attachment) { self.composer_ext.attach.files.push(file); }
+    fn insert_attach_file_at(&mut self, index: usize, file: Attachment) {
+        let idx = index.min(self.composer_ext.attach.files.len());
+        self.composer_ext.attach.files.insert(idx, file);
+    }
     fn add_attach_path(&mut self, path: PathAttachment) { self.composer_ext.attach.add_path(path); }
     fn take_attach_files(&mut self) -> Vec<Attachment> { std::mem::take(&mut self.composer_ext.attach.files) }
     fn take_attach_paths(&mut self) -> Vec<PathAttachment> { std::mem::take(&mut self.composer_ext.attach.paths) }
@@ -358,6 +362,17 @@ impl App {
         if self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(key) {
             self.kernel.slots.get_mut(&RESTORE).cancel_draft_blobs(key);
         }
+    }
+    pub(crate) fn cancel_pending_draft_blobs(&mut self, key: &str) {
+        if self.kernel.slots.untracked(&RESTORE).has_pending_draft_blobs(key) {
+            self.kernel.slots.get_mut(&RESTORE).cancel_pending_draft_blobs(key);
+        }
+    }
+    pub(crate) fn retry_unhydrated_draft_blobs(&mut self, key: &str, mark_retried: bool) -> bool {
+        if !self.kernel.slots.untracked(&RESTORE).has_retryable_unhydrated_blobs(key) {
+            return false;
+        }
+        retry_unhydrated_draft_files(self, key, mark_retried)
     }
     pub(crate) fn park_shown_draft(&mut self) { park_shown_draft(self); }
     pub(crate) fn drop_shown_draft(&mut self) { drop_shown_draft(self); }

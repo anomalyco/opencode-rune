@@ -17,7 +17,6 @@ use std::sync::Arc;
 use opencode_kit::client::{Mention, PathAttachment};
 use opencode_kit::model::{Attachment, PromptComment};
 use opencode_runtime::SavedDraft;
-use opencode_runtime::composer_mode::Mode;
 use rune::{Mark, MarkRange, TextEdit};
 
 use crate::RestoreHost;
@@ -46,23 +45,10 @@ impl ParkedFile {
     }
 
     #[inline]
-    pub fn dehydrated(stub: DehydratedFile) -> Self {
-        Self::Dehydrated(stub)
-    }
-
-    #[inline]
     pub fn as_loaded(&self) -> Option<&Attachment> {
         match self {
             Self::Loaded { attachment, .. } => Some(attachment),
             Self::Dehydrated(_) => None,
-        }
-    }
-
-    #[inline]
-    pub fn as_dehydrated(&self) -> Option<&DehydratedFile> {
-        match self {
-            Self::Loaded { .. } => None,
-            Self::Dehydrated(d) => Some(d),
         }
     }
 
@@ -418,23 +404,6 @@ pub fn park_draft(host: &mut dyn RestoreHost, key: String, text: String, parked:
     }
 }
 
-/// Clears draft `key` from memory, cancels any in-flight or retained blob tracking, and deletes
-/// its persisted draft and undo documents from storage.
-pub fn clear_draft(host: &mut dyn RestoreHost, key: &str) {
-    let tab = crate::draft_tab_key(host, key);
-    let encoded = tab.encode();
-    let had_written = {
-        let r = host.restore_mut();
-        r.clear_draft_memory(key);
-        r.written.borrow_mut().drafts.remove(&encoded).is_some()
-    };
-    host.park_composer_mode(key.to_owned(), Mode::Normal);
-    if had_written {
-        crate::doc::save_window_draft(host, &tab, None);
-        crate::undo::forget_undo(host, &tab);
-    }
-}
-
 /// Soft cap on in-memory parked editors (`Restore::edits`); entries for the just-parked key,
 /// active unsent drafts, and currently open tabs (session or draft) are always retained, while
 /// undo-only editors for closed empty tabs are pruned past this threshold.
@@ -489,8 +458,11 @@ pub(crate) fn take_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>)
     if let Some(k) = key {
         let has_unhydrated = host.restore().blobs.unhydrated_for(k).is_some();
         if has_unhydrated {
-            for stub in host.restore_mut().blobs.take_unhydrated(k) {
-                files.push(ParkedFile::Dehydrated(stub));
+            let mut stubs = host.restore_mut().blobs.take_unhydrated(k);
+            stubs.sort_by_key(|(slot, _)| *slot);
+            for (slot, stub) in stubs {
+                let idx = slot.min(files.len());
+                files.insert(idx, ParkedFile::Dehydrated(stub));
             }
         }
     }
@@ -522,10 +494,10 @@ pub(crate) fn put_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) 
     let edit = kept.unwrap_or_else(|| parked.edit(&text));
     let mut loaded = Vec::new();
     let mut dehydrated = Vec::new();
-    for pf in parked.files {
+    for (slot, pf) in parked.files.into_iter().enumerate() {
         match pf {
             ParkedFile::Loaded { attachment, .. } => loaded.push(attachment),
-            ParkedFile::Dehydrated(d) => dehydrated.push(d),
+            ParkedFile::Dehydrated(d) => dehydrated.push((slot, d)),
         }
     }
     let composer = host.composer_mut();
@@ -541,7 +513,7 @@ pub(crate) fn put_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) 
     if let Some(k) = key
         && !dehydrated.is_empty()
     {
-        crate::draft_doc::hydrate_draft_files(host, k, dehydrated);
+        crate::draft_doc::hydrate_draft_files_indexed(host, k, dehydrated);
     }
 }
 

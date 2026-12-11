@@ -1,7 +1,6 @@
 //! Pure restoration state, route/tab/notice DTOs, inbox disclosures, and organized-sidebar
 //! serialization for `opencode-feature-restore`.
 
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
@@ -438,12 +437,12 @@ impl Restore {
 
     /// Synchronously returns parked draft text for `key` as an owned `String`.
     pub fn draft_text_owned(&self, key: &str) -> Option<String> {
-        self.drafts.get(key).map(DraftText::into_string)
+        self.drafts.get(key).map(DraftText::to_string_owned)
     }
 
-    /// Synchronously borrows (or decompresses) parked draft text for `key`.
-    pub fn draft_text_cow(&self, key: &str) -> Option<Cow<'_, str>> {
-        self.drafts.get(key).map(DraftText::as_cow)
+    /// First non-blank line of parked draft `key` in O(1) without decompressing compressed drafts.
+    pub fn draft_first_line(&self, key: &str) -> Option<&str> {
+        self.drafts.get(key).and_then(DraftText::first_nonblank_line)
     }
 
     /// Replaces parked draft text for `key` (removing blank entries).
@@ -456,7 +455,7 @@ impl Restore {
     }
 
     /// Removes in-memory draft text, parked parts, parked editor, and pending/unhydrated blob
-    /// tracking for `key` (used on draft disposal, promotion rollback, and tab tear).
+    /// tracking for `key` (used on draft disposal, expiry, and tab tear).
     pub fn clear_draft_memory(&mut self, key: &str) {
         self.drafts.remove(key);
         self.parked.remove(key);
@@ -469,6 +468,11 @@ impl Restore {
         self.blobs.has_pending_for(key)
     }
 
+    /// Whether draft `key` has unhydrated stubs that have not yet been retried.
+    pub fn has_retryable_unhydrated_blobs(&self, key: &str) -> bool {
+        self.blobs.has_retryable_unhydrated(key)
+    }
+
     /// Whether draft `key` has any in-flight or retained unhydrated attachment blob stubs.
     pub fn has_any_draft_blobs(&self, key: &str) -> bool {
         self.blobs.has_any_for(key)
@@ -479,9 +483,14 @@ impl Restore {
         self.blobs.all_stub_files(key)
     }
 
-    /// Cancels in-flight and retained unhydrated blob tracking for `key`.
+    /// Cancels in-flight and retained unhydrated blob tracking for `key` (on discard/promote/tear).
     pub fn cancel_draft_blobs(&mut self, key: &str) -> bool {
         self.blobs.clear_draft(key)
+    }
+
+    /// Cancels only in-flight blob reads for `key`, preserving any retained `unhydrated` stubs.
+    pub fn cancel_pending_draft_blobs(&mut self, key: &str) -> bool {
+        self.blobs.clear_pending(key)
     }
 
     pub(crate) fn has_collection_slack(&self) -> bool {

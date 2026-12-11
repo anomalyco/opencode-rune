@@ -8,6 +8,8 @@ use std::hash::Hash;
 use opencode_kit::model::ProseText;
 
 const DRAFT_COMPRESS_MIN_BYTES: usize = 2048;
+/// Maximum UTF-8 bytes cached for a compressed draft's sidebar title preview line.
+const FIRST_LINE_CACHE_MAX_BYTES: usize = 512;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -22,23 +24,54 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+fn extract_first_line(text: &str) -> Option<&str> {
+    let line = text
+        .split(opencode_ui::style::is_line_break)
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let end = line.floor_char_boundary(line.len().min(FIRST_LINE_CACHE_MAX_BYTES));
+    Some(&line[..end])
+}
+
 /// Compact synchronous draft text storage backed by [`ProseText`]: uncompressed `String` below
 /// 2 KiB, and `zstd -1` (native) / fast `flate2` deflate (`wasm32`) once settled for inactive
 /// drafts `>= 2 KiB`. Reads and writes are 100% synchronous with zero async hydration races.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DraftText(ProseText);
+#[derive(Clone, Debug, Default)]
+pub struct DraftText {
+    body: ProseText,
+    /// Cached first non-blank line populated only when `body` is compressed so sidebar title and
+    /// stamp reads (`first_nonblank_line`) stay O(1) without decompressing parked drafts.
+    first_line: Option<Box<str>>,
+}
+
+impl PartialEq for DraftText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.body == other.body
+    }
+}
+
+impl Eq for DraftText {}
 
 impl DraftText {
     /// Stores `text` uncompressed for fast active tab-switch parking.
     #[inline]
     pub fn live(text: String) -> Self {
-        Self(ProseText::live(text))
+        Self {
+            body: ProseText::live(text),
+            first_line: None,
+        }
     }
 
     /// Stores `text` settled immediately (compressing `>= 2 KiB` via zstd/deflate).
     #[inline]
     pub fn settled(text: &str) -> Self {
-        Self(ProseText::settled(text))
+        let body = ProseText::settled(text);
+        let first_line = body
+            .is_compressed()
+            .then(|| extract_first_line(text).map(Box::from))
+            .flatten();
+        Self { body, first_line }
     }
 
     /// Compresses `>= 2 KiB` live text or shrinks doubling slack on shorter strings.
@@ -48,63 +81,86 @@ impl DraftText {
         if !self.can_trim() {
             return false;
         }
-        let ran_codec = self.0.len() >= DRAFT_COMPRESS_MIN_BYTES;
-        self.0.settle();
+        let ran_codec = self.body.len() >= DRAFT_COMPRESS_MIN_BYTES;
+        let cached_line = if ran_codec {
+            self.body
+                .as_live_str()
+                .and_then(extract_first_line)
+                .map(Box::from)
+        } else {
+            None
+        };
+        self.body.settle();
+        self.first_line = if self.body.is_compressed() {
+            cached_line
+        } else {
+            None
+        };
         ran_codec
     }
 
     /// Returns `true` when [`Self::settle`] will compress or shrink this slot.
     pub(crate) fn can_trim(&self) -> bool {
-        if self.0.is_settled() {
+        if self.body.is_settled() {
             return false;
         }
-        let len = self.0.len();
+        let len = self.body.len();
         if len >= DRAFT_COMPRESS_MIN_BYTES {
             return true;
         }
-        let cap = self.0.heap_bytes();
+        let cap = self.body.heap_bytes();
         let slack = cap.saturating_sub(len);
         slack >= 4096 || (slack >= 256 && cap >= len.saturating_mul(2))
     }
 
+    /// First non-blank line for sidebar draft titles and stamps (`O(1)` with zero decompression
+    /// on compressed drafts).
     #[inline]
-    pub fn as_cow(&self) -> Cow<'_, str> {
-        self.0.as_cow()
+    pub fn first_nonblank_line(&self) -> Option<&str> {
+        if let Some(line) = self.first_line.as_deref() {
+            return Some(line);
+        }
+        let s = self.body.as_live_str()?;
+        extract_first_line(s)
     }
 
     #[inline]
-    pub fn into_string(&self) -> String {
-        self.0.as_cow().into_owned()
+    pub fn as_cow(&self) -> Cow<'_, str> {
+        self.body.as_cow()
+    }
+
+    #[inline]
+    pub fn to_string_owned(&self) -> String {
+        self.body.as_cow().into_owned()
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.body.len()
     }
 
     #[inline]
     pub fn is_blank(&self) -> bool {
-        self.0.is_blank()
+        self.body.is_blank()
     }
 
     #[inline]
     pub fn content_hash(&self) -> u64 {
-        self.0.content_hash()
+        self.body.content_hash()
     }
 
     #[inline]
     pub fn heap_bytes(&self) -> usize {
-        self.0.heap_bytes()
+        self.body
+            .heap_bytes()
+            .saturating_add(self.first_line.as_ref().map_or(0, |s| s.len()))
     }
 
     #[inline]
     pub fn resident_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
-        self.0.resident_bytes_dedup(seen)
+        self.body
+            .resident_bytes_dedup(seen)
+            .saturating_add(self.first_line.as_ref().map_or(0, |s| s.len()))
     }
 }
 

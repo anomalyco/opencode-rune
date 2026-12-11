@@ -144,8 +144,16 @@ impl App {
             }
             return;
         }
-        if clear_draft && self.has_pending_draft_blobs() {
-            crate::status_toast::say(self, "Loading attachments…", opencode_i18n::t!("rune.send.uploading.description"));
+        let prev_key = crate::restore::draft_key(&self.route);
+        if clear_draft
+            && (self.has_pending_draft_blobs()
+                || prev_key.as_deref().is_some_and(|k| self.retry_unhydrated_draft_blobs(k, true)))
+        {
+            crate::status_toast::say(
+                self,
+                opencode_i18n::t!("rune.send.loadingAttachments.title"),
+                opencode_i18n::t!("rune.send.loadingAttachments.description"),
+            );
             return;
         }
         let wire = self.mention_wire();
@@ -252,9 +260,9 @@ impl App {
             opencode_kit::mention::set_user_path_attachments(&local, prompt.attachments.clone());
             opencode_kit::model::set_user_secrets(&local, attached_secrets);
             crate::session::composer::secrets::clear_attached(self);
-            self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
-            if clear_draft {
-                self.cancel_draft_blobs(&id);
+            let admitted = self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
+            if admitted && clear_draft {
+                self.cancel_pending_draft_blobs(&id);
             }
             if queue {
                 // Sent in place, the reader stays where they are.
@@ -392,7 +400,10 @@ impl App {
         }
         self.composer.clear();
         if clear_draft {
-            self.cancel_draft_blobs(&id);
+            self.cancel_pending_draft_blobs(&id);
+            if let Some(prev) = prev_key.as_deref().filter(|p| *p != id) {
+                self.cancel_draft_blobs(prev);
+            }
         }
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         rune::marks::mark("send.landed");

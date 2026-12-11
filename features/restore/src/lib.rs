@@ -39,12 +39,12 @@ use opencode_runtime::composer_mode::Mode;
 pub use copies::{Copies, ask_copy, poll_copies};
 pub use doc::{load_window_raw, read_window, save_window_draft, save_window_key, window_drafts};
 pub use draft_doc::{
-    Blobs, Decoded, Parts, PartsFiles, decode as decode_draft, encode as encode_draft,
-    hydrate_draft_files, poll_draft_files,
+    BlobStub, Blobs, Decoded, Parts, PartsFiles, decode as decode_draft, encode as encode_draft,
+    hydrate_draft_files, poll_draft_files, retry_unhydrated_draft_files,
 };
 pub use host::RestoreHost;
 pub use parked::{
-    ContextFile, DehydratedFile, Parked, ParkedFile, clear_draft, composer_holds, composer_parked,
+    ContextFile, DehydratedFile, Parked, ParkedFile, composer_holds, composer_parked,
     draft_has_content, draft_parked, drop_shown_draft, land_upload, park_draft, park_shown_draft,
 };
 pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced, poll_restore_now};

@@ -413,10 +413,51 @@ fn put(web: &Rc<RefCell<Web>>, name: &str, key: &str, value: Option<&JsValue>, d
 }
 
 fn get(web: &Rc<RefCell<Web>>, name: &str, key: &str, f: impl FnOnce(JsValue) + 'static) {
-    match store(web, name, IdbTransactionMode::Readonly).and_then(|s| s.get(&JsValue::from_str(key)).ok()) {
-        Some(req) => on_success(&req, f),
-        None => f(JsValue::UNDEFINED),
-    }
+    let tx = {
+        let w = web.borrow();
+        let Idb::Open(db) = &w.idb else {
+            f(JsValue::UNDEFINED);
+            return;
+        };
+        db.transaction_with_str_and_mode(name, IdbTransactionMode::Readonly).ok()
+    };
+    let req = tx
+        .as_ref()
+        .and_then(|tx| tx.object_store(name).ok())
+        .and_then(|s| s.get(&JsValue::from_str(key)).ok());
+    let (Some(tx), Some(req)) = (tx, req) else {
+        f(JsValue::UNDEFINED);
+        return;
+    };
+    let slot: Rc<RefCell<Option<Box<dyn FnOnce(JsValue)>>>> = Rc::new(RefCell::new(Some(Box::new(f))));
+    let target = req.clone();
+    let ok_slot = slot.clone();
+    let on_ok = Closure::once_into_js(move || {
+        if let Some(cb) = ok_slot.borrow_mut().take() {
+            cb(target.result().unwrap_or(JsValue::UNDEFINED));
+        }
+    });
+    let err_slot = slot.clone();
+    let on_err = Closure::once_into_js(move || {
+        if let Some(cb) = err_slot.borrow_mut().take() {
+            cb(JsValue::UNDEFINED);
+        }
+    });
+    let tx_err_slot = slot.clone();
+    let on_tx_err = Closure::once_into_js(move || {
+        if let Some(cb) = tx_err_slot.borrow_mut().take() {
+            cb(JsValue::UNDEFINED);
+        }
+    });
+    let on_abort = Closure::once_into_js(move || {
+        if let Some(cb) = slot.borrow_mut().take() {
+            cb(JsValue::UNDEFINED);
+        }
+    });
+    req.set_onsuccess(Some(on_ok.unchecked_ref()));
+    req.set_onerror(Some(on_err.unchecked_ref()));
+    tx.set_onerror(Some(on_tx_err.unchecked_ref()));
+    tx.set_onabort(Some(on_abort.unchecked_ref()));
 }
 
 pub(crate) fn bytes(v: &JsValue) -> Option<Vec<u8>> {
