@@ -70,6 +70,55 @@ named_enum! {
     } default System
 }
 
+named_enum! {
+    /// Settings › Appearance › Renderer (`rune.settings`'s `"renderer"`).
+    Renderer {
+        Auto => "auto", "rune.renderer.auto",
+        Gpu => "gpu", "rune.renderer.gpu",
+        Cpu => "cpu", "rune.renderer.cpu",
+    } default Auto
+}
+
+impl Renderer {
+    /// Maps this preference to Rune's CPU-first startup and handover policy (`App::cpu_first`).
+    pub const fn cpu_first(self) -> rune::CpuFirst {
+        match self {
+            Self::Auto => rune::CpuFirst::Auto,
+            Self::Gpu => rune::CpuFirst::Off,
+            Self::Cpu => rune::CpuFirst::Only,
+        }
+    }
+
+    /// Parses a `--renderer auto|gpu|cpu` CLI flag value (case-insensitive).
+    pub fn parse_flag(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("gpu") {
+            Some(Self::Gpu)
+        } else if trimmed.eq_ignore_ascii_case("cpu") {
+            Some(Self::Cpu)
+        } else {
+            None
+        }
+    }
+
+    /// Parses a `RUNE_CPU_FIRST` environment override (`"auto"`, `"0"`/`"off"`, `"only"`),
+    /// matching Rune's `CpuFirst::parse_env`.
+    pub fn from_cpu_first_env(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            Some(Self::Gpu)
+        } else if trimmed.eq_ignore_ascii_case("only") {
+            Some(Self::Cpu)
+        } else if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else {
+            None
+        }
+    }
+}
+
 /// A Text rendering choice, as saved (`textRenderer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextRenderer {

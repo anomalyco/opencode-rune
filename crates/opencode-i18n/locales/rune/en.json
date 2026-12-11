@@ -603,5 +603,14 @@
   "rune.settings.shortcuts.leader.off": "Off",
   "rune.settings.shortcuts.leader.clear": "Clear",
   "rune.server.remove.title": "Remove {{server}}?",
-  "rune.server.remove.description": "It leaves your server list. Its projects and sessions stay on the server, and you can add it again by its address."
+  "rune.server.remove.description": "It leaves your server list. Its projects and sessions stay on the server, and you can add it again by its address.",
+  "rune.renderer.title": "Renderer",
+  "rune.renderer.description": "Choose how OpenCode draws on your screen. Automatic picks the best option for your computer. CPU can use less memory and run better on older computers or remote desktops. Changes take effect after a quick restart.",
+  "rune.renderer.auto": "Automatic",
+  "rune.renderer.gpu": "GPU",
+  "rune.renderer.cpu": "CPU",
+  "rune.renderer.active.gpu": "Currently using GPU.",
+  "rune.renderer.active.cpu": "Currently using CPU.",
+  "rune.renderer.envOverride": "RUNE_CPU_FIRST is overriding this setting for this session.",
+  "rune.renderer.restart": "Restart to apply"
 }

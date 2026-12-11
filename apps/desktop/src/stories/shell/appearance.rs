@@ -17,6 +17,15 @@ pub const KEYS: &[Trigger] = &[
     Trigger { key: 'm', label: "Open the theme menu", run: |s, tx| s.open_theme_menu(tx) },
     Trigger { key: 'u', label: "Next UI font", run: |s, tx| s.set_ui_font((s.settings.ui_font + 1) % crate::appearance::UI_FONTS.len(), tx) },
     Trigger { key: 'c', label: "Next code font", run: |s, tx| s.set_code_font((s.settings.code_font + 1) % crate::appearance::CODE_FONTS.len(), tx) },
+    Trigger {
+        key: 'g',
+        label: "Next renderer",
+        run: |s, _| {
+            let all = crate::settings::Renderer::ALL;
+            let at = all.iter().position(|r| *r == s.settings.renderer).unwrap_or(0);
+            s.set_renderer(all[(at + 1) % all.len()]);
+        },
+    },
 ];
 
 fn open(s: &mut App, _: &mut Play<App>) {

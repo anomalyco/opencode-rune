@@ -347,7 +347,9 @@ pub(crate) const SETTINGS_UNFOCUSED_FPS: f32 = 15.0;
 /// The app as it runs: its history, its storybook (⌘⇧D), its window chrome, and Rune's native
 /// Metal backend (`RUNE_GPU_BACKEND=wgpu` draws with wgpu again, no rebuild).
 pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
-    let app = rune::App::new(spec).color_scheme(appearance::launch_color_scheme());
+    let app = rune::App::new(spec)
+        .color_scheme(appearance::launch_color_scheme())
+        .cpu_first(appearance::launch_cpu_first());
     // Office pages draw their Vello scenes into effect slots, and the new-session Easter egg its
     // pins and lodger; a window without one draws as Rune's default frame does.
     let app = app.compositor(compositor::AppCompositor::default());
@@ -580,7 +582,9 @@ pub fn run_native() {
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
-    telemetry::startup("launch.gpu", rune::prewarm_gpu);
+    if appearance::explicit_renderer_arg() != Some(settings::Renderer::Cpu) {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
+    }
     // Windows: no GPU before the first frame. Rune paints it on the CPU and makes the window's GPU
     // on a below-normal thread once it's on screen, then hands over. Warming the GPU here put its
     // driver loads beside the launch's: the first frame came 8 ms and the first input 15 ms later

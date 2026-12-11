@@ -112,6 +112,62 @@ pub fn launch_color_scheme() -> rune::ColorScheme {
     scheme.color_scheme()
 }
 
+/// Explicit `--renderer auto|gpu|cpu` (or `--renderer=...`) CLI override, if present and valid.
+pub fn explicit_renderer_arg() -> Option<crate::settings::Renderer> {
+    let args = rune::extra_args();
+    let raw = args
+        .iter()
+        .position(|a| a == "--renderer")
+        .and_then(|i| args.get(i + 1).map(String::as_str))
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix("--renderer=")))?;
+    crate::settings::Renderer::parse_flag(raw)
+}
+
+/// The renderer preference resolved once at launch: `--renderer auto|gpu|cpu` when passed,
+/// otherwise the saved setting (defaulting to `Renderer::Auto` in fixture, demo, and non-live
+/// headless runs). Cached in a `OnceLock` so Settings can compare against what this session
+/// launched with and offer an inline restart action.
+pub fn launch_renderer() -> crate::settings::Renderer {
+    static LAUNCH: std::sync::OnceLock<crate::settings::Renderer> = std::sync::OnceLock::new();
+    *LAUNCH.get_or_init(|| {
+        crate::init_features();
+        if let Some(renderer) = explicit_renderer_arg() {
+            renderer
+        } else if crate::arg("--fixture").is_some()
+            || crate::demo::requested()
+            || (crate::headless() && !crate::flag("--live") && !crate::launch::deferred())
+        {
+            crate::settings::Renderer::default()
+        } else {
+            crate::settings::load().renderer
+        }
+    })
+}
+
+/// Rune's [`rune::CpuFirst`] startup policy for this launch, derived from [`launch_renderer`].
+pub fn launch_cpu_first() -> rune::CpuFirst {
+    launch_renderer().cpu_first()
+}
+
+/// Recognized `RUNE_CPU_FIRST` environment override active for this session, cached once at
+/// launch (matching Rune's `CpuFirst::parse_env`).
+pub fn env_renderer_override() -> Option<crate::settings::Renderer> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static OVERRIDE: std::sync::OnceLock<Option<crate::settings::Renderer>> = std::sync::OnceLock::new();
+        *OVERRIDE.get_or_init(|| {
+            std::env::var_os("RUNE_CPU_FIRST")
+                .and_then(|v| v.into_string().ok())
+                .as_deref()
+                .and_then(crate::settings::Renderer::from_cpu_first_env)
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
 /// `--ui-font <name>` and `--code-font <name>` pick a row's font by name ("SF Pro").
 fn apply_font_args(settings: &mut crate::settings::Settings) {
     if let Some(name) = crate::arg("--ui-font") {
@@ -125,6 +181,7 @@ fn apply_font_args(settings: &mut crate::settings::Settings) {
 /// `--color-theme <id>` paints a run in one of Desktop's themes (`themes::all`), `--scheme
 /// light|dark|system` in one of its modes; `--ui-font` and `--code-font` pick its fonts;
 /// `--text-renderer <name>` sets Text rendering (`text_rendering::TextRenderer::name`);
+/// `--renderer auto|gpu|cpu` sets Renderer for this run without modifying saved settings;
 /// `--table-look v2|legacy|flat` sets the Markdown table look.
 pub fn apply_args(app: &mut App) {
     let args = rune::extra_args();
@@ -137,6 +194,9 @@ pub fn apply_args(app: &mut App) {
     }
     if let Some(name) = value("--text-renderer") {
         app.settings.text_renderer = crate::text_rendering::TextRenderer::parse(Some(name));
+    }
+    if let Some(renderer) = explicit_renderer_arg() {
+        app.settings.renderer = renderer;
     }
     if let Some(name) = value("--table-look") {
         crate::knobs::apply_table_look(app, name);
@@ -247,6 +307,11 @@ impl App {
     pub fn set_reduce_motion(&mut self, m: ReduceMotion) {
         self.change_settings(|s| s.reduce_motion = m);
         self.apply_reduce_motion();
+    }
+
+    /// Saves Settings › Appearance › Renderer (takes effect on next launch).
+    pub fn set_renderer(&mut self, renderer: crate::settings::Renderer) {
+        self.change_settings(|s| s.renderer = renderer);
     }
 
     /// Every theme in a menu from the Theme row's button, the current one checked.
