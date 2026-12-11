@@ -167,46 +167,28 @@ fn build_system_json(app: &App) -> Value {
 /// Strictly typed boolean/enum allowlist of safe runtime environment flags (never arbitrary env text).
 fn allowlisted_env() -> Value {
     let mut flags = Map::new();
-    if let Some(v) = env_enum("RUNE_CPU_FIRST", &["0", "1", "true", "false", "on", "off", "only"]) {
-        flags.insert("runeCpuFirst".into(), json!(v));
+    const ENUMS: &[(&str, &str, &[&str])] = &[
+        ("RUNE_CPU_FIRST", "runeCpuFirst", &["0", "1", "true", "false", "on", "off", "only"]),
+        ("RUNE_GPU_BACKEND", "runeGpuBackend", &["metal", "wgpu", "vulkan", "dx12", "gl", "auto", "default"]),
+        ("WGPU_BACKEND", "wgpuBackend", &["vulkan", "vk", "metal", "dx12", "gl", "gles", "opengl", "browser-webgpu", "primary", "all"]),
+        ("WGPU_POWER_PREF", "wgpuPowerPref", &["low", "low_power", "low-power", "high", "high_performance", "high-performance", "none"]),
+        ("OPENCODE_CLIENT", "opencodeClient", &["desktop", "web", "cli", "tui", "app"]),
+        ("OPENCODE_BROWSER_TUNNEL_TRANSPORT", "tunnelTransport", &["ws", "legacy", "auto", "tunnel.ws.v1"]),
+        ("XDG_SESSION_TYPE", "displayServer", &["wayland", "x11", "tty", "mir", "unspecified"]),
+    ];
+    for &(env_key, json_key, allowed) in ENUMS {
+        if let Some(v) = env_enum(env_key, allowed) {
+            flags.insert(json_key.into(), json!(v));
+        }
     }
-    if let Some(v) =
-        env_enum("RUNE_GPU_BACKEND", &["metal", "wgpu", "vulkan", "dx12", "gl", "auto", "default"])
-    {
-        flags.insert("runeGpuBackend".into(), json!(v));
-    }
-    if let Some(v) = env_enum(
-        "WGPU_BACKEND",
-        &["vulkan", "vk", "metal", "dx12", "gl", "gles", "opengl", "browser-webgpu", "primary", "all"],
-    ) {
-        flags.insert("wgpuBackend".into(), json!(v));
-    }
-    if let Some(v) = env_enum(
-        "WGPU_POWER_PREF",
-        &["low", "low_power", "low-power", "high", "high_performance", "high-performance", "none"],
-    ) {
-        flags.insert("wgpuPowerPref".into(), json!(v));
-    }
-    if let Some(v) = env_enum("OPENCODE_CLIENT", &["desktop", "web", "cli", "tui", "app"]) {
-        flags.insert("opencodeClient".into(), json!(v));
-    }
-    if let Some(v) = env_bool("OPENCODE_NO_LOCAL_SERVER") {
-        flags.insert("noLocalServer".into(), json!(v));
-    }
-    if let Some(v) = env_bool("OPENCODE_MOTION_LOG") {
-        flags.insert("motionLog".into(), json!(v));
-    }
-    if let Some(v) = env_bool("OPENCODE_BROWSER_DISABLE_DMABUF") {
-        flags.insert("disableDmabuf".into(), json!(v));
-    }
-    if let Some(v) =
-        env_enum("OPENCODE_BROWSER_TUNNEL_TRANSPORT", &["ws", "legacy", "auto", "tunnel.ws.v1"])
-    {
-        flags.insert("tunnelTransport".into(), json!(v));
-    }
-    if let Some(v) = env_enum("XDG_SESSION_TYPE", &["wayland", "x11", "tty", "mir", "unspecified"])
-    {
-        flags.insert("displayServer".into(), json!(v));
+    for &(env_key, json_key) in &[
+        ("OPENCODE_NO_LOCAL_SERVER", "noLocalServer"),
+        ("OPENCODE_MOTION_LOG", "motionLog"),
+        ("OPENCODE_BROWSER_DISABLE_DMABUF", "disableDmabuf"),
+    ] {
+        if let Some(v) = env_bool(env_key) {
+            flags.insert(json_key.into(), json!(v));
+        }
     }
     json!({
         "flags": flags,
@@ -683,54 +665,72 @@ fn build_crash_json(
         let arr: [u8; RECORD_BYTES] = bytes.as_slice().try_into().ok()?;
         last_exit::decode_record(&arr, false).map(|(p, _)| p)
     };
+    let holds = opencode_storage::holds_profile();
+    let holds_profile = holds == Some(true);
     let (source, previous) = match previous_in_memory {
         Some(prev) => ("in_memory", Some(prev)),
         None => ("disk_fallback", from_disk()),
     };
     let last_fault_present = logs_dir.is_some_and(|d| d.join("last-fault.txt").is_file());
-    // Explicitly omit raw PIDs (`pid`) and `session_hash` from exported crash metadata.
-    let record = match previous {
-        None => json!({ "status": "none" }),
-        Some(Previous::Clean) => json!({ "status": "clean" }),
-        Some(Previous::Interrupted { pid: _, seq }) => json!({
-            "status": "interrupted",
-            "seq": seq,
-        }),
-        Some(Previous::Ended {
-            reason,
-            flags,
-            code,
-            pid: _,
-            requested_bytes,
-            avail_commit_bytes,
-            seq,
-            session_hash: _,
-            consecutive,
-            opened_home,
-        }) => {
-            let reason_str = match reason {
-                Reason::OutOfMemory => "out_of_memory",
-                Reason::StackOverflow => "stack_overflow",
-                Reason::Fatal => "fatal",
-            };
-            let flag_kind = match flags {
-                FLAG_HEAP_ALLOC => "heap_alloc",
-                FLAG_OS_EXCEPTION => "os_exception",
-                FLAG_PANIC => "panic",
-                _ => "unknown",
-            };
-            json!({
-                "status": "ended",
-                "reason": reason_str,
-                "flagKind": flag_kind,
-                "code": code,
-                "requestedBytes": requested_bytes,
-                "availCommitBytes": (avail_commit_bytes != u64::MAX).then_some(avail_commit_bytes),
+    // When this process does NOT hold the profile lease and reads a live `Running` record on disk,
+    // label it as `active_peer_running` / `liveCurrentProcess` instead of a false `interrupted`.
+    let peer_running =
+        source == "disk_fallback" && !holds_profile && matches!(previous, Some(Previous::Interrupted { .. }));
+    let (record_kind, live_current, previous_exit) = if peer_running
+        && let Some(Previous::Interrupted { pid: _, seq }) = previous
+    {
+        (
+            "active_peer_running",
+            json!({ "status": "running", "seq": seq }),
+            Value::Null,
+        )
+    } else {
+        // Explicitly omit raw PIDs (`pid`) and `session_hash` from exported crash metadata.
+        let record = match previous {
+            None => json!({ "status": "none" }),
+            Some(Previous::Clean) => json!({ "status": "clean" }),
+            Some(Previous::Interrupted { pid: _, seq }) => json!({
+                "status": "interrupted",
                 "seq": seq,
-                "consecutive": consecutive,
-                "openedHome": opened_home,
-            })
-        }
+            }),
+            Some(Previous::Ended {
+                reason,
+                flags,
+                code,
+                pid: _,
+                requested_bytes,
+                avail_commit_bytes,
+                seq,
+                session_hash: _,
+                consecutive,
+                opened_home,
+            }) => {
+                let reason_str = match reason {
+                    Reason::OutOfMemory => "out_of_memory",
+                    Reason::StackOverflow => "stack_overflow",
+                    Reason::Fatal => "fatal",
+                };
+                let flag_kind = match flags {
+                    FLAG_HEAP_ALLOC => "heap_alloc",
+                    FLAG_OS_EXCEPTION => "os_exception",
+                    FLAG_PANIC => "panic",
+                    _ => "unknown",
+                };
+                json!({
+                    "status": "ended",
+                    "reason": reason_str,
+                    "flagKind": flag_kind,
+                    "code": code,
+                    "requestedBytes": requested_bytes,
+                    "availCommitBytes": (avail_commit_bytes != u64::MAX).then_some(avail_commit_bytes),
+                    "seq": seq,
+                    "consecutive": consecutive,
+                    "openedHome": opened_home,
+                })
+            }
+        };
+        let kind = if source == "in_memory" { "previous_exit" } else { "disk_record" };
+        (kind, Value::Null, record)
     };
     json!({
         "schema": "opencode.export.crash.v1",
@@ -738,9 +738,12 @@ fn build_crash_json(
         "version": crate::updater::build_version(),
         "channel": crate::updater::build_channel(),
         "commit": crate::updater::build_commit(),
+        "holdsProfile": holds_profile,
         "source": source,
+        "recordKind": record_kind,
         "lastFaultLogPresent": last_fault_present,
-        "previousExit": record,
+        "liveCurrentProcess": live_current,
+        "previousExit": previous_exit,
     })
 }
 

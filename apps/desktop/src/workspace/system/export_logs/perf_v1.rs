@@ -1,16 +1,22 @@
-//! Live `rune.perf.v1` schema exporter (`perf/rune-perf-v1.json`) for `Export Logs`.
+//! Snapshot-based performance export (`perf/rune-perf-v1.json`) for `Export Logs`.
 //!
-//! Produces the same `rune.perf.v1` JSON layout written by the Perf Panel's download button
+//! Synthesizes an `opencode.export.perf-lite.v1` snapshot aligned with `rune.perf.v1`
 //! (`PerfAction::ExportTrace` in `shell/perf/export.rs`), populated even when the Perf Panel was
 //! never opened: live `procwatch::usage()` / `heap()`, `rune_perf_monitor::gauge_breakdown()`,
-//! `WindowHandle` residency + `layerPools`, and (when observed) full rolling latency quantiles,
-//! stage breakdowns, `fastPaths`, `poseScroll`, frame points, and process memory history from
-//! `crate::shell::perf::snapshot_for_window(app)`.
+//! `WindowHandle` residency + `layerPools`, and (when observed) rolling latency quantiles,
+//! `fastPaths`, `poseScroll`, frame points, and process memory history from
+//! `crate::shell::perf::snapshot_for_window(app)`. Unmeasured fields are always emitted as `null`
+//! rather than fabricated zeroes or empty arrays.
 
 use rune::Tracked;
 use rune::render::residency::{LayerSurfacePools, OwnerResidency, WindowResidency};
-use rune_perf_monitor::ui::{BinMetrics, CacheMetrics, FrameDetail, WindowMetrics, launch_origin};
-use rune_perf_monitor::{Activity, CacheCounts, Capture, EXPORT_SCHEMA_VERSION, Readiness};
+use rune_perf_monitor::ui::{
+    BinMetrics, CacheMetrics, FrameDetail, PLOT_CAPACITY, WindowMetrics, launch_origin,
+};
+use rune_perf_monitor::{
+    Activity, CacheCounts, Capture, EXPORT_FLAG_BREACH, EXPORT_FLAG_HAS_ALLOC,
+    EXPORT_FLAG_STAGE_VALID, EXPORT_SCHEMA_VERSION, Readiness, STAGE_NAMES,
+};
 use serde_json::{Map, Value, json};
 
 use super::perf_export::{
@@ -19,30 +25,12 @@ use super::perf_export::{
 use crate::shell::perf;
 use crate::{App, Route};
 
-const STAGE_NAMES: [&str; 17] = [
-    "redraw",
-    "displayLink",
-    "acquire",
-    "runtime",
-    "view",
-    "commit",
-    "layout",
-    "text",
-    "glyphAtlas",
-    "paint",
-    "apply",
-    "upload",
-    "encode",
-    "submit",
-    "present",
-    "textWarm",
-    "other",
-];
-
+const PERF_LITE_SCHEMA_VERSION: &str = "opencode.export.perf-lite.v1";
 const MAX_SPIKES: usize = 16;
 
 /// Captures BOTH `perf.json` (`opencode.export.perf.v1`) and `perf/rune-perf-v1.json`
-/// (`rune.perf.v1`) on the UI thread with zero disk I/O and zero new perf sampling leases.
+/// (`opencode.export.perf-lite.v1`) on the UI thread with zero disk I/O and zero new perf sampling
+/// leases.
 pub(super) fn build_perf_pair(app: &App, iso: &str) -> (Value, Value) {
     let summary_perf = build_perf_json(app, iso);
     let v1 = build_rune_perf_v1(app, iso, &summary_perf);
@@ -53,6 +41,8 @@ fn build_rune_perf_v1(app: &App, iso: &str, live_perf: &Value) -> Value {
     let snap = perf::snapshot_for_window(app);
     let w = &*snap.window;
     let p = &*snap.process;
+    let panel_open = perf::active_edge(app).is_some();
+    let observed = snap.window.observed || w.has_frames();
 
     let plugins = Tracked::untracked(&app.plugins);
     let win_id = Tracked::untracked(&app.window).id.clone();
@@ -64,10 +54,10 @@ fn build_rune_perf_v1(app: &App, iso: &str, live_perf: &Value) -> Value {
         .map_or([0u32, 0u32], |(w, h)| [w.max(0.0).round() as u32, h.max(0.0).round() as u32]);
 
     let meta = build_meta_json(app, viewport, plugins.dark.get(), plugins.running().count());
-    let summary = build_summary_json(w);
-    let spikes = build_spikes_json(w);
+    let summary = build_summary_json(w, observed);
+    let spikes = build_spikes_json(w, observed);
     let memory = build_memory_json(app, p, residency_sample.as_ref());
-    let frames = build_frames_json(w);
+    let frames = build_frames_json(w, observed);
 
     let (memo_hits, renders) = (plugins.hits.get(), plugins.renders.get());
     let dep_stamps = crate::plugin_host::ui::dep_stamps::report(renders, memo_hits).and_then(|r| {
@@ -77,14 +67,17 @@ fn build_rune_perf_v1(app: &App, iso: &str, live_perf: &Value) -> Value {
     });
 
     let mut root = Map::new();
-    root.insert("schema".into(), json!(EXPORT_SCHEMA_VERSION));
+    root.insert("schema".into(), json!(PERF_LITE_SCHEMA_VERSION));
+    root.insert("baseSchema".into(), json!(EXPORT_SCHEMA_VERSION));
+    root.insert("source".into(), json!("export_snapshot"));
+    root.insert("panelOpen".into(), json!(panel_open));
     root.insert("exportedAt".into(), json!(iso));
     root.insert("meta".into(), meta);
     root.insert(
         "dictionaries".into(),
         json!({
             "stages": STAGE_NAMES,
-            "hostSpans": [],
+            "hostSpans": Value::Null,
             "outcomes": ["drawn", "unchanged", "skipped"],
         }),
     );
@@ -98,6 +91,7 @@ fn build_rune_perf_v1(app: &App, iso: &str, live_perf: &Value) -> Value {
     root.insert(
         "diagnostics".into(),
         json!({
+            "panelOpen": panel_open,
             "perfPanelObserved": snap.window.observed,
             "hasCapturedFrames": w.has_frames(),
             "poseScroll": pose_telemetry_json(snap.window.pose_telemetry),
@@ -159,7 +153,28 @@ fn build_meta_json(app: &App, viewport: [u32; 2], dark: bool, running_plugins: u
     })
 }
 
-fn build_summary_json(w: &WindowMetrics) -> Value {
+fn build_summary_json(w: &WindowMetrics, observed: bool) -> Value {
+    if !observed {
+        return json!({
+            "verdict": Value::Null,
+            "captureMode": Value::Null,
+            "activity": Value::Null,
+            "budgetMs": finite(w.latency.budget_ms),
+            "rollingWindow": Value::Null,
+            "caches": Value::Null,
+            "ring": {
+                "retained": 0,
+                "capacity": PLOT_CAPACITY,
+                "spanMs": Value::Null,
+                "outcomeCounts": Value::Null,
+                "omittedQuietAttempts": Value::Null,
+                "hostUnavailableCount": Value::Null,
+            },
+            "topHostSpans": Value::Null,
+            "topSystems": Value::Null,
+        });
+    }
+
     let verdict = match w.readiness {
         Readiness::Warming { seen, needed } => {
             json!({ "kind": "warming", "count": seen, "target": needed })
@@ -183,8 +198,8 @@ fn build_summary_json(w: &WindowMetrics) -> Value {
         }
     };
     let span_ms = match (w.frames.first(), w.frames.last()) {
-        (Some(a), Some(b)) => finite((b.at_ms - a.at_ms).max(0.0)).unwrap_or(0.0),
-        _ => 0.0,
+        (Some(a), Some(b)) => finite((b.at_ms - a.at_ms).max(0.0)),
+        _ => None,
     };
 
     json!({
@@ -208,18 +223,25 @@ fn build_summary_json(w: &WindowMetrics) -> Value {
         "caches": caches_v1(w.caches),
         "ring": {
             "retained": w.frames.len(),
-            "capacity": w.frames.len(),
+            "capacity": PLOT_CAPACITY,
             "spanMs": span_ms,
-            "outcomeCounts": { "drawn": w.frames.len(), "unchanged": 0, "skipped": 0 },
-            "omittedQuietAttempts": 0,
-            "hostUnavailableCount": 0,
+            "outcomeCounts": {
+                "drawn": w.frames.len(),
+                "unchanged": Value::Null,
+                "skipped": Value::Null,
+            },
+            "omittedQuietAttempts": Value::Null,
+            "hostUnavailableCount": Value::Null,
         },
-        "topHostSpans": [],
-        "topSystems": [],
+        "topHostSpans": Value::Null,
+        "topSystems": Value::Null,
     })
 }
 
-fn build_spikes_json(w: &WindowMetrics) -> Value {
+fn build_spikes_json(w: &WindowMetrics, observed: bool) -> Value {
+    if !observed {
+        return Value::Null;
+    }
     let mut spikes: Vec<Value> = Vec::new();
     let mut seen_seqs: Vec<u64> = Vec::new();
 
@@ -255,10 +277,11 @@ fn build_spikes_json(w: &WindowMetrics) -> Value {
             "workMs": finite_opt(pt.work_ms),
             "pacingMs": Value::Null,
             "inputToFrameMs": finite_opt(pt.input_to_frame_ms),
-            "pollCount": 0,
+            "pollCount": Value::Null,
             "allocBytes": pt.ui_alloc_bytes,
             "allocCount": Value::Null,
             "stagesMs": Value::Null,
+            "stageGroupsMs": Value::Null,
             "hostSpansMs": Value::Null,
             "omittedHostMs": Value::Null,
             "uninstrumentedRuntimeMs": Value::Null,
@@ -270,7 +293,7 @@ fn build_spikes_json(w: &WindowMetrics) -> Value {
 }
 
 fn detail_spike_json(d: &FrameDetail) -> Value {
-    let stages = d.stages.as_ref().map(|st| {
+    let stage_groups = d.stages.as_ref().map(|st| {
         let mut map = Map::new();
         for &(k, v) in &st.group_ms {
             if v.is_finite() && v > 0.0 {
@@ -285,10 +308,11 @@ fn detail_spike_json(d: &FrameDetail) -> Value {
         "workMs": finite_opt(d.point.work_ms),
         "pacingMs": Value::Null,
         "inputToFrameMs": finite_opt(d.point.input_to_frame_ms),
-        "pollCount": 0,
+        "pollCount": Value::Null,
         "allocBytes": d.point.ui_alloc_bytes,
         "allocCount": Value::Null,
-        "stagesMs": stages,
+        "stagesMs": Value::Null,
+        "stageGroupsMs": stage_groups,
         "hostSpansMs": Value::Null,
         "omittedHostMs": Value::Null,
         "uninstrumentedRuntimeMs": Value::Null,
@@ -431,40 +455,51 @@ fn residency_v1_json(res: WindowResidency, pools: Option<&LayerSurfacePools>) ->
     Value::Object(obj)
 }
 
-fn build_frames_json(w: &WindowMetrics) -> Value {
-    let seq_base = w.frames.first().map_or(0, |f| f.seq);
+fn build_frames_json(w: &WindowMetrics, observed: bool) -> Value {
+    if !observed {
+        return Value::Null;
+    }
+    let seq_base = w.frames.first().map(|f| f.seq);
     let at_base_us = w
         .frames
         .first()
-        .map_or(0u64, |f| (f.at_ms.max(0.0) * 1_000.0).round() as u64);
+        .map(|f| (f.at_ms.max(0.0) * 1_000.0).round() as u64);
+    let seq_base_val = seq_base.unwrap_or(0);
+    let at_base_val = at_base_us.unwrap_or(0);
     let budget = w.latency.budget_ms;
     let rows: Vec<Value> = w
         .frames
         .iter()
         .map(|f| {
-            let d_seq = i64::try_from(f.seq.saturating_sub(seq_base)).unwrap_or(0);
+            let d_seq = i64::try_from(f.seq.saturating_sub(seq_base_val)).unwrap_or(0);
             let at_us = (f.at_ms.max(0.0) * 1_000.0).round() as u64;
-            let d_at_us = i64::try_from(at_us.saturating_sub(at_base_us)).unwrap_or(0);
-            let work_us = f.work_ms.filter(|v| v.is_finite()).map(|ms| (ms.max(0.0) * 1_000.0).round() as u64);
+            let d_at_us = i64::try_from(at_us.saturating_sub(at_base_val)).unwrap_or(0);
+            let work_us = f
+                .work_ms
+                .filter(|v| v.is_finite())
+                .map(|ms| (ms.max(0.0) * 1_000.0).round() as u64);
             let in_to_fr_us = f
                 .input_to_frame_ms
                 .filter(|v| v.is_finite())
                 .map(|ms| (ms.max(0.0) * 1_000.0).round() as u64);
-            let mut flags = 0u64;
+            let mut flags: u16 = 0;
             if f.work_ms.is_some_and(|ms| ms.is_finite() && ms >= budget) {
-                flags |= 1;
+                flags |= EXPORT_FLAG_BREACH;
             }
             if f.ui_alloc_bytes.is_some() {
-                flags |= 4;
+                flags |= EXPORT_FLAG_HAS_ALLOC;
             }
+            // `FramePoint` rows do not carry per-stage breakdowns (`stages` is `null`), so
+            // `EXPORT_FLAG_STAGE_VALID` stays clear.
+            flags &= !EXPORT_FLAG_STAGE_VALID;
             json!([
                 d_seq,
                 d_at_us,
                 0,
                 work_us,
-                0,
+                Value::Null,
                 in_to_fr_us,
-                0,
+                Value::Null,
                 flags,
                 f.ui_alloc_bytes,
                 Value::Null,

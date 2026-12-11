@@ -4,15 +4,23 @@
 //! [`Redactor`] before bytes enter the `.zip` archive. Pure-Rust linear byte/ASCII scanning:
 //! zero regex dependencies, zero ReDoS surface, zero `unsafe`, and UTF-8 boundary safe.
 
+mod logfmt;
+mod network;
+mod paths;
+mod secrets;
+
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::redact_secrets;
+/// Maximum single JSONL line size parsed as JSON before failing closed.
+const MAX_JSONL_LINE_BYTES: usize = 512 * 1024;
+const UNPARSEABLE_JSONL_PLACEHOLDER: &str = "{\"_redacted\":\"unparseable_jsonl_line\"}";
 
 /// Deterministic export-time scrubber configured with the current user's home directory.
 pub(super) struct Redactor {
-    /// Home path variants ordered longest-first (raw, slash/backslash, JSON-escaped, percent-encoded).
+    /// Home path variants ordered longest-first (raw, slash/backslash, JSON-escaped,
+    /// double-escaped logfmt-JSON, percent-encoded).
     home_variants: Vec<String>,
 }
 
@@ -25,12 +33,14 @@ impl Redactor {
             let fwd = trimmed.replace('\\', "/");
             let back = trimmed.replace('/', "\\");
             let back_escaped = back.replace('\\', "\\\\");
+            let back_double_escaped = back.replace('\\', "\\\\\\\\");
+            push_unique(&mut variants, back_double_escaped);
             push_unique(&mut variants, back_escaped);
-            push_unique(&mut variants, back);
+            push_unique(&mut variants, back.clone());
             push_unique(&mut variants, fwd.replace(' ', "%20"));
             push_unique(&mut variants, fwd.clone());
             push_unique(&mut variants, percent_encode_path(&fwd));
-            push_unique(&mut variants, percent_encode_path(&trimmed.replace('/', "\\")));
+            push_unique(&mut variants, percent_encode_path(&back));
             variants.sort_by(|a, b| b.len().cmp(&a.len()));
         }
         Self { home_variants: variants }
@@ -46,13 +56,14 @@ impl Redactor {
         if input.is_empty() {
             return String::new();
         }
-        let s = redact_secrets::scrub_pem_blocks(input);
+        let s = secrets::scrub_pem_blocks(input);
         let s = self.scrub_home_paths(&s);
-        let s = scrub_generic_user_paths(&s);
-        let s = scrub_urls_and_git(&s);
-        let s = redact_secrets::scrub_headers_and_kv(&s);
-        let s = redact_secrets::scrub_known_tokens(&s);
-        redact_secrets::scrub_network_and_emails(&s)
+        let s = paths::scrub_generic_user_paths(&s);
+        let s = paths::scrub_urls_and_git(&s);
+        let s = paths::scrub_non_home_paths(&s);
+        let s = secrets::scrub_headers_and_kv(&s);
+        let s = secrets::scrub_known_tokens(&s);
+        network::scrub_network_and_emails(&s)
     }
 
     /// Recursively scrubs every string value, path/URL-like object key, and sensitive-key value
@@ -101,6 +112,10 @@ impl Redactor {
         if raw[..probe_len].contains(&0) {
             return None;
         }
+        let browser_page = is_browser_page_log(zip_name);
+        let browser_tunnel = is_browser_tunnel_log(zip_name);
+        let jsonl = browser_page || browser_tunnel || is_jsonl_log(zip_name);
+
         let mut slice = raw;
         if was_truncated {
             while let Some(&b) = slice.first()
@@ -108,20 +123,28 @@ impl Redactor {
             {
                 slice = &slice[1..];
             }
-            let scan = slice.len().min(64 * 1024);
-            if let Some(nl) = slice[..scan].iter().position(|&b| b == b'\n') {
-                slice = &slice[nl + 1..];
+            if jsonl {
+                if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                    slice = &slice[nl + 1..];
+                } else {
+                    return Some(format!("{UNPARSEABLE_JSONL_PLACEHOLDER}\n").into_bytes());
+                }
+            } else {
+                let scan = slice.len().min(64 * 1024);
+                if let Some(nl) = slice[..scan].iter().position(|&b| b == b'\n') {
+                    slice = &slice[nl + 1..];
+                }
             }
         }
         let text = String::from_utf8_lossy(slice);
-        let cleaned = if is_browser_page_log(zip_name) {
+        let cleaned = if browser_page {
             self.redact_jsonl_lines(&text, Some(true))
-        } else if is_browser_tunnel_log(zip_name) {
+        } else if browser_tunnel {
             self.redact_jsonl_lines(&text, Some(false))
-        } else if is_jsonl_log(zip_name) {
+        } else if jsonl {
             self.redact_jsonl_lines(&text, None)
         } else {
-            self.redact_str(&text)
+            logfmt::redact_text_log(self, &text)
         };
         Some(cleaned.into_bytes())
     }
@@ -132,7 +155,9 @@ impl Redactor {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(mut val) = serde_json::from_str::<Value>(line) {
+            if line.len() <= MAX_JSONL_LINE_BYTES
+                && let Ok(mut val) = serde_json::from_str::<Value>(line)
+            {
                 if let Some(page_log) = browser_page_log {
                     scrub_browser_value(&mut val, page_log);
                 }
@@ -143,7 +168,7 @@ impl Redactor {
                     continue;
                 }
             }
-            out.push_str(&self.redact_str(line));
+            out.push_str(UNPARSEABLE_JSONL_PLACEHOLDER);
             out.push('\n');
         }
         out
@@ -305,15 +330,52 @@ fn key_may_contain_pii(k: &str) -> bool {
     k.contains('/') || k.contains('\\') || k.contains("://") || k.contains('@')
 }
 
-/// Returns a redaction placeholder when a JSON object key matches a sensitive secret, header,
-/// environment, prompt/content/body, or network/PII pattern (case-insensitive, any nesting depth).
-fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
-    if value.is_null() {
-        return None;
+/// Returns `true` when `value` is a non-empty JSON object containing strictly numeric/bool/null
+/// counters (e.g. `"tokens": { "input": 120, "output": 45 }`) with no nested PID keys.
+fn is_numeric_counts_tree(value: &Value, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
     }
-    if value.is_number()
-        && (key.starts_with("app.") || key.starts_with("rune.") || key.starts_with("native."))
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.is_empty() {
+        return false;
+    }
+    map.iter().all(|(k, v)| {
+        let words = split_key_words(k);
+        if words.last().map_or("", String::as_str) == "pid"
+            || k.eq_ignore_ascii_case("mainpid")
+        {
+            return false;
+        }
+        match v {
+            Value::Number(_) | Value::Bool(_) | Value::Null => true,
+            Value::Object(_) => is_numeric_counts_tree(v, depth + 1),
+            Value::String(_) | Value::Array(_) => false,
+        }
+    })
+}
+
+pub(super) fn looks_like_fs_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with('/') || t.starts_with('\\') || t.starts_with("~/") || t.starts_with("~\\")
+        || t.starts_with("<HOME>")
     {
+        return true;
+    }
+    let b = t.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+}
+
+/// Returns a redaction placeholder when a JSON object key matches a sensitive secret, header,
+/// environment, prompt/content/body/text, or network/PII pattern (case-insensitive, any nesting
+/// depth). Never replaces `Value::Bool` or `Value::Number` except strictly for PID keys.
+pub(super) fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
+    if value.is_null() || value.is_bool() {
         return None;
     }
     let compact: String = key
@@ -325,6 +387,17 @@ fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
         return None;
     }
     let words = split_key_words(key);
+    let last = words.last().map_or("", String::as_str);
+    let is_pid_key = matches!(compact.as_str(), "pid" | "mainpid") || last == "pid";
+    if value.is_number() {
+        return is_pid_key.then_some("<REDACTED>");
+    }
+    if (matches!(compact.as_str(), "tokens" | "sessions")
+        || matches!(last, "tokens" | "sessions"))
+        && is_numeric_counts_tree(value, 0)
+    {
+        return None;
+    }
 
     let is_credential_word = words.iter().any(|w| {
         matches!(
@@ -367,11 +440,16 @@ fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
         return Some("<email>");
     }
 
-    let last = words.last().map_or("", String::as_str);
+    if matches!(last, "directory" | "cwd" | "workdir" | "worktree" | "workspace")
+        && value.as_str().is_some_and(looks_like_fs_path)
+    {
+        return Some("<path>");
+    }
+
     match compact.as_str() {
         "headers" | "header" | "requestheaders" | "responseheaders" | "env" | "environ"
         | "environment" | "envvars" | "prompt" | "prompts" | "content" | "contents" | "body"
-        | "title" | "pid" | "mainpid" => return Some("<REDACTED>"),
+        | "text" | "title" | "pid" | "mainpid" => return Some("<REDACTED>"),
         "url" | "href" => return Some("<redacted-url>"),
         "origin" => return Some("<origin>"),
         "host" | "hostname" => return Some("<redacted-host>"),
@@ -382,7 +460,7 @@ fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
 
     match last {
         "headers" | "header" | "env" | "environ" | "environment" | "prompt" | "prompts"
-        | "content" | "contents" | "body" | "title" | "pid" => Some("<REDACTED>"),
+        | "content" | "contents" | "body" | "text" | "title" | "pid" => Some("<REDACTED>"),
         "url" | "href" => Some("<redacted-url>"),
         "origin" => Some("<origin>"),
         "host" | "hostname" => Some("<redacted-host>"),
@@ -393,7 +471,7 @@ fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
 }
 
 /// Splits camelCase, snake_case, kebab-case, and dot-separated keys into lowercase ASCII words.
-fn split_key_words(key: &str) -> Vec<String> {
+pub(super) fn split_key_words(key: &str) -> Vec<String> {
     let bytes = key.as_bytes();
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -453,7 +531,7 @@ fn is_percent_delim(bytes: &[u8], at: usize) -> bool {
 }
 
 #[inline]
-fn is_path_end_boundary(bytes: &[u8], at: usize) -> bool {
+pub(super) fn is_path_end_boundary(bytes: &[u8], at: usize) -> bool {
     match bytes.get(at) {
         None => true,
         Some(&b'%') => is_percent_delim(bytes, at),
@@ -473,231 +551,4 @@ pub(super) fn is_word_boundary_before(bytes: &[u8], at: usize) -> bool {
 #[inline]
 pub(super) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-#[inline]
-fn is_url_delim(b: u8) -> bool {
-    b <= b' ' || matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']' | b'}' | b',' | b';')
-}
-
-/// Scrubs any remaining `/Users/<seg>`, `/home/<seg>`, `<Drive>:\Users\<seg>`,
-/// `<Drive>:/Users/<seg>`, `<Drive>:\\Users\\<seg>`, and percent-encoded variants to `<USER>`.
-fn scrub_generic_user_paths(input: &str) -> String {
-    const PREFIXES: &[(&str, bool)] = &[
-        ("/Users/", true),
-        ("/home/", true),
-        ("%2FUsers%2F", false),
-        ("%2Fhome%2F", false),
-        ("%5CUsers%5C", false),
-    ];
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut copy_from = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic()
-            && let Some(prefix_len) = match_win_users_prefix(bytes, i)
-            && is_word_boundary_before(bytes, i)
-        {
-            let seg_start = i + prefix_len;
-            let seg_end = scan_path_segment(bytes, seg_start);
-            let seg = &input[seg_start..seg_end];
-            if !seg.is_empty() && seg != "<USER>" && seg != "<HOME>" {
-                out.push_str(&input[copy_from..seg_start]);
-                out.push_str("<USER>");
-                i = seg_end;
-                copy_from = i;
-                continue;
-            }
-        }
-        let mut hit = None;
-        for &(prefix, check_before) in PREFIXES {
-            let pb = prefix.as_bytes();
-            if i + pb.len() <= bytes.len()
-                && bytes[i..i + pb.len()].eq_ignore_ascii_case(pb)
-                && (!check_before || i == 0 || !is_ident_byte(bytes[i - 1]))
-            {
-                hit = Some(pb.len());
-                break;
-            }
-        }
-        if let Some(prefix_len) = hit {
-            let seg_start = i + prefix_len;
-            let seg_end = scan_path_segment(bytes, seg_start);
-            let seg = &input[seg_start..seg_end];
-            if !seg.is_empty() && seg != "<USER>" && seg != "<HOME>" {
-                out.push_str(&input[copy_from..seg_start]);
-                out.push_str("<USER>");
-                i = seg_end;
-                copy_from = i;
-                continue;
-            }
-        }
-        i += next_char_len(bytes, i);
-    }
-    out.push_str(&input[copy_from..]);
-    out
-}
-
-fn match_win_users_prefix(bytes: &[u8], i: usize) -> Option<usize> {
-    if bytes.get(i + 1) != Some(&b':') {
-        return None;
-    }
-    const TAILS: &[&[u8]] = &[b"\\\\Users\\\\", b"\\Users\\", b"/Users/"];
-    for &tail in TAILS {
-        let end = i + 2 + tail.len();
-        if end <= bytes.len() && bytes[i + 2..end].eq_ignore_ascii_case(tail) {
-            return Some(2 + tail.len());
-        }
-    }
-    None
-}
-
-fn scan_path_segment(bytes: &[u8], start: usize) -> usize {
-    let mut j = start;
-    while j < bytes.len() && !is_path_end_boundary(bytes, j) {
-        j += next_char_len(bytes, j);
-    }
-    j
-}
-
-/// Scrubs URL userinfo, sensitive query parameters, non-localhost remote URLs, and `git@host:repo`.
-fn scrub_urls_and_git(input: &str) -> String {
-    const SCHEMES: &[&str] = &["https://", "http://", "wss://", "ws://", "ssh://", "ftp://"];
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut copy_from = 0;
-    while i < bytes.len() {
-        if i + 4 < bytes.len()
-            && bytes[i..i + 4].eq_ignore_ascii_case(b"git@")
-            && is_word_boundary_before(bytes, i)
-        {
-            let mut end = i + 4;
-            while end < bytes.len() && !is_url_delim(bytes[end]) {
-                end += next_char_len(bytes, end);
-            }
-            if end > i + 4 && input[i + 4..end].contains(':') {
-                out.push_str(&input[copy_from..i]);
-                out.push_str("git@<redacted-host>:<redacted-path>");
-                i = end;
-                copy_from = i;
-                continue;
-            }
-        }
-        let mut scheme_hit = None;
-        for &scheme in SCHEMES {
-            let sb = scheme.as_bytes();
-            if i + sb.len() <= bytes.len()
-                && bytes[i..i + sb.len()].eq_ignore_ascii_case(sb)
-                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            {
-                scheme_hit = Some(scheme);
-                break;
-            }
-        }
-        if let Some(scheme) = scheme_hit {
-            let mut end = i + scheme.len();
-            while end < bytes.len() && !is_url_delim(bytes[end]) {
-                end += next_char_len(bytes, end);
-            }
-            if end > i + scheme.len() {
-                let raw_url = &input[i..end];
-                let redacted = redact_single_url(scheme, &raw_url[scheme.len()..]);
-                out.push_str(&input[copy_from..i]);
-                out.push_str(&redacted);
-                i = end;
-                copy_from = i;
-                continue;
-            }
-        }
-        i += next_char_len(bytes, i);
-    }
-    out.push_str(&input[copy_from..]);
-    out
-}
-
-fn redact_single_url(scheme: &str, rest: &str) -> String {
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let tail = &rest[auth_end..];
-    let (has_userinfo, host_port) = match authority.rsplit_once('@') {
-        Some((_, hp)) => (true, hp),
-        None => (false, authority),
-    };
-    let bare = extract_bare_host(host_port);
-    if is_loopback_host(bare) {
-        let mut out = String::with_capacity(scheme.len() + rest.len());
-        out.push_str(scheme);
-        if has_userinfo {
-            out.push_str("<REDACTED>@");
-        }
-        out.push_str(host_port);
-        out.push_str(&scrub_query_params(tail));
-        out
-    } else {
-        let mut out = String::with_capacity(scheme.len() + 16);
-        out.push_str(scheme);
-        out.push_str("<redacted-host>");
-        out
-    }
-}
-
-fn extract_bare_host(host_port: &str) -> &str {
-    if let Some(after_bracket) = host_port.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or(host_port)
-    } else {
-        host_port.rsplit_once(':').map_or(host_port, |(h, _)| h)
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn scrub_query_params(tail: &str) -> String {
-    const SENSITIVE_PARAMS: &[&str] = &[
-        "token",
-        "key",
-        "api_key",
-        "apikey",
-        "auth",
-        "code",
-        "sig",
-        "signature",
-        "password",
-        "passwd",
-        "secret",
-        "ticket",
-        "access_token",
-        "refresh_token",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-    ];
-    let Some(qpos) = tail.find('?') else {
-        return tail.to_owned();
-    };
-    let (path, after_q) = tail.split_at(qpos + 1);
-    let (query, frag) = match after_q.find('#') {
-        Some(f) => (&after_q[..f], &after_q[f..]),
-        None => (after_q, ""),
-    };
-    let mut out = String::with_capacity(tail.len());
-    out.push_str(path);
-    for (idx, part) in query.split('&').enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        if let Some((k, _)) = part.split_once('=')
-            && SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p))
-        {
-            out.push_str(k);
-            out.push_str("=<REDACTED>");
-        } else {
-            out.push_str(part);
-        }
-    }
-    out.push_str(frag);
-    out
 }

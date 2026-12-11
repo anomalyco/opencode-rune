@@ -2,20 +2,23 @@
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use net_trust::sidecar::is_reparse_or_symlink;
 use serde_json::{Value, json};
 
 use super::diagnostics::{self, DiagnosticBundle};
-use super::trace_sanitize::sanitize_perf_v1_trace;
 use super::redact::Redactor;
+use super::trace_sanitize::sanitize_perf_v1_trace;
+use super::zip::{Zip, dos_time, stamp};
 
 /// Files older than 24 hours stay out (`EXPORT_WINDOW`).
 const WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// Per-file tail cap (`10 MiB`) so exporting never hangs or bloats.
 const MAX_FILE: u64 = 10 * 1024 * 1024;
+/// Per-trace JSON parse cap (`4 MiB`) so large Downloads traces never balloon heap during export.
+const MAX_PERF_TRACE_BYTES: u64 = 4 * 1024 * 1024;
 /// Hard total compressed ZIP cap (`50 MiB`).
 const MAX_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum number of recent `opencode-perf-*.json` traces bundled from Downloads.
@@ -30,6 +33,29 @@ pub(super) struct ExportInputs {
     pub(super) logs_dir: Option<PathBuf>,
     pub(super) home: String,
     pub(super) bundle: DiagnosticBundle,
+}
+
+/// Panic- and error-safe unlink guard for staging or partial export archives.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            drop(std::fs::remove_file(path));
+        }
+    }
 }
 
 /// Resolves deduplicated local server log folders: `$XDG_DATA_HOME/opencode/log`,
@@ -55,48 +81,106 @@ pub(super) fn server_log_roots(data_dir: Option<&Path>, home: &str) -> Vec<PathB
     roots
 }
 
+/// Creates a brand-new owner-private file (`create_new(true)` + Unix `0o600`), never overwriting
+/// an existing file and never following a planted symlink at `path`.
+fn create_exclusive_private_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn create_staging_zip(
+    downloads: &Path,
+    stamp_str: &str,
+    attempt: u64,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for n in 1u8..=99 {
+        let name = format!(".opencode-debug-{stamp_str}-{pid}-{attempt}-{n}.zip.part");
+        let path = downloads.join(name);
+        match create_exclusive_private_file(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "too many temporary debug archives with the same timestamp",
+    ))
+}
+
+fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::CrossesDevices
+    )
+}
+
+fn copy_to_unique_exclusive(
+    src_path: &Path,
+    downloads: &Path,
+    stamp_str: &str,
+) -> std::io::Result<PathBuf> {
+    let base = ["opencode-debug-", stamp_str].concat();
+    for n in 1u32..=999 {
+        let name = if n == 1 { format!("{base}.zip") } else { format!("{base}-{n}.zip") };
+        let candidate = downloads.join(name);
+        match create_exclusive_private_file(&candidate) {
+            Ok(mut dst) => {
+                let mut guard = TempFileGuard::new(candidate.clone());
+                let mut src = File::open(src_path)?;
+                std::io::copy(&mut src, &mut dst)?;
+                dst.flush()?;
+                guard.disarm();
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "too many debug archives with the same timestamp",
+    ))
+}
+
+/// Streams the archive into an exclusive owner-private staging file and publishes it atomically
+/// without overwriting existing files or following symlinks.
 pub(super) fn write_archive(inputs: ExportInputs) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(&inputs.downloads)?;
     let downloads = inputs.downloads.clone();
     let stamp_str = stamp(&inputs.iso);
-    let output = unique_output(&downloads, &stamp_str);
-    let temp = downloads.join(format!(
-        ".opencode-debug-{stamp_str}-{}-{}.zip.part",
-        std::process::id(),
-        inputs.attempt,
-    ));
-    let write_result = write_zip(&temp, inputs);
-    if let Err(e) = write_result {
-        drop(std::fs::remove_file(&temp));
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&temp, &output) {
-        let fallback = unique_output(&downloads, &stamp_str);
-        if fallback != output && std::fs::rename(&temp, &fallback).is_ok() {
-            return Ok(fallback);
-        }
-        drop(std::fs::remove_file(&temp));
-        return Err(e);
-    }
-    Ok(output)
-}
+    let (temp_path, temp_file) = create_staging_zip(&downloads, &stamp_str, inputs.attempt)?;
+    let _temp_guard = TempFileGuard::new(temp_path.clone());
+    // Close `temp_file` before publishing via `hard_link`.
+    write_zip(temp_file, inputs)?;
 
-fn unique_output(downloads: &Path, stamp_str: &str) -> PathBuf {
-    let base = ["opencode-debug-", stamp_str].concat();
-    let first = downloads.join([base.as_str(), ".zip"].concat());
-    if !first.exists() {
-        return first;
-    }
-    for n in 2..=999 {
-        let candidate = downloads.join(format!("{base}-{n}.zip"));
-        if !candidate.exists() {
-            return candidate;
+    let base = ["opencode-debug-", stamp_str.as_str()].concat();
+    for n in 1u32..=999 {
+        let name = if n == 1 { format!("{base}.zip") } else { format!("{base}-{n}.zip") };
+        let candidate = downloads.join(name);
+        match std::fs::hard_link(&temp_path, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) if is_hard_link_unsupported(&e) => {
+                return copy_to_unique_exclusive(&temp_path, &downloads, &stamp_str);
+            }
+            Err(e) => return Err(e),
         }
     }
-    downloads.join(format!("{base}-{}.zip", std::process::id()))
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "too many debug archives with the same timestamp",
+    ))
 }
 
-fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
+fn write_zip(dest_file: File, inputs: ExportInputs) -> std::io::Result<()> {
     let ExportInputs {
         now,
         iso,
@@ -116,16 +200,17 @@ fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
 
     let cutoff = now - WINDOW_MS;
     let mut files = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
     if let Some(dir) = logs_dir {
-        collect(dir, "desktop", &[], cutoff, &mut files);
+        collect(dir, "desktop", &[], cutoff, &redactor, &mut files, &mut skipped);
     }
     if let Some(ref mem_dir) = data_logs_dir
         && logs_dir != Some(mem_dir.as_path())
     {
-        collect_memory_logs(mem_dir, "desktop", cutoff, &mut files);
+        collect_memory_logs(mem_dir, "desktop", cutoff, &redactor, &mut files, &mut skipped);
     }
     for (i, dir) in server_logs.iter().enumerate() {
-        collect(dir, &format!("server-{}", i + 1), &[], cutoff, &mut files);
+        collect(dir, &format!("server-{}", i + 1), &[], cutoff, &redactor, &mut files, &mut skipped);
     }
     // Raw browser engine logs (`engine-host.log`, `engine-stderr.log`, Chromium `debug.log`) are
     // omitted so browser stderr tails cannot leak page/user content; structured engine status and
@@ -134,13 +219,12 @@ fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
     files.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.rel.cmp(&b.rel)));
 
     let mut perf_traces = Vec::new();
-    collect_perf_traces(&downloads, cutoff, &mut perf_traces);
+    collect_perf_traces(&downloads, cutoff, &redactor, &mut perf_traces, &mut skipped);
 
-    let mut zip = Zip::new(BufWriter::new(File::create(dest)?), dos_time(&iso));
+    let mut zip = Zip::new(BufWriter::new(dest_file), dos_time(&iso));
     let mut used_names: HashSet<String> = HashSet::from(["manifest.json".to_owned()]);
     let mut included: Vec<String> = Vec::new();
     let mut truncated: Vec<String> = Vec::new();
-    let mut skipped: Vec<Value> = Vec::new();
     let mut redacted_files_count: usize = 0;
     let mut excluded_binary_count: usize = 0;
 
@@ -227,13 +311,14 @@ fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
         "redaction_applied": true,
         "redaction_summary": {
             "rules": [
-                "home_and_user_paths",
+                "home_user_and_non_home_paths",
+                "logfmt_and_nested_json_redaction",
                 "pem_private_keys",
-                "auth_headers_and_cookies",
+                "auth_headers_cookies_and_compound_kv_secrets",
                 "api_keys_tokens_and_jwts",
                 "key_aware_json_redaction",
-                "url_userinfo_query_secrets_and_remote_hosts",
-                "private_ips_domains_and_emails",
+                "any_scheme_url_userinfo_query_secrets_and_remote_hosts",
+                "public_and_private_ips_domains_and_emails",
                 "browser_jsonl_origins_and_tunnel_hosts",
                 "sanitized_zip_entry_names",
                 "allowlisted_perf_traces",
@@ -245,6 +330,7 @@ fn write_zip(dest: &Path, inputs: ExportInputs) -> std::io::Result<()> {
         "limits": {
             "windowHours": 24,
             "maxFileBytes": MAX_FILE,
+            "maxPerfTraceBytes": MAX_PERF_TRACE_BYTES,
             "maxArchiveBytes": MAX_ARCHIVE_BYTES,
         },
         "userData": data_dir.map(|d| redactor.redact_path(d)),
@@ -284,7 +370,7 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<Option<(File, u64)>> {
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
         #[cfg(windows)]
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(None),
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
@@ -327,18 +413,19 @@ fn read_tail(path: &Path) -> std::io::Result<Option<(Vec<u8>, bool)>> {
     Ok(Some((data, offset > 0)))
 }
 
-/// Opens an `opencode-perf-*.json` trace once with nofollow, reads strictly at most `MAX_FILE`,
-/// validates `schema == "rune.perf.v1"`, filters to an explicit field allowlist, and scrubs it.
+/// Opens an `opencode-perf-*.json` trace once with nofollow, reads strictly at most
+/// `MAX_PERF_TRACE_BYTES`, validates `schema == "rune.perf.v1"`, filters to an explicit field
+/// allowlist, and scrubs it.
 fn read_verified_perf_trace(path: &Path, redactor: &Redactor) -> std::io::Result<Option<Vec<u8>>> {
     let Some((file, len)) = open_regular_nofollow(path)? else {
         return Ok(None);
     };
-    if len > MAX_FILE {
+    if len > MAX_PERF_TRACE_BYTES {
         return Ok(None);
     }
     let mut raw = Vec::with_capacity((len as usize).min(1024 * 1024));
-    file.take(MAX_FILE.saturating_add(1)).read_to_end(&mut raw)?;
-    if (raw.len() as u64) > MAX_FILE {
+    file.take(MAX_PERF_TRACE_BYTES.saturating_add(1)).read_to_end(&mut raw)?;
+    if (raw.len() as u64) > MAX_PERF_TRACE_BYTES {
         return Ok(None);
     }
     let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
@@ -363,8 +450,29 @@ struct PerfTraceEntry {
     modified_ms: i64,
 }
 
-fn collect(dir: &Path, prefix: &str, rel_dir: &[String], cutoff: i64, out: &mut Vec<Entry>) {
+fn collect(
+    dir: &Path,
+    prefix: &str,
+    rel_dir: &[String],
+    cutoff: i64,
+    redactor: &Redactor,
+    out: &mut Vec<Entry>,
+    skipped: &mut Vec<Value>,
+) {
     if is_reparse_or_symlink(dir) {
+        let mut label = prefix.to_owned();
+        for seg in rel_dir {
+            if let Some(clean) = sanitize_zip_segment(seg, redactor) {
+                label.push('/');
+                label.push_str(&clean);
+            }
+        }
+        label.push('/');
+        skipped.push(json!({
+            "file": label,
+            "root": redactor.redact_path(dir),
+            "reason": "symlink_or_junction_root",
+        }));
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -378,7 +486,7 @@ fn collect(dir: &Path, prefix: &str, rel_dir: &[String], cutoff: i64, out: &mut 
         if ft.is_dir() {
             let mut next_rel = rel_dir.to_vec();
             next_rel.push(file_name);
-            collect(&path, prefix, &next_rel, cutoff, out);
+            collect(&path, prefix, &next_rel, cutoff, redactor, out, skipped);
             continue;
         }
         if !ft.is_file() || should_skip(&file_name) {
@@ -396,8 +504,20 @@ fn collect(dir: &Path, prefix: &str, rel_dir: &[String], cutoff: i64, out: &mut 
 }
 
 /// Collects `memory-*.jsonl` diagnostic logs from `<data>/logs` (missed by `dirs::logs()`).
-fn collect_memory_logs(dir: &Path, prefix: &str, cutoff: i64, out: &mut Vec<Entry>) {
+fn collect_memory_logs(
+    dir: &Path,
+    prefix: &str,
+    cutoff: i64,
+    redactor: &Redactor,
+    out: &mut Vec<Entry>,
+    skipped: &mut Vec<Value>,
+) {
     if is_reparse_or_symlink(dir) {
+        skipped.push(json!({
+            "file": format!("{prefix}/memory-logs/"),
+            "root": redactor.redact_path(dir),
+            "reason": "symlink_or_junction_root",
+        }));
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -427,8 +547,19 @@ fn collect_memory_logs(dir: &Path, prefix: &str, cutoff: i64, out: &mut Vec<Entr
 }
 
 /// Collects recent `opencode-perf-*.json` traces from Downloads (non-recursive, newest first).
-fn collect_perf_traces(downloads: &Path, cutoff: i64, out: &mut Vec<PerfTraceEntry>) {
+fn collect_perf_traces(
+    downloads: &Path,
+    cutoff: i64,
+    redactor: &Redactor,
+    out: &mut Vec<PerfTraceEntry>,
+    skipped: &mut Vec<Value>,
+) {
     if is_reparse_or_symlink(downloads) {
+        skipped.push(json!({
+            "file": "perf/traces/",
+            "root": redactor.redact_path(downloads),
+            "reason": "symlink_or_junction_root",
+        }));
         return;
     }
     let Ok(entries) = std::fs::read_dir(downloads) else { return };
@@ -447,7 +578,16 @@ fn collect_perf_traces(downloads: &Path, cutoff: i64, out: &mut Vec<PerfTraceEnt
         }
         let Ok(meta) = e.metadata() else { continue };
         let modified_ms = modified_millis(&meta);
-        if modified_ms < cutoff || meta.len() > MAX_FILE {
+        if modified_ms < cutoff {
+            continue;
+        }
+        if meta.len() > MAX_PERF_TRACE_BYTES {
+            let safe = sanitize_zip_segment(&file_name, redactor)
+                .unwrap_or_else(|| "opencode-perf-oversized.json".to_owned());
+            skipped.push(json!({
+                "file": format!("perf/traces/{safe}"),
+                "reason": "invalid_or_oversized_perf_trace",
+            }));
             continue;
         }
         out.push(PerfTraceEntry { file_name, path, modified_ms });
@@ -569,26 +709,6 @@ fn should_skip(file_name: &str) -> bool {
         || lower == "engine-stderr.prev.log"
 }
 
-/// `20261108T031502`: the UTC time without separators (`stamp()`).
-fn stamp(iso: &str) -> String {
-    let prefix = &iso[..iso.floor_char_boundary(iso.len().min(19))];
-    let mut out = String::with_capacity(prefix.len());
-    for b in prefix.bytes() {
-        if b != b'-' && b != b':' {
-            out.push(b as char);
-        }
-    }
-    out
-}
-
-/// The UTC time `iso` as a zip entry's DOS time and date.
-fn dos_time(iso: &str) -> [u16; 2] {
-    let n = |r: std::ops::Range<usize>| iso.get(r).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-    let (y, mo, d, h, mi, s) =
-        (n(0..4).max(1980), n(5..7), n(8..10), n(11..13), n(14..16), n(17..19));
-    [h << 11 | mi << 5 | (s / 2), (y - 1980) << 9 | mo << 5 | d]
-}
-
 /// Node's `process.platform` and `process.arch` names, as Desktop's manifest has them.
 pub(super) fn platform() -> &'static str {
     match std::env::consts::OS {
@@ -603,81 +723,5 @@ pub(super) fn arch() -> &'static str {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
-    }
-}
-
-/// A zip writer for deflated entries (PKZIP 2.0, no data descriptors, so every unzipper and
-/// macOS Archive Utility read it).
-struct Zip<W: Write> {
-    out: W,
-    time: [u16; 2],
-    at: u64,
-    central: Vec<u8>,
-    count: u16,
-}
-
-impl<W: Write> Zip<W> {
-    fn new(out: W, time: [u16; 2]) -> Self {
-        Zip { out, time, at: 0, central: Vec::new(), count: 0 }
-    }
-
-    fn bytes_written(&self) -> u64 {
-        self.at
-    }
-
-    fn add(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-        let mut enc =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        enc.write_all(data)?;
-        let packed = enc.finish()?;
-        let crc = crc32fast::hash(data);
-        let (name, offset) = (name.as_bytes(), u32::try_from(self.at).unwrap_or(u32::MAX));
-        let sizes = [
-            u32::try_from(packed.len()).unwrap_or(u32::MAX),
-            u32::try_from(data.len()).unwrap_or(u32::MAX),
-        ];
-        let time = self.time;
-        let common = |h: &mut Vec<u8>| {
-            h.extend_from_slice(&20u16.to_le_bytes());
-            h.extend_from_slice(&(1u16 << 11).to_le_bytes());
-            h.extend_from_slice(&8u16.to_le_bytes());
-            h.extend_from_slice(&time[0].to_le_bytes());
-            h.extend_from_slice(&time[1].to_le_bytes());
-            h.extend_from_slice(&crc.to_le_bytes());
-            h.extend_from_slice(&sizes[0].to_le_bytes());
-            h.extend_from_slice(&sizes[1].to_le_bytes());
-            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            h.extend_from_slice(&0u16.to_le_bytes());
-        };
-        let mut local = Vec::with_capacity(30 + name.len());
-        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        common(&mut local);
-        local.extend_from_slice(name);
-        self.out.write_all(&local)?;
-        self.out.write_all(&packed)?;
-        self.at += (local.len() + packed.len()) as u64;
-        let c = &mut self.central;
-        c.reserve(46 + name.len());
-        c.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        c.extend_from_slice(&20u16.to_le_bytes());
-        common(c);
-        c.extend_from_slice(&[0u8; 10]);
-        c.extend_from_slice(&offset.to_le_bytes());
-        c.extend_from_slice(name);
-        self.count += 1;
-        Ok(())
-    }
-
-    fn finish(mut self) -> std::io::Result<()> {
-        let size = self.central.len() as u32;
-        self.out.write_all(&self.central)?;
-        let mut end = [0u8; 22];
-        end[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
-        end[8..10].copy_from_slice(&self.count.to_le_bytes());
-        end[10..12].copy_from_slice(&self.count.to_le_bytes());
-        end[12..16].copy_from_slice(&size.to_le_bytes());
-        end[16..20].copy_from_slice(&u32::try_from(self.at).unwrap_or(u32::MAX).to_le_bytes());
-        self.out.write_all(&end)?;
-        self.out.flush()
     }
 }

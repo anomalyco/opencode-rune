@@ -16,7 +16,7 @@ use rune_perf_monitor::ui::{
     BinMetrics, CacheMetrics, FrameDetail, FramePoint, LatencyMetrics, MemoryPoint, ProcessMetrics,
     StageBreakdown, WindowMetrics, launch_origin,
 };
-use rune_perf_monitor::{Activity, CacheCounts, FastPathsReport, Readiness};
+use rune_perf_monitor::{Activity, CacheCounts, FastPathsReport, Readiness, STAGE_NAMES};
 use serde_json::{Map, Value, json};
 
 use crate::App;
@@ -77,6 +77,9 @@ pub(super) fn build_perf_json(app: &App, iso: &str) -> Value {
 
     let snap = perf::snapshot_for_window(app);
     let pub_version = perf::pub_version(app);
+    let panel_open = perf::active_edge(app).is_some();
+    let has_window_metrics = snap.window.observed || snap.window.has_frames();
+    let has_process_metrics = snap.process.revision > 0 || !snap.process.samples.is_empty();
 
     json!({
         "schema": "opencode.export.perf.v1",
@@ -111,15 +114,18 @@ pub(super) fn build_perf_json(app: &App, iso: &str) -> Value {
         },
         "marks": marks_json(),
         "perfMonitor": {
+            "panelOpen": panel_open,
             "perf_panel_observed": snap.window.observed,
             "has_frames": snap.window.has_frames(),
             "pubVersion": pub_version,
-            "windowMetrics": window_metrics_json(
-                &snap.window,
-                snap.window.pose_telemetry,
-                snap.window.fast_paths.as_deref(),
-            ),
-            "processMetrics": process_metrics_json(&snap.process),
+            "windowMetrics": has_window_metrics.then(|| {
+                window_metrics_json(
+                    &snap.window,
+                    snap.window.pose_telemetry,
+                    snap.window.fast_paths.as_deref(),
+                )
+            }),
+            "processMetrics": has_process_metrics.then(|| process_metrics_json(&snap.process)),
         },
     })
 }
@@ -300,27 +306,30 @@ fn marks_json() -> Value {
     })
 }
 
+/// Maps a [`FrameStage`] to its canonical upstream snake_case wire name in
+/// [`rune_perf_monitor::STAGE_NAMES`].
 pub(super) fn stage_name(s: FrameStage) -> &'static str {
-    match s {
-        FrameStage::Redraw => "redraw",
-        FrameStage::DisplayLink => "displayLink",
-        FrameStage::Acquire => "acquire",
-        FrameStage::Runtime => "runtime",
-        FrameStage::View => "view",
-        FrameStage::Commit => "commit",
-        FrameStage::Layout => "layout",
-        FrameStage::Text => "text",
-        FrameStage::GlyphAtlas => "glyphAtlas",
-        FrameStage::Paint => "paint",
-        FrameStage::Apply => "apply",
-        FrameStage::Upload => "upload",
-        FrameStage::Encode => "encode",
-        FrameStage::Submit => "submit",
-        FrameStage::Present => "present",
-        FrameStage::TextWarm => "textWarm",
-        FrameStage::SystemFontFallback => "systemFontFallback",
-        _ => "other",
-    }
+    let idx = match s {
+        FrameStage::Redraw => 0,
+        FrameStage::DisplayLink => 1,
+        FrameStage::Acquire => 2,
+        FrameStage::Runtime => 3,
+        FrameStage::View => 4,
+        FrameStage::Commit => 5,
+        FrameStage::Layout => 6,
+        FrameStage::Text => 7,
+        FrameStage::GlyphAtlas => 8,
+        FrameStage::Paint => 9,
+        FrameStage::Apply => 10,
+        FrameStage::Upload => 11,
+        FrameStage::Encode => 12,
+        FrameStage::Submit => 13,
+        FrameStage::Present => 14,
+        FrameStage::TextWarm => 15,
+        FrameStage::SystemFontFallback => 16,
+        _ => 17,
+    };
+    STAGE_NAMES[idx]
 }
 
 fn bin_json(b: BinMetrics) -> Value {
