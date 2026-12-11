@@ -332,10 +332,15 @@ fn header<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, frame: Frame) -
         },
         Frame::Provider | Frame::Accounts => {
             let Some(provider) = open.dialog.provider.as_ref() else { return row() };
-            let target = dialog::back_target(&open.dialog).filter(|t| !matches!(t, BackTarget::Picker | BackTarget::Group));
+            // The provider's own sign-in is picked from its group, so its crumb names the group and leads back to it.
+            let own = group.is_some_and(|id| *id == provider.id);
+            let target = dialog::back_target(&open.dialog).filter(|t| match t {
+                BackTarget::Picker => false,
+                BackTarget::Group => own,
+                _ => true,
+            });
             let mut crumbs = vec![root_crumb((!open.dialog.standalone).then_some(BackTarget::Picker))];
-            // The provider's own sign-in is picked from its group, so the provider crumb already names it.
-            crumbs.extend(group.filter(|id| *id != provider.id).map(|id| named(id, "connect-crumb-group", false, Some(BackTarget::Group))));
+            crumbs.extend(group.filter(|_| !own).map(|id| named(id, "connect-crumb-group", false, Some(BackTarget::Group))));
             crumbs.push(named(&provider.id, "connect-crumb-provider", true, target));
             build_provider_header(p, crumbs, remote_label(s, p, &provider.id), close)
         }
