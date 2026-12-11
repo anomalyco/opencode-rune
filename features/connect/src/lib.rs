@@ -521,8 +521,8 @@ fn grouped(host: &dyn ConnectHost, id: &str) -> bool {
 
 /// Picks `id` from the list: a grouped provider opens its group first (`controller.ts` `select`).
 pub(crate) fn select(host: &mut dyn ConnectHost, id: &str, tx: &mut Tx) {
-    let in_list = host.connect().dialog().is_some_and(|o| o.dialog.provider.is_none() && o.dialog.group.as_deref() != Some(id));
-    if in_list && grouped(host, id) {
+    let in_group = host.connect().dialog().is_some_and(|o| o.dialog.group.as_deref() == Some(id));
+    if !in_group && grouped(host, id) {
         return connect_event(host, Event::GroupSelected(id.to_owned()), tx);
     }
     let accounts = accounts_of(host, id);

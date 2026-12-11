@@ -134,16 +134,13 @@ fn rows(host: &dyn ConnectHost) -> Vec<String> {
     groups(host).into_iter().flat_map(|(_, r)| r).filter(|r| !r.disabled).map(|r| r.id).collect()
 }
 
-/// A group opens on its first row, which Enter picks (`ProviderPicker` focuses it, `opencode#70138`).
+/// The highlight starts over with the list: a group opens on its first row, which Enter picks, and
+/// every provider on none (`ProviderPicker`'s effect, `opencode#70138`).
 pub(crate) fn enter_group(host: &mut dyn ConnectHost) {
-    if !host.connect().dialog().is_some_and(|o| o.dialog.provider.is_none() && o.dialog.group.is_some()) {
-        return;
-    }
-    let ids = rows(host);
-    if let Some(open) = host.connect_mut().dialog_mut()
-        && !open.active.as_ref().is_some_and(|a| ids.contains(a) && open.dialog.group.as_ref() != Some(a))
-    {
-        open.active = ids.into_iter().next();
+    let Some(grouped) = host.connect().dialog().filter(|o| o.dialog.provider.is_none()).map(|o| o.dialog.group.is_some()) else { return };
+    let first = if grouped { rows(host).into_iter().next() } else { None };
+    if let Some(open) = host.connect_mut().dialog_mut() {
+        open.active = first;
     }
 }
 
@@ -337,7 +334,8 @@ fn header<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, frame: Frame) -
             let Some(provider) = open.dialog.provider.as_ref() else { return row() };
             let target = dialog::back_target(&open.dialog).filter(|t| !matches!(t, BackTarget::Picker | BackTarget::Group));
             let mut crumbs = vec![root_crumb((!open.dialog.standalone).then_some(BackTarget::Picker))];
-            crumbs.extend(group.map(|id| named(id, "connect-crumb-group", false, Some(BackTarget::Group))));
+            // The provider's own sign-in is picked from its group, so the provider crumb already names it.
+            crumbs.extend(group.filter(|id| *id != provider.id).map(|id| named(id, "connect-crumb-group", false, Some(BackTarget::Group))));
             crumbs.push(named(&provider.id, "connect-crumb-provider", true, target));
             build_provider_header(p, crumbs, remote_label(s, p, &provider.id), close)
         }

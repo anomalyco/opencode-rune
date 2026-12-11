@@ -336,9 +336,6 @@ fn back(d: &Dialog, p: &Provider) -> Transition {
     if target == BackTarget::Picker {
         return to_picker(d, p, None);
     }
-    if target == BackTarget::Group {
-        return to_picker(d, p, d.group.clone());
-    }
     let (next, effects) = conn::transition(c, ConnEvent::Back);
     let effects = wrap(d.session, &p.id, effects);
     let step = match target {
