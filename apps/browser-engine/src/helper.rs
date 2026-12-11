@@ -13,9 +13,9 @@ use cef::rc::Rc as _;
 use cef::{
     App, Browser, CefString, DictionaryValue, Frame, ImplApp, ImplBrowser, ImplDictionaryValue,
     ImplFrame, ImplListValue, ImplProcessMessage, ImplRenderProcessHandler, ImplV8Context,
-    ImplV8Handler, ImplV8Value, ProcessId, ProcessMessage, RenderProcessHandler, SchemeRegistrar,
-    V8Context, V8Handler, V8Value, WrapApp, WrapRenderProcessHandler, WrapV8Handler, sys,
-    wrap_app, wrap_render_process_handler, wrap_v8_handler,
+    ImplV8Handler, ImplV8Value, ListValue, ProcessId, ProcessMessage, RenderProcessHandler,
+    SchemeRegistrar, V8Context, V8Handler, V8Value, WrapApp, WrapRenderProcessHandler,
+    WrapV8Handler, sys, wrap_app, wrap_render_process_handler, wrap_v8_handler,
 };
 
 use crate::preview::scheme as preview_scheme;
@@ -291,6 +291,14 @@ fn next_notif_ctx_gen() -> i32 {
     if g <= 0 { 1 } else { g }
 }
 
+fn write_ipc_utf8(list: &ListValue, idx: usize, s: &str) {
+    if s.is_empty() {
+        list.set_null(idx);
+    } else if let Some(mut bin) = cef::binary_value_create(Some(s.as_bytes())) {
+        list.set_binary(idx, Some(&mut bin));
+    }
+}
+
 struct NotifContext {
     browser_id: i32,
     frame_id: String,
@@ -326,51 +334,37 @@ wrap_v8_handler! {
                 .and_then(|v| v.as_ref())
                 .filter(|v| v.is_int() != 0)
                 .map(|v| v.int_value())
+                .filter(|&id| id > 0)
             else {
                 return 1;
             };
-            if id <= 0 {
-                return 1;
-            }
             let op_str = crate::notification_gate::decode_bounded_cef_string(&op.string_value(), 8);
             if op_str != "show" && op_str != "close" {
                 return 1;
             }
-            let Some(frame) = cef::v8_context_get_current_context().and_then(|c| c.frame()) else {
+            let Some(frame) = cef::v8_context_get_current_context()
+                .and_then(|c| c.frame())
+                .filter(|f| f.is_main() != 0)
+            else {
                 return 1;
             };
             let Some(mut msg) = cef::process_message_create(Some(&crate::notification_gate::MSG_NOTIF.into())) else {
                 return 1;
             };
             if let Some(list) = msg.argument_list() {
-                list.set_string(0, Some(&CefString::from(op_str.as_str())));
+                write_ipc_utf8(&list, 0, &op_str);
                 list.set_int(1, self.ctx_gen);
                 list.set_int(2, id);
                 if op_str == "show" {
-                    let title = args
-                        .get(2)
-                        .and_then(|v| v.as_ref())
-                        .filter(|v| v.is_string() != 0)
-                        .map(|v| {
-                            crate::notification_gate::decode_bounded_cef_string(
-                                &v.string_value(),
-                                crate::notification_gate::MAX_TITLE,
-                            )
-                        })
-                        .unwrap_or_default();
-                    let body = args
-                        .get(3)
-                        .and_then(|v| v.as_ref())
-                        .filter(|v| v.is_string() != 0)
-                        .map(|v| {
-                            crate::notification_gate::decode_bounded_cef_string(
-                                &v.string_value(),
-                                crate::notification_gate::MAX_BODY,
-                            )
-                        })
-                        .unwrap_or_default();
-                    list.set_string(3, Some(&CefString::from(title.as_str())));
-                    list.set_string(4, Some(&CefString::from(body.as_str())));
+                    let str_arg = |idx: usize, max: usize| {
+                        args.get(idx)
+                            .and_then(|v| v.as_ref())
+                            .filter(|v| v.is_string() != 0)
+                            .map(|v| crate::notification_gate::decode_bounded_cef_string(&v.string_value(), max))
+                            .unwrap_or_default()
+                    };
+                    write_ipc_utf8(&list, 3, &str_arg(2, crate::notification_gate::MAX_TITLE));
+                    write_ipc_utf8(&list, 4, &str_arg(3, crate::notification_gate::MAX_BODY));
                 }
                 frame.send_process_message(sys::cef_process_id_t::PID_BROWSER.into(), Some(&mut msg));
             }
@@ -385,13 +379,25 @@ fn install_notification_bridge(
     context: Option<&V8Context>,
 ) {
     let (Some(browser), Some(frame), Some(ctx)) = (browser, frame, context) else { return };
-    if !is_main_world(frame, ctx) || is_extension_tree(Some(browser), frame) {
+    if frame.is_main() == 0 || !is_main_world(frame, ctx) || is_extension_tree(Some(browser), frame) {
         return;
     }
     if is_preview_url(&CefString::from(&frame.url()).to_string()) {
         return;
     }
     if ctx.enter() == 0 {
+        return;
+    }
+    // Fail closed on sandboxed main documents (`window.origin === "null"`, e.g. CSP `sandbox`
+    // without `allow-same-origin` or sandboxed popups) and non-secure origins.
+    let origin_ok = ctx
+        .global()
+        .and_then(|g| g.value_bykey(Some(&CefString::from("origin"))))
+        .filter(|v| v.is_string() != 0)
+        .map(|v| crate::notification_gate::decode_bounded_cef_string(&v.string_value(), 512))
+        .is_some_and(|o| o != "null" && !is_preview_url(&o) && crate::prompts::is_secure_origin(&o));
+    if !origin_ok {
+        let _ = ctx.exit();
         return;
     }
     let (mut retval, mut exception) = (None, None);
@@ -607,7 +613,7 @@ wrap_v8_handler! {
                 return 1;
             };
             if let Some(list) = msg.argument_list() {
-                list.set_string(0, Some(&CefString::from(kind.as_str())));
+                write_ipc_utf8(&list, 0, &kind);
                 frame.send_process_message(sys::cef_process_id_t::PID_BROWSER.into(), Some(&mut msg));
             }
             1

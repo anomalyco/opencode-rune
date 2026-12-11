@@ -48,6 +48,29 @@ pub(crate) fn decode_bounded_cef_string(raw: &CefStringUserfree, max_chars: usiz
     out
 }
 
+/// Returns `true` when any policy in a `Content-Security-Policy` header value enforces a
+/// `sandbox` directive without `allow-same-origin` (giving the document an opaque `"null"`
+/// origin even when its URL is `https://...`).
+pub(crate) fn csp_sandboxes_origin(header_value: &str) -> bool {
+    for policy in header_value.split(',') {
+        for directive in policy.split(';') {
+            let mut tokens = directive.split_ascii_whitespace();
+            let Some(name) = tokens.next() else { continue };
+            if name.eq_ignore_ascii_case("sandbox") {
+                if !tokens.any(|t| t.eq_ignore_ascii_case("allow-same-origin")) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_doc_url(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 fn truncate_chars(mut s: String, max_chars: usize) -> String {
     if let Some((idx, _)) = s.char_indices().nth(max_chars) {
         s.truncate(idx);
@@ -68,6 +91,7 @@ struct PageNotifKey {
 #[derive(Default)]
 struct State {
     shown: Vec<(String, PageNotifKey)>,
+    main_sandboxed: Vec<(String, bool)>,
 }
 
 pub struct TabNotificationGate {
@@ -81,6 +105,32 @@ impl TabNotificationGate {
             next_notif: AtomicU64::new(0),
             state: Mutex::new(State::default()),
         }
+    }
+
+    pub fn record_main_response_sandboxed(&self, url: &str, sandboxed: bool) {
+        let key = normalize_doc_url(url);
+        if key.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(pos) = state.main_sandboxed.iter().position(|(u, _)| u == key) {
+            state.main_sandboxed.remove(pos);
+        } else if state.main_sandboxed.len() >= MAX_TRACKED {
+            state.main_sandboxed.remove(0);
+        }
+        state.main_sandboxed.push((key.to_owned(), sandboxed));
+    }
+
+    pub fn is_main_sandboxed(&self, url: &str) -> bool {
+        let key = normalize_doc_url(url);
+        self.state
+            .lock()
+            .unwrap()
+            .main_sandboxed
+            .iter()
+            .rev()
+            .find(|(u, _)| u == key)
+            .is_some_and(|(_, sandboxed)| *sandboxed)
     }
 
     pub fn on_frame_destroyed(&self, frame_id: &str) {

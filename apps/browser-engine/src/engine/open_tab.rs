@@ -235,6 +235,7 @@ impl EngineManager {
         );
         let input_guard = Arc::new(Mutex::new(crate::input_guard::InputGuard::default()));
         let emulation_scale = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let request = TabRequestHandler::new(
             tab_id,
             file_roots.clone(),
@@ -255,6 +256,7 @@ impl EngineManager {
             self.permissions.clone(),
             scope_id.clone(),
             diagnostics,
+            Some(notification_gate.clone()),
             self.out_tx.clone(),
             self.events.clone(),
         );
@@ -292,7 +294,6 @@ impl EngineManager {
             preview_grant.clone(), ext_menus, menu_state.clone(), self.out_tx.clone(),
         );
         let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
-        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let mut client = SidecarTabClient::new(
             render,
             display,

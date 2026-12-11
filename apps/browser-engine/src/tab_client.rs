@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use cef::rc::Rc as _;
 use cef::{
     Browser, CefString, Client, CommandHandler, ContextMenuHandler, DialogHandler, DictionaryValue,
-    DisplayHandler, DownloadHandler, FindHandler, Frame, FrameHandler, ImplBrowser,
-    ImplBrowserHost, ImplClient, ImplCommandHandler, ImplDictionaryValue, ImplFrame,
+    DisplayHandler, DownloadHandler, FindHandler, Frame, FrameHandler, ImplBinaryValue,
+    ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandHandler, ImplDictionaryValue, ImplFrame,
     ImplFrameHandler, ImplListValue, ImplProcessMessage, JsdialogHandler, LifeSpanHandler,
     ListValue, LoadHandler, PermissionHandler, ProcessId, ProcessMessage, RenderHandler,
     RequestHandler, ValueType, WindowOpenDisposition, WrapClient, WrapCommandHandler,
@@ -25,12 +25,33 @@ pub struct TabNativeBridge {
     pub out_tx: crate::output::Output,
 }
 
-fn read_bounded_ipc_string(list: &ListValue, idx: usize, max_chars: usize) -> String {
-    if idx >= list.size() || list.get_type(idx) != ValueType::STRING {
-        return String::new();
+/// Reads a UTF-8 string passed as a `CefBinaryValue` (or `NULL` when empty), enforcing the
+/// pre-allocation O(1) byte ceiling (`max_chars * 4`) via `CefBinaryValue::size()` BEFORE
+/// allocating any buffer or copying bytes out of CEF.
+fn read_bounded_ipc_utf8(list: &ListValue, idx: usize, max_chars: usize) -> Option<String> {
+    if idx >= list.size() {
+        return None;
     }
-    let raw = list.string(idx);
-    crate::notification_gate::decode_bounded_cef_string(&raw, max_chars)
+    let ty = list.get_type(idx);
+    if ty == ValueType::NULL {
+        return Some(String::new());
+    }
+    if ty != ValueType::BINARY {
+        return None;
+    }
+    let bin = list.binary(idx)?;
+    let size = bin.size();
+    if size == 0 {
+        return Some(String::new());
+    }
+    if size > max_chars.saturating_mul(4) {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let read = bin.data(Some(&mut buf), 0);
+    buf.truncate(read.min(size));
+    let text = String::from_utf8(buf).ok()?;
+    (text.chars().count() <= max_chars).then_some(text)
 }
 
 fn frame_origin(frame: &Frame) -> Option<String> {
@@ -256,15 +277,25 @@ wrap_client! {
                 return 0;
             };
             if name == crate::notification_gate::MSG_NOTIF {
-                if bridge.is_preview || !bridge.context_ready.load(Ordering::Acquire) {
+                // Fail closed on all iframes/subframes so a sandboxed iframe with an `https://`
+                // URL can never spoof the top-level origin.
+                if frame.is_main() == 0
+                    || bridge.is_preview
+                    || !bridge.context_ready.load(Ordering::Acquire)
+                {
                     return 1;
                 }
                 let Some(args) = msg.argument_list() else { return 1 };
                 if args.size() < 3 {
                     return 1;
                 }
-                let op = read_bounded_ipc_string(&args, 0, 8);
+                let Some(op) = read_bounded_ipc_utf8(&args, 0, 8) else {
+                    return 1;
+                };
                 if op != "show" && op != "close" {
+                    return 1;
+                }
+                if args.get_type(1) != ValueType::INT || args.get_type(2) != ValueType::INT {
                     return 1;
                 }
                 let ctx_gen = args.int(1);
@@ -272,15 +303,26 @@ wrap_client! {
                 if ctx_gen <= 0 || page_id <= 0 {
                     return 1;
                 }
-                let Some(origin) = frame_origin(frame).filter(|o| crate::prompts::is_secure_origin(o)) else {
+                let fid = CefString::from(&frame.identifier()).to_string();
+                if fid.is_empty() {
+                    return 1;
+                }
+                let main_url = CefString::from(&frame.url()).to_string();
+                if bridge.notification_gate.is_main_sandboxed(&main_url) {
+                    return 1;
+                }
+                let Some(origin) = crate::prompts::origin_of(&main_url)
+                    .filter(|o| crate::prompts::is_secure_origin(o))
+                else {
                     return 1;
                 };
                 let (permission_granted, title, body) = if op == "show" {
-                    let Some(b) = browser.as_deref() else { return 1 };
-                    let Some(top_origin) = b.main_frame().and_then(|m| frame_origin(&m)) else {
+                    if args.size() < 5 {
                         return 1;
-                    };
-                    if top_origin != origin {
+                    }
+                    let Some(b) = browser.as_deref() else { return 1 };
+                    let Some(main_frame) = b.main_frame() else { return 1 };
+                    if CefString::from(&main_frame.identifier()).to_string() != fid {
                         return 1;
                     }
                     let Some(ctx) = b
@@ -298,21 +340,22 @@ wrap_client! {
                         && crate::permissions::is_content_setting_allowed(
                             &ctx,
                             &origin,
-                            &top_origin,
+                            &origin,
                             crate::wire::PermissionKind::Notifications,
                         );
                     if !granted {
                         return 1;
                     }
-                    (
-                        true,
-                        read_bounded_ipc_string(&args, 3, crate::notification_gate::MAX_TITLE),
-                        read_bounded_ipc_string(&args, 4, crate::notification_gate::MAX_BODY),
-                    )
+                    let Some(title) = read_bounded_ipc_utf8(&args, 3, crate::notification_gate::MAX_TITLE) else {
+                        return 1;
+                    };
+                    let Some(body) = read_bounded_ipc_utf8(&args, 4, crate::notification_gate::MAX_BODY) else {
+                        return 1;
+                    };
+                    (true, title, body)
                 } else {
                     (false, String::new(), String::new())
                 };
-                let fid = CefString::from(&frame.identifier()).to_string();
                 bridge.notification_gate.handle_renderer_msg(
                     bridge.tab_id,
                     fid,
@@ -332,7 +375,9 @@ wrap_client! {
                 if args.size() == 0 {
                     return 1;
                 }
-                let kind = read_bounded_ipc_string(&args, 0, 8);
+                let Some(kind) = read_bounded_ipc_utf8(&args, 0, 8) else {
+                    return 1;
+                };
                 if kind != "get" && kind != "create" {
                     return 1;
                 }

@@ -554,6 +554,7 @@ impl EngineManager {
             self.permissions.clone(),
             None,
             diagnostics,
+            None,
             null_out.clone(),
             self.events.clone(),
         );
