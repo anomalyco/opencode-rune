@@ -109,7 +109,6 @@ struct CommittedDoc {
     origin: String,
     url: String,
     unsandboxed: bool,
-    load_started: bool,
 }
 
 #[derive(Default)]
@@ -159,69 +158,48 @@ impl TabNotificationGate {
         state.pending_responses.push((key.to_owned(), unsandboxed));
     }
 
+    /// Confirms the committed main-frame navigation and promotes the matching pending CSP sandbox
+    /// decision from `on_resource_response`. Fails closed when no matching response was recorded.
     pub fn on_main_load_start(&self, frame_id: &str, url: &str) {
         let key = normalize_doc_url(url);
         let origin = browser_policy::destination_origin(url)
             .filter(|o| crate::prompts::is_secure_origin(o));
         let mut state = self.state.lock().unwrap();
         let pending = Self::take_pending(&mut state, key);
-        match (origin, pending) {
-            (Some(origin), Some(unsandboxed)) if !frame_id.is_empty() => {
-                state.committed = Some(CommittedDoc {
-                    frame_id: frame_id.to_owned(),
-                    origin,
-                    url: key.to_owned(),
-                    unsandboxed,
-                    load_started: true,
-                });
-            }
-            (Some(origin), None) if !frame_id.is_empty() => {
-                if let Some(doc) = state.committed.as_mut()
-                    && !doc.load_started
-                    && doc.frame_id == frame_id
-                    && doc.origin == origin
-                    && doc.url == key
-                {
-                    doc.load_started = true;
-                } else {
-                    state.committed = None;
-                }
-            }
-            _ => {
-                state.committed = None;
-            }
-        }
+        state.committed = match (origin, pending) {
+            (Some(origin), Some(unsandboxed)) if !frame_id.is_empty() => Some(CommittedDoc {
+                frame_id: frame_id.to_owned(),
+                origin,
+                url: key.to_owned(),
+                unsandboxed,
+            }),
+            _ => None,
+        };
     }
 
+    /// Tracks same-document URL changes (`history.pushState` / `replaceState`) on an already
+    /// committed document without ever promoting a pending CSP response before `on_main_load_start`
+    /// confirms commit. Clears committed state on any pending cross-document response for `url` or
+    /// frame/origin mismatch.
     pub fn on_main_address_change(&self, frame_id: &str, url: &str) {
         let key = normalize_doc_url(url);
         let origin = browser_policy::destination_origin(url)
             .filter(|o| crate::prompts::is_secure_origin(o));
         let mut state = self.state.lock().unwrap();
-        let pending = Self::take_pending(&mut state, key);
-        match (origin, pending) {
-            (Some(origin), Some(unsandboxed)) if !frame_id.is_empty() => {
-                state.committed = Some(CommittedDoc {
-                    frame_id: frame_id.to_owned(),
-                    origin,
-                    url: key.to_owned(),
-                    unsandboxed,
-                    load_started: false,
-                });
-            }
-            (Some(origin), None) if !frame_id.is_empty() => {
-                if let Some(doc) = state.committed.as_mut()
-                    && doc.frame_id == frame_id
-                    && doc.origin == origin
-                {
-                    doc.url = key.to_owned();
-                } else {
-                    state.committed = None;
-                }
-            }
-            _ => {
-                state.committed = None;
-            }
+        if state.pending_responses.iter().any(|(u, _)| u == key) {
+            state.committed = None;
+            return;
+        }
+        if let Some(origin) = origin
+            && !frame_id.is_empty()
+            && let Some(doc) = state.committed.as_mut()
+            && doc.unsandboxed
+            && doc.frame_id == frame_id
+            && doc.origin == origin
+        {
+            doc.url = key.to_owned();
+        } else {
+            state.committed = None;
         }
     }
 
