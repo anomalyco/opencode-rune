@@ -215,9 +215,9 @@ pub struct LineComments {
     pub(crate) spare: TextEdit,
     /// The composer card the user opened last (`activeContextID`), lit until clicked again.
     pub active_card: Option<u64>,
-    /// A box opened or closed under a pointer that hasn't moved since: the gutter's `+` hides
-    /// until it does (`LineNotes::plus_quiet`).
-    pub plus_quiet: bool,
+    /// A box opened or closed at this spot under a pointer that hasn't moved since: the gutter's
+    /// `+` hides until it does (`LineNotes::plus_quiet`).
+    pub plus_quiet: Option<Spot>,
     /// What the database keeps of every session's list (`saved`).
     pub(crate) saved: saved::Saved,
 }
@@ -259,12 +259,24 @@ impl LineComments {
         h.finish()
     }
 
+    /// Whether `plus_quiet` currently hides `+` buttons for `(sid, surface)`.
+    pub fn plus_quiet_for(&self, sid: &str, surface: Surface) -> bool {
+        self.plus_quiet.as_ref().is_some_and(|q| q.session == sid && q.surface == surface)
+    }
+
+    /// Whether `plus_quiet` currently hides `+` buttons for `(sid, surface, path)`.
+    pub fn plus_quiet_on(&self, sid: &str, surface: Surface, path: &str) -> bool {
+        self.plus_quiet
+            .as_ref()
+            .is_some_and(|q| q.session == sid && q.surface == surface && q.path == path)
+    }
+
     /// What session `sid`'s comments and `surface`'s inline boxes show, for multi-file memoized
-    /// surfaces (`Dep::DiffView`, `Dep::NarrowReview`, `Dep::Files`).
+    /// surfaces (`Dep::DiffView`, `Dep::NarrowReview`).
     pub fn surface_version(&self, sid: &str, surface: Surface) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        self.plus_quiet.hash(&mut h);
+        self.plus_quiet_for(sid, surface).hash(&mut h);
         if let Some(s) = self.sessions.get(sid) {
             s.list.len().hash(&mut h);
             for c in &s.list {
@@ -295,11 +307,11 @@ impl LineComments {
     }
 
     /// What session `sid`'s comments and inline box on `path` in `surface` show, for single-file
-    /// memoized views (`Dep::FilesDoc`).
+    /// memoized views (`Dep::FilesDoc`, narrow `Dep::Files`).
     pub fn file_version(&self, sid: &str, surface: Surface, path: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        self.plus_quiet.hash(&mut h);
+        self.plus_quiet_on(sid, surface, path).hash(&mut h);
         if let Some(s) = self.sessions.get(sid) {
             for c in s.on_file(path) {
                 (&c.id, c.selection, &c.comment).hash(&mut h);

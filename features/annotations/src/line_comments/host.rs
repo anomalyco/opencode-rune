@@ -98,11 +98,11 @@ fn plus_impl(notes: &Notes, host: &mut dyn LineCommentsHost, path: &str, side: O
 }
 
 fn pointer_moved_impl(host: &mut dyn LineCommentsHost, tx: &mut Tx) {
-    if !host.line_comments().plus_quiet {
+    if host.line_comments().plus_quiet.is_none() {
         tx.live_only();
         return;
     }
-    host.line_comments_mut().plus_quiet = false;
+    host.line_comments_mut().plus_quiet = None;
 }
 
 impl<H: LineCommentsHost + 'static> LineNotes<H> for Notes {
@@ -148,7 +148,11 @@ impl<H: LineCommentsHost + 'static> LineNotes<H> for Notes {
     }
 
     fn plus_quiet(&self, s: &H) -> bool {
-        s.line_comments().plus_quiet
+        s.line_comments().plus_quiet_for(&self.session, self.surface)
+    }
+
+    fn plus_quiet_on(&self, s: &H, path: &str) -> bool {
+        s.line_comments().plus_quiet_on(&self.session, self.surface, path)
     }
 
     fn pointer_moved(&self, s: &mut H, tx: &mut Tx) {
