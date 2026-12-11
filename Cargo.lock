@@ -3908,6 +3908,7 @@ dependencies = [
  "opencode-ui",
  "rune",
  "rune-kit-core",
+ "rune-theme-opencode",
  "wasm-bindgen",
  "web-sys",
 ]
