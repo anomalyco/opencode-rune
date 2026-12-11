@@ -356,15 +356,12 @@ pub fn poll(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(super) fn request_brush_on_open(waker: Option<rune::Waker>) {
+    brush_web::request_on_open(waker);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn poll_web_assets(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
-    if !opencode_ui::themes::has_waker()
-        && let Some(waker) = s.waker()
-    {
-        opencode_ui::themes::register_waker(waker);
-    }
-    if s.settings_pages().page == super::Page::Appearance {
-        opencode_ui::themes::load();
-    }
     let mut changed = false;
     let rev = brush_web::revision();
     if s.settings_pages().wordmark.brush_rev != rev {
@@ -385,11 +382,19 @@ mod brush_web {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, PoisonError};
 
-    use rune::{OwnedIcon, Waker};
+    use rune::{OwnedIcon, SvgLimits, Waker};
 
     const URL: &str = "assets/anomaly-brush.svg.body";
-    /// Matches `rune-text`'s 256 KiB SVG icon body cap (`anomaly-brush.svg.body` is ~92.5 KiB).
-    const MAX_BYTES: u64 = 256 * 1024;
+    /// Leaves room for the `<svg viewBox="0 0 110 110">...</svg>` wrapper within `LIMITS.max_svg_bytes`.
+    const MAX_BYTES: u64 = (256 * 1024 - 64) as u64;
+    /// Restricted sanitizer limits sized for `anomaly-brush.svg.body` (~92.5 KiB, 5 paths, max 2,411 cmds).
+    const LIMITS: SvgLimits = SvgLimits {
+        max_svg_bytes: 256 * 1024,
+        max_output_bytes: 256 * 1024,
+        max_path_bytes: 64 * 1024,
+        max_path_commands: 4096,
+        ..SvgLimits::DEFAULT_ICON
+    };
 
     enum State {
         Unloaded,
@@ -400,6 +405,7 @@ mod brush_web {
 
     enum Event {
         Request(Option<Waker>),
+        Retry(Option<Waker>),
         Loaded(OwnedIcon),
         Failed,
     }
@@ -412,11 +418,12 @@ mod brush_web {
 
     fn step(state: &mut State, event: Event) -> Effect {
         match (std::mem::replace(state, State::Unloaded), event) {
-            (State::Unloaded, Event::Request(waker)) => {
+            (State::Unloaded, Event::Request(waker) | Event::Retry(waker))
+            | (State::Failed, Event::Retry(waker)) => {
                 *state = State::Loading(waker);
                 Effect::Fetch
             }
-            (State::Loading(existing), Event::Request(waker)) => {
+            (State::Loading(existing), Event::Request(waker) | Event::Retry(waker)) => {
                 *state = State::Loading(waker.or(existing));
                 Effect::None
             }
@@ -442,6 +449,16 @@ mod brush_web {
         REV.load(Ordering::Acquire)
     }
 
+    pub(super) fn request_on_open(waker: Option<Waker>) {
+        let effect = {
+            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            step(&mut state, Event::Retry(waker))
+        };
+        if matches!(effect, Effect::Fetch) {
+            spawn_fetch();
+        }
+    }
+
     pub(super) fn icon_for(waker: Option<Waker>) -> Option<OwnedIcon> {
         let effect = {
             let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -462,11 +479,14 @@ mod brush_web {
                 .get_bytes_with_limit(URL, MAX_BYTES)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .filter(|body| {
+                .and_then(|body| {
                     let trimmed = body.trim();
-                    !trimmed.is_empty() && trimmed.starts_with('<')
-                })
-                .map(|body| OwnedIcon::from_parts("about-anomaly-brush", 110.0, body));
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let wrapped = ["<svg viewBox=\"0 0 110 110\">", trimmed, "</svg>"].concat();
+                    OwnedIcon::from_restricted_svg_with_limits("about-anomaly-brush", &wrapped, &LIMITS).ok()
+                });
             let event = match fetched {
                 Some(ic) => Event::Loaded(ic),
                 None => Event::Failed,
