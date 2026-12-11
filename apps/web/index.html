@@ -312,9 +312,10 @@
     #notice button, #stay button { height: 44px; padding: 0 20px; font-size: 16px; }
     #stay .actions button { flex: 1; }
     #update {
+      top: calc(env(safe-area-inset-top) + 52px);
+      bottom: auto;
       left: max(12px, env(safe-area-inset-left));
       right: max(12px, env(safe-area-inset-right));
-      bottom: max(12px, env(safe-area-inset-bottom));
       max-width: none;
       padding: 8px 8px 8px 14px;
     }
