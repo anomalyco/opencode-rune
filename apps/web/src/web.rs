@@ -159,7 +159,9 @@ pub fn start(password: Option<String>) {
         let i18n_wake = wake.clone();
         opencode_i18n::on_loaded(move || i18n_wake());
         let syntax_handle = handle.clone();
-        rune_kit::syntax::set_web_waker(move || syntax_handle.update(|_, _| {}));
+        rune_kit::syntax::set_web_waker(move || {
+            syntax_handle.update(|_, tx| tx.wake_after(std::time::Duration::ZERO));
+        });
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
@@ -211,7 +213,9 @@ pub fn start(password: Option<String>) {
         let i18n_wake = wake.clone();
         opencode_i18n::on_loaded(move || i18n_wake());
         let syntax_handle = handle.clone();
-        rune_kit::syntax::set_web_waker(move || syntax_handle.update(|_, _| {}));
+        rune_kit::syntax::set_web_waker(move || {
+            syntax_handle.update(|_, tx| tx.wake_after(std::time::Duration::ZERO));
+        });
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());

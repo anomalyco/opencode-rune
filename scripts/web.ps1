@@ -104,7 +104,7 @@ if (-not $NoBuild) {
     try { & $runCargo @wrap @cargoArgs; if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
   }
 
-  $meta = & cargo metadata --format-version 1 --filter-platform wasm32-unknown-unknown --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
+  $meta = & $runCargo @wrap metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
   if ($LASTEXITCODE) { throw "cargo metadata failed ($LASTEXITCODE)" }
   $wasm = Join-Path $meta.target_directory "wasm32-unknown-unknown/$buildProfile/opencode_web.wasm"
   $want = (Select-String (Join-Path $root 'Cargo.lock') -Pattern '^name = "wasm-bindgen"$' -Context 0, 1).Context.PostContext[0] -replace '.*"(.*)".*', '$1'
