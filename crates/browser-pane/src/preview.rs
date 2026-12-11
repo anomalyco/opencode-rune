@@ -18,12 +18,14 @@ const INITIAL_PREVIEW_CREDIT_BYTES: usize = 1024 * 1024;
 /// Upper ceiling on accumulated credit per proxy (defensive against malformed peer messages).
 const MAX_PREVIEW_CREDIT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum time a host fetch worker waits for CEF to consume buffered bytes and return credit
-/// before aborting the fetch and releasing its `PreviewFetchPool` worker (`20 s`, matching
-/// `PREVIEW_PER_READ_TIMEOUT` so unconsumed `fetch()` or paused media cannot pin workers forever).
-const PREVIEW_CREDIT_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// before aborting the fetch and releasing its `PreviewFetchPool` worker (`10 min`, keeping
+/// paused or buffered media streams alive while tab close, seek, and cancel wake in < 1 ms).
+const PREVIEW_CREDIT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+type CancelHook = Box<dyn FnOnce() + Send>;
 
 enum FlowEntry {
-    Active { tab_id: u64, credit: usize },
+    Active { tab_id: u64, credit: usize, on_cancel: Option<CancelHook> },
     Canceled,
 }
 
@@ -46,42 +48,83 @@ impl PreviewChunkBudget {
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn on_fetch(&self, req_id: u64, tab_id: u64) {
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.insert(req_id, FlowEntry::Active { tab_id, credit: INITIAL_PREVIEW_CREDIT_BYTES });
+        map.insert(req_id, FlowEntry::Active { tab_id, credit: INITIAL_PREVIEW_CREDIT_BYTES, on_cancel: None });
+    }
+
+    pub(crate) fn set_cancel_hook(&self, req_id: u64, hook: CancelHook) {
+        let immediate = {
+            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            match map.get_mut(&req_id) {
+                Some(FlowEntry::Active { on_cancel, .. }) => {
+                    *on_cancel = Some(hook);
+                    None
+                }
+                _ => Some(hook),
+            }
+        };
+        if let Some(cb) = immediate {
+            cb();
+        }
     }
 
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn on_credit(&self, req_id: u64, bytes: usize, cancel: bool) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = map.get_mut(&req_id) {
-            if cancel {
-                *entry = FlowEntry::Canceled;
-                self.ready.notify_all();
-            } else if let FlowEntry::Active { credit, .. } = entry {
-                *credit = credit.saturating_add(bytes).min(MAX_PREVIEW_CREDIT_BYTES);
-                self.ready.notify_all();
+        let hook = {
+            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut taken = None;
+            if let Some(entry) = map.get_mut(&req_id) {
+                if cancel {
+                    if let FlowEntry::Active { on_cancel, .. } = std::mem::replace(entry, FlowEntry::Canceled) {
+                        taken = on_cancel;
+                    }
+                    self.ready.notify_all();
+                } else if let FlowEntry::Active { credit, .. } = entry {
+                    *credit = credit.saturating_add(bytes).min(MAX_PREVIEW_CREDIT_BYTES);
+                    self.ready.notify_all();
+                }
             }
+            taken
+        };
+        if let Some(cb) = hook {
+            cb();
         }
     }
 
     pub(crate) fn cancel_tab(&self, tab_id: u64) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut woke = false;
-        for entry in map.values_mut() {
-            if matches!(entry, FlowEntry::Active { tab_id: id, .. } if *id == tab_id) {
-                *entry = FlowEntry::Canceled;
-                woke = true;
+        let hooks = {
+            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut hooks = Vec::new();
+            let mut woke = false;
+            for entry in map.values_mut() {
+                if matches!(entry, FlowEntry::Active { tab_id: id, .. } if *id == tab_id) {
+                    if let FlowEntry::Active { on_cancel: Some(cb), .. } =
+                        std::mem::replace(entry, FlowEntry::Canceled)
+                    {
+                        hooks.push(cb);
+                    }
+                    woke = true;
+                }
             }
-        }
-        if woke {
-            self.ready.notify_all();
+            if woke {
+                self.ready.notify_all();
+            }
+            hooks
+        };
+        for cb in hooks {
+            cb();
         }
     }
 
     pub(crate) fn finish(&self, req_id: u64) {
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.remove(&req_id).is_some() {
-            self.ready.notify_all();
-        }
+        let removed = {
+            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let removed = map.remove(&req_id);
+            if removed.is_some() {
+                self.ready.notify_all();
+            }
+            removed
+        };
+        drop(removed);
     }
 
     pub(crate) fn acquire(
@@ -117,7 +160,9 @@ impl PreviewChunkBudget {
             }
             let now = Instant::now();
             if now >= deadline {
-                *entry = FlowEntry::Canceled;
+                let dropped = std::mem::replace(entry, FlowEntry::Canceled);
+                drop(map);
+                drop(dropped);
                 return false;
             }
             let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
@@ -128,9 +173,21 @@ impl PreviewChunkBudget {
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn reset(&self) {
         self.credit_enabled.store(false, Ordering::Release);
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        map.clear();
-        self.ready.notify_all();
+        let hooks: Vec<CancelHook> = {
+            let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let hooks = map
+                .drain()
+                .filter_map(|(_, entry)| match entry {
+                    FlowEntry::Active { on_cancel, .. } => on_cancel,
+                    FlowEntry::Canceled => None,
+                })
+                .collect();
+            self.ready.notify_all();
+            hooks
+        };
+        for cb in hooks {
+            cb();
+        }
     }
 }
 
@@ -187,6 +244,13 @@ impl PreviewResponder {
     pub fn send_end(&self, req_id: u64, ok: bool) -> bool {
         self.budget.finish(req_id);
         self.send(HostMsg::PreviewResponseEnd { req_id, ok })
+    }
+
+    /// Registers a one-shot callback invoked immediately when `req_id` is canceled by the engine
+    /// (`EngineMsg::PreviewCredit { cancel: true }`), its tab closes, or the engine disconnects.
+    /// Invokes `hook` immediately if `req_id` is already canceled or unknown.
+    pub fn on_cancel(&self, req_id: u64, hook: impl FnOnce() + Send + 'static) {
+        self.budget.set_cancel_hook(req_id, Box::new(hook));
     }
 
     pub fn finish_request(&self, req_id: u64) {
