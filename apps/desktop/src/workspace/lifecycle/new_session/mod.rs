@@ -623,15 +623,25 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
         }
         (_, true) => {}
     }
-    let slot_offset = base.files.len() + base.dehydrated.len();
-    for f in next.files {
-        if !base.files.contains(&f) {
-            base.files.push(f);
+    let mut ordered = saved_files_ordered(
+        std::mem::take(&mut base.files),
+        std::mem::take(&mut base.dehydrated),
+    );
+    for item in saved_files_ordered(next.files, next.dehydrated) {
+        if let Some(pos) = ordered.iter().position(|existing| same_parked_file(existing, &item)) {
+            if matches!(ordered[pos], crate::restore::ParkedFile::Dehydrated(_))
+                && matches!(item, crate::restore::ParkedFile::Loaded { .. })
+            {
+                ordered[pos] = item;
+            }
+        } else {
+            ordered.push(item);
         }
     }
-    for (slot, stub) in next.dehydrated {
-        if !base.dehydrated.iter().any(|(_, existing)| existing.blob_id == stub.blob_id) {
-            base.dehydrated.push((slot + slot_offset, stub));
+    for (slot, pf) in ordered.into_iter().enumerate() {
+        match pf {
+            crate::restore::ParkedFile::Loaded { attachment, .. } => base.files.push(attachment),
+            crate::restore::ParkedFile::Dehydrated(stub) => base.dehydrated.push((slot, stub)),
         }
     }
     for p in next.paths {
@@ -647,6 +657,35 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
     for q in next.quotes {
         if !base.quotes.contains(&q) {
             base.quotes.push(q);
+        }
+    }
+}
+
+fn saved_files_ordered(
+    files: Vec<opencode_kit::model::Attachment>,
+    mut dehydrated: Vec<(usize, opencode_runtime::DehydratedFile)>,
+) -> Vec<crate::restore::ParkedFile> {
+    let mut out: Vec<crate::restore::ParkedFile> =
+        files.into_iter().map(crate::restore::ParkedFile::loaded).collect();
+    dehydrated.sort_by_key(|(slot, _)| *slot);
+    for (slot, stub) in dehydrated {
+        let idx = slot.min(out.len());
+        out.insert(idx, crate::restore::ParkedFile::Dehydrated(stub));
+    }
+    out
+}
+
+fn same_parked_file(a: &crate::restore::ParkedFile, b: &crate::restore::ParkedFile) -> bool {
+    use crate::restore::ParkedFile;
+    match (a, b) {
+        (ParkedFile::Loaded { attachment: x, .. }, ParkedFile::Loaded { attachment: y, .. }) => x == y,
+        (ParkedFile::Dehydrated(x), ParkedFile::Dehydrated(y)) => x.blob_id == y.blob_id,
+        (ParkedFile::Loaded { attachment, .. }, ParkedFile::Dehydrated(stub))
+        | (ParkedFile::Dehydrated(stub), ParkedFile::Loaded { attachment, .. }) => {
+            attachment.media.is_none()
+                && !attachment.bytes.is_empty()
+                && (stub.size == 0 || attachment.bytes.len() == stub.size)
+                && opencode_storage::chunk::blob_id(&attachment.bytes) == stub.blob_id
         }
     }
 }
