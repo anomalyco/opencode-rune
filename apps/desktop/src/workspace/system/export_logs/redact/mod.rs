@@ -9,6 +9,8 @@ mod network;
 mod paths;
 mod secrets;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -16,12 +18,19 @@ use serde_json::{Map, Value};
 /// Maximum single JSONL line size parsed as JSON before failing closed.
 const MAX_JSONL_LINE_BYTES: usize = 512 * 1024;
 const UNPARSEABLE_JSONL_PLACEHOLDER: &str = "{\"_redacted\":\"unparseable_jsonl_line\"}";
+/// Maximum distinct session IDs tracked per export before collapsing to `<SESSION_OVERFLOW>`.
+const MAX_SESSION_PSEUDONYMS: usize = 4096;
+/// Maximum raw session ID byte length retained in the pseudonym map.
+const MAX_SESSION_ID_BYTES: usize = 256;
 
 /// Deterministic export-time scrubber configured with the current user's home directory.
 pub(super) struct Redactor {
     /// Home path variants ordered longest-first (raw, slash/backslash, JSON-escaped,
     /// double-escaped logfmt-JSON, percent-encoded).
     home_variants: Vec<String>,
+    /// Stable per-export `raw session ID -> <SESSION_NNN>` mapping so sessions stay correlatable
+    /// across log lines and JSON files without leaking real IDs.
+    sessions: RefCell<HashMap<String, String>>,
 }
 
 impl Redactor {
@@ -43,7 +52,36 @@ impl Redactor {
             push_unique(&mut variants, percent_encode_path(&back));
             variants.sort_by(|a, b| b.len().cmp(&a.len()));
         }
-        Self { home_variants: variants }
+        Self { home_variants: variants, sessions: RefCell::new(HashMap::new()) }
+    }
+
+    /// Maps a raw session ID to a stable per-export pseudonym (`<SESSION_001>`, `<SESSION_002>`,
+    /// ...). Benign scalar literals and already-pseudonymized tags pass through unchanged.
+    pub(super) fn pseudonymize_session(&self, raw: &str) -> String {
+        if raw.is_empty()
+            || raw == "<REDACTED>"
+            || raw.starts_with("<SESSION_")
+            || raw.eq_ignore_ascii_case("null")
+            || raw.eq_ignore_ascii_case("none")
+            || raw.eq_ignore_ascii_case("true")
+            || raw.eq_ignore_ascii_case("false")
+        {
+            return raw.to_owned();
+        }
+        if raw.len() > MAX_SESSION_ID_BYTES {
+            return "<REDACTED>".to_owned();
+        }
+        let mut map = self.sessions.borrow_mut();
+        if let Some(existing) = map.get(raw) {
+            return existing.clone();
+        }
+        if map.len() >= MAX_SESSION_PSEUDONYMS {
+            return "<SESSION_OVERFLOW>".to_owned();
+        }
+        let idx = map.len() + 1;
+        let tag = format!("<SESSION_{idx:03}>");
+        map.insert(raw.to_owned(), tag.clone());
+        tag
     }
 
     /// Formats `path` with the user's home directory and any OS username segments anonymized.
@@ -61,7 +99,7 @@ impl Redactor {
         let s = paths::scrub_generic_user_paths(&s);
         let s = paths::scrub_urls_and_git(&s);
         let s = paths::scrub_non_home_paths(&s);
-        let s = secrets::scrub_headers_and_kv(&s);
+        let s = secrets::scrub_headers_and_kv(&s, |raw| self.pseudonymize_session(raw));
         let s = secrets::scrub_known_tokens(&s);
         network::scrub_network_and_emails(&s)
     }
@@ -85,7 +123,14 @@ impl Redactor {
                 let mut rebuilt = Map::with_capacity(map.len());
                 for (k, mut v) in std::mem::take(map) {
                     let clean_key = if key_may_contain_pii(&k) { self.redact_str(&k) } else { k };
-                    if let Some(placeholder) = sensitive_key_placeholder(&clean_key, &v) {
+                    if let Value::String(raw) = &mut v
+                        && is_session_id_words(&split_key_words(&clean_key))
+                    {
+                        let tag = self.pseudonymize_session(raw);
+                        if tag != *raw {
+                            *raw = tag;
+                        }
+                    } else if let Some(placeholder) = sensitive_key_placeholder(&clean_key, &v) {
                         v = Value::String(placeholder.to_owned());
                     } else {
                         self.redact_json(&mut v);
@@ -359,8 +404,12 @@ fn is_numeric_counts_tree(value: &Value, depth: u8) -> bool {
 
 pub(super) fn looks_like_fs_path(s: &str) -> bool {
     let t = s.trim();
-    if t.starts_with('/') || t.starts_with('\\') || t.starts_with("~/") || t.starts_with("~\\")
+    if t.starts_with('/')
+        || t.starts_with('\\')
+        || t.starts_with("~/")
+        || t.starts_with("~\\")
         || t.starts_with("<HOME>")
+        || t.starts_with("<USER>")
     {
         return true;
     }
@@ -371,11 +420,42 @@ pub(super) fn looks_like_fs_path(s: &str) -> bool {
         && matches!(b[2], b'\\' | b'/')
 }
 
+/// Returns `true` when split key words identify a session ID (`sessionID`, `session_id`,
+/// `parentSessionID`, etc.) rather than a session credential/token/cookie.
+pub(super) fn is_session_id_words(words: &[String]) -> bool {
+    let Some(last) = words.last().map(String::as_str) else {
+        return false;
+    };
+    if last != "id" || words.len() < 2 || words[words.len() - 2] != "session" {
+        return false;
+    }
+    !words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "secret"
+                | "secrets"
+                | "token"
+                | "tokens"
+                | "key"
+                | "password"
+                | "passwd"
+                | "cookie"
+                | "cookies"
+                | "auth"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "jwt"
+                | "bearer"
+        )
+    })
+}
+
 /// Returns a redaction placeholder when a JSON object key matches a sensitive secret, header,
 /// environment, prompt/content/body/text, or network/PII pattern (case-insensitive, any nesting
 /// depth). Never replaces `Value::Bool` or `Value::Number` except strictly for PID keys.
 pub(super) fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'static str> {
-    if value.is_null() || value.is_bool() {
+    if value.is_null() || value.is_boolean() {
         return None;
     }
     let compact: String = key
@@ -440,8 +520,20 @@ pub(super) fn sensitive_key_placeholder(key: &str, value: &Value) -> Option<&'st
         return Some("<email>");
     }
 
-    if matches!(last, "directory" | "cwd" | "workdir" | "worktree" | "workspace")
-        && value.as_str().is_some_and(looks_like_fs_path)
+    if matches!(
+        last,
+        "directory"
+            | "dir"
+            | "cwd"
+            | "workdir"
+            | "worktree"
+            | "workspace"
+            | "path"
+            | "file"
+            | "filepath"
+            | "dirpath"
+            | "root"
+    ) && value.as_str().is_some_and(looks_like_fs_path)
     {
         return Some("<path>");
     }

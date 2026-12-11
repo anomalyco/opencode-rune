@@ -453,6 +453,7 @@ pub(super) fn fast_paths_json(fp: &FastPathsReport) -> Value {
             "writeCalls": u.write_calls,
             "prefixHits": u.prefix_hits,
             "prefixFallbacks": u.prefix_fallbacks,
+            "candidateCalls": u.candidate_calls(),
             "noCandidateCalls": u.no_candidate_calls,
             "patchedCalls": u.patched_calls,
             "candidateHitRate": finite_opt(u.candidate_hit_rate()),

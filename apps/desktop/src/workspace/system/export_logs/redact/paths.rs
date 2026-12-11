@@ -327,10 +327,9 @@ pub(super) fn scrub_non_home_paths(input: &str) -> String {
             continue;
         }
 
-        // 2. Bare Windows drive path: `D:\anomalyco\rune-wt\foo\bar.rs` or `D:/...`.
+        // 2. Bare Windows drive path: `D:\anomalyco\rune-wt\foo\bar.rs`, `label:D:\...`, or `D:/...`.
         if bytes[i].is_ascii_alphabetic()
             && is_word_boundary_before(bytes, i)
-            && (i == 0 || bytes[i - 1] != b':')
             && bytes.get(i + 1) == Some(&b':')
             && matches!(bytes.get(i + 2), Some(b'\\' | b'/'))
         {
@@ -396,7 +395,7 @@ fn match_path_kv(input: &str, bytes: &[u8], start: usize) -> Option<(usize, usiz
         "directory" | "dir" | "cwd" | "workdir" | "worktree" | "workspace" | "dirpath" | "root" => {
             false
         }
-        "path" | "filepath" => true,
+        "path" | "file" | "filepath" => true,
         _ => return None,
     };
     let mut p = key_end;
@@ -414,7 +413,7 @@ fn match_path_kv(input: &str, bytes: &[u8], start: usize) -> Option<(usize, usiz
         p += 1;
     }
     let val_start = if bytes.get(p).is_some_and(|b| matches!(b, b'"' | b'\'')) { p + 1 } else { p };
-    if val_start >= bytes.len() {
+    if val_start >= bytes.len() || !starts_like_fs_path(bytes, val_start) {
         return None;
     }
     let val_end = scan_fs_path(bytes, val_start, true);
@@ -425,10 +424,35 @@ fn match_path_kv(input: &str, bytes: &[u8], start: usize) -> Option<(usize, usiz
     Some((val_start, val_end, keep_file))
 }
 
+/// O(1) prefix check before scanning a path KV value so pathological inputs like `dir=dir=dir=...`
+/// never invoke `scan_fs_path` and stay strictly linear `O(n)`.
+fn starts_like_fs_path(bytes: &[u8], at: usize) -> bool {
+    let Some(&first) = bytes.get(at) else {
+        return false;
+    };
+    match first {
+        b'/' | b'\\' => true,
+        b'~' => matches!(bytes.get(at + 1), Some(b'/' | b'\\')),
+        b'<' => bytes[at..].starts_with(b"<HOME>") || bytes[at..].starts_with(b"<USER>"),
+        b if b.is_ascii_alphabetic() => {
+            bytes.get(at + 1) == Some(&b':')
+                && matches!(bytes.get(at + 2), Some(b'\\' | b'/'))
+        }
+        _ => false,
+    }
+}
+
 fn scan_fs_path(bytes: &[u8], start: usize, allow_drive_colon: bool) -> usize {
     let mut j = start;
     while j < bytes.len() {
         let b = bytes[j];
+        if b == b'<' {
+            if bytes[j..].starts_with(b"<HOME>") || bytes[j..].starts_with(b"<USER>") {
+                j += 6;
+                continue;
+            }
+            break;
+        }
         if b == b':' {
             let is_drive = allow_drive_colon
                 && j == start + 1
@@ -490,6 +514,7 @@ fn is_unix_path_before(b: u8) -> bool {
 
 fn match_unix_non_home_path(bytes: &[u8], start: usize) -> Option<usize> {
     const ROOTS: &[&[u8]] = &[
+        b"app",
         b"opt",
         b"var",
         b"srv",
@@ -528,7 +553,8 @@ fn match_unix_non_home_path(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let root_seg = &bytes[seg_start..seg_end];
-    if !ROOTS.iter().any(|r| root_seg.eq_ignore_ascii_case(r)) {
+    let is_drive_root = root_seg.len() == 1 && root_seg[0].is_ascii_lowercase();
+    if !is_drive_root && !ROOTS.iter().any(|r| root_seg.eq_ignore_ascii_case(r)) {
         return None;
     }
     let end = scan_fs_path(bytes, start, false);

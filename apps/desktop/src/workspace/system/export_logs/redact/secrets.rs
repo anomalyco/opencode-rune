@@ -2,11 +2,12 @@
 //!
 //! Every scanner guarantees strictly linear `O(n)` worst-case time on hostile inputs.
 
+use std::borrow::Cow;
+
 use super::paths::is_loopback_host;
-use super::{is_word_boundary_before, next_char_len, split_key_words};
+use super::{is_session_id_words, is_word_boundary_before, next_char_len, split_key_words};
 
 const MAX_KV_VALUE_SCAN: usize = 16 * 1024;
-const MAX_JWT_SEG_LEN: usize = 4096;
 
 #[inline]
 fn is_token_byte(b: u8) -> bool {
@@ -94,23 +95,36 @@ fn pem_unterminated_end(after: &str, limit: usize) -> usize {
     after.floor_char_boundary(pos.min(after.len()))
 }
 
-/// Scrubs HTTP auth/cookie headers, `Bearer`/`Basic` tokens, compound env/camelCase secret keys
-/// (`AWS_SECRET_ACCESS_KEY=...`, `DB_PASSWORD=...`, `"clientSecret":"..."`), and bare `host=` /
+/// Scrubs HTTP auth/cookie headers, `Bearer`/`Basic` tokens, compound env/camelCase/CLI-flag
+/// secret keys (`AWS_SECRET_ACCESS_KEY=...`, `--password=...`, `--api-key=...`, `_authToken=...`,
+/// `"clientSecret":"..."`), session IDs (`sessionID=...` -> `<SESSION_NNN>`), and bare `host=` /
 /// `USERNAME=` / `pid=` pairs. Strictly linear `O(n)`.
-pub(super) fn scrub_headers_and_kv(input: &str) -> String {
-    const LINE_HEADERS: &[&str] = &["proxy-authorization", "authorization", "set-cookie", "cookie"];
-
+pub(super) fn scrub_headers_and_kv(
+    input: &str,
+    mut pseudonymize_session: impl FnMut(&str) -> String,
+) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut copy_from = 0;
     while i < bytes.len() {
-        if !bytes[i].is_ascii_alphabetic() || (i > 0 && is_kv_ident_byte(bytes[i - 1])) {
+        if i > 0 && is_kv_ident_byte(bytes[i - 1]) {
             i += next_char_len(bytes, i);
             continue;
         }
-        let key_start = i;
-        let mut key_end = i;
+        if !(bytes[i].is_ascii_alphabetic() || matches!(bytes[i], b'-' | b'_' | b'.')) {
+            i += next_char_len(bytes, i);
+            continue;
+        }
+        let mut key_start = i;
+        while key_start < bytes.len() && matches!(bytes[key_start], b'-' | b'_' | b'.') {
+            key_start += 1;
+        }
+        if key_start >= bytes.len() || !bytes[key_start].is_ascii_alphabetic() {
+            i = key_start.max(i + 1);
+            continue;
+        }
+        let mut key_end = key_start;
         while key_end < bytes.len() && is_kv_ident_byte(bytes[key_end]) {
             key_end += 1;
         }
@@ -136,43 +150,53 @@ pub(super) fn scrub_headers_and_kv(input: &str) -> String {
             continue;
         }
 
-        // 2. Line-oriented auth/cookie headers (`Authorization: ...`, `Set-Cookie: ...`)
-        if LINE_HEADERS.iter().any(|h| key.eq_ignore_ascii_case(h))
-            && let Some(kv) = scan_kv_value(bytes, key_end, true)
-        {
-            let cur = &input[kv.val_start..kv.val_end];
-            if !cur.is_empty() && cur != "<REDACTED>" {
-                out.push_str(&input[copy_from..kv.val_start]);
-                out.push_str("<REDACTED>");
-                i = kv.resume_at;
-                copy_from = kv.val_end;
-                continue;
-            }
-        }
+        if key.len() <= 128 && !is_source_filename(key) {
+            let words = split_key_words(key);
 
-        // 3. Compound env-style / camelCase / bare secret, host, user, and PID keys
-        if key.len() <= 128
-            && !is_source_filename(key)
-            && let Some(rule) = classify_kv_key(key)
-            && let Some(kv) = scan_kv_value(bytes, key_end, false)
-        {
-            let cur = &input[kv.val_start..kv.val_end];
-            let skip = cur.is_empty()
-                || cur == rule.placeholder
-                || cur == "<REDACTED>"
-                || (!kv.quoted && rule.allow_scalar && is_benign_scalar(cur))
-                || (!kv.quoted && rule.skip_numeric && is_numeric_like(cur))
-                || (rule.skip_loopback && is_loopback_host(cur))
-                || (kv.sep == b':'
-                    && !kv.quoted
-                    && !rule.redact_colon_digits
-                    && is_digits_only(cur));
-            if !skip {
-                out.push_str(&input[copy_from..kv.val_start]);
-                out.push_str(rule.placeholder);
-                i = kv.resume_at;
-                copy_from = kv.val_end;
-                continue;
+            // 2. Line-oriented auth/cookie headers matched by last word (`Authorization:`,
+            //    `Proxy-Authorization:`, `X-Authorization:`, `Set-Cookie:`, `req.headers.cookie=`).
+            if is_line_header_words(&words)
+                && let Some(kv) = scan_kv_value(bytes, key_end, true)
+            {
+                let cur = &input[kv.val_start..kv.val_end];
+                if !cur.is_empty() && cur != "<REDACTED>" {
+                    out.push_str(&input[copy_from..kv.val_start]);
+                    out.push_str("<REDACTED>");
+                    i = kv.resume_at;
+                    copy_from = kv.val_end;
+                    continue;
+                }
+            }
+
+            // 3. Compound env-style / camelCase / CLI-flag / bare secret, session ID, host, user,
+            //    and PID keys.
+            if let Some(rule) = classify_kv_words(&words)
+                && let Some(kv) = scan_kv_value(bytes, key_end, false)
+            {
+                let cur = &input[kv.val_start..kv.val_end];
+                let skip = cur.is_empty()
+                    || cur == "<REDACTED>"
+                    || matches!(rule.action, KvAction::Placeholder(p) if cur == p)
+                    || (!kv.quoted && rule.allow_scalar && is_benign_scalar(cur))
+                    || (!kv.quoted && rule.skip_numeric && is_numeric_like(cur))
+                    || (rule.skip_loopback && is_loopback_host(cur))
+                    || (kv.sep == b':'
+                        && !kv.quoted
+                        && !rule.redact_colon_digits
+                        && is_digits_only(cur));
+                if !skip {
+                    let replacement: Cow<'_, str> = match rule.action {
+                        KvAction::Placeholder(p) => Cow::Borrowed(p),
+                        KvAction::SessionPseudonym => Cow::Owned(pseudonymize_session(cur)),
+                    };
+                    if cur != replacement.as_ref() {
+                        out.push_str(&input[copy_from..kv.val_start]);
+                        out.push_str(&replacement);
+                        i = kv.resume_at;
+                        copy_from = kv.val_end;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -182,16 +206,25 @@ pub(super) fn scrub_headers_and_kv(input: &str) -> String {
     out
 }
 
+fn is_line_header_words(words: &[String]) -> bool {
+    matches!(words.last().map(String::as_str), Some("authorization" | "cookie"))
+}
+
+#[derive(Clone, Copy)]
+enum KvAction {
+    Placeholder(&'static str),
+    SessionPseudonym,
+}
+
 struct KvRule {
-    placeholder: &'static str,
+    action: KvAction,
     allow_scalar: bool,
     skip_numeric: bool,
     skip_loopback: bool,
     redact_colon_digits: bool,
 }
 
-fn classify_kv_key(key: &str) -> Option<KvRule> {
-    let words = split_key_words(key);
+fn classify_kv_words(words: &[String]) -> Option<KvRule> {
     if words.is_empty() {
         return None;
     }
@@ -206,11 +239,21 @@ fn classify_kv_key(key: &str) -> Option<KvRule> {
         || compact.contains("passwd")
     {
         return Some(KvRule {
-            placeholder: "<REDACTED>",
+            action: KvAction::Placeholder("<REDACTED>"),
             allow_scalar: false,
             skip_numeric: false,
             skip_loopback: false,
             redact_colon_digits: true,
+        });
+    }
+
+    if is_session_id_words(words) {
+        return Some(KvRule {
+            action: KvAction::SessionPseudonym,
+            allow_scalar: false,
+            skip_numeric: false,
+            skip_loopback: false,
+            redact_colon_digits: false,
         });
     }
 
@@ -260,7 +303,7 @@ fn classify_kv_key(key: &str) -> Option<KvRule> {
         let single_generic =
             words.len() == 1 && matches!(last, "secret" | "token" | "tokens" | "auth");
         return Some(KvRule {
-            placeholder: "<REDACTED>",
+            action: KvAction::Placeholder("<REDACTED>"),
             allow_scalar: single_generic,
             skip_numeric: single_generic,
             skip_loopback: false,
@@ -270,7 +313,7 @@ fn classify_kv_key(key: &str) -> Option<KvRule> {
 
     if matches!(compact.as_str(), "pid" | "mainpid") || last == "pid" {
         return Some(KvRule {
-            placeholder: "<REDACTED>",
+            action: KvAction::Placeholder("<REDACTED>"),
             allow_scalar: false,
             skip_numeric: false,
             skip_loopback: false,
@@ -280,7 +323,7 @@ fn classify_kv_key(key: &str) -> Option<KvRule> {
 
     if matches!(compact.as_str(), "hostname" | "host") || matches!(last, "hostname" | "host") {
         return Some(KvRule {
-            placeholder: "<redacted-host>",
+            action: KvAction::Placeholder("<redacted-host>"),
             allow_scalar: true,
             skip_numeric: true,
             skip_loopback: true,
@@ -290,7 +333,7 @@ fn classify_kv_key(key: &str) -> Option<KvRule> {
 
     if matches!(compact.as_str(), "username" | "user") || last == "username" {
         return Some(KvRule {
-            placeholder: "<USER>",
+            action: KvAction::Placeholder("<USER>"),
             allow_scalar: true,
             skip_numeric: true,
             skip_loopback: false,
@@ -300,7 +343,7 @@ fn classify_kv_key(key: &str) -> Option<KvRule> {
 
     if compact == "email" || compact == "emailaddress" || last == "email" {
         return Some(KvRule {
-            placeholder: "<email>",
+            action: KvAction::Placeholder("<email>"),
             allow_scalar: true,
             skip_numeric: true,
             skip_loopback: false,
@@ -402,6 +445,36 @@ fn scan_kv_value(bytes: &[u8], after_key: usize, to_eol: bool) -> Option<Scanned
                 break;
             }
             end += next_char_len(bytes, end);
+        }
+        // Extend unquoted auth-scheme values (`auth=Bearer tok`, `auth: Token tok`, `auth=Basic tok`)
+        // across the whitespace separator so the credential token itself is never left behind.
+        if !to_eol && end < cap && matches!(bytes[end], b' ' | b'\t') {
+            let scheme = &bytes[start..end];
+            if scheme.eq_ignore_ascii_case(b"bearer")
+                || scheme.eq_ignore_ascii_case(b"basic")
+                || scheme.eq_ignore_ascii_case(b"token")
+            {
+                let mut next = end;
+                while next < cap && matches!(bytes[next], b' ' | b'\t') {
+                    next += 1;
+                }
+                let tok_start = next;
+                while next < cap {
+                    let b = bytes[next];
+                    if b <= b' '
+                        || matches!(
+                            b,
+                            b'&' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
+                        )
+                    {
+                        break;
+                    }
+                    next += next_char_len(bytes, next);
+                }
+                if next > tok_start {
+                    end = next;
+                }
+            }
         }
         Some(ScannedKv { sep, val_start: start, val_end: end, quoted: false, resume_at: end })
     }
@@ -560,18 +633,28 @@ fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let seg2_end = scan_b64url(bytes, seg2_start);
-    if seg2_end - seg2_start < 7 || bytes.get(seg2_end) != Some(&b'.') {
+    let seg2_len = seg2_end - seg2_start;
+    if seg2_len < 7 {
         return None;
     }
-    let seg3_start = seg2_end + 1;
-    let seg3_end = scan_b64url(bytes, seg3_start);
-    (seg3_end - seg3_start >= 8).then_some(seg3_end)
+    if bytes.get(seg2_end) == Some(&b'.') {
+        let seg3_start = seg2_end + 1;
+        let seg3_end = scan_b64url(bytes, seg3_start);
+        if seg3_end - seg3_start >= 8 || seg2_len >= 64 {
+            return Some(seg3_end);
+        }
+        return None;
+    }
+    // Redact long truncated `eyJ<header>.eyJ<payload>` JWTs whose signature was clipped.
+    (seg2_len >= 64).then_some(seg2_end)
 }
 
+/// Scans a contiguous base64url segment in `O(len)`. Because `match_jwt` is only entered at a
+/// `jwt_boundary` (preceding byte not in `[A-Za-z0-9\-_.]`), scanning full segments—including
+/// enterprise JWT payloads > 4096 bytes—remains strictly linear `O(n)` with zero bypasses.
 fn scan_b64url(bytes: &[u8], start: usize) -> usize {
-    let cap = (start + MAX_JWT_SEG_LEN).min(bytes.len());
     let mut p = start;
-    while p < cap && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'-' | b'_')) {
+    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'-' | b'_')) {
         p += 1;
     }
     p

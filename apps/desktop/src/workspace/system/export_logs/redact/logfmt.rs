@@ -6,7 +6,10 @@
 
 use serde_json::Value;
 
-use super::{Redactor, next_char_len, secrets, sensitive_key_placeholder, split_key_words};
+use super::{
+    Redactor, is_session_id_words, next_char_len, secrets, sensitive_key_placeholder,
+    split_key_words,
+};
 
 const MAX_INLINE_JSON_BYTES: usize = 256 * 1024;
 
@@ -156,6 +159,10 @@ fn redact_logfmt_value(redactor: &Redactor, key: &str, unescaped: &str) -> Strin
         && let Some(scrubbed) = try_redact_embedded_json(redactor, unescaped)
     {
         return scrubbed;
+    }
+
+    if is_session_id_words(&words) {
+        return redactor.pseudonymize_session(unescaped);
     }
 
     if let Some(placeholder) = sensitive_key_placeholder(key, &Value::String(unescaped.to_owned()))
