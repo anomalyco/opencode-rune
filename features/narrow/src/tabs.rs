@@ -68,8 +68,8 @@ fn open_tab_menu(host: &mut dyn NarrowHost, uid: &str, press: PointerPress, tx: 
     host.open_tab_menu(uid, press, tx);
 }
 
-/// `mobile-tabs-trigger`: 28 tall, `px-2 gap-2`, 6 pt corners; the layer-02 wash under the
-/// hover overlay while its drawer is open.
+/// `mobile-tabs-trigger`: 28 tall (36 tall under `touch_controls()` for touch ergonomics),
+/// `px-2 gap-2`, 6 pt corners; the layer-02 wash under the hover overlay while its drawer is open.
 pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
     let current = s.current_tab_uid();
     let tab = current.as_deref().and_then(|uid| s.narrow_tab(uid));
@@ -84,12 +84,13 @@ pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
     };
     let busy = tab.as_ref().is_some_and(|t| !t.is_draft && t.status == Some(NarrowTabStatus::Busy));
     let open = s.narrow_state().tabs.is_open();
+    let h = if opencode_ui::style::touch_controls() { 36.0 } else { 28.0 };
     let mut b = row()
         .key("narrow-tabs-trigger")
         .role("button")
         .label_static(t!("titlebar.tabs"))
         .expanded(open)
-        .h(28.0)
+        .h(h)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -171,13 +172,16 @@ pub fn drawer<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
         )
 }
 
-/// A drawer button: 28 tall, `px-2 gap-2`, 6 pt corners, `glyph` at `size` and `label`.
+/// A drawer button: 28 tall (44 tall under `touch_controls()`, matching `tab_row`),
+/// `px-2 gap-2`, 6 pt corners, `glyph` at `size` and `label`.
 fn button(key: &str, washed: Option<rune::Color>, glyph: &'static rune::Icon, size: f32, label: &str, ink: rune::Color, glyph_ink: rune::Color) -> El {
+    let h = if opencode_ui::style::touch_controls() { 44.0 } else { 28.0 };
     row()
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .h(28.0)
+        .min_h(h)
+        .h(h)
         .px(8.0)
         .gap(8.0)
         .center_y()

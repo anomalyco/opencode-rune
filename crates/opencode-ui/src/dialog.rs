@@ -141,9 +141,13 @@ pub fn compact_search_row(key: &'static str, m: SearchRowMetrics, leading: El, i
     row().key(key).h(m.h).pl(m.pl).pr(m.pr).gap(m.gap).center_y().child(leading).child(input).children(trailing)
 }
 
-/// 20×20 compact icon button (`4 pt` corners, centered glyph, hover overlay).
+/// Compact icon button (`20×20 pt` with `4 pt` corners on desktop; expanded to a `36×36 pt`
+/// touch target under [`crate::style::touch_controls`] while keeping the centered glyph unchanged).
 pub fn compact_icon_button(p: &Pal, key: &'static str, label: &'static str, glyph: El) -> El {
-    el().key(key).role("button").label_static(label).size(20.0, 20.0).radius(4.0).center().hover(p.hover).child(glyph)
+    let touch = crate::style::touch_controls();
+    let side = if touch { 36.0 } else { 20.0 };
+    let radius = if touch { 6.0 } else { 4.0 };
+    el().key(key).role("button").label_static(label).size(side, side).radius(radius).center().hover(p.hover).child(glyph)
 }
 
 /// Compact search-input clear button (`common.clear`, instant hover transition).
@@ -219,6 +223,14 @@ pub fn compact_list_surface(p: &Pal, key: &'static str, label: impl Into<String>
 /// Instant full-window scrim plus `dialog` positioned horizontally centred at `size.top(win[1])`.
 pub fn compact_modal_layer(scrim_key: &'static str, p: &Pal, size: DialogSize, win: [f32; 2], dialog: El) -> [El; 2] {
     let [win_w, win_h] = win;
-    let scrim = el().key(scrim_key).absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(Transition::none());
+    let [top, right, bottom, left] = crate::style::safe_area();
+    let scrim = el().key(scrim_key);
+    let scrim = if top + right + bottom + left > 0.0 {
+        scrim.pin(Some(-left), Some(-top), Some(-right), Some(-bottom))
+    } else {
+        scrim.absolute(0.0, 0.0).w_full().h_full()
+    }
+    .fill(p.scrim)
+    .transition(Transition::none());
     [scrim, dialog.absolute((win_w - size.width(win_w)) / 2.0, size.top(win_h))]
 }
