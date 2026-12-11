@@ -85,7 +85,12 @@ for arg in "${args[@]}"; do
   case "$arg" in
     *.o | *.rlib | *.a) [ -f "$arg" ] && objects+=("$arg") ;;
     -fuse-ld=lld | -fuse-ld=*lld*) lld=1 ;;
-    -T | -T* | --script | --script=* | -Wl,-T* | -Wl,--script*) has_script=1 ;;
+    -T | -T* | --script | --script=*) has_script=1 ;;
+    -Wl,*)
+      case ",${arg#-Wl,}," in
+        *,-T* | *,--script,* | *,--script=*) has_script=1 ;;
+      esac
+      ;;
   esac
 done
 if [ ! -s "$list" ]; then
@@ -114,8 +119,9 @@ if [ "$zig_cc" = 1 ]; then
     note "no readelf or objdump; linked without the order"
     exec "$cc_bin" "$@"
   fi
-  order=$(mktemp "${TMPDIR:-/tmp}/opencode-order.XXXXXX") || exec "$cc_bin" "$@"
-  trap 'rm -f "$order" "$order.ranked" "$order.ld"' EXIT
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/opencode-order.XXXXXX") || exec "$cc_bin" "$@"
+  trap 'rm -rf "$tmpdir"' EXIT
+  order="$tmpdir/order"
   # Match each listed function against the actual .text.* input section names (including
   # .text.hot.*, .text.unlikely.*, .text.startup.*, .text.exit.*). The two regexes in plain()
   # are the list's own (startup-order.sh).
@@ -125,7 +131,7 @@ if [ "$zig_cc" = 1 ]; then
     else
       objdump -h "${objects[@]}" 2>/dev/null || true
     fi
-  } | awk -v list="$list" '
+  } | awk -v list="$list" -v tool="$sec_tool" '
     function plain(name) {
       sub(/\.llvm\.[0-9]+$/, "", name)
       gsub(/Cs[0-9A-Za-z][0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?[0-9A-Za-z]?_/, "C", name)
@@ -137,11 +143,23 @@ if [ "$zig_cc" = 1 ]; then
     }
     {
       sec = ""
-      if ($0 ~ /^[ \t]*\[[ \t]*[0-9]+\][ \t]+\.text\./) {
-        sub(/^[ \t]*\[[ \t]*[0-9]+\][ \t]+/, "")
-        if ($2 == "PROGBITS") sec = $1
-      } else if ($1 ~ /^[0-9]+$/ && $2 ~ /^\.text\./) {
-        sec = $2
+      if (tool == "readelf") {
+        if ($0 ~ /^[ \t]*\[[ \t]*[0-9]+\][ \t]+\.text\./) {
+          sub(/^[ \t]*\[[ \t]*[0-9]+\][ \t]+/, "")
+          if ($2 == "PROGBITS") sec = $1
+        }
+      } else {
+        if (pending_sec != "") {
+          cand = pending_sec
+          pending_sec = ""
+          if ($0 ~ /^[ \t]+[A-Z]/ && $0 ~ /(^|[, \t\r])CONTENTS([, \t\r]|$)/ && $0 ~ /(^|[, \t\r])CODE([, \t\r]|$)/) {
+            sec = cand
+          }
+        }
+        if (sec == "" && $1 ~ /^[0-9]+$/ && $2 ~ /^\.text\./) {
+          pending_sec = $2
+          next
+        }
       }
       if (sec == "" || sec ~ /["\\ \t]/) next
       sym = sec
@@ -158,6 +176,7 @@ if [ "$zig_cc" = 1 ]; then
   listed=$(grep -c -v -e '^#' -e '^$' "$list")
   if [ ! -s "$order" ]; then
     note "none of the $listed listed functions are in this build; linked without the order"
+    rm -rf "$tmpdir"
     exec "$cc_bin" "$@"
   fi
   {
@@ -169,6 +188,7 @@ if [ "$zig_cc" = 1 ]; then
   # A link that fails with the order is made again without it, with the arguments as they came.
   "$cc_bin" "$@" -T "$order.ld" && exit 0
   note "THE LINK FAILED WITH THE ORDER SCRIPT; linking without it"
+  rm -rf "$tmpdir"
   exec "$cc_bin" "$@"
 fi
 
@@ -177,8 +197,9 @@ if ! command -v nm >/dev/null 2>&1; then
   exec "$cc_bin" "$@"
 fi
 
-order=$(mktemp "${TMPDIR:-/tmp}/opencode-order.XXXXXX") || exec "$cc_bin" "$@"
-trap 'rm -f "$order" "$order.ranked"' EXIT
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/opencode-order.XXXXXX") || exec "$cc_bin" "$@"
+trap 'rm -rf "$tmpdir"' EXIT
+order="$tmpdir/order"
 # nm prints archive member headers (ending in ':') and complaints about non-object members: skip
 # headers and whitespace, and match any listed symbol (Rust, C, or main). The two regexes in plain()
 # are the list's own (startup-order.sh).
@@ -199,10 +220,12 @@ found=$(cut -f1 "$order.ranked" | uniq | wc -l | tr -d ' ')
 listed=$(grep -c -v -e '^#' -e '^$' "$list")
 if [ ! -s "$order" ]; then
   note "none of the $listed listed functions are in this build; linked without the order"
+  rm -rf "$tmpdir"
   exec "$cc_bin" "$@"
 fi
 note "$found of $listed listed functions are in this build ($(wc -l < "$order" | tr -d ' ') symbols)"
 # A link that fails with the order is made again without it, with the arguments as they came.
 "$cc_bin" "$@" -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering && exit 0
 note "THE LINK FAILED WITH THE ORDER FILE; linking without it"
+rm -rf "$tmpdir"
 exec "$cc_bin" "$@"
