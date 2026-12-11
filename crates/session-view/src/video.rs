@@ -102,6 +102,10 @@ impl Clips {
         self.slots.pause_prefix(session, key_prefix, |c| &c.player);
     }
 
+    pub(crate) fn finish_loading(&self, key: &crate::media::ClipKey, token: u64, href: String, source: Option<String>) -> bool {
+        self.slots.finish_loading(key, token, href, source)
+    }
+
     /// Renders a click-to-load video tile fitted inside a media bento frame (`opencode#68464`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn view_in_gallery<S: TimelineHost>(

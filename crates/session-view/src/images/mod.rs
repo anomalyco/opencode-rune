@@ -279,8 +279,8 @@ impl MediaStore {
         source: Option<String>,
     ) -> bool {
         match kind {
-            crate::media::ClipKind::Video => self.videos.slots.finish_loading(key, token, href, source),
-            crate::media::ClipKind::Audio => self.audio.slots.finish_loading(key, token, href, source),
+            crate::media::ClipKind::Video => self.videos.finish_loading(key, token, href, source),
+            crate::media::ClipKind::Audio => self.audio.finish_loading(key, token, href, source),
         }
     }
 

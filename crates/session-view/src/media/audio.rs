@@ -64,6 +64,10 @@ impl AudioClips {
         self.slots.pause_prefix(session, key_prefix, |c| &c.player);
     }
 
+    pub(crate) fn finish_loading(&self, key: &super::ClipKey, token: u64, href: String, source: Option<String>) -> bool {
+        self.slots.finish_loading(key, token, href, source)
+    }
+
     pub(crate) fn has_active_work(&self) -> bool {
         self.slots.any_active(|c| c.player.is_playing())
     }
