@@ -22,6 +22,13 @@ const HANDLE_PREFIX: &str = "system-cjk:";
 /// Maximum standalone SFNT size accepted by `pptx-render` (`MAX_FONT_BYTES = 32 MiB`).
 const MAX_SFNT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum font or `.ttc` collection file size read from disk (`128 MiB`: generous for
+/// `PingFang.ttc` and `NotoSansCJK.ttc` while bounding RAM).
+const MAX_FONT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum number of faces inspected or accepted in a `.ttc` font collection.
+const MAX_TTC_FACES: u32 = 256;
+
 /// Sweep dead weak entries from the process-wide system SFNT cache above this size.
 const PRUNE_THRESHOLD: usize = 64;
 
@@ -46,12 +53,13 @@ impl CjkScript {
         }
     }
 
-    fn probe_chars(self) -> &'static [char] {
+    /// Script-representative characters that a face must ALL cover to qualify for this region.
+    fn required_chars(self) -> &'static [char] {
         match self {
-            Self::Sc => &['中', '国', '文'],
-            Self::Tc => &['繁', '體', '中'],
-            Self::Jp => &['あ', '漢', '中'],
-            Self::Kr => &['한', '글', '中'],
+            Self::Sc => &['中', '国', '简'],
+            Self::Tc => &['中', '繁', '體'],
+            Self::Jp => &['あ', 'ア', '漢'],
+            Self::Kr => &['한', '글'],
         }
     }
 }
@@ -144,18 +152,18 @@ pub fn load_blob_for_handle(handle: &FontFaceHandle) -> Option<Blob<u8>> {
     load_sfnt_face(&path, face_index).map(|face| face.blob)
 }
 
-/// Loads the next readable OS CJK fallback face starting at `*cursor`, advancing `*cursor`.
-/// Used by Excel's per-character fallback when a rare glyph is missing from the primary face.
-pub fn load_fallback_at(cursor: &mut usize) -> Option<LoadedSystemFace> {
-    let paths = all_fallback_paths();
-    while *cursor < paths.len() {
-        let path = &paths[*cursor];
+/// Loads the next readable OS CJK fallback face ordered for `script` starting at `*cursor`,
+/// advancing `*cursor`. Used by Excel's per-character CJK fallback when a glyph is missing from
+/// the primary face chain.
+pub fn load_fallback_at(script: &str, cursor: &mut usize) -> Option<LoadedSystemFace> {
+    let candidates = fallback_candidates(CjkScript::from_tag(script));
+    while *cursor < candidates.len() {
+        let (path, face_script) = &candidates[*cursor];
         *cursor += 1;
-        if !path.is_file() {
+        let Some(raw) = read_font_file(path) else {
             continue;
-        }
-        let Ok(raw) = std::fs::read(path) else { continue };
-        let Some(face_index) = pick_face_in_bytes(&raw, CjkScript::Sc, false) else {
+        };
+        let Some(face_index) = pick_face_in_bytes(&raw, *face_script, false) else {
             continue;
         };
         if let Some(loaded) = load_sfnt_from_bytes(path, face_index, &raw) {
@@ -165,12 +173,23 @@ pub fn load_fallback_at(cursor: &mut usize) -> Option<LoadedSystemFace> {
     None
 }
 
+fn read_font_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || u64::try_from(bytes.len()).ok().is_none_or(|len| len > MAX_FONT_FILE_BYTES) {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn discover_face(script: CjkScript, serif: bool, bold: bool) -> Option<(ResolvedFace, Blob<u8>)> {
     for path in candidate_paths(script, serif, bold) {
-        if !path.is_file() {
+        let Some(raw) = read_font_file(&path) else {
             continue;
-        }
-        let Ok(raw) = std::fs::read(&path) else { continue };
+        };
         let Some(face_index) = pick_face_in_bytes(&raw, script, bold) else {
             continue;
         };
@@ -198,9 +217,9 @@ fn load_sfnt_face(path: &Path, face_index: u32) -> Option<LoadedSystemFace> {
             None => {}
         }
     }
-    match std::fs::read(path) {
-        Ok(bytes) => load_sfnt_from_bytes(path, face_index, &bytes),
-        Err(_) => {
+    match read_font_file(path) {
+        Some(bytes) => load_sfnt_from_bytes(path, face_index, &bytes),
+        None => {
             sfnt_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, CachedSfnt::Missing);
             None
         }
@@ -247,25 +266,42 @@ fn load_sfnt_from_bytes(path: &Path, face_index: u32, raw: &[u8]) -> Option<Load
     }
 }
 
+fn ttc_face_count(raw: &[u8]) -> Option<u32> {
+    if !raw.starts_with(b"ttcf") {
+        return None;
+    }
+    let num_fonts = read_be_u32(raw, 8)?;
+    if num_fonts == 0 || num_fonts > MAX_TTC_FACES {
+        return None;
+    }
+    let offsets_len = usize::try_from(num_fonts).ok()?.checked_mul(4)?;
+    if 12usize.checked_add(offsets_len)? > raw.len() {
+        return None;
+    }
+    Some(num_fonts)
+}
+
+fn face_has_glyph(face: &ttf_parser::Face<'_>, ch: char) -> bool {
+    face.glyph_index(ch).is_some_and(|g| g.0 != 0)
+}
+
 fn pick_face_in_bytes(raw: &[u8], script: CjkScript, bold: bool) -> Option<u32> {
     if raw.len() < 12 {
         return None;
     }
-    let count = if raw.starts_with(b"ttcf") { ttf_parser::fonts_in_collection(raw).unwrap_or(0) } else { 1 };
-    if count == 0 {
-        return None;
-    }
+    let count = if raw.starts_with(b"ttcf") { ttc_face_count(raw)? } else { 1 };
     let target_weight = if bold { 700i32 } else { 400i32 };
-    let probes = script.probe_chars();
+    let required = script.required_chars();
     let mut best: Option<(i32, u32)> = None;
     for index in 0..count {
         let Ok(face) = ttf_parser::Face::parse(raw, index) else { continue };
-        let covers_primary = probes.first().is_some_and(|&ch| face.glyph_index(ch).is_some_and(|g| g.0 != 0));
-        let covers_any = covers_primary || probes.iter().skip(1).any(|&ch| face.glyph_index(ch).is_some_and(|g| g.0 != 0));
-        if !covers_any {
+        if !required.iter().all(|&ch| face_has_glyph(&face, ch)) {
             continue;
         }
-        let mut score = if covers_primary { 40 } else { 0 } + score_face_names(&face, script);
+        let mut score = score_face_names(&face, script);
+        if script == CjkScript::Kr && face_has_glyph(&face, '中') {
+            score += 10;
+        }
         if face.is_italic() {
             score -= 60;
         }
@@ -303,22 +339,22 @@ fn score_face_names(face: &ttf_parser::Face<'_>, script: CjkScript) -> i32 {
         CjkScript::Sc => {
             let pos = [" sc", "-sc", "sc-", "cjksc", "hans", "gb", "yahei", "simsun", "dengxian", "cn"].iter().any(|&n| combined.contains(n));
             let neg = [" tc", "-tc", " hk", "-hk", " jp", "-jp", " kr", "-kr"].iter().any(|&n| combined.contains(n));
-            if pos { 100 } else { 0 } - if neg { 40 } else { 0 }
+            (if pos { 100 } else { 0 }) - if neg { 40 } else { 0 }
         }
         CjkScript::Tc => {
             let pos = [" tc", "-tc", "tc-", "cjktc", "hant", "jhenghei", "mingliu", " hk"].iter().any(|&n| combined.contains(n));
-            let neg = [" jp", "-jp", " kr", "-kr"].iter().any(|&n| combined.contains(n));
-            if pos { 100 } else { 0 } - if neg { 40 } else { 0 }
+            let neg = [" sc", "-sc", " jp", "-jp", " kr", "-kr"].iter().any(|&n| combined.contains(n));
+            (if pos { 100 } else { 0 }) - if neg { 40 } else { 0 }
         }
         CjkScript::Jp => {
-            let pos = [" jp", "-jp", "jp-", "cjkjp", "gothic", "mincho", "meiryo", "yu "].iter().any(|&n| combined.contains(n));
-            let neg = [" kr", "-kr", " tc", "-tc", " hk"].iter().any(|&n| combined.contains(n));
-            if pos { 100 } else { 0 } - if neg { 40 } else { 0 }
+            let pos = [" jp", "-jp", "jp-", "cjkjp", "gothic", "mincho", "meiryo", "yu ", "hiragino"].iter().any(|&n| combined.contains(n));
+            let neg = [" kr", "-kr", " tc", "-tc", " hk", " sc", "-sc", " gb"].iter().any(|&n| combined.contains(n));
+            (if pos { 100 } else { 0 }) - if neg { 40 } else { 0 }
         }
         CjkScript::Kr => {
-            let pos = [" kr", "-kr", "kr-", "cjkkr", "malgun", "gothicneo", "nanum", "gulim"].iter().any(|&n| combined.contains(n));
-            let neg = [" jp", "-jp", " tc", "-tc", " sc"].iter().any(|&n| combined.contains(n));
-            if pos { 100 } else { 0 } - if neg { 40 } else { 0 }
+            let pos = [" kr", "-kr", "kr-", "cjkkr", "malgun", "gothicneo", "nanum", "gulim", "batang"].iter().any(|&n| combined.contains(n));
+            let neg = [" jp", "-jp", " tc", "-tc", " sc", "-sc"].iter().any(|&n| combined.contains(n));
+            (if pos { 100 } else { 0 }) - if neg { 40 } else { 0 }
         }
     };
     if combined.contains(" ui") || combined.contains("mono") {
@@ -328,8 +364,9 @@ fn score_face_names(face: &ttf_parser::Face<'_>, script: CjkScript) -> i32 {
 }
 
 /// Extracts a standalone SFNT (`.ttf` / `.otf`) for `face_index` from raw font bytes (unpacking
-/// `.ttc` TrueType Collections when needed) and validates required tables (`head`, `hhea`, `OS/2`)
-/// and the 32 MiB per-font ceiling.
+/// `.ttc` TrueType Collections when needed), validates required tables (`head`, `hhea`, `OS/2`)
+/// and the 32 MiB per-font ceiling, recomputes SFNT offset-table search fields, and fixes
+/// `head.checkSumAdjustment` for the emitted standalone font.
 fn extract_standalone_sfnt(raw: &[u8], face_index: u32) -> Option<Vec<u8>> {
     if !raw.starts_with(b"ttcf") {
         if face_index != 0 || raw.len() > MAX_SFNT_BYTES || !has_required_sfnt_tables(raw, 0) {
@@ -337,16 +374,24 @@ fn extract_standalone_sfnt(raw: &[u8], face_index: u32) -> Option<Vec<u8>> {
         }
         return Some(raw.to_vec());
     }
-    let num_fonts = read_be_u32(raw, 8)?;
+    let num_fonts = ttc_face_count(raw)?;
     if face_index >= num_fonts {
         return None;
     }
     let offset_pos = 12usize.checked_add(usize::try_from(face_index).ok()?.checked_mul(4)?)?;
-    let dir_offset = read_be_u32(raw, offset_pos)? as usize;
+    let dir_offset = usize::try_from(read_be_u32(raw, offset_pos)?).ok()?;
     if !has_required_sfnt_tables(raw, dir_offset) {
         return None;
     }
-    let num_tables = usize::from(read_be_u16(raw, dir_offset.checked_add(4)?)?);
+    let num_tables_u16 = read_be_u16(raw, dir_offset.checked_add(4)?)?;
+    if num_tables_u16 == 0 {
+        return None;
+    }
+    let tables_x16 = num_tables_u16.checked_mul(16)?;
+    let entry_selector = (u16::BITS - 1 - num_tables_u16.leading_zeros()) as u16;
+    let search_range = (1u16 << entry_selector).checked_mul(16)?;
+    let range_shift = tables_x16.checked_sub(search_range)?;
+    let num_tables = usize::from(num_tables_u16);
     let records_start = dir_offset.checked_add(12)?;
     let records_len = num_tables.checked_mul(16)?;
     if records_start.checked_add(records_len)? > raw.len() {
@@ -354,22 +399,34 @@ fn extract_standalone_sfnt(raw: &[u8], face_index: u32) -> Option<Vec<u8>> {
     }
     let mut total_len = 12usize.checked_add(records_len)?;
     let mut tables = Vec::with_capacity(num_tables);
+    let mut head_loc: Option<(usize, usize, usize)> = None;
     for i in 0..num_tables {
         let rec = records_start + i * 16;
-        let offset = read_be_u32(raw, rec + 8)? as usize;
-        let length = read_be_u32(raw, rec + 12)? as usize;
+        let offset = usize::try_from(read_be_u32(raw, rec + 8)?).ok()?;
+        let length = usize::try_from(read_be_u32(raw, rec + 12)?).ok()?;
         if offset.checked_add(length)? > raw.len() {
             return None;
         }
         let padded = length.checked_add(3)? & !3;
+        if &raw[rec..rec + 4] == b"head" {
+            if length < 12 || head_loc.is_some() {
+                return None;
+            }
+            head_loc = Some((12 + i * 16, total_len, padded));
+        }
         tables.push((rec, offset, length, total_len));
         total_len = total_len.checked_add(padded)?;
         if total_len > MAX_SFNT_BYTES {
             return None;
         }
     }
+    let (head_rec_offset, head_out_offset, head_padded_len) = head_loc?;
     let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&raw[dir_offset..dir_offset + 12]);
+    out.extend_from_slice(&raw[dir_offset..dir_offset + 4]);
+    out.extend_from_slice(&num_tables_u16.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
     for &(rec, _, length, new_offset) in &tables {
         out.extend_from_slice(&raw[rec..rec + 8]);
         out.extend_from_slice(&u32::try_from(new_offset).ok()?.to_be_bytes());
@@ -381,7 +438,30 @@ fn extract_standalone_sfnt(raw: &[u8], face_index: u32) -> Option<Vec<u8>> {
         let pad = if rem == 0 { 0 } else { 4 - rem };
         out.extend_from_slice(&[0u8; 3][..pad]);
     }
+    let adj_start = head_out_offset.checked_add(8)?;
+    let adj_end = adj_start.checked_add(4)?;
+    out.get_mut(adj_start..adj_end)?.fill(0);
+    let head_sum = sfnt_checksum(out.get(head_out_offset..head_out_offset.checked_add(head_padded_len)?)?);
+    out.get_mut(head_rec_offset + 4..head_rec_offset + 8)?.copy_from_slice(&head_sum.to_be_bytes());
+    let file_sum = sfnt_checksum(&out);
+    let check_sum_adjustment = 0xB1B0_AFBAu32.wrapping_sub(file_sum);
+    out.get_mut(adj_start..adj_end)?.copy_from_slice(&check_sum_adjustment.to_be_bytes());
     Some(out)
+}
+
+fn sfnt_checksum(bytes: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 4];
+        tail[..rem.len()].copy_from_slice(rem);
+        sum = sum.wrapping_add(u32::from_be_bytes(tail));
+    }
+    sum
 }
 
 fn has_required_sfnt_tables(raw: &[u8], dir_offset: usize) -> bool {
@@ -433,19 +513,35 @@ fn is_serif_cjk_family(family: &str) -> bool {
     .any(|&needle| lower.contains(needle))
 }
 
-fn all_fallback_paths() -> &'static [PathBuf] {
-    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    PATHS.get_or_init(|| {
-        let mut out = Vec::new();
-        for script in [CjkScript::Sc, CjkScript::Tc, CjkScript::Jp, CjkScript::Kr] {
-            for path in candidate_paths(script, false, false) {
-                if !out.contains(&path) {
-                    out.push(path);
+fn fallback_candidates(primary: CjkScript) -> &'static [(PathBuf, CjkScript)] {
+    static ALL: OnceLock<[Vec<(PathBuf, CjkScript)>; 4]> = OnceLock::new();
+    let idx = match primary {
+        CjkScript::Sc => 0,
+        CjkScript::Tc => 1,
+        CjkScript::Jp => 2,
+        CjkScript::Kr => 3,
+    };
+    let table = ALL.get_or_init(|| {
+        const ORDERS: [[CjkScript; 4]; 4] = [
+            [CjkScript::Sc, CjkScript::Tc, CjkScript::Jp, CjkScript::Kr],
+            [CjkScript::Tc, CjkScript::Sc, CjkScript::Jp, CjkScript::Kr],
+            [CjkScript::Jp, CjkScript::Sc, CjkScript::Tc, CjkScript::Kr],
+            [CjkScript::Kr, CjkScript::Sc, CjkScript::Tc, CjkScript::Jp],
+        ];
+        ORDERS.map(|order| {
+            let mut out = Vec::new();
+            for script in order {
+                for path in candidate_paths(script, false, false) {
+                    let pair = (path, script);
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
                 }
             }
-        }
-        out
-    })
+            out
+        })
+    });
+    &table[idx]
 }
 
 #[cfg(target_os = "windows")]

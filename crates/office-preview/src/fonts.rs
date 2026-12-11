@@ -200,19 +200,36 @@ impl FontProvider for Packs {
     }
 }
 
+/// Whether `ch` is a Chinese, Japanese or Korean character needing CJK faces.
+pub fn cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+/// Specific regional CJK script for `ch` when its code point uniquely identifies Japanese Kana,
+/// Korean Hangul, or Traditional Chinese Bopomofo; `None` for shared Han/CJK punctuation or
+/// non-CJK characters.
+pub fn explicit_cjk_script(ch: char) -> Option<&'static str> {
+    match ch as u32 {
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Some("cjk-jp"),
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xFFA0..=0xFFDC => {
+            Some("cjk-kr")
+        }
+        0x3100..=0x312F | 0x31A0..=0x31BF => Some("cjk-tc"),
+        _ => None,
+    }
+}
+
 /// Whether `text` holds Chinese, Japanese or Korean characters, which need CJK faces to draw.
 pub fn cjk_text(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x1100..=0x11FF
-                | 0x2E80..=0x9FFF
-                | 0xA960..=0xA97F
-                | 0xAC00..=0xD7FF
-                | 0xF900..=0xFAFF
-                | 0xFE10..=0xFE6F
-                | 0xFF00..=0xFFEF
-                | 0x20000..=0x3FFFF
-        )
-    })
+    text.chars().any(cjk_char)
 }
