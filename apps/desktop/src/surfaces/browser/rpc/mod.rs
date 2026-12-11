@@ -211,21 +211,22 @@ pub fn server_for_session(app: &App, session_id: &str) -> Option<ServerKey> {
 
 use self::workers::{clear_base_connected, is_base_connected, mark_base_connected};
 
-/// Called when `/api/event` drops (`Incoming::StreamDown`) so stale connected bases and remote
-/// tunnels are cleared immediately.
+/// Called when `/api/event` drops (`Incoming::StreamDown`). Edge-triggered on connected ->
+/// disconnected transitions so repeated offline retry ticks do not churn state or logs; arms the
+/// remote tunnel grace window BEFORE pruning offscreen attachments so pruning's `sync_remote_tunnels`
+/// preserves the surviving tunnel's grace window.
 pub fn on_sse_disconnected(app: &mut App, server_key: &ServerKey) {
+    if app.kernel.slots.untracked(&BROWSER_RPC).sse_connected.get(server_key).copied() == Some(false) {
+        return;
+    }
     if let Some(srv) = resolve_server(app, server_key)
         && !crate::servers::runtime::other_server_uses_base(app, server_key, &srv.base)
     {
         clear_base_connected(&srv.base);
     }
-    app.kernel
-        .slots
-        .get_mut(&BROWSER_RPC)
-        .sse_connected
-        .insert(server_key.clone(), false);
-    comes_back::prune_offscreen(app, server_key);
+    app.kernel.slots.get_mut(&BROWSER_RPC).sse_connected.insert(server_key.clone(), false);
     tunnel::suspend_server_tunnels(app, server_key);
+    comes_back::prune_offscreen(app, server_key);
     drain_start_waiters(app);
 }
 

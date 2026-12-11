@@ -41,7 +41,13 @@ enum Track {
 
 enum TrackEvent {
     LineRead { epoch: u64, at: Instant, wall: SystemTime },
-    VerifyChecked { started_at: Instant, wall: SystemTime, answered: bool, quiet_threshold: Duration },
+    VerifyChecked {
+        expected_epoch: u64,
+        started_at: Instant,
+        wall: SystemTime,
+        answered: bool,
+        quiet_threshold: Duration,
+    },
     Close,
 }
 
@@ -71,6 +77,10 @@ impl Track {
                 }
                 TrackEffect::Keep
             }
+            (
+                Self::Silent { epoch } | Self::Active { epoch, .. },
+                TrackEvent::VerifyChecked { expected_epoch, .. },
+            ) if epoch != expected_epoch => TrackEffect::Keep,
             (Self::Active { last_heard, .. }, TrackEvent::VerifyChecked { started_at, .. })
                 if last_heard > started_at =>
             {
@@ -132,6 +142,13 @@ impl Stream {
         matches!(*self.track.lock().unwrap_or_else(|e| e.into_inner()), Track::Closed)
     }
 
+    fn current_epoch(&self) -> Option<u64> {
+        match *self.track.lock().unwrap_or_else(|e| e.into_inner()) {
+            Track::Silent { epoch } | Track::Active { epoch, .. } => Some(epoch),
+            Track::Closed => None,
+        }
+    }
+
     pub fn close(&self) {
         self.track.lock().unwrap_or_else(|e| e.into_inner()).step(TrackEvent::Close);
     }
@@ -147,24 +164,25 @@ impl Stream {
 /// After a network change or a wake: each stream's server is asked once whether it answers. A
 /// stream whose server didn't answer reports `Incoming::Unanswered` and is replaced; a stream
 /// whose server answered healthy is kept if it heard wire bytes recently on both monotonic and
-/// wall clocks, and replaced otherwise. Returns at once; checks run on Rune's shared task pool.
+/// wall clocks, and replaced otherwise. Each probe pins the epoch it observed so a slower
+/// overlapping probe cannot replace a fresh reader started by a faster probe.
 pub fn verify() {
     let at = Instant::now();
     let wall = SystemTime::now();
-    let all: Vec<Arc<Stream>> = STREAMS
+    let streams: Vec<Arc<Stream>> = STREAMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter_map(Weak::upgrade)
-        .filter(|s| !s.is_closed())
         .collect();
-    for s in all {
-        rune_core::task::spawn("opencode-verify", move || check(&s, at, wall)).ok();
+    for s in streams {
+        let Some(expected_epoch) = s.current_epoch() else { continue };
+        rune_core::task::spawn("opencode-verify", move || check(&s, expected_epoch, at, wall)).ok();
     }
 }
 
-fn check(s: &Arc<Stream>, at: Instant, wall: SystemTime) {
-    if s.is_closed() {
+fn check(s: &Arc<Stream>, expected_epoch: u64, at: Instant, wall: SystemTime) {
+    if !s.live(expected_epoch) {
         return;
     }
     let answer = answers(&s.server);
@@ -174,6 +192,7 @@ fn check(s: &Arc<Stream>, at: Instant, wall: SystemTime) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .step(TrackEvent::VerifyChecked {
+            expected_epoch,
             started_at: at,
             wall,
             answered: answer.is_ok(),

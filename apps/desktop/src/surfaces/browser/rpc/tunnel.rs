@@ -199,14 +199,24 @@ pub(super) fn sync_remote_tunnels(app: &mut App) {
                 && let Some(attempt) = att.attach.attempt()
                 && att.attach.is_attached()
             {
-                desired.entry(key.clone()).or_insert_with(|| DesiredTunnel {
+                let is_current_owner = st
+                    .tunnels
+                    .tunnels
+                    .get(key)
+                    .is_some_and(|cur| cur.session_id == *sid && cur.connection_id == conn_id);
+                let make_desired = || DesiredTunnel {
                     server: att.server.clone(),
                     location: att.location.clone(),
                     session_id: sid.clone(),
                     attempt,
                     connection_id: conn_id.to_owned(),
                     capabilities: att.attach.capabilities().to_vec(),
-                });
+                };
+                if is_current_owner {
+                    desired.insert(key.clone(), make_desired());
+                } else {
+                    desired.entry(key.clone()).or_insert_with(make_desired);
+                }
             } else if !sse_up && att.attach.is_attached() {
                 sse_grace_ok.insert(key.clone());
                 reconnecting.insert(key.clone());
