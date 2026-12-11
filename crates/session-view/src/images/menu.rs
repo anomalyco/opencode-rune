@@ -120,6 +120,7 @@ pub fn clipboard<S: TimelineHost>(s: &S, d: &Dragged) -> Option<ClipboardContent
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -131,6 +132,13 @@ fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     image.write_to(&mut out, image::ImageFormat::Png).ok()?;
     Some(out.into_inner())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Non-PNG raster transcode relies on CPU image codecs omitted from wasm32; PNG inputs pass
+    // through directly and other formats cleanly decline clipboard PNG conversion.
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n").then(|| bytes.to_vec())
 }
 
 /// Safely reveals `path` in the file manager instead of executing it with the OS default handler.
