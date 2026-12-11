@@ -18,8 +18,8 @@ enum Entry {
     Shown { generation: u64, directory: String, tail: Tail },
     /// Its console is gone; what was read, and whether it was read to the end once the shell stopped.
     Kept { text: Text, complete: bool },
-    /// The server no longer knows the shell.
-    Missing { text: Text },
+    /// The server no longer knows the shell (output buffer released to 0 B).
+    Missing,
 }
 
 /// A read or wait the caller runs for shell `id`'s follower in `generation`.
@@ -50,8 +50,29 @@ impl Followers {
     pub fn output(&self, id: &str) -> Option<&str> {
         self.entries.iter().find(|(k, _)| k == id).map(|(_, e)| match e {
             Entry::Shown { tail, .. } => tail.text().output.as_str(),
-            Entry::Kept { text, .. } | Entry::Missing { text } => text.output.as_str(),
+            Entry::Kept { text, .. } => text.output.as_str(),
+            Entry::Missing => "",
         })
+    }
+
+    /// Approximate Rust-heap bytes owned by tracked shell followers and kept output tails.
+    pub fn heap_bytes(&self) -> usize {
+        let mut total = self.entries.capacity().saturating_mul(size_of::<(String, Entry)>());
+        for (id, entry) in &self.entries {
+            total = total.saturating_add(id.capacity());
+            match entry {
+                Entry::Shown { directory, tail, .. } => {
+                    total = total
+                        .saturating_add(directory.capacity())
+                        .saturating_add(tail.text().output.capacity());
+                }
+                Entry::Kept { text, .. } => {
+                    total = total.saturating_add(text.output.capacity());
+                }
+                Entry::Missing => {}
+            }
+        }
+        total
     }
 
     /// Whether any shell's output is followed: with none and none to show, `sync` does nothing.
@@ -68,8 +89,12 @@ impl Followers {
                 && !shown.iter().any(|(s, ..)| s == id)
             {
                 *entry = match tail {
-                    Tail::Missing { text } => Entry::Missing { text: std::mem::take(text) },
-                    Tail::Complete { text } => Entry::Kept { text: std::mem::take(text), complete: true },
+                    Tail::Missing { .. } => Entry::Missing,
+                    Tail::Complete { text } => {
+                        let mut text = std::mem::take(text);
+                        text.output.shrink_to_fit();
+                        Entry::Kept { text, complete: true }
+                    }
                     other => Entry::Kept { text: other.text().clone(), complete: false },
                 };
             }
@@ -82,7 +107,7 @@ impl Followers {
                     let (tail, effects) = tail::step(tail, TailEvent::Running(*running));
                     (Entry::Shown { generation, directory, tail }, effects.into_iter().map(|e| (generation, e)).collect())
                 }
-                Some(Entry::Missing { text }) => (Entry::Missing { text }, Vec::new()),
+                Some(Entry::Missing) => (Entry::Missing, Vec::new()),
                 kept => {
                     self.issued += 1;
                     self.version += 1;
@@ -104,6 +129,9 @@ impl Followers {
                 over -= usize::from(gone);
                 !gone
             });
+            if self.entries.capacity() > self.entries.len().saturating_mul(2).saturating_add(16) {
+                self.entries.shrink_to(self.entries.len().saturating_add(8));
+            }
         }
         out
     }

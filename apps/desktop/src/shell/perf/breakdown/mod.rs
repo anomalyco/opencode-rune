@@ -22,9 +22,10 @@
 //!   VM (`vm_window` then `vm_app`), so `vm_window + vm_app` is the exact deduplicated VM total.
 //!   `app.plugins.host_tables` reports `Script::host_retained_bytes_dedup()` using the same
 //!   deduplication set (minus `app.plugins.completions` so the rows stay disjoint);
-//!   `app.plugins.boot_image` is emitted only when `vm_window == 0 && vm_app == 0` (when no live VM
-//!   counted `protos_shared`); and `app.plugins.key_pool` reports the disjoint process-wide `Key`
-//!   intern pool.
+//!   `app.plugins.boot_image` reports `rune_psychoscript::boot_image_retained_bytes_dedup` using
+//!   the same deduplication set so unshared process-wide `PRELUDE_BASE` / `RUNTIME_CACHE` /
+//!   boot-program bytes stay attributed while live VMs run; and `app.plugins.key_pool` reports the
+//!   disjoint process-wide `Key` intern pool.
 //! - **Frozen captures:** `app.*` and `native.*` entries are sampled live at export time even when
 //!   exporting a frozen capture, whereas `rune.*` procwatch gauges retain their freeze-time values.
 //! - **Scope mix:** `app.media.*`, `app.session_view.tls`, `app.session_view.timeline_tls`, `app.storage.cache`,
@@ -50,7 +51,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use opencode_kit::model::{
-    Attachment, Inbox, ModelRef, Notice, NoticeKind, Project, SessionCold, SessionInfo,
+    Attachment, Inbox, JobInfo, JobKind, JobLoadPhase, JobStatus, JobTracker, ModelRef, Notice,
+    NoticeKind, Project, SessionCold, SessionInfo, SessionRare,
 };
 use rune::Tracked;
 use rune::time::Instant;
@@ -170,6 +172,8 @@ pub(super) fn collect(app: &App, now: Instant, has_rune_rewind: bool) -> Breakdo
     push("app.connect.catalogs", connect_catalogs);
 
     push("app.prompts.history", slots.try_untracked(&crate::prompt_history::PROMPTS).map_or(0, prompt_history_bytes));
+    push("app.subagents.shells", slots.try_untracked(&crate::subagents::SHELLS).map_or(0, shells_bytes));
+    push("app.panels.side", slots.try_untracked(&crate::panels::SIDE).map_or(0, side_panel_bytes));
     push("app.diag.capture_viewer", slots.try_untracked(&crate::diag_viewer::CAPTURE_VIEWER).map_or(0, |v| v.estimated_bytes()));
     push("app.tab_preview.popup_host", crate::view::tab_preview::estimated_bytes(app));
     stores::collect(app, has_rune_rewind, &mut seen_bytes, &mut push);
@@ -327,8 +331,7 @@ fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> [(&'static str
         None::<()>
     });
 
-    let no_live_vm = vm_window == 0 && vm_app == 0 && host_tables == 0;
-    let boot_image = if no_live_vm { rune_psychoscript::boot_image_retained_bytes() } else { 0 };
+    let boot_image = rune_psychoscript::boot_image_retained_bytes_dedup(&mut seen_vm_shared);
 
     if let Ok(listed) = plugins.panel_listed.try_borrow() {
         host_caches = host_caches.saturating_add(table_bytes::<ListedKey, Listed>(listed.capacity()));
@@ -496,10 +499,14 @@ fn sessions_bytes(sessions: &[SessionInfo], slots: usize, seen_bytes: &mut HashS
 
 fn session_heap_bytes(s: &SessionInfo, seen_bytes: &mut HashSet<usize>) -> usize {
     let cold_bytes = s.cold().map_or(0, |c| {
+        let rare_bytes = c.rare.as_deref().map_or(0, |r| {
+            size_of::<SessionRare>()
+                .saturating_add(r.revert.as_deref().map_or(0, str::len))
+                .saturating_add(r.custom_outcome.as_deref().map_or(0, str::len))
+        });
         size_of::<SessionCold>()
-            .saturating_add(c.revert.as_deref().map_or(0, str::len))
-            .saturating_add(c.custom_outcome.as_deref().map_or(0, str::len))
             .saturating_add(c.metadata.heap_bytes(seen_bytes))
+            .saturating_add(rare_bytes)
     });
     s.id.heap_bytes(seen_bytes)
         .saturating_add(s.parent.heap_bytes(seen_bytes))
@@ -677,6 +684,92 @@ fn prompt_history_bytes(prompts: &crate::prompt_history::PromptHistory) -> usize
                 .saturating_add(e.text.capacity())
                 .saturating_add(e.pills.capacity().saturating_mul(size_of::<(std::ops::Range<usize>, String)>()))
                 .saturating_add(e.pills.iter().fold(0usize, |a, (_, id)| a.saturating_add(id.capacity())));
+        }
+    }
+    total
+}
+
+fn opt_cap(s: Option<&String>) -> usize { s.map_or(0, String::capacity) }
+
+fn shell_bytes(sh: &crate::subagents::Shell) -> usize {
+    sh.id.capacity()
+        .saturating_add(sh.session.capacity())
+        .saturating_add(sh.call.capacity())
+        .saturating_add(sh.command.capacity())
+        .saturating_add(sh.directory.capacity())
+}
+
+fn job_info_bytes(j: &JobInfo) -> usize {
+    let status = match &j.status { JobStatus::Unknown(s) => s.capacity(), _ => 0 };
+    let kind = match &j.kind {
+        JobKind::Shell { shell_id, command } => shell_id.capacity().saturating_add(command.capacity()),
+        JobKind::Subagent { child_session_id, agent, description } => {
+            child_session_id.capacity().saturating_add(agent.capacity()).saturating_add(description.capacity())
+        }
+        JobKind::Image { path, model } => path.capacity().saturating_add(model.capacity()),
+        JobKind::Video { path } => path.capacity(),
+        JobKind::CodeMode => 0,
+        JobKind::Unknown { kind } => kind.capacity(),
+    };
+    j.id.capacity().saturating_add(j.session_id.capacity()).saturating_add(opt_cap(j.title.as_ref())).saturating_add(status).saturating_add(kind)
+}
+
+fn shells_bytes(shells: &crate::subagents::Shells) -> usize {
+    use crate::subagents::activity::Panel;
+    let running = shells.running();
+    let mut total = shells.follow.heap_bytes()
+        .saturating_add(running.len().saturating_mul(size_of::<crate::subagents::Shell>()))
+        .saturating_add(sat_sum(running.iter().map(shell_bytes)))
+        .saturating_add(shells.activity.stopping.len().saturating_mul(size_of::<(String, u64)>()))
+        .saturating_add(sat_sum(shells.activity.stopping.keys().map(String::capacity)))
+        .saturating_add(shells.activity.armed.as_ref().map_or(0, |(k, _)| k.capacity()));
+    match &shells.activity.panel {
+        Panel::Shell { shell, tail, .. } => total = total.saturating_add(shell_bytes(shell)).saturating_add(tail.text().output.capacity()),
+        Panel::Script { script, code, .. } => {
+            total = total.saturating_add(script.id.capacity()).saturating_add(script.session.capacity()).saturating_add(script.label.capacity()).saturating_add(code.capacity());
+        }
+        Panel::Closed | Panel::List => {}
+    }
+    for (scope, tracker) in &shells.jobs {
+        total = total.saturating_add(size_of::<(String, JobTracker)>()).saturating_add(scope.capacity());
+        for job in tracker.running() {
+            total = total.saturating_add(size_of::<(String, JobInfo)>()).saturating_add(job_info_bytes(job));
+        }
+        if let JobLoadPhase::Loading { session, updates, .. } = tracker.phase() {
+            total = total
+                .saturating_add(session.capacity())
+                .saturating_add(updates.len().saturating_mul(size_of::<(String, JobInfo)>()))
+                .saturating_add(sat_sum(updates.iter().map(|(k, j)| k.capacity().saturating_add(job_info_bytes(j)))));
+        }
+    }
+    total
+}
+
+fn side_panel_bytes(side: &crate::panels::SideState) -> usize {
+    use crate::panels::{EmptySpan, SessionPane, SessionSideState, SideMenu};
+    let mut total = table_bytes::<String, SessionSideState>(side.sessions.capacity())
+        .saturating_add(string_set_bytes(&side.shared_mounted))
+        .saturating_add(vec_bytes(&side.adding))
+        .saturating_add(table_bytes::<SessionPane, String>(side.chosen_new_tab.capacity()))
+        .saturating_add(sat_sum(side.chosen_new_tab.values().map(String::capacity)));
+    if let EmptySpan::Within { session } = &side.empty_span { total = total.saturating_add(session.capacity()); }
+    if let SideMenu::Tab { key, .. } = &side.menu { total = total.saturating_add(key.capacity()); }
+    for e in &side.adding {
+        total = total.saturating_add(e.id.capacity()).saturating_add(e.session_id.capacity()).saturating_add(opt_cap(e.over.as_ref()));
+    }
+    for (sid, st) in &side.sessions {
+        let tabs = &st.tab_state.tabs;
+        total = total
+            .saturating_add(sid.capacity()).saturating_add(opt_cap(st.tab_state.preview.as_ref())).saturating_add(opt_cap(tabs.active.as_ref()))
+            .saturating_add(vec_bytes(&tabs.all)).saturating_add(sat_sum(tabs.all.iter().map(String::capacity)))
+            .saturating_add(table_bytes::<String, SessionPane>(tabs.panes.capacity())).saturating_add(sat_sum(tabs.panes.keys().map(String::capacity)))
+            .saturating_add(table_bytes::<SessionPane, String>(tabs.selected.capacity())).saturating_add(sat_sum(tabs.selected.values().map(String::capacity)))
+            .saturating_add(vec_bytes(&st.closed));
+        for c in &st.closed {
+            total = total
+                .saturating_add(c.key.capacity()).saturating_add(c.title.capacity())
+                .saturating_add(opt_cap(c.icon_name.as_ref())).saturating_add(opt_cap(c.file.as_ref()))
+                .saturating_add(opt_cap(c.detail.as_ref())).saturating_add(opt_cap(c.data.as_ref()));
         }
     }
     total

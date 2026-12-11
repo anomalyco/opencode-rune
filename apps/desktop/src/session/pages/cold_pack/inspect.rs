@@ -154,11 +154,19 @@ impl<'a> ColdPackInspector<'a> {
         root_session_id(Tracked::untracked(&self.app.sessions), sid) == active_root
     }
 
+    fn has_running_shell_or_job(&self, sid: &str) -> bool {
+        let app = self.app;
+        let active_server = app.checkout.active_untracked();
+        let shells = app.kernel.slots.try_untracked(&crate::subagents::SHELLS);
+        let job_tracker = shells.and_then(|sh| sh.jobs.get(active_server.as_str()));
+        shells.is_some_and(|sh| sh.running().iter().any(|r| r.session.as_str() == sid))
+            || job_tracker.is_some_and(|tr| tr.running().any(|j| j.owner() == sid))
+    }
+
     fn blocked_structural(&self, sid: &str) -> bool {
         let app = self.app;
         let pages = Tracked::untracked(&app.pages);
         let starts = Tracked::untracked(&app.queue.starts);
-        let active_server = app.checkout.active_untracked();
         let server = pages.server();
         let rewind = app.kernel.slots.try_untracked(&crate::rewind::REWIND);
         let forking = app
@@ -166,8 +174,6 @@ impl<'a> ColdPackInspector<'a> {
             .slots
             .try_untracked(&crate::fork::FORK)
             .and_then(|f| f.forking_session());
-        let shells = app.kernel.slots.try_untracked(&crate::subagents::SHELLS);
-        let job_tracker = shells.and_then(|sh| sh.jobs.get(active_server.as_str()));
 
         self.near_top.as_ref().is_some_and(|n| n.as_str() == sid)
             || starts.has(sid)
@@ -181,12 +187,12 @@ impl<'a> ColdPackInspector<'a> {
             || app.composer_ext.attach.echoes.iter().any(|(s, _, _)| s.as_str() == sid)
             || rewind.is_some_and(|r| r.busy(sid) || r.taking_back(sid))
             || forking == Some(sid)
-            || shells.is_some_and(|sh| sh.running().iter().any(|r| r.session.as_str() == sid))
-            || job_tracker.is_some_and(|tr| tr.running().into_iter().any(|j| j.owner() == sid))
     }
 
     fn blocked_live(&self, sid: &str, t: &Transcript) -> bool {
-        self.blocked_structural(sid) || self.is_live_running(sid, t)
+        self.blocked_structural(sid)
+            || self.is_live_running(sid, t)
+            || self.has_running_shell_or_job(sid)
     }
 
     pub(super) fn evaluate(
@@ -208,16 +214,21 @@ impl<'a> ColdPackInspector<'a> {
         if self.blocked_structural(sid) {
             return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None);
         }
-        let live_running = self.is_live_running(sid, t);
-        if live_running && (self.modal_open() || self.in_active_family(sid)) {
+        let live_work = self.is_live_running(sid, t) || self.has_running_shell_or_job(sid);
+        if live_work && (self.modal_open() || self.in_active_family(sid)) {
             return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None);
         }
-        // For busy background sessions, strictly protect the active final turn (`last_user..`)
-        // so only older completed turns strictly before `last_user` may pack.
-        let live_min_keep = if live_running {
+        // For busy background sessions (or sessions with a running shell/job), protect the active
+        // final turn (`last_user..`) on multi-turn transcripts so older completed turns may pack.
+        // On single-turn / step-packed transcripts (`last_user == Some(0)` or `None`), protect
+        // from the earliest unsettled message onward (plus `BG_KEEP_TAIL` / `BG_HEAVY_KEEP_TAIL`)
+        // so settled intermediate assistant steps strictly before the hot tail may pack.
+        let live_min_keep = if live_work {
             match t.messages.iter().rposition(|m| matches!(m, Message::User { .. })) {
                 Some(last_user) if last_user > 0 => t.messages.len().saturating_sub(last_user),
-                _ => return (TranscriptPackClass::BgIneligible(IneligibleReason::BlockedLive), 0, None),
+                _ => (0..t.messages.len())
+                    .find(|&i| t.has_unsettled_work(i..i + 1))
+                    .map_or(0, |first_unsettled| t.messages.len().saturating_sub(first_unsettled)),
             }
         } else {
             0
@@ -233,7 +244,7 @@ impl<'a> ColdPackInspector<'a> {
             normal_keep = normal_keep.max(todo_keep);
         }
         let normal_pick = (t.messages.len() > normal_keep.saturating_add(BG_MIN_PACK_EXTRA))
-            .then(|| t.packable_turn_prefix(normal_keep).map(|avail| (avail, normal_keep)))
+            .then(|| t.packable_prefix(normal_keep).map(|avail| (avail, normal_keep)))
             .flatten();
         let chosen = normal_pick.or_else(|| {
             let heavy_floor = BG_HEAVY_KEEP_TAIL.max(live_min_keep);
@@ -241,13 +252,13 @@ impl<'a> ColdPackInspector<'a> {
             if let Some(todo_keep) = t.unfinished_todo_keep_tail(heavy_keep) {
                 heavy_keep = heavy_keep.max(todo_keep);
             }
-            let avail = t.packable_turn_prefix(heavy_keep)?;
+            let avail = t.packable_prefix(heavy_keep)?;
             (t.prefix_retained_bytes(avail) >= BG_HEAVY_MIN_BYTES).then_some((avail, heavy_keep))
         });
         let Some((avail, keep_tail)) = chosen else {
             let reason = if t.messages.len() <= BG_KEEP_TAIL + BG_MIN_PACK_EXTRA {
                 IneligibleReason::BelowMinMessages
-            } else if live_running && t.messages.len() <= live_min_keep.saturating_add(BG_MIN_PACK_EXTRA) {
+            } else if live_work && t.messages.len() <= live_min_keep.saturating_add(BG_MIN_PACK_EXTRA) {
                 IneligibleReason::BlockedLive
             } else if t.messages.len() <= normal_keep.saturating_add(BG_MIN_PACK_EXTRA) {
                 IneligibleReason::ProtectedTail
@@ -256,7 +267,7 @@ impl<'a> ColdPackInspector<'a> {
             };
             return (TranscriptPackClass::BgIneligible(reason), normal_keep, None);
         };
-        let check_end = if live_running { avail } else { t.messages.len() };
+        let check_end = if live_work { avail } else { t.messages.len() };
         if t.has_unsettled_work(0..check_end) {
             return (TranscriptPackClass::BgIneligible(IneligibleReason::UnsettledWork), keep_tail, None);
         }
