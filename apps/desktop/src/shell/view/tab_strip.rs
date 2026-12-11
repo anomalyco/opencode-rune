@@ -215,18 +215,13 @@ fn strip_memo_ver(
         .to_bits()
     });
     (
-        key,
-        vertical,
-        track_layout,
-        viewport.map(f32::to_bits),
-        has_trailing,
-        ctx.pal_key,
-        ctx.icons_ver,
-        ctx.scale_bits,
-        opencode_i18n::locale().id(),
-        ctx.active_index,
-        ctx.switching,
-        ctx.spring.map(|sp| (sp.duration.to_bits(), sp.bounce.to_bits())),
+        (key, vertical, track_layout, viewport.map(f32::to_bits), has_trailing, tabs.len()),
+        (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, opencode_i18n::locale().id()),
+        (
+            ctx.active_index,
+            ctx.switching,
+            ctx.spring.map(|sp| (sp.duration.to_bits(), sp.bounce.to_bits())),
+        ),
         (ctx.show_hints, ctx.sel_on, ctx.sel_mod, sel_active, hide_avatars),
         (
             s.can_tear(),
@@ -236,7 +231,6 @@ fn strip_memo_ver(
             previewed,
             sidebar_w_bits,
         ),
-        tabs.len(),
     )
         .hash(&mut h);
     for (idx, (&tab_i, t)) in indices.iter().zip(tabs.iter()).enumerate() {
@@ -477,7 +471,7 @@ fn strip(
 fn attach_tab_label(slot: El, p: &Pal, strip_key: &str, id: &str, label: String, muted: bool, has_status: bool, active_pill: bool, marked: bool, max_w: f32) -> El {
     let touch = session_view::style::hover_none();
     let muted_pad = if muted { 22.0 } else { 0.0 };
-    let end = muted_pad + if touch && has_status { 40.0 } else { 24.0 };
+    let end: f32 = muted_pad + if touch && has_status { 40.0 } else { 24.0 };
     let hidden = |e: El| e.transition(rune::Transition::none()).motion_intent(rune::MotionIntent::CUT);
     let wrap_key = format!("tab-lbl-{strip_key}-{id}");
     let wrap_ver = {
