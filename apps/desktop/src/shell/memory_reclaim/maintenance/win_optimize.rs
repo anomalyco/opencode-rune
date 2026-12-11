@@ -3,18 +3,20 @@
 //! (`HeapOptimizeResources` + `HeapCompact(GetProcessHeap(), 0)`).
 //!
 //! Mirrors `linux_purge.rs`'s baseline/overhead/sharp-drop design:
-//! - Samples `live = procwatch::alloc::live_bytes()` and
-//!   `anon = procwatch::usage().anonymous_resident` (`PrivateWorkingSetSize`) on `Active` (30 s)
-//!   and `Maintenance` (5 min) sweeps.
+//! - Samples `live = procwatch::alloc::live_bytes()` and (only when `live` is present)
+//!   `anon = procwatch::memory_usage().anonymous_resident` (`PrivateWorkingSetSize`) on `Active`
+//!   (30 s) and `Maintenance` (5 min) sweeps.
 //! - Anchors `baseline_overhead` (`anon.saturating_sub(live)`) on the first sampled sweep or
 //!   immediately after an off-UI compaction completes, clamping downward whenever overhead shrinks
 //!   naturally so static driver/VRAM mappings never pin the 24 MiB overhead trigger.
-//! - Triggers off-UI `HeapOptimizeResources + HeapCompact(GetProcessHeap(), 0)` strictly when no
-//!   compaction is in-flight, the process-wide 90 s cooldown has elapsed (including `App::on_rest`
-//!   compactions), user input has been quiet for `>= 2.0 s`, and either:
+//! - Triggers off-UI `HeapOptimizeResources + HeapCompact(GetProcessHeap(), 0)` on the
+//!   `"win-heap-compact"` worker strictly when no compaction is in-flight, the shared process-wide
+//!   90 s cooldown has elapsed (enforced across active sweeps, maintenance sweeps, and
+//!   `App::on_rest`), user input has been quiet for `>= 2.0 s`, and either:
 //!   - `Maintenance`: `(anon - live) - baseline_overhead >= 24 MiB` or `peak_live - live >= 8 MiB`,
 //!   - `Active`: sharp live-heap drop `peak_live - live >= 16 MiB`.
-//! - Never calls `EmptyWorkingSet` or `SetProcessWorkingSetSizeEx` (zero hard page faults).
+//! - Uses only `HeapOptimizeResources` and `HeapCompact(GetProcessHeap(), 0)` (never calls
+//!   `EmptyWorkingSet` or `SetProcessWorkingSetSizeEx`, avoiding forced working-set trim faults).
 
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -30,14 +32,11 @@ const INPUT_QUIET: Duration = Duration::from_secs(2);
 const OPTIMIZE_FIRST_DELAY: Duration = Duration::from_secs(55);
 /// Cooldown between lightweight front-end `HeapOptimizeResources` passes when compaction is not due.
 const OPTIMIZE_COOLDOWN: Duration = Duration::from_secs(85);
-/// Process-wide cooldown between full `SegmentHeap` compactions (active and `App::on_rest`).
+/// Process-wide cooldown between full `SegmentHeap` compactions (active, maintenance, and `App::on_rest`).
 const COMPACT_COOLDOWN: Duration = Duration::from_secs(90);
 /// Brief floor after an off-UI `HeapOptimizeResources` spawn so simultaneous multi-window sweeps
-/// do not race a front-end optimize worker against a backend compact worker.
+/// do not immediately collide with the front-end optimize worker.
 const OPTIMIZE_TO_COMPACT_GAP: Duration = Duration::from_secs(2);
-/// Window after an active compaction during which an arriving `App::on_rest` skips duplicate
-/// synchronous compaction.
-const REST_COMPACT_DEDUP: Duration = Duration::from_secs(10);
 
 /// Excess `SegmentHeap` overhead above `baseline_overhead` triggering `Maintenance` compaction.
 const MAINTENANCE_OVERHEAD_BYTES: u64 = 24 * 1024 * 1024;
@@ -173,14 +172,20 @@ enum State {
         optimize_ready_at: Instant,
     },
     /// A compaction trigger met its byte threshold and cooldown while user input was within the
-    /// 2 s quiet window; re-evaluates on the next quiet sweep without waiting 5 minutes.
+    /// 2 s quiet window (or the shared single-flight heap worker was busy); re-evaluates on the
+    /// next quiet sweep without waiting another 5-minute maintenance cycle.
     DeferredCompact {
         baseline: HeapBaseline,
         kind: SweepKind,
         optimize_ready_at: Instant,
     },
     /// Off-UI `HeapOptimizeResources + HeapCompact(GetProcessHeap(), 0)` worker is running.
-    InFlight { baseline: HeapBaseline },
+    /// Carries the deferred trigger metadata so a busy/failed spawn retries on the next sweep.
+    InFlight {
+        baseline: HeapBaseline,
+        kind: SweepKind,
+        optimize_ready_at: Instant,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,9 +202,7 @@ enum Event {
         live: Option<u64>,
         anon: Option<u64>,
     },
-    SpawnFailed {
-        now: Instant,
-    },
+    SpawnBusy,
     FullRest {
         now: Instant,
         live: Option<u64>,
@@ -223,6 +226,10 @@ fn triggers_compact(kind: SweepKind, eval: SampleEval) -> bool {
         }
         SweepKind::Active => eval.live_drop >= ACTIVE_DROP_BYTES,
     }
+}
+
+fn sample_incomplete_for(kind: SweepKind, live: Option<u64>, anon: Option<u64>) -> bool {
+    live.is_none() || (kind == SweepKind::Maintenance && anon.is_none())
 }
 
 fn step_optimize_or_arm(
@@ -267,16 +274,23 @@ fn step(state: &mut State, event: Event) -> Effect {
             };
             Effect::None
         }
-        (State::InFlight { baseline }, Event::SpawnFailed { now }) => {
-            *state = State::Armed {
+        (
+            State::InFlight {
                 baseline,
-                compact_ready_at: now + COMPACT_COOLDOWN,
-                optimize_ready_at: now + OPTIMIZE_COOLDOWN,
+                kind,
+                optimize_ready_at,
+            },
+            Event::SpawnBusy,
+        ) => {
+            *state = State::DeferredCompact {
+                baseline,
+                kind,
+                optimize_ready_at,
             };
             Effect::None
         }
         (State::InFlight { .. }, _) => Effect::None,
-        (_, Event::CompactFinished { .. } | Event::SpawnFailed { .. }) => Effect::None,
+        (_, Event::CompactFinished { .. } | Event::SpawnBusy) => Effect::None,
         (_, Event::FullRest { now, live }) => {
             *state = State::Armed {
                 baseline: HeapBaseline::from_sample(live, None),
@@ -331,6 +345,8 @@ fn step(state: &mut State, event: Event) -> Effect {
                 if input_quiet {
                     *state = State::InFlight {
                         baseline: eval.next_baseline,
+                        kind,
+                        optimize_ready_at,
                     };
                     Effect::Compact
                 } else {
@@ -377,6 +393,8 @@ fn step(state: &mut State, event: Event) -> Effect {
                 if input_quiet {
                     *state = State::InFlight {
                         baseline: eval.next_baseline,
+                        kind: effective_kind,
+                        optimize_ready_at,
                     };
                     Effect::Compact
                 } else {
@@ -387,6 +405,13 @@ fn step(state: &mut State, event: Event) -> Effect {
                     };
                     Effect::None
                 }
+            } else if sample_incomplete_for(effective_kind, live, anon) {
+                *state = State::DeferredCompact {
+                    baseline: eval.next_baseline,
+                    kind: effective_kind,
+                    optimize_ready_at,
+                };
+                Effect::None
             } else {
                 step_optimize_or_arm(
                     state,
@@ -426,11 +451,11 @@ fn store_compact_done(done: CompactDone) {
 }
 
 fn sample_live_bytes() -> Option<u64> {
-    procwatch::alloc::live_bytes().map(|b| u64::try_from(b).unwrap_or(0))
+    procwatch::alloc::live_bytes().and_then(|b| u64::try_from(b).ok())
 }
 
 fn sample_anon_rss() -> Option<u64> {
-    procwatch::usage().anonymous_resident
+    procwatch::memory_usage().anonymous_resident
 }
 
 fn step_gate(ev: Event) -> Effect {
@@ -452,49 +477,40 @@ fn drain_completed() {
     }
 }
 
-#[allow(unsafe_code)]
-fn compact_process_heap() {
-    // SAFETY: `GetProcessHeap()` returns the process's default heap handle, which lives for the
-    // entire process lifetime, and `HeapCompact` acquires the heap's internal lock before
-    // coalescing and decommitting freed backend subsegments (never paging out live pages).
-    unsafe {
-        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
-        let _ = HeapCompact(GetProcessHeap(), 0);
-    }
+#[derive(Clone, Copy)]
+enum CompactOutcome {
+    Aborted,
+    Sampled {
+        live: Option<u64>,
+        anon: Option<u64>,
+    },
 }
 
-fn spawn_compact_bg(now: Instant) {
-    struct FinishGuard {
-        disarmed: bool,
-    }
-    impl Drop for FinishGuard {
-        fn drop(&mut self) {
-            if !self.disarmed {
-                store_compact_done(CompactDone {
-                    finished_at: rune::time::now(),
-                    live: None,
-                    anon: None,
-                });
-            }
-        }
-    }
+struct FinishGuard(CompactOutcome);
 
-    if rune::task::spawn("win-heap-opt", move || {
-        let mut guard = FinishGuard { disarmed: false };
-        crate::optimize_windows_heaps();
-        compact_process_heap();
-        let live = sample_live_bytes();
-        let anon = sample_anon_rss();
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        let (live, anon) = match self.0 {
+            CompactOutcome::Aborted => (None, None),
+            CompactOutcome::Sampled { live, anon } => (live, anon),
+        };
         store_compact_done(CompactDone {
             finished_at: rune::time::now(),
             live,
             anon,
         });
-        guard.disarmed = true;
-    })
-    .is_err()
-    {
-        let _ = step_gate(Event::SpawnFailed { now });
+    }
+}
+
+fn spawn_compact_bg() {
+    if !crate::compact_windows_heap_bg(move |compact_now| {
+        let mut guard = FinishGuard(CompactOutcome::Aborted);
+        compact_now();
+        let live = sample_live_bytes();
+        let anon = live.and_then(|_| sample_anon_rss());
+        guard.0 = CompactOutcome::Sampled { live, anon };
+    }) {
+        let _ = step_gate(Event::SpawnBusy);
     }
 }
 
@@ -514,7 +530,7 @@ pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
     let now = rune::time::now();
     let input_quiet = window_input_quiet && INPUT_QUIET_STATE.with(|c| c.get().is_quiet_at(now));
     let live = sample_live_bytes();
-    let anon = sample_anon_rss();
+    let anon = live.and_then(|_| sample_anon_rss());
     match step_gate(Event::Sweep {
         kind,
         now,
@@ -524,23 +540,20 @@ pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
     }) {
         Effect::None => {}
         Effect::Optimize => crate::optimize_windows_heaps_bg(),
-        Effect::Compact => spawn_compact_bg(now),
+        Effect::Compact => spawn_compact_bg(),
     }
 }
 
 /// Returns `true` when `App::on_rest` may run synchronous `purge_free_pages()` without contending
-/// with an in-flight active compaction or duplicating one that just completed.
+/// with an in-flight active compaction or violating the shared 90 s process-wide cooldown.
 pub(super) fn can_rest_compact() -> bool {
     drain_completed();
-    INPUT_QUIET_STATE.with(|c| c.set(InputQuiet::Quiet));
     let now = rune::time::now();
     match GATE.with(Cell::get) {
         State::InFlight { .. } => false,
         State::Armed {
             compact_ready_at, ..
-        } => {
-            compact_ready_at.saturating_duration_since(now) <= COMPACT_COOLDOWN - REST_COMPACT_DEDUP
-        }
+        } => now >= compact_ready_at,
         State::Idle | State::DeferredCompact { .. } => true,
     }
 }
