@@ -40,8 +40,7 @@ const KEY: &str = "rune.location.missing";
 /// The folders (and background moves) kept; the oldest goes first.
 const KNOWN_MAX: usize = 32;
 
-/// The buttons' keys: Choose worktree, Choose directory (which takes focus back), and Move to
-/// the project's own checkout.
+/// The buttons' keys: Choose worktree, Choose directory, and Move to the project's own checkout.
 const WORKTREE: &str = "session-location-worktree";
 const CHOOSE: &str = "session-location-choose";
 const ROOT: &str = "session-location-root";
@@ -411,8 +410,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     let (due, restores, session) = match s.kernel.slots.get(&LOCATION_MISSING).card.as_ref() {
         Some((sub, c)) => {
             let due = c.due(now);
-            let restores = !open
-                && matches!(c.state, card::State::Idle { restore_focus: true } | card::State::Failed { restore_focus: true, .. });
+            let restores = !open && matches!(c.state, card::State::Idle { restore_focus: Some(_) });
             let session = (due || restores).then(|| sub.session.clone());
             (due, restores, session)
         }
@@ -470,9 +468,14 @@ fn dispatch(s: &mut App, session: &str, event: card::Event, tx: &mut Tx) -> bool
     for effect in effects {
         match effect {
             card::Effect::WakeAt(at) => wake(s, at, tx),
-            card::Effect::FocusChoose => {
+            card::Effect::Focus(source) => {
                 if mounted {
-                    tx.focus(CHOOSE, tx.focus_visible());
+                    let key = match source {
+                        card::Source::Worktree if subject.project.as_deref().is_some_and(opencode_kit::model::project_git) => WORKTREE,
+                        card::Source::Root if view::root(s, &subject).is_some() => ROOT,
+                        _ => CHOOSE,
+                    };
+                    tx.focus(key, tx.focus_visible());
                 }
             }
             card::Effect::ToastMoveFailed { failure } => {
@@ -639,6 +642,8 @@ pub(crate) enum Shown {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scene(s: &mut App, shown: Shown) {
     crate::scenes::open_scene(s);
+    s.finish_stream();
+    crate::status_toast::dismiss(s);
     let Route::Session { id, server } = (*s.route).clone() else { return };
     let Some(info) = s.session(&id).cloned() else { return };
     let (root, name) = s.project_for_session(&info).map(|p| (p.directory.clone(), p.name.clone())).unwrap_or_default();
@@ -659,12 +664,14 @@ pub(crate) fn scene(s: &mut App, shown: Shown) {
     s.composer.focused = false;
     let st = s.kernel.slots.get_mut(&LOCATION_MISSING);
     let state = match shown {
-        Shown::Idle => card::State::Idle { restore_focus: false },
+        Shown::Idle | Shown::Failed => card::State::Idle { restore_focus: None },
         Shown::Moving => card::State::Moving { attempt: st.issued.next(), source: card::Source::Root, due: f64::MAX },
-        Shown::Failed => card::State::Failed { failure: card::Failure::NoReply, restore_focus: false },
     };
     if let Some((_, card)) = st.card.as_mut() {
         card.state = state;
+    }
+    if matches!(shown, Shown::Failed) {
+        crate::status_toast::fail(s, t!("session.location.moveFailed"), t!("rune.location.noReply"));
     }
 }
 

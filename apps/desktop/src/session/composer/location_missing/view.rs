@@ -112,29 +112,33 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
         .child(footer)
 }
 
-/// A button while its move runs (`variant="loading"`): the loader, then "Moving session…".
+/// A button while its move runs (`variant="loading"`): the loader, then "Moving session…", at
+/// `session_view::dock::button`'s 28 pt scale so the footer tray never jumps height.
 fn moving(p: &Pal, key: &str) -> El {
     let label = t!("session.location.moving");
     row()
         .key(key.to_owned())
         .role("button")
         .label_static(label)
-        .h(32.0)
-        .px(15.0)
+        .h(28.0)
+        .px(12.0)
         .gap(6.0)
         .center_y()
         .radius(6.0)
         .fill(p.layer2)
         .box_shadow(Pal::ring_in(p.border_muted))
+        .busy(true)
         .disabled(true)
         .focusable(false)
+        .hit()
+        .cursor(rune::Cursor::NotAllowed)
         .child(Loader::new().size(16.0).build(&kit(p)))
         .child(text(label).font(BUTTON).color(p.text))
 }
 
 /// The project's own checkout, when the session can obviously go back to it: a Git project whose
 /// checkout is another folder than the one that's gone. Its folder and its name.
-fn root(s: &App, subject: &Subject) -> Option<(String, String)> {
+pub(super) fn root(s: &App, subject: &Subject) -> Option<(String, String)> {
     let project = subject.project.as_deref().filter(|id| opencode_kit::model::project_git(id))?;
     let dir = s
         .project(project)

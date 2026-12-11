@@ -514,6 +514,8 @@ fn set_cli_knob(s: &mut App, group: &Group, knob: &Knob, value: f32) {
 }
 
 /// Restores saved non-default ⌥⇧⌘K knob overrides from `rune.dev` (`knobs`) on live launches.
+/// Out-of-range choice indices (such as options pruned after a bakeoff) stay at `knob.default`
+/// instead of clamping to the last surviving option.
 pub fn restore(s: &mut App) {
     if let Some(serde_json::Value::Object(map)) = crate::storage::json(crate::storage::DEV, STORAGE_KEY) {
         for g in groups() {
@@ -521,7 +523,13 @@ pub fn restore(s: &mut App) {
                 if persists_knob(g, knob)
                     && let Some(v) = map.get(knob.name).and_then(serde_json::Value::as_f64)
                 {
-                    s.diag.knobs.set(knob, v as f32);
+                    let v = v as f32;
+                    if !v.is_finite()
+                        || (!knob.labels.is_empty() && !(knob.min..=knob.max).contains(&v))
+                    {
+                        continue;
+                    }
+                    s.diag.knobs.set(knob, v);
                 }
             }
         }

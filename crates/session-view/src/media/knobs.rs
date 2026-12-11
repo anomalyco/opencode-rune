@@ -20,12 +20,10 @@ pub enum Dedupe {
     Off,
 }
 
-/// How large a tool call's image tiles stand when the experiment is enabled.
+/// Settled tile size for a tool call's image strip when the experiment is enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Strip {
     Small,
-    Large,
-    Named,
 }
 
 pub const PLACEMENT: Knob = Knob::choice("Placement", &["Under its line", "End of the reply"], 0)

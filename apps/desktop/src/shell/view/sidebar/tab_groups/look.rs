@@ -1,153 +1,28 @@
-//! `⌘⇧K › Side tabs`: live looks for the grouped side tabs' `Filter tabs` field and its
-//! grouping menu, to compare calmer options on real tabs. Every default draws today's look;
-//! non-default picks persist like every other knob (`knobs::persist`). The group labels are
-//! settled on today's tinted pill (`label`, `chip`).
+//! Settled grouped side tabs chrome: the `Filter tabs` field, group pill colours and rails, and
+//! fixture scenes for long grouped lists and active filtering.
 
-use rune::{KeyEvent, oklch, oklcha};
-use rune_knobs::Knob;
+use rune::{oklch, oklcha};
 
 use super::*;
-use super::super::sections::look as sections;
 
-pub const FILTER_FIELD: Knob = Knob::choice("Filter field", &["Today", "Inline row", "Underline", "On demand", "Well"], 0)
-    .about("How the Filter tabs field is drawn")
-    .hints(&[
-        "Filled box, grouping sliders inside",
-        "Glyph and placeholder, no box, like Home",
-        "Hairline under the text, no fill",
-        "Hidden until typing or ⌘F in the tab list",
-        "The composer's surface, rounder",
-    ]);
-pub const GROUPING_MENU: Knob = Knob::choice("Grouping menu", &["In field", "In menus"], 0)
-    .about("Where the sliders grouping menu lives")
-    .hints(&["Sliders button at the field's end", "Each group's ⋯ menu and right-click on the field"]);
-pub const SIDE_TABS: rune_knobs::Group = rune_knobs::Group::new("Side tabs", "sidebar", &[
-    FILTER_FIELD,
-    GROUPING_MENU,
-    sections::SECTION_END,
-    sections::SELECTION_FILL,
-    sections::SELECTION_SHAPE,
-    sections::GROUP_BAR,
-]);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Field {
-    Today,
-    Inline,
-    Underline,
-    OnDemand,
-    Well,
-}
-
-pub(super) fn field(s: &App) -> Field {
-    match s.diag.knobs.get(&FILTER_FIELD).round() as i32 {
-        1 => Field::Inline,
-        2 => Field::Underline,
-        3 => Field::OnDemand,
-        4 => Field::Well,
-        _ => Field::Today,
-    }
-}
-
-/// The sliders sit at the field's end; otherwise grouping lives in each group's ⋯ menu and the
-/// field's right-click menu (always so for a field that hides until needed).
-pub(super) fn menu_in_field(s: &App) -> bool {
-    field(s) != Field::OnDemand && s.diag.knobs.get(&GROUPING_MENU) < 0.5
-}
-
-/// The `Filter tabs` field in the picked look around `input`, with `tail` (clear, sliders) at its end.
+/// The `Filter tabs` field around `input`, with `tail` (clear, sliders) at its end.
 pub(super) fn filter(s: &App, p: &Pal, input: El, tail: Vec<El>) -> El {
-    let st = tg::state(s);
-    let focused = st.filter.focused;
-    let glass = |size: f32, c: Color| icon(&ic::MAGNIFYING_GLASS, size).color(c);
-    let base = || row().key("tab-groups-filter").w_full().center_y().pr(4.0);
-    let (field, top, bottom) = match field(s) {
-        Field::Today => {
-            let fill = if focused { p.layer2 } else { p.layer1 };
-            (base().h(28.0).pl(8.0).gap(8.0).radius(6.0).fill(fill).hover(p.layer2).child(glass(16.0, p.icon_muted)), 10.0, 10.0)
-        }
-        // A fifth row under Home, Search sessions, Automations and New session (`action_row`).
-        Field::Inline => {
-            let fill = if focused { p.hover } else { Color::TRANSPARENT };
-            (base().h(28.0).pl(8.0).gap(8.0).radius(6.0).fill(fill).hover(p.hover).child(glass(16.0, p.faint)), 3.0, 10.0)
-        }
-        Field::Underline => {
-            let ink = if focused { p.q.border_strong } else { p.border_muted };
-            let line = el().key("underline").pin(Some(8.0), None, Some(4.0), Some(0.0)).h(session_view::scroller::border_width(0.5)).fill(ink).a11y_hidden();
-            (base().h(28.0).pl(8.0).gap(8.0).child(line).child(glass(16.0, p.icon_muted)), 8.0, 10.0)
-        }
-        Field::Well => {
-            let well = base().h(30.0).pl(10.0).gap(8.0).radius(10.0).fill(opencode_ui::style::composer_fill(p)).elevate(p.raised);
-            (well.child(glass(16.0, p.icon_muted)), 9.0, 10.0)
-        }
-        Field::OnDemand if !focused && st.filter.text.is_empty() => return collapsed(p),
-        Field::OnDemand => {
-            let fill = if focused { p.layer2 } else { p.layer1 };
-            (base().h(24.0).pl(6.0).gap(6.0).radius(6.0).fill(fill).child(glass(14.0, p.icon_muted)), 6.0, 6.0)
-        }
-    };
-    let mut field = field.child(input).children(tail);
-    if !menu_in_field(s) {
-        field = field.on_secondary_press(open_menu_at);
-    }
-    row().key("tab-groups-controls").w_full().mt(top).mb(bottom).child(field)
-}
-
-fn open_menu_at(s: &mut App, press: rune::PointerPress, tx: &mut Tx) {
-    tx.instant();
-    let (menu, at): (Menu, rune::PopupAnchor) = (super::grouping_menu(s), press.into());
-    popup::open(s, menu, at, tx, super::pick_grouping);
-}
-
-/// On demand, closed: the 16 pt gap plain side tabs leave, a magnifier showing on hover.
-fn collapsed(p: &Pal) -> El {
-    let open = row()
-        .key("tab-groups-filter-open")
-        .role("button")
-        .label_static(t!("tabs.groups.filter.placeholder"))
-        .focusable(true)
-        .pin(None, Some(0.0), Some(4.0), None)
-        .size(16.0, 16.0)
-        .center()
-        .radius(4.0)
-        .focus_inset(p)
-        .hover(p.hover)
-        .on_press(|s: &mut App, tx: &mut Tx| {
-            tx.instant();
-            open_filter(s, None);
-        })
-        .child(icon(&ic::MAGNIFYING_GLASS, 12.0).color(p.icon_muted));
-    el().key("tab-groups-controls")
+    let fill = if tg::state(s).filter.focused { p.layer2 } else { p.layer1 };
+    let field = row()
+        .key("tab-groups-filter")
         .w_full()
-        .h(16.0)
-        .hover_group()
-        .on_secondary_press(open_menu_at)
-        .child(session_view::style::hover_reveal(open))
-}
-
-/// Opens the field (focusing it through its model), starting it with `typed` when given.
-fn open_filter(s: &mut App, typed: Option<&str>) {
-    let filter = &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter;
-    if let Some(t) = typed {
-        *filter = rune::TextEdit::new(t);
-    }
-    filter.focused = true;
-}
-
-/// On demand: ⌘F, or a typed character, while the tab list has focus opens the field.
-pub(super) fn type_to_filter(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.text_focused() {
-        return false;
-    }
-    let m = ev.mods;
-    let typed = match &ev.key {
-        Key::Text(t) if !m.cmd && !m.ctrl && !m.alt && !t.trim().is_empty() && !t.chars().any(char::is_control) => Some(t.clone()),
-        _ if ev.is_command('f') && !m.shift && !m.alt => None,
-        _ => return false,
-    };
-    tx.instant();
-    open_filter(s, typed.as_deref());
-    true
+        .h(28.0)
+        .pl(8.0)
+        .pr(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(fill)
+        .hover(p.layer2)
+        .child(icon(&ic::MAGNIFYING_GLASS, 16.0).color(p.icon_muted))
+        .child(input)
+        .children(tail);
+    row().key("tab-groups-controls").w_full().mt(10.0).mb(10.0).child(field)
 }
 
 /// Today's group colours (`tab-groups.css`): the label pill's fill, ink and border, and the rail.
@@ -237,7 +112,7 @@ const DROP: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/s
 const LEAF: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' fill='%23153a2a'/><path d='M16 44C16 24 30 14 50 14C50 34 38 48 18 48Z' fill='%2346a758'/></svg>";
 
 /// Project-grouped side tabs long enough to scroll: every root session open, two projects with
-/// image icons and one with a chosen colour (`Side tabs` knobs, edge fades).
+/// image icons and one with a chosen colour.
 #[cfg(not(target_arch = "wasm32"))]
 fn many(s: &mut App) {
     crate::scenes::open_scene(s);
@@ -266,7 +141,7 @@ fn many(s: &mut App) {
 #[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("sidebar-tab-groups-many", many),
-    // The same, filtering for "toolchain" with the field focused (an open `On demand` field).
+    // The same, filtering for "toolchain" with the field focused.
     ("sidebar-tab-groups-filtering", |s| {
         many(s);
         let filter = &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter;

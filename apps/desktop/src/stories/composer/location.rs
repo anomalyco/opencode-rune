@@ -6,13 +6,14 @@ use crate::location_missing::{Shown, scene};
 use crate::stories::{Story, Trigger, replay};
 
 const KEYS: &[Trigger] = &[
-    replay(|s, _| {
+    replay(|s, tx| {
         let shown = match *s.fixture_run.variant {
             1 => Shown::Moving,
             2 => Shown::Failed,
             _ => Shown::Idle,
         };
         scene(s, shown);
+        tx.instant();
     }),
 ];
 
