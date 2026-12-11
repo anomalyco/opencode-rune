@@ -46,8 +46,14 @@ whatsnew.transition = function (state, event) {
     if (state.status === "done") {
         return [state, []];
     }
-    // A failed or abandoned load leaves the release unseen, so the next start tries again.
-    if (event.type === "load.failed" || event.type === "load.timed-out" || event.type === "disposed") {
+    // A failed, abandoned, or not-yet-published load leaves the release unseen, so the next start
+    // tries again.
+    if (
+        event.type === "load.failed" ||
+        event.type === "load.timed-out" ||
+        event.type === "disposed" ||
+        (event.type === "loaded" && event.published === false)
+    ) {
         return [DONE, [{ type: "abort-load" }]];
     }
     const tag = event.type === "loaded" ? text(event.tag) || state.previousTag || null : state.previousTag || null;
@@ -186,20 +192,22 @@ function normalize(value) {
 }
 
 // The desktop highlights of the releases from `current` back to `previous` (or `previousTag`),
-// at most 5, each once, together with the newest tag covered. Dev builds never match
-// `opencode.ai/changelog.json` and return no highlights; for non-dev builds where `current` is
-// not yet in the changelog, highlights are only emitted when `previous` or `previousTag` pins a
-// known prior release so unmatched builds never dump stale production highlights.
+// at most 5, each once, together with the newest tag covered and whether `current` is published in
+// the changelog. Dev builds never match `opencode.ai/changelog.json` and return no highlights.
+// When `current` is not found in the changelog, `published` is `false` so the caller leaves the
+// release unseen and retries on the next launch instead of showing another release's notes. When
+// `current` matches but neither `previous` nor `previousTag` is in the changelog (e.g., moving from
+// a dev build without a prior production tag), only `current`'s own release is included.
 whatsnew.resolve = function (changelog, current, previous, previousTag) {
     if (whatsnew.isDevVersion(current)) {
-        return { highlights: [], tag: text(previousTag) };
+        return { highlights: [], tag: text(previousTag), published: false };
     }
     const releases =
         changelog !== null && typeof changelog === "object" && Array.isArray(changelog.releases)
             ? changelog.releases
             : changelog;
     if (!Array.isArray(releases)) {
-        return { highlights: [], tag: text(previousTag) };
+        return { highlights: [], tag: text(previousTag), published: false };
     }
     const list = [];
     for (const release of releases) {
@@ -235,14 +243,15 @@ whatsnew.resolve = function (changelog, current, previous, previousTag) {
     const now = normalize(current);
     const before = normalize(previous);
     const beforeTag = normalize(previousTag);
-    let start = 0;
-    let matchedCurrent = false;
+    let start = -1;
     for (let i = 0; i < list.length; i++) {
         if (now && normalize(list[i].tag) === now) {
             start = i;
-            matchedCurrent = true;
             break;
         }
+    }
+    if (start === -1) {
+        return { highlights: [], tag: text(previousTag), published: false };
     }
     let finish = list.length;
     let matchedPrevious = false;
@@ -263,8 +272,8 @@ whatsnew.resolve = function (changelog, current, previous, previousTag) {
             }
         }
     }
-    if (!matchedCurrent && !matchedPrevious && !matchedPreviousTag) {
-        return { highlights: [], tag: text(previousTag) };
+    if (!matchedPrevious && !matchedPreviousTag) {
+        finish = start + 1;
     }
     const seen = new Set();
     const out = [];
@@ -277,8 +286,8 @@ whatsnew.resolve = function (changelog, current, previous, previousTag) {
             }
         }
     }
-    const latestTag = list.length > start && list[start].tag ? list[start].tag : text(previousTag);
-    return { highlights: out, tag: latestTag };
+    const latestTag = list[start].tag || text(previousTag);
+    return { highlights: out, tag: latestTag, published: true };
 };
 
 whatsnew.highlights = function (changelog, current, previous, previousTag) {

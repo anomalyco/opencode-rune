@@ -431,6 +431,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     dispatchWhatsNew({
                         type: "loaded",
                         tag: resolved.tag,
+                        published: resolved.published,
                         content: {
                             highlights: resolved.highlights,
                         },
