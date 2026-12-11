@@ -8,8 +8,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use betteroffice_fonts::{FontFaceHandle, LastResortOffice};
 use rustybuzz::{Face, GlyphBuffer, UnicodeBuffer};
@@ -228,15 +227,6 @@ impl SheetFonts {
         if faces.is_empty() && !requested.eq_ignore_ascii_case("Calibri") {
             faces = self.resolve_chain(&mut cache, "Calibri", bold, italic, &scripts);
         }
-        // When the optional CJK pack is not installed yet, append the primary OS CJK face directly
-        // to CJK chains so Chinese/Japanese/Korean cells bypass per-character mutex fallback.
-        if !self.packs.has_cjk()
-            && scripts.iter().any(|s| s.starts_with("cjk"))
-            && let Some(sys_cjk) = primary_system_cjk(&mut cache)
-            && !faces.iter().any(|existing| Arc::ptr_eq(existing, &sys_cjk))
-        {
-            faces.push(sys_cjk);
-        }
         let id = cache.next_chain_id;
         cache.next_chain_id = cache.next_chain_id.wrapping_add(1);
         let chain = FontChain { id, faces: Arc::from(faces), bold, italic };
@@ -374,22 +364,13 @@ impl SheetFonts {
 }
 
 fn load_next_system_cjk(cache: &mut FontCache) -> Option<Arc<CellFace>> {
-    let paths = system_cjk_font_paths();
-    while cache.extra_cjk_cursor < paths.len() {
-        let path = &paths[cache.extra_cjk_cursor];
-        cache.extra_cjk_cursor += 1;
-        let Some(blob) = crate::fonts::load_system_blob(path) else { continue };
-        if let Some(face) = CellFace::from_blob(blob, 0, false, false) {
+    while let Some(loaded) = crate::system_cjk::load_fallback_at(&mut cache.extra_cjk_cursor) {
+        if let Some(face) = CellFace::from_blob(loaded.blob, 0, loaded.bold, loaded.italic) {
             cache.extra_cjk.push(Arc::clone(&face));
             return Some(face);
         }
     }
     None
-}
-
-/// Loads (at most once) the first readable OS CJK font so CJK chains include it directly.
-fn primary_system_cjk(cache: &mut FontCache) -> Option<Arc<CellFace>> {
-    cache.extra_cjk.first().cloned().or_else(|| load_next_system_cjk(cache))
 }
 
 /// The first family of a CSS-style font list such as a chart's `"Calibri", sans-serif`.
@@ -687,50 +668,4 @@ fn shape(face: &Face<'_>, text: &str) -> GlyphBuffer {
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
     rustybuzz::shape(face, &[], buffer)
-}
-
-/// Candidate OS CJK font files used as an immediate fallback only when BetterOffice's optional
-/// CJK font pack is not yet installed (downloading or offline).
-fn system_cjk_font_paths() -> &'static [PathBuf] {
-    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    PATHS.get_or_init(|| {
-        #[cfg(target_os = "windows")]
-        {
-            let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) else {
-                return Vec::new();
-            };
-            let fonts = PathBuf::from(root).join("Fonts");
-            ["msyh.ttc", "Deng.ttf", "simsun.ttc", "simhei.ttf", "msjh.ttc", "YuGothR.ttc", "malgun.ttf"]
-                .into_iter()
-                .map(|name| fonts.join(name))
-                .collect()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            [
-                "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Supplemental/PingFang.ttc",
-                "/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/STHeiti Medium.ttc",
-                "/System/Library/Fonts/STHeiti Light.ttc", "/System/Library/Fonts/Supplemental/Songti.ttc",
-                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-            ].into_iter().map(PathBuf::from).collect()
-        }
-        #[cfg(target_os = "linux")]
-        {
-            [
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
-                "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
-                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-                "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
-                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            ].into_iter().map(PathBuf::from).collect()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        {
-            Vec::new()
-        }
-    })
 }
