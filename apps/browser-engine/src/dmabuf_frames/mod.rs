@@ -494,8 +494,8 @@ pub fn step(state: &mut State, event: Event) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Event::Read { pool, frame_id, .. } => {
-            state_ring(state).map(|(ring, owed)| ring.on_read(pool, frame_id, owed)).unwrap_or_default()
+        Event::Read { pool, frame_id, accepted } => {
+            state_ring(state).map(|(ring, owed)| ring.on_read(pool, frame_id, accepted, owed)).unwrap_or_default()
         }
         Event::Released => {
             match state {
