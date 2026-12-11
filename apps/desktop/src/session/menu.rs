@@ -221,9 +221,9 @@ impl SessionMenuHost for App {
             {
                 return true;
             }
-            return crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id);
+            return crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id, tx);
         }
-        crate::tabs::groups::run_tab_menu(self, uid, menu_id)
+        crate::tabs::groups::run_tab_menu(self, uid, menu_id, tx)
     }
 
     fn close_tab(&mut self, uid: &str, tx: &mut Tx) {

@@ -285,6 +285,7 @@ impl PinsDoc {
                 && g.id == group_id
             {
                 g.sessions.push(r);
+                self.collapsed.remove(group_id);
                 self.prune_collapsed();
                 return true;
             }
