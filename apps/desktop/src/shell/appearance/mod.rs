@@ -8,7 +8,15 @@ pub mod background;
 pub mod fonts;
 pub mod knobs;
 pub mod language;
+pub mod renderer;
 pub mod text_rendering;
+
+#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+pub use renderer::effective_launch_renderer;
+pub use renderer::{
+    confirm_renderer_frame, explicit_renderer_arg, launch_cpu_first, launch_renderer,
+    renderer_override,
+};
 
 use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
@@ -110,62 +118,6 @@ pub fn launch_color_scheme() -> rune::ColorScheme {
         crate::settings::load().scheme
     };
     scheme.color_scheme()
-}
-
-/// Explicit `--renderer auto|gpu|cpu` (or `--renderer=...`) CLI override, if present and valid.
-pub fn explicit_renderer_arg() -> Option<crate::settings::Renderer> {
-    let args = rune::extra_args();
-    let raw = args
-        .iter()
-        .position(|a| a == "--renderer")
-        .and_then(|i| args.get(i + 1).map(String::as_str))
-        .or_else(|| args.iter().find_map(|a| a.strip_prefix("--renderer=")))?;
-    crate::settings::Renderer::parse_flag(raw)
-}
-
-/// The renderer preference resolved once at launch: `--renderer auto|gpu|cpu` when passed,
-/// otherwise the saved setting (defaulting to `Renderer::Auto` in fixture, demo, and non-live
-/// headless runs). Cached in a `OnceLock` so Settings can compare against what this session
-/// launched with and offer an inline restart action.
-pub fn launch_renderer() -> crate::settings::Renderer {
-    static LAUNCH: std::sync::OnceLock<crate::settings::Renderer> = std::sync::OnceLock::new();
-    *LAUNCH.get_or_init(|| {
-        crate::init_features();
-        if let Some(renderer) = explicit_renderer_arg() {
-            renderer
-        } else if crate::arg("--fixture").is_some()
-            || crate::demo::requested()
-            || (crate::headless() && !crate::flag("--live") && !crate::launch::deferred())
-        {
-            crate::settings::Renderer::default()
-        } else {
-            crate::settings::load().renderer
-        }
-    })
-}
-
-/// Rune's [`rune::CpuFirst`] startup policy for this launch, derived from [`launch_renderer`].
-pub fn launch_cpu_first() -> rune::CpuFirst {
-    launch_renderer().cpu_first()
-}
-
-/// Recognized `RUNE_CPU_FIRST` environment override active for this session, cached once at
-/// launch (matching Rune's `CpuFirst::parse_env`).
-pub fn env_renderer_override() -> Option<crate::settings::Renderer> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static OVERRIDE: std::sync::OnceLock<Option<crate::settings::Renderer>> = std::sync::OnceLock::new();
-        *OVERRIDE.get_or_init(|| {
-            std::env::var_os("RUNE_CPU_FIRST")
-                .and_then(|v| v.into_string().ok())
-                .as_deref()
-                .and_then(crate::settings::Renderer::from_cpu_first_env)
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
 }
 
 /// `--ui-font <name>` and `--code-font <name>` pick a row's font by name ("SF Pro").

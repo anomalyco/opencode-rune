@@ -225,16 +225,22 @@ impl SettingsHost for App {
         crate::appearance::launch_renderer()
     }
 
-    fn renderer_env_override(&self) -> Option<Renderer> {
-        crate::appearance::env_renderer_override()
+    fn renderer_override(&self) -> Option<RendererOverride> {
+        crate::appearance::renderer_override()
     }
 
     fn relaunch(&mut self, tx: &mut Tx) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.persists() {
-                crate::storage::flush(opencode_storage::FlushReason::Close, true);
+            if !self.persists() {
+                crate::status_toast::say(
+                    self,
+                    opencode_i18n::t!("rune.renderer.restartUnavailable.title"),
+                    opencode_i18n::t!("rune.renderer.restartUnavailable.description"),
+                );
+                return;
             }
+            crate::storage::flush(opencode_storage::FlushReason::Close, true);
             crate::background_notice::mark_relaunch();
             tx.relaunch();
         }

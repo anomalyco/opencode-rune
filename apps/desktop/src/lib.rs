@@ -582,6 +582,7 @@ pub fn run_native() {
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
+    #[cfg(not(target_os = "macos"))]
     if appearance::explicit_renderer_arg() != Some(settings::Renderer::Cpu) {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
@@ -596,6 +597,12 @@ pub fn run_native() {
     telemetry::startup("launch.icon", launch::apply_app_icon);
     if !headless() {
         launch::defer();
+        // macOS: check saved Renderer::Cpu and RUNE_CPU_FIRST after `launch::defer()` so CPU-only
+        // launches never eagerly warm a Metal device in the background.
+        #[cfg(target_os = "macos")]
+        if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+            telemetry::startup("launch.gpu", rune::prewarm_gpu);
+        }
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).
@@ -609,6 +616,10 @@ pub fn run_native() {
     // wait for `on_ready`, which only a realtime run calls (after its first frame).
     if harness_writes() && realtime() {
         launch::defer();
+    }
+    #[cfg(target_os = "macos")]
+    if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     let perf_handle = crate::shell::perf::WindowHandle::new();
     let perf_init = perf_handle.clone();
@@ -646,6 +657,7 @@ pub fn run_native() {
             files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
+            appearance::confirm_renderer_frame();
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);
                 rt.state.workspace_panes.browser.host.set_display_hz(hz);
@@ -699,6 +711,7 @@ pub mod web_api {
     #[cfg(feature = "web-preview")]
     pub fn new_preview_app() -> App { App::new_preview() }
     pub fn launch_families() -> (&'static str, &'static str) { crate::appearance::launch_families() }
+    pub fn launch_cpu_only() -> bool { crate::appearance::effective_launch_renderer().cpu_first() == rune::CpuFirst::Only }
     pub fn spec(init: fn() -> App) -> AppSpec<App> { crate::spec(init) }
     pub fn rune_app(spec: AppSpec<App>) -> rune::App<App> { crate::rune_app(spec) }
     pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool { crate::poll(s, now, tx) }

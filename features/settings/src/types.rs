@@ -119,6 +119,24 @@ impl Renderer {
     }
 }
 
+/// External session override forcing a renderer mode independent of saved settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RendererOverride {
+    /// Forced by `RUNE_CPU_FIRST` (process env on desktop, `globalThis.RUNE_CPU_FIRST` on web).
+    Env(Renderer),
+    /// Forced by the `--renderer` command-line flag.
+    Flag(Renderer),
+}
+
+impl RendererOverride {
+    /// The renderer mode active under this override.
+    pub const fn renderer(self) -> Renderer {
+        match self {
+            Self::Env(r) | Self::Flag(r) => r,
+        }
+    }
+}
+
 /// A Text rendering choice, as saved (`textRenderer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextRenderer {
