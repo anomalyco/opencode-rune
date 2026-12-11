@@ -28,6 +28,12 @@ static EXPAND_GAP: Icon = Icon {
     body: r#"<path fill="currentColor" d="M11.47 9.47a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 1 1 1.06-1.06L8 12.94zM7.526 1.418a.75.75 0 0 1 1.004.052l4 4a.75.75 0 1 1-1.06 1.06L8 3.06 4.53 6.53a.75.75 0 1 1-1.06-1.06l4-4z"/>"#,
 };
 
+static COLLAPSE_GAP: Icon = Icon {
+    name: "timeline-diff-collapse-gap",
+    view: 16.0,
+    body: r#"<path fill="currentColor" d="M4.53 13.53a.75.75 0 0 1-1.06-1.06l4-4a.75.75 0 0 1 1.06 0l4 4a.75.75 0 1 1-1.06 1.06L8 10.06zM7.47 6.53l-4-4a.75.75 0 1 1 1.06-1.06L8 4.94l3.47-3.47a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0"/>"#,
+};
+
 /// Parses a unified patch string into a [`FileDiff`], folding eligible single-hunk whole-file
 /// patches (such as `GET /api/session/:id/diff` full-context diffs) down to `TEXT_CONTEXT`
 /// unchanged lines around each change while keeping source-backed lines for expandable gaps.
@@ -45,7 +51,7 @@ pub(super) fn parse_patch(path: &str, added: bool, deleted: bool, patch: &str) -
         } else {
             Cow::Owned(format!("b/{path}"))
         };
-        let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{patch}");
+        let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{trimmed}");
         rune_kit::diff::parse_folded(&full, super::TEXT_CONTEXT)
             .into_iter()
             .next()
@@ -134,29 +140,35 @@ impl StackRowKey {
     }
 
     #[inline]
+    fn push_hex16(&mut self, n: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut tmp = [0u8; 16];
+        for (i, b) in tmp.iter_mut().enumerate() {
+            *b = HEX[((n >> ((15 - i) * 4)) & 0xf) as usize];
+        }
+        self.push_bytes(&tmp);
+    }
+
+    #[inline]
+    fn gap_suffix(gap: GapSpan, patch_hash: u64) -> Self {
+        let mut k = Self::new();
+        k.push_dec(gap.old_start as usize); k.push_bytes(b"-");
+        k.push_dec(gap.old_start.saturating_add(gap.len) as usize); k.push_bytes(b":");
+        k.push_dec(gap.new_start as usize); k.push_bytes(b"-");
+        k.push_dec(gap.new_start.saturating_add(gap.len) as usize); k.push_bytes(b":");
+        k.push_hex16(patch_hash);
+        k
+    }
+
+    #[inline]
     fn unscoped(item: Item) -> Self {
         let mut k = Self::new();
         match item {
-            Item::Separator(hi) => {
-                k.push_bytes(b"sep-");
-                k.push_dec(hi);
-            }
-            Item::Gap(gi) => {
-                k.push_bytes(b"gap-");
-                k.push_dec(gi);
-            }
-            Item::GapLine(gi, off) => {
-                k.push_bytes(b"gl-");
-                k.push_dec(gi);
-                k.push_bytes(b"-");
-                k.push_dec(off);
-            }
-            Item::Line(hi, li) => {
-                k.push_bytes(b"l-");
-                k.push_dec(hi);
-                k.push_bytes(b"-");
-                k.push_dec(li);
-            }
+            Item::Separator(hi) => { k.push_bytes(b"sep-"); k.push_dec(hi); }
+            Item::Gap(gi) => { k.push_bytes(b"gap-"); k.push_dec(gi); }
+            Item::GapCollapse(gi) => { k.push_bytes(b"gapc-"); k.push_dec(gi); }
+            Item::GapLine(gi, off) => { k.push_bytes(b"gl-"); k.push_dec(gi); k.push_bytes(b"-"); k.push_dec(off); }
+            Item::Line(hi, li) => { k.push_bytes(b"l-"); k.push_dec(hi); k.push_bytes(b"-"); k.push_dec(li); }
         }
         k
     }
@@ -167,26 +179,11 @@ impl StackRowKey {
         k.push_bytes(b"d");
         k.push_hex(scope);
         match item {
-            Item::Separator(hi) => {
-                k.push_bytes(b"-s-");
-                k.push_dec(hi);
-            }
-            Item::Gap(gi) => {
-                k.push_bytes(b"-g-");
-                k.push_dec(gi);
-            }
-            Item::GapLine(gi, off) => {
-                k.push_bytes(b"-c-");
-                k.push_dec(gi);
-                k.push_bytes(b"-");
-                k.push_dec(off);
-            }
-            Item::Line(hi, li) => {
-                k.push_bytes(b"-l-");
-                k.push_dec(hi);
-                k.push_bytes(b"-");
-                k.push_dec(li);
-            }
+            Item::Separator(hi) => { k.push_bytes(b"-s-"); k.push_dec(hi); }
+            Item::Gap(gi) => { k.push_bytes(b"-g-"); k.push_dec(gi); }
+            Item::GapCollapse(gi) => { k.push_bytes(b"-gc-"); k.push_dec(gi); }
+            Item::GapLine(gi, off) => { k.push_bytes(b"-c-"); k.push_dec(gi); k.push_bytes(b"-"); k.push_dec(off); }
+            Item::Line(hi, li) => { k.push_bytes(b"-l-"); k.push_dec(hi); k.push_bytes(b"-"); k.push_dec(li); }
         }
         k
     }
@@ -363,15 +360,16 @@ impl Look {
             .hover_motion(INSTANT, INSTANT)
     }
 
-    fn gap_el<S: TimelineHost>(&self, gap: GapSpan, gap_key: String) -> El {
+    fn gap_el<S: TimelineHost>(&self, gap: GapSpan, gap_key: String, expanded: bool) -> El {
         let p = &self.p;
         let hidden = gap.len;
-        let shown = if hidden == 1 {
-            "… 1 unchanged line".to_owned()
+        let (shown, a11y, glyph) = if expanded {
+            let s = if hidden == 1 { "Hide 1 unchanged line".to_owned() } else { format!("Hide {hidden} unchanged lines") };
+            (s.clone(), s, &COLLAPSE_GAP)
         } else {
-            format!("… {hidden} unchanged lines")
+            let s = if hidden == 1 { "… 1 unchanged line".to_owned() } else { format!("… {hidden} unchanged lines") };
+            (s, opencode_i18n::t!("rune.diff.showHidden", count = hidden), &EXPAND_GAP)
         };
-        let a11y = opencode_i18n::t!("rune.diff.showHidden", count = hidden);
         row()
             .w_full()
             .h(ROW)
@@ -381,27 +379,14 @@ impl Look {
             .hover_motion(INSTANT, INSTANT)
             .role("button")
             .label(a11y)
+            .expanded(expanded)
             .focus_default(p)
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
-                s.expanded_mut().insert(gap_key.clone());
+                if expanded { s.expanded_mut().remove(&gap_key); } else { s.expanded_mut().insert(gap_key.clone()); }
             })
-            .child(
-                row()
-                    .key("n")
-                    .w(self.numbers)
-                    .h(ROW)
-                    .center()
-                    .child(icon(&EXPAND_GAP, 14.0).color(p.faint)),
-            )
-            .child(
-                text(shown)
-                    .key("words")
-                    .font(UI.lh(ROW))
-                    .color(p.faint)
-                    .pl(2.0 * self.ch)
-                    .pr(self.ch),
-            )
+            .child(row().key("n").w(self.numbers).h(ROW).center().child(icon(glyph, 14.0).color(p.faint)))
+            .child(text(shown).key("words").font(UI.lh(ROW)).color(p.faint).pl(2.0 * self.ch).pr(self.ch))
     }
 
     fn separator_el(&self) -> El {
@@ -409,11 +394,35 @@ impl Look {
     }
 }
 
-fn gap_is_open<S: TimelineHost>(s: &S, gap_prefix: &str, gi: usize) -> bool {
-    let mut buf = [0u8; 16];
-    let idx_str = fmt_line_no(gi as u32, &mut buf);
+pub(super) fn card_gap_prefix(session: &str, card_key: &str) -> String {
+    format!("{}{session}:{card_key}:", crate::disclosure::DIFF_GAP_PREFIX)
+}
+
+pub(super) fn diff_gap_prefix(session: &str, card_key: &str, di: usize) -> String {
+    format!("{}{session}:{card_key}:d{di}", crate::disclosure::DIFF_GAP_PREFIX)
+}
+
+pub(super) fn fallback_gap_prefix(session: &str, card_key: &str) -> String {
+    format!("{}{session}:{card_key}:fb", crate::disclosure::DIFF_GAP_PREFIX)
+}
+
+pub(super) fn matches_card_gap(key: &str, card_prefix: &str) -> bool {
+    let Some(rest) = key.strip_prefix(card_prefix) else { return false };
+    let mut parts = rest.split(':');
+    let Some(slot) = parts.next() else { return false };
+    let valid = slot == "fb" || slot.strip_prefix('d').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    valid && parts.next().is_some() && parts.next().is_some() && parts.next().is_some() && parts.next().is_none()
+}
+
+fn gap_key_for(gap_prefix: &str, gap: GapSpan, patch_hash: u64) -> String {
+    let suffix = StackRowKey::gap_suffix(gap, patch_hash);
+    format!("{gap_prefix}:{}", suffix.as_str())
+}
+
+fn gap_is_open<S: TimelineHost>(s: &S, gap_prefix: &str, gap: GapSpan, patch_hash: u64) -> bool {
+    let suffix = StackRowKey::gap_suffix(gap, patch_hash);
     s.expanded()
-        .get_parts(gap_prefix, "/gap:", idx_str)
+        .get_parts(gap_prefix, ":", suffix.as_str())
         .is_some_and(crate::disclosure::Disclosure::is_open)
 }
 
@@ -426,10 +435,11 @@ fn resolve_items<S: TimelineHost>(
     if gaps.is_empty() || s.expanded().none_touched() {
         return (None, 0);
     }
+    let patch_hash = prepared.rows_version();
     let mut any_open = false;
     let mut expand_h = FxHasher::default();
     for g in gaps {
-        if g.len > 0 && gap_is_open(s, gap_prefix, g.index) {
+        if g.len > 0 && gap_is_open(s, gap_prefix, *g, patch_hash) {
             any_open = true;
             g.index.hash(&mut expand_h);
         }
@@ -440,9 +450,15 @@ fn resolve_items<S: TimelineHost>(
     let mut items = Vec::with_capacity(prepared.items().len());
     for &item in prepared.items() {
         match item {
-            Item::Gap(gi) if gap_is_open(s, gap_prefix, gi) => {
-                if let Some(g) = gaps.get(gi) {
+            Item::Gap(gi) => {
+                if let Some(&g) = gaps.get(gi)
+                    && g.len > 0
+                    && gap_is_open(s, gap_prefix, g, patch_hash)
+                {
+                    items.push(Item::GapCollapse(gi));
                     items.extend((0..g.len as usize).map(|off| Item::GapLine(gi, off)));
+                } else {
+                    items.push(item);
                 }
             }
             other => items.push(other),
@@ -489,14 +505,15 @@ pub(super) fn view<S: TimelineHost>(
         let rows = VirtualItems { prepared, expanded, expand_stamp };
         return virtual_view::<S>(look, fd, rows, Rc::from(gap_prefix), scope, out);
     }
+    let patch_hash = prepared.rows_version();
     let mut out = out;
     for &item in items {
         let key = StackRowKey::unscoped(item);
         let row_el = match item {
             Item::Separator(_) => look.separator_el(),
-            Item::Gap(gi) => {
+            Item::Gap(gi) | Item::GapCollapse(gi) => {
                 let gap = prepared.gaps()[gi];
-                look.gap_el::<S>(gap, format!("{gap_prefix}/gap:{gi}"))
+                look.gap_el::<S>(gap, gap_key_for(gap_prefix, gap, patch_hash), matches!(item, Item::GapCollapse(_)))
             }
             Item::GapLine(gi, off) => {
                 let gap = prepared.gaps()[gi];
@@ -535,7 +552,8 @@ fn virtual_view<S: TimelineHost>(
     out: El,
 ) -> El {
     let count = rows.slice().len();
-    let version = (rows.prepared.rows_version(), scope, rows.expand_stamp);
+    let patch_hash = rows.prepared.rows_version();
+    let version = (patch_hash, scope, rows.expand_stamp);
     let prepared_id = rows.prepared.id();
     let memoize_rows = rows.prepared.was_cached();
     let keys_prepared = Arc::clone(&rows.prepared);
@@ -560,19 +578,20 @@ fn virtual_view<S: TimelineHost>(
                         })
                     }
                     Item::Separator(_) => look.separator_el(),
-                    Item::Gap(gi) if memoize_rows => {
+                    Item::Gap(gi) | Item::GapCollapse(gi) if memoize_rows => {
+                        let expanded = matches!(item, Item::GapCollapse(_));
                         let gap = rows.prepared.gaps()[gi];
                         let key = StackRowKey::scoped(scope, item);
                         let locale = opencode_i18n::locale().id();
                         rune::memo(
                             key.as_str(),
-                            (prepared_id, gi, gap.len, look.pal_stamp, locale),
-                            || look.gap_el::<S>(gap, format!("{gap_prefix}/gap:{gi}")),
+                            (prepared_id, gi, gap, expanded, look.pal_stamp, locale, &*gap_prefix),
+                            || look.gap_el::<S>(gap, gap_key_for(&gap_prefix, gap, patch_hash), expanded),
                         )
                     }
-                    Item::Gap(gi) => {
+                    Item::Gap(gi) | Item::GapCollapse(gi) => {
                         let gap = rows.prepared.gaps()[gi];
-                        look.gap_el::<S>(gap, format!("{gap_prefix}/gap:{gi}"))
+                        look.gap_el::<S>(gap, gap_key_for(&gap_prefix, gap, patch_hash), matches!(item, Item::GapCollapse(_)))
                     }
                     Item::GapLine(gi, off) if memoize_rows => {
                         let gap = rows.prepared.gaps()[gi];

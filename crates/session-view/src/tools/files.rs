@@ -553,10 +553,14 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     // `packages/ui/src/data-display/accordion/accordion.css`).
     let on_toggle = {
         let (key, hold) = (k.clone(), row_key.clone());
+        let gap_card_prefix = super::diff::card_gap_prefix(cx.session, &k);
         let lazy_load = item.last_lazy_file_msg().map(|m| (cx.session.to_owned(), m.to_owned(), item.path.to_owned()));
         move |s: &mut S, tx: &mut rune::Tx| {
             let opening = !crate::disclosure::is_open(s, &key, default_open);
             crate::disclosure::set_instant::<S>(key.clone(), default_open, hold.clone())(s, tx);
+            if !opening {
+                s.expanded_mut().retain(|gk| !super::diff::matches_card_gap(gk, &gap_card_prefix));
+            }
             if let Some((session, msg, path)) = &lazy_load {
                 if opening {
                     if matches!(
@@ -647,14 +651,14 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
             .children(diffs.into_iter().enumerate().map(|(di, fd)| {
                 let mut sh = std::collections::hash_map::DefaultHasher::new();
                 (s.timeline_frame(), cx.session, &k, di).hash(&mut sh);
-                let gap_prefix = format!("{k}/d{di}");
+                let gap_prefix = super::diff::diff_gap_prefix(cx.session, &k, di);
                 super::diff::view::<S>(s, p, fd, plain_add, &gap_prefix, sh.finish())
             }));
         if let Some(msg) = item.last_lazy_file_msg() {
             let fb_kind = if has_patches { Kind::Update } else { kind };
             let mut sh = std::collections::hash_map::DefaultHasher::new();
             (s.timeline_frame(), cx.session, &k, diff_count).hash(&mut sh);
-            let fb_prefix = format!("{k}/fb");
+            let fb_prefix = super::diff::fallback_gap_prefix(cx.session, &k);
             views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish())));
         }
         // Flush under the row, 1 pt up so a uniform 1 pt border overlaps the header's bottom

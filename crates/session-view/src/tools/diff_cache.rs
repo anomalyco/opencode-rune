@@ -87,12 +87,13 @@ pub(super) fn file_gaps(fd: &FileDiff) -> Vec<GapSpan> {
 }
 
 /// One row of a diff: a hunk's line, an expanded unchanged line from a folded gap, a clickable
-/// collapsed gap row, or the quiet separator row between two patch-only hunks.
+/// gap expand/collapse row, or the quiet separator row between two patch-only hunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Item {
     Line(usize, usize),
     Separator(usize),
     Gap(usize),
+    GapCollapse(usize),
     GapLine(usize, usize),
 }
 
