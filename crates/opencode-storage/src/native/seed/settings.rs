@@ -57,7 +57,7 @@ pub(super) struct ExtractedSettings {
 /// Collects all raw HTTP server URL strings from `server.list` so collision detection spans
 /// `server.list` and `autoApproveProjects` in one shared raw-to-canonical map.
 fn raw_server_list_urls(state: &OfficialState<'_>) -> Vec<String> {
-    let Ok(Some(raw)) = state.get("opencode.global.dat", "server", 512 * 1024) else {
+    let Ok(Some(raw)) = super::server::read_server(state) else {
         return Vec::new();
     };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else { return Vec::new() };
@@ -221,7 +221,7 @@ fn extract_language(state: &OfficialState<'_>, renderer: &RendererStorage) -> Re
 }
 
 fn parse_locale_json(raw: &str) -> Option<String> {
-    let v = serde_json::from_str::<Value>(raw).ok()?;
+    let v = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()?;
     let loc = v.get("locale")?.as_str()?.trim();
     is_valid_locale(loc).then(|| loc.to_owned())
 }

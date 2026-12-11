@@ -8,7 +8,7 @@ use super::super::legacy::OfficialState;
 use super::{
     GlobalCollected, arr_slice, bounded_str, clean_bool_map, clean_group_list, clean_nonempty_str_array,
     clean_server_map, clean_str_list, copy_bool_keys, copy_enum_str, group_fields, nonempty_str,
-    obj_entries, scrub_scoped_pair, scrub_server_json, scrub_server_key,
+    obj_entries, read_server, scrub_scoped_pair, scrub_server_json, scrub_server_key,
 };
 
 const MAX_GLOBAL_ROW_BYTES: usize = 512 * 1024;
@@ -30,6 +30,18 @@ pub(in super::super) fn collect_global_rows(
     notes: &mut Vec<String>,
 ) -> Result<GlobalCollected, String> {
     let mut rows = Vec::new();
+    let mut imported_server_urls = HashSet::new();
+    if let Some(raw) = read_server(state)? {
+        if let Some((scrubbed, urls)) = scrub_server_json(&raw, MAX_GLOBAL_ROW_BYTES, notes) {
+            imported_server_urls = urls;
+            *budget = budget.saturating_sub(scrubbed.len());
+            rows.push(("opencode.global.dat".to_owned(), "server".to_owned(), scrubbed));
+        } else {
+            notes.push("skipped malformed Desktop server record".into());
+        }
+    } else if state.exists("opencode.global.dat", "server")? || state.exists("default.dat", "server.v3")? {
+        notes.push("skipped non-text, invalid UTF-8 or oversized Desktop server record (2 MiB read cap)".into());
+    }
     let mut push = |key: &str, val: String| {
         if val.len() <= MAX_GLOBAL_ROW_BYTES && val.len() <= *budget {
             *budget -= val.len();
@@ -38,16 +50,6 @@ pub(in super::super) fn collect_global_rows(
             notes.push(format!("omitted opencode.global.dat/{key} (global byte budget reached)"));
         }
     };
-    let mut imported_server_urls = HashSet::new();
-    let mut has_server = false;
-    if let Some(raw) = state.get("opencode.global.dat", "server", MAX_GLOBAL_ROW_BYTES)?
-        && let Some((scrubbed, urls)) = scrub_server_json(&raw)
-    {
-        imported_server_urls = urls;
-        has_server = true;
-        push("server", scrubbed);
-    }
-
     collect_batch(
         state,
         &[("home.servers", sanitize_home_servers), ("model", sanitize_model), ("model.presets", sanitize_model_presets)],
@@ -108,7 +110,7 @@ pub(in super::super) fn collect_global_rows(
         .get("opencode.global.dat", "navigation.list-snapshot", MAX_GLOBAL_ROW_BYTES)?
         .and_then(|raw| sanitize_list_snapshot(&raw));
 
-    Ok(GlobalCollected { rows, list_snapshot, raw_review_panel, imported_server_urls, has_server })
+    Ok(GlobalCollected { rows, list_snapshot, raw_review_panel, imported_server_urls })
 }
 
 fn collect_batch(
