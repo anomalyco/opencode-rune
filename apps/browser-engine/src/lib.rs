@@ -314,7 +314,7 @@ pub fn run_browser(
     let (events, rx) = mpsc::channel::<Event>();
     let previews = preview::PreviewRegistry::new();
     let profile = profile::Profile::open();
-    startup::prepare_profile_temp(&profile);
+    let profile_temp = startup::prepare_profile_temp(&profile);
 
     // Fast (<1 ms) pre-CEF preparation: validate only MV3 manifest + key->id and write 100-byte
     // inert exemption stubs (0 perms, 0 scripts, 0 DNR) so `--disable-extensions-except` locks
@@ -406,6 +406,7 @@ pub fn run_browser(
         .expect("spawn engine-gpu");
     let _cef = CefRuntime::initialize(
         profile,
+        profile_temp,
         adapter_luid,
         launch_mode,
         locale.as_deref(),

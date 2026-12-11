@@ -14,6 +14,7 @@ use crate::profile::Profile;
 
 pub struct CefRuntime {
     profile: Profile,
+    profile_temp: Option<crate::startup::ProfileTemp>,
     stub_root: Option<std::path::PathBuf>,
     stub_lock: Option<std::fs::File>,
     #[cfg(target_os = "macos")]
@@ -26,6 +27,7 @@ impl CefRuntime {
     /// next work call go.
     pub fn initialize(
         profile: Profile,
+        profile_temp: Option<crate::startup::ProfileTemp>,
         adapter_luid: Option<(i32, u32)>,
         launch_mode: crate::startup::LaunchMode,
         locale: Option<&str>,
@@ -156,6 +158,7 @@ impl CefRuntime {
 
         Self {
             profile,
+            profile_temp,
             stub_root,
             stub_lock,
             #[cfg(target_os = "macos")]
@@ -186,6 +189,9 @@ impl Drop for CefRuntime {
         crate::downloads::remove_owned(&self.profile.root);
         crate::downloads::remove_owned_isolated(&self.profile.isolated_downloads_base, std::process::id());
         crate::agent::remove_owned_uploads(&self.profile.root);
+        if let Some(temp) = self.profile_temp.as_ref() {
+            temp.cleanup();
+        }
         if self.profile.temporary {
             let _ = std::fs::remove_dir_all(&self.profile.root);
         }
