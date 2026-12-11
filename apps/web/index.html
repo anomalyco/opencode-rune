@@ -1,12 +1,14 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <!-- Every URL here is relative to the page, so it runs wherever it's mounted (`/rune/` behind a
-     proxy that strips it). Opened without the folder's slash, they'd resolve one level up. -->
+     proxy that strips it). Under strict CSP (no inline scripts), subpath servers perform an HTTP
+     redirect for bare mount paths (`/rune` -> `/rune/`) before serving HTML; `slash.js` handles
+     trailing-slash normalization when loaded via a resolvable path. -->
 <script src="slash.js"></script>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="referrer" content="no-referrer">
 <!-- On a phone's Home Screen: the app's icon and name, opened without the browser's bars, its
      colour under the status bar (the app keeps its content inside the safe area), and no launch
      image: iOS shows the window's colour until the first frame. -->

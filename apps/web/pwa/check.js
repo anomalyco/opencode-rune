@@ -3,7 +3,7 @@
 // never the server's address, a password or a picture. The page (boot.js) imports this before
 // the app starts, so it reports a page that never draws too. The page's stages come first, each
 // posted the moment it's reached, so a page that stops names where.
-const STEPS = ['loaded', 'signin', 'compiled', 'firstframe', 'handover', 'browser', 'jspi', 'webgpu', 'memory', 'frames', 'worker', 'standalone', 'textsize', 'safearea', 'keyboard', 'landscape'];
+const STEPS = ['loaded', 'signin', 'compiled', 'firstframe', 'handover', 'browser', 'referrer', 'jspi', 'webgpu', 'memory', 'frames', 'worker', 'standalone', 'textsize', 'safearea', 'keyboard', 'landscape'];
 
 export function start({ say, ready }) {
   const controlledAtLoad = !!navigator.serviceWorker?.controller;
@@ -119,6 +119,15 @@ export function start({ say, ready }) {
   const frozen = ios && safari && ios[1] === '18' && ios[2] === '7' && parseFloat(safari[1]) >= 26;
   const system = ios ? `iOS ${frozen ? safari[1] : ios.slice(1).filter(Boolean).join('.')}` : navigator.platform;
   set('browser', 'ok', [system, safari ? `Safari ${safari[1]}` : '', `${screen.width}×${screen.height} @${devicePixelRatio}`, ua].filter(Boolean).join(' · '));
+  const referrerMetas = [...document.querySelectorAll('meta[name="referrer" i]')];
+  const firstScript = document.querySelector('script');
+  const referrerNoLeak = referrerMetas.length > 0 && referrerMetas.every(m => m.getAttribute('content')?.trim().toLowerCase() === 'no-referrer');
+  const referrerFirst = referrerNoLeak && referrerMetas.some(m => !firstScript || (m.compareDocumentPosition(firstScript) & Node.DOCUMENT_POSITION_FOLLOWING));
+  set(
+    'referrer',
+    referrerFirst ? 'ok' : 'fail',
+    !referrerNoLeak ? 'missing or overridden <meta name="referrer" content="no-referrer">' : referrerFirst ? 'no-referrer precedes all <script> tags' : '<meta name="referrer" content="no-referrer"> appears after a <script> tag',
+  );
   const jspi = 'Suspending' in WebAssembly;
   set('jspi', jspi ? 'ok' : 'fail', jspi ? 'WebAssembly.Suspending' : 'missing: the app cannot start');
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
