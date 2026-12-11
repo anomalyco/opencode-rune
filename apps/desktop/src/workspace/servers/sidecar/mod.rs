@@ -19,6 +19,7 @@ mod process;
 mod pty_handoff;
 mod service;
 mod shell_env;
+mod version_notice;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -30,13 +31,36 @@ use opencode_kit::servers::HttpBase;
 use opencode_servers::sidecar::{self as machine, ConnectMode, Effect, Event, ReplyId};
 use rune::machine::Attempt;
 
+pub(crate) use version_notice::VERSION_NOTICE;
+
+/// How `ensure_service` enforces the bundled CLI version requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionPolicy {
+    /// Standard launch/reconnect policy (`cli::service_version`).
+    Standard,
+    /// User-triggered restart: always require the bundled CLI version so any adopted
+    /// different-version service is stopped and replaced cleanly.
+    RequireBundled,
+}
+
+struct ConnectedService {
+    http: HttpBase,
+    adopted: Option<version_notice::AdoptedService>,
+    bundled_version: Option<String>,
+}
+
+enum DispatchMeta {
+    None,
+    Connected(ConnectedService),
+    RestartFailed(version_notice::RestartError),
+}
+
 struct Inner {
     state: machine::State,
     next_reply: ReplyId,
     waiters: HashMap<ReplyId, mpsc::Sender<Result<HttpBase, String>>>,
     published: Option<HttpBase>,
     published_version: u64,
-    retry_notice: Option<String>,
     cancel: Arc<AtomicBool>,
     active: bool,
 }
@@ -92,7 +116,7 @@ pub fn start() {
             inner.cancel.clone()
         };
         for (attempt, mode) in connects {
-            spawn_connect(attempt, mode, cancel.clone());
+            spawn_connect(attempt, mode, VersionPolicy::Standard, cancel.clone());
         }
         return;
     }
@@ -110,7 +134,6 @@ pub fn disable() {
             let old = std::mem::replace(&mut inner.cancel, Arc::new(AtomicBool::new(false)));
             old.store(true, Ordering::Release);
             inner.published = None;
-            inner.retry_notice = None;
             inner.published_version = inner.published_version.wrapping_add(1);
             for effect in inner.state.reset("Local server is disabled") {
                 if let Effect::Reject { replies, error } = effect {
@@ -124,6 +147,9 @@ pub fn disable() {
         }
         for (tx, err) in replies_err {
             tx.send(Err(err)).ok();
+        }
+        if version_notice::on_disabled() {
+            wake_all();
         }
     }
     let (reuse, isolated) = server_flags();
@@ -203,31 +229,105 @@ pub fn published_version() -> u64 {
     m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).published_version
 }
 
-/// Surfaces any pending sidecar spawn/replace retry notice to the desktop status bar and toast.
-pub fn poll_notice(s: &mut crate::App) {
+/// Reports a healthy `/api/info` observation for the local sidecar so version mismatches surface
+/// promptly when another CLI replaces `service.json`.
+pub fn observe_running_service(pid: Option<u32>, version: &str) {
+    if !managed() {
+        return;
+    }
+    let (reuse, isolated) = server_flags();
+    if reuse {
+        return;
+    }
     let Some(m) = MANAGER.get() else { return };
-    let notice = m
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retry_notice
-        .take();
-    if let Some(msg) = notice {
-        *s.diag.status = msg.clone();
-        crate::status_toast::say(s, "Restarting background service", &msg);
+    let ready = {
+        let inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.active && inner.state.data().is_some()
+    };
+    if !ready {
+        return;
+    }
+    let bundled = cli::resolve_version_fast(isolated);
+    let adopted = version_notice::AdoptedService { pid, version: version.trim().to_owned() };
+    if version_notice::observe(adopted, bundled) {
+        wake_all();
     }
 }
 
-fn report_retry_notice(message: String) {
+/// Handles the "Restart local server" action button on the version-mismatch toast.
+pub fn restart_from_toast(s: &mut crate::App, tx: &mut rune::Tx) {
+    if !managed() {
+        return;
+    }
     let Some(m) = MANAGER.get() else { return };
-    {
+    if !m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active {
+        return;
+    }
+    if version_notice::restart_from_toast(s, tx) {
+        restart_bundled();
+        wake_all();
+    }
+}
+
+/// Records that toast `id` closed in this window so a dismissed mismatch is not re-emitted.
+pub fn toast_closed(s: &mut crate::App, id: u64) {
+    version_notice::toast_closed(s, id);
+}
+
+/// Surfaces any pending sidecar retry notice or version-mismatch toast transition in this window.
+pub fn poll_notice(s: &mut crate::App, tx: &mut rune::Tx) {
+    version_notice::poll(s, tx, managed());
+}
+
+fn report_retry_notice(notice: service::RetryNotice) {
+    let Some(m) = MANAGER.get() else { return };
+    if !m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active {
+        return;
+    }
+    version_notice::set_retry_notice(notice);
+    wake_all();
+}
+
+/// Stops any adopted different-version background service and starts the bundled CLI off the UI
+/// thread, publishing the new endpoint to every window when ready.
+fn restart_bundled() {
+    if !managed() {
+        return;
+    }
+    let m = manager();
+    let mut replies_err: Vec<(mpsc::Sender<Result<HttpBase, String>>, String)> = Vec::new();
+    let mut connects: Vec<(Attempt, ConnectMode)> = Vec::new();
+    let cancel = {
         let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inner.active {
+        if m.disposed.load(Ordering::Acquire) {
             return;
         }
-        inner.retry_notice = Some(message);
+        inner.active = true;
+        let old = std::mem::replace(&mut inner.cancel, Arc::new(AtomicBool::new(false)));
+        old.store(true, Ordering::Release);
+        for effect in inner.state.reset("Restarting local background service") {
+            if let Effect::Reject { replies, error } = effect {
+                for id in replies {
+                    if let Some(tx) = inner.waiters.remove(&id) {
+                        replies_err.push((tx, error.clone()));
+                    }
+                }
+            }
+        }
+        for effect in inner.state.restart() {
+            if let Effect::Connect { attempt, mode } = effect {
+                connects.push((attempt, mode));
+            }
+        }
+        inner.cancel.clone()
+    };
+    version_notice::clear_retry_notice();
+    for (tx, err) in replies_err {
+        tx.send(Err(err)).ok();
     }
-    wake_all();
+    for (attempt, mode) in connects {
+        spawn_connect(attempt, mode, VersionPolicy::RequireBundled, cancel.clone());
+    }
 }
 
 /// Registers a window waker so background Publish events (e.g. Verify replacing an older
@@ -292,7 +392,6 @@ fn manager() -> &'static Manager {
                 waiters: HashMap::new(),
                 published: None,
                 published_version: 0,
-                retry_notice: None,
                 cancel: Arc::new(AtomicBool::new(false)),
                 active: true,
             }),
@@ -307,7 +406,7 @@ fn manager() -> &'static Manager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unwrap_or((Attempt(1), ConnectMode::Initial));
         let cancel = mgr.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
-        spawn_connect(attempt, mode, cancel);
+        spawn_connect(attempt, mode, VersionPolicy::Standard, cancel);
     });
     mgr
 }
@@ -334,11 +433,19 @@ fn request(is_reconnect: bool) -> Result<Server, String> {
 }
 
 fn dispatch(m: &Manager, event: Event) {
+    dispatch_with(m, event, DispatchMeta::None);
+}
+
+fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
     let mut replies_ok: Vec<(mpsc::Sender<Result<HttpBase, String>>, HttpBase)> = Vec::new();
     let mut replies_err: Vec<(mpsc::Sender<Result<HttpBase, String>>, String)> = Vec::new();
     let mut connects: Vec<(Attempt, ConnectMode)> = Vec::new();
     let mut verifies: Vec<Attempt> = Vec::new();
     let mut should_wake = false;
+
+    let mut published_now = false;
+    let mut observed: Option<(version_notice::AdoptedService, Option<String>)> = None;
+    let mut restart_error: Option<version_notice::RestartError> = None;
 
     let cancel = {
         let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -350,7 +457,7 @@ fn dispatch(m: &Manager, event: Event) {
                 Effect::Publish(data) => {
                     inner.published = Some(data);
                     inner.published_version = inner.published_version.wrapping_add(1);
-                    inner.retry_notice = None;
+                    published_now = true;
                     should_wake = true;
                 }
                 Effect::Resolve { replies, data } => {
@@ -369,8 +476,33 @@ fn dispatch(m: &Manager, event: Event) {
                 }
             }
         }
+        match meta {
+            DispatchMeta::Connected(connected) => {
+                if inner.state.data() == Some(&connected.http)
+                    && let Some(adopted) = connected.adopted
+                {
+                    observed = Some((adopted, connected.bundled_version));
+                }
+            }
+            DispatchMeta::RestartFailed(error) => restart_error = Some(error),
+            DispatchMeta::None => {}
+        }
         inner.cancel.clone()
     };
+
+    if published_now {
+        version_notice::clear_retry_notice();
+    }
+    if let Some((adopted, bundled)) = observed
+        && version_notice::observe(adopted, bundled)
+    {
+        should_wake = true;
+    }
+    if let Some(error) = restart_error
+        && version_notice::on_restart_failed(error)
+    {
+        should_wake = true;
+    }
 
     for (tx, data) in replies_ok {
         tx.send(Ok(data)).ok();
@@ -382,14 +514,14 @@ fn dispatch(m: &Manager, event: Event) {
         wake_all();
     }
     for (attempt, mode) in connects {
-        spawn_connect(attempt, mode, cancel.clone());
+        spawn_connect(attempt, mode, VersionPolicy::Standard, cancel.clone());
     }
     for attempt in verifies {
         spawn_verify(attempt, cancel.clone());
     }
 }
 
-fn spawn_connect(attempt: Attempt, mode: ConnectMode, cancel: Arc<AtomicBool>) {
+fn spawn_connect(attempt: Attempt, mode: ConnectMode, policy: VersionPolicy, cancel: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new().name("opencode-sidecar".into()).spawn(move || {
         let Some(m) = MANAGER.get() else { return };
         // Wait for any in-flight `disable()` stop to finish before probing or spawning.
@@ -398,24 +530,32 @@ fn spawn_connect(attempt: Attempt, mode: ConnectMode, cancel: Arc<AtomicBool>) {
             return;
         }
         if mode == ConnectMode::Initial
-            && let Some(data) = probe_initial()
+            && policy == VersionPolicy::Standard
+            && let Some(connected) = probe_initial()
         {
             if cancel.load(Ordering::Acquire) || m.disposed.load(Ordering::Acquire) {
                 return;
             }
-            dispatch(m, Event::ProbeSucceeded { attempt, data });
+            let data = connected.http.clone();
+            dispatch_with(m, Event::ProbeSucceeded { attempt, data }, DispatchMeta::Connected(connected));
             return;
         }
-        match ensure_service(mode, &cancel) {
-            Ok(data) => {
+        match ensure_service(mode, policy, &cancel) {
+            Ok(connected) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
-                    dispatch(m, Event::ConnectSucceeded { attempt, data });
+                    let data = connected.http.clone();
+                    dispatch_with(m, Event::ConnectSucceeded { attempt, data }, DispatchMeta::Connected(connected));
                 }
             }
             Err(error) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
                     eprintln!("opencode-rune: local background service failed: {error}");
-                    dispatch(m, Event::ConnectFailed { attempt, error });
+                    let meta = if policy == VersionPolicy::RequireBundled {
+                        DispatchMeta::RestartFailed(version_notice::classify_restart_error(&error))
+                    } else {
+                        DispatchMeta::None
+                    };
+                    dispatch_with(m, Event::ConnectFailed { attempt, error }, meta);
                 }
             }
         }
@@ -428,10 +568,11 @@ fn spawn_verify(attempt: Attempt, cancel: Arc<AtomicBool>) {
         if cancel.load(Ordering::Acquire) || m.disposed.load(Ordering::Acquire) {
             return;
         }
-        match ensure_service(ConnectMode::Initial, &cancel) {
-            Ok(data) => {
+        match ensure_service(ConnectMode::Initial, VersionPolicy::Standard, &cancel) {
+            Ok(connected) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
-                    dispatch(m, Event::VerifySucceeded { attempt, data });
+                    let data = connected.http.clone();
+                    dispatch_with(m, Event::VerifySucceeded { attempt, data }, DispatchMeta::Connected(connected));
                 }
             }
             Err(error) => {
@@ -446,14 +587,23 @@ fn spawn_verify(attempt: Attempt, cancel: Arc<AtomicBool>) {
 
 /// Fast non-spawning initial probe (packages/desktop/src/main/service/sidecar-probe.ts,
 /// background-service.ts:44-50).
-fn probe_initial() -> Option<HttpBase> {
+fn probe_initial() -> Option<ConnectedService> {
     let (reuse, isolated) = server_flags();
     let file = registration_file(reuse, isolated, None)?;
     let required = if reuse || isolated { None } else { cli::bundled_probe_version() };
-    let endpoint = service::discover(&file, required.as_deref())?;
-    let password = endpoint.password.filter(|p| !p.is_empty())?;
-    let origin = service::normalize_origin(&endpoint.url)?;
-    Some(HttpBase::new(origin).with_password(password))
+    let found = service::discover(&file, required.as_deref())?;
+    let password = found.endpoint.password.filter(|p| !p.is_empty())?;
+    let origin = service::normalize_origin(&found.endpoint.url)?;
+    let bundled_version = if reuse { None } else { cli::resolve_version_fast(isolated) };
+    let adopted = found.version.map(|version| version_notice::AdoptedService {
+        pid: Some(found.pid),
+        version,
+    });
+    Some(ConnectedService {
+        http: HttpBase::new(origin).with_password(password),
+        adopted,
+        bundled_version,
+    })
 }
 
 fn server_flags() -> (bool, bool) {
@@ -494,17 +644,28 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
 }
 
 /// BackgroundService.ensure (packages/desktop/src/main/service/background-service.ts:52-156).
-fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, String> {
+fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBool) -> Result<ConnectedService, String> {
     let (reuse, isolated) = server_flags();
     let env = shell_env::service_env(isolated);
     let resolved = cli::resolve(&env, isolated)?;
     let file =
         registration_file(reuse, isolated, Some(&env)).ok_or_else(|| "Could not resolve service registration path".to_owned())?;
 
-    let version = if reuse || !resolved.bundled {
-        None
-    } else {
-        resolved.version.as_deref().and_then(|v| cli::service_version(isolated, mode, v))
+    let bundled_version = if reuse || !resolved.bundled { None } else { resolved.version.clone() };
+    let version = match policy {
+        VersionPolicy::Standard => {
+            bundled_version.as_deref().and_then(|v| cli::service_version(isolated, mode, v))
+        }
+        VersionPolicy::RequireBundled => {
+            if reuse {
+                None
+            } else {
+                let Some(v) = bundled_version.as_deref() else {
+                    return Err(version_notice::ERR_NO_BUNDLED.to_owned());
+                };
+                Some(v.to_owned())
+            }
+        }
     };
 
     let mut command = resolved.command.clone();
@@ -533,8 +694,8 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
         )
     };
 
-    let endpoint = match run(version.as_deref()) {
-        Ok(ep) => ep,
+    let discovered = match run(version.as_deref()) {
+        Ok(found) => found,
         Err(err)
             if resolved.bundled
                 && cli::should_retry_ensure(version.as_deref(), &err)
@@ -545,23 +706,32 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
         Err(err) => return Err(err),
     };
 
-    let password = endpoint
+    let password = discovered
+        .endpoint
         .password
         .filter(|p| !p.is_empty())
         .ok_or_else(|| "V2 CLI background service did not provide authentication".to_owned())?;
-    let origin = service::normalize_origin(&endpoint.url)
-        .ok_or_else(|| format!("Invalid background service URL: {}", endpoint.url))?;
+    let origin = service::normalize_origin(&discovered.endpoint.url)
+        .ok_or_else(|| format!("Invalid background service URL: {}", discovered.endpoint.url))?;
 
-    let running_version = service::read_info(&file).and_then(|i| i.version);
+    let running_version = discovered.version.or_else(|| service::read_info(&file).and_then(|i| i.version));
     if mode == ConnectMode::Initial
         && let (Some(staged), Some(bundled_ver)) = (resolved.staged_binary.clone(), resolved.version.clone())
-        && let Some(running_ver) = running_version
+        && let Some(running_ver) = running_version.as_deref()
     {
-        let keep = cli::kept_stages(&bundled_ver, Some(&running_ver));
+        let keep = cli::kept_stages(&bundled_ver, Some(running_ver));
         let _ = std::thread::Builder::new()
             .name("opencode-cli-clean".into())
             .spawn(move || cli::clean_stages(&staged, &keep));
     }
 
-    Ok(HttpBase::new(origin).with_password(password))
+    let adopted = running_version.map(|version| version_notice::AdoptedService {
+        pid: Some(discovered.pid),
+        version,
+    });
+    Ok(ConnectedService {
+        http: HttpBase::new(origin).with_password(password),
+        adopted,
+        bundled_version,
+    })
 }
