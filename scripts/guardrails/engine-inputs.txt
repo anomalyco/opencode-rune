@@ -87,7 +87,7 @@ fe6d276a9baad3d6e67bcf0f6676df8ee265f100 apps/browser-engine/src/main.rs
 37838c37d98fd024a6226c908d2515a78eb1844a apps/browser-engine/src/menu.rs
 387fbfebf50fb2dd7fa703b9853d421bef810b33 apps/browser-engine/src/menu_extras.rs
 7d0601bccace5d55d690f825300f70b79a535b3f apps/browser-engine/src/modal_pump.rs
-b4062f71f421631d4c383ee0801359e6cdd4b0c2 apps/browser-engine/src/notification_gate.rs
+1cfea7a5d8841af025cae5bcdbffdecc1f8a1343 apps/browser-engine/src/notification_gate.rs
 ec6380dca3d9b4039cdf82e73b87b43fba24c4d1 apps/browser-engine/src/output.rs
 d5c00d956fe83dd35b5aba554eac7cacb5ff725a apps/browser-engine/src/passkeys.rs
 6ffc96f48ed50ee2f4ceecbf5459ce3b766c719f apps/browser-engine/src/permissions.rs

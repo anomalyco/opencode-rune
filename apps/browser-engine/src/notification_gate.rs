@@ -193,8 +193,8 @@ impl TabNotificationGate {
         }
         let mut state = self.state.lock().unwrap();
         if nav_gen != state.nav_gen
-            || (request_id != 0
-                && state.active_request_id.is_some_and(|active| active != request_id))
+            || request_id == 0
+            || state.active_request_id != Some(request_id)
         {
             return;
         }
