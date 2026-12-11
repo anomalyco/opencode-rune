@@ -27,7 +27,7 @@ wrap_resource_request_handler! {
         file_roots: Arc<Mutex<Vec<String>>>,
         context_ready: Arc<AtomicBool>,
         prompts: Arc<crate::prompts::TabPrompts>,
-        notification_gate: Option<Arc<crate::notification_gate::TabNotificationGate>>,
+        notification_gate: Option<(Arc<crate::notification_gate::TabNotificationGate>, u64)>,
         is_main_navigation: bool,
         is_subframe_navigation: bool,
         isolated: bool,
@@ -105,7 +105,7 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             response: Option<&mut Response>,
         ) -> ::std::os::raw::c_int {
-            if let Some(gate) = &self.notification_gate
+            if let Some((gate, nav_gen)) = &self.notification_gate
                 && let Some(frame) = frame.as_deref()
                 && frame.is_main() == 1
                 && let Some(request) = request.as_deref()
@@ -142,7 +142,7 @@ wrap_resource_request_handler! {
                         } else {
                             req_url
                         };
-                        gate.record_main_response(&frame_id, &url, !sandboxed);
+                        gate.record_main_response(*nav_gen, request.identifier(), &frame_id, &url, !sandboxed);
                     }
                 }
             }
@@ -222,12 +222,15 @@ wrap_request_handler! {
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             user_gesture: ::std::os::raw::c_int,
-            _is_redirect: ::std::os::raw::c_int,
+            is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let (is_main, sub_frame_id) = match frame.as_deref() {
                 Some(f) if f.is_main() != 1 => (false, Some(cef_frame_id(f))),
                 _ => (true, None),
             };
+            if is_main && let Some(gate) = &self.notification_gate {
+                gate.on_main_before_browse(is_redirect != 0);
+            }
             let (url, referrer) = request
                 .map(|r| (CefString::from(&r.url()).to_string(), CefString::from(&r.referrer_url()).to_string()))
                 .unwrap_or_default();
@@ -478,16 +481,26 @@ wrap_request_handler! {
                 return crate::preview::context::handle_resource_request(grant, frame, request, is_navigation, request_initiator);
             }
             let is_main = frame.is_none_or(|f| f.is_main() == 1);
-            let is_main_doc = request.is_some_and(|r| r.resource_type() == ResourceType::MAIN_FRAME);
+            let main_doc_req_id = request
+                .as_deref()
+                .filter(|r| r.resource_type() == ResourceType::MAIN_FRAME)
+                .map(ImplRequest::identifier);
+            let notification_gate = if is_navigation != 0
+                && is_download == 0
+                && is_main
+                && let Some(req_id) = main_doc_req_id
+            {
+                self.notification_gate
+                    .as_ref()
+                    .map(|gate| (gate.clone(), gate.on_main_resource_request(req_id)))
+            } else {
+                None
+            };
             Some(TabResourceRequestHandler::new(
                 self.file_roots.clone(),
                 self.context_ready.clone(),
                 self.prompts.clone(),
-                if is_navigation != 0 && is_download == 0 && is_main && is_main_doc {
-                    self.notification_gate.clone()
-                } else {
-                    None
-                },
+                notification_gate,
                 is_navigation != 0 && is_main,
                 is_navigation != 0 && !is_main,
                 self.context_scope_id.is_some(),

@@ -112,6 +112,7 @@ struct CommittedDoc {
 }
 
 struct PendingResponse {
+    nav_gen: u64,
     frame_id: String,
     url: String,
     unsandboxed: bool,
@@ -120,7 +121,9 @@ struct PendingResponse {
 #[derive(Default)]
 struct State {
     shown: Vec<(String, PageNotifKey)>,
-    pending_responses: Vec<PendingResponse>,
+    nav_gen: u64,
+    active_request_id: Option<u64>,
+    pending: Option<PendingResponse>,
     committed: Option<CommittedDoc>,
 }
 
@@ -138,19 +141,43 @@ impl TabNotificationGate {
     }
 
     fn take_pending(state: &mut State, frame_id: &str, key: &str) -> Option<bool> {
+        let pending = state.pending.take()?;
         if frame_id.is_empty() || key.is_empty() {
             return None;
         }
-        let pos = state
-            .pending_responses
-            .iter()
-            .rposition(|p| p.frame_id == frame_id && p.url == key)?;
-        let unsandboxed = state.pending_responses[pos].unsandboxed;
-        state.pending_responses.drain(..=pos);
-        Some(unsandboxed)
+        (pending.nav_gen == state.nav_gen
+            && pending.frame_id == frame_id
+            && pending.url == key)
+            .then_some(pending.unsandboxed)
     }
 
-    pub fn record_main_response(&self, frame_id: &str, url: &str, unsandboxed: bool) {
+    pub fn on_main_before_browse(&self, is_redirect: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.pending = None;
+        if !is_redirect {
+            state.active_request_id = None;
+            state.nav_gen = state.nav_gen.wrapping_add(1);
+        }
+    }
+
+    pub fn on_main_resource_request(&self, request_id: u64) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        if request_id == 0 || state.active_request_id != Some(request_id) {
+            state.pending = None;
+            state.nav_gen = state.nav_gen.wrapping_add(1);
+            state.active_request_id = (request_id != 0).then_some(request_id);
+        }
+        state.nav_gen
+    }
+
+    pub fn record_main_response(
+        &self,
+        nav_gen: u64,
+        request_id: u64,
+        frame_id: &str,
+        url: &str,
+        unsandboxed: bool,
+    ) {
         if frame_id.is_empty() {
             return;
         }
@@ -165,16 +192,14 @@ impl TabNotificationGate {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if let Some(pos) = state
-            .pending_responses
-            .iter()
-            .position(|p| p.frame_id == frame_id && p.url == key)
+        if nav_gen != state.nav_gen
+            || (request_id != 0
+                && state.active_request_id.is_some_and(|active| active != request_id))
         {
-            state.pending_responses.remove(pos);
-        } else if state.pending_responses.len() >= MAX_TRACKED {
-            state.pending_responses.remove(0);
+            return;
         }
-        state.pending_responses.push(PendingResponse {
+        state.pending = Some(PendingResponse {
+            nav_gen,
             frame_id: frame_id.to_owned(),
             url: key.to_owned(),
             unsandboxed,
@@ -189,6 +214,8 @@ impl TabNotificationGate {
             .filter(|o| crate::prompts::is_secure_origin(o));
         let mut state = self.state.lock().unwrap();
         let pending = Self::take_pending(&mut state, frame_id, key);
+        state.active_request_id = None;
+        state.nav_gen = state.nav_gen.wrapping_add(1);
         state.committed = match (origin, pending) {
             (Some(origin), Some(unsandboxed)) if !frame_id.is_empty() => Some(CommittedDoc {
                 frame_id: frame_id.to_owned(),
@@ -200,6 +227,10 @@ impl TabNotificationGate {
         };
     }
 
+    pub fn on_main_load_end(&self) {
+        self.state.lock().unwrap().pending = None;
+    }
+
     /// Tracks same-document URL changes (`history.pushState` / `replaceState`) on an already
     /// committed document without ever promoting a pending CSP response before `on_main_load_start`
     /// confirms commit. Clears committed state on any pending cross-document response for `url` or
@@ -209,7 +240,7 @@ impl TabNotificationGate {
         let origin = browser_policy::destination_origin(url)
             .filter(|o| crate::prompts::is_secure_origin(o));
         let mut state = self.state.lock().unwrap();
-        if state.pending_responses.iter().any(|p| p.url == key) {
+        if state.pending.as_ref().is_some_and(|p| p.url == key) {
             state.committed = None;
             return;
         }
@@ -226,27 +257,11 @@ impl TabNotificationGate {
         }
     }
 
-    pub fn on_main_load_error(&self, frame_id: Option<&str>, failed_url: &str, aborted: bool) {
-        let fid = frame_id.filter(|id| !id.is_empty());
-        let key = normalize_doc_url(failed_url);
+    pub fn on_main_load_error(&self, aborted: bool) {
         let mut state = self.state.lock().unwrap();
-        match (fid, !key.is_empty()) {
-            (Some(fid), true) if aborted => {
-                state.pending_responses.retain(|p| p.frame_id != fid || p.url != key);
-            }
-            (Some(fid), _) => {
-                state
-                    .pending_responses
-                    .retain(|p| p.frame_id != fid && (key.is_empty() || p.url != key));
-            }
-            (None, true) => {
-                state.pending_responses.retain(|p| p.url != key);
-            }
-            (None, false) if !aborted => {
-                state.pending_responses.clear();
-            }
-            (None, false) => {}
-        }
+        state.pending = None;
+        state.active_request_id = None;
+        state.nav_gen = state.nav_gen.wrapping_add(1);
         if !aborted {
             state.committed = None;
         }
@@ -254,10 +269,12 @@ impl TabNotificationGate {
 
     pub fn on_main_frame_changed(&self, old_frame_id: Option<&str>, new_frame_id: Option<&str>) {
         let mut state = self.state.lock().unwrap();
-        state.pending_responses.retain(|p| {
-            Some(p.frame_id.as_str()) == new_frame_id
-                && old_frame_id.is_none_or(|old| p.frame_id != old)
-        });
+        if state.pending.as_ref().is_some_and(|p| {
+            Some(p.frame_id.as_str()) != new_frame_id
+                || old_frame_id.is_some_and(|old| p.frame_id == old)
+        }) {
+            state.pending = None;
+        }
         if state
             .committed
             .as_ref()
@@ -270,7 +287,9 @@ impl TabNotificationGate {
     pub fn clear_committed(&self) {
         let mut state = self.state.lock().unwrap();
         state.committed = None;
-        state.pending_responses.clear();
+        state.pending = None;
+        state.active_request_id = None;
+        state.nav_gen = state.nav_gen.wrapping_add(1);
     }
 
     /// Fails closed unless an affirmative unsandboxed main-frame HTTP(S) response decision has been
@@ -291,7 +310,9 @@ impl TabNotificationGate {
     pub fn on_frame_destroyed(&self, frame_id: &str) {
         let mut state = self.state.lock().unwrap();
         state.shown.retain(|(_, k)| k.frame_id != frame_id);
-        state.pending_responses.retain(|p| p.frame_id != frame_id);
+        if state.pending.as_ref().is_some_and(|p| p.frame_id == frame_id) {
+            state.pending = None;
+        }
         if state.committed.as_ref().is_some_and(|doc| doc.frame_id == frame_id) {
             state.committed = None;
         }

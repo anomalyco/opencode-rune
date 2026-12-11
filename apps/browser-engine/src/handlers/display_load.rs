@@ -294,6 +294,9 @@ wrap_load_handler! {
                 }
             }
             self.prompts.set_pending_top_url(None);
+            if let Some(gate) = &self.notification_gate {
+                gate.on_main_load_end();
+            }
             if http_status_code <= 0 {
                 return;
             }
@@ -336,8 +339,7 @@ wrap_load_handler! {
             }
             self.prompts.set_pending_top_url(None);
             if let Some(gate) = &self.notification_gate {
-                let fid = frame.as_deref().map(cef_frame_id);
-                gate.on_main_load_error(fid.as_deref(), &fail_url, code == E::ERR_ABORTED);
+                gate.on_main_load_error(code == E::ERR_ABORTED);
             }
             if code == E::ERR_ABORTED {
                 return;
