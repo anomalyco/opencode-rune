@@ -444,7 +444,7 @@ pub enum Event {
     CpuMade(cpu_upload::CpuBuffers, Pool),
     Copied { slot: usize, frame_id: u64 },
     Full,
-    Read { pool: u64, frame_id: u64 },
+    Read { pool: u64, frame_id: u64, accepted: bool },
     Released,
     ReadBack,
     SourceFailed(String),
@@ -494,7 +494,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Event::Read { pool, frame_id } => {
+        Event::Read { pool, frame_id, .. } => {
             state_ring(state).map(|(ring, owed)| ring.on_read(pool, frame_id, owed)).unwrap_or_default()
         }
         Event::Released => {
@@ -529,8 +529,9 @@ pub struct TabFrames {
     gpu: Arc<Gpu>,
     state: State,
     repaint: RepaintNeed,
-    /// True once this tab has either host-confirmed `Event::Read` (`Dmabuf`) or a confirmed
-    /// socket write of a `State::Readback` BGRA frame since creation / last reset.
+    /// True once the host has confirmed an accepted frame (`HostMsg::FrameRead { accepted: true }`)
+    /// matching the tab's active transport state (`pool == active_pool` in `Shared`, `pool == 0`
+    /// in `Readback`) since tab creation / last reset.
     accepted_frame: bool,
     last_trace: Option<trace::FrameSignature>,
 }
@@ -550,11 +551,10 @@ impl TabFrames {
         self.accepted_frame
     }
 
-    /// Confirms delivery of a Linux `State::Readback` BGRA frame after its socket write succeeds.
-    pub fn note_readback_sent(&mut self) {
-        if matches!(self.state, State::Readback) {
-            self.accepted_frame = true;
-        }
+    /// Re-arms host frame acceptance on host reconnect so the newly connected app must confirm
+    /// a displayable frame before disarming the watchdog.
+    pub fn reset_accepted_frame(&mut self) {
+        self.accepted_frame = false;
     }
 
     pub fn on_resize(&mut self) { step_repaint(&mut self.repaint, RepaintEvent::Resized); }
@@ -570,8 +570,18 @@ impl TabFrames {
 
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         match event {
-            Event::Read { .. } => self.accepted_frame = true,
-            Event::Released | Event::ReadBack => self.accepted_frame = false,
+            Event::Read { pool, accepted: true, .. } => {
+                let matches_state = match &self.state {
+                    State::Shared { buffers, .. } => buffers.ring.pool == pool,
+                    State::CpuShared { buffers, .. } => buffers.ring.pool == pool,
+                    State::Readback => pool == 0,
+                    State::Empty | State::CpuEmpty | State::Failed => false,
+                };
+                if matches_state {
+                    self.accepted_frame = true;
+                }
+            }
+            Event::ReadBack => self.accepted_frame = false,
             _ => {}
         }
         if matches!(event, Event::Released | Event::ReadBack | Event::SourceFailed(_) | Event::ProducerFailed(_)) {

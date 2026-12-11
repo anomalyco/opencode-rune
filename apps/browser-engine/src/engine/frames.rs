@@ -168,14 +168,6 @@ impl EngineManager {
         });
     }
 
-    /// Linux: confirms a `State::Readback` BGRA frame after `engine-sock-tx` wrote it to the host.
-    #[cfg(target_os = "linux")]
-    pub fn note_bgra_frame_sent(&self, tab_id: u64) {
-        if let Some(ring) = self.tabs.get(&tab_id).and_then(|t| t.frames.as_ref()) {
-            ring.lock().unwrap().note_readback_sent();
-        }
-    }
-
     /// Linux: frames can't come the way they do; the engine's transport moves on.
     #[cfg(target_os = "linux")]
     pub fn frames_failed(&mut self, failure: crate::dmabuf_frames::Failure) {
@@ -186,6 +178,10 @@ impl EngineManager {
                     && self.software_mode.mark_software()
                 {
                     self.clamp_awake_tabs_fps();
+                } else if matches!(self.transport, crate::dmabuf_frames::Transport::Readback(_)) {
+                    for t in self.tabs.values_mut() {
+                        t.accel_watchdog = crate::dmabuf_frames::AccelWatchdog::Idle;
+                    }
                 }
                 for (&tab_id, t) in &self.tabs {
                     let Some(ring) = &t.frames else { continue };

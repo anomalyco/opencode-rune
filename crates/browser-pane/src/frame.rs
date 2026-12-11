@@ -341,10 +341,10 @@ fn publish_cpu_frame(
     bgra: Vec<u8>,
     frame_id: u64,
     wire_downscaled: bool,
-) {
+) -> bool {
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if width == 0 || height == 0 || bgra.len() != expected {
-        return;
+        return false;
     }
     if surface.cpu_pixels_mode.load(Ordering::Acquire) {
         let (out_w, out_h, rgba, pixels_downscaled) = prepare_pixels_rgba(width, height, bgra);
@@ -353,7 +353,7 @@ fn publish_cpu_frame(
         let wake_needed = {
             let mut state = surface.backing.lock().unwrap_or_else(PoisonError::into_inner);
             if !surface.cpu_pixels_mode.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             if state.backing == CpuBacking::Native {
                 surface.surface.clear();
@@ -365,12 +365,12 @@ fn publish_cpu_frame(
         if wake_needed {
             surface.wake_if_set();
         }
-        return;
+        return true;
     }
     use rune::native_surface::{ByteFrame, ColorInfo, Format};
     let cap = bgra.capacity();
     let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [bgra, Vec::new()] };
-    let wake_needed = {
+    let (wake_needed, accepted) = {
         let mut state = surface.backing.lock().unwrap_or_else(PoisonError::into_inner);
         if surface.cpu_pixels_mode.load(Ordering::Acquire) {
             let [raw, _] = frame.planes;
@@ -382,20 +382,21 @@ fn publish_cpu_frame(
             }
             surface.cpu_pixels.set(out_w, out_h, rgba);
             *state = CpuFrameState { frame_id, bytes: rgba_cap, backing: CpuBacking::Pixels };
-            surface.downscaled.swap(next_downscaled, Ordering::AcqRel) != next_downscaled
+            (surface.downscaled.swap(next_downscaled, Ordering::AcqRel) != next_downscaled, true)
         } else if surface.surface.push_bytes(frame, frame_id).is_ok() {
             if surface.cpu_pixels.size() != (0, 0) {
                 surface.cpu_pixels.set(0, 0, Vec::new());
             }
             *state = CpuFrameState { frame_id, bytes: cap, backing: CpuBacking::Native };
-            surface.downscaled.swap(wire_downscaled, Ordering::AcqRel) != wire_downscaled
+            (surface.downscaled.swap(wire_downscaled, Ordering::AcqRel) != wire_downscaled, true)
         } else {
-            false
+            (false, false)
         }
     };
     if wake_needed {
         surface.wake_if_set();
     }
+    accepted
 }
 
 pub(crate) fn preview_with_mode(cpu_pixels_mode: Arc<AtomicBool>) -> TabSurface {
@@ -442,6 +443,6 @@ pub(crate) fn push_bgra(
     bgra: Vec<u8>,
     frame_id: u64,
     downscaled: bool,
-) {
-    publish_cpu_frame(surface, width, height, bgra, frame_id, downscaled);
+) -> bool {
+    publish_cpu_frame(surface, width, height, bgra, frame_id, downscaled)
 }

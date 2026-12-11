@@ -382,6 +382,7 @@ impl MachReceiver {
                                         tab_id: rmsg.msg.tab_id,
                                         pool: 0,
                                         frame_id: rmsg.msg.frame_id,
+                                        accepted: true,
                                     })
                                     .is_ok()
                                 });

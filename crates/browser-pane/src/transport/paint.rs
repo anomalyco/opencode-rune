@@ -39,12 +39,16 @@ impl<'a> WirePaint<'a> {
 }
 
 impl WirePaintBytes<'_> {
-    pub(super) fn push(self, surfaces: &Surfaces) {
+    pub(super) fn push(self, surfaces: &Surfaces) -> bool {
         let surface = surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&self.tab_id).cloned();
-        if let Some(surface) = surface && let Some(bytes) = decode_frame(self.width, self.height, self.bgra_b64) {
-            frame::push_bgra(&surface, self.width, self.height, bytes, self.frame_id, self.downscaled);
+        if let Some(surface) = surface
+            && let Some(bytes) = decode_frame(self.width, self.height, self.bgra_b64)
+            && frame::push_bgra(&surface, self.width, self.height, bytes, self.frame_id, self.downscaled)
+        {
             paint_event(PaintEvent::Frame);
+            return true;
         }
+        false
     }
 }
 

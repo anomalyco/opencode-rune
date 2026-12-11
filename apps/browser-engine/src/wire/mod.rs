@@ -103,6 +103,10 @@ pub struct PickedElement {
     pub rect: [f32; 4],
 }
 
+fn default_frame_accepted() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMsg {
@@ -278,11 +282,20 @@ pub enum HostMsg {
         #[serde(default)]
         from_remote: bool,
     },
-    /// Linux: the app's GPU has finished reading `frame_id` (and every frame before it) of
-    /// buffer set `pool`; a read of a set the tab no longer has frees nothing.
+    /// Linux: releases dmabuf slot(s) up to `frame_id` of buffer set `pool`, and when `accepted`
+    /// is `true`, confirms the host imported/pushed the frame (`pool > 0` for dmabuf GPU read,
+    /// `pool == 0` for Linux `State::Readback` BGRA `CpuFrame` acceptance). When `accepted` is
+    /// `false` (missing surface, pure-CPU skip, or forgotten pool), the engine frees the dmabuf
+    /// slot without disarming the first-frame watchdog.
     /// macOS: confirms the host received, imported, and pushed an accelerated `IOSurface` frame
-    /// for `tab_id` (`pool == 0`).
-    FrameRead { tab_id: u64, pool: u64, frame_id: u64 },
+    /// for `tab_id` (`pool == 0`, `accepted == true`).
+    FrameRead {
+        tab_id: u64,
+        pool: u64,
+        frame_id: u64,
+        #[serde(default = "default_frame_accepted")]
+        accepted: bool,
+    },
     /// Linux: the app can't import the engine's dmabufs; frames come as BGRA paints from now on.
     DmabufFailed { reason: String },
     /// The app's answer to a held JavaScript dialog or `beforeunload` (`EngineMsg::Dialog`).

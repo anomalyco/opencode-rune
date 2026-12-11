@@ -96,7 +96,9 @@ impl EngineManager {
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(ring) = &t.frames {
-                    let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
+                    let mut ring = ring.lock().unwrap();
+                    ring.reset_accepted_frame();
+                    let _ = ring.step(crate::dmabuf_frames::Event::Released);
                 }
                 #[cfg(target_os = "macos")]
                 crate::frame_crop::step_repaint(

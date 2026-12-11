@@ -375,10 +375,20 @@ pub(crate) fn wire_stream(
                     answers.heard(&link);
                     #[cfg(target_os = "linux")]
                     {
+                        let (tab_id, frame_id) = (paint.tab_id, paint.frame_id);
                         frames.step(crate::dmabuf::Frames::Bgra);
-                        pools.settle(|p| p.forget(paint.tab_id));
+                        pools.settle(|p| p.forget(tab_id));
+                        if paint.push(&link.surfaces) {
+                            pools.settle(|p| {
+                                p.ack_bgra(tab_id, frame_id);
+                                None
+                            });
+                        }
                     }
-                    paint.push(&link.surfaces);
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = paint.push(&link.surfaces);
+                    }
                     continue;
                 }
                 let Ok(msg) = serde_json::from_slice::<EngineMsg>(line_bytes) else { continue };
@@ -393,13 +403,16 @@ pub(crate) fn wire_stream(
                     }
                     EngineMsg::DmabufFrame { tab_id, frame_id, pool, slot } => {
                         frames.step(crate::dmabuf::Frames::Dmabuf);
-                        paint_event(PaintEvent::Frame);
                         let surface = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
                         let target = surface.as_ref().filter(|s| s.allows_gpu_frame());
+                        let mut accepted = false;
                         pools.settle(|p| {
-                            p.show(target, tab_id, frame_id, pool, slot);
+                            accepted = p.show(target, tab_id, frame_id, pool, slot);
                             None
                         });
+                        if accepted {
+                            paint_event(PaintEvent::Frame);
+                        }
                         continue;
                     }
                     EngineMsg::TabClosed { tab_id } => pools.settle(|p| p.close(tab_id)),
@@ -412,20 +425,29 @@ pub(crate) fn wire_stream(
                         continue;
                     }
                     EngineMsg::CpuFrame { tab_id, frame_id, width, height, bgra_b64, downscaled } => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            frames.step(crate::dmabuf::Frames::Bgra);
-                            pools.settle(|p| p.forget(tab_id));
-                        }
-                        WirePaintBytes {
+                        let paint = WirePaintBytes {
                             tab_id,
                             frame_id,
                             width,
                             height,
                             bgra_b64: bgra_b64.as_bytes(),
                             downscaled,
+                        };
+                        #[cfg(target_os = "linux")]
+                        {
+                            frames.step(crate::dmabuf::Frames::Bgra);
+                            pools.settle(|p| p.forget(tab_id));
+                            if paint.push(&link.surfaces) {
+                                pools.settle(|p| {
+                                    p.ack_bgra(tab_id, frame_id);
+                                    None
+                                });
+                            }
                         }
-                        .push(&link.surfaces);
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = paint.push(&link.surfaces);
+                        }
                         continue;
                     }
                     EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
