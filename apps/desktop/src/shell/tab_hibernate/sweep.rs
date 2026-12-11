@@ -286,6 +286,13 @@ fn eval_current_server(
         }
         let mut dropped_transcripts = Vec::new();
         for sid in &evict {
+            #[cfg(target_arch = "wasm32")]
+            if immediate_idle {
+                s.pages.forget_now(sid);
+            } else {
+                s.pages.forget(sid);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             s.pages.forget(sid);
             if let Some(t) = s.transcript_edits.remove(&mut s.transcripts, sid) {
                 dropped_transcripts.push(t);

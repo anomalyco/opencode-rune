@@ -12,6 +12,8 @@ use rustc_hash::FxHashMap;
 
 use super::{MAX_META_ENTRIES, RefSlot, cap_matching, shrink_map};
 use crate::images::budget::Pin;
+#[cfg(target_arch = "wasm32")]
+use crate::images::budget::VisibilityMode;
 use crate::images::{Fetch, Fetched, MediaGarbage};
 
 /// Idle grace period before `opencode-media` drains its thread-local mimalloc heap.
@@ -135,6 +137,8 @@ pub struct Media {
     pub(in crate::images) state: Arc<Mutex<FxHashMap<String, Fetched>>>,
     pub(in crate::images) landed: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
+    #[cfg(target_arch = "wasm32")]
+    visibility: Arc<Mutex<VisibilityMode>>,
 }
 
 impl Media {
@@ -144,6 +148,21 @@ impl Media {
     pub fn version(&self) -> u64 { self.version.load(Ordering::Acquire) }
 
     pub(in crate::images) fn bump_version(&self) { self.version.fetch_add(1, Ordering::AcqRel); }
+
+    #[cfg(target_arch = "wasm32")]
+    fn is_hidden(&self) -> bool {
+        *self.visibility.lock().unwrap_or_else(|e| e.into_inner()) == VisibilityMode::Hidden
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::images) fn set_visibility(&self, mode: VisibilityMode) {
+        *self.visibility.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+        if mode == VisibilityMode::Hidden {
+            self.landed.store(false, Ordering::Release);
+            let mut state = self.lock_state();
+            state.retain(|_, v| !matches!(v, Fetched::Loading));
+        }
+    }
 
     pub(in crate::images) fn set_fetch(&mut self, fetch: Fetch) {
         let mut f = self.fetcher.borrow_mut();
@@ -160,6 +179,8 @@ impl Media {
     }
 
     pub fn get(&self, hash: &str, waker: Option<&Waker>) -> Fetched {
+        #[cfg(target_arch = "wasm32")]
+        if self.is_hidden() { return Fetched::Loading; }
         let mut state = self.lock_state();
         if let Some(f) = state.get(hash) { return f.clone(); }
         let fetch = match &*self.fetcher.borrow() {
@@ -173,9 +194,18 @@ impl Media {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let (state, landed, version, hash) = (self.state.clone(), self.landed.clone(), self.version.clone(), hash.to_owned());
+            let (state, landed, version, visibility, hash) = (
+                self.state.clone(),
+                self.landed.clone(),
+                self.version.clone(),
+                self.visibility.clone(),
+                hash.to_owned(),
+            );
             let wake = waker.cloned().unwrap_or_else(|| Arc::new(|| {}));
-            rune::task::spawn("opencode-media", move || fetch_into_state(&fetch, hash, &state, &landed, &version, &wake)).ok();
+            rune::task::spawn("opencode-media", move || {
+                fetch_into_state_web(&fetch, hash, &state, &landed, &version, &visibility, &wake);
+            })
+            .ok();
             Fetched::Loading
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -269,12 +299,46 @@ fn spawn_fetcher(queue: Arc<FetchQueue>, state: Arc<Mutex<FxHashMap<String, Fetc
     }).is_ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_into_state(fetch: &Fetch, hash: String, state: &Mutex<FxHashMap<String, Fetched>>, landed: &AtomicBool, version: &AtomicU64, wake: &Waker) {
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch(&hash))) {
         Ok(Ok(bytes)) => Fetched::Ready(bytes.into()),
         Ok(Err(e)) => Fetched::Failed(e),
         Err(_) => Fetched::Failed("image fetch panicked".into()),
     };
+    state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
+    version.fetch_add(1, Ordering::AcqRel);
+    landed.store(true, Ordering::Release);
+    wake();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_into_state_web(
+    fetch: &Fetch,
+    hash: String,
+    state: &Mutex<FxHashMap<String, Fetched>>,
+    landed: &AtomicBool,
+    version: &AtomicU64,
+    visibility: &Mutex<VisibilityMode>,
+    wake: &Waker,
+) {
+    let is_hidden = || *visibility.lock().unwrap_or_else(|e| e.into_inner()) == VisibilityMode::Hidden;
+    if is_hidden() {
+        state.lock().unwrap_or_else(|e| e.into_inner()).remove(&hash);
+        return;
+    }
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch(&hash))) {
+        Ok(Ok(bytes)) => Fetched::Ready(bytes.into()),
+        Ok(Err(e)) => Fetched::Failed(e),
+        Err(_) => Fetched::Failed("image fetch panicked".into()),
+    };
+    if is_hidden() {
+        // Discard late fetch payload synchronously while hidden so it never breaches the hidden
+        // byte cap or wakes a hidden tab; removing `Loading` lets resume refetch cleanly.
+        state.lock().unwrap_or_else(|e| e.into_inner()).remove(&hash);
+        drop(result);
+        return;
+    }
     state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
     version.fetch_add(1, Ordering::AcqRel);
     landed.store(true, Ordering::Release);

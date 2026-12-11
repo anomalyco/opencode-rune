@@ -216,6 +216,26 @@ pub(crate) fn rest_all(s: &mut App, tx: &mut rune::Tx) -> bool {
     false
 }
 
+/// `wasm32` `visibility(true)`: flips active and parked `MediaStore` / `MdStore` caches back
+/// from `VisibilityMode::Hidden` to `Visible`, bumps media/markdown versions when resuming from
+/// hidden, and touches `Tracked<MediaStore>` so cached regions and row memos re-decode on frame 0.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn resume_visible(s: &mut App, tx: &mut rune::Tx) {
+    let keys = s.checkout.keys();
+    let mut any_resumed = false;
+    for key in &keys {
+        let _ = crate::servers::runtime::with_server_no_snap(s, key, |s| {
+            if Tracked::untracked(&s.composer_ext.attach.store).resume_visible() {
+                Tracked::touch(&s.composer_ext.attach.store);
+                any_resumed = true;
+            }
+        });
+    }
+    if any_resumed {
+        tx.instant();
+    }
+}
+
 /// Immediate cleanup when switching to another tab: closes any open lightbox, drains parked peer
 /// pixels, and dehydrates departing-tab pixels while pinning the incoming tab's warm images.
 pub(crate) fn on_tab_switched(s: &mut App, incoming_session: Option<&str>) {
@@ -427,6 +447,13 @@ fn sweep_current_server(
         }
         let keep_id = |id: &str| (other_unreported && transcripts.contains_key(id)) || keep.is_kept(id);
         if mode.is_rest_or_maintenance() || !gone.is_empty() {
+            #[cfg(target_arch = "wasm32")]
+            if mode.is_hidden_rest() {
+                s.pages.rest_with_now(&keep_id, !is_initial);
+            } else {
+                s.pages.rest_with(&keep_id, !is_initial);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             s.pages.rest_with(&keep_id, !is_initial);
             s.context_windows.retain(active_server.as_str(), &keep_id);
         } else { Tracked::untracked(&s.pages).trim_active(&keep_id, !is_initial); }

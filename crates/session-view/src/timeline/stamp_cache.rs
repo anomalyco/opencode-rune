@@ -218,13 +218,14 @@ fn compute_dynamic_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
     let m = s.media_store();
     (
         m.markdown.version(),
-        m.media.version(),
         m.videos.version(),
         m.audio.version(),
         m.media_ui.version(),
         m.viewing.as_ref().map(|v| v.id.as_str()),
     )
         .hash(&mut h);
+    #[cfg(target_arch = "wasm32")]
+    m.media.version().hash(&mut h);
     super::row_height::math_version_tracked().hash(&mut h);
     s.session_directory(session).hash(&mut h);
     (

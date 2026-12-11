@@ -13,7 +13,10 @@ use crate::images::markdown::MdStore;
 use crate::images::{Fetched, MediaGarbage, MediaStore, drop_media_garbage};
 
 #[cfg(target_arch = "wasm32")]
-use super::{HIDDEN_MD_BYTES_BUDGET, HIDDEN_REF_BYTES_BUDGET};
+use super::{
+    HIDDEN_MD_BYTES_BUDGET, HIDDEN_REF_BYTES_BUDGET, VisibilityEffect, VisibilityEvent,
+    VisibilityMode, step_visibility,
+};
 use super::{
     GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET,
     GLOBAL_REST_PIXEL_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, GLOBAL_TAB_SWITCH_PIXEL_BUDGET,
@@ -34,6 +37,8 @@ impl StoreSlot {
         let slot = Rc::new(Self {
             id: next_store_id(),
             clock: ResidencyClock::default(),
+            #[cfg(target_arch = "wasm32")]
+            visibility: Cell::new(VisibilityMode::Visible),
             can_refetch: Cell::new(false),
             images: RefCell::default(),
             refs: RefCell::default(),
@@ -225,6 +230,24 @@ impl StoreSlot {
         drop_media_garbage(garbage);
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::images) fn is_hidden(&self) -> bool {
+        self.visibility.get() == VisibilityMode::Hidden
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::images) fn resume_visible(&self, media: &cache::Media) -> bool {
+        let mut vis = self.visibility.get();
+        let slot_resumed = step_visibility(&mut vis, VisibilityEvent::Show) == VisibilityEffect::Resumed;
+        self.visibility.set(vis);
+        if slot_resumed {
+            media.set_visibility(VisibilityMode::Visible);
+            media.bump_version();
+        }
+        let md_resumed = self.markdown.resume_visible();
+        slot_resumed || md_resumed
+    }
+
     /// Aggressive `wasm32` tab-hide reclaim: demotes all decoded CPU thumbnail pixels to `0 B`
     /// (`images` drained, every `RefSlot::Decoded -> RefSlot::Held`, markdown pixels to `0 B`),
     /// drops non-active refetchable `ref_bytes`, caps active-session compressed `ref_bytes` at
@@ -239,6 +262,10 @@ impl StoreSlot {
         active_ref_hashes: &HashSet<String>,
         keep_active_bytes: bool,
     ) {
+        let mut vis = self.visibility.get();
+        let _ = step_visibility(&mut vis, VisibilityEvent::Hide);
+        self.visibility.set(vis);
+        media.set_visibility(VisibilityMode::Hidden);
         let mut garbage = MediaGarbage::default();
         let mut changed = false;
         {
@@ -284,7 +311,9 @@ impl StoreSlot {
             &mut garbage,
         );
         changed |= self.ref_bytes() < before_refs;
+        let fetched_before = garbage.fetched.len();
         media.prune_orphaned_ready(&self.refs.borrow(), hard_pin, &mut garbage);
+        changed |= garbage.fetched.len() > fetched_before;
         if changed {
             media.bump_version();
         }
