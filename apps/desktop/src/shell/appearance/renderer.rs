@@ -111,6 +111,14 @@ pub fn poll_renderer_recovery() {
     gpu_probe::poll_recovered();
 }
 
+/// Clears an armed GPU startup probe marker on orderly shutdown so quitting cleanly while
+/// background GPU init is still pending is not misclassified as a crash on the next launch.
+/// Retains any recovery marker until its `Auto` settings reset is confirmed flushed on disk.
+pub fn disarm_gpu_probe_on_quit() {
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_probe::disarm_on_quit();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_probe {
     use std::path::PathBuf;
@@ -120,7 +128,7 @@ mod gpu_probe {
 
     /// Tiny marker file in `dirs::data()` armed before opening a saved `Renderer::Gpu` window and
     /// removed once a settled GPU (or final `RenderTier::SoftwareCpu` fallback) frame draws
-    /// cleanly, or after a recovered `Auto` reset is confirmed flushed on disk.
+    /// cleanly, on orderly quit, or after a recovered `Auto` reset is confirmed flushed on disk.
     const MARKER: &str = "renderer-gpu-probe";
 
     /// Explicit startup-probe state machine guarding saved `Renderer::Gpu` (`CpuFirst::Gpu`)
@@ -131,7 +139,8 @@ mod gpu_probe {
         /// Not launched from a saved `Renderer::Gpu` preference (or arming fell back to `Auto`).
         #[default]
         Inactive = 0,
-        /// Marker written to disk; cleared once a settled GPU (or final CPU fallback) frame draws.
+        /// Marker written to disk; cleared once a settled GPU (or final CPU fallback) frame draws
+        /// or on orderly quit.
         Armed = 1,
         /// Previous saved `Renderer::Gpu` launch died before settling; fell back to `Auto` and
         /// keeping the marker on disk until the reset flushes durably to storage.
@@ -141,7 +150,8 @@ mod gpu_probe {
         /// Flush of the recovered `Auto` reset timed out or reported write trouble; marker stays
         /// on disk so the next launch still recovers cleanly without spinning on the UI thread.
         RecoveryUnconfirmed = 4,
-        /// Settled frame drew cleanly (or recovered reset flushed durably) and marker was removed.
+        /// Settled frame drew cleanly, app quit cleanly, or recovered reset flushed durably;
+        /// marker was removed.
         Cleared = 5,
     }
 
@@ -163,6 +173,7 @@ mod gpu_probe {
         LaunchSavedGpu { previous_marker_present: bool },
         ArmFailed,
         SettledFrameDrawn,
+        OrderlyQuit,
         BeginRecoveryFlush,
         RecoveryFlushSucceeded,
         RecoveryFlushFailed,
@@ -201,7 +212,7 @@ mod gpu_probe {
                 *state = State::Inactive;
                 Effect::None
             }
-            (State::Armed, Event::SettledFrameDrawn) => {
+            (State::Armed, Event::SettledFrameDrawn | Event::OrderlyQuit) => {
                 *state = State::Cleared;
                 Effect::ClearMarker
             }
@@ -328,6 +339,23 @@ mod gpu_probe {
             | State::FlushingRecovery
             | State::RecoveryUnconfirmed
             | State::Cleared => {}
+        }
+    }
+
+    pub(super) fn disarm_on_quit() {
+        let mut next = State::Armed;
+        let effect = step(&mut next, Event::OrderlyQuit);
+        if PROBE
+            .compare_exchange(
+                State::Armed as u8,
+                next as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            && effect == Effect::ClearMarker
+        {
+            remove_marker();
         }
     }
 
