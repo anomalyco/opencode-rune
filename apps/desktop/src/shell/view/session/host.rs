@@ -102,13 +102,7 @@ impl session_view::TimelineHost for App {
     fn retry_turn_diff(&mut self, session: &str, from: &str) {
         self.turn_diffs.retry(session, from);
     }
-    fn script_file_fallback(
-        &self,
-        session: &str,
-        msg: &str,
-        path: &str,
-        request_load: bool,
-    ) -> session_view::ScriptFileFallback<'_> {
+    fn script_file_fallback(&self, session: &str, msg: &str, path: &str, request_load: bool) -> session_view::ScriptFileFallback<'_> {
         use opencode_code_view::Content;
         use session_view::ScriptFileFallback;
 
@@ -191,12 +185,7 @@ impl session_view::TimelineHost for App {
         let dir = self.session_untracked(session).map(|i| i.directory.as_str());
         let Some(key) = script_doc_path(path, dir) else { return };
         if matches!(*rune::Tracked::untracked(&self.source), Source::Live { .. }) {
-            let force = self
-                .kernel
-                .slots
-                .untracked(&crate::files::FILES)
-                .sessions
-                .get(session)
+            let force = self.kernel.slots.untracked(&crate::files::FILES).sessions.get(session)
                 .and_then(|w| w.docs.get(&key))
                 .is_some_and(|d| d.content().is_missing() || d.content().is_failed());
             crate::files::read_script_file(self, session, &key, force);
@@ -207,13 +196,9 @@ impl session_view::TimelineHost for App {
     fn unpin_script_file(&mut self, session: &str, path: &str) {
         let dir = self.session_untracked(session).map(|i| i.directory.as_str());
         let Some(key) = script_doc_path(path, dir) else { return };
-        if has_open_script_disclosure(self, session, dir, &key) {
-            return;
+        if !has_open_script_disclosure(self, session, dir, &key) {
+            self.kernel.slots.untracked(&crate::files::FILES).unpin_script_doc(session, &key);
         }
-        self.kernel
-            .slots
-            .untracked(&crate::files::FILES)
-            .unpin_script_doc(session, &key);
     }
     fn can_open_script_file(&self) -> bool {
         true
@@ -460,11 +445,7 @@ impl session_view::TimelineHost for App {
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.composer_ext.pickers.model_name(model)
     }
-    fn model_speed_switch(
-        &self,
-        model: &opencode_kit::model::ModelRef,
-        previous: &opencode_kit::model::ModelRef,
-    ) -> Option<Option<String>> {
+    fn model_speed_switch(&self, model: &opencode_kit::model::ModelRef, previous: &opencode_kit::model::ModelRef) -> Option<Option<String>> {
         if previous.provider != model.provider || previous.id == model.id {
             return None;
         }
@@ -622,21 +603,13 @@ impl session_view::TimelineHost for App {
     fn message_footer_version(&self) -> u64 {
         plugin_host::message_footer_version(self)
     }
-    fn secret_form_pending(
-        &self,
-        call_id: &str,
-        name: &str,
-    ) -> Option<session_view::dock::secret::PendingSecretForm> {
+    fn secret_form_pending(&self, call_id: &str, name: &str) -> Option<session_view::dock::secret::PendingSecretForm> {
         self.pending_secret_form(call_id, name)
     }
     fn secret_draft(&self, form_id: &str) -> Option<&session_view::dock::secret::Draft> {
         self.kernel.slots.get(&crate::question::QUESTION).secret.get(form_id)
     }
-    fn secret_draft_mut(
-        &mut self,
-        form_id: &str,
-        default_scope: opencode_kit::model::EnvSecretScope,
-    ) -> Option<&mut session_view::dock::secret::Draft> {
+    fn secret_draft_mut(&mut self, form_id: &str, default_scope: opencode_kit::model::EnvSecretScope) -> Option<&mut session_view::dock::secret::Draft> {
         Some(self.kernel.slots.get_mut(&crate::question::QUESTION).secret.draft_mut(form_id, default_scope))
     }
     fn secret_save(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
