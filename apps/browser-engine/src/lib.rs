@@ -562,12 +562,14 @@ pub fn run_browser(
                     manager.frames_failed(failure);
                     true
                 }
-                Event::CpuShmGrant { id, grant } => {
+                Event::CpuShmGrant { id, mut grant } => {
                     if id == active_conn_id {
                         let now = Instant::now();
                         step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
                         pump_at = Some(now);
                         manager.handle_cpu_shm_grant(grant);
+                    } else {
+                        grant.close_validated_handles();
                     }
                     true
                 }
