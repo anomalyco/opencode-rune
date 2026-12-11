@@ -195,13 +195,10 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     const isDesktop = App.Platform !== "web";
-    // Linux builds open external package download links via xdg-open and never stage in-app updates.
-    const supportsInstallOnQuit = App.Platform === "macos" || App.Platform === "windows";
+    const supportsInstallOnQuit = isDesktop;
     const settingsEntries = [{ id: "settings-release-notes", title: I18n.T("releaseNotes.title") }];
     if (isDesktop) {
         settingsEntries.push({ id: "settings-auto-check", title: I18n.T("autoCheck.title") });
-    }
-    if (supportsInstallOnQuit) {
         settingsEntries.push({ id: "settings-install-on-quit", title: I18n.T("installOnQuit.title") });
     }
     settingsEntries.push({ id: "settings-check-updates", title: I18n.T("check.title") });
@@ -256,7 +253,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const updaterDisabled = state == null || state.phase === "disabled";
             const installOnQuitDisabled = updaterDisabled || state.phase === "download-required";
             const autoCheckOn = boolPref(autoCheck.Get(), true);
-            const quitOn = asObject(installOnQuit.Get()).enabled === true;
+            const quitOn = boolPref(installOnQuit.Get(), false);
             return v.Memo(
                 "updates",
                 `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}:${line || ""}:${busy}:${bar}`,
