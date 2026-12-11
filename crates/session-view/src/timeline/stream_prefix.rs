@@ -4,10 +4,11 @@
 //! last safe top-level CommonMark blank-line boundary lets the entire settled prefix live inside a
 //! single `rune::memo("{row_key}-md-prefix", ...)` boundary. Subsequent streaming deltas skip
 //! re-parsing, rebuilding, flattening, and applying all earlier blocks and only render the active
-//! trailing block. When any construct that can cross blank lines or interact globally is present
-//! (open fences, link reference definitions, display math, raw HTML blocks, active Find hits,
-//! multi-block images, or active code-block copy/wrap overrides across split fences), this module
-//! falls back cleanly to single-pass rendering.
+//! trailing block. Any construct that can cross blank lines, alter block indices, propagate nested
+//! margins, or interact globally (fences in both halves, nested/indented/quoted fences, indented
+//! code blocks, link reference definitions, display math, CommonMark §4.6 HTML blocks, active Find
+//! hits, multi-block images, plugin code-block actions, or RTL prose mixed with code fences) falls
+//! back cleanly to single-pass rendering.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -28,7 +29,6 @@ const MIN_PREFIX_BYTES: usize = 64;
 enum ScanState {
     Normal,
     InFence { ch: u8, len: usize },
-    InHtmlComment,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,10 +42,22 @@ enum BlockKind {
     Table,
 }
 
-pub(super) struct StreamSplit {
+#[derive(Clone, Copy)]
+struct SplitCandidate {
+    split: usize,
+    prev_block: BlockKind,
+    seam_mt: f32,
+    settled_fences: usize,
+    settled_langs_len: usize,
+    tail_dir: Option<rune::Direction>,
+    settled_has_rtl: bool,
+}
+
+pub(super) struct StreamSplit<'a> {
     pub(super) split: usize,
     pub(super) seam_mt: f32,
     pub(super) settled_fences: usize,
+    pub(super) settled_fence_langs: Vec<Option<&'a str>>,
     pub(super) settled_has_img: bool,
     pub(super) settled_has_link: bool,
     pub(super) tail_has_fence: bool,
@@ -113,7 +125,7 @@ fn leading_indent(line: &str) -> (usize, &str) {
     (cols, &line[i..])
 }
 
-fn fence_open(rest: &str) -> Option<(u8, usize)> {
+fn fence_open(rest: &str) -> Option<(u8, usize, Option<&str>)> {
     let b = rest.as_bytes();
     let ch = *b.first()?;
     if ch != b'`' && ch != b'~' {
@@ -126,7 +138,8 @@ fn fence_open(rest: &str) -> Option<(u8, usize)> {
     if ch == b'`' && b[len..].contains(&b'`') {
         return None;
     }
-    Some((ch, len))
+    let lang = rest[len..].trim_matches([' ', '\t']).split([' ', '\t']).next().filter(|s| !s.is_empty());
+    Some((ch, len, lang))
 }
 
 fn fence_close(rest: &str, ch: u8, len: usize) -> bool {
@@ -177,18 +190,33 @@ fn is_thematic_break(rest: &str) -> bool {
     count >= 3
 }
 
-fn is_list_marker(rest: &str) -> bool {
+/// CommonMark §5.2 list marker (including bare empty list items like `1.` or `-` at EOL).
+fn list_marker_rest(rest: &str) -> Option<&str> {
     let b = rest.as_bytes();
     if let Some(&first) = b.first()
         && matches!(first, b'-' | b'*' | b'+')
-        && b.get(1).is_some_and(|&c| c == b' ' || c == b'\t')
+        && b.get(1).is_none_or(|&c| c == b' ' || c == b'\t')
     {
-        return true;
+        return Some(rest[1..].trim_start_matches([' ', '\t']));
     }
     let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
+    if (1..=9).contains(&digits)
         && b.get(digits).is_some_and(|&c| c == b'.' || c == b')')
-        && b.get(digits + 1).is_some_and(|&c| c == b' ' || c == b'\t')
+        && b.get(digits + 1).is_none_or(|&c| c == b' ' || c == b'\t')
+    {
+        return Some(rest[digits + 1..].trim_start_matches([' ', '\t']));
+    }
+    None
+}
+
+fn strip_blockquote_prefix(mut rest: &str) -> &str {
+    loop {
+        let (_, next) = leading_indent(rest);
+        let Some(after) = next.strip_prefix('>') else {
+            return next;
+        };
+        rest = after.strip_prefix(' ').or_else(|| after.strip_prefix('\t')).unwrap_or(after);
+    }
 }
 
 fn is_table_delimiter(rest: &str) -> bool {
@@ -199,12 +227,25 @@ fn is_table_delimiter(rest: &str) -> bool {
     t.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
 }
 
+/// CommonMark §4.6 HTML block openers (including `<!--`, `<?`, `<!DOCTYPE`, `<![CDATA[`, and
+/// container/raw tags that may span blank lines).
 fn starts_with_html_block(rest: &str) -> bool {
     if !rest.starts_with('<') {
         return false;
     }
+    if rest.starts_with("<!") || rest.starts_with("<?") {
+        return true;
+    }
     let b = rest.as_bytes();
-    const TAGS: &[&[u8]] = &[b"<pre", b"<script", b"<style", b"<div", b"<table", b"<details"];
+    const TAGS: &[&[u8]] = &[
+        b"<pre",
+        b"<script",
+        b"<style",
+        b"<textarea",
+        b"<div",
+        b"<table",
+        b"<details",
+    ];
     TAGS.iter().any(|tag| {
         b.len() >= tag.len()
             && b[..tag.len()].eq_ignore_ascii_case(tag)
@@ -222,27 +263,31 @@ fn scan_hints(s: &str) -> MarkdownHints {
     MarkdownHints { has_pipe, has_img, has_link, has_ses_raw, has_fence }
 }
 
-/// Finds the last strong directional character (LTR or RTL) in `s` so neutral paragraphs right
-/// after a split seam inherit direction identically to single-pass rendering.
-fn last_strong_dir(s: &str) -> Option<rune::Direction> {
+/// First strong directional character on a prose line (matching Unicode UAX #9 P2/P3) plus whether
+/// the line contains any RTL strong character.
+fn line_dir_and_rtl(s: &str) -> (Option<rune::Direction>, bool) {
     if s.is_ascii() {
-        return s.bytes().any(|b| b.is_ascii_alphabetic()).then_some(rune::Direction::Ltr);
+        let dir = s.bytes().any(|b| b.is_ascii_alphabetic()).then_some(rune::Direction::Ltr);
+        return (dir, false);
     }
-    for ch in s.chars().rev() {
+    let (mut first, mut has_rtl) = (None, false);
+    for ch in s.chars() {
         let cp = ch as u32;
         if (0x0590..=0x08FF).contains(&cp) || (0xFB1D..=0xFEFC).contains(&cp) {
-            return Some(rune::Direction::Rtl);
-        }
-        if ch.is_alphabetic() {
-            return Some(rune::Direction::Ltr);
+            has_rtl = true;
+            if first.is_none() {
+                first = Some(rune::Direction::Rtl);
+            }
+        } else if ch.is_alphabetic() && first.is_none() {
+            first = Some(rune::Direction::Ltr);
         }
     }
-    None
+    (first, has_rtl)
 }
 
 /// Scans `src` in one linear pass and returns the last safe top-level split boundary before the
 /// trailing block, or `None` when single-pass rendering should be used.
-pub(super) fn find_stream_split(src: &str) -> Option<StreamSplit> {
+pub(super) fn find_stream_split(src: &str, scan_missing: bool) -> Option<StreamSplit<'_>> {
     if src.len() < MIN_PREFIX_BYTES + 2 {
         return None;
     }
@@ -262,10 +307,13 @@ pub(super) fn find_stream_split(src: &str) -> Option<StreamSplit> {
     let mut state = ScanState::Normal;
     let mut saw_blank = false;
     let mut prev_block: Option<BlockKind> = None;
-    let mut prev_indent = 0usize;
-    let mut prev_has_nested_fence = false;
+    let mut block_start = 0usize;
     let mut fences_closed = 0usize;
-    let mut candidate: Option<(usize, f32, usize)> = None;
+    let mut open_fence_lang: Option<&str> = None;
+    let mut closed_fence_langs: Vec<Option<&str>> = Vec::new();
+    let mut last_prose_dir: Option<rune::Direction> = None;
+    let mut seen_rtl = false;
+    let mut candidate: Option<SplitCandidate> = None;
 
     for (idx, &(line_start, line)) in lines.iter().enumerate() {
         let (indent, rest) = leading_indent(line);
@@ -276,17 +324,11 @@ pub(super) fn find_stream_split(src: &str) -> Option<StreamSplit> {
                 if indent <= 3 && fence_close(rest, ch, len) {
                     state = ScanState::Normal;
                     fences_closed += 1;
-                    if prev_block.is_some_and(|k| matches!(k, BlockKind::List | BlockKind::Quote)) {
-                        prev_has_nested_fence = true;
-                    } else {
-                        prev_block = Some(BlockKind::Code);
+                    let lang = open_fence_lang.take();
+                    if !closed_fence_langs.contains(&lang) {
+                        closed_fence_langs.push(lang);
                     }
-                }
-                continue;
-            }
-            ScanState::InHtmlComment => {
-                if line.contains("-->") {
-                    state = ScanState::Normal;
+                    prev_block = Some(BlockKind::Code);
                 }
                 continue;
             }
@@ -298,45 +340,82 @@ pub(super) fn find_stream_split(src: &str) -> Option<StreamSplit> {
             continue;
         }
 
-        // CommonMark §4.7 link reference definitions can resolve links across the whole document.
-        if indent <= 3 && rest.starts_with('[') && rest.contains("]:") {
+        // CommonMark §4.7 link reference definitions anywhere outside fences (top-level, multi-line,
+        // or container-nested) can resolve links across the whole document.
+        if line.contains("]:") {
             return None;
         }
-        // Display math and multi-line HTML blocks fall back cleanly to single-pass.
-        if indent <= 3 && (rest.starts_with("$$") || starts_with_html_block(rest)) {
+        // Display math delimiters and CommonMark §4.6 HTML blocks fall back cleanly to single-pass.
+        if line.contains("$$")
+            || line.contains("\\[")
+            || rest.trim_end_matches([' ', '\t']) == "$"
+            || (scan_missing && line.contains("\\("))
+            || (indent <= 3 && starts_with_html_block(rest))
+        {
             return None;
         }
-        if indent <= 3 && rest.starts_with("<!--") {
-            if !rest.contains("-->") {
-                state = ScanState::InHtmlComment;
+
+        // Indented code blocks (4+ columns outside nested list items) and indented fences fall back
+        // to single-pass so code-block indices and list/code bottom margins stay exact.
+        if indent >= 4 {
+            if prev_block == Some(BlockKind::List) && let Some(after_marker) = list_marker_rest(rest) {
+                // Nested list item inside a list: bail if it embeds a fence directly.
+                if fence_open(after_marker).is_some() {
+                    return None;
+                }
+                saw_blank = false;
+                continue;
             }
+            return None;
+        }
+
+        if let Some((ch, len, lang)) = fence_open(rest) {
+            // Nested fences inside lists/quotes or indented fences propagate 24 pt code margins
+            // and complicate block indices: fall back to single-pass.
+            if indent > 0 || (!saw_blank && prev_block.is_some_and(|k| matches!(k, BlockKind::List | BlockKind::Quote))) {
+                return None;
+            }
+            if saw_blank && line_start >= MIN_PREFIX_BYTES && let Some(prev) = prev_block {
+                candidate = Some(SplitCandidate {
+                    split: line_start,
+                    prev_block: prev,
+                    seam_mt: seam_margin(prev, BlockKind::Code, tbl),
+                    settled_fences: fences_closed,
+                    settled_langs_len: closed_fence_langs.len(),
+                    tail_dir: last_prose_dir,
+                    settled_has_rtl: seen_rtl,
+                });
+            }
+            state = ScanState::InFence { ch, len };
+            open_fence_lang = lang;
             saw_blank = false;
+            prev_block = Some(BlockKind::Code);
+            block_start = line_start;
             continue;
         }
 
-        if indent <= 3 && let Some((ch, len)) = fence_open(rest) {
-            if saw_blank
-                && indent == 0
-                && prev_indent < 4
-                && !prev_has_nested_fence
-                && line_start >= MIN_PREFIX_BYTES
-                && let Some(prev) = prev_block
-            {
-                candidate = Some((line_start, seam_margin(prev, BlockKind::Code, tbl), fences_closed));
+        let is_rule = is_thematic_break(rest);
+        let is_quote = rest.starts_with('>');
+        let list_after = (!is_rule).then(|| list_marker_rest(rest)).flatten();
+        let is_list = list_after.is_some();
+        let atx = atx_heading_level(rest);
+
+        // Bail out on quoted or list-prefixed fenced/indented code blocks so nested 24 pt code
+        // margins and code-block indices never drift.
+        if is_quote {
+            let inner = strip_blockquote_prefix(rest);
+            let (inner_indent, inner_rest) = leading_indent(inner);
+            if inner_indent >= 4 || fence_open(inner_rest).is_some() {
+                return None;
             }
-            state = ScanState::InFence { ch, len };
-            saw_blank = false;
-            prev_block = Some(BlockKind::Code);
-            prev_indent = indent;
-            prev_has_nested_fence = false;
-            continue;
+        }
+        if let Some(after_marker) = list_after
+            && fence_open(after_marker).is_some()
+        {
+            return None;
         }
 
         let next_rest = lines.get(idx + 1).map(|(_, l)| leading_indent(l).1);
-        let is_list = indent <= 3 && is_list_marker(rest);
-        let is_quote = indent <= 3 && rest.starts_with('>');
-        let is_rule = indent <= 3 && is_thematic_break(rest);
-        let atx = (indent <= 3).then(|| atx_heading_level(rest)).flatten();
 
         if saw_blank {
             let cur_kind = if let Some(lvl) = atx {
@@ -355,70 +434,102 @@ pub(super) fn find_stream_split(src: &str) -> Option<StreamSplit> {
                 BlockKind::Para
             };
             let safe_start = indent == 0
-                && prev_indent < 4
-                && !prev_has_nested_fence
                 && !is_list
                 && !is_quote
                 && !rest.starts_with("![")
                 && line_start >= MIN_PREFIX_BYTES;
             if safe_start && let Some(prev) = prev_block {
-                candidate = Some((line_start, seam_margin(prev, cur_kind, tbl), fences_closed));
+                candidate = Some(SplitCandidate {
+                    split: line_start,
+                    prev_block: prev,
+                    seam_mt: seam_margin(prev, cur_kind, tbl),
+                    settled_fences: fences_closed,
+                    settled_langs_len: closed_fence_langs.len(),
+                    tail_dir: last_prose_dir,
+                    settled_has_rtl: seen_rtl,
+                });
             }
             saw_blank = false;
-            if indent > 0 && prev_block == Some(BlockKind::List) {
-                if indent >= 4 {
-                    prev_indent = indent;
-                }
-            } else {
+            if !(indent > 0 && prev_block == Some(BlockKind::List)) {
                 prev_block = Some(cur_kind);
-                prev_indent = indent;
-                prev_has_nested_fence = false;
+                block_start = line_start;
             }
+        } else if let Some(lvl) = atx {
+            prev_block = Some(BlockKind::Heading(lvl));
+            block_start = line_start;
+        } else if prev_block == Some(BlockKind::Para) && let Some(lvl) = setext_level(rest) {
+            prev_block = Some(BlockKind::Heading(lvl));
+            if let Some(cand) = candidate.as_mut()
+                && cand.split == block_start
+            {
+                cand.seam_mt = seam_margin(cand.prev_block, BlockKind::Heading(lvl), tbl);
+            }
+        } else if prev_block == Some(BlockKind::Para) && is_table_delimiter(rest) {
+            prev_block = Some(BlockKind::Table);
+            if let Some(cand) = candidate.as_mut()
+                && cand.split == block_start
+            {
+                cand.seam_mt = seam_margin(cand.prev_block, BlockKind::Table, tbl);
+            }
+        } else if is_rule {
+            prev_block = Some(BlockKind::Rule);
+            block_start = line_start;
+        } else if is_quote {
+            if prev_block != Some(BlockKind::Quote) {
+                block_start = line_start;
+            }
+            prev_block = Some(BlockKind::Quote);
+        } else if is_list {
+            if prev_block != Some(BlockKind::List) {
+                block_start = line_start;
+            }
+            prev_block = Some(BlockKind::List);
         } else {
-            if let Some(lvl) = atx {
-                prev_block = Some(BlockKind::Heading(lvl));
-            } else if prev_block == Some(BlockKind::Para) && indent <= 3 {
-                if let Some(lvl) = setext_level(rest) {
-                    prev_block = Some(BlockKind::Heading(lvl));
-                } else if is_table_delimiter(rest) {
-                    prev_block = Some(BlockKind::Table);
+            match prev_block {
+                Some(BlockKind::Table) if rest.contains('|') => {}
+                Some(BlockKind::Para | BlockKind::List | BlockKind::Quote) => {}
+                _ => {
+                    prev_block = Some(BlockKind::Para);
+                    block_start = line_start;
                 }
-            } else if is_rule {
-                prev_block = Some(BlockKind::Rule);
-            } else if is_quote {
-                prev_block = Some(BlockKind::Quote);
-            } else if is_list {
-                prev_block = Some(BlockKind::List);
-            } else if prev_block.is_none() {
-                prev_block = Some(BlockKind::Para);
             }
-            if indent >= 4 {
-                prev_indent = indent;
+        }
+
+        if !is_rule {
+            let (dir, rtl) = line_dir_and_rtl(rest);
+            if dir.is_some() {
+                last_prose_dir = dir;
             }
+            seen_rtl |= rtl;
         }
     }
 
-    let (split, seam_mt, settled_fences) = candidate?;
-    if split == 0 || split >= src.len() {
+    let cand = candidate?;
+    if cand.split == 0 || cand.split >= src.len() {
         return None;
     }
-    let settled = &src[..split];
-    let tail = &src[split..];
+    if cand.settled_has_rtl && cand.settled_fences > 0 {
+        return None;
+    }
+    let settled = &src[..cand.split];
+    let tail = &src[cand.split..];
     if tail.trim().is_empty() {
         return None;
     }
     let settled_hints = scan_hints(settled);
     let tail_hints = scan_hints(tail);
+    closed_fence_langs.truncate(cand.settled_langs_len);
     Some(StreamSplit {
-        split,
-        seam_mt,
-        settled_fences,
+        split: cand.split,
+        seam_mt: cand.seam_mt,
+        settled_fences: cand.settled_fences,
+        settled_fence_langs: closed_fence_langs,
         settled_has_img: settled_hints.has_img,
         settled_has_link: settled_hints.has_link,
         tail_has_fence: tail_hints.has_fence,
         tail_has_img: tail_hints.has_img,
         tail_hints,
-        tail_dir: last_strong_dir(settled),
+        tail_dir: cand.tail_dir,
     })
 }
 
@@ -447,18 +558,18 @@ pub(super) fn try_render_split<S: TimelineHost>(
     if scan.is_some_and(|sc| sc.has(FLAG_MATH)) || S::rewrite_markdown(src).is_some() {
         return None;
     }
-    let info = find_stream_split(src)?;
-    if info.settled_has_img && info.tail_has_img {
+    let info = find_stream_split(src, scan.is_none())?;
+    if (info.settled_has_img && info.tail_has_img) || (info.settled_fences > 0 && info.tail_has_fence) {
         return None;
     }
-    let copied = crate::copied::current(s);
     if info.settled_fences > 0
-        && info.tail_has_fence
-        && (!copied.is_empty() || s.code_wrap_overrides().is_some_and(|m| !m.is_empty()))
+        && (!S::code_block_actions(p, None, "").is_empty()
+            || info.settled_fence_langs.iter().any(|&lang| !S::code_block_actions(p, lang, "").is_empty()))
     {
         return None;
     }
 
+    let copied = crate::copied::current(s);
     let settled = &src[..info.split];
     let tail = &src[info.split..];
     let overflow_frame = bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten();

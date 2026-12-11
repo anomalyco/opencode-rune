@@ -63,7 +63,16 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
     let _guard = DrainGuard;
     let max_rounds = if limit.is_some() { 1 } else { MAX_UNBOUNDED_ROUNDS };
     let (mut bump_panels, mut bump_window) = (false, false);
-    let mut popover_plugins: Vec<std::rc::Rc<str>> = Vec::new();
+    let mut plugin_bumps: Vec<std::rc::Rc<str>> = Vec::new();
+    let push_plugin = |list: &mut Vec<std::rc::Rc<str>>, plugin: &std::rc::Rc<str>| {
+        if !list.iter().any(|p| p == plugin) {
+            list.push(plugin.clone());
+        }
+    };
+    let overlay_owner = |app: &App| match &app.plugins.overlay {
+        Overlay::Popover { plugin, .. } | Overlay::PillMenu { plugin, .. } => Some(plugin.clone()),
+        Overlay::Closed => None,
+    };
     for _ in 0..max_rounds {
         let asked = {
             let mut q = app.plugins.pending_requests.borrow_mut();
@@ -87,17 +96,25 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
                 | Request::SetPanelCompact { .. }
                 | Request::ClosePanel { .. }
                 | Request::HidePanel { .. }
-                | Request::ResizeSide(_)
-                | Request::LayoutScroll { .. } => bump_panels = true,
+                | Request::ResizeSide(_) => bump_panels = true,
                 #[cfg(not(target_arch = "wasm32"))]
                 Request::Embed(_) => bump_panels = true,
                 Request::PerfControl(_) | Request::Dev { .. } => {
                     bump_panels = true;
                     bump_window = true;
                 }
-                Request::OpenPopover { .. } | Request::ClosePopover | Request::Flyout(_) => {
-                    if !popover_plugins.iter().any(|p| p == &plugin) {
-                        popover_plugins.push(plugin.clone());
+                Request::Redraw | Request::LayoutScroll { .. } | Request::Flyout(_) => {
+                    push_plugin(&mut plugin_bumps, &plugin);
+                }
+                Request::OpenPopover { .. } | Request::ClosePopover => {
+                    if let Some(owner) = overlay_owner(app) {
+                        push_plugin(&mut plugin_bumps, &owner);
+                    }
+                    push_plugin(&mut plugin_bumps, &plugin);
+                }
+                Request::OpenDialog { .. } => {
+                    if let Some(owner) = overlay_owner(app) {
+                        push_plugin(&mut plugin_bumps, &owner);
                     }
                 }
                 _ => {}
@@ -117,7 +134,7 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
     if bump_window {
         crate::plugin_host::bump_window_slots();
     }
-    for plugin in popover_plugins {
+    for plugin in plugin_bumps {
         crate::plugin_host::bump_for_plugin(app, &plugin);
     }
     bump();

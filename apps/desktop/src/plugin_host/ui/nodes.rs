@@ -12,7 +12,7 @@ use rune_psychoscript::{Data, HostNode, LogLevel, NodeArgs};
 
 use crate::App;
 use crate::palette::{Pal, kit, pal};
-use crate::plugin_host::{FlyoutEvent, SurfaceScope, bump_scope, cx, flyout, input_changed, key_pressed, native, requests, services, submitted};
+use crate::plugin_host::{FlyoutEvent, SurfaceScope, bump_for_plugin, bump_scope, cx, flyout, input_changed, key_pressed, native, requests, services, submitted};
 
 pub fn all() -> Vec<HostNode> {
     let mut all = ui_nodes::base_nodes::<App>(
@@ -239,7 +239,7 @@ fn field(a: &mut NodeArgs) -> Result<El, String> {
             input = input.clear_button().on_action(move |app: &mut App, tx: &mut Tx| {
                 tx.instant();
                 super::editors::get_mut(app, &clear_plugin, index).replace_text("");
-                bump_scope(SurfaceScope::Panels);
+                bump_for_plugin(app, &clear_plugin);
             });
         }
         let handed = handed_keys(a);
@@ -260,7 +260,7 @@ fn field(a: &mut NodeArgs) -> Result<El, String> {
                     tx.instant();
                     super::editors::get_mut(app, &key_plugin, index).focused = false;
                     tx.focus(target, true);
-                    bump_scope(SurfaceScope::Panels);
+                    bump_for_plugin(app, &key_plugin);
                     return true;
                 }
                 let Some(name) = find_handed_key(&handed, ev) else { return false };

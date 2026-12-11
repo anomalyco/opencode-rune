@@ -215,7 +215,15 @@ fn strip_memo_ver(
         .to_bits()
     });
     (
-        (key, vertical, track_layout, viewport.map(f32::to_bits), has_trailing, tabs.len()),
+        (
+            key,
+            vertical,
+            track_layout,
+            viewport.map(f32::to_bits),
+            has_trailing,
+            has_trailing.then(crate::keymap::overrides::version),
+            tabs.len(),
+        ),
         (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, opencode_i18n::locale().id()),
         (
             ctx.active_index,
@@ -324,9 +332,17 @@ fn strip(
         sel_on,
         sel_mod,
     };
+    // Short-circuit on `incoming_slot().is_some()` before calling `set_incoming(None)` on a clone:
+    // `Incoming::Landing` shares `slot: Rc<Cell<Option<usize>>>` across clones, so clearing when
+    // already `None` is a no-op that still detects a first-frame cross-window hover before gap open.
+    let incoming_active = s.gestures.tab_drag.incoming_slot().is_some() || {
+        let mut clean = (*s.gestures.tab_drag).clone();
+        clean.set_incoming(None);
+        *s.gestures.tab_drag != clean
+    };
     let dragging_any = !matches!(s.gestures.tab_drag.phase(), TabDragPhase::Idle)
         || !matches!(s.gestures.tab_drag.group_phase(), TabGroupDragPhase::Idle)
-        || s.gestures.tab_drag.incoming_slot().is_some();
+        || incoming_active;
     let any_editing = tabs.iter().any(|t| menus.renames(&target(s, t)));
     let can_memo_strip = !dragging_any && !any_editing && sections.breaks.is_empty();
     let strip_ver = can_memo_strip.then(|| {

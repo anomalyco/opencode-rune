@@ -240,8 +240,8 @@ fn render_session_row(
             (crate::icons::finish(s), rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons)),
             (&*info.key, &*info.uid, info.server.as_str(), info.id.as_str(), info.parent_id.as_deref(), &*info.title),
             (&*info.directory, info.project_id.as_deref(), &*info.project_name, project_key, info.branch.as_deref(), info.detached, info.worktree.as_deref()),
-            (info.running_children, info.status, info.activity, info.archived),
-            (sr.status, sr.depth, sr.pinned, sr.selected, sr.archived, sr.hidden_until_reply),
+            (info.running_children, info.status, info.activity, info.archived, info.hidden),
+            (sr.status, sr.depth, sr.pinned, sr.selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
             (pos, size, under_project, under_server, marked, muted, multi_selected),
             (layout_key, actions, servers_multi, server_label.as_deref(), age_label.as_deref()),
         )
