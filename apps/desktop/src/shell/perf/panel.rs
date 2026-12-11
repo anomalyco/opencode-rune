@@ -12,9 +12,6 @@ use rune_perf_monitor::ui::{
     PublishedPhase, build_live_shape, format_summary_text,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "live_inspect.rs"]
-mod live_inspect;
 mod render;
 
 pub use render::render_edge;
@@ -240,7 +237,7 @@ const PREF_NS: &str = "opencode.global.dat";
 const PREF_KEY: &str = "perf.panel";
 
 /// Maps OpenCode's active [`Pal`] onto [`PerfTheme`], preserving upstream's achromatic 9-stop
-/// stage ramp, WCAG AA amber (`#9a6b1a` light / `#e0b868` dark), and strict vermilion breach
+/// stage ramp, WCAG AA amber (`#b48414` light / `#f2cf76` dark), and strict vermilion breach
 /// restraint while blending chrome with custom themes.
 pub fn perf_theme(p: &Pal) -> PerfTheme {
     let mut t = PerfTheme::for_dark(p.dark);

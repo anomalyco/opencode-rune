@@ -15,18 +15,6 @@ pub(in super::super) struct CaptureFence {
     pub(in super::super) attempt: u64,
 }
 
-/// Narrow UI status projected to `PerfPanel`'s main-window wrapper (`3` discrete states; constant
-/// [`Self::Idle`] across all ordinary frames).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum LiveInspectStatus {
-    #[default]
-    Idle,
-    /// Waiting for the next presented frame or off-UI `encode_strict` for live inspection.
-    Capturing,
-    /// A `diag.save_capture` flow is currently active in this window.
-    SaveBusy,
-}
-
 /// Requested destination for a newly armed `.runecap` capture.
 pub(in super::super) enum CaptureDestination {
     /// Prompt via the native OS Save dialog and write atomically to disk (`diag.save_capture`).
@@ -167,30 +155,21 @@ const _: () = assert!(std::mem::size_of::<Phase>() == 32);
 
 impl Phase {
     #[inline]
-    pub(in super::super) fn live_inspect_status(&self) -> LiveInspectStatus {
-        let target_status = |target: &ActiveTarget| match target {
-            ActiveTarget::Inspect { .. } => LiveInspectStatus::Capturing,
-            ActiveTarget::Save { .. } => LiveInspectStatus::SaveBusy,
-        };
-        match self {
-            Self::Idle | Self::Closed => LiveInspectStatus::Idle,
-            Self::StartingCapture { destination, .. } => match &**destination {
-                CaptureDestination::Inspect { .. } => LiveInspectStatus::Capturing,
-                CaptureDestination::Save => LiveInspectStatus::SaveBusy,
-            },
-            Self::Capturing { target, .. } | Self::StartingEncode { target, .. } => {
-                target_status(target)
-            }
-            Self::Encoding(enc) => target_status(&enc.target),
-            Self::Picking(_) | Self::StartingWrite { .. } | Self::Writing(_) => {
-                LiveInspectStatus::SaveBusy
-            }
-        }
-    }
-
-    #[inline]
     pub(in super::super) fn has_active_inspect(&self) -> bool {
-        matches!(self.live_inspect_status(), LiveInspectStatus::Capturing)
+        match self {
+            Self::StartingCapture { destination, .. } => {
+                matches!(&**destination, CaptureDestination::Inspect { .. })
+            }
+            Self::Capturing { target, .. } | Self::StartingEncode { target, .. } => {
+                matches!(&**target, ActiveTarget::Inspect { .. })
+            }
+            Self::Encoding(enc) => matches!(enc.target, ActiveTarget::Inspect { .. }),
+            Self::Idle
+            | Self::Picking(_)
+            | Self::StartingWrite { .. }
+            | Self::Writing(_)
+            | Self::Closed => false,
+        }
     }
 
     #[inline]

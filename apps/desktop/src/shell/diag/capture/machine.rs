@@ -12,7 +12,6 @@ mod types;
 
 pub(super) use events::*;
 pub(super) use types::*;
-pub(crate) use types::LiveInspectStatus;
 
 #[derive(Default)]
 pub(super) struct CaptureMachine {

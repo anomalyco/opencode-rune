@@ -431,6 +431,20 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         )
         .describe(opencode_i18n::key!("rune.command.diag.saveCapture.description")),
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "diag.inspect_capture",
+            opencode_i18n::key!("rune.diagCapture.inspectLive"),
+            order::DIAG_INSPECT_CAPTURE,
+            |s, tx| {
+                let return_focus = tx.focused().map(str::to_owned);
+                s.inspect_diagnostic_capture(return_focus, tx);
+            },
+        )
+        .describe(opencode_i18n::key!("rune.diagCapture.inspectLiveHelp"))
+        .when(|s| !s.window.is_settings()),
+    );
     b.add_command(
         CommandEntry::<App>::new(
             "perf.toggle",

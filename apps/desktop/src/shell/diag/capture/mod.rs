@@ -1,5 +1,5 @@
-//! Privacy-safe `.runecap` v1 observed diagnostic capture (`diag.save_capture` and 1-click live
-//! `PerfPanel` inspection).
+//! Privacy-safe `.runecap` v1 observed diagnostic capture (`diag.save_capture` and
+//! `diag.inspect_capture`).
 //!
 //! Snapshots already-materialized observations from a single window on the UI thread via upstream
 //! [`rune::rewind::capture::prepare_from_runtime`] under
@@ -16,7 +16,7 @@
 //! - `CaptureDestination::Save` (`diag.save_capture`): prompts for an output `.runecap` path via
 //!   the native OS Save dialog while holding only the bounded `<= 512 KiB` encoded buffer, then
 //!   writes atomically off the UI thread (`"runecap-save"`).
-//! - `CaptureDestination::Inspect` (`PerfPanel` **"Inspect live capture"**): bypasses all file
+//! - `CaptureDestination::Inspect` (`diag.inspect_capture` **"Inspect live capture"**): bypasses all file
 //!   dialogs and hands the encoded `.runecap` bytes directly to `shell::diag::viewer::open_bytes`
 //!   (decoded and checkpoint-indexed off the UI thread on `"runecap-viewer"`).
 //!
@@ -71,7 +71,6 @@ mod native {
         WriteFailure, default_file_name, ensure_runecap_extension, format_saved_description,
         format_write_failure, live_source_label, prepare_strict, reveal_label, write_capture_file,
     };
-    pub(crate) use super::machine::LiveInspectStatus;
     use super::machine::{
         BusyKind, CaptureDestination, CaptureFence, CaptureMachine, Effect, Event, FailDetail,
         FailOrigin, Phase, WriteOutcome, step,
@@ -104,18 +103,6 @@ mod native {
         presented_frames: Cell<u64>,
         /// Typed handoff across the shared `&Runtime<App>` boundary of `on_frame_drawn`.
         handoff: RefCell<FrameHandoff>,
-    }
-
-    /// Projected capture status passed into `PerfPanel`'s `region_with` inputs (`try_untracked`
-    /// avoids `Tracked` invalidations across intermediate `Capturing -> Encoding` transitions).
-    #[inline]
-    pub(crate) fn live_inspect_status(s: &App) -> LiveInspectStatus {
-        s.kernel
-            .slots
-            .try_untracked(&DIAG_CAPTURE)
-            .map_or(LiveInspectStatus::Idle, |slot| {
-                slot.machine.phase.live_inspect_status()
-            })
     }
 
     /// Untracked predicate for `escape.diag_capture_inspect`: `true` strictly while an in-flight
@@ -197,8 +184,8 @@ mod native {
             }
         }
 
-        /// Starts a 1-click strict privacy-safe `.runecap` v1 live capture for main-window
-        /// inspection (`PerfPanel` **"Inspect live capture"**), opening `shell::diag::viewer` via
+        /// Starts a strict privacy-safe `.runecap` v1 live capture for main-window inspection
+        /// (`diag.inspect_capture` **"Inspect live capture"**), opening `shell::diag::viewer` via
         /// `open_bytes` with zero dialogs once off-UI encoding completes.
         pub(crate) fn inspect_diagnostic_capture(
             &mut self,
@@ -539,6 +526,5 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{
-    DIAG_CAPTURE, LiveInspectStatus, cancel_inspect, has_active_inspect, live_inspect_status,
-    on_close, on_frame_drawn, poll,
+    DIAG_CAPTURE, cancel_inspect, has_active_inspect, on_close, on_frame_drawn, poll,
 };
