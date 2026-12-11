@@ -273,10 +273,12 @@ impl<T> WeakInterner<T> {
     /// [`SATURATED_RESWEEP_STRIDE`] saturated misses at [`MAX_LIVE_ENTRIES`]. Reserves headroom on
     /// low-yield capacity sweeps (`< 25%` dead) so churn stays amortized O(1).
     fn can_admit_slot(table: &mut InternTable<T>, needs_map_slot: bool) -> bool {
+        let mut swept = false;
         if table.entries >= MAX_LIVE_ENTRIES {
             if table.saturated_misses == 0 || table.saturated_misses >= SATURATED_RESWEEP_STRIDE {
                 let before = table.entries;
                 Self::prune_dead(table);
+                swept = true;
                 let freed = before.saturating_sub(table.entries);
                 if table.entries >= MAX_LIVE_ENTRIES {
                     table.saturated_misses = 1;
@@ -296,11 +298,15 @@ impl<T> WeakInterner<T> {
             && map.len() >= map.capacity()
         {
             let before_keys = map.len();
-            let before_entries = table.entries;
-            Self::prune_dead(table);
-            let dead = before_entries.saturating_sub(table.entries);
+            let dead = if swept {
+                0
+            } else {
+                let before_entries = table.entries;
+                Self::prune_dead(table);
+                before_entries.saturating_sub(table.entries)
+            };
             if let Some(map) = table.map.as_mut() {
-                if dead.saturating_mul(4) >= before_entries {
+                if !swept && dead.saturating_mul(4) >= before_keys {
                     if map.capacity() > map.len().saturating_mul(2).saturating_add(32) {
                         map.shrink_to(map.len().saturating_add(16));
                     }
