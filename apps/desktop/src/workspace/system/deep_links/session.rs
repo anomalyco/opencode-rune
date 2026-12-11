@@ -1,6 +1,7 @@
 //! Parallel cross-server session deep-link lookup with a 15-second timeout, subagent root-chain
 //! resolution, and a not-found toast (`packages/app/src/shell/deep-links/{session.ts,deep-links.tsx}`,
-//! `opencode#64180`, `opencode#67608`).
+//! `opencode#64180`, `opencode#67608`). A link's `?server=` narrows the lookup to that one server
+//! (`opencode#67014`).
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashSet, VecDeque};
@@ -20,6 +21,7 @@ use rune::Tx;
 use rune::time::Instant;
 
 use crate::App;
+use crate::reconnect::ServerId;
 
 /// Overall timeout for resolving a `session/<id>` deep link across servers
 /// (`SESSION_LOOKUP_TIMEOUT_MS`, `packages/app/src/shell/deep-links/session.ts:5`, `opencode#67608`).
@@ -44,7 +46,8 @@ enum LookupState {
     Idle,
     Probing {
         rx: Receiver<LookupOutcome>,
-        queued: VecDeque<String>,
+        /// Links that arrived while one probed, each with the server it named.
+        queued: VecDeque<(String, Option<ServerId>)>,
     },
 }
 
@@ -63,12 +66,20 @@ pub(crate) static LOOKUPS: opencode_kernel::Slot<SessionLookups> = opencode_kern
 /// Resolves `session_id` across servers (own server first, then listed servers, queried in
 /// parallel with a 15-second overall timeout) and opens it (under its root session tab for
 /// subagents), showing a `session.error.notFound` toast if no server has it or lookup times out.
+/// `only` is a link's `?server=`, already resolved to a key the app lists: the lookup then stays
+/// on that server.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn open_session(s: &mut App, session_id: String, tx: &mut Tx) -> bool {
+pub(super) fn open_session(s: &mut App, session_id: String, only: Option<ServerId>, tx: &mut Tx) -> bool {
     if !s.live() {
-        let Some(key) = crate::servers::runtime::session_server_key(s, &session_id) else {
-            crate::status_toast::say(s, opencode_i18n::t!("session.error.notFound"), "");
-            return true;
+        let key = match only {
+            Some(key) => ServerKey::new(key),
+            None => match crate::servers::runtime::session_server_key(s, &session_id) {
+                Some(key) => key,
+                None => {
+                    crate::status_toast::say(s, opencode_i18n::t!("session.error.notFound"), "");
+                    return true;
+                }
+            },
         };
         s.close_settings();
         crate::servers::runtime::switch(s, &key);
@@ -77,20 +88,20 @@ pub(super) fn open_session(s: &mut App, session_id: String, tx: &mut Tx) -> bool
     }
     let start_probe = match &mut s.kernel.slots.get_mut(&LOOKUPS).state {
         LookupState::Probing { queued, .. } => {
-            queued.push_back(session_id);
+            queued.push_back((session_id, only));
             None
         }
-        LookupState::Idle => Some(session_id),
+        LookupState::Idle => Some((session_id, only)),
     };
-    if let Some(id) = start_probe {
-        let rx = spawn_session_probe(s, id);
+    if let Some((id, only)) = start_probe {
+        let rx = spawn_session_probe(s, id, only);
         s.kernel.slots.get_mut(&LOOKUPS).state = LookupState::Probing { rx, queued: VecDeque::new() };
     }
     false
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn open_session(_: &mut App, _: String, _: &mut Tx) -> bool {
+pub(super) fn open_session(_: &mut App, _: String, _: Option<ServerId>, _: &mut Tx) -> bool {
     false
 }
 
@@ -134,16 +145,27 @@ fn resolve_root_chain(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_session_probe(s: &mut App, session_id: String) -> Receiver<LookupOutcome> {
+fn spawn_session_probe(s: &mut App, session_id: String, only: Option<ServerId>) -> Receiver<LookupOutcome> {
     let own = ServerKey::sidecar();
+    let only = only.map(ServerKey::new);
     let mut keys = Vec::new();
-    if let Some(server) = crate::servers::runtime::live_server_for_key(s, &own) {
+    if only.as_ref().is_none_or(|key| *key == own)
+        && let Some(server) = crate::servers::runtime::live_server_for_key(s, &own)
+    {
         keys.push((own.clone(), server));
     }
     for listed in crate::servers::runtime::listed() {
-        if listed.key != own && !listed.signed_out {
-            keys.push((listed.key, listed.server));
+        if listed.signed_out || only.as_ref().is_some_and(|key| *key != listed.key) {
+            continue;
         }
+        // Own server's handle comes from the active or parked half above, as before.
+        if only.is_none() && listed.key == own {
+            continue;
+        }
+        if keys.iter().any(|(key, _): &(ServerKey, Server)| *key == listed.key) {
+            continue;
+        }
+        keys.push((listed.key, listed.server));
     }
     let candidates: Vec<Candidate> = keys
         .into_iter()
@@ -260,11 +282,11 @@ pub(super) fn poll_session_lookups(s: &mut App, tx: &mut Tx) -> bool {
     };
     let Some(outcome) = done else { return false };
     let next = match &mut s.kernel.slots.get_mut(&LOOKUPS).state {
-        LookupState::Probing { queued, .. } => queued.pop_front().map(|id| (id, std::mem::take(queued))),
+        LookupState::Probing { queued, .. } => queued.pop_front().map(|next| (next, std::mem::take(queued))),
         LookupState::Idle => None,
     };
     let next_state = match next {
-        Some((id, queued)) => LookupState::Probing { rx: spawn_session_probe(s, id), queued },
+        Some(((id, only), queued)) => LookupState::Probing { rx: spawn_session_probe(s, id, only), queued },
         None => LookupState::Idle,
     };
     s.kernel.slots.get_mut(&LOOKUPS).state = next_state;

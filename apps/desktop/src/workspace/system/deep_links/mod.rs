@@ -11,11 +11,14 @@
 //!   session opens, the app coming forward, also when the click started it.
 //! - `console/authorized?window=<id>` is the OpenCode Console's return link after a sign-in:
 //!   the window that started it comes forward (Desktop's `consoleReturnWindow`).
-//! - `session/<id>` (`opencode#64180`, `packages/app/src/shell/deep-links/{machine.ts,deep-links.tsx}`)
-//!   opens the session from the app's own server, or the first other listed server that has it,
-//!   without asking for folder confirmation.
-//! - `new-window`, `new-session` and `session?id=<id>` are the jump list's (`jump_list`): a new
-//!   window, a new session in the window in front, a session on the app's own server.
+//! - `session/<id>[?server=<url>]` (`opencode#64180`, `opencode#67014`,
+//!   `packages/app/src/shell/deep-links/{machine.ts,deep-links.tsx}`) opens the session from the
+//!   app's own server, or the first other listed server that has it, without asking for folder
+//!   confirmation. `?server=` names one server the app already lists (its key, or its address);
+//!   the lookup then stays on it, and a server the app doesn't list is ignored.
+//! - `new-window`, `new-session` and `session?id=<id>[&server=<url>]` are the jump list's
+//!   (`jump_list`): a new window, a new session in the window in front, or a session (on the app's
+//!   own server when `server` is omitted).
 
 use rune::Tx;
 use rune::machine::Effects;
@@ -29,7 +32,9 @@ pub(crate) use dialog::{asking, decline_current, dialog, key};
 pub(crate) use session::LOOKUPS;
 use session::{open_session, poll_session_lookups};
 #[cfg(not(target_arch = "wasm32"))]
-use parse::{Jump, console_return, jump, project, session_link};
+use opencode_kit::servers::ServerKey;
+#[cfg(not(target_arch = "wasm32"))]
+use parse::{Jump, console_return, jump, project, same_server_url, session_link};
 
 use crate::reconnect::ServerId;
 use crate::{App, Source};
@@ -51,7 +56,9 @@ pub struct Queued {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeepLink {
     Folder(Queued),
-    Session { session_id: String },
+    /// A session on one named server (`server`), or wherever the app's own server and the listed
+    /// ones have it (`None`).
+    Session { session_id: String, server: Option<ServerId> },
 }
 
 /// Explicit confirmation phase for incoming folder deep links (`deep-links/machine.ts:16-23`).
@@ -104,8 +111,9 @@ pub enum DeepLinkEffect {
     Focus,
     /// Opens `dir` as a project with a new session on `server`, `prompt` typed into it.
     Open { server: ServerId, dir: String, prompt: Option<String> },
-    /// Looks up `session_id` on the app's own server first, then listed servers, and opens it.
-    OpenSession { session_id: String },
+    /// Looks up `session_id` on the app's own server first, then listed servers (or on `server`
+    /// alone when a link names one), and opens it.
+    OpenSession { session_id: String, server: Option<ServerId> },
 }
 
 impl DeepLinks {
@@ -123,9 +131,9 @@ impl DeepLinks {
                 }
                 return effects;
             }
-            DeepLinkEvent::Received(DeepLink::Session { session_id }) => {
+            DeepLinkEvent::Received(DeepLink::Session { session_id, server }) => {
                 effects.push(DeepLinkEffect::Focus);
-                self.waiting.push(DeepLink::Session { session_id });
+                self.waiting.push(DeepLink::Session { session_id, server });
             }
             DeepLinkEvent::Accepted { attempt } => {
                 let current = std::mem::take(&mut self.confirm);
@@ -168,12 +176,15 @@ impl DeepLinks {
                     held = q.prompt.is_some();
                     effects.push(DeepLinkEffect::Open { server: q.server, dir: q.dir, prompt: q.prompt });
                 }
-                DeepLink::Session { session_id } => {
-                    if !ready(opencode_kit::servers::ServerKey::SIDECAR) {
-                        later.push(DeepLink::Session { session_id });
+                DeepLink::Session { session_id, server } => {
+                    // A link that names a server opens once that server, or the app's own (whose
+                    // listing arrives with the first restore), is ready.
+                    let named = server.as_deref().is_some_and(&ready);
+                    if !named && !ready(opencode_kit::servers::ServerKey::SIDECAR) {
+                        later.push(DeepLink::Session { session_id, server });
                         continue;
                     }
-                    effects.push(DeepLinkEffect::OpenSession { session_id });
+                    effects.push(DeepLinkEffect::OpenSession { session_id, server });
                 }
             }
         }
@@ -214,7 +225,35 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
         }
         return;
     }
-    match jump(url, crate::launch::product().scheme()) {
+    let product = crate::launch::product();
+    let scheme = product.scheme();
+    if let Some(link) = session_link(url, scheme) {
+        let server = match link.server.as_deref() {
+            Some(raw) => match resolve_server(s, raw) {
+                Some(key) => Some(key.as_str().to_owned()),
+                None => {
+                    eprintln!("opencode-rune: ignored session link for unknown server: {raw}");
+                    return;
+                }
+            },
+            None => None,
+        };
+        if link.from_path {
+            let ready = ready_servers(s);
+            let effects = s
+                .services
+                .deep_links
+                .step(DeepLinkEvent::Received(DeepLink::Session { session_id: link.id, server }), |server| ready.iter().any(|r| r == server));
+            run(s, effects, tx);
+        } else {
+            crate::notifications::clicked(
+                s,
+                &rune_notify::Click { id: String::new(), info: vec![("session".into(), link.id), ("server".into(), server.unwrap_or_default())] },
+            );
+        }
+        return;
+    }
+    match jump(url, scheme) {
         Some(Jump::NewWindow) => {
             crate::windows::new_window(s);
             return;
@@ -225,22 +264,7 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
             s.new_session(tx);
             return;
         }
-        Some(Jump::Session(id)) => {
-            crate::notifications::clicked(s, &rune_notify::Click { id: String::new(), info: vec![("session".into(), id), ("server".into(), String::new())] });
-            return;
-        }
         None => {}
-    }
-    let product = crate::launch::product();
-    let scheme = product.scheme();
-    if let Some(session_id) = session_link(url, scheme) {
-        let ready = ready_servers(s);
-        let effects = s
-            .services
-            .deep_links
-            .step(DeepLinkEvent::Received(DeepLink::Session { session_id }), |server| ready.iter().any(|r| r == server));
-        run(s, effects, tx);
-        return;
     }
     match (project(url, scheme), server_of(s)) {
         (Some((dir, prompt)), Some(server)) => {
@@ -296,12 +320,34 @@ fn run(s: &mut App, effects: Effects<DeepLinkEffect>, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
-            DeepLinkEffect::OpenSession { session_id } => {
-                changed |= open_session(s, session_id, tx);
+            DeepLinkEffect::OpenSession { session_id, server } => {
+                changed |= open_session(s, session_id, server, tx);
             }
         }
     }
     changed
+}
+
+/// The server a `?server=` link names: one the app already lists (`registry.tsx:12-19`), by its
+/// key (`sidecar`, `wsl:Ubuntu`) or its normalized address. A link never adds, connects or guesses
+/// a server; an address that matches none is ignored by the caller.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_server(s: &App, raw: &str) -> Option<ServerKey> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let raw = raw.trim_end_matches('/');
+    let listed = crate::servers::registry::list(s);
+    if let Some(entry) = listed
+        .into_iter()
+        .find(|entry| entry.key().as_str().eq_ignore_ascii_case(raw) || entry.conn.http().is_some_and(|http| same_server_url(raw, &http.url)))
+    {
+        return Some(entry.key());
+    }
+    // Before the app's own server comes up, the registry lists only it (a cold launch's saved
+    // servers wait on the sidecar), so the persisted list answers too.
+    crate::servers::list().into_iter().find(|saved| same_server_url(raw, &saved.url)).map(|saved| ServerKey::new(saved.url))
 }
 
 /// The server a link opens on: the app's own (a folder on this machine).
@@ -388,6 +434,7 @@ mod scenes {
         let _ = s.services.deep_links.step(
             DeepLinkEvent::Received(DeepLink::Session {
                 session_id: "ses_fx0003aaaaaaaaaaaaaaaaaa".into(),
+                server: None,
             }),
             |_| false,
         );
@@ -399,6 +446,7 @@ mod scenes {
         let _ = s.services.deep_links.step(
             DeepLinkEvent::Received(DeepLink::Session {
                 session_id: "ses_missing_9999999999999999".into(),
+                server: None,
             }),
             |_| false,
         );
