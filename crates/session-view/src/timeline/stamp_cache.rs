@@ -478,7 +478,9 @@ pub(super) fn spec_sig<S: TimelineHost>(
                     (TAG_THOUGHT, *start, pt.to_bits(), *thinking, group.as_ref(), [open, shutting]).hash(&mut h);
                 }
                 TurnRowKind::Calls { kind, after_changes, script_loc, group } if !group.is_empty() => {
-                    (TAG_CALLS, *start, pt.to_bits(), *kind, *after_changes, *script_loc, group.as_ref()).hash(&mut h);
+                    let files_geom = (*kind == crate::turns::Calls::Files)
+                        .then(|| (super::row_height::exact_col_w(s), rune::text::font_epoch()));
+                    (TAG_CALLS, *start, pt.to_bits(), *kind, *after_changes, *script_loc, group.as_ref(), files_geom).hash(&mut h);
                 }
                 TurnRowKind::Question { loc } => {
                     let hi = (*start + loc.entry as usize + 1).min(t.messages.len());

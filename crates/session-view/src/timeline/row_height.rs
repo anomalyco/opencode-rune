@@ -54,12 +54,15 @@ fn col_bucket(r: [f32; 4]) -> u32 {
     if w >= max_w { u32::MAX } else { (w / 4.0).round() as u32 }
 }
 
-/// Exact clamped column width bits (wide panes stay `u32::MAX`, narrow panes track 1 pt wrap shifts).
-fn exact_col_w_bits(r: [f32; 4]) -> u32 {
-    let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
-    if !r[2].is_finite() || !max_w.is_finite() || !sides.is_finite() || max_w <= 0.0 { return 0; }
-    let raw = (r[2] - sides).max(0.0);
-    if raw >= max_w { u32::MAX } else { raw.to_bits() }
+/// Exact clamped column width bits for wrap-sensitive `Calls::Files` height-shape checks.
+pub(super) fn exact_col_w<S: TimelineHost>(s: &S) -> Option<u32> {
+    let bits = |r: [f32; 4]| {
+        let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
+        if !r[2].is_finite() || !max_w.is_finite() || !sides.is_finite() || max_w <= 0.0 { return 0; }
+        let raw = (r[2] - sides).max(0.0);
+        if raw >= max_w { u32::MAX } else { raw.to_bits() }
+    };
+    rune::memo::layout_with("timeline", bits).or_else(|| s.timeline_frame().and_then(|f| rune::memo::layout_with(f, bits)))
 }
 
 /// Upper-bound column width from [`col_bucket`] so wrapped line counts stay conservative lower
@@ -277,8 +280,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
             if *tp.status != opencode_kit::model::ToolStatus::Completed || expanded.any_shutting_parts("tool:", tp.id, "") { return None; }
             (tp.id, tp.summary().metadata_hash, tp.summary().input.input_hash, expanded.stamp_parts("tool:", tp.id, "")).hash(&mut h);
         }
-        let col_w = rune::memo::layout_with("timeline", exact_col_w_bits)
-            .or_else(|| s.timeline_frame().and_then(|f| rune::memo::layout_with(f, exact_col_w_bits)));
+        let col_w = exact_col_w(s);
         (layout, col_w, rune::text::font_epoch(), &t.session, &r.key, *start, pt.to_bits(), *after_changes, eff_script,
             group.as_ref(), script_diffs, flatten_cm, s.session_directory(&t.session),
             super::group_hash::steps_disclosure_stamp(expanded, &t.session, None, &steps)).hash(&mut h);
