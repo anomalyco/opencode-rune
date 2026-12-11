@@ -5,11 +5,31 @@
 use std::path::{Path, PathBuf};
 
 use win_install::{
-    ReadySweepContext, is_superseded_version, should_retire_legacy_staged, should_retire_ready,
-    strip_prefix_ci,
+    ReadySweepContext, clear_stage_receipt, is_superseded_version, read_stage_receipt,
+    should_retire_legacy_staged, should_retire_ready, strip_prefix_ci,
 };
 
 use super::{EXE, bundle, dir_name, log, parse_pid_prefix, receipt};
+
+/// Resolves the active receipt-protected `(dir_name, version)` to preserve during a sweep,
+/// checking the SQLite stage receipt first and falling back to the shared on-disk stage receipt.
+fn active_receipt_keep(root: &Path, reference_version: &str, prune_superseded: bool) -> Option<(String, String)> {
+    if let Some(st) = receipt::staged() {
+        let path = st.staged_path(root);
+        let matches = bundle::matches_id(&path, &st.bundle);
+        if !matches || (prune_superseded && is_superseded_version(&st.version, reference_version)) {
+            receipt::clear_stage(root);
+        } else if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            return Some((name, st.version));
+        }
+    }
+    let disk = read_stage_receipt(root)?;
+    if prune_superseded && is_superseded_version(&disk.version, reference_version) {
+        clear_stage_receipt(root, Some(&disk.dir));
+        return None;
+    }
+    Some((disk.dir, disk.version))
+}
 
 /// Clears what an earlier update or superseded stage left: previous version folders, unfinished
 /// unpacks and downloads, helper links/copies, legacy `.staged`, and superseded `.ready-*` bundles.
@@ -36,15 +56,7 @@ pub(super) fn sweep(root: &Path, updates: &Path, running_version: &str, active_s
     let name = dir_name(root);
     let keep_ready: Option<(String, String)> = active_staged
         .and_then(|(p, v)| Some((p.file_name()?.to_string_lossy().into_owned(), v.to_owned())))
-        .or_else(|| {
-            let st = receipt::staged()?;
-            let path = st.staged_path(root);
-            if !bundle::matches_id(&path, &st.bundle) || is_superseded_version(&st.version, running_version) {
-                receipt::clear_stage();
-                return None;
-            }
-            Some((path.file_name()?.to_string_lossy().into_owned(), st.version))
-        });
+        .or_else(|| active_receipt_keep(root, running_version, true));
     let ctx = ReadySweepContext {
         current_version: running_version,
         keep_ready: keep_ready.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
@@ -72,7 +84,7 @@ pub(super) fn sweep(root: &Path, updates: &Path, running_version: &str, active_s
                 && !swap_in_progress
                 && !helper_running
                 && n.eq_ignore_ascii_case(&legacy_staged)
-                && should_retire_legacy_staged(path, &ctx)
+                && should_retire_legacy_staged(n, path, &ctx)
             {
                 bundle::retire_retrying(path).ok();
             } else if root_intact
@@ -88,16 +100,25 @@ pub(super) fn sweep(root: &Path, updates: &Path, running_version: &str, active_s
 }
 
 /// Post-swap helper cleanup: conservatively retires superseded `.ready-*`, dead `.staging-*`/`.old-*`,
-/// and legacy `.staged` siblings once `installed_version` is live at `root`.
-pub(crate) fn sweep_post_apply(root: &Path, installed_version: &str) -> usize {
+/// and legacy `.staged` siblings once `installed_version` is live at `root`, while preserving any
+/// active staged-update receipt path still on disk.
+pub(crate) fn sweep_post_apply(root: &Path, applied_staged: &Path, installed_version: &str) -> usize {
     if !root.join(EXE).is_file() {
         return 0;
+    }
+    if let Some(applied_name) = applied_staged.file_name().and_then(|n| n.to_str()) {
+        clear_stage_receipt(root, Some(applied_name));
     }
     let Some(parent) = root.parent() else { return 0 };
     let Ok(entries) = std::fs::read_dir(parent) else { return 0 };
     let name = dir_name(root);
     let self_pid = std::process::id();
-    let ctx = ReadySweepContext { current_version: installed_version, keep_ready: None, self_pid };
+    let keep_ready = active_receipt_keep(root, installed_version, false);
+    let ctx = ReadySweepContext {
+        current_version: installed_version,
+        keep_ready: keep_ready.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+        self_pid,
+    };
     let (old_prefix, staging_prefix, ready_prefix, legacy_staged) = (
         format!(".{name}.old-"),
         format!(".{name}.staging-"),
@@ -115,7 +136,7 @@ pub(crate) fn sweep_post_apply(root: &Path, installed_version: &str) -> usize {
         } else if let Some(pid) = strip_prefix_ci(&n, &old_prefix).and_then(|p| p.parse::<u32>().ok()) {
             pid != self_pid && bundle::process_gone(pid)
         } else if n.eq_ignore_ascii_case(&legacy_staged) {
-            should_retire_legacy_staged(&path, &ctx)
+            should_retire_legacy_staged(&n, &path, &ctx)
         } else {
             false
         };

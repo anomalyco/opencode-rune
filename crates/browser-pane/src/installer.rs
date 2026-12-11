@@ -433,19 +433,12 @@ fn version_lock_path(root: &Path, version: Version) -> PathBuf {
     root.join(format!(".{version}.lock"))
 }
 
-/// Acquires and holds a shared OS lock on `<root>/.<version>.lock` for the active engine
-/// version, then re-verifies that `<root>/<version>` is still complete while pinned so a
-/// concurrent cleaner cannot rename the folder between selection and spawn.
+/// Acquires and returns a shared OS lock guard on `<root>/.<version>.lock`, re-verifying that
+/// `<root>/<version>` is still complete while locked (used by both active engine pinning and
+/// standalone warm-up spawns without displacing `ACTIVE_LOCK`).
 #[cfg(feature = "engine")]
-pub(crate) fn pin_active_version(root: &Path, version: Version) -> Result<(), String> {
+pub(crate) fn pin_version_guard(root: &Path, version: Version) -> Result<std::fs::File, String> {
     let dir = root.join(version.to_string());
-    let already_pinned = {
-        let guard = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().is_some_and(|(v, _)| *v == version)
-    };
-    if already_pinned && is_complete(&dir) {
-        return Ok(());
-    }
     let path = version_lock_path(root, version);
     if is_reparse_or_symlink(&path) {
         return Err("version lock path is a link".to_owned());
@@ -453,19 +446,11 @@ pub(crate) fn pin_active_version(root: &Path, version: Version) -> Result<(), St
     const TRIES: usize = 3;
     let mut attempt = 0;
     let file = loop {
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path);
+        let opened = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
         match opened {
             Ok(file) => match file.try_lock_shared() {
                 Ok(()) => break file,
-                Err(_) if attempt + 1 < TRIES => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                Err(_) if attempt + 1 < TRIES => { attempt += 1; std::thread::sleep(std::time::Duration::from_millis(20)); }
                 Err(e) => return Err(format!("lock busy: {e}")),
             },
             Err(e) if attempt + 1 < TRIES && e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -479,51 +464,47 @@ pub(crate) fn pin_active_version(root: &Path, version: Version) -> Result<(), St
         drop(file);
         return Err("engine version is no longer installed".to_owned());
     }
-    let prev = {
-        let mut guard = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.replace((version, file))
-    };
+    Ok(file)
+}
+
+/// Acquires and stores the process-wide shared OS lock on `<root>/.<version>.lock`.
+#[cfg(feature = "engine")]
+pub(crate) fn pin_active_version(root: &Path, version: Version) -> Result<(), String> {
+    let dir = root.join(version.to_string());
+    let already = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(v, _)| *v == version);
+    if already && is_complete(&dir) {
+        return Ok(());
+    }
+    let file = pin_version_guard(root, version)?;
+    let prev = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace((version, file));
     drop(prev);
     Ok(())
 }
 
-/// Acquires an exclusive OS lock on `<root>/.<version>.lock` (creating it if absent so cleanup
-/// always synchronizes with `pin_active_version`) and verifies any `<dir>/.lock` is unlocked.
-/// Returns `None` if the lock cannot be obtained so cleanup never acts without lock ownership.
+#[cfg(feature = "engine")]
+fn unpin_active_version(version: Version) {
+    let prev = {
+        let mut guard = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(v, _)| *v == version) { guard.take() } else { None }
+    };
+    drop(prev);
+}
+
+/// Acquires an exclusive OS lock on `<root>/.<version>.lock` (creating it if absent) and verifies
+/// any `<dir>/.lock` is unlocked. Returns `None` if locking fails so cleanup never acts unpinned.
 #[cfg(feature = "engine")]
 fn try_lock_unused_version(root: &Path, dir: &Path, version: Version) -> Option<std::fs::File> {
-    {
-        let guard = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|(v, _)| *v == version) {
-            return None;
-        }
+    if ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(v, _)| *v == version) {
+        return None;
     }
     let lock_path = version_lock_path(root, version);
-    if is_reparse_or_symlink(&lock_path) {
-        return None;
-    }
-    let root_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .ok()?;
-    if root_lock.try_lock().is_err() {
-        return None;
-    }
+    if is_reparse_or_symlink(&lock_path) { return None; }
+    let root_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+    if root_lock.try_lock().is_err() { return None; }
     let inner_lock = dir.join(".lock");
-    if is_reparse_or_symlink(&inner_lock) {
-        return None;
-    }
+    if is_reparse_or_symlink(&inner_lock) { return None; }
     match std::fs::OpenOptions::new().read(true).write(true).open(&inner_lock) {
-        Ok(file) => {
-            if file.try_lock().is_err() {
-                return None;
-            }
-            // Drop before renaming `dir` so our own handle does not block Windows rename.
-            drop(file);
-        }
+        Ok(file) => { if file.try_lock().is_err() { return None; } drop(file); }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return None,
     }
@@ -779,8 +760,22 @@ pub(crate) fn err_write(err: &std::io::Error) -> Fault {
     if is_storage_full(err) { Fault::DiskFull } else { Fault::Write(err.to_string()) }
 }
 
-/// Removes a damaged or incomplete version safely without following symlinks or Windows junctions.
+/// Removes a damaged or incomplete version safely after acquiring its exclusive version lock,
+/// without following symlinks or Windows junctions. Skips cleanly if another instance holds it.
 #[cfg(feature = "engine")]
 pub(crate) fn discard(root: &Path, version: Version) {
-    discard_dir_to_trash(root, &version.to_string());
+    unpin_active_version(version);
+    let name = version.to_string();
+    let dir = root.join(&name);
+    if is_reparse_or_symlink(&dir) {
+        return;
+    }
+    let Some(lock_guard) = try_lock_unused_version(root, &dir, version) else {
+        return;
+    };
+    discard_dir_to_trash(root, &name);
+    if !dir.exists() {
+        std::fs::remove_file(version_lock_path(root, version)).ok();
+    }
+    drop(lock_guard);
 }

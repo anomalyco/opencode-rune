@@ -3,16 +3,17 @@
 //!
 //! A staged sibling folder is retired only with positive evidence that it is both unowned and
 //! superseded (a readable bundle version `<= current` or superseded by a newer verified target,
-//! plus a parsed owner PID confirmed exited — or a legacy unversioned/unowned folder older than
-//! [`LEGACY_READY_GRACE`] whose lock is absent/unlocked). Unknown/unparseable owners, unreadable
-//! versions on PID-tagged stages, newer versions, and symlinks/reparse points are always retained.
+//! plus a parsed owner PID confirmed exited — or for legacy pre-PID folders, older than
+//! [`LEGACY_READY_GRACE`] with lock absent/unlocked AND a positively parsed superseded version).
+//! Unknown/unparseable owners, unreadable versions, active receipt targets, newer versions, and
+//! symlinks/reparse points are always retained (fail closed).
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
 use std::io::ErrorKind;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
@@ -23,8 +24,8 @@ use crate::EXE;
 
 const REPARSE: u32 = 0x0400;
 
-/// Minimum age before an unowned legacy `.ready-<sha256>` or unversioned legacy `.staged` folder
-/// may be retired without a live-PID tag.
+/// Minimum age before an unowned legacy `.ready-<sha256>` or legacy `.staged` folder
+/// may be retired without a live-PID tag (still requiring a positively parsed superseded version).
 pub const LEGACY_READY_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Ownership parsed from the suffix after `.<folder>.ready-`.
@@ -36,6 +37,14 @@ pub enum ReadyOwner {
     LegacySha,
     /// Unrecognized or malformed suffix: must be retained conservatively.
     Unknown,
+}
+
+/// Shared on-disk record of the active staged ready bundle beside `root` so both the update helper
+/// (`--apply-update`) and the Windows setup (`apps/installer`) respect receipt protection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageReceipt {
+    pub dir: String,
+    pub version: String,
 }
 
 /// Inputs for deciding whether a staged sibling beside the install root is superseded.
@@ -58,6 +67,94 @@ pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_stage_sibling_name(root: &Path, dir: &str) -> bool {
+    if dir.is_empty() || dir.contains(['/', '\\', '\0', ':']) || dir.contains("..") {
+        return false;
+    }
+    let Some(folder) = root.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    if folder.is_empty() {
+        return false;
+    }
+    let ready_prefix = format!(".{folder}.ready-");
+    let legacy_staged = format!(".{folder}.staged");
+    strip_prefix_ci(dir, &ready_prefix).is_some() || dir.eq_ignore_ascii_case(&legacy_staged)
+}
+
+/// Path of the shared stage-receipt marker file beside `root` (`<parent>/.<folder>.stage-receipt.json`).
+pub fn stage_receipt_path(root: &Path) -> Option<PathBuf> {
+    let parent = root.parent()?;
+    let folder = root.file_name()?.to_string_lossy();
+    if folder.is_empty() {
+        return None;
+    }
+    Some(parent.join(format!(".{folder}.stage-receipt.json")))
+}
+
+/// Atomically writes the shared on-disk stage receipt beside `root` so post-apply and setup sweeps
+/// preserve the active staged ready bundle path.
+pub fn write_stage_receipt(root: &Path, dir_name: &str, version: &str) {
+    if !valid_stage_sibling_name(root, dir_name) || version.trim().is_empty() {
+        return;
+    }
+    let Some(path) = stage_receipt_path(root) else { return };
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| is_reparse_or_symlink(&m)) {
+        return;
+    }
+    let payload = serde_json::json!({ "dir": dir_name, "version": version }).to_string();
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::symlink_metadata(&tmp).is_ok_and(|m| is_reparse_or_symlink(&m)) {
+        return;
+    }
+    if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+}
+
+/// Reads the shared on-disk stage receipt beside `root` when its referenced ready bundle directory
+/// still exists on disk as a non-reparse directory.
+pub fn read_stage_receipt(root: &Path) -> Option<StageReceipt> {
+    let path = stage_receipt_path(root)?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let dir = val.get("dir")?.as_str()?.to_owned();
+    let version = val.get("version")?.as_str()?.trim().to_owned();
+    if version.is_empty() || !valid_stage_sibling_name(root, &dir) {
+        return None;
+    }
+    let target = root.parent()?.join(&dir);
+    let tmeta = std::fs::symlink_metadata(&target).ok()?;
+    if is_reparse_or_symlink(&tmeta) || !tmeta.is_dir() {
+        return None;
+    }
+    Some(StageReceipt { dir, version })
+}
+
+/// Clears the shared on-disk stage receipt beside `root`. When `only_if_dir` is `Some`, leaves the
+/// receipt intact if another process has already replaced it with a different target directory.
+pub fn clear_stage_receipt(root: &Path, only_if_dir: Option<&str>) {
+    let Some(path) = stage_receipt_path(root) else { return };
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| is_reparse_or_symlink(&m)) {
+        return;
+    }
+    if let Some(expected) = only_if_dir {
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let matches = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("dir")?.as_str().map(|d| d.eq_ignore_ascii_case(expected)))
+            .unwrap_or(false);
+        if !matches {
+            return;
+        }
+    }
+    std::fs::remove_file(&path).ok();
 }
 
 /// Parses the owner tag from the suffix after `.<folder>.ready-`.
@@ -175,49 +272,38 @@ fn version_superseded_in_ctx(candidate: &str, ctx: &ReadySweepContext<'_>) -> bo
         || ctx.keep_ready.is_some_and(|(_, keep_ver)| is_superseded_version(candidate, keep_ver))
 }
 
-/// Conservative check for retiring a `.<folder>.ready-<rest>` sibling directory.
+/// Conservative check for retiring a `.<folder>.ready-<rest>` sibling directory (fails closed on
+/// unknown owners, active receipt targets, or unreadable/non-superseded bundle versions).
 pub fn should_retire_ready(entry_name: &str, path: &Path, rest: &str, ctx: &ReadySweepContext<'_>) -> bool {
     if ctx.keep_ready.is_some_and(|(keep_name, _)| keep_name.eq_ignore_ascii_case(entry_name)) {
         return false;
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
-        return false;
-    }
-    match parse_ready_owner(rest) {
-        ReadyOwner::Unknown => false,
-        ReadyOwner::Pid { pid } => {
-            if pid != ctx.self_pid && !process_gone(pid) {
-                return false;
-            }
-            if !dir_lock_free(path) {
-                return false;
-            }
-            let Some(cand_ver) = bundle_version(path) else { return false };
-            version_superseded_in_ctx(&cand_ver, ctx)
-        }
-        ReadyOwner::LegacySha => {
-            if !is_older_than(&meta, LEGACY_READY_GRACE) || !dir_lock_free(path) {
-                return false;
-            }
-            match bundle_version(path) {
-                Some(cand_ver) => version_superseded_in_ctx(&cand_ver, ctx),
-                None => true,
-            }
-        }
-    }
-}
-
-/// Conservative check for retiring a legacy `.<folder>.staged` sibling directory.
-pub fn should_retire_legacy_staged(path: &Path, ctx: &ReadySweepContext<'_>) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
     if is_reparse_or_symlink(&meta) || !meta.is_dir() || !dir_lock_free(path) {
         return false;
     }
-    match bundle_version(path) {
-        Some(cand_ver) => version_superseded_in_ctx(&cand_ver, ctx),
-        None => is_older_than(&meta, LEGACY_READY_GRACE),
+    match parse_ready_owner(rest) {
+        ReadyOwner::Unknown => return false,
+        ReadyOwner::Pid { pid } if pid != ctx.self_pid && !process_gone(pid) => return false,
+        ReadyOwner::LegacySha if !is_older_than(&meta, LEGACY_READY_GRACE) => return false,
+        ReadyOwner::Pid { .. } | ReadyOwner::LegacySha => {}
     }
+    let Some(cand_ver) = bundle_version(path) else { return false };
+    version_superseded_in_ctx(&cand_ver, ctx)
+}
+
+/// Conservative check for retiring a legacy `.<folder>.staged` sibling directory (fails closed on
+/// active receipt targets or unreadable/non-superseded bundle versions).
+pub fn should_retire_legacy_staged(entry_name: &str, path: &Path, ctx: &ReadySweepContext<'_>) -> bool {
+    if ctx.keep_ready.is_some_and(|(keep_name, _)| keep_name.eq_ignore_ascii_case(entry_name)) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() || !is_older_than(&meta, LEGACY_READY_GRACE) || !dir_lock_free(path) {
+        return false;
+    }
+    let Some(cand_ver) = bundle_version(path) else { return false };
+    version_superseded_in_ctx(&cand_ver, ctx)
 }
 
 /// Reads `ProductVersion` (falling back to `FileVersion`) from `dir\opencode-desktop.exe`'s PE

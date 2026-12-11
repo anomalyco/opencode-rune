@@ -325,7 +325,7 @@ impl Windows {
                 return Err(format!("could not stage the update: stage path {} already exists", dest.display()));
             }
             std::fs::rename(&app, &dest).map_err(|e| format!("could not stage the update: {e}"))?;
-            if let Err(e) = receipt::stage(&dest, version, &target.sha256) {
+            if let Err(e) = receipt::stage(&self.root, &dest, version, &target.sha256) {
                 bundle::retire_retrying(&dest).ok();
                 return Err(e);
             }

@@ -431,9 +431,11 @@ fn sweep_superseded_updater_bundles(root: &Path, installed_version: &str) {
     if folder.is_empty() {
         return;
     }
+    // Respect any active staged-update receipt beside `root` rather than bypassing receipt protection.
+    let active_receipt = win_install::read_stage_receipt(root);
     let ctx = win_install::ReadySweepContext {
         current_version: installed_version,
-        keep_ready: None,
+        keep_ready: active_receipt.as_ref().map(|r| (r.dir.as_str(), r.version.as_str())),
         self_pid: std::process::id(),
     };
     let staged = format!(".{folder}.staged");
@@ -445,7 +447,7 @@ fn sweep_superseded_updater_bundles(root: &Path, installed_version: &str) {
         let retire = if let Some(rest) = win_install::strip_prefix_ci(&name, &ready_prefix) {
             win_install::should_retire_ready(&name, &path, rest, &ctx)
         } else if name.eq_ignore_ascii_case(&staged) {
-            win_install::should_retire_legacy_staged(&path, &ctx)
+            win_install::should_retire_legacy_staged(&name, &path, &ctx)
         } else {
             false
         };

@@ -66,19 +66,24 @@ pub(super) fn staged() -> Option<Release> {
     read(STAGE)
 }
 
-pub(super) fn clear_stage() {
+pub(super) fn clear_stage(root: &Path) {
+    let prev_dir = read(STAGE).and_then(|r| r.dir);
     opencode_platform::storage::delete(NAMESPACE, STAGE);
+    win_install::clear_stage_receipt(root, prev_dir.as_deref());
 }
 
 fn read(key: &str) -> Option<Release> {
     serde_json::from_value(opencode_platform::storage::read_json(NAMESPACE, key)?).ok()
 }
 
-pub(super) fn stage(path: &Path, version: &str, sha256: &str) -> Result<(), String> {
+pub(super) fn stage(root: &Path, path: &Path, version: &str, sha256: &str) -> Result<(), String> {
     let bundle = bundle::identify(path).map_err(|e| format!("could not identify staged bundle: {e}"))?;
     let dir = path.file_name().map(|n| n.to_string_lossy().into_owned());
     if let Ok(value) = serde_json::to_value(ReleaseRef { version, sha256, bundle: &bundle, dir: dir.as_deref() }) {
         opencode_platform::storage::write_json(NAMESPACE, STAGE, &value);
+    }
+    if let Some(dir) = dir.as_deref() {
+        win_install::write_stage_receipt(root, dir, version);
     }
     Ok(())
 }
@@ -102,6 +107,7 @@ pub(super) fn at(root: &Path) -> Option<Release> {
         }
         super::super::engine::record_installed(&r.version, &r.sha256);
         opencode_platform::storage::delete(NAMESPACE, STAGE);
+        win_install::clear_stage_receipt(root, r.dir.as_deref());
         return Some(r);
     }
     read(INSTALL).filter(|r| bundle::matches_id(root, &r.bundle))

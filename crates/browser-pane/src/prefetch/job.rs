@@ -116,7 +116,7 @@ impl Job {
                     let quiet = self.ctl.mode().filter(|&now| now != Mode::Urgent);
                     self.ctl.end(EngineStatus::Installed);
                     if let Some(quiet) = quiet && let Some(engine) = installer::installed() {
-                        self.warm(&engine.bin, quiet);
+                        self.warm(root, &engine, quiet);
                     }
                     break;
                 }
@@ -165,7 +165,7 @@ impl Job {
         }
     }
 
-    fn warm(&self, bin: &Path, mode: Mode) {
+    fn warm(&self, root: &Path, engine: &installer::Installed, mode: Mode) {
         let asked = Instant::now();
         loop {
             if mode == Mode::Launch && self.ctl.engine_starts() {
@@ -179,8 +179,17 @@ impl Job {
             }
             std::thread::sleep(Duration::from_millis(500));
         }
+        // Hold a shared version lock across the warm-up process so a concurrent cleaner cannot
+        // rename the folder out from under the spawned binary.
+        let _pin = match engine.version {
+            Some(version) => match installer::pin_version_guard(root, version) {
+                Ok(guard) => Some(guard),
+                Err(why) => return log(&format!("browser engine: not warmed (couldn't lock {version}: {why})")),
+            },
+            None => None,
+        };
         let started = Instant::now();
-        let mut command = std::process::Command::new(bin);
+        let mut command = std::process::Command::new(&engine.bin);
         command
             .arg("--print-cef-dir")
             .stdin(std::process::Stdio::null())
