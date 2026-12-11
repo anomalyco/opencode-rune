@@ -734,5 +734,3 @@ pub(crate) fn classify_surface(
     }
     if prompts.has_pending_ext_subframes(&live_frames) { Surface::Subframes } else { Surface::Clean }
 }
-
-/// Sends `Page.setInterceptFileChooserDialog` (official `file-choosers.ts:19-27`) to the tab's root

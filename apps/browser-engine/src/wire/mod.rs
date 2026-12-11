@@ -350,6 +350,11 @@ pub enum HostMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         need_keyframe: bool,
     },
+    /// Host evicted or no longer holds `generation` for `tab_id`; engine drops to `Idle` and re-negotiates.
+    CpuShmReset {
+        tab_id: u64,
+        generation: u64,
+    },
     /// The app's answer to a held JavaScript dialog or `beforeunload` (`EngineMsg::Dialog`).
     AnswerDialog { tab_id: u64, id: u64, accept: bool, text: String },
     /// The app's answer to a held permission request (`EngineMsg::PermissionRequest`).

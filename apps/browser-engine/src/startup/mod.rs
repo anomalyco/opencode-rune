@@ -235,7 +235,8 @@ struct UnixFdLineReader {
 impl UnixFdLineReader {
     const READ_CHUNK: usize = 64 * 1024;
     const MAX_WIRE_LINE_BYTES: usize = 32 * 1024 * 1024;
-    const MAX_FDS: usize = 8;
+    /// Hard cap on total accumulated unread `SCM_RIGHTS` descriptors awaiting a line.
+    const MAX_PENDING_FDS: usize = 8;
 
     fn new(stream: UnixStream) -> Self {
         Self {
@@ -279,6 +280,9 @@ impl UnixFdLineReader {
                     self.buf.clear();
                     self.base = self.base.saturating_add(drop_len as u64);
                     self.scanned = 0;
+                    while self.fds.front().is_some_and(|(range, _)| range.end <= self.base) {
+                        self.fds.pop_front();
+                    }
                 }
                 if self.recv()? == 0 {
                     if self.start == self.buf.len() {
@@ -321,7 +325,7 @@ impl UnixFdLineReader {
             iov_len: spare,
         };
         // SAFETY: `CMSG_SPACE` is a pure size calculation.
-        let space = unsafe { libc::CMSG_SPACE((Self::MAX_FDS * std::mem::size_of::<i32>()) as u32) } as usize;
+        let space = unsafe { libc::CMSG_SPACE((Self::MAX_PENDING_FDS * std::mem::size_of::<i32>()) as u32) } as usize;
         let mut ctrl = vec![0u64; space.div_ceil(8)];
         // SAFETY: zeroed `msghdr` is valid before setting its pointers.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -366,7 +370,7 @@ impl UnixFdLineReader {
                                 let _ = libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC);
                             }
                             let owned = OwnedFd::from_raw_fd(raw_fd);
-                            if received.len() < Self::MAX_FDS {
+                            if received.len() < Self::MAX_PENDING_FDS {
                                 received.push(owned);
                             }
                         }
@@ -375,7 +379,11 @@ impl UnixFdLineReader {
                 hdr = libc::CMSG_NXTHDR(&msg, hdr);
             }
         }
-        if !received.is_empty() {
+        let pending_total: usize = self.fds.iter().map(|(_, fds)| fds.len()).sum();
+        if !received.is_empty()
+            && (msg.msg_flags & libc::MSG_CTRUNC) == 0
+            && pending_total.saturating_add(received.len()) <= Self::MAX_PENDING_FDS
+        {
             self.fds.push_back((at..at.saturating_add(n as u64), received));
         }
         Ok(n)
@@ -383,6 +391,7 @@ impl UnixFdLineReader {
 }
 
 fn dispatch_host_msg(
+    conn_id: u64,
     msg: HostMsg,
     #[cfg(unix)] fds: Vec<std::os::fd::OwnedFd>,
     events: &Sender<crate::Event>,
@@ -414,19 +423,9 @@ fn dispatch_host_msg(
         } => {
             #[cfg(unix)]
             let _ = handles;
-            #[cfg(windows)]
-            let handles = {
-                let mut wrapped = Vec::with_capacity(handles.len());
-                let mut ok = true;
-                for raw in handles {
-                    if let Some(h) = crate::cpu_transport::WinHandle::from_raw(raw) {
-                        wrapped.push(h);
-                    } else {
-                        ok = false;
-                    }
-                }
-                if ok { wrapped } else { Vec::new() }
-            };
+            // Windows: pass raw wire integers un-owned; `TabCpuShm::on_grant` validates
+            // matching active `PendingGrant`, generation, and slot count `>= 2` BEFORE taking
+            // ownership so an unsolicited/malformed grant can never `CloseHandle` unrelated handles.
             let payload = crate::cpu_transport::ShmGrantPayload {
                 tab_id,
                 request_id,
@@ -437,13 +436,13 @@ fn dispatch_host_msg(
                 slots,
                 format,
                 #[cfg(windows)]
-                handles,
+                raw_handles: handles,
                 #[cfg(unix)]
                 fds,
             };
-            events.send(crate::Event::CpuShmGrant(payload)).is_ok()
+            events.send(crate::Event::CpuShmGrant { id: conn_id, grant: payload }).is_ok()
         }
-        other => events.send(crate::Event::Host(Box::new(other))).is_ok(),
+        other => events.send(crate::Event::Host { id: conn_id, msg: Box::new(other) }).is_ok(),
     }
 }
 
@@ -476,7 +475,7 @@ fn read_messages(
                 } else {
                     Vec::new()
                 };
-                if !dispatch_host_msg(msg, fds, &events, &previews) {
+                if !dispatch_host_msg(id, msg, fds, &events, &previews) {
                     return;
                 }
             }
@@ -525,7 +524,7 @@ fn read_messages(
                     continue;
                 }
                 let Ok(msg) = serde_json::from_str::<HostMsg>(line) else { continue };
-                if !dispatch_host_msg(msg, &events, &previews) {
+                if !dispatch_host_msg(id, msg, &events, &previews) {
                     return;
                 }
             }

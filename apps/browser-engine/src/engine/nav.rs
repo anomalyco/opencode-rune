@@ -20,12 +20,6 @@ impl EngineManager {
         software_frames: bool,
         cpu_shm_version: u32,
     ) {
-        let negotiated_shm = if cpu_shm_version >= crate::wire::CPU_SHM_PROTOCOL_VERSION {
-            crate::wire::CPU_SHM_PROTOCOL_VERSION
-        } else {
-            0
-        };
-        self.cpu_shm_enabled = negotiated_shm == crate::wire::CPU_SHM_PROTOCOL_VERSION;
         self.prompt_shared.enabled.store(prompts, Ordering::Relaxed);
         self.app_handles_ext_tabs = extensions;
         self.downloads.set_download_save_enabled(download_save);
@@ -36,6 +30,16 @@ impl EngineManager {
         if software_frames {
             self.request_software_mode("host negotiated software frames");
         }
+        // Gate CPU SHM negotiation strictly on settled software OSR mode so accelerated GPU tabs
+        // never advertise or allocate software shared-memory rings.
+        let negotiated_shm = if self.software_mode.is_software()
+            && cpu_shm_version >= crate::wire::CPU_SHM_PROTOCOL_VERSION
+        {
+            crate::wire::CPU_SHM_PROTOCOL_VERSION
+        } else {
+            0
+        };
+        self.cpu_shm_enabled = negotiated_shm == crate::wire::CPU_SHM_PROTOCOL_VERSION;
         #[cfg(not(target_os = "macos"))]
         let _ = mach_service;
         #[cfg(target_os = "macos")]

@@ -184,7 +184,12 @@ pub(crate) fn wire_stream(
     link: &Link,
     origin: ConnectOrigin,
     sidecar: Option<SidecarId>,
+    spawned_pid: Option<u32>,
 ) -> WireResult {
+    #[cfg(windows)]
+    let peer_process = cpu_slots::resolve_verified_peer_process(&stream, spawned_pid);
+    #[cfg(not(windows))]
+    let _ = spawned_pid;
     let Ok(reader_stream) = stream.try_clone() else {
         drop(stream);
         return if lost(link, None) { WireResult::Failed } else { WireResult::Stale };
@@ -386,6 +391,8 @@ pub(crate) fn wire_stream(
                 rx_tx,
                 #[cfg(unix)]
                 pending_grant_fds,
+                #[cfg(windows)]
+                peer_process,
             ));
             {
                 let mut slot = link.cpu_slots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -510,7 +517,7 @@ pub(crate) fn wire_stream(
                         continue;
                     }
                     EngineMsg::CpuShmRequest { tab_id, request_id, width, height, format } => {
-                        cpu_slots.on_request(tab_id, request_id, width, height, format);
+                        cpu_slots.on_request(&link.surfaces, tab_id, request_id, width, height, format);
                         continue;
                     }
                     EngineMsg::CpuShmFrame {
@@ -562,8 +569,8 @@ pub(crate) fn wire_stream(
                         continue;
                     }
                     ref other => match other {
-                        EngineMsg::Ready { pid, preview_credit, os_sandbox, cpu_shm_version, .. } => {
-                            cpu_slots.on_ready(*pid, *cpu_shm_version);
+                        EngineMsg::Ready { preview_credit, os_sandbox, cpu_shm_version, .. } => {
+                            cpu_slots.on_ready(*cpu_shm_version);
                             engine_log::log(
                                 link.profile.as_deref(),
                                 &format!(
@@ -575,7 +582,7 @@ pub(crate) fn wire_stream(
                         }
                         EngineMsg::PreviewFetch { req_id, tab_id, .. } => link.preview_chunk_budget.on_fetch(*req_id, *tab_id),
                         EngineMsg::TabClosed { tab_id } => {
-                            cpu_slots.release_tab(*tab_id);
+                            cpu_slots.on_tab_closed(*tab_id);
                             link.preview_chunk_budget.cancel_tab(*tab_id);
                         }
                         EngineMsg::TabList { tabs } => {

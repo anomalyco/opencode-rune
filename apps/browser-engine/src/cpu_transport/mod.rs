@@ -14,6 +14,8 @@ use crate::wire::{CpuPixelFormat, EngineMsg};
 
 /// Maximum dirty sub-rectangles emitted per frame before collapsing to a full keyframe.
 pub(crate) const CPU_SHM_MAX_DIRTY_RECTS: usize = 64;
+/// Minimum number of shared-memory slots required per tab (double buffering floor).
+pub(crate) const CPU_SHM_MIN_SLOTS: u32 = 2;
 /// Maximum number of shared-memory slots accepted per tab.
 pub(crate) const CPU_SHM_MAX_SLOTS: u32 = 3;
 /// Maximum pixel side accepted for shared-memory frames (matches Rune `MAX_SIDE`).
@@ -27,37 +29,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 /// Damage coverage percentage (`>= 85%`) above which incremental updates collapse to a keyframe.
 const FULL_FRAME_COVERAGE_PCT: u64 = 85;
 
-/// Owned Win32 section handle received from the trusted host, always closed on drop.
-#[cfg(windows)]
-pub struct WinHandle(windows::Win32::Foundation::HANDLE);
+mod slot;
 
 #[cfg(windows)]
-// SAFETY: Win32 section handles are process-table kernel objects safe to move across threads.
-unsafe impl Send for WinHandle {}
+use slot::{WinHandle, is_valid_raw_handle};
+use slot::EngineShmSlot;
 
-#[cfg(windows)]
-impl WinHandle {
-    pub fn from_raw(raw: u64) -> Option<Self> {
-        let ptr = usize::try_from(raw).ok()?;
-        if ptr == 0 || ptr == usize::MAX {
-            return None;
-        }
-        Some(Self(windows::Win32::Foundation::HANDLE(ptr as *mut std::ffi::c_void)))
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WinHandle {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is an owned non-null handle received from the trusted host.
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-/// Host grant payload routed from `engine-sock-rx` to `EngineManager` with owned OS handles/FDs.
+/// Host grant payload routed from `engine-sock-rx` to `EngineManager`.
+/// On Unix, `fds` are kernel-validated `OwnedFd`s from `SCM_RIGHTS`; on Windows, `raw_handles`
+/// stay un-owned until `TabCpuShm::on_grant` validates an active matching `PendingGrant`.
 pub struct ShmGrantPayload {
     pub tab_id: u64,
     pub request_id: u64,
@@ -68,7 +48,7 @@ pub struct ShmGrantPayload {
     pub slots: u32,
     pub format: CpuPixelFormat,
     #[cfg(windows)]
-    pub handles: Vec<WinHandle>,
+    pub raw_handles: Vec<u64>,
     #[cfg(unix)]
     pub fds: Vec<std::os::fd::OwnedFd>,
 }
@@ -195,177 +175,6 @@ pub(crate) fn clip_cef_dirty_rects(
     (!set.is_empty()).then_some(set)
 }
 
-#[cfg(unix)]
-struct EngineShmSlot {
-    _fd: std::os::fd::OwnedFd,
-    ptr: *mut u8,
-    len: usize,
-}
-
-#[cfg(windows)]
-struct EngineShmSlot {
-    _handle: WinHandle,
-    ptr: *mut u8,
-    len: usize,
-}
-
-// SAFETY: only accessed while holding `Mutex<TabCpuShm>`, and mapped views are process-wide.
-unsafe impl Send for EngineShmSlot {}
-
-impl EngineShmSlot {
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    fn map_fd(fd: std::os::fd::OwnedFd, expected_len: usize) -> Result<Self, ()> {
-        use std::os::fd::AsRawFd;
-        if expected_len == 0 || expected_len > CPU_SHM_MAX_SLOT_BYTES {
-            return Err(());
-        }
-        // SAFETY: `libc::stat` is plain C data; `fd` is a valid owned file descriptor.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `fd` is owned and live; `st` is valid writable storage.
-        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-            return Err(());
-        }
-        if st.st_size < 0 || (st.st_size as u64) < (expected_len as u64) {
-            return Err(());
-        }
-        // SAFETY: `fd` is verified to have at least `expected_len` bytes; mapping is unmapped in Drop.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                expected_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED || raw.is_null() {
-            return Err(());
-        }
-        Ok(Self { _fd: fd, ptr: raw.cast::<u8>(), len: expected_len })
-    }
-
-    #[cfg(windows)]
-    #[allow(unsafe_code)]
-    fn map_handle(handle: WinHandle, expected_len: usize) -> Result<Self, ()> {
-        use windows::Win32::System::Memory::{
-            FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MapViewOfFile,
-            UnmapViewOfFile, VirtualQuery,
-        };
-        if expected_len == 0 || expected_len > CPU_SHM_MAX_SLOT_BYTES {
-            return Err(());
-        }
-        // SAFETY: `handle.0` is an owned section handle received from the trusted host.
-        let view = unsafe { MapViewOfFile(handle.0, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, expected_len) };
-        if view.Value.is_null() {
-            return Err(());
-        }
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: `view.Value` is a live mapped view address.
-        let queried = unsafe {
-            VirtualQuery(
-                Some(view.Value),
-                &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if queried == 0 || mbi.RegionSize < expected_len {
-            // SAFETY: `view` was mapped above and is not stored.
-            unsafe {
-                let _ = UnmapViewOfFile(view);
-            }
-            return Err(());
-        }
-        Ok(Self { _handle: handle, ptr: view.Value.cast::<u8>(), len: expected_len })
-    }
-
-    #[allow(unsafe_code)]
-    fn write_dirty(
-        &mut self,
-        src: &[u8],
-        width: u32,
-        height: u32,
-        stride: u32,
-        full: bool,
-        dirty_rects: &[[u32; 4]],
-    ) -> bool {
-        let Some(src_row_bytes) = (width as usize).checked_mul(4) else { return false };
-        let Some(src_total) = src_row_bytes.checked_mul(height as usize) else { return false };
-        let dst_stride = stride as usize;
-        if src.len() != src_total || dst_stride < src_row_bytes {
-            return false;
-        }
-        let Some(dst_total) = dst_stride.checked_mul(height as usize) else { return false };
-        if dst_total > self.len {
-            return false;
-        }
-        // SAFETY: this slot is exclusively owned by the engine (`SlotStatus::Free`) and `self.ptr`
-        // points to a live writable mapping of length `self.len >= dst_total`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr, dst_total) };
-        if full {
-            if dst_stride == src_row_bytes {
-                dst[..src_total].copy_from_slice(src);
-            } else {
-                for y in 0..(height as usize) {
-                    let s_off = y * src_row_bytes;
-                    let d_off = y * dst_stride;
-                    dst[d_off..d_off + src_row_bytes].copy_from_slice(&src[s_off..s_off + src_row_bytes]);
-                }
-            }
-            return true;
-        }
-        for &[rx, ry, rw, rh] in dirty_rects {
-            let Some(x1) = rx.checked_add(rw) else { return false };
-            let Some(y1) = ry.checked_add(rh) else { return false };
-            if rw == 0 || rh == 0 || x1 > width || y1 > height {
-                return false;
-            }
-            let Some(x_bytes) = (rx as usize).checked_mul(4) else { return false };
-            let Some(row_bytes) = (rw as usize).checked_mul(4) else { return false };
-            if rx == 0 && rw == width && dst_stride == src_row_bytes {
-                let Some(start) = (ry as usize).checked_mul(src_row_bytes) else { return false };
-                let Some(len) = (rh as usize).checked_mul(src_row_bytes) else { return false };
-                let Some(end) = start.checked_add(len) else { return false };
-                if end > src_total || end > dst_total {
-                    return false;
-                }
-                dst[start..end].copy_from_slice(&src[start..end]);
-                continue;
-            }
-            for row in 0..(rh as usize) {
-                let y = ry as usize + row;
-                let Some(s_off) = y.checked_mul(src_row_bytes).and_then(|o| o.checked_add(x_bytes)) else { return false };
-                let Some(d_off) = y.checked_mul(dst_stride).and_then(|o| o.checked_add(x_bytes)) else { return false };
-                let Some(s_end) = s_off.checked_add(row_bytes) else { return false };
-                let Some(d_end) = d_off.checked_add(row_bytes) else { return false };
-                if s_end > src_total || d_end > dst_total {
-                    return false;
-                }
-                dst[d_off..d_end].copy_from_slice(&src[s_off..s_end]);
-            }
-        }
-        true
-    }
-}
-
-impl Drop for EngineShmSlot {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: `self.ptr` and `self.len` came from `libc::mmap` in `map_fd`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
-        }
-        #[cfg(windows)]
-        // SAFETY: `self.ptr` came from `MapViewOfFile` in `map_handle`.
-        unsafe {
-            use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
-            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr.cast() });
-        }
-    }
-}
-
 enum SlotStatus {
     Free,
     InFlight { seq: u64, own_delta: DirtySet },
@@ -461,34 +270,48 @@ impl TabCpuShm {
         false
     }
 
-    /// Installs a host-granted SHM generation after validating dimensions, stride, quota, and
-    /// mapping every slot. Returns `true` when the caller should invalidate CEF `PET_VIEW`.
+    /// Installs a host-granted SHM generation after validating matching active request,
+    /// generation, dimensions, stride, quota, and `2..=3` slots BEFORE taking ownership of
+    /// wire-supplied Windows handle numbers. Returns `true` when CEF `PET_VIEW` must invalidate.
     pub(crate) fn on_grant(&mut self, grant: ShmGrantPayload, out_tx: &Output) -> bool {
         if !self.negotiated || grant.tab_id != self.tab_id {
             return false;
         }
         let ShmState::PendingGrant { request_id, width, height, format, .. } = self.state else {
-            // Stale grant for a superseded resize/close; drop owned handles/FDs and notify host.
-            let _ = out_tx.send(EngineMsg::CpuShmRelease {
-                tab_id: self.tab_id,
-                generation: grant.generation,
-            });
+            if grant.generation != 0 {
+                let _ = out_tx.send(EngineMsg::CpuShmRelease {
+                    tab_id: self.tab_id,
+                    generation: grant.generation,
+                });
+            }
             return false;
         };
         let grant_gen = grant.generation;
+        // Ignore stale resize grants without disturbing the currently pending request.
+        if grant.request_id != request_id {
+            if grant_gen != 0 {
+                let _ = out_tx.send(EngineMsg::CpuShmRelease {
+                    tab_id: self.tab_id,
+                    generation: grant_gen,
+                });
+            }
+            return false;
+        }
         let reject = |this: &mut Self| {
-            let _ = out_tx.send(EngineMsg::CpuShmRelease {
-                tab_id: this.tab_id,
-                generation: grant_gen,
-            });
+            if grant_gen != 0 {
+                let _ = out_tx.send(EngineMsg::CpuShmRelease {
+                    tab_id: this.tab_id,
+                    generation: grant_gen,
+                });
+            }
             this.state = ShmState::Fallback { width, height };
             true
         };
-        if grant.request_id != request_id
+        if grant_gen == 0
             || grant.width != width
             || grant.height != height
             || grant.format != format
-            || grant.slots == 0
+            || grant.slots < CPU_SHM_MIN_SLOTS
             || grant.slots > CPU_SHM_MAX_SLOTS
             || width == 0
             || height == 0
@@ -526,11 +349,23 @@ impl TabCpuShm {
         };
         #[cfg(windows)]
         let mapped = {
-            if grant.handles.len() != grant.slots as usize {
+            if grant.raw_handles.len() != grant.slots as usize
+                || !grant.raw_handles.iter().all(|&raw| is_valid_raw_handle(raw))
+                || grant
+                    .raw_handles
+                    .iter()
+                    .enumerate()
+                    .any(|(i, h)| grant.raw_handles[i + 1..].contains(h))
+            {
                 return reject(self);
             }
-            let mut out = Vec::with_capacity(grant.handles.len());
-            for handle in grant.handles {
+            let mut owned = Vec::with_capacity(grant.raw_handles.len());
+            for raw in grant.raw_handles {
+                let Some(h) = WinHandle::from_raw(raw) else { return reject(self) };
+                owned.push(h);
+            }
+            let mut out = Vec::with_capacity(owned.len());
+            for handle in owned {
                 let Ok(slot) = EngineShmSlot::map_handle(handle, slot_bytes) else {
                     return reject(self);
                 };
@@ -592,14 +427,16 @@ impl TabCpuShm {
             return false;
         }
         let (w, h) = (*width, *height);
-        if let Some(entry) = slots.get_mut(slot_idx as usize)
-            && matches!(entry.status, SlotStatus::InFlight { seq: s, .. } if s == seq)
-        {
-            let prev = std::mem::replace(&mut entry.status, SlotStatus::Free);
-            if !accepted && let SlotStatus::InFlight { own_delta, .. } = prev {
-                dropped_dirty.merge(&own_delta, w, h);
-                *dropped_max_seq = (*dropped_max_seq).max(seq);
-            }
+        let Some(entry) = slots.get_mut(slot_idx as usize) else {
+            return false;
+        };
+        if !matches!(entry.status, SlotStatus::InFlight { seq: s, .. } if s == seq) {
+            return false;
+        }
+        let prev = std::mem::replace(&mut entry.status, SlotStatus::Free);
+        if !accepted && let SlotStatus::InFlight { own_delta, .. } = prev {
+            dropped_dirty.merge(&own_delta, w, h);
+            *dropped_max_seq = (*dropped_max_seq).max(seq);
         }
         if need_keyframe {
             *acked_seq = 0;
@@ -617,6 +454,16 @@ impl TabCpuShm {
         }
         if *repaint_needed && slots.iter().any(|s| matches!(s.status, SlotStatus::Free)) {
             *repaint_needed = false;
+            return true;
+        }
+        false
+    }
+
+    /// Handles host `CpuShmReset`: drops a matching active generation cleanly to `Idle` so the
+    /// next paint re-negotiates fresh slots instead of exhausting in-flight slots and freezing.
+    pub(crate) fn on_reset(&mut self, generation: u64) -> bool {
+        if matches!(self.state, ShmState::Active { generation: g, .. } if g == generation) {
+            self.state = ShmState::Idle;
             return true;
         }
         false

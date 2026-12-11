@@ -286,11 +286,25 @@ impl CpuPopupState {
         self.cpu_shm.clone()
     }
 
+    fn clear_composited_popup(&mut self) -> Option<(BgraFrame, DirtySet)> {
+        let old_blit = self.last_blit.take();
+        let was_composited = std::mem::replace(&mut self.composited, false);
+        if !was_composited && old_blit.is_none() {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let dirty = old_blit.map_or_else(DirtySet::full, |b| {
+            DirtySet::single(blit_to_rect(b), view.width, view.height)
+        });
+        Some((BgraFrame { width: view.width, height: view.height, bgra: view.bgra.clone() }, dirty))
+    }
+
     fn set_shown(&mut self, show: bool) -> Option<(BgraFrame, DirtySet)> {
         if show {
             self.shown = true;
             self.popup = None;
             self.last_blit = None;
+            self.composited = false;
             return None;
         }
         self.shown = false;
@@ -299,7 +313,7 @@ impl CpuPopupState {
         let old_blit = self.last_blit.take();
         let was_composited = std::mem::replace(&mut self.composited, false);
         let clean = self.view.take()?;
-        if !was_composited {
+        if !was_composited && old_blit.is_none() {
             return None;
         }
         let dirty = old_blit.map_or_else(DirtySet::full, |b| {
@@ -312,13 +326,17 @@ impl CpuPopupState {
         let Some(next) = rect else {
             self.rect = None;
             self.popup = None;
-            return None;
+            return self.clear_composited_popup();
         };
-        if self.rect.is_some_and(|prev| prev.width != next.width || prev.height != next.height) {
+        let resized = self.rect.is_some_and(|prev| prev.width != next.width || prev.height != next.height);
+        if resized {
             self.popup = None;
         }
         let moved = self.rect != Some(next);
         self.rect = Some(next);
+        if resized {
+            return self.clear_composited_popup();
+        }
         if moved && self.shown {
             self.composite(scale, None, true)
         } else {
@@ -390,8 +408,8 @@ impl CpuPopupState {
         let new_blit = clip_popup_blit(pos_x, pos_y, popup.width, popup.height, view.width, view.height);
         if let Some(blit) = new_blit {
             blend_bgra_premul(&mut out, view.width, view.height, &popup.bgra, popup.width, popup.height, blit);
-            self.composited = true;
         }
+        self.composited = new_blit.is_some();
         self.last_blit = new_blit;
         let mut dirty = DirtySet::Empty;
         if old_blit != new_blit {

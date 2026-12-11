@@ -235,6 +235,9 @@ impl EngineManager {
             HostMsg::CpuShmAck { tab_id, generation, slot, seq, accepted, need_keyframe } => {
                 self.handle_cpu_shm_ack(tab_id, generation, slot, seq, accepted, need_keyframe);
             }
+            HostMsg::CpuShmReset { tab_id, generation } => {
+                self.handle_cpu_shm_reset(tab_id, generation);
+            }
             HostMsg::AnswerDialog { tab_id, id, accept, text } => {
                 if let Some(t) = self.tabs.get(&tab_id) { t.prompts.answer_dialog(id, accept, &text); }
             }

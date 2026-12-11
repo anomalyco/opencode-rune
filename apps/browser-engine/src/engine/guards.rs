@@ -348,6 +348,7 @@ impl EngineManager {
             | M::CpuShmGrant { .. }
             | M::CpuShmDeny { .. }
             | M::CpuShmAck { .. }
+            | M::CpuShmReset { .. }
             | M::AnswerDialog { .. }
             | M::AnswerPermission { .. }
             | M::AnswerAuth { .. }

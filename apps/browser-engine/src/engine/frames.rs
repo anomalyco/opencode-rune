@@ -61,7 +61,9 @@ impl EngineManager {
             }
         } else {
             drop(grant);
-            let _ = self.out_tx.send(crate::wire::EngineMsg::CpuShmRelease { tab_id, generation });
+            if generation != 0 {
+                let _ = self.out_tx.send(crate::wire::EngineMsg::CpuShmRelease { tab_id, generation });
+            }
         }
     }
 
@@ -85,6 +87,15 @@ impl EngineManager {
     ) {
         if let Some(t) = self.tabs.get(&tab_id)
             && t.cpu_shm.lock().unwrap().on_ack(generation, slot, seq, accepted, need_keyframe)
+            && t.render_mode.is_awake()
+        {
+            t.host.invalidate(PaintElementType::VIEW);
+        }
+    }
+
+    pub(super) fn handle_cpu_shm_reset(&mut self, tab_id: u64, generation: u64) {
+        if let Some(t) = self.tabs.get(&tab_id)
+            && t.cpu_shm.lock().unwrap().on_reset(generation)
             && t.render_mode.is_awake()
         {
             t.host.invalidate(PaintElementType::VIEW);

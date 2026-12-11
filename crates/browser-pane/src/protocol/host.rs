@@ -191,6 +191,11 @@ pub enum HostMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         need_keyframe: bool,
     },
+    /// Host evicted or no longer holds `generation` for `tab_id`; engine drops to `Idle` and re-negotiates.
+    CpuShmReset {
+        tab_id: u64,
+        generation: u64,
+    },
     AnswerDialog { tab_id: u64, id: u64, accept: bool, text: String },
     AnswerPermission {
         tab_id: u64,
