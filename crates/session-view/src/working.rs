@@ -325,9 +325,20 @@ fn try_update_turn_cache_incremental<S: TimelineHost>(
     if changed_from <= c.last_user_idx { return false; }
     s.with_transcript(session, |t| {
         let vis = &t.messages[..t.visible_len(revert)];
-        if vis.len() < c.vis_len || c.last_user_idx >= vis.len() { return false; }
-        if vis.len() > c.vis_len && vis[c.vis_len..].iter().any(|m| matches!(m, Message::User { .. })) { return false; }
+        if vis.len() < c.vis_len
+            || !matches!(vis.get(c.last_user_idx), Some(Message::User { .. }))
+        {
+            return false;
+        }
         let tail_start = changed_from.min(vis.len());
+        // Steered user prompts (or Idle notices) can be inserted inside `changed_from..c.vis_len`
+        // between prose and a trailing tool message, not only appended after `c.vis_len`.
+        if vis[tail_start..].iter().any(|m| {
+            matches!(m, Message::User { .. })
+                || matches!(m, Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle)
+        }) {
+            return false;
+        }
         let next_reply = match (find_last_prose_reply(&vis[tail_start..], tail_start), c.reply_idx) {
             (Some((idx, id)), _) => Some((idx, Some(id))),
             (None, Some(prev_idx)) if prev_idx < changed_from => Some((prev_idx, None)),

@@ -640,7 +640,14 @@ impl App {
     /// The engine's messages and the page the engine paints: the
     /// routed session's selected one. True when what the pane shows changed.
     pub fn poll_browser(&mut self) -> bool {
-        self.poll_browser_at(Instant::now()).0
+        let changed = self.poll_browser_at(Instant::now()).0;
+        let b = rune::Tracked::untracked(&self.workspace_panes.browser);
+        if b.host.has_pending_hovered_cursor_update()
+            && let Some(w) = rune::Tracked::untracked(&self.waker).as_ref()
+        {
+            w();
+        }
+        changed
     }
 
     /// Single-clock, single-lock poll returning `(changed, engine_connected, engine_ready)`.

@@ -267,7 +267,7 @@ impl CadenceCells {
         };
         decision.interactive_frame |= timeline_animating;
         if decision.mode == PollMode::Quiet {
-            decision.skip_mask |= quiet_extra_skip_mask(s, now, timeline_quiet);
+            decision.skip_mask |= quiet_extra_skip_mask(s, now, timeline_quiet, tx);
         }
         if throttle && !slash_pending && self.slash_stamp.get() == Some(slash) {
             decision.skip_mask |= SKIP_SLASH_IDLE;
@@ -658,7 +658,7 @@ pub(crate) const QUIET_DYNAMIC_CLEAR_MASK: u32 = SKIP_QUIET
 /// never on `Full` ticks) so idle background subsystems step down to `12.5 Hz` during pure
 /// scrolling while any active animation, turn, lightbox, popup, terminal output, or overlay runs
 /// at full frame rate.
-pub(crate) fn quiet_extra_skip_mask(s: &crate::App, now: f64, timeline_quiet: bool) -> u32 {
+pub(crate) fn quiet_extra_skip_mask(s: &crate::App, now: f64, timeline_quiet: bool, tx: &Tx) -> u32 {
     use rune::Tracked;
     let sl = &s.kernel.slots;
     let mut mask = 0u32;
@@ -705,7 +705,7 @@ pub(crate) fn quiet_extra_skip_mask(s: &crate::App, now: f64, timeline_quiet: bo
     if layout_quiet { mask |= SKIP_LAYOUT_QUIET; }
     if !s.kernel.overlays.contains(crate::diag_viewer::OVERLAY_ID) { mask |= SKIP_DIAG_VIEWER_QUIET; }
     if !Tracked::untracked(&s.popup).is_open() { mask |= SKIP_POPUP_QUIET; }
-    if crate::plugin_host::runtime::lifecycle::is_zero_vm_quiescent(s, now) { mask |= SKIP_PLUGINS_QUIET; }
+    if crate::plugin_host::runtime::poll_state::is_zero_vm_quiescent(s, now, tx) { mask |= SKIP_PLUGINS_QUIET; }
     mask
 }
 

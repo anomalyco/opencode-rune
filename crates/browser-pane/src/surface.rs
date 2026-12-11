@@ -352,6 +352,23 @@ impl BrowserHost {
         }
     }
 
+    /// True when a hovered tab's engine cursor differs from the last cursor pushed via
+    /// `Tx::set_cursor`, so non-`Tx` poll paths (`App::poll_browser`) wake the window once.
+    pub fn has_pending_hovered_cursor_update(&self) -> bool {
+        let key = hover_host_key(self);
+        HOVERED_CURSORS.with_borrow(|entries| {
+            let Some((_, st)) = entries.iter().find(|(k, _)| *k == key) else {
+                return false;
+            };
+            let desired = st.tab_id.and_then(|tid| {
+                self.tab(tid)
+                    .filter(|t| !t.prompts.has_blocking_modal() && !t.residency().is_hibernated())
+                    .map(|t| t.cursor.to_rune())
+            });
+            st.applied != desired
+        })
+    }
+
     /// Pushes any updated engine cursor for the currently hovered browser tab directly to Rune's
     /// OS cursor override (`Tx::set_cursor`) without invalidating `Dep::Browser` or rebuilding the
     /// browser surface. Clears the override when occluded, hibernated, or hidden.

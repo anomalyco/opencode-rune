@@ -38,6 +38,11 @@ pub trait AgentRowsHost: opencode_kernel::AppEnv {
     fn session_view_visible(&self) -> bool {
         true
     }
+    /// Optional O(1) structural stamp `[(id, ver); 3]` for `(running, route, sessions_structural)`
+    /// enabling zero-allocation negative caching when no running subagent tile is visible.
+    fn poll_stamp(&self) -> Option<[(u64, u64); 3]> {
+        None
+    }
 }
 
 /// How a live-observed subagent execution ended.
@@ -91,16 +96,20 @@ enum ClockWake {
     },
 }
 
-/// Interior-mutable witness cached across steady `poll` calls so active streaming frames within
-/// the same second skip `SystemTime::now()` and 32-deep ancestor walks.
-#[derive(Clone)]
-struct PollFastCache {
-    active_sid: String,
-    /// When `Some(witness)`, `witness` is a known running subagent under `active_sid`.
-    /// When `None`, `run_times_shown` was verified `false` with every running session loaded.
-    shown_witness: Option<String>,
-    bar_running: bool,
-    running_fp: (u64, usize),
+/// Interior-mutable steady-state poll cache avoiding `SystemTime::now()`, string allocations,
+/// and 32-deep ancestor walks when a subagent clock is armed within the same second OR when
+/// no running subagent clock is currently visible (including scrolled-offscreen subagent tiles).
+enum PollFastState {
+    Armed {
+        active_sid: String,
+        witness: String,
+        bar_running: bool,
+    },
+    Quiet {
+        stamp: Option<[(u64, u64); 3]>,
+        active_sid: String,
+        running_fp: (u64, usize),
+    },
 }
 
 /// What the event stream says about subagents beyond running or not.
@@ -129,7 +138,7 @@ pub struct Live {
     /// and lets [`poll`] disarm 1 Hz wakes when running subagent tiles are scrolled offscreen).
     observed_sec: Cell<Option<i64>>,
     wake: Cell<ClockWake>,
-    poll_cache: RefCell<Option<PollFastCache>>,
+    poll_cache: RefCell<Option<PollFastState>>,
 }
 
 impl Live {
@@ -477,24 +486,25 @@ pub fn poll(host: &mut dyn AgentRowsHost, tx: &mut Tx) -> bool {
         return false;
     }
     let active_sid = active_sid.unwrap();
-    // O(1) steady-state fast exits before calling `host.now_ms()` (`SystemTime::now()`) or
-    // walking 32-deep session ancestor chains:
-    // 1. While `ClockWake::Armed` is still strictly in the future and our witness subagent is
-    //    still running, the whole second has not advanced and the wake is already armed.
-    // 2. While `ClockWake::Idle` with no `polled`/`observed_sec` and the exact same fully-loaded
-    //    non-subagent `running_sessions` set (e.g., streaming on a root session), nothing can show.
+    let poll_stamp = host.poll_stamp();
+    // O(1) steady-state fast exits before calling `host.now_ms()` (`SystemTime::now()`),
+    // allocating strings, or walking 32-deep session ancestor chains:
+    // 1. `PollFastState::Armed`: `ClockWake::Armed` is strictly in the future and our witness
+    //    subagent is still running.
+    // 2. `PollFastState::Quiet`: `ClockWake::Idle` with no `polled`/`observed_sec` (either no
+    //    running subagent under `active_sid`, or running subagent tiles are scrolled offscreen);
+    //    any rendered `run_clock` read transitions `wake` to `ClockWake::Requested` and breaks out.
     {
         let rows = host.agent_rows();
         let wake = rows.wake.get();
         let running = host.running_sessions();
-        if let Some(cache) = rows.poll_cache.borrow().as_ref()
-            && cache.active_sid == active_sid
-        {
-            match (&cache.shown_witness, wake) {
+        if let Some(cache) = rows.poll_cache.borrow().as_ref() {
+            match (cache, wake) {
                 (
-                    Some(witness),
+                    PollFastState::Armed { active_sid: cached_sid, witness, bar_running },
                     ClockWake::Armed { armed_at, armed_sec, due_clock, .. },
-                ) if now_clock.is_finite()
+                ) if cached_sid == active_sid
+                    && now_clock.is_finite()
                     && now_clock >= armed_at
                     && now_clock + 1e-6 < due_clock
                     && running.contains(witness.as_str()) =>
@@ -505,46 +515,84 @@ pub fn poll(host: &mut dyn AgentRowsHost, tx: &mut Tx) -> bool {
                         || (prev_sec.is_none()
                             && (obs == Some(armed_sec)
                                 || (obs.is_none()
-                                    && cache.bar_running
+                                    && *bar_running
                                     && running.contains(active_sid))));
                     if settled {
                         return false;
                     }
                 }
-                (None, ClockWake::Idle)
-                    if rows.polled.is_none()
-                        && rows.observed_sec.get().is_none()
-                        && cache.running_fp == running_fingerprint(running) =>
-                {
-                    return false;
+                (
+                    PollFastState::Quiet { stamp, active_sid: cached_sid, running_fp },
+                    ClockWake::Idle,
+                ) if rows.polled.is_none() && rows.observed_sec.get().is_none() => {
+                    let matched = match (poll_stamp, *stamp) {
+                        (Some(cur), Some(prev)) => cur == prev,
+                        _ => cached_sid == active_sid && *running_fp == running_fingerprint(running),
+                    };
+                    if matched {
+                        return false;
+                    }
                 }
                 _ => {}
             }
         }
     }
+    let bar_running = active_is_running_subagent(host);
+    // If no tile read `run_clock`, `polled` is `None`, and the open page is not itself a running
+    // subagent, we can cache the quiet state without calling `host.now_ms()` or walking ancestors.
+    let (prev_polled, observed_sec) = {
+        let rows = host.agent_rows();
+        (rows.polled, rows.observed_sec.get())
+    };
+    if prev_polled.is_none() && observed_sec.is_none() && !bar_running {
+        let fallback = (poll_stamp.is_none() && host.session_info(active_sid).is_some())
+            .then(|| (active_sid.to_owned(), running_fingerprint(host.running_sessions())));
+        disarm_clock(host, tx);
+        let next_cache = match (poll_stamp, fallback) {
+            (Some(s), _) => Some(PollFastState::Quiet {
+                stamp: Some(s),
+                active_sid: String::new(),
+                running_fp: (0, 0),
+            }),
+            (None, Some((sid, fp))) => Some(PollFastState::Quiet {
+                stamp: None,
+                active_sid: sid,
+                running_fp: fp,
+            }),
+            (None, None) => None,
+        };
+        *host.agent_rows().poll_cache.borrow_mut() = next_cache;
+        return false;
+    }
     let (witness, all_loaded) = find_shown_running_subagent(host, active_sid);
     let Some(witness) = witness else {
-        let fp = all_loaded.then(|| running_fingerprint(host.running_sessions()));
-        let active_owned = fp.map(|_| active_sid.to_owned());
+        let fallback = (poll_stamp.is_none() && all_loaded)
+            .then(|| (active_sid.to_owned(), running_fingerprint(host.running_sessions())));
         disarm_clock(host, tx);
-        *host.agent_rows().poll_cache.borrow_mut() =
-            fp.zip(active_owned).map(|(running_fp, active_sid)| PollFastCache {
-                active_sid,
-                shown_witness: None,
-                bar_running: false,
-                running_fp,
-            });
+        *host.agent_rows().poll_cache.borrow_mut() = if all_loaded {
+            match (poll_stamp, fallback) {
+                (Some(s), _) => Some(PollFastState::Quiet {
+                    stamp: Some(s),
+                    active_sid: String::new(),
+                    running_fp: (0, 0),
+                }),
+                (None, Some((sid, fp))) => Some(PollFastState::Quiet {
+                    stamp: None,
+                    active_sid: sid,
+                    running_fp: fp,
+                }),
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
         return false;
     };
     let witness_owned = witness.to_owned();
     let active_owned = active_sid.to_owned();
     let now = cached_now_ms.unwrap_or_else(|| host.now_ms());
     let second = now.div_euclid(1000);
-    let bar_running = active_is_running_subagent(host);
-    let (prev_second, observed_sec) = {
-        let rows = host.agent_rows();
-        (rows.polled.map(|ms| ms.div_euclid(1000)), rows.observed_sec.get())
-    };
+    let prev_second = prev_polled.map(|ms| ms.div_euclid(1000));
     let (ticked, keep_awake) = match (prev_second, observed_sec) {
         // No rendered subagent tile read `run_clock`: only keep a 1 Hz wake when the open page
         // itself is a running subagent showing the composer status bar (which reads `NOW_SECOND`).
@@ -570,8 +618,23 @@ pub fn poll(host: &mut dyn AgentRowsHost, tx: &mut Tx) -> bool {
         }
     };
     if !keep_awake {
-        *host.agent_rows().poll_cache.borrow_mut() = None;
+        let fallback = poll_stamp
+            .is_none()
+            .then(|| (active_owned, running_fingerprint(host.running_sessions())));
         disarm_clock(host, tx);
+        *host.agent_rows().poll_cache.borrow_mut() = match (poll_stamp, fallback) {
+            (Some(s), _) => Some(PollFastState::Quiet {
+                stamp: Some(s),
+                active_sid: String::new(),
+                running_fp: (0, 0),
+            }),
+            (None, Some((sid, fp))) => Some(PollFastState::Quiet {
+                stamp: None,
+                active_sid: sid,
+                running_fp: fp,
+            }),
+            (None, None) => None,
+        };
         return false;
     }
     let next_due_ms = (second + 1) * 1000;
@@ -594,11 +657,10 @@ pub fn poll(host: &mut dyn AgentRowsHost, tx: &mut Tx) -> bool {
         });
         tx.wake_at_key(AGENT_ROWS_WAKE_KEY, due_clock);
     }
-    *host.agent_rows().poll_cache.borrow_mut() = Some(PollFastCache {
+    *host.agent_rows().poll_cache.borrow_mut() = Some(PollFastState::Armed {
         active_sid: active_owned,
-        shown_witness: Some(witness_owned),
+        witness: witness_owned,
         bar_running,
-        running_fp: (0, 0),
     });
     ticked
 }

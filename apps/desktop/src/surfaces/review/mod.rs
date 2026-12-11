@@ -235,7 +235,10 @@ struct RehydrateCheckStamp {
     layout: (u64, u64),
     plugins: (u64, u64),
     popup: (u64, u64),
+    sessions: (u64, u64),
+    source: (u64, u64),
     settings_pages: (u64, u64),
+    plugin_renders: u64,
     plugin_epoch: u64,
     contrib_epoch: u64,
     flags: u8,
@@ -250,9 +253,13 @@ static REVIEW_REHYDRATE_STAMP: Slot<RehydrateCheckCache> = Slot::new();
 fn rehydrate_check_stamp(s: &App) -> RehydrateCheckStamp {
     use rune::Tracked;
     let slots = &s.kernel.slots;
+    let active_has_dir = s
+        .active_session_id()
+        .is_some_and(|sid| s.session_untracked(sid).is_some_and(|i| !i.directory.is_empty()));
     let flags = u8::from(s.narrow())
         | (u8::from(s.settings_open()) << 1)
-        | (u8::from(s.fixture_run.stage.is_some()) << 2);
+        | (u8::from(s.fixture_run.stage.is_some()) << 2)
+        | (u8::from(active_has_dir) << 3);
     RehydrateCheckStamp {
         side: crate::panels::structural_version(s),
         review: (slots.cell_id(&REVIEW), slots.version(&REVIEW)),
@@ -260,9 +267,13 @@ fn rehydrate_check_stamp(s: &App) -> RehydrateCheckStamp {
         layout: (Tracked::id(&s.layout), Tracked::version(&s.layout)),
         plugins: (Tracked::id(&s.plugins), Tracked::version(&s.plugins)),
         popup: (Tracked::id(&s.popup), Tracked::version(&s.popup)),
+        sessions: crate::session_cost::sessions_structural_version(s),
+        source: (Tracked::id(&s.source), Tracked::version(&s.source)),
         settings_pages: slots
             .try_tracked(&crate::settings::SETTINGS_PAGES)
             .map_or((0, 0), |t| (Tracked::id(t), Tracked::version(t))),
+        // `plugin_host::ui::surfaces` bumps `plugins.renders` whenever a render updates `half.reads`.
+        plugin_renders: Tracked::untracked(&s.plugins).renders.get(),
         plugin_epoch: crate::plugin_host::epoch(),
         contrib_epoch: crate::plugin_host::contrib::epoch(),
         flags,

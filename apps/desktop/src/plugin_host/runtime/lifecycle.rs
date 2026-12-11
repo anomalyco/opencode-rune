@@ -35,7 +35,6 @@ pub fn drive(app: &mut App, i: usize, event: LifeEvent) {
             LifeEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, LogLevel::Error, &e),
         }
     }
-    clear_zero_vm_ready(app);
     crate::plugin_host::contrib::bump();
     bump();
     poll_state::mark_dirty(app);
@@ -420,22 +419,15 @@ struct BadgeScopeKey {
     checkout: (u64, u64),
 }
 
-/// Per-window untracked badge-scope & zero-VM poll cache (registered in `PluginHostFeature::register`).
+/// Per-window untracked badge-scope & running-VM count cache (registered in `PluginHostFeature::register`).
 #[derive(Default)]
 pub(crate) struct BadgeScopeStamp {
     badge: std::cell::Cell<Option<BadgeScopeKey>>,
     /// Cached `(plugins_id, plugins_ver, contrib_epoch, running_vm_count)`.
     running_vms: std::cell::Cell<(u64, u64, u64, u32)>,
-    /// Armed zero-VM quiescence `(armed_at, due_clock)` managed by `poll_state::quiescence`.
-    pub(super) zero_vm_ready: std::cell::Cell<Option<(f64, f64)>>,
 }
 
 pub(crate) static BADGE_SCOPE_STAMP: opencode_kernel::Slot<BadgeScopeStamp> = opencode_kernel::Slot::new();
-
-#[inline]
-pub(super) fn clear_zero_vm_ready(app: &App) {
-    if let Some(slot) = app.kernel.slots.try_untracked(&BADGE_SCOPE_STAMP) { slot.zero_vm_ready.set(None); }
-}
 
 /// O(1) cached count of running window-half plugin VMs for this window.
 #[inline]
@@ -455,19 +447,6 @@ pub(crate) fn running_vm_count(app: &App) -> u32 {
         .count() as u32
 }
 
-/// O(1) untracked probe for `tick_cadence`: true while zero window/app VMs are running and
-/// zero-VM quiescence is armed with no due dormant/view/event wakes.
-#[inline]
-pub(crate) fn is_zero_vm_quiescent(app: &App, now: f64) -> bool {
-    if running_vm_count(app) != 0 || app_half::has_running() { return false; }
-    let Some((armed_at, due)) = app.kernel.slots.try_untracked(&BADGE_SCOPE_STAMP).and_then(|s| s.zero_vm_ready.get()) else { return false };
-    let plugins = rune::Tracked::untracked(&app.plugins);
-    now.is_finite() && now >= armed_at && now + 1e-6 < due
-        && !plugins.asked.get() && plugins.dormant.asked.borrow().is_empty()
-        && plugins.events.borrow().is_empty() && plugins.pending_requests.borrow().is_empty()
-        && plugins.watcher.as_ref().is_none_or(|w| !w.has_ready())
-}
-
 #[inline]
 pub(super) fn metrics_flag_enabled() -> bool {
     static HAS_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -478,18 +457,17 @@ pub(super) fn metrics_flag_enabled() -> bool {
 /// store and contract changes, saved files, and steps their servers' sign-ins. At rest it enters
 /// no VM. `fresh`: app state may have moved since last poll (`App::poll_panels`).
 pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, watched_stamp: u64, transcript_stamp: (u64, u64), tx: &mut Tx) -> bool {
-    let (entry_epoch, entry_store_gen, now) = (epoch(), services::store::generation(), *app.clock);
-    let entry_wake_seq = rune::Tracked::untracked(&app.plugins).wake_seq.load(Ordering::Acquire);
-    let poll_snap = poll_state::PollSnap { now, watched_stamp, transcript_stamp, entry_epoch, entry_store_gen, entry_wake_seq };
-    // True zero-VM O(1) fast exit before `servers::poll_actions`, `dormant::readiness`,
-    // `host_queues_clean`, `app_half::probe_idle`, and `tooltip::poll`.
-    if !fresh && !app_half::has_running() && running_vm_count(app) == 0
-        && app.kernel.slots.try_untracked(&BADGE_SCOPE_STAMP).is_some_and(|s| s.zero_vm_ready.get().is_some())
-        && poll_state::check_quiescent(app, poll_snap, tx)
-    {
+    let now = *app.clock;
+    // True zero-VM O(1) fast exit via `PluginPollState::ZeroVmQuiescent` before
+    // `servers::poll_actions`, `dormant::readiness`, `host_queues_clean`, `app_half::probe_idle`,
+    // and `tooltip::poll`.
+    if !fresh && poll_state::check_zero_vm_quiescent(app, now, tx) {
         app.plugins.clock.set(now);
         return false;
     }
+    let (entry_epoch, entry_store_gen) = (epoch(), services::store::generation());
+    let entry_wake_seq = rune::Tracked::untracked(&app.plugins).wake_seq.load(Ordering::Acquire);
+    let poll_snap = poll_state::PollSnap { now, watched_stamp, transcript_stamp, entry_epoch, entry_store_gen, entry_wake_seq };
     if fresh {
         if let Some(slot) = app.kernel.slots.try_untracked(&BADGE_SCOPE_STAMP) { slot.badge.set(None); }
         dormant::prune_mismatched_badges(app);
@@ -519,7 +497,6 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, watched_stamp: u
         let ui_changed = crate::plugin_host::ui::tooltip::poll(app, tx)
             | crate::plugin_host::services::composer_state::poll_route(app);
         if ui_changed {
-            clear_zero_vm_ready(app);
             poll_state::mark_dirty(app);
             rune::Tracked::touch(&app.plugins);
         }
