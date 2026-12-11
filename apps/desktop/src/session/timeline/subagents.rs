@@ -486,7 +486,7 @@ impl Feature<App> for SubagentsFeature {
             .after("escape.home_menu"),
         );
         builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.shells", |s, now, tx| {
-            let now_ms = *rune::Tracked::untracked(&s.now_ms);
+            let now_ms = *s.now_ms;
             let prev = s.kernel.slots.untracked(&POLL_STAMP).0.get();
             let quick = quick_stamp(s);
             let timers_quiet = s.kernel.slots.untracked(&SHELLS).timers_quiet(now_ms, now);
