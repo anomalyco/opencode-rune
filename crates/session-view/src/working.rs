@@ -664,15 +664,19 @@ fn label_str<S: TimelineHost>(s: &S, p: &Pal, session: &str, on: bool, is_live: 
     };
     if !is_live && finishing_pass.is_none() && since.is_some() { return base; }
     let lit = weak.mix(strong, s.knobs().get(&WORKING_INTENSITY));
-    if let Some((b, at, p_at, rem)) = finishing_pass.filter(|(_, _, _, rem)| rem.is_finite() && *rem > 1e-3) {
+    if let Some((b, at, p_at, rem)) = finishing_pass {
+        if !rem.is_finite() || rem <= 1e-3 {
+            // Sweep has effectively finished (<= 1 ms left): drop the outgoing shimmer cleanly
+            // instead of retaining its steady loop 1 frame out of phase with the incoming face.
+            return if is_live { base.child(sheen(run, words, font, lit, b)) } else { base };
+        }
         let here = b.x0 + p_at * (b.x1 - b.x0);
         // Per-relabel key so outgoing & incoming faces both mount fresh at `loop_start` (`t + dt`)
         // instead of `retime_with_times` restarting an existing track 1 frame early at `t`.
         let key = format!("sheen-fin-{:x}", at.to_bits());
         return base.child(sheen_slide(&key, words, font, lit, Band { x0: here, period: rem, ..b }, 0.0, Some(1)));
     }
-    let b = finishing_pass.map_or_else(|| band_of(s, words), |(b, _, _, _)| b);
-    base.child(sheen(run, words, font, lit, b))
+    base.child(sheen(run, words, font, lit, band_of(s, words)))
 }
 
 /// Another running label in the Working label's light (Desktop's `TextShimmer`, as a running
