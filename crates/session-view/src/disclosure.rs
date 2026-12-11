@@ -225,6 +225,7 @@ impl Disclosures {
                 (d.is_open() || matches!(d, Disclosure::Shutting { .. }))
                     && k.contains("-file-")
                     && k.contains("/file:")
+                    && !k.contains("/gap:")
             })
     }
 

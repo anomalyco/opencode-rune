@@ -11,14 +11,62 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{El, Span, col, el, row, text};
+use rune::{El, Icon, Span, Tx, col, el, icon, row, text};
 use rune_kit::diff::{FileDiff, Line, LineKind};
 use rune_kit::syntax::{Highlight, SyntaxTheme};
 use rustc_hash::FxHasher;
 
-use super::diff_cache::{Item, PreparedDiff};
+use super::diff_cache::{GapSpan, Item, PreparedDiff, file_gaps};
+use crate::TimelineHost;
+use crate::focus::FocusExt;
 use crate::palette::Pal;
-use crate::style::{CODE, INSTANT, readable};
+use crate::style::{CODE, INSTANT, UI, readable};
+
+static EXPAND_GAP: Icon = Icon {
+    name: "timeline-diff-expand-gap",
+    view: 16.0,
+    body: r#"<path fill="currentColor" d="M11.47 9.47a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 1 1 1.06-1.06L8 12.94zM7.526 1.418a.75.75 0 0 1 1.004.052l4 4a.75.75 0 1 1-1.06 1.06L8 3.06 4.53 6.53a.75.75 0 1 1-1.06-1.06l4-4z"/>"#,
+};
+
+/// Parses a unified patch string into a [`FileDiff`], folding eligible single-hunk whole-file
+/// patches (such as `GET /api/session/:id/diff` full-context diffs) down to `TEXT_CONTEXT`
+/// unchanged lines around each change while keeping source-backed lines for expandable gaps.
+/// Normal narrow-context patches, pure-add/pure-delete files, and bare `@@ ` hunks stay intact.
+pub(super) fn parse_patch(path: &str, added: bool, deleted: bool, patch: &str) -> FileDiff {
+    let trimmed = patch.trim_start();
+    let parsed = if trimmed.starts_with("@@ ") {
+        let old_hdr = if added {
+            Cow::Borrowed("/dev/null")
+        } else {
+            Cow::Owned(format!("a/{path}"))
+        };
+        let new_hdr = if deleted {
+            Cow::Borrowed("/dev/null")
+        } else {
+            Cow::Owned(format!("b/{path}"))
+        };
+        let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{patch}");
+        rune_kit::diff::parse_folded(&full, super::TEXT_CONTEXT)
+            .into_iter()
+            .next()
+    } else {
+        rune_kit::diff::parse_folded(patch, super::TEXT_CONTEXT)
+            .into_iter()
+            .next()
+    };
+    match parsed {
+        Some(mut fd) => {
+            if fd.old_path.is_none() && fd.new_path.is_none() {
+                fd.new_path = Some(path.to_owned());
+            }
+            if !file_gaps(&fd).iter().any(|g| g.len > 0) {
+                fd.strip_sources();
+            }
+            fd
+        }
+        None => FileDiff::from_texts_with_context(path, "", "", super::TEXT_CONTEXT),
+    }
+}
 
 /// Pierre's row height (`--diffs-line-height`).
 const ROW: f32 = 24.0;
@@ -93,6 +141,16 @@ impl StackRowKey {
                 k.push_bytes(b"sep-");
                 k.push_dec(hi);
             }
+            Item::Gap(gi) => {
+                k.push_bytes(b"gap-");
+                k.push_dec(gi);
+            }
+            Item::GapLine(gi, off) => {
+                k.push_bytes(b"gl-");
+                k.push_dec(gi);
+                k.push_bytes(b"-");
+                k.push_dec(off);
+            }
             Item::Line(hi, li) => {
                 k.push_bytes(b"l-");
                 k.push_dec(hi);
@@ -112,6 +170,16 @@ impl StackRowKey {
             Item::Separator(hi) => {
                 k.push_bytes(b"-s-");
                 k.push_dec(hi);
+            }
+            Item::Gap(gi) => {
+                k.push_bytes(b"-g-");
+                k.push_dec(gi);
+            }
+            Item::GapLine(gi, off) => {
+                k.push_bytes(b"-c-");
+                k.push_dec(gi);
+                k.push_bytes(b"-");
+                k.push_dec(off);
             }
             Item::Line(hi, li) => {
                 k.push_bytes(b"-l-");
@@ -200,7 +268,7 @@ impl Look {
     fn new(p: &Pal, fd: &FileDiff, plain_add: bool) -> Look {
         let font = CODE.lh(ROW);
         let ch = rune::text::measure("0", &[], font, None).0;
-        let most = fd.hunks.iter().map(|h| (h.old_start + h.old_count).max(h.new_start + h.new_count)).max().unwrap_or(1);
+        let most = fd.last_line().max(1);
         // Numbers sit 2ch in (room for the bar), right-aligned in at least 3ch; code starts 2ch on.
         let digits = most.checked_ilog10().map_or(1, |d| d as usize + 1).max(3);
         let numbers = ch * (2.0 + digits as f32);
@@ -261,35 +329,194 @@ impl Look {
         line
     }
 
+    fn context_line_el(&self, line_text: &str, number: Option<u32>, highlights: &[Highlight]) -> El {
+        let p = &self.p;
+        let spans = self.theme.spans(highlights, 0);
+        let (shown, spans) = expand_tabs(line_text, spans);
+        let mut num_buf = [0u8; 16];
+        let num_str = number.map_or("", |n| fmt_line_no(n, &mut num_buf));
+        let (font, ch) = (self.font, self.ch);
+        row()
+            .w_full()
+            .min_h(ROW)
+            .items_start()
+            .child(
+                row().key("n").w(self.numbers).h(ROW).justify_end().center_y()
+                    .child(text(num_str).font(font).color(p.faint)),
+            )
+            .child(
+                readable(
+                    p,
+                    text(shown)
+                        .font(font)
+                        .color(p.syntax.parameter)
+                        .spans(spans)
+                        .span_radius(3.0)
+                        .wrap_anywhere(),
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .pl(2.0 * ch)
+                .pr(ch),
+            )
+            .hover(p.diff.hover)
+            .hover_motion(INSTANT, INSTANT)
+    }
+
+    fn gap_el<S: TimelineHost>(&self, gap: GapSpan, gap_key: String) -> El {
+        let p = &self.p;
+        let hidden = gap.len;
+        let shown = if hidden == 1 {
+            "… 1 unchanged line".to_owned()
+        } else {
+            format!("… {hidden} unchanged lines")
+        };
+        let a11y = opencode_i18n::t!("rune.diff.showHidden", count = hidden);
+        row()
+            .w_full()
+            .h(ROW)
+            .center_y()
+            .fill(p.diff.separator)
+            .hover(p.diff.hover)
+            .hover_motion(INSTANT, INSTANT)
+            .role("button")
+            .label(a11y)
+            .focus_default(p)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                s.expanded_mut().insert(gap_key.clone());
+            })
+            .child(
+                row()
+                    .key("n")
+                    .w(self.numbers)
+                    .h(ROW)
+                    .center()
+                    .child(icon(&EXPAND_GAP, 14.0).color(p.faint)),
+            )
+            .child(
+                text(shown)
+                    .key("words")
+                    .font(UI.lh(ROW))
+                    .color(p.faint)
+                    .pl(2.0 * self.ch)
+                    .pr(self.ch),
+            )
+    }
+
     fn separator_el(&self) -> El {
         el().w_full().h(ROW).fill(self.p.diff.separator)
     }
 }
 
+fn gap_is_open<S: TimelineHost>(s: &S, gap_prefix: &str, gi: usize) -> bool {
+    let mut buf = [0u8; 16];
+    let idx_str = fmt_line_no(gi as u32, &mut buf);
+    s.expanded()
+        .get_parts(gap_prefix, "/gap:", idx_str)
+        .is_some_and(crate::disclosure::Disclosure::is_open)
+}
+
+fn resolve_items<S: TimelineHost>(
+    s: &S,
+    prepared: &PreparedDiff,
+    gap_prefix: &str,
+) -> (Option<Rc<[Item]>>, u64) {
+    let gaps = prepared.gaps();
+    if gaps.is_empty() || s.expanded().none_touched() {
+        return (None, 0);
+    }
+    let mut any_open = false;
+    let mut expand_h = FxHasher::default();
+    for g in gaps {
+        if g.len > 0 && gap_is_open(s, gap_prefix, g.index) {
+            any_open = true;
+            g.index.hash(&mut expand_h);
+        }
+    }
+    if !any_open {
+        return (None, 0);
+    }
+    let mut items = Vec::with_capacity(prepared.items().len());
+    for &item in prepared.items() {
+        match item {
+            Item::Gap(gi) if gap_is_open(s, gap_prefix, gi) => {
+                if let Some(g) = gaps.get(gi) {
+                    items.extend((0..g.len as usize).map(|off| Item::GapLine(gi, off)));
+                }
+            }
+            other => items.push(other),
+        }
+    }
+    (Some(Rc::from(items)), expand_h.finish() | 1)
+}
+
+struct VirtualItems {
+    prepared: Arc<PreparedDiff>,
+    expanded: Option<Rc<[Item]>>,
+    expand_stamp: u64,
+}
+
+impl VirtualItems {
+    #[inline]
+    fn slice(&self) -> &[Item] {
+        self.expanded
+            .as_deref()
+            .unwrap_or_else(|| self.prepared.items())
+    }
+}
+
 /// `fd`'s hunks, each line on its own row; pass `plain_add = true` for newly created files
-/// (`timeline-next.css:89-96`) so code reads plain without green addition washes, and a per-card
+/// (`timeline-next.css:89-96`) so code reads plain without green addition washes, `gap_prefix`
+/// scoping expandable unchanged-line disclosures under the enclosing file card, and a per-card
 /// `scope` identifying this mounted diff instance so virtualized row memos never collide across
 /// cards sharing a [`PreparedDiff`].
-pub(super) fn view<S: 'static>(p: &Pal, fd: Rc<FileDiff>, plain_add: bool, scope: u64) -> El {
+pub(super) fn view<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    fd: Rc<FileDiff>,
+    plain_add: bool,
+    gap_prefix: &str,
+    scope: u64,
+) -> El {
     let look = Look::new(p, &fd, plain_add);
     let prepared = super::diff_cache::prepare(&fd, language(&fd));
+    let (expanded, expand_stamp) = resolve_items(s, &prepared, gap_prefix);
+    let items: &[Item] = expanded.as_deref().unwrap_or_else(|| prepared.items());
     // Code reads left to right in any window: numbers and bars at the left.
     let out = col().key("diff").dir(rune::Direction::Ltr).w_full().fill(p.code_bg);
-    if prepared.items().len() > VIRTUAL {
-        return virtual_view::<S>(look, fd, prepared, scope, out);
+    if items.len() > VIRTUAL {
+        let rows = VirtualItems { prepared, expanded, expand_stamp };
+        return virtual_view::<S>(look, fd, rows, Rc::from(gap_prefix), scope, out);
     }
     let mut out = out;
-    for (hi, h) in fd.hunks.iter().enumerate() {
-        if hi > 0 {
-            let key = StackRowKey::unscoped(Item::Separator(hi));
-            out = out.child(look.separator_el().key(key.as_str()));
-        }
-        let hunk = prepared.hunk(hi, h);
-        for (li, l) in h.lines.iter().enumerate() {
-            let highlights: &[Highlight] = hunk.map_or(&[], |cached| cached.line_highlights(li));
-            let key = StackRowKey::unscoped(Item::Line(hi, li));
-            out = out.child(look.line_el(l, highlights).key(key.as_str()));
-        }
+    for &item in items {
+        let key = StackRowKey::unscoped(item);
+        let row_el = match item {
+            Item::Separator(_) => look.separator_el(),
+            Item::Gap(gi) => {
+                let gap = prepared.gaps()[gi];
+                look.gap_el::<S>(gap, format!("{gap_prefix}/gap:{gi}"))
+            }
+            Item::GapLine(gi, off) => {
+                let gap = prepared.gaps()[gi];
+                let old_no = gap.old_start.saturating_add(off as u32);
+                let new_no = gap.new_start.saturating_add(off as u32);
+                let highlights: &[Highlight] = prepared
+                    .gap_hunk(gi, &fd)
+                    .map_or(&[], |cached| cached.line_highlights(off));
+                let line_text = fd.context_line(old_no, new_no).unwrap_or("");
+                look.context_line_el(line_text, Some(new_no), highlights)
+            }
+            Item::Line(hi, li) => {
+                let h = &fd.hunks[hi];
+                let highlights: &[Highlight] = prepared
+                    .hunk(hi, h)
+                    .map_or(&[], |cached| cached.line_highlights(li));
+                look.line_el(&h.lines[li], highlights)
+            }
+        };
+        out = out.child(row_el.key(key.as_str()));
     }
     out
 }
@@ -299,31 +526,32 @@ pub(super) fn view<S: 'static>(p: &Pal, fd: Rc<FileDiff>, plain_add: bool, scope
 /// [`PreparedDiff`]. Virtual row keys and `rune::memo` IDs share the exact same per-card scoped
 /// key string so memo hits match `virtual_rows` keys with zero `row.set_key` reallocations and
 /// never collide when multiple cards share one [`PreparedDiff`].
-fn virtual_view<S: 'static>(
+fn virtual_view<S: TimelineHost>(
     look: Look,
     fd: Rc<FileDiff>,
-    prepared: Arc<PreparedDiff>,
+    rows: VirtualItems,
+    gap_prefix: Rc<str>,
     scope: u64,
     out: El,
 ) -> El {
-    let count = prepared.items().len();
-    let version = (prepared.rows_version(), scope);
-    let prepared_id = prepared.id();
-    let memoize_rows = prepared.was_cached();
-    let keys = Arc::clone(&prepared);
+    let count = rows.slice().len();
+    let version = (rows.prepared.rows_version(), scope, rows.expand_stamp);
+    let prepared_id = rows.prepared.id();
+    let memoize_rows = rows.prepared.was_cached();
+    let keys_prepared = Arc::clone(&rows.prepared);
+    let keys_expanded = rows.expanded.clone();
     out.growth(rune::GrowthSpec::default())
         .virtual_rows(
             count,
             ROW,
             move |_: &S, i| {
-                Cow::Owned(
-                    StackRowKey::scoped(scope, keys.items()[i])
-                        .as_str()
-                        .to_owned(),
-                )
+                let items = keys_expanded
+                    .as_deref()
+                    .unwrap_or_else(|| keys_prepared.items());
+                Cow::Owned(StackRowKey::scoped(scope, items[i]).as_str().to_owned())
             },
             move |_: &S, i| {
-                let item = prepared.items()[i];
+                let item = rows.slice()[i];
                 match item {
                     Item::Separator(hi) if memoize_rows => {
                         let key = StackRowKey::scoped(scope, item);
@@ -332,6 +560,49 @@ fn virtual_view<S: 'static>(
                         })
                     }
                     Item::Separator(_) => look.separator_el(),
+                    Item::Gap(gi) if memoize_rows => {
+                        let gap = rows.prepared.gaps()[gi];
+                        let key = StackRowKey::scoped(scope, item);
+                        let locale = opencode_i18n::locale().id();
+                        rune::memo(
+                            key.as_str(),
+                            (prepared_id, gi, gap.len, look.pal_stamp, locale),
+                            || look.gap_el::<S>(gap, format!("{gap_prefix}/gap:{gi}")),
+                        )
+                    }
+                    Item::Gap(gi) => {
+                        let gap = rows.prepared.gaps()[gi];
+                        look.gap_el::<S>(gap, format!("{gap_prefix}/gap:{gi}"))
+                    }
+                    Item::GapLine(gi, off) if memoize_rows => {
+                        let gap = rows.prepared.gaps()[gi];
+                        let old_no = gap.old_start.saturating_add(off as u32);
+                        let new_no = gap.new_start.saturating_add(off as u32);
+                        let key = StackRowKey::scoped(scope, item);
+                        rune::memo(
+                            key.as_str(),
+                            (prepared_id, gi, off, look.pal_stamp, new_no),
+                            || {
+                                let highlights: &[Highlight] = rows
+                                    .prepared
+                                    .gap_hunk(gi, &fd)
+                                    .map_or(&[], |cached| cached.line_highlights(off));
+                                let line_text = fd.context_line(old_no, new_no).unwrap_or("");
+                                look.context_line_el(line_text, Some(new_no), highlights)
+                            },
+                        )
+                    }
+                    Item::GapLine(gi, off) => {
+                        let gap = rows.prepared.gaps()[gi];
+                        let old_no = gap.old_start.saturating_add(off as u32);
+                        let new_no = gap.new_start.saturating_add(off as u32);
+                        let highlights: &[Highlight] = rows
+                            .prepared
+                            .gap_hunk(gi, &fd)
+                            .map_or(&[], |cached| cached.line_highlights(off));
+                        let line_text = fd.context_line(old_no, new_no).unwrap_or("");
+                        look.context_line_el(line_text, Some(new_no), highlights)
+                    }
                     Item::Line(hi, li) if memoize_rows => {
                         let h = &fd.hunks[hi];
                         let l = &h.lines[li];
@@ -352,7 +623,8 @@ fn virtual_view<S: 'static>(
                                 l.changes.as_slice(),
                             ),
                             || {
-                                let highlights: &[Highlight] = prepared
+                                let highlights: &[Highlight] = rows
+                                    .prepared
                                     .hunk(hi, h)
                                     .map_or(&[], |cached| cached.line_highlights(li));
                                 look.line_el(l, highlights)
@@ -361,7 +633,8 @@ fn virtual_view<S: 'static>(
                     }
                     Item::Line(hi, li) => {
                         let h = &fd.hunks[hi];
-                        let highlights: &[Highlight] = prepared
+                        let highlights: &[Highlight] = rows
+                            .prepared
                             .hunk(hi, h)
                             .map_or(&[], |cached| cached.line_highlights(li));
                         look.line_el(&h.lines[li], highlights)

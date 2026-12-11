@@ -94,13 +94,18 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn diff(&self, path: &str) -> std::rc::Rc<FileDiff> {
+    fn diff(&self, path: &str, kind: Kind) -> std::rc::Rc<FileDiff> {
         match self {
-            Source::Patch(_) | Source::LazyPatch { .. } => std::rc::Rc::new(
-                self.patch_cow()
-                    .and_then(|p| parse(&p).into_iter().next())
-                    .unwrap_or_else(|| FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
-            ),
+            Source::Patch(_) | Source::LazyPatch { .. } => match self.patch_cow() {
+                Some(p) => {
+                    let mut h = rustc_hash::FxHasher::default();
+                    (kind as u8, p.as_ref()).hash(&mut h);
+                    cached_fallback_diff("patch", h.finish(), path, || {
+                        super::diff::parse_patch(path, kind == Kind::Add, kind == Kind::Delete, &p)
+                    })
+                }
+                None => std::rc::Rc::new(FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
+            },
             Source::LazyInput(call) => cached_open_input_diff(call, path),
             Source::LazyFile { .. } => std::rc::Rc::new(FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
         }
@@ -141,7 +146,7 @@ fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
     })
 }
 
-const OPEN_DIFFS_CAP: usize = 4;
+const OPEN_DIFFS_CAP: usize = 8;
 const OPEN_DIFFS_MAX_BYTES: usize = 4 << 20;
 type OpenDiffKey = (Box<str>, u64, Box<str>);
 
@@ -312,7 +317,7 @@ impl Item<'_> {
                 .entries
                 .iter()
                 .filter(|e| !matches!(e.source, Source::LazyFile { .. }))
-                .map(|e| e.source.diff(e.path))
+                .map(|e| e.source.diff(e.path, e.kind))
                 .collect(),
         }
     }
@@ -642,13 +647,15 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
             .children(diffs.into_iter().enumerate().map(|(di, fd)| {
                 let mut sh = std::collections::hash_map::DefaultHasher::new();
                 (s.timeline_frame(), cx.session, &k, di).hash(&mut sh);
-                super::diff::view::<S>(p, fd, plain_add, sh.finish())
+                let gap_prefix = format!("{k}/d{di}");
+                super::diff::view::<S>(s, p, fd, plain_add, &gap_prefix, sh.finish())
             }));
         if let Some(msg) = item.last_lazy_file_msg() {
             let fb_kind = if has_patches { Kind::Update } else { kind };
             let mut sh = std::collections::hash_map::DefaultHasher::new();
             (s.timeline_frame(), cx.session, &k, diff_count).hash(&mut sh);
-            views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, sh.finish()));
+            let fb_prefix = format!("{k}/fb");
+            views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish())));
         }
         // Flush under the row, 1 pt up so a uniform 1 pt border overlaps the header's bottom
         // border cleanly and paints continuous rounded bottom corners (non-uniform `border_sides`
