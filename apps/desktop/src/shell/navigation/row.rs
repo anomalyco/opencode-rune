@@ -290,6 +290,8 @@ fn render_session_row(
     let multi_selected = crate::view::sidebar::selection::is_selected(s, &sel_key);
     let highlighted = sr.selected || multi_selected;
     let (sel_press, sel_ctx) = (sel_key.clone(), sel_key);
+    let draggable = sr.pinned && sr.depth == 0 && !sr.archived;
+    let uid_press = sr.uid().to_owned();
     let row_el = row()
         .key(format!("nav-row-{}", sr.uid()))
         .role("button")
@@ -310,6 +312,9 @@ fn render_session_row(
         .hover(if highlighted { p.pressed } else { p.hover })
         .press(p.pressed)
         .on_press(move |s: &mut App, tx: &mut Tx| {
+            if draggable && super::pin_drag::take_press(s, &uid_press) {
+                return;
+            }
             if crate::view::sidebar::selection::handle_press(s, &sel_press, tx) {
                 return;
             }
@@ -330,6 +335,7 @@ fn render_session_row(
         })
         .child(body)
         .children(inline);
+    let row_el = if draggable { pinned_drag(s, row_el, sr.uid()) } else { row_el };
     let row_el = if muted {
         let tab_status = match sr.status {
             Status::Working => Some(rune_kit::shell::TabItemStatus::Busy),
@@ -356,3 +362,25 @@ fn render_session_row(
     }
     wrap
 }
+
+/// A pinned row reorders by dragging (`pin_drag.rs`): it reports where it lays out, follows the
+/// pointer above its neighbours while lifted, and steps aside as another passes it.
+fn pinned_drag(s: &App, row_el: El, uid: &str) -> El {
+    let drag = s.kernel.slots.get(&super::pin_drag::PIN_DRAG);
+    let (rect_uid, drag_uid) = (uid.to_owned(), uid.to_owned());
+    let row_el = row_el
+        .on_layout_tx(move |s: &mut App, rect: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            super::pin_drag::note_rect(s, &rect_uid, rect);
+        })
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| super::pin_drag::on_drag(s, &drag_uid, d, tx))
+        .offset(0.0, drag.offset(uid));
+    if drag.lifted(uid) {
+        row_el.raise().offset_motion(rune::Anim::INSTANT)
+    } else {
+        row_el.offset_motion(PIN_GLIDE)
+    }
+}
+
+/// The spring rows step aside on (`view/sidebar/sections` `GLIDE`).
+const PIN_GLIDE: rune::Spring = rune::Spring::new(0.26, 0.0);
