@@ -180,8 +180,11 @@ fn scrub_scoped_pair(raw: &str) -> Option<String> {
     Some(format!("{srv}\0{rest}"))
 }
 
-/// `packages/app/src/runtime/server/api.ts` authenticates as `opencode`. Userinfo in
-/// the URL does not select an account; retain only an explicitly configured proxy username.
+/// Official Desktop (`packages/app/src/runtime/server/api.ts:6-8` & `packages/server/src/auth.ts`)
+/// always authenticates as `opencode` (`btoa("opencode:" + password)`) and ignores any saved
+/// `username` field on disk; `opencode serve` rejects other usernames with 401. Drop Electron's
+/// ignored `username` on migration while preserving `url`, `password`, `displayName`, `label`,
+/// and `authToken`.
 fn scrub_server_entry(entry: &Value) -> Option<Value> {
     if entry.get("type").and_then(Value::as_str).is_some_and(|t| t != "http") {
         return None;
@@ -189,9 +192,6 @@ fn scrub_server_entry(entry: &Value) -> Option<Value> {
     let base = entry.get("http").unwrap_or(entry);
     let parsed = parse_clean_http_url(base.as_str().or_else(|| base.get("url")?.as_str())?)?;
     let mut http = json!({ "url": parsed.url });
-    if let Some(user) = base.get("username").and_then(nonempty_str) {
-        http["username"] = Value::from(user);
-    }
     if parsed.same_origin
         && let Some(password) = base.get("password").and_then(nonempty_str).or(parsed.password.as_deref())
     {
@@ -209,8 +209,8 @@ fn scrub_server_entry(entry: &Value) -> Option<Value> {
     Some(clean)
 }
 
-/// Preserve first position and metadata. Credentials move as one pair: a password
-/// from the other record must not inherit an unrelated account name.
+/// Preserve first position and metadata. Credentials move as one pair: a password adopted from
+/// Desktop authenticates as `opencode` and must not inherit an unrelated Rune `username`.
 pub(super) fn union_http(entries: impl IntoIterator<Item = Value>) -> (Vec<Value>, HashSet<String>) {
     let mut out: Vec<Value> = Vec::new();
     let mut positions = HashMap::<String, usize>::new();
@@ -234,9 +234,6 @@ pub(super) fn union_http(entries: impl IntoIterator<Item = Value>) -> (Vec<Value
                 if let Some(marker) = other.get("authToken") { first["authToken"] = marker.clone(); }
                 let http = first["http"].as_object_mut().expect("HTTP base is an object");
                 http.remove("username");
-                if let Some(user) = other["http"].get("username") {
-                    http.insert("username".into(), user.clone());
-                }
                 http.insert("password".into(), other["http"]["password"].clone());
             }
             for field in ["displayName", "label", "authToken"] {
@@ -297,8 +294,8 @@ fn limit_history(mut server: Value, cap: usize, notes: &mut Vec<String>) -> Stri
 
 /// Allow-lists and normalizes Official's `opencode.global.dat / server` JSON for seamless cutover:
 /// - Preserves server `list` order, `type`, `displayName`, `label`, `http.url` (normalized),
-///   `http.username`, and `http.password` so password-protected remote servers stay connected
-///   without 401 failures (matching `apps/desktop/src/workspace/servers/mod.rs:101-134`).
+///   and `http.password` (dropping Electron's ignored `http.username`) so password-protected remote
+///   servers stay connected without 401 failures (matching `packages/app/src/runtime/server/api.ts:6-8`).
 /// - Retains the boolean pairing marker and strips URL query and fragment.
 /// - Validates `usedProjectIDs` (preserving exact project ordering per server scope),
 ///   `lastProjectID`, `hostnames`, `projects`, and `hidden`.

@@ -243,18 +243,22 @@ impl<'a> OfficialState<'a> {
         Ok(self.legacy.namespace(name).is_some_and(|m| m.contains_key(key)))
     }
 
-    /// Returns true if `(name, key)` exists in SQLite `state` and exceeded `max_bytes`.
+    /// Returns true if `(name, key)` exists in SQLite `state` (or legacy `.dat`) and exceeded `max_bytes`.
     pub(super) fn is_oversized(&self, name: &str, key: &str, max_bytes: usize) -> bool {
-        let Some(conn) = self.conn else { return false };
-        if !self.has_state {
-            return false;
+        if let Some(conn) = self.conn
+            && self.has_state
+        {
+            let cap = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            match conn
+                .prepare_cached("SELECT LENGTH(CAST(value AS BLOB)) > ?3 FROM state WHERE name = ?1 AND key = ?2")
+                .and_then(|mut s| s.query_row((name, key, cap), |r| r.get::<_, bool>(0)).optional())
+            {
+                Ok(Some(over)) => return over,
+                Ok(None) => {}
+                Err(_) => return false,
+            }
         }
-        let cap = i64::try_from(max_bytes).unwrap_or(i64::MAX);
-        conn.prepare_cached("SELECT LENGTH(CAST(value AS BLOB)) > ?3 FROM state WHERE name = ?1 AND key = ?2")
-            .and_then(|mut s| s.query_row((name, key, cap), |r| r.get::<_, bool>(0)).optional())
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+        self.legacy.namespace(name).and_then(|m| m.get(key)).is_some_and(|v| v.len() > max_bytes)
     }
 
     /// Reads all `Persist.serverGlobal(scope, base_key)` rows from `opencode.global.dat`:
@@ -262,8 +266,14 @@ impl<'a> OfficialState<'a> {
     /// - `<scope>\0<base_key>` -> scope `<scope>`
     ///
     /// Uses `CAST(key AS BLOB)` matching so embedded NUL bytes are handled accurately in SQLite.
-    pub(super) fn list_server_global(&self, base_key: &str, max_bytes: usize) -> Result<Vec<(String, String)>, String> {
+    pub(super) fn list_server_global(
+        &self,
+        base_key: &str,
+        max_bytes: usize,
+        notes: &mut Vec<String>,
+    ) -> Result<Vec<(String, String)>, String> {
         let mut seen = HashMap::<String, Option<String>>::new();
+        let mut oversized = 0usize;
         let suffix = format!("\0{base_key}");
         let suffix_bytes = suffix.as_bytes();
 
@@ -278,10 +288,13 @@ impl<'a> OfficialState<'a> {
                 )
                 .map_err(|e| fail(format_args!("prepare serverGlobal {base_key}: {e}")))?;
             let rows = stmt
-                .query_map((cap, base_key.as_bytes(), suffix_bytes), |r| Ok((r.get::<_, Vec<u8>>(0)?, self.bounded_text(r, 1)?)))
+                .query_map((cap, base_key.as_bytes(), suffix_bytes), |r| {
+                    let over = matches!(r.get_ref(1)?, rusqlite::types::ValueRef::Null);
+                    Ok((r.get::<_, Vec<u8>>(0)?, self.bounded_text(r, 1)?, over))
+                })
                 .map_err(|e| fail(format_args!("query serverGlobal {base_key}: {e}")))?;
             for item in rows {
-                let (kbytes, val_opt) = item.map_err(|e| fail(format_args!("read serverGlobal {base_key}: {e}")))?;
+                let (kbytes, val_opt, over) = item.map_err(|e| fail(format_args!("read serverGlobal {base_key}: {e}")))?;
                 let scope = if kbytes == base_key.as_bytes() {
                     "local".to_owned()
                 } else if let Some(prefix) = kbytes.strip_suffix(suffix_bytes)
@@ -293,15 +306,15 @@ impl<'a> OfficialState<'a> {
                 } else {
                     continue;
                 };
+                if over {
+                    oversized += 1;
+                }
                 seen.insert(scope, val_opt);
             }
         }
 
         if let Some(ns) = self.legacy.namespace("opencode.global.dat") {
             for (k, v) in ns {
-                if v.len() > max_bytes {
-                    continue;
-                }
                 let scope = if k == base_key {
                     "local".to_owned()
                 } else if let Some(prefix) = k.strip_suffix(&suffix)
@@ -312,10 +325,21 @@ impl<'a> OfficialState<'a> {
                 } else {
                     continue;
                 };
-                seen.entry(scope).or_insert_with(|| Some(v.clone()));
+                if seen.contains_key(&scope) {
+                    continue;
+                }
+                if v.len() > max_bytes {
+                    oversized += 1;
+                    seen.insert(scope, None);
+                    continue;
+                }
+                seen.insert(scope, Some(v.clone()));
             }
         }
 
+        if oversized > 0 {
+            notes.push(format!("skipped {oversized} oversized opencode.global.dat/{base_key} row(s) (> {max_bytes} B)"));
+        }
         let mut out: Vec<(String, String)> = seen.into_iter().filter_map(|(scope, value)| Some((scope, value?))).collect();
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(out)

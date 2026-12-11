@@ -42,29 +42,23 @@ pub(in super::super) fn collect_global_rows(
     } else if state.exists("opencode.global.dat", "server")? || state.exists("default.dat", "server.v3")? {
         notes.push("skipped non-text, invalid UTF-8 or oversized Desktop server record (2 MiB read cap)".into());
     }
-    let mut push = |key: &str, val: String| {
-        if val.len() <= MAX_GLOBAL_ROW_BYTES && val.len() <= *budget {
-            *budget -= val.len();
-            rows.push(("opencode.global.dat".to_owned(), key.to_owned(), val));
-        } else {
-            notes.push(format!("omitted opencode.global.dat/{key} (global byte budget reached)"));
-        }
-    };
     collect_batch(
         state,
         &[("home.servers", sanitize_home_servers), ("model", sanitize_model), ("model.presets", sanitize_model_presets)],
-        &mut push,
+        &mut rows,
+        budget,
+        notes,
     )?;
-    if let Some(providers) = collect_models_providers(state)? {
-        push("settings-v2.models.providers", providers);
+    if let Some(providers) = collect_models_providers(state, notes)? {
+        push_global_row(&mut rows, budget, notes, "settings-v2.models.providers", providers);
     }
 
     let mut raw_review_panel = None;
-    if let Some(raw) = state.get("opencode.global.dat", "review-panel-v2", 16 * 1024)?
+    if let Some(raw) = read_global_row(state, "review-panel-v2", 16 * 1024, notes)?
         && let Ok(v) = serde_json::from_str::<Value>(&raw)
     {
         if let Some(clean) = sanitize_review_panel(&v) {
-            push("review-panel-v2", clean);
+            push_global_row(&mut rows, budget, notes, "review-panel-v2", clean);
         }
         raw_review_panel = Some(v);
     }
@@ -90,39 +84,74 @@ pub(in super::super) fn collect_global_rows(
             }),
             ("chatgpt-usage-limit", |r: &str| sanitize_nullable_timestamp(r, "lastSeenAt", i64::MAX)),
         ],
-        &mut push,
+        &mut rows,
+        budget,
+        notes,
     )?;
 
-    if let Some(raw) = state.get("opencode.global.dat", "free-limit", 4096)?
+    if let Some(raw) = read_global_row(state, "free-limit", 4096, notes)?
         && let Some(clean) = sanitize_nullable_timestamp(&raw, "resetAt", now_ms.saturating_add(MAX_FREE_LIMIT_AHEAD_MS))
     {
-        push("free-limit", clean);
+        push_global_row(&mut rows, budget, notes, "free-limit", clean);
     }
 
     // `notification.manual-unread`: Electron stores `Persist.serverGlobal` (`{ sessions: [...] }`
     // unprefixed for local and `<scope>\0notification.manual-unread` for remotes). Rune expects
     // `Record<ServerKey, string[]>` with local keyed as `"sidecar"` (`features/session-menu/src/unread.rs`).
-    if let Some(unread) = collect_manual_unread(state)? {
-        push("notification.manual-unread", unread);
+    if let Some(unread) = collect_manual_unread(state, notes)? {
+        push_global_row(&mut rows, budget, notes, "notification.manual-unread", unread);
     }
 
-    let list_snapshot = state
-        .get("opencode.global.dat", "navigation.list-snapshot", MAX_GLOBAL_ROW_BYTES)?
+    let list_snapshot = read_global_row(state, "navigation.list-snapshot", MAX_GLOBAL_ROW_BYTES, notes)?
         .and_then(|raw| sanitize_list_snapshot(&raw));
 
     Ok(GlobalCollected { rows, list_snapshot, raw_review_panel, imported_server_urls })
 }
 
+fn read_global_row(
+    state: &OfficialState<'_>,
+    key: &str,
+    max_bytes: usize,
+    notes: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = state.get("opencode.global.dat", key, max_bytes)? {
+        return Ok(Some(raw));
+    }
+    if state.is_oversized("opencode.global.dat", key, max_bytes) {
+        notes.push(format!("skipped oversized opencode.global.dat/{key} (> {max_bytes} B)"));
+    }
+    Ok(None)
+}
+
+fn push_global_row(
+    rows: &mut Vec<(String, String, String)>,
+    budget: &mut usize,
+    notes: &mut Vec<String>,
+    key: &str,
+    val: String,
+) {
+    if val.len() <= MAX_GLOBAL_ROW_BYTES && val.len() <= *budget {
+        *budget -= val.len();
+        rows.push(("opencode.global.dat".to_owned(), key.to_owned(), val));
+    } else if val.len() > MAX_GLOBAL_ROW_BYTES {
+        notes.push(format!("omitted opencode.global.dat/{key} (> {MAX_GLOBAL_ROW_BYTES} B cap)"));
+    } else {
+        notes.push(format!("omitted opencode.global.dat/{key} (global byte budget reached)"));
+    }
+}
+
 fn collect_batch(
     state: &OfficialState<'_>,
     items: &[(&str, fn(&str) -> Option<String>)],
-    push: &mut impl FnMut(&str, String),
+    rows: &mut Vec<(String, String, String)>,
+    budget: &mut usize,
+    notes: &mut Vec<String>,
 ) -> Result<(), String> {
     for &(key, sanitizer) in items {
-        if let Some(raw) = state.get("opencode.global.dat", key, MAX_GLOBAL_ROW_BYTES)?
+        if let Some(raw) = read_global_row(state, key, MAX_GLOBAL_ROW_BYTES, notes)?
             && let Some(clean) = sanitizer(&raw)
         {
-            push(key, clean);
+            push_global_row(rows, budget, notes, key, clean);
         }
     }
     Ok(())
@@ -224,8 +253,8 @@ fn sanitize_model_presets(raw: &str) -> Option<String> {
     (!out.is_empty()).then(|| Value::Object(out).to_string())
 }
 
-fn collect_models_providers(state: &OfficialState<'_>) -> Result<Option<String>, String> {
-    let entries = state.list_server_global("settings-v2.models.providers", MAX_GLOBAL_ROW_BYTES)?;
+fn collect_models_providers(state: &OfficialState<'_>, notes: &mut Vec<String>) -> Result<Option<String>, String> {
+    let entries = state.list_server_global("settings-v2.models.providers", MAX_GLOBAL_ROW_BYTES, notes)?;
     if entries.is_empty() {
         return Ok(None);
     }
@@ -439,8 +468,8 @@ fn sanitize_nullable_timestamp(raw: &str, key: &str, max_ms: i64) -> Option<Stri
     Some(single_field_json(key, val))
 }
 
-fn collect_manual_unread(state: &OfficialState<'_>) -> Result<Option<String>, String> {
-    let entries = state.list_server_global("notification.manual-unread", MAX_GLOBAL_ROW_BYTES)?;
+fn collect_manual_unread(state: &OfficialState<'_>, notes: &mut Vec<String>) -> Result<Option<String>, String> {
+    let entries = state.list_server_global("notification.manual-unread", MAX_GLOBAL_ROW_BYTES, notes)?;
     if entries.is_empty() {
         return Ok(None);
     }

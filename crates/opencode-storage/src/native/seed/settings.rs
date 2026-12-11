@@ -144,11 +144,18 @@ pub(super) fn extract_settings(
     if let Some(ns) = native_settings.as_object() {
         copy_bool_keys(ns, &mut rune, &["keepServiceRunning", "backgroundNoticeShown"]);
     }
-    if let Some(raw) = state.get("opencode.global.dat", "chatgpt-plan-welcome.v1", 512)?
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && v.get("seen").and_then(Value::as_bool) == Some(true)
-    {
-        rune.insert("chatgptPlanWelcomeSeen".into(), Value::Bool(true));
+    match state.get("opencode.global.dat", "chatgpt-plan-welcome.v1", 512)? {
+        Some(raw) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && v.get("seen").and_then(Value::as_bool) == Some(true)
+            {
+                rune.insert("chatgptPlanWelcomeSeen".into(), Value::Bool(true));
+            }
+        }
+        None if state.is_oversized("opencode.global.dat", "chatgpt-plan-welcome.v1", 512) => {
+            notes.push("skipped oversized opencode.global.dat/chatgpt-plan-welcome.v1 (> 512 B)".into());
+        }
+        None => {}
     }
     if let Some(on) = effective_code_mode_timeline {
         rune.insert("newCodeModeTimeline".into(), Value::Bool(on));
