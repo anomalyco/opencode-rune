@@ -35,14 +35,51 @@ const CPU_SHM_MAX_TAB_BYTES: usize = 128 * 1024 * 1024;
 /// Hard global byte cap across all tabs on one engine connection (256 MiB).
 const CPU_SHM_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
+/// SplitMix64 finalizer for whitening fallback entropy into a non-predictable 64-bit value.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// Monotonically non-resetting SHM generation counter across reconnects and host restarts.
 fn next_shm_generation() -> u64 {
     use ring::rand::{SecureRandom, SystemRandom};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
     static NEXT: OnceLock<AtomicU64> = OnceLock::new();
     let counter = NEXT.get_or_init(|| {
         let mut seed = [0u8; 4];
-        SystemRandom::new().fill(&mut seed).ok();
-        let prefix = u64::from(u32::from_le_bytes(seed) ^ std::process::id()).max(1);
+        let raw_prefix = if SystemRandom::new().fill(&mut seed).is_ok() {
+            u32::from_le_bytes(seed) ^ std::process::id()
+        } else {
+            #[allow(clippy::disallowed_methods)]
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let now = Instant::now();
+            let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let stack_addr = (&raw const seed).addr() as u64;
+            let mut hasher = DefaultHasher::new();
+            nanos.hash(&mut hasher);
+            now.hash(&mut hasher);
+            seq.hash(&mut hasher);
+            stack_addr.hash(&mut hasher);
+            std::process::id().hash(&mut hasher);
+            let mixed = splitmix64(
+                hasher.finish()
+                    ^ (nanos as u64)
+                    ^ ((nanos >> 64) as u64)
+                    ^ stack_addr
+                    ^ seq,
+            );
+            (mixed as u32) ^ ((mixed >> 32) as u32)
+        };
+        let prefix = u64::from(raw_prefix).max(1);
         AtomicU64::new((prefix << 32) | 1)
     });
     counter.fetch_add(1, Ordering::Relaxed)

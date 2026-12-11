@@ -10,16 +10,160 @@ pub(super) struct WinHandle(windows::Win32::Foundation::HANDLE);
 // SAFETY: Win32 section handles are process-table kernel objects safe to move across threads.
 unsafe impl Send for WinHandle {}
 
+/// Hard cap on total Unix `SCM_RIGHTS` grant FDs held across the pending event queue.
+#[cfg(unix)]
+pub(crate) const MAX_QUEUED_GRANT_FDS: usize = 16;
+
+#[cfg(unix)]
+struct QueuedGrantEntry {
+    ticket: u64,
+    conn_id: u64,
+    tab_id: u64,
+    fds: Vec<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct QueuedGrantFdsInner {
+    next_ticket: u64,
+    total_fds: usize,
+    entries: std::collections::VecDeque<QueuedGrantEntry>,
+}
+
+/// Shared bounded FIFO + per-tab superseding store for Unix `SCM_RIGHTS` grant FDs awaiting
+/// dispatch on the CEF main loop, capping total queued FDs at `MAX_QUEUED_GRANT_FDS`.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct QueuedGrantFds {
+    inner: std::sync::Mutex<QueuedGrantFdsInner>,
+}
+
+#[cfg(unix)]
+impl QueuedGrantFds {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// Stores `fds` for `(conn_id, tab_id)`, superseding any older unconsumed grant for the
+    /// same `(conn_id, tab_id)` and evicting oldest entries so total queued FDs never exceed
+    /// `MAX_QUEUED_GRANT_FDS`. Evicted/superseded FDs are dropped outside the mutex.
+    pub(crate) fn insert(
+        self: &std::sync::Arc<Self>,
+        conn_id: u64,
+        tab_id: u64,
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> GrantFds {
+        if fds.is_empty() || fds.len() > MAX_QUEUED_GRANT_FDS {
+            drop(fds);
+            return GrantFds::empty();
+        }
+        let mut evicted: Vec<Vec<std::os::fd::OwnedFd>> = Vec::new();
+        let ticket = {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < guard.entries.len() {
+                if guard.entries[idx].conn_id == conn_id && guard.entries[idx].tab_id == tab_id {
+                    if let Some(old) = guard.entries.remove(idx) {
+                        guard.total_fds = guard.total_fds.saturating_sub(old.fds.len());
+                        evicted.push(old.fds);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            while guard.total_fds.saturating_add(fds.len()) > MAX_QUEUED_GRANT_FDS {
+                let Some(old) = guard.entries.pop_front() else {
+                    guard.total_fds = 0;
+                    break;
+                };
+                guard.total_fds = guard.total_fds.saturating_sub(old.fds.len());
+                evicted.push(old.fds);
+            }
+            guard.next_ticket = guard.next_ticket.wrapping_add(1).max(1);
+            let ticket = guard.next_ticket;
+            guard.total_fds = guard.total_fds.saturating_add(fds.len());
+            guard.entries.push_back(QueuedGrantEntry { ticket, conn_id, tab_id, fds });
+            ticket
+        };
+        drop(evicted);
+        GrantFds { ticket, store: Some(std::sync::Arc::clone(self)) }
+    }
+
+    fn take(&self, ticket: u64) -> Vec<std::os::fd::OwnedFd> {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = guard.entries.iter().position(|e| e.ticket == ticket);
+        match pos.and_then(|i| guard.entries.remove(i)) {
+            Some(entry) => {
+                guard.total_fds = guard.total_fds.saturating_sub(entry.fds.len());
+                entry.fds
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Drops any still-queued grant FDs belonging to a disconnected connection `conn_id`.
+    pub(crate) fn clear_conn(&self, conn_id: u64) {
+        let mut evicted: Vec<Vec<std::os::fd::OwnedFd>> = Vec::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < guard.entries.len() {
+                if guard.entries[idx].conn_id == conn_id {
+                    if let Some(old) = guard.entries.remove(idx) {
+                        guard.total_fds = guard.total_fds.saturating_sub(old.fds.len());
+                        evicted.push(old.fds);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        drop(evicted);
+    }
+}
+
+/// RAII handle for a queued Unix `CpuShmGrant`'s `OwnedFd`s; automatically frees any
+/// unconsumed FDs from `QueuedGrantFds` if the event is dropped before `on_grant`.
+#[cfg(unix)]
+pub(crate) struct GrantFds {
+    ticket: u64,
+    store: Option<std::sync::Arc<QueuedGrantFds>>,
+}
+
+#[cfg(unix)]
+impl GrantFds {
+    pub(crate) fn empty() -> Self {
+        Self { ticket: 0, store: None }
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<std::os::fd::OwnedFd> {
+        let Some(store) = self.store.take() else {
+            return Vec::new();
+        };
+        store.take(self.ticket)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GrantFds {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take() {
+            let fds = store.take(self.ticket);
+            drop(fds);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn is_valid_raw_handle(raw: u64) -> bool {
-    usize::try_from(raw).is_ok_and(|ptr| ptr != 0 && ptr != usize::MAX)
+    usize::try_from(raw).is_ok_and(|ptr| ptr != 0 && ptr != usize::MAX && ptr != usize::MAX - 1)
 }
 
 #[cfg(windows)]
 impl WinHandle {
     pub(super) fn from_raw(raw: u64) -> Option<Self> {
         let ptr = usize::try_from(raw).ok()?;
-        if ptr == 0 || ptr == usize::MAX {
+        if ptr == 0 || ptr == usize::MAX || ptr == usize::MAX - 1 {
             return None;
         }
         Some(Self(windows::Win32::Foundation::HANDLE(ptr as *mut std::ffi::c_void)))

@@ -31,13 +31,15 @@ const FULL_FRAME_COVERAGE_PCT: u64 = 85;
 
 mod slot;
 
+#[cfg(unix)]
+pub(crate) use slot::{GrantFds, QueuedGrantFds};
 #[cfg(windows)]
 use slot::{WinHandle, is_valid_raw_handle};
 use slot::EngineShmSlot;
 
 /// Host grant payload routed from `engine-sock-rx` to `EngineManager`.
-/// On Unix, `fds` are kernel-validated `OwnedFd`s from `SCM_RIGHTS`; on Windows, `raw_handles`
-/// stay un-owned until `TabCpuShm::on_grant` validates an active matching `PendingGrant`.
+/// On Unix, `fds` are bounded in `QueuedGrantFds` (`<= 16` FDs across the pending queue);
+/// on Windows, `raw_handles` stay un-owned until grant structure and handle validity are checked.
 pub struct ShmGrantPayload {
     pub tab_id: u64,
     pub request_id: u64,
@@ -50,7 +52,64 @@ pub struct ShmGrantPayload {
     #[cfg(windows)]
     pub raw_handles: Vec<u64>,
     #[cfg(unix)]
-    pub fds: Vec<std::os::fd::OwnedFd>,
+    pub(crate) fds: GrantFds,
+}
+
+impl ShmGrantPayload {
+    /// Validates generation, request id, slot count, geometry, stride, and byte-quota bounds.
+    fn has_valid_structure(&self) -> Option<usize> {
+        if self.generation == 0
+            || self.request_id == 0
+            || self.slots < CPU_SHM_MIN_SLOTS
+            || self.slots > CPU_SHM_MAX_SLOTS
+            || self.width == 0
+            || self.height == 0
+            || self.width > CPU_SHM_MAX_SIDE
+            || self.height > CPU_SHM_MAX_SIDE
+        {
+            return None;
+        }
+        let min_stride = self.width.checked_mul(4)?;
+        if self.stride < min_stride {
+            return None;
+        }
+        let slot_bytes = (self.stride as usize).checked_mul(self.height as usize)?;
+        let total_bytes = slot_bytes.checked_mul(self.slots as usize)?;
+        if slot_bytes == 0
+            || slot_bytes > CPU_SHM_MAX_SLOT_BYTES
+            || total_bytes > CPU_SHM_MAX_TAB_BYTES
+        {
+            return None;
+        }
+        Some(slot_bytes)
+    }
+
+    #[cfg(windows)]
+    fn has_valid_raw_handles(&self) -> bool {
+        self.raw_handles.len() == self.slots as usize
+            && self.raw_handles.iter().all(|&raw| is_valid_raw_handle(raw))
+            && !self
+                .raw_handles
+                .iter()
+                .enumerate()
+                .any(|(i, h)| self.raw_handles[i + 1..].contains(h))
+    }
+
+    /// Closes Windows section handles duplicated into this sidecar when rejecting a structurally
+    /// valid host grant (stale resize, closed tab, or geometry mismatch), without closing
+    /// arbitrary or malformed wire integers.
+    #[cfg(windows)]
+    pub(crate) fn close_validated_handles(&mut self) {
+        if self.has_valid_structure().is_none() || !self.has_valid_raw_handles() {
+            return;
+        }
+        for raw in std::mem::take(&mut self.raw_handles) {
+            drop(WinHandle::from_raw(raw));
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn close_validated_handles(&mut self) {}
 }
 
 /// Bounded set of clipped `[x, y, width, height]` damage rectangles in device pixels.
@@ -272,23 +331,33 @@ impl TabCpuShm {
 
     /// Installs a host-granted SHM generation after validating matching active request,
     /// generation, dimensions, stride, quota, and `2..=3` slots BEFORE taking ownership of
-    /// wire-supplied Windows handle numbers. Returns `true` when CEF `PET_VIEW` must invalidate.
-    pub(crate) fn on_grant(&mut self, grant: ShmGrantPayload, out_tx: &Output) -> bool {
+    /// wire-supplied Windows handle numbers. Closes validated Windows section handles when
+    /// rejecting stale resize or mismatched grants for previously issued requests instead of
+    /// leaking them. Returns `true` when CEF `PET_VIEW` must invalidate.
+    pub(crate) fn on_grant(&mut self, mut grant: ShmGrantPayload, out_tx: &Output) -> bool {
         if !self.negotiated || grant.tab_id != self.tab_id {
             return false;
         }
+        let grant_gen = grant.generation;
+        let known_request = grant.request_id != 0 && grant.request_id <= self.next_request_id;
         let ShmState::PendingGrant { request_id, width, height, format, .. } = self.state else {
-            if grant.generation != 0 {
+            if known_request {
+                grant.close_validated_handles();
+            }
+            if grant_gen != 0 {
                 let _ = out_tx.send(EngineMsg::CpuShmRelease {
                     tab_id: self.tab_id,
-                    generation: grant.generation,
+                    generation: grant_gen,
                 });
             }
             return false;
         };
-        let grant_gen = grant.generation;
-        // Ignore stale resize grants without disturbing the currently pending request.
+        // Ignore stale resize grants without disturbing the currently pending request,
+        // closing any validated host-duplicated Windows section handles instead of leaking them.
         if grant.request_id != request_id {
+            if known_request {
+                grant.close_validated_handles();
+            }
             if grant_gen != 0 {
                 let _ = out_tx.send(EngineMsg::CpuShmRelease {
                     tab_id: self.tab_id,
@@ -297,7 +366,10 @@ impl TabCpuShm {
             }
             return false;
         }
-        let reject = |this: &mut Self| {
+        let reject = |this: &mut Self, grant: &mut ShmGrantPayload| {
+            if known_request {
+                grant.close_validated_handles();
+            }
             if grant_gen != 0 {
                 let _ = out_tx.send(EngineMsg::CpuShmRelease {
                     tab_id: this.tab_id,
@@ -307,41 +379,22 @@ impl TabCpuShm {
             this.state = ShmState::Fallback { width, height };
             true
         };
-        if grant_gen == 0
-            || grant.width != width
-            || grant.height != height
-            || grant.format != format
-            || grant.slots < CPU_SHM_MIN_SLOTS
-            || grant.slots > CPU_SHM_MAX_SLOTS
-            || width == 0
-            || height == 0
-            || width > CPU_SHM_MAX_SIDE
-            || height > CPU_SHM_MAX_SIDE
-        {
-            return reject(self);
-        }
-        let Some(min_stride) = width.checked_mul(4) else { return reject(self) };
-        if grant.stride < min_stride {
-            return reject(self);
-        }
-        let Some(slot_bytes) = (grant.stride as usize).checked_mul(height as usize) else {
-            return reject(self);
+        let Some(slot_bytes) = grant.has_valid_structure() else {
+            return reject(self, &mut grant);
         };
-        let Some(total_bytes) = slot_bytes.checked_mul(grant.slots as usize) else {
-            return reject(self);
-        };
-        if slot_bytes == 0 || slot_bytes > CPU_SHM_MAX_SLOT_BYTES || total_bytes > CPU_SHM_MAX_TAB_BYTES {
-            return reject(self);
+        if grant.width != width || grant.height != height || grant.format != format {
+            return reject(self, &mut grant);
         }
         #[cfg(unix)]
         let mapped = {
-            if grant.fds.len() != grant.slots as usize {
-                return reject(self);
+            let fds = grant.fds.take();
+            if fds.len() != grant.slots as usize {
+                return reject(self, &mut grant);
             }
-            let mut out = Vec::with_capacity(grant.fds.len());
-            for fd in grant.fds {
+            let mut out = Vec::with_capacity(fds.len());
+            for fd in fds {
                 let Ok(slot) = EngineShmSlot::map_fd(fd, slot_bytes) else {
-                    return reject(self);
+                    return reject(self, &mut grant);
                 };
                 out.push(SlotEntry { mapping: slot, status: SlotStatus::Free });
             }
@@ -349,25 +402,19 @@ impl TabCpuShm {
         };
         #[cfg(windows)]
         let mapped = {
-            if grant.raw_handles.len() != grant.slots as usize
-                || !grant.raw_handles.iter().all(|&raw| is_valid_raw_handle(raw))
-                || grant
-                    .raw_handles
-                    .iter()
-                    .enumerate()
-                    .any(|(i, h)| grant.raw_handles[i + 1..].contains(h))
-            {
-                return reject(self);
+            if !grant.has_valid_raw_handles() {
+                return reject(self, &mut grant);
             }
-            let mut owned = Vec::with_capacity(grant.raw_handles.len());
-            for raw in grant.raw_handles {
-                let Some(h) = WinHandle::from_raw(raw) else { return reject(self) };
+            let raw_handles = std::mem::take(&mut grant.raw_handles);
+            let mut owned = Vec::with_capacity(raw_handles.len());
+            for raw in raw_handles {
+                let Some(h) = WinHandle::from_raw(raw) else { return reject(self, &mut grant) };
                 owned.push(h);
             }
             let mut out = Vec::with_capacity(owned.len());
             for handle in owned {
                 let Ok(slot) = EngineShmSlot::map_handle(handle, slot_bytes) else {
-                    return reject(self);
+                    return reject(self, &mut grant);
                 };
                 out.push(SlotEntry { mapping: slot, status: SlotStatus::Free });
             }

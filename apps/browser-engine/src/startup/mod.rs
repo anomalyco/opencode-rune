@@ -204,6 +204,8 @@ pub(crate) fn accept_connections(
     events: Sender<crate::Event>,
     previews: Arc<crate::preview::PreviewRegistry>,
 ) {
+    #[cfg(unix)]
+    let queued_grant_fds = crate::cpu_transport::QueuedGrantFds::new();
     std::thread::Builder::new()
         .name("engine-sock-accept".into())
         .spawn(move || {
@@ -213,7 +215,14 @@ pub(crate) fn accept_connections(
                 if events.send(crate::Event::Connected { id, writer }).is_err() {
                     break;
                 }
-                read_messages(id, stream, events.clone(), Arc::clone(&previews));
+                read_messages(
+                    id,
+                    stream,
+                    events.clone(),
+                    Arc::clone(&previews),
+                    #[cfg(unix)]
+                    Arc::clone(&queued_grant_fds),
+                );
             }
         })
         .expect("spawn engine-sock-accept");
@@ -394,6 +403,7 @@ fn dispatch_host_msg(
     conn_id: u64,
     msg: HostMsg,
     #[cfg(unix)] fds: Vec<std::os::fd::OwnedFd>,
+    #[cfg(unix)] queued_grant_fds: &Arc<crate::cpu_transport::QueuedGrantFds>,
     events: &Sender<crate::Event>,
     previews: &Arc<crate::preview::PreviewRegistry>,
 ) -> bool {
@@ -424,8 +434,9 @@ fn dispatch_host_msg(
             #[cfg(unix)]
             let _ = handles;
             // Windows: pass raw wire integers un-owned; `TabCpuShm::on_grant` validates
-            // matching active `PendingGrant`, generation, and slot count `>= 2` BEFORE taking
-            // ownership so an unsolicited/malformed grant can never `CloseHandle` unrelated handles.
+            // grant structure, request id, and handle validity BEFORE closing or mapping.
+            // Unix: store `OwnedFd`s in `queued_grant_fds` (superseding older grants per tab
+            // and capping total queued FDs at `MAX_QUEUED_GRANT_FDS = 16`).
             let payload = crate::cpu_transport::ShmGrantPayload {
                 tab_id,
                 request_id,
@@ -438,7 +449,7 @@ fn dispatch_host_msg(
                 #[cfg(windows)]
                 raw_handles: handles,
                 #[cfg(unix)]
-                fds,
+                fds: queued_grant_fds.insert(conn_id, tab_id, fds),
             };
             events.send(crate::Event::CpuShmGrant { id: conn_id, grant: payload }).is_ok()
         }
@@ -454,6 +465,7 @@ fn read_messages(
     stream: UnixStream,
     events: Sender<crate::Event>,
     previews: Arc<crate::preview::PreviewRegistry>,
+    #[cfg(unix)] queued_grant_fds: Arc<crate::cpu_transport::QueuedGrantFds>,
 ) {
     let _ = std::thread::Builder::new().name("engine-sock-rx".into()).spawn(move || {
         #[cfg(unix)]
@@ -475,10 +487,12 @@ fn read_messages(
                 } else {
                     Vec::new()
                 };
-                if !dispatch_host_msg(id, msg, fds, &events, &previews) {
+                if !dispatch_host_msg(id, msg, fds, &queued_grant_fds, &events, &previews) {
+                    queued_grant_fds.clear_conn(id);
                     return;
                 }
             }
+            queued_grant_fds.clear_conn(id);
         }
         #[cfg(not(unix))]
         {

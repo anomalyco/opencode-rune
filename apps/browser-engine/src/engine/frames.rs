@@ -52,7 +52,7 @@ impl EngineManager {
         (frames, shared_texture, cpu_popup, cpu_shm)
     }
 
-    pub fn handle_cpu_shm_grant(&mut self, grant: crate::cpu_transport::ShmGrantPayload) {
+    pub fn handle_cpu_shm_grant(&mut self, mut grant: crate::cpu_transport::ShmGrantPayload) {
         let tab_id = grant.tab_id;
         let generation = grant.generation;
         if let Some(t) = self.tabs.get(&tab_id) {
@@ -60,6 +60,9 @@ impl EngineManager {
                 t.host.invalidate(PaintElementType::VIEW);
             }
         } else {
+            if self.cpu_shm_enabled {
+                grant.close_validated_handles();
+            }
             drop(grant);
             if generation != 0 {
                 let _ = self.out_tx.send(crate::wire::EngineMsg::CpuShmRelease { tab_id, generation });
