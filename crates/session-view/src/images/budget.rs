@@ -177,6 +177,13 @@ pub(super) fn step_visibility(state: &mut VisibilityMode, event: VisibilityEvent
         (VisibilityMode::Visible, VisibilityEvent::Show) => VisibilityEffect::None,
     }
 }
+
+/// Independent LRU allowance for GPU reload sources in each thumbnail cache. Charge
+/// at least one handle's share even for tiny files, so both bytes and count are bounded
+/// after upload (and while a decode is pending). Never report this as heap or pixel use.
+pub(super) const RELOAD_BYTES: usize = 24 << 20;
+pub(super) const RELOAD_MIN_CHARGE: usize = RELOAD_BYTES / 256;
+
 /// Cap on cached `Slot::Failed` records (e.g. dead favicons / missing paths).
 pub(super) const MD_MAX_FAILED_ENTRIES: usize = 256;
 
@@ -295,22 +302,21 @@ impl<'a> ViewingPin<'a> {
     fn md(self) -> Option<(Option<&'a str>, &'a str)> { match self { Self::Markdown { directory, src } => Some((directory, src)), _ => None } }
 
     fn with_attachments(self, attachments: &'a [Attachment]) -> Pin<'a> {
-        if attachments.is_empty() { return self.pin(); }
-        self.set(attachments, None)
+        self.set(attachments, None, None)
     }
 
     fn with_attachments_and_refs(self, attachments: &'a [Attachment], ref_hashes: &'a HashSet<String>) -> Pin<'a> {
-        if attachments.is_empty() && ref_hashes.is_empty() { return self.pin(); }
-        self.set(attachments, (!ref_hashes.is_empty()).then_some(ref_hashes))
+        self.set(attachments, (!ref_hashes.is_empty()).then_some(ref_hashes), None)
     }
 
-    fn set(self, attachments: &'a [Attachment], ref_hashes: Option<&'a HashSet<String>>) -> Pin<'a> {
+    pub(super) fn set(self, attachments: &'a [Attachment], ref_hashes: Option<&'a HashSet<String>>, inline_keys: Option<&'a HashSet<(usize, usize)>>) -> Pin<'a> {
+        if attachments.is_empty() && ref_hashes.is_none() && inline_keys.is_none() { return self.pin(); }
         let (inline, ref_hash) = match self {
             Self::Inline(k) => (Some(k), None),
             Self::Ref(r) => (None, Some(r)),
             Self::None | Self::Markdown { .. } => (None, None),
         };
-        Pin::Set { inline, ref_hash, attachments, ref_hashes, inline_keys: None }
+        Pin::Set { inline, ref_hash, attachments, ref_hashes, inline_keys }
     }
 }
 

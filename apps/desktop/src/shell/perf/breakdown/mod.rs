@@ -101,10 +101,10 @@ pub(super) fn collect(app: &App, now: Instant, has_rune_rewind: bool) -> Breakdo
     push("app.servers.stream_backlog", srv.stream_backlog);
     let picker_catalogs = srv.pickers;
 
+    // Rune already charges the shared decoded mip chains to rune.image.caches.
+    // Only the deduplicated encoded sources belong in the additive app rows.
     let media = session_view::images::total_bytes(&mut seen_bytes);
-    push("app.media.pixels", media.pixels);
     push("app.media.ref_bytes", media.ref_bytes);
-    push("app.media.md_pixels", media.md_pixels);
     push("app.media.md_bytes", media.md_bytes);
     push("app.session_view.tls", session_view::tools::tls_cache_bytes());
     push("app.session_view.timeline_tls", session_view::timeline::tls_cache_bytes());
