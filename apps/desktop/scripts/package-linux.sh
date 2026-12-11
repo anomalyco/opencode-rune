@@ -106,11 +106,13 @@ profile opencode-rune-browser-engine "@{HOME}/.local/state/co.anomaly.opencode/b
 EOF
 chmod 0644 "$root/usr/$apparmor_src"
 mkdir -p "$root/usr/share/applications"
+# Use the absolute /usr/bin/$slug path so a standalone CLI earlier on PATH cannot shadow GUI
+# launches or URL-scheme dispatches from .deb/.rpm desktop entries.
 cat > "$root/usr/$desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$app_name
-Exec=$slug %u
+Exec=/usr/bin/$slug %u
 Icon=$slug
 StartupWMClass=$wm_class
 Categories=Development;
@@ -126,7 +128,7 @@ if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
 [Desktop Entry]
 Type=Application
 Name=$app_name
-Exec=$slug %u
+Exec=/usr/bin/$slug %u
 Icon=$slug
 StartupWMClass=$wm_class
 Categories=Development;
@@ -205,6 +207,9 @@ fetch_appimage_runtime "$work/runtime"
 echo "$runtime_sha  $work/runtime" | sha256sum --check --status
 mkdir "$work/AppDir"
 cp -al "$root/usr" "$work/AppDir/"
+# Break the hardlink from $root/usr/$desktop so AppImage keeps a relative Exec while .deb/.rpm keep /usr/bin/$slug.
+rm -f "$work/AppDir/usr/$desktop"
+sed "s|^Exec=/usr/bin/$slug |Exec=$slug |" "$root/usr/$desktop" > "$work/AppDir/usr/$desktop"
 ln -s "usr/bin/$slug" "$work/AppDir/AppRun"
 ln -s "usr/$icon" "$work/AppDir/$slug.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
@@ -384,7 +389,7 @@ dpkg-deb --extract "$stem.deb" "$work/installed"
 [[ $("$work/installed/usr/bin/$slug" --version) == "$expected" ]]
 [[ $(dpkg-deb --field "$stem.deb" Package) == "$slug" ]]
 # The installed desktop file takes a link, matches the window's app_id/WM_CLASS, and ships hicolor icons.
-grep -Fxq "Exec=$slug %u" "$work/installed/usr/$desktop"
+grep -Fxq "Exec=/usr/bin/$slug %u" "$work/installed/usr/$desktop"
 grep -Fxq "Icon=$slug" "$work/installed/usr/$desktop"
 grep -Fxq "StartupWMClass=$wm_class" "$work/installed/usr/$desktop"
 grep -Fxq "Name=$app_name" "$work/installed/usr/$desktop"
@@ -395,5 +400,5 @@ done
 if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
   grep -Fxq "NoDisplay=true" "$work/installed/usr/$compat_desktop"
   if grep -q "^MimeType=" "$work/installed/usr/$compat_desktop"; then echo "The hidden desktop file must not claim the scheme" >&2; exit 1; fi
-  grep -Fxq "Exec=$slug %u" "$work/installed/usr/$compat_desktop"
+  grep -Fxq "Exec=/usr/bin/$slug %u" "$work/installed/usr/$compat_desktop"
 fi
