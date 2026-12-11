@@ -231,13 +231,15 @@ fn has_hardware_vulkan() -> bool {
 }
 
 fn detect_gpu_backend() -> GpuBackend {
+    // Host-negotiated `--cpu-frames` / settled software launch mode always takes precedence over
+    // ambient GPU environment overrides so ANGLE/Vulkan is never forced on CPU sessions.
+    if LAUNCH_MODE.get().is_some_and(|m| m.is_software()) {
+        return GpuBackend::SoftwareCompositing;
+    }
     if let Some(forced) = explicit_gpu_override() {
         return forced;
     }
-    if LAUNCH_MODE.get().is_some_and(|m| m.is_software())
-        || matches!(ozone(), Ozone::Headless)
-        || env_truthy("LIBGL_ALWAYS_SOFTWARE")
-    {
+    if matches!(ozone(), Ozone::Headless) || env_truthy("LIBGL_ALWAYS_SOFTWARE") {
         return GpuBackend::SoftwareCompositing;
     }
     if env_truthy("OPENCODE_BROWSER_DISABLE_VULKAN") {
@@ -402,6 +404,10 @@ pub fn transport(gpu: Option<Result<Arc<Gpu>, String>>) -> Transport {
     let ozone = ozone();
     let backend = gpu_backend();
     let fps = crate::input_fps::default_fps();
+    if backend == GpuBackend::SoftwareCompositing {
+        eprintln!("browser engine: ozone={ozone:?} gpu={backend:?} transport=bgra fps={fps}");
+        return Transport::Bgra;
+    }
     match (ozone, backend, gpu) {
         (Ozone::X11, GpuBackend::AngleVulkan, Some(Ok(gpu))) => {
             eprintln!("browser engine: ozone={ozone:?} gpu={backend:?} transport=dmabuf fps={fps} ({})", gpu.node);
@@ -422,7 +428,7 @@ pub fn transport(gpu: Option<Result<Arc<Gpu>, String>>) -> Transport {
     }
 }
 
-pub fn configure(cmd: &mut CommandLine) {
+pub fn configure(cmd: &mut CommandLine, software_compositing: bool) {
     let value = |key: &str, val: &str| cmd.append_switch_with_value(Some(&key.into()), Some(&val.into()));
     let platform = match ozone() {
         Ozone::X11 => "x11",
@@ -430,7 +436,12 @@ pub fn configure(cmd: &mut CommandLine) {
         Ozone::Headless => "headless",
     };
     value("ozone-platform", platform);
-    match gpu_backend() {
+    let backend = if software_compositing {
+        GpuBackend::SoftwareCompositing
+    } else {
+        gpu_backend()
+    };
+    match backend {
         GpuBackend::AngleVulkan => {
             if let Some(node) = RENDER_NODE.get() {
                 value("render-node-override", node);

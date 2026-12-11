@@ -121,6 +121,9 @@ pub enum HostMsg {
         download_save: bool,
         #[serde(default)]
         tab_lifecycle: bool,
+        /// The host window settled on software rendering and requires CPU BGRA frames.
+        #[serde(default)]
+        software_frames: bool,
     },
     OpenTab {
         tab_id: u64,
@@ -438,6 +441,9 @@ pub enum EngineMsg {
         /// Chromium's OS process sandbox (`no_sandbox: 0`) is active for this engine run.
         #[serde(default)]
         os_sandbox: bool,
+        /// The engine is actively producing CPU BGRA `CpuFrame`s (software OSR mode).
+        #[serde(default)]
+        software_frames: bool,
     },
     /// Copy image's result: the image under the menu, as PNG (base64), for the app's clipboard.
     CopiedImage { tab_id: u64, png_b64: String },

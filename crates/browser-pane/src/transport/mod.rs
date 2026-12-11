@@ -194,6 +194,7 @@ pub(crate) fn wire_stream(
         extensions: true,
         download_save: true,
         tab_lifecycle: true,
+        software_frames: link.software_frames,
     })
     .ok();
     let mut early = EarlyOpensMap::new();
@@ -394,11 +395,9 @@ pub(crate) fn wire_stream(
                         frames.step(crate::dmabuf::Frames::Dmabuf);
                         paint_event(PaintEvent::Frame);
                         let surface = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
-                        if let Some(surface) = surface.as_ref() {
-                            surface.note_gpu_frame();
-                        }
+                        let target = surface.as_ref().filter(|s| s.note_gpu_frame());
                         pools.settle(|p| {
-                            p.show(surface.as_ref(), tab_id, frame_id, pool, slot);
+                            p.show(target, tab_id, frame_id, pool, slot);
                             None
                         });
                         continue;

@@ -57,6 +57,10 @@ pub(crate) struct ManagedTab {
     /// Whether it's currently visible in a desktop pane, to preserve visibility on transport reset.
     shown: bool,
     frames: FrameRing,
+    #[cfg(target_os = "linux")]
+    pub(crate) accel_watchdog: crate::dmabuf_frames::AccelWatchdog,
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) accel_watchdog: software_mode::FirstFrameWatchdog,
     pub(crate) screen_info_sync: crate::frame_crop::ScreenInfoSync,
 }
 
@@ -120,8 +124,6 @@ pub struct EngineManager {
     /// failed frame (`crate::Event::FramesFailed`).
     #[cfg(target_os = "linux")]
     transport: crate::dmabuf_frames::Transport,
-    #[cfg(target_os = "linux")]
-    accel_watchdog: crate::dmabuf_frames::AccelWatchdog,
     /// Cross-platform software OSR mode & bounded first-displayable-frame watchdog state.
     software_mode: software_mode::SoftwareModeState,
 }
@@ -187,7 +189,7 @@ impl EngineManager {
                 #[cfg(windows)]
                 { launch_mode.is_software() || gpu.is_none() }
                 #[cfg(target_os = "linux")]
-                { launch_mode.is_software() || !transport.uses_shared_texture() }
+                { launch_mode.is_software() || matches!(transport, crate::dmabuf_frames::Transport::Bgra) }
                 #[cfg(target_os = "macos")]
                 { launch_mode.is_software() }
             }),
@@ -195,8 +197,6 @@ impl EngineManager {
             gpu,
             #[cfg(target_os = "linux")]
             transport,
-            #[cfg(target_os = "linux")]
-            accel_watchdog: crate::dmabuf_frames::AccelWatchdog::new(),
         }
     }
 

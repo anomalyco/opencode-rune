@@ -16,12 +16,18 @@ impl EngineManager {
         extensions: bool,
         download_save: bool,
         tab_lifecycle: bool,
+        software_frames: bool,
     ) {
         self.prompt_shared.enabled.store(prompts, Ordering::Relaxed);
         self.app_handles_ext_tabs = extensions;
         self.downloads.set_download_save_enabled(download_save);
         self.software_mode.note_host_reset();
+        #[cfg(target_os = "macos")]
+        crate::handlers::reset_macos_accepted_frames();
         self.on_hello_lifecycle(tab_lifecycle);
+        if software_frames {
+            self.request_software_mode("host negotiated software frames");
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = mach_service;
         #[cfg(target_os = "macos")]
@@ -63,6 +69,7 @@ impl EngineManager {
             os_sandbox: crate::linux_sandbox::is_enabled(),
             #[cfg(not(target_os = "linux"))]
             os_sandbox: true,
+            software_frames: self.software_mode.is_software(),
         });
         for (&tab_id, t) in &self.tabs {
             t.menu.cancel_all();

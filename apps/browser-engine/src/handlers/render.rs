@@ -18,12 +18,42 @@ use crate::mach_tx;
 pub use mach_tx::lookup as lookup_mach_port;
 
 #[cfg(target_os = "macos")]
-static MAC_ACCEPTED_FRAME: AtomicBool = AtomicBool::new(false);
+static MAC_ACCEPTED_TABS: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+    std::sync::OnceLock::new();
 
-/// macOS: true once at least one accelerated `IOSurface` frame has been transmitted over Mach.
 #[cfg(target_os = "macos")]
-pub(crate) fn seen_macos_accepted_frame() -> bool {
-    MAC_ACCEPTED_FRAME.load(Ordering::Acquire)
+fn mac_accepted_tabs() -> &'static Mutex<std::collections::HashSet<u64>> {
+    MAC_ACCEPTED_TABS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn note_macos_tab_accepted_frame(tab_id: u64) {
+    if let Ok(mut set) = mac_accepted_tabs().lock() {
+        set.insert(tab_id);
+    }
+}
+
+/// macOS: true once `tab_id` has transmitted an accelerated `IOSurface` frame over Mach since its
+/// creation or the most recent host reconnect.
+#[cfg(target_os = "macos")]
+pub(crate) fn seen_macos_tab_accepted_frame(tab_id: u64) -> bool {
+    mac_accepted_tabs().lock().is_ok_and(|set| set.contains(&tab_id))
+}
+
+/// macOS: clears accepted-frame state for one closed or reopened tab.
+#[cfg(target_os = "macos")]
+pub(crate) fn clear_macos_tab_accepted_frame(tab_id: u64) {
+    if let Ok(mut set) = mac_accepted_tabs().lock() {
+        set.remove(&tab_id);
+    }
+}
+
+/// macOS: clears all per-tab accepted-frame state on host reconnect (`Hello`).
+#[cfg(target_os = "macos")]
+pub(crate) fn reset_macos_accepted_frames() {
+    if let Ok(mut set) = mac_accepted_tabs().lock() {
+        set.clear();
+    }
 }
 
 /// Windows: the tab's D3D11 frame ring; None when the engine has no D3D11 device (CPU frames).
@@ -391,7 +421,7 @@ wrap_render_handler! {
                         )
                     };
                     if sent && self.tab_id != u64::MAX {
-                        MAC_ACCEPTED_FRAME.store(true, Ordering::Release);
+                        note_macos_tab_accepted_frame(self.tab_id);
                     }
                 }
             }

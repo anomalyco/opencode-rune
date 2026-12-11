@@ -113,8 +113,7 @@ fn decode_frame(width: u32, height: u32, encoded: &[u8]) -> Option<Vec<u8>> {
 #[cfg(windows)]
 pub(super) fn push_shared(surfaces: &Surfaces, tab_id: u64, frame_id: u64, width: u32, height: u32, texture: String, release_fence: String) {
     let surface = surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
-    if let Some(surface) = surface {
-        surface.note_gpu_frame();
+    if let Some(surface) = surface && surface.note_gpu_frame() {
         let frame = rune::native_surface::windows::SharedTexture::named(texture, width, height)
             .release_fence(release_fence, frame_id);
         surface.push_shared(frame, frame_id).ok();

@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED,
     D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device1, ID3D11Device5, ID3D11Texture2D,
+    D3D11_USAGE_DEFAULT, ID3D11Device1, ID3D11Device5, ID3D11Fence, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -45,7 +45,7 @@ pub(super) fn select_hardware_adapter(luid: Option<(i32, u32)>) -> Option<IDXGIA
             .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
             .find(|a| unsafe { a.GetDesc1() }.is_ok_and(|d| is_hardware_dxgi_adapter(&d)))?,
     };
-    adapter1.cast().ok()
+    adapter1.cast::<IDXGIAdapter>().ok()
 }
 
 /// Verifies that `device` supports shared NT BGRA textures, `ID3D11Device1::OpenSharedResource1`,
@@ -64,26 +64,30 @@ pub(super) fn probe_shared_import(device: &ID3D11Device5) -> Option<()> {
         CPUAccessFlags: 0,
         MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
     };
-    let mut tex = None;
+    let mut tex: Option<ID3D11Texture2D> = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok()?;
+    let tex: ID3D11Texture2D = tex?;
+    let tex_resource: IDXGIResource1 = tex.cast().ok()?;
     let tex_handle = unsafe {
-        tex?.cast::<IDXGIResource1>().ok()?.CreateSharedHandle(
+        tex_resource.CreateSharedHandle(
             None,
             DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
             PCWSTR::null(),
         )
     }
     .ok()?;
-    let opened: Result<ID3D11Texture2D, _> = unsafe { dev1.OpenSharedResource1(tex_handle) };
+    let opened: Result<ID3D11Texture2D, _> =
+        unsafe { dev1.OpenSharedResource1::<ID3D11Texture2D>(tex_handle) };
     unsafe {
         let _ = CloseHandle(tex_handle);
     }
     opened.ok()?;
 
-    let mut fence = None;
+    let mut fence: Option<ID3D11Fence> = None;
     unsafe { device.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence) }.ok()?;
+    let fence: ID3D11Fence = fence?;
     let fence_handle =
-        unsafe { fence?.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null()) }.ok()?;
+        unsafe { fence.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null()) }.ok()?;
     unsafe {
         let _ = CloseHandle(fence_handle);
     }

@@ -6,30 +6,43 @@
 //! CPU (`RenderTier::SoftwareCpu`), where `El::native_surface` would trigger `NeedsGpu`, BGRA
 //! software frames convert premultiplied BGRA to straight sRGB RGBA8 once and stream into a
 //! retained [`rune::Pixels`] handle drawn via `El::pixels_fit` with identical anchor and 1:1
-//! unscaled device-pixel placement. Only one backing retains bytes at a time.
+//! unscaled device-pixel placement. Only one backing retains bytes at a time, and backing updates
+//! synchronize with `cpu_frame_bytes` accounting under one per-surface lock.
 
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rune::{El, NativeSurface, Pixels, SurfaceFit, Waker};
 
-const CPU_BACKING_NONE: u8 = 0;
-const CPU_BACKING_NATIVE: u8 = 1;
-const CPU_BACKING_PIXELS: u8 = 2;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CpuBacking {
+    #[default]
+    None,
+    Native,
+    Pixels,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CpuFrameState {
+    frame_id: u64,
+    bytes: usize,
+    backing: CpuBacking,
+}
 
 /// Per-tab surface handle wrapping [`rune::NativeSurface`] and a lazy [`rune::Pixels`] handle
-/// for pure Rune CPU rendering, with lock-free tracking of the last retained CPU frame
-/// `(frame_id, vec_capacity, backing_kind)`.
+/// for pure Rune CPU rendering, with per-surface synchronized tracking of the last retained CPU
+/// frame `(frame_id, vec_capacity, backing_kind)`.
 ///
-/// Storing the counters per surface instance eliminates any process-global map, avoids pointer
-/// ABA reuse, drops automatically on tab close, and incurs zero locks on the paint path.
+/// Storing the state per surface instance eliminates any process-global map, avoids pointer ABA
+/// reuse, drops automatically on tab close, serializes `Pixels`/`NativeSurface` backing transitions
+/// with `cpu_frame_bytes` accounting, and keeps `draw()` completely lock-free on the paint path.
 #[derive(Clone)]
 pub struct TabSurface {
     surface: NativeSurface,
     cpu_pixels: Pixels,
-    cpu_frame: Arc<(AtomicU64, AtomicUsize, AtomicU8)>,
+    backing: Arc<Mutex<CpuFrameState>>,
     cpu_pixels_mode: Arc<AtomicBool>,
 }
 
@@ -48,7 +61,7 @@ impl TabSurface {
         Self {
             surface: NativeSurface::new(),
             cpu_pixels: Pixels::new(),
-            cpu_frame: Arc::new((AtomicU64::new(0), AtomicUsize::new(0), AtomicU8::new(CPU_BACKING_NONE))),
+            backing: Arc::new(Mutex::new(CpuFrameState::default())),
             cpu_pixels_mode,
         }
     }
@@ -57,58 +70,54 @@ impl TabSurface {
         self.cpu_pixels_mode = cpu_pixels_mode;
     }
 
-    fn record_cpu_frame(&self, frame_id: u64, capacity: usize, backing: u8) {
-        self.cpu_frame.1.store(capacity, Ordering::Relaxed);
-        self.cpu_frame.0.store(frame_id, Ordering::Relaxed);
-        self.cpu_frame.2.store(backing, Ordering::Release);
-    }
-
-    /// Clears both the GPU/native surface and any retained CPU `Pixels` frame.
+    /// Clears both the GPU/native surface and any retained CPU `Pixels` frame atomically with
+    /// `cpu_frame_bytes` accounting.
     pub fn clear(&self) {
+        let mut state = self.backing.lock().unwrap_or_else(PoisonError::into_inner);
         self.surface.clear();
         if self.cpu_pixels.size() != (0, 0) {
             self.cpu_pixels.set(0, 0, Vec::new());
         }
-        self.cpu_frame.1.store(0, Ordering::Relaxed);
-        self.cpu_frame.0.store(0, Ordering::Relaxed);
-        self.cpu_frame.2.store(CPU_BACKING_NONE, Ordering::Release);
+        *state = CpuFrameState::default();
     }
 
     /// Releases whichever frame backing became inactive when the window's settled `RenderTier`
-    /// switched between pure CPU (`Pixels`) and GPU (`NativeSurface`) presentation.
+    /// switched between pure CPU (`Pixels`) and GPU (`NativeSurface`) presentation, updating
+    /// backing storage and `cpu_frame_bytes` atomically under the same lock.
     pub(crate) fn clear_inactive_backing(&self, cpu_pixels_active: bool) {
-        let cur = self.cpu_frame.2.load(Ordering::Acquire);
+        let mut state = self.backing.lock().unwrap_or_else(PoisonError::into_inner);
         if cpu_pixels_active {
             self.surface.clear();
-            if cur == CPU_BACKING_NATIVE {
-                self.cpu_frame.1.store(0, Ordering::Relaxed);
-                self.cpu_frame.0.store(0, Ordering::Relaxed);
-                self.cpu_frame.2.store(CPU_BACKING_NONE, Ordering::Release);
+            if state.backing == CpuBacking::Native {
+                *state = CpuFrameState::default();
             }
         } else {
             if self.cpu_pixels.size() != (0, 0) {
                 self.cpu_pixels.set(0, 0, Vec::new());
             }
-            if cur == CPU_BACKING_PIXELS {
-                self.cpu_frame.1.store(0, Ordering::Relaxed);
-                self.cpu_frame.0.store(0, Ordering::Relaxed);
-                self.cpu_frame.2.store(CPU_BACKING_NONE, Ordering::Release);
+            if state.backing == CpuBacking::Pixels {
+                *state = CpuFrameState::default();
             }
         }
     }
 
-    /// Drops any retained CPU `Pixels` buffer before pushing an accelerated GPU frame so a tab
-    /// never retains dual CPU+GPU full frames.
+    /// Prepares this surface for an incoming accelerated GPU frame, dropping any retained CPU
+    /// `Pixels` buffer and clearing CPU byte accounting under the same lock so a tab never
+    /// retains dual CPU+GPU frames or uncounted `Pixels`.
+    ///
+    /// Returns `false` when the host has settled on pure CPU `Pixels` mode so late in-flight GPU
+    /// frames from a transitioning/downgrading sidecar are ignored without clobbering `Pixels`.
     #[cfg(feature = "engine")]
-    pub(crate) fn note_gpu_frame(&self) {
-        if self.cpu_frame.2.load(Ordering::Acquire) == CPU_BACKING_PIXELS {
-            if self.cpu_pixels.size() != (0, 0) {
-                self.cpu_pixels.set(0, 0, Vec::new());
-            }
-            self.cpu_frame.1.store(0, Ordering::Relaxed);
-            self.cpu_frame.0.store(0, Ordering::Relaxed);
-            self.cpu_frame.2.store(CPU_BACKING_NONE, Ordering::Release);
+    pub(crate) fn note_gpu_frame(&self) -> bool {
+        let mut state = self.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.cpu_pixels_mode.load(Ordering::Acquire) {
+            return false;
         }
+        if self.cpu_pixels.size() != (0, 0) {
+            self.cpu_pixels.set(0, 0, Vec::new());
+        }
+        *state = CpuFrameState::default();
+        true
     }
 
     /// Draws this tab's latest frame onto `page`, choosing retained `Pixels` on pure Rune CPU
@@ -125,26 +134,26 @@ impl TabSurface {
     /// latest frame is a software-fallback frame; returns `0` for GPU-backed surfaces
     /// (`SharedTexture`, `IOSurface`, `dmabuf`) and cleared surfaces.
     pub(crate) fn cpu_frame_bytes(&self) -> usize {
-        match self.cpu_frame.2.load(Ordering::Acquire) {
-            CPU_BACKING_NATIVE => {
+        let state = self.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.backing {
+            CpuBacking::Native => {
                 let Some(latest) = self.surface.latest() else {
                     return 0;
                 };
-                let rec_id = self.cpu_frame.0.load(Ordering::Acquire);
-                if rec_id != 0 && rec_id == latest.id {
-                    self.cpu_frame.1.load(Ordering::Relaxed)
+                if state.frame_id != 0 && state.frame_id == latest.id {
+                    state.bytes
                 } else {
                     0
                 }
             }
-            CPU_BACKING_PIXELS => {
+            CpuBacking::Pixels => {
                 if self.cpu_pixels.size() == (0, 0) {
                     0
                 } else {
-                    self.cpu_frame.1.load(Ordering::Relaxed)
+                    state.bytes
                 }
             }
-            _ => 0,
+            CpuBacking::None => 0,
         }
     }
 }
@@ -187,53 +196,123 @@ fn bgra_premul_to_straight_rgba_in_place(buf: &mut [u8]) {
     }
 }
 
-/// Crops the top-left `out_w × out_h` region of a tightly packed `width × height` BGRA frame
-/// when a software OSR frame exceeds Rune's image atlas side limit (`rune::image::pixels::max_side`),
-/// preserving 1:1 top-left device-pixel alignment under `surface_unscaled(true)`.
-fn crop_top_left_bgra(bgra: &[u8], width: u32, out_w: u32, out_h: u32) -> Vec<u8> {
-    let src_stride = (width as usize) * 4;
-    let dst_stride = (out_w as usize) * 4;
-    let mut out = Vec::with_capacity(dst_stride.saturating_mul(out_h as usize));
-    for row in 0..(out_h as usize) {
-        let off = row * src_stride;
-        out.extend_from_slice(&bgra[off..off + dst_stride]);
+/// Computes aspect-preserving dimensions inside `limit × limit` (`1 <= out <= limit`).
+fn fit_within_max_side(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    if width <= limit && height <= limit {
+        return (width, height);
+    }
+    let (w, h, lim) = (u64::from(width), u64::from(height), u64::from(limit));
+    if w >= h {
+        let out_h = ((h * lim + (w / 2)) / w).clamp(1, lim) as u32;
+        (limit, out_h)
+    } else {
+        let out_w = ((w * lim + (h / 2)) / h).clamp(1, lim) as u32;
+        (out_w, limit)
+    }
+}
+
+/// Downscales a tightly packed `src_w × src_h` BGRA frame into `dst_w × dst_h` (`<= max_side()`)
+/// via integer box sampling so oversized software OSR frames (e.g. 4K HiDPI viewports) present
+/// the full page cleanly instead of silently cropping to the top-left corner.
+///
+/// Note: C5.1 still carries `CpuFrame` over base64 NDJSON (bounded by the 32 MiB socket line cap
+/// in `transport/line.rs`, with the engine downscaling >23 MiB raw 4K payloads before encoding);
+/// C5.2 replaces base64 `CpuFrame` transport with shared-memory (SHM) rings so full-resolution
+/// >32 MiB 4K payloads transfer zero-copy while this helper remains the client `max_side()` bound.
+fn downscale_bgra(bgra: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+    let mut out = vec![0u8; dw.saturating_mul(dh).saturating_mul(4)];
+    let x_ranges: Vec<(usize, usize)> = (0..dw)
+        .map(|dx| {
+            let x0 = ((dx as u64) * u64::from(src_w) / u64::from(dst_w)) as usize;
+            let x1 = (((dx as u64 + 1) * u64::from(src_w)).div_ceil(u64::from(dst_w)) as usize)
+                .clamp(x0 + 1, sw);
+            (x0, x1)
+        })
+        .collect();
+    for dy in 0..dh {
+        let y0 = ((dy as u64) * u64::from(src_h) / u64::from(dst_h)) as usize;
+        let y1 = (((dy as u64 + 1) * u64::from(src_h)).div_ceil(u64::from(dst_h)) as usize)
+            .clamp(y0 + 1, sh);
+        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+        for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+            let (mut b, mut g, mut r, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                let row_off = sy * sw * 4;
+                for sx in x0..x1 {
+                    let off = row_off + sx * 4;
+                    b += u64::from(bgra[off]);
+                    g += u64::from(bgra[off + 1]);
+                    r += u64::from(bgra[off + 2]);
+                    a += u64::from(bgra[off + 3]);
+                    n += 1;
+                }
+            }
+            let half = n / 2;
+            let dst_off = dx * 4;
+            dst_row[dst_off] = ((b + half) / n) as u8;
+            dst_row[dst_off + 1] = ((g + half) / n) as u8;
+            dst_row[dst_off + 2] = ((r + half) / n) as u8;
+            dst_row[dst_off + 3] = ((a + half) / n) as u8;
+        }
     }
     out
 }
 
-fn push_bgra_inner(surface: &TabSurface, width: u32, height: u32, bgra: Vec<u8>, frame_id: u64) {
+fn prepare_pixels_rgba(width: u32, height: u32, bgra: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let limit = rune::image::pixels::max_side().max(1);
+    let (out_w, out_h, mut rgba) = if width <= limit && height <= limit {
+        (width, height, bgra)
+    } else {
+        let (dw, dh) = fit_within_max_side(width, height, limit);
+        (dw, dh, downscale_bgra(&bgra, width, height, dw, dh))
+    };
+    bgra_premul_to_straight_rgba_in_place(&mut rgba);
+    (out_w, out_h, rgba)
+}
+
+fn publish_cpu_frame(surface: &TabSurface, width: u32, height: u32, bgra: Vec<u8>, frame_id: u64) {
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if width == 0 || height == 0 || bgra.len() != expected {
         return;
     }
     if surface.cpu_pixels_mode.load(Ordering::Acquire) {
-        if surface.cpu_frame.2.load(Ordering::Acquire) == CPU_BACKING_NATIVE {
+        let (out_w, out_h, rgba) = prepare_pixels_rgba(width, height, bgra);
+        let cap = rgba.capacity();
+        let mut state = surface.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        if !surface.cpu_pixels_mode.load(Ordering::Acquire) {
+            return;
+        }
+        if state.backing == CpuBacking::Native {
             surface.surface.clear();
         }
-        let limit = rune::image::pixels::max_side().max(1);
-        let (out_w, out_h, mut rgba) = if width <= limit && height <= limit {
-            (width, height, bgra)
-        } else {
-            let cw = width.min(limit);
-            let ch = height.min(limit);
-            (cw, ch, crop_top_left_bgra(&bgra, width, cw, ch))
-        };
-        bgra_premul_to_straight_rgba_in_place(&mut rgba);
-        let cap = rgba.capacity();
-        surface.record_cpu_frame(frame_id, cap, CPU_BACKING_PIXELS);
         surface.cpu_pixels.set(out_w, out_h, rgba);
+        *state = CpuFrameState { frame_id, bytes: cap, backing: CpuBacking::Pixels };
         return;
-    }
-    if surface.cpu_frame.2.load(Ordering::Acquire) == CPU_BACKING_PIXELS
-        && surface.cpu_pixels.size() != (0, 0)
-    {
-        surface.cpu_pixels.set(0, 0, Vec::new());
     }
     use rune::native_surface::{ByteFrame, ColorInfo, Format};
     let cap = bgra.capacity();
     let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [bgra, Vec::new()] };
-    surface.record_cpu_frame(frame_id, cap, CPU_BACKING_NATIVE);
-    surface.push_bytes(frame, frame_id).ok();
+    let mut state = surface.backing.lock().unwrap_or_else(PoisonError::into_inner);
+    if surface.cpu_pixels_mode.load(Ordering::Acquire) {
+        let [raw, _] = frame.planes;
+        let (out_w, out_h, rgba) = prepare_pixels_rgba(width, height, raw);
+        let rgba_cap = rgba.capacity();
+        if state.backing == CpuBacking::Native {
+            surface.surface.clear();
+        }
+        surface.cpu_pixels.set(out_w, out_h, rgba);
+        *state = CpuFrameState { frame_id, bytes: rgba_cap, backing: CpuBacking::Pixels };
+        return;
+    }
+    if surface.cpu_pixels.size() != (0, 0) {
+        surface.cpu_pixels.set(0, 0, Vec::new());
+    }
+    if surface.surface.push_bytes(frame, frame_id).is_ok() {
+        *state = CpuFrameState { frame_id, bytes: cap, backing: CpuBacking::Native };
+    } else {
+        *state = CpuFrameState::default();
+    }
 }
 
 pub(crate) fn preview_with_mode(cpu_pixels_mode: Arc<AtomicBool>) -> TabSurface {
@@ -252,12 +331,14 @@ pub(crate) fn preview_with_mode(cpu_pixels_mode: Arc<AtomicBool>) -> TabSurface 
                 px[3] = 255;
             }
         }
-        push_bgra_inner(&surface, W, H, bgra, 1);
+        publish_cpu_frame(&surface, W, H, bgra, 1);
     } else {
         let frame = rune::native_surface::synthetic(640, 360, 0);
         let cap = frame.planes[0].capacity().saturating_add(frame.planes[1].capacity());
-        surface.record_cpu_frame(1, cap, CPU_BACKING_NATIVE);
-        surface.push_bytes(frame, 1).ok();
+        let mut state = surface.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        if surface.surface.push_bytes(frame, 1).is_ok() {
+            *state = CpuFrameState { frame_id: 1, bytes: cap, backing: CpuBacking::Native };
+        }
     }
     surface
 }
@@ -272,5 +353,5 @@ pub(crate) fn draw(page: El, surface: &TabSurface) -> El {
 
 #[cfg(feature = "engine")]
 pub(crate) fn push_bgra(surface: &TabSurface, width: u32, height: u32, bgra: Vec<u8>, frame_id: u64) {
-    push_bgra_inner(surface, width, height, bgra, frame_id);
+    publish_cpu_frame(surface, width, height, bgra, frame_id);
 }

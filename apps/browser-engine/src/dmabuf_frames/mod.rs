@@ -65,7 +65,6 @@ pub struct Gpu {
     argb_modifiers: Option<Vec<(u64, bool)>>,
     abgr_modifiers: Option<Vec<(u64, bool)>>,
     verified_copy: AtomicBool,
-    seen_accel_paint: AtomicBool,
     pub node: String,
 }
 
@@ -93,17 +92,8 @@ impl Gpu {
             argb_modifiers,
             abgr_modifiers,
             verified_copy: AtomicBool::new(false),
-            seen_accel_paint: AtomicBool::new(false),
             node: node.to_owned(),
         }))
-    }
-
-    pub(crate) fn note_accelerated_paint(&self) {
-        self.seen_accel_paint.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn seen_accelerated_paint(&self) -> bool {
-        self.seen_accel_paint.load(Ordering::Acquire)
     }
 
     /// Verifies that an explicit DRM modifier is advertised for `fourcc` and usable with
@@ -539,6 +529,9 @@ pub struct TabFrames {
     gpu: Arc<Gpu>,
     state: State,
     repaint: RepaintNeed,
+    /// True once this tab has either host-confirmed `Event::Read` (`Dmabuf`) or delivered a
+    /// `Readback` BGRA frame since creation / last host `Event::Released` reset.
+    accepted_frame: bool,
     last_trace: Option<trace::FrameSignature>,
 }
 
@@ -548,8 +541,13 @@ impl TabFrames {
             gpu,
             state: if read_back { State::Readback } else { State::Empty },
             repaint: RepaintNeed::Idle,
+            accepted_frame: false,
             last_trace: None,
         }
+    }
+
+    pub fn has_accepted_frame(&self) -> bool {
+        self.accepted_frame
     }
 
     pub fn on_resize(&mut self) { step_repaint(&mut self.repaint, RepaintEvent::Resized); }
@@ -564,6 +562,11 @@ impl TabFrames {
     }
 
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Read { .. } => self.accepted_frame = true,
+            Event::Released => self.accepted_frame = false,
+            _ => {}
+        }
         if matches!(event, Event::Released | Event::ReadBack | Event::SourceFailed(_) | Event::ProducerFailed(_)) {
             step_repaint(&mut self.repaint, RepaintEvent::Cleared);
         }
@@ -608,7 +611,7 @@ impl TabFrames {
             State::Readback => {
                 return match source.read_back(frame_id) {
                     Ok(paint) => {
-                        self.gpu.note_accelerated_paint();
+                        self.accepted_frame = true;
                         if !was_fallback {
                             step_repaint(&mut self.repaint, RepaintEvent::Delivered);
                         }
@@ -635,7 +638,6 @@ impl TabFrames {
         };
         match buffers.copy(&source, slot) {
             Ok(()) => {
-                self.gpu.note_accelerated_paint();
                 if !was_fallback {
                     step_repaint(&mut self.repaint, RepaintEvent::Delivered);
                 }

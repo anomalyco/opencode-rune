@@ -91,6 +91,9 @@ pub enum EngineMsg {
         /// Chromium's OS process sandbox (`no_sandbox: 0`) is active for this engine run.
         #[serde(default)]
         os_sandbox: bool,
+        /// The engine is actively producing CPU BGRA `CpuFrame`s (software OSR mode).
+        #[serde(default)]
+        software_frames: bool,
     },
     ProfileCookies { request_id: u64, cookies: Vec<WireCookie> },
     ProfileCookiesImported { request_id: u64, imported: u32, failed: u32 },

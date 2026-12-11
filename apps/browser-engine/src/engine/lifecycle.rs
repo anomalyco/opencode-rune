@@ -351,6 +351,8 @@ impl EngineManager {
             self.focused_tab = None;
         }
         crate::input_fps::remove_pane(tab_id);
+        #[cfg(target_os = "macos")]
+        crate::handlers::clear_macos_tab_accepted_frame(tab_id);
     }
 
     /// Host-authoritative eviction of a hidden tab's retained GPU snapshot (`HostMsg::DropHiddenFrame`).

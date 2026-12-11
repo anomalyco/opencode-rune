@@ -20,8 +20,8 @@ fn mouse_event(x: f32, y: f32, mods: u8, held_buttons: u32) -> MouseEvent {
 impl EngineManager {
     pub(super) fn handle_msg(&mut self, msg: HostMsg) -> bool {
         match msg {
-            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, .. } => {
-                self.handle_hello(mach_service, prompts, extensions, download_save, tab_lifecycle);
+            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, software_frames, .. } => {
+                self.handle_hello(mach_service, prompts, extensions, download_save, tab_lifecycle, software_frames);
             }
             HostMsg::OpenTab {
                 tab_id, url, width_pt, height_pt, scale, focused, file_roots: _,

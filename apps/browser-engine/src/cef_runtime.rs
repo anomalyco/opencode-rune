@@ -288,9 +288,23 @@ wrap_app! {
                     cmd.append_switch(Some(&"no-sandbox".into()));
                 }
             }
+            // Negotiated software OSR (`--cpu-frames`): strip any ambient GPU-forcing switches
+            // so ANGLE/Vulkan or hardware adapters are never forced when settled CPU mode is active.
+            if self.software_compositing {
+                for sw in [
+                    "use-gl",
+                    "use-angle",
+                    "disable-software-rasterizer",
+                    "render-node-override",
+                    "use-adapter-luid",
+                    "enable-features",
+                ] {
+                    cmd.remove_switch(Some(&sw.into()));
+                }
+            }
             // Rune owns the window. CEF paints offscreen even when no display server is running.
             #[cfg(target_os = "linux")]
-            crate::linux_gpu::configure(cmd);
+            crate::linux_gpu::configure(cmd, self.software_compositing);
             // Non-Linux settled software OSR: enable CEF's supported Skia software compositor for
             // DOM/Canvas2D without enabling unsafe SwiftShader or weakening sandboxing.
             #[cfg(not(target_os = "linux"))]

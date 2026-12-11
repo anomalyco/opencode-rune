@@ -11,7 +11,7 @@
 mod probe;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, WAIT_OBJECT_0};
@@ -62,8 +62,6 @@ pub struct Gpu {
     device: ID3D11Device5,
     context: ID3D11DeviceContext,
     sync: CopySync,
-    /// True only once at least one accelerated frame has been copied, synced, and emitted.
-    seen_accepted_frame: AtomicBool,
 }
 
 // SAFETY: D3D11 devices are free-threaded; the immediate context and `sync` (`context4`,
@@ -102,15 +100,7 @@ impl Gpu {
                 .ok()?;
             Some(CopySync::Query(query?))
         })?;
-        Some(Arc::new(Self { device, context, sync, seen_accepted_frame: AtomicBool::new(false) }))
-    }
-
-    pub fn seen_accepted_frame(&self) -> bool {
-        self.seen_accepted_frame.load(Ordering::Acquire)
-    }
-
-    fn note_accepted_frame(&self) {
-        self.seen_accepted_frame.store(true, Ordering::Release);
+        Some(Arc::new(Self { device, context, sync }))
     }
 
     fn make_fence_sync(device: &ID3D11Device5, context: &ID3D11DeviceContext) -> Option<CopySync> {
@@ -240,6 +230,9 @@ pub struct TabFrames {
     /// release fence passes their frame id.
     retired: Vec<Slot>,
     release: Option<Release>,
+    /// Last completed host release-fence value observed at host reset / slot release; host
+    /// acceptance is confirmed once `completed_read()` advances strictly past this baseline.
+    read_baseline: u64,
     /// Explicit repaint recovery state (`Idle`, `WaitingForSlot`, `WaitingForUnscaled`, `AllowFallback`).
     repaint: RepaintNeed,
     /// Active OSR popup widget backing textures (`PET_POPUP`), empty when closed.
@@ -283,6 +276,7 @@ impl TabFrames {
             ring: RingSlots::Empty,
             retired: Vec::new(),
             release: None,
+            read_baseline: 0,
             repaint: RepaintNeed::Idle,
             popup: PopupOverlay::default(),
         }
@@ -293,6 +287,13 @@ impl TabFrames {
         self.release
             .as_ref()
             .map_or(0, |r| unsafe { r.fence.GetCompletedValue() })
+    }
+
+    /// True once the host has signaled this tab's shared release fence beyond `read_baseline`
+    /// (confirming host acceptance/presentation on the current connection, excluding `u64::MAX` TDR).
+    pub fn has_accepted_frame(&self) -> bool {
+        let read = self.completed_read();
+        read != u64::MAX && read > self.read_baseline
     }
 
     /// Releases any previous-generation slots whose frames the host has finished reading.
@@ -391,7 +392,6 @@ impl TabFrames {
             step_repaint(&mut self.repaint, RepaintEvent::Delivered);
         }
         let release_fence = self.release.as_ref()?.name.clone();
-        self.gpu.note_accepted_frame();
         Some(Copied {
             width: out_w,
             height: out_h,
@@ -637,8 +637,13 @@ impl TabFrames {
         }
     }
 
-    /// A new app connected: the old one reads nothing more, so every texture is free.
+    /// A new app connected: the old one reads nothing more, so every texture is free and host
+    /// acceptance re-arms from the current release-fence value.
     pub fn forget_reads(&mut self) {
+        let read = self.completed_read();
+        if read != u64::MAX {
+            self.read_baseline = read;
+        }
         self.popup.clear_textures();
         self.retired.clear();
         match &mut self.ring {
@@ -680,6 +685,10 @@ impl TabFrames {
     /// Drops every shared D3D11 texture (freeze, LRU eviction, or disconnect) to release all
     /// GPU/shared memory. The next `copy()` allocates a fresh generation so handles never collide.
     pub fn release_slots(&mut self) {
+        let read = self.completed_read();
+        if read != u64::MAX {
+            self.read_baseline = read;
+        }
         self.popup.clear_textures();
         self.ring = RingSlots::Empty;
         self.retired.clear();

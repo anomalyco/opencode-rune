@@ -26,6 +26,9 @@ pub enum HostMsg {
         /// This app manages multi-pane tab visibility via `SetVisibleTabs` and `SetTabUnthrottled`.
         #[serde(default)]
         tab_lifecycle: bool,
+        /// This app settled on software rendering and requires CPU BGRA frames.
+        #[serde(default)]
+        software_frames: bool,
     },
     OpenTab {
         tab_id: u64,

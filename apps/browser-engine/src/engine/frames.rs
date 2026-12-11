@@ -116,8 +116,8 @@ impl EngineManager {
     /// Earliest instant at which the main loop must wake to service a slot-free retry, a
     /// skipped-frame fallback repaint, or a trailing `notify_screen_info_changed()` settle tick.
     pub fn next_frame_wake(&self, now: Instant, slot_retry: Duration) -> Option<Instant> {
-        let tab_wake = self
-            .tabs
+        let software = self.software_mode.is_software();
+        self.tabs
             .values()
             .filter_map(|t| {
                 #[cfg(any(windows, target_os = "linux"))]
@@ -125,20 +125,10 @@ impl EngineManager {
                 #[cfg(target_os = "macos")]
                 let frame_wake = t.frames.lock().unwrap().wake_at(now, slot_retry);
                 let screen_wake = t.screen_info_sync.wake_at();
-                match (frame_wake, screen_wake) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
+                let watchdog_wake = (!software).then(|| t.accel_watchdog.wake_at()).flatten();
+                [frame_wake, screen_wake, watchdog_wake].into_iter().flatten().min()
             })
-            .min();
-        #[cfg(target_os = "linux")]
-        let watchdog_wake = self.accel_watchdog.wake_at();
-        #[cfg(not(target_os = "linux"))]
-        let watchdog_wake = self.software_mode.wake_at();
-        match (tab_wake, watchdog_wake) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+            .min()
     }
 
     /// Prunes retired shared textures, runs fallback repaints for tabs waiting on a free texture
@@ -184,7 +174,9 @@ impl EngineManager {
         use crate::dmabuf_frames::{Event, TransportEffect};
         match self.transport.step(failure) {
             Some(TransportEffect::ReadBackTabs) => {
-                if !self.transport.uses_shared_texture() && self.software_mode.mark_software() {
+                if matches!(self.transport, crate::dmabuf_frames::Transport::Bgra)
+                    && self.software_mode.mark_software()
+                {
                     self.clamp_awake_tabs_fps();
                 }
                 for (&tab_id, t) in &self.tabs {
@@ -194,7 +186,7 @@ impl EngineManager {
                 }
             }
             Some(TransportEffect::ReopenTabs) => {
-                if !self.transport.uses_shared_texture() {
+                if matches!(self.transport, crate::dmabuf_frames::Transport::Bgra) {
                     let _ = self.software_mode.mark_software();
                 }
                 self.reopen_tabs_for_transport_change();

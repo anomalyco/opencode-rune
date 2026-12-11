@@ -3,9 +3,10 @@
 //! Tracks whether the engine renders tabs via accelerated shared textures or software BGRA
 //! (`shared_texture_enabled = 0`) and enforces a bounded one-shot downgrade when a visible
 //! accelerated tab expecting content fails to deliver an accepted/displayable frame within
-//! `ACCEL_FAIL_DELAY` (3 s, nudging once with `invalidate` at 1.5 s). Resets cleanly on
-//! visibility loss or host/generation reset, disarms permanently once any accepted frame arrives
-//! (never reloading static pages), and never loops.
+//! `ACCEL_FAIL_DELAY` (3 s, nudging that tab once with `invalidate` at 1.5 s). Tracked per tab:
+//! resets cleanly on visibility loss, disarms per tab for the active host generation once host
+//! acceptance is confirmed (never reloading static pages), re-arms on host reconnect or for later
+//! tabs, and never loops.
 
 use std::sync::atomic::Ordering;
 #[cfg(not(target_os = "linux"))]
@@ -31,7 +32,7 @@ pub(crate) enum RenderTransportMode {
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum FirstFrameWatchdog {
+pub(crate) enum FirstFrameWatchdog {
     #[default]
     Idle,
     Waiting {
@@ -40,7 +41,9 @@ enum FirstFrameWatchdog {
         fail_at: Instant,
         nudged: bool,
     },
-    Delivered,
+    Delivered {
+        generation: u64,
+    },
     Tripped,
 }
 
@@ -54,39 +57,43 @@ enum WatchdogEffect {
 
 #[cfg(not(target_os = "linux"))]
 impl FirstFrameWatchdog {
-    fn wake_at(self) -> Option<Instant> {
+    pub(crate) fn wake_at(self) -> Option<Instant> {
         match self {
             Self::Waiting { nudge_at, nudged: false, .. } => Some(nudge_at),
             Self::Waiting { fail_at, nudged: true, .. } => Some(fail_at),
-            Self::Idle | Self::Delivered | Self::Tripped => None,
+            Self::Idle | Self::Delivered { .. } | Self::Tripped => None,
         }
     }
 
     fn poll(
         &mut self,
         now: Instant,
-        has_visible_accel_tab: bool,
+        visible_accel_tab: bool,
         generation: u64,
-        accepted_frame_seen: bool,
+        accepted: bool,
     ) -> WatchdogEffect {
-        if accepted_frame_seen {
-            *self = Self::Delivered;
+        if *self == Self::Tripped {
+            return WatchdogEffect::None;
+        }
+        if accepted {
+            *self = Self::Delivered { generation };
+            return WatchdogEffect::None;
+        }
+        if matches!(*self, Self::Delivered { generation: prev } if prev == generation) {
+            return WatchdogEffect::None;
+        }
+        if !visible_accel_tab {
+            *self = Self::Idle;
             return WatchdogEffect::None;
         }
         match *self {
-            Self::Delivered | Self::Tripped => WatchdogEffect::None,
-            Self::Idle if has_visible_accel_tab => {
+            Self::Idle | Self::Delivered { .. } => {
                 *self = Self::Waiting {
                     generation,
                     nudge_at: now + ACCEL_NUDGE_DELAY,
                     fail_at: now + ACCEL_FAIL_DELAY,
                     nudged: false,
                 };
-                WatchdogEffect::None
-            }
-            Self::Idle => WatchdogEffect::None,
-            Self::Waiting { .. } if !has_visible_accel_tab => {
-                *self = Self::Idle;
                 WatchdogEffect::None
             }
             Self::Waiting { generation: prev, .. } if prev != generation => {
@@ -106,17 +113,15 @@ impl FirstFrameWatchdog {
                 *self = Self::Waiting { generation, nudge_at, fail_at, nudged: true };
                 WatchdogEffect::NudgeInvalidate
             }
-            Self::Waiting { .. } => WatchdogEffect::None,
+            Self::Waiting { .. } | Self::Tripped => WatchdogEffect::None,
         }
     }
 }
 
-/// Engine-wide software-mode state + bounded first-displayable-frame watchdog generation.
+/// Engine-wide software-mode state + host-connection generation for per-tab watchdogs.
 pub(crate) struct SoftwareModeState {
     mode: RenderTransportMode,
     generation: u64,
-    #[cfg(not(target_os = "linux"))]
-    watchdog: FirstFrameWatchdog,
 }
 
 impl SoftwareModeState {
@@ -127,30 +132,19 @@ impl SoftwareModeState {
         } else {
             RenderTransportMode::Accelerated
         };
-        #[cfg(not(target_os = "linux"))]
-        let watchdog = if initial_software {
-            FirstFrameWatchdog::Tripped
-        } else {
-            FirstFrameWatchdog::Idle
-        };
-        Self {
-            mode,
-            generation: 1,
-            #[cfg(not(target_os = "linux"))]
-            watchdog,
-        }
+        Self { mode, generation: 1 }
     }
 
     pub(crate) fn is_software(&self) -> bool {
         self.mode == RenderTransportMode::Software
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Resets the bounded deadline cleanly on host reconnect while still awaiting first frame.
+    /// Advances the host generation on reconnect so every visible tab's watchdog re-verifies
+    /// host frame acceptance against the newly connected app.
     pub(crate) fn note_host_reset(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
@@ -161,17 +155,8 @@ impl SoftwareModeState {
             return false;
         }
         self.mode = RenderTransportMode::Software;
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.watchdog = FirstFrameWatchdog::Tripped;
-        }
         crate::input_fps::set_software_mode(true);
         true
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn wake_at(&self) -> Option<Instant> {
-        self.watchdog.wake_at()
     }
 }
 
@@ -186,97 +171,121 @@ impl EngineManager {
         }
     }
 
-    fn invalidate_visible_accel_tabs(&self) {
-        for t in self.tabs.values() {
-            let has_accel = {
-                #[cfg(any(windows, target_os = "linux"))]
-                { t.frames.is_some() }
-                #[cfg(target_os = "macos")]
-                { !self.software_mode.is_software() }
-            };
-            if has_accel
-                && !t.is_popup
-                && t.awake.load(Ordering::Acquire)
-                && t.render_mode == TabRenderMode::Visible
-            {
-                t.host.invalidate(PaintElementType::default());
-            }
-        }
-    }
-
-    /// Steps the bounded first-displayable-frame watchdog on all platforms.
+    /// Steps the per-tab bounded first-displayable-frame watchdog on all platforms.
+    ///
+    /// One tab's delivery never disarms later tabs or host reconnects: each visible accelerated
+    /// tab tracks its own watchdog state and host-acceptance confirmation under the active host
+    /// generation.
     pub(super) fn poll_software_watchdog(&mut self, now: Instant) {
+        if self.software_mode.is_software() {
+            return;
+        }
+        let generation = self.software_mode.generation();
         #[cfg(target_os = "linux")]
         {
-            let has_visible_accel_tab = self.transport.uses_shared_texture()
-                && self.tabs.values().any(|t| {
-                    t.frames.is_some()
-                        && !t.is_popup
-                        && t.awake.load(Ordering::Acquire)
-                        && t.render_mode == TabRenderMode::Visible
-                });
-            match self.accel_watchdog.poll(
-                now,
-                has_visible_accel_tab,
-                self.software_mode.generation(),
-                self.transport.seen_accelerated_paint(),
-            ) {
-                crate::dmabuf_frames::WatchdogEffect::None => {}
-                crate::dmabuf_frames::WatchdogEffect::NudgeInvalidate => {
-                    self.invalidate_visible_accel_tabs();
+            if !self.transport.uses_shared_texture() {
+                return;
+            }
+            let mut failed = false;
+            for t in self.tabs.values_mut() {
+                let visible_accel = t.frames.is_some()
+                    && !t.is_popup
+                    && t.awake.load(Ordering::Acquire)
+                    && t.render_mode == TabRenderMode::Visible;
+                let accepted = t
+                    .frames
+                    .as_ref()
+                    .is_some_and(|ring| ring.lock().unwrap().has_accepted_frame());
+                match t.accel_watchdog.poll(now, visible_accel, generation, accepted) {
+                    crate::dmabuf_frames::WatchdogEffect::None => {}
+                    crate::dmabuf_frames::WatchdogEffect::NudgeInvalidate => {
+                        t.host.invalidate(PaintElementType::default());
+                    }
+                    crate::dmabuf_frames::WatchdogEffect::FailToBgra => {
+                        failed = true;
+                        break;
+                    }
                 }
-                crate::dmabuf_frames::WatchdogEffect::FailToBgra => {
-                    self.frames_failed(crate::dmabuf_frames::Failure::Read(
-                        "Chromium delivered no accepted accelerated frame within 3s".into(),
-                    ));
-                }
+            }
+            if failed {
+                self.frames_failed(crate::dmabuf_frames::Failure::Read(
+                    "Chromium delivered no host-accepted accelerated frame within 3s".into(),
+                ));
             }
         }
         #[cfg(windows)]
         {
-            let Some(gpu) = self.gpu.as_ref() else {
+            if self.gpu.is_none() {
                 return;
-            };
-            let has_visible_accel_tab = !self.software_mode.is_software()
-                && self.tabs.values().any(|t| {
-                    t.frames.is_some()
-                        && !t.is_popup
-                        && t.awake.load(Ordering::Acquire)
-                        && t.render_mode == TabRenderMode::Visible
-                });
-            let accepted = gpu.seen_accepted_frame();
-            let generation = self.software_mode.generation;
-            match self.software_mode.watchdog.poll(now, has_visible_accel_tab, generation, accepted) {
-                WatchdogEffect::None => {}
-                WatchdogEffect::NudgeInvalidate => self.invalidate_visible_accel_tabs(),
-                WatchdogEffect::DowngradeToSoftware => {
-                    self.downgrade_to_software_mode(
-                        "Windows D3D11 delivered no accepted accelerated frame within 3s",
-                    );
+            }
+            let mut failed = false;
+            for t in self.tabs.values_mut() {
+                let visible_accel = t.frames.is_some()
+                    && !t.is_popup
+                    && t.awake.load(Ordering::Acquire)
+                    && t.render_mode == TabRenderMode::Visible;
+                let accepted = t
+                    .frames
+                    .as_ref()
+                    .is_some_and(|ring| ring.lock().unwrap().has_accepted_frame());
+                match t.accel_watchdog.poll(now, visible_accel, generation, accepted) {
+                    WatchdogEffect::None => {}
+                    WatchdogEffect::NudgeInvalidate => {
+                        t.host.invalidate(PaintElementType::default());
+                    }
+                    WatchdogEffect::DowngradeToSoftware => {
+                        failed = true;
+                        break;
+                    }
                 }
+            }
+            if failed {
+                self.downgrade_to_software_mode(
+                    "Windows D3D11 delivered no host-accepted accelerated frame within 3s",
+                );
             }
         }
         #[cfg(target_os = "macos")]
         {
-            if self.software_mode.is_software() {
-                return;
-            }
-            let has_visible_accel_tab = self.tabs.values().any(|t| {
-                !t.is_popup
+            let mut failed = false;
+            for (&tab_id, t) in &mut self.tabs {
+                let visible_accel = !t.is_popup
                     && t.awake.load(Ordering::Acquire)
-                    && t.render_mode == TabRenderMode::Visible
-            });
-            let accepted = crate::handlers::seen_macos_accepted_frame();
-            let generation = self.software_mode.generation;
-            match self.software_mode.watchdog.poll(now, has_visible_accel_tab, generation, accepted) {
-                WatchdogEffect::None => {}
-                WatchdogEffect::NudgeInvalidate => self.invalidate_visible_accel_tabs(),
-                WatchdogEffect::DowngradeToSoftware => {
-                    self.downgrade_to_software_mode(
-                        "macOS IOSurface delivered no accepted accelerated frame within 3s",
-                    );
+                    && t.render_mode == TabRenderMode::Visible;
+                let accepted = crate::handlers::seen_macos_tab_accepted_frame(tab_id);
+                match t.accel_watchdog.poll(now, visible_accel, generation, accepted) {
+                    WatchdogEffect::None => {}
+                    WatchdogEffect::NudgeInvalidate => {
+                        t.host.invalidate(PaintElementType::default());
+                    }
+                    WatchdogEffect::DowngradeToSoftware => {
+                        failed = true;
+                        break;
+                    }
                 }
             }
+            if failed {
+                self.downgrade_to_software_mode(
+                    "macOS IOSurface delivered no accepted accelerated frame within 3s",
+                );
+            }
+        }
+    }
+
+    /// Switches the engine into software BGRA OSR (`CpuFrame`) when a connected host explicitly
+    /// negotiates `software_frames = true` (e.g. a pure-CPU Rune host attaching to an accelerated
+    /// sidecar). One-way and idempotent.
+    pub(super) fn request_software_mode(&mut self, reason: &str) {
+        if self.software_mode.is_software() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.frames_failed(crate::dmabuf_frames::Failure::Read(reason.to_owned()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.downgrade_to_software_mode(reason);
         }
     }
 

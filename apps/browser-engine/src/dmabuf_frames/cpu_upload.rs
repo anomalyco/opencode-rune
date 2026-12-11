@@ -404,7 +404,7 @@ impl Drop for CpuBuffers {
 impl TabFrames {
     /// Creates a tab frame ring for direct CPU BGRA uploads (`Transport::BgraDmabuf`).
     pub fn new_cpu(gpu: Arc<Gpu>) -> Self {
-        Self { gpu, state: State::CpuEmpty, repaint: RepaintNeed::Idle, last_trace: None }
+        Self { gpu, state: State::CpuEmpty, repaint: RepaintNeed::Idle, accepted_frame: false, last_trace: None }
     }
 
     /// Uploads a tightly packed top-down BGRA `OnPaint` slice into a free linear dmabuf slot.
