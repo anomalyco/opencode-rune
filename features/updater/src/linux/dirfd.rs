@@ -2,32 +2,22 @@
 //! atomic replacement, and cleanup.
 //!
 //! Every filesystem operation inside the AppImage's parent directory runs relative to a held
-//! `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` file descriptor verified by `fstat(2)` against the
+//! `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` [`OwnedFd`] verified by `fstat(2)` against the
 //! launch-time `(st_dev, st_ino)` inode, effective UID, and non-group/world-writable mode.
-// Low-level `*at(2)` syscalls require `libc` FFI; every `unsafe` block documents its invariants.
-#![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::FromRawFd as _;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+use rustix::io::{Errno, retry_on_intr};
+
 /// Returns this process's effective user ID (`geteuid(2)`).
 pub(super) fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no pointers, has no preconditions, and never fails.
-    unsafe { libc::geteuid() }
-}
-
-/// Converts an `OsStr` path into a NUL-terminated `CString`.
-fn path_cstring(s: &OsStr, label: &str) -> Result<CString, String> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return Err(format!("{label} is empty"));
-    }
-    CString::new(bytes).map_err(|_| format!("{label} contains an interior NUL byte"))
+    rustix::process::geteuid().as_raw()
 }
 
 /// Converts a single directory entry name (no `/`, `.`, `..`, or interior NUL) into a `CString`.
@@ -47,24 +37,13 @@ pub(super) struct EntryStat {
     pub(super) is_regular: bool,
 }
 
-fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
-    let mut st = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fd` is a valid open file descriptor and `st` points to writable `libc::stat` memory.
-    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `libc::fstat` succeeded and initialized `st`.
-    Ok(unsafe { st.assume_init() })
-}
-
 fn verify_dir_stat(
-    st: &libc::stat,
+    st: &Stat,
     path: &Path,
     expected_parent_id: (u64, u64),
     expected_uid: u32,
 ) -> Result<(), String> {
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return Err(format!("{} is not a real directory", path.display()));
     }
     if (st.st_dev, st.st_ino) != expected_parent_id {
@@ -81,18 +60,7 @@ fn verify_dir_stat(
 
 /// An open directory descriptor pinned to a verified `(st_dev, st_ino)` directory inode.
 pub(super) struct VerifiedDir {
-    fd: libc::c_int,
-}
-
-impl Drop for VerifiedDir {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            // SAFETY: `self.fd` is a valid open file descriptor uniquely owned by `self`.
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
-    }
+    fd: OwnedFd,
 }
 
 impl VerifiedDir {
@@ -109,15 +77,9 @@ impl VerifiedDir {
         if pre_id != expected_parent_id {
             return Err(format!("{} changed before opening directory handle", path.display()));
         }
-        let c_path = path_cstring(path.as_os_str(), "AppImage parent directory")?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `c_path` is a valid NUL-terminated path and `O_CREAT` is not set, so `open`
-        // takes no variadic mode argument.
-        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            return Err(format!("cannot open {}: {err}", path.display()));
-        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))
+            .map_err(|e| format!("cannot open {}: {}", path.display(), io::Error::from(e)))?;
         let dir = Self { fd };
         dir.verify_pinned(path, expected_parent_id, expected_uid)?;
         Ok(dir)
@@ -131,8 +93,9 @@ impl VerifiedDir {
         expected_parent_id: (u64, u64),
         expected_uid: u32,
     ) -> Result<(), String> {
-        let st = fstat_fd(self.fd)
-            .map_err(|e| format!("cannot inspect open {}: {e}", path.display()))?;
+        let st = rustix::fs::fstat(&self.fd).map_err(|e| {
+            format!("cannot inspect open {}: {}", path.display(), io::Error::from(e))
+        })?;
         verify_dir_stat(&st, path, expected_parent_id, expected_uid)
     }
 
@@ -140,67 +103,43 @@ impl VerifiedDir {
     /// `openat(self.fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)`.
     pub(super) fn create_new_file(&self, name: &CStr, mode: u32) -> io::Result<File> {
         let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let mode: libc::c_uint = mode;
-        // SAFETY: `self.fd` is a valid open directory descriptor, `name` is a NUL-terminated
-        // entry name, and `mode` is `libc::c_uint` as required by variadic `openat(2)`.
-        let fd = unsafe { libc::openat(self.fd, name.as_ptr(), flags, mode) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a newly opened, uniquely owned file descriptor.
-        Ok(unsafe { File::from_raw_fd(fd) })
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(&self.fd, name, flags, Mode::from_raw_mode(mode))
+        })
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
     }
 
     /// Inspects a direct child entry via `fstatat(self.fd, name, AT_SYMLINK_NOFOLLOW)`.
     pub(super) fn stat_entry(&self, name: &CStr) -> io::Result<EntryStat> {
-        let mut st = MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `self.fd` is a valid open directory descriptor, `name` is a NUL-terminated
-        // entry name, and `st` points to writable `libc::stat` memory.
-        let rc = unsafe {
-            libc::fstatat(self.fd, name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `libc::fstatat` succeeded and initialized `st`.
-        let st = unsafe { st.assume_init() };
+        let st = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)?;
         Ok(EntryStat {
             mode: st.st_mode,
             uid: st.st_uid,
-            is_regular: (st.st_mode & libc::S_IFMT) == libc::S_IFREG,
+            is_regular: FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
         })
     }
 
     /// Atomically renames `from` to `to` strictly within this held directory via `renameat(2)`.
     pub(super) fn rename_entry(&self, from: &CStr, to: &CStr) -> io::Result<()> {
-        // SAFETY: `self.fd` is a valid open directory descriptor and `from`/`to` are valid
-        // NUL-terminated entry names.
-        let rc = unsafe { libc::renameat(self.fd, from.as_ptr(), self.fd, to.as_ptr()) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(io::Error::from)
     }
 
     /// Removes `name` strictly within this held directory via `unlinkat(self.fd, name, 0)`.
     pub(super) fn unlink_entry(&self, name: &CStr) -> io::Result<()> {
-        // SAFETY: `self.fd` is a valid open directory descriptor and `name` is a valid
-        // NUL-terminated entry name.
-        let rc = unsafe { libc::unlinkat(self.fd, name.as_ptr(), 0) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()).map_err(io::Error::from)
     }
 
     /// Flushes directory metadata to disk via `fsync(self.fd)`.
+    ///
+    /// Filesystems that do not support directory `fsync` return `EINVAL`, `EROFS`, or `EBADF`;
+    /// those non-actionable errnos are ignored, while real I/O errors are returned.
     pub(super) fn sync(&self) -> io::Result<()> {
-        // SAFETY: `self.fd` is a valid open directory descriptor.
-        let rc = unsafe { libc::fsync(self.fd) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        match retry_on_intr(|| rustix::fs::fsync(&self.fd)) {
+            Ok(()) | Err(Errno::INVAL | Errno::ROFS | Errno::BADF) => Ok(()),
+            Err(err) => Err(io::Error::from(err)),
         }
-        Ok(())
     }
 }

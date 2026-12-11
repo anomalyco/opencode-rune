@@ -414,7 +414,9 @@ pub(super) fn swap_atomic(
         }
         dir.rename_entry(&tmp_name, &dest_name)
             .map_err(|e| format!("could not replace {}: {e}", dest.display()))?;
-        dir.sync().ok();
+        if let Err(err) = dir.sync() {
+            eprintln!("updater: failed to fsync {} after AppImage swap: {err}", parent.display());
+        }
         Ok(())
     })();
 
