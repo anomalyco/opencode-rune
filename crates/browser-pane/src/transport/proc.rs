@@ -86,7 +86,25 @@ const MAX_UNIX_TMPDIR_BYTES: usize = 36;
 const MAX_UNIX_TMPDIR_BYTES: usize = 48;
 
 #[cfg(unix)]
-const UNIX_TEMP_PREFIX: &str = "oc-be-";
+const UNIX_TEMP_PREFIX: &str = "oc-";
+
+#[cfg(unix)]
+fn is_valid_unix_tmpdir(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_UNIX_TMPDIR_BYTES && !path.to_string_lossy().contains(',')
+}
+
+#[cfg(unix)]
+fn canonical_profile_path(profile: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(profile) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (profile.parent(), profile.file_name())
+        && let Ok(c_parent) = std::fs::canonicalize(parent)
+    {
+        return c_parent.join(name);
+    }
+    profile.to_path_buf()
+}
 
 /// Prepares the deterministic private `0700` Unix temp directory for `profile` before spawning
 /// the engine (creating/verifying only — never deleting children, because a still-exiting engine
@@ -97,8 +115,7 @@ fn prepare_unix_tmpdir_for_spawn(profile: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
 
     let in_profile = profile.join("Temp");
-    if in_profile.as_os_str().len() <= MAX_UNIX_TMPDIR_BYTES
-        && !in_profile.to_string_lossy().contains(',')
+    if is_valid_unix_tmpdir(&in_profile)
         && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(profile).is_ok()
         && ensure_private_unix_dir(&in_profile)
     {
@@ -108,15 +125,20 @@ fn prepare_unix_tmpdir_for_spawn(profile: &Path) -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let tag = unix_profile_tag(profile);
     let candidate = PathBuf::from(format!("/tmp/{UNIX_TEMP_PREFIX}{uid}-{tag}"));
-    ensure_private_unix_dir(&candidate).then_some(candidate)
+    (is_valid_unix_tmpdir(&candidate) && ensure_private_unix_dir(&candidate)).then_some(candidate)
 }
 
+/// Collision-resistant 64-bit (16 lowercase hex chars) hash of the canonical profile path.
 #[cfg(unix)]
 fn unix_profile_tag(profile: &Path) -> String {
     use sha2::{Digest as _, Sha256};
     use std::os::unix::ffi::OsStrExt as _;
-    let digest = Sha256::digest(profile.as_os_str().as_bytes());
-    format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3])
+    let canonical = canonical_profile_path(profile);
+    let digest = Sha256::digest(canonical.as_os_str().as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
 }
 
 #[cfg(unix)]

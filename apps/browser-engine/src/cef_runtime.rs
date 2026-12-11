@@ -6,8 +6,9 @@ use std::sync::mpsc::Sender;
 use cef::rc::Rc as _;
 use cef::{
     App, BrowserProcessHandler, CefString, CommandLine, ImplApp, ImplBrowserProcessHandler,
-    ImplCommandLine, RequestContextHandler, SchemeRegistrar, Settings, WrapApp,
-    WrapBrowserProcessHandler, sys, wrap_app, wrap_browser_process_handler,
+    ImplCommandLine, ImplTask, RequestContextHandler, SchemeRegistrar, Settings, Task, ThreadId,
+    WrapApp, WrapBrowserProcessHandler, WrapTask, sys, wrap_app, wrap_browser_process_handler,
+    wrap_task,
 };
 
 use crate::profile::Profile;
@@ -520,4 +521,27 @@ wrap_browser_process_handler! {
             Some(crate::context::DefaultRequestContextHandler::new())
         }
     }
+}
+
+wrap_task! {
+    struct UiClosureTask {
+        job: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let job = self.job.lock().unwrap().take();
+            if let Some(job) = job {
+                job();
+            }
+        }
+    }
+}
+
+/// Posts `job` onto CEF's `ThreadId::UI` message queue so browser/observer mutations triggered
+/// inside CEF callbacks or Windows nested modal loops never re-enter Chromium's non-reentrant
+/// `base::ObserverList`.
+pub(crate) fn post_ui_task(job: impl FnOnce() + Send + 'static) -> bool {
+    let mut task = UiClosureTask::new(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(job)))));
+    cef::post_task(ThreadId::UI, Some(&mut task)) != 0
 }

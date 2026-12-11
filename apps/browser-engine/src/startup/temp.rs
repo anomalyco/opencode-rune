@@ -8,12 +8,17 @@
 //! profile paths under `~/Library/Application Support/...`.
 //!
 //! - Windows: keeps `<profile>/Temp` and sets `TMP`/`TEMP`.
-//! - Unix: uses `<profile>/Temp` when short enough for `sun_path` and comma-free; otherwise
-//!   uses a short, mode `0700`, owner-verified private directory under `/tmp` keyed by
-//!   `(euid, profile)` (or `(euid, pid)` for throwaway profiles), sweeps stale children once
-//!   this process holds `profile/engine.lock`, sweeps dead throwaway temp directories, and sets
-//!   `TMPDIR`/`TMP`/`TEMP` strictly before spawning worker threads, `NSApplication`, or CEF.
+//! - Unix: selects a short (`<= MAX_UNIX_TMPDIR_BYTES`), comma-free, mode `0700`, owner-verified
+//!   directory (`<profile>/Temp` if it fits, else `/tmp/oc-<uid>-<16hex>` for lasting profiles
+//!   or `/tmp/oc-<uid>-p<pid>` for throwaway profiles, with atomic `mkdtemp` fallback), acquires
+//!   an exclusive `flock` inside that verified directory FD before sweeping via `fdopendir` /
+//!   `openat(O_NOFOLLOW | O_DIRECTORY)` / `unlinkat`, holds both FDs until `CefRuntime::drop`
+//!   finishes sweeping, and sets `TMPDIR`/`TMP`/`TEMP` strictly single-threaded before any worker
+//!   thread, `NSApplication`, or CEF initializes. Fails closed without bypassing the byte cap or
+//!   comma check if no valid short directory can be adopted.
 
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 /// Maximum Unix `TMPDIR` byte length that leaves safe headroom inside `sockaddr_un.sun_path`
@@ -25,11 +30,21 @@ const MAX_UNIX_TMPDIR_BYTES: usize = 36;
 const MAX_UNIX_TMPDIR_BYTES: usize = 48;
 
 #[cfg(unix)]
-const UNIX_TEMP_PREFIX: &str = "oc-be-";
+const UNIX_TEMP_PREFIX: &str = "oc-";
+#[cfg(unix)]
+const TEMP_LOCK_NAME: &[u8] = b".opencode-temp.lock";
 
 /// Engine-owned temporary directory prepared before worker threads, `NSApplication`, or CEF start.
 pub(crate) struct ProfileTemp {
     path: PathBuf,
+    #[cfg(unix)]
+    dir_fd: OwnedFd,
+    #[cfg(unix)]
+    _lock_fd: OwnedFd,
+    #[cfg(unix)]
+    dev_ino: (libc::dev_t, libc::ino_t),
+    #[cfg(unix)]
+    uid: u32,
     /// Remove the directory itself on clean shutdown (throwaway profiles and `mkdtemp` fallbacks);
     /// stable per-profile directories sweep only their children so the `0700` inode stays owned.
     remove_dir_on_drop: bool,
@@ -37,16 +52,15 @@ pub(crate) struct ProfileTemp {
 
 impl ProfileTemp {
     /// Cleans leftover temporary files and singleton directories strictly after `cef::shutdown()`
-    /// while `Profile::_lock` is still held.
+    /// while both `Profile::_lock` and `self._lock_fd` are still held.
     pub(crate) fn cleanup(&self) {
         #[cfg(unix)]
         {
-            if !ensure_private_unix_dir(&self.path) {
-                return;
-            }
-            sweep_dir_children(&self.path);
             if self.remove_dir_on_drop {
-                let _ = std::fs::remove_dir(&self.path);
+                sweep_dir_fd_children(self.dir_fd.as_raw_fd(), None, 0);
+                remove_verified_empty_dir(&self.path, self.dev_ino, self.uid);
+            } else {
+                sweep_dir_fd_children(self.dir_fd.as_raw_fd(), Some(TEMP_LOCK_NAME), 0);
             }
         }
         #[cfg(not(unix))]
@@ -54,14 +68,15 @@ impl ProfileTemp {
             if self.remove_dir_on_drop {
                 let _ = std::fs::remove_dir_all(&self.path);
             } else {
-                sweep_dir_children(&self.path);
+                sweep_dir_children_win(&self.path);
             }
         }
     }
 }
 
 /// Prepares the engine's private temp directory and redirects `TMPDIR` (Unix) and `TMP`/`TEMP`
-/// while still single-threaded, strictly before spawning worker threads, `NSApplication`, or CEF.
+/// while strictly single-threaded, before spawning ANY worker thread (`preview-io`, `CdpPipe`,
+/// `engine-ext-verify`, `engine-sock-accept`), `NSApplication`, or CEF.
 #[allow(unsafe_code)]
 pub(crate) fn prepare_profile_temp(profile: &crate::profile::Profile) -> Option<ProfileTemp> {
     #[cfg(unix)]
@@ -69,15 +84,15 @@ pub(crate) fn prepare_profile_temp(profile: &crate::profile::Profile) -> Option<
         // SAFETY: `geteuid` takes no pointers and returns this process's effective UID.
         let uid = unsafe { libc::geteuid() };
         sweep_dead_throwaway_temps(uid);
-        let (path, remove_dir_on_drop) = resolve_unix_temp_dir(profile, uid)?;
-        sweep_dir_children(&path);
-        // SAFETY: called single-threaded before any worker thread, `NSApplication`, or CEF init.
+        let temp = resolve_unix_temp_dir(profile, uid)?;
+        sweep_dir_fd_children(temp.dir_fd.as_raw_fd(), Some(TEMP_LOCK_NAME), 0);
+        // SAFETY: called strictly single-threaded before any worker thread, `NSApplication`, or CEF.
         unsafe {
-            set_env_if_diff("TMPDIR", &path);
-            set_env_if_diff("TMP", &path);
-            set_env_if_diff("TEMP", &path);
+            set_env_if_diff("TMPDIR", &temp.path);
+            set_env_if_diff("TMP", &temp.path);
+            set_env_if_diff("TEMP", &temp.path);
         }
-        Some(ProfileTemp { path, remove_dir_on_drop })
+        Some(temp)
     }
     #[cfg(not(unix))]
     {
@@ -85,8 +100,8 @@ pub(crate) fn prepare_profile_temp(profile: &crate::profile::Profile) -> Option<
         if std::fs::create_dir_all(&path).is_err() {
             return None;
         }
-        sweep_dir_children(&path);
-        // SAFETY: called single-threaded before any worker or CEF thread is spawned.
+        sweep_dir_children_win(&path);
+        // SAFETY: called strictly single-threaded before any worker or CEF thread is spawned.
         unsafe {
             set_env_if_diff("TMP", &path);
             set_env_if_diff("TEMP", &path);
@@ -98,7 +113,7 @@ pub(crate) fn prepare_profile_temp(profile: &crate::profile::Profile) -> Option<
 /// Sets environment variable `key` to `value` only when it does not already equal `value`.
 ///
 /// # Safety
-/// Caller must invoke this strictly before spawning worker threads, `NSApplication`, or CEF.
+/// Caller must invoke this strictly before spawning any worker thread, `NSApplication`, or CEF.
 #[allow(unsafe_code)]
 unsafe fn set_env_if_diff(key: &str, value: &Path) {
     if std::env::var_os(key).as_deref() != Some(value.as_os_str()) {
@@ -109,9 +124,8 @@ unsafe fn set_env_if_diff(key: &str, value: &Path) {
     }
 }
 
-/// Removes all direct children of a verified engine-owned temp directory without deleting the
-/// directory inode itself (avoiding `/tmp` TOCTOU races).
-fn sweep_dir_children(dir: &Path) {
+#[cfg(not(unix))]
+fn sweep_dir_children_win(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -125,13 +139,41 @@ fn sweep_dir_children(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn resolve_unix_temp_dir(profile: &crate::profile::Profile, uid: u32) -> Option<(PathBuf, bool)> {
-    let in_profile = profile.root.join("Temp");
-    if in_profile.as_os_str().len() <= MAX_UNIX_TMPDIR_BYTES
-        && !in_profile.to_string_lossy().contains(',')
-        && ensure_private_unix_dir(&in_profile)
+fn is_valid_unix_tmpdir(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_UNIX_TMPDIR_BYTES && !path.to_string_lossy().contains(',')
+}
+
+#[cfg(unix)]
+fn canonical_profile_path(profile_root: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(profile_root) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (profile_root.parent(), profile_root.file_name())
+        && let Ok(c_parent) = std::fs::canonicalize(parent)
     {
-        return Some((in_profile, profile.temporary));
+        return c_parent.join(name);
+    }
+    profile_root.to_path_buf()
+}
+
+/// Collision-resistant 64-bit (16 lowercase hex chars) hash of the canonical profile path.
+#[cfg(unix)]
+fn profile_tag(profile_root: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    let canonical = canonical_profile_path(profile_root);
+    let digest = Sha256::digest(canonical.as_os_str().as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+#[cfg(unix)]
+fn resolve_unix_temp_dir(profile: &crate::profile::Profile, uid: u32) -> Option<ProfileTemp> {
+    let in_profile = profile.root.join("Temp");
+    if let Some(temp) = adopt_locked_unix_dir(in_profile, uid, profile.temporary) {
+        return Some(temp);
     }
     let pid = std::process::id();
     let (candidate, remove_on_drop) = if profile.temporary {
@@ -139,42 +181,52 @@ fn resolve_unix_temp_dir(profile: &crate::profile::Profile, uid: u32) -> Option<
     } else {
         (PathBuf::from(format!("/tmp/{UNIX_TEMP_PREFIX}{uid}-{}", profile_tag(&profile.root))), false)
     };
-    if ensure_private_unix_dir(&candidate) {
-        return Some((candidate, remove_on_drop));
+    if let Some(temp) = adopt_locked_unix_dir(candidate, uid, remove_on_drop) {
+        return Some(temp);
     }
     if let Some(unique) = mkdtemp_private_dir(uid, pid) {
-        return Some((unique, true));
+        if let Some(temp) = adopt_locked_unix_dir(unique.clone(), uid, true) {
+            return Some(temp);
+        }
+        let _ = std::fs::remove_dir(&unique);
     }
-    ensure_private_unix_dir(&in_profile).then_some((in_profile, profile.temporary))
+    // Fail closed: never bypass `MAX_UNIX_TMPDIR_BYTES` or the comma check.
+    None
 }
 
 #[cfg(unix)]
-fn profile_tag(profile_root: &Path) -> String {
-    use sha2::{Digest as _, Sha256};
-    use std::os::unix::ffi::OsStrExt as _;
-    let digest = Sha256::digest(profile_root.as_os_str().as_bytes());
-    format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3])
+fn adopt_locked_unix_dir(path: PathBuf, uid: u32, remove_dir_on_drop: bool) -> Option<ProfileTemp> {
+    if !is_valid_unix_tmpdir(&path) {
+        return None;
+    }
+    let (dir_fd, dev_ino) = open_private_unix_dir(&path, uid)?;
+    let lock_fd = acquire_temp_dir_lock(&dir_fd, uid)?;
+    Some(ProfileTemp {
+        path,
+        dir_fd,
+        _lock_fd: lock_fd,
+        dev_ino,
+        uid,
+        remove_dir_on_drop,
+    })
 }
 
-/// Creates `path` with mode `0700` if absent, then atomically opens it with
-/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies ownership by `geteuid()`,
-/// and tightens permissions to `0700` via `fchmod`.
+/// Creates `path` with mode `0700` if absent, opens it atomically with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies ownership by `uid`, tightens
+/// permissions via `fchmod`, and returns the verified directory FD and `(st_dev, st_ino)`.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn ensure_private_unix_dir(path: &Path) -> bool {
+fn open_private_unix_dir(path: &Path, uid: u32) -> Option<(OwnedFd, (libc::dev_t, libc::ino_t))> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::DirBuilderExt as _;
 
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return false,
+        Err(_) => return None,
     }
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_DIRECTORY` refuses
     // symlinks and non-directories atomically in the kernel.
     let raw_fd = unsafe {
@@ -184,39 +236,164 @@ fn ensure_private_unix_dir(path: &Path) -> bool {
         )
     };
     if raw_fd < 0 {
-        return false;
+        return None;
     }
-    // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively by this scope.
+    // SAFETY: `raw_fd` is a newly opened directory descriptor owned exclusively by `fd`.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `fd` is a valid open directory descriptor and `st` is writable memory for `fstat`.
     if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return false;
+        return None;
     }
     // SAFETY: `fstat` succeeded and initialized `st`.
     let st = unsafe { st.assume_init() };
-    // SAFETY: `geteuid` takes no pointers and returns this process's effective UID.
-    let uid = unsafe { libc::geteuid() };
     if st.st_uid != uid || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return false;
+        return None;
     }
     if (st.st_mode & 0o7777) != 0o700 {
         // SAFETY: `fd` is an open directory owned by `uid`; `fchmod` avoids path-based TOCTOU.
         let rc = unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
         if rc != 0 {
-            return false;
+            return None;
         }
     }
-    true
+    Some((fd, (st.st_dev, st.st_ino)))
 }
 
-/// Atomic fallback when the deterministic `/tmp/oc-be-<uid>-...` path cannot be adopted.
+/// Opens `.opencode-temp.lock` strictly inside `dir_fd` via `openat(O_NOFOLLOW | O_CLOEXEC)`
+/// and acquires a non-blocking exclusive `flock` so no two live engines ever sweep or share the
+/// same temp directory.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn acquire_temp_dir_lock(dir_fd: &OwnedFd, uid: u32) -> Option<OwnedFd> {
+    // SAFETY: `dir_fd` is a verified `0700` directory owned by `uid`; `.opencode-temp.lock` is a
+    // NUL-terminated single-component name; `O_CREAT` mode is promoted to `c_uint` for variadic C ABI.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c".opencode-temp.lock".as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::c_uint::from(0o600u16),
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened descriptor owned exclusively by `lock_fd`.
+    let lock_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `lock_fd` is a valid open descriptor and `st` is writable memory for `fstat`.
+    if unsafe { libc::fstat(lock_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    if st.st_uid != uid || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    // SAFETY: `lock_fd` is a valid open descriptor; exclusive non-blocking `flock` ensures sole ownership.
+    if unsafe { libc::flock(lock_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    Some(lock_fd)
+}
+
+/// Recursively sweeps children of `dir_fd` strictly via `fdopendir`, `openat(O_NOFOLLOW | O_DIRECTORY)`,
+/// and `unlinkat` — never resolving pathnames from `/tmp`.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn sweep_dir_fd_children(dir_fd: libc::c_int, skip_name: Option<&[u8]>, depth: u8) {
+    use std::ffi::CStr;
+
+    if depth > 32 {
+        return;
+    }
+    // SAFETY: `dir_fd` is a valid open directory descriptor; `F_DUPFD_CLOEXEC` duplicates it atomically.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return;
+    }
+    // SAFETY: `dup_fd` is a newly duplicated directory descriptor; closed on `fdopendir` failure.
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        // SAFETY: `fdopendir` failed, so `dup_fd` remains owned by us.
+        unsafe { libc::close(dup_fd) };
+        return;
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `fdopendir` and is closed exactly once here.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let dir_guard = DirGuard(dir_ptr);
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    loop {
+        // SAFETY: `dir_ptr` is an open `DIR*` exclusively owned by this frame.
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` is non-null and `d_name` is a NUL-terminated entry name.
+        let bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if bytes == b"." || bytes == b".." || skip_name.is_some_and(|s| s == bytes) {
+            continue;
+        }
+        let mut nul_name = Vec::with_capacity(bytes.len() + 1);
+        nul_name.extend_from_slice(bytes);
+        nul_name.push(0);
+        names.push(nul_name);
+    }
+    drop(dir_guard);
+
+    for name in names {
+        let ptr = name.as_ptr().cast::<libc::c_char>();
+        // SAFETY: `dir_fd` is a verified directory FD and `ptr` is a NUL-terminated child name.
+        if unsafe { libc::unlinkat(dir_fd, ptr, 0) } == 0 {
+            continue;
+        }
+        // SAFETY: `dir_fd` is a verified directory FD and `ptr` is a NUL-terminated child name;
+        // `O_NOFOLLOW | O_DIRECTORY` descends only into real subdirectories.
+        let sub_raw = unsafe {
+            libc::openat(
+                dir_fd,
+                ptr,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if sub_raw >= 0 {
+            // SAFETY: `sub_raw` is a newly opened directory descriptor owned by `sub_fd`.
+            let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
+            sweep_dir_fd_children(sub_fd.as_raw_fd(), None, depth + 1);
+            drop(sub_fd);
+            // SAFETY: `dir_fd` is a verified directory FD and `ptr` is a child directory name.
+            unsafe { libc::unlinkat(dir_fd, ptr, libc::AT_REMOVEDIR) };
+        }
+    }
+}
+
+/// Removes `path` only after verifying it still resolves to the exact `(st_dev, st_ino)` owned by `uid`.
+#[cfg(unix)]
+fn remove_verified_empty_dir(path: &Path, expected_dev_ino: (libc::dev_t, libc::ino_t), uid: u32) {
+    if let Some((fd, dev_ino)) = open_private_unix_dir(path, uid)
+        && dev_ino == expected_dev_ino
+    {
+        drop(fd);
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+/// Atomic fallback when the deterministic `/tmp/oc-<uid>-...` path cannot be adopted or locked.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn mkdtemp_private_dir(uid: u32, pid: u32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
 
     let mut buf = format!("/tmp/{UNIX_TEMP_PREFIX}{uid}-p{pid}-XXXXXX\0").into_bytes();
+    if buf.len().saturating_sub(1) > MAX_UNIX_TMPDIR_BYTES {
+        return None;
+    }
     // SAFETY: `buf` is a mutable NUL-terminated template ending in `XXXXXX`; `mkdtemp` creates
     // a mode `0700` directory atomically and rewrites only those 6 trailing characters in place.
     let ptr = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast::<libc::c_char>()) };
@@ -227,12 +404,11 @@ fn mkdtemp_private_dir(uid: u32, pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
-/// Sweeps leftover throwaway/fallback temp directories (`/tmp/oc-be-<uid>-p<pid>*`) owned by
-/// `uid` whose owning engine process is no longer alive.
+/// Sweeps leftover throwaway/fallback temp directories (`/tmp/oc-<uid>-p<pid>*`) owned by `uid`
+/// whose owning process is dead, verifying directory FD identity and exclusive lock before
+/// FD-anchored cleanup.
 #[cfg(unix)]
 fn sweep_dead_throwaway_temps(uid: u32) {
-    use std::os::unix::fs::MetadataExt as _;
-
     let my_pid = i32::try_from(std::process::id()).unwrap_or(-1);
     let prefix = format!("{UNIX_TEMP_PREFIX}{uid}-p");
     let Ok(entries) = std::fs::read_dir("/tmp") else { return };
@@ -249,9 +425,11 @@ fn sweep_dead_throwaway_temps(uid: u32) {
         if !crate::profile::is_pid_dead(&path, pid) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid {
-            let _ = std::fs::remove_dir_all(&path);
+        if let Some((dir_fd, dev_ino)) = open_private_unix_dir(&path, uid)
+            && let Some(_lock_fd) = acquire_temp_dir_lock(&dir_fd, uid)
+        {
+            sweep_dir_fd_children(dir_fd.as_raw_fd(), None, 0);
+            remove_verified_empty_dir(&path, dev_ino, uid);
         }
     }
 }
