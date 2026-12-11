@@ -11,10 +11,10 @@ pub mod language;
 pub mod renderer;
 pub mod text_rendering;
 
-#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 pub use renderer::effective_launch_renderer;
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-pub use renderer::explicit_renderer_arg;
+#[cfg(not(target_arch = "wasm32"))]
+pub use renderer::{prewarm_gpu_after_defer, prewarm_gpu_early};
 pub use renderer::{
     confirm_renderer_frame, launch_cpu_first, launch_renderer, renderer_override,
 };

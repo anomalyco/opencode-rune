@@ -84,6 +84,27 @@ pub fn launch_cpu_first() -> rune::CpuFirst {
     launch_renderer().cpu_first()
 }
 
+/// Prewarms the GPU backend early on non-macOS native launches unless `--renderer cpu` was passed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prewarm_gpu_early() {
+    #[cfg(not(target_os = "macos"))]
+    if explicit_renderer_arg() != Some(Renderer::Cpu) {
+        crate::telemetry::startup("launch.gpu", rune::prewarm_gpu);
+    }
+}
+
+/// macOS: skip the desktop app's early `prewarm_gpu()` call when `Renderer::Cpu` or
+/// `RUNE_CPU_FIRST=only` is active, after `launch::defer()` so the launch cache isn't
+/// frozen early (`rune::run_windows`'s internal `LaunchConfig::for_windows` prewarm awaits
+/// `RunOptions::cpu_first` upstream in `rune`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prewarm_gpu_after_defer() {
+    #[cfg(target_os = "macos")]
+    if effective_launch_renderer() != Renderer::Cpu {
+        crate::telemetry::startup("launch.gpu", rune::prewarm_gpu);
+    }
+}
+
 /// Marks that the first window frame drew cleanly, clearing an armed GPU startup probe guard
 /// (and finalizing a recovered `Auto` reset once storage is ready).
 pub fn confirm_renderer_frame() {
