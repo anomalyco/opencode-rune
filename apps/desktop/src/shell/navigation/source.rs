@@ -471,37 +471,46 @@ fn collect_server<'a>(
     }
 }
 
-fn server_included(s: &App, key: &ServerKey) -> bool {
-    !(key.is_sidecar() && crate::servers::local_server_disabled())
-        && !crate::servers::registry::is_hidden(s, key)
-        && !crate::servers::runtime::signed_out(key)
-}
-
 /// Builds a [`ViewInput`] from live [`App`] state across the active server and every visible,
 /// non-signed-out parked server, reusing unchanged `Rc<NavSession>` entries from the window's
 /// `NEW_NAV` cache so sidebar rebuilds on 1,500+ sessions avoid cloning unchanged strings or
 /// re-running O(|sessions| * |tabs|) status scans.
 pub fn collect_input(s: &App) -> ViewInput {
     let here = crate::servers::runtime::active(s).clone();
-    let servers: Vec<NavServer> = crate::servers::registry::visible(s)
-        .into_iter()
-        .map(|e| NavServer { key: e.key(), name: crate::servers::registry::label(&e.conn) })
-        .collect();
+    let local_disabled = crate::servers::local_server_disabled();
+    let hidden_servers = crate::projects::home::hidden();
+    let visible_entries = crate::servers::registry::visible(s);
+    let visible_keys: FxHashSet<ServerKey> = visible_entries.iter().map(|e| e.key()).collect();
+    let server_included = |key: &ServerKey| -> bool {
+        !(key.is_sidecar() && local_disabled)
+            && !(hidden_servers.contains(key) && !visible_keys.contains(key))
+            && !crate::servers::runtime::signed_out(key)
+    };
+
+    // Deduplicate saved/registry server keys and exclude signed-out, hidden, or disabled servers
+    // consistently across `ViewInput.servers`, collected sessions/projects, drafts, and pins.
+    let mut seen: FxHashSet<ServerKey> =
+        FxHashSet::with_capacity_and_hasher(visible_entries.len() + 2, Default::default());
+    let mut servers: Vec<NavServer> = Vec::with_capacity(visible_entries.len());
+    let mut ordered_keys: Vec<ServerKey> = Vec::with_capacity(visible_entries.len());
+    for entry in visible_entries {
+        let key = entry.key();
+        if !server_included(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        servers.push(NavServer { key: key.clone(), name: crate::servers::registry::label(&entry.conn) });
+        ordered_keys.push(key);
+    }
+
     let show_subagents = s.settings.new_navigation.subagents;
     let sandboxes_ver = opencode_kit::model::project_sandboxes_version();
     let archives = &s.sidebar_inbox.state_untracked().archives;
 
     // Visit servers in deterministic registry order (plus any unlisted checkout halves sorted by
     // key) so `ViewInput::same_as` stays stable across `with_server` rotations and server switches.
-    let mut ordered_keys: Vec<ServerKey> = servers
-        .iter()
-        .map(|srv| srv.key.clone())
-        .filter(|k| server_included(s, k))
-        .collect();
-    let mut extras: Vec<ServerKey> = s
-        .checkout
-        .keys_untracked_ref()
-        .filter(|k| server_included(s, k) && !ordered_keys.contains(*k))
+    let mut extras: Vec<ServerKey> = std::iter::once(&here)
+        .chain(s.checkout.keys_untracked_ref())
+        .filter(|&k| server_included(k) && seen.insert(k.clone()))
         .cloned()
         .collect();
     extras.sort_unstable();
@@ -607,6 +616,9 @@ pub fn collect_input(s: &App) -> ViewInput {
         .into_iter()
         .filter_map(|id| {
             let t = s.tabs.iter().find(|t| t.is_draft() && t.id == id)?;
+            if !server_included(&t.server) {
+                return None;
+            }
             // Single-line draft preview (`packages/app/src/shell/navigation/source.ts:146`).
             let preview = crate::tabs::draft_title(s.draft_text(&t.id).as_deref());
             Some(NavDraft {
@@ -624,10 +636,16 @@ pub fn collect_input(s: &App) -> ViewInput {
     let mut pin_keys = Vec::new();
     for item in &pins::state(s).doc.items {
         match item {
-            PinItem::Session(r) => pin_keys.push(nav_key(&r.server, &r.session_id)),
+            PinItem::Session(r) => {
+                if server_included(&r.server) {
+                    pin_keys.push(nav_key(&r.server, &r.session_id));
+                }
+            }
             PinItem::Group(g) => {
                 for r in &g.sessions {
-                    pin_keys.push(nav_key(&r.server, &r.session_id));
+                    if server_included(&r.server) {
+                        pin_keys.push(nav_key(&r.server, &r.session_id));
+                    }
                 }
             }
         }
@@ -637,7 +655,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         None
     } else {
         match &*s.route {
-            Route::Session { server, id } => {
+            Route::Session { server, id } if server_included(server) => {
                 let target = if *server == here {
                     if show_subagents && !s.session_untracked(id).is_some_and(|i| crate::view::is_automation(&i.title)) {
                         id.as_str()
@@ -649,8 +667,15 @@ pub fn collect_input(s: &App) -> ViewInput {
                 };
                 Some(nav_key(server, target))
             }
-            Route::Draft(id) => Some(format!("draft:{id}")),
-            Route::Home | Route::Automations => None,
+            Route::Draft(id)
+                if s.tabs
+                    .iter()
+                    .find(|t| t.is_draft() && t.id == *id)
+                    .is_none_or(|t| server_included(&t.server)) =>
+            {
+                Some(format!("draft:{id}"))
+            }
+            Route::Session { .. } | Route::Draft(_) | Route::Home | Route::Automations => None,
         }
     };
 
