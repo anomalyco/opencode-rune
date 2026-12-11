@@ -217,8 +217,18 @@ pub(super) fn sync_remote_tunnels(app: &mut App) {
                 } else {
                     desired.entry(key.clone()).or_insert_with(make_desired);
                 }
-            } else if !sse_up && att.attach.is_attached() {
-                sse_grace_ok.insert(key.clone());
+            } else if !sse_up
+                && att.attach.is_attached()
+                && let Some(conn_id) = att.attach.connection_id()
+            {
+                if st
+                    .tunnels
+                    .tunnels
+                    .get(key)
+                    .is_some_and(|cur| cur.session_id == *sid && cur.connection_id == conn_id)
+                {
+                    sse_grace_ok.insert(key.clone());
+                }
                 reconnecting.insert(key.clone());
             } else if !sse_up
                 || matches!(

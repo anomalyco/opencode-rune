@@ -211,12 +211,12 @@ pub fn server_for_session(app: &App, session_id: &str) -> Option<ServerKey> {
 
 use self::workers::{clear_base_connected, is_base_connected, mark_base_connected};
 
-/// Called when `/api/event` drops (`Incoming::StreamDown`). Edge-triggered on connected ->
-/// disconnected transitions so repeated offline retry ticks do not churn state or logs; arms the
-/// remote tunnel grace window BEFORE pruning offscreen attachments so pruning's `sync_remote_tunnels`
-/// preserves the surviving tunnel's grace window.
+/// Called when `/api/event` drops (`Incoming::StreamDown`). Strictly edge-triggered on `true ->
+/// false` transitions so initial offline states (`None`) and repeated retry ticks (`Some(false)`)
+/// do not churn state or logs; arms the remote tunnel grace window BEFORE pruning offscreen
+/// attachments so pruning's `sync_remote_tunnels` preserves the surviving tunnel's grace window.
 pub fn on_sse_disconnected(app: &mut App, server_key: &ServerKey) {
-    if app.kernel.slots.untracked(&BROWSER_RPC).sse_connected.get(server_key).copied() == Some(false) {
+    if app.kernel.slots.untracked(&BROWSER_RPC).sse_connected.get(server_key).copied() != Some(true) {
         return;
     }
     if let Some(srv) = resolve_server(app, server_key)

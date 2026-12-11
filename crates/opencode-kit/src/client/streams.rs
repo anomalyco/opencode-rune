@@ -186,6 +186,7 @@ fn check(s: &Arc<Stream>, expected_epoch: u64, at: Instant, wall: SystemTime) {
         return;
     }
     let answer = answers(&s.server);
+    let healthy = matches!(answer, Ok(true));
     let quiet_threshold = RECENT_HEARD.min(s.idle / 2);
     let TrackEffect::Replace { epoch } = s
         .track
@@ -195,7 +196,7 @@ fn check(s: &Arc<Stream>, expected_epoch: u64, at: Instant, wall: SystemTime) {
             expected_epoch,
             started_at: at,
             wall,
-            answered: answer.is_ok(),
+            answered: healthy,
             quiet_threshold,
         })
     else {
@@ -215,9 +216,10 @@ fn check(s: &Arc<Stream>, expected_epoch: u64, at: Instant, wall: SystemTime) {
     sse_reactor::start_epoch(Arc::clone(s), epoch, true);
 }
 
-/// Whether `server` answers at all, on a connection of its own (a pooled one may be the dead
-/// one): any HTTP answer counts, a refusal or silence past [`CHECK`] doesn't.
-fn answers(server: &Server) -> Result<(), WireError> {
+/// Probes `server` on a fresh connection (a pooled one may be dead): returns `Ok(true)` only for
+/// HTTP `2xx` responses, `Ok(false)` for non-`2xx` HTTP errors (e.g. `401`/`503`, which must not
+/// be treated as healthy), and `Err(WireError)` on transport refusal or silence past [`CHECK`].
+fn answers(server: &Server) -> Result<bool, WireError> {
     let config = net_trust::agent_config_for(&server.base)
         .timeout_global(Some(CHECK))
         .http_status_as_error(false)
@@ -228,5 +230,7 @@ fn answers(server: &Server) -> Result<(), WireError> {
     if let Some(a) = &server.auth {
         req = req.header("Authorization", a);
     }
-    req.call().map(drop).map_err(|e| WireError::new("GET", "/api/info", transport(e)))
+    req.call()
+        .map(|resp| (200..300).contains(&resp.status().as_u16()))
+        .map_err(|e| WireError::new("GET", "/api/info", transport(e)))
 }
