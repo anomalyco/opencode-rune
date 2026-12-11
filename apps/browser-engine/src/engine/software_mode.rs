@@ -220,14 +220,22 @@ impl EngineManager {
             }
             let mut failed = false;
             for t in self.tabs.values_mut() {
+                let has_layout_rect = {
+                    let v = t.view_state.lock().unwrap();
+                    v.width_pt > 1.0 && v.height_pt > 1.0
+                };
+                let (emitted, accepted) = t
+                    .frames
+                    .as_ref()
+                    .map_or((false, false), |ring| ring.lock().unwrap().poll_delivery());
+                // Arm `FirstFrameWatchdog` only after `TabFrames::copy` has produced and emitted
+                // a real non-degenerate `SharedFrame` for a laid-out (`> 0x0`) visible viewport.
                 let visible_accel = t.frames.is_some()
                     && !t.is_popup
                     && t.awake.load(Ordering::Acquire)
-                    && t.render_mode == TabRenderMode::Visible;
-                let accepted = t
-                    .frames
-                    .as_ref()
-                    .is_some_and(|ring| ring.lock().unwrap().has_accepted_frame());
+                    && t.render_mode == TabRenderMode::Visible
+                    && has_layout_rect
+                    && emitted;
                 match t.accel_watchdog.poll(now, visible_accel, generation, accepted) {
                     WatchdogEffect::None => {}
                     WatchdogEffect::NudgeInvalidate => {

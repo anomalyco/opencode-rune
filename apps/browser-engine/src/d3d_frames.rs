@@ -28,9 +28,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
-};
+use windows::Win32::Graphics::Dxgi::IDXGIResource1;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::{HSTRING, Interface};
 
@@ -38,12 +36,15 @@ use crate::frame_crop::{PaintFrame, RepaintEffect, RepaintEvent, RepaintNeed, cl
 use crate::popup_paint::d3d::{PopupOverlay, copy_region, ensure_backing, stamp_popup};
 use crate::popup_paint::{PopupRect, popup_source_rect};
 
-/// Shared texture ring depth per tab: 5 absorbs high-refresh (165-240 Hz) swap-chain + IPC jitter
-/// while staying well inside Rune's 16-entry opened-texture cache.
-const SLOTS: usize = 5;
+/// Shared texture ring depth per tab: 4 absorbs high-refresh (165-240 Hz) swap-chain + IPC jitter
+/// while trimming per-tab WDDM commit and staying well inside Rune's 16-entry opened-texture cache.
+const SLOTS: usize = 4;
 /// Bound on previous-generation slots kept open across rapid resizes until the host signals the
 /// release fence past their frame id, so in-flight `SharedFrame` NT handles never vanish mid-draw.
-const MAX_RETIRED: usize = 4;
+const MAX_RETIRED: usize = 2;
+/// Poll cadence and bounded fast-sweep window for dropping retired resize textures promptly.
+const RETIRED_SWEEP_INTERVAL: Duration = Duration::from_millis(16);
+const RETIRED_SWEEP_WINDOW: Duration = Duration::from_millis(250);
 
 enum CopySync {
     /// Zero-spin GPU fence + Win32 auto-reset event (D3D11.4).
@@ -219,6 +220,22 @@ enum RingSlots {
     Retained { slot: Slot },
 }
 
+/// Previous-generation slots awaiting host release-fence completion (`<= MAX_RETIRED`).
+#[derive(Default)]
+enum RetiredSlots {
+    #[default]
+    Empty,
+    Pending { slots: Vec<Slot>, fast_until: Instant },
+}
+
+/// Explicit host frame-delivery state for arming `FirstFrameWatchdog` only after a real frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostDelivery {
+    AwaitingFirstCopy { read_baseline: u64 },
+    Emitted { read_baseline: u64 },
+    Accepted,
+}
+
 /// One tab's shared textures and release fence.
 pub struct TabFrames {
     gpu: Arc<Gpu>,
@@ -226,13 +243,9 @@ pub struct TabFrames {
     tag: String,
     generation: u64,
     ring: RingSlots,
-    /// Unread or post-wake retained slots from prior generations kept open until the host's
-    /// release fence passes their frame id.
-    retired: Vec<Slot>,
+    retired: RetiredSlots,
     release: Option<Release>,
-    /// Last completed host release-fence value observed at host reset / slot release; host
-    /// acceptance is confirmed once `completed_read()` advances strictly past this baseline.
-    read_baseline: u64,
+    delivery: HostDelivery,
     /// Explicit repaint recovery state (`Idle`, `WaitingForSlot`, `WaitingForUnscaled`, `AllowFallback`).
     repaint: RepaintNeed,
     /// Active OSR popup widget backing textures (`PET_POPUP`), empty when closed.
@@ -271,12 +284,12 @@ impl TabFrames {
         Self {
             gpu,
             tab_id,
-            tag: format!("opencode-browser-{}-{tab_id}", std::process::id()),
+            tag: format!("Local\\opencode-browser-{}-{tab_id}", std::process::id()),
             generation: 0,
             ring: RingSlots::Empty,
-            retired: Vec::new(),
+            retired: RetiredSlots::Empty,
             release: None,
-            read_baseline: 0,
+            delivery: HostDelivery::AwaitingFirstCopy { read_baseline: 0 },
             repaint: RepaintNeed::Idle,
             popup: PopupOverlay::default(),
         }
@@ -289,20 +302,38 @@ impl TabFrames {
             .map_or(0, |r| unsafe { r.fence.GetCompletedValue() })
     }
 
-    /// True once the host has signaled this tab's shared release fence beyond `read_baseline`
-    /// (confirming host acceptance/presentation on the current connection, excluding `u64::MAX` TDR).
-    pub fn has_accepted_frame(&self) -> bool {
-        let read = self.completed_read();
-        read != u64::MAX && read > self.read_baseline
+    /// Sweeps completed retired slots and returns `(has_emitted_frame, has_accepted_frame)` for
+    /// the active host connection (excluding `u64::MAX` TDR).
+    pub fn poll_delivery(&mut self) -> (bool, bool) {
+        let read = self.prune_retired_at();
+        let accepted = |b: u64| read != u64::MAX && read > b;
+        match self.delivery {
+            HostDelivery::Accepted => (true, true),
+            HostDelivery::Emitted { read_baseline } | HostDelivery::AwaitingFirstCopy { read_baseline }
+                if accepted(read_baseline) =>
+            {
+                self.delivery = HostDelivery::Accepted;
+                (true, true)
+            }
+            HostDelivery::Emitted { .. } => (true, false),
+            HostDelivery::AwaitingFirstCopy { .. } => (false, false),
+        }
     }
 
     /// Releases any previous-generation slots whose frames the host has finished reading.
     pub fn prune_retired(&mut self) {
-        if self.retired.is_empty() {
-            return;
-        }
+        let _ = self.prune_retired_at();
+    }
+
+    fn prune_retired_at(&mut self) -> u64 {
         let read = self.completed_read();
-        self.retired.retain(|s| s.frame > read);
+        if let RetiredSlots::Pending { slots, .. } = &mut self.retired {
+            slots.retain(|s| s.frame > read);
+            if slots.is_empty() {
+                self.retired = RetiredSlots::Empty;
+            }
+        }
+        read
     }
 
     /// Copies CEF's shared texture `cef_handle` (valid during this paint only) into a free
@@ -319,19 +350,11 @@ impl TabFrames {
         }
         let kind = classify(info, desc.Width, desc.Height);
         if trace_enabled() && kind != PaintFrame::Full {
+            let (cr, sr) = (&info.extra.content_rect, &info.extra.source_size);
             eprintln!(
-                "browser-frame tab={} id={} kind={kind:?} tex={}x{} content=({},{},{}x{}) has_src={} src={}x{}",
-                self.tab_id,
-                frame_id,
-                desc.Width,
-                desc.Height,
-                info.extra.content_rect.x,
-                info.extra.content_rect.y,
-                info.extra.content_rect.width,
-                info.extra.content_rect.height,
-                info.extra.has_source_size,
-                info.extra.source_size.width,
-                info.extra.source_size.height,
+                "browser-frame tab={} id={frame_id} kind={kind:?} tex={}x{} content=({},{},{}x{}) has_src={} src={}x{}",
+                self.tab_id, desc.Width, desc.Height, cr.x, cr.y, cr.width, cr.height,
+                info.extra.has_source_size, sr.width, sr.height,
             );
         }
         let (out_w, out_h, crop, was_fallback) = match kind {
@@ -353,8 +376,7 @@ impl TabFrames {
         if needs_resize {
             self.resize(out_w, out_h, frame_id)?;
         }
-        let read = self.completed_read();
-        self.retired.retain(|s| s.frame > read);
+        let read = self.prune_retired_at();
         let RingSlots::Active { slots, .. } = &mut self.ring else {
             return None;
         };
@@ -387,17 +409,18 @@ impl TabFrames {
             return None;
         }
         slot.frame = frame_id;
+        let slot_name = slot.name.clone();
         self.popup.slot_dirty = stamped;
+        if out_w > 4 && out_h > 4
+            && let HostDelivery::AwaitingFirstCopy { read_baseline } = self.delivery
+        {
+            self.delivery = HostDelivery::Emitted { read_baseline };
+        }
         if !was_fallback {
             step_repaint(&mut self.repaint, RepaintEvent::Delivered);
         }
         let release_fence = self.release.as_ref()?.name.clone();
-        Some(Copied {
-            width: out_w,
-            height: out_h,
-            texture: slot.name.clone(),
-            release_fence,
-        })
+        Some(Copied { width: out_w, height: out_h, texture: slot_name, release_fence })
     }
 
     /// Shows or hides the tab's OSR popup overlay. On hide, re-presents the clean view backing
@@ -428,8 +451,7 @@ impl TabFrames {
         let Some(release_name) = self.release.as_ref().map(|r| r.name.clone()) else {
             return PopupOutcome::NeedsViewInvalidate;
         };
-        let read = self.completed_read();
-        self.retired.retain(|s| s.frame > read);
+        let read = self.prune_retired_at();
         let RingSlots::Active { size, slots } = &mut self.ring else {
             return PopupOutcome::NeedsViewInvalidate;
         };
@@ -526,8 +548,7 @@ impl TabFrames {
         flush_popup_copy: bool,
         next_frame_id: impl FnOnce() -> u64,
     ) -> PopupOutcome {
-        let read = self.completed_read();
-        self.retired.retain(|s| s.frame > read);
+        let read = self.prune_retired_at();
         let release_name = self.release.as_ref().map(|r| r.name.clone());
         let mut snapshotted_view = false;
         let active_size = match &self.ring {
@@ -563,12 +584,7 @@ impl TabFrames {
                 unsafe { self.gpu.context.CopyResource(&slot.texture, &view.texture) };
                 let stamped = stamp_popup(&self.gpu.context, &slot.texture, (out_w, out_h), popup, rect, scale);
                 if !self.gpu.finish() {
-                    if flush_popup_copy {
-                        self.popup.popup = None;
-                    }
-                    if snapshotted_view {
-                        self.popup.view = None;
-                    }
+                    self.drop_failed_popup(flush_popup_copy, snapshotted_view);
                     return PopupOutcome::None;
                 }
                 let frame_id = next_frame_id();
@@ -585,20 +601,14 @@ impl TabFrames {
                 };
             }
             if flush_popup_copy && !self.gpu.finish() {
-                self.popup.popup = None;
-                if snapshotted_view {
-                    self.popup.view = None;
-                }
+                self.drop_failed_popup(true, snapshotted_view);
                 return PopupOutcome::None;
             }
             step_repaint(&mut self.repaint, RepaintEvent::RingFull);
             return PopupOutcome::None;
         }
         if flush_popup_copy && !self.gpu.finish() {
-            self.popup.popup = None;
-            if snapshotted_view {
-                self.popup.view = None;
-            }
+            self.drop_failed_popup(true, snapshotted_view);
             return PopupOutcome::None;
         }
         if !view_ready && self.popup.rect.is_some() {
@@ -608,121 +618,134 @@ impl TabFrames {
         }
     }
 
+    fn drop_failed_popup(&mut self, drop_popup: bool, snapshotted_view: bool) {
+        if drop_popup {
+            self.popup.popup = None;
+        }
+        if snapshotted_view {
+            self.popup.view = None;
+        }
+    }
+
     /// Re-arms transient resize filtering if a prior mismatch failed open.
     pub fn on_resize(&mut self) {
         step_repaint(&mut self.repaint, RepaintEvent::Resized);
     }
 
-    /// Earliest instant at which the engine loop should wake to poll this tab's repaint state.
+    /// Earliest instant at which the engine loop should wake to poll repaint or retired fences.
     pub fn wake_at(&self, now: Instant, slot_retry: Duration) -> Option<Instant> {
-        self.repaint.wake_at(now, slot_retry)
+        let repaint_wake = self.repaint.wake_at(now, slot_retry);
+        let retired_wake = match &self.retired {
+            RetiredSlots::Pending { fast_until, .. } if now < *fast_until => {
+                Some((now + RETIRED_SWEEP_INTERVAL).min(*fast_until))
+            }
+            RetiredSlots::Empty | RetiredSlots::Pending { .. } => None,
+        };
+        [repaint_wake, retired_wake].into_iter().flatten().min()
     }
 
     /// Prunes retired slots and steps the repaint state machine; returns `true` when the caller
     /// should invalidate the tab.
     pub fn poll_repaint(&mut self, now: Instant) -> bool {
-        self.prune_retired();
-        let has_free_slot = self.has_free();
+        let read = self.prune_retired_at();
+        let has_free_slot = match &self.ring {
+            RingSlots::Empty | RingSlots::Retained { .. } => true,
+            RingSlots::Active { slots, .. } => self.release.is_none() || slots.iter().any(|s| s.frame <= read),
+        };
         step_repaint(&mut self.repaint, RepaintEvent::Poll { now, has_free_slot })
             == RepaintEffect::Invalidate
     }
 
-    /// Whether a texture is free for the next frame.
-    pub fn has_free(&self) -> bool {
-        let Some(release) = &self.release else { return true };
-        let read = unsafe { release.fence.GetCompletedValue() };
-        match &self.ring {
-            RingSlots::Empty | RingSlots::Retained { .. } => true,
-            RingSlots::Active { slots, .. } => slots.iter().any(|s| s.frame <= read),
+    fn current_read_baseline(&self) -> u64 {
+        match (self.completed_read(), self.delivery) {
+            (read, _) if read != u64::MAX => read,
+            (_, HostDelivery::AwaitingFirstCopy { read_baseline } | HostDelivery::Emitted { read_baseline }) => read_baseline,
+            (_, HostDelivery::Accepted) => 0,
         }
     }
 
     /// A new app connected: the old one reads nothing more, so every texture is free and host
     /// acceptance re-arms from the current release-fence value.
     pub fn forget_reads(&mut self) {
-        let read = self.completed_read();
-        if read != u64::MAX {
-            self.read_baseline = read;
-        }
+        self.delivery = HostDelivery::AwaitingFirstCopy { read_baseline: self.current_read_baseline() };
         self.popup.clear_textures();
-        self.retired.clear();
+        self.retired = RetiredSlots::Empty;
         match &mut self.ring {
             RingSlots::Active { slots, .. } => {
                 for slot in slots {
                     slot.frame = 0;
                 }
             }
-            RingSlots::Empty | RingSlots::Retained { .. } => {
-                self.ring = RingSlots::Empty;
-            }
+            RingSlots::Empty | RingSlots::Retained { .. } => self.ring = RingSlots::Empty,
         }
         step_repaint(&mut self.repaint, RepaintEvent::Cleared);
     }
 
-    /// Drops 4 of 5 streaming ring textures while a tab hides, retaining only the single newest
+    /// Drops 3 of 4 streaming ring textures while a tab hides, retaining only the single newest
     /// painted slot (across active and retired generations) so switching back renders immediately
     /// on Frame 0 with zero blank flash.
     pub fn retain_latest_slot(&mut self) {
         self.popup.clear_textures();
         step_repaint(&mut self.repaint, RepaintEvent::Cleared);
-        let retired = std::mem::take(&mut self.retired);
+        let retired = match std::mem::take(&mut self.retired) {
+            RetiredSlots::Empty => Vec::new(),
+            RetiredSlots::Pending { slots, .. } => slots,
+        };
         let active: Vec<Slot> = match std::mem::replace(&mut self.ring, RingSlots::Empty) {
             RingSlots::Empty => Vec::new(),
             RingSlots::Retained { slot } => vec![slot],
             RingSlots::Active { slots, .. } => slots,
         };
-        self.ring = match active
-            .into_iter()
-            .chain(retired)
-            .filter(|s| s.frame > 0)
-            .max_by_key(|s| s.frame)
-        {
+        self.ring = match active.into_iter().chain(retired).filter(|s| s.frame > 0).max_by_key(|s| s.frame) {
             Some(slot) => RingSlots::Retained { slot },
-            None => RingSlots::Empty,
+            None => {
+                if let HostDelivery::Emitted { read_baseline } = self.delivery {
+                    self.delivery = HostDelivery::AwaitingFirstCopy { read_baseline };
+                }
+                RingSlots::Empty
+            }
         };
     }
 
     /// Drops every shared D3D11 texture (freeze, LRU eviction, or disconnect) to release all
     /// GPU/shared memory. The next `copy()` allocates a fresh generation so handles never collide.
     pub fn release_slots(&mut self) {
-        let read = self.completed_read();
-        if read != u64::MAX {
-            self.read_baseline = read;
+        if !matches!(self.delivery, HostDelivery::Accepted) {
+            self.delivery = HostDelivery::AwaitingFirstCopy { read_baseline: self.current_read_baseline() };
         }
         self.popup.clear_textures();
         self.ring = RingSlots::Empty;
-        self.retired.clear();
+        self.retired = RetiredSlots::Empty;
         step_repaint(&mut self.repaint, RepaintEvent::Cleared);
     }
 
     fn resize(&mut self, width: u32, height: u32, wake_frame_id: u64) -> Option<()> {
         self.popup.view = None;
         self.popup.slot_dirty = false;
-        let read = self.completed_read();
-        self.retired.retain(|s| s.frame > read);
-        // The host's `NativeSurface` keeps only the newest pushed frame, so retaining the single
-        // highest unread slot (or the single hidden snapshot across its first post-wake frame)
-        // keeps any in-flight handle open while bounding retired VRAM.
-        match std::mem::replace(&mut self.ring, RingSlots::Empty) {
-            RingSlots::Empty => {}
+        let read = self.prune_retired_at();
+        let carry = match std::mem::replace(&mut self.ring, RingSlots::Empty) {
+            RingSlots::Empty => None,
             RingSlots::Retained { mut slot } => {
-                // The host may reopen this retained snapshot on Frame 0 of a tab switch even
-                // though `read` already passed its original frame id before hide; keep its handle
-                // open until the host signals the fence for the replacement `wake_frame_id`.
+                // Keep retained snapshot handle alive until host signals `wake_frame_id`.
                 slot.frame = wake_frame_id;
-                self.retired.push(slot);
-                self.retired.sort_by_key(|s| s.frame);
+                Some(slot)
             }
             RingSlots::Active { slots, .. } => {
-                if let Some(newest_unread) = slots.into_iter().filter(|s| s.frame > read).max_by_key(|s| s.frame) {
-                    self.retired.push(newest_unread);
-                    self.retired.sort_by_key(|s| s.frame);
-                }
+                slots.into_iter().filter(|s| s.frame > read).max_by_key(|s| s.frame)
             }
-        }
-        if self.retired.len() > MAX_RETIRED {
-            let excess = self.retired.len() - MAX_RETIRED;
-            self.retired.drain(..excess);
+        };
+        if let Some(slot) = carry {
+            let now = Instant::now();
+            let mut slots = match std::mem::take(&mut self.retired) {
+                RetiredSlots::Empty => Vec::with_capacity(MAX_RETIRED),
+                RetiredSlots::Pending { slots, .. } => slots,
+            };
+            slots.push(slot);
+            slots.sort_by_key(|s| s.frame);
+            if slots.len() > MAX_RETIRED {
+                slots.drain(..slots.len() - MAX_RETIRED);
+            }
+            self.retired = RetiredSlots::Pending { slots, fast_until: now + RETIRED_SWEEP_WINDOW };
         }
         self.generation += 1;
         let desc = D3D11_TEXTURE2D_DESC {
@@ -744,11 +767,10 @@ impl TabFrames {
             let texture: ID3D11Texture2D = texture?;
             let name = format!("{}-{}-{i}", self.tag, self.generation);
             let handle = unsafe {
-                texture.cast::<IDXGIResource1>().ok()?.CreateSharedHandle(
-                    None,
-                    DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
-                    &HSTRING::from(name.as_str()),
-                )
+                texture
+                    .cast::<IDXGIResource1>()
+                    .ok()?
+                    .CreateSharedHandle(None, GENERIC_ALL.0, &HSTRING::from(name.as_str()))
             }
             .ok()?;
             new_slots.push(Slot { texture, _handle: Owned(handle), name, frame: 0 });
