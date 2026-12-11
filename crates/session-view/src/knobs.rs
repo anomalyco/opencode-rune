@@ -62,7 +62,7 @@ pub const GLOW_FADE: Knob = Knob::new("Glow fades at", 0.1, 1.9, 0.7).about("Whe
 /// Rows growing in and finished content gliding open, as a spring's duration.
 pub const ROW_GROWTH: Knob = Knob::new("Row growth", 0.1, 0.8, 0.32).about("Spring duration for rows growing in");
 /// The tail under a turn, where Working hands over to the turn's actions, as a spring.
-pub const ACTIONS_TAIL: Knob = Knob::new("Actions tail", 0.1, 0.8, 0.34).about("Spring duration for the turn tail");
+pub const ACTIONS_TAIL: Knob = Knob::new("Actions tail", 0.1, 0.8, 0.32).about("Spring duration for the turn tail");
 /// Jump to latest showing and hiding (tweens, seconds) and how far it rises as it shows.
 pub const JUMP_IN: Knob = Knob::new("Jump in", 0.05, 0.5, 0.15).about("Seconds Jump to latest takes to show");
 pub const JUMP_OUT: Knob = Knob::new("Jump out", 0.05, 0.5, 0.11).about("Seconds Jump to latest takes to hide");
