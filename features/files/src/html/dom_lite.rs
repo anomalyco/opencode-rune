@@ -200,9 +200,9 @@ impl Html {
                 i = next_i;
 
                 if is_raw_text_tag(&tag) {
-                    if !self_closing {
-                        i = find_raw_text_end(bytes, i, &tag);
-                    }
+                    // HTML5 never treats raw-text elements (`script`, `style`, etc.) as
+                    // self-closing in HTML context; always scan to the matching end tag.
+                    i = find_raw_text_end(bytes, i, &tag);
                     continue;
                 }
 
@@ -375,19 +375,44 @@ fn close_matching(nodes: &[Node], stack: &mut Vec<usize>, tag: &str) {
 }
 
 fn close_open_in_scope(nodes: &[Node], stack: &mut Vec<usize>, targets: &[&str], scope: &[&str]) {
+    let mut best = None;
     for idx in (1..stack.len()).rev() {
         let name = elem_name(nodes, stack[idx]);
         if targets.contains(&name) {
-            stack.truncate(idx);
-            return;
+            best = Some(idx);
         }
         if scope.contains(&name) {
-            return;
+            break;
         }
+    }
+    if let Some(idx) = best {
+        stack.truncate(idx);
     }
 }
 
+fn is_head_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "html"
+            | "head"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "noframes"
+            | "noscript"
+            | "script"
+            | "style"
+            | "template"
+            | "title"
+    )
+}
+
 fn implicit_close(nodes: &[Node], stack: &mut Vec<usize>, tag: &str) {
+    if tag == "body" || !is_head_tag(tag) {
+        close_open_in_scope(nodes, stack, &["head"], &["html"]);
+    }
     if is_p_closing_tag(tag) {
         close_open_in_scope(
             nodes,

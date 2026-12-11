@@ -357,8 +357,19 @@ impl Icons {
         let mut inner = self.inner.borrow_mut();
         let inner = inner.get_or_insert_with(|| {
             let wake = self.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
-            let cache = Arc::new(ImageCache::new(wake.clone()));
-            Inner { cache, jobs: std::cell::OnceCell::new(), found: Default::default(), changed: Default::default(), wake }
+            let changed = Arc::new(AtomicBool::new(false));
+            #[cfg(target_arch = "wasm32")]
+            let cache_wake: Waker = {
+                let (changed, wake) = (changed.clone(), wake.clone());
+                Arc::new(move || {
+                    changed.store(true, Ordering::Release);
+                    wake();
+                })
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let cache_wake = wake.clone();
+            let cache = Arc::new(ImageCache::new(cache_wake));
+            Inner { cache, jobs: std::cell::OnceCell::new(), found: Default::default(), changed, wake }
         });
         f(inner)
     }
@@ -703,9 +714,10 @@ fn run(cache: &ImageCache, job: &Job) -> Option<(Key, Option<Shown>)> {
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Browser builds omit pure-Rust image codecs and decode server rasters natively
-                    // through `ImageCache::load` (`createImageBitmap`). Leave CPU pixel mirror empty
-                    // so monochrome adaptation, hue extraction, and unread-notch fallback stay clean.
-                    let image = cache.load(Arc::<[u8]>::from(bytes));
+                    // through `ImageCache::load_scaled` (`createImageBitmap`), capped at `PX` (64 px)
+                    // to match native's tile budget. Leave CPU pixel mirror empty so monochrome
+                    // adaptation, hue extraction, and unread-notch fallback stay clean.
+                    let image = cache.load_scaled(Arc::<[u8]>::from(bytes), (PX / 2) as f32, 2.0);
                     let src = Arc::new(RgbaImage::empty());
                     return Some((key, Some(Shown::Tile(image, src))));
                 }
