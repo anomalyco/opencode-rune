@@ -740,7 +740,7 @@ fn draft_region(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     );
     let page = rune::region_with("draft", inputs, || draft_page(s, p, panel_sz));
     if *s.diag.debug {
-        draft::apply_draft_root_transition(s, col().key("draft-debug-wrap"))
+        draft::apply_draft_root_transition(col().key("draft-debug-wrap"))
             .grow(1.0)
             .w_full()
             .min_h(0.0)

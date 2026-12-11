@@ -1,7 +1,8 @@
 //! Composer › New session: the new-session page with a prompt typed, sent from `Route::Draft`.
-//! The page switches at once to the new session: the composer glides down to its bottom dock
-//! while the wordmark and location tray fade out, the prompt rises into place with Working under
-//! it, and the reply streams in.
+//! The page clears on the first moving frame (`apply_draft_root_transition`): the composer glides
+//! down to its bottom dock, the prompt rises into place with Working under it, and the reply
+//! streams in. The outgoing `location` footer and wordmark have no exit, so they never ghost
+//! behind or above the flying composer.
 //!
 //! Variants:
 //! - `Default`: single-line prompt sent at 0.6 s.
@@ -12,6 +13,10 @@
 //! - `Wide multiline`: 1,040 pt wide frame so the 880 pt multi-line draft composer morphs smoothly
 //!   into the 720 pt single-line session dock across the +45 ms / +85 ms server acks.
 //! - `Smooth timeline off`: verifies 1-frame instant settlement when Smooth Timeline is disabled.
+//! - `Reduced motion`: Reduce Motion on, sent at 0.6 s: the page cuts on frame 0 and the composer,
+//!   prompt and reply land without travel, leaving no stale footer or wordmark ink.
+//! - `Rollback`: the start fails at 0.9 s after the 0.6 s send, so the draft page returns whole
+//!   with the words and no half-faded page or ghost layer behind it.
 //!
 //! R replays, S sends now, F fails the start and goes back.
 
@@ -32,6 +37,8 @@ const VARIANTS: &[(&str, usize)] = &[
     ("Live server ack", 1),
     ("Wide multiline", 2),
     ("Smooth timeline off", 3),
+    ("Reduced motion", 4),
+    ("Rollback", 5),
 ];
 
 const KEYS: &[Trigger] = &[
@@ -43,6 +50,9 @@ const KEYS: &[Trigger] = &[
 fn open(s: &mut App, tx: &mut Play<App>) {
     let v = *s.fixture_run.variant;
     s.settings.smooth_timeline = Some(v != 3);
+    if v == 4 {
+        *s.appearance_state.reduced_motion = true;
+    }
     s.new_session(tx);
     let body = if v == 2 { MULTILINE_TEXT } else { TEXT };
     *s.composer = rune::TextEdit::new(body);
@@ -52,6 +62,10 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(0.30, |s, tx| send_with_live_acks(s, tx));
             tx.after(0.345, |s, tx| deliver_sse_promotion(s, tx));
             tx.after(0.385, |s, tx| deliver_worker_created_ack(s, tx));
+        }
+        5 => {
+            tx.after(0.6, |s, tx| send(s, tx));
+            tx.after(0.9, |s, tx| fail(s, tx));
         }
         _ => {
             tx.after(0.6, |s, tx| send(s, tx));

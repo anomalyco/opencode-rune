@@ -1,29 +1,18 @@
 use super::*;
 
-/// Attaches the asymmetric instant-enter / 160 ms exit transition used so `Route::Draft` mounts
-/// at once (`Transition::none()`) while fading out behind (`paint_order(-1)`) strictly during a
-/// draft-to-session launch (`scope_draft_exit`).
-pub(super) fn apply_draft_root_transition(s: &App, root: El) -> El {
-    let root = root.paint_order(-1);
-    if super::composer::composer_launch_token(s).is_some()
-        && !session_view::TimelineHost::reduced_motion(s)
-    {
-        root.transition(rune::Transition::asymmetric(
-            rune::Transition::none(),
-            rune::Transition::opacity(),
-        ))
-        .transition_opacity_motion(
-            rune::Anim::INSTANT,
-            rune::Curve::tween(0.16, rune::Easing::EXIT),
-        )
-    } else {
-        root.transition(rune::Transition::none())
-    }
+/// Keeps the outgoing `Route::Draft` page under the incoming session (`paint_order(-1)`) and
+/// cuts it on frame 0. `scope_draft_exit` lets the root leave during a launch, but the page
+/// itself has no exit: the `location` footer (`No branch • path`) and wordmark must never ghost
+/// behind or above the descending composer. The card's editor is still a match source, and the
+/// prompt still launches into its bubble, so only those two objects survive the takeoff.
+pub(super) fn apply_draft_root_transition(root: El) -> El {
+    root.paint_order(-1).transition(rune::Transition::none())
 }
 
-/// Allows an outgoing `Route::Draft` child's 160 ms exit fade to run strictly when this commit
-/// transitions into the `Route::Session` launched from that draft, cutting `draft` removal to
-/// `Transition::none()` whenever `settings_open()` toggles or another route mounts.
+/// Lets an outgoing `Route::Draft` page leave at once, strictly when this commit transitions into
+/// the `Route::Session` launched from that draft; `settings_open()` toggling or another route
+/// mounting keeps the same `Transition::none()` removal. The page's own root has no exit
+/// (`apply_draft_root_transition`), so nothing of it lingers under the flight.
 pub(crate) fn scope_draft_exit(s: &App, container: El) -> El {
     let launching_session = !s.settings_open()
         && matches!(rune::Tracked::untracked(&s.route), Route::Session { .. })
@@ -141,7 +130,7 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         Some(h) => el().key("above").h(h).shrink(),
         None => el().key("above").grow(0.3),
     };
-    let root = apply_draft_root_transition(s, col().key("draft")).grow(1.0).w_full();
+    let root = apply_draft_root_transition(col().key("draft")).grow(1.0).w_full();
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::under(s).into_iter().flatten());
     let root = root
