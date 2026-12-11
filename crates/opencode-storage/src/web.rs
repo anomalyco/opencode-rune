@@ -298,8 +298,16 @@ fn write_state(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, StateValue>) -
 /// Runs `f` after `ms` on the page's event loop. A stale timer is fenced by its machine's attempt.
 fn later(ms: u64, f: impl FnOnce() + 'static) {
     let Some(window) = web_sys::window() else { return };
-    let callback = Closure::once_into_js(f);
-    window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), i32::try_from(ms).unwrap_or(i32::MAX)).ok();
+    let callback = Closure::once(f);
+    if window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            i32::try_from(ms).unwrap_or(i32::MAX),
+        )
+        .is_ok()
+    {
+        let _ = callback.into_js_value();
+    }
 }
 
 pub(crate) fn on_success(req: &IdbRequest, f: impl FnOnce(JsValue) + 'static) {

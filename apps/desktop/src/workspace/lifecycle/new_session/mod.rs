@@ -515,14 +515,12 @@ impl App {
         self.demote_session(session, &draft, &directory);
         self.forget_history(|_, id| id == session);
         let follow_up = crate::restore::draft_key(&Route::here(session.to_owned())).and_then(|key| {
-            let captured = (!on_session)
-                .then(|| self.capture_draft(&key))
-                .filter(|d| !d.is_empty());
+            let captured = Some(self.capture_draft(&key)).filter(|d| !d.is_empty());
             self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&key);
             captured
         });
         if on_session {
-            self.composer.clear();
+            self.drop_shown_draft();
             *self.route = Route::Draft(draft.clone());
             // The composer swaps to the draft's words now, so the prompt below lands in them.
             self.show_draft();
@@ -531,12 +529,25 @@ impl App {
             tx.settle();
         }
         if let Some(sent) = held.and_then(|h| self.unsent.take(&h.id)) {
-            if on_session {
+            let existing = self.capture_draft(&draft);
+            if on_session && existing.is_empty() {
                 self.restore_draft(sent);
-            } else if self.capture_draft(&draft).is_empty() {
-                let quotes = sent.prompt.map(|p| p.comments).unwrap_or_default();
+                if let Some(next) = follow_up {
+                    let mut combined = self.capture_draft(&draft);
+                    merge_saved_drafts(&mut combined, next);
+                    self.apply_draft(&draft, combined);
+                }
+            } else {
+                if on_session {
+                    self.composer_ext.attach.echoes.retain(|e| e.1 != sent.id);
+                    self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).remove(&sent.draft, false);
+                }
+                let (quotes, secrets) = sent
+                    .prompt
+                    .map(|p| (p.comments, p.secrets))
+                    .unwrap_or_default();
                 let caret = sent.draft.text.len();
-                let mut combined = crate::rewind::SavedDraft {
+                let original = crate::rewind::SavedDraft {
                     entry: sent.draft,
                     caret,
                     files: sent.files,
@@ -545,16 +556,29 @@ impl App {
                     context: Vec::new(),
                     quotes,
                 };
+                let mut combined = if existing.is_empty() {
+                    original
+                } else {
+                    let mut out = existing;
+                    merge_saved_drafts(&mut out, original);
+                    out
+                };
                 if let Some(next) = follow_up {
                     merge_saved_drafts(&mut combined, next);
                 }
                 self.apply_draft(&draft, combined);
+                if on_session && !secrets.is_empty() {
+                    crate::session::composer::secrets::restore(self, secrets);
+                }
             }
-        } else if !on_session
-            && let Some(next) = follow_up
-            && self.capture_draft(&draft).is_empty()
-        {
-            self.apply_draft(&draft, next);
+        } else if let Some(next) = follow_up {
+            let mut existing = self.capture_draft(&draft);
+            if existing.is_empty() {
+                self.apply_draft(&draft, next);
+            } else {
+                merge_saved_drafts(&mut existing, next);
+                self.apply_draft(&draft, existing);
+            }
         } else if on_session
             && let Some(text) = fallback_text
             && self.composer.text.is_empty()
@@ -580,9 +604,7 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
             base.caret = next.caret;
         }
         (false, false) => {
-            const SEP: &str = "
-
-";
+            const SEP: &str = "\n\n";
             let offset = base.entry.text.len() + SEP.len();
             base.entry.text.push_str(SEP);
             base.entry.text.push_str(&next.entry.text);
@@ -593,8 +615,11 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
         }
         (_, true) => {}
     }
+    let slot_offset = base.files.len() + base.dehydrated.len();
     base.files.extend(next.files);
-    base.dehydrated.extend(next.dehydrated);
+    base.dehydrated.extend(
+        next.dehydrated.into_iter().map(|(slot, stub)| (slot + slot_offset, stub)),
+    );
     for p in next.paths {
         if !base.paths.iter().any(|x| x.path == p.path) {
             base.paths.push(p);

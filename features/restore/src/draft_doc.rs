@@ -136,14 +136,17 @@ impl Blobs {
         self.has_pending_for(key) || self.unhydrated.get(key).is_some_and(|v| !v.is_empty())
     }
 
-    /// All in-flight and retained unhydrated stubs for `key` (for `SavedDraft` / tab tear).
-    pub fn all_stub_files(&self, key: &str) -> Vec<DehydratedFile> {
-        self.pending_for(key)
+    /// All in-flight and retained unhydrated `(slot, stub)` entries for `key`, sorted by slot.
+    pub fn all_stub_files_slotted(&self, key: &str) -> Vec<(usize, DehydratedFile)> {
+        let mut out: Vec<(usize, DehydratedFile)> = self
+            .pending_for(key)
             .into_iter()
             .flatten()
             .chain(self.unhydrated_for(key).into_iter().flatten())
-            .map(|s| s.meta.clone())
-            .collect()
+            .map(|s| (s.slot, s.meta.clone()))
+            .collect();
+        out.sort_by_key(|(slot, _)| *slot);
+        out
     }
 
     /// Draft keys whose files are hydrating or retained as unhydrated stubs.
@@ -605,19 +608,8 @@ fn dispatch_blob_reads(
 }
 
 /// Starts async SQLite blob reads for `files` at their original attachment slots.
-pub(crate) fn hydrate_draft_files_indexed(
-    host: &mut dyn RestoreHost,
-    key: &str,
-    files: Vec<(usize, DehydratedFile)>,
-) {
+pub fn hydrate_draft_files(host: &mut dyn RestoreHost, key: &str, files: Vec<(usize, DehydratedFile)>) {
     dispatch_blob_reads(host, key, files, false);
-}
-
-/// Starts async SQLite blob reads for `files` appended after the composer's current attachments.
-pub fn hydrate_draft_files(host: &mut dyn RestoreHost, key: &str, files: Vec<DehydratedFile>) {
-    let base = host.attach_files().len();
-    let indexed = files.into_iter().enumerate().map(|(i, m)| (base + i, m)).collect();
-    dispatch_blob_reads(host, key, indexed, false);
 }
 
 /// Re-queues any non-retried retained `unhydrated` stubs for `key` into `pending` (used on Send

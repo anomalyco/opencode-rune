@@ -38,8 +38,8 @@ pub struct SavedDraft {
     pub entry: Entry,
     pub caret: usize,
     pub files: Vec<Attachment>,
-    /// Durable SQLite blob attachment stubs not yet hydrated into `files`.
-    pub dehydrated: Vec<DehydratedFile>,
+    /// Durable SQLite blob attachment `(slot, stub)` entries not yet hydrated into `files`.
+    pub dehydrated: Vec<(usize, DehydratedFile)>,
     pub paths: Vec<PathAttachment>,
     /// The staged code-context cards the draft carries, which a rewind must not drop.
     pub context: Vec<ContextFile>,

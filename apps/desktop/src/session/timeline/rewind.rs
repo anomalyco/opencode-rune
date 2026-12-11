@@ -219,13 +219,14 @@ impl App {
         let caret = parked.caret.filter(|&c| text.is_char_boundary(c)).unwrap_or(text.len());
         let mut files = Vec::new();
         let mut dehydrated = Vec::new();
-        for pf in parked.files {
+        for (slot, pf) in parked.files.into_iter().enumerate() {
             match pf {
                 crate::restore::ParkedFile::Loaded { attachment, .. } => files.push(attachment),
-                crate::restore::ParkedFile::Dehydrated(d) => dehydrated.push(d),
+                crate::restore::ParkedFile::Dehydrated(d) => dehydrated.push((slot, d)),
             }
         }
         dehydrated.extend(r.draft_stub_files(session));
+        dehydrated.sort_by_key(|(slot, _)| *slot);
         SavedDraft { entry: Entry { text, pills: parked.pills }, caret, files, dehydrated, paths: parked.paths, context: parked.context, quotes: parked.quotes }
     }
 

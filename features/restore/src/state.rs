@@ -478,9 +478,9 @@ impl Restore {
         self.blobs.has_any_for(key)
     }
 
-    /// Returns all in-flight and retained unhydrated blob stubs for `key` (for `SavedDraft`).
-    pub fn draft_stub_files(&self, key: &str) -> Vec<opencode_runtime::DehydratedFile> {
-        self.blobs.all_stub_files(key)
+    /// Returns all in-flight and retained unhydrated `(slot, stub)` entries for `key`, sorted by slot.
+    pub fn draft_stub_files(&self, key: &str) -> Vec<(usize, opencode_runtime::DehydratedFile)> {
+        self.blobs.all_stub_files_slotted(key)
     }
 
     /// Cancels in-flight and retained unhydrated blob tracking for `key` (on discard/promote/tear).

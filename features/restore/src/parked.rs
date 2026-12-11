@@ -141,22 +141,24 @@ impl Parked {
         }
     }
 
-    /// Builds a [`Parked`] snapshot carrying both loaded attachments and durable dehydrated stubs.
+    /// Builds a [`Parked`] snapshot interleaving loaded attachments and slotted dehydrated stubs
+    /// back into their original attachment order.
     pub fn from_parts_with_dehydrated(
         pills: Vec<(Range<usize>, String)>,
         caret: Option<usize>,
         files: Vec<Attachment>,
-        dehydrated: Vec<DehydratedFile>,
+        mut dehydrated: Vec<(usize, DehydratedFile)>,
         paths: Vec<PathAttachment>,
         context: Vec<ContextFile>,
         quotes: Vec<PromptComment>,
     ) -> Parked {
-        let files = files
-            .into_iter()
-            .map(ParkedFile::loaded)
-            .chain(dehydrated.into_iter().map(ParkedFile::Dehydrated))
-            .collect();
-        Parked { pills, caret, files, paths, context, quotes }
+        let mut out: Vec<ParkedFile> = files.into_iter().map(ParkedFile::loaded).collect();
+        dehydrated.sort_by_key(|(slot, _)| *slot);
+        for (slot, stub) in dehydrated {
+            let idx = slot.min(out.len());
+            out.insert(idx, ParkedFile::Dehydrated(stub));
+        }
+        Parked { pills, caret, files: out, paths, context, quotes }
     }
 
     pub(crate) fn has_dehydratable(&self) -> bool {
@@ -382,8 +384,9 @@ pub fn draft_parked(host: &dyn RestoreHost, key: &str) -> Option<Parked> {
     } else {
         host.restore().parked.get(key).cloned().unwrap_or_default()
     };
-    for stub in host.restore().blobs.all_stub_files(key) {
-        p.files.push(ParkedFile::Dehydrated(stub));
+    for (slot, stub) in host.restore().blobs.all_stub_files_slotted(key) {
+        let idx = slot.min(p.files.len());
+        p.files.insert(idx, ParkedFile::Dehydrated(stub));
     }
     (!p.is_empty()).then_some(p)
 }
@@ -513,7 +516,7 @@ pub(crate) fn put_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) 
     if let Some(k) = key
         && !dehydrated.is_empty()
     {
-        crate::draft_doc::hydrate_draft_files_indexed(host, k, dehydrated);
+        crate::draft_doc::hydrate_draft_files(host, k, dehydrated);
     }
 }
 
