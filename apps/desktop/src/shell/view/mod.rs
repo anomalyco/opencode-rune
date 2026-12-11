@@ -141,8 +141,10 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let p = &sync_window_palette(s, cx);
     session_view::knobs::sync_tables(&s.diag.knobs);
     s.appearance_state.motion.note_system(cx.system_reduced_motion());
-    // Pages draw in the app's scheme, as Desktop's follow its `nativeTheme.themeSource`.
-    rune::Tracked::untracked(&s.workspace_panes.browser).host.set_color_scheme(s.dark(cx));
+    // Pages draw in the app's scheme and negotiate software OSR when the window settled on CPU/software.
+    let browser_host = &rune::Tracked::untracked(&s.workspace_panes.browser).host;
+    browser_host.set_color_scheme(s.dark(cx));
+    browser_host.set_render_tier(cx.render_tier());
     // Desktop's `(max-width: 767px)`: the shell's width, read once it crosses or while narrow.
     let width = cx.layout_with("zoom", move |r| r[2].min(crate::narrow::machine::BREAKPOINT));
     let was_narrow = s.layout.narrow.is_narrow();
@@ -587,8 +589,12 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     body = body
         .children(band_below)
         // The empty inset above the panels moves the window, as the titlebar does; on Windows
-        // it's the titlebar row itself.
-        .child(el().key("drag-inset").pin(Some(0.0), Some(0.0), Some(chrome().caption_w), None).h(chrome().top()).window_drag().unmirrored())
+        // it's the titlebar row itself. Keep it `.unmirrored()` and reserve both physical chrome
+        // edges so LTR right-edge and RTL mirrored left-edge controls are never overlapped.
+        .child({
+            let (left, right) = chrome().physical_chrome_insets();
+            el().key("drag-inset").pin(Some(left), Some(0.0), Some(right), None).h(chrome().top()).window_drag().unmirrored()
+        })
         // The titlebar row before the page, as in Desktop's DOM, so Tab reaches it first.
         .children(band)
         .child(el().key("window-main").grow(1.0).shrink().min_w(0.0).h_full().child(root))

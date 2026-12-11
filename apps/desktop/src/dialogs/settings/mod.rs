@@ -51,7 +51,7 @@ fn make_server_entry(
         connection: connection.as_ref(),
         source,
         health: health.as_ref(),
-        signed_out: false,
+        signed_out: crate::servers::runtime::signed_out(&key),
     });
     // A plugin's server has its connection only while it's ready.
     let connection = connection.filter(|c| !matches!(c, ServerConn::Plugin { status: PluginStatus::Stage(_), .. }));
@@ -161,7 +161,6 @@ impl SettingsHost for App {
         fn touch_project(&mut self, id: &str);
         fn project_has_unread(&self, project: &Project) -> bool;
         fn clear_project_notifications(&mut self, project: &Project, tx: &mut Tx);
-        fn open_project_dialog(&mut self, tx: &mut Tx);
     }
     crate::kernel::forward_self_to!(session_view::copied =>
         fn is_copied(&self, key: &str) -> bool = is_copied;
@@ -176,6 +175,10 @@ impl SettingsHost for App {
         fn is_page_server(&self, url: &str) -> bool = is_page_server;
         fn page_sign_out(&mut self) = sign_out;
     );
+
+    fn open_project_dialog(&mut self, tx: &mut Tx) {
+        crate::projects::open_project_dialog_in_settings(self, tx);
+    }
 
     fn server_directory(&self) -> Option<&str> {
         crate::start_location::server_directory(self)
@@ -489,6 +492,11 @@ impl SettingsHost for App {
 
     fn open_server_dialog(&mut self, edit_url: Option<&str>, tx: &mut Tx) {
         crate::servers::dialog::open(self, edit_url, tx);
+    }
+
+    fn recover_signed_out_server(&mut self, key: &ServerKey, tx: &mut Tx) -> bool {
+        crate::view::server_unavailable::recover_signed_out(self, key, tx);
+        true
     }
 
     fn ask_remove_http_server(&mut self, url: &str, tx: &mut Tx) {
