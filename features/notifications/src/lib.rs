@@ -245,13 +245,18 @@ impl Notifier {
             return;
         };
         COORDINATOR.with_borrow_mut(|c| {
-            let before = c.shown.len() + c.ext_shown.len() + c.plugin_shown.len();
+            let shown_before = c.shown.len();
+            let other_before = c.ext_shown.len() + c.plugin_shown.len();
             c.shown.retain(|(shown, _)| shown != id);
             c.ext_shown.retain(|(shown, ..)| shown != id);
             c.plugin_shown.retain(|(shown, ..)| shown != id);
-            if c.shown.len() + c.ext_shown.len() + c.plugin_shown.len() != before {
+            let removed_shown = c.shown.len() != shown_before;
+            let removed_other = c.ext_shown.len() + c.plugin_shown.len() != other_before;
+            if removed_shown || removed_other {
                 sink.remove(id);
-                c.cleared_os.mark_cleared(id);
+                if removed_shown {
+                    c.cleared_os.mark_cleared(id);
+                }
             }
         });
     }
@@ -308,6 +313,19 @@ pub fn answered(host: &mut dyn NotificationsHost, id: &str) {
         return;
     }
     host.notifier_mut().remove_delivered(&format!("req-{id}"));
+}
+
+/// Like [`answered`], for an actionable toast button click that proves `req-{id}` is still
+/// present in the OS notification list (symmetric with `run-` click dismissal in [`poll`]).
+pub(crate) fn answered_click(host: &mut dyn NotificationsHost, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    ensure_sink(host);
+    if !host.notifier().shows() {
+        return;
+    }
+    host.notifier_mut().force_remove_delivered(&format!("req-{id}"));
 }
 
 /// A session's run notification goes once the session has been looked at.

@@ -11,7 +11,7 @@ mod retire;
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -110,38 +110,104 @@ impl Drop for ReactorGuard {
     }
 }
 
-/// Explicit lifecycle state of the single lazy background MCP dial dispatcher thread.
+/// Bounded pending capacity for the off-UI initial MCP dial dispatcher.
+const DIAL_DISPATCH_CAP: usize = 64;
+/// Idle timeout before `opencode-mcp-dial-dispatch` exits cleanly so zero idle OS threads sit at rest.
+const DIAL_DISPATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Explicit lifecycle state of the single lazy off-UI MCP dial dispatcher thread.
 /// Keeps `rune_core::task::spawn` (and any OS thread creation when the task pool wakes from idle)
-/// off the UI thread during cross-folder tab switches while still running handshakes concurrently
-/// on Rune's shared task pool so slow remote dials never head-of-line block local sidecar dials.
-enum DialDispatcher {
-    Running(Mutex<Sender<ConnContext>>),
-    Unavailable,
+/// off the UI thread during cross-folder tab switches while running handshakes concurrently on
+/// Rune's shared task pool so slow remote dials never head-of-line block local sidecar dials.
+enum DialDispatcherState {
+    Idle,
+    Running(SyncSender<ConnContext>),
 }
 
-static DIAL_DISPATCHER: OnceLock<DialDispatcher> = OnceLock::new();
+static DIAL_DISPATCHER: OnceLock<Mutex<DialDispatcherState>> = OnceLock::new();
+
+fn dial_dispatcher_mutex() -> &'static Mutex<DialDispatcherState> {
+    DIAL_DISPATCHER.get_or_init(|| Mutex::new(DialDispatcherState::Idle))
+}
 
 fn dispatch_initial_dial(ctx: ConnContext) {
-    let dispatcher = DIAL_DISPATCHER.get_or_init(|| {
-        let (tx, rx) = channel::<ConnContext>();
-        match std::thread::Builder::new().name("opencode-mcp-dial-dispatch".to_owned()).spawn(move || {
-            while let Ok(ctx) = rx.recv() {
+    let fallback = {
+        let mut state = lock(dial_dispatcher_mutex());
+        match &*state {
+            DialDispatcherState::Running(tx) => match tx.try_send(ctx) {
+                Ok(()) => None,
+                Err(TrySendError::Full(ctx)) => Some(ctx),
+                Err(TrySendError::Disconnected(ctx)) => {
+                    *state = DialDispatcherState::Idle;
+                    spawn_dial_dispatcher(&mut state, ctx)
+                }
+            },
+            DialDispatcherState::Idle => spawn_dial_dispatcher(&mut state, ctx),
+        }
+    };
+    if let Some(ctx) = fallback
+        && !ctx.is_closed()
+    {
+        spawn_dial_task(ctx, None);
+    }
+}
+
+fn spawn_dial_dispatcher(state: &mut DialDispatcherState, ctx: ConnContext) -> Option<ConnContext> {
+    let (tx, rx) = sync_channel::<ConnContext>(DIAL_DISPATCH_CAP);
+    if let Err(TrySendError::Full(ctx) | TrySendError::Disconnected(ctx)) = tx.try_send(ctx) {
+        return Some(ctx);
+    }
+    match std::thread::Builder::new()
+        .name("opencode-mcp-dial-dispatch".to_owned())
+        .spawn(move || run_dial_dispatcher(rx))
+    {
+        Ok(_) => {
+            *state = DialDispatcherState::Running(tx);
+            None
+        }
+        Err(_) => rx.try_recv().ok(),
+    }
+}
+
+fn run_dial_dispatcher(rx: Receiver<ConnContext>) {
+    loop {
+        match rx.recv_timeout(DIAL_DISPATCH_IDLE_TIMEOUT) {
+            Ok(ctx) => {
                 if !ctx.is_closed() {
                     spawn_dial_task(ctx, None);
                 }
             }
-        }) {
-            Ok(_) => DialDispatcher::Running(Mutex::new(tx)),
-            Err(_) => DialDispatcher::Unavailable,
-        }
-    });
-    match dispatcher {
-        DialDispatcher::Running(tx) => {
-            if let Err(err) = lock(tx).send(ctx) {
-                spawn_dial_task(err.0, None);
+            Err(RecvTimeoutError::Timeout) => {
+                // Re-check under `DIAL_DISPATCHER` before exiting so a concurrent `try_send`
+                // can never land in a channel whose worker is exiting.
+                let pending = {
+                    let mut state = lock(dial_dispatcher_mutex());
+                    match rx.try_recv() {
+                        Ok(ctx) => Some(ctx),
+                        Err(TryRecvError::Empty) => {
+                            *state = DialDispatcherState::Idle;
+                            None
+                        }
+                        Err(TryRecvError::Disconnected) => None,
+                    }
+                };
+                match pending {
+                    Some(ctx) => {
+                        if !ctx.is_closed() {
+                            spawn_dial_task(ctx, None);
+                        }
+                    }
+                    None => {
+                        rune_core::task::idle();
+                        return;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                rune_core::task::idle();
+                return;
             }
         }
-        DialDispatcher::Unavailable => spawn_dial_task(ctx, None),
     }
 }
 

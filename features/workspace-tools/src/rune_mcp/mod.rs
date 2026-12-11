@@ -206,9 +206,9 @@ struct HubInner {
     /// Per `(window_id, EndpointKey)` set of session IDs actively suppressing legacy `browser_*`
     /// calls because `experimental.browser` v4 is attached (or in short transient reconnect).
     browser_rpc_attached: FxHashMap<(u64, EndpointKey), BTreeSet<String>>,
-    /// The plugin tools generation the open connections listed (`tools::generation`).
-    tools_generation: u64,
-    /// Cached tool catalog (and lazy remote-filtered slice) for `tools_generation`.
+    /// `(provider_configured, tools::generation())` the open connections and `catalog` listed.
+    tools_key: (bool, u64),
+    /// Cached tool catalog (and lazy remote-filtered slice) for `tools_key`.
     catalog: tools::LazyCatalog,
     reconnect_min: Duration,
     reconnect_max: Duration,
@@ -232,7 +232,7 @@ impl RuneMcpHub {
                 connections: FxHashMap::default(),
                 router: RouterState::Stopped,
                 browser_rpc_attached: FxHashMap::default(),
-                tools_generation: tools::generation(),
+                tools_key: tools::catalog_key(),
                 catalog: tools::LazyCatalog::default(),
                 reconnect_min,
                 reconnect_max,
@@ -327,7 +327,7 @@ impl RuneMcpHub {
             }
             let needs_reconcile = !dropped.is_empty()
                 || parked_changed
-                || inner.tools_generation != tools::generation()
+                || inner.tools_key != tools::catalog_key()
                 || inner.windows.get(&(window_id, key.clone())).is_none_or(|prev| {
                     prev.runtime.is_sidecar() != entry.runtime.is_sidecar()
                         || prev.server.as_ref().map(Server::is_local) != entry.server.as_ref().map(Server::is_local)
@@ -388,8 +388,8 @@ impl RuneMcpHub {
         }
 
         let mut removed = Vec::new();
-        let generation = tools::generation();
-        let retool = std::mem::replace(&mut inner.tools_generation, generation) != generation;
+        let tools_key = tools::catalog_key();
+        let retool = std::mem::replace(&mut inner.tools_key, tools_key) != tools_key;
         if retool {
             inner.catalog = tools::LazyCatalog::default();
         }
