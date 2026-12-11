@@ -431,14 +431,21 @@ impl App {
                 true
             }
             "session.viewed" => {
-                let root = self.root_of(sid).to_owned();
-                crate::notifications::seen(self, &root);
                 let Some(idx) = self.session_index(sid) else { return false };
+                let incoming = opencode_kit::model::OptTimestamp::from_option(data["idle"].as_i64());
                 let old = rune::Tracked::untracked(&self.sessions)[idx].viewed;
-                let resolved = old.max(opencode_kit::model::OptTimestamp::from_option(data["idle"].as_i64()));
-                if resolved == old { return false; }
-                self.write_session_meta_at(idx, |s| s.viewed = resolved);
-                true
+                let resolved = old.max(incoming);
+                let changed = resolved != old;
+                if changed {
+                    self.write_session_meta_at(idx, |s| s.viewed = resolved);
+                }
+                if incoming.is_some() && !rune::Tracked::untracked(&self.sessions)[idx].unread() {
+                    let root = self.root_of(sid).to_owned();
+                    if root == sid || self.session_untracked(&root).is_none_or(|s| !s.unread()) {
+                        crate::notifications::seen(self, &root);
+                    }
+                }
+                changed
             }
             "permission.asked" | "form.created" => {
                 let parsed = if ty == "form.created" { opencode_kit::model::parse_form(data) } else { opencode_kit::model::parse_permission(data) };
