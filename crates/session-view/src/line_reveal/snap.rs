@@ -60,21 +60,36 @@ pub(super) fn next_reveal_offset(text: &str, target: usize, shown: usize, allow_
             pos
         } else { k };
         if m >= len || snap_stream_slice_with(text, m, allow_partial_table) > shown { return m.min(len); }
-        if !allow_partial_table {
-            let ls = text[..m].rfind('\n').map_or(0, |i| i + 1);
-            let line_rest = text[ls..m].trim_start();
-            if line_rest.starts_with('|') {
-                let nl = text[m..].find('\n').map_or(len, |off| m + off);
-                let lead_ws = (m - ls) - line_rest.len();
-                let raw_release = ls.saturating_add(TABLE_LONG_ROW_BYTES);
-                let trimmed_release = raw_release.saturating_add(lead_ws);
-                let long_release = if raw_release > m { raw_release } else { trimmed_release };
-                if long_release > m && long_release < nl {
-                    k = long_release;
-                    continue;
-                }
-                m = nl;
+        let ls = text[..m].rfind('\n').map_or(0, |i| i + 1);
+        let line_rest = text[ls..m].trim_start();
+        if line_rest.is_empty() {
+            let mut p = m;
+            while p < len && matches!(bytes[p], b' ' | b'\t') { p += 1; }
+            m = p;
+        } else if !allow_partial_table && line_rest.starts_with('|') {
+            let nl = text[m..].find('\n').map_or(len, |off| m + off);
+            let lead_ws = (m - ls) - line_rest.len();
+            let first_row = ls == 0 || {
+                let before = text[..ls - 1].trim_end_matches([' ', '\t']);
+                let prev_ls = before.rfind('\n').map_or(0, |i| i + 1);
+                !before[prev_ls..].trim().starts_with('|')
+            };
+            let mut probe = m.max(ls.saturating_add(TABLE_LONG_ROW_BYTES).saturating_add(if first_row { lead_ws } else { 0 }));
+            while probe < nl && !text.is_char_boundary(probe) { probe += 1; }
+            if probe < nl
+                && first_row
+                && text[ls + lead_ws..probe].trim_end_matches([' ', '\t']).len() < TABLE_LONG_ROW_BYTES
+            {
+                probe = text[probe..nl]
+                    .char_indices()
+                    .find(|&(_, c)| !c.is_whitespace())
+                    .map_or(nl, |(i, c)| probe + i + c.len_utf8());
             }
+            if probe > m && probe < nl {
+                k = probe;
+                continue;
+            }
+            m = nl;
         }
         k = m.saturating_add(1);
     }
