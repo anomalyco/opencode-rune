@@ -22,9 +22,9 @@ use rune::{Key, KeyEvent, Tx};
 
 pub use host::{NarrowChrome, NarrowHost, NarrowTab, NarrowTabStatus, TabStatus};
 pub use machine::{
-    BREAKPOINT, CONVERSATION, Mode, ModeEffect, ModeEvent, MoreDrawer, MoreEvent, Nested, PENDING_TTL, Presence,
-    PresenceEffect, PresenceEvent, SLIDE_OUT, TABS_CLOSE_TIMEOUT, TabsDrawer, TabsEffect, TabsEvent, View, ViewEffect,
-    ViewEvent,
+    BREAKPOINT, CONVERSATION, LANDSCAPE_HEIGHT_BREAKPOINT, Mode, ModeEffect, ModeEvent, MoreDrawer, MoreEvent, Nested,
+    PENDING_TTL, Presence, PresenceEffect, PresenceEvent, SLIDE_OUT, TABS_CLOSE_TIMEOUT, TabsDrawer, TabsEffect,
+    TabsEvent, View, ViewEffect, ViewEvent,
 };
 pub use session::{Kind, MORE_SHEET, NarrowView};
 pub use tabs::SHEET as TABS_SHEET;
@@ -32,10 +32,12 @@ pub use tabs::SHEET as TABS_SHEET;
 /// The window's narrow layout: its mode and the views and drawers it shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Narrow {
-    /// Stepped by the view, where the shell's width is measured (the media query's input).
+    /// Stepped by the view, where the shell's viewport is measured (the media query's input).
     mode: Cell<Mode>,
     /// The shell's width at the last layout, in CSS px.
     width: Cell<f32>,
+    /// The shell's height at the last layout, in CSS px (`0.0` when unmeasured).
+    height: Cell<f32>,
     /// Crossings the view stepped, for the next poll or layout to hand the drawers.
     crossed: RefCell<Vec<ModeEffect>>,
     /// A real wide-to-narrow crossing replaces the conversation's scroll viewport. Its first
@@ -53,12 +55,31 @@ pub struct Narrow {
     pub(crate) pull: sheet::Pull,
 }
 
+/// Clamps the root `"zoom"` rect's height at [`LANDSCAPE_HEIGHT_BREAKPOINT`] so view rebuilds
+/// trigger only when height crosses 500 CSS px (zero-allocation `Same::Static` layout read).
+fn clamp_landscape_height(r: [f32; 4]) -> f32 {
+    r[3].min(LANDSCAPE_HEIGHT_BREAKPOINT)
+}
+
 impl Narrow {
     /// Hears the shell's width (window points over zoom) from the view, as Desktop's media
-    /// query does, and says whether the window is narrow.
+    /// query does, and says whether the window is narrow. Inside a Rune view build, also reads
+    /// the `"zoom"` viewport height clamped to [`LANDSCAPE_HEIGHT_BREAKPOINT`] so touch phones
+    /// rotated to landscape (`932×430`) stay narrow on the first rotated frame; outside a view
+    /// build, reuses the last measured height (`0.0` when unmeasured).
     pub fn measure(&self, width: f32) -> bool {
+        let height = rune::memo::layout_with("zoom", clamp_landscape_height)
+            .unwrap_or_else(|| self.height.get());
+        self.measure_viewport(width, height, opencode_ui::style::touch_controls())
+    }
+
+    /// Hears the shell's viewport `width` × `height` CSS px and touch-pointer state, stepping
+    /// [`Mode`] and returning whether the window is narrow.
+    pub fn measure_viewport(&self, width: f32, height: f32, touch: bool) -> bool {
+        let clamped_h = if height.is_finite() && height > 0.0 { height } else { 0.0 };
         self.width.set(width);
-        let (mode, effect) = self.mode.get().step(ModeEvent::Measured { width });
+        self.height.set(clamped_h);
+        let (mode, effect) = self.mode.get().step(ModeEvent::Measured { width, height: clamped_h, touch });
         self.mode.set(mode);
         self.crossed.borrow_mut().extend(effect);
         mode == Mode::Narrow
@@ -71,6 +92,11 @@ impl Narrow {
     /// The shell's width at the last layout.
     pub fn width(&self) -> f32 {
         self.width.get()
+    }
+
+    /// The shell's height at the last layout (`0.0` until measured).
+    pub fn height(&self) -> f32 {
+        self.height.get()
     }
 
     /// The window is at least 640 wide: Tailwind's `sm:` (`min-width: 640px`); below it the

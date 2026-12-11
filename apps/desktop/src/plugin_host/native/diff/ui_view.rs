@@ -104,7 +104,19 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
             };
             find_bar(&pal, &d.find.input, d.find_count(), d.find_index(), app.settings.spellcheck, bar)
         });
-        Ok(col().w_full().grow(1.0).min_h(0.0).child(over(viewer, bar)))
+        Ok(col()
+            .key(format!("review-diff-pane-{sid}"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+                if s.set_review_pane_width(r[2]) {
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            })
+            .child(over(viewer, bar)))
     })
     .ok_or_else(|| "ui.diffView draws only in a render".to_owned())?
 }

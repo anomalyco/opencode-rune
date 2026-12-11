@@ -34,7 +34,7 @@ pub use engine::{
     apply_reply, ensure_session, ensure_session_summary, execute_job, note_branch_updated, note_event,
     open_for_session, poll, prefetch_vcs, refresh, refresh_on_open, rehydrate_if_reclaimed,
     request_file_text, request_missing_file_texts, set_diff_mode, set_expand_mode, set_mode,
-    set_session_mode, show, sync_narrow_wrap,
+    set_pane_width, set_session_mode, show, sync_narrow_wrap,
 };
 pub use focus::{Anchor, Located, focus_change, locate};
 pub use folders::expand_folder;
@@ -45,6 +45,62 @@ pub use session::{DiffPayloads, DiffPayloadsEvent, Load, SessionReview};
 
 /// The review panel's one tab (Desktop's `review:changes`).
 pub const REVIEW_KEY: &str = "review:changes";
+
+/// Minimum rendered review diff pane width (in logical points) required for side-by-side split
+/// diffs. Below this width (e.g. iPad portrait `768–1024 pt` beside the timeline or narrow split
+/// desktop panes), rendered diffs auto-switch to [`DiffMode::Unified`] without mutating the user's
+/// saved [`ReviewPane::diff_mode`] preference.
+pub const SPLIT_MIN_PANE_W: f32 = 680.0;
+
+/// Explicit responsive width band for the rendered wide Review diff pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffWidthMode {
+    /// Unmeasured or at least [`SPLIT_MIN_PANE_W`]: honor the user's saved [`ReviewPane::diff_mode`].
+    #[default]
+    Wide,
+    /// Strictly below [`SPLIT_MIN_PANE_W`]: render unified without mutating saved preference.
+    Compact,
+}
+
+/// Events driving [`DiffWidthMode::step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiffWidthEvent {
+    /// The rendered review diff pane laid out at `width` logical points.
+    Measured { width: f32 },
+}
+
+/// Effects returned by [`DiffWidthMode::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffWidthEffect {
+    /// Pane width remained in the same band (or was unmeasured / non-positive).
+    Unchanged,
+    /// Pane width crossed [`SPLIT_MIN_PANE_W`]: sync rendered session diffs to effective mode.
+    Crossed,
+}
+
+impl DiffWidthMode {
+    pub fn step(&mut self, event: DiffWidthEvent) -> DiffWidthEffect {
+        let DiffWidthEvent::Measured { width } = event;
+        if !width.is_finite() || width <= 0.0 {
+            return DiffWidthEffect::Unchanged;
+        }
+        let next = if width < SPLIT_MIN_PANE_W { Self::Compact } else { Self::Wide };
+        if next == *self {
+            DiffWidthEffect::Unchanged
+        } else {
+            *self = next;
+            DiffWidthEffect::Crossed
+        }
+    }
+
+    /// Computes the effective render [`DiffMode`] for a saved user `preferred` mode.
+    pub const fn effective(self, preferred: DiffMode) -> DiffMode {
+        match self {
+            Self::Wide => preferred,
+            Self::Compact => DiffMode::Unified,
+        }
+    }
+}
 
 /// Trailing-edge 100 ms debounce on `filesystem.changed`, matching Desktop's
 /// `debounce(..., 100)` (`packages/gui-plugins/src/review/model.ts:403-420`), so a burst of
@@ -211,6 +267,9 @@ pub struct ReviewPane {
     pub sessions: HashMap<String, SessionReview>,
     pub empty_diffs: DiffDocState,
     pub diff_mode: DiffMode,
+    /// Responsive rendered diff pane width band (auto-unified below [`SPLIT_MIN_PANE_W`] without
+    /// mutating the user's saved [`Self::diff_mode`] preference).
+    pub diff_width: DiffWidthMode,
     pub expand_mode: ExpandMode,
     pub refresh: Refresh,
     pub revision: u64,
@@ -239,7 +298,7 @@ impl Default for ReviewPane {
         Self {
             sessions: HashMap::new(), empty_diffs: DiffDocState::default(),
             // Desktop's `review.diffStyle` starts split; `FILESYSTEM_DEBOUNCE` runs in `Refresh`.
-            diff_mode: DiffMode::Split, expand_mode: ExpandMode::Collapse, refresh: Refresh::Idle, revision: 1,
+            diff_mode: DiffMode::Split, diff_width: DiffWidthMode::Wide, expand_mode: ExpandMode::Collapse, refresh: Refresh::Idle, revision: 1,
             diff_fetch: Latest::default(), vcs_fetch: Latest::default(), file_fetch: Latest::default(),
             file_fetch_session: None, asked: None, waiting: HashSet::new(), vcs_asked: None,
             vcs_cache: HashMap::new(), cache: HashMap::new(), cache_seq: 0, session_seq: 0,
@@ -249,6 +308,13 @@ impl Default for ReviewPane {
 }
 
 impl ReviewPane {
+    /// Effective diff layout style applied to rendered review diffs: forces [`DiffMode::Unified`]
+    /// while [`Self::diff_width`] is [`DiffWidthMode::Compact`] (`< 680 pt`) without mutating the
+    /// user's saved [`Self::diff_mode`] preference.
+    pub const fn effective_diff_mode(&self) -> DiffMode {
+        self.diff_width.effective(self.diff_mode)
+    }
+
     pub(crate) fn asked_covers(&self, sid: &str, mode: ChangeMode, rev: u64, scope: ReviewFetchScope) -> bool {
         self.asked.as_ref().is_some_and(|(id, m, r, s)| {
             id == sid && *m == mode && *r == rev && (*s == ReviewFetchScope::Full || *s == scope)

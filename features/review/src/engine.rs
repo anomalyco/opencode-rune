@@ -14,8 +14,8 @@ use serde_json::Value;
 use crate::focus::{Anchor, focus_change};
 use crate::folders;
 use crate::{
-    CachedReview, ChangeMode, Refresh, RefreshEffect, RefreshEvent, ReviewCacheKey,
-    ReviewHost, ReviewJob, ReviewPane, ReviewReply, SessionReview,
+    CachedReview, ChangeMode, DiffWidthEffect, DiffWidthEvent, Refresh, RefreshEffect,
+    RefreshEvent, ReviewCacheKey, ReviewHost, ReviewJob, ReviewPane, ReviewReply, SessionReview,
 };
 
 pub use reads::{
@@ -192,13 +192,35 @@ fn event_matches_active(host: &dyn ReviewHost, data: &Value) -> bool {
     })
 }
 
-/// Sets the diff layout style (`DiffMode::Unified` or `DiffMode::Split`) across every session.
+/// Sets the user's preferred diff layout style (`DiffMode::Unified` or `DiffMode::Split`)
+/// across every session, applying [`ReviewPane::effective_diff_mode`] to each rendered diff.
 pub fn set_diff_mode(host: &mut dyn ReviewHost, mode: DiffMode) {
     if host.review().diff_mode == mode {
         return;
     }
     host.review_mut().diff_mode = mode;
-    stamp_all_sessions(host, |sr| sr.diffs.set_mode(mode));
+    let effective = host.review().effective_diff_mode();
+    stamp_all_sessions(host, |sr| sr.diffs.set_mode(effective));
+}
+
+/// Records the rendered review diff pane width (in logical points) and switches session diffs
+/// between [`DiffMode::Unified`] (`< 680 pt`) and the user's saved [`ReviewPane::diff_mode`]
+/// (`>= 680 pt`) without mutating `ReviewPane::diff_mode`. Returns `true` when rendered diffs
+/// changed mode and need a redraw.
+pub fn set_pane_width(host: &mut dyn ReviewHost, width: f32) -> bool {
+    let mut next_width = host.review().diff_width;
+    if next_width.step(DiffWidthEvent::Measured { width }) == DiffWidthEffect::Unchanged {
+        return false;
+    }
+    let prev_effective = host.review().effective_diff_mode();
+    let review = host.review_mut();
+    review.diff_width = next_width;
+    let next_effective = review.effective_diff_mode();
+    if prev_effective == next_effective {
+        return false;
+    }
+    stamp_all_sessions(host, |sr| sr.diffs.set_mode(next_effective));
+    true
 }
 
 /// Steps the unchanged-context expand mode across every session, requesting full file text when
