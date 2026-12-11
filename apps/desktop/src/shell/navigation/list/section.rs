@@ -5,7 +5,7 @@ use opencode_ui::popup::{self, Item, Menu};
 use rune::{El, Tx, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
-use super::super::view_model::{HiddenMark, Section, SectionHeading, StatusBucket};
+use super::super::view_model::{DateSection, HiddenMark, Section, SectionHeading, StatusBucket};
 use super::super::{groups, state_mut};
 use super::SECTION_HEAD;
 use crate::App;
@@ -17,11 +17,23 @@ fn section_title(heading: &SectionHeading) -> String {
         SectionHeading::Status(StatusBucket::Attention) => t!("navigation.section.attention").to_owned(),
         SectionHeading::Status(StatusBucket::Running) => t!("navigation.section.running").to_owned(),
         SectionHeading::Status(StatusBucket::Recent) => t!("navigation.section.recent").to_owned(),
+        SectionHeading::Date(date) => date_title(*date).to_owned(),
         SectionHeading::Project { name, .. } if name.is_empty() => t!("navigation.section.noProject").to_owned(),
         SectionHeading::Project { name, .. } | SectionHeading::Server { name } => name.clone(),
         SectionHeading::Group(g) => g.name.clone(),
         SectionHeading::Running => t!("navigation.section.running").to_owned(),
         SectionHeading::Archived => t!("navigation.section.archived").to_owned(),
+    }
+}
+
+fn date_title(date: DateSection) -> &'static str {
+    match date {
+        DateSection::Today => t!("navigation.section.date.today"),
+        DateSection::Yesterday => t!("navigation.section.date.yesterday"),
+        DateSection::Week => t!("navigation.section.date.week"),
+        DateSection::LastWeek => t!("navigation.section.date.lastWeek"),
+        DateSection::Month => t!("navigation.section.date.month"),
+        DateSection::Older => t!("navigation.section.date.older"),
     }
 }
 
@@ -71,26 +83,18 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
     });
     let title_el = text(label.clone()).font(SECTION_HEAD).color(p.faint).shrink().min_w(0.0).truncate();
     let title_el = if has_leading { title_el.ml(4.0) } else { title_el };
-    let mut hdr = row()
-        .key(format!("nav-sec-hdr-{}", sec.id))
-        .role("button")
-        .label(label)
-        .expanded(!sec.collapsed)
-        .w_full()
-        .h(24.0)
-        .px(8.0)
-        .gap(4.0)
-        .center_y()
-        .radius(4.0)
-        .hover(p.hover)
-        .focus_inset(p)
-        .on_press(move |s: &mut App, tx: &mut Tx| {
+    let mut hdr = row().key(format!("nav-sec-hdr-{}", sec.id)).label(label).w_full().h(24.0).px(8.0).gap(4.0).center_y().radius(4.0);
+    // A header that can't fold (Group by Date's Today) is only its name (`SectionHeader`'s
+    // fallback, `list.tsx`, `opencode#69418`).
+    if sec.collapsible {
+        hdr = hdr.role("button").expanded(!sec.collapsed).hover(p.hover).focus_inset(p).on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             let c = &mut state_mut(s).collapsed;
             if !c.remove(&sec_id) {
                 c.insert(sec_id.clone());
             }
         });
+    }
     if tray {
         hdr = hdr
             .child(title_el)
@@ -105,12 +109,12 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
         hdr = hdr
             .children(leading)
             .child(title_el)
-            .child(
+            .children(sec.collapsible.then(|| {
                 icon(&ic::FILL_TRIANGLE_DOWN, 12.0)
                     .color(p.icon_muted)
                     .icon_rotation(if sec.collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 })
-                    .mirror_in_rtl(),
-            )
+                    .mirror_in_rtl()
+            }))
             .child(spacer())
             .children(hidden_mark);
     }
