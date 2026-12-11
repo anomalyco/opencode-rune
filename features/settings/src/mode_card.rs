@@ -34,8 +34,9 @@ const INBOX_ROWS: [Line; 6] = [Line::Heading, Line::Approval, Line::Done, Line::
 
 const LIST_ROWS: [Line; 6] = [Line::Heading, Line::Session, Line::Session, Line::Heading, Line::Session, Line::Session];
 
-/// `interface-mode-option`, `navigation-mode-option`: a 120 pt `bg-base` card with 8 pt corners and a 1 pt border that takes its room, 78 pt
-/// tall. The chosen card has a 2 pt neutral border and a check outside its corner, so it never reads as the blue keyboard ring.
+/// `interface-mode-option`, `navigation-mode-option`: a `CARD_W` `bg-base` card with 8 pt corners and a 1 pt border that takes its room,
+/// sizing intrinsically to its preview and label so 1- and 2-line labels never clip. The chosen card has a 2 pt neutral border and a check badge
+/// tucked inside its top end corner, so it never reads as the blue keyboard ring or overflows the card frame.
 pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sketch, checked: bool) -> El {
     let k = kit(p);
     let c = &k.c;
@@ -50,13 +51,14 @@ pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sket
     let sketch_box = el().key("sketch-box").w_full().h(10.0 + WINDOW_H - 14.0).a11y_hidden()
         .child(place(window(p, sketch, checked)).opacity(if checked { 1.0 } else { 0.45 })).child(fade);
     // overflow: hidden, here rather than on the card, which would clip its own focus ring.
-    let body = col().key("body").w_full().h_full().border(1.0, Color::TRANSPARENT).border_layout().clip_rounded(8.0)
-        .child(sketch_box).child(row().key("name").w_full().grow(1.0).px(8.0).pb(8.0).center().child(name));
+    // Keep intrinsic auto height on `body` and `name` (no `grow(1.0)`, which sets `flex-basis: 0` and collapses the label row to `pb(8)`).
+    let body = col().key("body").w_full().border(1.0, Color::TRANSPARENT).border_layout().clip_rounded(8.0)
+        .child(sketch_box).child(row().key("name").w_full().px(8.0).pb(8.0).center().child(name));
     let ring = |key: &'static str, color: Color, w: f32| el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).border(w, color);
     // `:has(input:focus-visible)`: a 2pt `border-focus` outline 2pt out. `cursor: pointer` (`interface-mode.css:23`), which Desktop's cursor
     // reset does not name.
     el().key(key).role("radio").label_static(label).focusable(true).focus_selected(checked).focus_default(p)
-        .w(CARD_W).shrink().min_w(0.0).radius(8.0).fill(c.bg_base).cursor(rune::Cursor::Pointer)
+        .w(CARD_W).items_stretch().shrink().min_w(0.0).radius(8.0).fill(c.bg_base).cursor(rune::Cursor::Pointer)
         .hover_group().hover_motion(opencode_ui::style::INSTANT, opencode_ui::style::INSTANT).child(body)
         .children((!checked).then(|| ring("border", c.border_muted, 1.0).group_opacity(1.0, 0.0)))
         .children((!checked).then(|| ring("hover-border", c.border_strong, 1.0).group_opacity(0.0, 1.0)))
@@ -64,14 +66,13 @@ pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sket
         .children(checked.then(|| check_badge(p)))
 }
 
-/// `mode-option-check`: the chosen card's 16 pt check outside its top end corner, the accent blue with `text-contrast` inked, in a 2 pt ring of
-/// `layer-01` (opencode#65757). Official's `-7px` counts from inside the card's 1 px border, so the badge sits 6 pt outside the card's edge
-/// (measured in both apps).
+/// `mode-option-check`: the chosen card's 16 pt check tucked inside its top end corner, the accent blue with `text-contrast` inked, in a 2 pt
+/// `bg-base` halo so it separates cleanly from the preview without overflowing the card frame.
 fn check_badge(p: &Pal) -> El {
     let k = kit(p);
     let c = &k.c;
-    el().key("check").pin(None, Some(-6.0), Some(-6.0), None).size(16.0, 16.0).radius(8.0).center().fill(c.bg_accent)
-        .box_shadow(rune::Shadow { spread: 2.0, color: c.layer_01, ..rune::Shadow::default() }).a11y_hidden()
+    el().key("check").pin(None, Some(6.0), Some(6.0), None).size(16.0, 16.0).radius(8.0).center().fill(c.bg_accent)
+        .box_shadow(rune::Shadow { spread: 2.0, color: c.bg_base, ..rune::Shadow::default() }).a11y_hidden()
         .child(rune::icon(&rune_theme_opencode::icons::CHECK_SMALL, 16.0).color(c.text_contrast))
 }
 
