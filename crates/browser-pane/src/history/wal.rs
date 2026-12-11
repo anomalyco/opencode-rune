@@ -137,10 +137,29 @@ impl WalCheckpointer {
         }
     }
 
-    /// Schedules an off-UI `PRAGMA wal_checkpoint(TRUNCATE)` on store drop when dirty so UI
-    /// close callbacks perform zero synchronous SQLite or disk I/O.
-    pub(super) fn checkpoint_on_close(&mut self, path: &Path) {
-        self.checkpoint_idle(path);
+    /// Moves the owned SQLite `Connection` off the UI thread so both the final
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` (when dirty) and `sqlite3_close()` (which triggers
+    /// SQLite's automatic WAL close checkpoint on the last connection) execute strictly off the
+    /// UI thread with zero UI-thread disk I/O.
+    pub(super) fn close_off_ui(&mut self, conn: Connection) {
+        if matches!(self.state, WalState::InMemory) {
+            drop(conn);
+            return;
+        }
+        let needs_truncate = matches!(self.state, WalState::Dirty { .. })
+            || self.job.load(Ordering::Acquire) == JOB_RETRY_TRUNCATE;
+        self.state = WalState::Clean;
+        let job = Arc::clone(&self.job);
+        rune::task::spawn("history-wal-close", move || {
+            if needs_truncate {
+                conn.busy_timeout(Duration::from_millis(250)).ok();
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).ok();
+            }
+            drop(conn);
+            job.compare_exchange(JOB_RETRY_TRUNCATE, JOB_IDLE, Ordering::AcqRel, Ordering::Acquire)
+                .ok();
+        })
+        .ok();
     }
 
     fn dispatch(&mut self, path: &Path, mode: CheckpointMode) {

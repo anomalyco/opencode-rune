@@ -92,7 +92,7 @@ fn now_ms() -> i64 {
 /// in-memory frecency index ([`MAX_INDEX_PAGES`] hot rows, auto-unloaded after idle TTL) and
 /// `PRAGMA secure_delete = ON`.
 pub struct HistoryStore {
-    conn: Connection,
+    conn: Option<Connection>,
     path: PathBuf,
     index: IndexState,
     visits_since_prune: usize,
@@ -147,7 +147,7 @@ impl HistoryStore {
         ";
         conn.execute_batch(schema).map_err(|e| format!("init history schema: {e}"))?;
         let wal = WalCheckpointer::new(&path);
-        Ok(Self { conn, path, index: IndexState::Unloaded, visits_since_prune: 0, wal })
+        Ok(Self { conn: Some(conn), path, index: IndexState::Unloaded, visits_since_prune: 0, wal })
     }
 
     pub fn path(&self) -> &Path {
@@ -155,7 +155,9 @@ impl HistoryStore {
     }
 
     fn shrink_sqlite(&self) {
-        self.conn.release_memory().ok();
+        if let Some(conn) = self.conn.as_ref() {
+            conn.release_memory().ok();
+        }
     }
 
     /// Drops the in-memory omnibox search index to reclaim RAM without touching `history.sqlite`.
@@ -197,8 +199,8 @@ impl HistoryStore {
         if let IndexState::Loaded { index, coverage: Coverage::Complete, .. } = &self.index {
             return index.size();
         }
-        self.conn
-            .query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0))
+        let Some(conn) = self.conn.as_ref() else { return 0 };
+        conn.query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
     }
@@ -210,8 +212,10 @@ impl HistoryStore {
         let IndexState::Loaded { index: idx, coverage, .. } = &self.index else {
             return Vec::new();
         };
+        let Some(conn) = self.conn.as_ref() else {
+            return Vec::new();
+        };
         let is_partial = *coverage == Coverage::Partial;
-        let conn = &self.conn;
         idx.find_pages_with_cold(
             text,
             limit,
@@ -249,8 +253,8 @@ impl HistoryStore {
         let clean_title = sanitize_page_title(title, url);
         let typed_inc: i64 = if typed { 1 } else { 0 };
         let now = now_ms();
-        let row = self
-            .conn
+        let Some(conn) = self.conn.as_ref() else { return };
+        let row = conn
             .query_row(
                 "INSERT INTO pages (key, url, title, visits, typed, visited) VALUES (?1, ?2, ?3, 1, ?4, ?5)
                  ON CONFLICT (key) DO UPDATE SET
@@ -304,9 +308,9 @@ impl HistoryStore {
         if host.is_empty() {
             return;
         }
+        let Some(conn) = self.conn.as_ref() else { return };
         let prefix = format!("{host}/");
-        let count: i64 = self
-            .conn
+        let count: i64 = conn
             .query_row(
                 "SELECT count(*) FROM pages WHERE key = ?1 OR (key >= ?2 AND key < ?3)",
                 params![host, &prefix, format!("{host}0")],
@@ -318,7 +322,7 @@ impl HistoryStore {
             return;
         }
         let mut stale: Vec<i64> = Vec::with_capacity(over);
-        if let Ok(mut stmt) = self.conn.prepare(
+        if let Ok(mut stmt) = conn.prepare(
             "SELECT id FROM pages WHERE key = ?1 OR (key >= ?2 AND key < ?3)
              ORDER BY visited ASC, id ASC LIMIT ?4",
         ) && let Ok(rows) = stmt.query_map(
@@ -330,7 +334,7 @@ impl HistoryStore {
             }
         }
         for id in stale {
-            if self.conn.execute("DELETE FROM pages WHERE id = ?1", [id]).is_ok()
+            if conn.execute("DELETE FROM pages WHERE id = ?1", [id]).is_ok()
                 && let IndexState::Loaded { index, .. } = &mut self.index
             {
                 index.remove(id);
@@ -347,8 +351,8 @@ impl HistoryStore {
         if next.is_empty() {
             return;
         }
-        let existing = self
-            .conn
+        let Some(conn) = self.conn.as_ref() else { return };
+        let existing = conn
             .query_row(
                 "SELECT id, url, title, visits, typed, visited FROM pages WHERE key = ?1",
                 [&key],
@@ -361,7 +365,7 @@ impl HistoryStore {
         if visit.title == next {
             return;
         }
-        if self.conn.execute("UPDATE pages SET title = ?1 WHERE id = ?2", params![&next, id]).is_ok() {
+        if conn.execute("UPDATE pages SET title = ?1 WHERE id = ?2", params![&next, id]).is_ok() {
             visit.title = next;
             if let IndexState::Loaded { index, coverage, .. } = &mut self.index
                 && (*coverage == Coverage::Complete || index.contains(id))
@@ -410,7 +414,10 @@ impl HistoryStore {
                 .or_insert(next);
         }
         let imported = distinct.len();
-        let tx = self.conn.transaction().map_err(|e| format!("begin import tx: {e}"))?;
+        let Some(conn) = self.conn.as_mut() else {
+            return Err("history db closed".into());
+        };
+        let tx = conn.transaction().map_err(|e| format!("begin import tx: {e}"))?;
         let mut updated: Vec<(i64, PageVisit)> = Vec::with_capacity(imported);
         {
             let mut stmt = tx
@@ -473,8 +480,8 @@ impl HistoryStore {
 
     /// One-time migration of legacy `plugin.browser/history` JSON visits into `history.sqlite`.
     pub fn adopt(&mut self, legacy: &[(String, String)]) {
-        let done = self
-            .conn
+        let Some(conn) = self.conn.as_mut() else { return };
+        let done = conn
             .query_row("SELECT 1 FROM meta WHERE key = 'adopted'", [], |r| r.get::<_, i64>(0))
             .optional()
             .ok()
@@ -484,7 +491,7 @@ impl HistoryStore {
             return;
         }
         let now = now_ms();
-        let Ok(tx) = self.conn.transaction() else { return };
+        let Ok(tx) = conn.transaction() else { return };
         let mut added: Vec<(i64, PageVisit)> = Vec::new();
         if let Ok(mut stmt) = tx.prepare(
             "INSERT INTO pages (key, url, title, visits, typed, visited) VALUES (?1, ?2, ?3, 1, 0, ?4)
@@ -539,14 +546,14 @@ impl HistoryStore {
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
         let clean_url = sanitize_url(url);
         let Some(key) = page_key(&clean_url) else { return false };
-        let id = self
-            .conn
+        let Some(conn) = self.conn.as_ref() else { return false };
+        let id = conn
             .query_row("SELECT id FROM pages WHERE key = ?1", [&key], |r| r.get::<_, i64>(0))
             .optional()
             .ok()
             .flatten();
         let Some(id) = id else { return false };
-        if self.conn.execute("DELETE FROM pages WHERE id = ?1", [id]).is_ok() {
+        if conn.execute("DELETE FROM pages WHERE id = ?1", [id]).is_ok() {
             if let IndexState::Loaded { index, .. } = &mut self.index {
                 index.remove(id);
             }
@@ -559,8 +566,11 @@ impl HistoryStore {
 
     /// Deletes every history row and reclaims freed pages (`PRAGMA secure_delete = ON` + `VACUUM`).
     pub fn clear(&mut self) -> Result<(), String> {
-        self.conn.execute("DELETE FROM pages", []).map_err(|e| format!("clear history: {e}"))?;
-        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").ok();
+        let Some(conn) = self.conn.as_ref() else {
+            return Err("history db closed".into());
+        };
+        conn.execute("DELETE FROM pages", []).map_err(|e| format!("clear history: {e}"))?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").ok();
         self.visits_since_prune = 0;
         self.wal.note_cleared();
         self.evict_index();
@@ -572,8 +582,8 @@ impl HistoryStore {
             IndexState::Loaded { index, coverage: Coverage::Partial, .. } => index.size(),
             _ => return,
         };
-        let db_count = self
-            .conn
+        let Some(conn) = self.conn.as_ref() else { return };
+        let db_count = conn
             .query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(usize::MAX);
@@ -589,7 +599,8 @@ impl HistoryStore {
         let mut idx = PageIndex::default();
         let mut coverage = Coverage::Complete;
         let limit = (MAX_INDEX_PAGES + 1) as i64;
-        if let Ok(mut stmt) = self.conn.prepare(
+        if let Some(conn) = self.conn.as_ref()
+            && let Ok(mut stmt) = conn.prepare(
             "SELECT id, url, title, visits, typed, visited FROM pages ORDER BY visited DESC, id DESC LIMIT ?1",
         ) && let Ok(rows) = stmt.query_map([limit], row_to_visit)
         {
@@ -609,8 +620,9 @@ impl HistoryStore {
     fn prune(&mut self, room: usize) {
         let keep = MAX_PAGES.saturating_sub(room);
         let now = now_ms();
+        let Some(conn) = self.conn.as_mut() else { return };
         let mut scored: Vec<(i64, f64, i64)> = Vec::new();
-        if let Ok(mut stmt) = self.conn.prepare("SELECT id, visits, typed, visited FROM pages")
+        if let Ok(mut stmt) = conn.prepare("SELECT id, visits, typed, visited FROM pages")
             && let Ok(rows) = stmt.query_map([], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
             })
@@ -620,7 +632,7 @@ impl HistoryStore {
             }
         }
         if scored.len() <= keep {
-            self.shrink_sqlite();
+            conn.release_memory().ok();
             return;
         }
         // Partition the lowest `drop_count` in O(n), then sort only those (the index drops them in
@@ -638,7 +650,7 @@ impl HistoryStore {
         }
         scored.sort_unstable_by(cmp);
         let drop_ids: Vec<i64> = scored.into_iter().map(|(id, _, _)| id).collect();
-        let committed = if let Ok(tx) = self.conn.transaction() {
+        let committed = if let Ok(tx) = conn.transaction() {
             if let Ok(mut stmt) = tx.prepare("DELETE FROM pages WHERE id = ?1") {
                 for id in &drop_ids {
                     stmt.execute([id]).ok();
@@ -664,7 +676,9 @@ impl HistoryStore {
 
 impl Drop for HistoryStore {
     fn drop(&mut self) {
-        self.wal.checkpoint_on_close(&self.path);
+        if let Some(conn) = self.conn.take() {
+            self.wal.close_off_ui(conn);
+        }
     }
 }
 

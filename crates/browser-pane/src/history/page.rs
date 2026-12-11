@@ -153,21 +153,19 @@ fn is_sensitive_pair(part: &str, require_equals: bool) -> bool {
     }
 }
 
+fn has_query_or_frag_kv(s: &str) -> bool {
+    let Some(pos) = s.find(['?', '#']) else {
+        return false;
+    };
+    s[pos + 1..].contains('=')
+}
+
 fn is_nested_url(decoded: &str) -> bool {
-    has_http_scheme(decoded) || (decoded.starts_with('/') && decoded.contains(['?', '#']))
+    has_http_scheme(decoded) || has_query_or_frag_kv(decoded)
 }
 
 fn could_be_nested_url(val: &str) -> bool {
-    let Some(&first) = val.as_bytes().first() else {
-        return false;
-    };
-    if first == b'/' {
-        return val.contains(['?', '#']) || val.as_bytes().contains(&b'%');
-    }
-    if val.len() >= 7 && has_http_scheme(val) {
-        return true;
-    }
-    val.as_bytes().contains(&b'%') && (first == b'%' || first.eq_ignore_ascii_case(&b'h'))
+    val.as_bytes().contains(&b'%') || has_query_or_frag_kv(val)
 }
 
 fn sanitize_nested_value(val: &str, depth: u8) -> Option<String> {

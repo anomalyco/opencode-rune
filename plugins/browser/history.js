@@ -67,9 +67,18 @@ function isSensitivePair(part, requireEquals) {
     return isSensitiveKey(part.slice(0, eq));
 }
 
+function hasQueryOrFragKv(s) {
+    const q = s.indexOf("?");
+    const h = s.indexOf("#");
+    if (q === -1 && h === -1) {
+        return false;
+    }
+    const pos = q === -1 ? h : h === -1 ? q : Math.min(q, h);
+    return s.indexOf("=", pos + 1) !== -1;
+}
+
 function isNestedUrl(decoded) {
-    return /^https?:\/\//i.test(decoded)
-        || (decoded.startsWith("/") && (decoded.includes("?") || decoded.includes("#")));
+    return /^https?:\/\//i.test(decoded) || hasQueryOrFragKv(decoded);
 }
 
 function sanitizeNestedValue(val, depth) {
@@ -77,10 +86,7 @@ function sanitizeNestedValue(val, depth) {
         return null;
     }
     const hasPct = val.includes("%");
-    const maybeRelative = val.startsWith("/") && (val.includes("?") || val.includes("#") || hasPct);
-    const maybeAbsolute = /^https?:\/\//i.test(val);
-    const maybeEncoded = hasPct && /^[hH%]/.test(val);
-    if (!maybeRelative && !maybeAbsolute && !maybeEncoded) {
+    if (!hasPct && !hasQueryOrFragKv(val)) {
         return null;
     }
     const decoded = hasPct ? percentDecodeSafe(val) : val;
