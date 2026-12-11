@@ -375,6 +375,19 @@ pub fn handle(id: &str) -> Option<WindowHandle> {
     OPEN.with(|o| o.borrow().iter().find(|w| w.id == id && w.life != life::Life::Kept).map(|w| w.handle.clone()))
 }
 
+/// The most recently focused open main window (`Life::Open`): its id, native handle, and app
+/// handle.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focused_main() -> Option<(String, WindowHandle, AppHandle<App>)> {
+    OPEN.with(|o| {
+        o.borrow()
+            .iter()
+            .filter(|w| w.life.saved())
+            .max_by_key(|w| w.focused)
+            .map(|w| (w.id.clone(), w.handle.clone(), w.app.clone()))
+    })
+}
+
 /// Window `s`'s view scale (`device_scale`) before or outside `view`: its live OS window's
 /// `scale_factor` (including a second monitor or after a monitor move), else the display it opened
 /// on (Wayland, or before `on_created`), else `--scale` (headless).
@@ -385,7 +398,7 @@ pub fn view_scale(s: &App) -> f32 {
         .or_else(|| crate::arg("--scale").and_then(|v| v.parse::<f32>().ok()))
         .filter(|&v| v > 0.0);
     match win {
-        Some(w) => w * crate::view::active_zoom(*s.zoom).clamp(0.25, 4.0),
+        Some(w) => w * s.effective_zoom().clamp(0.25, 4.0),
         None => session_view::scroller::device_scale(),
     }
 }
@@ -406,7 +419,7 @@ impl App {
     /// Notes the strip's rect for drops from other windows: laid out in the view's points, kept
     /// in the window's (times the zoom), as other windows find it.
     pub(crate) fn strip_laid_out(&mut self, rect: [f32; 4]) {
-        let zoom = crate::view::active_zoom(*self.zoom);
+        let zoom = self.effective_zoom();
         self.set_window_strip(Some(rect.map(|v| v * zoom)));
     }
 }
