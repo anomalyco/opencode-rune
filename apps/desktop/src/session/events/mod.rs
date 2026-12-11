@@ -431,6 +431,8 @@ impl App {
                 true
             }
             "session.viewed" => {
+                let root = self.root_of(sid).to_owned();
+                crate::notifications::seen(self, &root);
                 let Some(idx) = self.session_index(sid) else { return false };
                 let old = rune::Tracked::untracked(&self.sessions)[idx].viewed;
                 let resolved = old.max(opencode_kit::model::OptTimestamp::from_option(data["idle"].as_i64()));

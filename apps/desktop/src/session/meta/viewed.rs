@@ -194,6 +194,7 @@ fn send(s: &App, root: &str, idle: i64, attempt: u32) -> bool {
 /// (`markViewed`). The window shows it read at once.
 pub fn mark(s: &mut App, id: &str) {
     let root = s.root_of(id).to_owned();
+    crate::notifications::seen(s, &root);
     let Some(idle) = s.session(&root).filter(|i| i.unread()).and_then(|i| i.idle.get()) else { return };
     let cell_id = rune::Tracked::id(&s.sessions);
     let before = rune::Tracked::version(&s.sessions);
@@ -334,6 +335,9 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let unread = if opened { s.session(s.root_of(&id)).is_some_and(SessionInfo::unread) } else { unread };
     if unread {
         mark(s, &id);
+    } else if opened {
+        let root = s.root_of(&id).to_owned();
+        crate::notifications::seen(s, &root);
     }
     opened || unread
 }
