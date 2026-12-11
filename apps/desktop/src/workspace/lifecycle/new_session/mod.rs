@@ -603,6 +603,11 @@ fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind:
             base.entry = next.entry;
             base.caret = next.caret;
         }
+        (false, false) if base.entry.text == next.entry.text => {
+            if base.entry.pills.is_empty() {
+                base.entry.pills = next.entry.pills;
+            }
+        }
         (false, false) => {
             const SEP: &str = "\n\n";
             let offset = base.entry.text.len() + SEP.len();
