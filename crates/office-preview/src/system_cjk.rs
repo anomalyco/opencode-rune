@@ -8,6 +8,7 @@
 //! `pptx_render`'s 32 MiB per-font ceiling accept it cleanly.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -174,15 +175,17 @@ pub fn load_fallback_at(script: &str, cursor: &mut usize) -> Option<LoadedSystem
 }
 
 fn read_font_file(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || u64::try_from(bytes.len()).ok().is_none_or(|len| len > MAX_FONT_FILE_BYTES) {
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).saturating_add(1));
+    std::io::Read::take(file, MAX_FONT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.len() as u64 > MAX_FONT_FILE_BYTES {
         return None;
     }
-    Some(bytes)
+    Some(buf)
 }
 
 fn discover_face(script: CjkScript, serif: bool, bold: bool) -> Option<(ResolvedFace, Blob<u8>)> {
