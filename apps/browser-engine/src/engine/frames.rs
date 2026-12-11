@@ -1,8 +1,6 @@
 //! Frame-pacing, resize repaint recovery, trailing screen-info sync, and Linux dmabuf recovery
 //! helpers for `EngineManager`.
 
-#[cfg(target_os = "linux")]
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use cef::{ImplBrowserHost, PaintElementType};
@@ -30,11 +28,11 @@ impl EngineManager {
         #[cfg(target_os = "macos")]
         let frames: crate::handlers::FrameRing = Arc::new(Mutex::new(crate::frame_crop::RepaintNeed::Idle));
         #[cfg(windows)]
-        let shared_texture = frames.is_some();
+        let shared_texture = frames.is_some() && !self.software_mode.is_software();
         #[cfg(target_os = "linux")]
-        let shared_texture = self.transport.uses_shared_texture();
+        let shared_texture = self.transport.uses_shared_texture() && !self.software_mode.is_software();
         #[cfg(target_os = "macos")]
-        let shared_texture = true;
+        let shared_texture = !self.software_mode.is_software();
         #[cfg(target_os = "linux")]
         let cpu_popup = if shared_texture {
             Default::default()
@@ -134,11 +132,13 @@ impl EngineManager {
             })
             .min();
         #[cfg(target_os = "linux")]
-        let tab_wake = match (tab_wake, self.accel_watchdog.wake_at()) {
+        let watchdog_wake = self.accel_watchdog.wake_at();
+        #[cfg(not(target_os = "linux"))]
+        let watchdog_wake = self.software_mode.wake_at();
+        match (tab_wake, watchdog_wake) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        };
-        tab_wake
+        }
     }
 
     /// Prunes retired shared textures, runs fallback repaints for tabs waiting on a free texture
@@ -165,35 +165,7 @@ impl EngineManager {
                 t.host.invalidate(PaintElementType::default());
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let has_visible_accel_tab = self.transport.uses_shared_texture()
-                && self.tabs.values().any(|t| {
-                    t.frames.is_some()
-                        && !t.is_popup
-                        && t.awake.load(Ordering::Acquire)
-                        && t.render_mode == super::lifecycle::TabRenderMode::Visible
-                });
-            match self.accel_watchdog.poll(now, has_visible_accel_tab, self.transport.seen_accelerated_paint()) {
-                crate::dmabuf_frames::WatchdogEffect::None => {}
-                crate::dmabuf_frames::WatchdogEffect::NudgeInvalidate => {
-                    for t in self.tabs.values() {
-                        if t.frames.is_some()
-                            && !t.is_popup
-                            && t.awake.load(Ordering::Acquire)
-                            && t.render_mode == super::lifecycle::TabRenderMode::Visible
-                        {
-                            t.host.invalidate(PaintElementType::default());
-                        }
-                    }
-                }
-                crate::dmabuf_frames::WatchdogEffect::FailToBgra => {
-                    self.frames_failed(crate::dmabuf_frames::Failure::Read(
-                        "Chromium delivered no accelerated frames within 3s".into(),
-                    ));
-                }
-            }
-        }
+        self.poll_software_watchdog(now);
     }
 
     /// Linux: runs tab `tab_id`'s frame effects.
@@ -212,6 +184,9 @@ impl EngineManager {
         use crate::dmabuf_frames::{Event, TransportEffect};
         match self.transport.step(failure) {
             Some(TransportEffect::ReadBackTabs) => {
+                if !self.transport.uses_shared_texture() && self.software_mode.mark_software() {
+                    self.clamp_awake_tabs_fps();
+                }
                 for (&tab_id, t) in &self.tabs {
                     let Some(ring) = &t.frames else { continue };
                     let effects = ring.lock().unwrap().step(Event::ReadBack);
@@ -219,57 +194,12 @@ impl EngineManager {
                 }
             }
             Some(TransportEffect::ReopenTabs) => {
-                let ids: Vec<u64> = self.tabs.keys().copied().collect();
-                for tab_id in ids {
-                    let Some(tab) = self.tabs.remove(&tab_id) else { continue };
-                    // Gate the closing render handler before reopening the same `tab_id` so a late
-                    // accelerated paint cannot race against the new BGRA browser.
-                    tab.awake.store(false, Ordering::Release);
-                    self.release_preview(tab_id, tab.preview.as_ref());
-                    let was_agent = tab.prompts.agent_driven.load(Ordering::Acquire);
-                    self.permissions.on_tab_closed(tab_id);
-                    tab.menu.cancel_all();
-                    tab.prompts.dismiss_all();
-                    tab.download_alive.store(false, Ordering::Release);
-                    tab.host.close_browser(1);
-                    self.downloads.close_tab(tab_id, tab.download_gen);
-                    for old_gen in tab.prior_download_gens {
-                        self.downloads.close_tab(tab_id, old_gen);
-                    }
-                    if !tab.isolated && !tab.is_popup
-                        && let Some(ext) = &mut self.extensions
-                    {
-                        ext.on_tab_closed(tab_id);
-                    }
-                    self.release_tab_context(tab_id);
-                    let url = tab.snap.lock().unwrap().url.clone();
-                    let v = tab.view_state.lock().unwrap().clone();
-                    let roots = tab.file_roots.lock().unwrap().clone();
-                    let allow_ext = tab.allow_extension_pages && !was_agent;
-                    let ctx = tab.context.clone();
-                    let focused = match self.lifecycle_mode {
-                        super::lifecycle::LifecycleMode::Explicit => self.focused_tab == Some(tab_id),
-                        super::lifecycle::LifecycleMode::Legacy => tab.shown,
-                    };
-                    self.open_tab(
-                        tab_id,
-                        &url,
-                        v.width_pt,
-                        v.height_pt,
-                        v.scale,
-                        focused,
-                        roots,
-                        ctx,
-                        tab.preview_spec,
-                        was_agent,
-                        tab.isolated,
-                        allow_ext,
-                        tab.is_popup,
-                        None,
-                    );
-                    if !self.tabs.contains_key(&tab_id) {
-                        self.release_tab_context(tab_id);
-                    }
+                if !self.transport.uses_shared_texture() {
+                    let _ = self.software_mode.mark_software();
+                }
+                self.reopen_tabs_for_transport_change();
+                if self.software_mode.is_software() {
+                    self.clamp_awake_tabs_fps();
                 }
             }
             None => {}

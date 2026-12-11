@@ -20,6 +20,7 @@ impl EngineManager {
         self.prompt_shared.enabled.store(prompts, Ordering::Relaxed);
         self.app_handles_ext_tabs = extensions;
         self.downloads.set_download_save_enabled(download_save);
+        self.software_mode.note_host_reset();
         self.on_hello_lifecycle(tab_lifecycle);
         #[cfg(not(target_os = "macos"))]
         let _ = mach_service;

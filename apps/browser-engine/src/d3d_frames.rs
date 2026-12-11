@@ -8,13 +8,15 @@
 //! a fence at `n` frees every texture holding a frame up to `n`. With every texture still unread
 //! the frame is dropped, and the engine repaints the tab once one frees up.
 
+mod probe;
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, LUID, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use cef::AcceleratedPaintInfo;
 use windows::Win32::Graphics::Direct3D11::{
@@ -27,8 +29,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIFactory4,
-    IDXGIResource1,
+    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::{HSTRING, Interface};
@@ -61,6 +62,8 @@ pub struct Gpu {
     device: ID3D11Device5,
     context: ID3D11DeviceContext,
     sync: CopySync,
+    /// True only once at least one accelerated frame has been copied, synced, and emitted.
+    seen_accepted_frame: AtomicBool,
 }
 
 // SAFETY: D3D11 devices are free-threaded; the immediate context and `sync` (`context4`,
@@ -70,19 +73,16 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 impl Gpu {
-    /// A device on the adapter with `luid` (`HighPart`, `LowPart`), else the default adapter.
+    /// A hardware D3D11 device on `luid` (rejecting missing/incompatible LUIDs, WARP/software
+    /// adapters, and drivers lacking shared NT texture/fence import support).
     pub fn new(luid: Option<(i32, u32)>) -> Option<Arc<Self>> {
-        let adapter: Option<IDXGIAdapter> = luid.and_then(|(high, low)| unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
-            factory.EnumAdapterByLuid(LUID { LowPart: low, HighPart: high }).ok()
-        });
-        let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        let adapter = probe::select_hardware_adapter(luid)?;
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         unsafe {
             D3D11CreateDevice(
-                adapter.as_ref(),
-                driver,
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
@@ -94,6 +94,7 @@ impl Gpu {
         }
         .ok()?;
         let device: ID3D11Device5 = device?.cast().ok()?;
+        probe::probe_shared_import(&device)?;
         let context = context?;
         let sync = Self::make_fence_sync(&device, &context).or_else(|| {
             let mut query = None;
@@ -101,7 +102,15 @@ impl Gpu {
                 .ok()?;
             Some(CopySync::Query(query?))
         })?;
-        Some(Arc::new(Self { device, context, sync }))
+        Some(Arc::new(Self { device, context, sync, seen_accepted_frame: AtomicBool::new(false) }))
+    }
+
+    pub fn seen_accepted_frame(&self) -> bool {
+        self.seen_accepted_frame.load(Ordering::Acquire)
+    }
+
+    fn note_accepted_frame(&self) {
+        self.seen_accepted_frame.store(true, Ordering::Release);
     }
 
     fn make_fence_sync(device: &ID3D11Device5, context: &ID3D11DeviceContext) -> Option<CopySync> {
@@ -381,11 +390,13 @@ impl TabFrames {
         if !was_fallback {
             step_repaint(&mut self.repaint, RepaintEvent::Delivered);
         }
+        let release_fence = self.release.as_ref()?.name.clone();
+        self.gpu.note_accepted_frame();
         Some(Copied {
             width: out_w,
             height: out_h,
             texture: slot.name.clone(),
-            release_fence: self.release.as_ref()?.name.clone(),
+            release_fence,
         })
     }
 

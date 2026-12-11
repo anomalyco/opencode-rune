@@ -572,7 +572,6 @@ impl TabFrames {
 
     /// CEF painted frame `frame_id` (its buffer valid during this call only).
     pub fn paint(&mut self, info: &AcceleratedPaintInfo, frame_id: u64) -> Vec<Effect> {
-        self.gpu.note_accelerated_paint();
         if matches!(self.state, State::Failed | State::CpuEmpty | State::CpuShared { .. }) {
             return Vec::new();
         }
@@ -609,6 +608,7 @@ impl TabFrames {
             State::Readback => {
                 return match source.read_back(frame_id) {
                     Ok(paint) => {
+                        self.gpu.note_accelerated_paint();
                         if !was_fallback {
                             step_repaint(&mut self.repaint, RepaintEvent::Delivered);
                         }
@@ -635,6 +635,7 @@ impl TabFrames {
         };
         match buffers.copy(&source, slot) {
             Ok(()) => {
+                self.gpu.note_accelerated_paint();
                 if !was_fallback {
                     step_repaint(&mut self.repaint, RepaintEvent::Delivered);
                 }

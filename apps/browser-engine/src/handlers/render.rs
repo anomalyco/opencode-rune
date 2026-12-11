@@ -17,6 +17,15 @@ use crate::mach_tx;
 #[cfg(target_os = "macos")]
 pub use mach_tx::lookup as lookup_mach_port;
 
+#[cfg(target_os = "macos")]
+static MAC_ACCEPTED_FRAME: AtomicBool = AtomicBool::new(false);
+
+/// macOS: true once at least one accelerated `IOSurface` frame has been transmitted over Mach.
+#[cfg(target_os = "macos")]
+pub(crate) fn seen_macos_accepted_frame() -> bool {
+    MAC_ACCEPTED_FRAME.load(Ordering::Acquire)
+}
+
 /// Windows: the tab's D3D11 frame ring; None when the engine has no D3D11 device (CPU frames).
 #[cfg(windows)]
 pub type FrameRing = Option<Arc<Mutex<crate::d3d_frames::TabFrames>>>;
@@ -376,10 +385,13 @@ wrap_render_handler! {
                 };
                 if present {
                     let port = self.mach_port.load(Ordering::Relaxed);
-                    unsafe {
-                        let _ = mach_tx::send_surface(
+                    let sent = unsafe {
+                        mach_tx::send_surface(
                             port, self.tab_id, id, tex_w, tex_h, info.shared_texture_io_surface,
-                        );
+                        )
+                    };
+                    if sent && self.tab_id != u64::MAX {
+                        MAC_ACCEPTED_FRAME.store(true, Ordering::Release);
                     }
                 }
             }

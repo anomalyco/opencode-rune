@@ -67,6 +67,11 @@ pub(crate) struct Link {
     pub extension_args: Vec<String>,
     pub profile_permissions: Vec<crate::prompts::SiteDecision>,
     pub preview_chunk_budget: Arc<crate::preview::PreviewChunkBudget>,
+    /// True when the host window settled on software presentation (`SoftwareCpu` / `SoftwareGpu`)
+    /// and negotiates `--cpu-frames` at engine launch.
+    pub software_frames: bool,
+    /// Shared pure-CPU `Pixels` toggle inherited by surfaces recreated on `TabList` reconnect.
+    pub cpu_pixels_mode: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     pub dmabuf_pools: Arc<Mutex<Option<Arc<crate::dmabuf::SharedPools>>>>,
 }
@@ -389,6 +394,9 @@ pub(crate) fn wire_stream(
                         frames.step(crate::dmabuf::Frames::Dmabuf);
                         paint_event(PaintEvent::Frame);
                         let surface = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&tab_id).cloned();
+                        if let Some(surface) = surface.as_ref() {
+                            surface.note_gpu_frame();
+                        }
                         pools.settle(|p| {
                             p.show(surface.as_ref(), tab_id, frame_id, pool, slot);
                             None
@@ -427,7 +435,9 @@ pub(crate) fn wire_stream(
                         EngineMsg::TabList { tabs } => {
                             let mut surfaces = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
                             for tab in tabs {
-                                surfaces.entry(tab.tab_id).or_default();
+                                surfaces
+                                    .entry(tab.tab_id)
+                                    .or_insert_with(|| TabSurface::with_cpu_pixels_mode(link.cpu_pixels_mode.clone()));
                             }
                         }
                         _ => {}

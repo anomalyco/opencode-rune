@@ -16,7 +16,7 @@ pub use crate::cdp_ledger::{CdpPending, PendingClear, TabCdpObserver};
 pub use display_load::{TabDisplayHandler, TabLoadHandler};
 pub use input::{ascii_vk, cef_mods, event_flag, mac_key_code, native_key_code, wheel_delta};
 #[cfg(target_os = "macos")]
-pub use render::lookup_mach_port;
+pub use render::{lookup_mach_port, seen_macos_accepted_frame};
 pub use render::{Failures, FrameRing, TabRenderHandler, ViewRectState};
 pub use request::{TabExtPolicy, TabRequestHandler, TabResourceRequestHandler};
 

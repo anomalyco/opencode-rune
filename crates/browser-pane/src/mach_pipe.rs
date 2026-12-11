@@ -344,6 +344,7 @@ impl MachReceiver {
                             .get(&rmsg.msg.tab_id)
                             .cloned();
                         if let Some(surface) = surface {
+                            surface.note_gpu_frame();
                             surface.push(pb, rmsg.msg.frame_id).ok();
                         }
                     }
