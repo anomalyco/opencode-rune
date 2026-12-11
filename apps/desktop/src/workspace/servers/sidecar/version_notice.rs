@@ -241,12 +241,18 @@ fn step_global(state: &mut GlobalState, next_seq: &mut u64, event: GlobalEvent) 
 struct SharedNotice {
     state: GlobalState,
     restart_seq: u64,
+    /// Monotonic token bumped inside `SHARED` whenever a sidecar publish, user restart request,
+    /// restart failure, or disable changes the active local service lifecycle. Health probes
+    /// capture this token before probing and pass it into [`observe`] so the generation match check
+    /// runs atomically under `SHARED`.
+    service_gen: u64,
     retry_notice: Option<super::service::RetryNotice>,
 }
 
 static SHARED: Mutex<SharedNotice> = Mutex::new(SharedNotice {
     state: GlobalState::Matched,
     restart_seq: 0,
+    service_gen: 0,
     retry_notice: None,
 });
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -255,9 +261,35 @@ fn bump_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
 }
 
-pub(super) fn observe(adopted: AdoptedService, bundled: Option<String>) -> bool {
+pub(super) fn service_gen() -> u64 {
+    SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).service_gen
+}
+
+pub(super) fn observe(
+    adopted: AdoptedService,
+    bundled: Option<String>,
+    expected_gen: Option<u64>,
+) -> bool {
     let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let shared = &mut *guard;
+    if expected_gen.is_some_and(|expected| shared.service_gen != expected) {
+        return false;
+    }
+    let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::Observed { adopted, bundled });
+    if tr.changed {
+        bump_generation();
+    }
+    tr.changed
+}
+
+pub(super) fn on_published(observed: Option<(AdoptedService, Option<String>)>) -> bool {
+    let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shared = &mut *guard;
+    shared.retry_notice = None;
+    shared.service_gen = shared.service_gen.wrapping_add(1);
+    let Some((adopted, bundled)) = observed else {
+        return false;
+    };
     let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::Observed { adopted, bundled });
     if tr.changed {
         bump_generation();
@@ -270,6 +302,7 @@ pub(super) fn on_restart_failed(error: RestartError) -> bool {
     let shared = &mut *guard;
     let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::RestartFailed { error });
     if tr.changed {
+        shared.service_gen = shared.service_gen.wrapping_add(1);
         bump_generation();
     }
     tr.changed
@@ -279,6 +312,7 @@ pub(super) fn on_disabled() -> bool {
     let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let shared = &mut *guard;
     shared.retry_notice = None;
+    shared.service_gen = shared.service_gen.wrapping_add(1);
     let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::Disabled);
     if tr.changed {
         bump_generation();
@@ -441,6 +475,9 @@ pub(super) fn restart_from_toast(s: &mut App, tx: &mut Tx) -> bool {
         let mut guard = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let shared = &mut *guard;
         let tr = step_global(&mut shared.state, &mut shared.restart_seq, GlobalEvent::RestartRequested);
+        if tr.start_restart {
+            shared.service_gen = shared.service_gen.wrapping_add(1);
+        }
         let generation = if tr.changed { bump_generation() } else { GENERATION.load(Ordering::Acquire) };
         (tr.start_restart, shared.state.clone(), generation)
     };
@@ -509,6 +546,22 @@ fn restart_button() -> ToastButton<DesktopToastAction> {
     .with_key("toast-restart-local-server")
 }
 
+fn sanitize_detail(raw: &str) -> String {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = match line.rfind(" (os error ") {
+        Some(i) if line.ends_with(')') => line[..i].trim_end(),
+        _ => line,
+    };
+    const MAX_CHARS: usize = 160;
+    let mut chars = line.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{}…", prefix.trim_end())
+    } else {
+        prefix
+    }
+}
+
 fn restart_error_description(error: &RestartError) -> String {
     match error {
         RestartError::NoBundled => t!("rune.sidecar.restartFailed.noBundled").to_owned(),
@@ -518,7 +571,7 @@ fn restart_error_description(error: &RestartError) -> String {
         RestartError::IncompatibleProtocol => t!("rune.sidecar.restartFailed.incompatible").to_owned(),
         RestartError::CliNotFound => t!("rune.sidecar.restartFailed.cliNotFound").to_owned(),
         RestartError::Detail(raw) => {
-            let why = status_toast::plain(raw);
+            let why = sanitize_detail(raw);
             if why.is_empty() {
                 t!("rune.sidecar.restartFailed.startFailed").to_owned()
             } else {

@@ -128,7 +128,7 @@ pub fn start() {
 pub fn disable() {
     if let Some(m) = MANAGER.get() {
         let mut replies_err: Vec<(mpsc::Sender<Result<HttpBase, String>>, String)> = Vec::new();
-        {
+        let notice_changed = {
             let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.active = false;
             let old = std::mem::replace(&mut inner.cancel, Arc::new(AtomicBool::new(false)));
@@ -144,11 +144,12 @@ pub fn disable() {
                     }
                 }
             }
-        }
+            version_notice::on_disabled()
+        };
         for (tx, err) in replies_err {
             tx.send(Err(err)).ok();
         }
-        if version_notice::on_disabled() {
+        if notice_changed {
             wake_all();
         }
     }
@@ -229,9 +230,24 @@ pub fn published_version() -> u64 {
     m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).published_version
 }
 
+/// Captures `(published_version, notice_service_gen)` atomically before a health probe runs so
+/// stale probe answers are rejected both before updating `runtime` and atomically inside
+/// `version_notice`'s mutex.
+pub fn probe_tokens() -> (u64, u64) {
+    let Some(m) = MANAGER.get() else {
+        return (0, version_notice::service_gen());
+    };
+    let inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    (inner.published_version, version_notice::service_gen())
+}
+
 /// Reports a healthy `/api/info` observation for the local sidecar so version mismatches surface
 /// promptly when another CLI replaces `service.json`.
-pub fn observe_running_service(pid: Option<u32>, version: &str) {
+///
+/// `expected_gen` is the second token captured via [`probe_tokens`] before probing; it is checked
+/// atomically inside `version_notice`'s mutex so a stale probe can never overwrite a restart or
+/// publish that landed while the probe was in flight.
+pub fn observe_running_service(pid: Option<u32>, version: &str, expected_gen: u64) {
     if !managed() {
         return;
     }
@@ -249,7 +265,7 @@ pub fn observe_running_service(pid: Option<u32>, version: &str) {
     }
     let bundled = cli::resolve_version_fast(isolated);
     let adopted = version_notice::AdoptedService { pid, version: version.trim().to_owned() };
-    if version_notice::observe(adopted, bundled) {
+    if version_notice::observe(adopted, bundled, Some(expected_gen)) {
         wake_all();
     }
 }
@@ -443,12 +459,9 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
     let mut verifies: Vec<Attempt> = Vec::new();
     let mut should_wake = false;
 
-    let mut published_now = false;
-    let mut observed: Option<(version_notice::AdoptedService, Option<String>)> = None;
-    let mut restart_error: Option<version_notice::RestartError> = None;
-
     let cancel = {
         let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut published_now = false;
         let fx = machine::step(&mut inner.state, event);
         for effect in fx {
             match effect {
@@ -476,33 +489,33 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
                 }
             }
         }
-        match meta {
+        let observed = match meta {
             DispatchMeta::Connected(connected) => {
-                if inner.state.data() == Some(&connected.http)
-                    && let Some(adopted) = connected.adopted
-                {
-                    observed = Some((adopted, connected.bundled_version));
+                if inner.state.data() == Some(&connected.http) {
+                    connected.adopted.map(|adopted| (adopted, connected.bundled_version))
+                } else {
+                    None
                 }
             }
-            DispatchMeta::RestartFailed(error) => restart_error = Some(error),
-            DispatchMeta::None => {}
+            DispatchMeta::RestartFailed(error) => {
+                if version_notice::on_restart_failed(error) {
+                    should_wake = true;
+                }
+                None
+            }
+            DispatchMeta::None => None,
+        };
+        if published_now {
+            if version_notice::on_published(observed) {
+                should_wake = true;
+            }
+        } else if let Some((adopted, bundled)) = observed
+            && version_notice::observe(adopted, bundled, None)
+        {
+            should_wake = true;
         }
         inner.cancel.clone()
     };
-
-    if published_now {
-        version_notice::clear_retry_notice();
-    }
-    if let Some((adopted, bundled)) = observed
-        && version_notice::observe(adopted, bundled)
-    {
-        should_wake = true;
-    }
-    if let Some(error) = restart_error
-        && version_notice::on_restart_failed(error)
-    {
-        should_wake = true;
-    }
 
     for (tx, data) in replies_ok {
         tx.send(Ok(data)).ok();

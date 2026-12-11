@@ -67,6 +67,7 @@ enum Answer {
         result: ProbeResult,
         pid: Option<u32>,
         sidecar_gen: u64,
+        notice_gen: u64,
         discovered: Option<opencode_kit::client::Server>,
     },
     /// Its home folder, asked for once it answers (`sync.data.path.home`), after the probe's
@@ -223,7 +224,7 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
     }
     let answers: Vec<Answer> = HEALTH.with_borrow(|h| h.answers.1.try_iter().collect());
     for a in answers {
-        let (key, attempt, result, pid, sidecar_gen, discovered) = match a {
+        let (key, attempt, result, pid, sidecar_gen, notice_gen, discovered) = match a {
             Answer::Home { key, home } => {
                 if key.is_sidecar() && super::local_server_disabled() {
                     continue;
@@ -234,8 +235,8 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
                 });
                 continue;
             }
-            Answer::Probe { key, attempt, result, pid, sidecar_gen, discovered } => {
-                (key, attempt, result, pid, sidecar_gen, discovered)
+            Answer::Probe { key, attempt, result, pid, sidecar_gen, notice_gen, discovered } => {
+                (key, attempt, result, pid, sidecar_gen, notice_gen, discovered)
             }
         };
         if key.is_sidecar() && super::local_server_disabled() {
@@ -255,7 +256,7 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
         let fresh_sidecar = !key.is_sidecar() || sidecar_gen == super::sidecar::published_version();
         #[cfg(target_arch = "wasm32")]
         let fresh_sidecar = {
-            let _ = (pid, sidecar_gen);
+            let _ = (pid, sidecar_gen, notice_gen);
             true
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -263,7 +264,7 @@ pub fn poll(s: &App, tx: &mut Tx) -> bool {
             && fresh_sidecar
             && let ProbeResult::Healthy { version: Some(version), .. } = &result
         {
-            super::sidecar::observe_running_service(pid, version);
+            super::sidecar::observe_running_service(pid, version, notice_gen);
         }
         if fresh_sidecar
             && let Some(actual) = discovered
@@ -440,9 +441,10 @@ fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
     let key = key.clone();
     crate::plugin_host::tasks::run(move || {
         #[cfg(not(target_arch = "wasm32"))]
-        let mut sidecar_gen = if key.is_sidecar() { super::sidecar::published_version() } else { 0 };
+        let (mut sidecar_gen, mut notice_gen) =
+            if key.is_sidecar() { super::sidecar::probe_tokens() } else { (0, 0) };
         #[cfg(target_arch = "wasm32")]
-        let sidecar_gen = 0u64;
+        let (sidecar_gen, notice_gen) = (0u64, 0u64);
         let current = if discover_sidecar {
             opencode_kit::local_service::discover_local_server(&server)
         } else {
@@ -457,7 +459,7 @@ fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
         {
             match super::sidecar::reconnect() {
                 Ok(restarted) => {
-                    sidecar_gen = super::sidecar::published_version();
+                    (sidecar_gen, notice_gen) = super::sidecar::probe_tokens();
                     let (res, pid) = probe_http(&restarted, &conn);
                     (restarted, res, pid)
                 }
@@ -468,7 +470,16 @@ fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
         };
         let healthy = matches!(result, ProbeResult::Healthy { .. });
         let discovered = discover_sidecar.then(|| server.clone());
-        send.send(Answer::Probe { key: key.clone(), attempt, result, pid, sidecar_gen, discovered }).ok();
+        send.send(Answer::Probe {
+            key: key.clone(),
+            attempt,
+            result,
+            pid,
+            sidecar_gen,
+            notice_gen,
+            discovered,
+        })
+        .ok();
         if let Some(w) = &wake {
             w();
         }
