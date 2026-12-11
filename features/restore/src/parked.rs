@@ -1,13 +1,14 @@
 //! What a draft holds besides its words, kept per draft key while another draft shows: its
 //! pills and caret, images and files, files named by path, context lines and quotes. Its words
-//! stay in `Restore::drafts`, which every other draft writer already uses; the shown draft's
-//! pieces live in the composer, attachments, and quotes on the host.
+//! stay in `Restore::drafts` (synchronously compressed when settled `>= 2 KiB`), and the shown
+//! draft's pieces live in the composer, attachments, and quotes on the host.
 //!
 //! All of it outlives a relaunch, in the draft's document (`draft_doc`): images and files by
-//! content hash, their bytes stored once. Restored or maintenance-trimmed parked attachments keep
-//! only their [`DehydratedFile`] content-hash metadata until the tab is shown in the composer.
-//! While another draft shows, the composer's own editor is kept too (`Restore::edits`), so its
-//! undo history is there when it shows again.
+//! content hash, their bytes stored once. Restored and maintenance-trimmed parked attachments keep
+//! only their [`DehydratedFile`] stubs inside a single ordered `Vec<ParkedFile>` until the tab is
+//! shown in the composer, preserving exact attachment order and only dehydrating blobs confirmed
+//! durable on SQLite disk. While another draft shows, the composer's own editor is kept too
+//! (`Restore::edits`), so its undo history is there when it shows again.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -20,45 +21,92 @@ use opencode_runtime::composer_mode::Mode;
 use rune::{Mark, MarkRange, TextEdit};
 
 use crate::RestoreHost;
-use crate::state::{shrink_vec_2x, vec_has_slack};
+use crate::state::{DraftText, shrink_vec_2x, vec_has_slack};
 
-pub use opencode_runtime::ContextFile;
+pub use opencode_runtime::{ContextFile, DehydratedFile};
 
-/// A parked attachment whose binary bytes live in SQLite's `blob` table and are hydrated lazily
-/// into an [`Attachment`] (`Arc<[u8]>`) only when the draft is activated in the composer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DehydratedFile {
-    pub name: String,
-    pub mime: String,
-    pub size: usize,
-    pub blob_id: String,
-}
-
-impl DehydratedFile {
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        self.name
-            .capacity()
-            .saturating_add(self.mime.capacity())
-            .saturating_add(self.blob_id.capacity())
-    }
-}
-
-/// A parked attachment file: either resident in memory or dehydrated to its persisted SQLite
-/// `blob` content hash until the draft is shown in the composer.
+/// One parked attachment in its original order: either resident in memory (carrying
+/// `confirmed_blob_id: Some(id)` only when its bytes were read back from durable SQLite storage,
+/// never from a speculative `put_blob` enqueue) or dehydrated to its durable SQLite `blob` stub.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ParkedFile {
-    Loaded(Attachment),
+    Loaded { attachment: Attachment, confirmed_blob_id: Option<String> },
     Dehydrated(DehydratedFile),
+}
+
+impl ParkedFile {
+    #[inline]
+    pub fn loaded(attachment: Attachment) -> Self {
+        Self::Loaded { attachment, confirmed_blob_id: None }
+    }
+
+    #[inline]
+    pub fn loaded_confirmed(attachment: Attachment, confirmed_blob_id: Option<String>) -> Self {
+        Self::Loaded { attachment, confirmed_blob_id }
+    }
+
+    #[inline]
+    pub fn dehydrated(stub: DehydratedFile) -> Self {
+        Self::Dehydrated(stub)
+    }
+
+    #[inline]
+    pub fn as_loaded(&self) -> Option<&Attachment> {
+        match self {
+            Self::Loaded { attachment, .. } => Some(attachment),
+            Self::Dehydrated(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_dehydrated(&self) -> Option<&DehydratedFile> {
+        match self {
+            Self::Loaded { .. } => None,
+            Self::Dehydrated(d) => Some(d),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn can_dehydrate(&self) -> bool {
+        matches!(
+            self,
+            Self::Loaded { attachment, confirmed_blob_id: Some(_) }
+                if attachment.media.is_none() && !attachment.bytes.is_empty()
+        )
+    }
+
+    /// Replaces a disk-confirmed loaded blob attachment in place with its [`DehydratedFile`] stub,
+    /// preserving exact attachment order and releasing its `Arc<[u8]>` buffer.
+    pub(crate) fn dehydrate_in_place(&mut self) -> bool {
+        if !self.can_dehydrate() {
+            return false;
+        }
+        let placeholder = Self::Dehydrated(DehydratedFile {
+            name: String::new(),
+            mime: String::new(),
+            size: 0,
+            blob_id: String::new(),
+        });
+        if let Self::Loaded { attachment, confirmed_blob_id: Some(blob_id) } =
+            std::mem::replace(self, placeholder)
+        {
+            *self = Self::Dehydrated(DehydratedFile {
+                name: attachment.name,
+                mime: attachment.mime,
+                size: attachment.bytes.len(),
+                blob_id,
+            });
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parked {
     pub pills: Vec<(Range<usize>, String)>,
     pub caret: Option<usize>,
-    pub files: Vec<Attachment>,
-    /// Already-persisted blob attachments dehydrated to content-hash stubs while parked so their
-    /// `Arc<[u8]>` byte buffers stay released until the draft is shown in the composer.
-    pub(crate) dehydrated: Vec<DehydratedFile>,
+    pub files: Vec<ParkedFile>,
     pub paths: Vec<PathAttachment>,
     pub context: Vec<ContextFile>,
     pub quotes: Vec<PromptComment>,
@@ -67,16 +115,13 @@ pub struct Parked {
 impl Parked {
     /// Nothing worth keeping once its words are gone: no attachment, context or quote.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
-            && self.dehydrated.is_empty()
-            && self.paths.is_empty()
-            && self.context.is_empty()
-            && self.quotes.is_empty()
+        self.files.is_empty() && self.paths.is_empty() && self.context.is_empty() && self.quotes.is_empty()
     }
 
     /// Whether to keep it beside `text`: pills and a caret only mean something with words.
     pub fn worth_keeping(&self, text: &str) -> bool {
-        !self.is_empty() || (!text.trim().is_empty() && (!self.pills.is_empty() || self.caret.is_some_and(|c| c != text.len())))
+        !self.is_empty()
+            || (!text.trim().is_empty() && (!self.pills.is_empty() || self.caret.is_some_and(|c| c != text.len())))
     }
 
     /// Builds a [`Parked`] snapshot from a headless [`SavedDraft`].
@@ -84,8 +129,7 @@ impl Parked {
         Parked {
             pills: draft.entry.pills.clone(),
             caret: Some(draft.caret),
-            files: draft.files.clone(),
-            dehydrated: Vec::new(),
+            files: draft.files.iter().cloned().map(ParkedFile::loaded).collect(),
             paths: draft.paths.clone(),
             context: Vec::new(),
             quotes: draft.quotes.clone(),
@@ -101,44 +145,53 @@ impl Parked {
         context: Vec<ContextFile>,
         quotes: Vec<PromptComment>,
     ) -> Parked {
-        Parked { pills, caret, files, dehydrated: Vec::new(), paths, context, quotes }
+        Parked {
+            pills,
+            caret,
+            files: files.into_iter().map(ParkedFile::loaded).collect(),
+            paths,
+            context,
+            quotes,
+        }
     }
 
-    /// Dehydrates already-persisted blob attachments in `files` (whose bytes are known in `blobs`)
-    /// into `dehydrated` stubs, dropping their `Arc<[u8]>` buffers. Returns `true` when any file
-    /// was dehydrated.
-    pub(crate) fn dehydrate_persisted(&mut self, blobs: &crate::draft_doc::Blobs) -> bool {
+    /// Builds a [`Parked`] snapshot carrying both loaded attachments and durable dehydrated stubs.
+    pub fn from_parts_with_dehydrated(
+        pills: Vec<(Range<usize>, String)>,
+        caret: Option<usize>,
+        files: Vec<Attachment>,
+        dehydrated: Vec<DehydratedFile>,
+        paths: Vec<PathAttachment>,
+        context: Vec<ContextFile>,
+        quotes: Vec<PromptComment>,
+    ) -> Parked {
+        let files = files
+            .into_iter()
+            .map(ParkedFile::loaded)
+            .chain(dehydrated.into_iter().map(ParkedFile::Dehydrated))
+            .collect();
+        Parked { pills, caret, files, paths, context, quotes }
+    }
+
+    pub(crate) fn has_dehydratable(&self) -> bool {
+        self.files.iter().any(ParkedFile::can_dehydrate)
+    }
+
+    /// Dehydrates all disk-confirmed loaded blobs in place, preserving attachment ordering.
+    pub(crate) fn dehydrate_confirmed(&mut self) -> bool {
         let mut changed = false;
-        let mut i = 0;
-        while i < self.files.len() {
-            let blob_id = {
-                let f = &self.files[i];
-                (f.media.is_none() && !f.bytes.is_empty())
-                    .then(|| blobs.id(&f.bytes).map(str::to_owned))
-                    .flatten()
-            };
-            if let Some(blob_id) = blob_id {
-                let f = self.files.remove(i);
-                self.dehydrated.push(DehydratedFile {
-                    name: f.name,
-                    mime: f.mime,
-                    size: f.bytes.len(),
-                    blob_id,
-                });
-                changed = true;
-            } else {
-                i += 1;
-            }
+        for f in &mut self.files {
+            changed |= f.dehydrate_in_place();
         }
         changed
     }
 
     pub(crate) fn has_vec_slack(&self) -> bool {
-        vec_has_slack(&self.files) || vec_has_slack(&self.dehydrated)
+        vec_has_slack(&self.files)
     }
 
     pub(crate) fn shrink_slack(&mut self) -> bool {
-        shrink_vec_2x(&mut self.files) | shrink_vec_2x(&mut self.dehydrated)
+        shrink_vec_2x(&mut self.files)
     }
 
     /// A composer on `text` with these pills and caret, where they still fit it (its words may
@@ -183,23 +236,27 @@ impl Parked {
             .pills
             .capacity()
             .saturating_mul(size_of::<(Range<usize>, String)>())
-            .saturating_add(self.files.capacity().saturating_mul(size_of::<Attachment>()))
-            .saturating_add(self.dehydrated.capacity().saturating_mul(size_of::<DehydratedFile>()))
+            .saturating_add(self.files.capacity().saturating_mul(size_of::<ParkedFile>()))
             .saturating_add(self.paths.capacity().saturating_mul(size_of::<PathAttachment>()))
             .saturating_add(self.context.capacity().saturating_mul(size_of::<ContextFile>()))
             .saturating_add(self.quotes.capacity().saturating_mul(size_of::<PromptComment>()));
         for (_, id) in &self.pills {
             total = total.saturating_add(id.capacity());
         }
-        for f in &self.files {
-            total = total
-                .saturating_add(f.mime.capacity())
-                .saturating_add(f.name.capacity())
-                .saturating_add(f.media.as_ref().map_or(0, String::capacity))
-                .saturating_add(file_bytes(f));
-        }
-        for d in &self.dehydrated {
-            total = total.saturating_add(d.estimated_bytes());
+        for pf in &self.files {
+            match pf {
+                ParkedFile::Loaded { attachment: f, confirmed_blob_id } => {
+                    total = total
+                        .saturating_add(f.mime.capacity())
+                        .saturating_add(f.name.capacity())
+                        .saturating_add(f.media.as_ref().map_or(0, String::capacity))
+                        .saturating_add(confirmed_blob_id.as_ref().map_or(0, String::capacity))
+                        .saturating_add(file_bytes(f));
+                }
+                ParkedFile::Dehydrated(d) => {
+                    total = total.saturating_add(d.estimated_bytes());
+                }
+            }
         }
         for p in &self.paths {
             total = total
@@ -260,11 +317,16 @@ pub fn composer_holds(host: &dyn RestoreHost, key: &str) -> bool {
 /// The composer's pieces besides its words, left as they are.
 pub fn composer_parked(host: &dyn RestoreHost) -> Parked {
     let composer = host.composer();
+    let blobs = &host.restore().blobs;
+    let files = host
+        .attach_files()
+        .iter()
+        .map(|f| ParkedFile::loaded_confirmed(f.clone(), blobs.confirmed_id(&f.bytes).map(str::to_owned)))
+        .collect();
     Parked {
         pills: composer.pills().map(|(r, id)| (r, id.to_owned())).collect(),
         caret: Some(composer.range().1.min(composer.text.len())),
-        files: host.attach_files().to_vec(),
-        dehydrated: Vec::new(),
+        files,
         paths: host.attach_paths().to_vec(),
         context: host.attach_context().to_vec(),
         quotes: host.quote_comments().into_iter().cloned().collect(),
@@ -291,8 +353,7 @@ pub(crate) fn composer_parts(host: &dyn RestoreHost) -> Option<crate::draft_doc:
     Some(crate::draft_doc::Parts {
         pills: composer.pills().map(|(r, id)| (r.start, r.end, id)).collect(),
         caret: Some(caret),
-        files,
-        dehydrated_files: &[],
+        files: crate::draft_doc::PartsFiles::Loaded(files),
         paths,
         context,
         quotes: host.quote_comments(),
@@ -317,8 +378,7 @@ pub(crate) fn stash_parts<'a>(
     Some(crate::draft_doc::Parts {
         pills: stash.entry.pills.iter().map(|(r, id)| (r.start, r.end, id.as_str())).collect(),
         caret: Some(caret),
-        files: &stash.files,
-        dehydrated_files: &[],
+        files: crate::draft_doc::PartsFiles::Loaded(&stash.files),
         paths: &stash.paths,
         context,
         quotes: stash.quotes.iter().collect(),
@@ -336,62 +396,40 @@ pub fn draft_parked(host: &dyn RestoreHost, key: &str) -> Option<Parked> {
     } else {
         host.restore().parked.get(key).cloned().unwrap_or_default()
     };
-    if let Some(pending) = host.restore().blobs.pending_for(key) {
-        p.dehydrated.extend(pending.iter().cloned());
+    for stub in host.restore().blobs.all_stub_files(key) {
+        p.files.push(ParkedFile::Dehydrated(stub));
     }
     (!p.is_empty()).then_some(p)
 }
 
 /// Keeps `text` and `parked` as draft `key`'s while another shows.
 pub fn park_draft(host: &mut dyn RestoreHost, key: String, text: String, parked: Parked) {
-    let tab = crate::draft_tab_key(host, &key);
-    let encoded = tab.encode();
-    let keep_parked = parked.worth_keeping(&text);
-    let empty = !keep_parked && text.trim().is_empty();
-    let was_cold = {
-        let r = host.restore_mut();
-        r.edits.remove(&key);
-        r.trimmed_drafts_sig.set(None);
-        r.cancel_cold_load_for(&key, &encoded);
-        let was_cold = r.cold_drafts.remove(&encoded);
-        if keep_parked {
-            r.parked.insert(key.clone(), parked);
-        } else {
-            r.parked.remove(&key);
-        }
-        if text.trim().is_empty() {
-            r.drafts.remove(&key);
-        } else {
-            r.drafts.insert(key, text);
-        }
-        was_cold
-    };
-    if was_cold && empty {
-        host.restore().written.borrow_mut().drafts.remove(&encoded);
-        crate::doc::save_window_draft(host, &tab, None);
-        crate::undo::forget_undo(host, &tab);
+    let r = host.restore_mut();
+    r.edits.remove(&key);
+    if parked.worth_keeping(&text) {
+        r.parked.insert(key.clone(), parked);
+    } else {
+        r.parked.remove(&key);
+    }
+    if text.trim().is_empty() {
+        r.drafts.remove(&key);
+    } else {
+        r.drafts.insert(key, DraftText::live(text));
     }
 }
 
-/// Clears draft `key` from memory, cancels any in-flight lazy/blob loads, removes any cold
-/// disk-only marker, and deletes its persisted draft and undo documents from storage.
+/// Clears draft `key` from memory, cancels any in-flight or retained blob tracking, and deletes
+/// its persisted draft and undo documents from storage.
 pub fn clear_draft(host: &mut dyn RestoreHost, key: &str) {
     let tab = crate::draft_tab_key(host, key);
     let encoded = tab.encode();
-    let had_persisted = {
+    let had_written = {
         let r = host.restore_mut();
-        r.drafts.remove(key);
-        r.parked.remove(key);
-        r.edits.remove(key);
-        r.blobs.cancel_pending(key);
-        r.cancel_cold_load_for(key, &encoded);
-        r.trimmed_drafts_sig.set(None);
-        let was_cold = r.cold_drafts.remove(&encoded);
-        let was_written = r.written.borrow_mut().drafts.remove(&encoded).is_some();
-        was_cold || was_written
+        r.clear_draft_memory(key);
+        r.written.borrow_mut().drafts.remove(&encoded).is_some()
     };
     host.park_composer_mode(key.to_owned(), Mode::Normal);
-    if had_persisted {
+    if had_written {
         crate::doc::save_window_draft(host, &tab, None);
         crate::undo::forget_undo(host, &tab);
     }
@@ -414,7 +452,6 @@ pub(crate) fn keep_edit(host: &mut dyn RestoreHost, key: String, edit: Option<Te
             let over = {
                 let r = host.restore_mut();
                 r.edits.insert(key.clone(), e);
-                r.trimmed_drafts_sig.set(None);
                 r.edits.len() > MAX_KEPT_EDITS
             };
             if over {
@@ -425,25 +462,42 @@ pub(crate) fn keep_edit(host: &mut dyn RestoreHost, key: String, edit: Option<Te
         }
         None => {
             if host.restore().edits.contains_key(&key) {
-                let r = host.restore_mut();
-                r.edits.remove(&key);
-                r.trimmed_drafts_sig.set(None);
+                host.restore_mut().edits.remove(&key);
             }
         }
     }
 }
 
-/// Takes the shown draft out of the composer: its words and the rest.
-pub(crate) fn take_composer_draft(host: &mut dyn RestoreHost) -> (String, Parked) {
+/// Takes the shown draft out of the composer: its words and the rest, tagging any disk-confirmed
+/// attachments and folding any unhydrated stubs back into `parked.files`.
+pub(crate) fn take_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) -> (String, Parked) {
     let (pills, caret) = {
         let c = host.composer();
         (c.pills().map(|(r, id)| (r, id.to_owned())).collect(), Some(c.range().1.min(c.text.len())))
     };
+    let raw_files = host.take_attach_files();
+    let mut files: Vec<ParkedFile> = {
+        let blobs = &host.restore().blobs;
+        raw_files
+            .into_iter()
+            .map(|f| {
+                let confirmed = blobs.confirmed_id(&f.bytes).map(str::to_owned);
+                ParkedFile::loaded_confirmed(f, confirmed)
+            })
+            .collect()
+    };
+    if let Some(k) = key {
+        let has_unhydrated = host.restore().blobs.unhydrated_for(k).is_some();
+        if has_unhydrated {
+            for stub in host.restore_mut().blobs.take_unhydrated(k) {
+                files.push(ParkedFile::Dehydrated(stub));
+            }
+        }
+    }
     let parked = Parked {
         pills,
         caret,
-        files: host.take_attach_files(),
-        dehydrated: Vec::new(),
+        files,
         paths: host.take_attach_paths(),
         context: host.take_attach_context(),
         quotes: host.take_quotes(),
@@ -451,19 +505,11 @@ pub(crate) fn take_composer_draft(host: &mut dyn RestoreHost) -> (String, Parked
     (std::mem::take(&mut host.composer_mut().text), parked)
 }
 
-/// Puts draft `key`'s words and pieces in the composer, keeping its focus.
+/// Puts draft `key`'s words and pieces in the composer, keeping its focus, and starts async blob
+/// hydration for any [`ParkedFile::Dehydrated`] attachments.
 pub(crate) fn put_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) {
-    if let Some(k) = key {
-        let has_hot = {
-            let r = host.restore();
-            r.drafts.contains_key(k) || r.parked.contains_key(k) || r.edits.contains_key(k)
-        };
-        if !has_hot {
-            crate::cold::activate_cold_draft(host, k);
-        }
-    }
-    let text = key.and_then(|k| host.restore().drafts.get(k).cloned()).unwrap_or_default();
-    let (mut parked, kept) = match key {
+    let text = key.and_then(|k| host.restore().draft_text_owned(k)).unwrap_or_default();
+    let (parked, kept) = match key {
         Some(k) if host.restore().parked.contains_key(k) || host.restore().edits.contains_key(k) => {
             let r = host.restore_mut();
             let parked = r.parked.remove(k).unwrap_or_default();
@@ -473,12 +519,20 @@ pub(crate) fn put_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) 
         }
         _ => (Parked::default(), None),
     };
-    let dehydrated = std::mem::take(&mut parked.dehydrated);
+    let edit = kept.unwrap_or_else(|| parked.edit(&text));
+    let mut loaded = Vec::new();
+    let mut dehydrated = Vec::new();
+    for pf in parked.files {
+        match pf {
+            ParkedFile::Loaded { attachment, .. } => loaded.push(attachment),
+            ParkedFile::Dehydrated(d) => dehydrated.push(d),
+        }
+    }
     let composer = host.composer_mut();
     let focused = composer.focused;
-    *composer = kept.unwrap_or_else(|| parked.edit(&text));
+    *composer = edit;
     composer.focused = focused;
-    host.set_attach_files(parked.files);
+    host.set_attach_files(loaded);
     host.set_attach_paths(parked.paths);
     host.set_attach_context(parked.context);
     for q in parked.quotes {
@@ -494,20 +548,17 @@ pub(crate) fn put_composer_draft(host: &mut dyn RestoreHost, key: Option<&str>) 
 /// Whether draft `key` holds anything worth reopening: words, files, context or cards.
 pub fn draft_has_content(host: &dyn RestoreHost, key: &str) -> bool {
     if composer_holds(host, key) {
-        let r = host.restore();
         return !host.composer().text.trim().is_empty()
             || !host.attach_files().is_empty()
             || !host.attach_paths().is_empty()
             || !host.attach_context().is_empty()
             || host.quote_any()
-            || r.blobs.pending_for(key).is_some_and(|v| !v.is_empty())
-            || r.is_cold_loading(key);
+            || host.restore().blobs.has_any_for(key);
     }
     let r = host.restore();
     r.drafts.contains_key(key)
         || r.parked.get(key).is_some_and(|p| !p.is_empty())
-        || r.blobs.pending_for(key).is_some_and(|v| !v.is_empty())
-        || (!r.cold_drafts.is_empty() && r.cold_drafts.contains(&crate::draft_tab_key(host, key).encode()))
+        || r.blobs.has_any_for(key)
 }
 
 /// The shown draft's tab closed but the draft stays (it can be reopened): it's parked as a
@@ -519,13 +570,9 @@ pub fn park_shown_draft(host: &mut dyn RestoreHost) {
     let Some(key) = host.restore_mut().shown.take() else { return };
     host.swap_composer_mode_draft(Some(key.as_str()), None);
     let edit = snapshot_edit(host.composer());
-    let (text, parked) = take_composer_draft(host);
-    let loading_untouched =
-        host.restore().is_cold_loading(&key) && text.trim().is_empty() && !parked.worth_keeping(&text);
-    if !loading_untouched {
-        park_draft(host, key.clone(), text, parked);
-        keep_edit(host, key, edit);
-    }
+    let (text, parked) = take_composer_draft(host, Some(key.as_str()));
+    park_draft(host, key.clone(), text, parked);
+    keep_edit(host, key, edit);
     let composer = host.composer_mut();
     let focused = composer.focused;
     *composer = TextEdit::new("");
@@ -536,22 +583,12 @@ pub fn park_shown_draft(host: &mut dyn RestoreHost) {
 /// and holds no draft until the next shows.
 pub fn drop_shown_draft(host: &mut dyn RestoreHost) {
     let dropped = if host.restore().shown.is_some() { host.restore_mut().shown.take() } else { None };
-    if let Some(key) = dropped {
-        let tab = crate::draft_tab_key(host, &key);
-        let encoded = tab.encode();
-        let was_cold = {
-            let r = host.restore_mut();
-            r.blobs.cancel_pending(&key);
-            r.cancel_cold_load_for(&key, &encoded);
-            r.cold_drafts.remove(&encoded)
-        };
-        if was_cold {
-            host.restore().written.borrow_mut().drafts.remove(&encoded);
-            crate::doc::save_window_draft(host, &tab, None);
-            crate::undo::forget_undo(host, &tab);
-        }
+    if let Some(key) = dropped
+        && host.restore().blobs.has_any_for(&key)
+    {
+        host.restore_mut().blobs.clear_draft(&key);
     }
-    let _ = take_composer_draft(host);
+    let _ = take_composer_draft(host, None);
     let composer = host.composer_mut();
     let focused = composer.focused;
     *composer = TextEdit::new("");

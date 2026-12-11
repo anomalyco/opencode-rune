@@ -1,6 +1,6 @@
 //! Canonical 128-bit draft stamp over active and parked composer drafts, matching
-//! `draft_doc::encode` so route switches, blob dehydration, and unrelated `RESTORE` bumps skip
-//! `sync_all_drafts`.
+//! `draft_doc::encode` so route switches, text compression, blob dehydration, and unrelated
+//! `RESTORE` bumps skip `sync_all_drafts`.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -10,7 +10,9 @@ use opencode_kit::model::{Attachment, PromptComment};
 use opencode_kit::servers::{ServerKey, TabKey};
 use opencode_runtime::composer_mode::Mode;
 
-use crate::{ContextFile, DehydratedFile, Parked, RestoreHost, RestoreRoute, draft_doc};
+use crate::draft_doc::PartsFiles;
+use crate::state::{DraftText, fnv1a64};
+use crate::{ContextFile, DehydratedFile, Parked, ParkedFile, RestoreHost, RestoreRoute, draft_doc};
 
 struct HashWriter<'a, H>(&'a mut H);
 
@@ -56,20 +58,43 @@ fn hash_draft_tab_key(
     (1u8, srv, key).hash(h);
 }
 
+fn hash_loaded_file(
+    f: &Attachment,
+    confirmed: Option<&str>,
+    blobs: &draft_doc::Blobs,
+    file_count: &mut usize,
+    eh: &mut impl Hasher,
+) {
+    let Attachment { mime, name, bytes, media } = f;
+    match (media, confirmed.or_else(|| blobs.id(bytes))) {
+        (Some(media), _) => {
+            *file_count += 1;
+            (1u8, name, mime, media).hash(eh);
+        }
+        (None, Some(id)) => {
+            *file_count += 1;
+            (2u8, name, mime, bytes.len(), id).hash(eh);
+        }
+        (None, None) => {}
+    }
+}
+
 struct DraftEntry<'a, P, Q> {
     key: &'a str,
-    text: &'a str,
+    text_len: usize,
+    text_blank: bool,
+    text_hash: u64,
     shell: bool,
     has_rich: bool,
     caret: Option<usize>,
     pills: P,
-    files: &'a [Attachment],
-    dehydrated_files: &'a [DehydratedFile],
+    files: PartsFiles<'a>,
     paths: &'a [PathAttachment],
     context: &'a [ContextFile],
     quotes: Q,
     blobs: &'a draft_doc::Blobs,
     pending: Option<&'a [DehydratedFile]>,
+    unhydrated: Option<&'a [DehydratedFile]>,
 }
 
 struct DraftStampAcc {
@@ -88,28 +113,29 @@ impl DraftStampAcc {
     }
 
     /// Feeds one canonical draft entry matching `draft_doc::encode` identically whether live in
-    /// the composer (`shown`), parked loaded, parked dehydrated, or hydrating. Returns `None` on
-    /// a `serde_json` write error to force a full `sync_all_drafts` fallback.
+    /// the composer (`shown`), parked uncompressed, parked zstd-compressed, parked dehydrated,
+    /// or hydrating. Returns `None` on a `serde_json` write error to force a full `sync_all_drafts`.
     fn push<'a, 'p, 'q, P, Q>(&mut self, host: &dyn RestoreHost, entry: DraftEntry<'a, P, Q>) -> Option<()>
     where
         P: Iterator<Item = (Range<usize>, &'p str)>,
         Q: Iterator<Item = &'q PromptComment>,
     {
         let pending_slice = entry.pending.unwrap_or(&[]);
-        let has_pending = !pending_slice.is_empty();
-        if !entry.has_rich && !has_pending && !entry.shell && entry.text.trim().is_empty() {
+        let unhydrated_slice = entry.unhydrated.unwrap_or(&[]);
+        let has_stubs = !pending_slice.is_empty() || !unhydrated_slice.is_empty();
+        if !entry.has_rich && !has_stubs && !entry.shell && entry.text_blank {
             return Some(());
         }
         let mut eh = DefaultHasher::new();
         hash_draft_tab_key(host, entry.key, &mut self.route, &mut self.server, &mut eh);
-        entry.text.hash(&mut eh);
+        (entry.text_len, entry.text_hash).hash(&mut eh);
         entry.shell.hash(&mut eh);
-        let rich_or_pending = entry.has_rich || has_pending;
-        rich_or_pending.hash(&mut eh);
-        if rich_or_pending {
+        let rich_or_stubs = entry.has_rich || has_stubs;
+        rich_or_stubs.hash(&mut eh);
+        if rich_or_stubs {
             let mut file_count = 0usize;
             if entry.has_rich {
-                entry.caret.filter(|&c| c != entry.text.len()).hash(&mut eh);
+                entry.caret.filter(|&c| c != entry.text_len).hash(&mut eh);
                 let mut pill_count = 0usize;
                 for (r, id) in entry.pills {
                     pill_count += 1;
@@ -131,29 +157,37 @@ impl DraftStampAcc {
                     hash_json(q, &mut eh)?;
                 }
                 quote_count.hash(&mut eh);
-                for f in entry.files {
-                    let Attachment { mime, name, bytes, media } = f;
-                    match (media, entry.blobs.id(bytes)) {
-                        (Some(media), _) => {
-                            file_count += 1;
-                            (1u8, name, mime, media).hash(&mut eh);
+                match entry.files {
+                    PartsFiles::Loaded(list) => {
+                        for f in list {
+                            hash_loaded_file(f, None, entry.blobs, &mut file_count, &mut eh);
                         }
-                        (None, Some(id)) => {
-                            file_count += 1;
-                            (2u8, name, mime, bytes.len(), id).hash(&mut eh);
+                    }
+                    PartsFiles::Parked(list) => {
+                        for pf in list {
+                            match pf {
+                                ParkedFile::Loaded { attachment, confirmed_blob_id } => {
+                                    hash_loaded_file(
+                                        attachment,
+                                        confirmed_blob_id.as_deref(),
+                                        entry.blobs,
+                                        &mut file_count,
+                                        &mut eh,
+                                    );
+                                }
+                                ParkedFile::Dehydrated(d) => {
+                                    file_count += 1;
+                                    (2u8, &d.name, &d.mime, d.size, &d.blob_id).hash(&mut eh);
+                                }
+                            }
                         }
-                        (None, None) => {}
                     }
                 }
-                for f in entry.dehydrated_files {
-                    file_count += 1;
-                    (2u8, &f.name, &f.mime, f.size, &f.blob_id).hash(&mut eh);
-                }
             } else {
-                // Matches `draft_doc::encode`'s `rich.unwrap_or_default()` when only pending blobs exist.
+                // Matches `draft_doc::encode`'s `rich.unwrap_or_default()` when only stubs exist.
                 (Option::<usize>::None, 0usize, 0usize, 0usize, 0usize).hash(&mut eh);
             }
-            for f in pending_slice {
+            for f in pending_slice.iter().chain(unhydrated_slice) {
                 file_count += 1;
                 (2u8, &f.name, &f.mime, f.size, &f.blob_id).hash(&mut eh);
             }
@@ -181,10 +215,10 @@ impl DraftStampAcc {
 }
 
 /// Deterministic 128-bit stamp over every input to [`drafts_now`] (`r.drafts`, `r.parked`,
-/// `r.blobs` pending + resolved ids, `parked_composer_modes`, active composer/`shown`, and each
-/// non-empty draft's resolved [`draft_tab_key`]). Canonical across park/unpark and blob
-/// dehydrate/hydrate transitions so route switches and maintenance trims skip `sync_all_drafts`
-/// without missing any change.
+/// `r.blobs` pending + unhydrated + resolved ids, `parked_composer_modes`, active composer/`shown`,
+/// and each non-empty draft's resolved [`draft_tab_key`]). Canonical across park/unpark, text
+/// compression, and in-place blob dehydrate/hydrate transitions so maintenance trims skip
+/// `sync_all_drafts` without decompressing parked drafts or missing any change.
 pub(crate) fn drafts_stamp(host: &dyn RestoreHost) -> Option<(u64, u64)> {
     let r = host.restore();
     let shown = r.shown.as_deref();
@@ -193,104 +227,116 @@ pub(crate) fn drafts_stamp(host: &dyn RestoreHost) -> Option<(u64, u64)> {
         parked_modes.iter().rev().find(|(mk, _)| mk.as_str() == k).is_some_and(|(_, m)| *m == Mode::Shell)
     };
     let mut acc = DraftStampAcc::new();
-    let mut push_parked = |k: &str, text: &str| -> Option<()> {
-        let (has_rich, caret, pills, files, dehydrated_files, paths, context, quotes) = match r.parked.get(k) {
-            Some(Parked { pills, caret, files, dehydrated, paths, context, quotes }) => {
+    let empty_hash = fnv1a64(&[]);
+    let mut push_parked = |k: &str, draft: Option<&DraftText>| -> Option<()> {
+        let (text_len, text_blank, text_hash) =
+            draft.map_or((0, true, empty_hash), |d| (d.len(), d.is_blank(), d.content_hash()));
+        let (has_rich, caret, pills, files, paths, context, quotes) = match r.parked.get(k) {
+            Some(Parked { pills, caret, files, paths, context, quotes }) => {
                 let rich = !files.is_empty()
-                    || !dehydrated.is_empty()
                     || !paths.is_empty()
                     || !context.is_empty()
                     || !quotes.is_empty()
-                    || (!text.trim().is_empty()
-                        && (!pills.is_empty() || caret.is_some_and(|c| c != text.len())));
+                    || (!text_blank
+                        && (!pills.is_empty() || caret.is_some_and(|c| c != text_len)));
                 (
                     rich,
                     *caret,
                     pills.as_slice(),
-                    files.as_slice(),
-                    dehydrated.as_slice(),
+                    PartsFiles::Parked(files.as_slice()),
                     paths.as_slice(),
                     context.as_slice(),
                     quotes.as_slice(),
                 )
             }
-            None => (false, None, &[][..], &[][..], &[][..], &[][..], &[][..], &[][..]),
+            None => (false, None, &[][..], PartsFiles::Loaded(&[]), &[][..], &[][..], &[][..]),
         };
         acc.push(
             host,
             DraftEntry {
                 key: k,
-                text,
+                text_len,
+                text_blank,
+                text_hash,
                 shell: is_parked_shell(k),
                 has_rich,
                 caret,
                 pills: pills.iter().map(|(range, id)| (range.clone(), id.as_str())),
                 files,
-                dehydrated_files,
                 paths,
                 context,
                 quotes: quotes.iter(),
                 blobs: &r.blobs,
                 pending: r.blobs.pending_for(k),
+                unhydrated: r.blobs.unhydrated_for(k),
             },
         )
     };
     for (k, text) in &r.drafts {
         if shown != Some(k.as_str()) {
-            push_parked(k, text)?;
+            push_parked(k, Some(text))?;
         }
     }
     for k in r.parked.keys() {
         if shown != Some(k.as_str()) && !r.drafts.contains_key(k) {
-            push_parked(k, "")?;
+            push_parked(k, None)?;
         }
     }
+    let mut seen_blob_keys = std::collections::HashSet::new();
     for k in r.blobs_pending() {
-        if shown != Some(k.as_str()) && !r.drafts.contains_key(k) && !r.parked.contains_key(k) {
-            push_parked(k, "")?;
+        if shown != Some(k.as_str())
+            && !r.drafts.contains_key(k)
+            && !r.parked.contains_key(k)
+            && seen_blob_keys.insert(k.as_str())
+        {
+            push_parked(k, None)?;
         }
     }
     for (i, (k, _)) in parked_modes.iter().enumerate() {
         if shown != Some(k.as_str())
             && !r.drafts.contains_key(k)
             && !r.parked.contains_key(k)
-            && r.blobs.pending_for(k).is_none()
+            && !r.blobs.has_any_for(k)
             && !parked_modes[..i].iter().any(|(pk, _)| pk == k)
         {
-            push_parked(k, "")?;
+            push_parked(k, None)?;
         }
     }
     if let Some(k) = shown {
         if let Some((stash, context, mode)) = host.active_queue_edit_stash(k) {
             let text = stash.entry.text.as_str();
+            let text_blank = text.trim().is_empty();
             let shell = mode == Mode::Shell;
             let caret = stash.caret.min(text.len());
             let has_rich = !stash.files.is_empty()
                 || !stash.paths.is_empty()
                 || !context.is_empty()
                 || !stash.quotes.is_empty()
-                || (!text.trim().is_empty() && (!stash.entry.pills.is_empty() || caret != text.len()));
+                || (!text_blank && (!stash.entry.pills.is_empty() || caret != text.len()));
             acc.push(
                 host,
                 DraftEntry {
                     key: k,
-                    text,
+                    text_len: text.len(),
+                    text_blank,
+                    text_hash: fnv1a64(text.as_bytes()),
                     shell,
                     has_rich,
                     caret: Some(caret),
                     pills: stash.entry.pills.iter().map(|(r, id)| (r.clone(), id.as_str())),
-                    files: &stash.files,
-                    dehydrated_files: &[],
+                    files: PartsFiles::Loaded(&stash.files),
                     paths: &stash.paths,
                     context: &context,
                     quotes: stash.quotes.iter(),
                     blobs: &r.blobs,
                     pending: r.blobs.pending_for(k),
+                    unhydrated: r.blobs.unhydrated_for(k),
                 },
             )?;
         } else {
             let composer = host.composer();
             let text = composer.text.as_str();
+            let text_blank = text.trim().is_empty();
             let shell = host.composer_mode() == Mode::Shell;
             let caret = composer.range().1.min(text.len());
             let files = host.attach_files();
@@ -301,24 +347,26 @@ pub(crate) fn drafts_stamp(host: &dyn RestoreHost) -> Option<(u64, u64)> {
                 || !paths.is_empty()
                 || !context.is_empty()
                 || has_quotes
-                || (!text.trim().is_empty() && (composer.pills().next().is_some() || caret != text.len()));
+                || (!text_blank && (composer.pills().next().is_some() || caret != text.len()));
             let quotes = if has_quotes { host.quote_comments() } else { Vec::new() };
             acc.push(
                 host,
                 DraftEntry {
                     key: k,
-                    text,
+                    text_len: text.len(),
+                    text_blank,
+                    text_hash: fnv1a64(text.as_bytes()),
                     shell,
                     has_rich,
                     caret: Some(caret),
                     pills: composer.pills(),
-                    files,
-                    dehydrated_files: &[],
+                    files: PartsFiles::Loaded(files),
                     paths,
                     context,
                     quotes: quotes.into_iter(),
                     blobs: &r.blobs,
                     pending: r.blobs.pending_for(k),
+                    unhydrated: r.blobs.unhydrated_for(k),
                 },
             )?;
         }

@@ -319,8 +319,6 @@ impl App {
     pub fn restore_ui(&mut self, doc: &WindowDoc, server: &str) { restore_ui(self, doc, server); }
     pub fn tell_storage_notice(&mut self) -> bool { tell_storage_notice(self) }
     pub fn hydrate_restore(&mut self) -> bool { !self.window.is_settings() && hydrate_restore(self) }
-    pub(crate) fn poll_cold_drafts(&mut self) -> bool { !self.window.is_settings() && poll_cold_drafts(self) }
-    pub(crate) fn cold_draft_keys(&self) -> Vec<String> { self.kernel.slots.untracked(&RESTORE).cold_draft_keys() }
     pub fn resume_settings_page(&mut self) { resume_settings_page(self); }
 
     pub fn save_on_close(&mut self) {
@@ -348,6 +346,19 @@ impl App {
     pub(crate) fn draft_parked(&self, key: &str) -> Option<Parked> { draft_parked(self, key) }
     pub(crate) fn park_draft(&mut self, key: String, text: String, parked: Parked) { park_draft(self, key, text, parked); }
     pub(crate) fn draft_has_content(&self, key: &str) -> bool { draft_has_content(self, key) }
+    pub(crate) fn has_pending_draft_blobs(&self) -> bool {
+        let Some(key) = draft_key(&self.route) else { return false };
+        self.kernel.slots.untracked(&RESTORE).has_pending_draft_blobs(&key)
+    }
+    pub(crate) fn has_any_draft_blobs(&self) -> bool {
+        let Some(key) = draft_key(&self.route) else { return false };
+        self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(&key)
+    }
+    pub(crate) fn cancel_draft_blobs(&mut self, key: &str) {
+        if self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(key) {
+            self.kernel.slots.get_mut(&RESTORE).cancel_draft_blobs(key);
+        }
+    }
     pub(crate) fn park_shown_draft(&mut self) { park_shown_draft(self); }
     pub(crate) fn drop_shown_draft(&mut self) { drop_shown_draft(self); }
     pub(crate) fn land_upload(&mut self, key: Option<&str>, r: PathAttachment) { land_upload(self, key, r); }
@@ -376,7 +387,7 @@ impl Feature<App> for RestoreFeature {
         builder.schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, _| s.show_draft()).after("narrow.poll");
         builder.schedule(stage::PERSIST_FLUSH, "restore.persist", |s, now, tx| {
             if !s.persists() { return false; }
-            let mut changed = s.tell_storage_notice() | s.hydrate_restore() | s.poll_cold_drafts() | crate::crash_notice::poll(s);
+            let mut changed = s.tell_storage_notice() | s.hydrate_restore() | crate::crash_notice::poll(s);
             if !s.window.is_settings() { poll_restore_debounced(s, now, tx); }
             s.poll_preview(false);
             changed |= s.poll_copies(tx);

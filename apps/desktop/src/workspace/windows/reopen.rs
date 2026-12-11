@@ -10,9 +10,7 @@
 //! most the [`KEEP`] newest windows, holding at most [`BYTES`] of images between them; the oldest
 //! goes first when a close passes either, and every launch drops those older than 7 days.
 
-use std::collections::{HashMap, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Condvar};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
@@ -36,57 +34,6 @@ fn kept_draft(id: &str, key: &str) -> String {
     format!("{NAMESPACE}:{id}:draft:{key}")
 }
 
-/// Copies cold (disk-only) drafts for closing window `id` into `drafts` before
-/// `store::forget(&id)` removes the window's documents from storage.
-fn collect_cold_drafts(id: &str, cold_keys: Vec<String>, drafts: &mut HashMap<String, String>) {
-    if cold_keys.is_empty() {
-        return;
-    }
-    let mut pending: Vec<(String, String)> = Vec::new();
-    for key in cold_keys {
-        let doc = opencode_storage::draft_document(id, &key);
-        match crate::storage::doc(&doc) {
-            opencode_storage::Lookup::Ready(Some(text)) => {
-                drafts.insert(key, text.to_string());
-            }
-            opencode_storage::Lookup::Ready(None) => {}
-            opencode_storage::Lookup::Pending => pending.push((key, doc)),
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if !pending.is_empty() && crate::storage::is_ready() {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let signal = done.clone();
-        let refs: Vec<&str> = pending.iter().map(|(_, doc)| doc.as_str()).collect();
-        crate::storage::load_docs(
-            &refs,
-            Box::new(move || {
-                let mut ready = signal.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                *ready = true;
-                signal.1.notify_all();
-            }),
-        );
-        let deadline = rune::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut ready = done.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*ready {
-            let Some(rem) = deadline.checked_duration_since(rune::time::Instant::now()) else { break };
-            let (guard, timeout) = done.1.wait_timeout(ready, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
-            ready = guard;
-            if timeout.timed_out() {
-                break;
-            }
-        }
-        drop(ready);
-        for (key, doc) in pending {
-            if let opencode_storage::Lookup::Ready(Some(text)) = crate::storage::doc(&doc) {
-                drafts.insert(key, text.to_string());
-            }
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = pending;
-}
-
 /// The bytes of the images a draft document names (`draft_doc::encode`'s `size`).
 fn image_bytes(doc: &str) -> u64 {
     let Ok(v) = serde_json::from_str::<Value>(doc) else { return 0 };
@@ -104,9 +51,7 @@ impl App {
             return false;
         }
         let rows: Map<String, Value> = crate::storage::window_rows(&id).into_iter().map(|(k, v)| (k, Value::String(v.to_string()))).collect();
-        let mut drafts = self.draft_documents();
-        let cold_keys: Vec<String> = self.cold_draft_keys().into_iter().filter(|k| !drafts.contains_key(k)).collect();
-        collect_cold_drafts(&id, cold_keys, &mut drafts);
+        let drafts = self.draft_documents();
         let bytes: u64 = drafts.values().map(|d| image_bytes(d)).sum();
         let keys: Vec<String> = drafts.keys().cloned().collect();
         let now = *self.now_ms;

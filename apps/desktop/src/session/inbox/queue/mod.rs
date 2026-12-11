@@ -198,10 +198,11 @@ impl QueueHost for App {
     fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
         if let Some(key) = crate::restore::draft_key(&Route::here(session.into())) {
             let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
-            let draft = r.drafts.entry(key.clone()).or_default();
-            *draft = machine::merged_text(draft, &text);
+            let current = r.draft_text_owned(&key).unwrap_or_default();
+            let merged = machine::merged_text(&current, &text);
+            r.set_draft_text(key.clone(), merged);
             let parked = r.parked.entry(key).or_default();
-            parked.files.extend(files);
+            parked.files.extend(files.into_iter().map(crate::restore::ParkedFile::loaded));
             parked.paths.extend(paths);
         }
     }

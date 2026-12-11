@@ -515,7 +515,7 @@ impl App {
         self.demote_session(session, &draft, &directory);
         self.forget_history(|_, id| id == session);
         if let Some(key) = crate::restore::draft_key(&Route::here(session.to_owned())) {
-            self.kernel.slots.get_mut(&crate::restore::RESTORE).drafts.remove(&key);
+            self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&key);
         }
         if on_session {
             self.composer.clear();
@@ -533,7 +533,7 @@ impl App {
                 let quotes = sent.prompt.map(|p| p.comments).unwrap_or_default();
                 if self.capture_draft(&draft).is_empty() {
                     let caret = sent.draft.text.len();
-                    self.apply_draft(&draft, crate::rewind::SavedDraft { entry: sent.draft, caret, files: sent.files, paths: sent.paths, context: Vec::new(), quotes });
+                    self.apply_draft(&draft, crate::rewind::SavedDraft { entry: sent.draft, caret, files: sent.files, dehydrated: Vec::new(), paths: sent.paths, context: Vec::new(), quotes });
                 }
             }
         } else if on_session
