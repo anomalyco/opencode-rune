@@ -275,10 +275,15 @@ impl<T> WeakInterner<T> {
     fn can_admit_slot(table: &mut InternTable<T>, needs_map_slot: bool) -> bool {
         if table.entries >= MAX_LIVE_ENTRIES {
             if table.saturated_misses == 0 || table.saturated_misses >= SATURATED_RESWEEP_STRIDE {
+                let before = table.entries;
                 Self::prune_dead(table);
+                let freed = before.saturating_sub(table.entries);
                 if table.entries >= MAX_LIVE_ENTRIES {
                     table.saturated_misses = 1;
                     return false;
+                }
+                if freed < usize::from(SATURATED_RESWEEP_STRIDE) {
+                    table.saturated_misses = 1;
                 }
             } else {
                 table.saturated_misses = table.saturated_misses.saturating_add(1);
