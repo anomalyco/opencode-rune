@@ -57,7 +57,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     // every build, even when the region is reused or held.
     let content_w = session_view::TimelineHost::content_width(s);
     session_view::style::set_content_w(content_w);
-    session_view::style::set_render_tier(s.render_tier());
+    let _render_tier = session_view::style::enter_render_tier(s.render_tier());
     // Evaluate `toggle_in_strip` outside the regions so panel-resize mutations to `panels::SIDE`
     // do not invalidate the session page while `toggle_in_strip` and `content_w` are unchanged.
     let toggle_in_strip = with_header && crate::panels::view::toggle_in_strip(s);

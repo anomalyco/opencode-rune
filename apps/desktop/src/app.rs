@@ -229,32 +229,11 @@ impl App {
     pub fn mark_copied(&mut self, key: impl Into<String>, tx: &mut Tx) { session_view::copied::mark_copied(self, key, tx); }
     pub fn copied(&self, key: &str) -> bool { session_view::copied::is_copied(self, key) }
     pub(crate) fn view_runs(&self) -> u64 { self.kernel.slots.try_untracked(&VIEW_RUNS).map_or(0, |r| r.0.get()) }
-
-    pub(crate) fn bump_view_runs(&self) {
-        if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) {
-            r.0.set(r.0.get().wrapping_add(1));
-        }
-    }
-
-    pub(crate) fn active_renderer(&self) -> rune::RendererKind {
-        self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.kind.get())
-    }
-
-    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) {
-        if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) {
-            r.kind.set(kind);
-        }
-    }
-
-    pub(crate) fn render_tier(&self) -> Option<rune::RenderTier> {
-        self.kernel.slots.try_untracked(&ACTIVE_RENDERER).and_then(|r| r.tier.get())
-    }
-
-    pub(crate) fn set_render_tier(&self, tier: Option<rune::RenderTier>) {
-        if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) {
-            r.tier.set(tier);
-        }
-    }
+    pub(crate) fn bump_view_runs(&self) { if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) { r.0.set(r.0.get().wrapping_add(1)); } }
+    pub(crate) fn active_renderer(&self) -> rune::RendererKind { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.kind.get()) }
+    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.kind.set(kind); } }
+    pub(crate) fn render_tier(&self) -> Option<rune::RenderTier> { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).and_then(|r| r.tier.get()) }
+    pub(crate) fn set_render_tier(&self, tier: Option<rune::RenderTier>) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.tier.set(tier); } }
 
     pub(crate) fn empty() -> App {
         crate::init_features();

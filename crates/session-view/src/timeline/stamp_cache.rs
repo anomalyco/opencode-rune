@@ -76,11 +76,11 @@ impl TableKnobs {
     }
 
     #[inline]
-    pub(super) fn apply(self) {
+    pub(super) fn apply(self) -> crate::style::RenderTierGuard {
         opencode_ui::readability::sync_table_knobs(self.look, self.width, self.hug, self.fade, self.columns);
         opencode_ui::readability::set_user_markdown(self.user_markdown);
         opencode_ui::odometer::set_reduced_motion(self.reduced_motion);
-        crate::style::set_render_tier(self.render_tier);
+        crate::style::enter_render_tier(self.render_tier)
     }
 }
 

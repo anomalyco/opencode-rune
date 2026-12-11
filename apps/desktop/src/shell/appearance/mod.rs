@@ -19,7 +19,7 @@ pub use renderer::explicit_renderer_arg;
 pub use renderer::confirm_renderer_frame;
 pub use renderer::{
     disarm_gpu_probe_on_quit, launch_cpu_first, launch_prewarm_effects, launch_renderer,
-    note_render_tier, renderer_override,
+    renderer_override,
 };
 
 use std::cell::Cell;

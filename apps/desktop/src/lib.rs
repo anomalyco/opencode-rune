@@ -448,9 +448,10 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // 2.2.7 Tabs through Home, Search sessions, New session, a reply's buttons and the
             // prompt, where AppKit's rule left only the prompt and the tab strip.
             .tab_visits_controls(true)
-            // Defer speculative `BACKDROP_BLUR` prewarming while hardware capability is unknown
-            // during launch or on software renderers; actual hardware effects remain enabled and
-            // compile lazily on first use, while later windows prewarm once `HardwareGpu` settles.
+            // Prewarm `BACKDROP_BLUR | ISOLATION | LAYER_BLUR` off the UI thread at rest for
+            // hardware windows, while skipping speculative effect prewarming on explicit CPU-only
+            // launches; on `Auto` Rune only compiles them once a window commits a GPU renderer, so
+            // `SoftwareDeferred` windows do zero speculative prewarming while hardware windows warm.
             // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
             // glibc while Rust uses mimalloc; opt in to Rune's off-UI-thread malloc_trim, which
             // runs both on `App::on_rest` and every 30 s of sustained active drawing via
