@@ -79,19 +79,23 @@ pub const MAX_META_ENTRIES: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const STREAM_ANIMATIONS_OVER_BYTES: u64 = 4 << 20;
 
-/// Maximum decoded RGBA8 + mip-chain bytes retained eagerly for a single animated GIF/WebP/APNG on
-/// `wasm32` (`8 MiB`), bounding monotonic WASM linear memory while allowing larger animations to
-/// fall back cleanly to frame 0 still.
+/// Maximum single-frame decoded RGBA8 bytes permitted for an animated image on `wasm32`
+/// (`16 MiB`, covering 1920x1200+ lightbox GIFs without hitting Rune's 256 MiB desktop ceiling).
+#[cfg(target_arch = "wasm32")]
+pub(crate) const WASM_ANIM_FRAME_MAX_BYTES: u64 = 16 << 20;
+
+/// Maximum multi-frame RGBA8 + mip-chain bytes retained eagerly for an animated GIF/WebP/APNG on
+/// `wasm32` (`8 MiB`), falling back cleanly to frame 0 still above this threshold.
 #[cfg(target_arch = "wasm32")]
 pub(crate) const WASM_ANIM_MAX_BYTES: u64 = 8 << 20;
 
 /// Per-load decode limits for `session-view` animated images: native streams over 4 MiB; `wasm32`
-/// caps eager animation decode and per-frame allocation at 8 MiB instead of Rune's 256 MiB ceiling.
+/// caps multi-frame animation retention at 8 MiB and single-frame decode at 16 MiB.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ANIM_STREAM_LIMITS: ImageLimits = ImageLimits::new().with_stream_animations_over(STREAM_ANIMATIONS_OVER_BYTES);
 #[cfg(target_arch = "wasm32")]
 pub(crate) const ANIM_STREAM_LIMITS: ImageLimits = ImageLimits::new()
-    .with_max_alloc(WASM_ANIM_MAX_BYTES)
+    .with_max_alloc(WASM_ANIM_FRAME_MAX_BYTES)
     .with_stream_animations_over(WASM_ANIM_MAX_BYTES);
 
 /// Maximum pixel count (width × height) for inline timeline animations kept animated via

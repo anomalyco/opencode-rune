@@ -175,15 +175,17 @@ impl Reload {
 /// always kept even when their combined count exceeds this ceiling.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RETAINED_SESSIONS: usize = 1_000;
+/// Matches the newest-500 page fetch size so fresh refreshes avoid fruitless pruning passes while
+/// still capping historical accumulation at half the desktop ceiling on `wasm32`.
 #[cfg(target_arch = "wasm32")]
-const MAX_RETAINED_SESSIONS: usize = 200;
+const MAX_RETAINED_SESSIONS: usize = 500;
 
 /// Independent retention budget for unarchived root sessions (`parent.is_none() && archived.is_none()`)
 /// so large protected subagent trees on open tabs cannot starve older active roots out of memory.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RETAINED_ROOTS: usize = 1_000;
 #[cfg(target_arch = "wasm32")]
-const MAX_RETAINED_ROOTS: usize = 200;
+const MAX_RETAINED_ROOTS: usize = 500;
 
 /// Maximum descendant depth protected beneath an active family root (matches
 /// `shell/memory_reclaim/keep.rs` and `session_cost`).
