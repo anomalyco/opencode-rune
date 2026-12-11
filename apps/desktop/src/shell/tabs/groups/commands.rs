@@ -156,6 +156,16 @@ pub fn drag_step(s: &mut App, event: drag::Event, tx: &mut Tx) {
         drag::Effect::Commit { blocks, intent } => {
             tx.animated();
             let all = tab_keys(s);
+            let reveal_key: Option<&str> = match &intent {
+                drag::Intent::JoinGroup { tab_key, .. } => Some(tab_key.as_str()),
+                drag::Intent::CombineTabs { source_tab, .. } => Some(source_tab.as_str()),
+                drag::Intent::PlaceTab { tab_key, target_manual_id: Some(mid), .. }
+                    if state(s).doc.manual_assignments.get(tab_key).map(String::as_str) != Some(mid.as_str()) =>
+                {
+                    Some(tab_key.as_str())
+                }
+                _ => None,
+            };
             let c = drag::commit(&all, &state(s).doc, &blocks, &intent, &crate::windows::store::new_id, &unnamed);
             let doc = &state(s).doc;
             let changed = c.manual_groups != doc.manual_groups || c.manual_assignments != doc.manual_assignments
@@ -175,6 +185,12 @@ pub fn drag_step(s: &mut App, event: drag::Event, tx: &mut Tx) {
             });
             reorder(s, &c.tabs);
             state_mut(s).seen_tabs = tab_keys(s);
+            if changed
+                && let Some(key) = reveal_key
+                && let Some(uid) = s.tabs.iter().find(|t| tab_key(t) == key).map(Tab::uid)
+            {
+                reveal_tab(s, &uid, tx);
+            }
         }
     }
 }

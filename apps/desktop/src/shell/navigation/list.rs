@@ -146,20 +146,25 @@ pub fn reveal_in_group(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
 fn scroll_to_key(s: &App, key: &str, group_sec_id: &str, tx: &mut Tx) -> bool {
     let (_, list_view) = super::cached_view(s);
     let running_at_bottom = s.settings.new_navigation.running_at_bottom;
+    let group_hdr = list_view
+        .sections
+        .iter()
+        .find(|sec| sec.heading.is_some() && sec.id.as_str() == group_sec_id)
+        .map(|sec| sec.vhdr_key.clone());
     for sec in &list_view.sections {
         if let Some(r) = sec.rows.iter().find(|r| match r {
             Row::Session(sr) => &*sr.session.key == key,
             Row::Draft(d) => &*d.draft.key == key,
         }) {
+            // Reveal the target group's heading before the row so scrolling brings the group name
+            // into view too whenever both fit (including when the session stays on the Running
+            // shelf or in Pinned), while still keeping the added row visible.
+            if let Some(hdr) = group_hdr {
+                tx.scroll_into_view_in(SCROLL_KEY, hdr);
+            }
             if sec.kind == SectionKind::Working && running_at_bottom {
                 tx.scroll_into_view_in(SHELF_SCROLL_KEY, r.element_key());
             } else {
-                // Reveal the group's heading before the row so scrolling brings the group name
-                // into view too whenever both fit, while still keeping the added row visible if
-                // the group has many items above it.
-                if sec.heading.is_some() && sec.id.as_str() == group_sec_id {
-                    tx.scroll_into_view_in(SCROLL_KEY, sec.vhdr_key.clone());
-                }
                 tx.scroll_into_view_in(SCROLL_KEY, r.vkey().to_owned());
             }
             return true;

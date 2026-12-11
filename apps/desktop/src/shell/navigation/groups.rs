@@ -474,7 +474,7 @@ fn reveal_grouped(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
                 == opencode_feature_settings::new_navigation::TabPosition::Side =>
         {
             let mut buf = String::new();
-            let row_key = s
+            let uid = s
                 .tabs
                 .iter()
                 .find(|t| {
@@ -483,14 +483,15 @@ fn reveal_grouped(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
                         && !crate::tabs::pins::holds(s, t)
                         && nav_key_in(&mut buf, &t.server, &t.id) == key
                 })
-                .map(|t| format!("t-{}", t.uid()));
-            // `t-{uid}` lives inside each group's nested `TabStrip` scroll viewport, so reveal
-            // the outer group heading and block in `nav-tabs-scroll` first (showing the group
-            // label together with its tabs when it fits), then reveal the tab row in its strip.
+                .map(|t| t.uid());
+            // Reveal the group's heading first, then the tab's direct `nav-tabs-scroll` anchor so
+            // both the group label and added tab appear together when they fit (and the added tab
+            // stays visible even in groups taller than the viewport). Also reveal `t-{uid}` inside
+            // the group's nested `TabStrip` scroll container.
             tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tabgrp-hdr-{group_id}"));
-            tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tabgrp-{group_id}"));
-            if let Some(row_key) = row_key {
-                tx.scroll_into_view_in("nav-tabs-scroll", row_key);
+            if let Some(uid) = uid {
+                tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tab-anchor-{uid}"));
+                tx.scroll_into_view_in("nav-tabs-scroll", format!("t-{uid}"));
             }
         }
         _ => {}
