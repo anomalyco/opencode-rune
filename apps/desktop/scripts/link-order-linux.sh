@@ -83,7 +83,6 @@ lld=$zig_cc
 has_script=0
 for arg in "${args[@]}"; do
   case "$arg" in
-    *.o | *.rlib | *.a) [ -f "$arg" ] && objects+=("$arg") ;;
     -fuse-ld=lld | -fuse-ld=*lld*) lld=1 ;;
     -T | -T* | --script | --script=*) has_script=1 ;;
     -Wl,*)
@@ -91,6 +90,7 @@ for arg in "${args[@]}"; do
         *,-T* | *,--script,* | *,--script=*) has_script=1 ;;
       esac
       ;;
+    *.o | *.rlib | *.a) [ -f "$arg" ] && objects+=("$arg") ;;
   esac
 done
 if [ ! -s "$list" ]; then
