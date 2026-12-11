@@ -5,7 +5,9 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,8 +40,29 @@ done
 exec "$@"
 "#;
 
-/// Verifies that `path` is a regular (non-symlink) AppImage file in a writable parent directory
-/// owned by this process's effective user (or that this process is root), without `unsafe`.
+/// Verifies that `parent` is a real (non-symlink) directory that is not group- or world-writable,
+/// and—when `probe_uid` is known—that it is owned by `probe_uid` (or that `probe_uid == 0`).
+fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(), String> {
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(format!("{} is not a real directory", parent.display()));
+    }
+    if parent_meta.mode() & 0o022 != 0 {
+        return Err(format!("{} is writable by group or others", parent.display()));
+    }
+    if let Some(uid) = probe_uid
+        && parent_meta.uid() != uid
+        && uid != 0
+    {
+        return Err(format!("{} is owned by another user", parent.display()));
+    }
+    Ok(())
+}
+
+/// Verifies that `path` is a regular (non-symlink) AppImage file in a real, non-group/world-
+/// writable parent directory owned by this process's effective user (or that this process is
+/// root), without `unsafe`.
 pub(super) fn check_writable(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
@@ -52,17 +75,21 @@ pub(super) fn check_writable(path: &Path) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err("AppImage has no file name".into());
     }
+    check_parent_dir(parent, None)?;
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe = parent.join(format!(".opencode-rune-update-probe-{}-{seq}", std::process::id()));
     let probe_file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&probe)
         .map_err(|e| format!("{} is not writable ({e})", parent.display()))?;
     let probe_uid = probe_file.metadata().map(|m| m.uid());
     drop(probe_file);
     fs::remove_file(&probe).ok();
-    let probe_uid = probe_uid.map_err(|e| format!("cannot inspect probe in {}: {e}", parent.display()))?;
+    let probe_uid =
+        probe_uid.map_err(|e| format!("cannot inspect probe in {}: {e}", parent.display()))?;
+    check_parent_dir(parent, Some(probe_uid))?;
     if probe_uid != 0 && meta.uid() != probe_uid {
         return Err(format!("{} is owned by another user", path.display()));
     }
@@ -152,9 +179,11 @@ pub(super) fn verify_version(
 }
 
 /// Streams `staged` into a unique hidden sibling temp file in `dest`'s exact parent directory while
-/// recomputing SHA-256 in one pass (TOCTOU-safe and `EXDEV`-safe), applies at least `0o755` while
-/// preserving existing permission bits, `sync_all`s, verifies `expected_sha256`, and atomically
-/// replaces `dest` with `fs::rename`. Cleans up the sibling temp file on any error.
+/// recomputing SHA-256 in one pass (TOCTOU-safe and `EXDEV`-safe), re-verifies the parent directory
+/// is a real directory owned by the current user and not group/world-writable, preserves existing
+/// permission bits with owner `rwx` (`(mode & 0o777) | 0o700`), `sync_all`s, verifies
+/// `expected_sha256`, and atomically replaces `dest` with `fs::rename`. Cleans up the sibling temp
+/// file on error only if this attempt created it.
 pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> Result<(), String> {
     let staged_meta = fs::symlink_metadata(staged)
         .map_err(|e| format!("staged AppImage is missing: {e}"))?;
@@ -166,14 +195,18 @@ pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> 
     if dest_meta.file_type().is_symlink() || !dest_meta.file_type().is_file() {
         return Err("target AppImage is not a regular file".into());
     }
-    let parent = dest.parent().ok_or_else(|| "AppImage has no parent directory".to_owned())?;
+    let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err("AppImage has no parent directory".into());
+    };
     let name = dest
         .file_name()
         .ok_or_else(|| "AppImage has no file name".to_owned())?
         .to_string_lossy();
-    let target_mode = (dest_meta.mode() & 0o0777) | 0o755;
+    check_parent_dir(parent, None)?;
+    let target_mode = (dest_meta.mode() & 0o777) | 0o700;
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let sibling_tmp = parent.join(format!(".{name}.update-{}-{seq}.tmp", std::process::id()));
+    let mut created_tmp = false;
 
     let result = (|| -> Result<(), String> {
         let mut src = File::open(staged)
@@ -181,8 +214,20 @@ pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> 
         let mut dst = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&sibling_tmp)
-            .map_err(|e| format!("could not create sibling temp file in {}: {e}", parent.display()))?;
+            .map_err(|e| {
+                format!("could not create sibling temp file in {}: {e}", parent.display())
+            })?;
+        created_tmp = true;
+        let probe_uid = dst
+            .metadata()
+            .map_err(|e| format!("cannot inspect sibling temp file in {}: {e}", parent.display()))?
+            .uid();
+        check_parent_dir(parent, Some(probe_uid))?;
+        if probe_uid != 0 && dest_meta.uid() != probe_uid {
+            return Err(format!("{} is owned by another user", dest.display()));
+        }
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -206,13 +251,14 @@ pub(super) fn swap_atomic(staged: &Path, dest: &Path, expected_sha256: &str) -> 
         if actual_sha != expected_sha256 {
             return Err("staged AppImage SHA-256 mismatch before install".into());
         }
+        check_parent_dir(parent, Some(probe_uid))?;
         fs::rename(&sibling_tmp, dest)
             .map_err(|e| format!("could not replace {}: {e}", dest.display()))?;
         File::open(parent).and_then(|d| d.sync_all()).ok();
         Ok(())
     })();
 
-    if result.is_err() {
+    if result.is_err() && created_tmp {
         fs::remove_file(&sibling_tmp).ok();
     }
     result
