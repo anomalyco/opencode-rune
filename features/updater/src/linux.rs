@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 mod appimage;
+mod dirfd;
 
 use super::engine::{self, Engine, Facts};
 use super::feed;
@@ -101,8 +102,8 @@ pub fn platform(exe: &Path, version: &str, build_channel: &str, updates: PathBuf
     let target = format!("{}-{}", feed::target_name(), kind.suffix());
     eprintln!("updater: linux {} install, following {target}", kind.label());
     appimage::sweep_old_stages(&updates);
-    if let InstallKind::AppImageInPlace { path: ref appimage_path, .. } = kind {
-        appimage::sweep_swap_leftovers(appimage_path);
+    if let InstallKind::AppImageInPlace { path: ref appimage_path, parent_id } = kind {
+        appimage::sweep_swap_leftovers(appimage_path, parent_id);
         appimage::sync_installed_receipt(&updates, appimage_path, version);
     }
     let facts = Facts {

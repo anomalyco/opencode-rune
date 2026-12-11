@@ -3,12 +3,10 @@
 //! via a sibling temp file, detached post-exit relaunch, receipt sync, and stale file sweeping.
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
-};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::dirfd::{self, VerifiedDir};
 use crate::engine;
 use crate::feed;
 
@@ -70,7 +69,7 @@ fn path_steps(path: &Path) -> Result<Vec<PathStep>, String> {
 fn check_ancestor_meta(
     path: &Path,
     meta: &fs::Metadata,
-    probe_uid: Option<u32>,
+    expected_uid: u32,
 ) -> Result<(), String> {
     if !meta.file_type().is_dir() {
         return Err(format!("ancestor {} is not a directory", path.display()));
@@ -82,21 +81,18 @@ fn check_ancestor_meta(
             path.display()
         ));
     }
-    if let Some(uid) = probe_uid
-        && meta.uid() != 0
-        && meta.uid() != uid
-    {
+    if meta.uid() != 0 && meta.uid() != expected_uid {
         return Err(format!("ancestor {} is owned by another user", path.display()));
     }
     Ok(())
 }
 
 /// Verifies the immediate parent directory of the AppImage: must be a real (non-symlink)
-/// directory, never group- or world-writable, and owned by `probe_uid` when known.
+/// directory, never group- or world-writable, and owned by `expected_uid`.
 fn check_parent_meta(
     parent: &Path,
     meta: &fs::Metadata,
-    probe_uid: Option<u32>,
+    expected_uid: u32,
 ) -> Result<(u64, u64), String> {
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(format!("{} is not a real directory", parent.display()));
@@ -104,22 +100,20 @@ fn check_parent_meta(
     if meta.mode() & 0o022 != 0 {
         return Err(format!("{} is writable by group or others", parent.display()));
     }
-    if let Some(uid) = probe_uid
-        && meta.uid() != uid
-    {
+    if meta.uid() != expected_uid {
         return Err(format!("{} is owned by another user", parent.display()));
     }
     Ok((meta.dev(), meta.ino()))
 }
 
 /// Verifies that `parent` is a real (non-symlink), non-group/world-writable directory owned by
-/// `probe_uid` (when known), and walks every ancestor directory from `parent` up to `/` via
+/// `expected_uid`, and walks every ancestor directory from `parent` up to `/` via
 /// `symlink_metadata` (resolving any ancestor symlinks step-by-step with a hop limit so symlink
 /// ancestors cannot point into untrusted directories). Rejects any ancestor directory writable by
 /// group or others without the sticky bit (`0o1000`) or owned by a different non-root user.
-/// Returns `parent`'s `(dev, ino)` so callers can re-verify the exact same directory before
-/// `fs::rename`.
-fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64), String> {
+/// Returns `parent`'s `(dev, ino)` so callers can pin and verify the exact same directory handle
+/// before `renameat(2)`.
+pub(super) fn check_parent_dir(parent: &Path, expected_uid: u32) -> Result<(u64, u64), String> {
     if !parent.is_absolute()
         || parent.components().any(|c| matches!(c, Component::ParentDir))
     {
@@ -129,19 +123,19 @@ fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64),
     let root_meta =
         fs::symlink_metadata(root).map_err(|e| format!("cannot inspect /: {e}"))?;
     if parent == root {
-        return check_parent_meta(root, &root_meta, probe_uid);
+        return check_parent_meta(root, &root_meta, expected_uid);
     }
     if root_meta.file_type().is_symlink() {
         return Err("/ is a symlink".into());
     }
-    check_ancestor_meta(root, &root_meta, probe_uid)?;
+    check_ancestor_meta(root, &root_meta, expected_uid)?;
 
     let mut queue: VecDeque<PathStep> = path_steps(parent)?.into();
     if matches!(queue.front(), Some(PathStep::Root)) {
         queue.pop_front();
     }
     if queue.is_empty() {
-        return check_parent_meta(root, &root_meta, probe_uid);
+        return check_parent_meta(root, &root_meta, expected_uid);
     }
 
     let mut cur = PathBuf::from("/");
@@ -156,7 +150,7 @@ fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64),
                 if meta.file_type().is_symlink() {
                     return Err("/ is a symlink".into());
                 }
-                check_ancestor_meta(&cur, &meta, probe_uid)?;
+                check_ancestor_meta(&cur, &meta, expected_uid)?;
             }
             PathStep::Parent => {
                 cur.pop();
@@ -166,7 +160,7 @@ fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64),
                 let meta = fs::symlink_metadata(&next)
                     .map_err(|e| format!("cannot inspect {}: {e}", next.display()))?;
                 if queue.is_empty() {
-                    let resolved_id = check_parent_meta(&next, &meta, probe_uid)?;
+                    let resolved_id = check_parent_meta(&next, &meta, expected_uid)?;
                     if hops > 0 {
                         let direct_meta = fs::symlink_metadata(parent).map_err(|e| {
                             format!("cannot inspect {}: {e}", parent.display())
@@ -183,10 +177,7 @@ fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64),
                     return Ok(resolved_id);
                 }
                 if meta.file_type().is_symlink() {
-                    if let Some(uid) = probe_uid
-                        && meta.uid() != 0
-                        && meta.uid() != uid
-                    {
+                    if meta.uid() != 0 && meta.uid() != expected_uid {
                         return Err(format!(
                             "ancestor symlink {} is owned by another user",
                             next.display()
@@ -208,7 +199,7 @@ fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64),
                     }
                     continue;
                 }
-                check_ancestor_meta(&next, &meta, probe_uid)?;
+                check_ancestor_meta(&next, &meta, expected_uid)?;
                 cur = next;
             }
         }
@@ -219,41 +210,38 @@ fn check_parent_dir(parent: &Path, probe_uid: Option<u32>) -> Result<(u64, u64),
 
 /// Verifies that `path` is a regular (non-symlink) AppImage file in a real, non-group/world-
 /// writable parent directory owned by this process's effective user, with safe ancestor
-/// directories up to `/`, without `unsafe`. Returns the verified parent directory's `(dev, ino)`.
+/// directories up to `/`. Probes writability strictly through a pinned `dirfd` and returns the
+/// verified parent directory's `(dev, ino)`.
 pub(super) fn check_writable(path: &Path) -> Result<(u64, u64), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err("AppImage path is not a regular file".into());
-    }
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err("AppImage has no parent directory".into());
     };
-    if path.file_name().is_none() {
-        return Err("AppImage has no file name".into());
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "AppImage has no file name".to_owned())?;
+    let dest_name = dirfd::entry_name_cstring(file_name, "AppImage file name")?;
+    let uid = dirfd::effective_uid();
+    let parent_id = check_parent_dir(parent, uid)?;
+    let dir = VerifiedDir::open_pinned(parent, parent_id, uid)?;
+    let meta = dir
+        .stat_entry(&dest_name)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !meta.is_regular {
+        return Err("AppImage path is not a regular file".into());
     }
-    let parent_id = check_parent_dir(parent, None)?;
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = parent.join(format!(".opencode-rune-update-probe-{}-{seq}", std::process::id()));
-    let probe_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&probe)
-        .map_err(|e| format!("{} is not writable ({e})", parent.display()))?;
-    let probe_uid = probe_file.metadata().map(|m| m.uid());
-    drop(probe_file);
-    fs::remove_file(&probe).ok();
-    let probe_uid =
-        probe_uid.map_err(|e| format!("cannot inspect probe in {}: {e}", parent.display()))?;
-    let verified_parent_id = check_parent_dir(parent, Some(probe_uid))?;
-    if verified_parent_id != parent_id {
-        return Err(format!("{} changed during writability check", parent.display()));
-    }
-    if probe_uid != 0 && meta.uid() != probe_uid {
+    if uid != 0 && meta.uid != uid {
         return Err(format!("{} is owned by another user", path.display()));
     }
-    Ok(verified_parent_id)
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_str = format!(".opencode-rune-update-probe-{}-{seq}", std::process::id());
+    let probe_name = dirfd::entry_name_cstring(OsStr::new(&probe_str), "probe file name")?;
+    let probe_file = dir
+        .create_new_file(&probe_name, 0o600)
+        .map_err(|e| format!("{} is not writable ({e})", parent.display()))?;
+    drop(probe_file);
+    dir.unlink_entry(&probe_name).ok();
+    dir.verify_pinned(parent, parent_id, uid)?;
+    Ok(parent_id)
 }
 
 /// Creates a private `0700` staging directory `<root>/stage-<version>-<pid>-<seq>/`.
@@ -338,13 +326,12 @@ pub(super) fn verify_version(
     }
 }
 
-/// Streams `staged` into a unique hidden sibling temp file in `dest`'s exact parent directory while
-/// recomputing SHA-256 in one pass (TOCTOU-safe and `EXDEV`-safe), re-verifies the parent directory
-/// and all ancestors up to `/` match `expected_parent` `(dev, ino)`, strips group/world write
-/// bits while preserving read/execute bits with owner `rwx` (`(mode & 0o755) | 0o700`),
-/// `sync_all`s, verifies `expected_sha256`, re-verifies the exact same parent `(dev, ino)`, and
-/// atomically replaces `dest` with `fs::rename`. Cleans up the sibling temp file on error only if
-/// this attempt created it.
+/// Streams `staged` into a unique hidden sibling temp file strictly inside `dest`'s pinned
+/// parent directory descriptor (`VerifiedDir`) while recomputing SHA-256 in one pass (TOCTOU-safe
+/// and `EXDEV`-safe). Every metadata probe (`fstatat`), temp creation (`openat`), atomic swap
+/// (`renameat`), directory flush (`fsync`), and error cleanup (`unlinkat`) operates directly on
+/// the held verified directory handle so concurrent parent-path mutations cannot redirect any
+/// write, rename, or unlink.
 pub(super) fn swap_atomic(
     staged: &Path,
     dest: &Path,
@@ -356,48 +343,42 @@ pub(super) fn swap_atomic(
     if staged_meta.file_type().is_symlink() || !staged_meta.file_type().is_file() {
         return Err("staged AppImage is not a regular file".into());
     }
-    let dest_meta = fs::symlink_metadata(dest)
-        .map_err(|e| format!("target AppImage is missing: {e}"))?;
-    if dest_meta.file_type().is_symlink() || !dest_meta.file_type().is_file() {
-        return Err("target AppImage is not a regular file".into());
-    }
     let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err("AppImage has no parent directory".into());
     };
-    let name = dest
+    let dest_file_name = dest
         .file_name()
-        .ok_or_else(|| "AppImage has no file name".to_owned())?
-        .to_string_lossy();
-    if check_parent_dir(parent, None)? != expected_parent {
-        return Err(format!("{} changed before AppImage swap", parent.display()));
+        .ok_or_else(|| "AppImage has no file name".to_owned())?;
+    let dest_name = dirfd::entry_name_cstring(dest_file_name, "AppImage file name")?;
+    let expected_uid = dirfd::effective_uid();
+    let dir = VerifiedDir::open_pinned(parent, expected_parent, expected_uid)?;
+
+    let dest_stat = dir
+        .stat_entry(&dest_name)
+        .map_err(|e| format!("target AppImage is missing: {e}"))?;
+    if !dest_stat.is_regular {
+        return Err("target AppImage is not a regular file".into());
     }
-    let target_mode = (dest_meta.mode() & 0o755) | 0o700;
+    if expected_uid != 0 && dest_stat.uid != expected_uid {
+        return Err(format!("{} is owned by another user", dest.display()));
+    }
+    let target_mode = (dest_stat.mode & 0o755) | 0o700;
+
+    let name_lossy = dest_file_name.to_string_lossy();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let sibling_tmp = parent.join(format!(".{name}.update-{}-{seq}.tmp", std::process::id()));
+    let tmp_name_str = format!(".{name_lossy}.update-{}-{seq}.tmp", std::process::id());
+    let tmp_name = dirfd::entry_name_cstring(OsStr::new(&tmp_name_str), "sibling temp file name")?;
     let mut created_tmp = false;
 
     let result = (|| -> Result<(), String> {
         let mut src = File::open(staged)
             .map_err(|e| format!("could not open staged AppImage: {e}"))?;
-        let mut dst = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&sibling_tmp)
+        let mut dst = dir
+            .create_new_file(&tmp_name, 0o600)
             .map_err(|e| {
                 format!("could not create sibling temp file in {}: {e}", parent.display())
             })?;
         created_tmp = true;
-        let probe_uid = dst
-            .metadata()
-            .map_err(|e| format!("cannot inspect sibling temp file in {}: {e}", parent.display()))?
-            .uid();
-        if check_parent_dir(parent, Some(probe_uid))? != expected_parent {
-            return Err(format!("{} changed during AppImage staging", parent.display()));
-        }
-        if probe_uid != 0 && dest_meta.uid() != probe_uid {
-            return Err(format!("{} is owned by another user", dest.display()));
-        }
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -421,17 +402,24 @@ pub(super) fn swap_atomic(
         if actual_sha != expected_sha256 {
             return Err("staged AppImage SHA-256 mismatch before install".into());
         }
-        if check_parent_dir(parent, Some(probe_uid))? != expected_parent {
-            return Err(format!("{} changed right before AppImage rename", parent.display()));
+        dir.verify_pinned(parent, expected_parent, expected_uid)?;
+        let current_dest = dir
+            .stat_entry(&dest_name)
+            .map_err(|e| format!("target AppImage disappeared before swap: {e}"))?;
+        if !current_dest.is_regular {
+            return Err("target AppImage is not a regular file".into());
         }
-        fs::rename(&sibling_tmp, dest)
+        if expected_uid != 0 && current_dest.uid != expected_uid {
+            return Err(format!("{} is owned by another user", dest.display()));
+        }
+        dir.rename_entry(&tmp_name, &dest_name)
             .map_err(|e| format!("could not replace {}: {e}", dest.display()))?;
-        File::open(parent).and_then(|d| d.sync_all()).ok();
+        dir.sync().ok();
         Ok(())
     })();
 
     if result.is_err() && created_tmp {
-        fs::remove_file(&sibling_tmp).ok();
+        dir.unlink_entry(&tmp_name).ok();
     }
     result
 }
@@ -578,11 +566,14 @@ pub(super) fn sweep_old_stages(root: &Path) {
     }
 }
 
-/// Removes dead-PID sibling swap temp files (`.<name>.update-<pid>-<seq>.tmp`) beside `appimage`,
-/// never following symlinks or touching active processes' files.
-pub(super) fn sweep_swap_leftovers(appimage: &Path) {
-    let Some(parent) = appimage.parent().filter(|p| is_real_dir(p)) else { return };
+/// Removes dead-PID sibling swap temp files (`.<name>.update-<pid>-<seq>.tmp`) beside `appimage`
+/// strictly inside its verified parent directory handle, never following symlinks or touching
+/// active processes' files.
+pub(super) fn sweep_swap_leftovers(appimage: &Path, expected_parent: (u64, u64)) {
+    let Some(parent) = appimage.parent().filter(|p| !p.as_os_str().is_empty()) else { return };
     let Some(name) = appimage.file_name().and_then(|n| n.to_str()) else { return };
+    let uid = dirfd::effective_uid();
+    let Ok(dir) = VerifiedDir::open_pinned(parent, expected_parent, uid) else { return };
     let Ok(entries) = fs::read_dir(parent) else { return };
     let prefix = format!(".{name}.update-");
     for entry in entries.flatten() {
@@ -595,10 +586,15 @@ pub(super) fn sweep_swap_leftovers(appimage: &Path) {
             continue;
         };
         let pid = rest.split_once('-').and_then(|(p, _)| p.parse::<u32>().ok());
-        if pid.is_some_and(|p| !pid_alive(p))
-            && entry.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+        if !pid.is_some_and(|p| !pid_alive(p)) {
+            continue;
+        }
+        let Ok(c_name) = dirfd::entry_name_cstring(&n, "swap leftover") else { continue };
+        if dir
+            .stat_entry(&c_name)
+            .is_ok_and(|st| st.is_regular && (uid == 0 || st.uid == uid))
         {
-            fs::remove_file(entry.path()).ok();
+            dir.unlink_entry(&c_name).ok();
         }
     }
 }
