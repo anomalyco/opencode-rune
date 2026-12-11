@@ -11,9 +11,9 @@ use crate::{Cmd, Loaded, Storage, WindowFrame};
 /// Outcome of an atomic compare-and-set claim on a `state` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateClaim {
-    /// Claim won; the claim value is now resident in memory and queued for WAL commit.
+    /// Claim won; committed in backing storage (SQLite) and resident in memory.
     Claimed,
-    /// Predicate declined the claim; carries the existing resident value (if any).
+    /// Predicate declined the claim; carries the existing committed value (if any).
     Rejected(Option<Arc<str>>),
     /// Target namespace is not loaded yet or backing storage is unavailable.
     Unavailable,
@@ -80,17 +80,22 @@ impl StateStore<'_> {
         self.put(name, key, None)
     }
 
-    /// Atomically inspects `(name, key)` under the cache lock and, if the row is resident and
-    /// `can_claim` accepts its current value, writes `claim_value`, queues it for durable commit,
-    /// and returns [`StateClaim::Claimed`]. Serializes concurrent windows sharing one [`Storage`].
+    /// Atomically claims `(name, key)` when `can_claim` accepts its current value.
+    /// On SQLite-backed storage this runs a synchronous `BEGIN IMMEDIATE` compare-and-set
+    /// (`INSERT OR IGNORE` / `UPDATE ... WHERE value = ?`, checking `changes == 1`) so sibling
+    /// windows and separate OS processes serialize atomically; in-memory/web falls back to cache.
     pub fn try_claim(
         &self,
         name: &str,
         key: &str,
         claim_value: impl Into<Arc<str>>,
-        can_claim: impl FnOnce(Option<&str>) -> bool,
+        can_claim: impl FnOnce(Option<&str>) -> bool + Send + 'static,
     ) -> StateClaim {
         let claim_value = claim_value.into();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.storage.has_backing() {
+            return self.storage.claim_state_sync(name, key, claim_value, Box::new(can_claim));
+        }
         let mut cache = self.storage.cache();
         let current = match cache.get(name, key) {
             Lookup::Ready(v) => v,
@@ -118,8 +123,14 @@ impl StateStore<'_> {
         StateClaim::Claimed
     }
 
-    /// Atomically deletes `(name, key)` only if its current resident value matches `expected`.
+    /// Atomically deletes `(name, key)` only if its committed value still matches `expected`.
+    /// Runs a synchronous SQLite `DELETE ... WHERE value = ?` (`changes == 1`) inside
+    /// `BEGIN IMMEDIATE` when backed by SQLite; falls back to the cache lock for memory/web.
     pub fn release_claim(&self, name: &str, key: &str, expected: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.storage.has_backing() {
+            return self.storage.release_state_claim_sync(name, key, expected);
+        }
         let mut cache = self.storage.cache();
         match cache.get(name, key) {
             Lookup::Ready(Some(cur)) if cur.as_ref() == expected => {}

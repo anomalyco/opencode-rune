@@ -367,14 +367,15 @@ pub fn set(name: &str, key: &str, value: String) { put(name, key, Some(Arc::from
 pub fn set_json(name: &str, key: &str, value: &Value) { set(name, key, value.to_string()); }
 pub fn delete(name: &str, key: &str) { put(name, key, None); }
 
-/// Atomically claims `name`/`key` when on-disk storage is ready and `can_claim` accepts the
-/// current resident value. Serializes sibling windows and commits the claim via WAL.
+/// Atomically claims `name`/`key` via synchronous SQLite CAS (`BEGIN IMMEDIATE`) when
+/// on-disk storage is ready and `can_claim` accepts the committed row. Serializes sibling
+/// windows and separate OS processes atomically.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn try_claim(
     name: &str,
     key: &str,
     value: String,
-    can_claim: impl FnOnce(Option<&str>) -> bool,
+    can_claim: impl FnOnce(Option<&str>) -> bool + Send + 'static,
 ) -> opencode_storage::StateClaim {
     let Some(storage) = ready_storage() else {
         return opencode_storage::StateClaim::Unavailable;

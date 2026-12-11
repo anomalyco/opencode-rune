@@ -10,8 +10,8 @@
 //!   `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail` so macOS never presents a dialog.
 //! - Windows unwraps `<electron_userData>/Local State` `os_crypt.encrypted_key` in-process via
 //!   DPAPI `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`.
-//! - Linux combines `peanuts` (`v10`) with a headless, 2 s bounded `secret-tool` lookup (`v11`)
-//!   for Electron's channel-appropriate Safe Storage keyring attributes.
+//! - Linux combines `peanuts` (`v10`) with a read-only D-Bus `Locked == false` pre-check
+//!   (`busctl`/`gdbus`) gating a headless, 2 s bounded `secret-tool` lookup (`v11`).
 
 use std::fs;
 use std::path::{Path, PathBuf};

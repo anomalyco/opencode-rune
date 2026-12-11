@@ -160,6 +160,19 @@ impl State {
     pub(super) fn is_unstarted(&self) -> bool {
         matches!(self, Self::Idle)
     }
+
+    #[inline]
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::CheckingProfile { deadline, .. } | Self::Reading { deadline, .. } => Some(*deadline),
+            Self::Sending(s) => Some(s.deadline),
+            Self::Idle
+            | Self::AwaitingProfileCheck { .. }
+            | Self::SpawningWorker { .. }
+            | Self::Deferred
+            | Self::Settled => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,7 +534,7 @@ impl App {
             let now_ms = crate::wall_ms();
             let current_pid = std::process::id();
             let claim = build_claim_payload(now_ms);
-            let event = match crate::storage::try_claim(MARKER_NAMESPACE, MARKER_KEY, claim.clone(), |existing| {
+            let event = match crate::storage::try_claim(MARKER_NAMESPACE, MARKER_KEY, claim.clone(), move |existing| {
                 classify_marker(existing, now_ms, current_pid) == MarkerStatus::Claimable
             }) {
                 opencode_storage::StateClaim::Claimed => Event::ClaimWon { claim },

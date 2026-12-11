@@ -181,8 +181,12 @@ impl Backend {
         backend
     }
 
-    pub(crate) fn evictable(&self) -> bool {
+    pub(crate) fn has_backing(&self) -> bool {
         self.backing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn evictable(&self) -> bool {
+        self.has_backing()
     }
 
     pub(crate) fn evictable_docs(&self) -> bool {
@@ -213,6 +217,51 @@ impl Backend {
             }),
         });
         rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::ColdRead::Unavailable)
+    }
+
+    /// Runs an atomic SQLite compare-and-set claim on `state(name, key)` synchronously on the
+    /// storage thread (`BEGIN IMMEDIATE`). Returns `Unavailable` on writer re-entry, offline, or
+    /// 2 s timeout.
+    pub(crate) fn claim_state_sync(
+        &self,
+        name: &str,
+        key: &str,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+    ) -> crate::StateClaim {
+        if std::thread::current().name() == Some(crate::WRITER_THREAD) {
+            return crate::StateClaim::Unavailable;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::ClaimState {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value,
+            can_claim,
+            done: Box::new(move |outcome| {
+                tx.send(outcome).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(crate::StateClaim::Unavailable)
+    }
+
+    /// Runs an atomic conditional SQLite delete of `state(name, key)` synchronously on the
+    /// storage thread (`BEGIN IMMEDIATE`). Returns `false` on writer re-entry, mismatch, offline,
+    /// or 2 s timeout.
+    pub(crate) fn release_state_claim_sync(&self, name: &str, key: &str, expected: &str) -> bool {
+        if std::thread::current().name() == Some(crate::WRITER_THREAD) {
+            return false;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::ReleaseStateClaim {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            expected: expected.to_owned(),
+            done: Box::new(move |released| {
+                tx.send(released).ok();
+            }),
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
     }
 
     /// Asynchronously asks a running storage thread to release SQLite idle page-cache memory
@@ -366,6 +415,8 @@ fn answer_offline(cmd: Cmd) {
         Cmd::Outbox { op, done } => crate::outbox::offline(op, done),
         Cmd::LoadState { done: Some(done), .. } | Cmd::LoadDocs { done: Some(done), .. } | Cmd::LoadOutbox { done: Some(done) } => done(),
         Cmd::GetState { done, .. } => done(crate::ColdRead::Unavailable),
+        Cmd::ClaimState { done, .. } => done(crate::StateClaim::Unavailable),
+        Cmd::ReleaseStateClaim { done, .. } => done(false),
         Cmd::GetBlob { done, .. } => done(None),
         Cmd::GetPreview { done, .. } => done(None),
         Cmd::GetCache { done, .. } => done(None),
