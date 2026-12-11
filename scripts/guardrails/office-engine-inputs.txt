@@ -1,4 +1,4 @@
-# OFFICE_ENGINE_REVISION: 7
+# OFFICE_ENGINE_REVISION: 8
 # Inputs: apps/office-engine, crates/office-preview, crates/office-protocol
 
 a636fd393d36e0d1415273c641696a56df0564c5 apps/office-engine/Cargo.lock

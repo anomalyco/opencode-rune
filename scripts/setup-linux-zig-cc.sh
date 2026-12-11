@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Configure Zig 0.17.0 as the Linux C/C++ compiler and linker targeting a pinned glibc ceiling.
 #
-#   setup-linux-zig-cc.sh [--glibc 2.28] [--mode desktop|standalone]
+#   setup-linux-zig-cc.sh [--glibc 2.31] [--mode desktop|standalone]
 #
 # Reuses the same `~/.cache/seer/ghostty-vt/zig-<arch>-linux-0.17.0` cache as
 # `crates/terminal/build.rs`, writes `zig-cc` and `zig-c++` wrappers into `$RUNNER_TEMP/zig-cc/`,
 # smoke-checks the C wrapper, and exports the Cargo/cc-rs/linker variables to `$GITHUB_ENV`.
 set -euo pipefail
 
-glibc="2.28"
+glibc="2.31"
 mode="standalone"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -77,6 +77,8 @@ cache_root="${GHOSTTY_VT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/seer/ghostty
 zig_folder="zig-${zig_arch}-linux-${zig_ver}"
 zig_dir="$cache_root/$zig_folder"
 zig_bin="$zig_dir/zig"
+zig_stamp="$zig_dir/.zig-verified.sha256"
+zig_cached_archive="$cache_root/${zig_folder}.tar.xz"
 zig_target="${zig_arch}-linux-gnu.${glibc}"
 multiarch_lib="/usr/lib/${zig_arch}-linux-gnu"
 
@@ -88,9 +90,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
+cached_ok=0
 if [ -x "$zig_bin" ] && [ "$("$zig_bin" version 2>/dev/null || true)" = "$zig_ver" ]; then
-  echo "setup-linux-zig-cc: reusing cached Zig $zig_ver at $zig_bin" >&2
-else
+  actual_bin_sha=$(sha256sum "$zig_bin" | cut -d' ' -f1)
+  if [ -f "$zig_stamp" ]; then
+    stamp_archive=$(sed -n 's/^archive=//p' "$zig_stamp" | head -n1)
+    stamp_bin=$(sed -n 's/^bin=//p' "$zig_stamp" | head -n1)
+    if [ "$stamp_archive" = "$zig_sha256" ] && [ -n "$stamp_bin" ] && [ "$actual_bin_sha" = "$stamp_bin" ]; then
+      cached_ok=1
+      echo "setup-linux-zig-cc: reusing verified cached Zig $zig_ver at $zig_bin (sha256=$actual_bin_sha)" >&2
+    else
+      echo "setup-linux-zig-cc: cached Zig verification stamp mismatch at $zig_dir; re-downloading verified archive" >&2
+    fi
+  elif [ -f "$zig_cached_archive" ]; then
+    cached_archive_sha=$(sha256sum "$zig_cached_archive" | cut -d' ' -f1)
+    if [ "$cached_archive_sha" = "$zig_sha256" ]; then
+      printf 'archive=%s\nbin=%s\n' "$zig_sha256" "$actual_bin_sha" > "$zig_stamp"
+      cached_ok=1
+      echo "setup-linux-zig-cc: verified cached Zig archive and stamped $zig_bin (sha256=$actual_bin_sha)" >&2
+    else
+      echo "setup-linux-zig-cc: cached archive SHA-256 mismatch at $zig_cached_archive; re-downloading verified archive" >&2
+    fi
+  else
+    echo "setup-linux-zig-cc: cached Zig at $zig_dir lacks verification stamp; re-downloading verified archive" >&2
+  fi
+fi
+
+if [ "$cached_ok" != "1" ]; then
   mkdir -p "$cache_root"
   stage=$(mktemp -d "$cache_root/.zig-setup.XXXXXXXX")
   archive="${zig_folder}.tar.xz"
@@ -135,9 +161,11 @@ else
     echo "setup-linux-zig-cc: unpacked Zig reported version '$got_ver', expected '$zig_ver'" >&2
     exit 1
   fi
+  bin_sha=$(sha256sum "$stage/unpacked/zig" | cut -d' ' -f1)
+  printf 'archive=%s\nbin=%s\n' "$zig_sha256" "$bin_sha" > "$stage/unpacked/.zig-verified.sha256"
   rm -rf "$zig_dir"
   mv "$stage/unpacked" "$zig_dir"
-  echo "setup-linux-zig-cc: installed verified Zig $zig_ver at $zig_bin" >&2
+  echo "setup-linux-zig-cc: installed verified Zig $zig_ver at $zig_bin (sha256=$bin_sha)" >&2
 fi
 
 out="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zig-cc"

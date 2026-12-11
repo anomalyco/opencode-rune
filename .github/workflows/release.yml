@@ -279,8 +279,8 @@ jobs:
         with:
           path: ~/.cache/seer/ghostty-vt/zig-*-${{ steps.zig.outputs.version }}
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
-      - name: Configure Zig C/C++/linker for glibc 2.28
-        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.28 --mode desktop
+      - name: Configure Zig C/C++/linker for glibc 2.31
+        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
       - id: engine-trust
         name: Resolve Linux ${{ matrix.arch }} browser engine and CEF sha256 pins
         env:
@@ -1236,8 +1236,8 @@ jobs:
         with:
           path: ~/.cache/seer/ghostty-vt/zig-*-${{ steps.zig.outputs.version }}
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
-      - name: Configure Zig C/C++/linker for glibc 2.28
-        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.28 --mode standalone
+      - name: Configure Zig C/C++/linker for glibc 2.31
+        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode standalone
       - if: needs.plan.outputs.build-cef == 'true'
         uses: ./.github/release/download
         with:
@@ -2118,8 +2118,8 @@ jobs:
         with:
           path: ~/.cache/seer/ghostty-vt/zig-*-${{ steps.zig.outputs.version }}
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
-      - name: Configure Zig C/C++/linker for glibc 2.28
-        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.28 --mode standalone
+      - name: Configure Zig C/C++/linker for glibc 2.31
+        run: bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode standalone
       - name: Package Linux ${{ matrix.arch }} office engine
         run: bash apps/office-engine/scripts/package-linux.sh --arch "${{ matrix.arch }}" "$RUNNER_TEMP/office"
       - id: upload

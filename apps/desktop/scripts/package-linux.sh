@@ -109,6 +109,9 @@ cli_rpm_files=""
 if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ]; then
   bash "$repo_root/scripts/guardrails/run-js.sh" "$repo_root/scripts/fetch-cli.mjs" \
     --target "linux-$arch" --dest "$root/usr/share/$slug" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
+  if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+  fi
   cli_rpm_files=$'/usr/share/'$slug$'/opencode-cli\n/usr/share/'$slug$'/opencode-cli.version'
 fi
 icon_rpm_files=""
@@ -422,8 +425,14 @@ sed -i "s|@SLUG@|$slug|g" "$root/DEBIAN/postinst"
 chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
 # Use xz (not zstd): Debian 12 ships dpkg 1.21.22 which rejects zstd-compressed .deb archives.
 dpkg-deb -Zxz --root-owner-group --build "$root" "$stem.deb"
-if ar t "$stem.deb" | grep -E '\.zst$' >/dev/null; then
-  echo "package-linux: $stem.deb unexpectedly contains a .zst member (breaks Debian 12 dpkg)" >&2
+deb_members=$(ar t "$stem.deb")
+[ -n "$deb_members" ] || {
+  echo "package-linux: ar t $stem.deb returned no archive members" >&2
+  exit 1
+}
+if printf '%s\n' "$deb_members" | grep -Eq '\.zst$'; then
+  echo "package-linux: $stem.deb unexpectedly contains a .zst member (breaks Debian 12 dpkg):" >&2
+  printf '%s\n' "$deb_members" >&2
   exit 1
 fi
 dpkg-deb --extract "$stem.deb" "$work/installed"

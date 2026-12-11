@@ -46,6 +46,12 @@ note() {
   echo "link order: $1" >> "$out.link-order.txt" 2>/dev/null || true
 }
 rm -f "$out.link-order.txt"
+case "$cc_bin" in
+  zig-cc | */zig-cc)
+    note "zig cc does not support --symbol-ordering-file; linked without the order"
+    exec "$cc_bin" "$@"
+    ;;
+esac
 pgo_dir=$(CDPATH= cd -- "$(dirname "$0")" >/dev/null && pwd)/../pgo
 if [ -n "${OPENCODE_RUNE_ORDER_LIST:-}" ]; then
   list=$OPENCODE_RUNE_ORDER_LIST
@@ -71,9 +77,6 @@ for arg in "$@"; do
 done
 objects=()
 lld=0
-case "$cc_bin" in
-  zig-cc | */zig-cc) lld=1 ;;
-esac
 for arg in "${args[@]}"; do
   case "$arg" in
     *.o | *.rlib | *.a) [ -f "$arg" ] && objects+=("$arg") ;;
