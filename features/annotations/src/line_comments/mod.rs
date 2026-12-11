@@ -259,6 +259,56 @@ impl LineComments {
         h.finish()
     }
 
+    /// What session `sid`'s comments and `surface`'s inline boxes show, for multi-file memoized
+    /// surfaces (`Dep::DiffView`, `Dep::NarrowReview`, `Dep::Files`).
+    pub fn surface_version(&self, sid: &str, surface: Surface) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.plus_quiet.hash(&mut h);
+        if let Some(s) = self.sessions.get(sid) {
+            s.list.len().hash(&mut h);
+            for c in &s.list {
+                (&c.id, &c.file, c.selection, &c.comment).hash(&mut h);
+            }
+            if let Some(m) = s.modes.get(&surface) {
+                m.len().hash(&mut h);
+                match m.len() {
+                    0 => {}
+                    1 => {
+                        if let Some((path, mode)) = m.iter().next() {
+                            path.hash(&mut h);
+                            host::hash_mode(mode, &mut h);
+                        }
+                    }
+                    _ => {
+                        let mut modes: Vec<_> = m.iter().collect();
+                        modes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                        for (path, mode) in modes {
+                            path.hash(&mut h);
+                            host::hash_mode(mode, &mut h);
+                        }
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// What session `sid`'s comments and inline box on `path` in `surface` show, for single-file
+    /// memoized views (`Dep::FilesDoc`).
+    pub fn file_version(&self, sid: &str, surface: Surface, path: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.plus_quiet.hash(&mut h);
+        if let Some(s) = self.sessions.get(sid) {
+            for c in s.on_file(path) {
+                (&c.id, c.selection, &c.comment).hash(&mut h);
+            }
+            host::hash_mode(s.mode(surface, path), &mut h);
+        }
+        h.finish()
+    }
+
     pub fn mode(&self, spot: &Spot) -> &Mode {
         static IDLE: Mode = Mode::Idle;
         self.sessions.get(&spot.session).map_or(&IDLE, |s| s.mode(spot.surface, &spot.path))

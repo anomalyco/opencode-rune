@@ -488,8 +488,13 @@ pub fn version(app: &App, session: &str) -> u64 {
         hash_path_map(&w.pdfs, |path, pdf, eh| hash_pdf_state(app, session, path, pdf, eh), &mut h);
         files.stage_size.get().map(f32::to_bits).hash(&mut h);
     }
-    // The narrow Files view's `PoseOnly` scroll owner and key (`C9-2`).
+    // The narrow Files view's `PoseOnly` scroll owner and key (`C9-2`), plus its line comments.
     crate::surfaces::files::code_pose_stamp(app, session).hash(&mut h);
+    app.kernel
+        .slots
+        .get(&crate::line_comments::LINE_COMMENTS)
+        .surface_version(session, crate::line_comments::Surface::Files)
+        .hash(&mut h);
     h.finish()
 }
 
@@ -553,6 +558,11 @@ pub fn doc_version(app: &App, session: &str, path: &str) -> u64 {
             files.stage_size.get().map(f32::to_bits).hash(&mut h);
         }
     }
+    app.kernel
+        .slots
+        .get(&crate::line_comments::LINE_COMMENTS)
+        .file_version(session, crate::line_comments::Surface::Files, path)
+        .hash(&mut h);
     h.finish()
 }
 
