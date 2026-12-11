@@ -1,6 +1,6 @@
 # Written by scripts/guardrails/engine-revision.mjs --write: the engine's inputs at this ENGINE_REVISION.
 # Inputs: apps/browser-engine, crates/browser-policy, crates/browser-extensions/src/icon.rs, crates/browser-extensions/src/integrity.rs, crates/browser-extensions/src/manifest.rs, crates/browser-pane/src/device.rs
-# same-revision: CEF 158.0.7 (anomalyco/cef-builds 158.0.7+g8900448+chromium-158.0.8127.108) at the same engine protocol revision 49; a newer CEF at the same revision is an update (installer.rs)
+# same-revision: CEF 158.0.7 (anomalyco/cef-builds 158.0.7+g8900448+chromium-158.0.8127.108) at the same engine protocol revision 49; a newer CEF at the same revision is an update (installer.rs). Extension prefs are read with their parent CEF value held, which CEF 158 needs and 156 behaves the same with; no 158.0.7-49 engine has been published
 revision 49
 8687a88fbeedbb2fae93fb890b478664013e66db apps/browser-engine/Cargo.lock
 b032efd005e398d0d90058c082a95d56951f0896 apps/browser-engine/Cargo.toml
@@ -22,7 +22,7 @@ dd3064014c9a9eddda7f7f3faaa7ced684ace92e apps/browser-engine/src/bin/opencode_br
 e3b669815abaae92de45436acb4958b26ec81da1 apps/browser-engine/src/cef_runtime.rs
 b58a42fb56a761fc9fc7b64343c3be78f7831b8f apps/browser-engine/src/clear_storage.rs
 57f513e3d938531467b08feb03a1743b5ff389dc apps/browser-engine/src/clipboard_gate.rs
-9f119bbc0589b67d6382ccbd0c19a1e017e393a3 apps/browser-engine/src/context/extensions.rs
+7cc6d618cacf96f87c3c9768b7cdb7af97b8ad7f apps/browser-engine/src/context/extensions.rs
 63b7c58b98fe6fe033008911cef2ed636b794662 apps/browser-engine/src/context/isolated.rs
 dc62c70cba103c0e68687c6d6a008894c5937d1e apps/browser-engine/src/context/mod.rs
 0c32381a847623eee7d5e9f721ae4e7d7604a3fe apps/browser-engine/src/context/prefs.rs
