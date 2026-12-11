@@ -124,6 +124,7 @@ pub fn dialog_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn on_app_before_quit(app: Option<&App>) { app_half::before_quit(app); }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn finish_app_quit() { app_half::finish_quit(None); }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn on_host_window_closed(remaining: usize) { services::app_meta::push_host_window_closed(remaining); bump(); }
 pub fn workspace_removed(server: &str, directory: &str) {
     if !directory.is_empty() { services::app_meta::push_workspace_removed(server.to_owned(), directory.to_owned()); bump(); }
