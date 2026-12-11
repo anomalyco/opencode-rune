@@ -79,13 +79,17 @@ struct EnabledPref {
     enabled: Option<bool>,
 }
 
-fn parse_enabled_obj(raw: &str) -> Option<bool> {
-    serde_json::from_str::<EnabledPref>(raw).ok()?.enabled
+fn parse_bool_pref(raw: &str) -> Option<bool> {
+    match raw.trim_matches([' ', '\t', '\n', '\r']) {
+        "true" => Some(true),
+        "false" => Some(false),
+        trimmed => serde_json::from_str::<EnabledPref>(trimmed).ok()?.enabled,
+    }
 }
 
 fn release_notes_enabled() -> bool {
     crate::plugin_host::stores::text("updater", "plugin.updater", "releaseNotes")
-        .and_then(|raw| parse_enabled_obj(&raw))
+        .and_then(|raw| parse_bool_pref(&raw))
         .unwrap_or(true)
 }
 
