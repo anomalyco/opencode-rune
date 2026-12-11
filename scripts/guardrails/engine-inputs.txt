@@ -12,10 +12,10 @@ fd9a0a95d5d7b327f9bda08cbbab4a0bb2366264 apps/browser-engine/scripts/package-win
 8aece42a321c1111250fd4792fe938853f8cca63 apps/browser-engine/scripts/serve.ts
 ca1eb1771d3fa17ab0fdf8c400ea1ac0abd3c81a apps/browser-engine/src/agent.rs
 dd3064014c9a9eddda7f7f3faaa7ced684ace92e apps/browser-engine/src/bin/opencode_browser_engine_helper.rs
-cfb54134fcbe22ccd4ac4d8e90e256f30f59d43a apps/browser-engine/src/cdp_ledger/dispatch.rs
+3390fe39999ce6d76741bc3ab5918257c153b53e apps/browser-engine/src/cdp_ledger/dispatch.rs
 06a36abbf99b8936c03840bb1a4d2a7168d84443 apps/browser-engine/src/cdp_ledger/mod.rs
-dd3b67ae558018e2b3c7f607555090829afb5e84 apps/browser-engine/src/cdp_ledger/observer/events.rs
-74624e28e74c65da8447a4e7dd507921bf8bead6 apps/browser-engine/src/cdp_ledger/observer/mod.rs
+66f0cdf225ca7df1e963d38d64ce2654adc56993 apps/browser-engine/src/cdp_ledger/observer/events.rs
+5c39ae641d5d8b675fbc7ddb620090f79514f12d apps/browser-engine/src/cdp_ledger/observer/mod.rs
 3edbb20690580df1f147aebb90f7da586b7ed8de apps/browser-engine/src/cdp_ledger/scanner.rs
 247a8f15f0574837f6c7d1ed0d460bdfd11ad9af apps/browser-engine/src/cef_runtime.rs
 b58a42fb56a761fc9fc7b64343c3be78f7831b8f apps/browser-engine/src/clear_storage.rs
@@ -38,11 +38,11 @@ dc8a3d9729608faa2443dc268c685b014d321ea7 apps/browser-engine/src/dmabuf_frames/t
 3a77b36c9ec16d9c993a7cd4620ef33d1934bdf0 apps/browser-engine/src/engine.rs
 bfcf4d4584d35ae26a003e9f92711608cdfc30e1 apps/browser-engine/src/engine/dispatch.rs
 48671e17e89e28f8fbc679c6cde73e671482525b apps/browser-engine/src/engine/emulation.rs
-b635b32ad3cff961704368d285a02aaa8df7af27 apps/browser-engine/src/engine/extensions.rs
+6c051c1bd3bb6c14073ceaacc508dcf3a03dd80c apps/browser-engine/src/engine/extensions.rs
 a71754abdb56dcbad7c25396b853c0e28e08aafc apps/browser-engine/src/engine/frames.rs
 bb70849b8188c4f3a3b37b2b5fe5226b177ffba2 apps/browser-engine/src/engine/lifecycle.rs
 8d2367171056769e004b00fbc16d66badf411819 apps/browser-engine/src/engine/nav.rs
-b6c0dca63c0b00d7086a1ee077d4075e503e7b63 apps/browser-engine/src/engine/open_tab.rs
+ce6e532de53070e60ef5a14ffe8aba4f3e56006c apps/browser-engine/src/engine/open_tab.rs
 bd5d0d1ad07e484a066198278ec24d8bdaf6d40b apps/browser-engine/src/engine/picks.rs
 1604a21152716638b4244818eb53a88593f2025d apps/browser-engine/src/engine/profile_cookies.rs
 22fc50b715114f1debd374d59e68b26925e94401 apps/browser-engine/src/engine/sign_in_gate.rs
@@ -72,7 +72,7 @@ d771373a8d6f5f11c6450842287976e9c8455256 apps/browser-engine/src/find.rs
 6ec7a03b246601adb6a9fb9a7a4c7797d877827e apps/browser-engine/src/handlers/mod.rs
 d83b250f71d154cb7e4ad62aca2018476dd9b963 apps/browser-engine/src/handlers/render.rs
 de2d5320939b9f267d63f2443b0605c7d8661e98 apps/browser-engine/src/handlers/request.rs
-1f04ab24fd468f8ee5b571330a10693927ccfac2 apps/browser-engine/src/helper.rs
+ce7f65657c376c03105d122a3569d3332ef56663 apps/browser-engine/src/helper.rs
 4a07d0c424d9ea7631c4794f7c4e7beba0d2613f apps/browser-engine/src/ime_bounds.rs
 0b127cf3195d02e8266383665620b6eaf006fd6f apps/browser-engine/src/input_fps.rs
 6d25cbb05c56bcf17c6a5bdce027a8255c5f1796 apps/browser-engine/src/input_guard.rs
@@ -87,9 +87,9 @@ fe6d276a9baad3d6e67bcf0f6676df8ee265f100 apps/browser-engine/src/main.rs
 37838c37d98fd024a6226c908d2515a78eb1844a apps/browser-engine/src/menu.rs
 387fbfebf50fb2dd7fa703b9853d421bef810b33 apps/browser-engine/src/menu_extras.rs
 7d0601bccace5d55d690f825300f70b79a535b3f apps/browser-engine/src/modal_pump.rs
-24fc6c826fc99c6c29711e9093aeebf48c4bdd0d apps/browser-engine/src/notification_gate.rs
+dd28f00400bbc0dd3bfa563fced780bd703b769f apps/browser-engine/src/notification_gate.rs
 ec6380dca3d9b4039cdf82e73b87b43fba24c4d1 apps/browser-engine/src/output.rs
-0393c7ee9b9af241e12fb7c0280e84a2726641b1 apps/browser-engine/src/passkeys.rs
+8eab3b900312daed5d94d9ab9a47d5db75ed396b apps/browser-engine/src/passkeys.rs
 5eebd117ca082df0a795e36aa65d69e31ff36f25 apps/browser-engine/src/permissions.rs
 f1d707f1d30c9d937631e59ba6e90b5d2edbed21 apps/browser-engine/src/popup_paint.rs
 0cebdcf546aa45f2054616253815d5b5ba9f232e apps/browser-engine/src/preview/context.rs
@@ -101,7 +101,7 @@ c496fa1634754782ef646fbbeb9e1af79e97e518 apps/browser-engine/src/preview/mod.rs
 d70dc28e9dda7c5760247976664746bec58ee6e5 apps/browser-engine/src/preview/scheme.rs
 22bbf947174b9a06c22390d9b0a1f28c249bf0e9 apps/browser-engine/src/profile.rs
 30a86347290c311e7d8829600cf6b093fe3ae53e apps/browser-engine/src/prompts.rs
-1091c7a9688596360ddf3099af143e5d5a3905c7 apps/browser-engine/src/tab_client.rs
+484471e7c903c3a0a50181eb1fb1779899463890 apps/browser-engine/src/tab_client.rs
 17b77aa7da98028543648ede10ff3cc0fbd051c4 apps/browser-engine/src/wire/mod.rs
 66fe012a00102695fa8cc0d0c3c19ff3051a0042 apps/browser-engine/src/wire/types.rs
 895c3e81fa9b2bb3d89ec8e0566987aa87883279 apps/browser-engine/win/engine.exe.manifest

@@ -36,8 +36,7 @@ impl EngineManager {
             return;
         };
         let Some(t) = self.tabs.get(&tab_id) else { return };
-        let Some(msg) = t.notification_gate.event_msg(notif_id, clicked) else { return };
-        t.host.send_dev_tools_message(Some(msg.as_bytes()));
+        if !t.notification_gate.send_event(&t.browser, notif_id, clicked) { return; }
         if clicked {
             let _ = self.out_tx.send(EngineMsg::ExtensionFocusTab { tab_id });
         }
@@ -615,8 +614,8 @@ impl EngineManager {
             dialog,
             find,
             context_menu,
-            crate::tab_client::TabFrameHandler::new(u64::MAX, prompts.clone(), self.events.clone()),
-            prompts,
+            crate::tab_client::TabFrameHandler::new(u64::MAX, prompts.clone(), None, self.events.clone()),
+            prompts, None,
         );
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
         win_info.shared_texture_enabled = 0;
@@ -777,9 +776,8 @@ impl EngineManager {
         if let Some(disable) = disable {
             t.host.send_dev_tools_message(Some(disable.as_bytes()));
             for binding in [
-                Some(t.passkeys.binding_msg(None)),
+                t.passkeys.binding_msg(None),
                 Some(t.media_gate.binding_msg(None)),
-                Some(t.notification_gate.binding_msg(None)),
                 t.clipboard_gate.binding_msg(None),
             ]
             .into_iter()

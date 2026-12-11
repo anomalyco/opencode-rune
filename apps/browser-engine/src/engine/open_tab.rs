@@ -12,7 +12,7 @@ use crate::handlers::{
     TabRequestHandler, ViewRectState,
 };
 use crate::preview::PreviewGrant;
-use crate::tab_client::SidecarTabClient;
+use crate::tab_client::{SidecarTabClient, TabNativeBridge};
 use crate::wire::{CursorKind, EngineMsg, PreviewSpec, TabSnapshot};
 
 impl EngineManager {
@@ -291,9 +291,36 @@ impl EngineManager {
             tab_id, self.prompt_shared.clone(), prompts.clone(), file_roots.clone(),
             preview_grant.clone(), ext_menus, menu_state.clone(), self.out_tx.clone(),
         );
+        let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
+        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let mut client = SidecarTabClient::new(
-            render, display, load, request, download, life_span, jsdialog, permission, dialog, find,
-            context_menu, crate::tab_client::TabFrameHandler::new(tab_id, prompts.clone(), self.events.clone()), prompts.clone(),
+            render,
+            display,
+            load,
+            request,
+            download,
+            life_span,
+            jsdialog,
+            permission,
+            dialog,
+            find,
+            context_menu,
+            crate::tab_client::TabFrameHandler::new(
+                tab_id,
+                prompts.clone(),
+                Some(notification_gate.clone()),
+                self.events.clone(),
+            ),
+            prompts.clone(),
+            Some(TabNativeBridge {
+                tab_id,
+                is_preview,
+                context_ready: context_ready.clone(),
+                snap: snap.clone(),
+                passkeys: passkeys.clone(),
+                notification_gate: notification_gate.clone(),
+                out_tx: self.out_tx.clone(),
+            }),
         );
 
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
@@ -338,8 +365,6 @@ impl EngineManager {
 
         let cdp_id_map = Arc::new(Mutex::new(HashMap::new()));
         let cdp_ledger = Arc::new(Mutex::new(crate::cdp_ledger::EngineCdpLedger::with_registered_exts(self.registered_ext_ids.clone())));
-        let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
-        let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let ext_cw = is_allowed_ext_url.as_deref().is_some_and(|id| self.ext_clipboard_write_ids.lock().unwrap().contains(id));
         #[cfg(target_os = "linux")]
         let host_clipboard = crate::linux_gpu::uses_host_clipboard();
@@ -420,7 +445,6 @@ impl EngineManager {
             t.cdp_ledger.clone(),
             t.passkeys.clone(),
             t.media_gate.clone(),
-            t.notification_gate.clone(),
             t.clipboard_gate.clone(),
             t.allowed_ext_ids.clone(),
             t.context_ready.clone(),
@@ -453,7 +477,6 @@ impl EngineManager {
         };
         arm.extend(t.passkeys.attach_messages(None));
         arm.extend(t.media_gate.attach_messages(None));
-        arm.extend(t.notification_gate.attach_messages(None));
         arm.extend(t.clipboard_gate.attach_messages(None));
         let agent_driven = t.prompts.agent_driven.load(Ordering::Acquire);
         if agent_driven || t.preview.is_some() {
