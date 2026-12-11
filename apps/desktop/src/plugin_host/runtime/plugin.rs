@@ -8,12 +8,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune_psychoscript::{JsFn, JsVal};
+use opencode_plugin_spec::Manifest;
+use rune_psychoscript::{JsFn, JsVal, Script};
 
 pub use opencode_plugin_runtime::contribs::{Contrib, Contribs, Kind};
 pub use opencode_plugin_runtime::js::Resource;
 
 use crate::plugin_host::cx::Dep;
+use crate::plugin_host::{Hot, Life, Origin, Tier, Trust};
 
 pub struct Half {
     pub id: Rc<str>,
@@ -87,6 +89,7 @@ impl Half {
     pub const SIG_CUSTOM_DIFF: u8 = 1 << 4;
     pub const SIG_SESSIONS_CHANGED: u8 = 1 << 5;
     pub const SIG_TIMELINE_CHANGED: u8 = 1 << 6;
+    pub const SIG_BROWSER_CHANGED: u8 = 1 << 7;
 
     pub fn signal_bit(name: &str) -> u8 {
         match name {
@@ -96,6 +99,7 @@ impl Half {
             "Comments.Changed" => Self::SIG_COMMENTS,
             "Sessions.Changed" => Self::SIG_SESSIONS_CHANGED,
             "Timeline.Changed" => Self::SIG_TIMELINE_CHANGED,
+            "Browser.Changed" => Self::SIG_BROWSER_CHANGED,
             n if n.starts_with("Diff.custom.") => Self::SIG_CUSTOM_DIFF,
             _ => 0,
         }
@@ -118,10 +122,23 @@ impl Half {
         self.signal_mask.set(mask);
     }
 
+    /// True when this half subscribes to timeline signals that observe raw per-token transcript
+    /// deltas (`Timeline.Changed` or `Timeline.ActiveMessageChanged`).
+    #[inline]
+    pub fn watches_raw_transcript(&self) -> bool {
+        (self.signal_mask.get() & (Self::SIG_TIMELINE_CHANGED | Self::SIG_TIMELINE_ACTIVE)) != 0
+    }
+
+    /// True when this half subscribes to `Sessions.Changed`, which observes only session-level
+    /// transcript changes (`session_signal_version`) and ignores intra-step streaming deltas.
+    #[inline]
+    pub fn watches_session_transcript(&self) -> bool {
+        (self.signal_mask.get() & Self::SIG_SESSIONS_CHANGED) != 0
+    }
+
+    #[inline]
     pub fn watches_transcript(&self) -> bool {
-        (self.signal_mask.get()
-            & (Self::SIG_SESSIONS_CHANGED | Self::SIG_TIMELINE_CHANGED | Self::SIG_TIMELINE_ACTIVE))
-            != 0
+        self.watches_raw_transcript() || self.watches_session_transcript()
     }
 
     pub fn new(id: &str, kind: Kind, tier: crate::plugin_host::Tier) -> Rc<Half> {
@@ -194,10 +211,61 @@ impl Half {
                 self.failed.borrow_mut().clear();
                 self.empty.borrow_mut().clear();
                 self.epoch.set(self.epoch.get() + 1);
+                crate::plugin_host::bump_signal_epoch();
                 crate::plugin_host::contrib::bump();
                 true
             }
             _ => false,
         }
+    }
+}
+
+/// One plugin in this window.
+pub struct Plugin {
+    pub manifest: Manifest,
+    pub origin: Origin,
+    pub tier: Tier,
+    pub life: Life,
+    pub trust: Trust,
+    pub hot: Hot,
+    pub half: Rc<Half>,
+    /// Optional precompiled module bundle prepared by batch cold boot (`boot::adopt`), consumed
+    /// once on start and cleared on reload so disk reloads always recompile fresh.
+    pub precompiled: Option<rune_psychoscript::Compiled>,
+}
+
+impl Plugin {
+    pub fn running(&self) -> bool {
+        self.life.running()
+    }
+
+    /// The window half's script, while it has one.
+    pub fn script(&self) -> Option<&Script> {
+        self.life.script()
+    }
+
+    /// Live VM heap usage in bytes split as `(window_half, app_half)`.
+    pub fn memory_bytes_split(&self) -> (usize, usize) {
+        let window = self.script().map_or(0, Script::memory);
+        let app: usize = super::app_half::each(|a| {
+            (&*a.half.id == self.manifest.id.as_str()).then(|| a.script.memory())
+        })
+        .into_iter()
+        .sum();
+        (window, app)
+    }
+
+    /// Live VM heap usage in bytes across this plugin's window half and app half (`0` when neither
+    /// half has a running script).
+    pub fn memory_bytes(&self) -> usize {
+        let (window, app) = self.memory_bytes_split();
+        window + app
+    }
+
+    /// The window half's script when `half.contribs` belongs to its current VM, preventing
+    /// cross-VM `JsFn` calls if a VM swap has not been adopted yet.
+    pub fn adopted_script(&self) -> Option<&Script> {
+        let script = self.script()?;
+        (self.half.adopted_vm.get() == script.vm_id()).then_some(script)
     }
 }

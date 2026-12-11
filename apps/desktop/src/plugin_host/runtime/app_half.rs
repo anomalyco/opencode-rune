@@ -5,7 +5,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use opencode_plugin_spec::{DisposeReason, Manifest};
@@ -52,7 +53,40 @@ pub struct AppHalf {
     pub script: Script,
     pub half: Rc<Half>,
     updater_rev: Cell<u64>,
+    last_polled_version: Cell<u64>,
     compiled: RefCell<Option<(OriginKey, Compiled)>>,
+}
+
+/// Process-wide counter bumped whenever any app-half waker fires or an app half starts/stops,
+/// so every window's quiescent gate observes app-half activity in O(1).
+static APP_HALF_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Shared monotonic origin for process-wide app halves (`rune::time::Instant`, `wasm32`-safe)
+/// so every window drives `AppHalf` on one clock domain regardless of each window's `wall_start`.
+static APP_CLOCK_ORIGIN: OnceLock<rune::time::Instant> = OnceLock::new();
+
+#[inline]
+fn use_shared_clock() -> bool {
+    !crate::headless() || crate::realtime()
+}
+
+/// Process-wide clock seconds for `AppHalf`.
+///
+/// Uses a single shared monotonic origin in live / realtime runs (so multi-window apps with
+/// distinct per-window `wall_start` epochs never fight over `AppHalf`'s scheduler clock) and falls
+/// back to the calling window's virtual `window_now` in non-realtime headless runs.
+#[inline]
+pub(super) fn clock_now(window_now: f64) -> f64 {
+    if use_shared_clock() {
+        APP_CLOCK_ORIGIN.get_or_init(rune::time::now).elapsed().as_secs_f64()
+    } else {
+        window_now
+    }
+}
+
+#[inline]
+fn bump_wake_seq() {
+    APP_HALF_WAKE_SEQ.fetch_add(1, Ordering::Release);
 }
 
 /// Explicit shutdown state machine for the process-wide app halves.
@@ -95,6 +129,21 @@ impl AppQuitPhase {
     }
 }
 
+/// Snapshot of menubar inputs at the last `menubar_sig` check.
+///
+/// `updater_menu` hashes the updater's discrete menu phase, never its download's bytes.
+/// `dynamic` is `Some((host_epoch, store_gen, updater_rev))` only when at least one running
+/// app half contributes a menubar item with a dynamic JS `enabled` callback; otherwise
+/// global host epochs and store writes cannot change the menubar signature and are omitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MenubarEpoch {
+    halves_len: usize,
+    contrib_epoch: u64,
+    updater_menu: u64,
+    updater_on: bool,
+    dynamic: Option<(u64, u64, u64)>,
+}
+
 thread_local! {
     static HALVES: RefCell<Vec<Rc<AppHalf>>> = const { RefCell::new(Vec::new()) };
     /// The frame clock of the last poll: a second window polling in the same tick skips.
@@ -103,8 +152,16 @@ thread_local! {
     static MENUBAR_SIG: Cell<u64> = const { Cell::new(0) };
     /// Process-wide shutdown phase so `App.BeforeQuit` and `ctx.Disposing("quit")` fire once.
     static QUIT_PHASE: Cell<AppQuitPhase> = const { Cell::new(AppQuitPhase::Running) };
-    /// Snapshot of (halves_len, host_epoch, store_gen, updater_rev, updater_on) at the last menubar check.
-    static MENUBAR_EPOCH: Cell<Option<(usize, u64, u64, u64, bool)>> = const { Cell::new(None) };
+    /// What the menu bar was last built from (`MenubarEpoch`).
+    static MENUBAR_EPOCH: Cell<Option<MenubarEpoch>> = const { Cell::new(None) };
+    /// `APP_HALF_WAKE_SEQ` snapshot captured at entry to the most recent `app_half::poll`.
+    static LAST_POLLED_WAKE_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Whether at least one process-wide app half is currently running.
+#[inline]
+pub(super) fn has_running() -> bool {
+    HALVES.with_borrow(|h| !h.is_empty())
 }
 
 /// Starts plugin `manifest`'s app half from `sources`, unless it runs already.
@@ -151,7 +208,11 @@ pub fn ensure(
         }
     };
     if let Some(w) = app.plugins.waker.clone() {
-        script.set_waker(w);
+        let wrapped: rune::Waker = Arc::new(move || {
+            bump_wake_seq();
+            w();
+        });
+        script.set_waker(wrapped);
     }
     if let Some(e) = script.error() {
         let entry = manifest.app.as_deref().unwrap_or("app.js");
@@ -163,9 +224,11 @@ pub fn ensure(
             script,
             half,
             updater_rev: Cell::new(0),
+            last_polled_version: Cell::new(0),
             compiled: RefCell::new(cached),
         }))
     });
+    bump_wake_seq();
 }
 
 /// Returns the cached [`Compiled`] module bundle for plugin `id`'s running app half when it came
@@ -201,6 +264,21 @@ pub fn upgrade_compiled(id: &str, origin: &Origin, compiled: &Compiled) -> bool 
     })
 }
 
+/// Drops cached post-boot [`Compiled`] bytecode bundles on running app halves whose window
+/// halves no longer need them (`keep(id)` is `false`). Any window half that later wakes or
+/// loads compiles on demand via `lifecycle::compile_sources` or `precompile`.
+pub(super) fn evict_compiled(keep: impl Fn(&str) -> bool) -> usize {
+    HALVES.with_borrow(|h| {
+        let mut evicted = 0usize;
+        for a in h {
+            if !keep(&a.half.id) && a.compiled.borrow_mut().take().is_some() {
+                evicted += 1;
+            }
+        }
+        evicted
+    })
+}
+
 /// Whether plugin `id`'s app half runs.
 pub fn runs(id: &str) -> bool {
     HALVES.with_borrow(|h| h.iter().any(|a| &*a.half.id == id))
@@ -215,6 +293,7 @@ pub fn stop(id: &str) {
         services::reap(&a.half, None);
         services::notifications::reap_app(id);
         services::store::withdraw_owner(id, Kind::App, None);
+        bump_wake_seq();
         crate::plugin_host::contrib::bump();
     }
 }
@@ -254,8 +333,12 @@ fn run_before_quit(app: Option<&App>) {
             any |= fire_half_signal(a, app, "App.BeforeQuit", None);
         }
         if any {
-            let now = POLLED.get();
-            let clock = if now.is_finite() { now } else { 0.0 };
+            let clock = if use_shared_clock() {
+                clock_now(0.0)
+            } else {
+                let now = POLLED.get();
+                if now.is_finite() { now } else { 0.0 }
+            };
             let mut tx = Tx::default();
             for _ in 0..8 {
                 let mut progressed = false;
@@ -318,12 +401,80 @@ fn fire_half_signal(a: &AppHalf, app: Option<&App>, name: &str, payload: Option<
     })
 }
 
-/// Polls every app half once per tick.
-pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
-    if POLLED.get() == now {
+/// Earliest armed JS timer or live deferred-task deadline across all running process-wide app
+/// halves (on the shared [`clock_now`] domain).
+pub(super) fn next_timer_at() -> Option<f64> {
+    HALVES.with_borrow(|halves| {
+        halves
+            .iter()
+            .filter_map(|a| a.script.next_deadline())
+            .reduce(f64::min)
+    })
+}
+
+/// Probes process-wide app halves in a single pass at `app_now` (from [`clock_now`]), returning
+/// `(clean, earliest_next_deadline)` on the shared app-half clock domain.
+///
+/// `clean` is true when app halves have zero pending events, signals, askpass listeners, due
+/// timers/deferred tasks, or waker/script-version advances at `app_now`, and (when a native
+/// menubar is active) `MENUBAR_EPOCH` already matches the current narrow menubar epoch.
+pub(super) fn probe_idle(
+    app: &App,
+    app_now: f64,
+    entry_epoch: u64,
+    entry_store_gen: u64,
+) -> (bool, Option<f64>) {
+    let menubar_active = crate::menubar::is_active();
+    HALVES.with_borrow(|halves| {
+        if halves.is_empty() {
+            if !menubar_active {
+                return (true, None);
+            }
+            let updater_on = crate::updater::shared_enabled();
+            let epoch = menubar_epoch(halves, entry_epoch, entry_store_gen, 0, updater_on);
+            return (MENUBAR_EPOCH.get() == Some(epoch), None);
+        }
+        let updater_rev = crate::updater::revision_untracked(app);
+        let menubar_clean = if menubar_active {
+            let updater_on = crate::updater::shared_enabled();
+            let epoch = menubar_epoch(halves, entry_epoch, entry_store_gen, updater_rev, updater_on);
+            MENUBAR_EPOCH.get() == Some(epoch)
+        } else {
+            true
+        };
+        let mut clean = menubar_clean
+            && APP_HALF_WAKE_SEQ.load(Ordering::Acquire) == LAST_POLLED_WAKE_SEQ.get()
+            && !services::askpass::has_listeners();
+        let cur_closed_seq = services::app_meta::host_window_closed_seq();
+        let cur_removed_seq = services::app_meta::workspace_removed_seq();
+        let mut earliest: Option<f64> = None;
+        for a in halves {
+            if let Some(t) = a.script.next_deadline() {
+                earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
+                clean &= app_now + 1e-6 < t;
+            }
+            if clean {
+                clean = a.updater_rev.get() == updater_rev
+                    && a.half.host_window_closed_seq.get() == cur_closed_seq
+                    && a.half.workspace_removed_seq.get() == cur_removed_seq
+                    && !a.half.procs.has_pending()
+                    && !a.half.watchers.has_pending()
+                    && !a.half.sockets.has_pending()
+                    && a.script.version() == a.last_polled_version.get();
+            }
+        }
+        (clean, earliest)
+    })
+}
+
+/// Polls every app half once per tick on the shared [`clock_now`] domain.
+pub fn poll(app: &App, window_now: f64, tx: &mut Tx) -> bool {
+    let app_now = clock_now(window_now);
+    let entry_wake_seq = APP_HALF_WAKE_SEQ.load(Ordering::Acquire);
+    if POLLED.get() == app_now && entry_wake_seq == LAST_POLLED_WAKE_SEQ.get() {
         return false;
     }
-    POLLED.set(now);
+    POLLED.set(app_now);
     let updater_rev = crate::updater::revision_untracked(app);
     let any_askpass = services::askpass::has_listeners();
     let cur_closed_seq = services::app_meta::host_window_closed_seq();
@@ -432,28 +583,69 @@ pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
             if (watch_more || ws_more) && let Some(w) = &app.plugins.waker {
                 w();
             }
-            let ran = cx::enter(app, || a.script.poll(now, tx)) || ws_ran;
+            let ran = cx::enter(app, || a.script.poll(app_now, tx)) || ws_ran;
+            a.last_polled_version.set(a.script.version());
             changed || before != a.half.epoch.get() || (!a.half.owns_redraw && ran)
         })
     });
-    let halves_len = HALVES.with_borrow(Vec::len);
-    let updater_on = crate::updater::shared_enabled();
-    let epoch = (
-        halves_len,
-        crate::plugin_host::epoch(),
-        services::store::generation(),
-        updater_rev,
-        updater_on,
-    );
-    if changed || MENUBAR_EPOCH.get() != Some(epoch) {
-        MENUBAR_EPOCH.set(Some(epoch));
-        let sig = menubar_sig(app, updater_on);
-        if MENUBAR_SIG.get() != sig {
-            MENUBAR_SIG.set(sig);
-            crate::menubar::refresh_in(Some(app));
+    LAST_POLLED_WAKE_SEQ.set(entry_wake_seq);
+    if crate::menubar::is_active() {
+        let updater_on = crate::updater::shared_enabled();
+        let epoch = HALVES.with_borrow(|halves| {
+            menubar_epoch(
+                halves,
+                crate::plugin_host::epoch(),
+                services::store::generation(),
+                updater_rev,
+                updater_on,
+            )
+        });
+        if (changed && epoch.dynamic.is_some()) || MENUBAR_EPOCH.get() != Some(epoch) {
+            MENUBAR_EPOCH.set(Some(epoch));
+            let sig = menubar_sig(app, updater_on);
+            if MENUBAR_SIG.get() != sig {
+                MENUBAR_SIG.set(sig);
+                crate::menubar::refresh_in(Some(app));
+            }
         }
     }
     changed
+}
+
+fn has_dynamic_menubar_enabled(halves: &[Rc<AppHalf>]) -> bool {
+    halves.iter().any(|a| {
+        a.half
+            .contribs
+            .borrow()
+            .menubar_items
+            .iter()
+            .any(|c| c.key != "updater.check" && c.f("enabled").is_some())
+    })
+}
+
+fn menubar_epoch(
+    halves: &[Rc<AppHalf>],
+    host_epoch: u64,
+    store_gen: u64,
+    updater_rev: u64,
+    updater_on: bool,
+) -> MenubarEpoch {
+    let dynamic = has_dynamic_menubar_enabled(halves).then_some((host_epoch, store_gen, updater_rev));
+    MenubarEpoch {
+        halves_len: halves.len(),
+        contrib_epoch: crate::plugin_host::contrib::epoch(),
+        updater_menu: menu_phase_hash(),
+        updater_on,
+        dynamic,
+    }
+}
+
+/// The updater's discrete menu phase (Checking…, Downloading…, Restart to Update…), hashed.
+fn menu_phase_hash() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    crate::updater::menu_item().hash(&mut h);
+    h.finish()
 }
 
 fn menubar_sig(app: &App, updater_on: bool) -> u64 {
@@ -474,6 +666,9 @@ fn menubar_sig(app: &App, updater_on: bool) -> u64 {
         for (key, spec, enabled_fn) in items {
             key.hash(&mut h);
             spec.label.hash(&mut h);
+            if key == "updater.check" {
+                crate::updater::menu_item().hash(&mut h);
+            }
             spec.order.hash(&mut h);
             spec.after.hash(&mut h);
             spec.bind.hash(&mut h);
@@ -496,6 +691,9 @@ fn menubar_sig(app: &App, updater_on: bool) -> u64 {
         for item in &c.menubar_items {
             item.key.hash(&mut h);
             item.spec.label.hash(&mut h);
+            if item.key == "updater.check" {
+                crate::updater::menu_item().hash(&mut h);
+            }
             item.spec.order.hash(&mut h);
             item.spec.after.hash(&mut h);
             item.spec.bind.hash(&mut h);

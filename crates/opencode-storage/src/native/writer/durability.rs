@@ -510,7 +510,8 @@ impl Writer {
     fn take_journaled_docs_for_commit_soon(&mut self, batches: &mut Vec<Batch>) -> (Vec<(String, DocValue)>, Option<Instant>) {
         let mut deferred = Vec::new();
         let prev_due = self.timers.get("docs").and_then(|t| t.map(|(_, d)| d));
-        if let wb::WriteBehindState::Scheduled { pending, .. } = &mut self.docs {
+        if let wb::WriteBehindState::Scheduled(s) = &mut self.docs {
+            let pending = &mut s.pending;
             let mut flush_now = IndexMap::new();
             let mut defer = Vec::new();
             for (k, v) in std::mem::take(pending) {
@@ -556,7 +557,7 @@ impl Writer {
         let t = Instant::now();
         // Through the storage's kept descriptor (`dbfile`): one opened and closed here would drop the
         // connection's locks on POSIX.
-        let synced = self.conn.path().map(std::path::PathBuf::from).ok_or(std::io::ErrorKind::NotFound.into()).and_then(|p| super::super::dbfile::get(&p)).and_then(|f| f.sync_all());
+        let synced = self.conn.path().map(std::path::PathBuf::from).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)).and_then(|p| super::super::dbfile::get(&p)).and_then(|f| f.sync_all());
         rune_core::marks::mark("storage.reservation.synced");
         match synced {
             Ok(()) => self.reservation = Reservation::Durable,

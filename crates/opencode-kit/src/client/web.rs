@@ -17,7 +17,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::sse::{FRAME_LIMIT, FrameAccumulator, FrameOutcome};
-use super::worker::{CONNECT_TIMEOUT, Handshake, StreamEffect, StreamEvent, StreamState, stream_step};
+use super::worker::{CONNECT_TIMEOUT, FrameDelivery, StreamEffect, StreamEvent, StreamState, deliver_frame_effects, stream_step};
 use super::{Incoming, Server};
 use crate::wire_error::{WireError, WireKind};
 
@@ -469,7 +469,8 @@ async fn events(
         return Err(down(WireKind::Status { status: response.status(), tag: None, message: None }));
     }
     let content_type = response.headers().get("content-type").ok().flatten().unwrap_or_default();
-    if !content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream") {
+    let event_stream = b"text/event-stream";
+    if !content_type.trim_start().as_bytes().get(..event_stream.len()).is_some_and(|head| head.eq_ignore_ascii_case(event_stream)) {
         let what = super::http::kind_of(&content_type, false);
         return Err(down(WireKind::NotOpenCode { status: response.status(), what }));
     }
@@ -511,34 +512,9 @@ async fn events(
                 FrameOutcome::Event(event) => event,
                 FrameOutcome::Error(err) => return Err(err),
             };
-            let connected = matches!(&message, Incoming::Event { ty, .. } if ty == "server.connected");
-            let mut pending_frame = Some(message);
-            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
-                match effect {
-                    StreamEffect::DeliverHandshake(h) => {
-                        guard.mark_connected();
-                        let msg = match h {
-                            Handshake::Opened => Incoming::Opened,
-                            Handshake::Reconnected => Incoming::Reconnected,
-                        };
-                        if inbox.send(msg).is_err() {
-                            stream_step(state, StreamEvent::Closed);
-                            return Ok(());
-                        }
-                        woke = true;
-                    }
-                    StreamEffect::DeliverFrame => {
-                        if let Some(msg) = pending_frame.take() {
-                            if inbox.send(msg).is_err() {
-                                stream_step(state, StreamEvent::Closed);
-                                return Ok(());
-                            }
-                            woke = true;
-                        }
-                    }
-                    StreamEffect::RejectHandshake(err) => return Err(err),
-                    _ => {}
-                }
+            match deliver_frame_effects(state, message, inbox, || guard.mark_connected())? {
+                FrameDelivery::InboxClosed => return Ok(()),
+                FrameDelivery::Delivered(sent) => woke |= sent,
             }
         }
         if woke {

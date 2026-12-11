@@ -65,29 +65,22 @@ pub fn trigger_label(row: &AutomationInfo) -> String {
             t!("automations.trigger.every", interval = interval)
         }
         AutomationTrigger::Cron { cron, .. } => {
-            let (base, kind) = match describe_cron(cron) {
+            let (mut base, kind) = match describe_cron(cron) {
                 Some(desc) => (desc.label, desc.zone_kind),
                 None => (cron.clone(), CronZoneKind::Clock),
             };
             let tz = row.tz.trim();
             if !tz.is_empty() && cron_zone_differs(row, cron, kind) {
-                format!("{base} {tz}")
-            } else {
-                base
+                // Append in place: reuses `base`'s buffer instead of a second `format!` string.
+                base.reserve_exact(1 + tz.len());
+                base.push(' ');
+                base.push_str(tz);
             }
+            base
         }
         AutomationTrigger::Event { server, event, .. } => {
             t!("automations.trigger.event", event = event, server = server)
         }
-    }
-}
-
-/// The raw cron text of a cron trigger whose label is a description of it, for the inspector to
-/// show beside the description. One with no description is already its own label.
-pub fn described_cron(row: &AutomationInfo) -> Option<&str> {
-    match &row.trigger {
-        AutomationTrigger::Cron { cron, .. } if describe_cron(cron).is_some() => Some(cron.as_str()),
-        _ => None,
     }
 }
 
@@ -243,17 +236,12 @@ fn parse_cron_field(raw: &str, min: u32, max: u32, dow: bool) -> Option<Vec<u32>
 }
 
 fn parse_cron_atom(s: &str, dow: bool) -> Option<u32> {
-    if dow {
-        match s.to_ascii_uppercase().as_str() {
-            "SUN" => return Some(0),
-            "MON" => return Some(1),
-            "TUE" => return Some(2),
-            "WED" => return Some(3),
-            "THU" => return Some(4),
-            "FRI" => return Some(5),
-            "SAT" => return Some(6),
-            _ => {}
-        }
+    const DOW_NAMES: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    if dow
+        && s.len() == 3
+        && let Some(i) = DOW_NAMES.iter().position(|d| d.eq_ignore_ascii_case(s))
+    {
+        return Some(i as u32);
     }
     let n: u32 = s.parse().ok()?;
     if dow && n == 7 { Some(0) } else { Some(n) }
@@ -264,11 +252,13 @@ fn wall_clock(at: &str, row: &AutomationInfo) -> String {
         return format_date(instant);
     }
     if let Some(m) = parse_iso_wall_clock(at) {
-        let base = date::format(Style::DateTime, m);
+        let mut base = date::format(Style::DateTime, m);
         let tz = row.tz.trim();
         let ref_ms = reference_ms(row);
         if !tz.is_empty() && zone_differs_from_local(tz, ref_ms) {
-            return format!("{base} {tz}");
+            base.reserve_exact(1 + tz.len());
+            base.push(' ');
+            base.push_str(tz);
         }
         return base;
     }
@@ -394,7 +384,7 @@ pub fn instant_zone_tooltip(at_ms: i64, tz: &str) -> (String, Option<String>) {
 
     if tz.is_empty() {
         let primary = match local_name {
-            Some(name) => format!("{name} ({offset})"),
+            Some(name) => [name, " (", offset.as_str(), ")"].concat(),
             None => offset,
         };
         return (primary, None);
@@ -408,16 +398,16 @@ pub fn instant_zone_tooltip(at_ms: i64, tz: &str) -> (String, Option<String>) {
         let primary = if is_utc_zone(tz) && local.offset == 0 {
             tz.to_owned()
         } else {
-            format!("{tz} ({offset})")
+            [tz, " (", offset.as_str(), ")"].concat()
         };
         return (primary, None);
     }
 
     let local_row = match local_name {
-        Some(name) => format!("Local · {name} ({offset})"),
-        None => format!("Local ({offset})"),
+        Some(name) => ["Local · ", name, " (", offset.as_str(), ")"].concat(),
+        None => ["Local (", offset.as_str(), ")"].concat(),
     };
-    (local_row, Some(format!("Automation · {tz}")))
+    (local_row, Some(["Automation · ", tz].concat()))
 }
 
 fn reference_ms(row: &AutomationInfo) -> i64 {
@@ -493,11 +483,27 @@ fn cron_matches_local_instant(cron: &str, instant_ms: i64) -> Option<bool> {
     )
 }
 
+const UTC_ZONES: [&str; 15] = [
+    "UTC",
+    "ETC/UTC",
+    "ETC/UCT",
+    "UCT",
+    "GMT",
+    "ETC/GMT",
+    "ETC/GMT+0",
+    "ETC/GMT-0",
+    "ETC/GMT0",
+    "GMT0",
+    "GMT+0",
+    "GMT-0",
+    "UTC+0",
+    "UTC-0",
+    "Z",
+];
+
 fn is_utc_zone(tz: &str) -> bool {
-    matches!(
-        tz.trim().to_ascii_uppercase().as_str(),
-        "UTC" | "ETC/UTC" | "ETC/UCT" | "UCT" | "GMT" | "ETC/GMT" | "ETC/GMT+0" | "ETC/GMT-0" | "ETC/GMT0" | "GMT0" | "GMT+0" | "GMT-0" | "UTC+0" | "UTC-0" | "Z"
-    )
+    let trimmed = tz.trim();
+    UTC_ZONES.iter().any(|z| z.eq_ignore_ascii_case(trimmed))
 }
 
 fn tz_eq(a: &str, b: &str) -> bool {
@@ -513,8 +519,8 @@ fn fixed_tz_offset(tz: &str) -> Option<i32> {
     if t.starts_with(['+', '-']) {
         return parse_hhmm_offset(t);
     }
-    let upper = t.to_ascii_uppercase();
-    if let Some(rest) = upper.strip_prefix("ETC/GMT") {
+    if t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("ETC/GMT")) {
+        let rest = &t[7..];
         // IANA Etc/GMT uses POSIX signs: Etc/GMT+5 is UTC-5, Etc/GMT-3 is UTC+3.
         let (sign, digits) = match rest.as_bytes().first()? {
             b'+' => (-1i32, &rest[1..]),
@@ -527,10 +533,10 @@ fn fixed_tz_offset(tz: &str) -> Option<i32> {
         let hours: i32 = digits.parse().ok()?;
         return (hours <= 14).then_some(sign * hours * 3600);
     }
-    if let Some(rest) = upper.strip_prefix("UTC").or_else(|| upper.strip_prefix("GMT"))
-        && rest.starts_with(['+', '-'])
+    if t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("UTC") || p.eq_ignore_ascii_case("GMT"))
+        && t[3..].starts_with(['+', '-'])
     {
-        return parse_hhmm_offset(rest);
+        return parse_hhmm_offset(&t[3..]);
     }
     None
 }
@@ -628,21 +634,6 @@ pub fn relative_time(at_ms: i64, now_ms: i64) -> String {
         .unwrap_or_else(|| date::relative(days, Unit::Day))
 }
 
-/// How long until `at` in the list's chip: "5m", "2h", "3d", at least 1 (format.ts:shortDuration).
-/// Official writes it with `Intl.NumberFormat`'s narrow units; the sidebar's elapsed times are
-/// the same narrow forms, translated.
-pub fn short_duration(at_ms: i64, now_ms: i64) -> String {
-    let minutes = (((at_ms - now_ms) as f64 / 60_000.0).round() as i64).max(1);
-    let count = |per: f64| ((minutes as f64 / per).round() as u64).max(1);
-    if minutes < 60 {
-        return opencode_i18n::plural!("sidebar.inbox.elapsed.minutes", count(1.0));
-    }
-    if minutes < 1440 {
-        return opencode_i18n::plural!("sidebar.inbox.elapsed.hours", count(60.0));
-    }
-    opencode_i18n::plural!("sidebar.inbox.elapsed.days", count(1440.0))
-}
-
 /// Status string for the inspector subtitle (format.ts:statusLabel).
 pub fn status_label(row: &AutomationInfo) -> &'static str {
     match (row.status, row.last_outcome) {
@@ -651,51 +642,6 @@ pub fn status_label(row: &AutomationInfo) -> &'static str {
         (AutomationStatus::Active, _) => t!("automations.status.active"),
         (AutomationStatus::Paused, _) => t!("automations.status.paused"),
         (AutomationStatus::Done, _) => t!("automations.status.done"),
-    }
-}
-
-/// What a run that didn't simply fire says beside its time; a run that fired says nothing.
-pub fn outcome_note(outcome: Option<AutomationOutcome>) -> Option<&'static str> {
-    match outcome? {
-        AutomationOutcome::Fired => None,
-        AutomationOutcome::Late => Some(t!("rune.automations.outcome.late")),
-        AutomationOutcome::Skipped => Some(t!("rune.automations.outcome.skipped")),
-        AutomationOutcome::Disabled => Some(t!("rune.automations.outcome.disabled")),
-        AutomationOutcome::Failed => Some(t!("automations.note.failed")),
-        AutomationOutcome::Expired => Some(t!("automations.status.expired")),
-    }
-}
-
-/// The session a run woke, from the first line of its output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Delivery<'a> {
-    Prompted(&'a str),
-    Subagent(&'a str),
-}
-
-impl<'a> Delivery<'a> {
-    pub fn session(self) -> &'a str {
-        match self {
-            Self::Prompted(id) | Self::Subagent(id) => id,
-        }
-    }
-}
-
-/// A run's output as the session it woke and what it logged after: the server writes
-/// `Prompted <session>` or `Started subagent <session>` as the first line
-/// (packages/core/src/automation.ts:217 `deliverySummary`). Output that starts any other way is
-/// all log.
-pub fn split_output(output: &str) -> (Option<Delivery<'_>>, &str) {
-    let (first, rest) = output.split_once('\n').unwrap_or((output, ""));
-    let session = |id: &'_ str| id.starts_with("ses_") && !id.contains(char::is_whitespace);
-    let delivery = first
-        .strip_prefix("Started subagent ")
-        .filter(|id| session(id))
-        .map(Delivery::Subagent)
-        .or_else(|| first.strip_prefix("Prompted ").filter(|id| session(id)).map(Delivery::Prompted));
-    match delivery {
-        Some(delivery) => (Some(delivery), rest),
-        None => (None, output),
     }
 }
 

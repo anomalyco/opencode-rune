@@ -219,7 +219,16 @@ pub fn files_main<H: FilesHost + PopupHost + 'static>(
         .h_full()
         .child(toolbar)
         .child(el().w_full().h(0.5).fill(p.border_muted));
-    out.child(code_area(s, p, session_id, ws, path, false, notes))
+    out.child(code_area_on(
+        s,
+        p,
+        session_id,
+        ws,
+        path,
+        false,
+        notes,
+        Route::NarrowFiles,
+    ))
 }
 
 /// Alias for [`code_area`]: renders the open file view with optional line comments `notes`.
@@ -235,6 +244,15 @@ pub fn view<H: FilesHost + PopupHost + 'static>(
     code_area(s, p, session_id, ws, path, artifact, notes)
 }
 
+/// Where an open file's code area draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// A docked tab or a plugin's `ui.codeView`.
+    Panel,
+    /// The narrow window's Files view (`narrow.rs`), the `PoseOnly` scroll pilot's one route.
+    NarrowFiles,
+}
+
 /// The open file under the panel's own header (`ui.codeView`): its find bar while open, then a
 /// plugin's viewer, the rendered Markdown or the code. `artifact` puts a Markdown file's
 /// source / preview toggle above it, as Desktop's artifact toolbar does.
@@ -246,6 +264,20 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
     path: &str,
     artifact: bool,
     notes: Option<Rc<dyn LineNotes<H>>>,
+) -> El {
+    code_area_on(s, p, session_id, ws, path, artifact, notes, Route::Panel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_area_on<H: FilesHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    session_id: &str,
+    ws: &SessionFiles,
+    path: &str,
+    artifact: bool,
+    notes: Option<Rc<dyn LineNotes<H>>>,
+    route: Route,
 ) -> El {
     let doc = ws.docs.get(path);
     if let Some(d) = doc {
@@ -324,12 +356,21 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
         return out.child(view);
     }
     if let Some(page) = ws.shown_html(path) {
-        let find = if doc.is_some_and(|d| d.find_open()) {
+        let find_open = doc.is_some_and(CodeDocState::find_open);
+        let find = if find_open {
             &ws.html_find
         } else {
             &label_find::LabelFind::Closed
         };
-        return out.child(over(html::view(session_id, path, p, page, find.painter(p)), bar));
+        let pose_layer = if !find_open && bar.is_none() && page.is_pose_scroll_certified() {
+            s.html_pose_layer_id(p, session_id, path)
+        } else {
+            None
+        };
+        return out.child(over(
+            html::view(session_id, path, p, page, pose_layer, find.painter(p)),
+            bar,
+        ));
     }
     if let Some(table) = ws.shown_table(path) {
         let painter = if doc.is_some_and(|d| d.find_open()) {
@@ -358,7 +399,7 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
         return out.child(image::stage(s, p, img));
     }
     if evicted_picture.is_some() {
-        if s.is_live() && s.session_directory(session_id).is_some_and(|d| !d.is_empty()) {
+        if s.is_live() && crate::data::read_directory(s, session_id, path).is_some() {
             let is_vis = s.visible_file_tabs().iter().any(|(sid, p)| sid == session_id && p == path);
             if is_vis || (s.side_open() && !ws.tab_opened.contains(path)) {
                 s.files_untracked().request_mounted_image(session_id, path);
@@ -394,6 +435,15 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
     .trace(trace::hooks());
     if let Some(notes) = notes {
         viewer = viewer.notes(notes);
+    }
+    // `C9-2` Phase 1: only the narrow Files view's plain source (every rendered, media, table,
+    // diagram, HTML and plugin viewer returned above) joins the `PoseOnly` scroll pilot, and
+    // only while Find's bar is closed; the host certifies ownership and the document.
+    if route == Route::NarrowFiles && !artifact {
+        let layer = doc
+            .filter(|d| bar.is_none() && !d.find_open())
+            .and_then(|_| s.code_pose_layer_id(p, session_id, path));
+        viewer = viewer.pose_scroll(layer);
     }
     // An artifact view draws its code on `bg-layer-01`, under the rows and past the last
     // (`--opencode-diffs-bg`, `gui-plugins/src/file/artifact-view.css:3-7`). Plain text and code,

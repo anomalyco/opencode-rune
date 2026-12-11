@@ -63,7 +63,7 @@ pub fn ensure_band_keys(bands: usize) {
     }
     .min(MAX_INTERNED_BANDS);
     let mut vec: Vec<Box<str>> = Vec::with_capacity(cap);
-    vec.extend(guard.iter().cloned());
+    vec.extend_from_slice(&guard);
     for b in guard.len()..cap {
         vec.push(format!("cb{b}").into_boxed_str());
     }
@@ -104,7 +104,8 @@ pub fn fresh_line_ids(count: usize) -> Arc<[u32]> {
         return Arc::from([]);
     }
     let base = next_line_id_base(count);
-    (base..base.saturating_add(count)).collect::<Vec<_>>().into()
+    // `Range<u32>` is `TrustedLen`, so `Arc<[u32]>` collects in one exact allocation.
+    (base..base.saturating_add(count)).collect()
 }
 
 /// Snapshot of a [`CodeDocState`](crate::CodeDocState) before a background read, so the worker
@@ -367,7 +368,7 @@ impl PreparedDiffDoc {
             && current.expand_mode() == expand_mode
             && self.hide_file_headers == current.hide_file_headers
             && self.prepared.files() == current.files()
-            && current.syntax.attached_matches(&self.syntax.attached)
+            && current.syntax.attached_matches(&self.syntax, current.only())
     }
 
     pub fn into_state(self) -> DiffDocState {

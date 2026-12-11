@@ -2,14 +2,19 @@
 //! `reconcile_sessions`, so unchanged frames do zero allocations, zero SipHash passes, zero
 //! `O(sessions)` map scans, and zero `get_mut(&BROWSER_RPC)` writes.
 
+mod poll;
+
 use rune::Tracked;
 use rune::time::Instant;
 
-use super::reconcile::session_running_on;
-use super::session::{MAX_GLOBAL_IDLE_CAPTURE_BYTES, is_idle_evictable};
+use super::session::MAX_GLOBAL_IDLE_CAPTURE_BYTES;
 use super::workers::connected_bases_version;
 use super::{BROWSER_RPC, BrowserRpcState};
 use crate::App;
+
+pub(super) use poll::{
+    carry_forward_cdp_rpc_ver, finish_step4, is_dormant_poll, step4_pre, step4_quiet, tabs_sync_stamp,
+};
 
 /// Bit in [`ReconcileStamp::flags`] tracking `app.stops.active_sync.synced()`.
 const FLAG_ACTIVE_SYNC: u8 = 1 << 4;
@@ -45,18 +50,33 @@ pub(super) fn hash_pair(a: &str, b: &str) -> u64 {
     mix64(fold_bytes(h ^ 0xff, b.as_bytes()))
 }
 
+const SUMMARY_IMMEDIATE_WORK: u8 = 1 << 0;
+const SUMMARY_ANY_ATTACHED: u8 = 1 << 1;
+const SUMMARY_ANY_AGENT_TAB: u8 = 1 << 2;
+const SUMMARY_ANY_REMOTE: u8 = 1 << 3;
+const SUMMARY_CAPTURES_OVER_CAP: u8 = 1 << 4;
+
 /// Cached O(1) summary of `BrowserRpcState::sessions` keyed by `BROWSER_RPC` slot version,
 /// eliminating per-frame `O(sessions)` scans in `reconcile_stamp`, `step4_quiet`, and
 /// `busy_wire_summary`.
 #[derive(Clone, Copy)]
 pub(super) struct SessionSummary {
-    pub(super) has_immediate_work: bool,
-    pub(super) any_attached: bool,
-    pub(super) any_agent_tab: bool,
-    pub(super) any_remote: bool,
-    pub(super) any_wire_tabs: bool,
-    pub(super) captures_over_cap: bool,
     pub(super) earliest_deadline: Option<Instant>,
+    pub(super) any_wire_tabs: bool,
+    flags: u8,
+}
+
+impl SessionSummary {
+    #[inline]
+    const fn has_immediate_work(self) -> bool { self.flags & SUMMARY_IMMEDIATE_WORK != 0 }
+    #[inline]
+    const fn any_attached(self) -> bool { self.flags & SUMMARY_ANY_ATTACHED != 0 }
+    #[inline]
+    const fn any_agent_tab(self) -> bool { self.flags & SUMMARY_ANY_AGENT_TAB != 0 }
+    #[inline]
+    const fn any_remote(self) -> bool { self.flags & SUMMARY_ANY_REMOTE != 0 }
+    #[inline]
+    const fn captures_over_cap(self) -> bool { self.flags & SUMMARY_CAPTURES_OVER_CAP != 0 }
 }
 
 pub(super) fn session_summary(st: &BrowserRpcState, rpc_ver: u64) -> SessionSummary {
@@ -65,25 +85,22 @@ pub(super) fn session_summary(st: &BrowserRpcState, rpc_ver: u64) -> SessionSumm
     {
         return cached;
     }
-    let mut has_immediate_work = false;
-    let mut any_attached = false;
-    let mut any_agent_tab = false;
-    let mut any_remote = false;
+    let mut flags = 0u8;
     let mut any_wire_tabs = false;
     let mut capture_bytes: usize = 0;
     let mut earliest_deadline: Option<Instant> = None;
     for ((k, _), att) in &st.sessions {
         if !(k.is_sidecar() && att.server.is_local()) {
-            any_remote = true;
+            flags |= SUMMARY_ANY_REMOTE;
         }
         if !att.host_to_wire.is_empty() {
             any_wire_tabs = true;
         }
         if att.attach.is_attached() {
-            any_attached = true;
+            flags |= SUMMARY_ANY_ATTACHED;
         }
         if att.agent_tab_id.is_some() {
-            any_agent_tab = true;
+            flags |= SUMMARY_ANY_AGENT_TAB;
         }
         if !att.bootstrap_frame_reqs.is_empty()
             || !att.pending_close_tabs.is_empty()
@@ -94,26 +111,20 @@ pub(super) fn session_summary(st: &BrowserRpcState, rpc_ver: u64) -> SessionSumm
             || att.trace_recording.as_ref().is_some_and(|r| r.auto_stopped.is_none())
             || att.cpu_started.values().any(|r| r.auto_stopped.is_none())
         {
-            has_immediate_work = true;
+            flags |= SUMMARY_IMMEDIATE_WORK;
         }
         if let Some(deadline) = att.attach.next_deadline() {
             earliest_deadline = Some(earliest_deadline.map_or(deadline, |cur| cur.min(deadline)));
         }
-        for list in att.captures.values() {
-            for c in list {
-                capture_bytes = capture_bytes.saturating_add(c.bytes.len());
-            }
-        }
+        capture_bytes = capture_bytes.saturating_add(super::session::payload_bytes(&att.captures));
     }
-    let summary = SessionSummary {
-        has_immediate_work,
-        any_attached,
-        any_agent_tab,
-        any_remote,
-        any_wire_tabs,
-        captures_over_cap: capture_bytes > MAX_GLOBAL_IDLE_CAPTURE_BYTES,
-        earliest_deadline,
-    };
+    for preserved in st.preserved_captures.values() {
+        capture_bytes = capture_bytes.saturating_add(super::session::payload_bytes(&preserved.captures));
+    }
+    if capture_bytes > MAX_GLOBAL_IDLE_CAPTURE_BYTES {
+        flags |= SUMMARY_CAPTURES_OVER_CAP;
+    }
+    let summary = SessionSummary { earliest_deadline, any_wire_tabs, flags };
     st.session_summary.set(Some((rpc_ver, summary)));
     summary
 }
@@ -262,81 +273,6 @@ pub(super) struct Step4Pre {
     side_ver: u64,
 }
 
-pub(super) fn step4_pre(app: &App) -> Step4Pre {
-    Step4Pre {
-        rpc_ver: app.kernel.slots.version(&BROWSER_RPC),
-        browser_ver: super::super::poll_fast::effective_browser_cell(app).1,
-        side_ver: crate::panels::structural_version(app).1,
-    }
-}
-
-/// Advances `reconcile_stamp`, `tabs_sync_stamp`, and (when `pure_cdp` added zero OOPIF
-/// bootstrap requests or dirty sessions) `session_summary`, `holds_quiet_cache`, and
-/// `holds_busy_cache` across step 3 CDP ingestion so ordinary console/network traffic stays O(1)
-/// on quiet frames.
-pub(super) fn carry_forward_cdp_rpc_ver(
-    app: &App,
-    pre_rpc_ver: u64,
-    post_rpc_ver: u64,
-    pure_cdp: bool,
-) {
-    if pre_rpc_ver == post_rpc_ver {
-        return;
-    }
-    let st = app.kernel.slots.untracked(&BROWSER_RPC);
-    if let Some(mut rs) = st.reconcile_stamp.get()
-        && rs.rpc_ver == pre_rpc_ver
-    {
-        rs.rpc_ver = post_rpc_ver;
-        st.reconcile_stamp.set(Some(rs));
-    }
-    if let Some(mut ts) = st.tabs_sync_stamp.get()
-        && ts.rpc_ver == pre_rpc_ver
-    {
-        ts.rpc_ver = post_rpc_ver;
-        st.tabs_sync_stamp.set(Some(ts));
-    }
-    if pure_cdp {
-        if let Some((ver, summary)) = st.session_summary.get()
-            && ver == pre_rpc_ver
-        {
-            st.session_summary.set(Some((post_rpc_ver, summary)));
-        }
-        if let Some((mut hs, wake)) = st.holds_quiet_cache.get()
-            && hs.busy_key.rpc_ver == pre_rpc_ver
-        {
-            hs.busy_key.rpc_ver = post_rpc_ver;
-            st.holds_quiet_cache.set(Some((hs, wake)));
-        }
-        if let Some(mut cache) = st.holds_busy_cache.get()
-            && cache.key.rpc_ver == pre_rpc_ver
-        {
-            cache.key.rpc_ver = post_rpc_ver;
-            st.holds_busy_cache.set(Some(cache));
-        }
-    }
-}
-
-/// Records `tabs_sync_stamp` only when neither `browser` nor `panels::SIDE` moved during step 4
-/// (otherwise clears it to `None` so one more settle pass runs next frame), and carries forward
-/// `reconcile_stamp.rpc_ver` on pure tab-inventory syncs to avoid step 2 <-> step 4 ping-pong.
-pub(super) fn finish_step4(app: &App, pre: Step4Pre, mutated_state: bool, had_tick_effects: bool) {
-    let post_rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
-    let settled = pre.browser_ver == super::super::poll_fast::effective_browser_cell(app).1
-        && pre.side_ver == crate::panels::structural_version(app).1;
-    let st = app.kernel.slots.untracked(&BROWSER_RPC);
-    if !mutated_state
-        && !had_tick_effects
-        && settled
-        && let Some(mut rs) = st.reconcile_stamp.get()
-        && rs.rpc_ver == pre.rpc_ver
-    {
-        rs.rpc_ver = post_rpc_ver;
-        st.reconcile_stamp.set(Some(rs));
-    }
-    st.tabs_sync_stamp.set(settled.then(|| tabs_sync_stamp(app, post_rpc_ver)));
-}
-
 /// Order-independent `(xor, count)` of sessions owning at least one live non-private browser tab,
 /// cached by `app.workspace_panes.browser` version (O(1) on quiet frames, zero SipHash on ticks)
 /// while still avoiding invalidating `ReconcileStamp` on CEF frame paints, URL edits, or title ticks.
@@ -367,7 +303,7 @@ fn live_browser_tabs_stamp(app: &App, st: &BrowserRpcState) -> (u64, u32) {
 pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState) -> ReconcileStamp {
     let rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
     let host = &Tracked::untracked(&app.workspace_panes.browser).host;
-    let any_remote = session_summary(st, rpc_ver).any_remote;
+    let any_remote = session_summary(st, rpc_ver).any_remote();
     let flags = u8::from(host.engine_caps_known())
         | (u8::from(host.engine_remote_proxy()) << 1)
         | (u8::from(host.message_waker().is_some()) << 2)
@@ -399,172 +335,9 @@ pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState) -> ReconcileStamp
     }
 }
 
-pub(super) fn tabs_sync_stamp(app: &App, rpc_ver: u64) -> TabsSyncStamp {
-    let st = app.kernel.slots.untracked(&BROWSER_RPC);
-    let (checkout, tabs, sessions, launch) = if session_summary(st, rpc_ver).any_wire_tabs {
-        (
-            cell(app.checkout.tracked()),
-            cell(&app.tabs),
-            crate::session_cost::sessions_structural_version(app),
-            cell(&app.launch),
-        )
-    } else {
-        ((0, 0), (0, 0), (0, 0), (0, 0))
-    };
-    TabsSyncStamp {
-        rpc_ver,
-        browser: super::super::poll_fast::effective_browser_cell(app),
-        side_ver: crate::panels::structural_version(app).1,
-        checkout,
-        tabs,
-        sessions,
-        launch,
-        agent_tools: Tracked::untracked(&app.workspace_panes.browser).host.engine_agent_tools(),
-    }
-}
-
-/// Narrow order-independent `(xor, count)` of busy active-server sessions that currently own a
-/// live `agent_tab_id`, mirroring `poll_fast::transcript_busy_hash` via `app.transcript_edits`
-/// so foreground streaming token deltas on unrelated sessions (or on an already-busy held
-/// session) never bust `HoldsQuietStamp`.
-fn holds_transcript_busy(
-    app: &App,
-    st: &BrowserRpcState,
-    busy_key: HoldsBusyKey,
-    any_agent_tab: bool,
-) -> (u64, u32) {
-    if !any_agent_tab {
-        return (0, 0);
-    }
-    let transcripts_cell = cell(&app.transcripts);
-    if let Some(prev) = st.holds_busy_cache.get()
-        && prev.key == busy_key
-    {
-        if prev.transcripts == transcripts_cell {
-            return prev.busy;
-        }
-        if !prev.has_active_agent {
-            st.holds_busy_cache.set(Some(HoldsBusyCache { transcripts: transcripts_cell, ..prev }));
-            return prev.busy;
-        }
-        if prev.transcripts.0 == transcripts_cell.0
-            && let Some(ids) = app.transcript_edits.edited_sessions(
-                transcripts_cell.0,
-                prev.transcripts.1,
-                transcripts_cell.1,
-            )
-        {
-            let active_srv = crate::servers::runtime::active(app);
-            let touches_agent = st.sessions.iter().any(|((srv, ksid), att)| {
-                att.agent_tab_id.is_some()
-                    && srv == active_srv
-                    && ids.contains(&ksid.as_str())
-            });
-            if !touches_agent {
-                st.holds_busy_cache.set(Some(HoldsBusyCache { transcripts: transcripts_cell, ..prev }));
-                return prev.busy;
-            }
-        }
-    }
-    let active_srv = crate::servers::runtime::active(app);
-    let host = &Tracked::untracked(&app.workspace_panes.browser).host;
-    let mut has_active_agent = false;
-    let (mut xor, mut cnt) = (0u64, 0u32);
-    for ((srv, sid), att) in &st.sessions {
-        if srv == active_srv
-            && let Some(wid) = att.agent_tab_id.as_deref()
-            && let Some(&hid) = att.wire_to_host.get(wid)
-            && host.tab(hid).is_some()
-        {
-            has_active_agent = true;
-            if app.session_busy(sid) {
-                xor ^= hash_str(sid);
-                cnt = cnt.wrapping_add(1);
-            }
-        }
-    }
-    let busy = (xor, cnt);
-    st.holds_busy_cache.set(Some(HoldsBusyCache {
-        key: busy_key,
-        transcripts: transcripts_cell,
-        has_active_agent,
-        busy,
-    }));
-    busy
-}
-
-/// Returns `Some(earliest_wake)` when step 4 of `poll` has zero pending work and can skip taking
-/// `get_mut(&BROWSER_RPC)`; returns `None` when step 4 must run. O(1) on quiet frames.
-pub(super) fn step4_quiet(
-    app: &App,
-    st: &BrowserRpcState,
-    now: Instant,
-    rpc_ver: u64,
-    tabs_stamp: TabsSyncStamp,
-) -> Option<Option<Instant>> {
-    if !st.router.dirty_sync_sessions.is_empty() {
-        return None;
-    }
-    let summary = session_summary(st, rpc_ver);
-    let tabs_synced = st.tabs_sync_stamp.get() == Some(tabs_stamp);
-    if summary.has_immediate_work
-        || (summary.any_attached && !tabs_synced)
-        || summary.earliest_deadline.is_some_and(|d| now >= d)
-    {
-        return None;
-    }
-    let mut earliest_wake = summary.earliest_deadline;
-    if summary.captures_over_cap {
-        let active_server = crate::servers::runtime::active(app);
-        let active_root = app.active_session_id().map(|sid| app.panel_root(sid));
-        let any_evictable = st.sessions.iter().any(|((srv, sid), att)| {
-            if !is_idle_evictable(att) {
-                return false;
-            }
-            let protected = if srv == active_server {
-                active_root == Some(app.panel_root(sid)) || app.session_busy(sid) || app.subtree_busy(sid)
-            } else {
-                session_running_on(app, srv, sid)
-            };
-            !protected
-        });
-        if any_evictable {
-            return None;
-        }
-    }
-    if !st.holds.is_empty() || summary.any_agent_tab {
-        let busy_key = HoldsBusyKey {
-            rpc_ver,
-            browser: tabs_stamp.browser,
-            checkout: cell(app.checkout.tracked()),
-            source: cell(&app.source),
-            stops: cell(&app.stops),
-            running: cell(&app.running),
-            inboxes: cell(&app.inboxes),
-            starts: cell(&app.queue.starts),
-            unsent: cell(&app.unsent),
-        };
-        let hs = HoldsQuietStamp {
-            busy_key,
-            transcript_busy: holds_transcript_busy(app, st, busy_key, summary.any_agent_tab),
-            parked_stamp: app.checkout.parked_browser_rpc_stamp(),
-        };
-        let hold_wake = if let Some((prev_hs, prev_wake)) = st.holds_quiet_cache.get()
-            && prev_hs == hs
-            && prev_wake.is_none_or(|w| now < w)
-        {
-            prev_wake
-        } else {
-            let Some(w) = st.holds.quiet_wake(app, &st.sessions, now) else {
-                st.holds_quiet_cache.set(None);
-                return None;
-            };
-            st.holds_quiet_cache.set(Some((hs, w)));
-            w
-        };
-        if let Some(w) = hold_wake {
-            earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
-        }
-    }
-    Some(earliest_wake)
-}
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<SessionSummary>() <= 24);
+    assert!(std::mem::size_of::<TabsSyncStamp>() <= 104);
+    assert!(std::mem::size_of::<Step4Pre>() <= 24);
+};

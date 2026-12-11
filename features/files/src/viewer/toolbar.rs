@@ -104,7 +104,7 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
     let mark = match rune_theme_opencode::app_icons::named(cur.icon, p.dark) {
         _ if cur.busy => Loader::new().size(14.0).build(&kit(p)),
         Some(glyph) => icon(glyph, 16.0),
-        None => el().size(16.0, 16.0),
+        None => s.app_icon(p, cur.icon).unwrap_or_else(|| el().size(16.0, 16.0)),
     };
     let main = el()
         .key(format!("{key}-run"))
@@ -169,6 +169,8 @@ fn on_copy_content(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx)
     host.toast_succeed(opencode_i18n::t!("common.copied").to_owned(), String::new());
 }
 
+#[cold]
+#[inline(never)]
 fn plain_error(raw: &str) -> String {
     let e = raw.trim();
     let e = match e.rfind(" (os error ") {

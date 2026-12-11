@@ -76,14 +76,46 @@ fn escape_len(s: &str) -> Option<usize> {
     (i > start && b[i - 1].is_ascii_digit()).then_some(lead + i)
 }
 
+/// Normalizes `\r\n` and bare `\r` to `\n` in a single byte scan, borrowing with zero
+/// allocations when no `\r` is present and using at most one allocation with bulk slice copies
+/// otherwise.
+fn normalize_newlines(s: &str) -> Cow<'_, str> {
+    let Some(first_cr) = s.as_bytes().iter().position(|&b| b == b'\r') else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first_cr]);
+    let mut rest = &s[first_cr..];
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\r')) {
+            out.push('\n');
+            rest = after;
+            continue;
+        }
+        match rest.as_bytes().iter().position(|&b| b == b'\r') {
+            Some(next_cr) => {
+                out.push_str(&rest[..next_cr]);
+                rest = &rest[next_cr..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// A shell's output as Desktop shows it: no ANSI escapes, `\n` line ends. Borrowed when there
 /// is nothing to change.
 pub fn clean(out: &str) -> Cow<'_, str> {
-    let stripped = strip_ansi(out);
-    if !stripped.contains('\r') {
-        return stripped;
+    match strip_ansi(out) {
+        Cow::Borrowed(s) => normalize_newlines(s),
+        Cow::Owned(s) => match normalize_newlines(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(normalized) => Cow::Owned(normalized),
+        },
     }
-    Cow::Owned(stripped.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 /// `s` on one line, collapsing runs of collapsible Unicode whitespace to single ASCII spaces
@@ -204,4 +236,12 @@ pub fn linked<S: TimelineHost>(p: &Pal, body: &str, font: rune::TextStyle, ink: 
         tx.instant();
         s.open_link(url, tx);
     })
+}
+
+pub(crate) fn forget_viewable_sessions(session_ids: &[String]) {
+    super::execute::forget_viewable_sessions(session_ids);
+}
+
+pub(crate) fn retain_viewable_sessions(keep_sessions: &[&str]) {
+    super::execute::viewable_rest_trim(Some(keep_sessions));
 }

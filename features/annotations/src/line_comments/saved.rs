@@ -16,7 +16,7 @@ pub const NAMESPACE: &str = "opencode.comments";
 pub const KEY_PREFIX: &str = "comments:";
 
 pub fn key(session: &str) -> String {
-    format!("{KEY_PREFIX}{session}")
+    [KEY_PREFIX, session].concat()
 }
 
 /// What's kept of the sessions' comments.
@@ -122,10 +122,13 @@ pub fn poll(host: &mut dyn LineCommentsHost) -> bool {
     }
     let action = match &host.line_comments().saved.phase {
         Phase::Unread if host.storage_ready() => Action::StartRead,
-        Phase::Reading(slot) => match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            Some(lists) => Action::Land(lists),
-            None => Action::None,
-        },
+        Phase::Reading(slot) => {
+            let landed = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match landed {
+                Some(lists) => Action::Land(lists),
+                None => Action::None,
+            }
+        }
         _ => Action::None,
     };
     match action {
@@ -152,8 +155,8 @@ pub fn poll(host: &mut dyn LineCommentsHost) -> bool {
             for (sid, list) in lists {
                 let session = lc.sessions.entry(sid).or_default();
                 // Comments written meanwhile keep their place after the stored ones.
-                let mine = std::mem::replace(&mut session.list, list);
-                let fresh: Vec<LineComment> = mine.into_iter().filter(|c| !session.list.iter().any(|x| x.id == c.id)).collect();
+                let mut fresh = std::mem::replace(&mut session.list, list);
+                fresh.retain(|c| !session.list.iter().any(|x| x.id == c.id));
                 session.list.extend(fresh);
             }
             lc.saved.phase = Phase::Read;

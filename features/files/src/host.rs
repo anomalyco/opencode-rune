@@ -158,6 +158,8 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         String::new()
     }
     /// Formats a failed file read into a user-facing description.
+    #[cold]
+    #[inline(never)]
     fn format_wire_error(&self, what: &str, error: &WireError) -> String {
         let server = self.server_label();
         if server.is_empty() {
@@ -182,7 +184,7 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         harness_log::open_url(tx, url);
     }
     /// Routes a web or app-scheme link clicked in chat or a rendered file through browser URL
-    /// policy and `Settings > Browser` (`Open links in OpenCode`).
+    /// policy and `Settings > Browser` (`Open links in`).
     fn route_web_link(&mut self, sid: Option<&str>, url: &str, from_file: bool, tx: &mut Tx) {
         let _ = (sid, from_file);
         self.open_external(url, tx);
@@ -334,6 +336,24 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = (p, sid, directory, path);
         None
     }
+    /// Returns the certified `RetainedLayerId` when `(sid, path)` is the window's single
+    /// designated `PoseOnly` Files HTML scroll owner right now (`None` otherwise).
+    fn html_pose_layer_id(&self, p: &Pal, sid: &str, path: &str) -> Option<rune::present::RetainedLayerId> {
+        let _ = (p, sid, path);
+        None
+    }
+    /// Returns the certified `RetainedLayerId` when the narrow Files view's selected source file
+    /// `(sid, path)` is the window's single designated `PoseOnly` scroll owner right now (`None`
+    /// otherwise, and always for docked or plugin `ui.codeView` tabs).
+    fn code_pose_layer_id(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+    ) -> Option<rune::present::RetainedLayerId> {
+        let _ = (p, sid, path);
+        None
+    }
     /// Returns the host's inline PDF viewer element for `(sid, path)`, if supported.
     fn pdf_file_viewer(
         &self,
@@ -379,10 +399,6 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn try_open_artifact_link(&mut self, sid: &str, href: &str) -> bool {
         let _ = (sid, href);
         false
-    }
-    /// Opens a URL in a new embedded browser tab for session `sid`.
-    fn open_page_tab(&mut self, sid: &str, url: &str) {
-        let _ = (sid, url);
     }
 
     /// Ensures session `sid`'s review diff metadata is loaded (called when opening a file link).

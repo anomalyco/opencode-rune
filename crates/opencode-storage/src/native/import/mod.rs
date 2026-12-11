@@ -45,7 +45,7 @@ impl ImportConfig {
     /// The groups the running build has cut over: only their files are scanned, imported,
     /// verified and retired; every other file is left as it is, unread.
     pub fn groups(mut self, groups: &[ImportGroup]) -> ImportConfig {
-        self.groups = groups.to_vec();
+        groups.clone_into(&mut self.groups);
         self
     }
 
@@ -321,7 +321,7 @@ fn import(d: &mut Driver<'_>) -> ImportEvent {
     let Some(cfg) = d.cfg else { return ImportEvent::ImportFailed { error: "no import config".into() } };
     d.plan = shapes::plan(cfg, &d.files);
     d.summary.files = d.plan.sources.iter().map(|s| s.paths.len()).sum();
-    d.summary.unreadable = d.plan.unreadable.clone();
+    d.summary.unreadable.clone_from(&d.plan.unreadable);
     d.summary.rows = d.plan.rows();
     let now = d.now_ms;
     let result = (|| -> rusqlite::Result<Vec<bool>> {
@@ -386,10 +386,12 @@ fn insert(conn: &Connection, row: &Row, now: i64) -> rusqlite::Result<bool> {
 fn verify(d: &mut Driver<'_>) -> ImportEvent {
     let t = Instant::now();
     let path = d.conn.path().map(PathBuf::from).unwrap_or_default();
-    let all: Vec<PathBuf> = d.plan.sources.iter().flat_map(|s| s.paths.clone()).collect();
     // The read-write connection holds the file exclusively: close it, read back through a fresh
     // one, then open it again.
-    let (Some(reopen), Ok(placeholder)) = (d.reopen, Connection::open_in_memory()) else { return ImportEvent::Verified { matched: Vec::new(), mismatched: all } };
+    let (Some(reopen), Ok(placeholder)) = (d.reopen, Connection::open_in_memory()) else {
+        let mismatched = d.plan.sources.iter().flat_map(|s| s.paths.iter().cloned()).collect();
+        return ImportEvent::Verified { matched: Vec::new(), mismatched };
+    };
     drop(std::mem::replace(d.conn, placeholder));
     let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).inspect(sql::persist_wal);
     let verified = ro.map(|ro| verify_with(d, &ro));
@@ -398,7 +400,10 @@ fn verify(d: &mut Driver<'_>) -> ImportEvent {
         Err(e) => d.summary.reports.push(format!("couldn't reopen the database after the import's read-back: {e}")),
     }
     d.summary.verify_ns = ns_since(t);
-    verified.unwrap_or(ImportEvent::Verified { matched: Vec::new(), mismatched: all })
+    verified.unwrap_or_else(|_| ImportEvent::Verified {
+        matched: Vec::new(),
+        mismatched: d.plan.sources.iter().flat_map(|s| s.paths.iter().cloned()).collect(),
+    })
 }
 
 fn verify_with(d: &mut Driver<'_>, ro: &Connection) -> ImportEvent {
@@ -419,7 +424,7 @@ fn verify_with(d: &mut Driver<'_>, ro: &Connection) -> ImportEvent {
         }
     }
     d.summary.verified_files = matched.len();
-    d.summary.mismatched = mismatched.clone();
+    d.summary.mismatched.clone_from(&mismatched);
     ImportEvent::Verified { matched, mismatched }
 }
 

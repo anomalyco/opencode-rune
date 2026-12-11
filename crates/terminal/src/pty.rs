@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 use rune_core::time::Instant;
 
@@ -24,10 +24,10 @@ use crate::inbox::{Inbox, SocketWait};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::persistent_pty::run_persistent_worker;
 use crate::publish::{self, Handoff, Publish};
+pub(crate) use crate::pty_worker::apply_worker_cmd;
+use crate::pty_worker::run_stream_worker;
 use crate::theme::TerminalTheme;
-use crate::types::{
-    GridPoint, KeyInput, MouseInput, ScrollOp, SelectionOp, TerminalSnapshot, VtEvent,
-};
+use crate::types::{KeyInput, MouseInput, ScrollOp, SelectionOp, TerminalSnapshot, VtEvent};
 
 /// Matches official OpenCode's `persistedScrollbackRows` (`packages/gui-plugins/src/terminal/terminal.tsx`).
 pub const MAX_PERSIST_SCROLLBACK: usize = 2_000;
@@ -166,8 +166,6 @@ impl SharedState {
 #[derive(Clone)]
 pub struct StreamHandle {
     inbox: Inbox,
-    written: Arc<Mutex<Vec<u8>>>,
-    resizes: Arc<Mutex<Vec<(u16, u16)>>>,
 }
 
 impl StreamHandle {
@@ -177,14 +175,6 @@ impl StreamHandle {
 
     pub fn exit(&self, code: Option<u32>) {
         self.inbox.send(WorkerCmd::Exit(code));
-    }
-
-    pub fn take_written(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.written.lock())
-    }
-
-    pub fn take_resizes(&self) -> Vec<(u16, u16)> {
-        std::mem::take(&mut *self.resizes.lock())
     }
 }
 
@@ -220,30 +210,17 @@ impl TerminalSession {
     ) -> Result<(Self, StreamHandle), String> {
         let (tx, rx) = mpsc::channel();
         let inbox = Inbox::channel(tx);
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let resizes = Arc::new(Mutex::new(Vec::new()));
 
         let (init_snap, init_revealed, init_cursor) = bootstrap_initial(&config, restore.as_ref())?;
         let shared = Arc::new(SharedState::new(init_snap, SessionStatus::Connected, init_cursor, init_revealed));
 
         let worker_shared = shared.clone();
-        let worker_written = written.clone();
-        let worker_resizes = resizes.clone();
         std::thread::Builder::new()
             .name("terminal-stream".into())
-            .spawn(move || {
-                run_stream_worker(config, restore, rx, worker_shared, worker_written, worker_resizes, waker);
-            })
+            .spawn(move || run_stream_worker(config, restore, rx, worker_shared, waker))
             .map_err(|e| format!("failed to spawn terminal worker: {e}"))?;
 
-        Ok((
-            Self { shared, inbox: inbox.clone() },
-            StreamHandle {
-                inbox,
-                written,
-                resizes,
-            },
-        ))
+        Ok((Self { shared, inbox: inbox.clone() }, StreamHandle { inbox }))
     }
 
     /// Attaches to an OpenCode session terminal (`persistent_pty.rs`): restores its screen from
@@ -346,12 +323,7 @@ impl TerminalSession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) {
-        self.inbox.send(WorkerCmd::Resize {
-            cols,
-            rows,
-            cell_w_px,
-            cell_h_px,
-        });
+        self.inbox.send(WorkerCmd::Resize { cols, rows, cell_w_px, cell_h_px });
     }
 
     pub fn select(&self, op: SelectionOp) {
@@ -381,11 +353,15 @@ impl TerminalSession {
         self.inbox.send(WorkerCmd::FindStep(older));
     }
 
+    fn ask_worker<T>(&self, cmd: impl FnOnce(Sender<T>) -> WorkerCmd) -> Option<T> {
+        let (tx, rx) = mpsc::channel();
+        self.inbox.send(cmd(tx)).then_some(())?;
+        rx.recv_timeout(SHOW_WAIT).ok()
+    }
+
     /// The OSC 8 link of a viewport cell, asked of the worker (a click's wait: microseconds).
     pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<String> {
-        let (tx, rx) = mpsc::channel();
-        self.inbox.send(WorkerCmd::LinkAt { col, row, reply: tx }).then_some(())?;
-        rx.recv_timeout(SHOW_WAIT).ok().flatten()
+        self.ask_worker(|reply| WorkerCmd::LinkAt { col, row, reply }).flatten()
     }
 
     /// Drops the scrollback in this window's view, keeping the screen (ED 3).
@@ -395,23 +371,7 @@ impl TerminalSession {
 
     /// The selection as HTML, its colours inline.
     pub fn selected_html(&self) -> Option<String> {
-        let (tx, rx) = mpsc::channel();
-        self.inbox.send(WorkerCmd::SelectionHtml(tx)).then_some(())?;
-        rx.recv_timeout(SHOW_WAIT).ok().flatten()
-    }
-
-    pub fn select_range_viewport(&self, start: (u16, u16), end: (u16, u16), rectangular: bool) {
-        self.select(SelectionOp::Range {
-            start: GridPoint::Viewport {
-                col: start.0,
-                row: start.1,
-            },
-            end: GridPoint::Viewport {
-                col: end.0,
-                row: end.1,
-            },
-            rectangular,
-        });
+        self.ask_worker(WorkerCmd::SelectionHtml).flatten()
     }
 
     pub fn set_theme(&self, theme: TerminalTheme) {
@@ -419,13 +379,7 @@ impl TerminalSession {
     }
 
     pub fn persist_handle(&self) -> SessionPersistHandle {
-        SessionPersistHandle {
-            inbox: self.inbox.clone(),
-        }
-    }
-
-    pub fn persist_snapshot(&self, timeout: Duration) -> Option<PersistedTerminal> {
-        self.persist_handle().capture(timeout)
+        SessionPersistHandle { inbox: self.inbox.clone() }
     }
 }
 
@@ -456,20 +410,10 @@ pub(crate) fn build_core(
     config: &TerminalConfig,
     restore: Option<&RestoreState>,
 ) -> Result<VtCore, String> {
-    let init_cols = restore
-        .and_then(|r| (!r.buffer.is_empty()).then_some(r.cols).flatten())
-        .unwrap_or(config.cols)
-        .max(1);
-    let init_rows = restore
-        .and_then(|r| (!r.buffer.is_empty()).then_some(r.rows).flatten())
-        .unwrap_or(config.rows)
-        .max(1);
-    let mut core = VtCore::new(
-        init_cols,
-        init_rows,
-        config.scrollback_lines,
-        config.theme.clone(),
-    )?;
+    let non_empty = restore.filter(|r| !r.buffer.is_empty());
+    let init_cols = non_empty.and_then(|r| r.cols).unwrap_or(config.cols).max(1);
+    let init_rows = non_empty.and_then(|r| r.rows).unwrap_or(config.rows).max(1);
+    let mut core = VtCore::new(init_cols, init_rows, config.scrollback_lines, config.theme.clone())?;
     core.resize(init_cols, init_rows, config.cell_w_px, config.cell_h_px);
     if let Some(res) = restore {
         if !res.buffer.is_empty() {
@@ -521,13 +465,17 @@ impl Screen {
         self.compress = next;
     }
 
-    /// The emulator's events the UI hears (`titles` decides the title's).
-    fn take_events(&mut self) -> Vec<VtEvent> {
+    /// Forwards emulator events the UI hears (`titles` decides the title's); true if any landed.
+    fn flush_events(&mut self, shared: &SharedState) -> bool {
         let mut events = self.core.take_events();
         if !self.titles {
             events.retain(|e| !matches!(e, VtEvent::TitleChanged(_)));
         }
-        events
+        let has_events = !events.is_empty();
+        if has_events {
+            shared.events.lock().extend(events);
+        }
+        has_events
     }
 
     /// Steps the publish machine and carries out its action. Events the UI needs whatever it
@@ -535,11 +483,7 @@ impl Screen {
     pub(crate) fn step(&mut self, event: publish::Event, shared: &SharedState, waker: &Waker) {
         let (next, action) = self.publish.step(event, Instant::now(), &shared.handoff);
         self.publish = next;
-        let events = self.take_events();
-        let has_events = !events.is_empty();
-        if has_events {
-            shared.events.lock().extend(events);
-        }
+        let has_events = self.flush_events(shared);
         match action {
             publish::Action::Publish => self.extract(shared, waker),
             publish::Action::Nothing if has_events => waker(),
@@ -561,10 +505,7 @@ impl Screen {
 
     /// Publishes the final screen of a worker that is ending, read or not.
     pub(crate) fn last(&mut self, shared: &SharedState, waker: &Waker) {
-        let events = self.take_events();
-        if !events.is_empty() {
-            shared.events.lock().extend(events);
-        }
+        self.flush_events(shared);
         shared.handoff.published();
         self.publish = Publish::Current;
         self.extract(shared, waker);
@@ -618,178 +559,4 @@ fn find_frame_end(bytes: &[u8], end: &[u8]) -> Option<usize> {
         from = at + 1;
     }
     None
-}
-
-/// Applies a command that changes the emulator; `false` ends the worker. Encoded input goes to
-/// `out_bytes`, a resize to `resized`; `dirty` says the screen changed.
-pub(crate) fn apply_worker_cmd(
-    cmd: WorkerCmd,
-    screen: &mut Screen,
-    shared: &SharedState,
-    out_bytes: &mut Vec<u8>,
-    resized: &mut Option<(u16, u16)>,
-    dirty: &mut bool,
-) -> bool {
-    let core = &mut screen.core;
-    match cmd {
-        WorkerCmd::WriteRaw(data) => out_bytes.extend_from_slice(&data),
-        WorkerCmd::Key(key) => out_bytes.extend_from_slice(&core.encode_key(&key)),
-        WorkerCmd::Mouse(mouse) => out_bytes.extend_from_slice(&core.encode_mouse(mouse)),
-        WorkerCmd::Paste(text) => out_bytes.extend_from_slice(&core.encode_paste(&text)),
-        WorkerCmd::Scroll(op) => {
-            core.scroll(op);
-            *dirty = true;
-        }
-        WorkerCmd::Resize { cols, rows, cell_w_px, cell_h_px } => {
-            core.resize(cols, rows, cell_w_px, cell_h_px);
-            *resized = Some((cols.max(1), rows.max(1)));
-            *dirty = true;
-        }
-        WorkerCmd::Select(op) => {
-            core.select(op);
-            *shared.selected_text.lock() = core.selected_text();
-            screen.note_history_read();
-            *dirty = true;
-        }
-        WorkerCmd::SetTheme(theme) => {
-            core.set_theme(theme);
-            out_bytes.extend_from_slice(&core.take_pty_writes());
-            *dirty = true;
-        }
-        WorkerCmd::Persist(reply) => {
-            let snap = shared.snapshot.lock().clone();
-            let buffer = core.serialize_vt_capped(MAX_PERSIST_SCROLLBACK);
-            screen.note_history_read();
-            reply
-                .send(PersistedTerminal {
-                    buffer,
-                    cols: snap.cols,
-                    rows: snap.rows,
-                    scroll_y: snap.scrollbar.offset,
-                    cursor: shared.cursor.load(Ordering::Acquire),
-                })
-                .ok();
-        }
-        WorkerCmd::Output(chunk) => {
-            shared.cursor.fetch_add(chunk.len() as i64, Ordering::AcqRel);
-            core.feed(&chunk);
-            out_bytes.extend_from_slice(&core.take_pty_writes());
-            *dirty = true;
-        }
-        WorkerCmd::Exit(code) => {
-            shared.set_status(SessionStatus::Exited { code });
-            *dirty = true;
-        }
-        WorkerCmd::Find(needle) => {
-            core.find(needle.as_deref());
-            *dirty = true;
-        }
-        WorkerCmd::FindStep(older) => {
-            core.find_step(older);
-            *dirty = true;
-        }
-        WorkerCmd::LinkAt { col, row, reply } => {
-            reply.send(core.hyperlink_at(col, row)).ok();
-        }
-        WorkerCmd::SelectionHtml(reply) => {
-            let html = core.selected_html();
-            screen.note_history_read();
-            reply.send(html).ok();
-        }
-        WorkerCmd::ClearScrollback => {
-            core.feed(b"\x1b[3J");
-            core.trim_row_cache();
-            *dirty = true;
-        }
-        WorkerCmd::Interact | WorkerCmd::Break | WorkerCmd::Nudge | WorkerCmd::Show(_) => {}
-        WorkerCmd::Shutdown => return false,
-    }
-    true
-}
-
-fn run_stream_worker(
-    config: TerminalConfig,
-    restore: Option<RestoreState>,
-    rx: Receiver<WorkerCmd>,
-    shared: Arc<SharedState>,
-    written: Arc<Mutex<Vec<u8>>>,
-    resizes: Arc<Mutex<Vec<(u16, u16)>>>,
-    waker: Waker,
-) {
-    let Ok(core) = build_core(&config, restore.as_ref()) else {
-        return;
-    };
-    let mut screen = Screen::new(core, true);
-    let mut more = false;
-
-    loop {
-        // Asleep until a command, output, frame hold, or idle scrollback compression step.
-        let wait = if more { Some(Duration::ZERO) } else { screen.deadline().map(|at| at.saturating_duration_since(Instant::now())) };
-        let first = match wait {
-            Some(d) => match rx.recv_timeout(d) {
-                Ok(cmd) => Some(cmd),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            },
-            None => match rx.recv() {
-                Ok(cmd) => Some(cmd),
-                Err(_) => return,
-            },
-        };
-
-        let mut dirty = false;
-        let mut out_bytes = Vec::new();
-        let mut resized = None;
-        let mut show = None;
-        let burst = Instant::now();
-        let mut fed = 0usize;
-        let mut next = first;
-        more = false;
-        while let Some(cmd) = next.take() {
-            if let WorkerCmd::Output(chunk) = &cmd {
-                fed += chunk.len();
-            }
-            match cmd {
-                WorkerCmd::Show(reply) => show = Some(reply),
-                WorkerCmd::Output(chunk) => {
-                    shared.cursor.fetch_add(chunk.len() as i64, Ordering::AcqRel);
-                    screen.feed(&chunk, &shared, &waker);
-                    out_bytes.extend_from_slice(&screen.core.take_pty_writes());
-                    dirty = true;
-                }
-                cmd => {
-                    if !apply_worker_cmd(cmd, &mut screen, &shared, &mut out_bytes, &mut resized, &mut dirty) {
-                        return;
-                    }
-                }
-            }
-            if fed >= COALESCE_MAX_BYTES || burst.elapsed() >= COALESCE_BUDGET {
-                more = true;
-                break;
-            }
-            next = match rx.try_recv() {
-                Ok(cmd) => Some(cmd),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => return,
-            };
-        }
-
-        if let Some(sz) = resized {
-            resizes.lock().push(sz);
-        }
-        if !out_bytes.is_empty() {
-            written.lock().extend_from_slice(&out_bytes);
-        }
-        if dirty {
-            screen.changed(&shared, &waker);
-        } else {
-            screen.woke(&shared, &waker);
-        }
-        if let Some(reply) = show {
-            screen.show(&shared, &waker, reply);
-        }
-        if !more {
-            screen.tick_idle(&shared);
-        }
-    }
 }

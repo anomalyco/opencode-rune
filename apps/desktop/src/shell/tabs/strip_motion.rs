@@ -97,10 +97,10 @@ pub(crate) fn close_user_tab(s: &mut App, uid: &str, tx: &mut Tx) {
 
 /// Holds reopened tab `uid` out of the strip until its page settles, then glides it in.
 pub(crate) fn mark_coming(s: &mut App, uid: &str, tx: &mut Tx) {
-    let pending = later(s, tx);
-    if !pending.coming.iter().any(|u| u == uid) {
-        pending.coming.push(uid.to_owned());
+    if s.kernel.slots.untracked(&STRIP_MOTION).coming.iter().any(|u| u == uid) {
+        return;
     }
+    later(s, tx).coming.push(uid.to_owned());
 }
 
 /// If ⇧⌘T is pressed before a pending interactive tab close finishes leaving the strip, cancels
@@ -159,7 +159,9 @@ pub(crate) fn restore(s: &mut App, server: &ServerKey, id: &str, was: TabWas, tx
     }
     match s.put_back_closed(id) {
         Some(uid) => {
-            later(s, tx).coming.push(uid.clone());
+            if s.animate_sidebar_tabs() {
+                mark_coming(s, &uid, tx);
+            }
             if was == TabWas::Shown {
                 s.select_tab(&uid, tx);
             }
@@ -229,7 +231,7 @@ fn poll(s: &mut App, tx: &mut Tx) -> bool {
         let was_shown = s.current_tab().as_deref() == Some(entry.uid.as_str());
         if entry.archived_only {
             // Its archive refused and put back meanwhile, on whichever server it lives: it stays.
-            let kept = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.archived.is_none())).unwrap_or(false);
+            let kept = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| !i.is_archived())).unwrap_or(false);
             if kept {
                 continue;
             }

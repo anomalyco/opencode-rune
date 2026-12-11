@@ -30,7 +30,7 @@ mod watch;
 
 use std::cell::{Cell, OnceCell};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 pub use hex_client::{Fix, Heard, Presence, Problem};
 use hex_client::Cmd;
@@ -61,6 +61,23 @@ pub(crate) const ERROR_TIMEOUT: f64 = 5.0;
 /// The fake's start when the storybook asks for a slow one.
 const FAKE_SLOW_START: f64 = 1.2;
 pub const FAKE_WORDS: &str = "keep the retry budget as it is and add a test for the reconnect";
+
+fn fake_stall() -> bool {
+    static STALL: OnceLock<bool> = OnceLock::new();
+    *STALL.get_or_init(|| std::env::var_os("SEER_FAKE_STALL").is_some())
+}
+
+fn fake_words() -> &'static str {
+    static WORDS: OnceLock<Option<Box<str>>> = OnceLock::new();
+    WORDS
+        .get_or_init(|| {
+            std::env::var_os("SEER_FAKE_WORDS")
+                .and_then(|v| v.into_string().ok())
+                .map(String::into_boxed_str)
+        })
+        .as_deref()
+        .unwrap_or(FAKE_WORDS)
+}
 
 /// Which submit shortcut ended a dictation recording.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,6 +132,8 @@ pub struct Dictation {
     pub(crate) phase: Phase,
     /// What Hex's threads heard, tagged with their recording.
     heard: Arc<Mutex<Vec<(Attempt, Heard)>>>,
+    /// Shared window waker slot so a pre-frame-0 recording adopts the waker once ready.
+    waker: Arc<OnceLock<Waker>>,
     pub(crate) seq: Seq,
     /// Seconds the fake takes to start.
     pub(crate) prepare: f64,
@@ -124,13 +143,14 @@ pub struct Dictation {
 
 impl Default for Dictation {
     fn default() -> Self {
-        let stall = std::env::var_os("SEER_FAKE_STALL").is_some();
+        let stall = fake_stall();
         Dictation {
             backend: OnceCell::new(),
             presence: None,
             watching: Cell::new(false),
             phase: Phase::Idle,
             heard: Arc::default(),
+            waker: Arc::default(),
             seq: Seq::default(),
             prepare: 0.0,
             stall,
@@ -141,13 +161,14 @@ impl Default for Dictation {
 impl Dictation {
     fn with(backend: Backend) -> Dictation {
         let presence = matches!(backend, Backend::Fake).then_some(Presence::Running);
-        let stall = std::env::var_os("SEER_FAKE_STALL").is_some();
+        let stall = fake_stall();
         Dictation {
             backend: OnceCell::from(backend),
             presence,
             watching: Cell::new(false),
             phase: Phase::Idle,
             heard: Arc::default(),
+            waker: Arc::default(),
             seq: Seq::default(),
             prepare: 0.0,
             stall,
@@ -181,6 +202,16 @@ impl Dictation {
             Phase::Failed { problem, .. } => Some(&problem.says),
             _ => None,
         }
+    }
+
+    /// True when dictation has an active recording, a visible error banner, or a Hex presence
+    /// update waiting to be applied.
+    pub fn needs_poll(&self) -> bool {
+        if self.active() || self.error().is_some() {
+            return true;
+        }
+        self.watching.get()
+            && self.backend.get().is_some_and(|b| b.watch(None) != self.presence)
     }
 
     /// The mic shows while Hex is there, or always where a press offers its download.
@@ -282,16 +313,25 @@ fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> (bool
     let (took, effect) = step(host.dictation_mut(), event);
     match effect {
         Some(Effect::Start(attempt)) => {
-            let wake = host.dictation_waker();
+            if host.dictation().waker.get().is_none()
+                && let Some(wake) = host.dictation_waker()
+            {
+                let _ = host.dictation().waker.set(wake);
+            }
             let d = host.dictation_mut();
             if let Some(Backend::Hex { file, support }) = d.backend.get() {
                 let (cmd, rx) = mpsc::channel();
-                let (file, support, heard) = (file.clone(), support.clone(), d.heard.clone());
-                let wakes = wake.is_some();
+                let (file, support, heard, waker) = (
+                    file.clone(),
+                    support.clone(),
+                    d.heard.clone(),
+                    d.waker.clone(),
+                );
+                let wakes = waker.get().is_some();
                 std::thread::spawn(move || {
                     hex_client::dictate(&file, &support, SOURCE, &rx, &mut |h| {
                         heard.lock().unwrap_or_else(|e| e.into_inner()).push((attempt, h));
-                        if let Some(wake) = &wake {
+                        if let Some(wake) = waker.get() {
                             wake();
                         }
                     });
@@ -426,6 +466,16 @@ pub fn poll(host: &mut dyn DictationHost, now: f64, tx: &mut Tx) -> bool {
     if host.dictation().rec().is_none() {
         return presence_changed;
     }
+    if host.dictation().rec().is_some_and(Rec::needs_waker) {
+        if host.dictation().waker.get().is_none()
+            && let Some(wake) = host.dictation_waker()
+        {
+            let _ = host.dictation().waker.set(wake);
+        }
+        if host.dictation().waker.get().is_some() {
+            step(host.dictation_mut(), Event::WakerReady);
+        }
+    }
     let (attempt, since, fake, starting, prepare, wakes, words_due, gives_up, mut heard) = {
         let d = host.dictation();
         let Some(rec) = d.rec() else { return presence_changed };
@@ -455,10 +505,7 @@ pub fn poll(host: &mut dyn DictationHost, now: f64, tx: &mut Tx) -> bool {
         heard.push(Heard::Ready);
     }
     if words_due.is_some_and(|t| now >= t) {
-        let words = std::env::var_os("SEER_FAKE_WORDS")
-            .and_then(|v| v.into_string().ok())
-            .unwrap_or_else(|| FAKE_WORDS.into());
-        heard.push(Heard::Words(words));
+        heard.push(Heard::Words(fake_words().to_owned()));
     }
     // On time for the slow-start line and the fake's next step; a Hex thread that can't wake
     // the window (a press before its first frame) is looked at again soon.
@@ -486,8 +533,8 @@ pub fn poll(host: &mut dyn DictationHost, now: f64, tx: &mut Tx) -> bool {
         submitted |= did_submit;
     }
     for h in heard {
-        let (_, did_submit) = run(host, Event::Heard { attempt, heard: h, now }, Some(tx));
-        phase_changed = true;
+        let (took, did_submit) = run(host, Event::Heard { attempt, heard: h, now }, Some(tx));
+        phase_changed |= took;
         submitted |= did_submit;
     }
     if let Phase::Failed { until: Some(t), .. } = host.dictation().phase {

@@ -15,9 +15,9 @@ use crate::App;
 use crate::session_menu::{Spot, Target};
 use crate::tabs::pins::{self, PinRef};
 
-pub(super) const ACTION_BTN: f32 = 22.0;
-pub(super) const ACTION_GAP: f32 = 2.0;
-pub(super) const ACTION_CLEAR_GAP: f32 = 4.0;
+const ACTION_BTN: f32 = 22.0;
+const ACTION_GAP: f32 = 2.0;
+const ACTION_CLEAR_GAP: f32 = 4.0;
 pub(super) const ROW_END_PAD: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,18 @@ static EYE_OFF: rune::Icon = rune::Icon {
     view: 16.0,
     body: r#"<path d="M2.5 2.5L13.5 13.5M6.3 6.3A2 2 0 0 0 9.7 9.7M4.2 5.4C2.9 6.2 2 7.1 1.5 8C2.5 9.5 4.5 12 8 12C9.2 12 10.3 11.7 11.2 11.1M7 4.1C7.3 4 7.7 4 8 4C11.5 4 13.5 6.5 14.5 8C14.1 8.6 13.5 9.3 12.8 10" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
 };
+
+/// Resolves the live `recent_page.time` for `(server, id)` at click time so cached sidebar rows
+/// never write a stale build-time `hidden_at` timestamp into "Hide until reply".
+fn live_activity(s: &mut App, server: &opencode_kit::servers::ServerKey, id: &str, fallback: i64) -> i64 {
+    crate::servers::runtime::with_server(s, server, |s| {
+        s.session_untracked(id)
+            .or_else(|| s.inbox_archived().iter().find(|a| a.id == id))
+            .map(|i| s.recent_page.time(i))
+    })
+    .flatten()
+    .unwrap_or(fallback)
+}
 
 pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], always_show: bool) -> Option<El> {
     let mut bar = row().key("nav-actions").gap(ACTION_GAP).center_y();
@@ -138,7 +150,8 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
                     }
                     RowAction::HideUntilReply => {
                         super::archive::select_next_if_current(s, &uid, tx);
-                        crate::session_menu::preferences::hide_until_reply(s, &srv, &id, activity);
+                        let live = live_activity(s, &srv, &id, activity);
+                        crate::session_menu::preferences::hide_until_reply(s, &srv, &id, live);
                     }
                 }
             })
@@ -148,11 +161,10 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
     if count == 0 {
         return None;
     }
-    if always_show {
-        Some(bar)
-    } else {
-        Some(bar.pin(None, Some(0.0), Some(ROW_END_PAD), Some(0.0)).group_opacity(0.0, 1.0))
-    }
+    // Always pin out of flow so 22 pt action buttons never expand a 28 pt single-line row
+    // (`py(6.0)` -> 34 pt) when the context menu opens or on touch/no-hover devices.
+    let pinned = bar.pin(None, Some(0.0), Some(ROW_END_PAD), Some(0.0));
+    Some(if always_show { pinned } else { pinned.group_opacity(0.0, 1.0) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,7 +246,8 @@ pub(super) fn open_session_menu(
             ),
             "hide-until-reply" => {
                 super::archive::select_next_if_current(s, &row_uid, tx);
-                crate::session_menu::preferences::hide_until_reply(s, &srv, &sid, activity);
+                let live = live_activity(s, &srv, &sid, activity);
+                crate::session_menu::preferences::hide_until_reply(s, &srv, &sid, live);
             }
             "archive" => {
                 if archive_action == ArchiveAction::Archive {

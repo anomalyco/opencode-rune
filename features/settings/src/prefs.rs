@@ -300,9 +300,10 @@ impl crate::Settings {
     }
 
     /// Experimental › New Code Mode timeline (`general.newCodeModeTimeline`, `opencode#67515`):
-    /// flatten Code Mode scripts into native timeline rows even when `full_codemode` is on.
+    /// flatten Code Mode scripts into native timeline rows even when `full_codemode` is on (on by
+    /// default unless turned off).
     pub fn new_code_mode_timeline(&self) -> bool {
-        self.new_code_mode_timeline.unwrap_or(false)
+        self.new_code_mode_timeline.unwrap_or(true)
     }
 
     /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`):
@@ -315,6 +316,13 @@ impl crate::Settings {
     /// menu replacing the model dialog on wider screens (off by default).
     pub fn model_presets(&self) -> bool {
         self.model_presets.unwrap_or(false)
+    }
+
+    /// Experimental › Model favorites in one list (`modelPresetsList`, Rune's own): the preset
+    /// menu without its Favorites and All views. On by default while the design is tried; it
+    /// shows only with Model favorites on.
+    pub fn model_presets_list(&self) -> bool {
+        self.model_presets_list.unwrap_or(true)
     }
 
     /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›

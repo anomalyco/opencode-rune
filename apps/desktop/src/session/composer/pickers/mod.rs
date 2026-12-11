@@ -75,6 +75,9 @@ impl PickerHost for App {
             && !self.composer_ext.pickers.catalog.models.is_empty()
             && self.composer_ext.pickers.has_paid_provider()
     }
+    fn picker_presets_single_list(&self) -> bool {
+        self.settings.model_presets_list()
+    }
     fn picker_search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.shortcut(ev, tx)
     }
@@ -91,7 +94,7 @@ impl PickerHost for App {
         // a chance to ask again, without polling a genuinely empty server at rest.
         let selected = self.selection().model;
         if self.live() && (self.composer_ext.pickers.catalog.models.is_empty() || (!selected.id.is_empty()
-            && !self.composer_ext.pickers.catalog.models.iter().any(|m| m.id == selected.id && m.provider == selected.provider))) {
+            && !self.composer_ext.pickers.catalog.models.iter().any(|m| m.id() == selected.id && m.provider() == selected.provider))) {
             crate::connect::picker_reads::refresh(self);
         } else {
             crate::connect::picker_reads::ensure_active(
@@ -111,10 +114,10 @@ impl PickerHost for App {
     }
     /// `+` connects an integration (`select-dialog.tsx:1010-1034`), then the sliders.
     fn model_budget(&self, key: &str) -> Option<(String, bool)> {
-        self.plugins.model_badge(key)
+        rune::Tracked::untracked(&self.plugins).model_badge(key)
     }
     fn model_budget_left(&self, key: &str) -> Option<f64> {
-        self.plugins.model_budget_left(key)
+        rune::Tracked::untracked(&self.plugins).model_budget_left(key)
     }
     fn picker_workspace_header(&self) -> Option<WorkspaceHeaderInfo> {
         let group = session_view::pickers::workspace::console_provider_group(&self.composer_ext.pickers)?;
@@ -138,7 +141,7 @@ impl PickerHost for App {
             workspace,
             accounts,
             has_go: group.has_go(),
-            go_usage: self.plugins.go_usage(),
+            go_usage: rune::Tracked::untracked(&self.plugins).go_usage(),
         })
     }
     fn picker_activate_account(&mut self, account_id: &str, label: &str, _tx: &mut Tx) {
@@ -247,13 +250,20 @@ impl App {
                 (!model.id.is_empty(), None, Some(model))
             }
         };
-        let (agent, model) = if let Some(info) = self.sessions.iter_mut().find(|s| s.id == sid) {
-            if let Some(a) = &event_agent && !a.is_empty() {
-                info.agent = opencode_kit::model::intern_agent_opt(a);
+        let (agent, model) = if let Some(idx) = self.session_index(sid) {
+            let set_agent = event_agent.as_deref().filter(|a| !a.is_empty());
+            let set_model = event_model.filter(|m| !m.id.is_empty());
+            if set_agent.is_some() || set_model.is_some() {
+                self.write_session_meta_at(idx, |info| {
+                    if let Some(a) = set_agent {
+                        info.agent = opencode_kit::model::intern_agent_opt(a);
+                    }
+                    if let Some(m) = set_model {
+                        info.model = opencode_kit::model::intern_model_opt(m);
+                    }
+                });
             }
-            if let Some(m) = event_model && !m.id.is_empty() {
-                info.model = opencode_kit::model::intern_model_opt(m);
-            }
+            let info = &rune::Tracked::untracked(&self.sessions)[idx];
             (info.agent.as_str().to_owned(), info.model.as_deref().cloned().unwrap_or_default())
         } else if has_durable {
             (event_agent.unwrap_or_default(), event_model.unwrap_or_default())

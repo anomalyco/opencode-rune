@@ -16,7 +16,6 @@
 //! first, so a checkpoint that runs meanwhile only moves pages the image already takes from the
 //! WAL, and a commit or a WAL restart meanwhile changes the stamp.
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom};
 use std::path::Path;
@@ -26,13 +25,16 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::snapshot::{MAX_SEED_DB_BYTES, MAX_SEED_WAL_BYTES, read_stamp};
 
+/// Builds an error message out of line, so the happy path keeps only a call on its error edges.
+#[cold]
+#[inline(never)]
+fn fail(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 const ATTEMPTS: u32 = 3;
 const WAL_HEADER: usize = 32;
 const FRAME_HEADER: usize = 24;
-
-fn be(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
 
 fn page_size_ok(size: usize) -> bool {
     size.is_power_of_two() && (512..=65536).contains(&size)
@@ -41,13 +43,17 @@ fn page_size_ok(size: usize) -> bool {
 /// SQLite's WAL checksum (`walChecksumBytes`) over `bytes` (a multiple of 8 long), carried on
 /// from `sum`. `big`: the WAL's magic says its 32-bit words are big-endian.
 fn checksum(big: bool, bytes: &[u8], mut sum: (u32, u32)) -> (u32, u32) {
-    let word = |b: &[u8]| {
-        let b = [b[0], b[1], b[2], b[3]];
-        if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
-    };
-    for pair in bytes.chunks_exact(8) {
-        sum.0 = sum.0.wrapping_add(word(&pair[..4])).wrapping_add(sum.1);
-        sum.1 = sum.1.wrapping_add(word(&pair[4..])).wrapping_add(sum.0);
+    let (pairs, _) = bytes.as_chunks::<8>();
+    if big {
+        for &[a0, a1, a2, a3, b0, b1, b2, b3] in pairs {
+            sum.0 = sum.0.wrapping_add(u32::from_be_bytes([a0, a1, a2, a3])).wrapping_add(sum.1);
+            sum.1 = sum.1.wrapping_add(u32::from_be_bytes([b0, b1, b2, b3])).wrapping_add(sum.0);
+        }
+    } else {
+        for &[a0, a1, a2, a3, b0, b1, b2, b3] in pairs {
+            sum.0 = sum.0.wrapping_add(u32::from_le_bytes([a0, a1, a2, a3])).wrapping_add(sum.1);
+            sum.1 = sum.1.wrapping_add(u32::from_le_bytes([b0, b1, b2, b3])).wrapping_add(sum.0);
+        }
     }
     sum
 }
@@ -57,7 +63,7 @@ struct Wal {
     bytes: Vec<u8>,
     page_size: usize,
     /// Page number to where its newest committed frame's page starts in `bytes`.
-    at: HashMap<u32, usize>,
+    at: rune_core::HashMap<u32, usize>,
     /// The database's size in pages after the last commit.
     pages: u32,
 }
@@ -66,38 +72,48 @@ struct Wal {
 /// a checksum that carries on from the frame before it. None when no commit is in the WAL (an
 /// empty one, one from before a restart, or not a WAL): the database file is then the database.
 fn committed(bytes: Vec<u8>) -> Option<Wal> {
-    if bytes.len() < WAL_HEADER {
-        return None;
-    }
-    let magic = be(&bytes, 0);
-    let page_size = be(&bytes, 8) as usize;
-    if magic & !1 != 0x377f_0682 || be(&bytes, 4) != 3_007_000 || !page_size_ok(page_size) {
+    let (hdr, rest) = bytes.split_first_chunk::<WAL_HEADER>()?;
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let format = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let page_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if magic & !1 != 0x377f_0682 || format != 3_007_000 || !page_size_ok(page_size) {
         return None;
     }
     let big = magic & 1 == 1;
-    let mut sum = checksum(big, &bytes[..24], (0, 0));
-    if sum != (be(&bytes, 24), be(&bytes, 28)) {
+    let mut sum = checksum(big, &hdr[..24], (0, 0));
+    let expected = (
+        u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+        u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]),
+    );
+    if sum != expected {
         return None;
     }
-    let (mut at, mut pending, mut pages) = (HashMap::new(), Vec::new(), 0u32);
-    let mut frame = WAL_HEADER;
-    while frame + FRAME_HEADER + page_size <= bytes.len() {
-        let data = frame + FRAME_HEADER;
-        let page = be(&bytes, frame);
-        if page == 0 || bytes[frame + 8..frame + 16] != bytes[16..24] {
+    let (mut at, mut pending, mut pages) = (rune_core::HashMap::default(), Vec::new(), 0u32);
+    let frame_size = FRAME_HEADER + page_size;
+    let mut data_offset = WAL_HEADER + FRAME_HEADER;
+    for chunk in rest.chunks_exact(frame_size) {
+        let Some((fhdr, page_bytes)) = chunk.split_first_chunk::<FRAME_HEADER>() else {
+            break;
+        };
+        let page = u32::from_be_bytes([fhdr[0], fhdr[1], fhdr[2], fhdr[3]]);
+        if page == 0 || fhdr[8..16] != hdr[16..24] {
             break;
         }
-        sum = checksum(big, &bytes[data..data + page_size], checksum(big, &bytes[frame..frame + 8], sum));
-        if sum != (be(&bytes, frame + 16), be(&bytes, frame + 20)) {
+        sum = checksum(big, page_bytes, checksum(big, &fhdr[..8], sum));
+        let frame_sum = (
+            u32::from_be_bytes([fhdr[16], fhdr[17], fhdr[18], fhdr[19]]),
+            u32::from_be_bytes([fhdr[20], fhdr[21], fhdr[22], fhdr[23]]),
+        );
+        if sum != frame_sum {
             break;
         }
-        pending.push((page, data));
-        let size = be(&bytes, frame + 4);
+        pending.push((page, data_offset));
+        let size = u32::from_be_bytes([fhdr[4], fhdr[5], fhdr[6], fhdr[7]]);
         if size != 0 {
             at.extend(pending.drain(..));
             pages = size;
         }
-        frame = data + page_size;
+        data_offset += frame_size;
     }
     (pages != 0).then_some(Wal { bytes, page_size, at, pages })
 }
@@ -154,28 +170,28 @@ impl Read for Image {
 fn attempt(db: &Path, wal_file: &Path) -> Result<Connection, String> {
     let before = read_stamp(db, wal_file)?;
     if before.db_len > MAX_SEED_DB_BYTES || before.wal_len > MAX_SEED_WAL_BYTES {
-        return Err(format!("{}: over the size cap ({} B, WAL {} B)", db.display(), before.db_len, before.wal_len));
+        return Err(fail(format_args!("{}: over the size cap ({} B, WAL {} B)", db.display(), before.db_len, before.wal_len)));
     }
     // A rollback journal with content: a writer without a WAL is in the middle of a commit.
     if fs::symlink_metadata(format!("{}-journal", db.display())).is_ok_and(|m| m.len() > 0) {
-        return Err(format!("{}: a rollback journal is beside it", db.display()));
+        return Err(fail(format_args!("{}: a rollback journal is beside it", db.display())));
     }
     let wal = match before.wal_len {
         0 => None,
         len => {
             let mut bytes = Vec::with_capacity(len as usize);
-            File::open(wal_file).and_then(|f| f.take(len).read_to_end(&mut bytes)).map_err(|e| format!("read {}: {e}", wal_file.display()))?;
+            File::open(wal_file).and_then(|f| f.take(len).read_to_end(&mut bytes)).map_err(|e| fail(format_args!("read {}: {e}", wal_file.display())))?;
             committed(bytes)
         }
     };
-    let mut file = File::open(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let mut file = File::open(db).map_err(|e| fail(format_args!("open {}: {e}", db.display())))?;
     let page_size = match &wal {
         Some(wal) => wal.page_size,
         None => {
             let mut header = [0u8; 100];
-            file.read_exact(&mut header).map_err(|e| format!("read header {}: {e}", db.display()))?;
+            file.read_exact(&mut header).map_err(|e| fail(format_args!("read header {}: {e}", db.display())))?;
             if &header[..16] != b"SQLite format 3\0" {
-                return Err(format!("{}: not a database", db.display()));
+                return Err(fail(format_args!("{}: not a database", db.display())));
             }
             // 1 stands for 65536.
             match u16::from_be_bytes([header[16], header[17]]) {
@@ -185,27 +201,27 @@ fn attempt(db: &Path, wal_file: &Path) -> Result<Connection, String> {
         }
     };
     if !page_size_ok(page_size) {
-        return Err(format!("{}: page size {page_size}", db.display()));
+        return Err(fail(format_args!("{}: page size {page_size}", db.display())));
     }
     let page_size = page_size as u64;
     let pages = wal.as_ref().map_or(before.db_len / page_size, |w| u64::from(w.pages));
     let len = pages * page_size;
     if len == 0 || len > MAX_SEED_DB_BYTES {
-        return Err(format!("{}: {pages} pages of {page_size} B", db.display()));
+        return Err(fail(format_args!("{}: {pages} pages of {page_size} B", db.display())));
     }
     let mut in_wal: Vec<u32> = wal.as_ref().map(|w| w.at.keys().copied().collect()).unwrap_or_default();
     in_wal.sort_unstable();
     let image = Image { db: file, db_len: before.db_len, wal, in_wal, page_size, len, pos: 0 };
 
-    let mut conn = Connection::open_in_memory_with_flags(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| format!("open in memory: {e}"))?;
-    conn.deserialize_read_exact("main", image, len as usize, true).map_err(|e| format!("read {}: {e}", db.display()))?;
+    let mut conn = Connection::open_in_memory_with_flags(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| fail(format_args!("open in memory: {e}")))?;
+    conn.deserialize_read_exact("main", image, len as usize, true).map_err(|e| fail(format_args!("read {}: {e}", db.display())))?;
     if read_stamp(db, wal_file)? != before {
-        return Err(format!("{}: written while it was read", db.display()));
+        return Err(fail(format_args!("{}: written while it was read", db.display())));
     }
     match conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0)) {
         Ok(s) if s.eq_ignore_ascii_case("ok") => Ok(conn),
-        Ok(other) => Err(format!("integrity_check failed: {other}")),
-        Err(e) => Err(format!("integrity_check error: {e}")),
+        Ok(other) => Err(fail(format_args!("integrity_check failed: {other}"))),
+        Err(e) => Err(fail(format_args!("integrity_check error: {e}"))),
     }
 }
 

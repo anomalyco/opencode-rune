@@ -13,6 +13,36 @@ pub use opencode_search::file_rank::{
     parse_path_and_line,
 };
 
+impl crate::FilesPane {
+    /// True when any file-pane worker, decode, tree load/refresh, watch transition, or video
+    /// surface has pending work that must poll on `PollMode::Quiet` ticks instead of deferring.
+    pub fn has_pending_work(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let loading_auth_video = self.auth_videos.has_loading();
+        #[cfg(target_arch = "wasm32")]
+        let loading_auth_video = false;
+        loading_auth_video
+            || self.pending_dir_batches.get() > 0
+            || self.any_paths_building()
+            || self.reads.has_active()
+            || self.find_fetch.is_pending()
+            || self.shown != self.shown_watched
+            || !self.pending_mounted_images.borrow().is_empty()
+            || !self.pending_script_reads.borrow().is_empty()
+            || self.sessions.values().any(|ws| {
+                ws.videos.values().any(crate::video::FileVideo::has_pending_work)
+                    || ws.images.values().any(crate::image::FileImage::lands)
+                    || matches!(ws.tree_load, crate::TreeLoad::Loading { .. } | crate::TreeLoad::RetryWait { .. })
+                    || matches!(
+                        ws.tree_refresh,
+                        crate::TreeRefresh::Scheduled { .. }
+                            | crate::TreeRefresh::Running { .. }
+                            | crate::TreeRefresh::RunningStale { .. }
+                    )
+            })
+    }
+}
+
 /// `path` inside `directory`, relative to it; `None` for a path outside it.
 pub fn relative_path(path: &str, directory: &str) -> Option<String> {
     let rel = if opencode_kit::path::is_absolute(path) {
@@ -67,10 +97,20 @@ pub fn is_virtual(path: &str) -> bool {
 }
 
 /// Whether `path` is no file of the session's folder: one outside it by its absolute path, a
-/// skill's virtual file or a machine's. Such a file is in no tree, is not watched and opens in
-/// no app.
+/// skill's virtual file or a machine's. Such a file is in no tree and opens in no external app.
 pub fn is_outside(path: &str) -> bool {
     is_virtual(path) || opencode_kit::path::is_absolute(path)
+}
+
+/// The `directory` argument for reading `path` in `sid` on the active server: an outside absolute
+/// file carries its own parent folder (`""` suffices while `sid`'s folder is still empty), whereas
+/// workspace-relative and virtual skill reads require `sid`'s non-empty session folder.
+pub fn read_directory(host: &dyn crate::FilesHost, sid: &str, path: &str) -> Option<String> {
+    let dir = host.session_directory(sid)?;
+    if !dir.is_empty() {
+        return Some(dir.to_owned());
+    }
+    (!is_virtual(path) && opencode_kit::path::is_absolute(path)).then(String::new)
 }
 
 /// A skill's virtual file (`readBuiltin`, `model.tsx:257-269`, anomalyco/opencode#66201):
@@ -79,7 +119,7 @@ pub fn is_outside(path: &str) -> bool {
 /// endpoint (it answers 404), has its body inline in the skills list, where official read both
 /// until that change.
 fn fetch_skill_file(server: &Server, directory: &str, path: &str) -> FilePayload {
-    let location = format!("location%5Bdirectory%5D={}", percent_encode(directory));
+    let location = location(directory);
     if let Some(rest) = skill_file(path) {
         let (id, file) = rest.split_once('/').unwrap_or((rest, ""));
         match server.get_bytes(&format!("/api/experimental/skill/{}/file/{}?{location}", percent_encode(id), encode_fs_path(file))) {
@@ -104,16 +144,26 @@ fn fetch_skill_file(server: &Server, directory: &str, path: &str) -> FilePayload
     body.map_or(FilePayload::Missing, |content| payload(path, content.as_bytes().to_vec()))
 }
 
+/// The `location[directory]` query parameter for `directory`.
+fn location(directory: &str) -> String {
+    format!("location%5Bdirectory%5D={}", percent_encode(directory))
+}
+
+/// A read's payload: the file's bytes, `Missing` for a 404, else the failure.
+fn read_payload(path: &str, read: Result<Vec<u8>, opencode_kit::wire_error::WireError>) -> FilePayload {
+    match read {
+        Ok(bytes) => payload(path, bytes),
+        Err(e) if e.status() == Some(404) => FilePayload::Missing,
+        Err(e) => FilePayload::Failed(e),
+    }
+}
+
 pub fn fetch_live_file_payload(server: &Server, directory: &str, path: &str) -> FilePayload {
     if is_virtual_skill(path) {
         return fetch_skill_file(server, directory, path);
     }
     if is_machine_file(path) {
-        return match server.machine_file(path) {
-            Ok(bytes) => payload(path, bytes),
-            Err(e) if e.status() == Some(404) => FilePayload::Missing,
-            Err(e) => FilePayload::Failed(e),
-        };
+        return read_payload(path, server.machine_file(path));
     }
     // A file outside the session's folder is read with its own folder as the Location and its
     // name as the path, as Desktop reads it (`/api/fs/read/todo.md?location[directory]=<folder>`).
@@ -123,16 +173,7 @@ pub fn fetch_live_file_payload(server: &Server, directory: &str, path: &str) -> 
     } else {
         (directory, path)
     };
-    let encoded = encode_fs_path(path);
-    let url = format!(
-        "/api/fs/read/{encoded}?location%5Bdirectory%5D={}",
-        percent_encode(directory)
-    );
-    match server.get_bytes(&url) {
-        Ok(bytes) => payload(path, bytes),
-        Err(e) if e.status() == Some(404) => FilePayload::Missing,
-        Err(e) => FilePayload::Failed(e),
-    }
+    read_payload(path, server.get_bytes(&format!("/api/fs/read/{}?{}", encode_fs_path(path), location(directory))))
 }
 
 /// What the viewer shows of file `path`'s `bytes`: a picture, a table, a page, text, or a
@@ -167,12 +208,10 @@ fn payload(path: &str, bytes: Vec<u8>) -> FilePayload {
 /// Returns `None` when the server/network request fails or returns an invalid payload,
 /// distinguishing a failed ask from a legitimately empty directory (`Some(vec![])`).
 pub fn fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option<Vec<(String, bool)>> {
-    let mut url = format!(
-        "/api/fs/list?location%5Bdirectory%5D={}",
-        percent_encode(directory)
-    );
+    let mut url = format!("/api/fs/list?{}", location(directory));
     if !rel_dir.is_empty() {
-        url.push_str(&format!("&path={}", percent_encode(rel_dir)));
+        url.push_str("&path=");
+        url.push_str(&percent_encode(rel_dir));
     }
     let v = server.get(&url).ok()?;
     let arr = v["data"].as_array().or_else(|| v.as_array())?;
@@ -180,49 +219,25 @@ pub fn fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option
         arr.iter()
             .filter_map(|e| {
                 let p = normalize_path(e["path"].as_str()?);
-                if p.is_empty() {
-                    return None;
-                }
-                let is_dir = e["type"].as_str() == Some("directory");
-                Some((p, is_dir))
+                (!p.is_empty()).then(|| (p, e["type"].as_str() == Some("directory")))
             })
             .collect(),
     )
 }
 
-/// Alias for [`fetch_live_dir`]: `None` when the server didn't list it.
-pub fn try_fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option<Vec<(String, bool)>> {
-    fetch_live_dir(server, directory, rel_dir)
-}
-
 /// Searches workspace files via `/api/fs/find`, at most `limit` of them.
 pub fn fetch_live_find(server: &Server, directory: &str, query: &str, limit: usize) -> Vec<String> {
-    let url = format!(
-        "/api/fs/find?location%5Bdirectory%5D={}&query={}&type=file&limit={limit}",
-        percent_encode(directory),
-        percent_encode(query)
-    );
+    let url = format!("/api/fs/find?{}&query={}&type=file&limit={limit}", location(directory), percent_encode(query));
     let Ok(v) = server.get(&url) else {
         return Vec::new();
     };
-    let Some(arr) = v["data"].as_array().or_else(|| v.as_array()) else {
-        return Vec::new();
-    };
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for item in arr {
-        if item["type"].as_str() == Some("directory") {
-            continue;
-        }
-        let Some(raw) = item["path"].as_str().or_else(|| item.as_str()) else {
-            continue;
-        };
-        let norm = normalize_path(raw);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            out.push(norm);
-        }
-    }
-    out
+    let items = v["data"].as_array().or_else(|| v.as_array()).into_iter().flatten();
+    items
+        .filter(|item| item["type"].as_str() != Some("directory"))
+        .filter_map(|item| item["path"].as_str().or_else(|| item.as_str()).map(normalize_path))
+        .filter(|norm| !norm.is_empty() && seen.insert(norm.clone()))
+        .collect()
 }
 
 /// Builds a `TreeModel` over known files and directories; empty directories keep a placeholder
@@ -258,36 +273,29 @@ pub fn rank_file_query(paths: &[String], query: &str) -> Vec<String> {
 pub fn load_fixture_workspace(fixture: &Value) -> (BTreeSet<String>, HashMap<String, String>) {
     let mut files = BTreeSet::new();
     let mut contents = HashMap::new();
-    if let Some(obj) = fixture["file_contents"].as_object() {
-        for (k, v) in obj {
-            let norm = document_path(k);
-            if !norm.is_empty() {
-                // A file outside the folder (an absolute path) and a skill's virtual file have a
-                // body and are no row of the tree.
-                if !is_outside(&norm) {
-                    files.insert(norm.clone());
-                }
-                if let Some(s) = v.as_str() {
-                    contents.insert(norm, s.to_owned());
-                }
-            }
+    for (k, v) in fixture["file_contents"].as_object().into_iter().flatten() {
+        let norm = document_path(k);
+        if norm.is_empty() {
+            continue;
+        }
+        // A file outside the folder (an absolute path) and a skill's virtual file have a body and
+        // are no row of the tree.
+        if !is_outside(&norm) {
+            files.insert(norm.clone());
+        }
+        if let Some(s) = v.as_str() {
+            contents.insert(norm, s.to_owned());
         }
     }
-    if let Some(arr) = fixture["files"].as_array() {
-        for item in arr {
-            if item["type"].as_str() == Some("directory") {
-                continue;
-            }
-            if let Some(raw) = item["path"].as_str() {
-                let norm = normalize_path(raw);
-                if !norm.is_empty() {
-                    files.insert(norm.clone());
-                    contents.entry(norm.clone()).or_insert_with(|| {
-                        format!("// {norm}\n")
-                    });
-                }
-            }
+    for item in fixture["files"].as_array().into_iter().flatten() {
+        if item["type"].as_str() == Some("directory") {
+            continue;
         }
+        let Some(norm) = item["path"].as_str().map(normalize_path).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        files.insert(norm.clone());
+        contents.entry(norm.clone()).or_insert_with(|| format!("// {norm}\n"));
     }
     (files, contents)
 }

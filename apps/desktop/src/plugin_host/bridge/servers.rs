@@ -88,6 +88,9 @@ pub fn changed(app: &mut App, tx: &mut Tx) {
 
 /// Reads the app's own server's version (`/api/info`) for plugins that compare against it.
 pub fn read_own_version(app: &mut App) {
+    if crate::servers::local_server_disabled() {
+        return;
+    }
     let crate::Source::Live { server, .. } = &*app.source else { return };
     #[cfg(not(target_arch = "wasm32"))]
     let server = if crate::servers::sidecar::managed() {
@@ -214,6 +217,16 @@ pub fn can_authenticate(key: &str) -> bool {
 /// Whether a sign-in of plugin server `key` is on its way.
 pub fn authenticating(key: &str) -> bool {
     ACTIONS.with_borrow(|a| a.get(key).is_some_and(|s| matches!(s.machine, plugin_server::State::Authenticating { .. })))
+}
+
+/// Whether any server owned by `plugin_id` currently has an in-flight sign-in / connect flow.
+pub(crate) fn authenticating_plugin(plugin_id: &str) -> bool {
+    ACTIONS.with_borrow(|a| {
+        a.iter().any(|(k, s)| {
+            k.split_once(':').is_some_and(|(owner, _)| owner == plugin_id)
+                && matches!(s.machine, plugin_server::State::Authenticating { .. })
+        })
+    })
 }
 
 /// A managed plugin server's SSE stream opened/reconnected: mark `Link::Up` so any later

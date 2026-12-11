@@ -34,7 +34,37 @@ pub(super) fn signal_names_for<'a>(s: &'a Service, half: &str) -> Vec<&'a str> {
 }
 
 pub(super) fn quote_list(items: &[&str]) -> String {
-    items.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ")
+    let mut out = String::with_capacity(items.iter().map(|s| s.len() + 4).sum());
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    }
+    out
+}
+
+pub(super) enum CollectionTy<'a> {
+    Map(&'a str),
+    List(&'a str),
+}
+
+impl<'a> CollectionTy<'a> {
+    pub(super) fn elem(self) -> &'a str {
+        match self {
+            Self::Map(e) | Self::List(e) => e,
+        }
+    }
+}
+
+pub(super) fn unwrap_collection_ty(ty: &str) -> Option<CollectionTy<'_>> {
+    let body = ty.strip_prefix('{')?.strip_suffix('}')?.trim();
+    Some(match body.strip_prefix("[string]:") {
+        Some(val) => CollectionTy::Map(val.trim()),
+        None => CollectionTy::List(body),
+    })
 }
 
 fn escape_str(s: &str) -> String {

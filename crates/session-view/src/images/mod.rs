@@ -10,7 +10,7 @@ pub mod menu;
 pub mod viewer;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,13 +25,13 @@ use crate::palette::Pal;
 
 use budget::{
     GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET, PARKED_PIXEL_BUDGET, PeerScope, Pin, Residency,
-    ResidencyEffect, ResidencyEvent, StoreSlot, ViewingPin, step_residency,
+    StoreSlot, ViewingPin,
 };
 pub use budget::{MediaBytes, total_bytes};
 pub use cache::Media;
 use cache::{
     PIXEL_BUDGET, REF_BYTES_BUDGET, RefSlot, SINGLE_THUMB_MAX_PT, THUMB_MAX_PT, assistant_max_pt,
-    cap_map, dimensions, display_scale, load_full, load_thumb, scaled_weight, slice_max_pt,
+    cap_map, decode_thumb, dimensions, display_scale, load_full, scaled_weight, slice_max_pt,
     target_px,
 };
 pub use drag::{Dragged, draggable};
@@ -120,25 +120,18 @@ pub struct PreparedImage {
 
 impl PreparedImage {
     fn with_size(cache: &ImageCache, bytes: Arc<[u8]>, mime: &str, size: Option<[u32; 2]>, max_pt: f32, scale: f32) -> Self {
-        let (image, max_px) = load_thumb(cache, bytes.clone(), mime, size, max_pt, scale);
+        let (image, max_px, _) = decode_thumb(cache, bytes.clone(), mime, size, max_pt, scale);
         Self { bytes, image, size, max_px }
     }
     fn new(cache: &ImageCache, bytes: Arc<[u8]>, mime: &str, max_pt: f32, scale: f32) -> Self {
         let size = dimensions(&bytes); Self::with_size(cache, bytes, mime, size, max_pt, scale)
     }
-
-    pub fn handle(&self) -> Image {
-        self.image.clone()
-    }
-
+    pub fn handle(&self) -> Image { self.image.clone() }
     pub fn weight(&self) -> usize {
         // Decoded RGBA mip chain (or pre-decode scaled estimate); encoded bytes are counted separately.
         cache::live_weight(&self.image, self.bytes.len(), scaled_weight(self.size, self.max_px))
     }
-
-    pub fn wait(&self) {
-        self.image.wait().ok();
-    }
+    pub fn wait(&self) { self.image.wait().ok(); }
 }
 
 fn each_attachment_slice_rev(messages: &[Message], mut visit: impl FnMut(&[Attachment], f32)) {
@@ -223,34 +216,20 @@ pub fn decodable(mime: &str) -> bool {
 }
 
 impl MediaStore {
-    fn next_tick(&self) -> u64 {
-        let t = budget::next_tick();
-        if self.slot.residency.get() == Residency::Active {
-            self.slot.last_active.set(t);
-        }
-        t
-    }
-
     /// Advances the render-frame epoch once per view pass so eviction never drops images touched
     /// in the current frame, and restores `Active` residency when a parked server renders again.
     pub fn begin_frame(&self) {
-        let mut r = self.slot.residency.get();
-        let _ = step_residency(&mut r, ResidencyEvent::BeginFrame);
-        self.slot.residency.set(r);
-        self.slot.frame.set(self.slot.frame.get().wrapping_add(1).max(1));
-        self.slot.last_active.set(budget::next_tick());
+        self.slot.clock.begin_frame();
         self.markdown.begin_frame();
     }
 
     /// Parks a swapped-out server store: closes any open full-resolution lightbox, clears frozen
     /// render-frame protection so background frames can yield, and trims to the parked warm floor.
     pub fn park(&mut self) {
-        let mut r = self.slot.residency.get();
-        if step_residency(&mut r, ResidencyEvent::Park) == ResidencyEffect::ParkTrim {
-            self.slot.residency.set(r);
-            self.markdown.set_residency(r);
+        if self.slot.clock.park() {
+            self.markdown.set_residency(Residency::Parked);
             self.clear_viewing();
-            self.trim_parked();
+            self.slot.trim_parked(&self.media);
         }
     }
 
@@ -266,19 +245,12 @@ impl MediaStore {
         self.slot.needs_tab_switch_pins(&self.media)
     }
 
-    fn trim_parked(&self) {
-        self.slot.trim_parked(&self.media);
-    }
-
     /// Shared `rune::ImageCache` for this store and the server's page workers so identical
     /// attachment bytes decode once across prefetch and timeline (`MdStore` keeps its own cache
     /// with a version-bumping waker for markdown rows).
     pub fn image_cache(&self) -> Arc<ImageCache> {
-        let mut cache = self.cache.borrow_mut();
-        cache
-            .get_or_insert_with(|| {
-                Arc::new(ImageCache::new(self.waker.clone().unwrap_or_else(|| Arc::new(|| {}))))
-            })
+        self.cache.borrow_mut()
+            .get_or_insert_with(|| Arc::new(ImageCache::new(self.waker.clone().unwrap_or_else(|| Arc::new(|| {})))))
             .clone()
     }
 
@@ -290,23 +262,15 @@ impl MediaStore {
 
     /// Whether a ref's bytes landed since the last call. The host's `poll` returns it, so a ref
     /// still showing its loading box turns into its image without waiting for input.
-    pub fn poll(&self) -> bool {
-        self.media.landed.swap(false, Ordering::AcqRel) | self.markdown.poll()
-    }
+    pub fn poll(&self) -> bool { self.media.landed.swap(false, Ordering::AcqRel) | self.markdown.poll() }
 
     /// A story controls byte arrival with the replay clock, then uses the real decoder.
     pub fn fixture_media(&self, hash: &str, bytes: Option<Vec<u8>>) {
         let ready = bytes.is_some();
-        self.media
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(hash.into(), bytes.map_or(Fetched::Loading, |b| Fetched::Ready(b.into())));
+        self.media.state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.into(), bytes.map_or(Fetched::Loading, |b| Fetched::Ready(b.into())));
         if ready {
             let f = Attachment { mime: "image/png".into(), media: Some(hash.into()), ..Default::default() };
-            if let Some(img) = self.image(&f) {
-                img.wait().ok();
-            }
+            if let Some(img) = self.image(&f) { img.wait().ok(); }
         }
     }
 
@@ -334,15 +298,6 @@ impl MediaStore {
         ready
     }
 
-    pub fn image_handles(&self) -> Vec<Image> {
-        let inline = self.slot.images.borrow().values().map(|e| e.prepared.image.clone()).collect::<Vec<_>>();
-        let refs = self.slot.refs.borrow().values().filter_map(|slot| match slot {
-            RefSlot::Decoded { image, .. } => Some(image.clone()),
-            RefSlot::Held { .. } => None,
-        }).collect::<Vec<_>>();
-        inline.into_iter().chain(refs).collect()
-    }
-
     fn viewing_pin(&self) -> ViewingPin<'_> { ViewingPin::from_viewing(self.viewing.as_ref()) }
 
     /// Enforces active-session LRU budgets (or parked warm floor for parked background servers).
@@ -350,14 +305,8 @@ impl MediaStore {
 
     /// Trims decoded pixels + offscreen refetchable encoded bytes down to rest budgets.
     pub fn rest(&self) {
-        if self.slot.residency.get() == Residency::Parked { self.rest_pixels(); return; }
+        if self.slot.clock.is_parked() { self.rest_pixels(); return; }
         self.slot.trim_rest(&self.media, self.viewing_pin());
-    }
-
-    /// Closes any open lightbox and dehydrates departing-tab pixels down to `TAB_SWITCH_PIXEL_BUDGET`.
-    pub fn on_tab_switch(&mut self) {
-        self.clear_viewing();
-        self.trim_on_tab_switch(&[], None, None);
     }
 
     /// Dehydrates departing-tab pixels on tab switch while pinning `pinned` + incoming tab entries.
@@ -379,16 +328,10 @@ impl MediaStore {
     pub fn rest_pixels(&self) { self.slot.rest_pixels(&self.media); }
 
     pub fn adopt(&self, prepared: &[PreparedImage]) {
-        if prepared.is_empty() {
-            return;
-        }
+        if prepared.is_empty() { return; }
         let mut images = self.slot.images.borrow_mut();
         images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > cache::self_byte_refs(&e.prepared.image));
-        let parked = self.slot.residency.get() == Residency::Parked;
-        let now = budget::next_tick();
-        if !parked {
-            self.slot.last_active.set(now);
-        }
+        let (parked, now) = (self.slot.clock.is_parked(), self.slot.clock.next_tick());
         for p in prepared {
             let mut p = p.clone();
             if let Some(old) = images.values().find(|old| old.prepared.image.id() == p.image.id() && old.prepared.image.is_ready()) {
@@ -396,8 +339,15 @@ impl MediaStore {
                 p.max_px = old.prepared.max_px;
             }
             let key = (p.bytes.as_ptr() as usize, p.bytes.len());
-            let last_frame = images.get(&key).map_or(0, |e| e.last_frame);
-            images.insert(key, InlineEntry { prepared: p, last_used: now, last_frame });
+            match images.entry(key) {
+                Entry::Occupied(mut e) => {
+                    let last_frame = e.get().last_frame;
+                    e.insert(InlineEntry { prepared: p, last_used: now, last_frame });
+                }
+                Entry::Vacant(v) => {
+                    v.insert(InlineEntry { prepared: p, last_used: now, last_frame: 0 });
+                }
+            }
         }
         drop(images);
         self.evict_pixels(if parked { PARKED_PIXEL_BUDGET } else { PIXEL_BUDGET }, Pin::None);
@@ -406,11 +356,7 @@ impl MediaStore {
     fn known_size(&self, f: &Attachment, include_decoded: bool) -> Option<[u32; 2]> {
         match &f.media {
             Some(hash) => self.slot.ref_sizes.borrow().get(hash).copied().or_else(|| self.slot.refs.borrow().get(hash).and_then(|s| s.size())),
-            None => self
-                .slot
-                .images
-                .borrow()
-                .get(&(f.bytes.as_ptr() as usize, f.bytes.len()))
+            None => self.slot.images.borrow().get(&(f.bytes.as_ptr() as usize, f.bytes.len()))
                 .and_then(|e| e.prepared.size.or_else(|| include_decoded.then(|| e.prepared.image.size()).flatten()))
                 .or_else(|| dimensions(&f.bytes)),
         }
@@ -423,20 +369,13 @@ impl MediaStore {
     }
 
     /// Natural pixel dimensions from the image header, if known, for the lightbox viewer.
-    pub(crate) fn natural_size(&self, f: &Attachment) -> Option<[u32; 2]> {
-        self.known_size(f, false)
-    }
+    pub(crate) fn natural_size(&self, f: &Attachment) -> Option<[u32; 2]> { self.known_size(f, false) }
 
     /// Where `media:` refs' bytes come from.
-    pub fn set_fetch(&mut self, fetch: Fetch) {
-        self.media.set_fetch(fetch);
-        self.slot.can_refetch.set(true);
-    }
+    pub fn set_fetch(&mut self, fetch: Fetch) { self.media.set_fetch(fetch); self.slot.can_refetch.set(true); }
 
     /// Decoded thumbnail handle for `a` at default gallery scale (`THUMB_MAX_PT`).
-    pub fn image(&self, a: &Attachment) -> Option<Image> {
-        self.image_sized(a, THUMB_MAX_PT)
-    }
+    pub fn image(&self, a: &Attachment) -> Option<Image> { self.image_sized(a, THUMB_MAX_PT) }
 
     /// Decoded thumbnail handle for `a`, scaled to fit `max_pt` logical points at the current
     /// display scale so CPU RAM never holds full 4K/5K RGBA mip chains for small timeline tiles.
@@ -446,8 +385,8 @@ impl MediaStore {
         }
         let scale = display_scale();
         let wanted_px = target_px(max_pt, scale);
-        let now = self.next_tick();
-        let cur_frame = self.slot.protect_frame().unwrap_or(0);
+        let now = self.slot.clock.next_tick();
+        let cur_frame = self.slot.clock.protect_frame().unwrap_or(0);
 
         if let Some(hash) = &a.media {
             let hit = {
@@ -459,11 +398,8 @@ impl MediaStore {
                         (image.clone(), false)
                     }
                     RefSlot::Decoded { bytes, size, .. } | RefSlot::Held { bytes, size, .. } => {
-                        let bytes = bytes.clone();
-                        let size = *size;
-                        let cache = self.image_cache();
-                        let (img, max_px) = load_thumb(&cache, bytes.clone(), &a.mime, size, max_pt, scale);
-                        let weight = scaled_weight(size, max_px);
+                        let (bytes, size) = (bytes.clone(), *size);
+                        let (img, max_px, weight) = decode_thumb(&self.image_cache(), bytes.clone(), &a.mime, size, max_pt, scale);
                         *slot = RefSlot::Decoded { image: img.clone(), bytes, size, max_px, weight, last_used: now, last_frame: cur_frame };
                         self.media.state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.clone(), Fetched::Decoded);
                         (img, true)
@@ -471,13 +407,17 @@ impl MediaStore {
                 })
             };
             if let Some((img, decoded)) = hit {
-                if decoded {
-                    self.evict_pixels(PIXEL_BUDGET, Pin::Ref(hash));
-                }
+                if decoded { self.evict_pixels(PIXEL_BUDGET, Pin::Ref(hash)); }
                 return Some(img);
             }
-            let finish_ref = |img: Image, size, bytes, max_px, weight| {
-                self.adopt_ref(hash, img.clone(), size, bytes, max_px, weight, now);
+            let finish_ref = |img: Image, size: Option<[u32; 2]>, bytes: Arc<[u8]>, max_px, weight| {
+                self.slot.refs.borrow_mut().insert(hash.to_owned(), RefSlot::Decoded { image: img.clone(), bytes, size, max_px, weight, last_used: now, last_frame: cur_frame });
+                if let Some(size) = size {
+                    let mut sizes = self.slot.ref_sizes.borrow_mut();
+                    cap_map(&mut sizes);
+                    sizes.insert(hash.to_owned(), size);
+                }
+                self.media.state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), Fetched::Decoded);
                 self.evict_pixels(PIXEL_BUDGET, Pin::Ref(hash));
                 self.evict_ref_bytes(REF_BYTES_BUDGET, Pin::Ref(hash), true);
                 Some(img)
@@ -487,9 +427,7 @@ impl MediaStore {
                 let (img, max_px, weight) = if p.max_px >= wanted_px {
                     (p.image.clone(), p.max_px, p.weight())
                 } else {
-                    let cache = self.image_cache();
-                    let (img, max_px) = load_thumb(&cache, p.bytes.clone(), &a.mime, p.size, max_pt, scale);
-                    (img, max_px, scaled_weight(p.size, max_px))
+                    decode_thumb(&self.image_cache(), p.bytes.clone(), &a.mime, p.size, max_pt, scale)
                 };
                 return finish_ref(img, p.size, p.bytes, max_px, weight);
             }
@@ -497,9 +435,8 @@ impl MediaStore {
                 return None;
             };
             let size = dimensions(&bytes);
-            let cache = self.image_cache();
-            let (img, max_px) = load_thumb(&cache, bytes.clone(), &a.mime, size, max_pt, scale);
-            return finish_ref(img, size, bytes, max_px, scaled_weight(size, max_px));
+            let (img, max_px, weight) = decode_thumb(&self.image_cache(), bytes.clone(), &a.mime, size, max_pt, scale);
+            return finish_ref(img, size, bytes, max_px, weight);
         }
 
         if a.bytes.is_empty() {
@@ -540,18 +477,6 @@ impl MediaStore {
             Some(Fetched::Loading) => FullLoad::Fetching,
             _ => FullLoad::Unavailable,
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn adopt_ref(&self, hash: &str, img: Image, size: Option<[u32; 2]>, bytes: Arc<[u8]>, max_px: u32, weight: usize, now: u64) {
-        let last_frame = self.slot.protect_frame().unwrap_or(0);
-        self.slot.refs.borrow_mut().insert(hash.to_owned(), RefSlot::Decoded { image: img, bytes, size, max_px, weight, last_used: now, last_frame });
-        if let Some(size) = size {
-            let mut sizes = self.slot.ref_sizes.borrow_mut();
-            cap_map(&mut sizes);
-            sizes.insert(hash.to_owned(), size);
-        }
-        self.media.state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), Fetched::Decoded);
     }
 
     fn evict_pixels(&self, budget: usize, pin: Pin<'_>) {
@@ -645,7 +570,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
             let name = if f.alt.is_empty() { opencode_i18n::t!("ui.imagePreview.alt").to_owned() } else { f.alt.to_owned() };
             let (fallback, retain) = (f.image.clone(), m.store.retain_pin(dir.as_deref(), &src));
             let dragged = Dragged::Markdown { directory: dir.clone(), src: src.clone() };
-            let img = menu::on_image::<S>(draggable::<S>(img, dragged.clone()), dragged.clone(), m.message.as_deref());
+            let img = menu::on_image::<S>(draggable::<S>(img, dragged.clone()), dragged, m.message.as_deref());
             el().w_full().child(
                 img.key("img")
                     .matched(id.clone())
@@ -657,7 +582,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
                     .cursor(rune::Cursor::ZoomIn)
                     .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                         let _ = &retain;
-                        viewer::open_markdown_image(s, &id, &name, dir.as_deref(), &src, fallback.clone(), None, dragged.clone(), tx);
+                        viewer::open_markdown_image(s, &id, &name, dir.as_deref(), &src, fallback.clone(), None, tx);
                     }),
             )
         })
@@ -670,6 +595,30 @@ pub fn shows(files: &[Attachment]) -> bool {
 
 pub(crate) fn tile_ring(name: &'static str, color: Color) -> El {
     el().key(name).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(bento::RADIUS).box_shadow(Pal::ring_in(color)).inert().a11y_hidden()
+}
+
+pub(crate) enum TileState {
+    Ready(Image),
+    Loading,
+    Failed,
+    Unavailable,
+}
+
+pub(crate) fn classify_tile(store: &MediaStore, f: &Attachment, max_pt: f32) -> TileState {
+    match store.image_sized(f, max_pt) {
+        Some(img) if img.error().is_none() => TileState::Ready(img),
+        None if store.fetched(f) == Some(Fetched::Loading) => TileState::Loading,
+        _ if f.is_image() && f.unavailable().is_none() => TileState::Failed,
+        _ => TileState::Unavailable,
+    }
+}
+
+pub(crate) fn failed_tile_label() -> String {
+    opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"))
+}
+
+pub(crate) fn failed_tile_icon(p: &Pal) -> El {
+    rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint)
 }
 
 pub(crate) fn unavailable_chip(p: &Pal, key: String, f: &Attachment) -> El {
@@ -693,7 +642,6 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
     }
     let strip: Arc<[Attachment]> = images.iter().map(|&f| f.clone()).collect();
     let store = s.media_store();
-    enum TileState { Ready(Image), Loading, Failed }
     // Pictures (ready, loading, or failed) intentionally render in the bento block (differs on
     // purpose from official's 88 px strip); server-unavailable placeholders show as named chips
     // (`tool-result-images.tsx:78-94`, `message-part.css:821`).
@@ -702,11 +650,11 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
     let max_pt = if images.len() == 1 { SINGLE_THUMB_MAX_PT } else { THUMB_MAX_PT };
     for (i, f) in images.into_iter().enumerate() {
         let k = format!("img-{i}");
-        match store.image_sized(f, max_pt) {
-            Some(img) if img.error().is_none() => shown.push((i, k, f, TileState::Ready(img))),
-            None if store.fetched(f) == Some(Fetched::Loading) => shown.push((i, format!("{k}-loading"), f, TileState::Loading)),
-            _ if f.is_image() && f.unavailable().is_none() => shown.push((i, format!("{k}-failed"), f, TileState::Failed)),
-            _ => chips.push(unavailable_chip(p, k, f)),
+        match classify_tile(store, f, max_pt) {
+            TileState::Ready(img) => shown.push((i, k, f, TileState::Ready(img))),
+            TileState::Loading => shown.push((i, format!("{k}-loading"), f, TileState::Loading)),
+            TileState::Failed => shown.push((i, format!("{k}-failed"), f, TileState::Failed)),
+            TileState::Unavailable => chips.push(unavailable_chip(p, k, f)),
         }
     }
     let sizes: Vec<_> = shown
@@ -740,12 +688,9 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
                 opens(s, thumb, held, Strip::new(key, strip.clone(), i), img, message).cursor(rune::Cursor::ZoomIn)
             }
             TileState::Loading => bordered(tile.absolute(x, y), false),
-            TileState::Failed => {
-                let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"));
-                let failed = tile
-                    .center()
-                    .absolute(x, y)
-                    .child(rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint));
+            TileState::Failed | TileState::Unavailable => {
+                let err_label = failed_tile_label();
+                let failed = tile.center().absolute(x, y).child(failed_tile_icon(p));
                 if f.media.is_some() {
                     let retry = f.clone();
                     // `[data-slot="tool-result-image"][data-retry] { cursor: pointer }` (`message-part.css:821`).
@@ -764,24 +709,17 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
         });
     }
     let mut out = col().w_full().pb(8.0).gap(8.0);
-    if bh > 0.0 {
-        out = out.child(if end { row().w_full().justify_end().child(block) } else { block });
-    }
+    if bh > 0.0 { out = out.child(if end { row().w_full().justify_end().child(block) } else { block }); }
     if !chips.is_empty() {
-        let mut r = row().key(format!("{key}-chips")).w_full().gap(8.0).flex_wrap().children(chips);
-        if end {
-            r = r.justify_end();
-        }
-        out = out.child(r);
+        let r = row().key(format!("{key}-chips")).w_full().gap(8.0).flex_wrap().children(chips);
+        out = out.child(if end { r.justify_end() } else { r });
     }
     Some(out)
 }
 
 /// The shared-element id of the `index`th image in the gallery keyed `key`: its place, not its
 /// bytes' address, which changes when a page is read again while the viewer shows it.
-pub fn gallery_id(key: &str, index: usize) -> String {
-    format!("{key}:{index}")
-}
+pub fn gallery_id(key: &str, index: usize) -> String { format!("{key}:{index}") }
 
 /// One attachment's bytes (or, for a ref, the attachment itself): a composer chip's id.
 pub fn identity(f: &Attachment) -> String {

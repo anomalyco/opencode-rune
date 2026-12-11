@@ -27,9 +27,10 @@ mod native {
     /// Seconds between two looks at what the list would show.
     const EVERY: f64 = 2.0;
 
-    type JumpStamp = (bool, u64, u64, u64, u64, u64);
+    type JumpStamp = (bool, (u64, u64), u64, u64, u64, u64);
 
-    /// When the jump list was last looked at and the input versions last emitted (stored in `App::kernel.slots`).
+    /// When the jump list was last looked at and the input versions last checked (stored per
+    /// window in `App::kernel.slots`).
     #[derive(Default)]
     struct JumpListClock {
         last: std::cell::Cell<f64>,
@@ -37,6 +38,13 @@ mod native {
     }
 
     static JUMP_LIST_CLOCK: opencode_kernel::Slot<JumpListClock> = opencode_kernel::Slot::new();
+
+    thread_local! {
+        /// Process-wide last [`JumpList`] committed to the OS (the macOS Dock menu / Windows jump
+        /// list is shared across all windows, so per-window caching would falsely suppress Window A
+        /// after Window B replaced the OS menu).
+        static LAST_JUMP_LIST: std::cell::RefCell<Option<JumpList>> = const { std::cell::RefCell::new(None) };
+    }
 
     pub(super) fn poll(s: &mut App) {
         let now = *s.clock;
@@ -47,7 +55,7 @@ mod native {
         let is_sidecar = crate::servers::runtime::is_local_sidecar(crate::servers::runtime::active(s));
         let stamp: JumpStamp = (
             is_sidecar,
-            rune::Tracked::version(&s.sessions),
+            crate::session_cost::sessions_structural_version(s),
             rune::Tracked::version(&s.projects),
             rune::Tracked::version(&s.project_state.used),
             rune::Tracked::version(&s.recent_page),
@@ -68,11 +76,27 @@ mod native {
         // took its own (`--app-id`), and leaves that list alone. Under its own, a pick carries the
         // root back (`--dirs-root`, which only debug builds read) so it reaches this run, not the
         // usual profile; a release build's scratch run has no list.
-        if !crate::dirs::rooted() {
-            return rune::set_jump_list(list(s));
-        }
-        if let Some(lead) = scratch_lead() {
-            rune::set_jump_list(list(s).lead(lead));
+        let next = if !crate::dirs::rooted() {
+            list(s)
+        } else if let Some(lead) = scratch_lead() {
+            list(s).lead(lead)
+        } else {
+            return;
+        };
+        // Skip OS menu/jump-list commits when the rendered top-5 list matches the process-wide
+        // list already installed on the OS (prevents 2 s AppKit `NSMenu` rebuilds on macOS while
+        // streaming without suppressing cross-window updates).
+        let changed = LAST_JUMP_LIST.with(|cell| {
+            let mut last_list = cell.borrow_mut();
+            if last_list.as_ref() == Some(&next) {
+                false
+            } else {
+                *last_list = Some(next.clone());
+                true
+            }
+        });
+        if changed {
+            rune::set_jump_list(next);
         }
     }
 
@@ -88,10 +112,11 @@ mod native {
 
     fn list(s: &App) -> JumpList {
         let scheme = crate::launch::product().scheme().to_owned();
-        let link = |path: &str| format!("{scheme}://{path}");
+        // `{scheme}://{path}{arg}` at its exact size: one allocation per link, no `format!` within it.
+        let link = |path: &str, arg: &str| [scheme.as_str(), "://", path, arg].concat();
         let list = JumpList::new()
-            .task(JumpItem::new(opencode_i18n::t!("desktop.menu.newSession"), link("new-session")))
-            .task(JumpItem::new(opencode_i18n::t!("desktop.menu.newWindow"), link("new-window")));
+            .task(JumpItem::new(opencode_i18n::t!("desktop.menu.newSession"), link("new-session", "")))
+            .task(JumpItem::new(opencode_i18n::t!("desktop.menu.newWindow"), link("new-window", "")));
         // Only the app's own server's: a link opens there.
         if !crate::servers::runtime::is_local_sidecar(crate::servers::runtime::active(s)) {
             return list;
@@ -100,10 +125,10 @@ mod native {
             .used_projects()
             .into_iter()
             .take(RECENT)
-            .map(|p| JumpItem::new(if p.name.is_empty() { crate::projects::folder_name(&p.directory) } else { p.name.clone() }, link(&format!("open?project={}", percent(&p.directory)))).description(p.directory.clone()))
+            .map(|p| JumpItem::new(if p.name.is_empty() { crate::projects::folder_name(&p.directory) } else { p.name.clone() }, link("open?project=", &percent(&p.directory))).description(p.directory.clone()))
             .collect();
         let mut top: Vec<(&opencode_kit::model::SessionInfo, i64)> = Vec::with_capacity(RECENT);
-        for info in s.sessions.iter().filter(|i| i.parent.is_none() && i.archived.is_none() && !i.title.is_empty()) {
+        for info in s.sessions.iter().filter(|i| i.parent.is_none() && !i.is_archived() && !i.title.is_empty()) {
             let ms = s.recent_page.active_ms(info);
             if top.len() == RECENT && ms <= top[RECENT - 1].1 {
                 continue;
@@ -114,7 +139,7 @@ mod native {
             }
             top.insert(at, (info, ms));
         }
-        let sessions = top.into_iter().map(|(i, _)| JumpItem::new(i.title.clone(), link(&format!("session?id={}", percent(&i.id)))).description(i.directory.clone())).collect();
+        let sessions = top.into_iter().map(|(i, _)| JumpItem::new(i.title.clone(), link("session?id=", &percent(&i.id))).description(i.directory.clone())).collect();
         list.category(opencode_i18n::t!("home.projects"), projects).category(opencode_i18n::t!("sidebar.project.recentSessions"), sessions)
     }
 

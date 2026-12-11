@@ -37,19 +37,18 @@ pub mod websocket;
 pub mod workspace;
 mod workspace_fs;
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[allow(unused_imports)]
 pub use opencode_plugin_runtime::js::{
     self, Completer, Data, DirectArgs, HostCtx, JsError, JsFn, JsObj, JsResult, JsVal, Key, Record,
-    Val, arg_bool, arg_bytes, arg_data, arg_decode, arg_f64, arg_fn, arg_i64, arg_obj,
-    arg_opt_bool, arg_opt_bytes, arg_opt_decode, arg_opt_f64, arg_opt_fn, arg_opt_i64,
-    arg_opt_str, arg_opt_u64, arg_str, arg_str_vec, arg_u64, arg_val, async_method, bytes_of,
-    call_fn_val, data_to_val, fire_signal, json_to_data, json_to_val, make_bytes, map, method,
-    record, snapshot, val_to_data,
+    Val, arg_bool, arg_bytes, arg_data, arg_decode, arg_f64, arg_fn, arg_i64, arg_opt_bool,
+    arg_opt_bytes, arg_opt_decode, arg_opt_f64, arg_opt_i64, arg_opt_str, arg_opt_u64, arg_str,
+    arg_str_vec, arg_u64, arg_val, async_method, bytes_of, call_fn_val, data_to_val, json_to_data,
+    json_to_val, make_bytes, map, method, record, snapshot, val_to_data,
 };
+use rustc_hash::FxHashMap;
 
 use super::cx::{self, Dep};
 use super::plugin::{Half, Kind};
@@ -65,9 +64,10 @@ pub(crate) use watch::{CachedSessionSweep, SessionInputs};
 
 pub use opencode_plugin_runtime::contribs::Held;
 
-/// Per-VM cache of built host service objects, stored in `Session` user data.
+/// Per-VM cache of built host service objects, stored in `Session` user data. Keyed by host
+/// service names only (an unknown name errors before insert), so Fx hashing is safe here.
 #[derive(Default)]
-struct ServiceCache(HashMap<String, JsObj>);
+struct ServiceCache(FxHashMap<String, JsObj>);
 
 /// Lets go of what a half's VMs other than `keep_vm` started or hold: processes, display locks
 /// and prompt endpoints (the half turned off, failed or reloaded).
@@ -172,6 +172,7 @@ pub fn make_signal(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         .ok_or_else(|| JsError::runtime(format!("failed to pin host signal {name}")))?;
     vmx.half.signals.borrow_mut().insert(key, pin);
     vmx.half.note_signal(name);
+    crate::plugin_host::bump_signal_epoch();
     Ok(s)
 }
 
@@ -217,7 +218,7 @@ pub fn lazy_signals(
     let svc = service.to_owned();
     let make = ctx.new_local_fn("lazy_signal", move |ctx, args| {
         let key = arg_str(ctx, args, 0).map_err(|e| e.to_val(ctx))?;
-        let full = format!("{svc}.{key}");
+        let full = [svc.as_str(), ".", key.as_str()].concat();
         let s = make_signal(ctx, &v, &full).map_err(|e| e.to_val(ctx))?;
         // What it follows now is its first value: a change from here on fires it.
         cx::with_app(|app| watch::baseline(app, &v.half, &full));
@@ -394,7 +395,7 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         Dep::Dev(name) => super::ui::surfaces::hash_data(&diag::get(app, name), &mut h),
         Dep::Console => super::console::version().hash(&mut h),
         Dep::Perf => crate::shell::perf::dep_version(app).hash(&mut h),
-        Dep::Diff(session) => super::native::diff::version(app, session).hash(&mut h),
+        Dep::Diff(session) | Dep::DiffView(session) => super::native::diff::version(app, session).hash(&mut h),
         Dep::DiffMode => (app.kernel.slots.get(&crate::review::REVIEW).diff_mode
             == rune_kit::diff::DiffMode::Split)
             .hash(&mut h),
@@ -505,14 +506,21 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
     h.finish()
 }
 
+/// Component tuple backing [`servers_version`] for allocation-free equality checks.
+pub fn servers_version_parts(app: &App) -> (u64, u64, u64, u64, u64) {
+    (
+        super::server_sources::version(),
+        crate::servers::version(),
+        crate::servers::runtime::version(),
+        crate::servers::health::version(),
+        rune::Tracked::untracked(&app.plugins).shared.facts.health_version,
+    )
+}
+
 /// A number that changes with the listed servers and their health.
 pub fn servers_version(app: &App) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    super::server_sources::version().hash(&mut h);
-    crate::servers::version().hash(&mut h);
-    crate::servers::runtime::version().hash(&mut h);
-    crate::servers::health::version().hash(&mut h);
-    rune::Tracked::untracked(&app.plugins).shared.facts.health_version.hash(&mut h);
+    servers_version_parts(app).hash(&mut h);
     h.finish()
 }
 

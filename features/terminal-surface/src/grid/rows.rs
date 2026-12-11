@@ -9,7 +9,6 @@
 //! - Tier 3: reusable fallback `HashMap` populated lazily only on arbitrary viewport jumps.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -17,6 +16,7 @@ use std::time::Duration;
 use opencode_ui::palette::Pal;
 use rune::time::Instant;
 use rune::{Color, Family, GridRow, LineCap, Shape, Span, TextStyle};
+use rustc_hash::FxHashMap;
 use terminal::{CellFlags, RenderedCell, TerminalRow, TerminalSnapshot, UnderlineKind};
 
 use crate::draw::{draw_cell_art, draw_special_underline};
@@ -37,7 +37,7 @@ impl RowStyleSig {
     #[inline]
     fn new(style_key: (u8, u32, u32, u32, u32), style: TextStyle, p: &Pal) -> Self {
         let (family_tag, family_ptr) = match style.family {
-            Family::Named(list) => (1, list.as_ptr() as usize),
+            Family::Named(list) => (1, list.as_ptr().addr()),
             Family::SystemMono => (2, 0),
             Family::Mono => (3, 0),
             Family::Sans => (4, 0),
@@ -90,7 +90,7 @@ struct TabGridCache {
     /// Double-buffered next-frame row vec (cleared immediately after swap so evicted `Rc`s drop).
     scratch: Vec<SlotRow>,
     /// Lazily populated fallback index when a row misses both in-place and scroll-delta probes.
-    lookup: HashMap<(u128, u64), usize>,
+    lookup: FxHashMap<(u128, u64), usize>,
     /// Shared blank `GridRow` reused across all trailing pad rows (`idx >= screen_rows.len()`).
     empty_row: Option<CachedGridRow>,
 }
@@ -98,10 +98,10 @@ struct TabGridCache {
 thread_local! {
     /// Each terminal's shaped rows from its last frame, by tab: a row that is still on screen
     /// unchanged is handed back to the grid as it was.
-    static GRID_ROWS: RefCell<HashMap<String, TabGridCache>> = RefCell::new(HashMap::new());
+    static GRID_ROWS: RefCell<FxHashMap<String, TabGridCache>> = RefCell::new(FxHashMap::default());
 }
 
-fn shrink_outer(cache: &mut HashMap<String, TabGridCache>) {
+fn shrink_outer(cache: &mut FxHashMap<String, TabGridCache>) {
     if cache.is_empty() {
         cache.shrink_to(0);
     } else if cache.capacity() > cache.len().saturating_mul(2).max(4) {
@@ -259,31 +259,6 @@ pub(crate) fn evict_expired_rows(pane: &TerminalPane, now: Instant, delay: Durat
     })
 }
 
-/// Drops cached `GRID_ROWS` for every tab owned by `pane` where `is_visible(tab_id, panel_key)`
-/// returns `false`, preserving visible tabs and tabs belonging to other windows.
-pub(crate) fn trim_hidden_rows_for_pane(
-    pane: &TerminalPane,
-    is_visible: impl Fn(&str, &str) -> bool,
-    now: Instant,
-    narrow_grace: Duration,
-) -> usize {
-    GRID_ROWS.with_borrow_mut(|cache| {
-        let before = cache.len();
-        cache.retain(|tab_id, entry| {
-            if !pane_owns_tab(pane, tab_id) {
-                return true;
-            }
-            is_visible(tab_id.as_str(), entry.panel_key.as_str())
-                || matches!(entry.vis, TabVis::Shown { at, narrow: true } if now < at + narrow_grace)
-        });
-        let dropped = before.saturating_sub(cache.len());
-        if dropped > 0 {
-            shrink_outer(cache);
-        }
-        dropped
-    })
-}
-
 /// Approximate heap bytes retained by thread-local `GRID_ROWS` caches on the UI thread.
 pub(crate) fn estimated_bytes() -> usize {
     GRID_ROWS.with_borrow(|cache| {
@@ -355,7 +330,7 @@ pub(super) fn build_rows(
                 last_snap: Weak::new(),
                 slots: Vec::with_capacity(slot_rows),
                 scratch: Vec::with_capacity(slot_rows),
-                lookup: HashMap::new(),
+                lookup: FxHashMap::default(),
                 empty_row: None,
             })
         };

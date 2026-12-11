@@ -6,6 +6,7 @@
 pub mod event_row;
 pub mod events;
 pub mod label;
+pub mod notice_glyph;
 pub mod rules;
 pub(crate) mod script_notice;
 pub mod tiles;
@@ -28,8 +29,9 @@ pub fn whisper_tint(p: &Pal) -> Color {
 /// `4 pt` radius), centered inside its `center_y()` row like `opencode_ui::keycap` and adding a
 /// high-contrast edge only when `p.forced`.
 pub fn micro_badge(p: &Pal, key: impl Into<String>, fill: Color, forced_ring: Color, child: El) -> El {
+    let key: String = key.into();
     let mut b = row()
-        .key(key.into())
+        .key(key)
         .h(BADGE_H)
         .px(BADGE_PX)
         .center()

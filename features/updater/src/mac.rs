@@ -1,6 +1,6 @@
-//! macOS: team builds (`anomaly.opencode-rune`) update from Anomaly's release feed. A download is
+//! macOS: team builds update from their channel on Anomaly's release feed. A download is
 //! verified (size, SHA-256, code signature, signing team, Gatekeeper) and unpacked into a private
-//! folder under `~/Library/Caches/anomaly.opencode-rune/Updates`; Restart to update or quitting
+//! folder under `~/Library/Caches/<bundle id>/Updates`; Restart to update or quitting
 //! with a ready update checks the staged bundle again and swaps it in atomically (the old bundle
 //! comes back when the move fails), and Restart to update hands off to a detached non-GUI helper
 //! that waits for this process to exit before reopening the swapped bundle via Launch Services
@@ -10,23 +10,26 @@
 //! the DMG; `DisableUpdates` in the app's defaults domain turns updates off.
 
 use std::ffi::OsString;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+mod bundle;
+mod receipt;
 
 use super::engine::{self, Engine, Facts};
 use super::feed;
-use super::platform::Platform;
-use super::protocol::{ArchiveFormat, Target};
+use super::platform::{Platform, Report, StagePhase};
+use super::protocol::Target;
+use self::bundle::{check_replaceable, find_app_bundle, first_run, swap, unpack_zip};
+use self::receipt::{file_id, read_installed_receipt, sweep_old_stages, sweep_swap_leftovers, sync_installed_receipt, write_installed_receipt};
 
-/// Team release bundle ID installed from the release feed (the dev channel's, the only one).
-pub const TEAM_BUNDLE_ID: &str = "anomaly.opencode-rune";
+pub use self::bundle::{BundleInfo, bundle_info, bundle_root_from_exe, verify_bundle};
+
+/// Stable uses OpenCode Desktop's production ID (`packages/desktop/src/main/identity.ts`).
+pub const TEAM_BUNDLE_ID: &str = if feed::STABLE { "ai.opencode.desktop" } else { "anomaly.opencode-rune" };
 
 /// Only the bundle the team release feed publishes updates (never local dev builds,
 /// `anomaly.opencode-rune.dev`, or a pull request's). A staged update must carry the running
@@ -35,14 +38,6 @@ pub fn is_updatable_bundle_id(bundle_id: &str) -> bool {
     bundle_id == TEAM_BUNDLE_ID
 }
 const EXPECTED_SIGNING_TEAM: &str = "5NZ4Q7NXJ4";
-
-/// The code requirement every update must satisfy (`codesign --verify -R`): Apple's anchor, the
-/// bundle id, a Developer ID certificate of Anomaly's team, and Apple's notarization, as Hex's
-/// `app/update-requirement.txt`.
-fn update_requirement(bundle_id: &str, team: &str, notarized: bool) -> String {
-    let base = format!("anchor apple generic and identifier \"{bundle_id}\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{team}\"");
-    if notarized { format!("{base} and notarized") } else { base }
-}
 
 /// Whether an administrator turned updates off: `DisableUpdates` in the app's defaults domain,
 /// set by a configuration profile (managed preferences) or `defaults write`.
@@ -63,14 +58,6 @@ fn updates_disabled_by_policy(bundle_id: &str) -> bool {
 }
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BundleInfo {
-    pub path: PathBuf,
-    pub id: String,
-    pub version: String,
-    pub team: Option<String>,
-}
 
 struct Staged {
     version: String,
@@ -165,36 +152,47 @@ impl Platform for Mac {
         // overwritten: the update links to the DMG instead.
         if let Err(why) = check_replaceable(&self.bundle.path) {
             eprintln!("updater: {why}; offering the download instead");
-            return Ok(Some(super::machine::Target::External { version, url: self.download_url() }));
+            let url = self.engine.artifact_url(&format!("{}-dmg", feed::target_name()));
+            return Ok(Some(super::machine::Target::External { version, url }));
         }
         Ok(Some(super::machine::Target::Restart(version)))
     }
 
-    fn stage(&self, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+    fn stage(&self, report: Report<'_>) -> Result<(), String> {
         let found = self.engine.found().ok_or_else(|| "No update to download".to_owned())?;
-        if let Ok(staged) = self.staged.lock()
-            && let Some(st) = staged.as_ref()
-            && (st.sha256 == found.target.sha256
-                || found.fallback.as_ref().is_some_and(|fb| st.sha256 == fb.sha256))
-            && st.app.exists()
-        {
+        let staged_app = self.staged.lock().ok().and_then(|staged| {
+            let st = staged.as_ref()?;
+            found.matches_sha256(&st.sha256).then(|| st.app.clone())
+        });
+        if staged_app.is_some_and(|app| app.exists()) {
             return Ok(());
         }
         check_replaceable(&self.bundle.path)?;
-        let staged = match self.stage_target(&found.version, &found.target, progress) {
-            Ok(staged) => staged,
-            Err(primary_err) if found.target.format == ArchiveFormat::TarZst => {
-                let Some(fallback) = found.fallback.as_ref().filter(|fb| fb.format == ArchiveFormat::Zip) else {
-                    return Err(primary_err);
-                };
-                eprintln!("updater: tar.zst staging failed ({primary_err}); retrying with legacy zip fallback");
-                self.stage_target_archive(&found.version, fallback, progress)?
-            }
-            Err(err) => return Err(err),
-        };
-        if let Ok(mut slot) = self.staged.lock()
-            && let Some(prev) = slot.replace(staged)
-        {
+        let staged = self.engine.stage_found(&found, |target, patch| {
+            self.stage_in_dir(&found.version, target, |dir, unpacked| {
+                if let Some(patch) = patch {
+                    let name = self.bundle.path.file_name().ok_or_else(|| "app bundle has no name".to_owned())?;
+                    let app = unpacked.join(name);
+                    self.engine.download_and_apply_delta(&found.version, patch, target, &self.bundle.path, (dir, app.as_path()), report, |app| {
+                        verify_bundle(app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper)?;
+                        let info = bundle_info(app)?;
+                        if info.version != found.version {
+                            return Err(format!("reconstructed bundle version {} did not match expected {}", info.version, found.version));
+                        }
+                        Ok(())
+                    })?;
+                    Ok(app)
+                } else {
+                    self.engine.download_and_unpack_archive(&found.version, target, (dir, unpacked), true, report, unpack_zip)?;
+                    let app = find_app_bundle(unpacked)?;
+                    report(StagePhase::Verifying, 0, 0);
+                    verify_bundle(&app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper)?;
+                    Ok(app)
+                }
+            })
+        })?;
+        let prev = self.staged.lock().ok().and_then(|mut slot| slot.replace(staged));
+        if let Some(prev) = prev {
             std::fs::remove_dir_all(prev.dir).ok();
         }
         Ok(())
@@ -234,13 +232,9 @@ impl Platform for Mac {
     }
 
     fn external_install(&self, url: &str) -> Result<(), String> {
-        let url = url.trim();
-        if !feed::allowed_update_url(url) || !browser_policy::is_safe_os_external_url(url) {
-            return Err("Refusing unsafe update URL".into());
-        }
-        if harness_log::record("openExternal", &[("url", url)]) {
+        let Some(url) = Engine::preflight_external_url(url)? else {
             return Ok(());
-        }
+        };
         match Command::new("/usr/bin/open").arg(url).status() {
             Ok(s) if s.success() => Ok(()),
             Ok(s) => Err(format!("Could not open the download (open {s})")),
@@ -307,78 +301,24 @@ done
 "#;
 
 impl Mac {
-    fn stage_target(&self, version: &str, target: &Target, progress: &dyn Fn(u64, u64)) -> Result<Staged, String> {
-        if let Some(res) = self.stage_target_patch(version, target, progress) {
-            match res {
-                Ok(staged) => return Ok(staged),
-                Err(why) => eprintln!("updater: delta patch failed ({why}); falling back to full archive"),
-            }
-        }
-        self.stage_target_archive(version, target, progress)
-    }
-
-    /// Attempts to stage `target` by downloading and applying an `ocpatch-v1` binary delta
-    /// directly from the running `.app` bundle into a fresh staging directory, followed by full
-    /// code-signature, Gatekeeper, and version verification.
-    fn stage_target_patch(&self, version: &str, target: &Target, progress: &dyn Fn(u64, u64)) -> Option<Result<Staged, String>> {
-        let patch = self.engine.matching_patch(target)?;
-        let root = &self.engine.facts.updates;
-        if let Err(e) = std::fs::create_dir_all(root) {
-            return Some(Err(format!("could not create update dir: {e}")));
-        }
-        let dir = root.join(format!("stage-{}-{}", std::process::id(), STAGE_SEQ.fetch_add(1, Ordering::Relaxed)));
-        std::fs::remove_dir_all(&dir).ok();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return Some(Err(format!("could not create stage dir: {e}")));
-        }
-        let result = (|| {
-            let patch_path = dir.join("update.ocpatch");
-            self.engine.download_patch(&patch, &patch_path, progress)?;
-            let unpacked = dir.join("unpacked");
-            std::fs::create_dir_all(&unpacked).map_err(|e| format!("could not create unpack dir: {e}"))?;
-            let bundle_name = self.bundle.path.file_name().ok_or_else(|| "app bundle has no name".to_owned())?;
-            let app = unpacked.join(bundle_name);
-            let stats = update_delta::apply_patch(&self.bundle.path, &patch_path, &app, Some(&patch.from_sha256), Some(&target.sha256))?;
-            std::fs::remove_file(&patch_path).ok();
-            verify_bundle(&app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper)?;
-            let info = bundle_info(&app)?;
-            if info.version != version {
-                return Err(format!("reconstructed bundle version {} did not match expected {version}", info.version));
-            }
-            eprintln!(
-                "updater: applied delta for {version} ({} bytes vs {} full; {} copied, {} patched, {} replaced)",
-                patch.size, target.size, stats.copied_files, stats.patched_files, stats.replaced_files
-            );
-            first_run(&app.join(&self.exe_rel));
-            Ok(Staged { version: version.to_owned(), dir: dir.clone(), app, sha256: target.sha256.clone() })
-        })();
-        if result.is_err() {
-            std::fs::remove_dir_all(&dir).ok();
-        }
-        Some(result)
-    }
-
-    fn stage_target_archive(&self, version: &str, target: &Target, progress: &dyn Fn(u64, u64)) -> Result<Staged, String> {
+    /// Creates a fresh `updates/stage-<pid>-<seq>` workspace, runs `build(dir, unpacked)` to
+    /// produce the verified `.app` bundle, warms its executable via `first_run`, and cleans up
+    /// on error.
+    fn stage_in_dir(
+        &self,
+        version: &str,
+        target: &Target,
+        build: impl FnOnce(&Path, &Path) -> Result<PathBuf, String>,
+    ) -> Result<Staged, String> {
         let root = &self.engine.facts.updates;
         std::fs::create_dir_all(root).map_err(|e| format!("could not create update dir: {e}"))?;
         let dir = root.join(format!("stage-{}-{}", std::process::id(), STAGE_SEQ.fetch_add(1, Ordering::Relaxed)));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not create stage dir: {e}"))?;
         let result = (|| {
-            let ext = match target.format {
-                ArchiveFormat::TarZst => "tar.zst",
-                ArchiveFormat::Zip => "zip",
-            };
-            let archive = dir.join(format!("update.{ext}"));
-            self.engine.download_target(target, &archive, progress)?;
             let unpacked = dir.join("unpacked");
             std::fs::create_dir_all(&unpacked).map_err(|e| format!("could not create unpack dir: {e}"))?;
-            let app = match target.format {
-                ArchiveFormat::TarZst => unpack_tar_zst(&archive, &unpacked)?,
-                ArchiveFormat::Zip => unpack_zip(&archive, &unpacked)?,
-            };
-            std::fs::remove_file(&archive).ok();
-            verify_bundle(&app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper)?;
+            let app = build(&dir, &unpacked)?;
             first_run(&app.join(&self.exe_rel));
             Ok(Staged { version: version.to_owned(), dir: dir.clone(), app, sha256: target.sha256.clone() })
         })();
@@ -386,12 +326,6 @@ impl Mac {
             std::fs::remove_dir_all(&dir).ok();
         }
         result
-    }
-
-    /// The channel's DMG for this Mac (`…/opencode/desktop-rune/dev/macos-arm64-dmg`).
-    fn download_url(&self) -> String {
-        let facts = &self.engine.facts;
-        format!("{}/{}/{}/{}/{}-dmg", facts.service.trim_end_matches('/'), super::protocol::APP_NAME, super::protocol::ARTIFACT_NAME, facts.channel, feed::target_name())
     }
 
     /// Spawns a detached non-GUI `/bin/sh` helper that waits for this process to exit and leave
@@ -417,300 +351,5 @@ impl Mac {
         cmd.spawn()
             .map(drop)
             .map_err(|e| format!("could not start the relaunch helper: {e}"))
-    }
-}
-
-pub fn bundle_root_from_exe(exe: &Path) -> Option<PathBuf> {
-    let macos = exe.parent()?;
-    if macos.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
-        return None;
-    }
-    let contents = macos.parent()?;
-    if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
-        return None;
-    }
-    let app = contents.parent()?;
-    (app.extension().and_then(|e| e.to_str()) == Some("app")).then(|| app.to_path_buf())
-}
-
-fn plist_field(plist: &Path, key: &str) -> Result<String, String> {
-    let out = Command::new("/usr/libexec/PlistBuddy").args(["-c", &format!("Print :{key}")]).arg(plist).output().map_err(|e| format!("failed to run PlistBuddy: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Info.plist has no {key}"));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-fn team_of(app: &Path) -> Option<String> {
-    let out = Command::new("/usr/bin/codesign").args(["--display", "--verbose=4"]).arg(app).output().ok()?;
-    let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    combined.lines().find_map(|line| {
-        let team = line.strip_prefix("TeamIdentifier=")?.trim();
-        (team != "not set" && !team.is_empty()).then(|| team.to_owned())
-    })
-}
-
-pub fn bundle_info(app: &Path) -> Result<BundleInfo, String> {
-    let plist = app.join("Contents/Info.plist");
-    let id = plist_field(&plist, "CFBundleIdentifier")?;
-    let version = plist_field(&plist, "CFBundleShortVersionString")?;
-    Ok(BundleInfo { path: app.to_path_buf(), id, version, team: team_of(app) })
-}
-
-fn check_replaceable(app: &Path) -> Result<(), String> {
-    if app.components().any(|c| c.as_os_str() == "AppTranslocation") {
-        return Err(format!("Move {} to Applications so it can update itself.", super::build_info().product_name));
-    }
-    let parent = app.parent().ok_or_else(|| "App bundle has no parent folder.".to_owned())?;
-    let probe = parent.join(format!(".opencode-rune-update-probe-{}", std::process::id()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .map(drop)
-        .and_then(|()| std::fs::remove_file(&probe))
-        .map_err(|_| format!("{} is not writable.", parent.display()))?;
-    // Moving the bundle aside renames it, which needs write access to the bundle folder itself
-    // (an administrator's copy in /Applications is often root's).
-    if !Command::new("/bin/test").arg("-w").arg(app).status().is_ok_and(|s| s.success()) {
-        return Err(format!("{} is not writable.", app.display()));
-    }
-    Ok(())
-}
-
-/// macOS checks a new executable file the first time a process is made from it, before that
-/// process's `main`: 1,074,000 to 1,097,000 µs for the 179 MB bundles of dev-473 and dev-474 on
-/// an M4, and more for a larger bundle. It is once per file, not per signature (a second unpack
-/// of the same build pays it again), and `codesign --verify` and `spctl --assess` don't take it.
-/// The swap renames the staged files into place, so the staged executable runs once here
-/// (`--version` prints and exits before anything else starts), and the version the app
-/// restarts into is one macOS has checked: its `main` came 27,273 µs after its start instead of
-/// 1,095,137. A run that fails, or is ended after 20 s, changes nothing: the update is staged
-/// either way.
-fn first_run(exe: &Path) {
-    use std::time::{Duration, Instant};
-    let Ok(mut child) = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= deadline {
-            child.kill().ok();
-            child.wait().ok();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn unpack_tar_zst(archive: &Path, into: &Path) -> Result<PathBuf, String> {
-    tar_zst::unpack_file(archive, into, tar_zst::Policy { symlinks: true, ..Default::default() })?;
-    find_app_bundle(into)
-}
-
-fn unpack_zip(zip: &Path, into: &Path) -> Result<PathBuf, String> {
-    let out = Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(into).output().map_err(|e| format!("failed to run ditto: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("could not unpack update archive: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    find_app_bundle(into)
-}
-
-fn find_app_bundle(into: &Path) -> Result<PathBuf, String> {
-    let entries = std::fs::read_dir(into).map_err(|e| format!("could not read unpacked dir: {e}"))?;
-    // DirEntry::file_type() does not follow symlinks, refusing symlinked top-level .app entries.
-    let mut apps: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().extension().and_then(|ext| ext.to_str()) == Some("app"))
-        .map(|e| e.path())
-        .collect();
-    if apps.len() != 1 {
-        return Err(format!("expected 1 .app in update archive, found {}", apps.len()));
-    }
-    Ok(apps.remove(0))
-}
-
-pub fn verify_bundle(app: &Path, expected_id: &str, expected_team: Option<&str>, check_gatekeeper: bool) -> Result<(), String> {
-    let info = bundle_info(app)?;
-    if info.id != expected_id {
-        return Err(format!("update bundle ID {} did not match {expected_id}", info.id));
-    }
-    let mut codesign = Command::new("/usr/bin/codesign");
-    codesign.args(["--verify", "--strict", "--deep"]);
-    // On quit (`check_gatekeeper` false) the notarization was already checked at staging, and an
-    // online notarization lookup could stall the exit.
-    if let Some(team) = expected_team {
-        codesign.arg(format!("-R={}", update_requirement(expected_id, team, check_gatekeeper)));
-    }
-    let cs = codesign.arg(app).output().map_err(|e| format!("failed to run codesign: {e}"))?;
-    if !cs.status.success() {
-        return Err(format!("the update's code signature is not Anomaly's notarized Developer ID: {}", String::from_utf8_lossy(&cs.stderr).trim()));
-    }
-    let Some(expected_team) = expected_team else { return Ok(()) };
-    if info.team.as_deref() != Some(expected_team) {
-        return Err(format!("update signing team {:?} did not match {expected_team}", info.team));
-    }
-    if check_gatekeeper {
-        let gk = Command::new("/usr/sbin/spctl").args(["--assess", "--type", "execute"]).arg(app).output().map_err(|e| format!("failed to run spctl: {e}"))?;
-        if !gk.status.success() {
-            return Err(format!("Gatekeeper rejected update: {}", String::from_utf8_lossy(&gk.stderr).trim()));
-        }
-    }
-    Ok(())
-}
-
-/// Atomically swaps `staged` into `dest`, restoring `dest` if the final move fails.
-/// Uses per-process unique sibling names so a leftover file, dangling symlink, or locked directory
-/// at legacy `.{name}.update` / `.{name}.previous` never permanently blocks updates (`ENOTDIR`),
-/// and never follows or removes symlinks.
-fn swap(staged: &Path, dest: &Path) -> Result<(), String> {
-    let parent = dest.parent().ok_or_else(|| "app has no parent directory".to_owned())?;
-    let name = dest.file_name().ok_or_else(|| "app has no file name".to_owned())?.to_string_lossy();
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let incoming = parent.join(format!(".{name}.update-{pid}-{seq}"));
-    let outgoing = parent.join(format!(".{name}.previous-{pid}-{seq}"));
-    for path in [&incoming, &outgoing] {
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(format!("unexpected path already exists at {}", path.display()));
-        }
-    }
-    move_bundle(staged, &incoming).map_err(|e| format!("could not stage update in {}: {e}", parent.display()))?;
-    if let Err(e) = move_bundle(dest, &outgoing) {
-        std::fs::remove_dir_all(&incoming).ok();
-        return Err(format!("could not move current app aside: {e}"));
-    }
-    if let Err(e) = move_bundle(&incoming, dest) {
-        move_bundle(&outgoing, dest).ok();
-        std::fs::remove_dir_all(&incoming).ok();
-        return Err(format!("could not move update into place: {e}"));
-    }
-    std::fs::remove_dir_all(&outgoing).ok();
-    Ok(())
-}
-
-fn move_bundle(from: &Path, to: &Path) -> io::Result<()> {
-    match std::fs::rename(from, to) {
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            let st = Command::new("/usr/bin/ditto").arg(from).arg(to).status()?;
-            if !st.success() {
-                std::fs::remove_dir_all(to).ok();
-                return Err(io::Error::other("ditto failed across volumes"));
-            }
-            std::fs::remove_dir_all(from)
-        }
-        other => other,
-    }
-}
-
-fn pid_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    match Command::new("/bin/kill").args(["-0", &pid.to_string()]).output() {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"),
-        Err(_) => true,
-    }
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-}
-
-fn sweep_old_stages(root: &Path) {
-    if !is_real_dir(root) {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(rest) = name.strip_prefix("stage-") else { continue };
-        let live = rest
-            .split_once('-')
-            .and_then(|(pid, _)| pid.parse::<u32>().ok())
-            .is_some_and(pid_alive);
-        if !live && is_real_dir(&entry.path()) {
-            std::fs::remove_dir_all(entry.path()).ok();
-        }
-    }
-}
-
-/// Removes dead-PID swap leftovers beside `app` (and non-symlink legacy `.update`/`.previous` dirs),
-/// never following symlinks and never touching leftovers of a still-running process.
-fn sweep_swap_leftovers(app: &Path) {
-    let Some(parent) = app.parent() else { return };
-    if !is_real_dir(parent) {
-        return;
-    }
-    let Some(name) = app.file_name().and_then(|n| n.to_str()) else { return };
-    let Ok(entries) = std::fs::read_dir(parent) else { return };
-    let legacy_u = format!(".{name}.update");
-    let legacy_p = format!(".{name}.previous");
-    let prefix_u = format!(".{name}.update-");
-    let prefix_p = format!(".{name}.previous-");
-    for entry in entries.flatten() {
-        let n = entry.file_name();
-        let Some(n) = n.to_str() else { continue };
-        let dead = if n == legacy_u || n == legacy_p {
-            true
-        } else if let Some(rest) = n.strip_prefix(&prefix_u).or_else(|| n.strip_prefix(&prefix_p)) {
-            rest.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok()).is_some_and(|pid| !pid_alive(pid))
-        } else {
-            false
-        };
-        if dead && is_real_dir(&entry.path()) {
-            std::fs::remove_dir_all(entry.path()).ok();
-        }
-    }
-}
-
-const INSTALLED_RECEIPT: &str = "installed-bundle.json";
-
-#[derive(Deserialize, Serialize)]
-struct InstalledBundle {
-    version: String,
-    sha256: String,
-    dev: u64,
-    ino: u64,
-}
-
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-fn read_installed_receipt(updates: &Path) -> Option<InstalledBundle> {
-    let text = std::fs::read_to_string(updates.join(INSTALLED_RECEIPT)).ok()?;
-    let r: InstalledBundle = serde_json::from_str(&text).ok()?;
-    (r.sha256.len() == 64).then_some(r)
-}
-
-/// Promotes `Updates/installed-bundle.json` into `rune.installedRelease` when the running
-/// executable's `(dev, ino)` matches the receipt written by a post-close `apply`. If neither the
-/// running executable nor the current bundle at the install path matches (for example, the user
-/// replaced the `.app` from a DMG), removes the stale receipt.
-fn sync_installed_receipt(updates: &Path, running_exe: &Path, installed_exe: &Path) {
-    let Some(r) = read_installed_receipt(updates) else { return };
-    if file_id(running_exe) == Some((r.dev, r.ino)) {
-        engine::record_installed(&r.version, &r.sha256);
-    } else if file_id(installed_exe) != Some((r.dev, r.ino)) {
-        std::fs::remove_file(updates.join(INSTALLED_RECEIPT)).ok();
-        if engine::read_installed_sha(&r.version).as_deref() == Some(r.sha256.as_str()) {
-            opencode_platform::storage::write_json(engine::NAMESPACE, "rune.installedRelease", &serde_json::Value::Null);
-        }
-    }
-}
-
-fn write_installed_receipt(updates: &Path, placed_exe: &Path, version: &str, sha256: &str) {
-    let Some((dev, ino)) = file_id(placed_exe) else { return };
-    if std::fs::create_dir_all(updates).is_err() {
-        return;
-    }
-    let tmp = updates.join(format!("installed-bundle.tmp-{}", std::process::id()));
-    let Ok(json) = serde_json::to_vec(&InstalledBundle { version: version.to_owned(), sha256: sha256.to_owned(), dev, ino }) else { return };
-    if std::fs::write(&tmp, json).is_ok() {
-        std::fs::rename(&tmp, updates.join(INSTALLED_RECEIPT)).ok();
-    } else {
-        std::fs::remove_file(&tmp).ok();
     }
 }

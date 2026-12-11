@@ -5,9 +5,8 @@
 //! so speculative rows never flash. Only the current query's failure is `Failed`; a request
 //! that doesn't answer in 15 s fails (`TYPEAHEAD_REQUEST_TIMEOUT_MS`).
 
-use std::collections::HashMap;
-
 use rune::machine::Effects;
+use rustc_hash::FxHashMap;
 
 /// `delay={100}` in `new-session/workspace/selector.tsx`.
 pub(crate) const DEBOUNCE: f64 = 0.1;
@@ -28,7 +27,7 @@ pub(crate) enum Phase {
 pub(crate) struct Typeahead {
     pub phase: Phase,
     /// Each query's answer while the picker is open.
-    cache: HashMap<String, Vec<String>>,
+    cache: FxHashMap<String, Vec<String>>,
     pub shown: Vec<String>,
     pub stale: bool,
     /// The field's text, trimmed.
@@ -37,7 +36,7 @@ pub(crate) struct Typeahead {
 
 impl Default for Typeahead {
     fn default() -> Self {
-        Typeahead { phase: Phase::Ready, cache: HashMap::new(), shown: Vec::new(), stale: false, input: String::new() }
+        Typeahead { phase: Phase::Ready, cache: FxHashMap::default(), shown: Vec::new(), stale: false, input: String::new() }
     }
 }
 
@@ -79,7 +78,7 @@ impl Typeahead {
                         Effects::none()
                     }
                     Some(items) => {
-                        self.shown = items.to_vec();
+                        items.clone_into(&mut self.shown);
                         self.cache.insert(String::new(), items.to_vec());
                         Effects::none()
                     }
@@ -91,13 +90,20 @@ impl Typeahead {
                 if next == self.input {
                     return Effects::none();
                 }
-                self.input = next.to_owned();
-                if let Some(cached) = self.cache.get(next).cloned() {
-                    (self.shown, self.stale, self.phase) = (cached, false, Phase::Ready);
+                next.clone_into(&mut self.input);
+                if self.input.capacity() > 4096 && self.input.len() < 512 {
+                    self.input.shrink_to(512);
+                }
+                if let Some(cached) = self.cache.get(next) {
+                    self.shown.clone_from(cached);
+                    if self.shown.capacity() > 256 && self.shown.len() < 64 {
+                        self.shown.shrink_to(64);
+                    }
+                    (self.stale, self.phase) = (false, Phase::Ready);
                     return Effects::none();
                 }
                 let lower = next.to_lowercase();
-                let narrowed: Vec<String> = self.shown.iter().filter(|b| b.to_lowercase().contains(&lower)).cloned().collect();
+                let narrowed: Vec<String> = self.shown.iter().filter(|b| contains_lowered(b.as_str(), &lower)).cloned().collect();
                 if narrowed.is_empty() {
                     self.stale = !self.shown.is_empty();
                 } else {
@@ -124,7 +130,11 @@ impl Typeahead {
             Event::Synced(items) => {
                 if self.input.is_empty() && !matches!(self.phase, Phase::Loading { .. }) {
                     self.cache.insert(String::new(), items.to_vec());
-                    (self.shown, self.stale, self.phase) = (items.to_vec(), false, Phase::Ready);
+                    items.clone_into(&mut self.shown);
+                    if self.shown.capacity() > 256 && self.shown.len() < 64 {
+                        self.shown.shrink_to(64);
+                    }
+                    (self.stale, self.phase) = (false, Phase::Ready);
                 }
                 Effects::none()
             }
@@ -150,4 +160,15 @@ impl Typeahead {
         self.phase = Phase::Loading { query: query.clone(), due };
         Effects::two(Effect::Request(query), Effect::WakeAt(due))
     }
+}
+
+/// `hay.to_lowercase().contains(lower)`, where `lower` is already lowercased. An ASCII branch
+/// name against an ASCII query matches in place with `eq_ignore_ascii_case` instead of
+/// allocating a lowercase copy per row; anything else keeps the Unicode lowercase.
+fn contains_lowered(hay: &str, lower: &str) -> bool {
+    if !(hay.is_ascii() && lower.is_ascii()) {
+        return hay.to_lowercase().contains(lower);
+    }
+    let needle = lower.as_bytes();
+    needle.is_empty() || hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }

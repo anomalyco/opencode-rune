@@ -1,7 +1,7 @@
 use opencode_kit::model::SessionInfo;
 use opencode_search::SearchArena;
 
-use crate::entries::{Action, Entry, Listed, MATCHES, RECENT, RECENT_SESSIONS, project_label};
+use crate::entries::{Action, Entry, Listed, MATCHES, RECENT, RECENT_SESSIONS, contains_fold, project_label};
 use crate::search_index::{self, Scope};
 use crate::{SwitcherHost, SwitcherMode, is_automation, title_of};
 
@@ -52,7 +52,7 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
         let Some(s) = search_index::search_session(host, &id) else { continue };
         let s = sw.loaded.iter().find(|x| x.id == s.id && x.updated >= s.updated).unwrap_or(s);
         // The newer copy may be listed otherwise now (unarchived from its row, or archived).
-        if !titles && !listed.has(s.archived.is_some()) {
+        if !titles && !listed.has(s.is_archived()) {
             continue;
         }
         hits.push((score, updated, s));
@@ -64,7 +64,7 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
     if !needle.is_empty() {
         for s in sw.loaded.iter().chain(host.sessions().iter()) {
             let exact = exact_id == Some(s.id.as_str());
-            if !(exact || (s.parent.is_none() && listed.has(s.archived.is_some()) && s.id.to_lowercase().contains(&needle))) {
+            if !(exact || (s.parent.is_none() && listed.has(s.is_archived()) && contains_fold(&s.id, &needle))) {
                 continue;
             }
             if !hits.iter().any(|(_, _, h)| h.id == s.id) {
@@ -77,7 +77,7 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
     let found: Vec<&SessionInfo> = sw
         .loaded
         .iter()
-        .filter(|s| listed.has(s.archived.is_some()) && search_index::search_session(host, &s.id).is_none() && !hits.iter().any(|(_, _, h)| h.id == s.id))
+        .filter(|s| listed.has(s.is_archived()) && search_index::search_session(host, &s.id).is_none() && !hits.iter().any(|(_, _, h)| h.id == s.id))
         .collect();
     if !found.is_empty() {
         if needle.is_empty() {
@@ -91,8 +91,15 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
             let ranked = if titles { arena.ranked_titles(q, MATCHES, context) } else { arena.ranked_scored(q, MATCHES, context) };
             hits.extend(ranked.into_iter().map(|(score, updated, i)| (score, updated, found[i])));
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        // Score, then newest; the unique session id breaks ties so the O(N) top-K cut is exact.
+        fn cmp(a: &(i32, i64, &SessionInfo), b: &(i32, i64, &SessionInfo)) -> std::cmp::Ordering {
+            b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then_with(|| a.2.id.cmp(&b.2.id))
+        }
+        if limit > 0 && hits.len() > limit {
+            hits.select_nth_unstable_by(limit - 1, cmp);
+        }
         hits.truncate(limit);
+        hits.sort_unstable_by(cmp);
     }
     // Then the sessions only their messages match (full text), in its order; each row shows
     // its line of context.
@@ -115,7 +122,7 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
             group,
             updated: Some(host.session_active_ms(s)),
             open: host.is_tab_open(None, &s.id),
-            archived: s.archived.is_some(),
+            archived: s.is_archived(),
         })
         .collect()
 }

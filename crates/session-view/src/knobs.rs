@@ -78,7 +78,18 @@ pub const TILE_STYLE: Knob = Knob::choice("Tile style", &["Whisper outline", "Bo
 /// Monochrome running indicator for 22 pt timeline icon tiles.
 pub const TILE_RUNNING: Knob = Knob::choice(
     "Tile running",
-    &["Corner spinner", "Sheen sweep", "Border breath", "Soft dot", "Micro grid", "Calm"],
+    &[
+        "Corner spinner",
+        "Sheen sweep",
+        "Border breath",
+        "Soft dot",
+        "Micro grid",
+        "Calm",
+        "Corner ping",
+        "Corner orbit",
+        "Corner cross",
+        "Four corners",
+    ],
     0,
 )
 .about("How running timeline icon tiles show activity")
@@ -87,8 +98,12 @@ pub const TILE_RUNNING: Knob = Knob::choice(
     "Soft light sweep across the tile face",
     "Hairline 1 pt outline breathes in brightness",
     "Quiet 5 pt corner dot gently breathes",
-    "Tiny 2x2 corner grid steps one dot",
+    "Tiny 2×2 corner grid pulses clockwise",
     "No tile badge; elapsed timer carries liveness",
+    "One grid dot pings into opposite corners",
+    "Four grid corners traced with a faint afterglow",
+    "Grid diagonals trade brightness against each other",
+    "Hairline ticks on the tile corners breathe inward",
 ]);
 
 /// How running subagent elapsed times update in the trailing metadata column.
@@ -380,6 +395,14 @@ pub fn working_knobs_stamp(k: &Knobs) -> [u64; 9] {
     ]
 }
 
+/// Compact hashed stamp of all 9 `WORKING_*` shimmer knobs for row and tool memo invalidation.
+pub fn working_shimmer_knobs(k: &Knobs) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    working_knobs_stamp(k).hash(&mut h);
+    h.finish()
+}
+
 /// A knob in seconds as an `f64`, to the microsecond: the decimal it was written as, not its
 /// nearest `f32`.
 pub fn secs(k: &Knobs, knob: &Knob) -> f64 {
@@ -390,7 +413,8 @@ pub fn secs(k: &Knobs, knob: &Knob) -> f64 {
 pub fn glow(k: &Knobs, t: f64) -> f32 {
     let (rise, fade, end) = (secs(k, &GLOW_RISE), secs(k, &GLOW_FADE), secs(k, &GLOW_LENGTH));
     let g = if t < rise {
-        1.0 - (1.0 - t.max(0.0) / rise).powi(3)
+        let rem = 1.0 - t.max(0.0) / rise;
+        1.0 - rem * rem * rem
     } else {
         let d = t - rise;
         0.78 * 0.5f64.powf(d / secs(k, &GLOW_DECAY)) + 0.22 * 0.5f64.powf(d / secs(k, &GLOW_TAIL))

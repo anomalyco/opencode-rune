@@ -27,33 +27,34 @@ impl HttpBase {
     /// `endpointCredentials` (`runtime/server/machine.ts:92-94`): `<url>\n<password>`, what a
     /// probe answered for and what a controller is bound to.
     pub fn credentials(&self) -> String {
-        format!("{}\n{}", self.url, self.password.as_deref().unwrap_or(""))
+        [self.url.as_str(), "\n", self.password.as_deref().unwrap_or("")].concat()
     }
 }
 
 /// `loopbackOrigin` (`registry.tsx:41-48`): `<scheme>//127.0.0.1:<port>` for a loopback address.
 pub fn loopback_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
+    // ASCII case-insensitive compares on borrowed slices: no lowercased scheme or host copies.
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
         return None;
-    }
+    };
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
-    let (host, port) = match authority.strip_prefix('[') {
+    let loopback = match authority.strip_prefix('[') {
         Some(v6) => {
             let (host, after) = v6.split_once(']')?;
-            (format!("[{host}]"), after.strip_prefix(':').unwrap_or(""))
+            host.eq_ignore_ascii_case("::1").then(|| after.strip_prefix(':').unwrap_or(""))
         }
-        None => match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p),
-            None => (authority.to_owned(), ""),
-        },
+        None => {
+            let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+            (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host.eq_ignore_ascii_case("[::1]")).then_some(port)
+        }
     };
-    let host = host.to_ascii_lowercase();
-    if host != "localhost" && host != "127.0.0.1" && host != "[::1]" {
-        return None;
-    }
+    let port = loopback?;
     let default = if scheme == "https" { "443" } else { "80" };
     let port = if port.is_empty() || port == default { default } else { port };
     Some(format!("{scheme}://127.0.0.1:{port}"))
@@ -100,18 +101,35 @@ impl ServerInfo {
     }
 }
 
-/// Why a request didn't answer with JSON.
+/// Why a request didn't answer with JSON (`24 B` on 64-bit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestError {
     /// The connection failed: retryable (`ClientError` reason `Transport`).
-    Transport(String),
+    Transport(Box<str>),
     /// The time ran out.
     Timeout,
     /// The server answered with this status.
     Status(u16),
     /// The server answered something that isn't the JSON asked for.
-    Body(String),
+    Body(Box<str>),
 }
+
+impl RequestError {
+    #[cold]
+    #[inline(never)]
+    pub fn transport(msg: impl Into<Box<str>>) -> Self {
+        Self::Transport(msg.into())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn body(msg: impl Into<Box<str>>) -> Self {
+        Self::Body(msg.into())
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RequestError>() == 24);
 
 /// `checkServerHealth`: healthy with the version and hostname it reports, unauthorized on 401,
 /// unreachable otherwise. Only a transport failure tries again, within [`PROBE_TIMEOUT`].
@@ -147,7 +165,7 @@ pub fn probe_with(http: &HttpBase, timeout: Duration, retries: u32, delay: Durat
 /// `/api/info` itself, for a caller that wants more than health.
 pub fn info(http: &HttpBase, timeout: Duration) -> Result<ServerInfo, RequestError> {
     let v = get_json(http, "/api/info", timeout)?;
-    ServerInfo::from_json(&v).ok_or_else(|| RequestError::Body("no version".into()))
+    ServerInfo::from_json(&v).ok_or_else(|| RequestError::body("no version"))
 }
 
 /// `GET <url><path>` with Basic auth when the endpoint has a password, parsed as JSON.
@@ -164,7 +182,7 @@ pub(super) fn get_json(http: &HttpBase, path: &str, timeout: Duration) -> Result
     server.get_json(path, None, timeout).map(|(v, _)| v).map_err(|e| match e.kind {
         WireKind::TimedOut => RequestError::Timeout,
         WireKind::Status { status, .. } => RequestError::Status(status),
-        WireKind::Unreachable(_) | WireKind::Dropped(_) | WireKind::Tls(_) | WireKind::Other(_) => RequestError::Transport(e.to_string()),
-        WireKind::Redirected { .. } | WireKind::NotOpenCode { .. } | WireKind::TooLarge { .. } | WireKind::PartialOutput { .. } | WireKind::Shape(_) => RequestError::Body(e.to_string()),
+        WireKind::Unreachable(_) | WireKind::Dropped(_) | WireKind::Tls(_) | WireKind::Other(_) => RequestError::transport(e.to_string()),
+        WireKind::Redirected { .. } | WireKind::NotOpenCode { .. } | WireKind::TooLarge { .. } | WireKind::PartialOutput { .. } | WireKind::Shape(_) => RequestError::body(e.to_string()),
     })
 }

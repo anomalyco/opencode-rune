@@ -28,7 +28,7 @@ pub use actions::{
     press_side_toggle, promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab,
     sync_empty_side, toggle_bottom_region, toggle_side_region,
 };
-pub use resolve::resolve_side_region;
+pub use resolve::{peek_resolved_side_region, resolve_side_region};
 
 /// `PANE_HEIGHT_MIN` (`side-region.tsx`): each pane of a split side region keeps this much.
 pub const SPLIT_MIN_H: f32 = 120.0;
@@ -423,6 +423,12 @@ pub struct SideState {
 }
 
 impl SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    #[inline]
+    pub fn window_id(&self) -> u32 {
+        self.window_id
+    }
+
     /// Whether the last resolved strip for `sid` contains a visible (including pinned) tab in `pane`.
     pub fn cached_pane_has_tab(&self, sid: &str, pane: SessionPane) -> bool {
         self.resolved.borrow().as_ref().and_then(|(_, _, r)| r.as_ref()).is_some_and(|r| {
@@ -493,28 +499,40 @@ impl ResolvedRegion {
     }
 
     pub fn pane_active(&self, pane: SessionPane, stored: &SessionTabs) -> Option<String> {
-        let members: Vec<&ResolvedEntry> = self.strip.iter().filter(|e| e.pane == pane).collect();
+        let members = || self.strip.iter().filter(|e| e.pane == pane);
         if let Some(act) = self.active.as_deref()
-            && members.iter().any(|e| e.key == act)
+            && members().any(|e| e.key == act)
         {
             return Some(act.to_owned());
         }
         if let Some(shown) = stored.selected.get(&pane)
-            && members.iter().any(|e| e.key == *shown)
+            && members().any(|e| e.key == *shown)
         {
             return Some(shown.clone());
         }
         if pane != SessionPane::Side {
-            return members.first().map(|e| e.key.clone());
+            return members().next().map(|e| e.key.clone());
         }
-        let eligible: Vec<&&ResolvedEntry> = members.iter().filter(|e| e.tab.fallback).collect();
-        eligible
-            .iter()
-            .find(|e| !e.tab.pinned && !e.tab.first)
-            .or_else(|| eligible.iter().find(|e| !e.tab.pinned && e.tab.first))
-            .or_else(|| eligible.iter().find(|e| e.tab.pinned))
-            .map(|e| e.key.clone())
-            .or_else(|| members.first().map(|e| e.key.clone()))
+        let mut first_member = None;
+        let mut unpinned_first = None;
+        let mut pinned = None;
+        for e in members() {
+            if first_member.is_none() {
+                first_member = Some(e);
+            }
+            if !e.tab.fallback {
+                continue;
+            }
+            if !e.tab.pinned && !e.tab.first {
+                return Some(e.key.clone());
+            }
+            if !e.tab.pinned && unpinned_first.is_none() {
+                unpinned_first = Some(e);
+            } else if e.tab.pinned && pinned.is_none() {
+                pinned = Some(e);
+            }
+        }
+        unpinned_first.or(pinned).or(first_member).map(|e| e.key.clone())
     }
 
     pub fn entry(&self, key: &str) -> Option<&ResolvedEntry> {
@@ -525,7 +543,8 @@ impl ResolvedRegion {
 /// The panel providers: each running plugin that adds panels, sorted by `(order, plugin)`.
 pub fn all_panels(host: &dyn PanelsHost) -> Vec<PanelRegistration> {
     let mut out = host.panel_providers();
-    out.sort_by_key(|p| (p.order, p.plugin));
+    // One registration per plugin id, so `(order, plugin)` keys are unique.
+    out.sort_unstable_by_key(|p| (p.order, p.plugin));
     out
 }
 
@@ -579,7 +598,8 @@ pub fn bottom_stored_open(host: &dyn PanelsHost) -> bool {
 /// open with no tab in it, which draws nothing: its first tab opens it.
 pub fn panes_shown(host: &dyn PanelsHost) -> (bool, bool) {
     let bottom = bottom_open(host)
-        && resolve_side_region(host).is_some_and(|r| !r.pane_entries(SessionPane::Bottom).is_empty());
+        && resolve_side_region(host)
+            .is_some_and(|r| r.strip.iter().any(|e| e.pane == SessionPane::Bottom && !e.tab.hidden));
     (side_open(host), bottom)
 }
 
@@ -600,17 +620,15 @@ pub fn shown_new_tab<'a>(
     pane_active: Option<&str>,
 ) -> Option<&'a NewTabEntry> {
     let side = host.side();
-    let live: Vec<&NewTabEntry> = side
-        .adding
-        .iter()
-        .filter(|n| n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active)
-        .collect();
+    let is_live = |n: &NewTabEntry| {
+        n.session_id == session_id && n.pane == pane && n.over.as_deref() == pane_active
+    };
     if let Some(chosen) = side.chosen_new_tab.get(&pane)
-        && let Some(found) = live.iter().copied().find(|n| n.id == *chosen)
+        && let Some(found) = side.adding.iter().find(|n| is_live(n) && n.id == *chosen)
     {
         return Some(found);
     }
-    live.last().copied()
+    side.adding.iter().rev().find(|n| is_live(n))
 }
 
 pub fn live_new_tabs<'a>(

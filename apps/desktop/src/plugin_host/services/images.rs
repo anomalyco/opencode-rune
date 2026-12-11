@@ -257,14 +257,20 @@ pub fn load_src(app: &App, plugin: &str, src: &str) -> u32 {
     load_src_scaled(app, plugin, src, None)
 }
 
+/// ASCII case-insensitive prefix test on bytes (same result as lowercasing `s` first).
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn load_src_scaled(app: &App, plugin: &str, src: &str, max_size: Option<u32>) -> u32 {
     let src = src.trim();
-    let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
+    // Scheme checks compare ASCII bytes in place: no lowercased prefix `String` per render.
     let (key, source): (String, Box<dyn FnOnce() -> Option<Source>>) =
-        if lower.starts_with("https://") || lower.starts_with("http://") {
+        if starts_with_ignore_ascii_case(src, "https://") || starts_with_ignore_ascii_case(src, "http://") {
             let url = src.to_owned();
             (format!("web:{src}"), Box::new(move || Some(Source::Web(url))))
-        } else if lower.starts_with("data:") {
+        } else if starts_with_ignore_ascii_case(src, "data:") {
             use sha2::{Digest, Sha256};
             let url = src.to_owned();
             let digest = Sha256::digest(src.as_bytes());
@@ -295,8 +301,13 @@ fn load_workspace_image(app: &App, plugin: &str, path: &str, max_size: Option<u3
         return None;
     }
     let root = super::workspace::resolve_local_workspace_root().ok()?;
-    let norm_path = trimmed.replace('\\', "/");
-    let key = format!("ws:{root}:{norm_path}");
+    // One exact-size buffer: `ws:{root}:{path}` with `\` normalized to `/` in place (same byte
+    // length), instead of a `replace` string plus a `format!` string.
+    let mut key = String::with_capacity(4 + root.len() + trimmed.len());
+    key.push_str("ws:");
+    key.push_str(&root);
+    key.push(':');
+    key.extend(trimmed.chars().map(|c| if c == '\\' { '/' } else { c }));
     let rel = trimmed.to_owned();
     let id = app.plugins.shared.images.borrow_mut().load_scaled(plugin, key, max_size, move || {
         Some(Source::WorkspaceFile { root, path: rel })

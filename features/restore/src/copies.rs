@@ -13,8 +13,8 @@
 //! deferred, so tab close (after transcript eviction), cross-server tab switches, window
 //! hide/close, and app quit (even mid-stream) flush them immediately without reading live state.
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,10 +36,12 @@ const COPY_COOLDOWN_SECS: f64 = 120.0;
 const COOLDOWN_EPS: f64 = 1e-3;
 /// Upper bound on buffered sessions in [`Copies::deferred`] before flushing the oldest entry.
 const MAX_DEFERRED_SESSIONS: usize = 8;
-/// Upper bound on total compressed bytes buffered in [`Copies::deferred`] (`4 MiB`).
-const MAX_DEFERRED_BYTES: usize = 4 << 20;
+/// Upper bound on total compressed bytes buffered in [`Copies::deferred`] (`1 MiB`).
+const MAX_DEFERRED_BYTES: usize = 1 << 20;
 /// The copies, most recently written first (`[server, session]` pairs).
 const INDEX: (&str, &str) = ("rune.copies", "index");
+/// Replaceable keyed wake for deferred copy cooldowns and preview route settle (`"rst_copy"`).
+const COPIES_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x7273_745f_636f_7079);
 
 type PayloadSig = (usize, u64);
 type ArrivedCopy = (String, String, Vec<Message>, Option<PayloadSig>);
@@ -69,10 +71,13 @@ pub struct Copies {
     /// Pre-encoded `v7` payloads held back from SQLite by [`COPY_COOLDOWN_SECS`], keyed by session
     /// ID. Flushing requires no live transcript lookup.
     deferred: HashMap<String, DeferredCopy>,
-    /// Previously shown `(server, session_id)` route, used to flush a session's buffered copy
-    /// immediately on tab switch away, tab close, cross-server switch, or route to Home/Draft.
-    last_shown: Option<(ServerKey, String)>,
-    /// Last cooldown wake timestamp armed via `tx.wake_at`, avoiding duplicate wakes per poll.
+    /// Previously shown `(server, session_id)` route (`RefCell` so route tracking avoids
+    /// bumping the `RESTORE` slot), used to flush buffered copies on tab/server switches.
+    last_shown: RefCell<Option<(ServerKey, String)>>,
+    /// Transiently visited sessions whose live transcript settled while rapid tab switching was
+    /// debouncing, drained for copy encoding once the route settles or on urgent close/quit.
+    dirty_departed: RefCell<VecDeque<(ServerKey, String)>>,
+    /// Last cooldown/preview wake timestamp armed via `tx.wake_at_key`.
     armed_wake: Cell<Option<f64>>,
     /// Newest `(server, stamp)` queued for background encoding per session (prevents duplicate
     /// spawns, drops stale worker output superseded by a newer stamp or sync write, and lets
@@ -97,12 +102,112 @@ impl Copies {
         !self.pending.is_empty()
     }
 
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// Untracked pre-check whether any deferred copy is off-route, expired, or due under
+    /// `force_all`, or an empty `deferred` map still retains bucket capacity.
+    pub(crate) fn has_trimmable_deferred(
+        &self,
+        current_route: Option<(&ServerKey, &str)>,
+        clock: f64,
+        force_all: bool,
+    ) -> bool {
+        if self.deferred.is_empty() {
+            return self.deferred.capacity() > 0;
+        }
+        self.deferred.iter().any(|(id, d)| {
+            if force_all {
+                return true;
+            }
+            let is_active = current_route.is_some_and(|(s, i)| *s == d.server && i == id.as_str());
+            let expired = !d.until.is_finite() || !clock.is_finite() || clock + COOLDOWN_EPS >= d.until;
+            !is_active || expired
+        })
+    }
+
+    /// Approximate heap bytes retained by [`Copies`] (primarily `deferred` pre-encoded buffers and
+    /// small per-session tracking maps).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .deferred
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<DeferredCopy>() + 1)
+            .saturating_add(
+                self.written
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<u64>() + 1),
+            )
+            .saturating_add(
+                self.written_sig
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<PayloadSig>() + 1),
+            )
+            .saturating_add(
+                self.last_write
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<f64>() + 1),
+            )
+            .saturating_add(
+                self.pending
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<(ServerKey, u64)>() + 1),
+            )
+            .saturating_add(self.asked.capacity().saturating_mul(size_of::<String>() + 1));
+        for (k, d) in &self.deferred {
+            total = total.saturating_add(k.capacity()).saturating_add(d.bytes.capacity());
+        }
+        for k in self.written.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for k in self.written_sig.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for k in self.last_write.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for k in self.pending.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for k in &self.asked {
+            total = total.saturating_add(k.capacity());
+        }
+        let departed = self.dirty_departed.try_borrow();
+        if let Ok(departed) = departed {
+            total = total.saturating_add(departed.capacity().saturating_mul(size_of::<(ServerKey, String)>()));
+            for (_, id) in departed.iter() {
+                total = total.saturating_add(id.capacity());
+            }
+        }
+        total
+    }
+
     pub(crate) fn pending_iter(&self) -> impl Iterator<Item = (&str, &ServerKey)> {
         self.pending.iter().map(|(id, (srv, _))| (id.as_str(), srv))
     }
 
     pub(crate) fn deferred_stamp(&self, server: &ServerKey, id: &str) -> Option<u64> {
         self.deferred.get(id).filter(|d| d.server == *server).map(|d| d.stamp)
+    }
+
+    pub(crate) fn note_dirty_departed(&self, server: ServerKey, id: String) {
+        let mut list = self.dirty_departed.borrow_mut();
+        if list.iter().any(|(s, i)| *s == server && *i == id) {
+            return;
+        }
+        if list.len() >= MAX_DEFERRED_SESSIONS {
+            list.pop_front();
+        }
+        list.push_back((server, id));
+    }
+
+    pub(crate) fn take_dirty_departed(&self) -> Vec<(ServerKey, String)> {
+        let mut list = self.dirty_departed.borrow_mut();
+        if list.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *list).into()
     }
 }
 
@@ -164,9 +269,13 @@ pub fn ask_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
 /// Arms at most one future wake for the earliest buffered cooldown deadline (`until > now`).
 /// Keeps idle wakeup count at zero once all deferred copies have flushed.
 fn arm_cooldown_wake(host: &dyn RestoreHost, tx: &mut Tx) {
-    let copies = &host.restore().copies;
-    if copies.deferred.is_empty() {
-        copies.armed_wake.set(None);
+    let r = host.restore();
+    let copies = &r.copies;
+    let preview_due = r.preview_debounce.get().due();
+    if !copies.has_deferred() && preview_due.is_none() {
+        if copies.armed_wake.replace(None).is_some() {
+            tx.cancel_wake(COPIES_WAKE_KEY);
+        }
         return;
     }
     let now = host.clock();
@@ -174,20 +283,23 @@ fn arm_cooldown_wake(host: &dyn RestoreHost, tx: &mut Tx) {
         .deferred
         .values()
         .map(|d| d.until)
+        .chain(preview_due)
         .filter(|&until| until.is_finite() && until > now + 1e-9)
         .reduce(f64::min);
     let Some(at) = next else {
-        copies.armed_wake.set(None);
+        if copies.armed_wake.replace(None).is_some() {
+            tx.cancel_wake(COPIES_WAKE_KEY);
+        }
         return;
     };
     if let Some(prev) = copies.armed_wake.get()
-        && prev > now + 1e-9
-        && prev <= at + 1e-9
+        && prev > now + COOLDOWN_EPS
+        && (prev - at).abs() <= 1e-9
     {
         return;
     }
     copies.armed_wake.set(Some(at));
-    tx.wake_at(at);
+    tx.wake_at_key(COPIES_WAKE_KEY, at);
 }
 
 /// The shown session without its transcript asks for its copy; copies that arrived go into
@@ -235,15 +347,16 @@ pub fn poll_copies(host: &mut dyn RestoreHost, tx: &mut Tx) -> bool {
 
 /// Updates the last-shown `(server, session)` route and returns the previous one when the window
 /// just switched away from a session (tab switch, tab close, cross-server switch, or Home/Draft).
-/// Avoids touching `restore_mut` when the route has not changed.
+/// Uses `RefCell` so route tracking never bumps the `RESTORE` tracked slot.
 pub(crate) fn track_shown(
-    host: &mut dyn RestoreHost,
+    host: &dyn RestoreHost,
     current: Option<&(ServerKey, String)>,
 ) -> Option<(ServerKey, String)> {
-    if host.restore().copies.last_shown.as_ref() == current {
+    let mut slot = host.restore().copies.last_shown.borrow_mut();
+    if slot.as_ref() == current {
         return None;
     }
-    std::mem::replace(&mut host.restore_mut().copies.last_shown, current.cloned())
+    std::mem::replace(&mut *slot, current.cloned())
 }
 
 /// Whether session `id` on `server` needs encoding for `stamp`.
@@ -342,6 +455,9 @@ pub(crate) fn flush_due_deferred(
     skip_id: Option<&str>,
 ) {
     if host.restore().copies.deferred.is_empty() {
+        if host.restore().copies.deferred.capacity() > 0 {
+            host.restore_mut().copies.deferred.shrink_to_fit();
+        }
         return;
     }
     let clock = host.clock();
@@ -360,6 +476,9 @@ pub(crate) fn flush_due_deferred(
         if let Some(entry) = host.restore_mut().copies.deferred.remove(&id) {
             write_to_storage(host, &entry.server, &id, entry.stamp, entry.bytes, entry.sig, clock);
         }
+    }
+    if host.restore().copies.deferred.is_empty() && host.restore().copies.deferred.capacity() > 0 {
+        host.restore_mut().copies.deferred.shrink_to_fit();
     }
 }
 
@@ -381,6 +500,7 @@ pub(crate) fn store_or_defer(
         .restore()
         .copies
         .last_shown
+        .borrow()
         .as_ref()
         .is_some_and(|(s, i)| s == server && i == id);
     let cooldown_deadline = if !force && is_shown && clock.is_finite() {
@@ -447,9 +567,11 @@ fn enforce_deferred_budget(host: &mut dyn RestoreHost, prefer_keep: &str) {
             if deferred.len() <= MAX_DEFERRED_SESSIONS && total_bytes <= MAX_DEFERRED_BYTES {
                 break;
             }
+            // Never evict the active `prefer_keep` session: a single >1 MiB active session keeps
+            // its 120 s cooldown instead of rewriting to SQLite on every settle.
             deferred
                 .iter()
-                .filter(|(k, _)| deferred.len() == 1 || k.as_str() != prefer_keep)
+                .filter(|(k, _)| k.as_str() != prefer_keep)
                 .min_by(|(_, a), (_, b)| a.until.total_cmp(&b.until))
                 .map(|(k, _)| k.clone())
         };
@@ -510,15 +632,15 @@ fn write_to_storage(
         s.state().load(
             &[INDEX.0],
             Some(Box::new(move || {
-                let mut index: Vec<(String, String)> = store.state().json(INDEX.0, INDEX.1).unwrap_or_default();
-                if index.first().is_some_and(|(s, i)| *s == server && *i == id)
+                let mut index: VecDeque<(String, String)> = store.state().json(INDEX.0, INDEX.1).unwrap_or_default();
+                if index.front().is_some_and(|(s, i)| *s == server && *i == id)
                     && index.len() <= KEEP
-                    && !index[1..].iter().any(|(s, i)| *s == server && *i == id)
+                    && !index.iter().skip(1).any(|(s, i)| *s == server && *i == id)
                 {
                     return;
                 }
                 index.retain(|(s, i)| !(*s == server && *i == id));
-                index.insert(0, (server, id));
+                index.push_front((server, id));
                 let evicted = index.split_off(index.len().min(KEEP));
                 store.state().set_json(INDEX.0, INDEX.1, &index);
                 for (s, i) in evicted {

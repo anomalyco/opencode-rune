@@ -164,6 +164,47 @@ impl Stops {
         self.step(sid, Event::Forgotten);
     }
 
+    /// Non-mutating O(1) tri-state readiness probe for parked servers matching `stop::poll`
+    /// (including `inbox_for`'s exact non-empty/waiting-notice filter and `Stop::Asked` deadlines).
+    pub(crate) fn parked_readiness(
+        &self,
+        now_ms: i64,
+        now_inst: rune::time::Instant,
+        running: &std::collections::HashSet<String>,
+        inboxes: &HashMap<String, opencode_kit::model::Inbox>,
+        transcripts: &HashMap<String, opencode_kit::model::Transcript>,
+    ) -> crate::tick::ParkedReadiness {
+        use crate::tick::ParkedReadiness;
+        if self.by.is_empty() {
+            return ParkedReadiness::Idle;
+        }
+        let mut out = ParkedReadiness::Idle;
+        for (sid, stop) in &self.by {
+            let r = match *stop {
+                Stop::Asked { at, .. } => {
+                    if is_due(at, now_ms) {
+                        return ParkedReadiness::ReadyNow;
+                    }
+                    let left = ((at - now_ms) as f64 / 1000.0 + CONFIRM_SECS).max(0.0);
+                    ParkedReadiness::DueAt(now_inst + std::time::Duration::from_secs_f64(left))
+                }
+                Stop::Confirmed => {
+                    // Exact same predicate as `App::inbox_for(sid).is_some_and(resuming)`.
+                    let waiting = inboxes
+                        .get(sid)
+                        .filter(|i| !i.items.is_empty() || i.waiting_notices().next().is_some())
+                        .is_some_and(resuming);
+                    if !waiting && (running.contains(sid) || !transcripts.get(sid).is_some_and(opencode_kit::model::Transcript::busy)) {
+                        return ParkedReadiness::ReadyNow;
+                    }
+                    ParkedReadiness::Idle
+                }
+            };
+            out = out.merge(r);
+        }
+        out
+    }
+
     /// A fresh active list also confirms sessions that ended while the event stream was away.
     pub fn reconcile(&mut self, active: &[String]) {
         let ended: Vec<String> = self.by.keys().filter(|id| !active.contains(id)).cloned().collect();
@@ -264,7 +305,7 @@ pub fn escape_stops(s: &App) -> bool {
     if !session_view::composer::is_stop_shortcut(&rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() }) {
         return false;
     }
-    (s.has_composer() && s.composer.focused && (s.busy(id) || s.stopping(id))) || s.queue.starts.has(id)
+    (s.has_composer() && s.composer.focused && (s.busy(id) || s.stopping(id))) || s.queue.starts.has_rollback(id)
 }
 
 /// Esc or ⌃G in the composer while the open session runs, as Desktop's: stops it. Also cancels a
@@ -275,7 +316,7 @@ pub fn key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.dock_shown() || !session_view::composer::is_stop_shortcut_tx(ev, tx) {
         return false;
     }
-    if s.queue.starts.has(&id) {
+    if s.queue.starts.has_rollback(&id) {
         press(s, tx);
         return true;
     }

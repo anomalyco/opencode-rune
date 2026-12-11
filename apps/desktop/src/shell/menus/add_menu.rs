@@ -6,7 +6,7 @@
 //! composer's text to `POST …/shell` and can't wait in the queue.
 
 use opencode_ui::focus::FocusExt;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use rune::{Color, El, Key, KeyEvent, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
@@ -133,8 +133,9 @@ pub struct AddMenu {
     pub menu: Menu,
     /// The open draft's mode: prompts or shell commands (see [`mode`]).
     pub mode: Mode,
-    /// The other drafts' shell modes, by draft key: Desktop keeps the mode in each draft.
-    parked: HashMap<String, Mode>,
+    /// The other drafts' shell modes, by draft key: Desktop keeps the mode in each draft. Draft
+    /// keys are the app's own ids, so Fx.
+    parked: FxHashMap<String, Mode>,
     pub slash: Slash,
 }
 
@@ -174,6 +175,19 @@ impl AddMenu {
         }
         let next = to.and_then(|k| self.parked.remove(k)).unwrap_or_default();
         mode::step(&mut self.mode, Event::Synced(next));
+    }
+
+    /// Approximate heap bytes retained by parked draft shell modes (`Slash`'s internal command
+    /// slots and projection buffers live inside `features/composer-input`).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .parked
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<Mode>() + 1);
+        for key in self.parked.keys() {
+            total = total.saturating_add(key.capacity());
+        }
+        total
     }
 }
 

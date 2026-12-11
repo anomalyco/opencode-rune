@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use opencode_kit::client::{Ticket, TicketKind, Write};
 use opencode_kit::mention;
-use opencode_kit::model::{Message, OptTimestamp, SessionInfo, SessionOutcome, SharedStr, Transcript};
+use opencode_kit::model::{Message, OptParentId, OptTimestamp, SessionInfo, SessionOutcome, SharedStr, Transcript};
 use opencode_kit::wire_error::WireError;
 use opencode_search::query::cycle;
 use opencode_ui::dialog as dlg;
@@ -235,7 +235,7 @@ pub fn fork_target(host: &mut dyn ForkHost, session: &str, target: Target, tx: &
         Target::Before(message_id) => {
             let Some(body) = host.transcript(session).and_then(|t| {
                 t.messages.iter().find_map(|m| match m {
-                    Message::User { id, text } if *id == message_id => Some(text.clone()),
+                    Message::User { id, text } if *id == message_id => Some(text.as_cow().into_owned()),
                     _ => None,
                 })
             }) else {
@@ -307,7 +307,7 @@ fn create_fixture_fork(host: &mut dyn ForkHost, session: &str, before_message: O
     let info = match host.session(session).cloned() {
         Some(parent) => SessionInfo {
             id: SharedStr::from(forked_id.as_str()),
-            parent: None,
+            parent: OptParentId::NONE,
             project: parent.project,
             title: fork_title(&parent.title).into_boxed_str(),
             directory: parent.directory,
@@ -409,8 +409,8 @@ pub fn messages(host: &dyn ForkHost) -> Vec<ForkableMessage> {
     let mut out: Vec<ForkableMessage> = t.messages[..shown]
         .iter()
         .filter_map(|m| match m {
-            Message::User { id, text } if !text.trim().is_empty() => {
-                let preview: String = text.replace('\n', " ").chars().take(200).collect();
+            Message::User { id, text } if !text.is_blank() => {
+                let preview: String = text.prefix(800).replace('\n', " ").chars().take(200).collect();
                 Some(ForkableMessage { id: id.clone(), text: preview, time: short_time(id) })
             }
             _ => None,

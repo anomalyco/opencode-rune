@@ -253,6 +253,10 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
     let perf_handle = crate::shell::perf::WindowHandle::new();
     let perf_init = perf_handle.clone();
     let perf_obs = perf_handle.clone();
+    let preview_popup = crate::view::tab_preview::PopupBridge::new();
+    let preview_init = preview_popup.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let (preview_win, preview_rel) = (preview_popup.clone(), preview_popup);
     let mut app_spec = AppSpec { families: crate::appearance::launch_families(), ..crate::spec(App::new) };
     if is_settings {
         app_spec.size = (980.0, 720.0);
@@ -260,8 +264,13 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
     let app = crate::rune_app(app_spec).init(move || {
         let mut app = App::new_in(w);
         crate::shell::perf::install(&mut app, perf_init);
+        crate::view::tab_preview::install(&mut app, preview_init);
         app
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app
+        .on_window(move |win| preview_win.on_window(win))
+        .on_window_released(move |_| preview_rel.on_window_released());
     // The saved layout's titlebar before the window exists: the first frame is drawn once.
     #[cfg(target_os = "macos")]
     let app = app.titlebar(if is_settings { crate::view::settings_mac_titlebar() } else { crate::view::saved_mac_titlebar() });
@@ -321,10 +330,16 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             }
             crate::launch::trace::drawn(rt);
             motion_log.frame(rt);
+            crate::shell::perf::on_frame_drawn(rt);
             crate::diag_capture::on_frame_drawn(rt);
+            crate::view::tab_preview::on_frame_drawn(&rt.state);
         })
         // Back on screen (the Dock icon, the Window menu): no longer the hidden last window.
-        .on_focus(|s, focused, _| {
+        .on_focus(|s, focused, tx| {
+            if !focused {
+                crate::popup::dismiss_rune_fallback(s, tx);
+            }
+            crate::view::tab_preview::on_window_focus(s, focused, tx);
             let was_hidden = s.window.hidden;
             s.window.hidden &= !focused;
             s.window.focused = focused;
@@ -357,9 +372,14 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             if !s.window.is_settings() {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
-                // Before the state is saved: the engine's download has that long to leave its write.
+                // Before the state is saved: stop any in-flight engine download and shut down any
+                // live browser sidecar (bounded flush) so CEF exits immediately instead of lingering
+                // for `RECONNECT_GRACE`.
                 #[cfg(not(target_arch = "wasm32"))]
-                browser_pane::installer::quit();
+                {
+                    browser_pane::installer::quit();
+                    s.workspace_panes.browser.host.shutdown_sidecar();
+                }
             }
             crate::plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             crate::plugin_host::aux_windows::close_all(s);
@@ -373,6 +393,10 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             let is_quit = !s.window.is_settings() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
             if is_quit {
                 crate::plugin_host::on_app_before_quit(Some(s));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !s.window.is_settings() && (is_quit || !s.other_windows()) {
+                s.workspace_panes.browser.host.shutdown_sidecar();
             }
             crate::plugin_host::dispose_window(
                 s,
@@ -390,7 +414,9 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             s.save_on_close();
         })
         .on_rest(crate::App::rest);
-    let mut spec = WindowSpec::from_app(format!("window-{id}"), app);
+    let mut spec = WindowSpec::from_app(format!("window-{id}"), app)
+        .ambient_fps(crate::AMBIENT_FPS)
+        .unfocused_fps(if is_settings { crate::SETTINGS_UNFOCUSED_FPS } else { crate::UNFOCUSED_FPS });
     // A harness's launch on the visible desktop: a process the user didn't start can't come to
     // the front, so its window would open behind theirs, covered, and stop drawing. Above every
     // window instead, without taking the focus.

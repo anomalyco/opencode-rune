@@ -25,7 +25,7 @@ pub(crate) enum SidecarEvent {
 }
 
 pub(crate) struct Sidecar {
-    requests: Sender<(Request, Option<Arc<Vec<u8>>>)>,
+    requests: Sender<(Request, Option<Arc<[u8]>>)>,
     child: Arc<Mutex<Option<Child>>>,
     child_pid: u32,
     gpu_lane_caps: Option<GpuLaneCapabilities>,
@@ -82,13 +82,35 @@ impl Sidecar {
             std::thread::Builder::new()
                 .name("office-engine-stderr".into())
                 .spawn(move || {
-                    for line in BufReader::new(err_pipe).split(b'\n').map_while(Result::ok) {
-                        let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_owned();
-                        if let Ok(mut g) = tail.lock() {
-                            if g.len() >= 8 {
-                                g.pop_front();
+                    let mut reader = BufReader::new(err_pipe);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if buf.last() == Some(&b'\n') {
+                                    buf.pop();
+                                }
+                                while buf.last() == Some(&b'\r') {
+                                    buf.pop();
+                                }
+                                let text = String::from_utf8_lossy(&buf).into_owned();
+                                let evicted = {
+                                    let lock = tail.lock();
+                                    if let Ok(mut g) = lock {
+                                        let old = if g.len() >= 8 { g.pop_front() } else { None };
+                                        g.push_back(text);
+                                        old
+                                    } else {
+                                        None
+                                    }
+                                };
+                                drop(evicted);
+                                if buf.capacity() > 8192 {
+                                    buf.shrink_to(1024);
+                                }
                             }
-                            g.push_back(text);
                         }
                     }
                 })
@@ -148,13 +170,13 @@ impl Sidecar {
             }
         };
 
-        let (req_tx, req_rx) = mpsc::channel::<(Request, Option<Arc<Vec<u8>>>)>();
+        let (req_tx, req_rx) = mpsc::channel::<(Request, Option<Arc<[u8]>>)>();
         std::thread::Builder::new()
             .name("office-engine-stdin".into())
             .spawn(move || {
                 let mut writer = BufWriter::new(stdin);
                 while let Ok((req, payload)) = req_rx.recv() {
-                    let bytes = payload.as_deref().map_or(&[][..], Vec::as_slice);
+                    let bytes = payload.as_deref().unwrap_or(&[]);
                     match write_frame(&mut writer, &req, bytes) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -166,9 +188,15 @@ impl Sidecar {
             })
             .map_err(|e| Fault::Launch(e.to_string()))?;
 
-        if let Ok(mut slot) = child_slot.lock() {
-            *slot = guard.disarm();
-        }
+        let prev = {
+            let lock = child_slot.lock();
+            if let Ok(mut slot) = lock {
+                std::mem::replace(&mut *slot, guard.disarm())
+            } else {
+                None
+            }
+        };
+        drop(prev);
 
         Ok(Self {
             requests: req_tx,
@@ -188,7 +216,7 @@ impl Sidecar {
         self.gpu_lane_caps.as_ref()
     }
 
-    pub(crate) fn send(&self, req: Request, payload: Option<Arc<Vec<u8>>>) -> bool {
+    pub(crate) fn send(&self, req: Request, payload: Option<Arc<[u8]>>) -> bool {
         self.requests.send((req, payload)).is_ok()
     }
 
@@ -210,7 +238,17 @@ impl Drop for Sidecar {
 
 fn drain_stderr(tail: &Mutex<VecDeque<String>>) -> Option<String> {
     let guard = tail.lock().ok()?;
-    let joined = guard.iter().cloned().collect::<Vec<_>>().join(" | ");
+    if guard.is_empty() {
+        return None;
+    }
+    let cap = guard.iter().map(String::len).sum::<usize>() + guard.len().saturating_sub(1) * 3;
+    let mut joined = String::with_capacity(cap);
+    for (i, line) in guard.iter().enumerate() {
+        if i > 0 {
+            joined.push_str(" | ");
+        }
+        joined.push_str(line);
+    }
     (!joined.is_empty()).then_some(joined)
 }
 
@@ -231,44 +269,32 @@ impl WinJob {
     #[allow(unsafe_code)]
     fn attach(child: &Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
 
-        // SAFETY: Win32 Job Object creation with null security attributes and unnamed job.
-        let job = unsafe { CreateJobObjectW(None, None) }.ok()?;
+        // SAFETY: Win32 Job Object creation with null security attributes and unnamed job;
+        // wrapped immediately in `Self` so `Drop` closes the handle on any early return or unwind.
+        let job = Self(unsafe { CreateJobObjectW(None, None) }.ok()?);
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `info` is valid for the size passed to `SetInformationJobObject`.
-        let configured = unsafe {
+        // SAFETY: `job.0` is a live Job Object handle and `info` is valid for the passed size.
+        unsafe {
             SetInformationJobObject(
-                job,
+                job.0,
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         }
-        .is_ok();
-        if !configured {
-            // SAFETY: closes the job handle we just created.
-            unsafe {
-                CloseHandle(job).ok();
-            }
-            return None;
-        }
+        .ok()?;
         let proc_handle = HANDLE(child.as_raw_handle());
-        // SAFETY: `job` and `proc_handle` are both live handles.
-        if unsafe { AssignProcessToJobObject(job, proc_handle) }.is_err() {
-            // SAFETY: closes the job handle we just created.
-            unsafe {
-                CloseHandle(job).ok();
-            }
-            return None;
-        }
-        Some(Self(job))
+        // SAFETY: `job.0` and `proc_handle` are both live OS handles.
+        unsafe { AssignProcessToJobObject(job.0, proc_handle) }.ok()?;
+        Some(job)
     }
 }
 

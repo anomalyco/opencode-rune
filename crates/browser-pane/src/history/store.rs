@@ -122,6 +122,9 @@ impl HistoryStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA secure_delete = ON;
+            PRAGMA cache_size = -256;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 0;
             CREATE TABLE IF NOT EXISTS pages (
                 id INTEGER PRIMARY KEY,
                 key TEXT NOT NULL UNIQUE,
@@ -145,9 +148,14 @@ impl HistoryStore {
         &self.path
     }
 
+    fn shrink_sqlite(&self) {
+        self.conn.release_memory().ok();
+    }
+
     /// Drops the in-memory omnibox search index to reclaim RAM without touching `history.sqlite`.
     pub fn evict_index(&mut self) {
         step_index(&mut self.index, IndexEvent::Evict);
+        self.shrink_sqlite();
     }
 
     /// Approximate heap bytes currently held by the loaded omnibox `PageIndex` (`0` when unloaded).
@@ -370,12 +378,12 @@ impl HistoryStore {
                 .and_modify(|k| {
                     let use_next = next.visited >= k.visited;
                     if use_next {
-                        k.url = next.url.clone();
+                        k.url.clone_from(&next.url);
                         if !next.title.is_empty() {
-                            k.title = next.title.clone();
+                            k.title.clone_from(&next.title);
                         }
                     } else if k.title.is_empty() && !next.title.is_empty() {
-                        k.title = next.title.clone();
+                        k.title.clone_from(&next.title);
                     }
                     k.visits = k.visits.saturating_add(next.visits);
                     k.typed = k.typed.saturating_add(next.typed);
@@ -409,9 +417,11 @@ impl HistoryStore {
             }
         }
         tx.commit().map_err(|e| format!("commit import tx: {e}"))?;
+        let mut shrank = false;
         let trimmed = match &mut self.index {
             IndexState::Loaded { .. } if updated.len() > MAX_INDEX_PAGES => {
                 self.evict_index();
+                shrank = true;
                 false
             }
             IndexState::Loaded { index, .. } => {
@@ -432,6 +442,10 @@ impl HistoryStore {
         }
         if self.count() > MAX_PAGES {
             self.prune(0);
+            shrank = true;
+        }
+        if !shrank {
+            self.shrink_sqlite();
         }
         Ok(imported)
     }
@@ -559,6 +573,7 @@ impl HistoryStore {
         }
         idx.shrink_to_fit();
         step_index(&mut self.index, IndexEvent::Load { index: idx, coverage, now });
+        self.shrink_sqlite();
     }
 
     fn prune(&mut self, room: usize) {
@@ -575,11 +590,24 @@ impl HistoryStore {
             }
         }
         if scored.len() <= keep {
+            self.shrink_sqlite();
             return;
         }
-        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        // Partition the lowest `drop_count` in O(n), then sort only those (the index drops them in
+        // this order) instead of sorting every page. The id tie-break makes the order total, so
+        // the cut is deterministic when scores and visit times tie.
+        let cmp = |a: &(i64, f64, i64), b: &(i64, f64, i64)| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        };
         let drop_count = scored.len() - keep;
-        let drop_ids: Vec<i64> = scored.into_iter().take(drop_count).map(|(id, _, _)| id).collect();
+        if drop_count < scored.len() {
+            scored.select_nth_unstable_by(drop_count, cmp);
+            scored.truncate(drop_count);
+        }
+        scored.sort_unstable_by(cmp);
+        let drop_ids: Vec<i64> = scored.into_iter().map(|(id, _, _)| id).collect();
         let committed = if let Ok(tx) = self.conn.transaction() {
             if let Ok(mut stmt) = tx.prepare("DELETE FROM pages WHERE id = ?1") {
                 for id in &drop_ids {
@@ -599,6 +627,7 @@ impl HistoryStore {
             }
             self.reconcile_coverage();
         }
+        self.shrink_sqlite();
     }
 }
 

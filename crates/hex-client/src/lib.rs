@@ -14,7 +14,7 @@
 #[cfg(target_arch = "wasm32")]
 extern crate ureq_web as ureq;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -60,7 +60,7 @@ pub struct Hex {
     token: String,
     /// The name Hex shows for who is recording.
     source: String,
-    /// What `start` says when this Hex can't record (`OUTDATED` unless the app words it).
+    /// What `start` says when this Hex can't record (`OUTDATED`).
     outdated: String,
 }
 
@@ -106,12 +106,6 @@ impl Hex {
         Ok(Hex { base: format!("http://127.0.0.1:{port}"), token: token.to_owned(), source: source.to_owned(), outdated: OUTDATED.to_owned() })
     }
 
-    /// The app's own words for a Hex that can't record.
-    pub fn outdated_says(mut self, words: &str) -> Hex {
-        self.outdated = words.to_owned();
-        self
-    }
-
     /// One request; a reply Hex refused comes back as its code.
     fn call(&self, path: &str, owner: Option<&str>, body: Option<Value>, wait: Duration) -> Result<Value, String> {
         let agent = net_trust::build_agent(net_trust::agent_config_for(&self.base).timeout_global(Some(wait)).http_status_as_error(false).build());
@@ -119,7 +113,15 @@ impl Hex {
         if let Some(o) = owner {
             req = req.header("x-hex-dictation-token", o);
         }
-        let mut resp = req.send(body.unwrap_or(json!({})).to_string().as_bytes()).map_err(|_| NOT_RUNNING.to_owned())?;
+        let raw;
+        let payload: &[u8] = match body {
+            Some(b) => {
+                raw = b.to_string();
+                raw.as_bytes()
+            }
+            None => b"{}",
+        };
+        let mut resp = req.send(payload).map_err(|_| NOT_RUNNING.to_owned())?;
         let status = resp.status().as_u16();
         let v: Value = serde_json::from_str(&resp.body_mut().read_to_string().unwrap_or_default()).unwrap_or(Value::Null);
         if status >= 400 {
@@ -211,13 +213,49 @@ impl Hex {
         if resp.status().as_u16() >= 400 {
             return Err(format!("partials refused: {}", resp.status().as_u16()));
         }
-        let lines = BufReader::new(resp.into_body().into_reader()).lines();
-        Ok(lines.map_while(Result::ok).filter_map(|line| {
-            let v: Value = serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()?;
-            Some((v["stable"].as_str()?.to_owned(), v["tentative"].as_str().unwrap_or("").to_owned()))
-        }))
+        Ok(PartialsReader {
+            reader: BufReader::new(resp.into_body().into_reader()),
+            line: String::new(),
+            done: false,
+        })
     }
+}
 
+struct PartialsReader<R> {
+    reader: BufReader<R>,
+    line: String,
+    done: bool,
+}
+
+impl<R: Read> Iterator for PartialsReader<R> {
+    type Item = (String, String);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        loop {
+            self.line.clear();
+            match self.reader.read_line(&mut self.line) {
+                Ok(0) | Err(_) => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(_) => {}
+            }
+            let Some(data) = self.line.strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+                continue;
+            };
+            let Some(stable) = v["stable"].as_str() else {
+                continue;
+            };
+            let tentative = v["tentative"].as_str().unwrap_or("");
+            return Some((stable.to_owned(), tentative.to_owned()));
+        }
+    }
 }
 
 /// A kept WAV with its sizes set from its length: one the app stopped writing mid-stream still
@@ -230,24 +268,4 @@ pub fn whole(mut wav: Vec<u8>) -> Vec<u8> {
         wav.truncate(44 + data as usize);
     }
     wav
-}
-
-/// A 16-bit mono WAV header for `samples` samples at `rate`.
-pub fn wav_header(rate: u32, samples: u32) -> [u8; 44] {
-    let data = samples * 2;
-    let mut h = [0u8; 44];
-    let mut put = |at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
-    put(0, b"RIFF");
-    put(4, &(36 + data).to_le_bytes());
-    put(8, b"WAVEfmt ");
-    put(16, &16u32.to_le_bytes());
-    put(20, &1u16.to_le_bytes());
-    put(22, &1u16.to_le_bytes());
-    put(24, &rate.to_le_bytes());
-    put(28, &(rate * 2).to_le_bytes());
-    put(32, &2u16.to_le_bytes());
-    put(34, &16u16.to_le_bytes());
-    put(36, b"data");
-    put(40, &data.to_le_bytes());
-    h
 }

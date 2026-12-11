@@ -7,7 +7,7 @@ use opencode_kit::client::Server;
 use opencode_ui::palette::{Pal, kit};
 use opencode_ui::style::{UI, UI_MED};
 use opencode_ui::widgets::button as ui_button;
-use rune::{Align, El, Tx, col, el, icon, row, text};
+use rune::{Align, El, IntoTextStr, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
 use rune_theme_opencode::icons as ic;
 
@@ -30,6 +30,19 @@ impl FilePdf {
             opencode_i18n::t!("model.details.input.pdf").to_owned(),
             opencode_i18n::bytes(self.size as u64),
         ]
+    }
+
+    /// Whether this PDF currently holds buffered bytes (false when oversized or already evicted).
+    pub(crate) fn has_bytes(&self) -> bool {
+        self.bytes.is_some()
+    }
+
+    /// Approximate heap bytes owned by this PDF's buffered `Arc<[u8]>`, deduplicated via `seen`.
+    pub(crate) fn estimated_bytes(&self, seen: &mut rustc_hash::FxHashSet<usize>) -> usize {
+        self.bytes.as_ref().map_or(0, |b| {
+            let ptr = Arc::as_ptr(b).cast::<()>().addr();
+            if seen.insert(ptr) { b.len() } else { 0 }
+        })
     }
 }
 
@@ -120,16 +133,9 @@ pub(crate) fn prepare_pdf_read(
 /// `/api/fs/read/...`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refuse_local_pdf(host: &mut dyn FilesHost, sid: &str, path: &str) {
-    {
-        let pane = host.files_mut();
-        pane.reads.clear(sid, path);
-        let wrap = pane.wrap;
-        let ws = pane.sessions.entry(sid.to_owned()).or_default();
+    host.files_mut().clear_read_and_set_doc(sid, path, |d| d.set_missing(), |ws, _| {
         ws.pdfs.remove(path);
-        let mut doc = wrap.doc(path, "");
-        doc.set_missing();
-        ws.docs.insert(path.to_owned(), doc);
-    }
+    });
     host.close_pdf_preview(sid, path);
 }
 
@@ -178,29 +184,24 @@ pub(crate) fn read_verified_local(path: &str) -> crate::data::FilePayload {
     crate::data::FilePayload::Pdf(buf)
 }
 
-/// Generic fallback stage rendered when the host cannot display an inline PDF preview (for
-/// example oversized PDFs or hosts without a browser engine).
-pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str, size: usize) -> El {
+/// Shared fallback stage for media types that cannot render inline (oversized/unsupported PDFs
+/// and undecodable videos): centered warning card, optional primary action, and OS reveal button.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unavailable_media_stage<H: FilesHost + 'static>(
+    s: &H,
+    p: &Pal,
+    path: &str,
+    stage_key: &'static str,
+    card_key: &'static str,
+    reveal_key: &'static str,
+    title: impl IntoTextStr,
+    detail: impl IntoTextStr,
+    primary: Option<El>,
+) -> El {
     let outside = crate::data::is_outside(path);
     let can_reveal = !crate::data::is_virtual(path)
         && if outside { s.can_reveal_outside() } else { s.can_open_in() };
-    let mut actions = Vec::new();
-    if !outside
-        && s.can_open_in()
-        && let Some(cur) = s.open_in_current()
-    {
-        let at = path.to_owned();
-        let label = opencode_i18n::t!("plugin.file.open.ariaLabel", app = cur.label);
-        actions.push(
-            ui_button(label, ButtonVariant::Neutral)
-                .build(&kit(p))
-                .key("artifact-pdf-open-in")
-                .on_press(move |h: &mut H, tx: &mut Tx| {
-                    tx.instant();
-                    h.open_in_launch_current(&at, false, false);
-                }),
-        );
-    }
+    let mut actions: Vec<El> = primary.into_iter().collect();
     if can_reveal {
         let at = path.to_owned();
         let label = opencode_i18n::t!("plugin.file.view.reveal", app = s.open_in_finder_label());
@@ -208,7 +209,7 @@ pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str,
         actions.push(
             ui_button(label, variant)
                 .build(&kit(p))
-                .key("artifact-pdf-reveal")
+                .key(reveal_key)
                 .on_press(move |h: &mut H, tx: &mut Tx| {
                     tx.instant();
                     if opencode_kit::path::is_absolute(&at) {
@@ -219,11 +220,8 @@ pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str,
                 }),
         );
     }
-    let kind = opencode_i18n::t!("model.details.input.pdf");
-    let title = opencode_i18n::t!("ui.fileMedia.state.unavailable", kind = kind);
-    let detail = opencode_i18n::t!("plugin.file.view.binary", size = opencode_i18n::bytes(size as u64));
     let mut card = col()
-        .key("artifact-pdf-unavailable")
+        .key(card_key)
         .max_w(360.0)
         .gap(8.0)
         .items_center()
@@ -237,7 +235,7 @@ pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str,
         }
         card = card.child(bar);
     }
-    el().key("artifact-pdf-stage")
+    el().key(stage_key)
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -245,4 +243,35 @@ pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str,
         .padding(24.0)
         .center()
         .child(card)
+}
+
+/// Generic fallback stage rendered when the host cannot display an inline PDF preview (for
+/// example oversized PDFs or hosts without a browser engine).
+pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str, size: usize) -> El {
+    let primary = (!crate::data::is_outside(path) && s.can_open_in())
+        .then(|| s.open_in_current())
+        .flatten()
+        .map(|cur| {
+            let at = path.to_owned();
+            let label = opencode_i18n::t!("plugin.file.open.ariaLabel", app = cur.label);
+            ui_button(label, ButtonVariant::Neutral)
+                .build(&kit(p))
+                .key("artifact-pdf-open-in")
+                .on_press(move |h: &mut H, tx: &mut Tx| {
+                    tx.instant();
+                    h.open_in_launch_current(&at, false, false);
+                })
+        });
+    let kind = opencode_i18n::t!("model.details.input.pdf");
+    unavailable_media_stage(
+        s,
+        p,
+        path,
+        "artifact-pdf-stage",
+        "artifact-pdf-unavailable",
+        "artifact-pdf-reveal",
+        opencode_i18n::t!("ui.fileMedia.state.unavailable", kind = kind),
+        opencode_i18n::t!("plugin.file.view.binary", size = opencode_i18n::bytes(size as u64)),
+        primary,
+    )
 }

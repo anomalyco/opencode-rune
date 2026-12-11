@@ -4,7 +4,6 @@
 
 use rune::{Color, El, Icon, TextStyle, Transition, col, el, icon, row, text};
 use rune_kit::{Badge, Button, ButtonVariant};
-use rune_theme_opencode::provider_icons;
 use crate::palette::{Elevate as _, Pal, kit};
 
 pub use crate::dialog::DialogSize;
@@ -22,7 +21,7 @@ pub const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04
 /// some letters too (`Check now` 69.375 against 69.281).
 #[allow(deprecated)]
 pub fn button(label: impl Into<String>, variant: ButtonVariant) -> Button {
-    let label = label.into();
+    let label: String = label.into();
     Button::new(label.clone())
         .variant(variant)
         .size(rune_kit::ButtonSize::Normal)
@@ -78,7 +77,7 @@ pub fn provider_mark(id: &str, color: Color) -> El {
         return icon(&crate::provider_mark::GOOGLE_AI_PLAN, 16.0).color(color);
     }
     let bare = id.strip_prefix("console-").unwrap_or(id);
-    let mark = [id, bare].into_iter().filter(|i| *i != "synthetic").find_map(provider_icons::named);
+    let mark = [id, bare].into_iter().filter(|i| *i != "synthetic").find_map(crate::provider_mark::named);
     match mark {
         Some(m) => icon(m, 16.0).color(color),
         None => icon(&crate::provider_mark::CUSTOM, 16.0),

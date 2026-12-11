@@ -14,7 +14,6 @@ pub use opencode_ui::keymap::base as keymap;
 pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, portal, roll, scroller, sheet, themes};
 
 pub mod activity;
-pub mod agent_start;
 pub mod arrivals;
 pub mod compaction;
 pub mod composer;
@@ -53,6 +52,7 @@ pub mod turn_errors;
 pub mod turns;
 pub mod usage;
 pub use timeline::user_markdown;
+pub use tools::fallback::ScriptFileFallback;
 
 /// Trims UI-thread timeline and tool TLS caches to active session(s) (`keep_sessions`), shrinking
 /// map/buffer capacities while keeping active sessions warm for 0 ms resume.
@@ -60,6 +60,24 @@ pub use timeline::user_markdown;
 pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
     timeline::rest_trim(keep_sessions, full_rest);
     tools::rest_trim(keep_sessions, full_rest);
+}
+
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches and execute-code
+/// `VIEWABLE` sets against all open/kept sessions (preserving 0 ms tab switches and keeping
+/// visible active tool diffs warm; tool byte LRUs trim on 5-minute maintenance and full rest).
+pub fn trim_caches_active(keep_sessions: &[&str]) {
+    timeline::retain_sessions(keep_sessions);
+    tools::plain::retain_viewable_sessions(keep_sessions);
+}
+
+/// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code
+/// TLS caches (`projection`, `turn_cache`, `group_hash`, `stamp_cache`, `turn_of`, `VIEWABLE`).
+pub fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    timeline::forget_sessions(session_ids);
+    tools::plain::forget_viewable_sessions(session_ids);
 }
 pub mod user_parts;
 pub mod user_quotes;
@@ -576,12 +594,6 @@ pub trait TimelineHost: Sized + 'static {
     fn full_codemode(&self, _session: &str) -> bool {
         false
     }
-    /// The server's `go_notices` flag (`GET /api/experimental/flag`, `opencode#68526`):
-    /// turns OpenCode Go refusals with a Console step into status lines and names the Go limit
-    /// window and Go Plus upgrade link.
-    fn go_notices(&self, _session: &str) -> bool {
-        false
-    }
     /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
     /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
     fn flatten_code_mode(&self) -> bool {
@@ -604,6 +616,33 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Loads that diff again after a failure.
     fn retry_turn_diff(&mut self, _session: &str, _from: &str) {}
+    /// Fallback content for a script file change that arrived without an inline `patch`.
+    /// When `request_load` is true (the row is expanded) and the file is not yet loaded, the host
+    /// may queue an async read and return [`ScriptFileFallback::Loading`].
+    fn script_file_fallback(
+        &self,
+        _session: &str,
+        _msg: &str,
+        _path: &str,
+        _request_load: bool,
+    ) -> ScriptFileFallback<'_> {
+        ScriptFileFallback::Unloaded
+    }
+    /// Monotonic version bumped whenever a script fallback file starts, finishes loading, or
+    /// changes state in `session`, invalidating open fallback rows without idle repaint churn.
+    fn script_file_version(&self, _session: &str) -> u64 {
+        0
+    }
+    /// Starts (or retries) an asynchronous read of `path` for `session`.
+    fn load_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Releases any script-fallback cache pin held for `path` when its row collapses.
+    fn unpin_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Whether [`Self::open_script_file`] can open a script-changed file in the host's file viewer.
+    fn can_open_script_file(&self) -> bool {
+        false
+    }
+    /// Opens `path` (workspace-relative or absolute) in the host's file viewer.
+    fn open_script_file(&mut self, _session: &str, _path: &str, _tx: &mut Tx) {}
     /// The key of the pane the timeline scrolls in, header and composer included: Desktop's
     /// timeline viewport runs under both, and Jump to latest shows past its height from the end.
     /// Rune measures it as the timeline scrolls, so no view reads it. None: the timeline's own.

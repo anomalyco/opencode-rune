@@ -3,10 +3,18 @@ use std::rc::Rc;
 
 use crate::inbox_model::{Entry, InboxStatus, age};
 use crate::inbox_order::{Folds, Group, Order};
-use crate::popup::{self, Item, Menu};
 use crate::restore::{InboxUi, WorkingPlacement};
 use crate::tabs::pins::{self, PinRef};
 use opencode_i18n::t;
+
+mod archived_peek_scene;
+mod drafts;
+mod menu;
+
+pub(crate) use self::drafts::draft_ids;
+pub(super) use self::drafts::restore_stamp;
+use self::drafts::draft_card;
+use self::menu::{open_list_menu, open_menu};
 
 // ---------------------------------------------------------------------------------------------
 // Inbox: Desktop's Inbox layout in the sidebar (`shell/titlebar/inbox.tsx`): Drafts, Needs
@@ -34,21 +42,17 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
             row().key("inbox-loading").w_full().padding(8.0).justify_center().child(rune_kit::Loader::new().build(&crate::palette::kit(p))),
         );
     }
-    let order = s.inbox_order();
-    let ui = s.kernel.slots.get(&crate::restore::RESTORE).inbox;
-    let drafts = Rc::new(draft_ids(s));
-    let items = Rc::new(items(&order, ui, drafts.len()));
+    let InboxSnapshot { order, ui, drafts, items, epoch } = InboxSnapshot::of(s);
     // Only the rows in sight are built (a virtual list), whatever Show more shows: each row is
     // its session, and its card reads the session as it stands. The rows' places stand as the
     // groups' gaps did: 2 between cards, 8 under a header, 10 under a group and 2 between groups.
     let n = items.len();
     // The last group's own 10 of padding under it, then the list's 4.
     let pb = if matches!(items.last(), Some(Line::Card { .. } | Line::Draft { .. } | Line::More | Line::Toggle(_))) { 14.0 } else { 4.0 };
-    let version = (order.generation, ui, drafts.as_slice().to_vec());
-    let (keys, built, pal) = (items.clone(), items.clone(), *p);
+    let version = (order.generation, ui, drafts.to_vec());
+    let (keys, built, pal) = (Rc::clone(&items), items, *p);
     let (key_order, built_order) = (order.clone(), order.clone());
-    let (key_drafts, built_drafts) = (drafts.clone(), drafts.clone());
-    let epoch = epoch(&items, &order);
+    let (key_drafts, built_drafts) = (Rc::clone(&drafts), drafts);
     let built_epoch = epoch.clone();
     let list = col()
         .key("content")
@@ -62,7 +66,7 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
             move |_: &App, i| keys[i].key(&key_order, &key_drafts, &epoch).into(),
             move |s: &App, i| {
                 let row = el().w_full().pt(space_above(&built, i)).pb(space_below(&built, i)).child(built[i].build(s, &pal, &built_order, &built_drafts, &built_epoch));
-                if matches!(built[i], Line::Card { .. }) { row.transition(super::tab_strip::place_change()) } else { row }
+                if matches!(built[i], Line::Card { .. }) { row.transition(super::tab_strip::place_change(*s.appearance_state.reduced_motion)) } else { row }
             },
         )
         .virtual_rows_version(version)
@@ -72,16 +76,11 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
         .role("list")
         .label_static(t!("settings.general.row.interfaceMode.inbox"))
         .focus_group()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
+        .w_full().grow(1.0).shrink().min_h(0.0)
         // Home and End go to the inbox's first and last rows, built or not: the arrows' own Home
         // and End reach only the rows built. A row not built is scrolled to, which builds it.
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
-            if ev.mods != rune::Mods::default() || !matches!(ev.key, rune::Key::Home | rune::Key::End) {
-                return false;
-            }
+            if ev.mods != rune::Mods::default() || !matches!(ev.key, rune::Key::Home | rune::Key::End) { return false; }
             let Some((row, key)) = end_key(s, ev.key == rune::Key::End) else { return false };
             // Focus goes on once the scroll has built its row: the next poll (`inbox_model::poll`).
             tx.scroll_into_view(row);
@@ -90,36 +89,12 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
             true
         })
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            if (s.sidebar_inbox.height - r[3]).abs() > 0.5 {
-                s.sidebar_inbox.height = r[3];
-            } else {
-                tx.live_only();
-            }
+            if (s.sidebar_inbox.height - r[3]).abs() > 0.5 { s.sidebar_inbox.height = r[3]; } else { tx.live_only(); }
         })
         // The list's own menu, opened anywhere outside a card (`InboxSessionList`'s `menu`).
         .on_secondary_press(|s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_list_menu(s, press, tx))
         .child(scroller(p, "inbox-scroll", list).grow(1.0))
         .children((ui.working_placement == WorkingPlacement::Shelf && !order.group(Group::Working).is_empty()).then(|| working(s, p, &order, inset)))
-}
-
-/// The list's menu: where Working sessions go (`sidebar.inbox.working.placement`).
-fn open_list_menu(s: &mut App, at: rune::PointerPress, tx: &mut Tx) {
-    let placed = s.kernel.slots.get(&crate::restore::RESTORE).inbox.working_placement;
-    let option = |at: WorkingPlacement, label: &str| Item::new(at.name(), label).radio(placed == at);
-    let places = Menu::new(t!("sidebar.inbox.working.placement"))
-        .item(option(WorkingPlacement::Shelf, t!("sidebar.inbox.working.shelf")))
-        .item(option(WorkingPlacement::Inline, t!("sidebar.inbox.working.inline")));
-    let menu = Menu::new(t!("settings.general.row.interfaceMode.inbox")).submenu("working", t!("sidebar.inbox.working.placement"), places);
-    tx.instant();
-    popup::open(s, menu, at, tx, |s: &mut App, picked, tx| {
-        let at = match picked {
-            Some("shelf") => WorkingPlacement::Shelf,
-            Some("inline") => WorkingPlacement::Inline,
-            _ => return,
-        };
-        tx.instant();
-        s.place_inbox_working(at);
-    });
 }
 
 /// A card's height (`InboxSessionCard`, 54pt): the list's estimate for rows it hasn't laid out.
@@ -203,52 +178,73 @@ fn epoch(items: &[Line], order: &Order) -> String {
     }).unwrap_or_default()
 }
 
+struct InboxSnapshot {
+    order: Rc<Order>,
+    ui: InboxUi,
+    drafts: Rc<[String]>,
+    items: Rc<[Line]>,
+    epoch: String,
+}
+
+impl InboxSnapshot {
+    fn of(s: &App) -> Self {
+        // Touch Inbox's structural tracked deps up front while keeping `RESTORE` and `recent_page`
+        // untracked (narrowly covered by `sidebar::region_inputs` via `restore_stamp` / `list_stamp`).
+        let _ = (
+            &*s.source, &*s.route, &*s.sidebar_inbox, &*s.sidebar_inbox.branches, &*s.running,
+            &*s.requests, &*s.pending, &*s.inboxes, &*s.projects, &*s.settings, s.settings_open(),
+            s.kernel.slots.get(&crate::permission::PERMISSION_SENT),
+            s.kernel.slots.get(&crate::session_menu::MENUS),
+            s.kernel.slots.get(&crate::tabs::pins::PINS),
+        );
+        let order = { let _paused = rune::tracked::Paused::new(); s.inbox_order() };
+        let ui = s.kernel.slots.untracked(&crate::restore::RESTORE).inbox;
+        let drafts: Rc<[String]> = Rc::from(draft_ids(s));
+        let items: Rc<[Line]> = Rc::from(items(&order, ui, drafts.len()));
+        let epoch = epoch(&items, &order);
+        Self { order, ui, drafts, items, epoch }
+    }
+}
+
 /// The inbox's first or (`last`) last row a key can reach, in the list or, open, the Working
 /// shelf below it: the row to scroll to (the list's own key for one of its rows), and the
 /// element to focus.
 fn end_key(s: &App, last: bool) -> Option<(String, String)> {
-    let order = s.inbox_order();
-    let drafts = draft_ids(s);
-    let ui = s.kernel.slots.get(&crate::restore::RESTORE).inbox;
-    let items = items(&order, ui, drafts.len());
-    let epoch = epoch(&items, &order);
+    let snap = InboxSnapshot::of(s);
     let reach = |l: &Line| match l {
-        Line::Card { at, .. } => Some(order.rows[*at].key.clone()),
-        Line::Draft { .. } => Some(l.element_key(&order, &drafts)),
+        Line::Card { at, .. } => Some(snap.order.rows[*at].key.clone()),
+        Line::Draft { .. } => Some(l.element_key(&snap.order, &snap.drafts)),
         Line::More => Some("inbox-more".to_owned()),
         Line::Header(_) | Line::Drafts | Line::Empty | Line::Toggle(_) => None,
     }
-    .map(|key| (l.key(&order, &drafts, &epoch), key));
-    let shelf: Vec<&crate::inbox_order::Shown> = if ui.working_placement == WorkingPlacement::Shelf {
-        order.shows(Group::Working, Folds::from(ui)).into_iter().map(|at| &order.rows[at]).collect()
+    .map(|key| (l.key(&snap.order, &snap.drafts, &snap.epoch), key));
+    let shelf: Vec<&crate::inbox_order::Shown> = if snap.ui.working_placement == WorkingPlacement::Shelf {
+        snap.order.shows(Group::Working, Folds::from(snap.ui)).into_iter().map(|at| &snap.order.rows[at]).collect()
     } else {
         Vec::new()
     };
     let shelved = |r: &&crate::inbox_order::Shown| (r.key.clone(), r.key.clone());
     if last {
-        shelf.last().map(shelved).or_else(|| items.iter().rev().find_map(reach))
+        shelf.last().map(shelved).or_else(|| snap.items.iter().rev().find_map(reach))
     } else {
-        items.iter().find_map(reach).or_else(|| shelf.first().map(shelved))
+        snap.items.iter().find_map(reach).or_else(|| shelf.first().map(shelved))
     }
 }
 /// Scrolls the inbox's row of the session keyed `key` (`Entry::key`) into view, just far enough
 /// (`inbox.tsx` `navigate`'s `reveal`: `scrollIntoView({ block: "nearest" })`): a row of the
 /// list by the list's own key for it, built or not, else the card on the Working shelf.
 pub(crate) fn reveal(s: &App, key: &str, tx: &mut Tx) {
-    let order = s.inbox_order();
-    let drafts = draft_ids(s);
-    let ui = s.kernel.slots.get(&crate::restore::RESTORE).inbox;
-    let items = items(&order, ui, drafts.len());
-    let epoch = epoch(&items, &order);
+    let snap = InboxSnapshot::of(s);
     let card = format!("ib-{key}");
-    let row = items
+    let row = snap
+        .items
         .iter()
         .find(|l| match l {
-            Line::Card { at, .. } => order.rows[*at].key == card,
-            Line::Draft { at, .. } => drafts[*at] == key,
+            Line::Card { at, .. } => snap.order.rows[*at].key == card,
+            Line::Draft { at, .. } => snap.drafts[*at] == key,
             _ => false,
         })
-        .map(|l| l.key(&order, &drafts, &epoch));
+        .map(|l| l.key(&snap.order, &snap.drafts, &snap.epoch));
     tx.scroll_into_view(row.unwrap_or(card));
 }
 
@@ -305,21 +301,20 @@ impl Line {
                 None => el().key(self.element_key(order, drafts)).h(CARD_H),
             },
             Line::Toggle(Group::Archived) => {
-                let open = s.kernel.slots.get(&crate::restore::RESTORE).inbox.archived_expanded;
-                toggle_header(s, p, Group::Archived, open, false).on_press(|s: &mut App, tx: &mut Tx| {
-                    if !tx.by_keys() { s.inbox_focus.note_pointer(); }
-                    tx.instant();
-                    s.toggle_inbox_archived();
-                })
+                let open = s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.archived_expanded;
+                toggle_header(s, p, Group::Archived, open, false, App::toggle_inbox_archived)
             }
-            Line::Toggle(_) => working_header(s, p, s.kernel.slots.get(&crate::restore::RESTORE).inbox.working_expanded),
-            Line::Card { g, at, pos, size } => match s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) {
-                Some(e) => card(s, p, &e, false, g, current_epoch).position_in_set(pos, size),
-                // Gone since the rows were read: the next reading drops it.
-                None => el().key(self.element_key(order, drafts)).h(CARD_H),
-            },
+            Line::Toggle(_) => working_header(s, p, s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.working_expanded),
+            Line::Card { g, at, pos, size } => {
+                let entry = { let _paused = rune::tracked::Paused::new(); s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) };
+                match entry {
+                    Some(e) => card(s, p, &e, false, g, current_epoch).position_in_set(pos, size),
+                    // Gone since the rows were read: the next reading drops it.
+                    None => el().key(self.element_key(order, drafts)).h(CARD_H),
+                }
+            }
             Line::More => {
-                let label = if s.kernel.slots.get(&crate::restore::RESTORE).inbox.recent_expanded { t!("sidebar.inbox.showLess") } else { t!("sidebar.inbox.showMore") };
+                let label = if s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.recent_expanded { t!("sidebar.inbox.showLess") } else { t!("sidebar.inbox.showMore") };
                 // Focus stays on the button, which goes to the group's end as Show less, and
                 // the list stays where it is (`inbox.tsx`: the same button, its label changed).
                 ghost_button(p, "inbox-more", label).on_press(|s: &mut App, tx: &mut Tx| {
@@ -376,29 +371,19 @@ fn scroller(p: &Pal, key: &str, content: El) -> El {
 /// Working sessions, in a shelf pinned below the list: at most 40% of the inbox, behind a
 /// full-bleed hairline. Collapsed, still shows the selected working session (`opencode#66500`).
 fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
-    let ui = s.kernel.slots.get(&crate::restore::RESTORE).inbox;
+    let ui = s.kernel.slots.untracked(&crate::restore::RESTORE).inbox;
     let open = ui.working_expanded;
     let shown = order.shows(Group::Working, Folds::from(ui));
     let mut shelf = col()
-        .key("inbox-working")
-        .role("group")
-        .label_static(t!("sidebar.inbox.section.working"))
-        .w_full()
-        .gap(8.0)
-        .pt(7.0)
+        .key("inbox-working").role("group").label_static(t!("sidebar.inbox.section.working"))
+        .w_full().gap(8.0).pt(7.0)
         // From 1pt into the sidebar to 1pt short of the panel, past the 8pt gutter (`--sidebar-divider-bleed`).
         .child(el().key("inbox-working-rule").pin(Some(1.0 - inset.0), Some(0.0), Some(1.0 - inset.1 - 8.0), None).h(1.0).fill(p.border_muted))
         .child(working_header(s, p, open));
-    if s.sidebar_inbox.height > 0.0 {
-        shelf = shelf.max_h(s.sidebar_inbox.height * 0.4);
-    }
+    if s.sidebar_inbox.height > 0.0 { shelf = shelf.max_h(s.sidebar_inbox.height * 0.4); }
     if !shown.is_empty() {
-        let rows = col()
-            .key("content")
-            .w_full()
-            .gap(2.0)
-            .growth(rune::GrowthSpec::default())
-            .children(shown.into_iter().filter_map(|at| s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id)).map(|e| card(s, p, &e, true, Group::Working, "").transition(super::tab_strip::place_change())));
+        let rows = col().key("content").w_full().gap(2.0).growth(rune::GrowthSpec::default())
+            .children(shown.into_iter().filter_map(|at| { let _paused = rune::tracked::Paused::new(); s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) }).map(|e| card(s, p, &e, true, Group::Working, "").transition(super::tab_strip::place_change(*s.appearance_state.reduced_motion))));
         shelf = shelf.child(scroller(p, "inbox-working-rows", rows));
     }
     shelf
@@ -411,43 +396,27 @@ fn header(p: &Pal, id: &str, label: &str) -> El {
 
 /// The Working header, on the shelf or in the list: its label shimmers while it's shut.
 fn working_header(s: &App, p: &Pal, open: bool) -> El {
-    toggle_header(s, p, Group::Working, open, !open).on_press(|s: &mut App, tx: &mut Tx| {
-        if !tx.by_keys() { s.inbox_focus.note_pointer(); }
-        tx.instant();
-        s.toggle_inbox_working();
-    })
+    toggle_header(s, p, Group::Working, open, !open, App::toggle_inbox_working)
 }
 
 /// The header of a group that folds (`SectionHeader` with `onToggle`): a toggle whose chevron
 /// turns shut, and whose label shimmers when `shimmer`.
-fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool) -> El {
+fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool, on_toggle: fn(&mut App)) -> El {
     let label = if shimmer {
         session_view::working::shimmer(s, p, group_label(g), HEADER)
     } else {
         text(group_label(g)).key("label").font(HEADER).color(p.muted).group_color(p.text)
     };
-    row()
-        .key(format!("inbox-{}-header", group_id(g)))
-        .role("button")
-        .label_static(group_label(g))
-        .expanded(open)
-        .h(24.0)
-        .w_full()
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .radius(6.0)
-        .focus_inset(p)
-        .hover_group()
-        .child(label)
-        .child(
-            icon(&ic::FILL_TRIANGLE_DOWN, 14.0)
-                .key("chevron")
-                .color(p.muted)
-                .group_color(p.text)
-                .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()
-                .motion(TURN),
-        )
+    let chevron = icon(&ic::FILL_TRIANGLE_DOWN, 14.0).key("chevron").color(p.muted).group_color(p.text)
+        .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl().motion(TURN);
+    row().key(format!("inbox-{}-header", group_id(g))).role("button").label_static(group_label(g)).expanded(open)
+        .h(24.0).w_full().px(8.0).gap(6.0).center_y().radius(6.0).focus_inset(p).hover_group()
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if !tx.by_keys() { s.inbox_focus.note_pointer(); }
+            tx.instant();
+            on_toggle(s);
+        })
+        .child(label).child(chevron)
 }
 
 /// A ghost-muted, full-width Button with its label at the start (`w-full justify-start px-2`).
@@ -455,6 +424,47 @@ fn ghost_button(p: &Pal, key: &str, label: &str) -> El {
     row().key(key).role("button").label(label).h(28.0).w_full().px(8.0).gap(6.0).center_y().radius(6.0)
         .focus_inset(p).hover(p.hover).press(p.pressed)
         .child(text(label).font(BUTTON).color(p.muted))
+}
+
+fn sub_label(p: &Pal, label: String) -> El {
+    text(label).font(LINE).color(p.muted).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inbox_card_base(s: &App, p: &Pal, key: String, title: String, project: Option<&model::Project>, name: &str, selected: bool, highlighted: bool, pin: Option<El>, sub: El) -> El {
+    // Title and project in their own direction (`inbox.tsx:610`, `:625`).
+    let head = row().key("head").w_full().h(16.0).gap(8.0).center_y()
+        .child(el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project, name)))
+        .child(text(title.clone()).font(TITLE).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto))
+        .children(pin);
+    let card = col().key(key).role("button").label(title).w_full().h(CARD_H).padding(8.0).gap(6.0).radius(6.0)
+        .focus_inset(p).focusable(true).focus_selected(selected).child(head).child(sub);
+    if highlighted { card.fill(p.pressed) } else { card.hover(p.hover) }
+}
+
+fn on_card_focus_change(s: &mut App, focused: bool, key: &str, group: Group, in_shelf: bool, card_epoch: &str, tx: &mut Tx) {
+    use crate::session::inbox::focus::{self, FocusEffect, FocusEvent};
+    if s.tab_layout() != crate::layout_state::TabLayout::Inbox { tx.live_only(); return; }
+    if focused {
+        let order = focus::visible_card_keys(s);
+        let _ = focus::step(&mut s.inbox_focus, FocusEvent::Focused { key: key.to_owned(), group, in_shelf, epoch: card_epoch.to_owned(), order, ring: tx.focus_visible() });
+        tx.live_only();
+        return;
+    }
+    let suppressed = s.composer.focused || s.settings_open() || s.popup.is_open() || tx.focused() == Some("prompt");
+    let snap = InboxSnapshot::of(s);
+    let (now_group, now_in_shelf) = focus::card_location(&snap.order, Folds::from(snap.ui), snap.ui.working_placement, key);
+    let now_order = focus::visible_card_keys_from(&snap.order, snap.ui, &snap.drafts);
+    let effects = focus::step(&mut s.inbox_focus, FocusEvent::Blurred { key, now_group, now_in_shelf, now_epoch: &snap.epoch, now_order: &now_order, suppressed });
+    if effects.is_empty() { tx.live_only(); return; }
+    for FocusEffect::Focus { key, ring, scroll } in effects {
+        if scroll {
+            if let Some(entry_key) = key.strip_prefix("ib-") { reveal(s, entry_key, tx); }
+            s.sidebar_inbox.focus_next = Some((key.clone(), ring));
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        tx.focus(key, ring);
+    }
 }
 
 /// `InboxSessionCard`: 54pt, two lines. The title, then the project, its worktree and branch
@@ -465,15 +475,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
     let project = e.project;
     let name = project_or_dir(project, &info.directory);
     let title = crate::tabs::tab_title(&info.title);
-    let mut place = row()
-        .key("place")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .clip_x()
-        .child(text(name.clone()).font(LINE).color(p.muted).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
+    let mut place = row().key("place").grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().clip_x().child(sub_label(p, name.clone()));
     if e.worktree {
         place = place.child(icon(&ic::OUTLINE_WORKTREE, 16.0).key("worktree").color(p.icon_muted).help(info.directory.clone()).help_side(rune::Side::Right));
     }
@@ -514,83 +516,19 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
     }
     let (id, menu_id, sel_press, sel_ctx) = (key.clone(), key.clone(), format!("inbox:{key}"), format!("inbox:{key}"));
     let highlighted = selected || super::sidebar::selection::is_selected(s, &sel_press);
-    let archived = info.archived.is_some();
+    let archived = info.is_archived();
     // `inbox.tsx` `InboxSessionCard`: a pinned session's pin after its title, muted.
     let pin = pins::state(s).doc.is_pinned(&PinRef::new(e.server.clone(), info.id.clone())).then(|| icon(&PIN, 16.0).key("pin").color(p.icon_muted).label_static(t!("sidebar.recent.pinned")));
     let card_key = format!("ib-{key}");
     let follow_key = card_key.clone();
     let card_epoch = card_epoch.to_owned();
-    let mut card = col()
-        .key(card_key)
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .h(54.0)
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .focus_inset(p)
-        .focusable(true)
-        .focus_selected(selected)
-        // Follow a focused session card across section/placement/epoch remounts, and rescue focus
-        // to a surviving neighbour on removal or section collapse; show ring and scroll only when
-        // driven by NAVIGATION keys (`focus-rescue.tsx:58-209`, `inbox.tsx:329`, `opencode#65690`, `opencode#66547`).
+    let sub = row().key("sub").w_full().h(16.0).pl(24.0).gap(8.0).center_y().children(server).child(place).child(end);
+    // Follow a focused session card across section/placement/epoch remounts, and rescue focus
+    // to a surviving neighbour on removal or section collapse; show ring and scroll only when
+    // driven by NAVIGATION keys (`focus-rescue.tsx:58-209`, `inbox.tsx:329`, `opencode#65690`, `opencode#66547`).
+    let mut card = inbox_card_base(s, p, card_key, title, project, &name, selected, highlighted, pin, sub)
         .on_focus_change(move |s: &mut App, focused: bool, tx: &mut Tx| {
-            if s.tab_layout() != crate::layout_state::TabLayout::Inbox {
-                tx.live_only();
-                return;
-            }
-            if focused {
-                let order = crate::session::inbox::focus::visible_card_keys(s);
-                let _ = crate::session::inbox::focus::step(
-                    &mut s.inbox_focus,
-                    crate::session::inbox::focus::FocusEvent::Focused {
-                        key: follow_key.clone(),
-                        group,
-                        in_shelf,
-                        epoch: card_epoch.clone(),
-                        order,
-                        ring: tx.focus_visible(),
-                    },
-                );
-                tx.live_only();
-                return;
-            }
-            let suppressed = s.composer.focused || s.settings_open() || s.popup.is_open() || tx.focused() == Some("prompt");
-            let ui = s.kernel.slots.get(&crate::restore::RESTORE).inbox;
-            let order = s.inbox_order();
-            let folds = Folds::from(ui);
-            let (now_group, now_in_shelf) = crate::session::inbox::focus::card_location(&order, folds, ui.working_placement, &follow_key);
-            let now_drafts = draft_ids(s);
-            let now_items = items(&order, ui, now_drafts.len());
-            let now_epoch = epoch(&now_items, &order);
-            let now_order = crate::session::inbox::focus::visible_card_keys_from(&order, ui, &now_drafts);
-            let effects = crate::session::inbox::focus::step(
-                &mut s.inbox_focus,
-                crate::session::inbox::focus::FocusEvent::Blurred {
-                    key: &follow_key,
-                    now_group,
-                    now_in_shelf,
-                    now_epoch: &now_epoch,
-                    now_order: &now_order,
-                    suppressed,
-                },
-            );
-            if effects.is_empty() {
-                tx.live_only();
-                return;
-            }
-            for effect in effects {
-                let crate::session::inbox::focus::FocusEffect::Focus { key, ring, scroll } = effect;
-                if scroll {
-                    if let Some(entry_key) = key.strip_prefix("ib-") {
-                        reveal(s, entry_key, tx);
-                    }
-                    s.sidebar_inbox.focus_next = Some((key.clone(), ring));
-                    tx.wake_after(std::time::Duration::ZERO);
-                }
-                tx.focus(key, ring);
-            }
+            on_card_focus_change(s, focused, &follow_key, group, in_shelf, &card_epoch, tx);
         })
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if !tx.by_keys() { s.inbox_focus.note_pointer(); }
@@ -599,20 +537,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
             s.inbox_focus.note_pointer();
             if !super::sidebar::selection::handle_context_menu(s, &sel_ctx, press, tx) { open_menu(s, &menu_id, archived, press, tx); }
-        })
-        .child(
-            row()
-                .key("head")
-                .w_full()
-                .h(16.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project, &name)))
-                // Title and project in their own direction (`inbox.tsx:610`, `:625`).
-                .child(text(title).font(TITLE).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto))
-                .children(pin),
-        )
-        .child(row().key("sub").w_full().h(16.0).pl(24.0).gap(8.0).center_y().children(server).child(place).child(end));
+        });
     // The routed session's tab becomes this card as the layout switches, Settings open or not
     // (`tab_strip::active_flight`): 28 tall in Side tabs, 54 here; SETTLE, or GLIDE from Top tabs.
     if matches!(&*s.route, Route::Session { id: r, server } if server == e.server && s.root_of(r) == info.id) {
@@ -621,125 +546,12 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
             card = card.motion(spring);
         }
     }
-    if highlighted {
-        card = card.fill(p.pressed);
-    } else {
-        card = card.hover(p.hover);
-    }
     // An archived session is dimmed, but not while it waits on a person: it stands in Needs
     // attention then (`inbox.tsx` `InboxSessionCard`, opencode#66327).
     if archived && !highlighted && !e.waiting() {
         card = card.opacity(0.5);
     }
     card
-}
-
-/// A card's right-click menu: Pin (or Unpin), Rename, Export…, the read mark, Archive (or
-/// Unarchive), then Delete…, each on the card's server.
-fn open_menu(s: &mut App, key: &str, archived: bool, at: rune::PointerPress, tx: &mut Tx) {
-    crate::session_menu::hydrate(s);
-    let (server, id) = s.inbox_target(key);
-    let pin = PinRef::new(server.clone(), id.clone());
-    let pinned = pins::state(s).doc.is_pinned(&pin);
-    let target = crate::session_menu::Target::on(&server, &id, crate::session_menu::Spot::Row);
-    let read = crate::servers::runtime::with_server(s, &server, |s| crate::session_menu::lines(s, &target).into_iter().find_map(|line| match line {
-        crate::session_menu::Line::Item(i) if matches!(i.id, "read" | "unread") => Some(Item::new(i.id, i.title)),
-        _ => None,
-    })).flatten();
-    // `inbox.tsx:930-945` (opencode#66576, opencode#67748): Rename, Regenerate title, Pin/Unpin, Mark read/unread, ---, Copy >, Export..., ---, Archive/Unarchive, Delete...
-    let regenerating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(&server, &id);
-    let subagent = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.parent.is_some())).unwrap_or(false);
-    let copy_sub = crate::servers::runtime::with_server(s, &server, |s| crate::session_menu::copy::submenu(s, &server, &id)).flatten();
-    let mut menu = Menu::new(t!("command.category.session"))
-        .item(Item::new("rename", t!("common.rename")).enabled(!regenerating))
-        .item(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(!subagent && !regenerating))
-        .item(Item::new("pin", if pinned { t!("sidebar.recent.unpin") } else { t!("sidebar.recent.pin") }))
-        .items(read)
-        .separator();
-    if let Some(crate::session_menu::Line::Sub { id: sub_id, title, menu: sub }) = copy_sub {
-        menu = menu.submenu(sub_id, title, sub);
-    }
-    let menu = menu
-        .item(Item::new("export", format!("{}\u{2026}", t!("common.export"))).enabled(!s.exporting(&server, &id)))
-        .separator()
-        .item(if archived { Item::new("unarchive", t!("sidebar.inbox.unarchive")) } else { Item::new("archive", t!("common.archive")) })
-        .item(Item::new("delete", format!("{}…", t!("common.delete"))));
-    let key = key.to_owned();
-    tx.instant();
-    popup::open(s, menu, at, tx, move |s: &mut App, picked, tx| {
-        tx.instant();
-        match picked {
-            // Pins are shared with the other sidebar layouts (`usePins`).
-            Some("pin") => pins::update(s, |doc| if pinned { doc.unpin(&pin) } else { doc.pin(pin) }),
-            Some("rename") => s.open_rename_dialog(&target),
-            Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
-            Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
-            Some("archive") => s.on_inbox_row(&key, |s, id| s.archive_session(id, tx)),
-            Some("unarchive") => s.on_inbox_row(&key, |s, id| s.unarchive_session(id)),
-            Some("delete") => {
-                let (server, id) = s.inbox_target(&key);
-                s.ask_delete_on(&server, &id);
-            }
-            _ => {}
-        }
-    });
-}
-
-/// The inbox lists sessions, not tabs, so drafts get their own group (`inbox.tsx` `drafts`,
-/// opencode#65525): the open draft and every other draft tab still holding words, newest first.
-/// Without it a draft left for a session can't be reached again from the inbox.
-pub(crate) fn draft_ids(s: &App) -> Vec<String> {
-    s.tabs
-        .iter()
-        .rev()
-        .filter(|t| t.is_draft() && s.tab_visible(t) && (matches!(&*s.route, Route::Draft(id) if *id == t.id) || s.draft_has_content(&t.id)))
-        .map(|t| t.id.clone())
-        .collect()
-}
-
-/// `InboxDraftCard`: the draft's first line (else "New session") with its project's avatar, and
-/// the project under it; opens the draft, and its right-click menu discards it.
-fn draft_card(s: &App, p: &Pal, tab: &crate::tabs::Tab) -> El {
-    let selected = matches!(&*s.route, Route::Draft(id) if *id == tab.id);
-    let project = (tab.server == crate::servers::runtime::current()).then(|| s.project_at(&tab.directory)).flatten();
-    let name = project_or_dir(project, &tab.directory);
-    let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
-    let (open, menu) = (tab.uid(), tab.uid());
-    let card = col()
-        .key(format!("ib-{}", tab.id))
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .h(CARD_H)
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .focus_inset(p)
-        .focusable(true)
-        .focus_selected(selected)
-        .on_press(move |s: &mut App, tx: &mut Tx| s.select_tab(&open, tx))
-        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-            let uid = menu.clone();
-            tx.instant();
-            popup::open(s, Menu::new(t!("sidebar.inbox.section.drafts")).item(Item::new("discard", t!("sidebar.inbox.discardDraft"))), press, tx, move |s: &mut App, picked, tx| {
-                if picked == Some("discard") {
-                    tx.instant();
-                    s.close_tab(&uid, tx);
-                }
-            });
-        })
-        .child(
-            row()
-                .key("head")
-                .w_full()
-                .h(16.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project, &name)))
-                .child(text(title).font(TITLE).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto)),
-        )
-        .child(row().key("sub").w_full().h(16.0).pl(24.0).center_y().child(text(name).font(LINE).color(p.muted).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto)));
-    if selected { card.fill(p.pressed) } else { card.hover(p.hover) }
 }
 
 /// Desktop's `pin` glyph (`packages/ui/src/icons/catalog.ts`).
@@ -755,44 +567,3 @@ static SERVER: Icon = Icon {
     view: 20.0,
     body: r#"<rect x="3.35547" y="1.92969" width="13.2857" height="16.1429" stroke="currentColor"/><rect x="3.35547" y="11.9297" width="13.2857" height="6.14286" stroke="currentColor"/><rect x="12.8555" y="14.2852" width="1.42857" height="1.42857" fill="currentColor"/><rect x="10" y="14.2852" width="1.42857" height="1.42857" fill="currentColor"/>"#,
 };
-
-mod archived_peek_scene {
-    use crate::App;
-    use crate::layout_state::TabLayout;
-    use opencode_kit::model::SessionInfo;
-
-    fn open_archived_peek(s: &mut App) {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        s.settings.tab_layout = TabLayout::Inbox;
-        *s.layout = crate::layout_state::Shell::at_rest(TabLayout::Inbox);
-        let ui = &mut s.kernel.slots.get_mut(&crate::restore::RESTORE).inbox;
-        ui.working_expanded = true;
-        ui.archived_expanded = false;
-        let here = crate::servers::runtime::active(s).clone();
-        let t0 = *s.now_ms;
-        let dir = s.projects.first().map(|p| p.directory.clone()).unwrap_or_else(|| "/work/demo".into());
-        let make = |id: &str, title: &str, updated: i64, archived: Option<i64>| SessionInfo {
-            id: id.into(),
-            title: title.into(),
-            directory: opencode_kit::model::intern_directory(&dir),
-            updated,
-            idle: opencode_kit::model::OptTimestamp::some(updated),
-            viewed: opencode_kit::model::OptTimestamp::some(updated),
-            archived: opencode_kit::model::OptTimestamp::from_option(archived),
-            ..SessionInfo::default()
-        };
-        *s.sessions = vec![make("ses_peek_active", "Active session", t0, None)];
-        s.sidebar_inbox.archives.entry(here.clone()).or_default().list = vec![
-            make("ses_peek_archived_other", "Other archived session", t0 - 150, Some(t0 + 20)),
-            make("ses_peek_archived_selected", "Selected archived session", t0 - 50, Some(t0 + 10)),
-        ];
-        *s.route = crate::Route::Session { id: "ses_peek_archived_selected".into(), server: here };
-        s.sidebar_inbox.heard_sessions();
-        crate::inbox_model::settle_now(s, &mut rune::Tx::default());
-    }
-
-    rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
-        ("archived-peek", open_archived_peek),
-    ]);
-}

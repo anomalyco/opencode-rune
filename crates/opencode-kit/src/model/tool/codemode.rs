@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 
-use super::ToolStatus;
 use super::calls_scan::scan_input_json;
+use super::{ColdStr, ToolStatus};
 use super::summary::{InputScanResult, truncate_line};
 
 /// Maximum distinct (post-dedup) inner calls flattened into synthetic timeline rows.
@@ -113,11 +113,21 @@ pub struct CollapsedCallSummary {
     pub norm_input: Arc<str>,
     pub input_summary: InputScanResult,
     /// Raw JSON object of the call's own `metadata`, merged under synthetic keys when completed.
-    pub metadata: Option<Box<str>>,
+    /// Stored behind `Option<Box<ColdStr>>` so `CollapsedCallSummary` stays `<= 112 B` inline
+    /// (`0 B` heap when absent) and settled `>= 2048 B` inner metadata blobs zstd/deflate-compress.
+    pub(crate) metadata: Option<Box<ColdStr>>,
+}
+
+impl CollapsedCallSummary {
+    /// Raw JSON object of this inner call's `metadata`, decompressing on demand if cold.
+    #[inline]
+    pub fn metadata(&self) -> Option<Cow<'_, str>> {
+        self.metadata.as_deref().map(ColdStr::as_cow)
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<CollapsedCallSummary>() <= 120);
+const _: () = assert!(std::mem::size_of::<CollapsedCallSummary>() <= 112);
 
 /// Counts for `ScriptTool`'s collapsed subtitle (`script_summary` in `session-view`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -130,7 +140,7 @@ pub struct ExecuteScriptCounts {
     pub model_calls: usize,
     pub subagents: usize,
     pub edits: usize,
-    pub namespaces: Vec<Box<str>>,
+    pub namespaces: Box<[Box<str>]>,
 }
 
 /// Pre-aggregated facts for `activity::label`'s `record_script_calls` under `full_codemode`.
@@ -141,12 +151,12 @@ pub struct ExecuteGroupFacts {
     pub has_explore: bool,
     pub runs: usize,
     pub model_calls: usize,
-    pub reads: Vec<Box<str>>,
+    pub reads: Box<[Box<str>]>,
     pub searches: usize,
     pub web_searches: usize,
     pub pages: usize,
     pub skills: usize,
-    pub tools: Vec<Box<str>>,
+    pub tools: Box<[Box<str>]>,
 }
 
 /// Pre-extracted summary of an `execute` call's `metadata.toolCalls`.
@@ -155,12 +165,50 @@ pub struct ExecuteSummary {
     pub has_any_tool_str: bool,
     pub has_error_call: bool,
     pub has_running_shell: bool,
-    pub running_shell_commands: Vec<Box<str>>,
+    pub running_shell_commands: Box<[Box<str>]>,
     pub script: ExecuteScriptCounts,
     pub group: ExecuteGroupFacts,
     /// Present when distinct collapsed calls `<= FLATTEN_THRESHOLD`; `None` once exceeded.
     pub collapsed: Option<Box<[CollapsedCallSummary]>>,
 }
+
+impl ExecuteSummary {
+    pub(crate) fn has_compressible(&self) -> bool {
+        self.collapsed.as_deref().is_some_and(|list| {
+            list.iter().any(|c| c.metadata.as_deref().is_some_and(ColdStr::can_compress))
+        })
+    }
+
+    pub(crate) fn compress_in_place(&mut self) -> bool {
+        let Some(list) = self.collapsed.as_deref_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for c in list {
+            if let Some(meta) = c.metadata.as_deref_mut() {
+                changed |= meta.compress_in_place();
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn compressed_meta_count(&self) -> u8 {
+        self.collapsed.as_deref().map_or(0, |list| {
+            list.iter().fold(0u8, |acc, c| {
+                acc.saturating_add(u8::from(
+                    c.metadata.as_deref().is_some_and(ColdStr::is_compressed),
+                ))
+            })
+        })
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ExecuteScriptCounts>() <= 80);
+    assert!(std::mem::size_of::<ExecuteGroupFacts>() <= 88);
+    assert!(std::mem::size_of::<ExecuteSummary>() <= 208);
+};
 
 #[derive(Default)]
 pub(super) struct InnerQuickInput {
@@ -200,6 +248,10 @@ fn first_trimmed_line(text: &str) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ExecuteSummaryBuilder {
     pub(crate) sum: ExecuteSummary,
+    running_shell_commands: Vec<Box<str>>,
+    namespaces: Vec<Box<str>>,
+    reads: Vec<Box<str>>,
+    tools: Vec<Box<str>>,
     pub(super) collapsed: Option<Vec<CollapsedCallSummary>>,
 }
 
@@ -226,9 +278,9 @@ impl ExecuteSummaryBuilder {
             "read" => {
                 g.has_explore = true;
                 if let Some(p) = path.filter(|s| !s.is_empty())
-                    && !g.reads.iter().any(|s| s.as_ref() == p)
+                    && !self.reads.iter().any(|s| s.as_ref() == p)
                 {
-                    g.reads.push(p.into());
+                    self.reads.push(p.into());
                 }
             }
             "list" | "glob" | "grep" | CODEMODE_SEARCH_TOOL => {
@@ -249,8 +301,8 @@ impl ExecuteSummaryBuilder {
             }
             CODEMODE_LLM_TOOL => g.model_calls += 1,
             other => {
-                if !g.tools.iter().any(|s| s.as_ref() == other) {
-                    g.tools.push(other.into());
+                if !self.tools.iter().any(|s| s.as_ref() == other) {
+                    self.tools.push(other.into());
                 }
             }
         }
@@ -263,6 +315,7 @@ impl ExecuteSummaryBuilder {
         quick: Option<InnerQuickInput>,
         raw_input_json: Option<&str>,
         raw_metadata_json: Option<&str>,
+        compress: bool,
     ) {
         self.sum.script.total += 1;
         if raw_status == Some("error") {
@@ -281,7 +334,7 @@ impl ExecuteSummaryBuilder {
             && status == CollapsedCallStatus::Running
             && let Some(cmd) = quick.command.as_deref()
         {
-            self.sum.running_shell_commands.push(cmd.into());
+            self.running_shell_commands.push(cmd.into());
         }
         let norm_tool = normalize_codemode_tool_name(tool_str, quick.method.as_deref());
         if norm_tool == "shell" && status == CollapsedCallStatus::Running {
@@ -298,9 +351,9 @@ impl ExecuteSummaryBuilder {
             "edit" | "write" | "patch" => sc.edits += 1,
             other => {
                 if let Some((ns, _)) = split_tool_namespace(other)
-                    && !sc.namespaces.iter().any(|s| s.as_ref() == ns)
+                    && !self.namespaces.iter().any(|s| s.as_ref() == ns)
                 {
-                    sc.namespaces.push(ns.into());
+                    self.namespaces.push(ns.into());
                 }
             }
         }
@@ -309,12 +362,23 @@ impl ExecuteSummaryBuilder {
         let Some(list) = &mut self.collapsed else { return };
         let norm_val = normalize_execute_input_value(tool_str, parsed.as_ref());
         let norm_raw = serde_json::to_string(&norm_val).unwrap_or_else(|_| "{}".into());
-        let call_meta = (!matches!(tool_str, "Bun" | "fetch" | "search" | "agent" | "llm"))
+        // Distinguish an explicit empty `{}` object (`Some("{}")`) from absent metadata (`None`):
+        // an explicit `{}` on a repeated call clears prior metadata while still storing `None` (0 B heap).
+        let raw_meta_obj = (!matches!(tool_str, "Bun" | "fetch" | "search" | "agent" | "llm"))
             .then_some(raw_metadata_json)
             .flatten()
             .map(str::trim)
-            .filter(|s| s.starts_with('{'))
-            .map(Box::<str>::from);
+            .filter(|s| s.starts_with('{'));
+        let pack_meta = |s: &str| -> Option<Box<ColdStr>> {
+            (s != "{}").then(|| {
+                let cold = if compress {
+                    ColdStr::compress_raw_json(s)
+                } else {
+                    ColdStr::from_raw_json_plain(s)
+                };
+                Box::new(cold)
+            })
+        };
         if let Some(prev) = list.last_mut()
             && prev.tool.as_ref() == norm_tool.as_ref()
             && *prev.norm_input == norm_raw
@@ -327,8 +391,8 @@ impl ExecuteSummaryBuilder {
             } else {
                 status
             };
-            if call_meta.is_some() {
-                prev.metadata = call_meta;
+            if let Some(meta_str) = raw_meta_obj {
+                prev.metadata = pack_meta(meta_str);
             }
             return;
         }
@@ -343,15 +407,15 @@ impl ExecuteSummaryBuilder {
             count: 1,
             norm_input: shared_raw_json(&norm_raw),
             input_summary,
-            metadata: call_meta,
+            metadata: raw_meta_obj.and_then(pack_meta),
         });
     }
 
     pub(crate) fn finish(mut self) -> ExecuteSummary {
-        self.sum.running_shell_commands.shrink_to_fit();
-        self.sum.script.namespaces.shrink_to_fit();
-        self.sum.group.reads.shrink_to_fit();
-        self.sum.group.tools.shrink_to_fit();
+        self.sum.running_shell_commands = self.running_shell_commands.into_boxed_slice();
+        self.sum.script.namespaces = self.namespaces.into_boxed_slice();
+        self.sum.group.reads = self.reads.into_boxed_slice();
+        self.sum.group.tools = self.tools.into_boxed_slice();
         self.sum.collapsed = self.collapsed.map(Vec::into_boxed_slice);
         self.sum
     }

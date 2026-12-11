@@ -72,7 +72,22 @@ pub(super) enum Decision {
     Fail(String),
 }
 
-/// EnsureTiming (packages/client/src/service-timing.ts:1-25).
+/// After SIGTERM, a service has this many milliseconds to tear down before it reports what is
+/// stuck and exits (`shutdownDeadline`, `packages/client/src/service.ts:37-38`).
+const SHUTDOWN_DEADLINE_MS: u32 = 10_000;
+/// Milliseconds a service then takes to flush its logs before it exits
+/// (`shutdownLogFlush`, `packages/client/src/service.ts:40-41`).
+const SHUTDOWN_LOG_FLUSH_MS: u32 = 1_500;
+const STOP_POLL_INTERVAL_MS: u32 = 50;
+/// Synchronous graceful-stop cap on app quit before escalating to force terminate, keeping
+/// `shutdown_on_quit` snappy instead of blocking the UI thread for the full daemon teardown budget.
+const QUIT_STOP_TIMEOUT_MS: u32 = 2_000;
+/// Bounded wait after `SIGKILL`/`TerminateProcess`: a force-killed process exits immediately
+/// unless wedged in uninterruptible kernel state.
+const FORCE_STOP_TIMEOUT_MS: u32 = 500;
+const FORCE_STOP_POLL_ATTEMPTS: u32 = FORCE_STOP_TIMEOUT_MS.div_ceil(STOP_POLL_INTERVAL_MS);
+
+/// EnsureTiming (packages/client/src/service-timing.ts:1-28).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EnsureTiming {
     pub(super) poll_interval: Duration,
@@ -90,8 +105,22 @@ pub(super) const DEFAULT_TIMING: EnsureTiming = EnsureTiming {
     spawn_delay: Duration::from_secs(5),
     max_spawn_delay: Duration::from_secs(30),
     promise_timeout: Duration::from_secs(120),
-    stop_poll_interval: Duration::from_millis(50),
-    stop_poll_attempts: 100,
+    stop_poll_interval: Duration::from_millis(STOP_POLL_INTERVAL_MS as u64),
+    // Give a stopping service its whole shutdown deadline before SIGKILL cuts its teardown short.
+    stop_poll_attempts: (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS).div_ceil(STOP_POLL_INTERVAL_MS),
+};
+
+const _: () = assert!(
+    DEFAULT_TIMING.stop_poll_attempts == 230
+        && DEFAULT_TIMING.stop_poll_interval.as_millis() * (DEFAULT_TIMING.stop_poll_attempts as u128)
+            >= (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS) as u128
+);
+
+/// Bounded stop timing for synchronous app quit (`shutdown_on_quit`), capping the graceful wait
+/// to 2 s before escalating to [`process::terminate_force`].
+pub(super) const QUIT_TIMING: EnsureTiming = EnsureTiming {
+    stop_poll_attempts: QUIT_STOP_TIMEOUT_MS.div_ceil(STOP_POLL_INTERVAL_MS),
+    ..DEFAULT_TIMING
 };
 
 pub(super) struct EnsureOptions<'a> {
@@ -292,13 +321,19 @@ struct Contender {
     exited: Option<(ExitStatus, Instant)>,
 }
 
+/// The error shown when the service command can't even start, kept off the spawn path.
+#[cold]
+#[inline(never)]
+fn start_failed(e: std::io::Error) -> String {
+    format!("Failed to start server: {e}")
+}
+
 impl Contender {
     fn spawn(command: &[String], env: &BTreeMap<String, String>) -> Result<Self, String> {
         let Some((program, args)) = command.split_first() else {
             return Err("Missing service command".into());
         };
-        let mut child = process::spawn_detached(program, args, env)
-            .map_err(|e| format!("Failed to start server: {e}"))?;
+        let mut child = process::spawn_detached(program, args, env).map_err(start_failed)?;
         let pid = child.id();
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let stderr_eof = Arc::new(AtomicBool::new(child.stderr.is_none()));
@@ -648,13 +683,15 @@ pub(super) fn stop(file: &Path, pty: PtyMode, timing: EnsureTiming) -> Result<()
     Ok(())
 }
 
-fn wait_until_stopped(pid: u32, timing: EnsureTiming) -> bool {
-    for attempt in 0..=timing.stop_poll_attempts {
+/// 50ms cadence bounded by `attempts`, for stop escalation
+/// (`packages/client/src/effect/service.ts:166-168`).
+fn wait_until_stopped(pid: u32, interval: Duration, attempts: u32) -> bool {
+    for attempt in 0..=attempts {
         if !process::is_alive(pid) {
             return true;
         }
-        if attempt < timing.stop_poll_attempts {
-            std::thread::sleep(timing.stop_poll_interval);
+        if attempt < attempts {
+            std::thread::sleep(interval);
         }
     }
     false
@@ -666,10 +703,13 @@ fn terminate(file: &Path, info: &Info, timing: EnsureTiming) -> Result<(), Strin
     if !same_info(&current, info) {
         return Ok(());
     }
-    process::terminate_graceful(info.pid);
-    if !wait_until_stopped(info.pid, timing) {
+    let signaled = process::terminate_graceful(info.pid);
+    if !(signaled && wait_until_stopped(info.pid, timing.stop_poll_interval, timing.stop_poll_attempts))
+        && process::is_alive(info.pid)
+    {
         process::terminate_force(info.pid);
-        if !wait_until_stopped(info.pid, timing) {
+        let force_attempts = timing.stop_poll_attempts.min(FORCE_STOP_POLL_ATTEMPTS);
+        if !wait_until_stopped(info.pid, timing.stop_poll_interval, force_attempts) {
             return Err(format!("Server process {} is still running", info.pid));
         }
     }

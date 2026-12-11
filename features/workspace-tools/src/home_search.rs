@@ -11,8 +11,12 @@ use opencode_kit::client::Server;
 use opencode_kit::model::{self, Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use opencode_search::query::{Highlight, cycle, percent_encode};
-use rune::machine::{Attempt, Effects, Seq};
+use rune::machine::Attempt;
 use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
+
+mod machine;
+
+pub use self::machine::{Effect, Event, Search, Status};
 
 /// Home lists at most this many sessions (`HOME_SESSION_LIMIT`, `packages/app/src/home/sessions/index.ts`).
 pub const HOME_SESSION_LIMIT: usize = 64;
@@ -20,9 +24,6 @@ pub const HOME_SESSION_LIMIT: usize = 64;
 /// Per-directory index limit (`HOME_SESSION_INDEX_LIMIT = HOME_SESSION_LIMIT + SESSION_RECENT_LIMIT`,
 /// `packages/app/src/home/sessions/index.ts:18`, `global-sync/types.ts:46`).
 pub const HOME_SESSION_INDEX_LIMIT: usize = HOME_SESSION_LIMIT + 50;
-
-/// `HOME_SESSION_LOOKUP_TIMEOUT_MS`.
-const LOOKUP_TIMEOUT: f64 = 10.0;
 
 /// Whether a session title belongs to an automation folded away from Home's main list (`flow: …`).
 pub fn is_automation(title: &str) -> bool {
@@ -120,185 +121,6 @@ pub trait HomeSearchHost: opencode_kernel::AppEnv {
     }
 }
 
-/// Home's session search: Desktop's `HomeSessionSearchState` (`home/sessions/search-machine.ts:
-/// 6-24`). Its value is the field's text (`App::search`), its highlight SM-7's [`Highlight`].
-#[derive(Clone, Debug, Default)]
-pub struct Search {
-    /// The server and project the results belong to: an exact match from another is never shown.
-    scope: String,
-    connected: bool,
-    /// The field, or anything else in the search, has focus.
-    focused: bool,
-    /// The trimmed text the status was settled for.
-    query: String,
-    seq: Seq,
-    pub status: Status,
-}
-
-#[derive(Clone, Debug, Default)]
-pub enum Status {
-    #[default]
-    Idle,
-    /// A typed session id is being looked up on the focused server, until `due` on the app clock.
-    LookingUp { attempt: Attempt, id: String, due: f64 },
-    /// The lookup found it: it heads the results until the text, server or project changes.
-    Found(Box<SessionInfo>),
-}
-
-#[derive(Clone, Debug)]
-pub enum Event<'a> {
-    /// `focused`.
-    Focused,
-    /// `blurred`: focus left the search by the keys.
-    Blurred,
-    /// `closed`: Escape, a press outside it, or a result opening.
-    Closed,
-    /// `input.changed` and `scope.changed`: what the field holds, and where it searches.
-    Synced { query: &'a str, scope: &'a str, connected: bool, now: f64 },
-    /// `lookup.resolved` (and `lookup.failed`, as `None`).
-    Resolved { attempt: Attempt, session: Option<Box<SessionInfo>> },
-    /// `lookup.timed-out` once the clock reaches `now`.
-    Tick { now: f64 },
-    /// One or more sessions were deleted, hidden, or archived: drop a matching exact lookup.
-    Forget { ids: &'a [String] },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Effect {
-    /// `lookup.start`.
-    Lookup { attempt: Attempt, id: String },
-    /// `lookup.abort`.
-    Abort,
-    /// The field empties and nothing is highlighted.
-    Clear,
-    /// The highlight goes back to the first result.
-    Unhighlight,
-}
-
-impl Search {
-    /// `transitionHomeSessionSearch`.
-    pub fn step(&mut self, event: Event<'_>) -> Effects<Effect> {
-        match event {
-            Event::Focused => {
-                self.focused = true;
-                Effects::none()
-            }
-            Event::Blurred => {
-                self.focused = false;
-                Effects::none()
-            }
-            Event::Closed => {
-                self.focused = false;
-                self.query.clear();
-                let mut effects = self.settle(0.0);
-                effects.push(Effect::Clear);
-                effects
-            }
-            Event::Synced { query, scope, connected, now } => {
-                if query == self.query && scope == self.scope && connected == self.connected {
-                    return Effects::none();
-                }
-                let rescoped = scope != self.scope;
-                let retyped = query != self.query;
-                let reconnected = connected && !self.connected;
-                (self.query, self.scope, self.connected) = (query.to_owned(), scope.to_owned(), connected);
-                if retyped || rescoped || (reconnected && matches!(self.status, Status::Idle)) {
-                    let mut effects = self.settle(now);
-                    if retyped || rescoped {
-                        effects.push(Effect::Unhighlight);
-                    }
-                    return effects;
-                }
-                if !connected && matches!(self.status, Status::LookingUp { .. }) {
-                    self.status = Status::Idle;
-                    return Effects::one(Effect::Abort);
-                }
-                Effects::none()
-            }
-            Event::Resolved { attempt, session } => {
-                if !matches!(&self.status, Status::LookingUp { attempt: a, .. } if *a == attempt) {
-                    return Effects::none();
-                }
-                self.status = session.map_or(Status::Idle, Status::Found);
-                Effects::none()
-            }
-            Event::Tick { now } => {
-                if !matches!(&self.status, Status::LookingUp { due, .. } if now + 1e-9 >= *due) {
-                    return Effects::none();
-                }
-                self.status = Status::Idle;
-                Effects::one(Effect::Abort)
-            }
-            Event::Forget { ids } => match &self.status {
-                Status::Found(session) if ids.iter().any(|id| id == &session.id) => {
-                    self.status = Status::Idle;
-                    Effects::none()
-                }
-                Status::LookingUp { id, .. } if ids.iter().any(|gone| gone == id) => {
-                    self.status = Status::Idle;
-                    Effects::one(Effect::Abort)
-                }
-                _ => Effects::none(),
-            },
-        }
-    }
-
-    /// `settle`: a pending lookup goes, and a query that looks like a session id is looked up
-    /// while the server is connected.
-    fn settle(&mut self, now: f64) -> Effects<Effect> {
-        let mut effects = Effects::none();
-        if matches!(self.status, Status::LookingUp { .. }) {
-            effects.push(Effect::Abort);
-        }
-        if !looks_like_session_id(&self.query) || !self.connected {
-            self.status = Status::Idle;
-            return effects;
-        }
-        let attempt = self.seq.next();
-        self.status = Status::LookingUp { attempt, id: self.query.clone(), due: now + LOOKUP_TIMEOUT };
-        effects.push(Effect::Lookup { attempt, id: self.query.clone() });
-        effects
-    }
-
-    /// `selectSearchOpen`.
-    pub fn open(&self) -> bool {
-        self.focused && !self.query.is_empty()
-    }
-
-    /// `selectSearchExact`.
-    pub fn exact(&self) -> Option<&SessionInfo> {
-        match &self.status {
-            Status::Found(session) => Some(session.as_ref()),
-            _ => None,
-        }
-    }
-
-    pub fn focused(&self) -> bool {
-        self.focused
-    }
-
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    /// What tells one status from another.
-    fn mark(&self) -> (u8, Option<Attempt>, Option<String>) {
-        match &self.status {
-            Status::Idle => (0, None, None),
-            Status::LookingUp { attempt, .. } => (1, Some(*attempt), None),
-            Status::Found(session) => (2, None, Some(session.id.to_string())),
-        }
-    }
-
-    /// When a pending lookup times out.
-    fn due(&self) -> Option<f64> {
-        match self.status {
-            Status::LookingUp { due, .. } => Some(due),
-            _ => None,
-        }
-    }
-}
-
 pub struct HomeSearch {
     pub search: Search,
     active: Highlight,
@@ -352,6 +174,39 @@ impl HomeSearch {
     /// The query changed: the first result lights (search-machine.ts:87).
     pub fn query_changed(&mut self) {
         self.active.clear();
+    }
+
+    /// Approximate heap bytes retained by Home's search state (`search`, `active`, `hovered`,
+    /// `hold`, `loaded`, `project_sessions`, and `remote_search`), deduplicating shared session
+    /// interner handles via `seen_bytes`.
+    pub fn estimated_bytes(
+        &self,
+        seen_bytes: &mut std::collections::HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut std::collections::HashSet<usize>) -> usize,
+    ) -> usize {
+        let mut total = self
+            .search
+            .estimated_bytes(seen_bytes, session_bytes)
+            .saturating_add(self.hovered.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.loaded.capacity().saturating_mul(size_of::<SessionInfo>()))
+            .saturating_add(self.project_sessions.estimated_bytes(seen_bytes, session_bytes))
+            .saturating_add(self.remote_search.estimated_bytes(seen_bytes, session_bytes));
+        if let Highlight::Chosen { key, .. } = &self.active {
+            total = total.saturating_add(key.capacity());
+        }
+        if let Some(at) = self.hold.at() {
+            total = total.saturating_add(
+                at.capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<(usize, usize)>() + 1),
+            );
+            for key in at.keys() {
+                total = total.saturating_add(key.capacity());
+            }
+        }
+        for s in &self.loaded {
+            total = total.saturating_add(session_bytes(s, seen_bytes));
+        }
+        total
     }
 
     /// Drops any exact-id search match (or in-flight lookup) matching `ids`.
@@ -409,7 +264,7 @@ fn home_search_step(host: &mut dyn HomeSearchHost, event: Event<'_>, tx: &mut Tx
                 host.home_search_mut().lookup.request(id, move |id| {
                     let found = server.get(&format!("/api/session/{}", percent_encode(&id))).ok().map(|v| model::parse_session(v.get("data").unwrap_or(&v)));
                     // An archived session isn't one Home finds (`lookup`).
-                    (attempt, found.filter(|s| s.archived.is_none()))
+                    (attempt, found.filter(|s| !s.is_archived()))
                 });
             }
             Effect::Abort => host.home_search_mut().lookup.cancel(),
@@ -458,7 +313,7 @@ pub fn home_search_results<'a>(host: &'a dyn HomeSearchHost, selected: Option<&P
         .into_iter()
         .filter(|(score, _, _)| *score >= opencode_search::SUBSTRING)
         .filter_map(|(_, _, id)| host.search_session(&id))
-        .filter(|s| (archived || s.archived.is_none()) && selected.is_none_or(|proj| host.session_in_project(s, proj)))
+        .filter(|s| (archived || !s.is_archived()) && selected.is_none_or(|proj| host.session_in_project(s, proj)))
         .take(50)
         .collect();
     // Merge server title matches (`homeSessionSearchQuery`, `opencode#68892`) through the live
@@ -471,7 +326,7 @@ pub fn home_search_results<'a>(host: &'a dyn HomeSearchHost, selected: Option<&P
         let project_name = host.project_for_session(s).map_or("", |p| p.name.as_str());
         let matches_text = fold.fold(&s.title).contains(&needle)
             || (!project_name.is_empty() && fold.fold(project_name).contains(&needle));
-        if (archived || s.archived.is_none())
+        if (archived || !s.is_archived())
             && !records.iter().any(|r| r.id == s.id)
             && selected.is_none_or(|proj| host.session_in_project(s, proj))
             && matches_text
@@ -485,7 +340,7 @@ pub fn home_search_results<'a>(host: &'a dyn HomeSearchHost, selected: Option<&P
             if records.len() >= 50 {
                 break;
             }
-            if (archived || s.archived.is_none())
+            if (archived || !s.is_archived())
                 && !records.iter().any(|r| r.id == s.id)
                 && host.session_in_project(s, proj)
                 && fold.fold(&s.title).contains(&needle)
@@ -520,7 +375,7 @@ pub fn home_roots<'a>(host: &'a dyn HomeSearchHost, selected: Option<&Project>) 
     let selected = selected.cloned();
     host.merged_roots_with(extra)
         .into_iter()
-        .filter(move |ses| ses.archived.is_none() && selected.as_ref().is_none_or(|proj| host.session_in_project(ses, proj)))
+        .filter(move |ses| !ses.is_archived() && selected.as_ref().is_none_or(|proj| host.session_in_project(ses, proj)))
 }
 
 /// Opens result `id`, closing the search; a session only its messages matched opens with Find

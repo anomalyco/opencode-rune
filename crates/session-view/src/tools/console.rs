@@ -1,7 +1,11 @@
 //! Shell: "Shell" and its command; open, Desktop's console card (`ConsoleOutput`) of the command
 //! over its output, which Execute's output row opens too.
 
-use rune::{Color, El, Tx, col, el, row, text};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use rune::{Color, El, Span, Tx, col, el, row, text};
 
 use super::plain::one_line;
 use super::log::{self, Excerpt};
@@ -20,21 +24,21 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, true);
     let sum = c.summary();
     let command = sum.command().unwrap_or("");
-    let out = current_output(s, c);
+    let out_len = current_output_len(s, c);
     // While open the command shows in the console, so the trigger drops it.
     let writing = command.is_empty() && d.phase == Phase::Pending;
-    let subtitle = match (d.open() && out.len() <= log::INLINE, writing) {
+    let subtitle = match (d.open() && out_len <= log::INLINE, writing) {
         (true, _) => None,
         (false, true) => Some(opencode_i18n::t!("ui.tool.shell.writingCommand").to_owned()),
         (false, false) => Some(one_line(command)),
     };
     let t = Trigger { title: opencode_i18n::t!("ui.tool.shell").into(), compact: true, subtitle, code: !writing, tag: outcome(c), ..Default::default() };
-    if let Excerpt::Ends {first, last, bytes} = Excerpt::new(out) {
+    if out_len > log::INLINE {
         // Size and the recovery action are useful even while shut. Opening this card changes
         // only its two actual excerpts, never mounts another scrolling console or its chrome.
         let truncated = sum.truncated;
         let partial = truncated || d.phase != Phase::Completed;
-        let measure = format!("{}{} B", if partial { "≥ " } else { "" }, opencode_i18n::integer(bytes as i64));
+        let measure = format!("{}{} B", if partial { "≥ " } else { "" }, opencode_i18n::integer(out_len as i64));
         let label = opencode_i18n::t!("rune.scale.tooLarge", size = measure);
         let save = if partial {format!("{} · {}",opencode_i18n::t!("ui.message.copy"),opencode_i18n::t!("plugin.file.view.preview"))} else {opencode_i18n::t!("rune.scale.save").into()};
         let (session,id)=(cx.session.to_owned(),c.id.to_owned());
@@ -44,19 +48,23 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         let summary = row().key("size").w_full().gap(8.0).center_y().child(text(label).font(crate::style::UI).color(p.muted).wrap()).child(action);
         let mut card=col().key("large-output").w_full().padding(12.0).fill(p.bg_base).child(summary);
         if d.mounted() {
-            let head=super::plain::clean(first);
-            let tail=super::plain::clean(last);
-            let excerpt = readable(p,text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
-            // The size and its action stay; only the excerpt folds away, with top padding inside
-            // the slot so a zero-height closing wrapper leaves no flex gap behind.
-            card=card.child(crate::disclosure::body_slot(crate::disclosure::reveal(s.knobs(),excerpt), d.shutting));
+            let out = current_output(s, c);
+            if let Excerpt::Ends { first, last, .. } = Excerpt::new(&out) {
+                let head=super::plain::clean(first);
+                let tail=super::plain::clean(last);
+                let excerpt = readable(p,text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
+                // The size and its action stay; only the excerpt folds away, with top padding inside
+                // the slot so a zero-height closing wrapper leaves no flex gap behind.
+                card=card.child(crate::disclosure::body_slot(crate::disclosure::reveal(s.knobs(),excerpt), d.shutting));
+            }
         }
         return col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(trigger(s,p,cx,c,d,t,Press::Toggle(super::key(c.id)),None)).child(card);
     }
     // Open, the console starts the small gap under the trigger's line, which ends 6 above the
     // trigger's foot (`timeline-next.css:395-402`, `:486-494`).
     disclosure(s, trigger(s, p, cx, c, d, t, Press::Toggle(super::key(c.id)), None), d, || {
-        body(console(s, p, cx.session, c.id, (!command.is_empty()).then_some(command), out), false, crate::timeline::rhythm::S - 6.0)
+        let out = current_output(s, c);
+        body(console(s, p, cx.session, c.id, (!command.is_empty()).then_some(command), &out), false, crate::timeline::rhythm::S - 6.0)
     })
 }
 
@@ -148,14 +156,155 @@ fn console_shell(p: &Pal, stack: El) -> El {
         .child(viewport)
 }
 
-fn highlighted_code<S: TimelineHost>(p: &Pal, raw: &str, lang: &str, limit: usize) -> El {
+const HIGHLIGHT_CACHE_CAP: usize = 4;
+const HIGHLIGHT_CACHE_MAX_BYTES: usize = 256 << 10;
+const HIGHLIGHT_CACHE_MAINT_CAP: usize = 2;
+const HIGHLIGHT_CACHE_MAINT_BYTES: usize = 128 << 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HighlightKey {
+    lang: &'static str,
+    len: usize,
+    hash_fx: u64,
+    hash_sip: u64,
+    theme_key: u64,
+}
+
+struct HighlightEntry {
+    key: HighlightKey,
+    spans: Vec<Span>,
+}
+
+impl HighlightEntry {
+    fn retained_bytes(&self) -> usize {
+        self.spans.capacity().saturating_mul(std::mem::size_of::<Span>())
+    }
+}
+
+thread_local! {
+    static HIGHLIGHT_CACHE: RefCell<Vec<HighlightEntry>> = const { RefCell::new(Vec::new()) };
+    static HIGHLIGHT_REST_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn highlight_cache_bytes() -> usize {
+    HIGHLIGHT_CACHE.with(|cell| {
+        cell.try_borrow()
+            .map(|c| {
+                c.capacity()
+                    .saturating_mul(std::mem::size_of::<HighlightEntry>())
+                    .saturating_add(c.iter().map(HighlightEntry::retained_bytes).sum::<usize>())
+            })
+            .unwrap_or(0)
+    })
+}
+
+pub(super) fn rest_trim(full_rest: bool) {
+    HIGHLIGHT_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if full_rest {
+            cache.clear();
+        } else {
+            let mut total: usize = cache.iter().map(HighlightEntry::retained_bytes).sum();
+            while cache.len() > HIGHLIGHT_CACHE_MAINT_CAP || total > HIGHLIGHT_CACHE_MAINT_BYTES {
+                let evicted = cache.remove(0);
+                total = total.saturating_sub(evicted.retained_bytes());
+            }
+        }
+        cache.shrink_to_fit();
+    });
+}
+
+fn ensure_highlight_rest_hook() {
+    HIGHLIGHT_REST_HOOK.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(|| rest_trim(true));
+        }
+    });
+}
+
+#[inline]
+fn hash_color(c: Color, h: &mut impl Hasher) {
+    c.r.to_bits().hash(h);
+    c.g.to_bits().hash(h);
+    c.b.to_bits().hash(h);
+    c.a.to_bits().hash(h);
+}
+
+fn syntax_theme_key(p: &Pal) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    (p.dark, p.theme, p.generation, p.readable, p.forced, rune::theme::blends_srgb()).hash(&mut h);
+    let s = &p.syntax;
+    for c in [
+        s.comment, s.string, s.keyword, s.primitive, s.property, s.ty, s.constant,
+        s.punctuation, s.variable, s.parameter, s.info, s.operator, s.regexp,
+        p.diff_add, p.diff_del, p.text, p.muted,
+    ] {
+        hash_color(c, &mut h);
+    }
+    h.finish()
+}
+
+fn cached_highlight_spans(p: &Pal, prefix: &str, lang: &'static str) -> Vec<Span> {
+    ensure_highlight_rest_hook();
+    let key = HighlightKey {
+        lang,
+        len: prefix.len(),
+        hash_fx: {
+            let mut h = rustc_hash::FxHasher::default();
+            prefix.hash(&mut h);
+            h.finish()
+        },
+        hash_sip: {
+            let mut h = DefaultHasher::new();
+            prefix.hash(&mut h);
+            h.finish()
+        },
+        theme_key: syntax_theme_key(p),
+    };
+    let hit = HIGHLIGHT_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return None };
+        let idx = cache.iter().position(|e| e.key == key)?;
+        let last = cache.len() - 1;
+        if idx != last {
+            let entry = cache.remove(idx);
+            cache.push(entry);
+        }
+        Some(cache[last].spans.clone())
+    });
+    if let Some(spans) = hit {
+        return spans;
+    }
+    let theme = super::diff::syntax(p);
+    let hl = rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), prefix);
+    let spans = theme.spans(&hl, 0);
+    let mut stored = spans.clone();
+    stored.shrink_to_fit();
+    let entry = HighlightEntry { key, spans: stored };
+    if entry.retained_bytes() <= HIGHLIGHT_CACHE_MAX_BYTES {
+        HIGHLIGHT_CACHE.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else { return };
+            if let Some(idx) = cache.iter().position(|e| e.key == key) {
+                cache.remove(idx);
+            }
+            cache.push(entry);
+            let mut total: usize = cache.iter().map(HighlightEntry::retained_bytes).sum();
+            while cache.len() > HIGHLIGHT_CACHE_CAP || (total > HIGHLIGHT_CACHE_MAX_BYTES && cache.len() > 1) {
+                let evicted = cache.remove(0);
+                total = total.saturating_sub(evicted.retained_bytes());
+            }
+        });
+    }
+    spans
+}
+
+fn highlighted_code<S: TimelineHost>(p: &Pal, raw: &str, lang: &'static str, limit: usize) -> El {
     if raw.len() > MAX_SYNTAX_BYTES {
         return log::visible::<S>(p, raw, TOOL_CODE, p.text, false, 20.0);
     }
-    let theme = super::diff::syntax(p);
     let prefix = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
-    let hl = rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), prefix);
-    text(raw.to_owned()).font(TOOL_CODE).color(p.text).spans(theme.spans(&hl, 0)).wrap_anywhere()
+    let spans = cached_highlight_spans(p, prefix, lang);
+    text(raw.to_owned()).font(TOOL_CODE).color(p.text).spans(spans).wrap_anywhere()
 }
 
 /// Desktop's console card (`ConsoleOutput`, `message-part.css:801-918`): the command over its
@@ -174,7 +323,7 @@ pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command
         // A line break that ends the output opens no empty line, as in a `pre`.
         let words = output_view::<S>(p, session, id, out, true);
         let (sess, cid) = (session.to_owned(), id.to_owned());
-        let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(current_output(s, &c)).into_owned());
+        let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(&current_output(s, &c)).into_owned());
         stack = stack.child(section(s, p, id, Part { name: "result", fill: p.layer1, label: opencode_i18n::t!("ui.message.copyOutput"), rule: command.is_some() }, words, copy));
     }
     console_shell(p, stack)
@@ -239,8 +388,19 @@ pub fn with_call<S: TimelineHost, R>(s: &S, session: &str, id: &str, f: impl FnO
     }).flatten()
 }
 
-pub fn current_output<'a, S: TimelineHost>(s: &'a S, c: &Call<'a>) -> &'a str {
-    follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()).unwrap_or_else(|| output(c))
+pub fn current_output<'a, S: TimelineHost>(s: &'a S, c: &Call<'a>) -> Cow<'a, str> {
+    match follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()) {
+        Some(live) => Cow::Borrowed(live),
+        None => output(c),
+    }
+}
+
+/// O(1) uncompressed byte length of [`current_output`] without decompressing cold payloads.
+pub fn current_output_len<S: TimelineHost>(s: &S, c: &Call<'_>) -> usize {
+    match follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()) {
+        Some(live) => live.len(),
+        None => super::output_len(c),
+    }
 }
 
 pub fn output_view<S: TimelineHost>(p: &Pal, session: &str, id: &str, raw: &str, shell: bool) -> El {

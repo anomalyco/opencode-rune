@@ -24,7 +24,7 @@ Per-subsystem reference companion to `AGENTS.md` (`## Memory & performance guard
 
 Preserve every 64-bit `const _: () = assert!(size_of::<T>() ...)` lock below (never loosen without measuring peak memory impact):
 
-- `crates/opencode-kit/src/model/mod.rs`: `SessionInfo == 160`, `SessionCold == 32`, `SessionMetadata == 8`, `Part <= 40` (`Part::Tool(Box<ToolPart>)`), `ToolPart == 56`.
+- `crates/opencode-kit/src/model/mod.rs`: `SessionInfo == 136`, `SessionCold == 48`, `SessionMetadata == 8`, `ProjectIcon == 48`, `Part <= 40` (`Part::Tool(Box<ToolPart>)`), `ToolPart == 56`.
 - `crates/opencode-kit/src/model/assistant.rs`: `Assistant <= 160`, `Message <= 168`, `Notice <= 136`.
 - `crates/opencode-kit/src/model/tool/`: `ToolPayloadInner <= 192` (`mod.rs`), `ToolSummary <= 112` (`summary.rs`), `InputScanResult <= 56` (`input.rs`).
 - `crates/opencode-kit/src/model/catalog.rs`: `Model <= 128`.
@@ -41,7 +41,7 @@ Packing, sharing & collection rules:
 - Share `Arc` metadata, catalogs, and `Arc<PackedPaths>`; hold `Weak<PackedPaths>` in `features/files/src/link_tip.rs` (`Scope`) so closed catalogs release cleanly.
 - Bound every cache and monotonic collection (`ServerData::sessions`, `inboxes`, review `full_texts`, `TurnDiffs`, `TabDiagnostics`, `ParsedCache`, `MediaStore`, `PromptHistory`, `session-view` TLS caches, plugin JS caches) with explicit entry/byte ceilings, active + rest eviction, and `shrink_to` hysteresis; remove empty map keys when draining (e.g. `inboxes`).
 - Share `Server::agent` behind `Arc<OnceLock<...>>` (`crates/opencode-kit/src/client.rs`, never clone an unshared `OnceLock`) and keep `ureq` buffer sizes small.
-- Update `retained_bytes()` and `apps/desktop/src/shell/perf/breakdown.rs` whenever you box or add heap fields.
+- Update `retained_bytes()` and `apps/desktop/src/shell/perf/breakdown/` whenever you box or add heap fields.
 
 ## Plugin VMs, dormancy & native triggers
 
@@ -50,7 +50,7 @@ Packing, sharing & collection rules:
   - Keep Command Palette and `/` zero-wake for bundled plugins via `apps/desktop/src/plugin_host/bridge/command_flags.rs` (`NativeFlag`).
   - Lazy-load cold plugin sub-modules via cached `require()`; never call full-panel `handle.Refresh()` on mouse hover (use native hover props or memoized subtrees).
 - **Dormancy sweeps, bytecode & image lifecycle:**
-  - Sleep at most 1 VM per sweep (`20 s` active cadence, `45 s` cold threshold in `apps/desktop/src/plugin_host/runtime/dormant_sweep.rs`).
+  - Sleep at most 1 VM per sweep (`20 s` active cadence, `45 s` cold threshold in `apps/desktop/src/plugin_host/runtime/dormant_sweep/warmth.rs`).
   - `Precompiler` (`apps/desktop/src/plugin_host/runtime/precompile.rs`): maintenance evicts unused `State::Ready` bytecode while retaining queued `Wait::Next` entries; full rest evicts **all** ready bytecode.
   - Pin drawn plugin images during maintenance dehydration, and call `Script::close_completions()` on teardown.
 - **Per-plugin dormancy contracts:**
@@ -76,7 +76,7 @@ Packing, sharing & collection rules:
 
 - **Maintenance vs active/rest budgets:**
   - Quiet maintenance runs `trim_maintenance`, dehydrating cold pixels down to `REST_PIXEL_BUDGET` (`4 MiB`) and evicting off-tab `ref_bytes` down to `REST_REF_BYTES_BUDGET` (`4 MiB`) with `protect_frame = true` while pinning hot transcript refs, cold-packed user message IDs (`ColdChunk::user_ids`), sibling windows' visible tabs, `opening`, `viewing_pin`, active `inboxes`, composer `AttachQueue`, and offline fixtures (`can_refetch == false`) so Copy/Save/drag/lightbox stay instant (`md_bytes` stays `full_rest`-only; cold-packed off-viewport tool attachments refetch on unpack when `can_refetch == true`).
-  - `trim_active` enforces active byte budgets, `on_tab_switch` dehydrates departing-tab pixels down to `TAB_SWITCH_PIXEL_BUDGET` (`4 MiB` local / `8 MiB` global), and evicted pixel/blob batches drop off the UI thread via the shared `bg-drop` worker (`opencode_ui::drop_off_ui`).
+  - `trim_active` enforces active byte budgets (keeping `REF_BYTES_BUDGET` / `GLOBAL_REF_BYTES_BUDGET` at `24 MiB` on arrival and `PARKED_REF_BYTES_BUDGET` at `1 MiB`), 30 s `SweepMode::Active` follows with refs-only `trim_active_ref_bytes` when refetchable `ref_bytes` exceed `4 MiB` (active) / `1 MiB` (parked) with explicit visible-tab pins and `protect_frame = true`, `on_tab_switch` dehydrates departing-tab pixels down to `TAB_SWITCH_PIXEL_BUDGET` (`4 MiB` local / `8 MiB` global), and evicted pixel/blob batches drop off the UI thread via the shared `bg-drop` worker (`opencode_ui::drop_off_ui`).
 - **Tab-switch & pin invariants:**
   - Never squeeze the incoming tab in `on_tab_switch()` (run after `show_draft()` on same-server switches so the incoming tab's composer queue, transcript, and inbox are pinned with `protect_frame = false` and `PeerScope::ParkedOnly`, skipping the pin walk when under budget with no `Fetched::Ready` entries, and skipping on `OpenCommit::KeepMotion` draft sends); on tab close, clear cold chunks + shared tool-part `Arc` clones and offload transcripts before `trim_media_after_tab_close`, and offload review/files sessions, evicted pages/bridges, and detached `USER_FILES` blobs via `bg-drop`.
   - Guarantee `>= 1` prepared image on 2×/3× DPI, preserve `last_frame` on `RefSlot::Held`, use `enum ViewingPin`, and pin composer `AttachQueue` hashes in `prune_orphaned_ready`.
@@ -105,16 +105,16 @@ Packing, sharing & collection rules:
   - Idle-prune only text-only offscreen attachments with `GrantOnDispose::PreserveServerHeld` (never clearing another desktop's `Held` grant) and preserve `CdpEventBarrier` ordering.
   - Pair every `net_trust::agent_config*()` with `net_trust::build_agent()` / `connector_for()` so default native TLS clients share one `Arc<rustls::ClientConfig>` (enforced by `scripts/guardrails/net-trust.mjs`; explicit exceptions are browser requests using browser trust and the updater's compiled-in roots retry fallback in `features/updater/src/engine.rs`).
 - **`terminal-surface` (`features/terminal-surface`):**
-  - Keep the active workspace plus 4 MRU background workspaces (`MAX_MOUNTED_BG_WORKSPACES`) mounted, idle-detach older hidden server-backed PTYs after `300 s` (`IDLE_DETACH_SECS`), and keep `persist::CACHE` hash-only (`BatchRow::Keep`).
+  - Keep the active workspace plus 4 MRU background workspaces (`MAX_MOUNTED_BG_WORKSPACES`) mounted, idle-detach older hidden server-backed PTYs after `90 s` (`IDLE_DETACH_SECS`), and keep `persist::CACHE` hash-only (`BatchRow::Keep`).
 - **`ReviewPane` (`features/review`):**
-  - On maintenance/rest, drop heavy diffs off the UI thread (`bg-drop`) while pinning active `full_texts`, snapshots, and pending fetches, and preserving open-tab navigation state (`active_path`, tree expansion, narrow open files).
+  - On maintenance/rest (and closed-panel `!review_visible` 30 s active sweeps with `MAINTENANCE_SESSIONS_CLOSED_CAP = 0`), drop inactive heavy diffs off the UI thread (`bg-drop`) while pinning active `full_texts`, 1 `CachedReview` snapshot, and pending fetches, sharing `Arc<[ReviewFileMeta]>` / `Arc<[String]>` (`SharedSlice`), and preserving open-tab navigation state (`active_path`, tree expansion, narrow open files).
 - **Office (`crates/office-preview` / `features/office`):**
   - `crates/office-preview`: lazy `16 MiB` decoded-RGBA media LRU (`DECODED_IMAGE_CACHE_BYTES`) and process-wide `WeakBlob` shared fonts.
   - `features/office`: `32 MiB` global host bitmap cap (`MAX_TOTAL_BITMAP_BYTES`) and `Doc::bytes` retained for sidecar crash recovery.
   - Only quiet maintenance gates on `!office::is_open()` (`apps/desktop/src/shell/memory_reclaim/maintenance.rs`); the registered `office.rest` callback (`apps/desktop/src/surfaces/office.rs`) runs unconditionally on full rest so open documents release off-page bitmaps.
 - **`opencode-storage` (`crates/opencode-storage`):**
-  - Set SQLite `CACHE_SIZE_KIB = -512` + idle `PRAGMA shrink_memory`.
-  - In `crates/opencode-storage/src/cache.rs`, `trim_cold` evicts **only clean, unguarded documents**, skipping dirty or `DocGuard`-pinned documents and preserving the `JustLoaded` one-pass grace window.
+  - Set SQLite `CACHE_SIZE_KIB = -512` + idle `PRAGMA shrink_memory`; clear FTS5 writer `IndexCache` hash maps only on writer `IdleHeapStep::Collect` and `Cmd::ShrinkMemory` (never per-batch `Outcome::Empty`).
+  - In `crates/opencode-storage/src/cache.rs`, `trim_cold` evicts **only clean, unguarded documents**, skipping dirty or `DocGuard`-pinned documents and preserving the `JustLoaded` one-pass grace window (runs on full rest, 5-minute maintenance, and once on `SweepMode::Active` after `60 s` uptime).
 - **Quiet polls & timers (`apps/desktop/src/shell/tick_cadence.rs`):**
   - Gate per-frame systems (`working.sync`, `panels.poll`, `browser.poll`, `browser_rpc.poll`) on narrow structural stamps — never hash coarse `self.transcripts`/`self.sessions` per streaming token.
   - Gate background polls via `PollCadence`, `SettingsGate`, and `BgServerCadence` without starving `App::on_rest` or delaying interactive pickers, `browser_rpc`, `rune_mcp`, `egg`, or `message_nav`.
@@ -122,6 +122,7 @@ Packing, sharing & collection rules:
 
 ## Telemetry & live-scan hygiene
 
-- **`apps/desktop/src/shell/perf/breakdown.rs`:** Keep strictly export-time, `Tracked::untracked`, `&'static str` keys, deduplicated across shared `Arc`/`Rc` and `Script::allocated_bytes_dedup()`, and using lock-free per-`TabSurface` atomics for CPU browser frames.
-- **Off-allocator & residency separation (`breakdown.rs` / `residency.rs`):** Keep off-allocator rows (`native.storage.sqlite`, `app.office.shared_surfaces`) and `memory.residency` (`TrackingState` off by default) strictly separate from `heapLive` and OS RSS.
+- **`apps/desktop/src/shell/perf/breakdown/`:** Keep strictly export-time, `Tracked::untracked`, `&'static str` keys, deduplicated across shared `Arc`/`Rc` and `Script::allocated_bytes_dedup()`, and using lock-free per-`TabSurface` atomics for CPU browser frames.
+- **Off-allocator & residency separation (`shell/perf/breakdown/` / `shell/perf/residency.rs`):** Keep off-allocator rows (`native.storage.sqlite`, `app.office.shared_surfaces`) and `memory.residency` (`TrackingState` off by default) strictly separate from `heapLive` and OS RSS.
+- **Plugin dep-stamp measurement (`apps/desktop/src/plugin_host/ui/dep_stamps.rs`):** Off by default (`--plugin-dep-stamps` or `OPENCODE_PLUGIN_DEP_STAMPS=1`). The off path is one relaxed atomic load per dep: no clock, allocation or thread-local access. Tables are fixed statics keyed by `#[track_caller]` location and dep kind; never key them by dep payload (session IDs, paths, text). A perf export writes them as `pluginDepStamps`; perf panel `Clear` resets them.
 - **Windows live scans:** Never call `ReadProcessMemory` on untouched non-heap/GPU spans during live scans (it faults demand-zero WDDM shadow pages into `Private WS`).

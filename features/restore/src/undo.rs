@@ -23,6 +23,7 @@ use rune::Tx;
 
 use crate::RestoreHost;
 use crate::places::{Settle, SettleEffect, SettleEvent};
+use crate::state::{Digest, digest_str};
 
 /// How many undo steps are kept per draft.
 const STEPS: usize = 32;
@@ -118,15 +119,61 @@ pub struct Kept {
     writes: u64,
 }
 
+impl Kept {
+    /// Approximate heap bytes retained by draft undo tracking and pending worker output.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .drafts
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<Draft>() + 1)
+            .saturating_add(
+                self.written_fp
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<JsonFingerprint>() + 1),
+            )
+            .saturating_add(
+                self.sent
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<u64>() + 1),
+            )
+            .saturating_add(self.candidate_doc.as_ref().map_or(0, String::capacity));
+        for k in self.drafts.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for k in self.written_fp.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for k in self.sent.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        let print = self.print.try_borrow();
+        if let Ok(p) = print
+            && let Some(pr) = p.as_ref()
+        {
+            total = total.saturating_add(pr.key.capacity());
+        }
+        let done = self.done.try_lock();
+        if let Ok(done) = done {
+            total = total.saturating_add(done.capacity().saturating_mul(size_of::<DoneHistory>()));
+            for (doc, _, val) in done.iter() {
+                total = total
+                    .saturating_add(doc.capacity())
+                    .saturating_add(val.as_ref().map_or(0, |(s, _)| s.capacity()));
+            }
+        }
+        total
+    }
+}
+
 /// The shown draft as its print was last taken: a new print only when its step counts or words
 /// differ (caret/selection moves are ignored). The field's `Tracked` version says when to look
 /// at all, so a frame that wrote nothing to it compares nothing, and one that did compares its
-/// words with this copy instead of hashing them all.
+/// 128-bit digest (`Digest`) without cloning `composer.text` on every keystroke.
 struct Print {
     key: String,
     version: u64,
     len: (usize, usize),
-    text: String,
+    text_digest: Digest,
     id: u64,
 }
 
@@ -385,17 +432,35 @@ fn print(host: &dyn RestoreHost, key: &str) -> u64 {
     let len = composer.history_len();
     let kept = &host.restore().undo;
     let mut slot = kept.print.borrow_mut();
-    match slot.as_mut() {
-        Some(p) if p.key == key && p.version == version => return p.id,
-        Some(p) if p.key == key && p.len == len && p.text == composer.text => {
-            p.version = version;
-            return p.id;
-        }
-        _ => {}
+    if let Some(p) = slot.as_mut()
+        && p.key == key
+        && p.version == version
+    {
+        return p.id;
+    }
+    let text_digest = digest_str(&composer.text);
+    if let Some(p) = slot.as_mut()
+        && p.key == key
+        && p.len == len
+        && p.text_digest == text_digest
+    {
+        p.version = version;
+        return p.id;
     }
     let id = kept.print_seq.get() + 1;
     kept.print_seq.set(id);
-    *slot = Some(Print { key: key.to_owned(), version, len, text: composer.text.clone(), id });
+    if let Some(p) = slot.as_mut() {
+        if p.key != key {
+            p.key.clear();
+            p.key.push_str(key);
+        }
+        p.version = version;
+        p.len = len;
+        p.text_digest = text_digest;
+        p.id = id;
+    } else {
+        *slot = Some(Print { key: key.to_owned(), version, len, text_digest, id });
+    }
     id
 }
 

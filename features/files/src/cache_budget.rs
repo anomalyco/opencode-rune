@@ -14,6 +14,8 @@
 
 use std::collections::HashSet;
 
+use rustc_hash::FxHashSet;
+
 use crate::{FilesHost, FilesPane, SessionFiles, delimited, html, ops};
 
 /// Global byte budget across all hidden `CodeDocState` syntax-highlight chunks and ready Find
@@ -31,7 +33,7 @@ pub(crate) const HIDDEN_DOC_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Hidden docs at or above this size are evicted before small source files when enforcing
 /// [`HIDDEN_DOC_BUDGET`], so a single 20 MiB log does not evict dozens of 20 KiB `.rs` tabs.
-const LARGE_DOC_THRESHOLD: usize = 512 * 1024;
+pub(crate) const LARGE_DOC_THRESHOLD: usize = 512 * 1024;
 
 /// Kind of parsed preview dropped from a hidden tab whose raw `doc.text()` is still resident.
 /// Strictly mutually exclusive with `SessionFiles::tables` and `SessionFiles::html`.
@@ -57,17 +59,19 @@ impl FilesPane {
         let mut docs = 0usize;
         let mut images = 0usize;
         let mut paths = 0usize;
-        let mut seen_packed: HashSet<usize> = HashSet::new();
-        let mut seen_sets: HashSet<usize> = HashSet::new();
-        let mut seen_dirs: HashSet<usize> = HashSet::new();
+        // Keys are this process's own pointer addresses (trusted), so Fx hashing.
+        let mut seen_packed: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_sets: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_dirs: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_pdfs: FxHashSet<usize> = FxHashSet::default();
         let mut count_packed = |set: &std::sync::Arc<crate::path_index::PackedPaths>| -> usize {
-            if !seen_packed.insert(std::sync::Arc::as_ptr(set) as usize) {
+            if !seen_packed.insert(std::sync::Arc::as_ptr(set).addr()) {
                 return 0;
             }
             set.estimated_bytes()
         };
         let mut count_set = |set: &std::sync::Arc<std::collections::BTreeSet<String>>| -> usize {
-            if !seen_sets.insert(std::sync::Arc::as_ptr(set) as usize) {
+            if !seen_sets.insert(std::sync::Arc::as_ptr(set).addr()) {
                 return 0;
             }
             set.iter().fold(0usize, |a, s| {
@@ -84,6 +88,11 @@ impl FilesPane {
             for (k, page) in &ws.html {
                 docs = docs.saturating_add(k.capacity()).saturating_add(page.estimated_bytes());
             }
+            for (k, pdf) in &ws.pdfs {
+                docs = docs
+                    .saturating_add(k.capacity())
+                    .saturating_add(pdf.estimated_bytes(&mut seen_pdfs));
+            }
             for (k, img) in &ws.images {
                 images = images.saturating_add(k.capacity()).saturating_add(img.decoded_bytes());
             }
@@ -95,7 +104,7 @@ impl FilesPane {
                     paths = paths.saturating_add(lp.estimated_bytes_with(&mut count_packed));
                 }
                 crate::path_index::DirBinding::Shared(shared) => {
-                    if seen_dirs.insert(std::rc::Rc::as_ptr(shared) as usize)
+                    if seen_dirs.insert(std::rc::Rc::as_ptr(shared).addr())
                         && let Ok(dir) = shared.try_borrow()
                     {
                         paths = paths
@@ -114,12 +123,14 @@ impl FilesPane {
         !self.shown_visible.is_empty()
             || !self.mounted_image_pins.is_empty()
             || !self.pending_mounted_images.borrow().is_empty()
+            || !self.mounted_script_pins.borrow().is_empty()
             || self.sessions.values().any(|ws| {
                 !ws.images.is_empty()
                     || !ws.evicted_images.is_empty()
                     || !ws.docs.is_empty()
                     || !ws.tables.is_empty()
                     || !ws.html.is_empty()
+                    || !ws.pdfs.is_empty()
                     || !ws.evicted_previews.is_empty()
                     || !ws.evicted_docs.is_empty()
             })
@@ -128,6 +139,7 @@ impl FilesPane {
     /// Removes session `id` and offloads its heavy document, preview, image, PDF, and catalog
     /// buffers off the UI thread via `bg-drop`.
     pub fn remove_session(&mut self, id: &str) {
+        self.clear_script_pins(id);
         let Some(mut sess) = self.sessions.remove(id) else { return };
         for (_, mut doc) in sess.docs.drain() {
             doc.release_buffers_off_ui();
@@ -253,7 +265,14 @@ impl SessionFiles {
         self.doc_last_used.remove(path);
         doc.release_buffers_off_ui();
         drop(doc);
-        self.evicted_docs.insert(path.to_owned());
+        self.script_loaded.remove(path);
+        if self.script_loaded.is_empty() && self.script_loaded.capacity() > 8 {
+            self.script_loaded.shrink_to_fit();
+        }
+        if self.tab_opened.contains(path) {
+            self.evicted_docs.insert(path.to_owned());
+        }
+        self.docs_rev = self.docs_rev.wrapping_add(1);
         shrink_map_slack(&mut self.docs);
         crate::shrink_if_empty(&mut self.tables);
         crate::shrink_if_empty(&mut self.html);
@@ -261,6 +280,28 @@ impl SessionFiles {
         crate::shrink_if_empty(&mut self.code_paths);
         crate::shrink_if_empty(&mut self.doc_last_used);
         true
+    }
+
+    /// Drops an unmounted `tab_opened` / `script_loaded` PDF's buffered bytes and binary
+    /// placeholder doc, recording `path` in `evicted_docs` when opened as a file tab.
+    pub(crate) fn evict_pdf(&mut self, path: &str) -> Option<std::sync::Arc<[u8]>> {
+        let pdf = self.pdfs.remove(path)?;
+        if let Some(mut doc) = self.docs.remove(path) {
+            doc.release_buffers_off_ui();
+        }
+        self.doc_last_used.remove(path);
+        self.script_loaded.remove(path);
+        if self.script_loaded.is_empty() && self.script_loaded.capacity() > 8 {
+            self.script_loaded.shrink_to_fit();
+        }
+        if self.tab_opened.contains(path) {
+            self.evicted_docs.insert(path.to_owned());
+        }
+        self.docs_rev = self.docs_rev.wrapping_add(1);
+        shrink_map_slack(&mut self.docs);
+        crate::shrink_if_empty(&mut self.pdfs);
+        crate::shrink_if_empty(&mut self.doc_last_used);
+        pdf.bytes
     }
 }
 
@@ -292,7 +333,7 @@ pub(crate) fn touch_or_restore_doc(host: &mut dyn FilesHost, sid: &str, path: &s
         (evicted_doc, preview, slab, touch)
     };
     if was_evicted_doc {
-        if host.is_live() && host.session_directory(sid).is_some_and(|d| !d.is_empty()) {
+        if host.is_live() && crate::data::read_directory(host, sid, path).is_some() {
             // Keep `evicted_docs` intact while offline or before `session_directory` loads;
             // once reachable, `ensure_file_loaded` clears it and kicks off the single read.
             ops::ensure_file_loaded(host, sid, path);
@@ -337,10 +378,13 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
     let mut doc_victims: Vec<(String, String)> = Vec::new();
 
     {
+        let active_sid = host.active_session_id();
         let pane = host.files();
+        let script_pins = pane.mounted_script_pins.borrow();
         let is_pinned = |sid: &str, path: &str| {
             visible.iter().any(|(s, p)| s == sid && p == path)
                 || (side_open && pane.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path))
+                || (active_sid == Some(sid) && script_pins.iter().any(|(s, p)| s == sid && p == path))
         };
 
         // Pass 1: hidden syntax-highlight chunks and folded Find slabs.
@@ -364,7 +408,7 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                 }
             }
             for (path, table) in &ws.tables {
-                if is_pinned(sid, path) || !ws.tab_opened.contains(path) {
+                if is_pinned(sid, path) || !ws.is_evictable_owner(path) {
                     continue;
                 }
                 let used = ws.doc_last_used.get(path).copied().unwrap_or(0);
@@ -373,7 +417,7 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                 preview_entries.push((sid.clone(), path.clone(), used, bytes));
             }
             for (path, page) in &ws.html {
-                if is_pinned(sid, path) || !ws.tab_opened.contains(path) {
+                if is_pinned(sid, path) || !ws.is_evictable_owner(path) {
                     continue;
                 }
                 let used = ws.doc_last_used.get(path).copied().unwrap_or(0);
@@ -383,7 +427,6 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
             }
         }
 
-        let mut dropped_hl: HashSet<(String, String)> = HashSet::new();
         if hl_total > HIDDEN_HIGHLIGHT_BUDGET {
             hl_entries.sort_unstable_by_key(|(_, _, used, _)| *used);
             for (sid, path, _, bytes) in hl_entries {
@@ -391,12 +434,10 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                     break;
                 }
                 hl_total = hl_total.saturating_sub(bytes);
-                dropped_hl.insert((sid.clone(), path.clone()));
                 hl_victims.push((sid, path));
             }
         }
 
-        let mut dropped_preview: HashSet<(String, String)> = HashSet::new();
         if preview_total > HIDDEN_PREVIEW_BUDGET {
             preview_entries.sort_unstable_by_key(|(_, _, used, _)| *used);
             for (sid, path, _, bytes) in preview_entries {
@@ -404,7 +445,6 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                     break;
                 }
                 preview_total = preview_total.saturating_sub(bytes);
-                dropped_preview.insert((sid.clone(), path.clone()));
                 preview_victims.push((sid, path));
             }
         }
@@ -414,17 +454,25 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
         // docs holding an open Find bar or line selection). Count only eligible bytes toward
         // `doc_total` so an un-evictable large plugin doc cannot evict unrelated small tabs.
         if is_live {
+            // The victims so far are exactly what passes 1–2 dropped: borrow their keys instead of
+            // cloning every `(sid, path)` twice (paths are workspace file names, so SipHash stays).
+            let dropped_hl: HashSet<(&str, &str)> = hl_victims.iter().map(|(s, p)| (s.as_str(), p.as_str())).collect();
+            let dropped_preview: HashSet<(&str, &str)> =
+                preview_victims.iter().map(|(s, p)| (s.as_str(), p.as_str())).collect();
             let mut doc_total: usize = 0;
             let mut eligible: Vec<(String, String, u64, usize)> = Vec::new();
             for (sid, ws) in &pane.sessions {
-                if host.session_directory(sid).is_none_or(str::is_empty) {
-                    continue;
-                }
+                let has_dir = host.session_directory(sid).is_some_and(|d| !d.is_empty());
                 for (path, doc) in &ws.docs {
                     if is_pinned(sid, path) || !doc.content().is_text() {
                         continue;
                     }
-                    let can_evict = ws.tab_opened.contains(path)
+                    if !has_dir
+                        && (crate::data::is_virtual(path) || !opencode_kit::path::is_absolute(path))
+                    {
+                        continue;
+                    }
+                    let can_evict = ws.is_evictable_owner(path)
                         && !doc.find_open()
                         && doc.selection().is_none()
                         && !pane.reads.running(sid, path)
@@ -434,7 +482,7 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                     if !can_evict {
                         continue;
                     }
-                    let key = (sid.clone(), path.clone());
+                    let key = (sid.as_str(), path.as_str());
                     let mut bytes = doc.resident_bytes();
                     if dropped_hl.contains(&key) {
                         bytes = bytes
@@ -475,11 +523,12 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
         return false;
     }
 
-    let doc_victim_set: HashSet<(String, String)> = doc_victims.iter().cloned().collect();
+    // Borrowed keys: the set is done before `doc_victims` is consumed below.
+    let doc_victim_set: HashSet<(&str, &str)> = doc_victims.iter().map(|(s, p)| (s.as_str(), p.as_str())).collect();
     let pane = host.files_mut();
     let mut structural_change = false;
     for (sid, path) in hl_victims {
-        if doc_victim_set.contains(&(sid.clone(), path.clone())) {
+        if doc_victim_set.contains(&(sid.as_str(), path.as_str())) {
             continue;
         }
         if let Some(doc) = pane.sessions.get_mut(&sid).and_then(|w| w.docs.get_mut(&path)) {
@@ -488,7 +537,7 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
         }
     }
     for (sid, path) in preview_victims {
-        if doc_victim_set.contains(&(sid.clone(), path.clone())) {
+        if doc_victim_set.contains(&(sid.as_str(), path.as_str())) {
             continue;
         }
         if let Some(ws) = pane.sessions.get_mut(&sid) {

@@ -12,13 +12,23 @@
 //! timeline only while the app runs (`session/timeline/cache.ts`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 use rune::Tx;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use opencode_ui::scroller::Place;
 
 use crate::{RestoreHost, RestoreRoute};
+
+mod due;
+mod settle;
+mod value;
+
+use due::{poll_due, poll_preview_due};
+pub(crate) use settle::{Settle, SettleEffect, SettleEvent};
+use value::{
+    StructStamp, arm_wake, build_places_value, check_expanded, collect_places, resolve_opened, round_at, same_place,
+    same_places, split_stamp,
+};
 
 const KEY: &str = "rune.timeline";
 /// How long a scroll or disclosure change holds still before `rune.timeline` is written.
@@ -31,63 +41,6 @@ const PREVIEW_DWELL: f64 = 10.0;
 const SAMPLE_INTERVAL: f64 = 0.25;
 /// How many opened or shut rows the window keeps.
 const OPENED: usize = 200;
-
-/// Debounce state for a pending persistence value waiting to hold still for a settle delay.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) enum Settle<T> {
-    #[default]
-    Idle,
-    /// Holding `value` unchanged since `since`; ready to persist once `now - since >= delay`.
-    Waiting { value: T, since: f64 },
-}
-
-pub(crate) enum SettleEvent<T> {
-    /// Current value matches what is already persisted (or was written immediately): reset to idle.
-    Matched,
-    /// Current value differs from what is persisted; arm or complete the settle delay.
-    Changed { value: T, now: f64, delay: f64 },
-}
-
-pub(crate) enum SettleEffect<T> {
-    None,
-    /// Wait until this clock timestamp before polling again.
-    WakeAt(f64),
-    /// The value held still for `delay`: persist it now.
-    Ready(T),
-}
-
-impl<T: PartialEq> Settle<T> {
-    pub(crate) fn is_idle(&self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
-    /// Read-only check for the hot path: returns `Some(wake_at)` when already waiting on the same
-    /// value and `delay` has not elapsed yet, so callers avoid mutating `Tracked` state.
-    pub(crate) fn wake_if(&self, same: impl FnOnce(&T) -> bool, now: f64, delay: f64) -> Option<f64> {
-        match self {
-            Self::Waiting { value, since } if same(value) && now - *since + 1e-9 < delay => Some(*since + delay),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn step(&mut self, event: SettleEvent<T>) -> SettleEffect<T> {
-        match (std::mem::take(self), event) {
-            (_, SettleEvent::Matched) => SettleEffect::None,
-            (Self::Waiting { value: prev, since }, SettleEvent::Changed { value, now, delay }) if prev == value => {
-                if now - since + 1e-9 >= delay {
-                    SettleEffect::Ready(value)
-                } else {
-                    *self = Self::Waiting { value: prev, since };
-                    SettleEffect::WakeAt(since + delay)
-                }
-            }
-            (_, SettleEvent::Changed { value, now, delay }) => {
-                *self = Self::Waiting { value, since: now };
-                SettleEffect::WakeAt(now + delay)
-            }
-        }
-    }
-}
 
 /// What the window last wrote, and the change waiting to hold still.
 #[derive(Default)]
@@ -126,23 +79,37 @@ pub struct Kept {
 }
 
 impl Kept {
-    fn record_stamp(&self, clean: Option<(u64, u64, u64, u64)>, structural: Option<(u64, u64, u64, u64)>, now: f64) {
+    fn record_stamp(&self, clean: Option<StructStamp>, structural: Option<StructStamp>, sample_at: Option<f64>) {
         self.clean_stamp.set(clean);
         self.last_struct_stamp.set(structural);
-        self.last_sample_at.set(Some(now));
+        self.last_sample_at.set(sample_at);
     }
 
-    fn record_snapshot(
+    #[allow(clippy::too_many_arguments)]
+    fn commit_eval(
         &mut self,
+        clean: Option<StructStamp>,
+        structural: Option<StructStamp>,
+        sample_at: Option<f64>,
         places: Vec<Place>,
         expanded_ver: Option<u64>,
         touched: Option<Vec<(String, bool)>>,
         opened: Vec<Value>,
+        cur_session: Option<&str>,
     ) {
+        self.record_stamp(clean, structural, sample_at);
         self.last_places = Some(places);
         self.last_expanded_ver = expanded_ver;
         self.last_touched = touched;
         self.last_opened = Some(opened);
+        self.set_route_session(cur_session);
+    }
+
+    fn arm_preview_due(&self, tx: &mut Tx, now: f64) {
+        let due = self.preview_due.borrow().as_ref().map(|(_, d)| *d);
+        if let Some(due) = due {
+            arm_wake(&self.wake_armed, tx, now, due.max(now));
+        }
     }
 
     fn set_route_session(&self, cur: Option<&str>) {
@@ -248,11 +215,7 @@ pub fn flush_places(host: &mut dyn RestoreHost) {
         return;
     }
     let stamp = host.places_stamp();
-    let struct_stamp = stamp.map(|(rv, tv, ev, xv, _)| (rv, tv, ev, xv));
-    let clean_stamp = match stamp {
-        Some((rv, tv, ev, xv, false)) => Some((rv, tv, ev, xv)),
-        _ => None,
-    };
+    let (struct_stamp, clean_stamp) = split_stamp(stamp);
     if let Some(cs) = clean_stamp {
         let kept = host.kept_places();
         if kept.written.is_some() && kept.clean_stamp.get() == Some(cs) && kept.candidate.is_idle() {
@@ -261,24 +224,8 @@ pub fn flush_places(host: &mut dyn RestoreHost) {
     }
     let places_raw = collect_places(host);
     let expanded_ver = stamp.map(|(_, _, _, xv, _)| xv);
-    let (expanded_same, touched_raw) = match expanded_ver {
-        Some(xv) => {
-            let kept = host.kept_places();
-            (kept.last_expanded_ver == Some(xv) && kept.last_opened.is_some(), None)
-        }
-        None => {
-            let touched = host.touched_expanded();
-            let kept = host.kept_places();
-            let same = kept.last_touched.as_deref() == Some(touched.as_slice()) && kept.last_opened.is_some();
-            (same, Some(touched))
-        }
-    };
-    let opened = if expanded_same {
-        host.kept_places().last_opened.clone().unwrap_or_default()
-    } else {
-        let touched_vec = touched_raw.clone().unwrap_or_else(|| host.touched_expanded());
-        build_opened(host, touched_vec)
-    };
+    let (expanded_same, touched_raw) = check_expanded(host, expanded_ver);
+    let opened = resolve_opened(host, expanded_same, &touched_raw);
     let value = build_places_value(&places_raw, &opened);
     let cur_session = host.active_session_id().map(str::to_owned);
     let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
@@ -294,124 +241,8 @@ pub fn flush_places(host: &mut dyn RestoreHost) {
         kept.written = Some(value);
         *kept.preview_due.borrow_mut() = None;
     }
-    kept.clean_stamp.set(clean_stamp);
-    kept.last_struct_stamp.set(struct_stamp);
-    kept.last_sample_at.set(None);
-    kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
-    kept.set_route_session(cur_session.as_deref());
+    kept.commit_eval(clean_stamp, struct_stamp, None, places_raw, expanded_ver, touched_raw, opened, cur_session.as_deref());
     kept.wake_armed.set(None);
-}
-
-fn poll_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) -> bool {
-    let Some(id) = host.active_session_id().filter(|id| host.place_due(id)).map(str::to_owned) else {
-        return false;
-    };
-    // The place lands in the first commit whose transcript has its row; until then the
-    // timeline holds its loading look and older pages are read on up to it, and a row
-    // that never comes is given up (`session_view::returning`).
-    if land_place(host, &id, tx) {
-        return true;
-    }
-    if host.wait_place(&id, now) {
-        host.read_toward_place(&id, tx);
-        tx.wake_at(now + 0.25);
-        return false;
-    }
-    true
-}
-
-fn arm_wake(slot: &Cell<Option<f64>>, tx: &mut Tx, now: f64, at: f64) {
-    if let Some(prev) = slot.get()
-        && prev > now + 1e-9
-        && prev <= at + 1e-9
-    {
-        return;
-    }
-    slot.set(Some(at));
-    tx.wake_at(at);
-}
-
-/// Rounds a timeline row offset to whole logical pixels so sub-pixel HiDPI / momentum tails
-/// and `-0.0`/`+0.0` jitter do not trigger redundant `rune.timeline` writes.
-fn round_at(at: f32) -> i64 {
-    if !at.is_finite() {
-        return 0;
-    }
-    at.round().clamp(-1.0e9, 1.0e9) as i64
-}
-
-fn same_place(x: &Place, y: &Place) -> bool {
-    x.session == y.session && x.row == y.row && round_at(x.at) == round_at(y.at) && x.far == y.far
-}
-
-fn same_places(a: &[Place], b: &[Place]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_place(x, y))
-}
-
-fn build_places_value(places_raw: &[Place], opened: &[Value]) -> Value {
-    let places_map: Map<String, Value> = places_raw
-        .iter()
-        .map(|p| (p.session.clone(), json!([p.row, round_at(p.at), p.far])))
-        .collect();
-    let mut obj = Map::with_capacity(2);
-    obj.insert("places".into(), Value::Object(places_map));
-    obj.insert("opened".into(), Value::Array(opened.to_vec()));
-    Value::Object(obj)
-}
-
-fn collect_places(host: &dyn RestoreHost) -> Vec<Place> {
-    let shown = host.active_session_id();
-    let tab_ids = host.session_tab_ids();
-    let extra = shown.filter(|s| !tab_ids.iter().any(|t| t == s));
-    let sessions: Vec<&str> = tab_ids.iter().map(String::as_str).chain(extra).collect();
-    host.timeline_places(&sessions)
-}
-
-fn build_opened(host: &mut dyn RestoreHost, touched_vec: Vec<(String, bool)>) -> Vec<Value> {
-    let touched: HashMap<String, bool> = touched_vec.into_iter().collect();
-    let order_dirty = {
-        let order = &host.kept_places().order;
-        order.iter().any(|k| !touched.contains_key(k)) || touched.keys().any(|k| !order.contains(k))
-    };
-    if order_dirty {
-        let order = &mut host.kept_places_mut().order;
-        order.retain(|k| touched.contains_key(k));
-        let mut fresh: Vec<&String> = touched.keys().filter(|k| !order.contains(k)).collect();
-        fresh.sort();
-        order.extend(fresh.into_iter().cloned());
-    }
-    let order = &host.kept_places().order;
-    let from = order.len().saturating_sub(OPENED);
-    order[from..].iter().filter_map(|k| touched.get(k).map(|&v| json!([k, v]))).collect()
-}
-
-fn poll_preview_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
-    let cur = host.active_session_id();
-    let wake = {
-        let kept = host.kept_places();
-        let mut slot = kept.preview_due.borrow_mut();
-        match slot.as_ref() {
-            None => return,
-            Some((sess, _)) if cur != Some(sess.as_str()) => {
-                *slot = None;
-                return;
-            }
-            // Wait for any active scroll settle to finish before snapshotting the preview.
-            Some(_) if !kept.candidate.is_idle() => return,
-            Some((_, at)) if now + 1e-9 >= *at => {
-                *slot = None;
-                None
-            }
-            Some((_, at)) => Some(*at),
-        }
-    };
-    match wake {
-        None => {
-            host.kept_places().wake_armed.set(None);
-            crate::preview::preview_place(host);
-        }
-        Some(at) => arm_wake(&host.kept_places().wake_armed, tx, now, at),
-    }
 }
 
 fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
@@ -420,11 +251,7 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
     }
     poll_preview_due(host, now, tx);
     let stamp = host.places_stamp();
-    let struct_stamp = stamp.map(|(rv, tv, ev, xv, _)| (rv, tv, ev, xv));
-    let clean_stamp = match stamp {
-        Some((rv, tv, ev, xv, false)) => Some((rv, tv, ev, xv)),
-        _ => None,
-    };
+    let (struct_stamp, clean_stamp) = split_stamp(stamp);
     if let Some(cs) = clean_stamp {
         let kept = host.kept_places();
         if kept.written.is_some() && kept.clean_stamp.get() == Some(cs) {
@@ -497,18 +324,7 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
     }
     let places_raw = active_only_places.unwrap_or_else(|| collect_places(host));
     let expanded_ver = stamp.map(|(_, _, _, xv, _)| xv);
-    let (expanded_same, touched_raw) = match expanded_ver {
-        Some(xv) => {
-            let kept = host.kept_places();
-            (kept.last_expanded_ver == Some(xv) && kept.last_opened.is_some(), None)
-        }
-        None => {
-            let touched = host.touched_expanded();
-            let kept = host.kept_places();
-            let same = kept.last_touched.as_deref() == Some(touched.as_slice()) && kept.last_opened.is_some();
-            (same, Some(touched))
-        }
-    };
+    let (expanded_same, touched_raw) = check_expanded(host, expanded_ver);
     let cur_session = host.active_session_id().map(str::to_owned);
     let session_changed = {
         let prev = host.kept_places().last_route_session.borrow();
@@ -521,62 +337,45 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
             && kept.last_places.as_deref().is_some_and(|prev| same_places(prev, &places_raw))
         {
             if kept.candidate.is_idle() {
-                kept.record_stamp(clean_stamp, struct_stamp, now);
+                kept.record_stamp(clean_stamp, struct_stamp, Some(now));
                 kept.set_route_session(cur_session.as_deref());
                 return;
             }
             if !session_changed
                 && let Some(at) = kept.candidate.wake_if(|_| true, now, SETTLE)
             {
-                kept.record_stamp(clean_stamp, struct_stamp, now);
+                kept.record_stamp(clean_stamp, struct_stamp, Some(now));
                 kept.set_route_session(cur_session.as_deref());
                 arm_wake(&kept.wake_armed, tx, now, at);
                 return;
             }
         }
     }
-    let opened = if expanded_same {
-        host.kept_places().last_opened.clone().unwrap_or_default()
-    } else {
-        let touched_vec = touched_raw.clone().unwrap_or_else(|| host.touched_expanded());
-        build_opened(host, touched_vec)
-    };
+    let opened = resolve_opened(host, expanded_same, &touched_raw);
     let value = build_places_value(&places_raw, &opened);
-    // A window with nothing kept writes nothing until it has something.
     let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
-    if empty_unwritten {
+    let commit = |kept: &mut Kept, cur: Option<&str>| {
+        kept.commit_eval(clean_stamp, struct_stamp, Some(now), places_raw, expanded_ver, touched_raw, opened, cur);
+    };
+    // A window with nothing kept writes nothing until it has something.
+    if empty_unwritten || host.kept_places().written.as_ref() == Some(&value) {
         let kept = host.kept_places_mut();
         if !kept.candidate.is_idle() {
             kept.candidate.step(SettleEvent::Matched);
         }
-        kept.written = Some(value);
-        kept.record_stamp(clean_stamp, struct_stamp, now);
-        kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
-        kept.set_route_session(cur_session.as_deref());
-        kept.wake_armed.set(None);
-        return;
-    }
-    if host.kept_places().written.as_ref() == Some(&value) {
-        let kept = host.kept_places_mut();
-        if !kept.candidate.is_idle() {
-            kept.candidate.step(SettleEvent::Matched);
+        if empty_unwritten {
+            kept.written = Some(value);
         }
-        kept.record_stamp(clean_stamp, struct_stamp, now);
-        kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
-        kept.set_route_session(cur_session.as_deref());
+        commit(kept, cur_session.as_deref());
         kept.wake_armed.set(None);
-        if let Some(due) = kept.preview_due.borrow().as_ref().map(|(_, d)| *d) {
-            arm_wake(&kept.wake_armed, tx, now, due.max(now));
+        if !empty_unwritten {
+            kept.arm_preview_due(tx, now);
         }
         return;
     }
-    if !session_changed
-        && let Some(at) = host.kept_places().candidate.wake_if(|v| *v == value, now, SETTLE)
-    {
+    if !session_changed && let Some(at) = host.kept_places().candidate.wake_if(|v| *v == value, now, SETTLE) {
         let kept = host.kept_places_mut();
-        kept.record_stamp(clean_stamp, struct_stamp, now);
-        kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
-        kept.set_route_session(cur_session.as_deref());
+        commit(kept, cur_session.as_deref());
         arm_wake(&kept.wake_armed, tx, now, at);
         return;
     }
@@ -588,17 +387,11 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
     };
     match effect {
         SettleEffect::Ready(value) => {
-            let places_changed = host
-                .kept_places()
-                .written
-                .as_ref()
-                .is_none_or(|prev| prev.get("places") != value.get("places"));
+            let places_changed = host.kept_places().written.as_ref().is_none_or(|prev| prev.get("places") != value.get("places"));
             crate::doc::save_window_key(host, KEY, &value);
             let kept = host.kept_places_mut();
             kept.written = Some(value);
-            kept.record_stamp(clean_stamp, struct_stamp, now);
-            kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
-            kept.set_route_session(cur_session.as_deref());
+            commit(kept, cur_session.as_deref());
             kept.wake_armed.set(None);
             // The boot preview follows the place to its turn once the reader dwells for
             // `PREVIEW_DWELL` total seconds, avoiding repeated 48 KiB rewrites mid-scroll.
@@ -608,15 +401,13 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
                 let due = now + (PREVIEW_DWELL - SETTLE).max(0.0);
                 *kept.preview_due.borrow_mut() = Some((sess, due));
                 arm_wake(&kept.wake_armed, tx, now, due);
-            } else if let Some(due) = kept.preview_due.borrow().as_ref().map(|(_, d)| *d) {
-                arm_wake(&kept.wake_armed, tx, now, due.max(now));
+            } else {
+                kept.arm_preview_due(tx, now);
             }
         }
         SettleEffect::WakeAt(at) => {
             let kept = host.kept_places_mut();
-            kept.record_stamp(clean_stamp, struct_stamp, now);
-            kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
-            kept.set_route_session(cur_session.as_deref());
+            commit(kept, cur_session.as_deref());
             arm_wake(&kept.wake_armed, tx, now, at);
         }
         SettleEffect::None => {}

@@ -11,7 +11,7 @@ use opencode_ui::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
 use opencode_ui::keymap::Bind;
 use rune::{El, Icon, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
-use opencode_ui::odometer::odometer;
+use opencode_ui::odometer::odometer_reduced;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED};
 
@@ -101,7 +101,17 @@ impl RowLabel {
 }
 
 fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(first);
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    out
 }
 
 /// What a pending steer's bubble says: its words, or its quote/attachment count when it has none.
@@ -154,19 +164,20 @@ fn queue_preview(comments: &[&PromptComment]) -> Option<Preview> {
 }
 
 fn format_counts(has_preview: bool, quotes: usize, files: usize) -> String {
-    let mut parts = Vec::with_capacity(2);
-    if quotes > 0 {
-        let label = if has_preview {
+    let quote_label = (quotes > 0).then(|| {
+        if has_preview {
             opencode_i18n::plural!("session.queue.moreQuotes", quotes)
         } else {
             opencode_i18n::plural!("session.queue.quotes", quotes)
-        };
-        parts.push(label);
+        }
+    });
+    let file_label = (files > 0).then(|| opencode_i18n::plural!("session.queue.attachments", files));
+    match (quote_label, file_label) {
+        (Some(q), Some(f)) => format!("{q}, {f}"),
+        (Some(q), None) => q,
+        (None, Some(f)) => f,
+        (None, None) => String::new(),
     }
-    if files > 0 {
-        parts.push(opencode_i18n::plural!("session.queue.attachments", files));
-    }
-    parts.join(", ")
 }
 
 fn counts_label(r: &QueueRow) -> String {
@@ -258,8 +269,8 @@ pub fn panel<H: QueueHost + 'static>(host: &H, p: &Pal, session: &str, busy: boo
         // A long queue builds the rows in sight of its scroll (a virtual list). Each list row is a
         // box around the queue's row, which keeps its key and the 1 pt under it (a list row's own
         // margin isn't part of its height), so a drag and a send find it as before.
-        let keys: Rc<Vec<String>> = Rc::new(rows.iter().map(|r| format!("{}-row", row_key(ops, r))).collect());
-        let (rows, ids, session_id, pal) = (Rc::new(rows), Rc::new(ids), session.to_owned(), *p);
+        let keys: Rc<[String]> = rows.iter().map(|r| format!("{}-row", row_key(ops, r))).collect();
+        let (rows, ids, session_id, pal) = (Rc::<[QueueRow]>::from(rows), Rc::<[String]>::from(ids), session.to_owned(), *p);
         let version = keys.clone();
         col()
             .key("queue-list")
@@ -287,12 +298,13 @@ pub fn panel<H: QueueHost + 'static>(host: &H, p: &Pal, session: &str, busy: boo
         .pt(6.0)
         .pb(if n > 4 { TUCK } else { TUCK + 6.0 });
     if n > 3 {
-        tray = tray.child(row().key("queue-count").px(6.0).pt(4.0).pb(1.0).child(odometer(
+        tray = tray.child(row().key("queue-count").px(6.0).pt(4.0).pb(1.0).child(odometer_reduced(
             format!("queue-count-{session}"),
             opencode_i18n::plural!("session.queue.count", n).to_uppercase(),
             n as f64,
             LABEL,
             p.muted,
+            host.reduced_motion(),
         )));
     }
     let list = if n > 4 {

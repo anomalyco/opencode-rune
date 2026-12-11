@@ -21,9 +21,14 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod sidecar;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, OnceLock};
 
@@ -222,6 +227,27 @@ fn shared_marker() -> Arc<Vec<ureq::tls::Certificate<'static>>> {
 #[cfg(not(target_arch = "wasm32"))]
 static SHARED_RUSTLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
+/// Approximate Rust-heap bytes retained by [`SHARED_RUSTLS`] (`ClientConfig`, `RootCertStore`
+/// trust-anchor table, and owned DER anchor buffers); `0` until initialized.
+#[cfg(not(target_arch = "wasm32"))]
+static SHARED_RUSTLS_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Approximate Rust-heap bytes retained by the process-wide shared TLS root store and
+/// `rustls::ClientConfig` (`0` if TLS has not been initialized yet).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn estimated_bytes() -> usize {
+    if SHARED_RUSTLS.get().is_none() {
+        return 0;
+    }
+    SHARED_RUSTLS_BYTES.load(Ordering::Acquire)
+}
+
+/// A page's requests use the browser's own TLS stack (`0` Rust-heap bytes).
+#[cfg(target_arch = "wasm32")]
+pub fn estimated_bytes() -> usize {
+    0
+}
+
 /// Loads the OS trust store and parses all roots once on a default-stack helper thread (falling
 /// back inline only if spawning the helper thread fails; panics inside initialization propagate
 /// instead of re-running inline) so smaller-stack worker threads never execute OS CryptoAPI /
@@ -248,22 +274,63 @@ fn shared_rustls_config() -> Arc<rustls::ClientConfig> {
 #[cfg(not(target_arch = "wasm32"))]
 fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
     let mut store = rustls::RootCertStore::empty();
-    store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
     let started = std::time::Instant::now();
     let system = rustls_native_certs::load_native_certs().certs;
     let count = system.len();
-    store.add_parsable_certificates(system);
-    eprintln!("net-trust: read {count} roots from the system store in {} us", started.elapsed().as_micros());
+    let cap = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + count;
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::with_capacity(cap);
+    let mut unique: Vec<rustls::pki_types::CertificateDer<'_>> = Vec::with_capacity(cap);
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        let der: &[u8] = cert.as_ref();
+        if seen.insert(der) {
+            unique.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+    for cert in &system {
+        let der: &[u8] = cert.as_ref();
+        if seen.insert(der) {
+            unique.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+    store.add_parsable_certificates(unique);
+    drop(seen);
+    drop(system);
+    store.roots.shrink_to_fit();
+    let store_bytes = root_store_bytes(&store);
+    eprintln!(
+        "net-trust: read {count} roots from the system store in {} us ({} total unique roots)",
+        started.elapsed().as_micros(),
+        store.roots.len(),
+    );
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    Arc::new(
+    let config = Arc::new(
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("default TLS protocol versions")
             .with_root_certificates(store)
             .with_no_client_auth(),
-    )
+    );
+    SHARED_RUSTLS_BYTES.store(store_bytes, Ordering::Release);
+    config
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn root_store_bytes(store: &rustls::RootCertStore) -> usize {
+    let anchors = store
+        .roots
+        .capacity()
+        .saturating_mul(std::mem::size_of::<rustls::pki_types::TrustAnchor<'static>>());
+    let der_bytes = store.roots.iter().fold(0usize, |acc, anchor| {
+        acc.saturating_add(anchor.subject.len())
+            .saturating_add(anchor.subject_public_key_info.len())
+            .saturating_add(anchor.name_constraints.as_deref().map_or(0, <[u8]>::len))
+    });
+    std::mem::size_of::<rustls::ClientConfig>()
+        .saturating_add(std::mem::size_of::<rustls::RootCertStore>())
+        .saturating_add(anchors)
+        .saturating_add(der_bytes)
 }
 
 // Enumerates all 6 `ureq::tls::TlsConfig` fields in `ureq 3.5.0` (`provider`, `client_cert`,
@@ -503,4 +570,100 @@ fn shared_connector() -> &'static SharedConnector {
             .chain(BoxTransportConnector);
         SharedConnector { inner: Box::new(chain) }
     })
+}
+
+/// Error from wrapping a connected [`std::net::TcpStream`] in TLS via [`TlsTcpStream::connect`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum TlsConnectError {
+    /// Server hostname could not be represented as a valid TLS SNI or IP server name.
+    InvalidHost,
+    /// TLS configuration or handshake failure (for example, certificate verification refusal).
+    Tls(String),
+    /// Underlying socket I/O failure during the TLS handshake (timeout, reset, EOF).
+    Io(std::io::Error),
+}
+
+/// TLS-wrapped [`std::net::TcpStream`] sharing the process-wide [`rustls::ClientConfig`]
+/// (compiled-in roots + OS trust store) for non-`ureq` multiplexed streams.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct TlsTcpStream {
+    stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TlsTcpStream {
+    /// Performs the blocking TLS client handshake on `tcp` for `host` within `timeout`, using
+    /// the shared process-wide `rustls::ClientConfig` (compiled-in + OS trust store).
+    pub fn connect(
+        mut tcp: std::net::TcpStream,
+        host: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Self, TlsConnectError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let host_bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let name = rustls::pki_types::ServerName::try_from(host_bare)
+            .map_err(|_| TlsConnectError::InvalidHost)?
+            .to_owned();
+        let config = shared_rustls_config();
+        let mut conn = rustls::ClientConnection::new(config, name)
+            .map_err(|err| TlsConnectError::Tls(err.to_string()))?;
+        while conn.is_handshaking() {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(TlsConnectError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TLS handshake timed out",
+                )));
+            }
+            tcp.set_read_timeout(Some(rem)).ok();
+            tcp.set_write_timeout(Some(rem)).ok();
+            match conn.complete_io(&mut tcp) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    if let Some(tls_err) = err
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                    {
+                        return Err(TlsConnectError::Tls(tls_err.to_string()));
+                    }
+                    return Err(TlsConnectError::Io(err));
+                }
+            }
+        }
+        Ok(Self { stream: rustls::StreamOwned::new(conn, tcp) })
+    }
+
+    /// Underlying TCP socket handle (stable for the lifetime of this stream).
+    pub fn tcp(&self) -> &std::net::TcpStream {
+        self.stream.get_ref()
+    }
+
+    /// True when rustls has encrypted records waiting to flush to the underlying TCP socket.
+    pub fn wants_write(&self) -> bool {
+        self.stream.conn.wants_write()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Read for TlsTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Write for TlsTcpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }

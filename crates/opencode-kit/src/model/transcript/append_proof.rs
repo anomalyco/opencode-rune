@@ -1,20 +1,21 @@
-//! Verified append-only lineage proofs for streaming `Part::Text` slots on a [`super::Transcript`].
+//! Verified append-only lineage proofs for streaming `Part::Text` and `Part::Reasoning` slots on a [`super::Transcript`].
 //!
 //! Stored as a tiny, strictly bounded sidecar on [`super::Transcript`] (never on `Part`,
 //! `Assistant`, `Message`, or `SessionInfo` — `0 B` growth on historical parts and `0 B` heap
 //! allocation on settled/loaded transcripts).
 //!
 //! # Soundness invariant
-//! Every returned [`TextAppendProof`] guarantees that the `Part::Text` at `(msg_id, part_idx)`
+//! Every returned [`TextAppendProof`] guarantees that the `Part::Text` or `Part::Reasoning` at `(msg_id, part_idx)`
 //! reached its current `(part_gen, len)` strictly through zero or more in-place
 //! `String::push_str` appends since `epoch` began:
-//! - Any non-append mutation (initial part creation, overwrite, `session.text.ended` replacement,
+//! - Any non-append mutation (initial part creation, overwrite, `session.{text,reasoning}.ended` replacement,
 //!   snapshot `merge_from` replacement, step retry/restamp, revert, cold-chunk packing, or
 //!   `Transcript` clone) assigns a fresh monotonic `epoch` or drops the sidecar entry.
 //! - Any out-of-band `Parts` mutation (`update`/`set`/`restamp`/`retain`; `Parts::update_each`
 //!   callers must return `true` when mutating text) assigns a fresh `NonZeroU64` `part_gen` (or
 //!   shifts slot indices), so the `part_gen` + `len` check on lookup fails and returns `None`.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,12 +34,12 @@ fn next_append_epoch() -> NonZeroU64 {
     }
 }
 
-/// Verified append-only lineage proof for a `Part::Text` slot.
+/// Verified append-only lineage proof for a `Part::Text` or `Part::Reasoning` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextAppendProof {
     /// Globally unique monotonic epoch shared strictly across consecutive verified in-place
-    /// appends of one `Part::Text`. Advances or disappears on any replacement, rewrite, snapshot
-    /// merge, retry, or new part.
+    /// appends of one `Part::Text` or `Part::Reasoning`. Advances or disappears on any
+    /// replacement, rewrite, snapshot merge, retry, or new part.
     pub epoch: NonZeroU64,
     /// Verified byte length immediately preceding the latest append (or initial length on start).
     pub prev_len: usize,
@@ -56,7 +57,8 @@ struct AppendSlot {
 
 #[derive(Debug)]
 pub(in crate::model) struct AppendSlots {
-    entries: Vec<AppendSlot>,
+    /// Oldest first: a ring buffer, so evicting the oldest slot at [`MAX_TRACKED_SLOTS`] is O(1).
+    entries: VecDeque<AppendSlot>,
 }
 
 /// Explicit state machine for per-transcript verified append tracking (`0 B` heap when `Empty`).
@@ -121,10 +123,10 @@ pub(in crate::model) enum AppendEvent<'a> {
 }
 
 impl TextAppendTracker {
-    fn entries_mut(&mut self) -> &mut Vec<AppendSlot> {
+    fn entries_mut(&mut self) -> &mut VecDeque<AppendSlot> {
         if matches!(self, Self::Empty) {
             *self = Self::Active(Box::new(AppendSlots {
-                entries: Vec::with_capacity(2),
+                entries: VecDeque::with_capacity(2),
             }));
         }
         match self {
@@ -139,18 +141,18 @@ impl TextAppendTracker {
         }
     }
 
-    fn push_bounded(slots: &mut Vec<AppendSlot>, entry: AppendSlot) {
+    fn push_bounded(slots: &mut VecDeque<AppendSlot>, entry: AppendSlot) {
         if slots.len() >= MAX_TRACKED_SLOTS {
-            slots.remove(0);
+            slots.pop_front();
         }
         if slots.len() == slots.capacity() {
             let next = slots.len().saturating_mul(2).clamp(2, MAX_TRACKED_SLOTS);
             slots.reserve_exact(next - slots.len());
         }
-        slots.push(entry);
+        slots.push_back(entry);
     }
 
-    fn find_slot(slots: &[AppendSlot], msg_id: &str, idx: u32) -> Option<usize> {
+    fn find_slot(slots: &VecDeque<AppendSlot>, msg_id: &str, idx: u32) -> Option<usize> {
         slots
             .iter()
             .rposition(|s| s.part_idx == idx && s.msg_id.as_ref() == msg_id)
@@ -206,9 +208,10 @@ impl TextAppendTracker {
                         s.prev_len = before_len;
                         s.len = after_len;
                         let last = slots.len() - 1;
-                        if pos != last {
-                            let entry = slots.remove(pos);
-                            slots.push(entry);
+                        if pos != last
+                            && let Some(entry) = slots.remove(pos)
+                        {
+                            slots.push_back(entry);
                         }
                         return;
                     }

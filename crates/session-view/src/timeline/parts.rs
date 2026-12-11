@@ -1,5 +1,5 @@
 use opencode_kit::model::{self, InboxItem, Message, Part, Transcript};
-use rune::{Color, El, TextStyle, Tx, col, el, row, text};
+use rune::{El, TextStyle, Tx, col, el, row, text};
 
 use crate::TimelineHost;
 use crate::focus::FocusExt as _;
@@ -24,7 +24,7 @@ pub struct Place {
 pub fn joins(a: &Message, b: &Message) -> bool {
     match (a, b) {
         (Message::User { text: x, .. }, Message::User { id, text: y }) => {
-            !x.trim().is_empty() && !y.trim().is_empty() && !super::attachments::any(id)
+            !x.is_blank() && !y.is_blank() && !super::attachments::any(id)
         }
         _ => false,
     }
@@ -33,6 +33,10 @@ pub fn joins(a: &Message, b: &Message) -> bool {
 /// Whether pending steer `b` joins the run of the prompt (or steer) with text `a` above it.
 pub fn prompts_join(a: &str, b: &InboxItem) -> bool {
     !a.trim().is_empty() && !b.text.trim().is_empty() && b.files.is_empty() && !super::attachments::any(&b.id)
+}
+
+pub(super) fn prompts_join_prose(a: &model::ProseText, b: &InboxItem) -> bool {
+    !a.is_blank() && !b.text.trim().is_empty() && b.files.is_empty() && !super::attachments::any(&b.id)
 }
 
 /// A read-only host's corner button for a user prompt: Copy message (`copied::glyph`), as
@@ -70,28 +74,6 @@ const PROMPT_META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.0
 /// The chevron's inset from the bubble's top and trailing edges: 8 plus half of what a 21 pt
 /// line has over the 20 pt button (`message-part.css:507-511`).
 const MENU_INSET: f32 = 8.0 + (21.0 - 20.0) / 2.0;
-
-/// The model a prompt ran with, for its meta line: the last its turn's replies named, else the
-/// last one named before it (`projection.ts`'s `indexUserContext`), and a variant other than
-/// default after it.
-pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize>) -> Vec<(String, bool)> {
-    let model_of = |m: &Message| match m {
-        Message::Assistant(a) => a.model.clone().filter(|m| !m.id.is_empty() || !m.provider.is_empty()),
-        _ => None,
-    };
-    let turn = message.and_then(|i| {
-        let end = t.messages[i + 1..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| i + 1 + n);
-        t.messages[i + 1..end].iter().rev().find_map(model_of)
-    });
-    let before = t.messages[..message.unwrap_or(t.messages.len())].iter().rev().find_map(model_of);
-    // A narrow window shows the agent and model in the composer instead (`message-content.tsx:339`).
-    let Some(m) = turn.or(before).filter(|_| !crate::style::narrow()) else { return Vec::new() };
-    let mut items = vec![(s.model_name(&m), false)];
-    if let Some(variant) = capitalize_variant(&m.variant) {
-        items.push((variant, true));
-    }
-    items
-}
 
 fn capitalize_variant(variant: &str) -> Option<String> {
     (!variant.is_empty() && variant != "default").then(|| {
@@ -314,7 +296,7 @@ pub const REPLY_HOVER: &str = "reply-hover";
 pub(super) const META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
 
 fn is_non_empty_text(p: &Part) -> bool {
-    matches!(p, Part::Text { text } if !text.trim().is_empty())
+    matches!(p, Part::Text { text } if !text.is_blank())
 }
 
 fn no_assistant_text_in(messages: &[Message]) -> bool {
@@ -563,10 +545,10 @@ pub(crate) fn sources_of<S: TimelineHost>(s: &S, t: &Transcript, index: usize) -
 }
 
 /// A reply's last words, which its footer sits under.
-pub(crate) fn last_reply_text(message: &Message) -> Option<&str> {
+pub(crate) fn last_reply_text(message: &Message) -> Option<&model::ProseText> {
     let Message::Assistant(a) = message else { return None };
     a.parts.iter().rev().find_map(|part| match part {
-        Part::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+        Part::Text { text } if !text.is_blank() => Some(text),
         _ => None,
     })
 }
@@ -574,13 +556,15 @@ pub(crate) fn last_reply_text(message: &Message) -> Option<&str> {
 /// How far under a reply's `last_text` its footer row sits, Copy's or the Sources chip's
 /// leading it (`sources`, 16 under): as much lower as the prose trimmed its bottom half-leading
 /// (`RowSpec::text_row`), and past a closing code block's 24, which the gap collapses into.
-pub(crate) fn footer_top(last_text: Option<&str>, sources: bool) -> f32 {
+pub(crate) fn footer_top(last_text: Option<&model::ProseText>, sources: bool) -> f32 {
     use crate::working::COPY_AT;
     let gap = if sources { 16.0 } else { COPY_AT.1 };
     let Some(t) = last_text else { return gap };
-    let code = ends_with_code(t);
-    let trim = if code { 0.0 } else { super::rhythm::prose_bottom_trim(t).round() };
-    gap.max(if code { COPY_AT.1 + 16.0 } else { 0.0 }) + trim
+    t.with_str(|s| {
+        let code = t.may_have_fence() && ends_with_code(s);
+        let trim = if code { 0.0 } else { super::rhythm::prose_bottom_trim(s).round() };
+        gap.max(if code { COPY_AT.1 + 16.0 } else { 0.0 }) + trim
+    })
 }
 
 /// Whether a Markdown reply ends with a fenced code block (`pre` inside `[data-component="markdown-code"]`
@@ -665,12 +649,6 @@ fn table_bleed_style<S: TimelineHost>(s: &S, p: &Pal, body: &str, allow_bleed: b
 /// images) opens the reply's menu.
 /// `prompt` is the direction of the prompt the reply answers, which it reads in until its own
 /// words arrive.
-// Public markdown row helper kept stable for callers across apps and features.
-#[allow(clippy::too_many_arguments)]
-pub fn markdown_view_find<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>) -> El {
-    markdown_view_inner(s, p, "", row_key, src, fade, streaming, message, prompt, false, None, &[], None).0
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn markdown_view_find_in<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>) -> El {
     markdown_view_inner(s, p, session, row_key, src, fade, streaming, message, prompt, false, None, &[], None).0
@@ -683,7 +661,7 @@ pub(super) fn markdown_view_top<S: TimelineHost>(s: &S, p: &Pal, session: &str, 
 
 #[allow(clippy::too_many_arguments)]
 fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>, allow_bleed: bool, scan: Option<super::row_height::TextScan>, media_skip: &[String], stream_key: Option<rune_kit::markdown::StreamSourceKey>) -> (El, f32, f32) {
-    use super::row_height::{FLAG_IMG, FLAG_LINK, FLAG_PIPE, FLAG_SES, FLAG_SES_RAW, FLAG_TICK, FLAG_VIDEO};
+    use super::row_height::{FLAG_SES, FLAG_TICK, FLAG_VIDEO};
     // Session ids read as chips, except while Find marks the text as written.
     let hits = s.find_row_hits(row_key);
     let chips = if hits.is_none() && scan.is_none_or(|sc| sc.has(FLAG_SES)) { crate::session_chips::chips(s, src) } else { None };
@@ -695,12 +673,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
     let col_w = crate::style::content_w().max(0.0);
     let msg_rc: Option<std::rc::Rc<str>> = message.map(std::rc::Rc::from);
     let make_media = || Some(crate::images::markdown::MdMedia { message: msg_rc.clone(), scope: Some(std::rc::Rc::from(row_key)), ..crate::images::md_media(s, session) });
-    let hints = scan.map(|sc| crate::style::MarkdownHints {
-        has_pipe: sc.has(FLAG_PIPE),
-        has_img: sc.has(FLAG_IMG),
-        has_link: sc.has(FLAG_LINK),
-        has_ses_raw: sc.has(FLAG_SES_RAW),
-    });
+    let hints = scan.map(super::row_height::TextScan::markdown_hints);
     // A reply with a ```ui outline in it draws it as parts (`genui`); any other takes this path.
     let render = |body: &str, section_hits, highlights| -> (El, f32, f32) {
         if scan.is_none_or(|sc| super::row_build::scan_may_have_ui(sc, streaming, body))
@@ -760,9 +733,4 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
         None => el,
     };
     (el, row_max_w, row_pl)
-}
-
-/// Convenience wrapper with explicit body colour and diagram max width.
-pub fn markdown_colored<S: TimelineHost>(p: &Pal, src: &str, fade: f32, streaming: bool, color: Color, width: f32) -> El {
-    markdown_tinted::<S>(p, src, fade, streaming, color, width)
 }

@@ -4,6 +4,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
@@ -83,12 +84,12 @@ pub fn poll(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
             if !s.settings_pages().search.text.trim().is_empty() || s.now_ms() >= deadline_ms {
                 return false;
             }
-            if !s.models().iter().any(|m| m.provider == provider) {
+            if !s.models().iter().any(|m| m.provider() == provider) {
                 s.settings_pages_mut().models_reveal = Reveal::Waiting { provider, deadline_ms, expanded };
                 return false;
             }
             if !expanded {
-                let has_paid = s.models().iter().any(|m| m.provider == provider && !m.free);
+                let has_paid = s.models().iter().any(|m| m.provider() == provider && !m.free());
                 let in_console = has_paid && console_group(s).is_some_and(|cg| cg.ids.contains(&provider));
                 if in_console {
                     Folds::expand(s, &[CONSOLE_GROUP_KEY, provider.as_str()]);
@@ -181,21 +182,24 @@ pub(super) const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-pl
 /// Groups non-speed models by provider in Desktop's order (popular providers first, then by
 /// provider display name, then by model name), optionally filtered by `query`.
 pub(super) fn group_models<'a>(models: &'a [Model], query: &str) -> Vec<(String, Vec<&'a Model>)> {
-    let mut list: Vec<&Model> = models
-        .iter()
-        .filter(|m| !m.is_speed)
-        .filter(|m| query.is_empty() || opencode_search::model_search::score(query, &[m.group.as_ref(), m.name.as_str(), m.id.as_str()]).is_some())
-        .collect();
-    let rank = |m: &Model| match POPULAR.iter().position(|p| *p == m.provider) {
+    let rank = |m: &Model| match POPULAR.iter().position(|p| *p == m.provider()) {
         Some(at) => (at, String::new()),
         None => (POPULAR.len(), m.group.to_lowercase()),
     };
-    list.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| rune::text::compare_names(&a.name, &b.name)));
+    // Rank each model once while filtering (one lowercase group per model, not two per
+    // comparison), then sort stably exactly as before.
+    let mut ranked: Vec<((usize, String), &Model)> = models
+        .iter()
+        .filter(|m| !m.is_speed())
+        .filter(|m| query.is_empty() || opencode_search::model_search::score(query, &[m.group.as_ref(), m.name.as_ref(), m.id()]).is_some())
+        .map(|m| (rank(m), m))
+        .collect();
+    ranked.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| rune::text::compare_names(&a.name, &b.name)));
     let mut out: Vec<(String, Vec<&Model>)> = Vec::new();
-    for m in list {
+    for (_, m) in ranked {
         match out.last_mut() {
-            Some((p, items)) if *p == m.provider => items.push(m),
-            _ => out.push((m.provider.clone(), vec![m])),
+            Some((p, items)) if p.as_str() == m.provider() => items.push(m),
+            _ => out.push((m.provider().to_owned(), vec![m])),
         }
     }
     out
@@ -273,7 +277,7 @@ fn set_provider_visibility(s: &mut dyn SettingsHost, provider: &str, visible: bo
     let keys: Vec<String> = s
         .models()
         .iter()
-        .filter(|m| !m.is_speed && m.provider == provider && m.free == free)
+        .filter(|m| !m.is_speed() && m.provider() == provider && m.free() == free)
         .map(|m| m.key.to_string())
         .collect();
     for key in keys {
@@ -378,6 +382,15 @@ fn section_header_trigger<H: SettingsHost + 'static>(
     }
 }
 
+fn models_digest(s: &dyn SettingsHost, models: &[&Model]) -> u64 {
+    let mut h = DefaultHasher::new();
+    models.len().hash(&mut h);
+    for m in models {
+        (&*m.key, &*m.name, s.model_visible(m)).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// OpenCode Console workspace section (`ProviderModelSections` managed branch, `provider-group.tsx:172-218`):
 /// collapsible `OpenCode` + workspace badge over indented provider cards with a clickable collapse rail.
 fn console_section<H: SettingsHost + PopupHost + 'static>(
@@ -409,9 +422,8 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
         let count = nested.len();
         for (idx, (provider, models)) in nested.iter().enumerate() {
             let expanded = searching || !s.settings_pages().collapsed.get(s).contains(*provider);
-            let card = console_provider_card(s, p, provider, models, expanded, searching);
-            let card = if expanded && idx + 1 < count { card.mb(4.0) } else { card };
-            cards = cards.child(card);
+            let trailing_mb = expanded && idx + 1 < count;
+            cards = cards.child(console_provider_card(s, p, provider, models, expanded, searching, trailing_mb));
         }
         let mut rail = el()
             .key("settings-models-console-rail")
@@ -429,6 +441,7 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
 
 /// Nested card for a Console-managed provider (`ProviderModelGroup`, `provider-group.tsx:225-293`),
 /// with its `⋯` menu offering Enable all / Disable all models.
+#[allow(clippy::too_many_arguments)]
 fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
@@ -436,11 +449,43 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     models: &[&Model],
     open: bool,
     searching: bool,
+    trailing_mb: bool,
+) -> El {
+    let key = format!("settings-models-provider-{provider}");
+    let anchor = format!("settings-models-group-menu-{provider}");
+    let menu_open = s.popup().open_at(&anchor);
+    let name = models.first().map(|m| m.group.as_str());
+    let rows_hash = open.then(|| models_digest(s, models));
+    let version = (
+        provider,
+        name,
+        open,
+        searching,
+        trailing_mb,
+        menu_open,
+        rows_hash,
+        super::pal_key(p),
+        opencode_i18n::locale().id(),
+    );
+    rune::memo(key, version, || {
+        build_console_provider_card(s, p, provider, models, open, searching, trailing_mb, anchor, menu_open)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_console_provider_card<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    provider: &str,
+    models: &[&Model],
+    open: bool,
+    searching: bool,
+    trailing_mb: bool,
+    anchor: String,
+    menu_open: bool,
 ) -> El {
     let name = models.first().map_or_else(|| provider.to_owned(), |m| m.group.to_string());
     let fold = provider.to_owned();
-    let anchor = format!("settings-models-group-menu-{provider}");
-    let menu_open = s.popup().open_at(&anchor);
     let trigger = row()
         .key(format!("settings-models-trigger-{provider}"))
         .role("button")
@@ -469,7 +514,7 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     } else {
         trigger.on_press(move |s: &mut H, tx: &mut Tx| toggle_provider_fold(s, &fold, tx))
     };
-    let dots = provider_visibility_menu(s, p, anchor, provider, false);
+    let dots = provider_visibility_menu::<H>(p, anchor, provider, false, menu_open);
     let header = row()
         .key("header")
         .w_full()
@@ -480,7 +525,6 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
         .child(trigger)
         .child(row().pr(12.0).center_y().child(dots));
     let mut card = col()
-        .key(format!("settings-models-provider-{provider}"))
         .w_full()
         .radius(8.0)
         .fill(p.layer1)
@@ -498,19 +542,18 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
         }
         card = card.child(inner);
     }
-    card
+    if trailing_mb { card.mb(4.0) } else { card }
 }
 
 /// Provider header `⋯` menu offering bulk Enable all / Disable all models
 /// (`ProviderVisibilityMenu`, `provider-group.tsx:250-271`, `opencode#67756`).
 fn provider_visibility_menu<H: SettingsHost + PopupHost + 'static>(
-    s: &H,
     p: &Pal,
     anchor: String,
     provider: &str,
     free: bool,
+    menu_open: bool,
 ) -> El {
-    let menu_open = s.popup().open_at(&anchor);
     let provider_for_menu = provider.to_owned();
     let anchor_click = anchor.clone();
     crate::dots_menu_button::<H>(p, anchor, 24.0, menu_open, move |s: &mut H, tx: &mut Tx| {
@@ -530,8 +573,52 @@ fn provider_visibility_menu<H: SettingsHost + PopupHost + 'static>(
 
 /// A direct provider's section: its header folds it and offers the bulk visibility menu; its models
 /// sit in a catalog list with their switches (`provider-group.tsx`, `opencode#67756`).
-fn group<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, category: &str, models: &[&Model], free: bool, open: bool, searching: bool) -> El {
-    let provider_id = models.first().map_or(category, |m| m.provider.as_str());
+#[allow(clippy::too_many_arguments)]
+fn group<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    category: &str,
+    models: &[&Model],
+    free: bool,
+    open: bool,
+    searching: bool,
+) -> El {
+    let key = format!("settings-models-provider-{category}");
+    let anchor = format!("settings-models-group-menu-{category}");
+    let menu_open = s.popup().open_at(&anchor);
+    let provider_id = models.first().map_or(category, |m| m.provider());
+    let group_name = (!free).then(|| models.first().map(|m| m.group.as_str()));
+    let rows_hash = open.then(|| models_digest(s, models));
+    let version = (
+        category,
+        provider_id,
+        free,
+        group_name,
+        open,
+        searching,
+        menu_open,
+        rows_hash,
+        super::pal_key(p),
+        opencode_i18n::locale().id(),
+    );
+    rune::memo(key, version, || {
+        build_group(s, p, category, models, free, open, searching, anchor, menu_open)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_group<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    category: &str,
+    models: &[&Model],
+    free: bool,
+    open: bool,
+    searching: bool,
+    anchor: String,
+    menu_open: bool,
+) -> El {
+    let provider_id = models.first().map_or(category, |m| m.provider());
     // Free models sit in their own section labeled "OpenCode Free"; paid providers keep their own name (`provider-group.tsx:106-107`).
     let name = if free {
         t!("provider.connect.opencode.freeName").to_owned()
@@ -539,9 +626,8 @@ fn group<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, category: &str, 
         models.first().map_or_else(|| category.to_owned(), |m| m.group.to_string())
     };
     let trigger = section_header_trigger::<H>(p, &format!("settings-models-trigger-{category}"), category.to_owned(), widgets::provider_mark(provider_id, p.icon), name, None, open, searching);
-    let dots = provider_visibility_menu(s, p, format!("settings-models-group-menu-{category}"), provider_id, free);
+    let dots = provider_visibility_menu::<H>(p, anchor, provider_id, free, menu_open);
     let mut section = col()
-        .key(format!("settings-models-provider-{category}"))
         .w_full()
         .gap(12.0)
         .pb(if open { 12.0 } else { 0.0 })
@@ -565,12 +651,23 @@ fn group<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, category: &str, 
 
 fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
     let shown = s.model_visible(m);
+    let row_key = format!("settings-model-{}", m.key);
+    let version = (
+        &*m.key,
+        &*m.name,
+        shown,
+        super::pal_key(p),
+        opencode_i18n::locale().id(),
+    );
+    rune::memo(row_key, version, || build_model_row::<H>(p, m, shown))
+}
+
+fn build_model_row<H: SettingsHost + 'static>(p: &Pal, m: &Model, shown: bool) -> El {
     let key = m.key.to_string();
     let press_key = key.clone();
     let layout_key = key.clone();
     let drag_key = key.clone();
     row()
-        .key(format!("settings-model-{}", m.key))
         .w_full()
         .py(16.0)
         .gap(16.0)
@@ -582,11 +679,11 @@ fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
         })
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| paint_model_drag(s, &drag_key, shown, d, tx))
         .on_press(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &press_key, !shown, tx))
-        .child(text(m.name.clone()).font(NAME_REGULAR).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(m.name.clone()).help_above())
+        .child(text(m.name.to_string()).font(NAME_REGULAR).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(m.name.to_string()).help_above())
         .child(
             Switch::new(shown)
                 .web()
-                .label(m.name.clone())
+                .label(m.name.to_string())
                 .hide_label()
                 .on_toggle_tx(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &key, !shown, tx))
                 .build(&kit(p)),

@@ -167,6 +167,11 @@ impl BrowserHost {
         t.sent_resize = None;
         t.scroll_cursor = Default::default();
         t.find.step(crate::find::FindEvent::DocumentChanged);
+        t.compact_hibernated();
+        self.tab_favicons.remove(&tab_id);
+        if self.tab_favicons.is_empty() && self.tab_favicons.capacity() > 0 {
+            self.tab_favicons.shrink_to_fit();
+        }
         self.retained_hidden.retain(|&x| x != tab_id);
         self.forget_dmabuf_pool(tab_id);
         self.pending_opens.retain(|(tid, _)| *tid != tab_id);
@@ -251,9 +256,12 @@ impl BrowserHost {
 
         let Some(open) = self.tab_mut(tab_id).map(|t| {
             if update_url {
-                t.url = url.clone();
+                t.url.clone_from(&url);
+                if t.url.capacity() > 4096 && t.url.len() < 512 {
+                    t.url.shrink_to(512);
+                }
             }
-            t.context = context.clone();
+            t.context.clone_from(&context);
             t.refusal = None;
             t.load_error = None;
             t.loading = true;

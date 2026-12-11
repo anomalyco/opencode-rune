@@ -43,13 +43,18 @@ pub fn write_entry(p: &Product, root: &Path, size_kb: u32) -> Result<(), String>
     Ok(())
 }
 
+/// Whether `name` is `family` itself or one of its channel builds (`<family>.<suffix>`).
+fn in_family(name: &str, family: &str) -> bool {
+    name.strip_prefix(family).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 /// The other builds of the app installed for the user (another channel, a pull request's build):
 /// their uninstall entries' keys, which share the product's id up to its first channel suffix.
 pub fn other_entries(p: &Product) -> Vec<String> {
     let family = p.family();
     let Ok(key) = CURRENT_USER.open(UNINSTALL) else { return Vec::new() };
     let Ok(names) = key.keys() else { return Vec::new() };
-    names.filter(|name| name != p.id() && (name == family || name.starts_with(&format!("{family}.")))).collect()
+    names.filter(|name| name != p.id() && in_family(name, family)).collect()
 }
 
 /// Whether an uninstall entry of any build of the app names `root` as its install location.
@@ -57,7 +62,7 @@ pub fn entry_at(root: &Path) -> bool {
     let Ok(key) = CURRENT_USER.open(UNINSTALL) else { return false };
     let Ok(names) = key.keys() else { return false };
     names
-        .filter(|name| name == FAMILY || name.starts_with(&format!("{FAMILY}.")))
+        .filter(|name| in_family(name, FAMILY))
         .any(|name| key.open(&name).and_then(|entry| entry.get_string("InstallLocation")).is_ok_and(|location| super::scheme::same_path(Path::new(&location), root)))
 }
 
@@ -98,7 +103,8 @@ pub fn remove_scheme_if_ours(scheme: &str, root: &Path) -> Option<String> {
     let path = format!(r"Software\Classes\{scheme}");
     let command = CURRENT_USER.open(format!(r"{path}\shell\open\command")).ok()?.get_string("").ok()?;
     let root = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    if !command.to_lowercase().trim_start_matches('"').starts_with(&format!("{root}\\")) {
+    // `starts_with(&format!("{root}\\"))` without building the prefix.
+    if !command.to_lowercase().trim_start_matches('"').strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\')) {
         return None;
     }
     CURRENT_USER.remove_tree(&path).ok().map(|()| format!("removed HKCU\\{path}"))
@@ -148,11 +154,9 @@ pub fn hand_back_opencode() -> Option<String> {
 /// OpenCode Desktop's executable, from its Apps & features entry: OpenCode, then Beta, then Dev.
 fn opencode_desktop() -> Option<PathBuf> {
     let uninstall = CURRENT_USER.open(UNINSTALL).ok()?;
-    let rank = |exe: &Path| match exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).as_deref() {
-        Some("opencode.exe") => Some(0),
-        Some("opencode beta.exe") => Some(1),
-        Some("opencode dev.exe") => Some(2),
-        _ => None,
+    let rank = |exe: &Path| {
+        let name = exe.file_name()?.to_str()?;
+        ["opencode.exe", "opencode beta.exe", "opencode dev.exe"].iter().position(|known| name.eq_ignore_ascii_case(known))
     };
     uninstall
         .keys()

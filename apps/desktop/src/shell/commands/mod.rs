@@ -104,7 +104,7 @@ impl App {
     }
 
     fn listing(&self, offered: bool) -> Vec<Command> {
-        let mut all: Vec<(i64, Command)> = self
+        let mut all: Vec<(i64, usize, Command)> = self
             .kernel
             .commands
             .iter_with_chords()
@@ -130,9 +130,11 @@ impl App {
                 )
             })
             .chain(crate::plugin_host::commands(self, offered).into_iter().map(|(order, cmd)| (order.unwrap_or(i64::MAX), cmd)))
+            .enumerate()
+            .map(|(seq, (order, cmd))| (order, seq, cmd))
             .collect();
-        all.sort_by_key(|(order, _)| *order);
-        all.into_iter().map(|(_, cmd)| cmd).collect()
+        all.sort_unstable_by_key(|(order, seq, _)| (*order, *seq));
+        all.into_iter().map(|(_, _, cmd)| cmd).collect()
     }
 
     pub fn run_command(&mut self, id: &str, tx: &mut Tx) {
@@ -178,7 +180,7 @@ impl App {
     pub(crate) fn open_root_archived(&self) -> Option<(String, bool)> {
         let id = self.open_root_session()?;
         let info = self.session(&id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id))?;
-        let archived = info.archived.is_some();
+        let archived = info.is_archived();
         Some((id, archived))
     }
 
@@ -401,6 +403,14 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
     b.add_command(
         CommandEntry::<App>::from_key("zoom-reset", opencode_i18n::key!("desktop.menu.actualSize"), order::ZOOM_RESET, |s, tx| s.zoom_by(0, tx))
             .bind_id(Bind::ZoomReset.id()),
+    );
+    // Beyond Desktop: the same link as Help & feedback (`settings/general/general.tsx`), from the composer.
+    b.add_command(
+        CommandEntry::<App>::from_key("feedback", opencode_i18n::key!("rune.command.feedback"), order::FEEDBACK, |_, tx| {
+            crate::open_in::open_external(tx, "https://opencode.ai/desktop-feedback");
+        })
+        .describe(opencode_i18n::key!("rune.command.feedback.description"))
+        .slash("feedback"),
     );
     // Desktop's `logs.export` (`shell/commands/desktop.tsx`), beside the app menu's Export Logs….
     #[cfg(not(target_arch = "wasm32"))]

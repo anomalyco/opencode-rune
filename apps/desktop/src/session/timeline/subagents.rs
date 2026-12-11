@@ -17,7 +17,7 @@ use crate::{App, Source};
 pub(crate) static SHELLS: Slot<Shells> = Slot::new();
 /// Whole-second elapsed-time clock for the open activity panel, isolated from [`SHELLS`] so
 /// 1-second ticks dirty only the open activity overlay, never the timeline or capsule (`ours.md` §3.2).
-pub(crate) static ACTIVITY_CLOCK: Slot<i64> = Slot::new();
+pub(crate) static ACTIVITY_CLOCK: Slot<Option<i64>> = Slot::new();
 /// Per-server sessions whose latest live step failed or is waiting to retry over SSE, isolated
 /// from [`SHELLS`] so only the open activity panel subscribes to it.
 pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
@@ -27,8 +27,9 @@ struct PollStamp {
     shells: u64,
     route: u64,
     running: (u64, u64),
-    sessions: (u64, u64),
-    transcripts: (u64, u64),
+    sessions_lineage: (u64, u64),
+    running_started: u64,
+    active_transcript: (u64, u64),
     expanded: u64,
     settings: u64,
     checkout: u64,
@@ -41,15 +42,59 @@ struct PollStampCell(std::cell::Cell<Option<PollStamp>>);
 
 static POLL_STAMP: Slot<PollStampCell> = Slot::new();
 
+/// Order-independent stamp of `(created, idle, busy)` for currently running sessions and running
+/// background jobs' ancestor chains (`App::run_started` reads `created` and `idle`); returns `0`
+/// in O(1) when nothing runs.
+fn running_started_stamp(s: &App) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let running = rune::Tracked::untracked(&s.running);
+    let shells = s.kernel.slots.untracked(&SHELLS);
+    let tracker = shells.jobs.get(SubagentsHost::server_scope(s));
+    let has_jobs = tracker.is_some_and(|t| t.running().next().is_some());
+    if running.is_empty() && !has_jobs {
+        return 0;
+    }
+    let mut sum = 0u64;
+    let mut add = |sid: &str| {
+        let mut h = DefaultHasher::new();
+        sid.hash(&mut h);
+        if let Some(info) = s.session_untracked(sid) {
+            (info.created, info.idle, info.busy).hash(&mut h);
+        }
+        sum = sum.wrapping_add(h.finish());
+    };
+    for sid in running {
+        add(sid);
+    }
+    if let Some(tracker) = tracker {
+        for job in tracker.running() {
+            for anc in s.ancestors(job.owner()).take(32) {
+                add(anc);
+            }
+        }
+    }
+    sum
+}
+
 fn poll_stamp(s: &App) -> PollStamp {
     use rune::Tracked;
     let slots = &s.kernel.slots;
+    // `shells::poll` and `shells::sync_capsule` read only the active session's tool/step parts
+    // (`task`/`subagent`/`shell`/`execute`), never `Part::Text`/`Part::Reasoning` streaming deltas
+    // or other sessions' transcripts.
+    let active_transcript = match Tracked::untracked(&s.route) {
+        crate::Route::Session { id, .. } => {
+            (Tracked::id(&s.transcripts), s.own_transcript_summary_version(id))
+        }
+        _ => (Tracked::id(&s.transcripts), 0),
+    };
     PollStamp {
         shells: slots.version(&SHELLS),
         route: Tracked::version(&s.route),
         running: (Tracked::id(&s.running), Tracked::version(&s.running)),
-        sessions: crate::session_cost::sessions_structural_version(s),
-        transcripts: (Tracked::id(&s.transcripts), Tracked::version(&s.transcripts)),
+        sessions_lineage: crate::session_cost::sessions_lineage_version(s),
+        running_started: running_started_stamp(s),
+        active_transcript,
         expanded: Tracked::version(&s.timeline_fx.expanded),
         settings: Tracked::version(&s.settings),
         checkout: s.checkout.version(),
@@ -105,6 +150,10 @@ impl SubagentsHost for App {
 
     fn transcript_version(&self, session: &str) -> Option<u64> {
         Some(self.own_transcript_version(session))
+    }
+
+    fn transcript_tools_version(&self, session: &str) -> Option<u64> {
+        Some(self.own_transcript_summary_version(session))
     }
 
     fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
@@ -170,6 +219,13 @@ impl SubagentsHost for App {
         session_view::tools::console_open(self, call)
     }
 
+    fn shell_console_open_version(&self) -> Option<(u64, u64)> {
+        Some((
+            rune::Tracked::version(&self.timeline_fx.expanded),
+            rune::Tracked::version(&self.settings),
+        ))
+    }
+
     fn knobs(&self) -> &Knobs {
         &self.diag.knobs
     }
@@ -183,7 +239,7 @@ impl SubagentsHost for App {
             let from = self.session(parent).cloned().unwrap_or_default();
             self.sessions.push(SessionInfo {
                 id: opencode_kit::model::SharedStr::new(child),
-                parent: Some(Box::from(parent)),
+                parent: opencode_kit::model::intern_parent(parent),
                 project: from.project,
                 directory: from.directory,
                 title: Box::from(title),
@@ -236,12 +292,15 @@ impl SubagentsHost for App {
     }
 
     fn activity_clock_sec(&self) -> i64 {
-        let sec = *self.kernel.slots.get(&ACTIVITY_CLOCK);
-        if sec > 0 { sec } else { self.now_ms.div_euclid(1000) }
+        (*self.kernel.slots.get(&ACTIVITY_CLOCK)).unwrap_or_else(|| self.now_ms.div_euclid(1000))
+    }
+
+    fn stored_activity_clock_sec(&self) -> Option<i64> {
+        *self.kernel.slots.untracked(&ACTIVITY_CLOCK)
     }
 
     fn set_activity_clock_sec(&mut self, second: i64) {
-        *self.kernel.slots.get_mut(&ACTIVITY_CLOCK) = second;
+        *self.kernel.slots.get_mut(&ACTIVITY_CLOCK) = Some(second);
     }
 }
 
@@ -362,10 +421,9 @@ impl Feature<App> for SubagentsFeature {
         );
         builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.shells", |s, now, tx| {
             let stamp = poll_stamp(s);
+            let prev = s.kernel.slots.untracked(&POLL_STAMP).0.get();
             let sh = s.kernel.slots.untracked(&SHELLS);
-            let quiet = s.kernel.slots.untracked(&POLL_STAMP).0.get() == Some(stamp)
-                && sh.timers_quiet(*s.now_ms, now)
-                && !(sh.is_open() && sh.has_running_work());
+            let quiet = prev == Some(stamp) && sh.timers_quiet(*s.now_ms, now);
             if quiet {
                 return false;
             }
@@ -374,7 +432,9 @@ impl Feature<App> for SubagentsFeature {
                 crate::Route::Session { id, .. } => Some(id.as_str()),
                 _ => None,
             };
+            let same_route = prev.is_some_and(|p| p.route == stamp.route && p.source == stamp.source);
             if shells::sync_capsule(s, active)
+                && same_route
                 && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
                 && session_view::TimelineHost::smooth_timeline(s)
             {

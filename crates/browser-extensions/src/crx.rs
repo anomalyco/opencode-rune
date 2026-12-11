@@ -4,8 +4,10 @@
 //! Mirrors `packages/gui-plugins/src/browser/profile/{extensions,install}.ts` and Chromium
 //! `components/crx_file/{crx3.proto,crx_verifier.cc}`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
 
+pub use crate::manifest::{constant_time_eq, encode_id, extension_id, is_valid_ext_id};
 use crate::StoreKind;
 
 /// Maximum CRX3 header size (1 MiB, matching `extensions.ts:265`).
@@ -42,40 +44,6 @@ pub struct StoreTarget {
 pub struct VerifiedCrx<'a> {
     pub zip: &'a [u8],
     pub key: Vec<u8>,
-}
-
-/// Constant-time byte slice equality (used for SHA-256 digests and single-use review tokens).
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Whether `id` is a valid 32-character Chromium extension ID (`a..p`).
-pub fn is_valid_ext_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
-}
-
-/// Derives the 32-character Chromium extension ID (`a..p`) from an SPKI DER public key
-/// (`extensions.ts:219-228`).
-pub fn extension_id(spki_der: &[u8]) -> String {
-    let digest = Sha256::digest(spki_der);
-    encode_id(&digest[..16])
-}
-
-/// Encodes a 16-byte CRX3 `crx_id` into Chromium's 32-char `a..p` alphabet.
-pub fn encode_id(bytes_16: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes_16.len() * 2);
-    for &b in bytes_16 {
-        out.push((b'a' + (b >> 4)) as char);
-        out.push((b'a' + (b & 0x0f)) as char);
-    }
-    out
 }
 
 /// Parses a bare 32-char extension ID or HTTPS Chrome Web Store / Edge Add-ons URL
@@ -165,14 +133,14 @@ pub fn store_redirect(store: StoreKind, location: &str) -> Option<String> {
                     return None;
                 }
                 let host = authority.to_ascii_lowercase();
-                if !is_ms_http_delivery_host(&host) {
+                if !is_ms_delivery_host(&host, false) {
                     return None;
                 }
                 let upgraded = host.replacen("msedgeextensions.", "msedgeextensions.s", 1);
                 (upgraded.clone(), format!("https://{upgraded}{tail}"))
             } else {
                 let (host, _) = parse_https_no_cred_no_port(trimmed)?;
-                if host != "edge.microsoft.com" && !is_ms_https_delivery_host(&host) {
+                if host != "edge.microsoft.com" && !is_ms_delivery_host(&host, true) {
                     return None;
                 }
                 (host, trimmed.to_owned())
@@ -195,24 +163,13 @@ pub fn store_redirect(store: StoreKind, location: &str) -> Option<String> {
     Some(candidate)
 }
 
-fn is_ms_http_delivery_host(host: &str) -> bool {
-    matches!(
-        host,
-        "msedgeextensions.f.dl.delivery.mp.microsoft.com"
-            | "msedgeextensions.b.dl.delivery.mp.microsoft.com"
-            | "msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com"
-            | "msedgeextensions.b.tlu.dl.delivery.mp.microsoft.com"
-    )
-}
-
-fn is_ms_https_delivery_host(host: &str) -> bool {
-    matches!(
-        host,
-        "msedgeextensions.sf.dl.delivery.mp.microsoft.com"
-            | "msedgeextensions.sb.dl.delivery.mp.microsoft.com"
-            | "msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com"
-            | "msedgeextensions.sb.tlu.dl.delivery.mp.microsoft.com"
-    )
+fn is_ms_delivery_host(host: &str, https: bool) -> bool {
+    let tiers = if https { ["sf", "sb"] } else { ["f", "b"] };
+    tiers.iter().any(|t| {
+        host.strip_prefix("msedgeextensions.")
+            .and_then(|r| r.strip_prefix(t))
+            .is_some_and(|r| matches!(r, ".dl.delivery.mp.microsoft.com" | ".tlu.dl.delivery.mp.microsoft.com"))
+    })
 }
 
 fn parse_https_no_cred_no_port(url: &str) -> Option<(String, String)> {
@@ -327,13 +284,6 @@ fn pinned_publisher_key_sha256(store: StoreKind) -> &'static [u8; 32] {
         StoreKind::Chrome => &CHROME_WEB_STORE_PUBLISHER_KEY_SHA256,
         StoreKind::Edge => &EDGE_ADDONS_PUBLISHER_KEY_SHA256,
     }
-}
-
-/// Parses and cryptographically verifies a CRX3 package against `expected_id` without trusting
-/// legacy RSA-1024 keys (`store = None`).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn parse_crx<'a>(bytes: &'a [u8], expected_id: &str) -> Option<VerifiedCrx<'a>> {
-    parse_crx_for_store(bytes, expected_id, None)
 }
 
 /// Parses and cryptographically verifies a CRX3 package against `expected_id`

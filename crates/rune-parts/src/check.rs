@@ -131,8 +131,22 @@ fn walk(nodes: &[Node], parent: Option<&Node>, depth: usize, profile: &BudgetPro
     }
 }
 
-fn list(names: &[&str]) -> String {
-    names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+struct BacktickList<'a, 'b>(&'a [&'b str]);
+
+impl fmt::Display for BacktickList<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, n) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "`{n}`")?;
+        }
+        Ok(())
+    }
+}
+
+fn list(names: &[&str]) -> impl fmt::Display {
+    BacktickList(names)
 }
 
 /// `unknown part `buton`; did you mean `button`?`, or the whole list when nothing is close.
@@ -159,15 +173,33 @@ fn unknown(name: &str) -> String {
     }
 }
 
+/// Levenshtein distance from `a` to `b`, on the stack for part-name-sized `b`.
 fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    const STACK: usize = 32;
+    let n = b.chars().count();
+    if n > STACK {
+        let b: Vec<char> = b.chars().collect();
+        return levenshtein(a, &b, &mut vec![0; n + 1], &mut vec![0; n + 1]);
+    }
+    let mut chars = ['\0'; STACK];
+    for (slot, c) in chars.iter_mut().zip(b.chars()) {
+        *slot = c;
+    }
+    let (mut prev, mut cur) = ([0; STACK + 1], [0; STACK + 1]);
+    levenshtein(a, &chars[..n], &mut prev[..=n], &mut cur[..=n])
+}
+
+/// Two-row Levenshtein over `b`, with `prev` and `cur` each `b.len() + 1` long.
+fn levenshtein<'r>(a: &str, b: &[char], mut prev: &'r mut [usize], mut cur: &'r mut [usize]) -> usize {
+    for (j, p) in prev.iter_mut().enumerate() {
+        *p = j;
+    }
     for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1];
+        cur[0] = i + 1;
         for (j, &cb) in b.iter().enumerate() {
-            cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+            cur[j + 1] = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
         }
-        prev = cur;
+        std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
 }

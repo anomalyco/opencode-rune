@@ -5,116 +5,40 @@
 //! repeated [`ModelRef`] and agent strings across assistant steps, and provides 8 B
 //! [`OptTimestamp`] (`i64::MIN` sentinel) and 24 B inline [`PackedTokens`].
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::Arc;
 
-use serde_json::Value;
+use super::ModelRef;
 
+mod metadata;
+mod packed;
 mod strings;
+mod table;
 
-pub use strings::{InternedDir, InternedToolName, OptInternedStr, SharedStr};
+pub use metadata::SessionMetadata;
+pub use packed::{OptTimestamp, PackedTokens};
+pub use strings::{InternedDir, InternedToolName, OptInternedStr, OptParentId, OptSharedStr, SharedStr};
 
-use super::{AssistantCold, ModelRef, Tokens};
+use table::WeakInterner;
 
-const META_INTERN_CAP: usize = 256;
 const MODEL_INTERN_CAP: usize = 256;
 const AGENT_INTERN_CAP: usize = 128;
 const PROJECT_INTERN_CAP: usize = 256;
 const DIR_INTERN_CAP: usize = 256;
 const TOOL_NAME_INTERN_CAP: usize = 256;
-// Matches serde_json's default recursion limit.
-const CANONICAL_MAX_DEPTH: usize = 128;
+const PARENT_INTERN_CAP: usize = 256;
 
-struct WeakSlot<T> {
-    hash: u64,
-    weak: Weak<T>,
-}
-
-struct InternTable<T> {
-    slots: Vec<WeakSlot<T>>,
-    next_evict: usize,
-}
-
-impl<T> InternTable<T> {
-    const fn new() -> Self {
-        Self { slots: Vec::new(), next_evict: 0 }
-    }
-}
-
-struct WeakInterner<T, const CAP: usize> {
-    table: Mutex<InternTable<T>>,
-}
-
-impl<T, const CAP: usize> WeakInterner<T, CAP> {
-    const fn new() -> Self {
-        Self { table: Mutex::new(InternTable::new()) }
-    }
-
-    fn get_or_insert<V>(
-        &self,
-        hash: u64,
-        value: V,
-        matches: impl Fn(&T, &V) -> bool,
-        make: impl FnOnce(V) -> T,
-    ) -> Arc<T> {
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut first_dead: Option<usize> = None;
-        for (i, slot) in table.slots.iter().enumerate() {
-            if slot.hash == hash {
-                if let Some(arc) = slot.weak.upgrade() {
-                    if matches(&arc, &value) {
-                        return arc;
-                    }
-                } else if first_dead.is_none() {
-                    first_dead = Some(i);
-                }
-            } else if first_dead.is_none() && slot.weak.strong_count() == 0 {
-                first_dead = Some(i);
-            }
-        }
-        let arc = Arc::new(make(value));
-        let entry = WeakSlot { hash, weak: Arc::downgrade(&arc) };
-        if let Some(i) = first_dead {
-            table.slots[i] = entry;
-        } else if table.slots.len() < CAP {
-            table.slots.push(entry);
-        } else {
-            table.slots.retain(|s| s.weak.strong_count() > 0);
-            if table.slots.len() < CAP {
-                table.slots.push(entry);
-            } else if CAP > 0 {
-                let idx = table.next_evict % CAP;
-                table.slots[idx] = entry;
-                table.next_evict = (idx + 1) % CAP;
-            }
-        }
-        arc
-    }
-
-    fn prune(&self) {
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        table.slots.retain(|s| s.weak.strong_count() > 0);
-        if table.slots.capacity() > table.slots.len().saturating_mul(2).saturating_add(16) {
-            table.slots.shrink_to_fit();
-        }
-        table.next_evict = if table.slots.is_empty() { 0 } else { table.next_evict % table.slots.len() };
-    }
-
-    fn table_bytes(&self) -> usize {
-        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        table.slots.capacity().saturating_mul(size_of::<WeakSlot<T>>())
-    }
-}
-
-static META_INTERNER: WeakInterner<InternedMeta, META_INTERN_CAP> = WeakInterner::new();
 static MODEL_INTERNER: WeakInterner<ModelRef, MODEL_INTERN_CAP> = WeakInterner::new();
 static AGENT_INTERNER: WeakInterner<Box<str>, AGENT_INTERN_CAP> = WeakInterner::new();
 static PROJECT_INTERNER: WeakInterner<Box<str>, PROJECT_INTERN_CAP> = WeakInterner::new();
 static DIR_INTERNER: WeakInterner<String, DIR_INTERN_CAP> = WeakInterner::new();
 static TOOL_NAME_INTERNER: WeakInterner<Box<str>, TOOL_NAME_INTERN_CAP> = WeakInterner::new();
+static PARENT_INTERNER: WeakInterner<Box<str>, PARENT_INTERN_CAP> = WeakInterner::new();
 
 fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
@@ -194,25 +118,41 @@ pub fn intern_tool_name(name: &str) -> InternedToolName {
     InternedToolName::from_interned(InternedStr(arc))
 }
 
+/// Interns an optional parent session ID through `PARENT_INTERNER` (`<= 256` slots), storing `""` as `None`.
+pub fn intern_parent(parent: &str) -> OptParentId {
+    if parent.is_empty() {
+        return OptParentId::NONE;
+    }
+    let hash = hash_str(parent);
+    let arc = PARENT_INTERNER.get_or_insert(hash, parent, |existing, p| &**existing == *p, Box::from);
+    OptParentId::from_interned(InternedStr(arc))
+}
+
+/// Interns an optional parent session ID through `PARENT_INTERNER`, mapping `None` and `Some("")` to `OptParentId::NONE`.
+pub fn intern_parent_opt(parent: Option<&str>) -> OptParentId {
+    parent.map_or(OptParentId::NONE, intern_parent)
+}
+
 /// Sweeps dead weak slots from all model interners and trims excess slot-table slack.
 pub fn prune_interners() {
-    META_INTERNER.prune();
+    metadata::prune();
     MODEL_INTERNER.prune();
     AGENT_INTERNER.prune();
     PROJECT_INTERNER.prune();
     DIR_INTERNER.prune();
     TOOL_NAME_INTERNER.prune();
+    PARENT_INTERNER.prune();
 }
 
 /// Approximate heap bytes reserved by the model interner weak-slot tables.
 pub fn interner_table_bytes() -> usize {
-    META_INTERNER
-        .table_bytes()
+    metadata::table_bytes()
         .saturating_add(MODEL_INTERNER.table_bytes())
         .saturating_add(AGENT_INTERNER.table_bytes())
         .saturating_add(PROJECT_INTERNER.table_bytes())
         .saturating_add(DIR_INTERNER.table_bytes())
         .saturating_add(TOOL_NAME_INTERNER.table_bytes())
+        .saturating_add(PARENT_INTERNER.table_bytes())
 }
 
 /// Thin (`8 B`) interned UTF-8 string backed by `Arc<Box<str>>`.
@@ -243,9 +183,29 @@ impl PartialEq for InternedStr {
     }
 }
 
+impl PartialOrd for InternedStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for InternedStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
 impl Hash for InternedStr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_str().hash(state);
+    }
+}
+
+impl fmt::Display for InternedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -287,350 +247,8 @@ impl From<String> for InternedStr {
     }
 }
 
-#[derive(Debug)]
-struct InternedMeta {
-    json: Box<str>,
-}
-
-/// Interned optional JSON metadata for [`super::SessionInfo`].
-///
-/// Normalizes `Value::Null` and empty objects (`{}`) to `None` and stores canonical compact UTF-8
-/// JSON inside `Option<Arc<InternedMeta>>` (`8 B` thin pointer inline), avoiding `serde_json`'s
-/// `72 B` `Value` + `IndexMap` allocation and sharing identical metadata across parent sessions
-/// and all copied subagent children.
-#[derive(Clone, Debug, Default)]
-pub struct SessionMetadata(Option<Arc<InternedMeta>>);
-
-impl SessionMetadata {
-    /// Wraps `value`, storing `None` for `Value::Null` and empty objects (`{}`).
-    pub fn from_value(value: Value) -> Self {
-        Self::from_ref(&value)
-    }
-
-    /// Interns `value` as compact canonical JSON only when it is neither `Value::Null` nor `{}`.
-    pub fn from_ref(value: &Value) -> Self {
-        if Self::is_empty_value(value) {
-            return Self(None);
-        }
-        let Some(json) = serialize_canonical(value) else {
-            return Self(None);
-        };
-        let hash = hash_str(&json);
-        let arc = META_INTERNER.get_or_insert(
-            hash,
-            json,
-            |existing, raw| &*existing.json == raw.as_str(),
-            |raw| InternedMeta { json: raw.into_boxed_str() },
-        );
-        Self(Some(arc))
-    }
-
-    fn is_empty_value(value: &Value) -> bool {
-        matches!(value, Value::Null) || value.as_object().is_some_and(serde_json::Map::is_empty)
-    }
-
-    /// Borrows the compact canonical JSON string when present.
-    pub fn as_json(&self) -> Option<&str> {
-        self.0.as_deref().map(|m| &*m.json)
-    }
-
-    /// Materializes an owned `Value` (`Value::Null` when absent).
-    pub fn to_value(&self) -> Value {
-        self.0
-            .as_deref()
-            .and_then(|m| serde_json::from_str(&m.json).ok())
-            .unwrap_or(Value::Null)
-    }
-
-    /// True when no metadata is stored (`Null` or empty `{}`).
-    pub fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-
-    /// Heap bytes owned by this metadata entry, counted once per unique `Arc` address in `seen`.
-    pub fn heap_bytes(&self, seen: &mut HashSet<usize>) -> usize {
-        let Some(m) = &self.0 else {
-            return 0;
-        };
-        if seen.insert(Arc::as_ptr(m) as usize) {
-            size_of::<InternedMeta>().saturating_add(m.json.len())
-        } else {
-            0
-        }
-    }
-}
-
-impl PartialEq for SessionMetadata {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.json == b.json,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for SessionMetadata {}
-
-fn is_neg_zero(n: &serde_json::Number) -> bool {
-    n.is_f64() && n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative())
-}
-
-fn is_canonical_order(v: &Value, depth: usize) -> bool {
-    if depth >= CANONICAL_MAX_DEPTH {
-        return true;
-    }
-    match v {
-        Value::Array(items) => items.iter().all(|item| is_canonical_order(item, depth + 1)),
-        Value::Object(map) => {
-            let mut prev: Option<&str> = None;
-            for (k, val) in map {
-                if let Some(p) = prev
-                    && p > k.as_str()
-                {
-                    return false;
-                }
-                if !is_canonical_order(val, depth + 1) {
-                    return false;
-                }
-                prev = Some(k.as_str());
-            }
-            true
-        }
-        Value::Number(n) => !is_neg_zero(n),
-        Value::Null | Value::Bool(_) | Value::String(_) => true,
-    }
-}
-
-fn write_canonical(v: &Value, out: &mut String, depth: usize) {
-    if depth >= CANONICAL_MAX_DEPTH {
-        if let Ok(raw) = serde_json::to_string(v) {
-            out.push_str(&raw);
-        }
-        return;
-    }
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if is_neg_zero(n) {
-                out.push_str("0.0");
-            } else if let Ok(raw) = serde_json::to_string(n) {
-                out.push_str(&raw);
-            }
-        }
-        Value::String(s) => {
-            if let Ok(enc) = serde_json::to_string(s) {
-                out.push_str(&enc);
-            }
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical(item, out, depth + 1);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            let mut entries: Vec<(&str, &Value)> = map.iter().map(|(k, val)| (k.as_str(), val)).collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            for (i, (k, val)) in entries.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                if let Ok(enc) = serde_json::to_string(k) {
-                    out.push_str(&enc);
-                }
-                out.push(':');
-                write_canonical(val, out, depth + 1);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn serialize_canonical(v: &Value) -> Option<String> {
-    if is_canonical_order(v, 0) {
-        return serde_json::to_string(v).ok();
-    }
-    let mut out = String::new();
-    write_canonical(v, &mut out, 0);
-    Some(out)
-}
-
-/// Compact optional epoch-millisecond timestamp (`8 B` via `i64::MIN` sentinel).
-///
-/// `NONE` (`i64::MIN`) orders strictly below every `Some(ms)`, matching `Option<i64>::cmp`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct OptTimestamp(i64);
-
-impl OptTimestamp {
-    pub const NONE: Self = Self(i64::MIN);
-
-    #[inline]
-    pub const fn some(ms: i64) -> Self {
-        Self(if ms == i64::MIN { i64::MIN + 1 } else { ms })
-    }
-
-    #[inline]
-    pub const fn from_option(v: Option<i64>) -> Self {
-        match v {
-            Some(ms) => Self::some(ms),
-            None => Self::NONE,
-        }
-    }
-
-    #[inline]
-    pub const fn get(self) -> Option<i64> {
-        if self.0 == i64::MIN { None } else { Some(self.0) }
-    }
-
-    #[inline]
-    pub const fn is_none(self) -> bool {
-        self.0 == i64::MIN
-    }
-
-    #[inline]
-    pub const fn is_some(self) -> bool {
-        self.0 != i64::MIN
-    }
-
-    #[inline]
-    pub const fn unwrap_or(self, default: i64) -> i64 {
-        if self.0 == i64::MIN { default } else { self.0 }
-    }
-
-    #[inline]
-    pub fn is_some_and(self, f: impl FnOnce(i64) -> bool) -> bool {
-        self.get().is_some_and(f)
-    }
-
-    #[inline]
-    pub fn is_none_or(self, f: impl FnOnce(i64) -> bool) -> bool {
-        self.get().is_none_or(f)
-    }
-
-    #[inline]
-    pub fn or(self, other: Option<i64>) -> Option<i64> {
-        self.get().or(other)
-    }
-
-    #[inline]
-    pub fn filter(self, f: impl FnOnce(&i64) -> bool) -> Option<i64> {
-        self.get().filter(f)
-    }
-}
-
-impl Default for OptTimestamp {
-    #[inline]
-    fn default() -> Self {
-        Self::NONE
-    }
-}
-
-impl From<Option<i64>> for OptTimestamp {
-    #[inline]
-    fn from(v: Option<i64>) -> Self {
-        Self::from_option(v)
-    }
-}
-
-impl From<OptTimestamp> for Option<i64> {
-    #[inline]
-    fn from(v: OptTimestamp) -> Self {
-        v.get()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-enum TokensState {
-    #[default]
-    Empty = 0,
-    Inline = 1,
-    Overflow = 2,
-}
-
-/// Inline 32-bit step token counters (`24 B` vs `48 B` for `Option<Tokens>`).
-///
-/// Any counter exceeding `u32::MAX` spills losslessly to [`AssistantCold::tokens_overflow`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PackedTokens {
-    input: u32,
-    output: u32,
-    cache_read: u32,
-    cache_write: u32,
-    reasoning: u32,
-    state: TokensState,
-}
-
-impl PackedTokens {
-    #[inline]
-    pub const fn is_some(self) -> bool {
-        !matches!(self.state, TokensState::Empty)
-    }
-
-    #[inline]
-    pub(super) fn get(self, cold: Option<&AssistantCold>) -> Option<Tokens> {
-        match self.state {
-            TokensState::Empty => None,
-            TokensState::Inline => Some(Tokens {
-                input: u64::from(self.input),
-                output: u64::from(self.output),
-                cache_read: u64::from(self.cache_read),
-                cache_write: u64::from(self.cache_write),
-                reasoning: u64::from(self.reasoning),
-            }),
-            TokensState::Overflow => cold.and_then(|c| c.tokens_overflow),
-        }
-    }
-
-    #[inline]
-    pub(super) fn try_inline(t: Tokens) -> Option<Self> {
-        Some(Self {
-            input: u32::try_from(t.input).ok()?,
-            output: u32::try_from(t.output).ok()?,
-            cache_read: u32::try_from(t.cache_read).ok()?,
-            cache_write: u32::try_from(t.cache_write).ok()?,
-            reasoning: u32::try_from(t.reasoning).ok()?,
-            state: TokensState::Inline,
-        })
-    }
-
-    #[inline]
-    pub(super) const fn overflow() -> Self {
-        Self { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, state: TokensState::Overflow }
-    }
-
-    pub(super) fn pack_with_cold(tokens: Option<Tokens>, cold: &mut AssistantCold) -> Self {
-        match tokens {
-            None => {
-                cold.tokens_overflow = None;
-                Self::default()
-            }
-            Some(t) => match Self::try_inline(t) {
-                Some(packed) => {
-                    cold.tokens_overflow = None;
-                    packed
-                }
-                None => {
-                    cold.tokens_overflow = Some(t);
-                    Self::overflow()
-                }
-            },
-        }
-    }
-}
-
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<InternedStr>() == 8);
     assert!(size_of::<Option<InternedStr>>() == 8);
-    assert!(size_of::<OptTimestamp>() == 8);
-    assert!(size_of::<PackedTokens>() == 24);
 };

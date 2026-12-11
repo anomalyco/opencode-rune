@@ -55,7 +55,7 @@ pub mod web;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use boot_packet::{BootPacket, BootSource};
-pub use cache::Lookup;
+pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
 pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
@@ -150,6 +150,10 @@ pub type PreviewRead = Box<dyn FnOnce(Option<(i64, Vec<u8>)>) + Send>;
 /// Runs on the storage thread once a load put its rows in memory: wake the UI with it.
 pub type Loaded = Box<dyn FnOnce() + Send>;
 
+/// Thread name of the native storage writer thread (shared with `StateStore::get`'s deadlock guard).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const WRITER_THREAD: &str = "opencode-storage";
+
 /// The `state` namespaces the first frame draws, carried whole in the boot record and hydrated
 /// at open: the window list and app settings (`opencode.settings`), the app-wide keys
 /// (`opencode.global.dat`), the small plugin namespaces read before the first frame
@@ -221,8 +225,10 @@ pub(crate) use outbox::OutboxOp;
 
 /// What the stores send the storage thread (or the web backend).
 pub(crate) enum Cmd {
-    State { name: String, key: String, value: Option<Arc<str>> },
+    State { name: String, key: String, value: Option<Arc<str>>, seq: u64 },
     ClearState { name: String },
+    #[cfg(not(target_arch = "wasm32"))]
+    GetState { name: String, key: String, done: Box<dyn FnOnce(ColdRead) + Send> },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
@@ -347,7 +353,9 @@ impl Storage {
 
     /// Flushes and stops the writer. The database closes; later writes stay in memory only.
     pub fn close(&self) -> FlushReport {
-        self.inner.backend.close()
+        let report = self.inner.backend.close();
+        self.cache().loading_state.clear();
+        report
     }
 
     /// Non-blocking approximate heap bytes held in the in-memory read cache (`0` if contended).
@@ -355,13 +363,17 @@ impl Storage {
         self.inner.cache.try_lock().map_or(0, |c| c.estimated_bytes())
     }
 
-    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored`, drops empty
-    /// forgotten window namespaces, shrinks over-allocated maps, and asynchronously asks a running
-    /// SQLite writer thread to release idle page-cache memory. Never downgrades loaded state
-    /// namespaces and never blocks on SQLite or cache contention.
+    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored`, clean lazy plugin
+    /// `StateVal::Present` entries (e.g. `plugin.terminal`), and clean boot-only
+    /// `rune.dev`/`plugins.contributions` rows back to `StateVal::Stored` (window namespaces stay
+    /// resident so window-close snapshots never block on SQLite), drops empty forgotten window
+    /// namespaces, shrinks over-allocated maps, and asynchronously asks a running SQLite writer
+    /// thread to release idle page-cache memory. Never downgrades loaded state namespaces to
+    /// `Unloaded` and never blocks on SQLite or cache contention.
     pub fn trim_cold(&self) -> usize {
-        let evict_docs = self.inner.backend.evictable();
-        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs));
+        let evict_docs = self.inner.backend.evictable_docs();
+        let evict_state = self.inner.backend.evictable_state();
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs, evict_state));
         if evict_docs {
             self.inner.backend.shrink_memory();
         }
@@ -370,6 +382,14 @@ impl Storage {
 
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
         self.inner.backend.tracks_dirty_docs()
+    }
+
+    pub(crate) fn tracks_dirty_state(&self) -> bool {
+        self.inner.backend.tracks_dirty_state()
+    }
+
+    pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> ColdRead {
+        self.inner.backend.read_state_cold(name, key)
     }
 
     /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when
@@ -407,8 +427,9 @@ pub fn with_storage(op: StorageOp) {
     }
 }
 
-/// Evicts cold non-boot namespaces and clean hydrated documents from the host's storage read cache
-/// via the registered storage runner (no-op if not configured or in-memory).
+/// Evicts cold lazy plugin rows, clean `rune.dev`/`plugins.contributions`, and clean hydrated
+/// documents from the host's storage read cache via the registered storage runner (no-op if not
+/// configured or in-memory).
 pub fn trim_cold() {
     with_storage(Box::new(|s| {
         let _ = s.trim_cold();

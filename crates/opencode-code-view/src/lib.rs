@@ -14,16 +14,16 @@ pub mod find_bar;
 pub mod highlight;
 pub mod notes;
 pub mod prepared;
+mod look;
+mod scroll;
+mod spans;
 mod tabs;
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Range;
+use std::hash::Hash;
 use std::sync::LazyLock;
 
-use rune::{Color, KeyEvent, Keybind, Span, TextStyle, Tx};
-use rune_kit::syntax::{Paint, Syntax, SyntaxTheme};
-use opencode_ui::palette::{Pal, kit};
+use rune::{KeyEvent, Keybind, Tx};
 
 pub use diff::{DiffDocState, DiffFind, DiffViewer, ExpandMode, PreparedDiffDoc, SharedFileDiffs, default_file_header};
 pub use file::{
@@ -40,6 +40,10 @@ pub use highlight::{
 };
 pub use notes::{Handoff, LineNotes, LineRange, diff_range};
 pub use prepared::{BAND_LINES, Prepared, Prior, band_keys, drop_off_ui, ensure_band_keys, fresh_line_ids};
+pub use look::{CodeLook, DiffTints};
+pub(crate) use scroll::ScrollMetrics;
+pub use scroll::{scroll_bar, scroll_gutter};
+pub use spans::layer_spans;
 pub use tabs::{expand_tabs, visual_columns};
 
 /// Desktop's code row: Pierre's line at session-ui's `--diffs-line-height: 24px`
@@ -54,8 +58,6 @@ pub const NOTE_H: f32 = 36.0;
 pub const BAR_W: f32 = 2.0;
 /// Pierre's tab stops (`--diffs-tab-size: 2`, `index.ts:326`).
 pub const TAB: u32 = 2;
-/// How far in, in mono columns, a line's number starts (`padding-left: 2ch`).
-const NUMBER_INSET: f32 = 2.0;
 /// Width of the fade where long lines run under the no-wrap viewers' edges.
 pub const EDGE_FADE: f32 = 24.0;
 pub const CHUNK_LINES: u32 = 128;
@@ -71,14 +73,6 @@ pub(crate) fn shrink_vec_slack<T>(v: &mut Vec<T>, min_slack: usize) {
     let slack = v.capacity().saturating_sub(v.len());
     if slack >= min_slack && slack > v.len() / 4 {
         v.shrink_to_fit();
-    }
-}
-
-/// Shrinks `s` once immutable if its slack exceeds 25% of `len` (and at least `min_slack` bytes).
-pub(crate) fn shrink_string_slack(s: &mut String, min_slack: usize) {
-    let slack = s.capacity().saturating_sub(s.len());
-    if slack >= min_slack && slack > s.len() / 4 {
-        s.shrink_to_fit();
     }
 }
 
@@ -143,279 +137,6 @@ pub struct TraceHooks {
     pub row: fn(&str, u32),
 }
 
-/// Desktop's code views (and the narrow Changes list) scroll in a plain `overflow-y: auto` box
-/// (`[data-scrollable]`), so `scrollbar.css` styles their bar: while the rows overflow it takes an 8 px gutter from their
-/// width (`::-webkit-scrollbar { width: 8px }`), and its 4 px pill shows only while the pointer
-/// is over the box (`:hover::-webkit-scrollbar-thumb`). The end padding the rows leave for it,
-/// from the viewport's and the rows' last laid-out heights.
-pub fn scroll_gutter(bar: &rune_kit::ScrollBarStyle, viewport: &str, rows: &str) -> f32 {
-    let Some(view) = rune::memo::layout_with(viewport, |r| r[3]) else { return 0.0 };
-    if rune::memo::layout_with(rows, move |r| r[3] > view + 0.5) == Some(true) {
-        bar.strip()
-    } else {
-        0.0
-    }
-}
-
-/// Viewport and rows geometry tracked via `El::on_layout_tx` for [`DiffViewer`] and [`CodeViewer`].
-///
-/// Replaces raw `memo::layout_with` height/width reads so continuous `El::live_width` /
-/// `El::live_height` pane drags stay `Tx::live_only()` on every pixel except the exact crossing
-/// pixel where vertical scrollbar overflow (`pad_r`) or unwrapped horizontal overflow (`sticky_x`)
-/// flips.
-#[derive(Clone)]
-pub(crate) struct ScrollMetrics {
-    view_w: std::cell::Cell<f32>,
-    view_h: std::cell::Cell<f32>,
-    rows_w: std::cell::Cell<f32>,
-    rows_h: std::cell::Cell<f32>,
-    content_w: std::cell::Cell<f32>,
-    pad_r: std::cell::Cell<f32>,
-    built_v_over: std::cell::Cell<bool>,
-    built_h_over: std::cell::Cell<bool>,
-}
-
-impl Default for ScrollMetrics {
-    fn default() -> Self {
-        Self {
-            view_w: std::cell::Cell::new(0.0),
-            view_h: std::cell::Cell::new(0.0),
-            rows_w: std::cell::Cell::new(0.0),
-            rows_h: std::cell::Cell::new(0.0),
-            content_w: std::cell::Cell::new(0.0),
-            pad_r: std::cell::Cell::new(0.0),
-            built_v_over: std::cell::Cell::new(false),
-            built_h_over: std::cell::Cell::new(true),
-        }
-    }
-}
-
-impl ScrollMetrics {
-    #[inline]
-    pub(crate) fn needs_seed(&self) -> bool {
-        self.view_h.get() <= 0.0
-    }
-
-    /// One-shot layout read while `view_h <= 0.0` (before `on_layout_tx` has measured the mounted
-    /// scroll container, or after a fresh state attaches to an already-mounted key). Registers
-    /// zero `memo::layout_with` reads once `view_h > 0.0`.
-    #[inline]
-    pub(crate) fn seed_from_layout(&self, viewport: &str, rows: &str) {
-        if self.view_h.get() > 0.0 {
-            return;
-        }
-        if let Some([_, _, vw, vh]) = rune::memo::layout_with(viewport, |r| r)
-            && vh.is_finite()
-            && vh > 0.0
-        {
-            let vw = if vw.is_finite() && vw > 0.0 { vw } else { 0.0 };
-            self.view_w.set(vw);
-            self.view_h.set(vh);
-        }
-        if let Some([_, _, rw, rh]) = rune::memo::layout_with(rows, |r| r) {
-            if rw.is_finite() && rw > 0.0 {
-                self.rows_w.set(rw);
-            }
-            if rh.is_finite() && rh > 0.0 {
-                self.rows_h.set(rh);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn v_overflows(&self) -> bool {
-        let vh = self.view_h.get();
-        vh > 0.0 && self.rows_h.get() > vh + 0.5
-    }
-
-    #[inline]
-    pub(crate) fn h_overflows(&self, content_w: f32, pad_r: f32) -> bool {
-        let vw = self.view_w.get();
-        vw <= 0.0 || content_w > (vw - pad_r).max(0.0) - 0.5 || self.rows_w.get() > vw + 0.5
-    }
-
-    #[inline]
-    pub(crate) fn begin_build(&self, content_w: f32, pad_r: f32, v_over: bool, h_over: bool) {
-        self.content_w.set(content_w);
-        self.pad_r.set(pad_r);
-        self.built_v_over.set(v_over);
-        self.built_h_over.set(h_over);
-    }
-
-    /// Updates viewport rect from `scroll`'s `on_layout_tx`; returns `true` only when vertical
-    /// overflow or (when `track_h`) horizontal overflow differs from the last built view.
-    #[inline]
-    pub(crate) fn on_view_layout(&self, w: f32, h: f32, track_h: bool) -> bool {
-        let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
-        let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
-        let prev_vw = self.view_w.get();
-        self.view_w.set(w);
-        self.view_h.set(h);
-        // Parent `scroll` reports `on_layout_tx` before child `rows` in pre-order traversal. When
-        // shrinking a fitted `w_full()` list, clamp stale `rows_w` to `w.max(content_w)` until
-        // `rows`'s own `on_layout_tx` fires in the same frame so shrinking never false-flips.
-        let cw = self.content_w.get();
-        if w > 0.0 && w < prev_vw && self.rows_w.get() <= prev_vw + 0.5 {
-            self.rows_w.set(w.max(cw));
-        }
-        let v_flip = self.v_overflows() != self.built_v_over.get();
-        let h_flip = track_h && self.h_overflows(cw, self.pad_r.get()) != self.built_h_over.get();
-        v_flip || h_flip
-    }
-
-    /// Updates rows rect from `rows`'s `on_layout_tx`; returns `true` only when vertical overflow
-    /// or (when `track_h`) horizontal overflow differs from the last built view.
-    #[inline]
-    pub(crate) fn on_rows_layout(&self, w: f32, h: f32, track_h: bool) -> bool {
-        let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
-        let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
-        self.rows_w.set(w);
-        self.rows_h.set(h);
-        let v_flip = self.v_overflows() != self.built_v_over.get();
-        let h_flip = track_h && self.h_overflows(self.content_w.get(), self.pad_r.get()) != self.built_h_over.get();
-        v_flip || h_flip
-    }
-}
-
-/// The bar [`scroll_gutter`] leaves room for, drawn over the viewport's end edge.
-pub fn scroll_bar(p: &Pal) -> rune_kit::ScrollBarStyle {
-    rune_kit::ScrollBarStyle::native(p.border_muted, p.q.border_strong).inside()
-}
-
-/// A changed line's colours (`session-ui/src/pierre/index.ts:39-65,119-157`).
-#[derive(Clone, Copy)]
-pub struct DiffTints {
-    /// The row and its number cell, laid over the diff's background.
-    pub line: Color,
-    /// A changed word's fill and text.
-    pub word: Color,
-    pub word_text: Color,
-    pub number: Color,
-    pub bar: Color,
-}
-
-#[derive(Clone)]
-pub struct CodeLook {
-    pub dark: bool,
-    pub mono: TextStyle,
-    pub mono_small: TextStyle,
-    pub label: TextStyle,
-    pub label_med: TextStyle,
-    pub adv: f32,
-    pub bg: Color,
-    pub header_bg: Color,
-    pub text: Color,
-    /// Code no token colours (Pierre's `editor.foreground`, the v1 `text-base`): a Markdown or
-    /// plain text file's words, and a fold separator's button under the pointer.
-    pub plain: Color,
-    pub muted: Color,
-    pub faint: Color,
-    pub border: Color,
-    pub border_muted: Color,
-    /// An unchanged row under the pointer (Pierre's `lineHoverHighlight: "both"`).
-    pub hover: Color,
-    pub add: DiffTints,
-    pub del: DiffTints,
-    pub empty_bg: Color,
-    /// A selected row and its number cell, and the number's colour.
-    pub selected: Color,
-    pub selected_number: Color,
-    /// Selected text.
-    pub selection: Color,
-    pub match_bg: Color,
-    pub active_match_bg: Color,
-    pub accent: Color,
-    pub syntax: SyntaxTheme,
-    pub version: u64,
-}
-
-fn tint(base: Color, hue: Color, t: f32) -> Color {
-    let [a, b] = [base.to_oklab(), hue.to_oklab()];
-    Color::from_oklab([0, 1, 2, 3].map(|i| if i == 3 { a[3] } else { a[i] + (b[i] - a[i]) * t }))
-}
-
-impl CodeLook {
-    pub fn new(p: &Pal) -> Self {
-        let k = &kit(p);
-        // Desktop draws code on `background-stronger` (session-ui's `--diffs-bg`, `index.ts:33`).
-        let bg = p.code_bg;
-        let dark = p.dark;
-        let d = &p.diff;
-        // Pierre's number cell is the computed weight 440 of the page; IBM Plex Mono's Text cut
-        // draws every weight below 600 (`app/src/index.css`).
-        let mono = TextStyle::new(13.0, 440.0).mono().lh(LINE_H);
-        let mono_small = TextStyle::new(11.5, 400.0).mono().lh(16.0);
-        let label = TextStyle::new(12.5, 450.0).lh(18.0).tracking(-0.04);
-        let label_med = TextStyle::new(12.5, 530.0).lh(18.0).tracking(-0.04);
-        let mut h = DefaultHasher::new();
-        dark.hash(&mut h);
-        for c in [bg, p.text, p.diff_add, p.diff_del, p.info, p.layer1] {
-            [c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
-        }
-        (p.theme, p.generation, opencode_i18n::locale().id()).hash(&mut h);
-        mono.size.to_bits().hash(&mut h);
-
-        Self {
-            dark,
-            mono,
-            mono_small,
-            label,
-            label_med,
-            adv: 0.6 * mono.size,
-            bg,
-            header_bg: p.layer1,
-            text: p.text,
-            plain: p.syntax.parameter,
-            muted: p.muted,
-            faint: p.faint,
-            border: p.border,
-            border_muted: p.border_muted,
-            hover: d.hover,
-            add: DiffTints { line: d.add_row, word: d.add_word, word_text: d.add_word_text, number: d.add_bar, bar: d.add_bar },
-            del: DiffTints { line: d.del_row, word: d.del_word, word_text: d.del_word_text, number: d.del_bar, bar: d.del_bar },
-            empty_bg: d.empty,
-            selected: d.selected,
-            selected_number: p.accent,
-            // `[data-diff]::selection`: `--timeline-quote-background` (session-ui `pierre/index.ts:76-79`).
-            selection: p.timeline_selection,
-            match_bg: tint(bg, p.warning, if dark { 0.28 } else { 0.22 }),
-            active_match_bg: tint(bg, p.warning, if dark { 0.48 } else { 0.38 }),
-            accent: p.info,
-            // Desktop colours code with its own theme's `syntax-*` tokens in every theme
-            // (`OpenCodeTheme`), the default's included.
-            syntax: p.syntax.syntax(SyntaxTheme::from_kit(k), p.diff_add, p.diff_del),
-            version: h.finish(),
-        }
-    }
-
-    /// A line-number cell: Pierre's `[data-column-number]`, 2ch in (`padding-left: 2ch`, room for
-    /// the bar), the number right-aligned in at least 3ch (session-ui's
-    /// `--diffs-min-number-column-width: 3ch`, `index.ts:331`), then 1ch (`padding-inline: 1ch`).
-    pub fn number_w(&self, digits: u32) -> f32 {
-        (NUMBER_INSET + digits.max(3) as f32 + 1.0) * self.adv
-    }
-
-    /// `highlights` coloured, with `bgs` (word changes, find matches) under them: a Markdown
-    /// heading in Desktop's bold mono (its highlight theme's `title`, weight 700). A changed
-    /// word (`word`, its fill and text colour) takes that colour over its syntax colour, as
-    /// session-ui's `[data-diff-span] { color: … !important }` does (`index.ts:148-157`).
-    pub fn spans(&self, len: usize, highlights: &[(Range<usize>, Paint)], bgs: &[(Range<usize>, Color)], word: Option<(Color, Color)>) -> Vec<Span> {
-        let syntax: Vec<(Range<usize>, Color)> = highlights.iter().map(|(r, p)| (r.clone(), self.syntax.paint(*p))).collect();
-        let mut spans = layer_spans(len, &syntax, bgs);
-        for (r, _) in highlights.iter().filter(|(_, p)| *p == Paint::Kind(Syntax::Heading)) {
-            for sp in spans.iter_mut().filter(|sp| r.start <= sp.start as usize && sp.end as usize <= r.end) {
-                sp.weight = Some(700.0);
-            }
-        }
-        if let Some((fill, ink)) = word {
-            for sp in spans.iter_mut().filter(|sp| sp.bg == Some(fill)) {
-                sp.color = Some(ink);
-            }
-        }
-        spans
-    }
-}
-
 /// The language Desktop's diffs and file views colour `path` as (Pierre's file-name map), when
 /// Highlights has a lexer for it.
 pub fn lang_for_path(path: &str) -> Option<&'static str> {
@@ -426,7 +147,7 @@ pub fn lang_for_path(path: &str) -> Option<&'static str> {
 #[derive(Clone, Debug, Default)]
 pub struct SourceLines {
     // Shared, not copied, with the worker that folds them for Find (`file::state::Slab`).
-    text: std::sync::Arc<String>,
+    text: std::sync::Arc<str>,
     /// Byte start offset of each 1-based line inside `text`; line ends are derived from the next
     /// start (or `text.len()`) with trailing `\n` / `\r\n` stripped on lookup (`4 B/line`).
     starts: std::sync::Arc<[u32]>,
@@ -435,32 +156,35 @@ pub struct SourceLines {
 
 impl SourceLines {
     pub fn new(src: &str) -> Self {
-        Self::from_string(src.to_owned())
+        Self::from_arc(std::sync::Arc::from(src))
     }
 
-    /// `new` for text read on a worker, kept rather than copied.
-    pub fn from_string(mut src: String) -> Self {
-        debug_assert!(src.len() <= u32::MAX as usize, "SourceLines text exceeds u32 byte index");
-        shrink_string_slack(&mut src, 1024);
+    /// `new` for text read on a worker, packed into a single-allocation `Arc<str>`.
+    pub fn from_string(src: String) -> Self {
+        Self::from_arc(std::sync::Arc::from(src))
+    }
+
+    fn from_arc(text: std::sync::Arc<str>) -> Self {
+        debug_assert!(text.len() <= u32::MAX as usize, "SourceLines text exceeds u32 byte index");
         let mut starts = Vec::new();
         let mut max_cols = 0u32;
         let mut start = 0usize;
-        for (i, _) in src.match_indices('\n') {
+        for (i, _) in text.match_indices('\n') {
             let Ok(start_u32) = u32::try_from(start) else { break };
-            let end = if src[..i].ends_with('\r') { i - 1 } else { i };
-            max_cols = max_cols.max(visual_columns(&src[start..end]));
+            let end = if text[..i].ends_with('\r') { i - 1 } else { i };
+            max_cols = max_cols.max(visual_columns(&text[start..end]));
             starts.push(start_u32);
             start = i + 1;
         }
-        if start < src.len()
+        if start < text.len()
             && let Ok(start_u32) = u32::try_from(start)
         {
-            let end = if src.ends_with('\r') { src.len() - 1 } else { src.len() };
-            max_cols = max_cols.max(visual_columns(&src[start..end]));
+            let end = if text.ends_with('\r') { text.len() - 1 } else { text.len() };
+            max_cols = max_cols.max(visual_columns(&text[start..end]));
             starts.push(start_u32);
         }
         Self {
-            text: std::sync::Arc::new(src),
+            text,
             starts: starts.into(),
             columns: max_cols,
         }
@@ -489,7 +213,7 @@ impl SourceLines {
             .saturating_add(self.starts.len().saturating_mul(std::mem::size_of::<u32>()))
     }
 
-    pub(crate) fn text_arc(&self) -> std::sync::Arc<String> {
+    pub(crate) fn text_arc(&self) -> std::sync::Arc<str> {
         std::sync::Arc::clone(&self.text)
     }
 
@@ -570,45 +294,4 @@ pub fn report_height<S: 'static>(row: rune::El, record: impl Fn(&mut S, f32) -> 
             tx.live_only();
         }
     })
-}
-
-/// Combines syntax foreground colors with background highlights (word diffs or search matches).
-pub fn layer_spans(
-    len: usize,
-    syntax: &[(Range<usize>, Color)],
-    bgs: &[(Range<usize>, Color)],
-) -> Vec<Span> {
-    if syntax.is_empty() && bgs.is_empty() {
-        return Vec::new();
-    }
-    let mut cuts: Vec<usize> = syntax
-        .iter()
-        .flat_map(|(r, _)| [r.start.min(len), r.end.min(len)])
-        .chain(bgs.iter().flat_map(|(r, _)| [r.start.min(len), r.end.min(len)]))
-        .collect();
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = Vec::new();
-    for pair in cuts.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if a >= b {
-            continue;
-        }
-        let fg = syntax
-            .iter()
-            .find(|(r, _)| r.start <= a && b <= r.end)
-            .map(|(_, c)| *c);
-        let bg = bgs
-            .iter()
-            .rfind(|(r, _)| r.start <= a && b <= r.end)
-            .map(|(_, c)| *c);
-        if fg.is_some() || bg.is_some() {
-            out.push(Span {
-                color: fg,
-                bg,
-                ..Span::new(a, b)
-            });
-        }
-    }
-    out
 }

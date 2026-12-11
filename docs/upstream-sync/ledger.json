@@ -1,27 +1,27 @@
 {
-  "generated_at": "2026-12-10",
+  "generated_at": "2026-12-11",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "9f3a85d5eea6517f4e634681b7b46988021c58d8",
+  "upstream_head": "3d9e6d9b8b799a482668dd970ca8b787d4ff7108",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "66b0cedff1",
-  "post_1114_commit_count": 1760,
-  "post_1114_in_ledger": 540,
-  "post_1114_skipped": 1220,
+  "rune_desktop_head": "b40b696fe3",
+  "post_1114_commit_count": 1817,
+  "post_1114_in_ledger": 550,
+  "post_1114_skipped": 1267,
   "post_1114_skipped_breakdown": {
-    "test-only": 113,
-    "ci-bench-deps": 50,
-    "docs-site-data": 171,
-    "tui-only": 55,
-    "cli-acp-only": 129,
-    "server-core-ai-codemode-internal": 702
+    "test-only": 116,
+    "ci-bench-deps": 51,
+    "docs-site-data": 175,
+    "tui-only": 59,
+    "cli-acp-only": 134,
+    "server-core-ai-codemode-internal": 732
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 561,
+  "total_ledger_rows": 571,
   "status_counts": {
-    "have it": 398,
-    "not applicable": 156,
+    "have it": 405,
+    "not applicable": 159,
     "differs on purpose": 1,
     "partly": 2,
     "missing": 4
@@ -15346,6 +15346,362 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "N/A"
+    },
+    {
+      "id": "UP-541",
+      "window": "post-1120",
+      "pr": 69619,
+      "sha": "f3b39b9241",
+      "title": "feat(app): ship Go notices",
+      "merged": "2026-12-10",
+      "packages": [
+        "app",
+        "cli-rs",
+        "client",
+        "protocol",
+        "schema",
+        "server",
+        "session-ui",
+        "tui"
+      ],
+      "main_files": [
+        "packages/app/src/session/composer/go-limit-tray.tsx",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline/session-timeline-row.tsx",
+        "packages/schema/src/config/flag.ts",
+        "packages/protocol/openapi.json",
+        "packages/client/src/promise/generated/types.ts",
+        "packages/tui/src/component/usage.tsx"
+      ],
+      "summary": "Removes the experimental go_notices feature flag and ships OpenCode Go usage-limit, subscription-standing, and empty-balance notices unconditionally across the composer Go limit tray, session timeline error rows, and TUI, and removes go_notices from schema, OpenAPI, generated client types, and cli-rs flags.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/session/composer/go_limit.rs",
+        "apps/desktop/src/session/meta/flags.rs",
+        "apps/desktop/src/shell/view/session/host.rs",
+        "apps/desktop/src/stories/timeline/turn_errors.rs",
+        "crates/opencode-kit/src/model/go_refusal.rs",
+        "crates/session-view/src/lib.rs",
+        "crates/session-view/src/timeline/row_build.rs",
+        "crates/session-view/src/turn_errors.rs"
+      ],
+      "status_evidence": "Ported in #3259 (5930128695): removes flags::go_notices from apps/desktop/src/session/meta/flags.rs and TimelineHost::go_notices from crates/session-view/src/lib.rs and apps/desktop/src/shell/view/session/host.rs; decodes structured Go notices unconditionally in apps/desktop/src/session/composer/go_limit.rs (on_step_failed and scene fixtures) and renders windowed Go limit and Go access status lines unconditionally in crates/session-view/src/turn_errors.rs and row_build.rs; updates turn_errors stories and go_refusal.rs comments. Schema/protocol/client/cli-rs/server/TUI/e2e hunks are N/A on Rune desktop.",
+      "depends_on": "UP-538",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3259"
+    },
+    {
+      "id": "UP-542",
+      "window": "post-1120",
+      "pr": 69639,
+      "sha": "fdaffb8ed6",
+      "title": "fix(ui): keep dialogs visible on hover in Firefox",
+      "merged": "2026-12-10",
+      "packages": [
+        "app",
+        "ui"
+      ],
+      "main_files": [
+        "packages/ui/src/context/dialog.tsx",
+        "packages/ui/src/overlays/dialog/dialog.css"
+      ],
+      "summary": "Wraps each dialog layer's Kobalte.Overlay backdrop and dialog container inside one position: fixed [data-dialog-portal] box and switches the inner overlay, layer, and dialog-v2 boxes to position: absolute so Firefox's retained display list does not drop sibling fixed boxes during hover repaints, plus a Playwright CSS component test.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Firefox CSS/DOM retained-display-list repaint workaround only: wraps Kobalte.Overlay and [data-dialog-layer] in one position: fixed [data-dialog-portal] container and removes per-layer z-index/fixed positioning in packages/ui/src/context/dialog.tsx:197-235, switches [data-component=\"dialog-overlay\"] and [data-dialog-layer] > [data-component=\"dialog-v2\"] to position: absolute in packages/ui/src/overlays/dialog/dialog.css:3-12, and adds a Playwright CSS/backdrop-dismiss assertion in packages/app/component-tests/dialog-popups.spec.ts:51-62. Rune desktop has no DOM, Kobalte portals, or CSS position: fixed sibling dialog/scrim layers (zero matches for data-dialog-portal, data-dialog-layer, data-dialog-backdrop, dialog-overlay, or dialog-v2 across apps/, crates/, features/, plugins/): desktop overlay stacking layers are declared in apps/desktop/src/shell/overlays.rs:35-74 and rendered natively in apps/desktop/src/shell/view/mod.rs:170-171 via OverlayDispatcher::render_all (crates/opencode-kernel/src/overlay/dispatcher.rs:517-530) and portal::host_layers (crates/opencode-ui/src/portal.rs:29-43); modal dialogs and scrims render as native Rune elements in crates/opencode-ui/src/widgets.rs:123-156 with transitions in crates/opencode-ui/src/dialog.rs:70-77, and narrow sheets render via crates/opencode-ui/src/sheet.rs:20-60. In the wasm32 web target (apps/web/src/lib.rs:1-16, apps/web/src/web.rs:1-22), all app dialogs render inside Rune's canvas; the sole HTML role=\"dialog\" shell card (#stay in apps/web/index.html:40,70-74,314-346) has no backdrop sibling (#status is removed at line 315 before #stay shows, and #notice only shows after #stay is removed). Independently verified against dev 6a441f4641.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-543",
+      "window": "post-1120",
+      "pr": 69096,
+      "sha": "e160cfd448",
+      "title": "feat(core): add Portkey provider",
+      "merged": "2026-12-10",
+      "packages": [
+        "cli-rs",
+        "client",
+        "core",
+        "protocol",
+        "schema"
+      ],
+      "main_files": [
+        "packages/core/src/plugin/provider/portkey.ts",
+        "packages/core/src/plugin/provider/configured.ts",
+        "packages/core/src/plugin/provider.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/protocol/openapi.json",
+        "packages/client/src/promise/generated/types.ts",
+        "packages/cli-rs/crates/api-types/src/types.rs",
+        "packages/cli-rs/crates/local/src/generated/flags.rs",
+        "packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts",
+        "services/site/src/docs/content/providers.mdx"
+      ],
+      "summary": "Adds the server-side Portkey provider plugin with API key, environment variable, optional self-hosted gateway URL form field, and identity auth plus Model Catalog discovery enriched from models.dev behind the experimental portkey server flag, regenerating OpenAPI / TypeScript / cli-rs flag types and provider docs.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side Portkey provider plugin (packages/core/src/plugin/provider/{portkey.ts,configured.ts}, packages/core/src/plugin/provider.ts, and packages/core/test/plugin/provider-portkey.test.ts), experimental portkey server flag (packages/schema/src/config/flag.ts; not a UI flag), provider docs (services/site/src/docs/content/providers.mdx), and 1-line generated ConfigEntry.experimental.portkey flag types in packages/client/src/promise/generated/types.ts, packages/protocol/openapi.json, and packages/cli-rs/crates/{api-types/src/types.rs,local/src/generated/flags.rs,plugin/src/script/opencode-plugin.d.ts} only; zero watched desktop or UI packages touched. Rune desktop stores GET /api/experimental/flag responses dynamically in a BTreeMap<String, bool> (apps/desktop/src/session/meta/flags.rs) with zero references to portkey across apps/, crates/, or features/, and renders /api/integration auth methods (key, env, optional Form fields, OAuth, command) and /api/provider models dynamically from the server (crates/opencode-kit/src/integration.rs, features/connect/src/{catalog.rs,steps/auth.rs,steps/form.rs}) with no client-side portkey gate.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-544",
+      "window": "post-1120",
+      "pr": 69097,
+      "sha": "3e3c22bd3a",
+      "title": "feat(core): add Kong AI Gateway provider",
+      "merged": "2026-12-10",
+      "packages": [
+        "cli-rs",
+        "client",
+        "core",
+        "protocol",
+        "schema"
+      ],
+      "main_files": [
+        "packages/core/src/plugin/provider/kong.ts",
+        "packages/core/src/plugin/provider/configured.ts",
+        "packages/core/src/plugin/provider/openrouter.ts",
+        "packages/core/src/plugin/provider.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/protocol/openapi.json",
+        "packages/client/src/promise/generated/types.ts",
+        "packages/cli-rs/crates/api-types/src/types.rs",
+        "packages/cli-rs/crates/local/src/generated/flags.rs",
+        "packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts",
+        "services/site/src/docs/content/providers.mdx"
+      ],
+      "summary": "Adds the server-side Kong AI Gateway provider plugin with API key (sent via the apikey header), required route URL form field when not preset in config or KONG_BASE_URL, environment variable, and identity auth plus GET /models discovery enriched from models.dev behind the experimental kong server flag, regenerating OpenAPI / TypeScript / cli-rs flag types and provider docs.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side Kong AI Gateway provider plugin (packages/core/src/plugin/provider/{kong.ts,configured.ts,openrouter.ts}, packages/core/src/plugin/provider.ts, and packages/core/test/plugin/provider-kong.test.ts), experimental kong server flag (packages/schema/src/config/flag.ts; not a UI flag), provider docs (services/site/src/docs/content/providers.mdx), and 1-line generated ConfigEntry.experimental.kong flag types in packages/client/src/promise/generated/types.ts, packages/protocol/openapi.json, and packages/cli-rs/crates/{api-types/src/types.rs,local/src/generated/flags.rs,plugin/src/script/opencode-plugin.d.ts} only; zero watched desktop or UI packages touched. Rune desktop stores GET /api/experimental/flag responses dynamically in a BTreeMap<String, bool> (apps/desktop/src/session/meta/flags.rs) with zero references to kong across Rust sources in apps/, crates/, or features/, and renders /api/integration auth methods (key, env, Form fields, OAuth, command) and /api/provider models dynamically from the server (crates/opencode-kit/src/integration.rs, features/connect/src/{catalog.rs,steps/auth.rs,steps/form.rs}) with no client-side kong gate.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-545",
+      "window": "post-1120",
+      "pr": 69626,
+      "sha": "10a905a201",
+      "title": "fix(app): show Go's empty balance notice in the timeline",
+      "merged": "2026-12-10",
+      "packages": [
+        "app",
+        "session-ui",
+        "ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline/go-access.ts",
+        "packages/session-ui/src/timeline/timeline-row.ts",
+        "packages/session-ui/src/timeline/turn-phase-machine.ts",
+        "packages/ui/src/i18n/en.ts"
+      ],
+      "summary": "Turns OpenCode Console HTTP 402 empty-balance refusals (metadata.source go_balance or balance) into inline timeline status lines linking the Add balance step (or noting who can add balance when no step is offered, while falling back to a plain error for unknown actions or non-Console metadata), and adds five Go balance i18n keys.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/session-view/src/timeline/group_hash.rs",
+        "crates/session-view/src/turn_errors.rs"
+      ],
+      "status_evidence": "Ported in #3264 (cc5c1918d9): adds GoAccessKind::{GoBalance, Balance}, GoStepKind::AddBalance, and go_balance_meta in crates/session-view/src/turn_errors.rs for HTTP 402 refusals with GoFundingSource::{GoBalance, Balance} (picking add_balance from action or secondary, falling back to plain error when workspace is absent or has_raw_go_action is true), routes 402 responses through go_access_meta and error(), formats go_action_label and go_access_line with the five new ui.sessionTurn.goAction.addBalance / ui.sessionTurn.goBalance.* keys in crates/opencode-i18n/locales/official/en.json, and hashes failure.status in detail_assistant_hash in crates/session-view/src/timeline/group_hash.rs. SolidJS unit/e2e tests and non-English i18n hunks are N/A on Rune desktop.",
+      "depends_on": "UP-541",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3264"
+    },
+    {
+      "id": "UP-546",
+      "window": "post-1120",
+      "pr": 69666,
+      "sha": "6e0fef168b",
+      "title": "feat(app): links setting picks where links open, and Shift-click opens the other",
+      "merged": "2026-12-10",
+      "packages": [
+        "app",
+        "gui-plugins",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/plugin/render.tsx",
+        "packages/app/src/runtime/plugin/web-href.ts",
+        "packages/gui-plugins/src/browser/i18n/en.ts",
+        "packages/gui-plugins/src/browser/link.ts",
+        "packages/gui-plugins/src/browser/renderer.tsx",
+        "packages/gui-plugins/src/browser/settings.tsx",
+        "packages/plugin/src/gui/registries.ts"
+      ],
+      "summary": "Changes the Settings > Browser links toggle from a switch to an Open links in select (OpenCode or Default browser, persisted under the existing links boolean), makes Shift-click open web links in the opposite browser from the setting, and skips the artifact handler on Shift-click so it falls through to the system browser.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/surfaces/browser/links.rs",
+        "apps/desktop/src/surfaces/browser/mod.rs",
+        "apps/desktop/src/surfaces/files/mod.rs",
+        "apps/desktop/src/surfaces/files/pdf/mod.rs",
+        "apps/desktop/src/surfaces/files/reply.rs",
+        "apps/desktop/src/surfaces/terminal/mod.rs",
+        "crates/opencode-i18n/locales/fill/es.json",
+        "crates/opencode-i18n/locales/fill/zh.json",
+        "crates/opencode-i18n/locales/official/en.json",
+        "features/files/src/host.rs",
+        "features/files/src/links.rs",
+        "plugins/browser/locales/en.json",
+        "plugins/browser/locales/fill/es.json",
+        "plugins/browser/locales/fill/zh.json",
+        "plugins/browser/settings.js"
+      ],
+      "status_evidence": "Ported across #3316 (e152c63957) and #3321 (587bbf0798): replaces the Settings > Browser links switch with an inline Open links in select (OpenCode / Default browser backed by prefs.links) in plugins/browser/settings.js; introduces LinkOpen::{Click, Shift(bool), External} in apps/desktop/src/surfaces/browser/links.rs so Shift-click flips browser_links_enabled() != alternate while Ctrl/Cmd/Alt and middle-click stay external and artifact interception only runs on plain clicks (also guarded in features/files/src/links.rs); updates callers across surfaces/{browser,files,terminal} and syncs settings.links.{title,description,opencode,system} across plugins/browser/locales/{en,fill/es,fill/zh}.json and crates/opencode-i18n/locales/{official/en,fill/es,fill/zh}.json. SolidJS component/unit tests are N/A on Rune desktop.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3316, #3321"
+    },
+    {
+      "id": "UP-547",
+      "window": "post-1120",
+      "pr": 69629,
+      "sha": "2e540907c3",
+      "title": "fix(app): name Go Plus in Go notices",
+      "merged": "2026-12-10",
+      "packages": [
+        "app",
+        "schema",
+        "session-ui",
+        "tui"
+      ],
+      "main_files": [
+        "packages/app/src/session/composer/go-limit-tray.tsx",
+        "packages/schema/src/go-refusal.ts",
+        "packages/session-ui/src/timeline/go-access.ts",
+        "packages/session-ui/src/timeline/timeline-row.ts",
+        "packages/session-ui/src/timeline/turn-phase-machine.ts",
+        "packages/tui/src/component/usage.tsx",
+        "packages/tui/src/util/usage-limits.ts"
+      ],
+      "summary": "Adds GoRefusal.planName so Go Plus (product go-plus) names itself as Go Plus / OpenCode Go Plus alongside Go and Go Teams in composer Go limit/access trays, timeline error rows, and TUI Go notices, replacing boolean goTeams flags with goProduct.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/session/composer/go_limit.rs",
+        "crates/opencode-kit/src/model/go_refusal.rs",
+        "crates/opencode-kit/src/model/mod.rs",
+        "crates/session-view/src/turn_errors.rs"
+      ],
+      "status_evidence": "Ported in #3273 (e7e4317c78): adds GoProduct::{Go, GoPlus, GoTeams} with from_product, plan_name, and opencode_name in crates/opencode-kit/src/model/go_refusal.rs (re-exported in crates/opencode-kit/src/model/mod.rs); replaces product_teams bool with GoProduct on GoNext and updates decode_next, action_label, next_title_and_body, and tray in apps/desktop/src/session/composer/go_limit.rs; replaces go_teams bool with GoProduct on GoLimitMeta and GoAccessMeta and updates go_limit_meta, go_balance_meta, go_access_meta, go_product_name, go_action_label, go_access_line, and error in crates/session-view/src/turn_errors.rs (timeline detail_assistant_hash already hashes failure.body). TUI and SolidJS/Playwright test hunks are N/A on Rune desktop.",
+      "depends_on": "UP-545",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3273"
+    },
+    {
+      "id": "UP-548",
+      "window": "post-1120",
+      "pr": 69720,
+      "sha": "7d6970a9b4",
+      "title": "fix(client): wait for the service's shutdown deadline before SIGKILL",
+      "merged": "2026-12-10",
+      "packages": [
+        "cli",
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/service.ts",
+        "packages/client/src/service-timing.ts",
+        "packages/client/src/effect/service.ts",
+        "packages/cli/src/shutdown-deadline.ts"
+      ],
+      "summary": "Exports shutdownDeadline (10,000 ms) and shutdownLogFlush (1,500 ms) from @opencode/client/service, derives defaultEnsureTiming.stopPollAttempts from Math.ceil((shutdownDeadline + shutdownLogFlush) / stopPollInterval) (230 x 50 ms = 11,500 ms) so stop escalation waits for the service's full shutdown deadline and log flush window before sending SIGKILL, and shares those constants with the CLI shutdown deadline.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/service.rs"
+      ],
+      "status_evidence": "Ported in #3431 (293b973959): defines SHUTDOWN_DEADLINE_MS (10_000), SHUTDOWN_LOG_FLUSH_MS (1_500), and STOP_POLL_INTERVAL_MS (50) in apps/desktop/src/workspace/servers/sidecar/service.rs, computes DEFAULT_TIMING.stop_poll_attempts via (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS).div_ceil(STOP_POLL_INTERVAL_MS) (230 x 50 ms = 11,500 ms) with a compile-time const assertion verifying the 230-attempt / >= 11,500 ms bound, and updates the wait_until_stopped doc comment. CLI teardown deadline wiring (packages/cli/src/shutdown-deadline.ts) is N/A on Rune desktop.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3431"
+    },
+    {
+      "id": "UP-549",
+      "window": "post-1120",
+      "pr": 69590,
+      "sha": "b06f8789c6",
+      "title": "fix(app): align Go limit notice actions and title",
+      "merged": "2026-12-10",
+      "packages": [
+        "app",
+        "session-ui",
+        "ui"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/composer/go-limit-tray.tsx",
+        "packages/app/src/session/composer/region.tsx",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline/go-access.ts",
+        "packages/session-ui/src/timeline/session-timeline-row.tsx",
+        "packages/session-ui/src/timeline/timeline-row.ts",
+        "packages/session-ui/src/timeline/turn-phase-machine.ts",
+        "packages/ui/src/i18n/en.ts"
+      ],
+      "summary": "Aligns OpenCode Go limit notices across the composer tray and timeline: prefixes Go tray titles with OpenCode (including OpenCode Go limit used up.), renders Turn on Use balance before Upgrade to Go Plus on timeline Go limit status lines, avoids dismissing the tray when the session model finishes loading after a history refusal, and recovers fresh (<= 60 s) refused steps from session history once across the app for both the tray and composer prompt recall.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/session/composer/go_limit/mod.rs",
+        "apps/desktop/src/session/composer/go_limit/scenes.rs",
+        "apps/desktop/src/session/composer/go_limit/view.rs",
+        "apps/desktop/src/shell/tick_cadence.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/opencode-kit/src/model/transcript.rs",
+        "crates/session-view/src/turn_errors.rs",
+        "features/history/src/rewind/mod.rs",
+        "features/history/src/rewind/take_back.rs"
+      ],
+      "status_evidence": "Ported in #3243 (fd0058b852): updates session.goBalance.goTitle to \"OpenCode Go limit used up.\" and adds ui.sessionTurn.goLimit.useBalance in crates/opencode-i18n/locales/official/en.json; decodes both extra_usage (use_balance) and upgrade actions in go_limit_meta and renders multiple middle-dot inline links (Turn on Use balance before Upgrade to Go Plus) via status_line in crates/session-view/src/turn_errors.rs; splits go_limit.rs into apps/desktop/src/session/composer/go_limit/{mod,view,scenes}.rs with OpenCode-prefixed tray titles, window-wide handled refusal deduplication keyed on {session_id}:{assistant_id}:{created_ms}, optional Shown::model_key so post-load model resolution does not dismiss the tray, and stamp-gated go_limit.poll (registered under SKIP_QUIET in apps/desktop/src/shell/tick_cadence.rs) recovering fresh (<= 60 s) history refusals once; updates features/history/src/rewind/{mod,take_back}.rs with {session}:{assistant}:{created} recall deduplication, deferred claim until the refused step is in the transcript, staged context check, and recall_recent_limit; stamps a.completed on live session.step.ended / session.step.failed in crates/opencode-kit/src/model/transcript.rs so live and history keys match. SolidJS unit/e2e tests and non-English i18n hunks are N/A on Rune desktop.",
+      "depends_on": "UP-538",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3243"
+    },
+    {
+      "id": "UP-550",
+      "window": "post-1120",
+      "pr": 69737,
+      "sha": "291783a9c2",
+      "title": "fix(app): keep the text after a sign-in notice's link",
+      "merged": "2026-12-10",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/connect/dialog.tsx",
+        "packages/app/src/providers/connect/dialog.standalone.lab.tsx",
+        "packages/app/src/lab/dialog-runtime.tsx"
+      ],
+      "summary": "Splits provider sign-in notices around every http(s):// URL instead of truncating after the first URL, rendering each URL as an inline Learn more external link while preserving text before, between, and after links.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/dialogs/connect.rs",
+        "features/connect/src/steps/auth.rs"
+      ],
+      "status_evidence": "Ported in #3454 (b40b696fe3): replaces split_notice with format_notice in features/connect/src/steps/auth.rs to turn every http(s):// URL in a provider sign-in notice into a common.learnMore link while keeping all text before, between, and after links, wiring every resulting Span and Link onto the connect-notice element in auth_notice (Cursor::Default, open_url); adds the connect-signin-notice-links preview scene in apps/desktop/src/dialogs/connect.rs. SolidJS lab fixtures and Playwright component tests are N/A on Rune desktop.",
+      "depends_on": "UP-537",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3454"
     }
   ],
   "browser_security_review": {

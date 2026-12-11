@@ -12,7 +12,7 @@
 use std::any::{Any, type_name};
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::{Index, IndexMut};
+use std::ops::Index;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::Tracked;
@@ -89,6 +89,7 @@ impl<T: 'static> fmt::Debug for Slot<T> {
 
 #[cold]
 #[inline(never)]
+#[track_caller]
 fn missing_slot<T>(idx: usize) -> ! {
     panic!(
         "StateSlots: slot `{}` (index {idx}) is not registered; register it in Feature::register via builder.register_slot(&SLOT)",
@@ -110,6 +111,27 @@ fn downcast_tracked_mut<T: 'static>(entry: &mut dyn Any) -> &mut Tracked<T> {
         Some(cell) => cell,
         None => unreachable!("Slot<{}> index always maps to Tracked<T>", type_name::<T>()),
     }
+}
+
+#[track_caller]
+fn borrow_ordered<'a, Lo: 'static, Hi: 'static>(
+    entries: &'a mut [Option<Box<dyn Any>>],
+    ilo: usize,
+    ihi: usize,
+) -> (&'a mut Lo, &'a mut Hi) {
+    if ihi >= entries.len() {
+        missing_slot::<Hi>(ihi);
+    }
+    let (left, right) = entries.split_at_mut(ihi);
+    let rlo = match left.get_mut(ilo).and_then(Option::as_deref_mut) {
+        Some(entry) => &mut **downcast_tracked_mut::<Lo>(entry),
+        None => missing_slot::<Lo>(ilo),
+    };
+    let rhi = match right[0].as_deref_mut() {
+        Some(entry) => &mut **downcast_tracked_mut::<Hi>(entry),
+        None => missing_slot::<Hi>(ihi),
+    };
+    (rlo, rhi)
 }
 
 /// Per-window heterogeneous store of [`rune::Tracked`] feature states indexed by static
@@ -162,6 +184,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered in this `StateSlots`.
     #[inline]
+    #[track_caller]
     pub fn get<T: 'static>(&self, slot: &'static Slot<T>) -> &T {
         self.tracked(slot)
     }
@@ -170,6 +193,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered in this `StateSlots`.
     #[inline]
+    #[track_caller]
     pub fn get_mut<T: 'static>(&mut self, slot: &'static Slot<T>) -> &mut T {
         let idx = slot.index();
         match self.entries.get_mut(idx).and_then(Option::as_deref_mut) {
@@ -247,6 +271,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered.
     #[inline]
+    #[track_caller]
     pub fn untracked<T: 'static>(&self, slot: &'static Slot<T>) -> &T {
         Tracked::untracked(self.tracked(slot))
     }
@@ -262,6 +287,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered.
     #[inline]
+    #[track_caller]
     pub fn touch<T: 'static>(&self, slot: &'static Slot<T>) {
         Tracked::touch(self.tracked(slot));
     }
@@ -270,6 +296,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered.
     #[inline]
+    #[track_caller]
     pub fn version<T: 'static>(&self, slot: &'static Slot<T>) -> u64 {
         Tracked::version(self.tracked(slot))
     }
@@ -278,6 +305,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered.
     #[inline]
+    #[track_caller]
     pub fn cell_id<T: 'static>(&self, slot: &'static Slot<T>) -> u64 {
         Tracked::id(self.tracked(slot))
     }
@@ -286,6 +314,7 @@ impl StateSlots {
     ///
     /// Panics if `slot` has not been registered.
     #[inline]
+    #[track_caller]
     pub fn tracked<T: 'static>(&self, slot: &'static Slot<T>) -> &Tracked<T> {
         let idx = slot.index();
         match self.entries.get(idx).and_then(Option::as_deref) {
@@ -305,6 +334,7 @@ impl StateSlots {
     /// [`Tracked`] versions.
     ///
     /// Panics if `a` and `b` refer to the same slot index or either slot is not registered.
+    #[track_caller]
     pub fn get_two_mut<A: 'static, B: 'static>(
         &mut self,
         a: &'static Slot<A>,
@@ -314,32 +344,9 @@ impl StateSlots {
         let ib = b.index();
         assert!(ia != ib, "StateSlots::get_two_mut called with identical slot index {ia}");
         if ia < ib {
-            if ib >= self.entries.len() {
-                missing_slot::<B>(ib);
-            }
-            let (left, right) = self.entries.split_at_mut(ib);
-            let ra = match left.get_mut(ia).and_then(Option::as_deref_mut) {
-                Some(entry) => &mut **downcast_tracked_mut::<A>(entry),
-                None => missing_slot::<A>(ia),
-            };
-            let rb = match right[0].as_deref_mut() {
-                Some(entry) => &mut **downcast_tracked_mut::<B>(entry),
-                None => missing_slot::<B>(ib),
-            };
-            (ra, rb)
+            borrow_ordered::<A, B>(&mut self.entries, ia, ib)
         } else {
-            if ia >= self.entries.len() {
-                missing_slot::<A>(ia);
-            }
-            let (left, right) = self.entries.split_at_mut(ia);
-            let rb = match left.get_mut(ib).and_then(Option::as_deref_mut) {
-                Some(entry) => &mut **downcast_tracked_mut::<B>(entry),
-                None => missing_slot::<B>(ib),
-            };
-            let ra = match right[0].as_deref_mut() {
-                Some(entry) => &mut **downcast_tracked_mut::<A>(entry),
-                None => missing_slot::<A>(ia),
-            };
+            let (rb, ra) = borrow_ordered::<B, A>(&mut self.entries, ib, ia);
             (ra, rb)
         }
     }
@@ -389,15 +396,9 @@ impl<T: 'static> Index<&'static Slot<T>> for StateSlots {
     type Output = T;
 
     #[inline]
+    #[track_caller]
     fn index(&self, slot: &'static Slot<T>) -> &T {
         self.get(slot)
-    }
-}
-
-impl<T: 'static> IndexMut<&'static Slot<T>> for StateSlots {
-    #[inline]
-    fn index_mut(&mut self, slot: &'static Slot<T>) -> &mut T {
-        self.get_mut(slot)
     }
 }
 

@@ -12,6 +12,88 @@ pub(super) mod touch;
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
 
+/// Narrow stamp for untracked `SessionInfo` reads performed by `DockHost` (`dock_parent`,
+/// `dock_session_label`, and `pending_for` family lineage) while permission/question requests
+/// are pending. Returns `0` immediately when no pending requests exist, replacing coarse
+/// `sessions_structural_version` across all loaded sessions.
+fn pending_requests_stamp(s: &App) -> u64 {
+    let pending = rune::Tracked::untracked(&s.pending);
+    let requests = rune::Tracked::untracked(&s.requests);
+    if pending.is_empty() && requests.is_empty() {
+        return 0;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    crate::session_cost::sessions_lineage_version(s).hash(&mut h);
+    for p in pending {
+        let sid = p.session();
+        let info = s.session_untracked(sid);
+        (
+            sid,
+            info.and_then(|i| i.parent.as_deref()),
+            info.map(|i| &*i.title),
+            info.map(|i| i.agent.as_str()),
+        )
+            .hash(&mut h);
+    }
+    if !requests.is_empty() {
+        let mut req_sum = 0u64;
+        for (sid, _) in requests {
+            let mut rh = std::hash::DefaultHasher::new();
+            let info = s.session_untracked(sid);
+            (
+                sid.as_str(),
+                info.and_then(|i| i.parent.as_deref()),
+                info.map(|i| &*i.title),
+                info.map(|i| i.agent.as_str()),
+            )
+                .hash(&mut rh);
+            req_sum = req_sum.wrapping_add(rh.finish());
+        }
+        req_sum.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Compact untracked badge stamp `(free, budget_left_bits)` for `(provider, model_id)` via
+/// binary-search `SharedModels::find_key` and stack-buffered `with_colon_key`, avoiding per-frame
+/// linear catalog scans and translated badge `String` formatting.
+pub(super) fn model_badge_stamp_for(s: &App, provider: &str, model_id: &str) -> Option<(bool, Option<u64>)> {
+    if model_id.is_empty() {
+        return None;
+    }
+    super::header::plugins::with_colon_key(provider, model_id, |key| {
+        let model = s.composer_ext.pickers.catalog_untracked().models.find_key(key)?;
+        let left = (!model.free())
+            .then(|| s.model_budget_left(key).map(f64::to_bits))
+            .flatten();
+        Some((model.free(), left))
+    })
+}
+
+/// Compact untracked stamp `(model_key_hash, budget_left_bits, free)` for the currently selected
+/// model so `composer-dock`, `session`, and `draft` stay live on budget badge changes without
+/// subscribing to coarse `Tracked<PluginHost>` or formatting translated badge strings per frame.
+pub(super) fn selected_model_badge(s: &App) -> Option<(u64, Option<u64>, bool)> {
+    if s.picker_model_presets() {
+        return None;
+    }
+    let model = s.selection().model;
+    if model.id.is_empty() {
+        return None;
+    }
+    super::header::plugins::with_colon_key(&model.provider, &model.id, |key| {
+        let free = s.composer_ext.pickers.catalog_untracked().models.find_key(key)?.free();
+        let left = (!free)
+            .then(|| s.model_budget_left(key).map(f64::to_bits))
+            .flatten();
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        key.hash(&mut h);
+        Some((h.finish(), left, free))
+    })
+}
+
 /// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
 /// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
 /// session subtree without double-hashing `composer_surfaces_version`.
@@ -53,8 +135,8 @@ pub(super) fn composer_dock_hash(
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_chrome, is_child, crate::go_limit::dock_stamp(s), crate::session_cost::sessions_structural_version(s)),
-        (rune::Tracked::id(&s.composer), rune::Tracked::version(&s.composer)),
+        (session_chrome, is_child, (!is_child).then(|| selected_model_badge(s)), crate::go_limit::dock_stamp(s), pending_requests_stamp(s)),
+        (rune::Tracked::id(&s.composer), rune::Tracked::version(&s.composer), composer_launch_token(s)),
     );
     let mut h = std::hash::DefaultHasher::new();
     inputs.hash(&mut h);
@@ -84,6 +166,7 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
             let status = crate::subagents::reply::status_line(s, p, id);
             return col()
                 .key("composer-dock")
+                .transition(Transition::none())
                 .w_full()
                 .center()
                 .px(crate::view::DOCK_SIDE)
@@ -96,7 +179,7 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         let missing = crate::location_missing::replaces_composer(s);
         let (queue, go_tray) = match &*s.route {
             Route::Session { id, .. } if !missing => (
-                Some(col().key("queue-room").w_full().items_center().child(crate::queue::panel(s, p, id, s.busy(id)))),
+                Some(col().key("queue-room").transition(Transition::none()).w_full().items_center().child(crate::queue::panel(s, p, id, s.busy(id)))),
                 crate::go_limit::tray(s, p, id),
             ),
             _ => (None, None),
@@ -110,6 +193,7 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         };
         col()
             .key("composer-dock")
+            .transition(Transition::none())
             .w_full()
             .center()
             .px(crate::view::DOCK_SIDE)
@@ -153,6 +237,21 @@ impl session_view::dock::DockHost for App {
     }
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
         self.pending_for(id).into_iter().cloned().collect()
+    }
+    fn dock_pending_stamp(&self, _id: &str) -> Option<u64> {
+        let pending = rune::Tracked::untracked(&self.pending);
+        if pending.is_empty() {
+            return Some(0);
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        (
+            rune::Tracked::id(&self.pending),
+            rune::Tracked::version(&self.pending),
+            crate::session_cost::sessions_lineage_version(self),
+        )
+            .hash(&mut h);
+        Some(h.finish() | 1)
     }
     fn dock_parent(&self, id: &str) -> Option<String> {
         self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
@@ -205,8 +304,30 @@ impl session_view::dock::DockHost for App {
     }
 }
 
+/// Zero-allocation lookup of the active draft-to-session launch token for `draft_region` and
+/// `composer_dock_hash`, returning `Some(draft_id)` only on `Route::Draft(draft_id)` or a
+/// `Route::Session` promoted directly from `Route::Draft(draft_id)` on this window (and
+/// skipping `Direction::Rtl` where `matched_crop` anchors cropped children to physical `x = 0`).
+pub(super) fn composer_launch_token(s: &App) -> Option<&str> {
+    if !session_view::TimelineHost::smooth_timeline(s)
+        || opencode_i18n::direction() == opencode_i18n::Direction::Rtl
+    {
+        return None;
+    }
+    match rune::Tracked::untracked(&s.route) {
+        Route::Draft(draft) => Some(draft.as_str()),
+        Route::Session { id, server } if server == crate::servers::runtime::active(s) => {
+            rune::Tracked::untracked(&s.queue.starts).launch_token(id)
+        }
+        _ => None,
+    }
+}
+
 impl ComposerHost for App {
     fn composer_docked_actions(&self) -> bool { touch::mounted(self) }
+    fn composer_flight_key(&self) -> Option<String> {
+        composer_launch_token(self).map(|draft| format!("draft-composer-launch:{draft}"))
+    }
     fn composer_active_option(&self) -> Option<String> {
         // When the commands popover's own search input is active, that combobox carries `active_descendant`
         // (`suggestionsOpen` in `packages/app/src/composer/editor/editor.tsx:121-122`, `opencode#67958`).
@@ -452,6 +573,12 @@ impl ComposerHost for App {
             return session_view::pickers::view::triggers(self, p);
         }
         toolbar::items(self, p, scope, queues)
+    }
+    fn composer_toolbar_trailing(&self, p: &Pal, scope: &str) -> Vec<El> {
+        if scope.is_empty() && self.composer_docked_actions() {
+            return Vec::new();
+        }
+        toolbar::trailing(self, p, scope)
     }
     fn composer_below_toolbar(&self, p: &Pal) -> Option<El> {
         crate::dictation::status(self, p)

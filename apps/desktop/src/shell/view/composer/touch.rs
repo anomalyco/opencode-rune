@@ -24,7 +24,7 @@ pub(super) fn mounted(s: &App) -> bool {
         Route::Draft(_) => true,
         Route::Session { id, .. } => (!s.narrow() || s.narrow_view() == crate::narrow::machine::CONVERSATION)
             && crate::session_state::view(s, id) == crate::session_state::View::Session
-            && session_view::dock::shown(s).is_none(),
+            && !s.dock_shown(),
     }
 }
 
@@ -87,7 +87,7 @@ pub(in crate::shell::view) fn bar(s: &App, p: &Pal) -> Option<El> {
     }
     let submit = control(p, "touch-submit", action.label()).radius(12.0).px(16.0).gap(6.0);
     let stop = matches!(action, Delivery::Stop);
-    let ink = if stop { p.text } else { p.q.submit_text };
+    let ink = if stop { p.text } else { session_view::composer::submit_ink(p, p.bg_base, sendable) };
     let submit = if stop { submit.fill(p.layer1) } else { session_view::composer::submit_surface(submit, p, sendable) };
     let mark = icon(if stop { &ic::STOP } else if shell { &ic::ARROW_UNDO_DOWN } else { &ic::ARROW_UP }, 16.0).color(ink);
     let submit = if stop { submit.child(mark).child(text(action.label()).font(LABEL).color(ink)) }

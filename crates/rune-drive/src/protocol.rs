@@ -4,6 +4,13 @@
 
 use serde_json::{Value, json};
 
+/// Builds an error message out of line, so the happy path keeps only a call on its error edges.
+#[cold]
+#[inline(never)]
+fn fail(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// The surface this endpoint declares: it draws pixels, so coordinates and sizes are logical points
 /// and its frame is `ui.captureImage`. It serves none of the terminal surface (`ui.capture`, recording).
 pub(crate) const SURFACE: &str = "image";
@@ -90,7 +97,7 @@ pub(crate) struct Envelope {
 }
 
 pub(crate) fn decode(input: &str) -> Result<Envelope, String> {
-    let value: Value = serde_json::from_str(input).map_err(|error| format!("invalid JSON: {error}"))?;
+    let value: Value = serde_json::from_str(input).map_err(|error| fail(format_args!("invalid JSON: {error}")))?;
     if value["jsonrpc"] != json!("2.0") {
         return Err("jsonrpc: expected \"2.0\"".into());
     }
@@ -100,13 +107,13 @@ pub(crate) fn decode(input: &str) -> Result<Envelope, String> {
     }
     let method = value["method"].as_str().ok_or("method: expected a string")?;
     let params = &value["params"];
-    let object = || params.as_object().ok_or_else(|| format!("{method}: params: expected an object"));
+    let object = || params.as_object().ok_or_else(|| fail(format_args!("{method}: params: expected an object")));
     let text = |key: &str| -> Result<String, String> {
         object()?;
-        params[key].as_str().map(str::to_owned).ok_or_else(|| format!("{method}: params.{key}: expected a string"))
+        params[key].as_str().map(str::to_owned).ok_or_else(|| fail(format_args!("{method}: params.{key}: expected a string")))
     };
     let number = |key: &str| -> Result<f64, String> {
-        params[key].as_f64().filter(|v| v.is_finite()).ok_or_else(|| format!("{method}: params.{key}: expected a number"))
+        params[key].as_f64().filter(|v| v.is_finite()).ok_or_else(|| fail(format_args!("{method}: params.{key}: expected a number")))
     };
     let request = match method {
         "simulation.handshake" => Request::Handshake(params.clone()),
@@ -130,7 +137,7 @@ pub(crate) fn decode(input: &str) -> Result<Envelope, String> {
         "ui.state" => Request::State,
         "ui.snapshot" => Request::Snapshot,
         "ui.captureImage" => Request::CaptureImage,
-        other => return Err(format!("method: unknown simulation UI method {other:?}")),
+        other => return Err(fail(format_args!("method: unknown simulation UI method {other:?}"))),
     };
     Ok(Envelope { id, request })
 }
@@ -156,13 +163,13 @@ fn direction(value: &Value) -> Option<Direction> {
 
 fn mouse(params: &Value) -> Result<Mouse, String> {
     let position = |key: &str| {
-        params[key].as_u64().map(|v| v as f32).ok_or_else(|| format!("ui.mouse: params.{key}: expected a non-negative integer"))
+        params[key].as_u64().map(|v| v as f32).ok_or_else(|| fail(format_args!("ui.mouse: params.{key}: expected a non-negative integer")))
     };
     let button = || match params["button"].as_str() {
         None | Some("left") => Ok(Button::Left),
         Some("middle") => Ok(Button::Middle),
         Some("right") => Ok(Button::Right),
-        Some(other) => Err(format!("ui.mouse: params.button: unknown button {other:?}")),
+        Some(other) => Err(fail(format_args!("ui.mouse: params.button: unknown button {other:?}"))),
     };
     let action = match params["action"].as_str() {
         Some("move") => MouseAction::Move,
@@ -191,21 +198,25 @@ pub(crate) fn handshake(params: &Value, version: &str) -> Result<Value, String> 
     if client["name"].as_str().is_none_or(str::is_empty) || client["version"].as_str().is_none_or(str::is_empty) {
         return Err("simulation.handshake: params.client: expected a non-empty name and version".into());
     }
-    let versions: Vec<u64> = params["offeredVersions"].as_array().map(|v| v.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-    let offered = params["offeredVersions"].as_array().map_or(0, Vec::len);
+    let offered_versions = params["offeredVersions"].as_array();
+    let versions: Vec<u64> = offered_versions.map(|v| v.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    let offered = offered_versions.map_or(0, Vec::len);
     if versions.is_empty() || versions.len() != offered || versions.contains(&0) || (1..versions.len()).any(|i| versions[..i].contains(&versions[i])) {
         return Err("simulation.handshake: params.offeredVersions: expected unique positive integers".into());
     }
     if params["expectedRole"].as_str() != Some("ui") {
-        return Err(format!("Expected simulation endpoint role {}, received ui", params["expectedRole"].as_str().unwrap_or("?")));
+        return Err(fail(format_args!("Expected simulation endpoint role {}, received ui", params["expectedRole"].as_str().unwrap_or("?"))));
     }
     if !versions.contains(&1) {
         return Err("No mutually supported simulation protocol version".into());
     }
-    let required: Vec<&str> = params["requiredCapabilities"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    let missing: Vec<&str> = required.into_iter().filter(|c| !CAPABILITIES.contains(c)).collect();
+    // One pass over the required capabilities, collecting only the missing ones.
+    let missing: Vec<&str> = params["requiredCapabilities"]
+        .as_array()
+        .map(|v| v.iter().filter_map(Value::as_str).filter(|c| !CAPABILITIES.contains(c)).collect())
+        .unwrap_or_default();
     if !missing.is_empty() {
-        return Err(format!("Simulation endpoint is missing required capabilities: {}", missing.join(", ")));
+        return Err(fail(format_args!("Simulation endpoint is missing required capabilities: {}", missing.join(", "))));
     }
     Ok(json!({
         "protocolVersion": 1,

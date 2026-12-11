@@ -117,15 +117,6 @@ pub fn format_in(locale: usize, style: Style, at: Moment) -> String {
     out
 }
 
-/// The name of `month` (1–12) of the locale's calendar on its own (`{ month: "short" }`).
-pub fn month_name(month: u32, width: Width) -> &'static str {
-    let names = match width {
-        Width::Short => t!("intl.date.months.short"),
-        Width::Long => t!("intl.date.months.long"),
-    };
-    nth(names, month)
-}
-
 /// The name of `weekday` (0 for Sunday) on its own (`{ weekday: "short" }`).
 pub fn weekday_name(weekday: u32, width: Width) -> &'static str {
     let names = match width {
@@ -212,8 +203,21 @@ fn nth(list: &'static str, n: u32) -> &'static str {
 
 /// `text` with its ASCII digits in the locale's own (`۱۴۰۵`, `১২`).
 fn digits(locale: usize, text: String) -> String {
-    let local: Vec<char> = I18N.text_in(locale, key!("intl.date.digits")).chars().collect();
-    if local.len() != 10 || local[0] == '0' {
+    let raw = I18N.text_in(locale, key!("intl.date.digits"));
+    // Latin digits (most locales) keep `text` before any scan.
+    if raw.starts_with('0') {
+        return text;
+    }
+    // Exactly ten digits, on the stack.
+    let mut chars = raw.chars();
+    let mut local = ['0'; 10];
+    for slot in &mut local {
+        let Some(c) = chars.next() else {
+            return text;
+        };
+        *slot = c;
+    }
+    if chars.next().is_some() {
         return text;
     }
     text.chars().map(|c| c.to_digit(10).map_or(c, |d| local[d as usize])).collect()

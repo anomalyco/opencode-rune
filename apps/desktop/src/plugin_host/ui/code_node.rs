@@ -4,13 +4,14 @@
 //! `CodeDocument`, backed by an entry- and byte-bounded thread-local highlight cache.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use opencode_code_view::{CodeLook, HighlightChunk, LINE_H, SourceLines, lang_for_path};
 use rune::{El, col, el, row, text};
 use rune_psychoscript::NodeArgs;
+use rustc_hash::FxHashMap;
 
 use crate::App;
 use crate::palette::{Pal, pal};
@@ -18,6 +19,7 @@ use crate::plugin_host::cx;
 
 const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const TRIM_CACHE_BYTES: usize = 512 * 1024;
 const MAX_CACHE_ITEM_BYTES: usize = 256 * 1024;
 const MAX_SNIPPET_LINES: u32 = 2_000;
 const MAX_SNIPPET_BYTES: usize = 512 * 1024;
@@ -31,7 +33,8 @@ struct CachedSnippet {
 
 #[derive(Default)]
 struct SnippetCache {
-    map: HashMap<u64, CachedSnippet>,
+    /// Keyed by an already-mixed `DefaultHasher` digest of `(content, lang)` (`cache_key`).
+    map: FxHashMap<u64, CachedSnippet>,
     order: VecDeque<u64>,
     total_bytes: usize,
 }
@@ -45,6 +48,53 @@ impl SnippetCache {
         true
     }
 
+    fn shrink_slack(&mut self) {
+        if self.map.is_empty() {
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+            if self.order.capacity() > 0 {
+                self.order.shrink_to_fit();
+            }
+        } else {
+            if self.map.capacity() > self.map.len().saturating_mul(2).max(16) {
+                self.map.shrink_to(self.map.len().max(8));
+            }
+            if self.order.capacity() > self.order.len().saturating_mul(2).max(16) {
+                self.order.shrink_to(self.order.len().max(8));
+            }
+        }
+    }
+
+    fn trim(&mut self, max_bytes: usize) -> bool {
+        let before = self.map.len();
+        if max_bytes == 0 {
+            self.map.clear();
+            self.order.clear();
+            self.total_bytes = 0;
+        } else {
+            while self.total_bytes > max_bytes && self.evict_one() {}
+        }
+        self.shrink_slack();
+        self.map.len() != before
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        if self.map.is_empty() && self.map.capacity() == 0 && self.order.capacity() == 0 {
+            return 0;
+        }
+        let table = self
+            .map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<CachedSnippet>() + 1)
+            .saturating_add(self.order.capacity().saturating_mul(std::mem::size_of::<u64>()));
+        self.map.values().fold(table, |acc, item| {
+            acc.saturating_add(item.source.estimated_bytes())
+                .saturating_add(item.chunk.estimated_bytes())
+                .saturating_add(item.lang.as_ref().map_or(0, String::capacity))
+        })
+    }
+
     fn get_or_build(&mut self, key: u64, content: &str, lang: Option<&str>) -> (SourceLines, Arc<HighlightChunk>) {
         if let Some(hit) = self.map.get(&key)
             && hit.lang.as_deref() == lang
@@ -55,7 +105,7 @@ impl SnippetCache {
         let source = SourceLines::new(content);
         let total = source.len().clamp(1, MAX_SNIPPET_LINES);
         let chunk = HighlightChunk::from_source(lang, source.text(), 1, total);
-        let approx_bytes = content.len().saturating_add(chunk.estimated_bytes()).max(256);
+        let approx_bytes = source.estimated_bytes().saturating_add(chunk.estimated_bytes()).max(256);
         if content.len() <= MAX_CACHE_ITEM_BYTES {
             if let Some(old) = self.map.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
@@ -82,6 +132,22 @@ impl SnippetCache {
 
 thread_local! {
     static CACHE: RefCell<SnippetCache> = RefCell::new(SnippetCache::default());
+}
+
+/// Trims the UI-thread `ui.code` syntax-highlight cache (`0 B` when `clear_all`, `512 KiB`
+/// otherwise) and shrinks freed table slack.
+pub(crate) fn trim_cache(clear_all: bool) -> bool {
+    let limit = if clear_all { 0 } else { TRIM_CACHE_BYTES };
+    CACHE
+        .try_with(|c| c.try_borrow_mut().is_ok_and(|mut cache| cache.trim(limit)))
+        .unwrap_or(false)
+}
+
+/// Approximate UI-thread heap bytes retained by the `ui.code` highlight cache.
+pub(crate) fn estimated_bytes() -> usize {
+    CACHE
+        .try_with(|c| c.try_borrow().map_or(0, |cache| cache.estimated_bytes()))
+        .unwrap_or(0)
 }
 
 fn resolve_lang(raw: Option<&str>) -> Option<String> {

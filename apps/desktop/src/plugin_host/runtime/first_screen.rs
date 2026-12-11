@@ -34,6 +34,29 @@ use crate::route::Route;
 
 use super::sources;
 
+/// Stored `(plugin, instance)` tabs in `session`'s currently visible side/split or bottom panes.
+/// Uses untracked reads so dormancy checks and route/boot planning never dirty `Tracked` state.
+pub(super) fn shown_panel_tabs<'a>(app: &'a App, session: &str) -> Vec<(&'a str, &'a str)> {
+    let side_state = app.kernel.slots.untracked(&crate::panels::SIDE);
+    let Some(side) = side_state.sessions.get(app.panel_root(session)) else {
+        return Vec::new();
+    };
+    let side_open = if rune::Tracked::untracked(&app.settings).shared_side_panel {
+        side_state.shared_open.unwrap_or(false)
+    } else {
+        side.visibility.open()
+    };
+    let tabs = &side.tab_state.tabs;
+    tabs.all
+        .iter()
+        .filter(|k| match tabs.panes.get(*k).copied().unwrap_or(SessionPane::Side) {
+            SessionPane::Bottom => side.bottom_open,
+            _ => side_open,
+        })
+        .filter_map(|k| crate::panels::tabs::split_panel_key(k))
+        .collect()
+}
+
 /// Whether `record`'s recorded `file_viewers` match any open `file://<path>` tab instance.
 /// Returns `true` conservatively when a viewer entry lacks a plain non-empty `extensions` list
 /// and at least one file path tab is open.
@@ -121,7 +144,6 @@ fn app_half_only_record<'a>(
     if crate::flag("--plugins-eager")
         || found.tier != crate::plugin_host::Tier::Bundled
         || found.manifest.app.is_none()
-        || app.settings_open()
     {
         return None;
     }
@@ -134,6 +156,9 @@ fn app_half_only_record<'a>(
     }
     let hash = sources::files_hash(id, &found.origin, found.tier)?;
     let rec = app.plugins.dormant.kept(id, &hash)?;
+    if super::dormant_sweep::record_matches_active_settings_page(app, id, rec) {
+        return None;
+    }
     if is_server_source && super::dormant_sweep::route_on_non_ready_server_cover(app, id, Some(rec)) {
         return None;
     }
@@ -259,16 +284,7 @@ pub(super) fn plan(app: &App, builtins: &[sources::Found]) -> Plan {
     } else {
         side.is_some_and(|st| st.visibility.open())
     };
-    let shown_tabs: Vec<(&str, &str)> = side
-        .map(|side| {
-            let tabs = &side.tab_state.tabs;
-            let shown = |key: &String| match tabs.panes.get(key).copied().unwrap_or(SessionPane::Side) {
-                SessionPane::Bottom => side.bottom_open,
-                _ => side_open,
-            };
-            tabs.all.iter().filter(|k| shown(k)).filter_map(|k| crate::panels::tabs::split_panel_key(k)).collect()
-        })
-        .unwrap_or_default();
+    let shown_tabs = shown_panel_tabs(app, session);
     let with_tabs: Vec<&str> = shown_tabs.iter().map(|&(plugin, _)| plugin).collect();
     let file_instances: Vec<&str> = shown_tabs.iter().filter_map(|&(plugin, inst)| (plugin == "file").then_some(inst)).collect();
     let has_file_path = file_instances.iter().any(|inst| inst.starts_with("//") && inst.len() > 2);
@@ -301,24 +317,52 @@ pub(super) fn messages_have_code_block(messages: &[Message], languages: &[&str],
         return false;
     }
     let mut scanned: usize = 0;
-    let mut check = |text: &str| -> bool {
-        if text.len() > budget_bytes.saturating_sub(scanned) {
+    let check_str = |scanned: &mut usize, text: &str| -> bool {
+        if text.len() > budget_bytes.saturating_sub(*scanned) {
             return true;
         }
-        scanned += text.len();
+        *scanned += text.len();
         languages.iter().any(|lang| fenced(text.as_bytes(), lang))
     };
+    let check_prose = |scanned: &mut usize, text: &opencode_kit::model::ProseText| -> bool {
+        if text.is_settled() && !text.may_have_fence() {
+            return false;
+        }
+        if text.len() > budget_bytes.saturating_sub(*scanned) {
+            return true;
+        }
+        if !text.may_have_fence() {
+            *scanned += text.len();
+            return false;
+        }
+        check_str(scanned, &text.as_cow())
+    };
+    let check_reasoning = |scanned: &mut usize, text: &opencode_kit::model::ReasoningText| -> bool {
+        if text.is_settled() && !text.may_have_fence() {
+            return false;
+        }
+        if text.len() > budget_bytes.saturating_sub(*scanned) {
+            return true;
+        }
+        if !text.may_have_fence() {
+            *scanned += text.len();
+            return false;
+        }
+        check_str(scanned, &text.as_cow())
+    };
     messages.iter().rev().any(|msg| match msg {
-        Message::User { text, .. } => check(text),
+        Message::User { text, .. } => check_prose(&mut scanned, text),
         Message::Assistant(a) => a.parts.iter().rev().any(|part| match part {
-            Part::Text { text } | Part::Reasoning { text, .. } => check(text),
+            Part::Text { text } => check_prose(&mut scanned, text),
+            Part::Reasoning { text, .. } => check_reasoning(&mut scanned, text),
             Part::Tool(_) => false,
         }),
         Message::Note { text, step, .. } => {
             step.parts.iter().rev().any(|part| match part {
-                Part::Text { text } | Part::Reasoning { text, .. } => check(text),
+                Part::Text { text } => check_prose(&mut scanned, text),
+                Part::Reasoning { text, .. } => check_reasoning(&mut scanned, text),
                 Part::Tool(_) => false,
-            }) || check(text)
+            }) || check_str(&mut scanned, text)
         }
         Message::Compaction(_) | Message::Notice(_) => false,
     })

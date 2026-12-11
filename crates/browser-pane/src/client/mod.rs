@@ -23,7 +23,7 @@ use crate::installer::EngineStatus;
 use crate::mach_pipe::MachReceiver;
 #[cfg(feature = "engine")]
 use crate::machine::UpdateCheck;
-use crate::machine::{EngineCaps, EngineEffect, EngineEvent, SharedEngine};
+use crate::machine::{EngineCaps, EngineEffect, EngineEvent, EngineProbe, SharedEngine};
 use crate::protocol::{
     ContextKind, CursorKind, DownloadFile, DownloadSaveRequest, EngineMsg, HostMsg,
     PageContextMenu, PickedElement, PreviewKindTag, PreviewSpec, RemoteProxyConfig,
@@ -100,13 +100,6 @@ impl BrowserTab {
         self.residency
     }
 
-    /// The pixel size the engine renders this tab's frames at: its viewport in whole points (the
-    /// engine's view rect) times its scale.
-    pub fn frame_px(&self) -> (u32, u32) {
-        let px = |pt: f32| (pt.round().max(1.0) * self.scale).ceil() as u32;
-        (px(self.viewport_pt.0), px(self.viewport_pt.1))
-    }
-
     /// Active `(emulation_scale, is_mobile)` for pointer resolution (`chromium.ts:2486-2499`).
     pub fn emulation_info(&self) -> (f64, bool) {
         self.device.as_ref().map_or((1.0, false), |d| {
@@ -123,16 +116,64 @@ impl BrowserTab {
             .map(|d| (d.clone(), d.fit([self.viewport_pt.0, self.viewport_pt.1])))
     }
 
-    pub(super) fn fail_refusal(&mut self, reason: impl Into<String>) {
+    pub(crate) fn fail_refusal(&mut self, reason: impl Into<String>) {
         self.loading = false;
         self.refusal = Some(reason.into());
         self.rejected = self.rejected.saturating_add(1);
     }
 
-    pub(super) fn abort_pending_open(&mut self, reason: impl Into<String>) {
+    pub(crate) fn abort_pending_open(&mut self, reason: impl Into<String>) {
         self.url = "about:blank".into();
         self.has_engine_tab = false;
         self.fail_refusal(reason);
+    }
+
+    /// Reclaims excess heap capacity on an already-hibernated tab while preserving its UI
+    /// metadata, downloads, and prompt state. Never modifies live/hidden/frozen tabs.
+    pub fn compact_hibernated(&mut self) {
+        if !self.residency.is_hibernated() {
+            return;
+        }
+        match &mut self.find {
+            crate::find::FindState::Closed { query }
+            | crate::find::FindState::Editing { query }
+            | crate::find::FindState::Searching { query }
+            | crate::find::FindState::Found { query, .. } => {
+                if query.capacity() > query.len() {
+                    query.shrink_to_fit();
+                }
+            }
+        }
+        self.prompts.visit_permissions.shrink_to_fit();
+        self.prompts.auth_attempts.shrink_to_fit();
+        self.prompts.auth_dismissed.shrink_to_fit();
+        if self.url.capacity() > self.url.len() {
+            self.url.shrink_to_fit();
+        }
+        if self.title.capacity() > self.title.len() {
+            self.title.shrink_to_fit();
+        }
+        if let Some(fav) = &mut self.favicon
+            && fav.capacity() > fav.len()
+        {
+            fav.shrink_to_fit();
+        }
+        if let Some(err) = &mut self.load_error
+            && err.capacity() > err.len()
+        {
+            err.shrink_to_fit();
+        }
+        if let Some(refusal) = &mut self.refusal
+            && refusal.capacity() > refusal.len()
+        {
+            refusal.shrink_to_fit();
+        }
+        if self.files.capacity() > self.files.len() {
+            self.files.shrink_to_fit();
+        }
+        if self.file_roots.capacity() > self.file_roots.len() {
+            self.file_roots.shrink_to_fit();
+        }
     }
 }
 
@@ -162,8 +203,12 @@ pub struct BrowserHost {
     pub(crate) dmabuf_pools: Arc<Mutex<Option<Arc<Mutex<crate::dmabuf::Pools>>>>>,
     /// Shared sidecar connection state (`generation`, `status`, `outbox`, child PID, and early opens).
     pub(crate) shared: Arc<Mutex<SharedEngine>>,
+    /// Lock-free atomic mirror of `SharedEngine`'s hot poll flags and `status_seq`.
+    pub(crate) shared_probe: EngineProbe,
     /// Status last observed by `poll()`, for change detection in `quiet()` and `poll()`.
     pub(crate) last_polled_status: EngineStatus,
+    /// `SharedEngine::status_seq` at which `last_polled_status` was verified equal and not `RetryFresh`.
+    pub(crate) last_polled_seq: std::cell::Cell<u64>,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) inbox_tx: Sender<EngineMsg>,
     inbox_rx: Receiver<EngineMsg>,
@@ -220,7 +265,7 @@ pub struct BrowserHost {
     /// The scheme pages draw in: 0 not given yet, 1 light, 2 dark.
     color_scheme: std::sync::atomic::AtomicU8,
     /// Target OSR frame rate matching the window's display refresh rate in Hz (0 = not given yet).
-    display_fps: std::sync::atomic::AtomicU32,
+    pub(crate) display_fps: std::sync::atomic::AtomicU32,
     /// The last laid-out page size, so a new tab opens at it instead of 800 × 600 and a resize.
     pub(crate) last_viewport: ((f32, f32), f32),
     #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -255,6 +300,8 @@ impl BrowserHost {
     pub fn new() -> Self {
         let (inbox_tx, inbox_rx) = mpsc::channel();
         let initial_status = Self::initial_status();
+        let shared_engine = SharedEngine::new(initial_status.clone());
+        let shared_probe = shared_engine.probe();
         Self {
             tabs: Vec::new(),
             focused_tab: None,
@@ -264,8 +311,10 @@ impl BrowserHost {
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(all(feature = "engine", target_os = "linux"))]
             dmabuf_pools: Arc::new(Mutex::new(None)),
-            last_polled_status: initial_status.clone(),
-            shared: Arc::new(Mutex::new(SharedEngine::new(initial_status))),
+            last_polled_status: initial_status,
+            last_polled_seq: std::cell::Cell::new(0),
+            shared: Arc::new(Mutex::new(shared_engine)),
+            shared_probe,
             inbox_tx,
             inbox_rx,
             held: Default::default(),
@@ -342,7 +391,18 @@ impl BrowserHost {
         }
         let fps = (hz.round() as u32).clamp(60, 240);
         if self.display_fps.swap(fps, std::sync::atomic::Ordering::Relaxed) != fps {
-            self.send(HostMsg::SetFrameRate { fps });
+            self.send_display_fps(fps);
+        }
+    }
+
+    pub(crate) fn send_display_fps(&self, fps: u32) {
+        for tab in &self.tabs {
+            if tab.has_engine_tab {
+                self.send(HostMsg::SetFrameRate { tab_id: Some(tab.id), fps });
+            }
+        }
+        if let crate::extensions::PopupState::Open { tab_id, .. } = &self.extensions.popup {
+            self.send(HostMsg::SetFrameRate { tab_id: Some(*tab_id), fps });
         }
     }
 
@@ -386,19 +446,6 @@ impl BrowserHost {
         self.caps.preview()
     }
 
-    /// Keeps the engine's cookies and sign-ins in `dir` instead of this app's own profile
-    /// (`OPENCODE_BROWSER_PROFILE` in the environment still wins). Takes effect at the next spawn.
-    pub fn set_profile_dir(&mut self, dir: PathBuf) {
-        self.profile_dir = Some(dir);
-    }
-
-    /// Marks a mock tab loading or done (stories and tests).
-    pub fn set_mock_loading(&mut self, id: u64, loading: bool) {
-        if let Some(t) = self.tab_mut(id) {
-            t.loading = loading;
-        }
-    }
-
     pub fn set_shell_shortcut(&mut self, check: fn(&KeyEvent) -> bool) {
         self.shell_shortcut = Some(check);
     }
@@ -427,17 +474,6 @@ impl BrowserHost {
 
     #[cfg(not(feature = "engine"))]
     pub fn network_changed(&self) {}
-
-    pub fn with_socket(socket: PathBuf) -> Self {
-        let mut h = Self::new();
-        h.socket_override = Some(socket);
-        #[cfg(feature = "engine")]
-        {
-            h.last_polled_status = EngineStatus::Unchecked;
-            h.lock_shared().step(EngineEvent::MockStatus(EngineStatus::Unchecked));
-        }
-        h
-    }
 
     pub fn has_socket_override(&self) -> bool {
         self.socket_override.is_some()
@@ -497,23 +533,41 @@ impl BrowserHost {
         self.tabs.iter().any(|t| t.id == id)
     }
 
-    pub fn retry_install(&mut self) {
-        self.start_install();
-    }
-
     pub fn shutdown_sidecar(&mut self) {
         self.close_extension_popup_inner(false, false);
         let effect = self.lock_shared().step(EngineEvent::Shutdown);
         #[cfg(feature = "engine")]
-        {
-            let active_sock = match &effect {
-                EngineEffect::Shutdown { sock, .. } => sock.clone(),
-                _ => None,
-            };
-            if let Some(sock) = active_sock.or_else(|| self.engine_socket().ok()) {
+        if let EngineEffect::Shutdown { outbox, sock, unlink_default, tx_done, sidecar } = effect {
+            let target = sock.or_else(|| unlink_default.then(|| self.engine_socket().ok()).flatten());
+            if let Some(sock) = target {
                 std::fs::remove_file(sock).ok();
             }
+            const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+            let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+            let mut shutdown_sent = false;
+            if let Some(tx) = outbox {
+                let queued = tx.send(HostMsg::Shutdown).is_ok();
+                drop(tx);
+                if queued && let Some(done) = tx_done {
+                    let (lock, cvar) = &*done;
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    let (state, _) = cvar
+                        .wait_timeout_while(guard, remaining, |s| *s == crate::machine::TxState::Running)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    shutdown_sent = *state == crate::machine::TxState::ShutdownSent;
+                }
+            }
+            if let Some(sidecar) = sidecar {
+                let wait = if shutdown_sent {
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                } else {
+                    std::time::Duration::ZERO
+                };
+                crate::transport::wait_exit_or_kill(sidecar, wait);
+            }
         }
+        #[cfg(not(feature = "engine"))]
         if let EngineEffect::Shutdown { outbox: Some(tx), .. } = effect {
             tx.send(HostMsg::Shutdown).ok();
         }
@@ -523,6 +577,15 @@ impl BrowserHost {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         id
+    }
+
+    pub(crate) fn alloc_tab_surface(&mut self, surface: TabSurface) -> (u64, TabSurface) {
+        let id = self.alloc_tab_id();
+        if let Some(w) = &self.waker {
+            frame::wake_window(&surface, w);
+        }
+        self.surfaces.lock().unwrap_or_else(PoisonError::into_inner).insert(id, surface.clone());
+        (id, surface)
     }
 
     pub(crate) fn alloc_request_id(&mut self) -> u64 {
@@ -536,12 +599,14 @@ impl BrowserHost {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[inline]
     pub(crate) fn is_connected(&self) -> bool {
-        self.lock_shared().is_connected()
+        self.shared_probe.load().connected
     }
 
     pub(crate) fn send(&self, msg: HostMsg) {
-        if let Some(tx) = self.lock_shared().outbox() {
+        let guard = self.lock_shared();
+        if let Some(tx) = guard.outbox() {
             tx.send(msg).ok();
         }
     }

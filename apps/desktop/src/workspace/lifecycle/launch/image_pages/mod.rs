@@ -67,11 +67,40 @@ pub(crate) fn first_frame() {
 /// Runs of pages, as `(first page from the image's base, pages)`, in address order.
 pub(super) type Runs = Vec<(u32, u32)>;
 
+/// Provenance-preserving base pointer of the process-lifetime mapped executable or library image.
+#[derive(Clone, Copy)]
+pub(super) struct ImageBase(*const u8);
+
+// SAFETY: Points to the process-lifetime immutable mapped executable/DLL image in this address space.
+#[allow(unsafe_code)]
+unsafe impl Send for ImageBase {}
+// SAFETY: Shared readers only compute byte offsets inside the process-lifetime mapped image.
+#[allow(unsafe_code)]
+unsafe impl Sync for ImageBase {}
+
+impl ImageBase {
+    #[inline]
+    pub(super) const fn from_ptr(ptr: *const u8) -> Self {
+        Self(ptr)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn addr(self) -> usize {
+        self.0.addr()
+    }
+
+    #[inline]
+    pub(super) fn at(self, byte_offset: usize) -> *const u8 {
+        self.0.wrapping_byte_add(byte_offset)
+    }
+}
+
 /// The exe as loaded: where, page size, which build (`stamp` + `size` stored in `RLP2`), total
 /// addressable page span (`pages`), and readable non-writable non-discardable code/constants
 /// sections as `(first page, pages)` from its base.
 pub(super) struct Image {
-    pub(super) base: usize,
+    pub(super) base: ImageBase,
     pub(super) page: usize,
     pub(super) stamp: u32,
     pub(super) size: u32,
@@ -319,13 +348,16 @@ fn write_list(path: &std::path::Path, runs: &[(u32, u32)], image: &Image) {
     // Written beside under a PID-tagged name and renamed so concurrent launches never collide on
     // the temp file and readers see either the old list or the new.
     let partial = path.with_file_name(format!("launch-pages.bin.{}.new", std::process::id()));
-    if std::fs::write(&partial, encode(runs, image)).is_ok() {
-        if std::fs::rename(&partial, path).is_err() {
-            std::fs::remove_file(&partial).ok();
-        }
-    } else {
-        std::fs::remove_file(&partial).ok();
+    if std::fs::write(&partial, encode(runs, image)).is_err() || std::fs::rename(&partial, path).is_err() {
+        discard_partial(&partial);
     }
+}
+
+/// Removes the temp list a failed write or rename left behind (the rare path, kept out of line).
+#[cold]
+#[inline(never)]
+fn discard_partial(partial: &std::path::Path) {
+    std::fs::remove_file(partial).ok();
 }
 
 /// Whether `page` lies in a readable, non-writable, non-discardable section of `image`.
@@ -367,7 +399,7 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
         // SAFETY: `page` is verified against `image.pages` and `readable(image, page)` (a readable,
         // non-writable, non-discardable code/constants section of this image), which stays mapped
         // and readable for the life of the process.
-        std::hint::black_box(unsafe { std::ptr::read_volatile((image.base + page as usize * image.page) as *const u8) });
+        std::hint::black_box(unsafe { std::ptr::read_volatile(image.base.at(page as usize * image.page)) });
         if started.elapsed() >= AWAY {
             slow += 1;
             // Enough to say so: each further sample of an exe that is away waits on the disk

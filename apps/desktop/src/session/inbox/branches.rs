@@ -1,6 +1,6 @@
 //! Per-directory Git branch lookups for Inbox, Home, and draft pickers (`InboxBranchEntry`).
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use opencode_kit::servers::ServerKey;
 use rune::Tx;
+use rustc_hash::FxHashMap;
 
 use crate::Source;
 
@@ -143,7 +144,7 @@ fn next_branches_id() -> u64 {
 pub struct Branches {
     id: u64,
     version: u64,
-    by_dir: HashMap<BranchKey, Branch>,
+    by_dir: FxHashMap<BranchKey, Branch>,
     queue: Vec<(BranchKey, String)>,
     local_observed: Vec<(BranchKey, String)>,
     landed: Arc<Mutex<Vec<BranchResult>>>,
@@ -155,7 +156,7 @@ impl Default for Branches {
         Self {
             id: next_branches_id(),
             version: 0,
-            by_dir: HashMap::new(),
+            by_dir: FxHashMap::default(),
             queue: Vec::new(),
             local_observed: Vec::new(),
             landed: Arc::default(),
@@ -164,10 +165,54 @@ impl Default for Branches {
     }
 }
 
+fn branch_server_key_bytes(k: &ServerKey, seen: &mut std::collections::HashSet<usize>) -> usize {
+    if seen.insert(Arc::as_ptr(&k.0).cast::<()>().addr()) { k.0.len() } else { 0 }
+}
+
 impl Branches {
     /// Monotonic `(instance_id, version)` bumped whenever a resolved `Branch::Ok(_)` entry changes.
     pub(crate) fn version(&self) -> (u64, u64) {
         (self.id, self.version)
+    }
+
+    /// Approximate heap bytes retained by branch lookup tables, pending queues, and landed results.
+    pub(crate) fn estimated_bytes(&self, seen_bytes: &mut std::collections::HashSet<usize>) -> usize {
+        let mut total = self
+            .by_dir
+            .capacity()
+            .saturating_mul(size_of::<BranchKey>() + size_of::<Branch>() + 1);
+        for ((srv, dir), branch) in &self.by_dir {
+            total = total
+                .saturating_add(branch_server_key_bytes(srv, seen_bytes))
+                .saturating_add(dir.capacity())
+                .saturating_add(match branch {
+                    Branch::Ok(GitHead::Branch(b)) => b.capacity(),
+                    Branch::Retrying { dir, .. } => dir.capacity(),
+                    _ => 0,
+                });
+        }
+        for q in [&self.queue, &self.local_observed] {
+            total = total.saturating_add(q.capacity().saturating_mul(size_of::<(BranchKey, String)>()));
+            for ((srv, norm), raw) in q {
+                total = total
+                    .saturating_add(branch_server_key_bytes(srv, seen_bytes))
+                    .saturating_add(norm.capacity())
+                    .saturating_add(raw.capacity());
+            }
+        }
+        if let Ok(landed) = self.landed.try_lock() {
+            total = total.saturating_add(landed.capacity().saturating_mul(size_of::<BranchResult>()));
+            for (srv, dir, res) in landed.iter() {
+                total = total
+                    .saturating_add(branch_server_key_bytes(srv, seen_bytes))
+                    .saturating_add(dir.capacity())
+                    .saturating_add(match res {
+                        Ok(GitHead::Branch(b)) => b.capacity(),
+                        _ => 0,
+                    });
+            }
+        }
+        total
     }
 
     pub fn get(&self, server: &ServerKey, dir: &str) -> Option<&str> {
@@ -208,7 +253,7 @@ impl Branches {
 
     /// Read-only check matching [`Self::poll`]: `true` when calling `poll` would mutate nothing,
     /// arm no timer, spawn no worker, and return `false`.
-    pub(super) fn is_quiet(&self, server_key: &ServerKey, s: &Source, now: f64) -> bool {
+    pub(crate) fn is_quiet(&self, server_key: &ServerKey, s: &Source, now: f64) -> bool {
         if !self.landed.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return false;
         }
@@ -250,6 +295,23 @@ impl Branches {
         !(self.loading() < BRANCH_BATCH && self.queue.iter().any(|((srv, _), _)| srv == server_key))
     }
 
+    /// Tri-state readiness probe for parked servers (`inbox_model::poll_branches`).
+    pub(crate) fn parked_readiness(
+        &self,
+        server_key: &ServerKey,
+        s: &Source,
+        now: f64,
+        now_inst: rune::time::Instant,
+    ) -> crate::tick::ParkedReadiness {
+        if !self.is_quiet(server_key, s, now) {
+            return crate::tick::ParkedReadiness::ReadyNow;
+        }
+        match self.wake {
+            BranchWake::Armed(due) => crate::tick::ParkedReadiness::from_clock_due(due, now, now_inst),
+            BranchWake::Idle => crate::tick::ParkedReadiness::Idle,
+        }
+    }
+
     /// Merely showing a row must not boot its server location: booting advances project recency.
     /// On a local server, [`poll`] resolves observed folders directly from `.git/HEAD` off-thread
     /// so Inbox and Home show the same branch mark as official without touching `/api/vcs`.
@@ -259,8 +321,8 @@ impl Branches {
                 continue;
             }
             let k = branch_key(server, &dir);
-            if !self.by_dir.contains_key(&k) {
-                self.by_dir.insert(k.clone(), Branch::Observed);
+            if let Entry::Vacant(v) = self.by_dir.entry(k.clone()) {
+                v.insert(Branch::Observed);
                 self.local_observed.push((k, dir));
             }
         }
@@ -271,9 +333,16 @@ impl Branches {
     pub(super) fn enqueue_draft(&mut self, server: &ServerKey, dir: Option<String>) {
         let Some(dir) = dir.filter(|d| !d.is_empty()) else { return };
         let k = branch_key(server, &dir);
-        if matches!(self.by_dir.get(&k), None | Some(Branch::Observed | Branch::LocalReading)) {
-            self.by_dir.insert(k.clone(), Branch::Queued { failures: 0, since: None, skeleton: false });
-            self.queue.push((k, dir));
+        match self.by_dir.entry(k.clone()) {
+            Entry::Vacant(v) => {
+                v.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                self.queue.push((k, dir));
+            }
+            Entry::Occupied(mut e) if matches!(e.get(), Branch::Observed | Branch::LocalReading) => {
+                e.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                self.queue.push((k, dir));
+            }
+            Entry::Occupied(_) => {}
         }
     }
 
@@ -284,11 +353,19 @@ impl Branches {
                 continue;
             }
             let k = branch_key(server, &dir);
-            if !matches!(self.by_dir.get(&k), None | Some(Branch::Observed | Branch::LocalReading | Branch::Failed)) {
-                continue;
+            match self.by_dir.entry(k.clone()) {
+                Entry::Vacant(v) => {
+                    v.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                    self.queue.push((k, dir));
+                }
+                Entry::Occupied(mut e)
+                    if matches!(e.get(), Branch::Observed | Branch::LocalReading | Branch::Failed) =>
+                {
+                    e.insert(Branch::Queued { failures: 0, since: None, skeleton: false });
+                    self.queue.push((k, dir));
+                }
+                Entry::Occupied(_) => {}
             }
-            self.by_dir.insert(k.clone(), Branch::Queued { failures: 0, since: None, skeleton: false });
-            self.queue.push((k, dir));
         }
     }
 
@@ -298,9 +375,17 @@ impl Branches {
         if !dir.is_empty() {
             let k = branch_key(server, dir);
             let next = Branch::Ok(GitHead::from_vcs(branch, detached));
-            if self.by_dir.get(&k) != Some(&next) {
-                self.by_dir.insert(k, next);
-                self.version = self.version.wrapping_add(1);
+            match self.by_dir.entry(k) {
+                Entry::Occupied(mut e) => {
+                    if *e.get() != next {
+                        e.insert(next);
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+                Entry::Vacant(v) => {
+                    v.insert(next);
+                    self.version = self.version.wrapping_add(1);
+                }
             }
         }
     }
@@ -324,28 +409,30 @@ impl Branches {
         let mut changed = !landed.is_empty();
         for (srv, dir, result) in landed {
             let k = branch_key(&srv, &dir);
-            match self.by_dir.get(&k).cloned() {
-                Some(Branch::LocalReading) => {
-                    if let Ok(branch) = result {
-                        self.by_dir.insert(k, Branch::Ok(branch));
-                        self.version = self.version.wrapping_add(1);
-                    }
-                }
-                Some(Branch::Loading { failures, since, skeleton }) => {
-                    let next = match result {
-                        Ok(branch) => {
+            if let Some(slot) = self.by_dir.get_mut(&k) {
+                match *slot {
+                    Branch::LocalReading => {
+                        if let Ok(branch) = result {
+                            *slot = Branch::Ok(branch);
                             self.version = self.version.wrapping_add(1);
-                            Branch::Ok(branch)
                         }
-                        Err(()) if failures >= BRANCH_RETRY_LIMIT => Branch::Failed,
-                        Err(()) => {
-                            let delay = (BRANCH_RETRY_DELAY * f64::from(1u32 << failures)).min(BRANCH_RETRY_MAX_DELAY);
-                            Branch::Retrying { failures: failures + 1, due: now + delay, since, skeleton, dir }
-                        }
-                    };
-                    self.by_dir.insert(k, next);
+                    }
+                    Branch::Loading { failures, since, skeleton } => {
+                        *slot = match result {
+                            Ok(branch) => {
+                                self.version = self.version.wrapping_add(1);
+                                Branch::Ok(branch)
+                            }
+                            Err(()) if failures >= BRANCH_RETRY_LIMIT => Branch::Failed,
+                            Err(()) => {
+                                let delay =
+                                    (BRANCH_RETRY_DELAY * f64::from(1u32 << failures)).min(BRANCH_RETRY_MAX_DELAY);
+                                Branch::Retrying { failures: failures + 1, due: now + delay, since, skeleton, dir }
+                            }
+                        };
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let mut next_due = None::<f64>;
@@ -419,8 +506,11 @@ impl Branches {
                 continue;
             }
             let (k, dir) = self.local_observed.remove(i);
-            if server.is_local() && self.by_dir.get(&k) == Some(&Branch::Observed) {
-                self.by_dir.insert(k, Branch::LocalReading);
+            if server.is_local()
+                && let Some(slot) = self.by_dir.get_mut(&k)
+                && *slot == Branch::Observed
+            {
+                *slot = Branch::LocalReading;
                 local_batch.push((server_key.clone(), dir));
             }
         }
@@ -442,8 +532,10 @@ impl Branches {
             });
             if spawned.is_err() {
                 for k in keys {
-                    if self.by_dir.get(&k) == Some(&Branch::LocalReading) {
-                        self.by_dir.insert(k, Branch::Observed);
+                    if let Some(slot) = self.by_dir.get_mut(&k)
+                        && *slot == Branch::LocalReading
+                    {
+                        *slot = Branch::Observed;
                     }
                 }
             }
@@ -451,13 +543,14 @@ impl Branches {
         while self.loading() < BRANCH_BATCH {
             let Some(pos) = self.queue.iter().position(|((srv, _), _)| srv == server_key) else { break };
             let (k, dir) = self.queue.remove(pos);
-            let Some(Branch::Queued { failures, since, skeleton }) = self.by_dir.get(&k).cloned() else { continue };
+            let Some(slot) = self.by_dir.get_mut(&k) else { continue };
+            let Branch::Queued { failures, since, skeleton } = *slot else { continue };
             let since = since.unwrap_or(now);
             let skeleton = skeleton || now - since >= CHECKOUT_PLACEHOLDER_DELAY;
             if !skeleton {
                 tx.wake_after(Duration::from_secs_f64((since + CHECKOUT_PLACEHOLDER_DELAY - now).max(0.0)));
             }
-            self.by_dir.insert(k.clone(), Branch::Loading { failures, since, skeleton });
+            *slot = Branch::Loading { failures, since, skeleton };
             let (server, landed, wake) = (server.clone(), Arc::clone(&self.landed), waker.cloned());
             let (srv_spawn, dir_spawn) = (server_key.clone(), dir.clone());
             let spawned = rune::task::spawn("inbox-branch", move || {

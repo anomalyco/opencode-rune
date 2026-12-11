@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::time::Instant;
@@ -36,7 +36,7 @@ pub(super) fn run_mux_loop(
     };
 
     let (hb_interval, hb_timeout, max_ws_buf) = {
-        let g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = mux.lock();
         (g.cfg.heartbeat_interval, g.cfg.heartbeat_timeout, g.cfg.max_ws_buffered_bytes)
     };
     let mut last_heard = Instant::now();
@@ -47,21 +47,21 @@ pub(super) fn run_mux_loop(
 
     while exit_reason.is_none() {
         let now = Instant::now();
-        if let Some((code, reason, send_goaway)) = {
-            mux.state.lock().unwrap_or_else(PoisonError::into_inner).pending_close.take()
-        } {
+        let pending_close = mux.lock().take_pending_close();
+        if let Some((code, reason, send_goaway)) = pending_close {
             if send_goaway {
                 if let Ok(bytes) = encode_frame(&Frame::Goaway {
                     code: ResetCode::Cancelled,
                     reason: reason.clone(),
                 }) {
-                    let _ = ws.write(Message::Binary(bytes.into()));
+                    ws.write(Message::Binary(bytes.into())).ok();
                 }
-                let _ = ws.close(Some(CloseFrame {
+                ws.close(Some(CloseFrame {
                     code: CloseCode::from(code),
                     reason: reason.chars().take(120).collect::<String>().into(),
-                }));
-                let _ = ws.flush();
+                }))
+                .ok();
+                ws.flush().ok();
             }
             exit_reason = Some((code, reason, false));
             break;
@@ -73,13 +73,10 @@ pub(super) fn run_mux_loop(
             }
             if now >= next_ping {
                 next_ping = now + hb_interval;
-                let _ = ws.write(Message::Ping(Vec::new().into()));
+                ws.write(Message::Ping(Vec::new().into())).ok();
                 let mut token = [0u8; 8];
-                let _ = getrandom::fill(&mut token);
-                mux.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .enqueue_control(&Frame::Ping { token });
+                getrandom::fill(&mut token).ok();
+                mux.lock().enqueue_control(&Frame::Ping { token });
             }
         }
 
@@ -87,7 +84,7 @@ pub(super) fn run_mux_loop(
         let mut writes_done = 0usize;
         while writes_done < MAX_WRITES_PER_TURN {
             let next_frame = {
-                let mut g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut g = mux.lock();
                 if !g.control_queue.is_empty() && pending_ws_bytes < max_ws_buf * 2 {
                     g.control_queue.pop_front()
                 } else if pending_ws_bytes < max_ws_buf {
@@ -147,7 +144,7 @@ pub(super) fn run_mux_loop(
                 Ok(Message::Ping(_)) => {
                     last_heard = Instant::now();
                     reads_done += 1;
-                    let _ = ws.flush();
+                    ws.flush().ok();
                 }
                 Ok(Message::Pong(_) | Message::Frame(_)) => {
                     last_heard = Instant::now();
@@ -184,8 +181,8 @@ pub(super) fn run_mux_loop(
             continue;
         }
         let queued_now = {
-            let g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
-            g.pending_close.is_some()
+            let g = mux.lock();
+            g.is_closing()
                 || (!g.control_queue.is_empty() && pending_ws_bytes < max_ws_buf * 2)
                 || (!g.round_robin.is_empty() && pending_ws_bytes < max_ws_buf)
         };
@@ -220,15 +217,16 @@ pub(super) fn run_mux_loop(
     }
 
     let ws = ws.deregister_mut();
-    let (code, reason, terminate) = exit_reason.unwrap_or((1000, "Browser tunnel closed.".into(), false));
+    let (code, reason, terminate) = exit_reason.unwrap_or_else(|| (1000, "Browser tunnel closed.".into(), false));
     if !terminate {
         tcp_ref(ws).set_nonblocking(false).ok();
         tcp_ref(ws).set_write_timeout(Some(Duration::from_millis(250))).ok();
-        let _ = ws.close(Some(CloseFrame {
+        ws.close(Some(CloseFrame {
             code: CloseCode::from(code),
             reason: reason.chars().take(120).collect::<String>().into(),
-        }));
-        let _ = ws.flush();
+        }))
+        .ok();
+        ws.flush().ok();
     }
     let info = finish_and_notify(&mux, code, reason);
     on_closed(info);
@@ -239,15 +237,15 @@ fn send_goaway_protocol_error(ws: &mut PolledWebSocket, reason: &str) {
         code: ResetCode::ProtocolError,
         reason: reason.to_owned(),
     }) {
-        let _ = ws.write(Message::Binary(bytes.into()));
-        let _ = ws.flush();
+        ws.write(Message::Binary(bytes.into())).ok();
+        ws.flush().ok();
     }
 }
 
 fn finish_and_notify(mux: &ClientMux, code: u16, reason: String) -> MuxCloseInfo {
     let info = {
-        let mut g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
-        g.finish_shutdown(code, reason.clone()).unwrap_or(MuxCloseInfo {
+        let mut g = mux.lock();
+        g.finish_shutdown(code, reason.clone()).unwrap_or_else(|| MuxCloseInfo {
             code,
             replaced: code == CLOSE_ATTACHMENT_REPLACED || reason == "replaced",
             reason,
@@ -262,14 +260,11 @@ fn handle_inbound_binary(mux: &ClientMux, raw: &[u8]) -> Option<(u16, String, bo
         Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
-            mux.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .enqueue_control(&Frame::Goaway { code: ResetCode::ProtocolError, reason: msg.clone() });
+            mux.lock().enqueue_control(&Frame::Goaway { code: ResetCode::ProtocolError, reason: msg.clone() });
             return Some((1002, msg, true));
         }
     };
-    let mut g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = mux.lock();
     match frame {
         Frame::Opened { stream_id, initial_window } => {
             if let Some(s) = g.streams.get_mut(&stream_id)

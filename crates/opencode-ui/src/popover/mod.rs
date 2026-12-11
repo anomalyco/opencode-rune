@@ -13,6 +13,7 @@
 //! or keys, is `p.row_active` ([`lit`]); a group's title is [`group_header`]; a shortcut at a
 //! row's end is [`hint`]. App-wide rows, fields and keycaps should take them from here.
 
+mod list;
 pub mod motion;
 pub mod nav;
 mod slide;
@@ -20,14 +21,14 @@ mod slide;
 use std::ops::Range;
 
 use rune::{Align, Color, El, Side, Span, TextEdit, TextStyle, Transition, Tx, col, el, icon, rich, row, text};
-use rune_kit::ScrollBar as _;
 use rune_knobs::Knobs;
 use rune_theme_opencode::icons as ic;
 
 use crate::palette::{Elevate as _, Pal};
 use crate::style::{UI, UI_MED};
 
-pub use nav::{Highlight, HighlightEvent, Lit, Nav, cycle, nav, nav_step, nav_step_tx, nav_tx};
+pub use list::{List, ViewportWindow};
+pub use nav::{Highlight, HighlightEvent, Lit, Nav, cycle, nav_step_tx, nav_tx};
 pub use slide::jump as jump_highlight;
 
 /// A popover's metrics.
@@ -88,7 +89,12 @@ pub fn lit(p: &Pal, on: bool) -> Color {
 
 /// The surface: fill, Desktop's floating elevation (`menu-v2`'s `box-shadow`) and corners. It takes presses on its own
 /// empty space, so they don't reach the dismiss layer under it.
+#[inline]
 pub fn surface<S: 'static>(p: &Pal, look: Look, key: impl Into<String>, label: impl Into<String>) -> El {
+    surface_shell(p, look, key.into(), label.into()).on_press(|_: &mut S| {})
+}
+
+fn surface_shell(p: &Pal, look: Look, key: String, label: String) -> El {
     col()
         .key(key)
         .role("menu")
@@ -101,7 +107,6 @@ pub fn surface<S: 'static>(p: &Pal, look: Look, key: impl Into<String>, label: i
         // with it, in commits that play its entrance or exit.
         .motion(rune::Spring::NONE)
         .instant_changes()
-        .on_press(|_: &mut S| {})
 }
 
 /// Puts `surface` on `side` of the element keyed `anchor`, `gap` away. It flips when it doesn't
@@ -115,6 +120,7 @@ pub fn place(k: &Knobs, surface: El, anchor: &str, side: Side, align: Align, gap
 /// (`close`), in the same frame unless the popover has an exit to play.
 pub fn scrim<S: 'static>(k: &Knobs, key: impl Into<String>, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let closes = motion::closes(k);
+    let key: String = key.into();
     el().key(key)
         .absolute(0.0, 0.0)
         .w_full()
@@ -136,6 +142,7 @@ pub fn scrim_with<S: 'static>(
     knobs: impl Fn(&S) -> &Knobs + 'static,
     close: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    let key: String = key.into();
     el().key(key)
         .absolute(0.0, 0.0)
         .w_full()
@@ -273,22 +280,15 @@ pub fn option_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S,
 }
 
 /// [`option_tx`] that also notifies `hover` with `false` when the pointer leaves the row.
-pub(crate) fn option_hover_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S, bool, &mut Tx) + 'static, pick: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+pub(crate) fn option_hover_tx<S: 'static>(
+    p: &Pal,
+    look: Look,
+    mut o: Opt,
+    hover: impl Fn(&mut S, bool, &mut Tx) + 'static,
+    pick: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
     let slides = o.slides;
-    let r = row()
-        .key(o.key)
-        .role(o.role)
-        // Rows come and go with a filter in the keystroke, as Desktop's list does.
-        .transition(Transition::none())
-        .label(o.label.clone())
-        .h(look.row_h)
-        .w_full()
-        .pl(look.pad_l)
-        .pr(look.pad_r)
-        .gap(look.gap)
-        .center_y()
-        .radius(look.row_radius)
-        .fill(lit(p, o.active && !o.slides && !o.disabled));
+    let r = begin_option_row(p, look, &mut o);
     let r = if o.disabled {
         // `[data-component="menu-v2-item"][data-disabled]` (`menu.css:157-160`): fades the whole row to 0.5.
         r.disabled(true).opacity(0.5)
@@ -305,6 +305,27 @@ pub(crate) fn option_hover_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: im
             })
             .on_press(pick)
     };
+    finish_option_row(p, look, r, o)
+}
+
+fn begin_option_row(p: &Pal, look: Look, o: &mut Opt) -> El {
+    row()
+        .key(std::mem::take(&mut o.key))
+        .role(o.role)
+        // Rows come and go with a filter in the keystroke, as Desktop's list does.
+        .transition(Transition::none())
+        .label(o.label.clone())
+        .h(look.row_h)
+        .w_full()
+        .pl(look.pad_l)
+        .pr(look.pad_r)
+        .gap(look.gap)
+        .center_y()
+        .radius(look.row_radius)
+        .fill(lit(p, o.active && !o.slides && !o.disabled))
+}
+
+fn finish_option_row(p: &Pal, look: Look, r: El, o: Opt) -> El {
     let ink = if o.danger { p.danger } else { p.text };
     let font = if o.medium { UI_MED } else { UI };
     let words = if let Some(at) = o.middle_split.filter(|&at| at > 0 && at < o.label.len() && o.label.is_char_boundary(at)) {
@@ -343,161 +364,217 @@ pub const HEADER_H: f32 = 20.0;
 
 /// A group's title, faint, on the row labels' edge, `top` below what's above it.
 pub fn group_header(p: &Pal, look: Look, key: impl Into<String>, label: &str, top: f32) -> El {
+    let key: String = key.into();
     row().key(key).transition(Transition::none()).h(top + HEADER_H).w_full().pl(look.label_x()).pr(look.pad_r).pt(top).pb(2.0)
         .child(text(label.to_owned()).font(HEADER).color(p.faint).shrink().truncate_fade())
 }
 
-/// The rows, with group headers between them, in a scroll that shrinks to the room the popover
-/// has. It counts its own height as rows go in.
-pub struct List {
-    look: Look,
-    key: String,
-    rows: Vec<El>,
-    h: f32,
-    /// Where the lit row starts, for the sliding highlight.
-    lit: Option<f32>,
-    under: Option<El>,
-    /// The model dialog's list ([`List::stuck_headers`]).
-    stuck: Option<Stuck>,
-    /// Above the first row or header: the look's inset, or none under the model dialog's
-    /// search, whose first header starts right under the hairline.
-    top: f32,
-    scroll_watch: Option<std::rc::Rc<dyn Fn(rune::ScrollPos)>>,
+/// `composer-suggestions` inherits the page's 13/24 regular face with normal letter spacing.
+/// The compact menu label (13/16 with negative tracking) pulls long descriptions to the left.
+const COMPOSER_WORDS: TextStyle = TextStyle::new(13.0, 440.0).lh(24.0);
+/// Desktop's composer suggestions (`composer/editor/editor.tsx:72-82`): 28 pt rows in 6 pt of
+/// padding, at most 320 pt tall less some of the timeline kept in view.
+const COMPOSER_ROW_H: f32 = 28.0;
+const COMPOSER_PAD: f32 = LIST.inset;
+const COMPOSER_MAX_H: f32 = 320.0;
+const COMPOSER_PEEK: f32 = 18.0;
+const COMPOSER_RESERVE: f32 = 80.0;
+/// The empty state's line (`editor.tsx:1376`: `px-2 py-1` on a 24 pt line).
+const COMPOSER_EMPTY_H: f32 = 32.0;
+const COMPOSER_SECTION_HEADER_H: f32 = 22.0;
+const COMPOSER_SECTION_SEP_H: f32 = 9.0;
+
+/// The timeline's height over the composer, which the popover keeps some of in view
+/// (`editor.tsx:1271-1279`); none without one.
+pub fn composer_boundary<S: 'static>(cx: &rune::Cx<S>) -> Option<f32> {
+    cx.layout_size("timeline-area").map(|[_, h]| h).filter(|h| *h > 0.0)
 }
 
-/// What [`List::stuck_headers`] paints with.
-struct Stuck {
-    fill: Color,
-    lit: Color,
-    bar: rune_kit::ScrollBarStyle,
+/// `composerSuggestionMaxHeight` (`editor.tsx:1412-1423`): whole rows and a peek of the next,
+/// under the top padding and a `search` field, inside what the timeline (`boundary` tall) can
+/// spare. The history list pads both edges and shows only whole rows.
+pub fn composer_max_height(boundary: f32, search: bool, history: bool) -> f32 {
+    let limit = COMPOSER_MAX_H.min(boundary - COMPOSER_RESERVE.min(boundary / 4.0));
+    let chrome = COMPOSER_PAD * if history { 2.0 } else { 1.0 } + if search { SEARCH_H } else { 0.0 };
+    let peek = if history { 0.0 } else { COMPOSER_PEEK };
+    if limit < chrome + COMPOSER_ROW_H + peek {
+        return limit;
+    }
+    chrome + ((limit - chrome - peek) / COMPOSER_ROW_H).floor() * COMPOSER_ROW_H + peek
 }
 
-impl List {
-    pub fn new(key: &str, look: Look) -> List {
-        List {
-            look,
-            key: key.to_owned(),
-            rows: Vec::new(),
-            h: 2.0 * look.inset,
-            lit: None,
-            under: None,
-            stuck: None,
-            top: look.inset,
-            scroll_watch: None,
-        }
-    }
+/// The array under a response's `data`, or the value itself when it is one (the fixture's).
+pub fn composer_data_list(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v.get("data").unwrap_or(v).as_array().into_iter().flatten()
+}
 
-    /// Observes scroll-offset changes on the list's scroll viewport.
-    pub fn on_scroll_offset(&mut self, f: impl Fn(rune::ScrollPos) + 'static) {
-        self.scroll_watch = Some(std::rc::Rc::new(f));
+/// Bare composer suggestion search input (`editor.tsx:1293, 1360`); wrap with
+/// [`composer_search_row`] after wiring handlers. When `combobox` is true, attaches combobox
+/// ARIA semantics (`editor.tsx:1452-1456`, `opencode#67958`).
+pub fn composer_search_shell(p: &Pal, edit: &TextEdit, label: &str, placeholder: &str, combobox: bool, active: Option<&str>) -> El {
+    let mut field = search_field(p, "suggest-search-input", edit, placeholder);
+    if combobox {
+        field = field.role("combobox").expanded(true);
     }
-
-    fn push(&mut self, e: El, h: f32) {
-        self.h += h + if self.rows.is_empty() { 0.0 } else { self.look.row_gap };
-        self.rows.push(e);
+    field = field.label(label.to_owned()).spellcheck(false);
+    match active {
+        Some(key) => field.active_descendant(key.to_owned()),
+        None => field,
     }
+}
 
-    /// A group's title, the look's `head` below the search row's hairline, or that plus the row
-    /// gap below the group above.
-    pub fn header(&mut self, p: &Pal, key: impl Into<String>, label: &str) {
-        let content = text(label.to_owned()).font(HEADER).color(p.faint).shrink().truncate();
-        self.custom_header(p, key, content, HEADER_H);
-    }
+/// Wraps a composer suggestion search field in its 28 pt padded row.
+pub fn composer_search_row(field: El) -> El {
+    row().key("suggest-search").h(SEARCH_H).w_full().px(8.0).center_y().child(field)
+}
 
-    /// A group header with custom content (`content_h` tall below `top`), keeping the same
-    /// sticky band, opacity fade, and gradient shade as [`List::header`].
-    pub fn custom_header(&mut self, _p: &Pal, key: impl Into<String>, content: El, content_h: f32) {
-        let top = if self.rows.is_empty() { (self.look.head - self.top).max(0.0) } else { self.look.head };
-        let e = match &self.stuck {
-            // Across the list's inset so rows scroll under an opaque band, its words where the
-            // model names start (34 in, 6 from the end); the label fades out as the next one
-            // comes up, gone just as it would touch it (`select-dialog.css:121-175`,
-            // `select-dialog.tsx:785-818`).
-            // Until it sticks it fills only behind its label (`background-clip: content-box`), so
-            // sliding up over the stuck one its padding never covers that label as it fades.
-            Some(stuck) => {
-                let inset = self.look.inset;
-                let band = rune::Shadow { inset: true, spread: 1.0e4, color: stuck.fill, ..Default::default() };
-                row().key(key).transition(Transition::none()).h(top + content_h).mx(-inset).pl(inset + self.look.pad_l + SLOT + self.look.gap).pr(inset).pt(top).pb(2.0)
-                    .stuck_shadow(band).sticky_top(0.0).stuck_fade(top + content_h - 2.0 - self.look.head, 16.0)
-                    .child(row().key("label").grow(1.0).shrink().min_w(0.0).h_full().center_y().fill(stuck.fill)
-                        .child(content))
-                    // `::after`: the home page's 16 pt eased fade under the stuck header, faded in by
-                    // how far rows have scrolled beneath it, whole at 16 (`select-dialog.tsx:817`).
-                    .child(rune::el().key("shade").absolute(0.0, top + content_h).w_full().h(16.0)
-                        .linear_gradient(std::f32::consts::PI, crate::style::eased_fade(stuck.fill)).stuck_reveal(16.0))
+/// Surface and active-row presentation for [`composer_popup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerPopupStyle {
+    /// Standard [`LIST`] popover surface (`layer1`, floating elevation, 12 pt corners, `row_active`).
+    ListSurface,
+    /// `rounded-xl bg-v2-background-bg-base p-1.5 shadow-[var(--v2-elevation-raised)]`, raised to
+    /// `--v2-background-bg-layer-01` in dark mode (`editor.css:84-92`): 10 pt corners and `hover`.
+    ComposerRaised,
+}
+
+/// One composer suggestion popover's keys, wording, and optional chrome.
+pub struct ComposerPopupSpec {
+    /// The popover's key; its list and scroll are `<key>-list` and `<key>-scroll`.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub empty: &'static str,
+    pub width: f32,
+    pub boundary: Option<f32>,
+    pub search: Option<El>,
+    /// Optional leading section header and divider after the first `count` rows (used for the
+    /// `Attached` section in the `@` mentions popover, `opencode#68157`).
+    pub section: Option<(String, usize)>,
+    pub style: ComposerPopupStyle,
+}
+
+/// Trailing content drawn at the end of a [`ComposerPopupRow`].
+pub enum ComposerRowTrail {
+    None,
+    MutedText(String),
+    Keycaps(Vec<String>),
+}
+
+/// One option row in [`composer_popup`].
+pub struct ComposerPopupRow {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    pub lead: Option<El>,
+    pub description: String,
+    pub trail: ComposerRowTrail,
+}
+
+type ComposerPopupCb<H> = std::rc::Rc<dyn Fn(&mut H, &str, &mut Tx)>;
+
+/// The popover over the composer, 8 points up and as wide (`editor.tsx:1281-1289`): rows of an
+/// optional lead, a label, a muted description (`:1378-1404`), and an optional trail.
+#[inline]
+pub fn composer_popup<H: 'static>(
+    p: &Pal,
+    spec: ComposerPopupSpec,
+    rows: Vec<ComposerPopupRow>,
+    active: Option<&str>,
+    hover: impl Fn(&mut H, &str, &mut Tx) + 'static,
+    pick: impl Fn(&mut H, &str, &mut Tx) + 'static,
+) -> El {
+    composer_popup_inner::<H>(
+        p,
+        spec,
+        rows,
+        active,
+        std::rc::Rc::new(hover),
+        std::rc::Rc::new(pick),
+    )
+}
+
+fn composer_popup_inner<H: 'static>(
+    p: &Pal,
+    spec: ComposerPopupSpec,
+    rows: Vec<ComposerPopupRow>,
+    active: Option<&str>,
+    hover: ComposerPopupCb<H>,
+    pick: ComposerPopupCb<H>,
+) -> El {
+    let style = spec.style;
+    let row_els: Vec<El> = rows
+        .into_iter()
+        .map(|r| {
+            let is_active = active == Some(r.id.as_str());
+            let (id_hover, id_press) = (r.id.clone(), r.id);
+            let (hover, press) = (hover.clone(), pick.clone());
+            let mut words = row().key("words").grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().children(r.lead);
+            words = words.child(text(r.label.clone()).key("label").font(COMPOSER_WORDS).color(p.text));
+            if !r.description.is_empty() {
+                words = words.child(text(r.description).key("description").font(COMPOSER_WORDS).color(p.muted).truncate());
             }
-            None => row().key(key).transition(Transition::none()).h(top + content_h).w_full().pl(self.look.label_x()).pr(self.look.pad_r).pt(top).pb(2.0).child(content),
-        };
-        self.push(e, top + content_h);
-    }
-
-    /// The model dialog's list (`select-dialog.css:98-187`): no room above its first header,
-    /// every header sticking for the whole list on `bg-base`, the next sliding over it, the rows
-    /// fading in a 16 point band under the stuck one by how far they've scrolled beneath it and
-    /// over 24 points at the list's bottom, the lit row on the hover overlay in both schemes (`select-dialog.css:221-224`), and
-    /// `MenuScroll`'s thumb.
-    pub fn stuck_headers(mut self, p: &Pal) -> Self {
-        self.h -= self.top;
-        self.top = 0.0;
-        self.stuck = Some(Stuck { fill: p.bg_base, lit: p.hover, bar: rune_kit::ScrollBarStyle::menu_scroll(p.border_muted, p.q.border_strong) });
-        self
-    }
-
-    pub fn row(&mut self, e: El) {
-        let h = self.look.row_h;
-        self.push(e, h);
-    }
-
-    /// An option row made with [`Opt::slides`]; when `lit`, the highlight goes under it.
-    pub fn option(&mut self, e: El, lit: bool) {
-        if lit {
-            let gap = if self.rows.is_empty() { 0.0 } else { self.look.row_gap };
-            self.lit = Some(self.h - self.look.inset + gap);
+            let trail = match r.trail {
+                ComposerRowTrail::None => None,
+                ComposerRowTrail::MutedText(keys) => Some(text(keys).key("keys").font(COMPOSER_WORDS).color(p.muted)),
+                ComposerRowTrail::Keycaps(caps) => (!caps.is_empty()).then(|| {
+                    let tone = if is_active { crate::keycap::Tone::Selected } else { crate::keycap::Tone::Row };
+                    crate::keycap::chord(p, &caps, crate::keycap::Size::Sm, tone).key("keys")
+                }),
+            };
+            let fill = match style {
+                ComposerPopupStyle::ListSurface => lit(p, is_active),
+                ComposerPopupStyle::ComposerRaised => if is_active { p.hover } else { Color::TRANSPARENT },
+            };
+            row()
+                .key(r.key).role("option").label(r.label).focus_selected(is_active).preserve_focus_on_press(true)
+                .w_full().h(COMPOSER_ROW_H).px(8.0).gap(8.0).center_y().radius(LIST.row_radius).fill(fill)
+                .child(words).children(trail)
+                // Pointer move highlights immediately (`onPointerMove`); not `on_hover` which animates fill.
+                .on_pointer_move_local(move |s: &mut H, _, tx: &mut Tx| hover(s, &id_hover, tx))
+                // Picks on release over the row it went down on (`editor.tsx:1388`, `onClick`); VoiceOver too.
+                .on_press(move |s: &mut H, tx: &mut Tx| press(s, &id_press, tx))
+        })
+        .collect();
+    let count = row_els.len();
+    let searching = spec.search.is_some();
+    let mut section_h = 0.0;
+    let items: Vec<El> = match spec.section {
+        Some((title, split)) if split > 0 && split < count => {
+            section_h = COMPOSER_SECTION_HEADER_H + COMPOSER_SECTION_SEP_H;
+            let header = row().key("section-header").w_full().h(COMPOSER_SECTION_HEADER_H).px(8.0).pt(2.0).pb(4.0).gap(8.0).center_y()
+                .child(text(title).font(TextStyle::new(11.0, 500.0).lh(16.0)).color(p.faint))
+                .child(el().key("section-rule").grow(1.0).h(1.0).fill(p.border_muted));
+            let sep = el().key("section-sep").w_full().py(4.0).px(8.0).child(el().w_full().h(1.0).fill(p.border_muted));
+            let mut out = Vec::with_capacity(count + 2);
+            out.push(header);
+            let mut iter = row_els.into_iter();
+            out.extend(iter.by_ref().take(split));
+            out.push(sep);
+            out.extend(iter);
+            out
         }
-        self.row(e);
-    }
-
-    /// Puts the highlight under the lit row, sliding there from the last one lit under the
-    /// same `query`.
-    pub fn slide(&mut self, k: &Knobs, p: &Pal, query: &str) {
-        let fill = self.stuck.as_ref().map_or(p.row_active, |s| s.lit);
-        self.under = self.lit.map(|y| slide::highlight(k, fill, self.look, y, query));
-    }
-
-    /// Anything else (an empty state), `h` tall.
-    pub fn other(&mut self, e: El, h: f32) {
-        self.push(e, h);
-    }
-
-    /// Its height with every row in, before the scroll caps it.
-    pub fn height(&self) -> f32 {
-        self.h
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// The scroll keyed `key`, at most `max_h` tall.
-    pub fn build(self, key: &str, max_h: f32) -> El {
-        let list = col().key(self.key).w_full().padding(self.look.inset).pt(self.top).gap(self.look.row_gap).children(self.under).children(self.rows);
-        // The list's 24 point linear mask at its bottom (`search-list.css`'s `--search-list-edge`);
-        // under a stuck header its gradient fades the rows instead.
-        let fade = if self.stuck.is_some() {
-            rune::ScrollFade::strength(24.0).linear().end_only()
-        } else {
-            rune::ScrollFade::strength(8.0)
-        };
-        let mut viewport = col().w_full().h(self.h.min(max_h)).shrink().min_h(0.0).scroll_fade(fade);
-        if let Some(watch) = self.scroll_watch {
-            viewport = viewport.chain_scroll_offset(move |at| watch(at));
-        }
-        match self.stuck {
-            // The arrow keys keep the lit row clear of the stuck header (`scroll-padding-top: 36px`).
-            // The model list's thumb (its own style), else no bar as the menus' lists here have none.
-            Some(stuck) => crate::scroller::scroller(key).hidden(viewport.scroll_margin(36.0), list).scroll_bar_styled(stuck.bar),
-            None => crate::scroller::scroller(key).hidden(viewport, list),
-        }
-    }
+        _ => row_els,
+    };
+    let list = col().key(format!("{}-list", spec.key)).w_full().padding(COMPOSER_PAD).children(spec.search).children(items);
+    let scroll = format!("{}-scroll", spec.key);
+    let body = if count == 0 {
+        list.child(row().key("empty").h(COMPOSER_EMPTY_H).px(8.0).center_y().child(text(spec.empty).font(UI).color(p.muted))).key(scroll)
+    } else {
+        // Rows scroll under the padding with no fade and no bar (`no-scrollbar`), cut where the height ends.
+        let search = if searching { SEARCH_H } else { 0.0 };
+        let h = (search + section_h + count as f32 * COMPOSER_ROW_H + 2.0 * COMPOSER_PAD)
+            .min(composer_max_height(spec.boundary.unwrap_or(2.0 * COMPOSER_MAX_H), searching, false));
+        crate::scroller::scroller(scroll).hidden(col().w_full().h(h).scroll_margin(COMPOSER_PAD), list)
+    };
+    let frame = match style {
+        ComposerPopupStyle::ListSurface => surface::<H>(p, LIST, spec.key, spec.label),
+        ComposerPopupStyle::ComposerRaised => col().elevate(p.raised).key(spec.key).radius(10.0).fill(crate::style::composer_fill(p)),
+    };
+    frame
+        .role("listbox").label(spec.label).above("composer", 8.0).w(spec.width).clip_soft(0.0).transition(Transition::none())
+        // A press anywhere on it leaves the composer focused: a blur would close the popover
+        // under the pointer before its row's press landed (Kit's Scrawl, Nov 8).
+        .preserve_focus_on_press(true)
+        .child(body)
+        .on_press(|_: &mut H| {})
 }
