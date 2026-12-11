@@ -19,8 +19,10 @@ mod edits;
 pub mod incoming;
 mod invalidate;
 pub mod stream;
+mod tool_progress;
 
 pub(crate) use edits::TranscriptEdits;
+pub(crate) use tool_progress::rc_heard_bytes;
 
 /// A stream message after `apply_shared`, for each window's `react`.
 pub enum Heard {
@@ -163,8 +165,12 @@ impl App {
     /// A stream message into the server's copy, once (`windows::peer::heard`).
     pub(crate) fn apply_shared(&mut self, m: Incoming) -> Heard {
         match m {
-            Incoming::Event { ty, data } => {
+            Incoming::ToolProgress { session_id, assistant_message_id, id, directory, raw_metadata } => {
+                self.apply_tool_progress_shared(session_id, assistant_message_id, id, directory, raw_metadata)
+            }
+            Incoming::Event { ty, mut data } => {
                 let done = self.apply_event_shared(&ty, &data);
+                if ty == "session.tool.progress" { self.strip_tool_progress_metadata(&mut data); }
                 Heard::Event(StreamEvent { ty, data, done, notice: Cell::default(), sound: Cell::default() })
             }
             Incoming::Opened => { crate::reconnect::request_active(self, false); Heard::Message(Box::new(Incoming::Opened)) }
@@ -303,7 +309,7 @@ impl App {
     fn apply_event_shared(&mut self, ty: &str, data: &Value) -> Done {
         let sid = data["sessionID"].as_str().unwrap_or("");
         let now = *self.now_ms;
-        if matches!(ty, "session.text.delta" | "session.reasoning.delta") {
+        if matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.tool.progress") {
             let (transcript, child_summary) = self.apply_transcript_event(ty, data, sid, now);
             return Done { transcript, child_summary, ..Done::default() };
         }
@@ -527,7 +533,7 @@ impl App {
         let sid = data["sessionID"].as_str().unwrap_or("");
         if matches!(*self.source, Source::Fixture) { self.fixture_run.served.record(ty, data); }
         crate::plugin_host::server_event(self, ty, data);
-        if matches!(ty, "session.text.delta" | "session.reasoning.delta") {
+        if matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.tool.progress") {
             crate::speech::event(self, ty, data, sid);
             let shows_family = (ty == "session.text.delta").then(|| {
                 let shows = self.shows_transcript(sid);

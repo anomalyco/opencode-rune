@@ -6,6 +6,7 @@
 //! `server.connected` arrives (`packages/client/src/solid/connection.ts:32,81-109`).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -18,7 +19,7 @@ mod framing;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use dial::{ConnectedSse, dial_sse};
-use framing::{BorrowedDelta, BorrowedEvent, BorrowedStepStreamed, DeltaKind, try_parse_borrowed};
+use framing::{BorrowedDelta, BorrowedEvent, BorrowedStepStreamed, BorrowedToolProgress, DeltaKind, try_parse_borrowed};
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use framing::{ChunkState, ChunkStep, SseLineBuffer, down};
 
@@ -102,6 +103,7 @@ impl OwnedDelta {
 pub(super) enum ParsedFrame<'a> {
     Delta(BorrowedDelta<'a>),
     StepStreamed(BorrowedStepStreamed<'a>),
+    ToolProgress(BorrowedToolProgress<'a>),
     Other(Incoming),
 }
 
@@ -116,6 +118,16 @@ impl ParsedFrame<'_> {
                 map.insert("assistantMessageID".to_owned(), Value::String(step.assistant_message_id.into_owned()));
                 insert_event_location(&mut map, step.directory.map(Cow::into_owned));
                 Incoming::Event { ty: "session.step.streamed".to_owned(), data: Value::Object(map) }
+            }
+            Self::ToolProgress(tp) => {
+                let clean = crate::json::sanitize_str(tp.raw_metadata);
+                Incoming::ToolProgress {
+                    session_id: tp.session_id.into_owned(),
+                    assistant_message_id: tp.assistant_message_id.into_owned(),
+                    id: tp.id.into_owned(),
+                    directory: tp.directory.map(Cow::into_owned),
+                    raw_metadata: Arc::from(clean.as_ref()),
+                }
             }
             Self::Other(incoming) => incoming,
         }
@@ -245,14 +257,16 @@ fn invalid_json_err(err: serde_json::Error) -> WireError {
 
 /// Parses one complete SSE JSON payload (`packages/client/src/promise/generated/client.ts:503-518`),
 /// using the zero-DOM borrowed fast path for standard `session.text.delta`,
-/// `session.reasoning.delta`, `session.step.streamed`, and `server.heartbeat` frames and falling
-/// back losslessly to `serde_json::Value` for every other event or non-standard shape.
+/// `session.reasoning.delta`, `session.step.streamed`, `session.tool.progress`, and
+/// `server.heartbeat` frames and falling back losslessly to `serde_json::Value` for every other
+/// event or non-standard shape.
 fn parse_payload_borrowed(payload: &str) -> Result<Option<ParsedFrame<'_>>, WireError> {
     if let Some(borrowed) = try_parse_borrowed(payload) {
         return Ok(match borrowed {
             BorrowedEvent::Ignore => None,
             BorrowedEvent::Delta(delta) => Some(ParsedFrame::Delta(delta)),
             BorrowedEvent::StepStreamed(step) => Some(ParsedFrame::StepStreamed(step)),
+            BorrowedEvent::ToolProgress(tp) => Some(ParsedFrame::ToolProgress(tp)),
         });
     }
     parse_payload_value(payload).map(|ev| ev.map(ParsedFrame::Other))

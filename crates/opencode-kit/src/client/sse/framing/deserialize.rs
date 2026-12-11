@@ -4,8 +4,9 @@ use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::value::RawValue;
 
-use super::{BorrowedDelta, BorrowedEvent, BorrowedStepStreamed, DeltaKind};
+use super::{BorrowedDelta, BorrowedEvent, BorrowedStepStreamed, BorrowedToolProgress, DeltaKind};
 
 /// JSON string deserialized as `Cow::Borrowed` when unescaped (zero allocation) and `Cow::Owned`
 /// when escape sequences are present; rejects `null` and non-string JSON values.
@@ -201,14 +202,16 @@ impl<'de> Deserialize<'de> for LocationField<'de> {
 }
 
 /// Standard `"data"` object for `session.text.delta`, `session.reasoning.delta`,
-/// `session.step.streamed`, and empty `server.heartbeat`. Rejects any unknown, duplicated, or
-/// wrong-typed field.
+/// `session.step.streamed`, `session.tool.progress`, and empty `server.heartbeat`. Rejects any
+/// unknown, duplicated, or wrong-typed field.
 struct BorrowedData<'de> {
     session_id: Option<Cow<'de, str>>,
     assistant_message_id: Option<Cow<'de, str>>,
     ordinal: Option<u64>,
     part_id: Option<Cow<'de, str>>,
     delta: Option<Cow<'de, str>>,
+    id: Option<Cow<'de, str>>,
+    metadata: Option<&'de RawValue>,
 }
 
 impl BorrowedData<'_> {
@@ -218,6 +221,8 @@ impl BorrowedData<'_> {
             && self.ordinal.is_none()
             && self.part_id.is_none()
             && self.delta.is_none()
+            && self.id.is_none()
+            && self.metadata.is_none()
     }
 }
 
@@ -228,7 +233,7 @@ impl<'de> Deserialize<'de> for BorrowedData<'de> {
             type Value = BorrowedData<'de>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a standard delta or step-streamed data object")
+                f.write_str("a standard delta, step-streamed, or tool-progress data object")
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -237,6 +242,8 @@ impl<'de> Deserialize<'de> for BorrowedData<'de> {
                 let mut ordinal = None;
                 let mut part_id = None;
                 let mut delta = None;
+                let mut id = None;
+                let mut metadata = None;
                 while let Some(BorrowedStr(key)) = map.next_key::<BorrowedStr<'de>>()? {
                     match key.as_ref() {
                         "sessionID" if session_id.is_none() => {
@@ -254,10 +261,16 @@ impl<'de> Deserialize<'de> for BorrowedData<'de> {
                         "delta" if delta.is_none() => {
                             delta = Some(map.next_value::<BorrowedStr<'de>>()?.0);
                         }
+                        "id" if id.is_none() => {
+                            id = Some(map.next_value::<BorrowedStr<'de>>()?.0);
+                        }
+                        "metadata" if metadata.is_none() => {
+                            metadata = Some(map.next_value::<&'de RawValue>()?);
+                        }
                         _ => return Err(de::Error::custom("non-standard data field")),
                     }
                 }
-                Ok(BorrowedData { session_id, assistant_message_id, ordinal, part_id, delta })
+                Ok(BorrowedData { session_id, assistant_message_id, ordinal, part_id, delta, id, metadata })
             }
         }
         deserializer.deserialize_map(DataVisitor)
@@ -270,6 +283,7 @@ enum FastKind {
     TextDelta,
     ReasoningDelta,
     StepStreamed,
+    ToolProgress,
 }
 
 impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
@@ -300,6 +314,7 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                                 "session.text.delta" => FastKind::TextDelta,
                                 "session.reasoning.delta" => FastKind::ReasoningDelta,
                                 "session.step.streamed" => FastKind::StepStreamed,
+                                "session.tool.progress" => FastKind::ToolProgress,
                                 "server.heartbeat" => FastKind::Heartbeat,
                                 _ => return Err(de::Error::custom("non-fast event type")),
                             });
@@ -340,6 +355,9 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                         let Some(d) = data else {
                             return Err(de::Error::custom("missing data"));
                         };
+                        if d.id.is_some() || d.metadata.is_some() {
+                            return Err(de::Error::custom("unexpected field on delta"));
+                        }
                         let (Some(session_id), Some(assistant_message_id), Some(delta)) =
                             (d.session_id, d.assistant_message_id, d.delta)
                         else {
@@ -360,7 +378,7 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                         let Some(d) = data else {
                             return Err(de::Error::custom("missing data"));
                         };
-                        if d.ordinal.is_some() || d.part_id.is_some() || d.delta.is_some() {
+                        if d.ordinal.is_some() || d.part_id.is_some() || d.delta.is_some() || d.id.is_some() || d.metadata.is_some() {
                             return Err(de::Error::custom("unexpected field on step.streamed"));
                         }
                         let (Some(session_id), Some(assistant_message_id)) = (d.session_id, d.assistant_message_id) else {
@@ -370,6 +388,30 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                             directory,
                             session_id,
                             assistant_message_id,
+                        }))
+                    }
+                    Some(FastKind::ToolProgress) => {
+                        let Some(d) = data else {
+                            return Err(de::Error::custom("missing data"));
+                        };
+                        if d.ordinal.is_some() || d.part_id.is_some() || d.delta.is_some() {
+                            return Err(de::Error::custom("unexpected field on tool.progress"));
+                        }
+                        let (Some(session_id), Some(assistant_message_id), Some(id), Some(metadata)) =
+                            (d.session_id, d.assistant_message_id, d.id, d.metadata)
+                        else {
+                            return Err(de::Error::custom("missing required tool.progress field"));
+                        };
+                        let raw_metadata = metadata.get();
+                        if !raw_metadata.trim_start().starts_with('{') {
+                            return Err(de::Error::custom("non-object tool.progress metadata"));
+                        }
+                        Ok(BorrowedEvent::ToolProgress(BorrowedToolProgress {
+                            directory,
+                            session_id,
+                            assistant_message_id,
+                            id,
+                            raw_metadata,
                         }))
                     }
                     None => Err(de::Error::custom("missing type")),
