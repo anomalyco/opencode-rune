@@ -137,7 +137,7 @@ pub fn window_title() -> &'static str {
     #[cfg(not(target_arch = "wasm32"))]
     let fallback = win_install::default_name(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"));
     #[cfg(target_arch = "wasm32")]
-    let fallback = "OpenCode (Rune)";
+    let fallback = if matches!(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"), Some("stable")) { "OpenCode" } else { "OpenCode (Rune)" };
     option_env!("OPENCODE_RUNE_WINDOW_TITLE").unwrap_or(fallback)
 }
 
@@ -204,7 +204,14 @@ pub fn apply_app_icon() {
     #[cfg(all(target_os = "macos", not(bundle_assets)))]
     {
         let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/icon.icns"))).is_some_and(|icon| icon.is_file());
-        if !bundled { rune::set_app_icon(include_bytes!("../../../../assets/icon.icns").as_slice()).ok(); }
+        if !bundled {
+            let icon: &[u8] = if matches!(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"), Some("stable")) {
+                include_bytes!("../../../../assets/icon-prod/icon.icns")
+            } else {
+                include_bytes!("../../../../assets/icon.icns")
+            };
+            rune::set_app_icon(icon).ok();
+        }
     }
 }
 

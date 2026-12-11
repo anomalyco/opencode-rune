@@ -31,7 +31,7 @@ root=$work/root
 # is not listed in index.theme so KDE/GTK icon loaders ignore it).
 icon_dir=share/icons/hicolor
 icon=$icon_dir/512x512/apps/opencode-rune.png
-desktop=share/applications/opencode-rune.desktop
+desktop=share/applications/$wm_class.desktop
 doc=share/doc/opencode-rune
 # The app's own URL scheme, as the binary has it (`win_install::Product::from_build`): the one
 # the build was given, else the channel's. The desktop file claims it, so `xdg-open` and a
@@ -181,7 +181,7 @@ cp -al "$root/usr" "$work/AppDir/"
 ln -s usr/bin/opencode-rune "$work/AppDir/AppRun"
 ln -s "usr/$icon" "$work/AppDir/opencode-rune.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
-ln -s "usr/$desktop" "$work/AppDir/opencode-rune.desktop"
+ln -s "usr/$desktop" "$work/AppDir/$wm_class.desktop"
 # Pinned type2-runtime 20251108 links libzstd statically into squashfuse 0.5.2.
 mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -no-progress
 cat "$work/runtime" "$work/app.squashfs" > "$stem.AppImage"
