@@ -441,7 +441,7 @@ impl App {
                 }
                 if incoming.is_some() && !rune::Tracked::untracked(&self.sessions)[idx].unread() {
                     let root = self.root_of(sid).to_owned();
-                    if root == sid || self.session_untracked(&root).is_none_or(|s| !s.unread()) {
+                    if root == sid || self.session_untracked(&root).is_some_and(|s| !s.unread()) {
                         crate::notifications::seen(self, &root);
                     }
                 }
