@@ -11,7 +11,7 @@ mod retire;
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -110,8 +110,43 @@ impl Drop for ReactorGuard {
     }
 }
 
-/// Starts a native client MCP connection by scheduling its initial handshake dial on Rune's shared
-/// task pool; once connected, the socket joins the single shared `opencode-mcp-rune` poller thread.
+/// Explicit lifecycle state of the single lazy background MCP dial dispatcher thread.
+/// Keeps `rune_core::task::spawn` (and any OS thread creation when the task pool wakes from idle)
+/// off the UI thread during cross-folder tab switches while still running handshakes concurrently
+/// on Rune's shared task pool so slow remote dials never head-of-line block local sidecar dials.
+enum DialDispatcher {
+    Running(Mutex<Sender<ConnContext>>),
+    Unavailable,
+}
+
+static DIAL_DISPATCHER: OnceLock<DialDispatcher> = OnceLock::new();
+
+fn dispatch_initial_dial(ctx: ConnContext) {
+    let dispatcher = DIAL_DISPATCHER.get_or_init(|| {
+        let (tx, rx) = channel::<ConnContext>();
+        match std::thread::Builder::new().name("opencode-mcp-dial-dispatch".to_owned()).spawn(move || {
+            while let Ok(ctx) = rx.recv() {
+                if !ctx.is_closed() {
+                    spawn_dial_task(ctx, None);
+                }
+            }
+        }) {
+            Ok(_) => DialDispatcher::Running(Mutex::new(tx)),
+            Err(_) => DialDispatcher::Unavailable,
+        }
+    });
+    match dispatcher {
+        DialDispatcher::Running(tx) => {
+            if let Err(err) = lock(tx).send(ctx) {
+                spawn_dial_task(err.0, None);
+            }
+        }
+        DialDispatcher::Unavailable => spawn_dial_task(ctx, None),
+    }
+}
+
+/// Starts a native client MCP connection by dispatching its initial handshake dial off the UI
+/// thread; once connected, the socket joins the single shared `opencode-mcp-rune` poller thread.
 pub(super) fn start(server: Server, options: ClientMcpOptions, calls: CallSink, waker: Waker, shared: Arc<Shared>) {
     let ctx = ConnContext {
         url: server.client_mcp_url(&options.directory, &options.name),
@@ -119,7 +154,7 @@ pub(super) fn start(server: Server, options: ClientMcpOptions, calls: CallSink, 
         server, options, calls, waker, shared,
     };
     if !ctx.is_closed() {
-        spawn_dial_task(ctx, None);
+        dispatch_initial_dial(ctx);
     }
 }
 

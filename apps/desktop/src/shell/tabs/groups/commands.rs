@@ -7,7 +7,7 @@ use super::history::{self, push_undo};
 use super::{
     Color, ManualGroup, Mode, Rename, RenameEffect, RenameEvent, canonicalize_now, drag,
     effective_mode, groups_for, layout, model, on, remember_auto, reorder, state, state_mut,
-    tab_key, tab_keys, update,
+    tab_key, tab_keys, untracked, update,
 };
 use crate::App;
 use crate::tabs::Tab;
@@ -217,8 +217,15 @@ pub fn header_press(s: &mut App, key: &str, tx: &mut Tx) {
 }
 
 pub fn tab_press(s: &mut App, uid: &str, tx: &mut Tx) {
-    if drag::step(&mut state_mut(s).drag, drag::Event::Press) == drag::Effect::Click {
+    let effect = if matches!(untracked(s).drag, drag::State::Idle) {
+        drag::Effect::Click
+    } else {
+        drag::step(&mut state_mut(s).drag, drag::Event::Press)
+    };
+    if effect == drag::Effect::Click && (s.settings_open() || s.current_tab().as_deref() != Some(uid)) {
         s.select_tab(uid, tx);
+    } else {
+        tx.live_only();
     }
 }
 

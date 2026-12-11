@@ -329,9 +329,11 @@ impl App {
     }
 
     fn open_with_mode(&mut self, id: &str, commit: OpenCommit, mode: OpenMode, tx: &mut Tx) {
+        let target_route = Route::here(id.to_owned());
+        let route_changed = *rune::Tracked::untracked(&self.route) != target_route;
         // What the session's screen draws from plugins is there in its first frame
         // (dormant `goal` wakes after `*self.route` commits `id`, or on `RapidRepeat` settle).
-        if *self.route != Route::here(id.to_owned()) {
+        if route_changed {
             crate::plugin_host::dormant::wake_for_route(self, id);
         }
         crate::telemetry::committed(id, false);
@@ -342,12 +344,11 @@ impl App {
         if *self.kernel.slots.untracked(&crate::todos::TODO_OPEN) {
             *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
         }
-        if self.route != Route::here(id.to_owned()) {
+        if route_changed {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
             self.timeline_fx.ends.reopen(id);
+            *self.route = target_route;
         }
-        let route_changed = *self.route != Route::here(id.to_owned());
-        *self.route = Route::here(id.to_owned());
         self.pages.set_active(Some(id));
         crate::narrow::follow_route(self, tx);
         crate::session_state::opened(self, id, tx);
@@ -382,10 +383,12 @@ impl App {
             tx.focus("prompt", tx.focus_visible());
         }
         // Reading it, and reporting it read, waits for a focused window (`session_viewed::poll`).
-        if mode == OpenMode::Immediate {
-            crate::notifications::seen(self, &root);
-        } else {
-            crate::notifications::seen_if_shown(self, &root);
+        if route_changed {
+            if mode == OpenMode::Immediate {
+                crate::notifications::seen(self, &root);
+            } else {
+                crate::notifications::seen_if_shown(self, &root);
+            }
         }
         crate::windows::peer::touch(self);
         // The Inbox layout lists sessions in place of tabs, so routing to a session opens no tab
