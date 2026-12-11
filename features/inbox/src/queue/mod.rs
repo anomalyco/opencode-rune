@@ -115,6 +115,11 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         Write::Send { session: session.to_owned(), prompt }
     }
 
+    /// Whether `session`'s active draft has attachment blobs still hydrating from storage.
+    fn has_pending_draft_blobs(&self, _session: &str) -> bool {
+        false
+    }
+
     /// Active composer text editor.
     fn composer(&self) -> &TextEdit;
     /// Mutable active composer text editor.

@@ -420,7 +420,7 @@ impl App {
         } else {
             self.tabs[idx] = Tab::session(id, "", directory);
         }
-        self.cancel_draft_blobs(&draft);
+        self.promote_draft_blobs(&draft, id);
         self.forget_draft_history(&draft);
         self.save_tabs();
         Some(draft)

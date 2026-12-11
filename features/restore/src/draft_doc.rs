@@ -27,13 +27,22 @@ use serde_json::Value;
 use crate::state::{map_has_slack, set_has_slack, shrink_map_2x, shrink_set_2x};
 use crate::{ContextFile, DehydratedFile, Parked, ParkedFile, RestoreHost};
 
+/// Why a durable attachment stub is currently retained in `Blobs::unhydrated`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnhydratedKind {
+    /// `get_blob` returned `None`; `retried` records whether Send already retried once.
+    ReadMiss { retried: bool },
+    /// Arrived while a queued-prompt edit owned the composer; re-hydrates automatically on exit.
+    DeferredForQueueEdit,
+}
+
 /// An in-flight or retained-unhydrated attachment stub tagged with its original attachment slot
 /// index so out-of-order SQLite blob arrivals reinsert at their exact original positions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobStub {
     pub slot: usize,
     pub meta: DehydratedFile,
-    pub(crate) retried: bool,
+    pub(crate) kind: UnhydratedKind,
 }
 
 impl BlobStub {
@@ -102,9 +111,24 @@ impl Blobs {
         self.pending.get(key).is_some_and(|v| !v.is_empty())
     }
 
-    /// Whether draft `key` has retained unhydrated stubs that have not yet been retried.
+    /// Whether draft `key` has retained unhydrated stubs eligible for retry or re-hydration.
     pub fn has_retryable_unhydrated(&self, key: &str) -> bool {
-        self.unhydrated.get(key).is_some_and(|v| v.iter().any(|s| !s.retried))
+        self.unhydrated.get(key).is_some_and(|v| {
+            v.iter().any(|s| matches!(s.kind, UnhydratedKind::ReadMiss { retried: false } | UnhydratedKind::DeferredForQueueEdit))
+        })
+    }
+
+    /// Whether any draft holds stubs deferred while a queued-prompt edit owned the composer.
+    pub(crate) fn has_deferred_queue_edit(&self) -> bool {
+        self.unhydrated
+            .values()
+            .any(|v| v.iter().any(|s| s.kind == UnhydratedKind::DeferredForQueueEdit))
+    }
+
+    pub(crate) fn has_deferred_queue_edit_for(&self, key: &str) -> bool {
+        self.unhydrated
+            .get(key)
+            .is_some_and(|v| v.iter().any(|s| s.kind == UnhydratedKind::DeferredForQueueEdit))
     }
 
     /// Whether draft `key` has either in-flight blob reads or retained unhydrated stubs.
@@ -147,27 +171,37 @@ impl Blobs {
             .collect()
     }
 
-    /// Removes and returns unhydrated stubs with `retried == false` for retry/re-hydration,
-    /// leaving already-retried stubs intact in `unhydrated`.
-    pub(crate) fn take_retryable_unhydrated(&mut self, key: &str) -> Vec<(usize, DehydratedFile)> {
-        let Some(list) = self.unhydrated.get_mut(key) else {
-            return Vec::new();
-        };
-        let mut retry = Vec::new();
-        let mut keep = Vec::new();
+    fn take_unhydrated_where(
+        &mut self,
+        key: &str,
+        pred: impl Fn(UnhydratedKind) -> bool,
+    ) -> Vec<(usize, DehydratedFile)> {
+        let Some(list) = self.unhydrated.get_mut(key) else { return Vec::new() };
+        let (mut taken, mut keep) = (Vec::new(), Vec::new());
         for stub in std::mem::take(list) {
-            if !stub.retried {
-                retry.push((stub.slot, stub.meta));
-            } else {
-                keep.push(stub);
-            }
+            if pred(stub.kind) { taken.push((stub.slot, stub.meta)); } else { keep.push(stub); }
         }
-        if keep.is_empty() {
-            self.unhydrated.remove(key);
-        } else {
-            *list = keep;
+        if keep.is_empty() { self.unhydrated.remove(key); } else { *list = keep; }
+        taken
+    }
+
+    pub(crate) fn take_retryable_unhydrated(&mut self, key: &str) -> Vec<(usize, DehydratedFile)> {
+        self.take_unhydrated_where(key, |k| {
+            matches!(k, UnhydratedKind::ReadMiss { retried: false } | UnhydratedKind::DeferredForQueueEdit)
+        })
+    }
+
+    pub(crate) fn take_deferred_queue_edit(&mut self, key: &str) -> Vec<(usize, DehydratedFile)> {
+        self.take_unhydrated_where(key, |k| k == UnhydratedKind::DeferredForQueueEdit)
+    }
+
+    /// Moves any retained `unhydrated` stubs from promoted draft `from` to session `to`.
+    pub(crate) fn move_unhydrated(&mut self, from: &str, to: &str) {
+        if let Some(stubs) = self.unhydrated.remove(from)
+            && !stubs.is_empty()
+        {
+            self.unhydrated.entry(to.to_owned()).or_default().extend(stubs);
         }
-        retry
     }
 
     /// Lock-free check whether storage answers are queued (avoids atomic writes on idle frames).
@@ -427,14 +461,24 @@ pub fn encode(
             }
         }
     }
-    for stub in pending.into_iter().flatten().chain(unhydrated.into_iter().flatten()) {
+    let mut stubs: Vec<&BlobStub> = pending
+        .into_iter()
+        .flatten()
+        .chain(unhydrated.into_iter().flatten())
+        .collect();
+    stubs.sort_by_key(|s| s.slot);
+    for stub in stubs {
         let d = &stub.meta;
-        files.push(FileDoc::Blob {
-            name: &d.name,
-            mime: &d.mime,
-            size: d.size,
-            blob: BlobRef { id: &d.blob_id },
-        });
+        let idx = stub.slot.min(files.len());
+        files.insert(
+            idx,
+            FileDoc::Blob {
+                name: &d.name,
+                mime: &d.mime,
+                size: d.size,
+                blob: BlobRef { id: &d.blob_id },
+            },
+        );
     }
     let doc = Doc {
         text,
@@ -528,7 +572,11 @@ fn dispatch_blob_reads(
     let (arrived, has_arrived) = {
         let blobs = &mut host.restore_mut().blobs;
         blobs.pending.entry(key.to_owned()).or_default().extend(
-            files.iter().map(|(slot, meta)| BlobStub { slot: *slot, meta: meta.clone(), retried }),
+            files.iter().map(|(slot, meta)| BlobStub {
+                slot: *slot,
+                meta: meta.clone(),
+                kind: UnhydratedKind::ReadMiss { retried },
+            }),
         );
         (blobs.arrived.clone(), blobs.has_arrived.clone())
     };
@@ -633,6 +681,15 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
             }));
         }
     }
+    // Automatically re-hydrate stubs deferred while a queued-prompt edit owned the composer
+    // once the edit ends (confirm, cancel, Escape, server-delivered, or leave_edit).
+    if let Some(shown_key) = host.restore().shown.clone()
+        && host.restore().blobs.has_deferred_queue_edit_for(&shown_key)
+        && host.active_queue_edit_stash(&shown_key).is_none()
+    {
+        let deferred = host.restore_mut().blobs.take_deferred_queue_edit(&shown_key);
+        dispatch_blob_reads(host, &shown_key, deferred, false);
+    }
     if !host.restore().blobs.has_arrived() || !host.restore().blobs.has_arrived.swap(false, Ordering::AcqRel) {
         return false;
     }
@@ -701,7 +758,7 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
                         host.restore_mut().blobs.unhydrated.entry(draft).or_default().push(BlobStub {
                             slot,
                             meta,
-                            retried: false,
+                            kind: UnhydratedKind::DeferredForQueueEdit,
                         });
                     }
                     Some(b) => {
@@ -718,7 +775,7 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
                             host.restore_mut().blobs.unhydrated.entry(draft).or_default().push(BlobStub {
                                 slot,
                                 meta,
-                                retried,
+                                kind: UnhydratedKind::ReadMiss { retried },
                             });
                         } else {
                             park_dehydrated_at(host, draft, slot, meta);

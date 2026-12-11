@@ -365,7 +365,7 @@ impl App {
         self.composer.clear();
         self.composer_ext.attach.files.clear();
         if let Some(key) = crate::restore::draft_key(&self.route) {
-            self.cancel_draft_blobs(&key);
+            self.cancel_pending_draft_blobs(&key);
         }
     }
 

@@ -493,6 +493,15 @@ impl Restore {
         self.blobs.clear_pending(key)
     }
 
+    /// Cancels in-flight reads on `from` and transfers any retained `unhydrated` stubs to `to`
+    /// when a draft tab promotes into a new session.
+    pub fn promote_draft_blobs(&mut self, from: &str, to: &str) {
+        self.blobs.clear_pending(from);
+        if from != to {
+            self.blobs.move_unhydrated(from, to);
+        }
+    }
+
     pub(crate) fn has_collection_slack(&self) -> bool {
         map_has_slack(&self.drafts)
             || map_has_slack(&self.parked)

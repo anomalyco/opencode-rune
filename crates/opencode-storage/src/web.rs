@@ -18,7 +18,7 @@ use indexmap::IndexMap;
 use rune_core::machine::Seq;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use web_sys::{IdbDatabase, IdbRequest, IdbTransactionMode};
+use web_sys::{IdbDatabase, IdbRequest, IdbTransaction, IdbTransactionMode};
 
 use crate::cache::{Doc, DocsIndex, OutboxCache};
 use crate::machine::draft_gc::{self, BLOB_GRACE_MS, DraftGcEffect, DraftGcEvent, DraftGcState, STARTUP_COLLECT_DELAY_MS};
@@ -429,35 +429,38 @@ fn get(web: &Rc<RefCell<Web>>, name: &str, key: &str, f: impl FnOnce(JsValue) + 
         f(JsValue::UNDEFINED);
         return;
     };
-    let slot: Rc<RefCell<Option<Box<dyn FnOnce(JsValue)>>>> = Rc::new(RefCell::new(Some(Box::new(f))));
-    let target = req.clone();
-    let ok_slot = slot.clone();
-    let on_ok = Closure::once_into_js(move || {
-        if let Some(cb) = ok_slot.borrow_mut().take() {
-            cb(target.result().unwrap_or(JsValue::UNDEFINED));
-        }
-    });
-    let err_slot = slot.clone();
-    let on_err = Closure::once_into_js(move || {
-        if let Some(cb) = err_slot.borrow_mut().take() {
-            cb(JsValue::UNDEFINED);
-        }
-    });
-    let tx_err_slot = slot.clone();
-    let on_tx_err = Closure::once_into_js(move || {
-        if let Some(cb) = tx_err_slot.borrow_mut().take() {
-            cb(JsValue::UNDEFINED);
-        }
-    });
-    let on_abort = Closure::once_into_js(move || {
-        if let Some(cb) = slot.borrow_mut().take() {
-            cb(JsValue::UNDEFINED);
-        }
-    });
-    req.set_onsuccess(Some(on_ok.unchecked_ref()));
-    req.set_onerror(Some(on_err.unchecked_ref()));
-    tx.set_onerror(Some(on_tx_err.unchecked_ref()));
-    tx.set_onabort(Some(on_abort.unchecked_ref()));
+    type GetState = (Option<Box<dyn FnOnce(JsValue)>>, Vec<Closure<dyn FnMut(JsValue)>>);
+    let state: Rc<RefCell<GetState>> = Rc::new(RefCell::new((Some(Box::new(f)), Vec::with_capacity(4))));
+    let make_cb = |req: IdbRequest, tx: IdbTransaction, state: Rc<RefCell<GetState>>, read_result: bool| {
+        Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            req.set_onsuccess(None);
+            req.set_onerror(None);
+            tx.set_onerror(None);
+            tx.set_onabort(None);
+            let val = if read_result { req.result().unwrap_or(JsValue::UNDEFINED) } else { JsValue::UNDEFINED };
+            let (cb, closures) = {
+                let mut guard = state.borrow_mut();
+                (guard.0.take(), std::mem::take(&mut guard.1))
+            };
+            if let Some(cb) = cb {
+                cb(val);
+            }
+            // Defer dropping the currently-executing `Closure` to the next turn so `&mut dyn FnMut`
+            // is never freed while live on the call stack, while guaranteeing zero leaked closures.
+            if !closures.is_empty() {
+                later(0, move || drop(closures));
+            }
+        })
+    };
+    let on_ok = make_cb(req.clone(), tx.clone(), state.clone(), true);
+    let on_err = make_cb(req.clone(), tx.clone(), state.clone(), false);
+    let on_tx_err = make_cb(req.clone(), tx.clone(), state.clone(), false);
+    let on_abort = make_cb(req.clone(), tx.clone(), state.clone(), false);
+    req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
+    req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+    tx.set_onerror(Some(on_tx_err.as_ref().unchecked_ref()));
+    tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+    state.borrow_mut().1.extend([on_ok, on_err, on_tx_err, on_abort]);
 }
 
 pub(crate) fn bytes(v: &JsValue) -> Option<Vec<u8>> {

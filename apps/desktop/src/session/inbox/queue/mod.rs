@@ -106,6 +106,10 @@ impl QueueHost for App {
         &mut self.composer
     }
 
+    fn has_pending_draft_blobs(&self, session: &str) -> bool {
+        self.kernel.slots.untracked(&crate::restore::RESTORE).has_pending_draft_blobs(session)
+    }
+
     fn composer_files(&self) -> &[Attachment] {
         &self.composer_ext.attach.files
     }
@@ -381,21 +385,11 @@ impl App {
     }
 
     pub fn edit_queued(&mut self, session: &str, id: &str) -> bool {
-        if self.kernel.slots.untracked(&crate::restore::RESTORE).has_pending_draft_blobs(session) {
-            crate::status_toast::say(
-                self,
-                opencode_i18n::t!("rune.send.loadingAttachments.title"),
-                opencode_i18n::t!("rune.send.loadingAttachments.description"),
-            );
-            return false;
-        }
         edit_queued(self, session, id)
     }
 
     pub fn confirm_queue_edit(&mut self, alternate: bool) -> ConfirmedEdit {
-        let out = confirm_edit(self, alternate);
-        self.rehydrate_active_after_queue_edit();
-        out
+        confirm_edit(self, alternate)
     }
 
     pub(crate) fn park_queue_edit(&mut self, session: &str) {
@@ -408,23 +402,10 @@ impl App {
 
     pub(crate) fn leave_session_queue_edit(&mut self, session: &str) {
         leave_edit(self, session);
-        if self.composer_holds(session) && self.active_queue_edit_stash(session).is_none() {
-            self.retry_unhydrated_draft_blobs(session, false);
-        }
     }
 
     pub(crate) fn leave_queue_edits(&mut self) {
         leave_edits(self);
-        self.rehydrate_active_after_queue_edit();
-    }
-
-    fn rehydrate_active_after_queue_edit(&mut self) {
-        if let Some(key) = crate::restore::draft_key(&self.route)
-            && self.composer_holds(&key)
-            && self.active_queue_edit_stash(&key).is_none()
-        {
-            self.retry_unhydrated_draft_blobs(&key, false);
-        }
     }
 
     pub(crate) fn active_queue_edit_stash(
@@ -462,11 +443,7 @@ impl App {
     }
 
     pub(crate) fn queue_edit_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let handled = key(self, ev, tx);
-        if handled {
-            self.rehydrate_active_after_queue_edit();
-        }
-        handled
+        key(self, ev, tx)
     }
 
 }

@@ -140,6 +140,11 @@ impl DraftText {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
     pub fn is_blank(&self) -> bool {
         self.body.is_blank()
     }

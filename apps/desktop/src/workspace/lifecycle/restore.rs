@@ -368,6 +368,11 @@ impl App {
             self.kernel.slots.get_mut(&RESTORE).cancel_pending_draft_blobs(key);
         }
     }
+    pub(crate) fn promote_draft_blobs(&mut self, from: &str, to: &str) {
+        if self.kernel.slots.untracked(&RESTORE).has_any_draft_blobs(from) {
+            self.kernel.slots.get_mut(&RESTORE).promote_draft_blobs(from, to);
+        }
+    }
     pub(crate) fn retry_unhydrated_draft_blobs(&mut self, key: &str, mark_retried: bool) -> bool {
         if !self.kernel.slots.untracked(&RESTORE).has_retryable_unhydrated_blobs(key) {
             return false;

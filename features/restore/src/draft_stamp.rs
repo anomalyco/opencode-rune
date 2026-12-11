@@ -58,24 +58,29 @@ fn hash_draft_tab_key(
     (1u8, srv, key).hash(h);
 }
 
-fn hash_loaded_file(
-    f: &Attachment,
-    confirmed: Option<&str>,
-    blobs: &draft_doc::Blobs,
-    file_count: &mut usize,
-    eh: &mut impl Hasher,
-) {
-    let Attachment { mime, name, bytes, media } = f;
-    match (media, confirmed.or_else(|| blobs.id(bytes))) {
-        (Some(media), _) => {
-            *file_count += 1;
-            (1u8, name, mime, media).hash(eh);
+enum FileHash<'a> {
+    Media(&'a str, &'a str, &'a str),
+    Blob(&'a str, &'a str, usize, &'a str),
+}
+
+impl FileHash<'_> {
+    fn feed(&self, eh: &mut impl Hasher) {
+        match *self {
+            Self::Media(name, mime, media) => (1u8, name, mime, media).hash(eh),
+            Self::Blob(name, mime, size, id) => (2u8, name, mime, size, id).hash(eh),
         }
-        (None, Some(id)) => {
-            *file_count += 1;
-            (2u8, name, mime, bytes.len(), id).hash(eh);
-        }
-        (None, None) => {}
+    }
+}
+
+fn loaded_file_hash<'a>(
+    f: &'a Attachment,
+    confirmed: Option<&'a str>,
+    blobs: &'a draft_doc::Blobs,
+) -> Option<FileHash<'a>> {
+    match (&f.media, confirmed.or_else(|| blobs.id(&f.bytes))) {
+        (Some(media), _) => Some(FileHash::Media(&f.name, &f.mime, media)),
+        (None, Some(id)) => Some(FileHash::Blob(&f.name, &f.mime, f.bytes.len(), id)),
+        (None, None) => None,
     }
 }
 
@@ -133,7 +138,6 @@ impl DraftStampAcc {
         let rich_or_stubs = entry.has_rich || has_stubs;
         rich_or_stubs.hash(&mut eh);
         if rich_or_stubs {
-            let mut file_count = 0usize;
             if entry.has_rich {
                 entry.caret.filter(|&c| c != entry.text_len).hash(&mut eh);
                 let mut pill_count = 0usize;
@@ -157,42 +161,83 @@ impl DraftStampAcc {
                     hash_json(q, &mut eh)?;
                 }
                 quote_count.hash(&mut eh);
-                match entry.files {
-                    PartsFiles::Loaded(list) => {
-                        for f in list {
-                            hash_loaded_file(f, None, entry.blobs, &mut file_count, &mut eh);
-                        }
-                    }
-                    PartsFiles::Parked(list) => {
-                        for pf in list {
-                            match pf {
-                                ParkedFile::Loaded { attachment, confirmed_blob_id } => {
-                                    hash_loaded_file(
-                                        attachment,
-                                        confirmed_blob_id.as_deref(),
-                                        entry.blobs,
-                                        &mut file_count,
-                                        &mut eh,
-                                    );
-                                }
-                                ParkedFile::Dehydrated(d) => {
+                if !has_stubs {
+                    let mut file_count = 0usize;
+                    match entry.files {
+                        PartsFiles::Loaded(list) => {
+                            for f in list {
+                                if let Some(fh) = loaded_file_hash(f, None, entry.blobs) {
                                     file_count += 1;
-                                    (2u8, &d.name, &d.mime, d.size, &d.blob_id).hash(&mut eh);
+                                    fh.feed(&mut eh);
+                                }
+                            }
+                        }
+                        PartsFiles::Parked(list) => {
+                            for pf in list {
+                                match pf {
+                                    ParkedFile::Loaded { attachment, confirmed_blob_id } => {
+                                        if let Some(fh) =
+                                            loaded_file_hash(attachment, confirmed_blob_id.as_deref(), entry.blobs)
+                                        {
+                                            file_count += 1;
+                                            fh.feed(&mut eh);
+                                        }
+                                    }
+                                    ParkedFile::Dehydrated(d) => {
+                                        file_count += 1;
+                                        FileHash::Blob(&d.name, &d.mime, d.size, &d.blob_id).feed(&mut eh);
+                                    }
                                 }
                             }
                         }
                     }
+                    file_count.hash(&mut eh);
+                } else {
+                    let mut ordered: Vec<FileHash<'_>> = Vec::new();
+                    match entry.files {
+                        PartsFiles::Loaded(list) => {
+                            ordered.extend(list.iter().filter_map(|f| loaded_file_hash(f, None, entry.blobs)));
+                        }
+                        PartsFiles::Parked(list) => {
+                            for pf in list {
+                                match pf {
+                                    ParkedFile::Loaded { attachment, confirmed_blob_id } => {
+                                        if let Some(fh) =
+                                            loaded_file_hash(attachment, confirmed_blob_id.as_deref(), entry.blobs)
+                                        {
+                                            ordered.push(fh);
+                                        }
+                                    }
+                                    ParkedFile::Dehydrated(d) => {
+                                        ordered.push(FileHash::Blob(&d.name, &d.mime, d.size, &d.blob_id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut stubs: Vec<&BlobStub> = pending_slice.iter().chain(unhydrated_slice).collect();
+                    stubs.sort_by_key(|s| s.slot);
+                    for stub in stubs {
+                        let d = &stub.meta;
+                        let idx = stub.slot.min(ordered.len());
+                        ordered.insert(idx, FileHash::Blob(&d.name, &d.mime, d.size, &d.blob_id));
+                    }
+                    for fh in &ordered {
+                        fh.feed(&mut eh);
+                    }
+                    ordered.len().hash(&mut eh);
                 }
             } else {
                 // Matches `draft_doc::encode`'s `rich.unwrap_or_default()` when only stubs exist.
                 (Option::<usize>::None, 0usize, 0usize, 0usize, 0usize).hash(&mut eh);
+                let mut stubs: Vec<&BlobStub> = pending_slice.iter().chain(unhydrated_slice).collect();
+                stubs.sort_by_key(|s| s.slot);
+                for stub in &stubs {
+                    let d = &stub.meta;
+                    FileHash::Blob(&d.name, &d.mime, d.size, &d.blob_id).feed(&mut eh);
+                }
+                stubs.len().hash(&mut eh);
             }
-            for stub in pending_slice.iter().chain(unhydrated_slice) {
-                let f = &stub.meta;
-                file_count += 1;
-                (2u8, &f.name, &f.mime, f.size, &f.blob_id).hash(&mut eh);
-            }
-            file_count.hash(&mut eh);
         }
         let a = eh.finish();
         1u8.hash(&mut eh);

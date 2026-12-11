@@ -402,7 +402,7 @@ impl App {
         if clear_draft {
             self.cancel_pending_draft_blobs(&id);
             if let Some(prev) = prev_key.as_deref().filter(|p| *p != id) {
-                self.cancel_draft_blobs(prev);
+                self.promote_draft_blobs(prev, &id);
             }
         }
         crate::plugin_host::services::composer_state::on_composer_edit(self);

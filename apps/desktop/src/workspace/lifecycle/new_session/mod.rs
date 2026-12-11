@@ -514,17 +514,13 @@ impl App {
         crate::pickers::saved::save(self, &draft);
         self.demote_session(session, &draft, &directory);
         self.forget_history(|_, id| id == session);
-        if let Some(key) = crate::restore::draft_key(&Route::here(session.to_owned())) {
-            let follow_up = (!on_session && self.capture_draft(&draft).is_empty())
+        let follow_up = crate::restore::draft_key(&Route::here(session.to_owned())).and_then(|key| {
+            let captured = (!on_session)
                 .then(|| self.capture_draft(&key))
                 .filter(|d| !d.is_empty());
-            self.cancel_draft_blobs(&key);
-            self.kernel.slots.get_mut(&crate::restore::RESTORE).drafts.remove(&key);
-            if let Some(follow_up) = follow_up {
-                self.kernel.slots.get_mut(&crate::restore::RESTORE).parked.remove(&key);
-                self.apply_draft(&draft, follow_up);
-            }
-        }
+            self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&key);
+            captured
+        });
         if on_session {
             self.composer.clear();
             *self.route = Route::Draft(draft.clone());
@@ -537,13 +533,28 @@ impl App {
         if let Some(sent) = held.and_then(|h| self.unsent.take(&h.id)) {
             if on_session {
                 self.restore_draft(sent);
-            } else {
+            } else if self.capture_draft(&draft).is_empty() {
                 let quotes = sent.prompt.map(|p| p.comments).unwrap_or_default();
-                if self.capture_draft(&draft).is_empty() {
-                    let caret = sent.draft.text.len();
-                    self.apply_draft(&draft, crate::rewind::SavedDraft { entry: sent.draft, caret, files: sent.files, dehydrated: Vec::new(), paths: sent.paths, context: Vec::new(), quotes });
+                let caret = sent.draft.text.len();
+                let mut combined = crate::rewind::SavedDraft {
+                    entry: sent.draft,
+                    caret,
+                    files: sent.files,
+                    dehydrated: Vec::new(),
+                    paths: sent.paths,
+                    context: Vec::new(),
+                    quotes,
+                };
+                if let Some(next) = follow_up {
+                    merge_saved_drafts(&mut combined, next);
                 }
+                self.apply_draft(&draft, combined);
             }
+        } else if !on_session
+            && let Some(next) = follow_up
+            && self.capture_draft(&draft).is_empty()
+        {
+            self.apply_draft(&draft, next);
         } else if on_session
             && let Some(text) = fallback_text
             && self.composer.text.is_empty()
@@ -559,4 +570,36 @@ impl App {
             Why::TimedOut { title } => crate::status_toast::fail(self, title, opencode_i18n::t!("session.new.timedOut")),
         }
     }
+}
+
+/// Merges a parked follow-up draft into a rolled-back original prompt so neither is lost.
+fn merge_saved_drafts(base: &mut crate::rewind::SavedDraft, next: crate::rewind::SavedDraft) {
+    match (base.entry.text.trim().is_empty(), next.entry.text.trim().is_empty()) {
+        (true, false) => {
+            base.entry = next.entry;
+            base.caret = next.caret;
+        }
+        (false, false) => {
+            const SEP: &str = "
+
+";
+            let offset = base.entry.text.len() + SEP.len();
+            base.entry.text.push_str(SEP);
+            base.entry.text.push_str(&next.entry.text);
+            base.entry.pills.extend(
+                next.entry.pills.into_iter().map(|(r, id)| (r.start + offset..r.end + offset, id)),
+            );
+            base.caret = base.entry.text.len();
+        }
+        (_, true) => {}
+    }
+    base.files.extend(next.files);
+    base.dehydrated.extend(next.dehydrated);
+    for p in next.paths {
+        if !base.paths.iter().any(|x| x.path == p.path) {
+            base.paths.push(p);
+        }
+    }
+    base.context.extend(next.context);
+    base.quotes.extend(next.quotes);
 }
