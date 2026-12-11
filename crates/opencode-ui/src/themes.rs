@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Map, Value};
 
+#[cfg(not(target_arch = "wasm32"))]
 const THEMES: &str = include_str!("../../../apps/desktop/assets/themes.json");
 
 /// Desktop's id for its default theme.
@@ -26,11 +27,27 @@ pub struct Info {
 
 type TokenMaps = [Map<String, Value>; 2];
 
+#[cfg(not(target_arch = "wasm32"))]
+type AssetJson = &'static str;
+
+#[cfg(target_arch = "wasm32")]
+enum AssetJson { Static(&'static str), Fetched { raw: Arc<str>, range: std::ops::Range<usize> } }
+
+fn asset_json_str(json: &AssetJson) -> &str {
+    #[cfg(not(target_arch = "wasm32"))]
+    { json }
+    #[cfg(target_arch = "wasm32")]
+    match json { AssetJson::Static(s) => s, AssetJson::Fetched { raw, range } => &raw[range.clone()] }
+}
+
 /// A theme's tokens for light and dark, laid over `assets/theme.json`'s.
 enum Tokens {
     /// One of Desktop's: its object in `themes.json`, parsed lazily when painted or compared and
     /// releasable via [`prune_except`] so previewing themes never pins ~48 KiB maps permanently.
-    Asset { json: &'static str, read: RwLock<Option<Arc<TokenMaps>>> },
+    Asset { json: AssetJson, read: RwLock<Option<Arc<TokenMaps>>> },
+    /// Bundled non-default theme on `wasm32` before `themes.json` finishes loading.
+    #[cfg(target_arch = "wasm32")]
+    Pending,
     /// A registered theme's own.
     Given(TokenMaps),
 }
@@ -48,7 +65,7 @@ fn scan_plain_json_str(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn asset_token_str(json: &'static str, dark: bool, key: &str) -> Option<&'static str> {
+fn asset_token_str<'a>(json: &'a str, dark: bool, key: &str) -> Option<&'a str> {
     let mode = if dark { "\"dark\"" } else { "\"light\"" };
     let mut search = json;
     let mut rest = loop {
@@ -80,17 +97,29 @@ fn asset_token_str(json: &'static str, dark: bool, key: &str) -> Option<&'static
 }
 
 impl Info {
+    #[cfg(target_arch = "wasm32")]
+    fn is_pending(&self) -> bool {
+        matches!(self.tokens, Tokens::Pending)
+    }
+
     /// Looks up raw hex token `key` for `dark` mode (used for plugin theme swatches).
     pub fn token(&self, dark: bool, key: &str) -> Option<&str> {
         match &self.tokens {
             Tokens::Given(tokens) => tokens[usize::from(dark)].get(key).and_then(Value::as_str),
-            Tokens::Asset { json, .. } => asset_token_str(json, dark, key),
+            Tokens::Asset { json, .. } => asset_token_str(asset_json_str(json), dark, key),
+            #[cfg(target_arch = "wasm32")]
+            Tokens::Pending => {
+                web::ensure_loaded();
+                None
+            }
         }
     }
 
-    fn with_tokens<R>(&self, f: impl FnOnce(&TokenMaps) -> R) -> R {
+    fn with_tokens_opt<R>(&self, f: impl FnOnce(&TokenMaps) -> R) -> Option<R> {
         match &self.tokens {
-            Tokens::Given(tokens) => f(tokens),
+            Tokens::Given(tokens) => Some(f(tokens)),
+            #[cfg(target_arch = "wasm32")]
+            Tokens::Pending => None,
             Tokens::Asset { json, read } => {
                 ensure_rest_hook();
                 let cached = {
@@ -98,9 +127,13 @@ impl Info {
                     guard.as_ref().map(Arc::clone)
                 };
                 if let Some(tokens) = cached {
-                    return f(&tokens);
+                    return Some(f(&tokens));
                 }
-                let t: Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("themes.json: {}: {e}", self.id));
+                let raw = asset_json_str(json);
+                #[cfg(not(target_arch = "wasm32"))]
+                let t: Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("themes.json: {}: {e}", self.id));
+                #[cfg(target_arch = "wasm32")]
+                let t: Value = serde_json::from_str(raw).ok()?;
                 let parsed = Arc::new(["light", "dark"].map(|m| t[m].as_object().cloned().unwrap_or_default()));
                 let (tokens, loser) = {
                     let mut guard = read.write().unwrap_or_else(|e| e.into_inner());
@@ -114,7 +147,7 @@ impl Info {
                     }
                 };
                 drop(loser);
-                f(&tokens)
+                Some(f(&tokens))
             }
         }
     }
@@ -129,6 +162,7 @@ struct Head {
 
 static DESKTOP: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
 
+#[cfg(not(target_arch = "wasm32"))]
 fn desktop() -> &'static [Arc<Info>] {
     DESKTOP.get_or_init(|| {
         // Each element's own text, so one theme can be read alone later.
@@ -157,6 +191,11 @@ fn desktop() -> &'static [Arc<Info>] {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+fn desktop() -> &'static [Arc<Info>] {
+    DESKTOP.get_or_init(web::initial_desktop)
+}
+
 /// The list, Desktop's themes then the ones the host registered (reference-counted so replacing
 /// or removing plugin themes never leaks memory).
 static LIST: RwLock<Option<Arc<[Arc<Info>]>>> = RwLock::new(None);
@@ -175,7 +214,7 @@ pub fn all() -> Arc<[Arc<Info>]> {
 fn overlay_tokens(tokens: [Map<String, Value>; 2]) -> [Map<String, Value>; 2] {
     let [light, dark] = tokens;
     let over = |m: usize, own: Map<String, Value>| {
-        let mut full = desktop()[0].with_tokens(|base| base[m].clone());
+        let mut full = desktop()[0].with_tokens_opt(|base| base[m].clone()).unwrap_or_default();
         full.extend(own.into_iter().filter(|(_, v)| v.as_str().filter(|s| s.is_ascii()).and_then(rune::color::hex).is_some()));
         full
     };
@@ -194,7 +233,7 @@ pub fn register(id: &str, name: &str, tokens: [Map<String, Value>; 2]) {
         .map(|s| s.to_vec())
         .unwrap_or_else(|| desktop().to_vec());
     let at = list.iter().position(|t| t.id == id);
-    if at.is_some_and(|i| list[i].name == name && list[i].with_tokens(|t| *t == tokens)) {
+    if at.is_some_and(|i| list[i].name == name && list[i].with_tokens_opt(|t| *t == tokens) == Some(true)) {
         return;
     }
     let info = Arc::new(Info { id: id.to_owned(), name: name.to_owned(), plugin_owned: false, tokens: Tokens::Given(tokens) });
@@ -233,7 +272,7 @@ pub fn sync_plugin_themes(mut entries: Vec<PluginThemeEntry>) {
     let unchanged = entries.iter().all(|(id, name, toks)| {
         existing
             .next()
-            .is_some_and(|old| old.id == *id && old.name == *name && old.with_tokens(|t| *t == *toks))
+            .is_some_and(|old| old.id == *id && old.name == *name && old.with_tokens_opt(|t| *t == *toks) == Some(true))
     }) && existing.next().is_none();
     if unchanged {
         return;
@@ -282,9 +321,33 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+/// Ensures Desktop's bundled theme catalog (`themes.json`) is loaded (no-op natively; kicks off
+/// one async fetch on `wasm32` and wakes the UI once parsed).
+pub fn load() {
+    #[cfg(target_arch = "wasm32")]
+    web::ensure_loaded();
+}
+
+/// Registers the window waker fired on `wasm32` when the lazy `themes.json` fetch completes.
+#[cfg(target_arch = "wasm32")]
+pub fn register_waker(waker: rune::Waker) { web::register_waker(waker); }
+
+/// Whether a window waker has been registered for lazy `themes.json` completion on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn has_waker() -> bool { web::has_waker() }
+
 /// The index of `id` in [`all`], or the default's (0) for an unknown id.
 pub fn index(id: &str) -> usize {
-    all().iter().position(|t| t.id == id).unwrap_or(0)
+    if id.is_empty() || id == DEFAULT { return 0; }
+    let list = all();
+    let found = list.iter().position(|t| t.id == id);
+    #[cfg(target_arch = "wasm32")]
+    match found {
+        Some(i) if list[i].is_pending() => web::ensure_loaded(),
+        None if !id.contains(':') => web::ensure_loaded(),
+        _ => {}
+    }
+    found.unwrap_or(0)
 }
 
 thread_local! {
@@ -349,7 +412,6 @@ pub fn prune_except(active_theme_id: &str) {
 
 /// Releases cached parsed JSON token maps for all bundled themes except this thread's active theme.
 pub(crate) fn prune_except_active() {
-    let Some(desktop_list) = DESKTOP.get() else { return };
     let idx = ACTIVE.with(Cell::get);
     let list = {
         let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
@@ -357,7 +419,10 @@ pub(crate) fn prune_except_active() {
     };
     let active_id = match list.as_deref() {
         Some(s) => s.get(idx).map_or(DEFAULT, |t| t.id.as_str()),
-        None => desktop_list.get(idx).map_or(DEFAULT, |t| t.id.as_str()),
+        None => match DESKTOP.get() {
+            Some(desktop_list) => desktop_list.get(idx).map_or(DEFAULT, |t| t.id.as_str()),
+            None => return,
+        },
     };
     prune_except(active_id);
 }
@@ -366,6 +431,9 @@ pub(crate) fn prune_except_active() {
 /// Falls back to the default theme (0) if the previously active plugin theme was removed.
 pub fn active() -> usize {
     let idx = ACTIVE.with(Cell::get);
+    if idx == 0 {
+        return 0;
+    }
     if idx < all().len() { idx } else { 0 }
 }
 
@@ -392,15 +460,20 @@ pub fn set_raised_contrast(on: bool) {
 pub fn json(i: usize, base: &str) -> Option<String> {
     let list = all();
     let t = list.get(i)?;
+    #[cfg(target_arch = "wasm32")]
+    if t.is_pending() {
+        web::ensure_loaded();
+        return None;
+    }
     let mut v: Value = serde_json::from_str(base).ok()?;
     v["name"] = Value::String(t.name.clone());
-    t.with_tokens(|toks| {
+    t.with_tokens_opt(|toks| {
         for (m, tokens) in ["light", "dark"].into_iter().zip(toks) {
             let map = v[m].as_object_mut()?;
             map.extend(tokens.iter().map(|(k, val)| (k.clone(), val.clone())));
         }
         Some(())
-    })?;
+    })??;
     Some(v.to_string())
 }
 
@@ -477,6 +550,8 @@ fn info_bytes(info: &Arc<Info>, seen: &mut std::collections::HashSet<usize>) -> 
                 g.as_ref().map(|maps| token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1])))
             })
             .unwrap_or(0),
+        #[cfg(target_arch = "wasm32")]
+        Tokens::Pending => 0,
         Tokens::Given(maps) => token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1])),
     };
     size_of::<Info>()
@@ -490,6 +565,8 @@ fn info_bytes(info: &Arc<Info>, seen: &mut std::collections::HashSet<usize>) -> 
 pub fn estimated_bytes() -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
+    #[cfg(target_arch = "wasm32")]
+    { total = total.saturating_add(web::raw_bytes()); }
     if let Some(all) = DESKTOP.get() {
         total = total.saturating_add(all.capacity().saturating_mul(size_of::<Arc<Info>>()));
         for info in all {
@@ -557,4 +634,155 @@ fn palette_cache_bytes() -> usize {
             })
         })
         .saturating_add(total)
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+    use super::{AssetJson, DEFAULT, GENERATION, Head, Info, LIST, Tokens};
+
+    const THEMES_URL: &str = "themes.json";
+    const MAX_THEMES_JSON_BYTES: u64 = 4 * 1024 * 1024;
+    /// Inline default (`oc-2`) overlay tokens so Frame 1 renders exact syntax/v1 colours without fetching `themes.json`.
+    const DEFAULT_OC2_JSON: &str = r##"{"id":"oc-2","name":"OpenCode","light":{"text-stronger":"#171717ff","text-strong":"#171717ff","text-base":"#6f6f6fff","text-weak":"#8f8f8fff","background-stronger":"#fcfcfcff","surface-raised-stronger-non-alpha":"#ffffffff","surface-raised-base-hover":"#edededff","icon-base":"#8f8f8fff","icon-weak-base":"#c7c7c7ff","icon-warning-base":"#f9b13fff","icon-interactive-base":"#054dfdff","syntax-comment":"#5c5c5cff","syntax-string":"#198b43ff","syntax-keyword":"#c83d8bff","syntax-primitive":"#c83d8bff","syntax-property":"#d16427ff","syntax-type":"#5230c2ff","syntax-constant":"#007b80ff","syntax-punctuation":"#6f6f6fff","syntax-operator":"#6f6f6fff","syntax-regexp":"#6f6f6fff","syntax-info":"#8c1896ff","syntax-variable":"#171717ff","syntax-diff-add":"#198b43ff","syntax-diff-delete":"#b82d35ff"},"dark":{"text-stronger":"#edededff","text-strong":"#edededff","text-base":"#a0a0a0ff","text-weak":"#707070ff","background-stronger":"#151515ff","surface-raised-stronger-non-alpha":"#191919ff","surface-raised-base-hover":"#282828ff","icon-base":"#7e7e7eff","icon-weak-base":"#343434ff","icon-warning-base":"#c78b05ff","icon-interactive-base":"#1456f7ff","syntax-comment":"#aeaeaeff","syntax-string":"#96e3a6ff","syntax-keyword":"#f799c6ff","syntax-primitive":"#f799c6ff","syntax-property":"#ffc1a4ff","syntax-type":"#9e99f7ff","syntax-constant":"#93e9f6ff","syntax-punctuation":"#707070ff","syntax-operator":"#707070ff","syntax-regexp":"#a0a0a0ff","syntax-info":"#facffeff","syntax-variable":"#edededff","syntax-diff-add":"#6bd586ff","syntax-diff-delete":"#f17471ff"}}"##;
+    /// Bundled non-default theme `(id, name)` headers in `themes.json` picker order.
+    const BUNDLED_HEADERS: &[(&str, &str)] = &[
+        ("alabaster", "Alabaster"), ("amoled", "AMOLED"), ("aura", "Aura"), ("ayu", "Ayu"), ("carbonfox", "Carbonfox"), ("catppuccin", "Catppuccin"), ("catppuccin-frappe", "Catppuccin Frappe"),
+        ("catppuccin-macchiato", "Catppuccin Macchiato"), ("cobalt2", "Cobalt2"), ("cursor", "Cursor"), ("cyberdream", "Cyberdream"), ("dracula", "Dracula"), ("dune", "Dune"), ("eink", "E-Ink"),
+        ("espresso", "Espresso"), ("everforest", "Everforest"), ("flexoki", "Flexoki"), ("github", "GitHub"), ("gruvbox", "Gruvbox"), ("kanagawa", "Kanagawa"), ("lucent-orng", "Lucent Orng"),
+        ("material", "Material"), ("matrix", "Matrix"), ("mercury", "Mercury"), ("modus", "Modus"), ("monokai", "Monokai"), ("nightowl", "Night Owl"), ("nord", "Nord"), ("one-dark", "One Dark"),
+        ("onedarkpro", "One Dark Pro"), ("orng", "Orng"), ("osaka-jade", "Osaka Jade"), ("oxocarbon", "Oxocarbon"), ("palenight", "Palenight"), ("poimandres", "Poimandres"),
+        ("rosepine", "Rose Pine"), ("sakura", "Sakura"), ("shadesofpurple", "Shades of Purple"), ("solarized", "Solarized"), ("synthwave84", "Synthwave '84"), ("tokyonight", "Tokyonight"),
+        ("vercel", "Vercel"), ("vesper", "Vesper"), ("vscode", "VS Code"), ("witchhazel", "Witch Hazel"), ("zenburn", "Zenburn"),
+    ];
+
+    enum CatalogState { Unloaded, Loading, Ready(Arc<str>), Failed }
+    enum CatalogEvent { Request, Loaded { raw: Arc<str>, entries: Vec<Arc<Info>> }, Failed }
+    enum CatalogEffect { None, Fetch, Publish(Vec<Arc<Info>>) }
+    enum WakeState { Unregistered, PendingBeforeRegister, Registered(rune::Waker) }
+    enum WakeEvent { Register(rune::Waker), Notify }
+
+    fn step(state: &mut CatalogState, event: CatalogEvent) -> CatalogEffect {
+        match (state, event) {
+            (s @ CatalogState::Unloaded, CatalogEvent::Request) => { *s = CatalogState::Loading; CatalogEffect::Fetch }
+            (s @ CatalogState::Loading, CatalogEvent::Loaded { raw, entries }) => { *s = CatalogState::Ready(raw); CatalogEffect::Publish(entries) }
+            (s @ CatalogState::Loading, CatalogEvent::Failed) => { *s = CatalogState::Failed; CatalogEffect::None }
+            _ => CatalogEffect::None,
+        }
+    }
+
+    fn step_wake(state: &mut WakeState, event: WakeEvent) -> Option<rune::Waker> {
+        match (std::mem::replace(state, WakeState::Unregistered), event) {
+            (WakeState::Unregistered | WakeState::Registered(_), WakeEvent::Register(w)) => { *state = WakeState::Registered(w); None }
+            (WakeState::PendingBeforeRegister, WakeEvent::Register(w)) => { let fire = w.clone(); *state = WakeState::Registered(w); Some(fire) }
+            (WakeState::Unregistered | WakeState::PendingBeforeRegister, WakeEvent::Notify) => { *state = WakeState::PendingBeforeRegister; None }
+            (WakeState::Registered(w), WakeEvent::Notify) => { let fire = w.clone(); *state = WakeState::Registered(w); Some(fire) }
+        }
+    }
+
+    static CATALOG: Mutex<CatalogState> = Mutex::new(CatalogState::Unloaded);
+    static WAKE: Mutex<WakeState> = Mutex::new(WakeState::Unregistered);
+    static WAKER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+    fn default_oc2_tokens() -> Tokens { Tokens::Asset { json: AssetJson::Static(DEFAULT_OC2_JSON), read: RwLock::new(None) } }
+    pub(super) fn has_waker() -> bool { WAKER_REGISTERED.load(Ordering::Acquire) }
+    pub(super) fn raw_bytes() -> usize { CATALOG.try_lock().ok().map_or(0, |s| match &*s { CatalogState::Ready(raw) => raw.len(), _ => 0 }) }
+
+    pub(super) fn initial_desktop() -> Vec<Arc<Info>> {
+        std::iter::once(Arc::new(Info { id: DEFAULT.into(), name: "OpenCode".into(), plugin_owned: false, tokens: default_oc2_tokens() }))
+            .chain(BUNDLED_HEADERS.iter().map(|&(id, name)| Arc::new(Info { id: id.into(), name: name.into(), plugin_owned: false, tokens: Tokens::Pending })))
+            .collect()
+    }
+
+    pub(super) fn register_waker(waker: rune::Waker) {
+        let fire = { let mut s = WAKE.lock().unwrap_or_else(PoisonError::into_inner); step_wake(&mut s, WakeEvent::Register(waker)) };
+        WAKER_REGISTERED.store(true, Ordering::Release);
+        if let Some(w) = fire { w(); }
+    }
+
+    fn wake_ui() {
+        let fire = { let mut s = WAKE.lock().unwrap_or_else(PoisonError::into_inner); step_wake(&mut s, WakeEvent::Notify) };
+        if let Some(w) = fire { w(); }
+    }
+
+    pub(super) fn ensure_loaded() {
+        let effect = { let mut s = CATALOG.lock().unwrap_or_else(PoisonError::into_inner); step(&mut s, CatalogEvent::Request) };
+        if matches!(effect, CatalogEffect::Fetch) { spawn_fetch(); }
+    }
+
+    fn spawn_fetch() {
+        let started = rune::task::spawn("web-themes", || {
+            let fetched = opencode_kit::client::Server::anonymous("")
+                .get_bytes_with_limit(THEMES_URL, MAX_THEMES_JSON_BYTES)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| { let raw: Arc<str> = Arc::from(text); let entries = parse_fetched(Arc::clone(&raw))?; Some((raw, entries)) });
+            let event = match fetched { Some((raw, entries)) => CatalogEvent::Loaded { raw, entries }, None => CatalogEvent::Failed };
+            let effect = { let mut s = CATALOG.lock().unwrap_or_else(PoisonError::into_inner); step(&mut s, event) };
+            if let CatalogEffect::Publish(entries) = effect {
+                apply_loaded_catalog(entries);
+                GENERATION.fetch_add(1, Ordering::Release);
+                crate::palette::prune_stale();
+                wake_ui();
+            }
+        });
+        if started.is_err() {
+            let mut s = CATALOG.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(step(&mut s, CatalogEvent::Failed));
+        }
+    }
+
+    fn parse_fetched(raw: Arc<str>) -> Option<Vec<Arc<Info>>> {
+        let s: &str = raw.as_ref();
+        let mut pos = s.len() - s.trim_start().strip_prefix('[')?.len();
+        let mut list: Vec<(Head, std::ops::Range<usize>)> = Vec::new();
+        loop {
+            loop {
+                let tail = s.get(pos..)?;
+                let adv = tail.len() - tail.trim_start().trim_start_matches(',').len();
+                if adv == 0 { break; }
+                pos += adv;
+            }
+            let rest = s.get(pos..)?;
+            if rest.is_empty() || rest.starts_with(']') { break; }
+            let mut one = serde_json::Deserializer::from_str(rest).into_iter::<Head>();
+            let head = match one.next() { Some(Ok(head)) => head, Some(Err(_)) => return None, None => break };
+            let len = one.byte_offset();
+            let end = pos.checked_add(len)?;
+            if len == 0 || s.get(pos..end).is_none() { return None; }
+            list.push((head, pos..end));
+            pos = end;
+        }
+        if list.is_empty() { return None; }
+        let asset = |range| Tokens::Asset { json: AssetJson::Fetched { raw: Arc::clone(&raw), range }, read: RwLock::new(None) };
+        let default = list.iter().find(|(h, _)| h.id == DEFAULT).map_or_else(default_oc2_tokens, |(_, range)| asset(range.clone()));
+        Some(
+            std::iter::once(Arc::new(Info { id: DEFAULT.into(), name: "OpenCode".into(), plugin_owned: false, tokens: default }))
+                .chain(list.into_iter().filter(|(h, _)| h.id != DEFAULT).map(|(h, range)| Arc::new(Info { id: h.id, name: h.name, plugin_owned: false, tokens: asset(range) })))
+                .collect(),
+        )
+    }
+
+    fn apply_loaded_catalog(loaded: Vec<Arc<Info>>) {
+        let prev = {
+            let mut guard = LIST.write().unwrap_or_else(PoisonError::into_inner);
+            let existing = guard.as_deref();
+            let mut merged: Vec<Arc<Info>> = Vec::with_capacity(loaded.len() + existing.map_or(0, <[Arc<Info>]>::len));
+            for info in loaded {
+                let pick = existing
+                    .and_then(|cur| cur.iter().find(|t| t.id == info.id && matches!(t.tokens, Tokens::Given(_))))
+                    .map_or(info, Arc::clone);
+                merged.push(pick);
+            }
+            if let Some(cur) = existing {
+                for info in cur {
+                    if !merged.iter().any(|m| m.id == info.id) { merged.push(Arc::clone(info)); }
+                }
+            }
+            guard.replace(Arc::from(merged.into_boxed_slice()))
+        };
+        drop(prev);
+    }
 }
