@@ -313,7 +313,18 @@ pub fn run_browser(
     // thread pool (`PreviewRegistry` / `preview-io-*`, `CdpPipe`, `engine-ext-verify`,
     // `engine-sock-accept`), `NSApplication`, or CEF.
     let profile = profile::Profile::open();
-    let profile_temp = startup::prepare_profile_temp(&profile);
+    let profile_temp = match startup::prepare_profile_temp(&profile) {
+        Ok(temp) => temp,
+        Err(err) => {
+            eprintln!("browser engine: {err}");
+            if !ext_specs.is_empty() {
+                extensions::pipe::release_reserved_unix_fds();
+            }
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_path);
+            return 1;
+        }
+    };
 
     // Lossless unbounded control event channel (`TabMeta`, `Pump`, `FramesFailed`, `Host` control
     // messages are never dropped and never wait behind preview stream bytes).
