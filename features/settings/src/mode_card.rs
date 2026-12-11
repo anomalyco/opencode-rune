@@ -40,9 +40,12 @@ const LIST_ROWS: [Line; 6] = [Line::Heading, Line::Session, Line::Session, Line:
 pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sketch, checked: bool) -> El {
     let k = kit(p);
     let c = &k.c;
+    let narrow = crate::rows_wrap();
     let ease = rune::Curve::tween(0.12, rune::Easing::cubic(0.25, 0.1, 0.25, 1.0));
     let name = text(label).font(NAME).color(if checked { c.text_base } else { c.text_muted }).group_color(c.text_base).w_full().shrink().min_w(0.0).align(rune::Align::Center).max_lines(2);
-    let place = |e: El| e.pin(Some(10.0), Some(10.0), Some(10.0), None).h(WINDOW_H);
+    let sketch_px = if narrow { 6.0 } else { 10.0 };
+    let name_px = if narrow { 4.0 } else { 8.0 };
+    let place = |e: El| e.pin(Some(sketch_px), Some(10.0), Some(sketch_px), None).h(WINDOW_H);
     // `mask-image: linear-gradient(to bottom, #000 45%, transparent calc(100% - 12px))`, as the card's ground laid over the window: fully faded
     // before the name's text starts. Outside the window, whose opacity it must not share.
     let clear = c.bg_base.alpha(0.0);
@@ -52,8 +55,8 @@ pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sket
         .child(place(window(p, sketch, checked)).opacity(if checked { 1.0 } else { 0.45 })).child(fade);
     // overflow: hidden, here rather than on the card, which would clip its own focus ring.
     // Keep intrinsic auto height on `body` and `name` (no `grow(1.0)`, which sets `flex-basis: 0` and collapses the label row to `pb(8)`).
-    let body = col().key("body").w_full().border(1.0, Color::TRANSPARENT).border_layout().clip_rounded(8.0)
-        .child(sketch_box).child(row().key("name").w_full().px(8.0).pb(8.0).center().child(name));
+    let body = col().key("body").w_full().shrink().min_w(0.0).border(1.0, Color::TRANSPARENT).border_layout().clip_rounded(8.0)
+        .child(sketch_box).child(row().key("name").w_full().px(name_px).pb(8.0).center().child(name));
     let ring = |key: &'static str, color: Color, w: f32| el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).border(w, color);
     // `:has(input:focus-visible)`: a 2pt `border-focus` outline 2pt out. `cursor: pointer` (`interface-mode.css:23`), which Desktop's cursor
     // reset does not name.
@@ -128,16 +131,28 @@ fn window(p: &Pal, sketch: Sketch, checked: bool) -> El {
     frame(row()).child(list)
 }
 
-/// Shared radiogroup container for 120 pt layout/navigation mode cards (`gap: 10px`).
+/// Shared radiogroup container for layout/navigation mode cards (`gap: 10px`).
+/// Wraps cards onto subsequent lines when the row is narrower than their combined width so cards
+/// stay side-by-side at normal widths and stack cleanly at narrow or zoomed widths.
 pub(crate) fn group(key: &'static str, label: &'static str) -> El {
-    row().key(key).role("radiogroup").label_static(label).focus_group().items_stretch().gap(GAP).shrink().min_w(0.0)
+    let g = row()
+        .key(key)
+        .role("radiogroup")
+        .label_static(label)
+        .focus_group()
+        .flex_wrap()
+        .items_stretch()
+        .gap(GAP)
+        .shrink()
+        .min_w(0.0);
+    if crate::rows_wrap() { g.w_full().justify_end() } else { g }
 }
 
 /// Settings › General › Interface layout (`TabLayoutSetting`): three radio cards.
 pub(crate) fn interface_control<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
     let current = s.tab_layout();
     let g = group("interface-mode", t!("settings.general.row.interfaceMode.title"));
-    let g = if crate::rows_wrap() { g.w_full().max_w(3.0 * CARD_W + 2.0 * GAP) } else { g };
+    let g = if crate::rows_wrap() { g.max_w(3.0 * CARD_W + 2.0 * GAP) } else { g };
     TabLayout::ALL.into_iter().fold(g, |r, layout| {
         let (key, sketch) = match layout {
             TabLayout::Horizontal => ("interface-mode-top", Sketch::Top),
@@ -148,11 +163,12 @@ pub(crate) fn interface_control<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El
     })
 }
 
-/// Settings › Preferences › Navigation (`NavigationSetting`, under Experimental › Consolidated): two 120 pt radio cards (Tabs and List).
+/// Settings › Preferences › Navigation (`NavigationSetting`, under Experimental › Consolidated): two radio cards (Tabs and List).
 pub(crate) fn navigation_control<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
     let current = s.settings().navigation();
     let side = s.settings().tab_position() == TabLayout::Vertical;
     let g = group("navigation-mode", t!("settings.general.row.navigation.title"));
+    let g = if crate::rows_wrap() { g.max_w(2.0 * CARD_W + GAP) } else { g };
     Navigation::ALL.iter().copied().fold(g, |r, mode| {
         let (key, sketch) = match mode {
             Navigation::Tabs => ("navigation-mode-tabs", if side { Sketch::Side } else { Sketch::Top }),
