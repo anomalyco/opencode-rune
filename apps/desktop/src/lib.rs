@@ -167,11 +167,10 @@ pub(crate) fn optimize_windows_heaps_bg() {
     let Some(guard) = try_acquire_win_heap_op() else {
         return;
     };
-    let _ = rune::task::spawn("win-heap-opt", move || {
+    drop(rune::task::spawn("win-heap-opt", move || {
         let _guard = guard;
         optimize_windows_heaps();
-    })
-    .is_ok();
+    }));
 }
 
 /// Schedules `optimize_windows_heaps` followed by `compact_process_heap` on the

@@ -37,7 +37,8 @@ pub(super) const FAST_DROP_DELAY_SECS: f64 = 5.0;
 const PERIODIC_PURGE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Explicit per-window recent-input state stored in a `Cell` on `SweepSlot` so keystrokes never
-/// bump `SWEEP`'s tracked version stamp and quiet intermediate polls do not erase the 0.5 s window.
+/// bump `SWEEP`'s tracked version stamp and quiet intermediate polls do not erase the retention
+/// window (`0.5 s` for `ActiveTrim`, `2.0 s` on Windows for active `SegmentHeap` compaction).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum InputActivity {

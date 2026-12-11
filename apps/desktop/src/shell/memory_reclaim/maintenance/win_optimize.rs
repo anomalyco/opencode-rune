@@ -228,8 +228,16 @@ fn triggers_compact(kind: SweepKind, eval: SampleEval) -> bool {
     }
 }
 
-fn sample_incomplete_for(kind: SweepKind, live: Option<u64>, anon: Option<u64>) -> bool {
-    live.is_none() || (kind == SweepKind::Maintenance && anon.is_none())
+fn sample_incomplete_for(
+    kind: SweepKind,
+    baseline: HeapBaseline,
+    live: Option<u64>,
+    anon: Option<u64>,
+) -> bool {
+    live.is_none()
+        || (kind == SweepKind::Maintenance
+            && matches!(baseline, HeapBaseline::Primed { .. })
+            && anon.is_none())
 }
 
 fn step_optimize_or_arm(
@@ -405,7 +413,7 @@ fn step(state: &mut State, event: Event) -> Effect {
                     };
                     Effect::None
                 }
-            } else if sample_incomplete_for(effective_kind, live, anon) {
+            } else if sample_incomplete_for(effective_kind, baseline, live, anon) {
                 *state = State::DeferredCompact {
                     baseline: eval.next_baseline,
                     kind: effective_kind,
