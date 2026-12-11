@@ -4,6 +4,7 @@
 //! and no `**`, `` ` `` or half-written link should show while it does.
 
 /// Words a second a steady reply streams.
+#[cfg(not(target_arch = "wasm32"))]
 pub const SPEED: f64 = 3.3;
 
 #[cfg(not(target_arch = "wasm32"))]

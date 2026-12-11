@@ -249,6 +249,7 @@ const TILES_GROUP: Group =
 const GROUPS: &[Group] = &[
     Group::new("Global", "window", &[SPEED, SLOW]),
     session_view::jump::GROUP,
+    session_view::knobs::CHROME,
     TABLES_GROUP,
     TILES_GROUP,
     session_view::media::knobs::GROUP,
@@ -603,6 +604,25 @@ pub fn apply_preset(s: &mut App, name: &str) {
     }
 }
 
+/// A knob one of the stories declares for its own stage, which the panel doesn't hold.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+fn story_knob(name: &str) -> Option<(&'static Group, &'static Knob)> {
+    let matches_name = |k: &Knob| k.name.eq_ignore_ascii_case(name) || k.label.eq_ignore_ascii_case(name);
+    crate::stories::scenes_needed().then(|| {
+        crate::stories::stories()
+            .iter()
+            .flat_map(|st| st.knobs)
+            .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
+            .find(|(_, k)| matches_name(k))
+    })?
+}
+
+/// The browser playground is opened on a story, never from the command line.
+#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+fn story_knob(_: &str) -> Option<(&'static Group, &'static Knob)> {
+    None
+}
+
 /// Sets one knob from `--knob <name>=<value>`: `name` is its key (`Sources`) or its panel label,
 /// `value` a choice's label (`On`) or a number. An unknown knob or value changes nothing.
 pub fn apply_arg(s: &mut App, pair: &str) {
@@ -612,15 +632,7 @@ pub fn apply_arg(s: &mut App, pair: &str) {
         .iter()
         .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
         .find(|(_, k)| matches_name(k))
-        .or_else(|| {
-            crate::stories::scenes_needed().then(|| {
-                crate::stories::stories()
-                    .iter()
-                    .flat_map(|st| st.knobs)
-                    .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
-                    .find(|(_, k)| matches_name(k))
-            })?
-        });
+        .or_else(|| story_knob(name));
     let Some((group, knob)) = found else { return };
     let v = knob
         .labels
@@ -705,3 +717,4 @@ pub fn layer(s: &App, dark: bool) -> El {
     let groups = if s.diag.knobs.open { visible_groups(s) } else { &[] };
     rune_knobs::layer(&s.diag.knobs, groups, style, |s: &mut App| &mut s.diag.knobs)
 }
+

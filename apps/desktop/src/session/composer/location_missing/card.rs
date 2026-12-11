@@ -29,6 +29,8 @@ const GRACE: f64 = 15.0;
 pub enum Source {
     Worktree,
     Directory,
+    /// Move to the project's own checkout.
+    Root,
 }
 
 /// Why the last move didn't happen.
@@ -63,6 +65,8 @@ pub enum Event {
     /// A row of the worktree dialog. Without `directory`, the move first creates a worktree
     /// from the project's checkout.
     MoveWorktree { directory: Option<String>, now: f64 },
+    /// Move to the project's own checkout, whose folder the card had when it drew the button.
+    MoveRoot { directory: String, now: f64 },
     /// The new worktree exists at `directory`; the move into it starts.
     WorktreeMade { attempt: Attempt, directory: String, now: f64 },
     MoveSucceeded { attempt: Attempt, now: f64 },
@@ -135,6 +139,7 @@ pub fn step(card: &mut Card, issued: &mut Seq, event: Event) -> Effects<Effect> 
             None => cancelled(card, dialog_open),
         },
         (_, Event::MoveWorktree { directory: Some(directory), now }) if ready => run(card, issued, Source::Worktree, directory, now),
+        (_, Event::MoveRoot { directory, now }) if ready => run(card, issued, Source::Root, directory, now),
         (_, Event::MoveWorktree { directory: None, now }) if ready => {
             let attempt = issued.next();
             let due = now + CREATE_TIMEOUT + GRACE;

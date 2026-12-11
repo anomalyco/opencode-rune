@@ -300,7 +300,6 @@ fn header(s: &App, p: &Pal, g: &Group) -> El {
         .hover_group()
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| record_rect(s, &layout_key, r, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_group_menu(s, &ctx_key, press.into(), tx))
-        .children(look::rule(&look, !g.collapsed && !g.visible.is_empty()))
         .child(toggle)
         .child(if open { dots } else { session_view::style::hover_reveal(dots) });
     if joining {

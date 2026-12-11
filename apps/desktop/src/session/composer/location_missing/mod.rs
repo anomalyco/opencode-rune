@@ -40,9 +40,11 @@ const KEY: &str = "rune.location.missing";
 /// The folders (and background moves) kept; the oldest goes first.
 const KNOWN_MAX: usize = 32;
 
-/// The buttons' keys: Choose worktree, and Choose directory, which takes focus back.
+/// The buttons' keys: Choose worktree, Choose directory (which takes focus back), and Move to
+/// the project's own checkout.
 const WORKTREE: &str = "session-location-worktree";
 const CHOOSE: &str = "session-location-choose";
+const ROOT: &str = "session-location-root";
 
 /// What the card is for (`region.tsx`'s `missing`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -564,6 +566,14 @@ fn failure(e: WireError) -> card::Failure {
     }
 }
 
+/// Move to `directory`, the project's own checkout (`chooseWorktree` on it).
+pub(super) fn move_to(s: &mut App, directory: String, tx: &mut Tx) {
+    if let Some(session) = active_session(s) {
+        let now = *s.clock;
+        dispatch(s, &session, card::Event::MoveRoot { directory, now }, tx);
+    }
+}
+
 /// Choose directory: the folder picker opens (`choose.requested`).
 pub(super) fn choose_directory(s: &mut App, tx: &mut Tx) {
     if let Some(session) = active_session(s) {
@@ -650,7 +660,7 @@ pub(crate) fn scene(s: &mut App, shown: Shown) {
     let st = s.kernel.slots.get_mut(&LOCATION_MISSING);
     let state = match shown {
         Shown::Idle => card::State::Idle { restore_focus: false },
-        Shown::Moving => card::State::Moving { attempt: st.issued.next(), source: card::Source::Worktree, due: f64::MAX },
+        Shown::Moving => card::State::Moving { attempt: st.issued.next(), source: card::Source::Root, due: f64::MAX },
         Shown::Failed => card::State::Failed { failure: card::Failure::NoReply, restore_focus: false },
     };
     if let Some((_, card)) = st.card.as_mut() {

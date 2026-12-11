@@ -1,6 +1,7 @@
-//! `⌘⇧K › Side tabs`: live looks for the grouped side tabs' `Filter tabs` field and group
-//! labels, to compare calmer options on real tabs. Every default draws today's look; non-default
-//! picks persist like every other knob (`knobs::persist`).
+//! `⌘⇧K › Side tabs`: live looks for the grouped side tabs' `Filter tabs` field and its
+//! grouping menu, to compare calmer options on real tabs. Every default draws today's look;
+//! non-default picks persist like every other knob (`knobs::persist`). The group labels are
+//! settled on today's tinted pill (`label`, `chip`).
 
 use rune::{KeyEvent, oklch, oklcha};
 use rune_knobs::Knob;
@@ -20,20 +21,9 @@ pub const FILTER_FIELD: Knob = Knob::choice("Filter field", &["Today", "Inline r
 pub const GROUPING_MENU: Knob = Knob::choice("Grouping menu", &["In field", "In menus"], 0)
     .about("Where the sliders grouping menu lives")
     .hints(&["Sliders button at the field's end", "Each group's ⋯ menu and right-click on the field"]);
-pub const GROUP_LABELS: Knob = Knob::choice("Group labels", &["Today", "Mono", "Dot", "Muted tint", "Icon tint", "Left rule"], 0)
-    .about("How each group's name is drawn")
-    .hints(&[
-        "Saturated tinted pill per group",
-        "Plain neutral text, no colour",
-        "Neutral text after a small colour dot",
-        "Low-chroma pill, one lightness for all",
-        "Low-chroma pill in the project icon's hue",
-        "Neutral text on a thin coloured rule",
-    ]);
 pub const SIDE_TABS: rune_knobs::Group = rune_knobs::Group::new("Side tabs", "sidebar", &[
     FILTER_FIELD,
     GROUPING_MENU,
-    GROUP_LABELS,
     sections::SECTION_END,
     sections::SELECTION_FILL,
     sections::SELECTION_SHAPE,
@@ -222,112 +212,25 @@ pub(super) fn color_label(c: Hue) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Labels {
-    Today,
-    Mono,
-    Dot,
-    Muted,
-    Icon,
-    Rule,
-}
-
-fn labels(s: &App) -> Labels {
-    match s.diag.knobs.get(&GROUP_LABELS).round() as i32 {
-        1 => Labels::Mono,
-        2 => Labels::Dot,
-        3 => Labels::Muted,
-        4 => Labels::Icon,
-        5 => Labels::Rule,
-        _ => Labels::Today,
-    }
-}
-
-/// How a group's name and its rows' rail draw: a pill (fill, border), a dot or a rule before
-/// neutral text, or plain text.
+/// How a group's name and its rows' rail draw: today's coloured pill and rail.
 pub(super) struct Label {
-    chip: Option<(Color, Color)>,
-    dot: Option<Color>,
-    rule: Option<Color>,
+    chip: (Color, Color),
     pub(super) fg: Color,
     pub(super) rail: Color,
 }
 
-/// The OKLCH hue `tint` gives each group colour; gray has none.
-fn hue(c: Hue) -> Option<f32> {
-    match c {
-        Hue::Blue => Some(254.0),
-        Hue::Cyan => Some(206.0),
-        Hue::Green => Some(158.0),
-        Hue::Orange => Some(56.0),
-        Hue::Purple => Some(292.0),
-        Hue::Pink => Some(350.0),
-        Hue::Gray => None,
-    }
+pub(super) fn label(_s: &App, p: &Pal, g: &Group) -> Label {
+    let t = tint(g.color, p.dark);
+    Label { chip: (t.bg, t.border), fg: t.fg, rail: t.rail }
 }
 
-/// The hue of the project icon on the group's first tab.
-fn icon_hue(s: &App, g: &Group) -> Option<f32> {
-    let tab = g.all.iter().find_map(|&i| s.tabs.get(i))?;
-    let project = crate::view::tab_strip::face(s, tab).project?;
-    s.appearance_state.icons.hue(project)
-}
-
-/// A low-chroma pill at one lightness for every hue (neutral without one): fill, ink, rail.
-fn calm(h: Option<f32>, dark: bool) -> (Color, Color, Color) {
-    let (c, h) = h.map_or((0.0, 260.0), |h| (1.0, h));
-    if dark {
-        (oklch(0.255, 0.016 * c, h), oklch(0.8, 0.04 * c, h), oklcha(0.6, 0.05 * c, h, 0.7))
-    } else {
-        (oklch(0.945, 0.014 * c, h), oklch(0.44, 0.045 * c, h), oklcha(0.64, 0.05 * c, h, 0.7))
-    }
-}
-
-pub(super) fn label(s: &App, p: &Pal, g: &Group) -> Label {
-    let (dark, h) = (p.dark, hue(g.color));
-    let plain = |fg: Color, rail: Color| Label { chip: None, dot: None, rule: None, fg, rail };
-    let pill = |(bg, fg, rail): (Color, Color, Color)| Label { chip: Some((bg, Color::TRANSPARENT)), dot: None, rule: None, fg, rail };
-    let accent = |l_dark: f32, l_light: f32| oklch(if dark { l_dark } else { l_light }, if h.is_some() { 0.1 } else { 0.0 }, h.unwrap_or(260.0));
-    match labels(s) {
-        Labels::Today => {
-            let t = tint(g.color, dark);
-            Label { chip: Some((t.bg, t.border)), dot: None, rule: None, fg: t.fg, rail: t.rail }
-        }
-        Labels::Mono => plain(p.muted, calm(None, dark).2),
-        Labels::Dot => {
-            let dot = accent(0.7, 0.62);
-            Label { dot: Some(dot), ..plain(p.muted, dot.alpha(0.45)) }
-        }
-        Labels::Muted => pill(calm(h, dark)),
-        Labels::Icon => pill(calm(icon_hue(s, g), dark)),
-        Labels::Rule => {
-            let rule = accent(0.66, 0.6);
-            Label { rule: Some(rule), ..plain(p.muted, rule) }
-        }
-    }
-}
-
-/// The group's name in its label: `label_el` in a pill, after a dot, or as plain text lined up
-/// with the rail (8 pt in) or, beside a rule, with the rows' badges.
+/// The group's name in its tinted pill.
 pub(super) fn chip(l: &Label, label_el: El) -> El {
-    let base = row().key("chip").h(20.0).center_y().shrink().min_w(0.0);
-    match (l.chip, l.dot, l.rule) {
-        (Some((bg, border)), _, _) => base.px(7.5).radius(5.0).fill(bg).border(1.0, border).child(label_el),
-        // Centred on the rail below (8 pt in, 1.5 wide).
-        (None, Some(dot), _) => base.pl(5.75).gap(6.0).child(el().key("dot").size(6.0, 6.0).radius(3.0).fill(dot).a11y_hidden()).child(label_el),
-        (None, None, Some(_)) => base.pl(16.0).child(label_el),
-        (None, None, None) => base.pl(8.0).child(label_el),
-    }
+    let (bg, border) = l.chip;
+    row().key("chip").h(20.0).center_y().shrink().min_w(0.0).px(7.5).radius(5.0).fill(bg).border(1.0, border).child(label_el)
 }
 
-/// `Left rule`: the rail drawn up through the header, joining the rows' rail when they show
-/// (their rail starts 3 pt into the rows, 2 pt below the header).
-pub(super) fn rule(l: &Label, joins: bool) -> Option<El> {
-    let color = l.rule?;
-    Some(el().key("rule").pin(Some(8.0), Some(5.0), None, Some(if joins { -5.0 } else { 5.0 })).w(1.5).radius(1.0).fill(color).a11y_hidden())
-}
-
-/// A red drop on a dark tile and a blue chosen colour, so `Icon tint` has hues to take.
+/// A red drop on a dark tile, for the stories' image icons.
 #[cfg(not(target_arch = "wasm32"))]
 const DROP: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' fill='%23201a1c'/><path d='M32 11C32 11 17 29 17 39.5a15 15 0 0 0 30 0C47 29 32 11 32 11Z' fill='%23e5484d'/></svg>";
 #[cfg(not(target_arch = "wasm32"))]
