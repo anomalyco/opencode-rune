@@ -965,7 +965,7 @@ function waitForWaitingWorker(reg, sw, timeoutMs = WASM_MISMATCH_UPDATE_TIMEOUT_
     }, timeoutMs);
     addListener(sw, 'controllerchange', () => {
       const controller = sw.controller ?? null;
-      if (controller && controller !== initialController && (controller === reg.active || tracked.has(controller) || controller.state === 'activated')) {
+      if (controller && controller !== initialController && (controller === reg.active || tracked.has(controller))) {
         finish({ kind: 'controllerchange' });
       }
     });
@@ -996,7 +996,7 @@ function activateWaitingWorker(worker, sw, timeoutMs = WASM_MISMATCH_ACTIVATE_TI
       resolve(activated);
     };
     const onControllerChange = () => {
-      if (sw.controller === worker || worker.state === 'activated') finish(true);
+      if (sw.controller === worker) finish(true);
     };
     const onStateChange = () => {
       if (worker.state === 'activated' && sw.controller === worker) finish(true);
