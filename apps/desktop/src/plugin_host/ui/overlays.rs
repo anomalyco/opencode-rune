@@ -217,6 +217,7 @@ pub fn dialog_view_in(app: &App, p: &Pal, cx: &rune::Cx<App>, target: opencode_p
 
 // `--scene plugin-dialog`: the updater's beta notes dialog with 30 notes, as its `Dialog:Open`
 // leaves it; past the normal height its content scrolls.
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("plugin-dialog", |s| {
         let note = |i: usize| serde_json::json!({ "sha": format!("{i:07}"), "type": "feat", "summary": format!("Change number {i} to the app, described in a sentence long enough to wrap") });

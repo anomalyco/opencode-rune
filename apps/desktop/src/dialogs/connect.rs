@@ -358,6 +358,7 @@ impl Feature<App> for ConnectFeature {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod scenes {
     //! The connect dialog's steps that only a write reaches, as scenes (`--scene connect-models`):
     //! a run that can't write still shows them. Each sets the step as the simulated server leaves

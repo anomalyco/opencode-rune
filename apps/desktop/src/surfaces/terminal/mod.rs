@@ -2,6 +2,7 @@
 
 pub use opencode_feature_terminal_surface::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod story;
 
 use std::path::PathBuf;
@@ -117,6 +118,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn poll_story_variant(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.fixture_run.stage.is_some()
             && self.kernel.slots.get(&TERMINAL).story.needs_rebuild(*self.fixture_run.variant)
         {

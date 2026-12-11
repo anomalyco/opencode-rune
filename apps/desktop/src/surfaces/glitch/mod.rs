@@ -21,6 +21,7 @@ use opencode_kit::model::Transcript;
 
 use crate::{App, Route, Source};
 
+#[cfg(not(target_arch = "wasm32"))]
 mod story;
 
 #[derive(Default)]

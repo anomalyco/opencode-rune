@@ -744,6 +744,7 @@ pub(super) fn status_bar(s: &App, p: &Pal, info: Option<&SessionInfo>) -> El {
         .child(text((*s.diag.status).clone()).font(UI_SMALL).color(p.faint))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod badge_scenes {
     use std::collections::HashMap;
     use serde_json::json;
