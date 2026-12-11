@@ -488,8 +488,8 @@ fn script_sources_with_psbc<'a>(
     };
     let mut sources = files
         .filter(|(p, _)| {
-            keep_script(p)
-                || (p.ends_with(".json") && !p.starts_with("locales/") && *p != MANIFEST_JSON)
+            let skip_manifest = cfg!(target_arch = "wasm32") && *p == MANIFEST_JSON;
+            keep_script(p) || (p.ends_with(".json") && !p.starts_with("locales/") && !skip_manifest)
         })
         .fold(rune_psychoscript::Sources::new(), |s, (p, text)| s.with(p, text))
         .folder(folder)
