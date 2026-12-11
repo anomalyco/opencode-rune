@@ -7,6 +7,120 @@ const history = {};
 const MAX_VISITS = 30;
 const MAX_URL_LENGTH = 2048;
 
+const SENSITIVE_AUTH_PARAMS = new Set([
+    "code",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "state",
+    "samlrequest",
+    "samlresponse",
+    "samlart",
+    "relaystate",
+    "oauth_token",
+    "oauth_token_secret",
+    "oauth_verifier",
+    "session_token",
+    "session_state",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "auth_token",
+    "csrf_token",
+    "xsrf_token",
+    "code_verifier",
+    "jwt",
+    "password",
+    "passwd",
+    "secret",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+]);
+
+function isSensitivePair(part, requireEquals) {
+    const eq = part.indexOf("=");
+    if (eq === -1) {
+        return !requireEquals && SENSITIVE_AUTH_PARAMS.has(part.trim().toLowerCase());
+    }
+    return SENSITIVE_AUTH_PARAMS.has(part.slice(0, eq).trim().toLowerCase());
+}
+
+function stripSensitivePairs(raw, requireEquals) {
+    if (raw === "") {
+        return raw;
+    }
+    const parts = raw.split("&");
+    let changed = false;
+    const kept = [];
+    for (const part of parts) {
+        if (part === "" || isSensitivePair(part, requireEquals)) {
+            if (isSensitivePair(part, requireEquals)) {
+                changed = true;
+            }
+            continue;
+        }
+        kept.push(part);
+    }
+    return changed ? kept.join("&") : raw;
+}
+
+function sanitizeFragment(frag) {
+    const q = frag.indexOf("?");
+    if (q !== -1 && (frag.indexOf("=") === -1 || frag.indexOf("=") > q)) {
+        const before = frag.slice(0, q);
+        const after = frag.slice(q + 1);
+        const clean = stripSensitivePairs(after, false);
+        if (clean === after) {
+            return frag;
+        }
+        return clean === "" ? before : `${before}?${clean}`;
+    }
+    if (frag.indexOf("=") === -1) {
+        return frag;
+    }
+    return stripSensitivePairs(frag, true);
+}
+
+// Strips sensitive OAuth/SAML/auth query & fragment params matching Rust `history::page::sanitize_url`.
+history.sanitizeUrl = function (url) {
+    const q = url.indexOf("?");
+    const h = url.indexOf("#");
+    if (q === -1 && h === -1) {
+        return url;
+    }
+    const qfStart = q === -1 ? h : h === -1 ? q : Math.min(q, h);
+    const prefix = url.slice(0, qfStart);
+    const qf = url.slice(qfStart);
+    let query = null;
+    let frag = null;
+    if (qf.startsWith("?")) {
+        const fh = qf.indexOf("#");
+        if (fh !== -1) {
+            query = qf.slice(1, fh);
+            frag = qf.slice(fh + 1);
+        } else {
+            query = qf.slice(1);
+        }
+    } else if (qf.startsWith("#")) {
+        frag = qf.slice(1);
+    }
+    const cleanQ = query !== null ? stripSensitivePairs(query, false) : null;
+    const cleanF = frag !== null ? sanitizeFragment(frag) : null;
+    if (cleanQ === query && cleanF === frag) {
+        return url;
+    }
+    let out = prefix;
+    if (cleanQ !== null && cleanQ !== "") {
+        out += `?${cleanQ}`;
+    }
+    if (cleanF !== null && cleanF !== "") {
+        out += `#${cleanF}`;
+    }
+    return out;
+};
+
 // The pages the history records: web pages only, never blank pages, internal URLs, or isolated
 // workspace/artifact previews (`file://`, `workspace://`, `artifact://`, `oc-preview://`).
 history.recordable = function (url) {
@@ -15,10 +129,11 @@ history.recordable = function (url) {
 
 // Canonical web-page deduplication key matching Rust `history::page::page_key`.
 history.pageKey = function (url) {
-    if (url.length === 0 || url.length > MAX_URL_LENGTH) {
+    const clean = history.sanitizeUrl(url);
+    if (clean.length === 0 || clean.length > MAX_URL_LENGTH) {
         return null;
     }
-    const restMatch = /^https?:\/\/([\s\S]+)$/i.exec(url);
+    const restMatch = /^https?:\/\/([\s\S]+)$/i.exec(clean);
     if (!restMatch) {
         return null;
     }
@@ -38,10 +153,11 @@ history.pageKey = function (url) {
 };
 
 history.remember = function (visits, visit) {
+    const cleanUrl = history.sanitizeUrl(visit.url);
     let title = visit.title;
     let icon = visit.icon;
     for (const v of visits) {
-        if (v.url === visit.url) {
+        if (v.url === cleanUrl) {
             if (title === "") {
                 title = v.title;
             }
@@ -50,9 +166,9 @@ history.remember = function (visits, visit) {
             }
         }
     }
-    const out = [{ url: visit.url, title, icon }];
+    const out = [{ url: cleanUrl, title, icon }];
     for (const v of visits) {
-        if (v.url !== visit.url && out.length < MAX_VISITS) {
+        if (v.url !== cleanUrl && out.length < MAX_VISITS) {
             out.push({ url: v.url, title: v.title, icon: v.icon });
         }
     }

@@ -9,8 +9,9 @@ use std::time::Duration;
 use rune::time::{Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::page::{FoundPage, MAX_INDEX_PAGES, MAX_PAGES, PageVisit, page_key, page_title};
+use super::page::{FoundPage, MAX_INDEX_PAGES, MAX_PAGES, PageVisit, page_key, page_title, sanitize_url};
 use super::search::{PageIndex, Query, frequency, recency};
+use super::wal::WalCheckpointer;
 
 const FILE_NAME: &str = "history.sqlite";
 const PRUNE_ROOM: usize = 500;
@@ -95,6 +96,7 @@ pub struct HistoryStore {
     path: PathBuf,
     index: IndexState,
     visits_since_prune: usize,
+    wal: WalCheckpointer,
 }
 
 impl HistoryStore {
@@ -121,6 +123,9 @@ impl HistoryStore {
         let schema = "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 250;
+            PRAGMA wal_autocheckpoint = 256;
+            PRAGMA journal_size_limit = 1048576;
             PRAGMA secure_delete = ON;
             PRAGMA cache_size = -256;
             PRAGMA temp_store = MEMORY;
@@ -141,7 +146,8 @@ impl HistoryStore {
             ) WITHOUT ROWID;
         ";
         conn.execute_batch(schema).map_err(|e| format!("init history schema: {e}"))?;
-        Ok(Self { conn, path, index: IndexState::Unloaded, visits_since_prune: 0 })
+        let wal = WalCheckpointer::new(&path);
+        Ok(Self { conn, path, index: IndexState::Unloaded, visits_since_prune: 0, wal })
     }
 
     pub fn path(&self) -> &Path {
@@ -156,6 +162,12 @@ impl HistoryStore {
     pub fn evict_index(&mut self) {
         step_index(&mut self.index, IndexEvent::Evict);
         self.shrink_sqlite();
+    }
+
+    /// Schedules an off-UI `PRAGMA wal_checkpoint(TRUNCATE)` when `history.sqlite-wal` has
+    /// accumulated writes since the last truncation, without blocking the UI thread.
+    pub fn checkpoint_idle(&mut self) {
+        self.wal.checkpoint_idle(&self.path);
     }
 
     /// Approximate heap bytes currently held by the loaded omnibox `PageIndex` (`0` when unloaded).
@@ -228,10 +240,12 @@ impl HistoryStore {
         )
     }
 
-    /// Records a visit to `url`. Non-web/preview/credentialed URLs are silently ignored.
+    /// Records a visit to `url`. Non-web/preview/credentialed URLs are silently ignored, and
+    /// sensitive OAuth/SAML/auth query and fragment parameters are stripped before persistence.
     pub fn visit(&mut self, url: &str, title: &str, typed: bool) {
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
-        let Some(key) = page_key(url) else { return };
+        let clean_url = sanitize_url(url);
+        let Some(key) = page_key(&clean_url) else { return };
         let clean_title = page_title(title);
         let typed_inc: i64 = if typed { 1 } else { 0 };
         let now = now_ms();
@@ -246,7 +260,7 @@ impl HistoryStore {
                    typed = typed + excluded.typed,
                    visited = excluded.visited
                  RETURNING id, url, title, visits, typed, visited",
-                params![key, url, clean_title, typed_inc, now],
+                params![key, clean_url.as_ref(), clean_title, typed_inc, now],
                 row_to_visit,
             )
             .ok();
@@ -279,6 +293,7 @@ impl HistoryStore {
                     }
                 }
             }
+            self.wal.note_write(&self.path, 1);
         }
     }
 
@@ -326,7 +341,8 @@ impl HistoryStore {
     /// Updates a stored page's title without incrementing visit counts.
     pub fn retitle(&mut self, url: &str, title: &str) {
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
-        let Some(key) = page_key(url) else { return };
+        let clean_url = sanitize_url(url);
+        let Some(key) = page_key(&clean_url) else { return };
         let next = page_title(title);
         if next.is_empty() {
             return;
@@ -352,6 +368,7 @@ impl HistoryStore {
             {
                 index.set(id, &visit);
             }
+            self.wal.note_write(&self.path, 1);
         }
     }
 
@@ -362,12 +379,13 @@ impl HistoryStore {
         let now = now_ms();
         let mut distinct: HashMap<String, PageVisit> = HashMap::new();
         for p in pages {
-            let Some(key) = page_key(&p.url) else { continue };
+            let clean_url = sanitize_url(&p.url);
+            let Some(key) = page_key(&clean_url) else { continue };
             if p.visits < 1 {
                 continue;
             }
             let next = PageVisit {
-                url: p.url.clone(),
+                url: clean_url.into_owned(),
                 title: page_title(&p.title),
                 visits: p.visits,
                 typed: p.typed.max(0).min(p.visits),
@@ -447,6 +465,9 @@ impl HistoryStore {
         if !shrank {
             self.shrink_sqlite();
         }
+        if imported > 0 {
+            self.wal.note_write(&self.path, imported);
+        }
         Ok(imported)
     }
 
@@ -471,9 +492,13 @@ impl HistoryStore {
              RETURNING id, url, title, visits, typed, visited",
         ) {
             for (pos, (url, title)) in legacy.iter().enumerate() {
-                if let Some(key) = page_key(url)
+                let clean_url = sanitize_url(url);
+                if let Some(key) = page_key(&clean_url)
                     && let Ok(Some(row)) = stmt
-                        .query_row(params![key, url, page_title(title), now - pos as i64], row_to_visit)
+                        .query_row(
+                            params![key, clean_url.as_ref(), page_title(title), now - pos as i64],
+                            row_to_visit,
+                        )
                         .optional()
                 {
                     added.push(row);
@@ -483,6 +508,7 @@ impl HistoryStore {
         tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('adopted', '1')", []).ok();
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
         if tx.commit().is_ok() {
+            let added_count = added.len();
             let trimmed = match &mut self.index {
                 IndexState::Loaded { .. } if added.len() > MAX_INDEX_PAGES => {
                     self.evict_index();
@@ -504,13 +530,15 @@ impl HistoryStore {
             if trimmed {
                 step_index(&mut self.index, IndexEvent::SetCoverage(Coverage::Partial));
             }
+            self.wal.note_write(&self.path, added_count.max(1));
         }
     }
 
     /// Removes one page from history (e.g. Shift+Delete in the address bar).
     pub fn remove(&mut self, url: &str) -> bool {
         step_index(&mut self.index, IndexEvent::MaybeExpire(Instant::now()));
-        let Some(key) = page_key(url) else { return false };
+        let clean_url = sanitize_url(url);
+        let Some(key) = page_key(&clean_url) else { return false };
         let id = self
             .conn
             .query_row("SELECT id FROM pages WHERE key = ?1", [&key], |r| r.get::<_, i64>(0))
@@ -523,6 +551,7 @@ impl HistoryStore {
                 index.remove(id);
             }
             self.reconcile_coverage();
+            self.wal.note_write(&self.path, 1);
             return true;
         }
         false
@@ -533,6 +562,7 @@ impl HistoryStore {
         self.conn.execute("DELETE FROM pages", []).map_err(|e| format!("clear history: {e}"))?;
         self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").ok();
         self.visits_since_prune = 0;
+        self.wal.note_cleared();
         self.evict_index();
         Ok(())
     }
@@ -626,8 +656,15 @@ impl HistoryStore {
                 }
             }
             self.reconcile_coverage();
+            self.wal.note_write(&self.path, drop_count);
         }
         self.shrink_sqlite();
+    }
+}
+
+impl Drop for HistoryStore {
+    fn drop(&mut self) {
+        self.wal.checkpoint_on_close(&self.conn);
     }
 }
 

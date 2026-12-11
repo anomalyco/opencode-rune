@@ -17,7 +17,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, params};
 
-use super::page::{MAX_PAGES, MAX_TITLE_LENGTH, MAX_URL_LENGTH, PageVisit, web_page};
+use super::page::{MAX_PAGES, MAX_TITLE_LENGTH, MAX_URL_LENGTH, PageVisit, sanitize_url, web_page};
 
 /// Builds an error message out of line, so the happy path keeps only a call on its error edges.
 #[cold]
@@ -306,7 +306,8 @@ fn collect_rows(conn: &Connection, select: &str, now: i64) -> Result<Vec<PageVis
     let mut rows = stmt.query(params![now, now, now, now]).map_err(|e| fail(format_args!("exec snapshot: {e}")))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(|e| fail(format_args!("read snapshot row: {e}")))? {
-        let url: String = row.get(0).unwrap_or_default();
+        let raw_url: String = row.get(0).unwrap_or_default();
+        let url = sanitize_url(&raw_url).into_owned();
         if web_page(&url).is_none() {
             continue;
         }

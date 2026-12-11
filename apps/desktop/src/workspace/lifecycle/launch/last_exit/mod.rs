@@ -272,9 +272,10 @@ mod imp {
     use std::thread::ThreadId;
 
     use super::os::{
-        EncodedPaths, LeaseProbe, close_raw, commit_short_and_avail, install_os_hooks, into_raw_fd,
-        open_file, open_raw_emergency, pid_alive, raw_pid, read_raw, reserve_main_stack_guarantee,
-        try_lock_profile_lease, write_raw, write_skip_sentinel,
+        EncodedPaths, LeaseProbe, close_raw, commit_short_and_avail, encode_fault_record,
+        install_os_hooks, into_raw_fd, is_valid_raw_fd, open_file, open_raw_emergency, pid_alive,
+        raw_pid, read_raw, reserve_main_stack_guarantee, try_lock_profile_lease, write_raw,
+        write_raw_truncate_emergency, write_skip_sentinel,
     };
     use super::{
         Effect, Event, FLAG_HEAP_ALLOC, FLAG_PANIC, PollPrevious, Previous, RECORD_BYTES,
@@ -548,7 +549,7 @@ mod imp {
         };
         if let Some(Effect::WriteClean { seq }) = effect {
             let fd = RECORD_FD.load(Ordering::Acquire);
-            if fd != -1 && !TERMINAL_RECORDED.load(Ordering::Acquire) {
+            if is_valid_raw_fd(fd) && !TERMINAL_RECORDED.load(Ordering::Acquire) {
                 if let Some(paths) = PATHS.get() {
                     std::fs::remove_file(&paths.skip).ok();
                 }
@@ -637,30 +638,43 @@ mod imp {
         let self_pid = raw_pid();
 
         let mut opened_temp = false;
-        if fd == -1 || fd == 0 {
-            fd = open_raw_emergency();
-            if fd == -1 || fd == 0 {
-                return;
-            }
-            opened_temp = true;
-            if !PREV_LOADED.load(Ordering::Acquire) {
-                let mut existing = [0u8; RECORD_BYTES];
-                if read_raw(fd, &mut existing)
-                    && let Some((pt, _, _, ppid, _, _, pseq, psh, pcons)) = decode_raw_fields(&existing)
-                {
-                    if holds.is_none() && pt == TAG_RUNNING && ppid != 0 && ppid != self_pid && pid_alive(ppid) {
-                        close_raw(fd);
-                        if !terminal {
-                            TENTATIVE_PANIC.store(false, Ordering::Release);
+        let mut use_truncate_write = false;
+        if !is_valid_raw_fd(fd) {
+            if PREV_LOADED.load(Ordering::Acquire) {
+                use_truncate_write = true;
+            } else {
+                fd = open_raw_emergency();
+                if is_valid_raw_fd(fd) {
+                    opened_temp = true;
+                    let mut existing = [0u8; RECORD_BYTES];
+                    if read_raw(fd, &mut existing)
+                        && let Some((pt, _, _, ppid, _, _, pseq, psh, pcons)) =
+                            decode_raw_fields(&existing)
+                    {
+                        if holds.is_none()
+                            && pt == TAG_RUNNING
+                            && ppid != 0
+                            && ppid != self_pid
+                            && pid_alive(ppid)
+                        {
+                            close_raw(fd);
+                            if !terminal {
+                                TENTATIVE_PANIC.store(false, Ordering::Release);
+                            }
+                            return;
                         }
-                        return;
+                        prev_tag = pt;
+                        prev_hash = psh;
+                        prev_cons = pcons;
+                        seq = pseq.wrapping_add(1);
+                    } else {
+                        seq = 1;
                     }
-                    prev_tag = pt;
-                    prev_hash = psh;
-                    prev_cons = pcons;
-                    seq = pseq.wrapping_add(1);
+                } else if holds == Some(true) {
+                    seq = seq.max(1);
+                    use_truncate_write = true;
                 } else {
-                    seq = 1;
+                    return;
                 }
             }
         }
@@ -677,10 +691,24 @@ mod imp {
             1
         };
 
-        let buf = encode_record(tag, flags, code, self_pid, requested, avail, seq, session_hash, consecutive);
-        write_raw(fd, &buf);
-        if opened_temp {
-            close_raw(fd);
+        let buf = encode_fault_record(
+            tag,
+            flags,
+            code,
+            self_pid,
+            requested,
+            avail,
+            seq,
+            session_hash,
+            consecutive,
+        );
+        if use_truncate_write {
+            write_raw_truncate_emergency(&buf);
+        } else {
+            write_raw(fd, &buf);
+            if opened_temp {
+                close_raw(fd);
+            }
         }
         if restoring && session_hash != 0 && consecutive >= 2 {
             write_skip_sentinel(tag, session_hash);
