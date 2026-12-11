@@ -510,11 +510,7 @@ pub(super) fn lookup<S: TimelineHost>(
             collect_math: row.collect_math,
         })
     });
-    if hit.is_some() {
-        super::note_cache_hit();
-    } else {
-        super::note_cache_miss();
-    }
+    s.record_cache_lookup(hit.is_some());
     hit
 }
 

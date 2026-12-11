@@ -16,7 +16,7 @@ use opencode_kit::model::Pending;
 use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
-use super::{DockHost, Variant, button, face_transition, morph};
+use super::{DockHost, DockPendingStamp, Variant, button, face_transition, morph};
 use crate::palette::{Elevate as _, Pal};
 
 /// `permission-header-title`: 13 px Inter optical 530/440 on the base line height.
@@ -211,15 +211,18 @@ pub fn sync<S: DockHost>(s: &mut S) -> bool {
         s.dock_mut().permission = QueueState::Empty;
         return true;
     };
-    let stamp = s.dock_pending_stamp(session);
-    if stamp == Some(0) {
-        clear_settled(s.dock());
-        if matches!(s.dock().permission, QueueState::Empty) {
-            return false;
+    let stamp = match s.dock_pending_stamp(session) {
+        DockPendingStamp::Empty => {
+            clear_settled(s.dock());
+            if matches!(s.dock().permission, QueueState::Empty) {
+                return false;
+            }
+            s.dock_mut().permission = QueueState::Empty;
+            return true;
         }
-        s.dock_mut().permission = QueueState::Empty;
-        return true;
-    }
+        DockPendingStamp::Uncached => None,
+        DockPendingStamp::NonEmpty(v) => Some(v),
+    };
     let mut auto_accept = None;
     if let Some(stamp) = stamp {
         let aa = s.dock_auto_accept(session);

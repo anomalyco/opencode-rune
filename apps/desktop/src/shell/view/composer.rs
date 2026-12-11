@@ -244,10 +244,10 @@ impl session_view::dock::DockHost for App {
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
         self.pending_for(id).into_iter().cloned().collect()
     }
-    fn dock_pending_stamp(&self, id: &str) -> Option<u64> {
+    fn dock_pending_stamp(&self, id: &str) -> session_view::dock::DockPendingStamp {
         let pending = rune::Tracked::untracked(&self.pending);
         if pending.is_empty() {
-            return Some(0);
+            return session_view::dock::DockPendingStamp::Empty;
         }
         let auto_accept = self.auto_accepts(id);
         use std::hash::{Hash, Hasher};
@@ -264,7 +264,7 @@ impl session_view::dock::DockHost for App {
                 (session.as_str(), self.auto_accepts(session)).hash(&mut h);
             }
         }
-        Some(h.finish() | 2)
+        session_view::dock::DockPendingStamp::NonEmpty(h.finish())
     }
     fn dock_parent(&self, id: &str) -> Option<String> {
         self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))

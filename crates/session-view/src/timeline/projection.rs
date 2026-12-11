@@ -236,10 +236,10 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
             .filter(|k| k.global == global && k.version == version && k.tail == tail)
             .map(|k| k.rows.clone())
     }) {
-        super::note_cache_hit();
+        s.record_cache_lookup(true);
         return rows;
     }
-    super::note_cache_miss();
+    s.record_cache_lookup(false);
     rebuild_projection_miss_cold(s, t, &inp, global, version, tail, partial, source_id)
 }
 

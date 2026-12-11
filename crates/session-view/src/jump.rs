@@ -466,8 +466,8 @@ const fn fixed_jump_width(style: styles::JumpStyle) -> Option<f32> {
 }
 
 /// Quantized (`4 pt`) widths `(lane_w, pills_w, btn_w)` for activity-pill collision checks.
-/// Must only be called when both `has_pills` and `shown` are true so sessions without activity
-/// pills or sitting at the bottom register zero `rune::memo::layout_with` subscriptions.
+/// Must only be called when `has_pills` is true so sessions without activity pills register zero
+/// `rune::memo::layout_with` subscriptions on cold open or window resize.
 fn measure_crowding<S: TimelineHost>(
     s: &S,
     pills_key: &str,
@@ -630,7 +630,8 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
     let (activity, overlay, pills_bottom, centre_dy) = match styles::placement(style) {
         styles::Placement::Floating { lift } => {
             let want_centre = s.knobs().get(&JUMP_PLACE) as usize == 1 || align == Align::End;
-            let crowd = (shown && has_pills).then(|| {
+            let need_crowd = has_pills && !(want_centre && align == Align::Center);
+            let crowd = need_crowd.then(|| {
                 measure_crowding(s, &pills_key, pill_count as f32 * 148.0, style, executing)
             });
             let inline_fits = match (align, crowd) {
@@ -646,9 +647,10 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
             } else {
                 // Step above the activity capsule whenever horizontal ranges could collide (centred
                 // pills, or narrow widths where start/end pills reach the button's horizontal band).
-                let centre_crowded = crowd.is_some_and(|(lane_w, pills_w, btn_w)| {
-                    align == Align::Center || 2.0 * (pills_w + GAP) + btn_w > lane_w
-                });
+                let centre_crowded = (has_pills && align == Align::Center)
+                    || crowd.is_some_and(|(lane_w, pills_w, btn_w)| {
+                        2.0 * (pills_w + GAP) + btn_w > lane_w
+                    });
                 let effective_lift = if !want_centre || centre_crowded { lift.max(clear_lift) } else { lift };
                 let centred = row().key("jump-centre").pin(Some(0.0), None, Some(0.0), Some(styles::LIFT_DEFAULT))
                     .center().live_offset(look.centre_lift.smooth_with(opencode_ui::roll::SLIDE)).child(button);
