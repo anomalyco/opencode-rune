@@ -546,7 +546,7 @@ pub(super) fn try_render_split<S: TimelineHost>(
         style.clone(),
         Vec::new(),
         copied,
-        msg_rc.clone(),
+        msg_rc.cloned(),
         make_media,
         tips,
         info.tail_dir.or(prompt),
