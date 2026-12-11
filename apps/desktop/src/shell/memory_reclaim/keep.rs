@@ -256,8 +256,36 @@ pub(super) enum UserRetainState {
     Pending,
 }
 
+/// Whether any early, active, or parked `session_pages` fetch or unmerged channel result is in flight.
+fn any_page_work_in_flight(s: &App) -> bool {
+    Tracked::untracked(&s.launch)
+        .early_page
+        .as_ref()
+        .is_some_and(crate::session_pages::Early::is_in_flight)
+        || Tracked::untracked(&s.pages).has_in_flight_work()
+        || s.checkout.has_parked_page_work_in_flight()
+}
+
+/// Explicit safety and intensity classification for one `UserRetainEvent::Sweep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UserRetainEligibility {
+    /// `App::on_rest` (`FullRest` / `HiddenRest`): runs `FullRetain` when all windows reported.
+    FullRest { all_windows_reported: bool },
+    /// 5-minute `SweepMode::Maintenance` while single-window, `!input_waiting`, and zero page
+    /// workers are in flight across active/parked pools: safely runs full `retain_global_user_messages`.
+    MaintenanceFull,
+    /// Active 30 s sweep (or `Maintenance` when multi-window / page worker is in flight): runs
+    /// two-sweep `USER_FILES` grace retention when `single_window_quiet` is true.
+    ActiveGrace { single_window_quiet: bool },
+}
+
 pub(super) enum UserRetainEvent {
-    Sweep { current: Vec<u64>, removed_any: bool, full_rest: bool, safe: bool, now: f64 },
+    Sweep {
+        current: Vec<u64>,
+        removed_any: bool,
+        eligibility: UserRetainEligibility,
+        now: f64,
+    },
     /// Outcome of [`retain_global_user_files_grace`] for the sweep that just ran.
     GraceDone { has_graced: bool, now: f64 },
     /// `on_tab_closed` already ran immediate `retain_global_user_messages` after dropping `dropped`.
@@ -271,15 +299,22 @@ pub(super) enum UserRetainAction {
     GraceRetain,
 }
 
-/// Steps the per-window `UserRetainState` machine and executes immediate (`full_rest`) or
-/// two-sweep grace (`USER_FILES`, single-window active sweep) retention.
+/// Steps the per-window `UserRetainState` machine and executes immediate (`FullRest`, or
+/// single-window `Maintenance` with no page worker in flight) or two-sweep grace (`USER_FILES`,
+/// single-window active sweep) retention.
 pub(super) fn run_user_retain(
     s: &mut App, current: Vec<u64>, removed_any: bool, mode: SweepMode, other_unreported: bool, input_waiting: bool,
 ) {
-    let full_rest = mode.is_full_rest();
     let now = *s.clock;
-    let safe = !other_unreported && (full_rest || (!s.any_other_live_window() && !input_waiting));
-    let ev = UserRetainEvent::Sweep { current, removed_any, full_rest, safe, now };
+    let single_window_quiet = !other_unreported && !s.any_other_live_window() && !input_waiting;
+    let eligibility = if mode.is_full_rest() {
+        UserRetainEligibility::FullRest { all_windows_reported: !other_unreported }
+    } else if mode == SweepMode::Maintenance && single_window_quiet && !any_page_work_in_flight(s) {
+        UserRetainEligibility::MaintenanceFull
+    } else {
+        UserRetainEligibility::ActiveGrace { single_window_quiet }
+    };
+    let ev = UserRetainEvent::Sweep { current, removed_any, eligibility, now };
     match step_user_retain(&mut s.kernel.slots.get_or_default(&super::SWEEP).user_retain, ev) {
         UserRetainAction::None => {}
         UserRetainAction::FullRetain => {
@@ -318,13 +353,19 @@ pub(super) fn step_user_retain(state: &mut UserRetainState, event: UserRetainEve
             }
             UserRetainAction::None
         }
-        UserRetainEvent::Sweep { mut current, removed_any, full_rest, safe, now } => {
+        UserRetainEvent::Sweep { mut current, removed_any, eligibility, now } => {
             current.sort_unstable();
             current.dedup();
             let prev = std::mem::take(state);
-            if full_rest {
-                return retain_due(state, current, safe, UserRetainAction::FullRetain);
-            }
+            let safe = match eligibility {
+                UserRetainEligibility::FullRest { all_windows_reported } => {
+                    return retain_due(state, current, all_windows_reported, UserRetainAction::FullRetain);
+                }
+                UserRetainEligibility::MaintenanceFull => {
+                    return retain_due(state, current, true, UserRetainAction::FullRetain);
+                }
+                UserRetainEligibility::ActiveGrace { single_window_quiet } => single_window_quiet,
+            };
             match prev {
                 UserRetainState::Gracing { since, .. } if now - since >= GRACE_MIN_SECS - 1e-6 && safe => {
                     retain_due(state, current, safe, UserRetainAction::GraceRetain)

@@ -104,6 +104,7 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
     let outcome = process::with_feed(|shared| {
         if visible && !was_frozen && matches!(control, Control::Freeze) {
             slot.frozen_allocator = shared.latest_allocator_for_history();
+            slot.frozen_maintenance_reclaim = shared.latest_maintenance_reclaim();
             slot.frozen_residency = res_snap.map(Box::new);
             slot.pose_telemetry.freeze_if_unset();
             slot.timeline_veto.freeze_if_unset();
@@ -199,10 +200,19 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     process::ingest_outside_lock();
     slot.flush_cache_delta(caches);
     let outcome = process::with_feed(|shared| {
-        if slot.state.is_frozen() { slot.fill_frozen(|| shared.latest_allocator_for_history(), res_snap); }
+        if slot.state.is_frozen() {
+            slot.fill_frozen(
+                || shared.latest_allocator_for_history(),
+                || shared.latest_maintenance_reclaim(),
+                res_snap,
+            );
+        }
         let out = slot.state.poll_with_clock(&mut shared.feed, now, clock, app_changed);
         if slot.state.is_frozen() {
             if slot.frozen_allocator.is_none() { slot.frozen_allocator = shared.latest_allocator_for_history(); }
+            if slot.frozen_maintenance_reclaim.is_none() {
+                slot.frozen_maintenance_reclaim = shared.latest_maintenance_reclaim();
+            }
             slot.pose_telemetry.freeze_if_unset();
             slot.timeline_veto.freeze_if_unset();
         }

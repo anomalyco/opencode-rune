@@ -184,6 +184,8 @@ pub struct WindowPerf {
     /// Retained allocator reading captured at freeze time so frozen panels stay accurate after
     /// the last live lease drops and clears shared history.
     frozen_allocator: Option<AllocatorStats>,
+    /// Retained maintenance-reclaim reading captured at freeze time alongside `frozen_allocator`.
+    frozen_maintenance_reclaim: Option<process::MaintenanceReclaim>,
     /// Freeze-time residency pair (owner totals + optional `LayerSurfaces` breakdown from one
     /// walk), kept as one unit and boxed because it is cold.
     frozen_residency: Option<Box<ResidencySample>>,
@@ -245,6 +247,7 @@ impl Default for WindowPerf {
             mode: PanelMode::Closed,
             cache_baseline: CacheBaseline::Unset,
             frozen_allocator: None,
+            frozen_maintenance_reclaim: None,
             frozen_residency: None,
             detail: residency::DetailLease::Owners,
             pose_telemetry: pose::WindowPoseTelemetry::default(),
@@ -339,6 +342,7 @@ impl WindowPerf {
 
     pub(super) fn clear_frozen(&mut self) {
         self.frozen_allocator = None;
+        self.frozen_maintenance_reclaim = None;
         self.frozen_residency = None;
         self.pose_telemetry.clear_frozen();
         self.timeline_veto.clear_frozen();
@@ -347,9 +351,11 @@ impl WindowPerf {
     fn fill_frozen(
         &mut self,
         alloc: impl FnOnce() -> Option<AllocatorStats>,
+        maint: impl FnOnce() -> Option<process::MaintenanceReclaim>,
         residency_snap: Option<ResidencySample>,
     ) {
         if self.frozen_allocator.is_none() { self.frozen_allocator = alloc(); }
+        if self.frozen_maintenance_reclaim.is_none() { self.frozen_maintenance_reclaim = maint(); }
         // The pair is taken whole or not at all: never add pool detail to a frozen owner snapshot.
         if self.frozen_residency.is_none() { self.frozen_residency = residency_snap.map(Box::new); }
         self.pose_telemetry.freeze_if_unset();
@@ -420,7 +426,11 @@ impl WindowPerf {
             // If an armed trigger auto-froze before `poll()`, retain frozen process history,
             // allocator stats, and residency before `set_visible(false)` drops the final lease.
             if self.state.is_frozen() {
-                self.fill_frozen(|| shared.latest_allocator_for_history(), residency_snap);
+                self.fill_frozen(
+                    || shared.latest_allocator_for_history(),
+                    || shared.latest_maintenance_reclaim(),
+                    residency_snap,
+                );
                 if self.state.poll_with_clock(&mut shared.feed, now, clock, false).cancel_wake {
                     self.wake_slot.set(WakeSlot::CancelPending);
                 }
@@ -480,6 +490,7 @@ impl WindowPerf {
             && !self.state.is_frozen()
             && self.state.snapshot().is_none()
             && self.frozen_allocator.is_none()
+            && self.frozen_maintenance_reclaim.is_none()
             && self.frozen_residency.is_none()
             && !self.detail.is_held()
             && !self.pose_telemetry.has_frozen()

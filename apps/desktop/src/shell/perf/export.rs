@@ -227,11 +227,14 @@ struct ExportBundle {
     /// `memory.residency.layerPools` from the same `ResidencySample` as `memory.residency`;
     /// `None` (field left out) when that sample carried no breakdown.
     layer_pools: Option<LayerSurfacePools>,
+    /// Bracketed 5-minute `SweepMode::Maintenance` / Windows `SegmentHeap` compaction delta.
+    maintenance_reclaim: Option<process::MaintenanceReclaim>,
 }
 
 fn write_bundle_json(bundle: &ExportBundle, out: &mut impl std::io::Write) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4_096 + bundle.capture.frame_count().saturating_mul(96));
     bundle.capture.write_json(&mut buf)?;
+    process::splice_maintenance_reclaim(&mut buf, bundle.maintenance_reclaim);
     residency::splice_layer_pools(&mut buf, bundle.layer_pools.as_ref());
     // `CaptureExport::write_json` closes the root JSON object with `\n}\n`; splice top-level
     // `"diagnostics"` right before the closing brace without touching `memory.breakdown` sums.
@@ -283,7 +286,17 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, ExportBundle)
     let stem = filename_stem(*app.now_ms);
     let meta = build_meta(app, slot);
     let now = rune::time::now();
-    let capture = process::with_feed(|shared| slot.state.capture_export_at(now, meta, &shared.feed));
+    let (capture, live_maint) = process::with_feed(|shared| {
+        (
+            slot.state.capture_export_at(now, meta, &shared.feed),
+            shared.latest_maintenance_reclaim(),
+        )
+    });
+    let maintenance_reclaim = if slot.state.is_frozen() {
+        slot.frozen_maintenance_reclaim.or(live_maint)
+    } else {
+        live_maint
+    };
     if capture.frame_count() == 0 {
         return Err("No captured frames to export yet".to_owned());
     }
@@ -308,7 +321,13 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, ExportBundle)
     let layer_pools = sample.and_then(|s| s.layer_pools());
     let (memo_hits, renders) = super::plugin_cache_counts(app);
     let dep_stamps = crate::plugin_host::ui::dep_stamps::report(renders, memo_hits);
-    let bundle = ExportBundle { capture, diagnostics: report.diagnostics, dep_stamps, layer_pools };
+    let bundle = ExportBundle {
+        capture,
+        diagnostics: report.diagnostics,
+        dep_stamps,
+        layer_pools,
+        maintenance_reclaim,
+    };
     Ok((guard, stem, bundle))
 }
 

@@ -347,6 +347,28 @@ fn forgive_if_no_fg(q: &mut super::Queue) {
     if !queued && !active { q.health.step(LaneHealthEvent::Forgiven); }
 }
 
+impl super::Pages {
+    /// Whether any page fetch, early pre-connect read, or unmerged channel result is currently in
+    /// flight for this pool.
+    pub(crate) fn has_in_flight_work(&self) -> bool {
+        self.early.as_ref().is_some_and(super::Early::is_in_flight)
+            || self.has_pending_results()
+            || self.with_queue(false, |q| !q.active.is_empty() || !q.jobs.is_empty())
+    }
+}
+
+impl super::State {
+    /// Whether any page worker across the shared pool or this server's queue/result channel has
+    /// in-flight or unmerged page work.
+    pub(crate) fn has_in_flight_work(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if pool::has_active_worker() {
+            return true;
+        }
+        self.pool.as_ref().is_some_and(super::Pages::has_in_flight_work)
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 enum Pause { Waited, Abandoned, Obsolete, Stopped }
 

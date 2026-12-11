@@ -74,6 +74,17 @@ impl Early {
         Some(Early { path, state })
     }
 
+    /// Whether this early page fetch is still running on `"opencode-first-page"` or holds an
+    /// unconsumed fresh `WireMessagePage` whose user-message metadata is not yet in a transcript.
+    pub(crate) fn is_in_flight(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            State::InFlight { .. } => true,
+            State::Ready { asked, answer: Some(_), .. } => asked.elapsed() < FRESH,
+            State::Ready { answer: None, .. } | State::Consumed => false,
+        }
+    }
+
     /// Claims the early read for `path` without blocking. If still in flight, `make_on_done`
     /// registers the completion callback executed on `"opencode-first-page"` when it finishes.
     pub(super) fn claim(&self, path: &str, make_on_done: impl FnOnce(Instant) -> OnDone) -> Claim {

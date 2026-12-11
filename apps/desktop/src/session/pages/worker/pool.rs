@@ -172,6 +172,14 @@ pub(super) fn unregister(id: u64) {
     launch_workers(spawns);
 }
 
+/// Whether any foreground or background `session-pages` worker thread is actively executing a job.
+pub(super) fn has_active_worker() -> bool {
+    let Some(pool) = SHARED_POOL.get() else { return false };
+    let state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+    matches!(state.fg_pool, WorkerPoolState::Active { live, idle } if live > idle)
+        || matches!(state.bg_pool, WorkerPoolState::Active { live, idle } if live > idle)
+}
+
 /// Wakes idle workers and spawns elastic lane workers up to capacity when queued work exists
 /// (caller must not hold `QueueState`'s lock).
 pub(super) fn notify() {
