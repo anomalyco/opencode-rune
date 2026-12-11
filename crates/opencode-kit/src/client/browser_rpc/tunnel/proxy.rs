@@ -263,9 +263,6 @@ impl TunnelProxy {
     /// Whether a prewarmed binary WebSocket multiplexer currently owns attachment liveness.
     pub fn stream_active(&self) -> bool { self.transport.stream_active() }
 
-    /// Whether negotiated stream transport entered a terminal `Failed` state (e.g. rejected ticket).
-    pub fn is_failed(&self) -> bool { self.transport.is_failed() }
-
     /// Temporarily suspends or resumes forwarding without closing the listener port (used during
     /// transient remote reconnect so requests fail closed with `503` without tearing down tabs).
     pub fn set_suspended(&self, suspended: bool) {

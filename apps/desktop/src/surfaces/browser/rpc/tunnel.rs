@@ -235,7 +235,6 @@ pub(super) fn sync_remote_tunnels(app: &mut App) {
             st.tunnels.tunnels.get(key).is_some_and(|cur| {
                 cur.connection_id == want.connection_id
                     && cur.suspension == TunnelSuspension::Active
-                    && !cur.proxy.is_failed()
                     && host.remote_proxy(key.as_str()).is_some()
             })
         });
@@ -298,7 +297,6 @@ pub(super) fn sync_remote_tunnels(app: &mut App) {
     for (key, want) in desired {
         if let Some(cur) = mgr.tunnels.get_mut(&key)
             && cur.connection_id == want.connection_id
-            && !cur.proxy.is_failed()
         {
             if cur.suspension == TunnelSuspension::Suspended {
                 cur.proxy.set_suspended(false);

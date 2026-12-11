@@ -283,10 +283,6 @@ impl TransportController {
         matches!(&*g, TransportState::Stream(m) if !m.is_closed())
     }
 
-    pub fn is_failed(&self) -> bool {
-        matches!(*lock(&self.state), TransportState::Failed(_))
-    }
-
     pub fn advertises_stream(&self) -> bool { lock(&self.state).advertises_stream() }
 
     fn is_disposed(&self) -> bool {
