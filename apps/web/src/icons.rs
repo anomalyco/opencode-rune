@@ -2,12 +2,12 @@
 //! file-type badges (`icons/file-icons.json`) omitted from `opencode-web` under
 //! `rune-theme-opencode/slim-web-icons`.
 //!
-//! Fetches run concurrently after Frame 0 paints using browser-native `fetch` (relative to
-//! `document.baseURI` so subpath mounts such as `/rune/` resolve beside the page without occupying
-//! the shared JSPI task fibers). Registration runs inside `AppHandle::update_if` atomically with
-//! `Tx::invalidate_memos_by_prefix("")` so cached memos and regions upgrade seamlessly to the full
-//! icons with zero stale frames, while fetch or validation failures log a warning and keep the
-//! inline fallback icons visible.
+//! Fetches run concurrently after Frame 0 paints using browser-native `fetch` anchored to
+//! `app.js`'s `import.meta.url` (so subpath mounts and deep `pushState` paths always resolve beside
+//! the module without occupying the shared JSPI task fibers). Registration runs inside
+//! `AppHandle::update_if` atomically with `Tx::invalidate_memos_by_prefix("")` so cached memos and
+//! regions upgrade seamlessly to the full icons with zero stale frames, while fetch or validation
+//! failures log a warning and keep the inline fallback icons visible.
 
 use std::cell::Cell;
 
@@ -18,10 +18,17 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 /// Mirrors `rune_theme_opencode/src/pack.rs` `MAX_PACK_JSON_BYTES` (2 MiB).
 const MAX_PACK_JSON_BYTES: u32 = 2 * 1024 * 1024;
 
-#[wasm_bindgen(inline_js = "export function fetchIconPack(url, maxBytes, onDone) {\n  (async () => {\n    const r = await fetch(url);\n    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);\n    const cl = Number(r.headers.get('content-length'));\n    if (Number.isFinite(cl) && cl > maxBytes) {\n      throw new Error(`${url}: content-length ${cl} exceeds ${maxBytes} bytes`);\n    }\n    if (!r.body) {\n      const text = await r.text();\n      if (new TextEncoder().encode(text).length > maxBytes) {\n        throw new Error(`${url}: body exceeds ${maxBytes} bytes`);\n      }\n      return text;\n    }\n    const reader = r.body.getReader();\n    const chunks = [];\n    let total = 0;\n    try {\n      for (;;) {\n        const { done, value } = await reader.read();\n        if (done) break;\n        total += value.byteLength;\n        if (total > maxBytes) {\n          await reader.cancel().catch(() => {});\n          throw new Error(`${url}: body exceeds ${maxBytes} bytes`);\n        }\n        chunks.push(value);\n      }\n    } finally {\n      reader.releaseLock();\n    }\n    const out = new Uint8Array(total);\n    let at = 0;\n    for (const chunk of chunks) {\n      out.set(chunk, at);\n      at += chunk.byteLength;\n    }\n    return new TextDecoder('utf-8', { fatal: true }).decode(out);\n  })().then(\n    text => onDone(true, text),\n    err => onDone(false, err instanceof Error ? err.message : String(err)),\n  );\n}\n")]
+#[wasm_bindgen]
+extern "C" {
+    /// The URL of `app.js`, which `scripts/web.ps1` stages `icons/*.json` beside.
+    #[wasm_bindgen(thread_local_v2, js_namespace = ["import", "meta"], js_name = url)]
+    static MODULE_URL: String;
+}
+
+#[wasm_bindgen(inline_js = "export function fetchIconPack(url, baseUrl, maxBytes, onDone) {\n  (async () => {\n    const resolved = new URL(url, baseUrl || document.baseURI).href;\n    const r = await fetch(resolved);\n    if (!r.ok) {\n      await r.body?.cancel().catch(() => {});\n      throw new Error(`${url}: HTTP ${r.status}`);\n    }\n    const cl = Number(r.headers.get('content-length'));\n    if (Number.isFinite(cl) && cl > maxBytes) {\n      await r.body?.cancel().catch(() => {});\n      throw new Error(`${url}: content-length ${cl} exceeds ${maxBytes} bytes`);\n    }\n    if (!r.body) {\n      const text = await r.text();\n      if (new TextEncoder().encode(text).byteLength > maxBytes) {\n        throw new Error(`${url}: body exceeds ${maxBytes} bytes`);\n      }\n      return text;\n    }\n    const reader = r.body.getReader();\n    const chunks = [];\n    let total = 0;\n    try {\n      for (;;) {\n        const { done, value } = await reader.read();\n        if (done) break;\n        total += value.byteLength;\n        if (total > maxBytes) {\n          await reader.cancel().catch(() => {});\n          throw new Error(`${url}: body exceeds ${maxBytes} bytes`);\n        }\n        chunks.push(value);\n      }\n    } finally {\n      reader.releaseLock();\n    }\n    const out = new Uint8Array(total);\n    let at = 0;\n    for (const chunk of chunks) {\n      out.set(chunk, at);\n      at += chunk.byteLength;\n    }\n    return new TextDecoder('utf-8', { fatal: true }).decode(out);\n  })().then(\n    text => onDone(true, text),\n    err => onDone(false, err instanceof Error ? err.message : String(err)),\n  );\n}\n")]
 extern "C" {
     #[wasm_bindgen(js_name = fetchIconPack)]
-    fn fetch_icon_pack(url: &str, max_bytes: u32, on_done: &js_sys::Function);
+    fn fetch_icon_pack(url: &str, base_url: &str, max_bytes: u32, on_done: &js_sys::Function);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +57,7 @@ enum PackState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackEvent {
     Start,
-    Registered { added: usize },
+    Registered,
     Failed,
 }
 
@@ -67,9 +74,9 @@ fn step(state: &mut PackState, event: PackEvent) -> PackEffect {
             *state = PackState::Loading;
             PackEffect::Fetch
         }
-        (PackState::Loading, PackEvent::Registered { added }) => {
+        (PackState::Loading, PackEvent::Registered) => {
             *state = PackState::Ready;
-            if added > 0 { PackEffect::RefreshUi } else { PackEffect::None }
+            PackEffect::RefreshUi
         }
         (PackState::Loading, PackEvent::Failed) => {
             *state = PackState::Failed;
@@ -103,14 +110,15 @@ fn warn_pack(kind: PackKind, detail: &str) {
 /// Starts concurrent post-Frame-0 fetches for both extended icon packs (idempotent: calls after
 /// the first are ignored by the state machine).
 pub(crate) fn start_lazy_load(handle: AppHandle<App>) {
+    let base_url = MODULE_URL.with(String::clone);
     for kind in [PackKind::Provider, PackKind::File] {
         if matches!(dispatch(kind, PackEvent::Start), PackEffect::Fetch) {
-            spawn_fetch(kind, handle.clone());
+            spawn_fetch(kind, &base_url, handle.clone());
         }
     }
 }
 
-fn spawn_fetch(kind: PackKind, handle: AppHandle<App>) {
+fn spawn_fetch(kind: PackKind, base_url: &str, handle: AppHandle<App>) {
     let on_done = Closure::once_into_js(move |ok: bool, payload: String| {
         if !ok {
             warn_pack(kind, &payload);
@@ -123,7 +131,7 @@ fn spawn_fetch(kind: PackKind, handle: AppHandle<App>) {
                 PackKind::File => rune_theme_opencode::file_icons::register_file_icons_json(&payload),
             };
             match registered {
-                Ok(added) => match dispatch(kind, PackEvent::Registered { added }) {
+                Ok(_) => match dispatch(kind, PackEvent::Registered) {
                     PackEffect::RefreshUi => {
                         tx.invalidate_memos_by_prefix("");
                         true
@@ -138,5 +146,5 @@ fn spawn_fetch(kind: PackKind, handle: AppHandle<App>) {
             }
         });
     });
-    fetch_icon_pack(kind.url(), MAX_PACK_JSON_BYTES, on_done.unchecked_ref());
+    fetch_icon_pack(kind.url(), base_url, MAX_PACK_JSON_BYTES, on_done.unchecked_ref());
 }

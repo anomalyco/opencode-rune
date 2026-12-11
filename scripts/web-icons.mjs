@@ -493,9 +493,18 @@ function validateName(kind, name) {
   }
 }
 
+function validateMappingKey(kind, key) {
+  validateName(kind, key);
+  validateName(`${kind} (lowercased)`, key.toLowerCase());
+}
+
 function validateView(label, view) {
-  if (typeof view !== "number" || !Number.isFinite(view) || view <= 0 || view > MAX_VIEW_BOX) {
-    throw new Error(`icon ${JSON.stringify(label)} has invalid view ${view}`);
+  if (typeof view !== "number") {
+    throw new Error(`icon ${JSON.stringify(label)} has non-numeric view ${view}`);
+  }
+  const v32 = Math.fround(view);
+  if (!Number.isFinite(v32) || v32 <= 0 || v32 > MAX_VIEW_BOX) {
+    throw new Error(`icon ${JSON.stringify(label)} has invalid f32 view ${view} (f32=${v32})`);
   }
 }
 
@@ -690,7 +699,7 @@ function buildFilePack(catalogSrc) {
       i = skipWsAndComments(slice, i + 1);
       if (slice[i] === ",") i++;
 
-      validateName(fieldName, key.value);
+      validateMappingKey(fieldName, key.value);
       validateName("file icon target", icon.name);
       if (!isKnownIcon(icon.name)) {
         throw new Error(`${fieldName}[${JSON.stringify(key.value)}] references unknown icon ${JSON.stringify(icon.name)}`);
@@ -730,7 +739,7 @@ function buildFilePack(catalogSrc) {
     i = skipWsAndComments(folderNamesSlice, i + 1);
     if (folderNamesSlice[i] === ",") i++;
 
-    validateName("folderNames", key.value);
+    validateMappingKey("folderNames", key.value);
     validateName("folderNames icon target", closed.name);
     validateName("folderNames icon target", open.name);
     if (!isKnownIcon(closed.name)) {
