@@ -12,9 +12,7 @@ mod second_clock;
 mod skip_flags;
 mod timeline;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use skip_flags::SKIP_BROWSER_RPC_QUIET;
-pub(crate) use skip_flags::{QUIET_DYNAMIC_CLEAR_MASK, SKIP_SLASH_IDLE, system_skip_flags};
+pub(crate) use skip_flags::{QUIET_DYNAMIC_CLEAR_MASK, SKIP_SLASH_IDLE, should_skip_system, system_skip_flags};
 use skip_flags::*;
 
 pub(crate) use background::*;

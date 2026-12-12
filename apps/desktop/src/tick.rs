@@ -655,23 +655,10 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let skip_mask = decision.skip_mask;
     let mut active_skip_mask = skip_mask;
     let scheduler = s.kernel.scheduler.clone();
+    #[inline]
     fn is_skipped(s: &App, plan: Option<&SkipPlan>, idx: usize, mask: u64) -> bool {
-        let Some(&f) = plan.and_then(|sp| sp.flags.get(idx)) else {
-            return false;
-        };
-        let hit = f & mask;
-        if hit == 0 {
-            return false;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = s;
-        #[cfg(not(target_arch = "wasm32"))]
-        if hit == crate::shell::tick_cadence::SKIP_BROWSER_RPC_QUIET
-            && crate::surfaces::browser::rpc::has_same_tick_browser_events(s)
-        {
-            return false;
-        }
-        true
+        plan.and_then(|sp| sp.flags.get(idx))
+            .is_some_and(|&f| crate::shell::tick_cadence::should_skip_system(s, f, mask))
     }
     incoming::begin_frame_slice(s, now);
     let skip_plan = (skip_mask != 0).then(|| take_skip_plan(s, &scheduler));

@@ -44,45 +44,45 @@ pub(super) struct ReconcileScratch {
 impl ReconcileScratch {
     pub(super) fn trim_to_rest(&mut self) {
         self.open_dirs.clear();
-        self.resolved_servers.clear();
-        self.resolved_servers.shrink_to(4);
-        self.wanted.clear();
-        self.wanted.shrink_to(8);
-        self.existing_keys.clear();
-        self.existing_keys.shrink_to(8);
+        self.resolved_servers.clear(); self.resolved_servers.shrink_to(4);
+        self.wanted.clear(); self.wanted.shrink_to(8);
+        self.existing_keys.clear(); self.existing_keys.shrink_to(8);
         self.probe_key = None;
         self.last_used = None;
     }
 
+    #[inline]
+    pub(super) fn has_pending_idle_trim(&self) -> bool { self.last_used.is_some() }
+
     pub(super) fn maybe_trim_idle(&mut self, now: Instant) {
-        if let Some(at) = self.last_used
-            && now.saturating_duration_since(at) >= SCRATCH_IDLE_TRIM_AFTER
-        {
+        if let Some(at) = self.last_used && now.saturating_duration_since(at) >= SCRATCH_IDLE_TRIM_AFTER {
             self.trim_to_rest();
         }
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut total = self.open_dirs.len().saturating_mul(size_of::<(Key, String)>() + 16)
+            .saturating_add(self.resolved_servers.capacity().saturating_mul(size_of::<(ServerKey, Option<Server>)>() + 1))
+            .saturating_add(self.wanted.capacity().saturating_mul(size_of::<(Key, (String, Server))>() + 1))
+            .saturating_add(self.existing_keys.capacity().saturating_mul(size_of::<Key>()));
+        for ((_, sid), dir) in &self.open_dirs {
+            total = total.saturating_add(sid.capacity()).saturating_add(dir.capacity());
+        }
+        total.saturating_add(self.probe_key.as_ref().map_or(0, |(_, sid)| sid.capacity()))
     }
 
     fn finish_reconcile(&mut self, now: Instant) {
         self.last_used = Some(now);
         self.resolved_servers.clear();
-        if self.resolved_servers.capacity() > 16 {
-            self.resolved_servers.shrink_to(8);
-        }
+        if self.resolved_servers.capacity() > 16 { self.resolved_servers.shrink_to(8); }
         let target = self.open_dirs.len().max(16);
         let cap_limit = target.saturating_mul(2);
         self.wanted.clear();
-        if self.wanted.capacity() > cap_limit {
-            self.wanted.shrink_to(target);
-        }
+        if self.wanted.capacity() > cap_limit { self.wanted.shrink_to(target); }
         self.existing_keys.clear();
-        if self.existing_keys.capacity() > cap_limit {
-            self.existing_keys.shrink_to(target);
-        }
-        if let Some((_, sid)) = &mut self.probe_key
-            && sid.capacity() > 128
-        {
-            *sid = String::new();
-        }
+        if self.existing_keys.capacity() > cap_limit { self.existing_keys.shrink_to(target); }
+        if let Some((_, sid)) = &mut self.probe_key && sid.capacity() > 128 { *sid = String::new(); }
     }
 }
 

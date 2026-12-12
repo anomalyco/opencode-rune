@@ -2,8 +2,10 @@
 
 mod fast_keys;
 mod focus;
+mod root_cache;
 mod tabs_stamp;
 pub(crate) use focus::{blur_side_focus, sync_main_focus};
+pub(crate) use root_cache::{PANEL_ROOT_CACHE, trim_panel_root_cache};
 
 pub use opencode_feature_panels::*;
 
@@ -20,51 +22,7 @@ use crate::{App, Route};
 
 pub(crate) static SIDE: Slot<SideState> = Slot::new();
 
-const MAX_PANEL_ROOT_CACHE_ENTRIES: usize = 256;
 
-#[derive(Clone, PartialEq, Eq)]
-struct PanelRootCacheKey {
-    tabs_id: u64,
-    tabs_ver: u64,
-    sessions_lineage_ver: (u64, u64),
-    server_key: opencode_kit::servers::ServerKey,
-}
-
-#[derive(Clone, Copy)]
-enum CachedPanelRoot {
-    SelfId,
-    TabIndex(usize),
-}
-
-#[derive(Default)]
-struct PanelRootCacheInner {
-    key: Option<PanelRootCacheKey>,
-    entries: rustc_hash::FxHashMap<Box<str>, CachedPanelRoot>,
-}
-
-/// Bounded per-window untracked cache for `App::panel_root`, invalidated on
-/// `(tabs_id, tabs_ver, sessions_lineage_ver, server_key)` so repeated lookups avoid O(tabs)
-/// scans and ancestor walks.
-#[derive(Default)]
-pub(crate) struct PanelRootCache(std::cell::RefCell<PanelRootCacheInner>);
-
-pub(crate) static PANEL_ROOT_CACHE: Slot<PanelRootCache> = Slot::new();
-
-/// Shrinks or clears `PANEL_ROOT_CACHE` with hysteresis when inactive or on visibility changes.
-pub(crate) fn trim_panel_root_cache(app: &App, clear_entries: bool) {
-    let Some(slot) = app.kernel.slots.try_untracked(&PANEL_ROOT_CACHE) else {
-        return;
-    };
-    let mut cache = slot.0.borrow_mut();
-    if clear_entries {
-        cache.entries.clear();
-        cache.key = None;
-    }
-    let target = cache.entries.len().max(32);
-    if cache.entries.capacity() > target.saturating_mul(2) {
-        cache.entries.shrink_to(target);
-    }
-}
 
 /// Untracked O(1) verification that `App::poll_plugins`'s cached `watched_stamp` still equals
 /// `expected` (covering projects, review state, server links, sessions, permissions, theme, etc.)
@@ -426,77 +384,7 @@ impl App {
     /// (official `host-apis.tsx` `panelSessionID`: the root of the tab that holds it). A session
     /// whose parents aren't loaded, or whose root has no tab, keeps its own.
     pub fn panel_root<'a>(&'a self, sid: &'a str) -> &'a str {
-        let server = crate::servers::runtime::active(self);
-        let tabs = &*self.tabs;
-        let tab_idx = |id: &str| {
-            tabs.iter()
-                .position(|t| t.id == id && !t.is_draft() && t.server == *server)
-        };
-        let held_page_tab = matches!(
-            rune::Tracked::untracked(&self.launch).page_tab,
-            crate::launch::saved::page_tab::PageTab::Held { .. }
-        );
-        if held_page_tab {
-            if tab_idx(sid).is_some() {
-                return sid;
-            }
-            let root = crate::launch::saved::page_tab::root_of(self, sid);
-            return if root != sid && let Some(idx) = tab_idx(root) {
-                tabs[idx].id.as_str()
-            } else {
-                sid
-            };
-        }
-        let tabs_id = rune::Tracked::id(&self.tabs);
-        let tabs_ver = rune::Tracked::version(&self.tabs);
-        let sessions_lineage_ver = crate::session_cost::sessions_lineage_version(self);
-        let cache_slot = self.kernel.slots.try_untracked(&PANEL_ROOT_CACHE);
-        if let Some(slot) = cache_slot {
-            let mut cache = slot.0.borrow_mut();
-            let key_matches = cache.key.as_ref().is_some_and(|k| {
-                k.tabs_id == tabs_id
-                    && k.tabs_ver == tabs_ver
-                    && k.sessions_lineage_ver == sessions_lineage_ver
-                    && k.server_key == *server
-            });
-            if !key_matches {
-                cache.entries.clear();
-                if cache.entries.capacity() > 64 {
-                    cache.entries.shrink_to(32);
-                }
-                cache.key = Some(PanelRootCacheKey {
-                    tabs_id,
-                    tabs_ver,
-                    sessions_lineage_ver,
-                    server_key: server.clone(),
-                });
-            } else if let Some(&hit) = cache.entries.get(sid) {
-                return match hit {
-                    CachedPanelRoot::SelfId => sid,
-                    CachedPanelRoot::TabIndex(idx) => tabs.get(idx).map_or(sid, |t| t.id.as_str()),
-                };
-            }
-        }
-        // A tab's own session, the usual page, with no look at its family.
-        let (cached, resolved) = if tab_idx(sid).is_some() {
-            (CachedPanelRoot::SelfId, sid)
-        } else {
-            let root = crate::launch::saved::page_tab::root_of(self, sid);
-            if root != sid && let Some(idx) = tab_idx(root) {
-                (CachedPanelRoot::TabIndex(idx), tabs[idx].id.as_str())
-            } else {
-                (CachedPanelRoot::SelfId, sid)
-            }
-        };
-        if let Some(slot) = cache_slot {
-            let mut cache = slot.0.borrow_mut();
-            if cache.entries.len() >= MAX_PANEL_ROOT_CACHE_ENTRIES {
-                cache.entries.clear();
-                cache.entries.shrink_to(64);
-            }
-            cache.entries.insert(Box::from(sid), cached);
-        }
-        resolved
+        root_cache::resolve(self, sid)
     }
 
     /// Whether session `sid`'s side panel is the one on the page (`AppEnv::panel_shows`).

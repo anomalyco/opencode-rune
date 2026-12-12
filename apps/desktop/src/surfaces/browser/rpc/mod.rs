@@ -436,7 +436,20 @@ fn finish_poll_wake(app: &App, st: &BrowserRpcState, now: Instant, earliest: Opt
 /// Returns `true` strictly when UI-visible RPC ownership/suppression (`ui_digest`), side-panel
 /// tabs (`pending_close_tabs` / previews / tab commands), or browser dialog state actually
 /// changed, preventing internal RPC heartbeats/attaches/prunes from forcing `CommitWhy::POLL`.
+/// Releases `ReconcileScratch` buffers on active/maintenance/rest memory sweeps.
+pub(crate) fn trim_reconcile_scratch(app: &App) {
+    if let Some(st) = app.kernel.slots.try_untracked(&BROWSER_RPC) {
+        st.reconcile_scratch.borrow_mut().trim_to_rest();
+    }
+}
+
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
+    {
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        if st.reconcile_scratch.borrow().has_pending_idle_trim() {
+            st.reconcile_scratch.borrow_mut().maybe_trim_idle(Instant::now());
+        }
+    }
     if stamp::is_dormant_poll(app) {
         return false;
     }
@@ -483,12 +496,6 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     rpc_mutated |= session::sync_all_renderer_epochs(app);
     // 3b. Periodic idle pruning of offscreen, text-only attachments (15 s sweep, >= 30 s idle, cap 2).
     rpc_mutated |= idle_prune::poll(app, now);
-    app.kernel
-        .slots
-        .untracked(&BROWSER_RPC)
-        .reconcile_scratch
-        .borrow_mut()
-        .maybe_trim_idle(now);
 
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
     let pre = stamp::step4_pre(app);
@@ -699,6 +706,11 @@ impl BrowserRpcState {
             captures = captures.saturating_add(session::captures_estimated_bytes(&preserved.captures));
         }
         (captures, diagnostics)
+    }
+
+    /// Approximate heap bytes retained by reusable reconcile scratch buffers.
+    pub(crate) fn reconcile_scratch_bytes(&self) -> usize {
+        self.reconcile_scratch.borrow().retained_bytes()
     }
 
     /// Whether any attached session matching `sid` currently holds a wire tab matching `pred`.

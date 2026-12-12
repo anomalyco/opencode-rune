@@ -54,6 +54,23 @@ pub(crate) const QUIET_DYNAMIC_CLEAR_MASK: u64 = SKIP_TIMELINE_QUIET
     | SKIP_LINE_REVEAL_QUIET
     | SKIP_NAV_IDLE;
 
+/// True when a system with `flags` should be skipped under `mask`, re-checking same-tick browser
+/// CDP/epoch arrivals so `browser.poll` returning `false` never defers `browser_rpc.poll`.
+#[inline]
+pub(crate) fn should_skip_system(s: &crate::App, flags: u64, mask: u64) -> bool {
+    let hit = flags & mask;
+    if hit == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
+    #[cfg(not(target_arch = "wasm32"))]
+    if hit == SKIP_BROWSER_RPC_QUIET && crate::surfaces::browser::rpc::has_same_tick_browser_events(s) {
+        return false;
+    }
+    true
+}
+
 #[inline]
 pub(super) const fn skip_mask_for(mode: PollMode, idle_mask: u64) -> u64 {
     match mode {
