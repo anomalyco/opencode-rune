@@ -279,12 +279,22 @@ impl ViewportLive {
     }
 }
 
+/// Active pointer-grab state held across one overview rail drag gesture.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrubDrag {
+    /// Pointer distance in points below the painted thumb's top edge (`0.0..=thumb_h`).
+    pub(super) grab: f32,
+    /// Track height in points locked on `Phase::Down` so `Down` and `Move` share one scale.
+    pub(super) rail_h: f32,
+    /// Pointer `y` on a thumb grab before the first vertical move (suppresses 0-dy drift).
+    pub(super) hold_y: Option<f32>,
+}
+
 /// Cached overview projection and interaction state owned by [`DiffDocState`].
 pub struct DiffOverview {
     cache: RefCell<Option<OverviewIndex>>,
     mode: RailMode,
-    /// Preserved grab offset (points below thumb top) while dragging the viewport thumb.
-    scrub_grab: Option<f32>,
+    scrub: Option<ScrubDrag>,
     view_w: Cell<f32>,
     overflowing: Cell<Option<bool>>,
     viewport: Rc<ViewportLive>,
@@ -295,7 +305,7 @@ impl Default for DiffOverview {
         Self {
             cache: RefCell::new(None),
             mode: RailMode::Idle,
-            scrub_grab: None,
+            scrub: None,
             view_w: Cell::new(0.0),
             overflowing: Cell::new(None),
             viewport: Rc::new(ViewportLive::default()),
@@ -307,7 +317,7 @@ impl DiffOverview {
     /// Drops the cached overview buckets and resets interaction state.
     pub fn clear(&mut self) {
         self.cache.borrow_mut().take();
-        self.scrub_grab = None;
+        self.scrub = None;
         let _ = step_rail(&mut self.mode, RailEvent::Reset);
         self.overflowing.set(None);
         self.viewport.clear();
@@ -427,7 +437,9 @@ impl DiffOverview {
         *self.cache.borrow_mut() = Some(build_index(s, doc, notes, key));
     }
 
-    /// Returns `(thumb_top, thumb_h, overflows)` in track-local points for a track `rail_h` tall.
+    /// Returns the exact painted `(thumb_top, thumb_h, overflows)` in track-local points for a
+    /// track `rail_h` tall, sharing `scroll_viewport_rect` / `row_viewport_rect` with paint so
+    /// hit-testing matches every pixel of the drawn thumb.
     pub(super) fn current_thumb(&self, st: &DiffState, rail_h: f32) -> (f32, f32, bool) {
         if !rail_h.is_finite() || rail_h <= 1.0 {
             return (0.0, 0.0, false);
@@ -436,8 +448,8 @@ impl DiffOverview {
             if max_y <= 0.5 || view_y <= 0.0 {
                 return (0.0, rail_h, false);
             }
-            let (top, h) = thumb_metrics(off_y, max_y, view_y, rail_h);
-            return (top, h, (rail_h - h) > 0.5);
+            let rect = scroll_viewport_rect(off_y, max_y, view_y, rail_h);
+            return (rect[1], rect[3], (rail_h - rect[3]) > 0.5);
         }
         let total = st.row_count();
         if total <= 1 {
@@ -493,46 +505,47 @@ impl DiffOverview {
     }
 }
 
-fn thumb_metrics(off_y: f32, max_y: f32, view_y: f32, rail_h: f32) -> (f32, f32) {
+fn painted_thumb_rect(ratio: f32, frac: f32, rail_h: f32) -> [f32; 4] {
+    let w = (RAIL_W - 2.0).max(2.0);
     if !rail_h.is_finite() || rail_h <= 1.0 {
-        return (0.0, 0.0);
+        return [1.0, 0.0, w, 0.0];
     }
-    let content_h = (max_y + view_y).max(1.0);
-    let h = ((view_y / content_h) * rail_h).max(MIN_THUMB_H).min(rail_h);
+    let h = (ratio * rail_h)
+        .max(MIN_THUMB_H)
+        .min(rail_h)
+        .round()
+        .max(2.0)
+        .min(rail_h);
     let travel = (rail_h - h).max(0.0);
+    let f = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let top = (f * travel).clamp(0.0, travel).round().clamp(0.0, travel);
+    [1.0, top, w, h]
+}
+
+fn scroll_viewport_rect(off_y: f32, max_y: f32, view_y: f32, rail_h: f32) -> [f32; 4] {
+    let content_h = (max_y + view_y).max(1.0);
     let frac = if max_y > 0.5 && off_y.is_finite() {
         (off_y / max_y).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    ((frac * travel).clamp(0.0, travel), h)
-}
-
-fn scroll_viewport_rect(off_y: f32, max_y: f32, view_y: f32, rail_h: f32) -> [f32; 4] {
-    let (top, h) = thumb_metrics(off_y, max_y, view_y, rail_h);
-    [
-        1.0,
-        top.round(),
-        (RAIL_W - 2.0).max(2.0),
-        h.round().max(2.0),
-    ]
+    painted_thumb_rect(view_y / content_h, frac, rail_h)
 }
 
 fn row_viewport_rect(start: usize, end: usize, total: usize, rail_h: f32) -> [f32; 4] {
     let tf = total.max(1) as f32;
     let span = end.saturating_sub(start).min(total);
-    let h = ((span as f32 / tf) * rail_h)
-        .max(MIN_THUMB_H)
-        .min(rail_h);
-    let travel = (rail_h - h).max(0.0);
     let max_start = total.saturating_sub(span);
     let frac = if max_start > 0 {
         (start.min(max_start) as f32 / max_start as f32).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let top = (frac * travel).clamp(0.0, travel).round();
-    [1.0, top, (RAIL_W - 2.0).max(2.0), h.round().max(2.0)]
+    painted_thumb_rect(span as f32 / tf, frac, rail_h)
 }
 
 #[inline]
