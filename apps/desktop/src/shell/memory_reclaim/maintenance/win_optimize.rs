@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use rune::time::Instant;
 
+use crate::shell::perf::process::MaintenanceReclaimKind;
+
 /// Minimum user-input quiescence window (seconds) required before active compaction runs.
 pub(super) const INPUT_QUIET_SECS: f64 = 2.0;
 const INPUT_QUIET: Duration = Duration::from_secs(2);
@@ -46,6 +48,8 @@ const COMPACT_COOLDOWN: Duration = Duration::from_secs(90);
 /// Brief floor after an off-UI `HeapOptimizeResources` spawn so simultaneous multi-window sweeps
 /// do not immediately collide with the front-end optimize worker.
 const OPTIMIZE_TO_COMPACT_GAP: Duration = Duration::from_secs(2);
+/// Cooldown coalescing burst view/tab close events into one off-UI `HeapOptimizeResources` pass.
+const VIEW_CLOSE_OPTIMIZE_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Delay after launch ready before the one-shot post-boot `SegmentHeap` optimize + default-heap
 /// compact baseline pass runs.
@@ -254,6 +258,9 @@ enum Event {
         now: Instant,
         live: Option<u64>,
     },
+    ViewClosed {
+        now: Instant,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +398,44 @@ fn step(state: &mut State, event: Event) -> Effect {
                 optimize_ready_at: now + COMPACT_COOLDOWN,
             };
             Effect::None
+        }
+        (State::Idle, Event::ViewClosed { now }) => {
+            *state = State::Armed {
+                baseline: HeapBaseline::Unprimed,
+                compact_ready_at: now + OPTIMIZE_TO_COMPACT_GAP,
+                optimize_ready_at: now + OPTIMIZE_FIRST_DELAY,
+            };
+            Effect::Optimize
+        }
+        (
+            State::Armed {
+                baseline,
+                compact_ready_at,
+                optimize_ready_at,
+            },
+            Event::ViewClosed { now },
+        ) => {
+            *state = State::Armed {
+                baseline,
+                compact_ready_at: compact_ready_at.max(now + OPTIMIZE_TO_COMPACT_GAP),
+                optimize_ready_at,
+            };
+            Effect::Optimize
+        }
+        (
+            State::DeferredCompact {
+                baseline,
+                kind,
+                optimize_ready_at,
+            },
+            Event::ViewClosed { .. },
+        ) => {
+            *state = State::DeferredCompact {
+                baseline,
+                kind,
+                optimize_ready_at,
+            };
+            Effect::Optimize
         }
         (
             State::Idle,
@@ -532,6 +577,7 @@ thread_local! {
     static GATE: Cell<State> = const { Cell::new(State::Idle) };
     static POST_BOOT: Cell<PostBootState> = const { Cell::new(PostBootState::WaitingReady) };
     static INPUT_QUIET_STATE: Cell<InputQuiet> = const { Cell::new(InputQuiet::Quiet) };
+    static VIEW_CLOSE_READY_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn take_compact_done() -> Option<CompactDone> {
@@ -595,11 +641,7 @@ impl Drop for FinishGuard {
             CompactOutcome::Aborted => (None, OsSample::default()),
             CompactOutcome::Sampled { live, os } => (live, os),
         };
-        store_compact_done(CompactDone {
-            finished_at,
-            live,
-            os,
-        });
+        store_compact_done(CompactDone { finished_at, live, os });
         crate::shell::perf::process::note_compact_finished(finished_at);
     }
 }
@@ -612,8 +654,8 @@ fn mark_post_boot_done() {
     });
 }
 
-fn spawn_compact_bg(now: Instant) -> bool {
-    crate::shell::perf::process::note_compact_started(now);
+fn spawn_compact_bg(now: Instant, kind: MaintenanceReclaimKind) -> bool {
+    crate::shell::perf::process::note_compact_started(now, kind);
     if !crate::compact_windows_heap_bg(move |compact_now| {
         let mut guard = FinishGuard(CompactOutcome::Aborted);
         compact_now();
@@ -655,7 +697,9 @@ pub(super) fn poll_post_boot(launch_ready: bool, window_input_quiet: bool) {
     if eff == PostBootEffect::TryCompact {
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
-        if step_gate(Event::PostBoot { now, live, os }) == Effect::Compact && spawn_compact_bg(now) {
+        if step_gate(Event::PostBoot { now, live, os }) == Effect::Compact
+            && spawn_compact_bg(now, MaintenanceReclaimKind::WinPostBootCompact)
+        {
             mark_post_boot_done();
         }
     }
@@ -680,7 +724,11 @@ pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
         Effect::None => {}
         Effect::Optimize => crate::optimize_windows_heaps_bg(),
         Effect::Compact => {
-            if spawn_compact_bg(now) {
+            let reclaim_kind = match kind {
+                SweepKind::Maintenance => MaintenanceReclaimKind::MaintenanceSweep,
+                SweepKind::Active => MaintenanceReclaimKind::WinHeapCompact,
+            };
+            if spawn_compact_bg(now, reclaim_kind) {
                 mark_post_boot_done();
             }
         }
@@ -698,6 +746,23 @@ pub(super) fn can_rest_compact() -> bool {
             compact_ready_at, ..
         } => now >= compact_ready_at,
         State::Idle | State::DeferredCompact { .. } => true,
+    }
+}
+
+/// Schedules one guarded off-UI `HeapOptimizeResources` pass on explicit heavy view/tab close,
+/// coalesced across burst closes and skipped whenever a Windows heap worker is already in flight.
+pub(super) fn on_view_closed() {
+    drain_completed();
+    if matches!(GATE.with(Cell::get), State::InFlight { .. }) {
+        return;
+    }
+    let now = rune::time::now();
+    if !VIEW_CLOSE_READY_AT.with(|c| c.get().is_none_or(|due| now >= due)) {
+        return;
+    }
+    if step_gate(Event::ViewClosed { now }) == Effect::Optimize {
+        VIEW_CLOSE_READY_AT.with(|c| c.set(Some(now + VIEW_CLOSE_OPTIMIZE_COOLDOWN)));
+        crate::optimize_windows_heaps_bg();
     }
 }
 

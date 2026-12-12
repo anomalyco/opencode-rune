@@ -45,7 +45,7 @@ struct QuickStamp {
     route: u64,
     running: (u64, u64),
     sessions: (u64, u64),
-    transcripts: (u64, u64),
+    active_transcript: (u64, u64),
     expanded: u64,
     settings: u64,
     checkout: u64,
@@ -102,12 +102,20 @@ fn running_started_stamp(s: &App) -> u64 {
 fn quick_stamp(s: &App) -> QuickStamp {
     use rune::Tracked;
     let slots = &s.kernel.slots;
+    // `shells::poll` and `shells::sync_capsule` read only the active session's tool/step parts
+    // (`task`/`subagent`/`shell`/`execute`), never `Part::Text`/`Part::Reasoning` streaming deltas
+    // or other sessions' transcripts.
+    let t_cell = Tracked::id(&s.transcripts);
+    let active_transcript = match Tracked::untracked(&s.route) {
+        crate::Route::Session { id, .. } => (t_cell, s.own_transcript_summary_version(id)),
+        _ => (t_cell, 0),
+    };
     QuickStamp {
         shells: slots.version(&SHELLS),
         route: Tracked::version(&s.route),
         running: (Tracked::id(&s.running), Tracked::version(&s.running)),
         sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
-        transcripts: (Tracked::id(&s.transcripts), Tracked::version(&s.transcripts)),
+        active_transcript,
         expanded: Tracked::version(&s.timeline_fx.expanded),
         settings: Tracked::version(&s.settings),
         checkout: s.checkout.version(),
@@ -119,21 +127,7 @@ fn quick_stamp(s: &App) -> QuickStamp {
 /// Refines [`QuickStamp`] into [`PollStamp`], reusing cached sub-stamps whose raw inputs did
 /// not move (so streaming text deltas and pure `.cost` updates skip session/job scans).
 fn resolve_poll_stamp(s: &App, quick: QuickStamp, prev: Option<CachedPollStamp>) -> CachedPollStamp {
-    use rune::Tracked;
-    // `shells::poll` and `shells::sync_capsule` read only the active session's tool/step parts
-    // (`task`/`subagent`/`shell`/`execute`), never `Part::Text`/`Part::Reasoning` streaming deltas
-    // or other sessions' transcripts.
-    let active_transcript = match prev {
-        Some(p) if p.quick.route == quick.route && p.quick.transcripts == quick.transcripts => {
-            p.resolved.active_transcript
-        }
-        _ => match Tracked::untracked(&s.route) {
-            crate::Route::Session { id, .. } => {
-                (quick.transcripts.0, s.own_transcript_summary_version(id))
-            }
-            _ => (quick.transcripts.0, 0),
-        },
-    };
+    let active_transcript = quick.active_transcript;
     let sessions_structural = match prev {
         Some(p) if p.quick.sessions == quick.sessions => p.sessions_structural,
         _ => crate::session_cost::sessions_structural_version(s),
@@ -305,7 +299,10 @@ impl SubagentsHost for App {
     }
 
     fn open_subagent_session(&mut self, parent: &str, child: &str, title: &str, agent: &str, tx: &mut Tx) {
-        if self.session(child).is_none() {
+        if crate::session_state::is_missing(self, child) {
+            crate::session_state::note_parent(self, child, parent);
+            self.fetch_info(child);
+        } else if self.session(child).is_none() {
             let from = self.session(parent).cloned().unwrap_or_default();
             self.sessions.push(SessionInfo {
                 id: opencode_kit::model::SharedStr::new(child),
@@ -442,9 +439,11 @@ impl Feature<App> for SubagentsFeature {
             EscapeLayer::<App>::new(
                 "escape.child_session",
                 crate::overlays::escape_band::FALLBACK,
-                |s| s.subagent_page().is_some() && s.has_parent(),
+                |s| (s.subagent_page().is_some() && s.has_parent()) || crate::session_state::can_return_to_parent(s),
                 |s, _, tx| {
-                    s.open_parent(tx);
+                    if !crate::session_state::try_return_to_parent(s, tx) {
+                        s.open_parent(tx);
+                    }
                 },
             )
             .after("escape.tool_step"),

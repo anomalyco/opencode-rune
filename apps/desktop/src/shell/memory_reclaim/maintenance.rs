@@ -313,10 +313,15 @@ pub(super) fn run_tail_hooks(
     input_waiting: bool,
 ) {
     super::trim::trim_caches_post_sweep(s, mode);
+    crate::panels::trim_panel_root_cache(s, !matches!(mode, SweepMode::Active));
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::surfaces::browser::rpc::trim_reconcile_scratch(s);
     match mode {
         SweepMode::FullRest => {
             storage_cold_trim::mark_trimmed();
             trim_session_view_tls(s, true);
+            rune_kit::markdown::trim_unused();
+            rune_kit::syntax::trim_unused();
             let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -423,7 +428,10 @@ fn run_quiet_cleanups(s: &mut App) {
 /// single atomic load when no Perf Panel holds an active sampling lease).
 pub(super) fn begin_maintenance_reclaim(mode: SweepMode) {
     if mode == SweepMode::Maintenance {
-        crate::shell::perf::process::note_maintenance_begin(rune::time::now());
+        crate::shell::perf::process::note_maintenance_begin(
+            rune::time::now(),
+            crate::shell::perf::process::MaintenanceReclaimKind::MaintenanceSweep,
+        );
     }
 }
 
@@ -492,6 +500,11 @@ pub(super) fn can_windows_rest_compact() -> bool {
 pub(super) fn poll_windows_post_boot(s: &App, now: f64, input_waiting: bool) {
     let launch_ready = matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready);
     win_optimize::poll_post_boot(launch_ready, windows_input_quiet(s, now, input_waiting));
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn on_windows_view_closed() {
+    win_optimize::on_view_closed();
 }
 
 #[cfg(target_os = "windows")]

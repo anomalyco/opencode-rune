@@ -341,8 +341,8 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
             // workspace directory (`packages/app/src/workspaces/files/model.tsx`), so fall back to
             // `directory` (matching `boot.rs`'s markdown image fetch); `video::source` still enforces
             // strict `browser_policy::verify_within_root` (`O_NOFOLLOW`/non-reparse, local fixed
-            // drive, existing regular file strictly inside `video_dir`), so refused symlink/junction,
-            // UNC/autofs, and missing paths remain rejected.
+            // drive) for relative paths and verifies absolute files directly. Symlink/junction,
+            // UNC/autofs and missing paths remain rejected.
             let video_dir = if server.is_local() {
                 host.session_physical_directory(session_id).unwrap_or_else(|| directory.clone())
             } else {
@@ -445,7 +445,12 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
         let ws = host.files().sessions.get(sid);
         let doc = ws.and_then(|w| w.docs.get(path));
         let find = doc.and_then(|d| d.find_query());
-        let prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
+        let mut prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
+        if let Some(&(start, end)) = ws.and_then(|w| w.pending_jump.get(path)) {
+            let lo = start.saturating_sub(opencode_code_view::CHUNK_LINES / 2).max(1);
+            let hi = end.max(start).saturating_add(opencode_code_view::CHUNK_LINES);
+            prior.mounted = (lo, hi);
+        }
         let forced_source = ws.is_some_and(|w| w.is_forced_source(path));
         let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
         (find, prior, need_cache)
@@ -591,14 +596,20 @@ fn open_workspace_file_in_viewer(
             ws.close_preview(path);
             ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
         }
+        // Record `pending_jump` *before* `ensure_file_loaded` so `start_read` seeds
+        // `Prior::mounted` around the jump target and prewarms its highlight chunks on Frame 1.
+        if let Some((start, end)) = lines
+            && ws.docs.get(path).is_none_or(|d| d.content().is_loading())
+        {
+            ws.pending_jump.insert(path.to_owned(), (start, end));
+        }
     }
     if host.files().sessions.get(sid).is_some_and(|w| w.tree_load.is_failed()) {
         retry_workspace_files(host, sid);
     }
     ensure_file_loaded(host, sid, path);
     watch::watch(host, sid, path);
-    // A file outside the session's folder (`links::open_outside_file`), and a skill's virtual
-    // file, is not in its tree.
+    // Absolute paths and virtual files have no row in the session's tree.
     let outside = crate::data::is_outside(path);
     let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
     ws.narrow = ws.narrow.step(narrow::NarrowFilesEvent::Opened);
@@ -615,6 +626,7 @@ fn open_workspace_file_in_viewer(
         if let Some(doc) = ws.docs.get_mut(path)
             && !doc.content().is_loading()
         {
+            ws.pending_jump.remove(path);
             let scroll_key = format!("file-code-{sid}-{path}-scroll");
             doc.scroll_to_lines(&scroll_key, start, end, tx);
         } else {
