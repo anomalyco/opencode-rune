@@ -46,9 +46,9 @@ pub(super) fn memo_preset_row<S: PickerHost>(
     (opencode_i18n::locale().id(), opencode_i18n::direction() as u8).hash(&mut h);
     (r.id.as_str(), kind_tag, r.model.key.as_ref(), r.model.name.as_ref(), pk.catalog.models.family(&r.model.key)).hash(&mut h);
     (&r.preset, number, host, view as u8, single, is_active, is_cur, show_effort).hash(&mut h);
-    if let Some((index, placement)) = drag {
-        (index, std::mem::discriminant(&placement), placement.offset().to_bits()).hash(&mut h);
-    }
+    drag.map(|(index, placement)| {
+        (index, std::mem::discriminant(&placement), placement.offset().to_bits(), crate::style::hover_none())
+    }).hash(&mut h);
     (
         mark.as_ref().map(|m| (m.start, m.end)),
         offer.map(|o| (o.free, o.off.to_bits(), o.until.as_deref())),
@@ -92,7 +92,7 @@ fn preset_row<S: PickerHost>(
         let column = || col().gap(2.25).child(dot()).child(dot()).child(dot());
         let grip = row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(2.0)
             .child(column()).child(column());
-        if matches!(drag, Some((_, Placement::Lifted(_)))) {
+        if crate::style::hover_none() || matches!(drag, Some((_, Placement::Lifted(_)))) {
             key_slot.child(grip)
         } else {
             key_slot.child(shortcut.group_opacity(1.0, 0.0)).child(grip.group_opacity(0.0, 1.0))
@@ -181,7 +181,6 @@ fn preset_row<S: PickerHost>(
         .gap(10.0)
         .center_y()
         .radius(5.0)
-        .hover_group()
         .fill(if is_active { p.pressed } else { Color::TRANSPARENT })
         .child(key_slot)
         .child(maker_icon(p, pk, r.model))
@@ -190,20 +189,28 @@ fn preset_row<S: PickerHost>(
         .child(star_btn)
         .child(check_slot);
     if !is_active && !matches!(drag, Some((_, Placement::Lifted(_)))) {
-        line = line.hover(p.hover);
+        line = if drag.is_some() { line.group_fill(p.hover) } else { line.hover(p.hover) };
     }
     if let Some((index, placement)) = drag {
-        // The slot owns both handlers so Rune suppresses the click once the drag starts.
-        let mut slot = row().w_full().h(ROW_H)
+        // Only the grip captures a drag. The rest of the row still pans on touch and clicks
+        // normally. Keep its hit area in the stationary slot so local travel includes scrolling.
+        let handle = el()
+            .key(format!("preset-grip-{index}"))
+            .size(38.0, ROW_H)
+            .preserve_focus_on_press(true)
             .on_drag(move |s: &mut S, d, tx| reorder::pointer(s, index, d, tx));
+        let mut slot = row().w_full().h(ROW_H);
         if matches!(placement, Placement::Lifted(_)) {
             slot = slot.raise();
             // The normal pressed fill is translucent; keep passing labels behind the row.
             line = line.fill(p.layer3).box_shadow(Pal::ring_in(p.border));
         }
-        line = slot.child(line.offset(0.0, placement.offset()).offset_motion(rune::Anim::INSTANT));
+        line = slot
+            .child(line.absolute(0.0, 0.0).offset(0.0, placement.offset()).offset_motion(rune::Anim::INSTANT))
+            .child(handle);
     }
     line.role("option")
+        .hover_group()
         .checked(is_cur)
         .preserve_focus_on_press(true)
         .on_press(move |s: &mut S, tx: &mut Tx| {

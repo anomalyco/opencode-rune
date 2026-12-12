@@ -332,17 +332,6 @@ pub fn bolts_of(speed: &str, offered: &[Speed]) -> u8 {
     }
 }
 
-/// Moves preset from `from` to `to`, keeping order of all other items intact.
-pub fn move_preset(presets: &[Preset], from: usize, to: usize) -> Vec<Preset> {
-    let mut out = presets.to_vec();
-    if from == to || from >= out.len() || to >= out.len() {
-        return out;
-    }
-    let item = out.remove(from);
-    out.insert(to, item);
-    out
-}
-
 fn comparable(value: &str) -> String {
     let tail = value.rsplit('/').next().unwrap_or(value);
     tail.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()

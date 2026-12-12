@@ -7,7 +7,7 @@ use super::rows::memo_preset_row;
 use super::{HEADING, ROW_TEXT, SMALL, alt_label, heading_key, keys_label};
 use crate::palette::Pal;
 use crate::pickers::PickerHost;
-use crate::pickers::presets::reorder::{Placement, ROW_H as PRESET_ROW_H};
+use crate::pickers::presets::reorder::{EDGE, Placement, ROW_H as PRESET_ROW_H};
 use crate::pickers::presets::state::{Entry, PresetView, Row, RowKind, row_offer};
 use crate::pickers::presets::{BOLT, CLOCK, Preset, STAR, same_preset, speed_name, speed_query, tune};
 use crate::popover as pop;
@@ -242,7 +242,7 @@ pub(super) fn list_section<S: PickerHost>(
         .shrink()
         .min_h(0.0)
         .on_scroll_offset(|_| {})
-        .scroll_drag_auto_scroll(rune::DragAutoScroll::new(22.0, 360.0).on_pointer_drag(pk.preset_menu.drag.can_scroll()));
+        .scroll_drag_auto_scroll(rune::DragAutoScroll::new(EDGE, 360.0).on_pointer_drag(pk.preset_menu.drag.can_scroll()));
     crate::scroller::scroller("model-presets-scroll").hidden(viewport, body)
 }
 

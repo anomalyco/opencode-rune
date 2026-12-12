@@ -10,6 +10,7 @@ use super::state::{PresetView, effective_view, model_account, presets_list, vali
 use crate::pickers::PickerHost;
 
 pub(super) const ROW_H: f32 = 30.0;
+pub(super) const EDGE: f32 = 22.0;
 const SLOP: f32 = 4.0;
 
 /// The saved slots of this run of favorites, in display order. The one list has a single
@@ -70,12 +71,12 @@ pub(super) enum State {
     #[default]
     Idle,
     Pressed(Box<Group>),
-    Lifted { group: Box<Group>, dy: f32 },
+    Lifted { group: Box<Group>, dy: f32, pointer_y: f32 },
 }
 
 enum Event {
     Down(Box<Group>),
-    Move(f32),
+    Move { dy: f32, pointer_y: f32 },
     Drop(f32),
     Cancel,
 }
@@ -84,11 +85,11 @@ impl State {
     fn step(&mut self, event: Event) -> Option<(Box<Group>, usize)> {
         *self = match (std::mem::take(self), event) {
             (_, Event::Down(group)) => Self::Pressed(group),
-            (Self::Pressed(group), Event::Move(dy)) if dy.abs() <= SLOP => Self::Pressed(group),
-            (Self::Pressed(group) | Self::Lifted { group, .. }, Event::Move(dy)) => {
+            (Self::Pressed(group), Event::Move { dy, .. }) if dy.abs() <= SLOP => Self::Pressed(group),
+            (Self::Pressed(group) | Self::Lifted { group, .. }, Event::Move { dy, pointer_y }) => {
                 let first = -(group.from as f32) * ROW_H;
                 let last = (group.slots.len() - 1 - group.from) as f32 * ROW_H;
-                Self::Lifted { group, dy: dy.clamp(first, last) }
+                Self::Lifted { group, dy: dy.clamp(first, last), pointer_y }
             }
             (Self::Lifted { group, .. }, Event::Drop(dy)) => {
                 let to = group.target(dy);
@@ -99,16 +100,33 @@ impl State {
         None
     }
 
-    /// Stop at the ends of this group rather than scrolling on into unrelated models.
+    pub(super) fn engaged(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub(super) fn cancel(&mut self) {
+        let _ = self.step(Event::Cancel);
+    }
+
+    /// A grab near the row's edge can reach the last slot while most of it is still clipped.
+    /// Use the stationary slot's scrolled rect, not the lifted row's clamped offset.
     pub(super) fn can_scroll(&self) -> bool {
-        let Self::Lifted { group, dy } = self else { return false };
-        let position = group.from as f32 + dy / ROW_H;
-        position > 0.0 && position < (group.slots.len() - 1) as f32
+        // Rune checks the viewport before dispatching a move, so the first move from
+        // the grip must already be able to start scrolling.
+        let Self::Lifted { group, pointer_y, .. } = self else { return self.engaged() };
+        let Some([_, top, _, height]) = rune::memo::window_layout("model-presets-scroll") else { return false };
+        let key = format!("preset-grip-{}", group.slots[group.from].0);
+        let (from, count, pointer) = (group.from, group.slots.len(), *pointer_y);
+        rune::memo::window_layout_with(&key, move |[_, y, _, h]| {
+            let above = y - from as f32 * h < top;
+            let below = y + (count - from) as f32 * h > top + height;
+            (above && y + pointer < top + height - EDGE) || (below && y + pointer > top + EDGE)
+        }).unwrap_or(false)
     }
 
     /// The lifted row follows the pointer. Intervening rows make room one slot at a time.
     pub(super) fn placement(&self, index: usize) -> Placement {
-        let Self::Lifted { group, dy } = self else { return Placement::Rest };
+        let Self::Lifted { group, dy, .. } = self else { return Placement::Rest };
         let Ok(at) = group.slots.binary_search_by_key(&index, |slot| slot.0) else { return Placement::Rest };
         let to = group.target(*dy);
         if at == group.from {
@@ -147,7 +165,7 @@ pub(super) fn pointer(s: &mut impl PickerHost, index: usize, d: &Drag, tx: &mut 
             let Some(group) = Group::read(s, index) else { return };
             Event::Down(Box::new(group))
         }
-        Phase::Move => Event::Move(dy),
+        Phase::Move => Event::Move { dy, pointer_y: d.y },
         Phase::Up if d.cancelled() => Event::Cancel,
         Phase::Up => Event::Drop(dy),
     };
