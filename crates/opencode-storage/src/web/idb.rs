@@ -32,7 +32,7 @@ const BLOB_META_UPPER: &str = "meta;";
 pub(crate) const OUTBOX_LEASE_PREFIX: &str = "__lease__\n";
 
 /// Operations queued while IndexedDB is opening, replayed in FIFO order once `Idb::Open`.
-pub(super) enum QueuedIdb {
+pub(crate) enum QueuedIdb {
     Cmd(Cmd),
     Docs(Attempt, IndexMap<String, DocValue>),
     Previews(Attempt, IndexMap<String, Option<(i64, Arc<[u8]>)>>),
