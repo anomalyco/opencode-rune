@@ -245,12 +245,13 @@ pub fn side_region<H: PanelsHost + 'static>(
     note_zones(host);
     let flight = crate::state::flight::note_committed(host);
     // Until the window is first measured, the last width it had.
-    let prev_laid_w = host.side().laid_w.get();
     if zoomed_w > 0.0 {
         host.side().laid_w.set(zoomed_w);
     }
     let laid_w = host.side().laid_w.get();
-    let window_resized = zoomed_w > 0.0 && (laid_w - prev_laid_w).abs() > 0.01;
+    let prev_slot_laid_w = host.side().live_size.side_slot_laid_w.replace(laid_w);
+    let window_resized =
+        zoomed_w > 0.0 && prev_slot_laid_w > 0.0 && (laid_w - prev_slot_laid_w).abs() > 0.01;
     let active_sid = host.active_session_id();
     let on_session = active_sid.is_some() && !host.settings_open();
     let col_open = on_session && side_open(host);
