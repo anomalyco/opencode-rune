@@ -3,6 +3,11 @@
 use crate::pickers::order::{collapse_aliases, dedup_aliases, newest_first, same_name};
 use crate::pickers::{FAVORITES, FREE, Item, Model, Pickers, RECENT, search, workspace};
 
+fn score_model<'a>(query: &str, m: &'a Model) -> Option<(i64, &'a Model)> {
+    let fields = [m.name.as_ref(), m.group.as_ref(), m.provider(), m.id()];
+    search::score(query, &fields).map(|score| (score, m))
+}
+
 /// Groups `models` by provider id in the order each provider first appears.
 fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(String, Vec<&'a Model>)> {
     let mut out: Vec<(String, Vec<&'a Model>)> = Vec::new();
@@ -41,12 +46,20 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
     let matches_provider = |m: &Model| provider_filter.is_none_or(|p| m.provider() == p);
     let searching = !pk.search.text.trim().is_empty();
     let (favorites, recent, raw_groups) = if searching {
-        let hits = pk.catalog.models.iter()
+        let visible_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
             .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m))
-            .filter_map(|m| {
-                let fields = [m.name.as_ref(), m.group.as_ref(), m.provider(), m.id()];
-                search::score(&pk.search.text, &fields).map(|score| (score, m))
-            });
+            .filter_map(|m| score_model(&pk.search.text, m))
+            .collect();
+        let hits = if visible_hits.iter().any(|(score, _)| search::named(*score)) {
+            visible_hits
+        } else {
+            let fallback: Vec<(i64, &Model)> = pk.catalog.models.iter()
+                .filter(|m| pk.discoverable_in_search(m) && matches_provider(m))
+                .filter_map(|m| score_model(&pk.search.text, m))
+                .filter(|(score, _)| search::named(*score))
+                .collect();
+            if fallback.is_empty() { visible_hits } else { fallback }
+        };
         let mut kept: Vec<(usize, i64, &Model)> = collapse_aliases(hits, current, &pk.prefs)
             .into_iter()
             .enumerate()

@@ -471,29 +471,45 @@ pub fn entries<'a, S: PickerHost>(s: &'a S) -> Vec<Entry<'a>> {
         }
 
         let (asked_speeds, speed_text) = speed_query(query);
-        let hits: Vec<Row<'_>> = keep_named(
-            by_provider(pk, &valid, listed_models(pk))
-                .into_iter()
-                .filter_map(|model| {
-                    let fields = [model.name.as_ref(), model.id(), model.group.as_ref()];
-                    let whole = search::score(query, &fields).map(search::named);
-                    if whole == Some(true) {
-                        return Some((catalog_row(model, None), true));
-                    }
-                    // The model at the speed asked for, when the rest of the query finds it.
-                    let at_speed = asked_speeds
-                        .and_then(|ids| speed_for(ids, &pk.speeds_for(&model.key)))
-                        .and_then(|sp| {
-                            let named = speed_text.is_empty() || search::named(search::score(&speed_text, &fields)?);
-                            Some((catalog_row(model, Some(sp)), named))
-                        });
-                    match at_speed {
-                        Some((row, true)) => Some((row, true)),
-                        other => other.or_else(|| whole.map(|_| (catalog_row(model, None), false))),
-                    }
-                })
-                .collect(),
-        );
+        let raw_hits: Vec<(Row<'_>, bool)> = by_provider(pk, &valid, listed_models(pk))
+            .into_iter()
+            .filter_map(|model| {
+                let fields = [model.name.as_ref(), model.id(), model.group.as_ref()];
+                let whole = search::score(query, &fields).map(search::named);
+                if whole == Some(true) {
+                    return Some((catalog_row(model, None), true));
+                }
+                // The model at the speed asked for, when the rest of the query finds it.
+                let at_speed = asked_speeds
+                    .and_then(|ids| speed_for(ids, &pk.speeds_for(&model.key)))
+                    .and_then(|sp| {
+                        let named = speed_text.is_empty() || search::named(search::score(&speed_text, &fields)?);
+                        Some((catalog_row(model, Some(sp)), named))
+                    });
+                match at_speed {
+                    Some((row, true)) => Some((row, true)),
+                    other => other.or_else(|| whole.map(|_| (catalog_row(model, None), false))),
+                }
+            })
+            .collect();
+        let hits: Vec<Row<'_>> = if raw_hits.iter().any(|(_, named)| *named) {
+            keep_named(raw_hits)
+        } else {
+            let hidden: Vec<&Model> = pk.catalog.models.iter().filter(|m| pk.discoverable_in_search(m)).collect();
+            let fallback: Vec<Row<'_>> = if hidden.is_empty() {
+                Vec::new()
+            } else {
+                by_provider(pk, &valid, hidden)
+                    .into_iter()
+                    .filter(|model| {
+                        let fields = [model.name.as_ref(), model.id(), model.group.as_ref()];
+                        search::score(query, &fields).is_some_and(search::named)
+                    })
+                    .map(|model| catalog_row(model, None))
+                    .collect()
+            };
+            if fallback.is_empty() { keep_named(raw_hits) } else { fallback }
+        };
         let speed_count = hits.iter().filter(|r| r.preset.speed.is_some()).count();
         let rows = renumber_search(group_rows(pk, &valid, hits, true));
         if let Some(ids) = asked_speeds {
