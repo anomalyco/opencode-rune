@@ -29,8 +29,8 @@ pub use codemode::{output_after_from_script, script_output_for_blocks, script_ou
 pub use heights::press_group;
 pub(crate) use label_settle::{group_settling, has_due_settle, next_settle_due, note_live_slice, settle_due};
 pub use labels::{Label, label};
-pub use view::{group, group_disclosure_key};
-pub(crate) use view::{group_step_path, planned_group};
+pub use view::{group, group_disclosure_key, group_step_path};
+pub(crate) use view::planned_group;
 
 use opencode_kit::model::{Assistant, Attachment, Notice, Part, ProseText, ReasoningText, ToolFileSummary, ToolPayload, ToolStatus, ToolSummary};
 

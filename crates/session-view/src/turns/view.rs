@@ -203,12 +203,11 @@ fn draw_group<S: TimelineHost>(
         let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), plan.clone()));
         let settling_tail = open && !rising_tail && s.expanded().is_settling_tail(key);
         let flatten = s.flatten_code_mode();
-        let has_md_media = plan.deps.markdown;
-        let has_diagram = plan.deps.diagram;
-        let media_ver = has_md_media.then(|| (s.media_store().markdown.version(), s.media_store().viewing.as_ref().map(|v| v.id.as_str())));
-        let diagram_ver = has_diagram.then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation()));
+        let media_ver = plan.deps.media_stamp(s, session);
+        let diagram_ver = plan.deps.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits()));
         let script_file_ver = plan.deps.fallback.then(|| s.script_file_version(session));
-        let version = (key, keys, flat, flatten, media_ver, diagram_ver, script_file_ver);
+        let text_ver = plan.deps.text_stamp(s);
+        let version = (key, keys, flat, flatten, media_ver, diagram_ver, script_file_ver, text_ver);
         let (count, session, p, group_key) = (keys.len(), session.to_owned(), *p, key.to_owned());
         let (row_keys, span, items) = (plan.clone(), turn, plan.clone());
         let group_marks = s.ends().recall.marks(&session);
@@ -294,7 +293,7 @@ fn draw_group<S: TimelineHost>(
 }
 
 /// Keyed selector path to virtual step `step` inside tool group `group` (`steps-box -> tail-clip -> steps -> rows`).
-pub(crate) fn group_step_path(group: &str, step: &str) -> String {
+pub fn group_step_path(group: &str, step: &str) -> String {
     format!("{group}/steps-box/tail-clip/steps/rows/{step}")
 }
 

@@ -169,7 +169,7 @@ fn open(s: &mut App, tx: &mut Play<App>) {
         4 | 6 => {
             add_settled_group(s, &id, if *s.fixture_run.variant == 6 { 400 } else { TOOLS });
             tx.after(0.6, |s, tx| flip(s, tx));
-            tx.after(0.95, |s, tx| scroll(s, tx));
+            tx.after(if *s.fixture_run.variant == 6 { 1.6 } else { 0.95 }, |s, tx| scroll(s, tx));
             tx.after(2.8, |s, tx| flip(s, tx));
         }
         5 => tool_group_drip::open(s, tx, &id),
@@ -196,11 +196,11 @@ fn flip(s: &mut App, tx: &mut Tx) {
 
 /// Scrolls into the open group under its stuck header (picking a mounted tail step while rising).
 fn scroll(s: &mut App, tx: &mut Tx) {
-    let (group, prefix) = if *s.fixture_run.variant == 3 { (TALL_GROUP, "tool-call_tall_") } else { (GROUP, "tool-call_fold_") };
+    let (v, (group, stem, count)) = (*s.fixture_run.variant, match *s.fixture_run.variant { 3 => (TALL_GROUP, "call_tall_", TALL_TOOLS), 6 => (GROUP, "call_fold_", 400), _ => (GROUP, "call_fold_", TOOLS) });
     if s.timeline_fx.expanded.contains(group) {
-        let count = if *s.fixture_run.variant == 6 { 400 } else { TOOLS };
         let idx = s.timeline_fx.expanded.opening_tail_skip(group).map_or(20, |skip| (skip + 4).min(count - 1));
-        tx.scroll_key_to(format!("{prefix}{idx:02}"), 160.0);
+        let kind = match v { 3 if idx % 8 == 7 => "reads", 1 | 2 | 5 if idx % 6 == 1 => "reads", 1 | 2 | 5 if idx % 6 == 5 => "skills", 0 | 4 | 6 if matches!(idx % 7, 0 | 4) => "reads", _ => "step" };
+        tx.scroll_key_to(crate::turns::group_step_path(group, &format!("{kind}-{stem}{idx:02}")), 160.0);
     }
 }
 

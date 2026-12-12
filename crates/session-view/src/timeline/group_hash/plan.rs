@@ -20,11 +20,16 @@ pub(crate) struct Dependencies {
     ids: Box<[Box<str>]>,
     exact: Box<[Box<str>]>,
     shells: Box<[Box<str>]>,
+    sessions: Box<[Box<str>]>,
     pub(crate) math: bool,
     pub(crate) diagram: bool,
-    pub(crate) markdown: bool,
     pub(crate) fallback: bool,
+    markdown: bool,
+    ui: bool,
+    fence: bool,
+    column_width: bool,
     links: bool,
+    videos: bool,
     images: bool,
     width_sensitive: bool,
 }
@@ -38,6 +43,7 @@ impl Dependencies {
         };
         let mut exact = Vec::new();
         let mut shells = Vec::new();
+        let mut sessions: Vec<Box<str>> = Vec::new();
         for st in steps {
             match st {
                 Step::Thought { msg, index, body, .. } => {
@@ -47,10 +53,38 @@ impl Dependencies {
                 }
                 Step::Notice(n) => exact.push(format!("ev-{}", n.id).into_boxed_str()),
                 Step::Text { body } => {
-                    deps.math |= body.may_have_math();
+                    let math = body.may_have_math();
+                    let fence = body.may_have_fence();
+                    let url = body.may_have_url();
+                    let ses = body.may_have_session_id();
+                    deps.math |= math;
                     deps.diagram |= body.may_have_mermaid();
+                    deps.fence |= fence;
                     deps.links |= body.may_have_tick();
-                    deps.markdown |= body.may_have_image();
+                    deps.markdown |= body.may_have_image() || url;
+                    deps.videos |= url;
+                    deps.column_width |= math;
+                    if fence || ses || !deps.column_width || !deps.videos {
+                        body.with_str(|b| {
+                            if fence {
+                                deps.ui |= crate::genui::may_have_ui(b, false);
+                                deps.column_width |= super::has_indented_fence(b);
+                            }
+                            if !deps.column_width {
+                                deps.column_width |= super::may_have_table(b);
+                            }
+                            if !deps.videos {
+                                deps.videos |= b.contains('[') && opencode_kit::path::mentions_video(b);
+                            }
+                            if ses {
+                                for (_, id) in crate::session_chips::find(b) {
+                                    if !sessions.iter().any(|x| &**x == id) {
+                                        sessions.push(Box::from(id));
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
                 _ => {
                     let Some(t) = st.tool_ref() else { continue };
@@ -67,12 +101,71 @@ impl Dependencies {
         }
         deps.exact = exact.into_boxed_slice();
         deps.shells = shells.into_boxed_slice();
+        deps.sessions = sessions.into_boxed_slice();
         deps
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        size_of::<Self>() + [&self.ids, &self.exact, &self.shells].iter()
+        size_of::<Self>() + [&self.ids, &self.exact, &self.shells, &self.sessions].iter()
             .map(|ids| size_of_val(ids.as_ref()) + ids.iter().map(|id| id.len()).sum::<usize>()).sum::<usize>()
+    }
+
+    #[inline]
+    pub(crate) fn skip_stamp_cache(&self) -> bool {
+        self.ui || !self.sessions.is_empty()
+    }
+
+    pub(crate) fn media_stamp<S: TimelineHost>(&self, s: &S, session: &str) -> Option<u64> {
+        let inline = self.links && s.transcript_media();
+        if !(self.images || self.markdown || self.videos || inline) {
+            return None;
+        }
+        let m = s.media_store();
+        let mut h = DefaultHasher::new();
+        [self.images, self.markdown, self.videos, inline].hash(&mut h);
+        if self.images || self.markdown || inline {
+            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), s.knobs().get(&crate::knobs::IMAGE_FLIGHT).to_bits()).hash(&mut h);
+        }
+        if self.images {
+            m.media.version().hash(&mut h);
+        }
+        if self.videos || inline {
+            m.videos.version().hash(&mut h);
+        }
+        if inline {
+            (crate::media::Config::read(true, s.knobs()).stamp(), s.reply_media_version(session), m.audio.version(), m.media_ui.version()).hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
+    pub(crate) fn text_stamp<S: TimelineHost>(&self, s: &S) -> Option<u64> {
+        if !self.ui && self.sessions.is_empty() && !self.fence && !self.column_width {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        let ui_on = self.ui && s.code_block_lang("ui");
+        ui_on.hash(&mut h);
+        if ui_on || self.column_width {
+            crate::genui::width(s).to_bits().hash(&mut h);
+        }
+        if ui_on {
+            s.active_session_id().hash(&mut h);
+        }
+        if self.fence {
+            (crate::copied::stamp(s), s.wrap_code_blocks(), s.timeline_frame().or_else(|| s.active_session_id())).hash(&mut h);
+        }
+        if !self.sessions.is_empty() {
+            let mut any = false;
+            for id in &self.sessions {
+                let r = s.session_ref(id);
+                any |= r.is_some();
+                (id, r).hash(&mut h);
+            }
+            if any {
+                s.now_minute_ms().hash(&mut h);
+            }
+        }
+        Some(h.finish())
     }
 
     fn geometry<S: TimelineHost>(&self, s: &S, session: &str, key: &str) -> u64 {
@@ -95,17 +188,11 @@ impl Dependencies {
             s.copied_state().session_stamp(session), s.session_directory(session),
             self.links.then(|| s.code_links_version(session)),
             self.math.then(crate::timeline::math_version_tracked),
-            self.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation())),
+            self.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits())),
+            self.media_stamp(s, session),
+            self.text_stamp(s),
+            super::code_wrap_stamp(s.code_wrap_overrides(), key),
         ).hash(&mut h);
-        if self.images || self.markdown {
-            let m = s.media_store();
-            (m.markdown.version(), m.media.version(), m.viewing.as_ref().map(|v| v.id.as_str())).hash(&mut h);
-        }
-        let overrides = s.code_wrap_overrides();
-        super::code_wrap_stamp(overrides, key).hash(&mut h);
-        for id in &self.exact {
-            super::code_wrap_stamp(overrides, id).hash(&mut h);
-        }
         h.finish()
     }
 }
@@ -182,7 +269,7 @@ pub(crate) fn resolve<'a, S: TimelineHost>(
         let cached = CACHE.with_borrow_mut(|cache| {
             with_entry(cache, s, t, version, edits, scripts, flatten, |entry| {
                 let e = entry.plans.0.get_mut(&id)?;
-                if end <= e.clean_end && group.digest == e.plan.at.digest {
+                if end <= e.clean_end && (Rc::ptr_eq(group, &e.plan.at) || (group.digest == e.plan.at.digest && **group == *e.plan.at)) {
                     return Some((e.geometry, e.plan.clone()));
                 }
                 if build {

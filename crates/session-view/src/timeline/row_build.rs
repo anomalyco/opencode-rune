@@ -343,7 +343,7 @@ impl RowSpec {
                                     (open_aux.as_ref().map(|(_, stamp)| stamp), tile_ver),
                                 );
                                 let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_GROUP, ver);
-                                if let Some(w) = cache && !live && !label_settling && !settling_tail && !group.is_empty() && !(ctx.tiles() && disclosure.contains(":events:")) {
+                                if let Some(w) = cache && !live && !label_settling && !settling_tail && !group.is_empty() && !(ctx.tiles() && disclosure.contains(":events:")) && open_aux.as_ref().is_none_or(|(d, _)| !d.skip_stamp_cache()) {
                                     stamp_cache::store_group(s, t, self, proj, ctx, w, ver_hash, range.end, open_aux);
                                 }
                                 return self.memo_row_hashed(p, shell, ver_hash, || {
