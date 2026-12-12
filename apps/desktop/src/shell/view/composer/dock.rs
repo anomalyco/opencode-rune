@@ -24,20 +24,72 @@ fn pending_requests_stamp(s: &App) -> u64 {
     if pending.is_empty() && requests.is_empty() {
         return 0;
     }
+    let perm_sent = s.kernel.slots.untracked(&crate::permission::PERMISSION_SENT);
     let mut h = DefaultHasher::new();
-    crate::session_cost::sessions_lineage_version(s).hash(&mut h);
-    s.auto_accepting().hash(&mut h);
+    (
+        1u8,
+        rune::Tracked::id(&s.pending),
+        rune::Tracked::version(&s.pending),
+        rune::Tracked::id(&s.requests),
+        rune::Tracked::version(&s.requests),
+        s.kernel.slots.cell_id(&crate::permission::PERMISSION_SENT),
+        s.kernel.slots.version(&crate::permission::PERMISSION_SENT),
+        crate::session_cost::sessions_lineage_version(s),
+        s.auto_accepting(),
+    )
+        .hash(&mut h);
     for p in pending {
         let sid = p.session();
+        let pid = p.id();
         let info = s.session_untracked(sid);
         (
+            pid,
             sid,
             s.auto_accepts(sid),
+            perm_sent.busy(pid),
             info.and_then(|i| i.parent.as_deref()),
             info.map(|i| &*i.title),
             info.map(|i| i.agent.as_str()),
         )
             .hash(&mut h);
+        match p {
+            opencode_kit::model::Pending::Permission {
+                action,
+                resources,
+                message,
+                input,
+                can_save,
+                required,
+                ..
+            } => {
+                (
+                    0u8,
+                    action.as_str(),
+                    resources.as_slice(),
+                    message.as_str(),
+                    input.as_slice(),
+                    *can_save,
+                    *required,
+                )
+                    .hash(&mut h);
+            }
+            opencode_kit::model::Pending::Form {
+                directory,
+                title,
+                fields,
+                secret,
+                ..
+            } => {
+                (
+                    1u8,
+                    directory.as_deref(),
+                    title.as_str(),
+                    fields.len(),
+                    secret.is_some(),
+                )
+                    .hash(&mut h);
+            }
+        }
     }
     if !requests.is_empty() {
         let mut req_sum = 0u64;
@@ -149,13 +201,33 @@ fn composer_attachments_stamp(s: &App, session_id: Option<&str>) -> u64 {
         return 0;
     }
     let mut h = DefaultHasher::new();
+    (
+        1u8,
+        rune::Tracked::id(&s.composer_ext.attach.store),
+        rune::Tracked::version(&s.composer_ext.attach.store),
+    )
+        .hash(&mut h);
     attach.files.len().hash(&mut h);
     for f in &attach.files {
-        (f.name.as_str(), f.mime.as_str(), f.bytes.len(), f.media.as_deref()).hash(&mut h);
+        (
+            crate::attachments::identity(f),
+            opencode_kit::prompt::inline_attachment_key(f),
+            f.name.as_str(),
+            f.mime.as_str(),
+            f.bytes.len(),
+            f.media.as_deref(),
+        )
+            .hash(&mut h);
     }
     attach.paths.len().hash(&mut h);
     for p in &attach.paths {
-        (p.name.as_str(), p.path.as_str(), p.mime.as_str()).hash(&mut h);
+        (
+            opencode_kit::prompt::path_attachment_key(&p.path),
+            p.name.as_str(),
+            p.path.as_str(),
+            p.mime.as_str(),
+        )
+            .hash(&mut h);
     }
     attach.context.len().hash(&mut h);
     for c in &attach.context {
@@ -210,7 +282,9 @@ fn composer_body_hash(s: &App, p: &Pal) -> u64 {
     let ghost_ver = crate::plugin_host::services::composer_state::ghost_version(s);
     let ghost_active = (ghost_ver != 0)
         .then(|| crate::plugin_host::services::composer_state::active_ghost_text(s));
-    let shell_mode = s.kernel.slots.untracked(&crate::add_menu::ADD_MENU).shell();
+    let add_menu = s.kernel.slots.untracked(&crate::add_menu::ADD_MENU);
+    let shell_mode = add_menu.shell();
+    let add_menu_open = add_menu.open();
     let held_height_bits = s
         .kernel
         .slots
@@ -229,7 +303,10 @@ fn composer_body_hash(s: &App, p: &Pal) -> u64 {
         session_view::scroller::device_scale().to_bits(),
         crate::keymap::overrides::version(),
         (crate::speech::listening(s), dictation_stamp(s), s.settings.spellcheck),
-        (is_session_route, busy, has_queued, s.queue_editing().is_some(), shell_mode, held_height_bits),
+    )
+        .hash(&mut h);
+    (
+        (is_session_route, busy, has_queued, s.queue_editing().is_some(), shell_mode, add_menu_open, held_height_bits),
         (
             *s.kernel.slots.untracked(&crate::attachments::SHIFT_HELD),
             *s.kernel.slots.untracked(&crate::attachments::ALT_HELD),
@@ -244,7 +321,10 @@ fn composer_body_hash(s: &App, p: &Pal) -> u64 {
             ghost_active,
         ),
         (
+            s.kernel.slots.cell_id(&crate::question::QUESTION),
             s.kernel.slots.version(&crate::question::QUESTION),
+            s.kernel.slots.cell_id(&crate::permission::PERMISSION_SENT),
+            s.kernel.slots.version(&crate::permission::PERMISSION_SENT),
             pending_requests_stamp(s),
             s.settings.question_composer(),
             s.settings.question_submit,

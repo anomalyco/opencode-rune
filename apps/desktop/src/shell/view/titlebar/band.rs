@@ -45,15 +45,19 @@ pub(in crate::shell::view) fn titlebar_band(
             insets.height.to_bits(),
             insets.top.to_bits(),
         ],
-        opencode_i18n::locale().id(),
-        s.effective_zoom_for(cx.system_text_scale()).to_bits(),
-        sidebar_open,
-        top.then(|| s.can_tear()),
-        top.then(|| crate::tab_hints::shown(s)),
-        show_tabs_stamp.then(|| tab_strip::open_tabs_sessions_stamp(s, include_pins)),
-        show_titlebar_items.then(|| crate::plugin_host::titlebar_surfaces_version(s, top)),
-        show_titlebar_items.then(|| crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"])),
-        (!show_titlebar_items).then(crate::keymap::overrides::version),
+        (
+            opencode_i18n::locale().id(),
+            s.effective_zoom_for(cx.system_text_scale()).to_bits(),
+            sidebar_open,
+            top.then(|| s.can_tear()),
+            top.then(|| crate::tab_hints::shown(s)),
+        ),
+        (
+            show_tabs_stamp.then(|| tab_strip::open_tabs_sessions_stamp(s, include_pins)),
+            show_titlebar_items.then(|| crate::plugin_host::titlebar_surfaces_version(s, top)),
+            show_titlebar_items.then(|| crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"])),
+            (!show_titlebar_items).then(crate::keymap::overrides::version),
+        ),
     );
     let bar = rune::region_with("titlebar", bar_inputs, || {
         super::titlebar(s, p, cx).unwrap_or_else(el)

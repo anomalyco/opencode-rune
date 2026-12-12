@@ -202,6 +202,7 @@ pub(super) fn item<'a>(
     t: &'a crate::tabs::Tab,
     uid: String,
     index: usize,
+    tab_index: usize,
     nav_ids: Rc<[String]>,
     hide_avatar: bool,
     label: Option<String>,
@@ -283,13 +284,17 @@ pub(super) fn item<'a>(
     let active = !draft && ctx.routed_session.is_some_and(|(server, root)| *server == t.server && root == t.id);
     let flight = active.then(|| active_flight(&id, s.inbox_on_shelf(&t.server, &t.id)));
     let bell = muted.then(|| sidebar::pins::muted_mark(p));
-    let can_memo_slot = !editing && !drag_active;
+    // Bypass per-tab slot caching while inline-editing, actively dragging, or when group-break
+    // partitions are present (whose private `TabBreak` boundaries alter per-tab drag `Lane` bounds).
+    // Include both the full `order_ver` and this tab's underlying `App::tabs` `tab_index` so
+    // removing a hidden tab always refreshes handlers capturing `order`.
+    let can_memo_slot = !editing && !drag_active && ctx.breaks_len == 0;
     let slot_ver = can_memo_slot.then(|| {
         let mut h = DefaultHasher::new();
         (
             (id.as_str(), is_active, is_adjacent_to_active, prev_is_active, mark, display_mark, muted, unread),
             (title_str.as_str(), drag_active, marked, active, flight.as_deref()),
-            (strip_key, ctx.vertical, index, ctx.count, ctx.breaks_len, ctx.viewport_bits, ctx.width_lock_bits, ctx.nav_ids_ver, prev_id),
+            (strip_key, ctx.vertical, index, tab_index, ctx.count, ctx.viewport_bits, ctx.width_lock_bits, ctx.nav_ids_ver, ctx.order_ver, prev_id),
             (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
             (draft, hide_avatar, shortcut, show_hints, project_key, fallback_name),
             (switching, spring.map(|sp| (sp.duration.to_bits(), sp.bounce.to_bits()))),

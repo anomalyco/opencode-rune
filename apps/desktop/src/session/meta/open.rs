@@ -155,7 +155,8 @@ impl PendingRouteSideEffects {
                     }
                     Self::ArmedImmediate { .. } | Self::Idle => SideEffectsEffect::None,
                 },
-                Self::Armed { .. } | Self::ArmedImmediate { .. } => SideEffectsEffect::None,
+                Self::ArmedImmediate { .. } => SideEffectsEffect::WakeNextTick,
+                Self::Armed { .. } => SideEffectsEffect::None,
             },
             SideEffectsEvent::Cancel => match std::mem::take(self) {
                 Self::Armed { .. } | Self::ArmedImmediate { .. } => SideEffectsEffect::CancelWake,
@@ -265,6 +266,14 @@ pub(crate) fn poll_pending_side_effects(s: &mut App, now: f64, tx: &mut Tx) -> b
                 && cur_id == session
     );
     if route_matches && !due {
+        // Re-arm a zero-delay wake if an equal-clock poll arrived before the switched frame ran
+        // `view()`, so `ArmedImmediate` can never be stranded without a follow-up wake.
+        if matches!(
+            s.kernel.slots.untracked(&PENDING_SIDE_EFFECTS),
+            PendingRouteSideEffects::ArmedImmediate { .. }
+        ) {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
         return false;
     }
     let effect = s
@@ -498,13 +507,14 @@ impl App {
                 self.window_opened(id);
                 if crate::tick::can_throttle(self) {
                     let server = crate::servers::runtime::active(self).clone();
+                    let view_run = self.view_runs();
                     let effect = self.kernel.slots.get_mut(&PENDING_SIDE_EFFECTS).step(
                         SideEffectsEvent::ArmImmediate {
                             server,
                             session: id.to_owned(),
                             diff,
                             now: tx.clock(),
-                            view_run: self.view_runs(),
+                            view_run,
                         },
                     );
                     let _ = apply_side_effects_effect(self, effect, tx);

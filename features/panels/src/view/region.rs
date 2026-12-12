@@ -74,7 +74,8 @@ pub fn side_region<H: PanelsHost + 'static>(
         host.side().laid_w.set(zoomed_w);
     }
     let laid_w = host.side().laid_w.get();
-    let on_session = host.active_session_id().is_some() && !host.settings_open();
+    let active_sid = host.active_session_id();
+    let on_session = active_sid.is_some() && !host.settings_open();
     let col_open = on_session && side_open(host);
     let in_strip = toggle_in_strip(host);
     let shown = col_open || cx.layout_with("side-region", |r| r[2] > 0.5).unwrap_or(false);
@@ -146,18 +147,36 @@ pub fn side_region<H: PanelsHost + 'static>(
             .min_h(0.0);
         if shown && side_mounted(host) {
             let body = if !col_open {
-                // Closing flight (`CLOSE_FADE`): freeze the fading card via `rune::memo` and
-                // `peek_resolved_side_region` so closing/switching tabs performs zero tracked
-                // route reads, zero `panel_tabs_stamp()` calls, and zero provider re-entry.
-                let reg = peek_resolved_side_region(side);
-                let reg_key = reg.as_ref().map(|r| (std::rc::Rc::as_ptr(r) as usize, side.resolved_gen.get()));
-                let closing_inputs = (
-                    false,
-                    (p.theme, p.generation, p.dark),
-                    (w.to_bits(), scale.to_bits()),
-                    reg_key,
-                );
-                rune::memo("side-body", closing_inputs, || {
+                // Closing flight (`CLOSE_FADE`): validate the cached `ResolvedRegion` against the
+                // active pane's session so rapid tab switches never mix outgoing panel content into
+                // an incoming session, while freezing same-session closes via `rune::memo` with
+                // zero tracked route reads inside `"side-body"`.
+                let panel_sid = host.panel_session_id();
+                let reg = peek_resolved_side_region(side).filter(|r| {
+                    panel_sid == Some(r.session_id.as_str())
+                        && active_sid == Some(r.view_session.as_str())
+                });
+                let closing_ver = {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    let reg_key = reg.as_ref().map(|r| {
+                        (
+                            r.session_id.as_str(),
+                            r.view_session.as_str(),
+                            std::rc::Rc::as_ptr(r) as usize,
+                            side.resolved_gen.get(),
+                        )
+                    });
+                    (
+                        false,
+                        (p.theme, p.generation, p.dark),
+                        (w.to_bits(), scale.to_bits()),
+                        reg_key,
+                    )
+                        .hash(&mut h);
+                    h.finish()
+                };
+                rune::memo("side-body", closing_ver, || {
                     let Some(reg) = reg else {
                         return col().key("side-body").w_full().grow(1.0).min_h(0.0);
                     };

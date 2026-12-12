@@ -144,6 +144,7 @@ pub(super) struct StripCtx<'a> {
     pub viewport_bits: Option<u32>,
     pub width_lock_bits: Option<u32>,
     pub nav_ids_ver: u64,
+    pub order_ver: u64,
     pub active_index: Option<usize>,
     pub menu_on: Option<&'a Target>,
     pub dragging_idx: Option<usize>,
@@ -334,14 +335,23 @@ fn strip(
         clean.set_incoming(None);
         *s.gestures.tab_drag != clean
     };
-    let dragging_any = !matches!(s.gestures.tab_drag.phase(), TabDragPhase::Idle)
-        || !matches!(s.gestures.tab_drag.group_phase(), TabGroupDragPhase::Idle)
-        || incoming_active;
-    let nav_ids_ver = {
+    let drag_moving = matches!(
+        s.gestures.tab_drag.phase(),
+        TabDragPhase::Dragging(_) | TabDragPhase::Dropping { .. }
+    ) || matches!(
+        s.gestures.tab_drag.group_phase(),
+        TabGroupDragPhase::Dragging(_) | TabGroupDragPhase::Dropping { .. }
+    ) || incoming_active;
+    let drag_pressed = matches!(s.gestures.tab_drag.phase(), TabDragPhase::Pressed { .. })
+        || matches!(s.gestures.tab_drag.group_phase(), TabGroupDragPhase::Pressed { .. });
+    let dragging_any = drag_moving || drag_pressed;
+    let (nav_ids_ver, order_ver) = {
         use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        nav_ids.hash(&mut h);
-        h.finish()
+        let mut h_ids = std::hash::DefaultHasher::new();
+        nav_ids.hash(&mut h_ids);
+        let mut h_ord = std::hash::DefaultHasher::new();
+        indices.hash(&mut h_ord);
+        (h_ids.finish(), h_ord.finish())
     };
     let ctx = StripCtx {
         pal_key: (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
@@ -357,10 +367,13 @@ fn strip(
         viewport_bits: viewport.map(f32::to_bits),
         width_lock_bits: s.gestures.tab_drag.width_lock.map(f32::to_bits),
         nav_ids_ver,
+        order_ver,
         active_index,
         menu_on: menus.on.as_ref(),
         dragging_idx: s.gestures.tab_drag.dragging(),
-        drag_active: dragging_any,
+        // Treat `drag_active` as true only once dragging actually moves (`Dragging`/`Dropping` or
+        // incoming cross-window drag), not during initial `Pressed` on an ordinary mouse click.
+        drag_active: drag_moving,
         switching: s.switching_layout(),
         spring: s.switch_spring(),
         routed_session,
@@ -406,7 +419,8 @@ fn strip(
                 TabSlot { id: uid.as_str().into(), pinned: false, two_line: false, keep }
             })
             .collect();
-        let order: Vec<usize> = indices.to_vec();
+        let order: std::rc::Rc<[usize]> = indices.into();
+        let order_for_tabs = std::rc::Rc::clone(&order);
         let bare = sections.bare;
         let labels = sections.labels;
         let nav_ids_for_tabs = std::rc::Rc::clone(&nav_ids);
@@ -423,6 +437,7 @@ fn strip(
                     tabs[index],
                     nav_ids_for_tabs[index].clone(),
                     index,
+                    order_for_tabs[index],
                     std::rc::Rc::clone(&nav_ids_for_tabs),
                     hide_avatars || bare.get(index).copied().unwrap_or(false),
                     label,
