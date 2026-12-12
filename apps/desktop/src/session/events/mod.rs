@@ -360,15 +360,12 @@ impl App {
         if Transcript::may_apply(ty) {
             (done.transcript, done.child_summary) = self.apply_transcript_event(ty, data, sid, now);
         }
-        // An echo can land before its inbox delivery: it is the steer's row (fade: `react_live`).
+        // An echo can land before its inbox delivery: drop its inbox entry so it never mounts twice.
         if done.transcript && matches!(ty, "session.user.message" | "session.prompted")
-            && let Some(id) = data["messageID"].as_str()
-            && self.inboxes.get(sid).is_some_and(|i| i.steering().any(|item| item.id == id))
-            && let Some(item) = self.inboxes.get_mut(sid).and_then(|i| i.remove(id))
+            && data["messageID"].as_str().is_some_and(|id| crate::queue::prompt_delivered(self, sid, id))
         {
-            if !item.files.is_empty() { opencode_kit::model::set_user_files(id, item.files); }
             self.prune_empty_inbox(sid);
-            done.inbox = true; done.steer_delivery = true;
+            (done.inbox, done.steer_delivery) = (true, true);
         }
         if !sid.is_empty()
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
@@ -594,6 +591,9 @@ impl App {
             if landed { self.tail_moves(sid); }
             changed |= done.inbox | landed;
             crate::background::admitted(self, ty, data, sid);
+        }
+        if done.transcript && matches!(ty, "session.user.message" | "session.prompted") && !sid.is_empty() {
+            crate::queue::prompt_delivered_landed(self, sid, data["messageID"].as_str().unwrap_or(""), done.inbox);
         }
         if ty.starts_with("shell.") { changed |= crate::subagents::shells::event(self, ty, data); }
         if opencode_kit::model::is_job_event(ty) { changed |= crate::subagents::jobs::event(self, ty, data); }

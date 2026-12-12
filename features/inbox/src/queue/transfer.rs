@@ -6,25 +6,28 @@
 //! opens around it. The write reply and the server's echo are confirmation, not the start: the
 //! row is already there, and a refusal dissolves the transfer and brings the bubble back.
 //!
-//! Only `u-{id}/bubble` (or `ui-{id}/attachments`) leaves; the tray's chrome stays at home.
+//! Only `u-{id}/bubble` leaves; the tray's chrome stays at home.
 //! Nothing here stores a `Tx`: a receipt is a record of an admitted state change, drained by the
 //! caller that owns this commit's `Tx`.
 
-use opencode_kit::model::{Delivery, InboxItem};
+use opencode_kit::model::Delivery;
 use rune::{Anim, Curve, Easing, Live, Tx};
 
 use super::QueueHost;
 use super::machine::{Operation, Queue};
 
+/// Duration (`s`) over which the tray row's actions ease in once the descending face lands.
+pub const CHROME_FADE_SECS: f32 = 0.14;
+
 /// How far a Pending face has got on its way down into its new tray row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
     /// The row is mounted in this commit; the commit that owns a `Tx` still has to ask.
     Waiting,
-    /// This commit asked `Tx::launch_gated`; the gate is set as that commit applies.
-    Asked,
-    /// The launch is in the air; only landing (or a miss) ends the transfer.
+    /// The launch is in the air (`chrome` held at `0` until Rune releases it on landing).
     Flying,
+    /// Landed (`chrome` released to `1`); `chrome_fade` eases the row's actions in until `until`.
+    Fading { until: f64 },
 }
 
 /// One Pending face travelling down into its new tray row.
@@ -32,7 +35,7 @@ pub enum Phase {
 pub struct Descent {
     /// The inbox id whose face is moving.
     pub id: String,
-    /// The pending face drawn last commit (`u-{id}/bubble` or `ui-{id}/attachments`).
+    /// The pending face drawn last commit (`u-{id}/bubble`).
     pub from: String,
     /// The tray row's message-only face, mounted this commit.
     pub to: String,
@@ -44,26 +47,17 @@ pub struct Descent {
     pub phase: Phase,
 }
 
-/// The pending face key for `item`: a prompt with words draws `u-{id}/bubble`; attachments
-/// without body or comments show as the attachment row itself (`span.rs`).
-pub fn pending_face(item: &InboxItem) -> String {
-    let has_comments = !opencode_kit::model::user_comments(&item.id).is_empty();
-    let files = item.files.len() + opencode_kit::mention::user_path_attachments(&item.id).len();
-    if item.text.trim().is_empty() && !has_comments && files > 0 {
-        format!("ui-{}/attachments", item.id)
-    } else {
-        format!("u-{}/bubble", item.id)
-    }
-}
-
 /// Projects `id` into the tray in this commit and records its descent for the next
 /// `flush`. Called only once the writer (or a fixture) has accepted the move.
 pub(super) fn admit(host: &mut dyn QueueHost, session: &str, id: &str, serial: u32) {
-    let Some(item) = host.inboxes().get(session).and_then(|i| i.items.iter().find(|i| i.id == id)).cloned() else { return };
-    if item.delivery != Delivery::Steer {
+    let is_steer = host
+        .inboxes()
+        .get(session)
+        .and_then(|i| i.items.iter().find(|i| i.id == id))
+        .is_some_and(|i| i.delivery == Delivery::Steer);
+    if !is_steer {
         return;
     }
-    let from = pending_face(&item);
     // The tray row mounts this commit: the row set, not the write reply, decides whether it exists.
     if let Some(inbox) = host.inboxes_mut().get_mut(session) {
         inbox.set_delivery(id, Delivery::Queue);
@@ -80,7 +74,7 @@ pub(super) fn admit(host: &mut dyn QueueHost, session: &str, id: &str, serial: u
     let Some(queue) = host.queue_ops_mut().get_mut(session) else { return };
     queue.begin_descent(Descent {
         id: id.to_owned(),
-        from,
+        from: format!("u-{id}/bubble"),
         to,
         chrome: Live::new(1.0),
         serial,
@@ -91,6 +85,9 @@ pub(super) fn admit(host: &mut dyn QueueHost, session: &str, id: &str, serial: u
 /// Asks this commit's `Tx` to fly every admitted descent whose source and target both exist and
 /// the timeline is in a state to show it. Call from the handler or poll that owns the commit.
 pub fn flush(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
+    if !host.queue_ops().values().any(Queue::has_waiting_descent) {
+        return false;
+    }
     let armed: Vec<(String, Descent)> = host
         .queue_ops()
         .iter()
@@ -98,20 +95,24 @@ pub fn flush(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
         .collect();
     let mut begun = false;
     for (session, d) in armed {
-        if let Some(queue) = host.queue_ops_mut().get_mut(&session) {
-            queue.ask(d.serial);
-        }
-        // Detached, scrolled away from the tail, reduced motion, Smooth off, or a dock covering
-        // the tray (its rows unmount): one final pose.
+        // Wrong route/server/subagent view, scrolled away from the tail, reduced motion, Smooth
+        // off, or a dock covering the tray (its rows unmount): snap straight to the final pose.
         if !host.queue_flights(&session) || host.dock_shown() {
+            if host.active_session_id() == Some(session.as_str()) {
+                tx.instant();
+            }
             release(host, &session, d.serial);
             continue;
+        }
+        d.chrome.set(0.0);
+        if let Some(queue) = host.queue_ops_mut().get_mut(&session) {
+            queue.fly_descent(d.serial);
         }
         begun = true;
         tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
         tx.follow_edge();
-        tx.launch_gated(d.from.clone(), d.to.clone(), d.chrome.clone());
+        tx.launch_gated(d.from, d.to, d.chrome);
     }
     begun
 }
@@ -120,6 +121,9 @@ pub fn flush(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
 /// event started the move). Asking for a launch now would find the tray row already mounted, so
 /// the row stays put and only the face's travel is lost.
 pub fn expire(host: &mut dyn QueueHost) -> bool {
+    if !host.queue_ops().values().any(Queue::has_waiting_descent) {
+        return false;
+    }
     let stale: Vec<(String, u32)> = host
         .queue_ops()
         .iter()
@@ -131,16 +135,17 @@ pub fn expire(host: &mut dyn QueueHost) -> bool {
     !stale.is_empty()
 }
 
-/// Moves descents past the commit that asked for their launch, then ends the ones whose gate
-/// came back to `1`: Rune releases it on the exact landing frame (and on a miss), so this is the
-/// flight's own end, not a timer. A just-asked face is only marked flying here, so a poll that
-/// runs before its commit can't mistake the untouched gate for a landing. True when one ended.
-pub fn settle(host: &mut dyn QueueHost) -> bool {
+/// Transitions landed flights (`chrome >= 1.0`) into their `0.14 s` action fade-in, then retires
+/// completed fades cleanly at `0 Hz` without snapping `.live_opacity` early.
+pub fn settle(host: &mut dyn QueueHost, now: f64) -> bool {
+    if !host.queue_ops().values().any(|q| q.descent_needs_settle(now)) {
+        return false;
+    }
     let sessions: Vec<String> = host.queue_ops().keys().cloned().collect();
     let mut ended = Vec::new();
     for session in sessions {
         let Some(queue) = host.queue_ops_mut().get_mut(&session) else { continue };
-        ended.extend(queue.settle_phase().into_iter().map(|serial| (session.clone(), serial)));
+        ended.extend(queue.settle_phase(now).into_iter().map(|serial| (session.clone(), serial)));
     }
     for (session, serial) in &ended {
         release(host, session, *serial);
@@ -152,6 +157,9 @@ pub fn settle(host: &mut dyn QueueHost) -> bool {
 /// a shipped echo, a refused write). Leaves `chrome` at rest so the row is usable at once.
 pub fn reconcile(host: &mut dyn QueueHost, session: &str) {
     let Some(queue) = host.queue_ops().get(session) else { return };
+    if queue.descents.is_empty() {
+        return;
+    }
     let stale: Vec<u32> = queue
         .descents()
         .filter(|d| {
@@ -179,7 +187,7 @@ pub(super) fn release(host: &mut dyn QueueHost, session: &str, serial: u32) {
 /// flies, then set to 1 by Rune on the landing frame).
 pub fn chrome_fade(chrome: &Live<f32>) -> rune::live::Binding<f32> {
     chrome
-        .smooth_with(Anim::from(Curve::tween(0.14, Easing::EASE_OUT)))
+        .smooth_with(Anim::from(Curve::tween(CHROME_FADE_SECS, Easing::EASE_OUT)))
         .rest_with(Anim::from(Curve::tween(0.07, Easing::EXIT)))
 }
 
@@ -197,6 +205,31 @@ impl Queue {
         self.descents.iter().rev().find(|d| d.id == id)
     }
 
+    /// True when any descent is waiting for a `Tx` or has landed and needs its fade window armed.
+    pub fn has_unsettled_descent(&self) -> bool {
+        self.descents.iter().any(|d| match d.phase {
+            Phase::Waiting => true,
+            Phase::Flying => d.chrome.get() >= 1.0,
+            Phase::Fading { .. } => false,
+        })
+    }
+
+    /// Earliest post-landing `chrome_fade` completion timestamp across active descents.
+    pub fn fading_due(&self) -> Option<f64> {
+        self.descents
+            .iter()
+            .filter_map(|d| match d.phase {
+                Phase::Fading { until } => Some(until),
+                _ => None,
+            })
+            .reduce(f64::min)
+    }
+
+    /// Earliest timer or post-landing `chrome_fade` deadline for scheduling the next poll wake.
+    pub fn wake_due(&self) -> Option<f64> {
+        self.due().into_iter().chain(self.fading_due()).reduce(f64::min)
+    }
+
     /// The id an optimistic Requeue has put in the tray while the write is out.
     pub(super) fn requeueing(&self) -> Option<&str> {
         match self.running() {
@@ -205,26 +238,39 @@ impl Queue {
         }
     }
 
+    pub(super) fn has_waiting_descent(&self) -> bool {
+        self.descents.iter().any(|d| d.phase == Phase::Waiting)
+    }
+
+    pub(super) fn descent_needs_settle(&self, now: f64) -> bool {
+        self.descents.iter().any(|d| match d.phase {
+            Phase::Waiting => false,
+            Phase::Flying => d.chrome.get() >= 1.0,
+            Phase::Fading { until } => now + 1e-6 >= until,
+        })
+    }
+
     pub(super) fn begin_descent(&mut self, descent: Descent) {
         self.descents.retain(|d| d.id != descent.id);
         self.descents.push(descent);
     }
 
-    pub(super) fn ask(&mut self, serial: u32) {
+    pub(super) fn fly_descent(&mut self, serial: u32) {
         if let Some(d) = self.descents.iter_mut().find(|d| d.serial == serial) {
-            d.phase = Phase::Asked;
+            d.phase = Phase::Flying;
         }
     }
 
-    /// The phase each descent reaches this poll, and the serials whose launch has landed (or
-    /// missed, releasing the gate). An `Asked` face becomes `Flying` here, one poll after the
-    /// commit that set its gate, so the untouched `1` before that commit is never a landing.
-    pub(super) fn settle_phase(&mut self) -> Vec<u32> {
+    /// Advances landed flights into [`Phase::Fading`] and returns serials whose `0.14 s` fade has
+    /// completed so `.live_opacity` detaches only after reaching `1.0`.
+    pub(super) fn settle_phase(&mut self, now: f64) -> Vec<u32> {
         let mut ended = Vec::new();
         for d in &mut self.descents {
             match d.phase {
-                Phase::Asked => d.phase = Phase::Flying,
-                Phase::Flying if d.chrome.get() >= 1.0 => ended.push(d.serial),
+                Phase::Flying if d.chrome.get() >= 1.0 => {
+                    d.phase = Phase::Fading { until: now + f64::from(CHROME_FADE_SECS) };
+                }
+                Phase::Fading { until } if now + 1e-6 >= until => ended.push(d.serial),
                 _ => {}
             }
         }

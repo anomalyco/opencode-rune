@@ -89,10 +89,13 @@ fn open_fly(s: &mut App, tx: &mut Play<App>) {
     crate::scenes::busy_scene(s);
     let v = *s.fixture_run.variant;
     let id = sid(s);
-    s.settings.smooth_timeline = Some(v != 4);
-    if v == 4 {
-        *s.appearance_state.reduced_motion = true;
-    }
+    s.settings.smooth_timeline = Some(true);
+    s.settings.reduce_motion = if v == 4 {
+        crate::appearance::ReduceMotion::On
+    } else {
+        crate::appearance::ReduceMotion::Off
+    };
+    s.apply_reduce_motion();
     s.timeline_fx.ends.set_at_end(&id, true);
     s.set_hold_queue_replies(matches!(v, 1 | 2));
     s.inboxes.entry(id.clone()).or_default().upsert(InboxItem {

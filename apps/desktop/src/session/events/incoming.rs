@@ -63,6 +63,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 for del in &ids {
                     crate::panels::width::forget_session_compact(s, del);
                 }
+                s.forget_session_queues(&ids);
                 crate::tabs::snooze::forget(s, &server, &ids);
                 moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
             } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {

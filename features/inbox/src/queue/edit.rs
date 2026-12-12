@@ -92,6 +92,9 @@ pub fn base_rows(host: &dyn QueueHost, session: &str) -> Vec<Row> {
 
 /// A row's words: the queued prompt goes into the composer (`edit.start`).
 pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
+    if host.queue_ops().get(session).is_some_and(|q| q.acting(id)) {
+        return false;
+    }
     if host.has_pending_draft_blobs(session) {
         host.toast_say(
             opencode_i18n::t!("rune.send.loadingAttachments.title").into(),

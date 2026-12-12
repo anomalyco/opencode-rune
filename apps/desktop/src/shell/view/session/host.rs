@@ -238,7 +238,7 @@ impl session_view::TimelineHost for App {
         let has_queued = rune::Tracked::untracked(&self.inboxes)
             .get(id)
             .is_some_and(|i| i.queued().next().is_some());
-        let has_ops = self.kernel.slots.untracked(&crate::queue::QUEUE_OPS).contains_key(id);
+        let has_ops = self.kernel.slots.untracked(&crate::queue::QUEUE_OPS).has(self, id);
         !((has_queued || has_ops) && !crate::queue::rows(self, id).is_empty())
             && !crate::go_limit::shown_for(self, id)
     }

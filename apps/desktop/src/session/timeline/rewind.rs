@@ -61,10 +61,7 @@ impl RewindHost for App {
         if let Some(
             crate::queue::machine::State::Editing { edit }
             | crate::queue::machine::State::EditingWhileMutating { edit, .. },
-        ) = self
-            .kernel
-            .slots
-            .get_mut(&crate::queue::QUEUE_OPS)
+        ) = crate::queue::QueueHost::queue_ops_mut(self)
             .get_mut(session)
             .map(|q| &mut q.state)
         {

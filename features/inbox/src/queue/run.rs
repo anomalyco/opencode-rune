@@ -59,6 +59,26 @@ impl Runs {
     pub(crate) fn remove(&mut self, session: &str, attempt: Attempt) {
         self.0.remove(&(session.to_owned(), attempt.0));
     }
+
+    /// Aborts and clears every in-flight rewrite chain on this server.
+    pub fn abort_all(&mut self) {
+        for run in self.0.values() {
+            run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abort.store(true, Ordering::SeqCst);
+        }
+        self.0.clear();
+    }
+
+    /// Aborts and clears any in-flight rewrite chains belonging to `session`.
+    pub fn abort_session(&mut self, session: &str) {
+        self.0.retain(|(s, _), run| {
+            if s == session {
+                run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abort.store(true, Ordering::SeqCst);
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 /// Off-thread queue edit or reorder rewrite chain executed via [`execute_rewrite`].
@@ -153,6 +173,9 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
             let now = host.clock();
             let event = if ok { Event::Succeeded { attempt, now } } else { Event::Failed { attempt, hidden, why, now } };
             super::step_queue(host, &session, event);
+            if !ok && !had_listed {
+                super::sync_queue(host, &session, None);
+            }
             super::transfer::reconcile(host, &session);
         }
         QueueReply::DeferredFailed { session, attempt, now } => {
@@ -331,23 +354,31 @@ pub(super) fn rollback_optimistic_op(
     op: &Operation,
     keep_listed: bool,
 ) {
+    let delivered = |h: &dyn QueueHost, id: &str| h.transcripts().get(session).is_some_and(|t| t.contains_id(id));
     match op {
         Operation::Steer { id } if !keep_listed => {
+            let already_delivered = delivered(host, id);
             if let Some(inbox) = host.inboxes_mut().get_mut(session) {
-                inbox.set_delivery(id, Delivery::Queue);
+                if already_delivered {
+                    inbox.remove(id);
+                } else {
+                    inbox.set_delivery(id, Delivery::Queue);
+                }
             }
-            if !host.transcripts().get(session).is_some_and(|t| t.contains_id(id)) {
+            if !already_delivered {
                 host.on_steer_reverted(session, id);
             }
         }
-        // A refused Move to queue brings the Pending bubble back where it was; a delivered
-        // prompt is never resurrected over the newer decision.
+        // A refused Move to queue brings the Pending bubble back where it was; if the server
+        // already delivered the prompt into the transcript, remove the optimistic tray row.
         Operation::Requeue { id } if !keep_listed => {
-            if !host.transcripts().get(session).is_some_and(|t| t.contains_id(id))
-                && let Some(inbox) = host.inboxes_mut().get_mut(session)
-                && inbox.items.iter().any(|i| i.id == *id)
-            {
-                inbox.set_delivery(id, Delivery::Steer);
+            let already_delivered = delivered(host, id);
+            if let Some(inbox) = host.inboxes_mut().get_mut(session) {
+                if already_delivered {
+                    inbox.remove(id);
+                } else if inbox.items.iter().any(|i| i.id == *id) {
+                    inbox.set_delivery(id, Delivery::Steer);
+                }
             }
         }
         Operation::Edit(e) if e.delivery == Delivery::Steer && !e.admitted => {
@@ -355,7 +386,7 @@ pub(super) fn rollback_optimistic_op(
             if !keep_listed && let Some(inbox) = host.inboxes_mut().get_mut(session) {
                 inbox.remove(&id);
             }
-            let still_present = host.transcripts().get(session).is_some_and(|t| t.contains_id(&id))
+            let still_present = delivered(host, &id)
                 || host.inboxes().get(session).is_some_and(|ib| ib.items.iter().any(|i| i.id == id));
             if !still_present {
                 opencode_kit::model::set_user_files(&id, Vec::new());
