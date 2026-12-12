@@ -16,6 +16,13 @@ use opencode_kit::model::ModelRef;
 
 pub use session_view::pickers::*;
 
+/// Background staleness threshold for refreshing provider/model catalogs on picker open or when
+/// viewing a synced session whose model is absent from the currently loaded catalog.
+const CATALOG_STALE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// Short cooldown when opening the model picker with an empty catalog or unavailable model so
+/// rapid double-clicks do not spam duplicate catalog requests.
+const PICKER_MISSING_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl PickerHost for App {
     fn pickers(&self) -> &Pickers {
         &self.composer_ext.pickers
@@ -103,12 +110,35 @@ impl PickerHost for App {
         if self.live() && self.integrations(dir.as_deref()).is_none() {
             self.sync_catalogs(dir);
         }
-        // A valid list can still be incomplete while a provider starts. Opening the picker is
-        // a chance to ask again, without polling a genuinely empty server at rest.
+        // A valid list can still be incomplete while a provider starts or after upstream catalog
+        // additions in a long-running desktop session. Refresh off-UI while keeping cached items
+        // visible so the picker never flickers empty.
         let selected = self.selection().model;
-        if self.live() && (self.composer_ext.pickers.catalog.models.is_empty() || (!selected.id.is_empty()
-            && !self.composer_ext.pickers.catalog.models.iter().any(|m| m.id() == selected.id && m.provider() == selected.provider))) {
-            crate::connect::picker_reads::refresh(self);
+        let missing_selected = !selected.id.is_empty() && !self.composer_ext.pickers.is_model_available(&selected);
+        if self.live() && (self.composer_ext.pickers.catalog.models.is_empty() || missing_selected) {
+            let started = crate::connect::picker_reads::refresh_if_stale(
+                self,
+                &[
+                    crate::connect::PickerList::Providers,
+                    crate::connect::PickerList::Config,
+                    crate::connect::PickerList::Models,
+                    crate::connect::PickerList::Agents,
+                    crate::connect::PickerList::Integrations,
+                ],
+                PICKER_MISSING_RETRY_COOLDOWN,
+            );
+            if !started {
+                crate::connect::picker_reads::ensure_active(
+                    self,
+                    &[
+                        crate::connect::PickerList::Providers,
+                        crate::connect::PickerList::Config,
+                        crate::connect::PickerList::Models,
+                    ],
+                    true,
+                    tx,
+                );
+            }
         } else {
             crate::connect::picker_reads::ensure_active(
                 self,
@@ -120,6 +150,16 @@ impl PickerHost for App {
                 true,
                 tx,
             );
+            if self.live() {
+                crate::connect::picker_reads::refresh_if_stale(
+                    self,
+                    &[
+                        crate::connect::PickerList::Providers,
+                        crate::connect::PickerList::Models,
+                    ],
+                    CATALOG_STALE_REFRESH,
+                );
+            }
         }
     }
     fn picker_agent_opening(&mut self, tx: &mut Tx) {
@@ -305,6 +345,44 @@ impl App {
         if self.composer_ext.pickers.reconcile_selection(sid, event, &durable_agent, visible) {
             saved::save(self, sid);
         }
+        if visible && event.kind == SelectedKind::Model && event.has_durable {
+            self.refresh_catalog_if_model_ref_unavailable(&event.durable.model);
+        }
+    }
+
+    /// Triggers a throttled background refresh of `/api/provider` and `/api/model` when `model`
+    /// is absent from a loaded catalog (for example a synced thread using a newly available model
+    /// in a long-running desktop session).
+    pub(crate) fn refresh_catalog_if_model_ref_unavailable(&mut self, model: &ModelRef) {
+        if !self.live()
+            || !self.composer_ext.pickers.models_loaded()
+            || model.id.is_empty()
+            || self.composer_ext.pickers.is_model_available(model)
+        {
+            return;
+        }
+        crate::connect::picker_reads::refresh_if_stale(
+            self,
+            &[crate::connect::PickerList::Providers, crate::connect::PickerList::Models],
+            CATALOG_STALE_REFRESH,
+        );
+    }
+
+    /// Triggers a throttled background catalog refresh when session `sid`'s durable model is
+    /// absent from the currently loaded catalog.
+    pub(crate) fn refresh_catalog_if_model_unavailable(&mut self, sid: &str) {
+        if !self.live() || !self.composer_ext.pickers.models_loaded() {
+            return;
+        }
+        let Some(model) = self
+            .session(sid)
+            .and_then(|i| i.model.as_deref())
+            .filter(|m| !m.id.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        self.refresh_catalog_if_model_ref_unavailable(&model);
     }
 
     /// Notes the pick prompt `id` goes out with. A queued prompt is left out: it only records a

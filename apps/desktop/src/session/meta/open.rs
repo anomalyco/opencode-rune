@@ -570,6 +570,7 @@ impl App {
                 }
                 self.ensure_session_worktrees(id, false);
                 crate::subagents::jobs::list(self, id);
+                self.refresh_catalog_if_model_unavailable(id);
             }
             Source::Live { .. } | Source::Fixture => {}
         }

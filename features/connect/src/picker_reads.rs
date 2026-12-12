@@ -16,10 +16,11 @@ use std::time::Duration;
 use opencode_kit::integration::location_query;
 use opencode_kit::path::{same as same_path, trim as trim_path};
 use rune::machine::{Attempt, Effects, Seq};
+use rune::time::Instant;
 
 pub use sync::{
-    ensure_active, ensure_active_agents, first, on_updated, poll, refresh, refresh_lists,
-    sync_active, sync_active_stamped,
+    ensure_active, ensure_active_agents, first, on_updated, poll, refresh, refresh_if_stale,
+    refresh_lists, sync_active, sync_active_stamped,
 };
 pub(crate) use sync::{apply, drop_evicted, invalidate_non_default, seed, seed_preparsed};
 pub use wire::{PickerRead, fetch_boot_staged};
@@ -114,9 +115,9 @@ enum CatalogSlot {
     /// A GET is in flight for this location; preserves the last known list while reloading.
     Loading { attempt: Attempt, list: Option<StoredList>, rev: u64 },
     /// Loaded and fresh for this location.
-    Loaded { list: StoredList, rev: u64 },
+    Loaded { list: StoredList, rev: u64, loaded_at: Instant },
     /// Retries exhausted (or 4xx); retries on invalidation, reconnect, or opening the picker.
-    Failed { list: Option<StoredList>, rev: u64 },
+    Failed { list: Option<StoredList>, rev: u64, failed_at: Instant },
 }
 
 impl CatalogSlot {
@@ -126,20 +127,20 @@ impl CatalogSlot {
     fn list(&self) -> Option<(&StoredList, u64)> {
         match self {
             Self::Idle => None,
-            Self::Debouncing { list, rev, .. } | Self::Loading { list, rev, .. } | Self::Failed { list, rev } => {
+            Self::Debouncing { list, rev, .. } | Self::Loading { list, rev, .. } | Self::Failed { list, rev, .. } => {
                 list.as_ref().map(|v| (v, *rev))
             }
-            Self::Loaded { list, rev } => Some((list, *rev)),
+            Self::Loaded { list, rev, .. } => Some((list, *rev)),
         }
     }
 
     fn take_list(self) -> (Option<StoredList>, u64) {
         match self {
             Self::Idle => (None, 0),
-            Self::Debouncing { list, rev, .. } | Self::Loading { list, rev, .. } | Self::Failed { list, rev } => {
+            Self::Debouncing { list, rev, .. } | Self::Loading { list, rev, .. } | Self::Failed { list, rev, .. } => {
                 (list, rev)
             }
-            Self::Loaded { list, rev } => (Some(list), rev),
+            Self::Loaded { list, rev, .. } => (Some(list), rev),
         }
     }
 }
@@ -166,13 +167,14 @@ impl LocationCatalog {
 }
 
 enum CatalogEvent<'a> {
-    BootReply(Option<(StoredList, Option<&'a str>)>),
+    BootReply { reply: Option<(StoredList, Option<&'a str>)>, now: Instant },
     Ensure { dir: &'a str, force_retry: bool },
     Refresh { active_dir: Option<&'a str> },
+    RefreshIfStale { dir: &'a str, max_age: Duration, now: Instant },
     Updated { loc: Option<&'a str>, active_dir: Option<&'a str>, server_dir: Option<&'a str>, now: f64 },
     Tick { now: f64 },
-    Reply { dir: &'a str, attempt: Attempt, read: PickerRead, payload: Option<(StoredList, Option<&'a str>)>, client_error: bool, connected: bool },
-    Seed { dir: &'a str, stored: StoredList, canon: Option<&'a str> },
+    Reply { dir: &'a str, attempt: Attempt, read: PickerRead, payload: Option<(StoredList, Option<&'a str>)>, client_error: bool, connected: bool, now: Instant },
+    Seed { dir: &'a str, stored: StoredList, canon: Option<&'a str>, now: Instant },
 }
 
 enum CatalogEffect {
@@ -256,20 +258,20 @@ impl LocationCatalog {
         before.saturating_sub(self.slots.len())
     }
 
-    fn set_canon_slot(&mut self, dir: &str, alias: Option<&str>, list: StoredList, rev: u64) {
+    fn set_canon_slot(&mut self, dir: &str, alias: Option<&str>, list: StoredList, rev: u64, loaded_at: Instant) {
         if let Some(canon) = alias && !self.slots.get(canon).is_some_and(CatalogSlot::is_in_flight) {
             self.evict_if_full(canon, dir, Some(canon));
-            self.set_slot(canon.to_owned(), CatalogSlot::Loaded { list, rev });
+            self.set_slot(canon.to_owned(), CatalogSlot::Loaded { list, rev, loaded_at });
         }
     }
 
-    fn store_stored(&mut self, dir: &str, stored: StoredList, canon: Option<&str>) -> u64 {
+    fn store_stored(&mut self, dir: &str, stored: StoredList, canon: Option<&str>, loaded_at: Instant) -> u64 {
         let cid = stored.content_id;
         let alias = canon.filter(|c| !c.is_empty() && *c != dir);
         self.evict_if_full(dir, dir, alias);
         let rev = self.next_rev();
-        self.set_slot(dir.to_owned(), CatalogSlot::Loaded { list: stored.clone(), rev });
-        self.set_canon_slot(dir, alias, stored, rev);
+        self.set_slot(dir.to_owned(), CatalogSlot::Loaded { list: stored.clone(), rev, loaded_at });
+        self.set_canon_slot(dir, alias, stored, rev, loaded_at);
         cid
     }
 
@@ -305,6 +307,15 @@ impl LocationCatalog {
         }
     }
 
+    fn needs_stale_refresh(&self, dir: &str, max_age: Duration, now: Instant) -> bool {
+        match self.slots.get(dir) {
+            None | Some(CatalogSlot::Idle) => true,
+            Some(CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. }) => false,
+            Some(CatalogSlot::Loaded { loaded_at, .. }) => now.saturating_duration_since(*loaded_at) >= max_age,
+            Some(CatalogSlot::Failed { failed_at, .. }) => now.saturating_duration_since(*failed_at) >= max_age,
+        }
+    }
+
     fn needs_project(&self, dir: &str) -> bool {
         if self.kind == PickerList::Integrations { return false; }
         self.effective_list(dir).is_some_and(|s| self.projected_cid != s.content_id)
@@ -314,9 +325,9 @@ impl LocationCatalog {
 fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects<CatalogEffect> {
     let mut effects = Effects::none();
     match event {
-        CatalogEvent::BootReply(reply) => {
+        CatalogEvent::BootReply { reply, now } => {
             if let Some((stored, canon)) = reply {
-                let cid = state.store_stored("", stored, canon);
+                let cid = state.store_stored("", stored, canon, now);
                 effects.push(CatalogEffect::Changed(cid));
             } else {
                 effects.push(state.start_fetch("", PickerRead::Retry(0)));
@@ -331,6 +342,11 @@ fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects
             let target = active_dir.filter(|d| !d.is_empty()).unwrap_or("");
             state.retain_locations(|k| k == target);
             effects.push(state.start_fetch(target, PickerRead::Fresh));
+        }
+        CatalogEvent::RefreshIfStale { dir, max_age, now } => {
+            if state.needs_stale_refresh(dir, max_age, now) {
+                effects.push(state.start_fetch(dir, PickerRead::Fresh));
+            }
         }
         CatalogEvent::Updated { loc, active_dir, server_dir, now } => {
             let active = active_dir.filter(|d| !d.is_empty());
@@ -381,22 +397,22 @@ fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects
                 effects.push(CatalogEffect::WakeAfter(Duration::from_secs_f64((due - now).max(0.0))));
             }
         }
-        CatalogEvent::Reply { dir, attempt, read, payload, client_error, connected } => {
+        CatalogEvent::Reply { dir, attempt, read, payload, client_error, connected, now } => {
             let matches = matches!(state.slots.get(dir), Some(CatalogSlot::Loading { attempt: cur, .. }) if *cur == attempt);
             if !matches { return effects; }
             if let Some((stored, canon)) = payload {
-                effects.push(CatalogEffect::Changed(state.store_stored(dir, stored, canon)));
+                effects.push(CatalogEffect::Changed(state.store_stored(dir, stored, canon, now)));
             } else {
                 let (list, rev) = state.remove_slot(dir).map_or((None, 0), CatalogSlot::take_list);
                 if connected && !client_error {
                     state.set_slot(dir.to_owned(), CatalogSlot::Loading { attempt, list, rev });
                     effects.push(CatalogEffect::Fetch { dir: dir_opt(dir), attempt, read: read.failed() });
                 } else {
-                    state.set_slot(dir.to_owned(), CatalogSlot::Failed { list, rev });
+                    state.set_slot(dir.to_owned(), CatalogSlot::Failed { list, rev, failed_at: now });
                 }
             }
         }
-        CatalogEvent::Seed { dir, stored, canon } => {
+        CatalogEvent::Seed { dir, stored, canon, now } => {
             let alias = canon.filter(|c| !c.is_empty() && *c != dir);
             let cid = stored.content_id;
             let rev = state.next_rev();
@@ -407,10 +423,10 @@ fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects
                 }
                 _ => {
                     state.evict_if_full(dir, dir, alias);
-                    state.set_slot(dir.to_owned(), CatalogSlot::Loaded { list: stored.clone(), rev });
+                    state.set_slot(dir.to_owned(), CatalogSlot::Loaded { list: stored.clone(), rev, loaded_at: now });
                 }
             }
-            state.set_canon_slot(dir, alias, stored, rev);
+            state.set_canon_slot(dir, alias, stored, rev, now);
             effects.push(CatalogEffect::Changed(cid));
         }
     }
