@@ -14,13 +14,15 @@ use crate::App;
 pub(super) fn open(s: &mut App, tx: &mut Play<App>, session: &str) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
     let lead = "The watchdog and the backoff hold up so far. ";
-    let mut parts: Vec<Part> = (0..super::TOOLS).map(|k| super::live_tool_part(k, ToolStatus::Completed)).collect();
-    parts.push(Part::Text { text: lead.into() });
+    let parts: Vec<Part> = (0..super::TOOLS).map(|k| super::live_tool_part(k, ToolStatus::Completed)).collect();
     t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Look through the reconnect code again before you merge.".into() });
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: None.into(), parts: parts.into(), ..Default::default() }));
     s.running.insert(session.to_owned());
     let id = session.to_owned();
     crate::stories::emit(s, "session.text.started", json!({ "sessionID": id, "assistantMessageID": "msg_zzfold1", "ordinal": 0 }), tx);
+    // `session.text.started` mounts the row empty, so the lead is its first delta rather than a
+    // text part that event would overwrite.
+    crate::stories::emit(s, "session.text.delta", json!({ "sessionID": id, "assistantMessageID": "msg_zzfold1", "ordinal": 0, "delta": lead }), tx);
     // The group opens at 0.6 s and settles about 0.64 s later; these deltas straddle that frame.
     tx.after(0.6, |s, tx| super::flip(s, tx));
     let words = "The retry loop still waits out the full window on a half-open socket, so a long sleep never reaches the reader.";
