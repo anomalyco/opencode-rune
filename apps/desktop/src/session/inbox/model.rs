@@ -339,6 +339,12 @@ impl SidebarInboxState {
         !self.servers.is_empty()
     }
 
+    /// Whether any cached non-active server snapshot currently holds at least one row.
+    #[inline]
+    pub(crate) fn has_other_server_rows(&self) -> bool {
+        self.servers.iter().any(|(_, rows)| !rows.is_empty())
+    }
+
     /// Descending `(active_ms, settled_ts)` timestamps of cached non-active-server rows so
     /// `sidebar::list_stamp` detects whenever an active-server row overtakes a remote row.
     pub(crate) fn other_server_rank_bounds(&self) -> (Vec<i64>, Vec<i64>) {
@@ -392,7 +398,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         return archived | sync_branches(s, draft_dir, hovered.into_iter().chain(revealed).chain(nav_dirs), now, tx);
     }
     // A working root's pending requests load in `session_status::poll`, promoting any waiting
-    // run from Working to Needs attention reactively (`packages/app/src/shell/titlebar/inbox.tsx:28-174`).
+    // run from Working to Needs attention reactively once `/permission` and `/form` land
+    // (intentional latency improvement over official `packages/app/src/shell/titlebar/inbox.tsx:538, 731-734`,
+    // which still gates rendering on its 10 s `inbox.loading()` settle machine).
     // Read first: writing the inbox's state every poll would build the sidebar again each frame.
     if s.sidebar_inbox.focus_next.is_some() && let Some((key, ring)) = s.sidebar_inbox.focus_next.take() {
         tx.focus(key, ring);

@@ -485,7 +485,7 @@ fn fetch_dir_sessions(server: &Server, path: &str) -> Option<Vec<SessionInfo>> {
 }
 
 /// Fetches checkout directories concurrently (`Promise.allSettled` in
-/// `packages/app/src/home/sessions/queries.ts:58-82`): scoped threads on native and
+/// `packages/app/src/home/sessions/queries.ts:132-139`): scoped threads on native and
 /// `Server::start_gets` pre-flight fan-out on `wasm32`.
 fn fetch_project_sessions(server: &Server, dirs: &[String]) -> Option<Vec<SessionInfo>> {
     let paths: Vec<String> = dirs.iter().map(String::as_str).map(dir_sessions_path).collect();
@@ -505,8 +505,39 @@ fn fetch_project_sessions(server: &Server, dirs: &[String]) -> Option<Vec<Sessio
     }
     #[cfg(target_arch = "wasm32")]
     if paths.len() > 1 {
-        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        server.start_gets(&path_refs);
+        let mut remaining: Vec<&str> = paths.iter().map(String::as_str).collect();
+        server.start_gets(&remaining);
+        // Drain every already-completed `start_gets` response (`gets_in`) before awaiting any
+        // still-in-flight worktree so a slow worktree never causes faster prefetches to age out of
+        // `ureq-web`'s `STARTED_KEEP` window while blocking on it.
+        while !remaining.is_empty() {
+            let mut pending = Vec::with_capacity(remaining.len());
+            let mut drained_ready = false;
+            for path in remaining {
+                if server.gets_in(&[path]) {
+                    drained_ready = true;
+                    if let Some(list) = fetch_dir_sessions(server, path) {
+                        any_ok = true;
+                        out.extend(list);
+                    }
+                } else {
+                    pending.push(path);
+                }
+            }
+            if !drained_ready {
+                let mut iter = pending.into_iter();
+                if let Some(path) = iter.next()
+                    && let Some(list) = fetch_dir_sessions(server, path)
+                {
+                    any_ok = true;
+                    out.extend(list);
+                }
+                remaining = iter.collect();
+            } else {
+                remaining = pending;
+            }
+        }
+        return any_ok.then_some(out);
     }
     for path in &paths {
         if let Some(list) = fetch_dir_sessions(server, path) {
