@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+mod machine;
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
@@ -14,11 +16,14 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use rune_core::Waker;
-use rune_core::time::Instant;
 use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 
+use self::machine::{
+    BackoffConfig, ClockSample, Effect, Event, RESUME_IDLE_MS, SLEEP_JUMP_MS, SLEEP_WATCH_MS,
+    SocketEvent, SocketState, State, step,
+};
 use super::{
     CallSink, ClientMcpOptions, Conn, FrameAction, Outbox, SendOutcome, Shared, handle_frame, lock,
     outbound_message, transition,
@@ -29,32 +34,9 @@ use crate::client::{Server, encode_component};
 /// fetch never hangs the worker indefinitely.
 const TOKEN_FETCH_TIMEOUT_MS: u64 = 10_000;
 
-/// Official `resumeThreshold = 20_000` (`packages/client/src/solid/connection.ts:36-38,219-240`):
-/// returning visible after at least 20 s hidden/idle forces a clean reconnect.
-const RESUME_IDLE_MS: u64 = 20_000;
-
 /// Interval for noticing `ClientMcp::close()` during non-`Open` phases (token fetch, connecting,
 /// backoff, offline), where `Outbox`'s bell is not yet registered.
 const CLOSE_POLL_MS: i32 = 500;
-
-/// Monotonic + wall-clock sample so OS/mobile sleep (where `performance.now()` pauses while
-/// `Date.now()` advances) measures true elapsed time while ignoring backwards jumps.
-#[derive(Clone, Copy, Debug)]
-struct ClockSample {
-    mono: Instant,
-    wall_ms: f64,
-}
-
-impl ClockSample {
-    fn now() -> Self { Self { mono: Instant::now(), wall_ms: js_sys::Date::now() } }
-
-    fn elapsed_ms_since(self, earlier: Self) -> u64 {
-        let mono_ms = self.mono.saturating_duration_since(earlier.mono).as_millis().min(u64::MAX as u128) as u64;
-        let wall_delta = self.wall_ms - earlier.wall_ms;
-        let wall_ms = if wall_delta.is_finite() { wall_delta.max(0.0) as u64 } else { 0 };
-        mono_ms.max(wall_ms)
-    }
-}
 
 /// Cancels a pending `setTimeout` when dropped early.
 struct ClearTimeout(Option<i32>);
@@ -81,103 +63,12 @@ impl Drop for ClearInterval {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct BackoffConfig {
-    reconnect_min: Duration,
-    reconnect_max: Duration,
-    unsupported_retry: Duration,
-}
-
-/// Explicit browser Client MCP connection lifecycle state machine.
-/// Each variant carries only the data valid in that state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-    /// Browser reported `offline` (non-loopback server): parked with zero reconnect churn.
-    Offline,
-    /// Ready to start a fresh dial immediately (initial online state, after backoff, or recovery).
-    DialReady { delay: Duration },
-    /// Fetching a one-use ticket via `POST /api/experimental/client-mcp/token`.
-    FetchingToken { delay: Duration },
-    /// Connecting or serving JSON-RPC frames over the active WebSocket.
-    Serving { delay: Duration, initialized: bool },
-    /// Waiting out exponential backoff (or `unsupported_retry`) before the next dial.
-    Backoff { wait: Duration, next_delay: Duration, unsupported: bool },
-    /// Permanently closed (`ClientMcp::close`, handle dropped, or call receiver dropped).
-    Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Event {
-    BeginTokenFetch,
-    TokenFetched,
-    TokenUnsupported,
-    TokenFailed,
-    SocketInitialized,
-    SocketEnded,
-    BackoffElapsed,
-    WentOffline,
-    CameOnline,
-    BecameVisible { online: bool, slept_past_threshold: bool },
-    Shutdown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Effect {
-    None,
-    /// Abort any active token fetch and wake any active socket, backoff, or offline wait.
-    Interrupt,
-}
-
-fn step(state: &mut State, event: Event, cfg: BackoffConfig) -> Effect {
-    let (next, effect) = match (*state, event) {
-        (State::Closed, _) => (State::Closed, Effect::None),
-        (_, Event::Shutdown) => (State::Closed, Effect::Interrupt),
-        (State::DialReady { delay }, Event::BeginTokenFetch) => (State::FetchingToken { delay }, Effect::None),
-        (State::FetchingToken { delay }, Event::TokenFetched) => (State::Serving { delay, initialized: false }, Effect::None),
-        (State::FetchingToken { delay }, Event::TokenUnsupported) => {
-            (State::Backoff { wait: cfg.unsupported_retry, next_delay: delay, unsupported: true }, Effect::None)
-        }
-        (State::FetchingToken { delay }, Event::TokenFailed) => (
-            State::Backoff { wait: delay, next_delay: delay.saturating_mul(2).min(cfg.reconnect_max), unsupported: false },
-            Effect::None,
-        ),
-        (State::Serving { .. }, Event::SocketInitialized) => {
-            (State::Serving { delay: cfg.reconnect_min, initialized: true }, Effect::None)
-        }
-        (State::Serving { delay, initialized }, Event::SocketEnded) => {
-            let wait = if initialized { cfg.reconnect_min } else { delay };
-            (State::Backoff { wait, next_delay: wait.saturating_mul(2).min(cfg.reconnect_max), unsupported: false }, Effect::None)
-        }
-        (State::Backoff { next_delay, .. }, Event::BackoffElapsed) => (State::DialReady { delay: next_delay }, Effect::None),
-        (State::Offline, Event::WentOffline | Event::BecameVisible { online: false, .. }) => (State::Offline, Effect::None),
-        (_, Event::WentOffline | Event::BecameVisible { online: false, .. }) => (State::Offline, Effect::Interrupt),
-        (_, Event::CameOnline)
-        | (State::Offline | State::Backoff { .. }, Event::BecameVisible { online: true, .. })
-        | (State::FetchingToken { .. } | State::Serving { .. }, Event::BecameVisible { online: true, slept_past_threshold: true }) => {
-            (State::DialReady { delay: cfg.reconnect_min }, Effect::Interrupt)
-        }
-        (State::DialReady { .. }, Event::BecameVisible { online: true, .. }) => {
-            (State::DialReady { delay: cfg.reconnect_min }, Effect::None)
-        }
-        (other, _) => (other, Effect::None),
-    };
-    *state = next;
-    effect
-}
-
-/// Explicit document visibility tracking so brief tab switches do not disrupt a live quiet socket
-/// while long hidden/sleep gaps trigger recovery on return.
-#[derive(Clone, Copy, Debug)]
-enum PageVisibility {
-    Visible,
-    Hidden { since: ClockSample },
-}
-
 struct McpControl {
     cfg: BackoffConfig,
     loopback: bool,
     state: State,
-    visibility: PageVisibility,
+    /// Last wire activity (socket open or received frame) or recovery start; used on foreground
+    /// return so healthy active sockets are not disrupted after long background intervals.
     last_activity: ClockSample,
     active_abort: Option<web_sys::AbortController>,
     wake: Option<js_sys::Function>,
@@ -187,16 +78,12 @@ struct McpControl {
 impl McpControl {
     fn new(cfg: BackoffConfig, loopback: bool) -> Rc<RefCell<Self>> {
         let now = ClockSample::now();
-        let (online, hidden) = web_sys::window().map_or((true, false), |w| {
-            (is_window_online(&w, loopback), w.document().is_some_and(|d| d.hidden()))
-        });
+        let online = web_sys::window().is_none_or(|w| is_window_online(&w, loopback));
         let state = if online { State::DialReady { delay: cfg.reconnect_min } } else { State::Offline };
-        let visibility = if hidden { PageVisibility::Hidden { since: now } } else { PageVisibility::Visible };
         Rc::new(RefCell::new(Self {
             cfg,
             loopback,
             state,
-            visibility,
             last_activity: now,
             active_abort: None,
             wake: None,
@@ -209,11 +96,17 @@ fn is_window_online(window: &web_sys::Window, loopback: bool) -> bool {
     loopback || window.navigator().on_line()
 }
 
-fn lifecycle_state(control: &Rc<RefCell<McpControl>>) -> State { control.borrow().state }
+fn lifecycle_state(control: &Rc<RefCell<McpControl>>) -> State {
+    control.borrow().state
+}
 
-fn socket_state(events: &Rc<RefCell<Events>>) -> SocketState { events.borrow().state }
+fn socket_state(events: &Rc<RefCell<Events>>) -> SocketState {
+    events.borrow().state
+}
 
-fn is_closed(shared: &Shared) -> bool { lock(&shared.state).conn.closed() }
+fn is_closed(shared: &Shared) -> bool {
+    lock(&shared.state).conn.closed()
+}
 
 fn apply_event(control: &Rc<RefCell<McpControl>>, event: Event) {
     let (abort, wake, socket_events) = {
@@ -224,7 +117,11 @@ fn apply_event(control: &Rc<RefCell<McpControl>>, event: Event) {
         }
         match step(&mut ctrl.state, event, cfg) {
             Effect::None => (None, None, None),
-            Effect::Interrupt => (ctrl.active_abort.take(), ctrl.wake.take(), ctrl.socket_events.as_ref().and_then(Weak::upgrade)),
+            Effect::Interrupt => (
+                ctrl.active_abort.take(),
+                ctrl.wake.take(),
+                ctrl.socket_events.as_ref().and_then(Weak::upgrade),
+            ),
         }
     };
     if let Some(abort) = abort {
@@ -260,7 +157,11 @@ impl PageListeners {
         };
         let on_offline = {
             let c = Rc::clone(control);
-            Closure::<dyn FnMut()>::new(move || if !loopback { apply_event(&c, Event::WentOffline); })
+            Closure::<dyn FnMut()>::new(move || {
+                if !loopback {
+                    apply_event(&c, Event::WentOffline);
+                }
+            })
         };
         window.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref()).ok();
         window.add_event_listener_with_callback("offline", on_offline.as_ref().unchecked_ref()).ok();
@@ -268,24 +169,12 @@ impl PageListeners {
         let doc = window.document().map(|document| {
             let (c, win, d) = (Rc::clone(control), window.clone(), document.clone());
             let on_visibility = Closure::<dyn FnMut()>::new(move || {
-                let now = ClockSample::now();
                 if d.hidden() {
-                    let mut ctrl = c.borrow_mut();
-                    if matches!(ctrl.visibility, PageVisibility::Visible) {
-                        ctrl.visibility = PageVisibility::Hidden { since: now };
-                    }
                     return;
                 }
-                let slept_past_threshold = {
-                    let mut ctrl = c.borrow_mut();
-                    let since = match ctrl.visibility {
-                        PageVisibility::Hidden { since } => since,
-                        PageVisibility::Visible => ctrl.last_activity,
-                    };
-                    ctrl.visibility = PageVisibility::Visible;
-                    now.elapsed_ms_since(since) >= RESUME_IDLE_MS
-                };
-                apply_event(&c, Event::BecameVisible { online: is_window_online(&win, loopback), slept_past_threshold });
+                let last_activity = c.borrow().last_activity;
+                let idle_past_threshold = ClockSample::now().elapsed_ms_since(last_activity) >= RESUME_IDLE_MS;
+                apply_event(&c, Event::BecameVisible { online: is_window_online(&win, loopback), idle_past_threshold });
             });
             document.add_event_listener_with_callback("visibilitychange", on_visibility.as_ref().unchecked_ref()).ok();
             (document, on_visibility)
@@ -303,18 +192,6 @@ impl Drop for PageListeners {
         }
     }
 }
-
-/// WebSocket lifecycle from the page's event listeners (`onopen`, `onclose`, `onerror`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SocketState {
-    #[default]
-    Connecting,
-    Open,
-    Failed,
-    Closed,
-}
-
-enum SocketEvent { Open, Close, Message(String) }
 
 #[derive(Default)]
 struct Events {
@@ -365,7 +242,7 @@ pub(super) fn ring(bell: u64) {
 
 /// RAII guard owning one browser `WebSocket`, its bell registration, and its DOM event closures.
 /// Always detaches callbacks and closes `CONNECTING` or `OPEN` sockets on every exit path
-/// (timeout, error, offline/visibility interrupt, or shutdown).
+/// (timeout, error, offline/visibility/sleep interrupt, or shutdown).
 struct WsGuard {
     ws: web_sys::WebSocket,
     bell: u64,
@@ -378,12 +255,22 @@ struct WsGuard {
 impl WsGuard {
     fn open(url: &str, events: &Rc<RefCell<Events>>, control: &Rc<RefCell<McpControl>>) -> Option<Self> {
         let ws = web_sys::WebSocket::new(url).ok()?;
-        let on_open = { let e = Rc::clone(events); Closure::<dyn FnMut()>::new(move || dispatch(&e, SocketEvent::Open)) };
-        let on_close = { let e = Rc::clone(events); Closure::<dyn FnMut()>::new(move || dispatch(&e, SocketEvent::Close)) };
-        let on_message = {
+        let on_open = {
+            let (e, c) = (Rc::clone(events), Rc::clone(control));
+            Closure::<dyn FnMut()>::new(move || {
+                c.borrow_mut().last_activity = ClockSample::now();
+                dispatch(&e, SocketEvent::Open);
+            })
+        };
+        let on_close = {
             let e = Rc::clone(events);
+            Closure::<dyn FnMut()>::new(move || dispatch(&e, SocketEvent::Close))
+        };
+        let on_message = {
+            let (e, c) = (Rc::clone(events), Rc::clone(control));
             Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |m: web_sys::MessageEvent| {
                 if let Some(text) = m.data().as_string() {
+                    c.borrow_mut().last_activity = ClockSample::now();
                     dispatch(&e, SocketEvent::Message(text));
                 }
             })
@@ -395,7 +282,14 @@ impl WsGuard {
         let bell = NEXT_BELL.with(|n| n.replace(n.get() + 1));
         BELLS.with(|b| b.borrow_mut().insert(bell, Rc::downgrade(events)));
         control.borrow_mut().socket_events = Some(Rc::downgrade(events));
-        Some(Self { ws, bell, control: Rc::clone(control), _on_open: on_open, _on_close: on_close, _on_message: on_message })
+        Some(Self {
+            ws,
+            bell,
+            control: Rc::clone(control),
+            _on_open: on_open,
+            _on_close: on_close,
+            _on_message: on_message,
+        })
     }
 }
 
@@ -416,7 +310,7 @@ impl Drop for WsGuard {
 }
 
 /// RAII guard for one `POST /api/experimental/client-mcp/token` `AbortController`: unregisters
-/// from `McpControl` and aborts any unfinished fetch on timeout, interrupt, shutdown, or drop.
+/// from `McpControl` and aborts any unfinished fetch or unread HTTP response on drop.
 struct FetchAbortGuard {
     abort: web_sys::AbortController,
     control: Rc<RefCell<McpControl>>,
@@ -439,9 +333,19 @@ impl Drop for FetchAbortGuard {
     }
 }
 
-enum Ticket { Got(String), Unsupported, Failed, Interrupted, Shutdown }
+enum Ticket {
+    Got(String),
+    Unsupported,
+    Failed,
+    Interrupted,
+    Shutdown,
+}
 
-enum StepOutcome { Done, Interrupted, Shutdown }
+enum StepOutcome {
+    Done,
+    Interrupted,
+    Shutdown,
+}
 
 /// Dials, serves and redials with backoff until the handle closes or the app stops taking calls.
 pub(super) fn start(server: Server, options: ClientMcpOptions, calls: CallSink, waker: Waker, shared: Arc<Shared>) {
@@ -480,7 +384,11 @@ pub(super) fn start(server: Server, options: ClientMcpOptions, calls: CallSink, 
                     Ticket::Got(tok) => {
                         apply_event(&control, Event::TokenFetched);
                         if matches!(lifecycle_state(&control), State::Serving { .. }) {
-                            let url = format!("{}&ticket={}", server.client_mcp_url(&options.directory, &options.name), encode_component(&tok));
+                            let url = format!(
+                                "{}&ticket={}",
+                                server.client_mcp_url(&options.directory, &options.name),
+                                encode_component(&tok),
+                            );
                             match serve(&server, &url, &options, &calls, &waker, &shared, &control).await {
                                 StepOutcome::Done => apply_event(&control, Event::SocketEnded),
                                 StepOutcome::Interrupted => {}
@@ -505,7 +413,7 @@ pub(super) fn start(server: Server, options: ClientMcpOptions, calls: CallSink, 
 }
 
 /// One socket's life: RAII `WsGuard` always detaches callbacks and closes `CONNECTING`/`OPEN`
-/// sockets on timeout, error, lifecycle interrupt, or shutdown.
+/// sockets on timeout, error, lifecycle/sleep interrupt, or shutdown.
 async fn serve(
     server: &Server,
     url: &str,
@@ -575,8 +483,20 @@ async fn serve(
         if matches!(socket_state(&events), SocketState::Closed | SocketState::Failed) {
             return StepOutcome::Done;
         }
-        // Idle, nothing but the socket, outbox bell, or lifecycle interrupt wakes the task: no timer.
-        wait(&events, None).await;
+        // Bounded wake timer so OS suspension while the tab stays visible (firing neither
+        // `online` nor `visibilitychange`) is detected via `ClockSample` drift.
+        let wait_started = ClockSample::now();
+        wait(&events, Some(SLEEP_WATCH_MS)).await;
+        let idle_open = events.borrow().frames.is_empty() && socket_state(&events) == SocketState::Open;
+        if idle_open {
+            let loopback = control.borrow().loopback;
+            let (visible, online) = web_sys::window().map_or((true, true), |w| {
+                (w.document().is_none_or(|d| !d.hidden()), is_window_online(&w, loopback))
+            });
+            if ClockSample::now().sleep_detected(wait_started, SLEEP_WATCH_MS as u64, SLEEP_JUMP_MS, visible) {
+                apply_event(control, if online { Event::SleepDetected } else { Event::WentOffline });
+            }
+        }
     }
 }
 
@@ -617,7 +537,13 @@ async fn wait_offline(control: &Rc<RefCell<McpControl>>, shared: &Shared, waker:
 }
 
 /// Waits out `delay` before the next dial; wakes immediately on `online`/`visibilitychange`.
-async fn wait_backoff(control: &Rc<RefCell<McpControl>>, shared: &Shared, delay: Duration, unsupported: bool, waker: &Waker) -> StepOutcome {
+async fn wait_backoff(
+    control: &Rc<RefCell<McpControl>>,
+    shared: &Shared,
+    delay: Duration,
+    unsupported: bool,
+    waker: &Waker,
+) -> StepOutcome {
     if !transition(shared, |_| Some(Conn::Waiting { unsupported }), waker) {
         return StepOutcome::Shutdown;
     }
@@ -654,6 +580,13 @@ async fn wait_control_or_timeout(control: &Rc<RefCell<McpControl>>, ms: i32) {
     drop(clear);
 }
 
+/// Marks `promise` handled in the JS engine (CSP-safe, zero leaked closures) so aborting an
+/// unawaited or early-exited fetch/body read never logs an unhandled Promise rejection.
+fn silence_rejection(promise: &js_sys::Promise) {
+    let resolved = js_sys::Promise::resolve(&JsValue::UNDEFINED);
+    drop(js_sys::Promise::race(&js_sys::Array::of2(promise, &resolved)));
+}
+
 fn check_fetch_active(guard: &FetchAbortGuard, control: &Rc<RefCell<McpControl>>, shared: &Shared) -> Result<(), Ticket> {
     if is_closed(shared) {
         guard.abort.abort();
@@ -666,9 +599,24 @@ fn check_fetch_active(guard: &FetchAbortGuard, control: &Rc<RefCell<McpControl>>
     Ok(())
 }
 
+fn remaining_fetch_ms(
+    started: ClockSample,
+    guard: &FetchAbortGuard,
+    control: &Rc<RefCell<McpControl>>,
+    shared: &Shared,
+) -> Result<u64, Ticket> {
+    check_fetch_active(guard, control, shared)?;
+    let remaining_ms = TOKEN_FETCH_TIMEOUT_MS.saturating_sub(ClockSample::now().elapsed_ms_since(started));
+    if remaining_ms == 0 {
+        guard.abort.abort();
+        return Err(Ticket::Failed);
+    }
+    Ok(remaining_ms)
+}
+
 /// Awaits one fetch or body-read promise within `TOKEN_FETCH_TIMEOUT_MS`, aborting the
 /// `AbortController` on timeout, lifecycle interrupt (`offline`/`online`/`visibilitychange`),
-/// or handle shutdown.
+/// or handle shutdown (checked every `CLOSE_POLL_MS`).
 async fn await_abortable(
     promise: js_sys::Promise,
     started: ClockSample,
@@ -676,12 +624,8 @@ async fn await_abortable(
     control: &Rc<RefCell<McpControl>>,
     shared: &Arc<Shared>,
 ) -> Result<JsValue, Ticket> {
-    check_fetch_active(guard, control, shared)?;
-    let remaining_ms = TOKEN_FETCH_TIMEOUT_MS.saturating_sub(ClockSample::now().elapsed_ms_since(started));
-    if remaining_ms == 0 {
-        guard.abort.abort();
-        return Err(Ticket::Failed);
-    }
+    silence_rejection(&promise);
+    let remaining_ms = remaining_fetch_ms(started, guard, control, shared)?;
 
     let timeout_sentinel: JsValue = js_sys::Object::new().into();
     let closed_sentinel: JsValue = js_sys::Object::new().into();
@@ -690,7 +634,11 @@ async fn await_abortable(
     let cancel_promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(window) = web_sys::window() {
             timeout_handle = window
-                .set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, remaining_ms.min(i32::MAX as u64) as i32, &timeout_sentinel)
+                .set_timeout_with_callback_and_timeout_and_arguments_1(
+                    &resolve,
+                    remaining_ms.min(i32::MAX as u64) as i32,
+                    &timeout_sentinel,
+                )
                 .ok();
             let (shared_poll, resolve_poll, closed_val) = (Arc::clone(shared), resolve.clone(), closed_sentinel.clone());
             let cb = Closure::<dyn FnMut()>::new(move || {
@@ -698,7 +646,9 @@ async fn await_abortable(
                     resolve_poll.call1(&JsValue::NULL, &closed_val).ok();
                 }
             });
-            let handle = window.set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), CLOSE_POLL_MS).ok();
+            let handle = window
+                .set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), CLOSE_POLL_MS)
+                .ok();
             interval_guard = ClearInterval { handle, _cb: Some(cb) };
         }
         if timeout_handle.is_none() {
@@ -715,10 +665,19 @@ async fn await_abortable(
 
     check_fetch_active(guard, control, shared)?;
     match answer {
-        Ok(val) if js_sys::Object::is(&val, &timeout_sentinel) => { guard.abort.abort(); Err(Ticket::Failed) }
-        Ok(val) if js_sys::Object::is(&val, &closed_sentinel) => { guard.abort.abort(); Err(Ticket::Shutdown) }
+        Ok(val) if js_sys::Object::is(&val, &timeout_sentinel) => {
+            guard.abort.abort();
+            Err(Ticket::Failed)
+        }
+        Ok(val) if js_sys::Object::is(&val, &closed_sentinel) => {
+            guard.abort.abort();
+            Err(Ticket::Shutdown)
+        }
         Ok(val) => Ok(val),
-        Err(_) => { guard.abort.abort(); Err(Ticket::Failed) }
+        Err(_) => {
+            guard.abort.abort();
+            Err(Ticket::Failed)
+        }
     }
 }
 
@@ -731,7 +690,12 @@ async fn ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<RefCel
     }
 }
 
-async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<RefCell<McpControl>>, shared: &Arc<Shared>) -> Result<String, Ticket> {
+async fn fetch_ticket(
+    server: &Server,
+    options: &ClientMcpOptions,
+    control: &Rc<RefCell<McpControl>>,
+    shared: &Arc<Shared>,
+) -> Result<String, Ticket> {
     let window = web_sys::window().ok_or(Ticket::Failed)?;
     let abort = web_sys::AbortController::new().map_err(|_| Ticket::Failed)?;
     let mut guard = FetchAbortGuard::new(abort, control);
@@ -757,28 +721,32 @@ async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<
     init.set_headers(&headers);
     let url = format!("{}/api/experimental/client-mcp/token?{}", base.trim_end_matches('/'), params.join("&"));
     let request = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|_| Ticket::Failed)?;
+    remaining_fetch_ms(started, &guard, control, shared)?;
     let response = await_abortable(window.fetch_with_request(&request), started, &guard, control, shared).await?;
     let response = response.dyn_into::<web_sys::Response>().map_err(|_| Ticket::Failed)?;
     let status = response.status();
     if matches!(status, 404 | 405 | 501) {
-        if status == 404
-            && let Ok(text_promise) = response.text()
-        {
-            let text = await_abortable(text_promise, started, &guard, control, shared).await?;
-            if let Some(body) = text.as_string().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                && body["_tag"].as_str() == Some("LocationNotFoundError")
-            {
+        if status == 404 {
+            remaining_fetch_ms(started, &guard, control, shared)?;
+            if let Ok(text_promise) = response.text() {
+                let text = await_abortable(text_promise, started, &guard, control, shared).await?;
                 guard.finished = true;
-                return Err(Ticket::Failed);
+                if let Some(body) = text.as_string().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    && body["_tag"].as_str() == Some("LocationNotFoundError")
+                {
+                    return Err(Ticket::Failed);
+                }
             }
         }
-        guard.finished = true;
+        // Leave `guard.finished = false` when body wasn't read (405/501 or unreadable 404) so
+        // `FetchAbortGuard::drop` aborts and releases the unread response stream immediately.
         return Err(Ticket::Unsupported);
     }
     if !response.ok() {
-        guard.finished = true;
+        // Leave `guard.finished = false` so `Drop` aborts the unread error body immediately.
         return Err(Ticket::Failed);
     }
+    remaining_fetch_ms(started, &guard, control, shared)?;
     let text_promise = response.text().map_err(|_| Ticket::Failed)?;
     let text = await_abortable(text_promise, started, &guard, control, shared).await?;
     guard.finished = true;
