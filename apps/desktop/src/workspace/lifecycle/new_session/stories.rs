@@ -50,11 +50,12 @@ const KEYS: &[Trigger] = &[
 fn open(s: &mut App, tx: &mut Play<App>) {
     let v = *s.fixture_run.variant;
     s.settings.smooth_timeline = Some(v != 3);
-    s.set_reduce_motion(if v == 4 {
+    s.settings.reduce_motion = if v == 4 {
         crate::appearance::ReduceMotion::On
     } else {
         crate::appearance::ReduceMotion::Off
-    });
+    };
+    s.apply_reduce_motion();
     s.new_session(tx);
     let body = if v == 2 { MULTILINE_TEXT } else { TEXT };
     *s.composer = rune::TextEdit::new(body);
