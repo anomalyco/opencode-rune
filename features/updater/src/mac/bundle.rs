@@ -286,16 +286,27 @@ pub(super) fn first_run_cli(cli: &Path) {
 
 /// Runs `first_run` on the staged app executable and `--version` on bundled `opencode-cli` in
 /// parallel so both clear AMFI/syspolicyd (and Metal shader caching for the app) before swap.
+/// Uses fallible thread creation so thread-spawn failure never panics background staging.
 pub(super) fn warm_staged_bundle(app: &Path, exe_rel: &Path) {
     let exe = app.join(exe_rel);
     let cli = app.join("Contents/Resources/opencode-cli");
-    if cli.is_file() {
-        std::thread::scope(|scope| {
-            scope.spawn(|| first_run_cli(&cli));
-            first_run(&exe);
-        });
-    } else {
+    if !cli.is_file() {
         first_run(&exe);
+        return;
+    }
+    let cli_path = cli.clone();
+    match std::thread::Builder::new()
+        .name("updater-cli-warm".into())
+        .spawn(move || first_run_cli(&cli_path))
+    {
+        Ok(handle) => {
+            first_run(&exe);
+            handle.join().ok();
+        }
+        Err(_) => {
+            first_run(&exe);
+            first_run_cli(&cli);
+        }
     }
 }
 

@@ -106,35 +106,44 @@ pub fn print_version_if_asked() {
     }
 }
 
-/// macOS: `opencode-desktop --stage-warm`, spawned by the updater while staging or adopting a
-/// bundle (`features/updater/src/mac/bundle.rs`). Intercepted before `NSApplication` /
-/// WindowServer initialize (zero Dock icon, zero window): prints version, clears AMFI/syspolicyd
-/// on exec, runs a bounded headless `rune::prewarm_gpu_with` (`Bgra8Unorm` default Metal device
-/// + metallib PSO cache keyed to this Mach-O's `LC_UUID`, capped to 3 s, ignoring errors), and
-/// exits cleanly.
+/// macOS: `opencode-desktop --stage-warm`, spawned while staging/adopting a bundle. Intercepted
+/// before `NSApplication` / WindowServer: prints version, arms a hard 3 s `_exit(0)` watchdog,
+/// probes `MTLCreateSystemDefaultDevice` directly (exiting if null so headless VMs never hit
+/// WindowServer fallbacks), pre-compiles `Bgra8Unorm` Metal PSOs via `prewarm_gpu_with`, and exits.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub fn stage_warm_if_asked() {
-    if std::env::args().nth(1).as_deref() != Some("--stage-warm") {
-        return;
-    }
-    std::io::Write::write_fmt(
-        &mut std::io::stdout(),
-        format_args!("opencode-rune {} ({})\n", crate::updater::build_version(), crate::updater::build_channel()),
-    )
-    .ok();
+    if std::env::args().nth(1).as_deref() != Some("--stage-warm") { return; }
+    std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("opencode-rune {} ({})\n", crate::updater::build_version(), crate::updater::build_channel())).ok();
+    std::thread::Builder::new().name("stage-warm-watchdog".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        // SAFETY: hard 3 s deadline so stalled Metal IPC never hangs background staging.
+        unsafe { libc::_exit(0) };
+    }).ok();
+    if !has_default_metal_device() { std::process::exit(0); }
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-    rune::prewarm_gpu_with(move |_gpu| {
-        tx.send(()).ok();
-    });
+    rune::prewarm_gpu_with(move |_gpu| { tx.send(()).ok(); });
     match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::process::exit(0),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // SAFETY: bounded exit if `MTLCompilerService` stalls so background staging never hangs.
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::_exit(0);
-            }
-        }
+        // SAFETY: bounded exit if `MTLCompilerService` stalls so background staging never hangs.
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => unsafe { libc::_exit(0) },
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn has_default_metal_device() -> bool {
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" { fn MTLCreateSystemDefaultDevice() -> *mut std::ffi::c_void; }
+    #[link(name = "objc")]
+    unsafe extern "C" { fn objc_release(obj: *mut std::ffi::c_void); }
+    // SAFETY: `MTLCreateSystemDefaultDevice` returns null or a +1 retained `id<MTLDevice>`;
+    // when non-null we immediately balance ownership with `objc_release`.
+    unsafe {
+        let dev = MTLCreateSystemDefaultDevice();
+        if dev.is_null() { return false; }
+        objc_release(dev);
+        true
     }
 }
 

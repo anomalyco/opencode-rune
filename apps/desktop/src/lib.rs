@@ -619,19 +619,19 @@ pub fn run_native() {
         tab_profile::run();
         return;
     }
-    // macOS: start Metal device + metallib prewarm right after `storage::claimed()` so GPU init
-    // overlaps sidecar discovery, head-start reads, hooks, and platform setup. Skipped under
-    // `Renderer::Cpu` / `RUNE_CPU_FIRST=only`.
-    #[cfg(target_os = "macos")]
-    if !headless() && !drive && appearance::effective_launch_renderer() != settings::Renderer::Cpu {
-        telemetry::startup("launch.gpu", rune::prewarm_gpu);
-    }
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`), unless the
-    // local server is disabled via CLI/env override or the synchronized boot marker.
+    // local server is disabled via CLI/env override or the synchronized boot marker. Runs before
+    // `effective_launch_renderer()` so sidecar startup never waits on `Opening::boot()`.
     if !headless() && !drive && !servers::local_server_disabled() {
         servers::sidecar::start();
         launch::head_start();
+    }
+    // macOS: start Metal device + metallib prewarm right after sidecar/head-start launch so GPU
+    // init overlaps hooks, theme warm, and platform setup. Skipped under `Renderer::Cpu`.
+    #[cfg(target_os = "macos")]
+    if !headless() && !drive && appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     launch::last_exit::init_hooks();
     notifications::take_activation(rune::extra_args());

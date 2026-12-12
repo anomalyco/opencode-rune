@@ -273,11 +273,21 @@ pub fn ask() {
         _ => Mode::Auto,
     };
     let config = os::Config::from_env();
-    std::thread::Builder::new().name("image-pages".into()).spawn(move || run(mode, config)).ok();
+    // macOS: discover `_mh_execute_header` and already-loaded layer dylibs synchronously while
+    // single-threaded so dyld image tables are never walked concurrently from a background thread.
+    #[cfg(target_os = "macos")]
+    let Some(image) = os::image() else { return };
+    std::thread::Builder::new()
+        .name("image-pages".into())
+        .spawn(move || {
+            #[cfg(not(target_os = "macos"))]
+            let Some(image) = os::image() else { return };
+            run(mode, config, image)
+        })
+        .ok();
 }
 
-fn run(mode: Mode, config: os::Config) {
-    let Some(image) = os::image() else { return };
+fn run(mode: Mode, config: os::Config, image: Image) {
     let path = crate::dirs::cache().map(|dir| dir.join("launch-pages.bin"));
     let listed = path.as_deref().and_then(|p| read_list(p, &image));
     let can_touch = config.can_touch();

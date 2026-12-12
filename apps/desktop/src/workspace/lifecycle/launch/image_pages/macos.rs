@@ -1,7 +1,11 @@
-//! macOS adapter for `launch::image_pages`: dyld Mach-O `LC_SEGMENT_64` (`__TEXT` &
-//! `__DATA_CONST`) + `LC_UUID` discovery (main executable and any loaded
-//! `libopencode_layer_*.dylib`), `32 MiB` `__TEXT` head cold prefetch, `128 KiB`-chunked
-//! `madvise(MADV_WILLNEED)`, `QOS_CLASS_UTILITY` worker QoS, and `mincore` working-set capture.
+//! macOS adapter for `launch::image_pages`: main-thread Mach-O discovery via the static link-time
+//! `_mh_execute_header` symbol (plus any statically linked `libopencode_layer_*.dylib` loaded at
+//! launch), `32 MiB` `__TEXT` head cold prefetch, `128 KiB`-chunked `madvise(MADV_WILLNEED)`,
+//! `QOS_CLASS_UTILITY` worker QoS, and `mincore` working-set capture.
+//!
+//! `image()` runs synchronously on the main thread inside `ask()` before the `"image-pages"`
+//! worker thread is spawned, passing owned immutable image descriptors to the worker so dyld
+//! image tables are never walked concurrently with startup.
 //!
 //! Windows' second step (`touch()`) is skipped on macOS: `madvise(MADV_WILLNEED)` warms UBC
 //! without forcing eager process RSS or competing with the main thread's page faults.
@@ -21,14 +25,15 @@ const MAX_COLD_BYTES: usize = 32 * 1024 * 1024;
 const ASK_JOIN_BYTES: usize = 64 * 1024;
 /// One `madvise(MADV_WILLNEED)` call's byte size (128 KiB: aligned to both 16 KiB and 4 KiB).
 const ASK: usize = 128 * 1024;
-/// Mach-O `filetype` for the main executable (`MH_EXECUTE`).
-const MH_EXECUTE: u32 = 0x2;
 /// Mach-O load command ID for the 16-byte build UUID (`LC_UUID`).
 const LC_UUID: u32 = 0x1b;
 /// Pages queried per `mincore` call (4096 pages = 64 MiB on 16 KiB Apple Silicon, 4 KiB vec).
 const MINCORE_CHUNK_PAGES: usize = 4096;
 
 unsafe extern "C" {
+    /// Linker-synthesized header of the main Mach-O executable, mapped and immutable for the
+    /// lifetime of the process.
+    static _mh_execute_header: libc::mach_header_64;
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_header(image_index: u32) -> *const libc::mach_header_64;
     fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
@@ -50,8 +55,9 @@ struct UuidCommand {
     uuid: [u8; 16],
 }
 
-/// A loaded `libopencode_layer_*.dylib` whose `__TEXT` and `__DATA_CONST` segments are prefetched
-/// alongside the main executable without relying on relative offset from the main image base.
+/// Owned immutable descriptor of a statically linked `libopencode_layer_*.dylib` discovered on the
+/// main thread before spawning the worker. Because layer dylibs are `LC_LOAD_DYLIB`-linked into
+/// the main executable (never `dlclose`d), `base` and `sections` stay mapped for process lifetime.
 pub(super) struct ExtraImage {
     base: ImageBase,
     sections: Runs,
@@ -103,7 +109,6 @@ pub(super) fn cold_runs(image: &Image) -> Runs {
 }
 
 struct ParsedImage {
-    filetype: u32,
     base: ImageBase,
     stamp: u32,
     max_end_bytes: usize,
@@ -122,30 +127,31 @@ fn is_layer_dylib(name: *const c_char) -> bool {
     if name.is_null() {
         return false;
     }
-    // SAFETY: `_dyld_get_image_name` returns a process-lifetime NUL-terminated path for valid indices.
+    // SAFETY: called synchronously on the main thread before worker spawn; `_dyld_get_image_name`
+    // returns a valid NUL-terminated path for loaded startup images.
     let Ok(path) = unsafe { CStr::from_ptr(name) }.to_str() else { return false };
     let file = path.rsplit('/').next().unwrap_or(path);
     file.starts_with("libopencode_layer_") && file.ends_with(".dylib")
 }
 
-fn parse_macho(header: *const libc::mach_header_64, slide: isize, page: usize) -> Option<ParsedImage> {
+fn parse_macho(header: *const libc::mach_header_64, slide: Option<isize>, page: usize) -> Option<ParsedImage> {
     if header.is_null() {
         return None;
     }
-    // SAFETY: `header` is a live dyld-mapped `mach_header_64` for the lifetime of this process.
+    // SAFETY: `header` points to a mapped process-lifetime `mach_header_64` (`_mh_execute_header`
+    // or a statically linked layer dylib captured on the main thread at startup).
     let hdr = unsafe { header.read_unaligned() };
     if hdr.magic != libc::MH_MAGIC_64 {
         return None;
     }
     let base_ptr = header.cast::<u8>();
     let base_addr = base_ptr.addr();
-    // SAFETY: load commands immediately follow `mach_header_64` in the mapped `__TEXT` header page.
+    // SAFETY: Mach-O load commands immediately follow `mach_header_64` within `__TEXT`.
     let cmds_base = unsafe { header.add(1).cast::<u8>() };
     let sizeofcmds = hdr.sizeofcmds as usize;
     let mut cmd_off = 0usize;
-    let mut text = Runs::new();
-    let mut sections = Runs::new();
-    let mut max_end_bytes = 0usize;
+    let mut raw_segs: Vec<(bool, u64, u64)> = Vec::new();
+    let mut text_vmaddr: Option<u64> = None;
     let mut uuid: Option<[u8; 16]> = None;
 
     for _ in 0..hdr.ncmds {
@@ -164,22 +170,10 @@ fn parse_macho(header: *const libc::mach_header_64, slide: isize, page: usize) -
             let name = seg_name(&seg.segname);
             let is_text = name == b"__TEXT";
             if (is_text || name == b"__DATA_CONST") && seg.vmsize > 0 && (seg.initprot & libc::VM_PROT_READ) != 0 {
-                let seg_addr = (seg.vmaddr as usize).wrapping_add_signed(slide);
-                if let Some(off) = seg_addr.checked_sub(base_addr)
-                    && let Some(end_off) = off.checked_add(seg.vmsize as usize)
-                {
-                    let start_page = off.div_ceil(page);
-                    let end_page = end_off / page;
-                    if end_page > start_page
-                        && let (Ok(first), Ok(len)) = (u32::try_from(start_page), u32::try_from(end_page - start_page))
-                    {
-                        if is_text {
-                            text.push((first, len));
-                        }
-                        sections.push((first, len));
-                        max_end_bytes = max_end_bytes.max(end_page.saturating_mul(page));
-                    }
+                if is_text && text_vmaddr.is_none() {
+                    text_vmaddr = Some(seg.vmaddr);
                 }
+                raw_segs.push((is_text, seg.vmaddr, seg.vmsize));
             }
         } else if lc.cmd == LC_UUID && cmdsize >= size_of::<UuidCommand>() {
             // SAFETY: `cmdsize >= size_of::<UuidCommand>()` and fits within `sizeofcmds`.
@@ -187,6 +181,29 @@ fn parse_macho(header: *const libc::mach_header_64, slide: isize, page: usize) -
             uuid = Some(cmd.uuid);
         }
         cmd_off += cmdsize;
+    }
+
+    let mut text = Runs::new();
+    let mut sections = Runs::new();
+    let mut max_end_bytes = 0usize;
+    for (is_text, vmaddr, vmsize) in raw_segs {
+        let off = match slide {
+            Some(s) => (vmaddr as usize).wrapping_add_signed(s).checked_sub(base_addr),
+            None => text_vmaddr.and_then(|t0| vmaddr.checked_sub(t0)).and_then(|d| usize::try_from(d).ok()),
+        };
+        let Some(off) = off else { continue };
+        let Some(end_off) = off.checked_add(vmsize as usize) else { continue };
+        let start_page = off.div_ceil(page);
+        let end_page = end_off / page;
+        if end_page > start_page
+            && let (Ok(first), Ok(len)) = (u32::try_from(start_page), u32::try_from(end_page - start_page))
+        {
+            if is_text {
+                text.push((first, len));
+            }
+            sections.push((first, len));
+            max_end_bytes = max_end_bytes.max(end_page.saturating_mul(page));
+        }
     }
 
     let stamp = match uuid {
@@ -197,7 +214,6 @@ fn parse_macho(header: *const libc::mach_header_64, slide: isize, page: usize) -
         None => hdr.ncmds ^ hdr.sizeofcmds.rotate_left(16),
     };
     Some(ParsedImage {
-        filetype: hdr.filetype,
         base: ImageBase::from_ptr(base_ptr),
         stamp,
         max_end_bytes,
@@ -206,32 +222,32 @@ fn parse_macho(header: *const libc::mach_header_64, slide: isize, page: usize) -
     })
 }
 
-/// Discovers this process's main Mach-O image (and any loaded `libopencode_layer_*.dylib`) via dyld.
+/// Discovers this process's main Mach-O image via `_mh_execute_header` and any already-loaded
+/// `libopencode_layer_*.dylib` synchronously on the main thread before spawning the worker.
 pub(super) fn image() -> Option<Image> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns the kernel page size.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|p| p.is_power_of_two())?;
-    // SAFETY: `_dyld_image_count` returns the number of currently loaded Mach-O images.
-    let count = unsafe { _dyld_image_count() };
-    let mut main: Option<ParsedImage> = None;
+    let main = parse_macho(&raw const _mh_execute_header, None, page)?;
+    if main.sections.is_empty() || main.max_end_bytes == 0 {
+        return None;
+    }
+
     let mut extra_layers = Vec::new();
     let mut extra_stamp = 0u32;
-
+    // SAFETY: called synchronously at the top of `main` before worker threads spawn, so the dyld
+    // image table is not mutated concurrently during this `< 50 us` scan.
+    let count = unsafe { _dyld_image_count() };
     for i in 0..count {
-        // SAFETY: `i < count` is a valid dyld image index.
-        let header = unsafe { _dyld_get_image_header(i) };
-        // SAFETY: `i < count` is a valid dyld image index.
-        let slide = unsafe { _dyld_get_image_vmaddr_slide(i) };
-        if main.is_none()
-            && let Some(parsed) = parse_macho(header, slide, page)
-            && parsed.filetype == MH_EXECUTE
-        {
-            main = Some(parsed);
+        // SAFETY: `i < count` is a valid index into the startup dyld image table.
+        let name = unsafe { _dyld_get_image_name(i) };
+        if !is_layer_dylib(name) {
             continue;
         }
-        // SAFETY: `i < count` is a valid dyld image index.
-        let name = unsafe { _dyld_get_image_name(i) };
-        if is_layer_dylib(name)
-            && let Some(parsed) = parse_macho(header, slide, page)
+        // SAFETY: `i < count` is a valid index into the startup dyld image table.
+        let header = unsafe { _dyld_get_image_header(i) };
+        // SAFETY: `i < count` is a valid index into the startup dyld image table.
+        let slide = unsafe { _dyld_get_image_vmaddr_slide(i) };
+        if let Some(parsed) = parse_macho(header, Some(slide), page)
             && !parsed.sections.is_empty()
         {
             extra_stamp ^= parsed.stamp.rotate_left(5);
@@ -239,10 +255,6 @@ pub(super) fn image() -> Option<Image> {
         }
     }
 
-    let main = main?;
-    if main.sections.is_empty() || main.max_end_bytes == 0 {
-        return None;
-    }
     let pages = u32::try_from(main.max_end_bytes.div_ceil(page)).ok()?;
     Some(Image {
         base: main.base,
@@ -278,7 +290,8 @@ fn advise_runs(base: ImageBase, page: usize, runs: &[(u32, u32)], max_bytes: Opt
         let (mut off, end) = (first as usize * page, (first + pages) as usize * page);
         while off < end && remaining > 0 {
             let len = ASK.min(end - off).min(remaining);
-            // SAFETY: page-aligned range inside a readable mapped segment of this process's image;
+            // SAFETY: page-aligned range inside a readable mapped segment of this process's
+            // process-lifetime image (`_mh_execute_header` or statically linked layer dylib);
             // `MADV_WILLNEED` does not modify memory and failures are harmless.
             unsafe { libc::madvise(base.at(off).cast_mut().cast(), len, libc::MADV_WILLNEED) };
             off += len;
@@ -315,8 +328,8 @@ pub(super) fn held(image: &Image) -> Option<Runs> {
             let chunk = (pages - done).min(MINCORE_CHUNK_PAGES as u32);
             let addr = image.base.at((first + done) as usize * image.page).cast::<c_void>();
             let len = chunk as usize * image.page;
-            // SAFETY: `addr` is page-aligned within a mapped segment of `image` for `len` bytes,
-            // and `vec` has capacity `>= chunk` (`len / page`).
+            // SAFETY: `addr` is page-aligned within a mapped segment of `_mh_execute_header` for
+            // `len` bytes, and `vec` has capacity `>= chunk` (`len / page`).
             let rc = unsafe { libc::mincore(addr, len, vec.as_mut_ptr().cast::<c_char>()) };
             if rc != 0 {
                 return None;
