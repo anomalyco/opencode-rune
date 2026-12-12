@@ -312,7 +312,7 @@ impl<'a> ViewingPin<'a> {
     fn pin(self) -> Pin<'a> {
         match self { Self::Inline(k) => Pin::Inline(k), Self::Ref(r) => Pin::Ref(r), Self::None | Self::Markdown { .. } => Pin::None }
     }
-    fn md(self) -> Option<(Option<&'a str>, &'a str)> { match self { Self::Markdown { directory, src } => Some((directory, src)), _ => None } }
+    pub(in crate::images) fn md(self) -> Option<(Option<&'a str>, &'a str)> { match self { Self::Markdown { directory, src } => Some((directory, src)), _ => None } }
 
     fn with_attachments(self, attachments: &'a [Attachment]) -> Pin<'a> {
         self.set(attachments, None, None)

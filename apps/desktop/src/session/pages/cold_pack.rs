@@ -43,7 +43,7 @@ mod inspect;
 pub(crate) use self::driver::ParkedFingerprint;
 pub(super) use self::driver::Driver;
 #[cfg(target_arch = "wasm32")]
-use self::driver::{WasmPackGate, eval_wasm_pack_gate};
+use self::driver::{WasmPackGateEffect, WasmPackGateEvent, step_wasm_pack_gate};
 use self::driver::{
     CompletedPackJob, DriverEffect, DriverEvent, Fingerprint, PackJobEffect, PackJobEvent,
     PackJobStart, TabIdle, step_driver,
@@ -328,19 +328,37 @@ impl App {
         let (chosen, mut next_due) = self.pick_cold_candidate(active_id.as_deref(), now);
         let mut active_packed = false;
         #[cfg(target_arch = "wasm32")]
-        let chosen = chosen.and_then(|cand| {
-            let interactive = tx.pressing()
-                || tx.is_app_dragging()
-                || crate::tick::is_resize_dragging(self)
-                || crate::tick::is_scroll_or_drag_active();
-            match eval_wasm_pack_gate(now, rune::last_input(), interactive) {
-                WasmPackGate::Deferred { until } => {
-                    next_due = min_instant(next_due, Some(until));
-                    None
+        let chosen = match chosen {
+            Some(cand) => {
+                let interactive = tx.pressing()
+                    || tx.is_app_dragging()
+                    || crate::tick::is_resize_dragging(self)
+                    || crate::tick::is_scroll_or_drag_active();
+                let effect = {
+                    let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                    step_wasm_pack_gate(
+                        &mut driver.wasm_gate,
+                        WasmPackGateEvent::CandidateReady {
+                            now,
+                            last_input: rune::last_input(),
+                            interactive,
+                        },
+                    )
+                };
+                match effect {
+                    WasmPackGateEffect::Defer { until } => {
+                        next_due = min_instant(next_due, Some(until));
+                        None
+                    }
+                    WasmPackGateEffect::Allow => Some(cand),
                 }
-                WasmPackGate::Ready => Some(cand),
             }
-        });
+            None => {
+                let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                let _ = step_wasm_pack_gate(&mut driver.wasm_gate, WasmPackGateEvent::Reset);
+                None
+            }
+        };
         if let Some(cand) = chosen {
             let cushion = if cand.is_active || cand.is_live { ACTIVE_VEC_CUSHION } else { 0 };
             let prepared = Tracked::untracked(&self.transcripts)

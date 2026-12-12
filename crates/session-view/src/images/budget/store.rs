@@ -183,12 +183,17 @@ impl StoreSlot {
     /// Tab-switch cleanup: drains parked peer pixels to `0` and dehydrates departing-tab decoded
     /// pixels down to `TAB_SWITCH_PIXEL_BUDGET` / `GLOBAL_TAB_SWITCH_PIXEL_BUDGET` with
     /// `protect_frame = false` while `pin` keeps the incoming tab's warm tiles untouched.
-    pub(in crate::images) fn trim_on_tab_switch(&self, media: &cache::Media, pin: Pin<'_>) {
+    pub(in crate::images) fn trim_on_tab_switch(
+        &self,
+        media: &cache::Media,
+        pin: Pin<'_>,
+        md_pin: Option<(Option<&str>, &str)>,
+    ) {
         if self.is_parked() { self.trim_parked(media); return; }
         let mut garbage = MediaGarbage::default();
         let _ = trim_metric_peers(Metric::Pixels(PeerScope::ParkedOnly), self.id, usize::MAX, &mut garbage);
         self.trim_with_budgets(
-            media, (pin, pin), None,
+            media, (pin, pin), md_pin,
             (cache::TAB_SWITCH_PIXEL_BUDGET, GLOBAL_TAB_SWITCH_PIXEL_BUDGET), (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
             MdTrim::TabSwitch,
             false, PeerScope::ParkedOnly, 16, garbage,

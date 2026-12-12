@@ -118,8 +118,9 @@ impl MediaStore {
         ref_hashes: Option<&HashSet<String>>,
         inline_keys: Option<&HashSet<(usize, usize)>>,
     ) {
-        let pin = self.viewing_pin().set(pinned, ref_hashes, inline_keys);
-        self.slot.trim_on_tab_switch(&self.media, pin);
+        let viewing = self.viewing_pin();
+        let pin = viewing.set(pinned, ref_hashes, inline_keys);
+        self.slot.trim_on_tab_switch(&self.media, pin, viewing.md());
     }
 
     /// Quiet 5-minute maintenance: trim cold pixels, off-tab refs and native offscreen Markdown sources.

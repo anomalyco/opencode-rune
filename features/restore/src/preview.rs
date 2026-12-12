@@ -160,12 +160,13 @@ fn encode_raw(messages: &[Message], turn: Option<usize>) -> preview::RawEncoded 
 }
 
 /// Finalizes a serialized preview into `v7` wire bytes: `zstd -1` on native, or uncompressed
-/// `CODEC_RAW` on `wasm32` so IndexedDB saves never run `flate2` deflate on the browser main
-/// thread (previously written `CODEC_DEFLATE` rows remain 100% readable by `preview::decode`).
+/// `CODEC_RAW` on `wasm32` when within `BYTES` (compressing or capping to an empty `v7` payload
+/// if a single oversized final message exceeds `BYTES`; previously written `CODEC_DEFLATE` rows
+/// remain 100% readable by `preview::decode`).
 fn finish_preview(raw: preview::RawEncoded) -> Vec<u8> {
     #[cfg(target_arch = "wasm32")]
     {
-        raw.into_raw()
+        raw.finish_raw_or_compress_within(BYTES)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

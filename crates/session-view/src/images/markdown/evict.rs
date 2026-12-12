@@ -16,6 +16,16 @@ use super::super::budget::{
 };
 use super::super::cache::{cap_matching, evict_lru_while, is_recent_frame, shrink_map};
 
+/// Explicit protection scope separating recent-frame pixel protection from mounted-row encoded
+/// byte retention (`Arc::strong_count(live) > 1`) so tab switches can demote departing-tab pixels
+/// without dropping encoded Copy/Save/drag bytes for still-mounted images.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EvictProtection {
+    None,
+    MountedBytesOnly,
+    FrameAndMountedBytes,
+}
+
 impl MdStore {
     /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_REST_BYTES_BUDGET`.
     pub fn rest(&self) {
@@ -24,13 +34,13 @@ impl MdStore {
         for slot in self.slots.borrow_mut().values_mut() {
             demoted |= slot.demote().is_some();
         }
-        let bumped = self.trim_with_global(
+        let bumped = self.trim_with_global_protected(
             0,
             MD_REST_BYTES_BUDGET,
             None,
             GLOBAL_MD_REST_PIXEL_BUDGET,
             GLOBAL_MD_REST_BYTES_BUDGET,
-            false,
+            EvictProtection::None,
             PeerScope::ParkedOnly,
             true,
         );
@@ -71,13 +81,13 @@ impl MdStore {
             }
         }
         let pin_src = pin.and_then(|(d, s)| image_source(d, s));
-        let bumped = self.trim_with_global(
+        let bumped = self.trim_with_global_protected(
             0,
             bytes_budget,
             pin_src.as_ref(),
             0,
             budget::HIDDEN_MD_BYTES_BUDGET,
-            false,
+            EvictProtection::None,
             PeerScope::ParkedOnly,
             true,
         );
@@ -112,17 +122,18 @@ impl MdStore {
         );
     }
 
-    /// Tab-switch cleanup: drains parked peer markdown pixels to `0` and trims departing-tab
-    /// decoded pixels and offscreen encoded bytes down to tab-switch / rest ceilings.
+    /// Tab-switch cleanup: drains parked peer markdown pixels to `0`, demotes departing-tab
+    /// decoded pixels down to `MD_TAB_SWITCH_PIXEL_BUDGET`, and trims unmounted offscreen bytes
+    /// while preserving any active lightbox (`pin`) and mounted-row `live` retention tokens.
     pub(in crate::images) fn trim_tab_switch(&self, pin: Option<(Option<&str>, &str)>) {
         let _ = budget::trim_peer_markdown(self.id, usize::MAX, 0, PeerScope::ParkedOnly);
-        self.trim_with_global(
+        self.trim_with_global_protected(
             MD_TAB_SWITCH_PIXEL_BUDGET,
             MD_REST_BYTES_BUDGET,
             pin.and_then(|(d, s)| image_source(d, s)).as_ref(),
             GLOBAL_MD_TAB_SWITCH_PIXEL_BUDGET,
             GLOBAL_MD_REST_BYTES_BUDGET,
-            false,
+            EvictProtection::MountedBytesOnly,
             PeerScope::ParkedOnly,
             true,
         );
@@ -192,12 +203,14 @@ impl MdStore {
         let (before_px, before_bytes) = slot_totals(&slots, false);
         // Never drop encoded bytes from an Active peer (memoized TurnText rows skip `get()`).
         let bytes_target = if parked { before_bytes.saturating_sub(byte_excess) } else { usize::MAX };
+        let cur_frame = self.clock.protect_frame();
         let (after_px, after_bytes, trim) = trim_slots(
             &mut slots,
             before_px.saturating_sub(px_excess),
             bytes_target,
             None,
-            self.clock.protect_frame(),
+            cur_frame,
+            cur_frame.is_some(),
             if parked { 0 } else { 16 },
         );
         if trim.should_bump(parked) {
@@ -218,12 +231,55 @@ impl MdStore {
         pixel_scope: PeerScope,
         is_rest: bool,
     ) -> bool {
+        let protection = if protect_frame {
+            EvictProtection::FrameAndMountedBytes
+        } else {
+            EvictProtection::None
+        };
+        self.trim_with_global_protected(
+            pixel_budget,
+            bytes_budget,
+            pin,
+            global_px,
+            global_bytes,
+            protection,
+            pixel_scope,
+            is_rest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trim_with_global_protected(
+        &self,
+        pixel_budget: usize,
+        bytes_budget: usize,
+        pin: Option<&Source>,
+        global_px: usize,
+        global_bytes: usize,
+        protection: EvictProtection,
+        pixel_scope: PeerScope,
+        is_rest: bool,
+    ) -> bool {
         let _ = self.land_no_trim();
         let parked = self.clock.is_parked();
-        let cur_frame = protect_frame.then(|| self.clock.protect_frame()).flatten();
+        let (cur_frame, protect_live) = match protection {
+            EvictProtection::None => (None, false),
+            EvictProtection::MountedBytesOnly => (None, !parked),
+            EvictProtection::FrameAndMountedBytes => {
+                let frame = self.clock.protect_frame();
+                (frame, frame.is_some())
+            }
+        };
         let floor = if parked { 0 } else { 16 };
-        let (self_px, self_bytes, mut trim) =
-            trim_slots(&mut self.slots.borrow_mut(), pixel_budget, bytes_budget, pin, cur_frame, floor);
+        let (self_px, self_bytes, mut trim) = trim_slots(
+            &mut self.slots.borrow_mut(),
+            pixel_budget,
+            bytes_budget,
+            pin,
+            cur_frame,
+            protect_live,
+            floor,
+        );
         let (px_ex, byte_ex) = budget::markdown_excess(self.id, self_px, self_bytes, global_px, global_bytes, pixel_scope);
         if px_ex > 0 || byte_ex > 0 {
             if parked {
@@ -234,6 +290,7 @@ impl MdStore {
                     self_bytes.saturating_sub(byte_ex),
                     pin,
                     cur_frame,
+                    protect_live,
                     0,
                 );
                 trim = trim.merge(t2);
@@ -250,6 +307,7 @@ impl MdStore {
                         self_bytes.saturating_sub(rb),
                         pin,
                         cur_frame,
+                        protect_live,
                         floor,
                     );
                     trim = trim.merge(t2);
@@ -288,6 +346,7 @@ fn trim_slots(
     bytes_budget: usize,
     pin: Option<&Source>,
     cur_frame: Option<u64>,
+    protect_live: bool,
     shrink_floor: usize,
 ) -> (usize, usize, TrimOutcome) {
     let (mut pixels, mut bytes_total) = slot_totals(slots, false);
@@ -317,7 +376,6 @@ fn trim_slots(
         out.cancelled_decode |= cancelled;
         pixels = pixels.saturating_sub(freed);
     }
-    let protect_live = cur_frame.is_some();
     evict_lru_while(
         slots,
         &mut bytes_total,
