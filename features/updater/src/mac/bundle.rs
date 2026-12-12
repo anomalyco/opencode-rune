@@ -284,10 +284,32 @@ pub(super) fn first_run_cli(cli: &Path) {
     }
 }
 
+#[allow(unsafe_code)]
+fn removexattr_quarantine(path: &Path) {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else { return };
+    // SAFETY: `c_path` and the static C string literal are valid NUL-terminated strings;
+    // `removexattr` ignores missing attributes (`ENOATTR`) and never follows symlinks.
+    unsafe {
+        libc::removexattr(c_path.as_ptr(), c"com.apple.quarantine".as_ptr(), libc::XATTR_NOFOLLOW);
+    }
+}
+
+/// Best-effort removal of any stray `com.apple.quarantine` xattr on the staged bundle root,
+/// main executable, and bundled CLI so fallback or Finder launches never trigger AppTranslocation.
+fn strip_quarantine(app: &Path, exe_rel: &Path) {
+    removexattr_quarantine(app);
+    removexattr_quarantine(&app.join(exe_rel));
+    let cli = app.join("Contents/Resources/opencode-cli");
+    if cli.is_file() {
+        removexattr_quarantine(&cli);
+    }
+}
+
 /// Runs `first_run` on the staged app executable and `--version` on bundled `opencode-cli` in
 /// parallel so both clear AMFI/syspolicyd (and Metal shader caching for the app) before swap.
 /// Uses fallible thread creation so thread-spawn failure never panics background staging.
 pub(super) fn warm_staged_bundle(app: &Path, exe_rel: &Path) {
+    strip_quarantine(app, exe_rel);
     let exe = app.join(exe_rel);
     let cli = app.join("Contents/Resources/opencode-cli");
     if !cli.is_file() {

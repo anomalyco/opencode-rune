@@ -485,58 +485,6 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
     app
 }
 
-/// The windows' last step on the way out (`rune::fast_exit`), on the UI thread once every window's
-/// quit hook ran: the database's last write, an install-on-quit's helper
-/// (it must exist before this process ends), the launch trace, then a training build's profile.
-/// Rune's fast exit raises every thread to normal priority before the process ends itself, so an
-/// idle one can't hold it.
-#[cfg(not(target_arch = "wasm32"))]
-fn quit_last() {
-    // Clear an armed GPU startup probe marker before teardown so quitting cleanly while background
-    // GPU init is still pending is not misclassified as a crash on the next launch.
-    appearance::disarm_gpu_probe_on_quit();
-    // Run plugin `App.BeforeQuit` / `ctx.Disposing("quit")`, flush detached spawns, and clean temp dirs.
-    plugin_host::finish_app_quit();
-    // Release waiters on local server startup and stop the local daemon when the user turned
-    // off "Keep running in the background" (`opencode#66499`).
-    servers::sidecar::shutdown_on_quit(background_notice::should_stop_service_on_quit());
-    // First, so its threads have left their writes by the time the process ends.
-    browser_pane::installer::quit();
-    #[cfg(feature = "office")]
-    office::quit();
-    rune::marks::mark("browser.engine.stopped");
-    // Arm the exit deadline before `storage::close()` so a wedged storage join, flush, or
-    // writer teardown can never bypass the process exit cap. Normal quit allows enough budget
-    // for `storage::close()`'s bounded join/flush plus post-storage teardown. A training build
-    // (`apps/desktop/scripts/pgo.ps1`) writes ~50 MB of counts last; on a loaded machine that
-    // outlasted a short deadline and left truncated, unmergeable files. A macOS install-on-quit
-    // verifies and swaps the staged `.app` before exit.
-    let deadline = if cfg!(pgo_generate) {
-        120
-    } else if updater::installs_on_quit() {
-        60
-    } else {
-        10
-    };
-    rune::exit_deadline(std::time::Duration::from_secs(deadline));
-    // Landed and closed: the file's lock goes before the update helper takes over (skipping a
-    // full WAL truncate checkpoint on update handoff while keeping WAL frames synced and durable).
-    storage::close_with(if updater::handoff_quit() { opencode_storage::FlushReason::UpdateRestart } else { opencode_storage::FlushReason::Quit });
-    rune::marks::mark("storage.flushed");
-    // A launch handed on while the app quit claims it now, unless an update replaces it.
-    if !updater::installs_on_quit() {
-        rune::release_instance();
-    }
-    // The engine's download had the storage's flush to stop in. What it writes is closed before
-    // the process ends: left open, the process's own teardown closes it, with Defender's scan of a
-    // half-written DLL inside that close (seconds before an update's helper sees the app gone).
-    rune::marks::mark(if browser_pane::installer::quit_wait() { "browser.engine.closed" } else { "browser.engine.open" });
-    updater::finish_quit();
-    rune::marks::mark("quit.update_handed_off");
-    launch::trace::finish(windows::opened());
-    launch::write_profile();
-}
-
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
@@ -589,6 +537,8 @@ pub fn run_native() {
     launch::print_version_if_asked();
     #[cfg(target_os = "macos")]
     launch::stage_warm_if_asked();
+    #[cfg(target_os = "macos")]
+    launch::update_ready::signal_main_entered();
     #[cfg(feature = "office")]
     office::check_if_asked();
     launch::unwind_check_if_asked();
@@ -690,15 +640,17 @@ pub fn run_native() {
     // instead of falling back asynchronously. No-op on macOS and Windows.
     telemetry::startup("launch.fonts", rune::text::prewarm_system_fonts);
     telemetry::startup("launch.icon", launch::apply_app_icon);
+    #[cfg(target_os = "macos")]
+    launch::update_ready::drain_prev_pid_asn();
     if !headless() {
         launch::defer();
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).
-        rune::fast_exit(quit_last);
+        rune::fast_exit(launch::quit_last);
         // Every window saved at the last quit, each with its own tabs (`windows`).
         windows::launch();
-        quit_last();
+        launch::quit_last();
         return;
     }
     // The harness's `--realtime` probes launch as a window does: the server's first reads

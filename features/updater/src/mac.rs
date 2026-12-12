@@ -4,7 +4,7 @@
 //! own volume when it differs so `renamex_np(RENAME_SWAP)` is always same-volume O(1)). Restart
 //! to update and install-on-quit run an O(1) receipt-backed check (`verify_quick`, falling back
 //! to full `verify_bundle` on any mismatch) and spawn the staged bundle's own pre-warmed
-//! executable as `--apply-update` (`mac/handoff.rs`), returning in milliseconds so the app exits
+//! executable as `--apply-update` (`mac/handoff`), returning in milliseconds so the app exits
 //! promptly while the native helper waits via `kqueue`, swaps atomically via `RENAME_SWAP`,
 //! registers via `LSRegisterURL`, and reopens via `NSWorkspace` without `-n` (preserving any
 //! pinned "Keep in Dock" tile). Local dev bundles (`anomaly.opencode-rune.dev`) and bare `cargo`

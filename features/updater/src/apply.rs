@@ -11,7 +11,7 @@
 #![cfg_attr(windows, allow(unsafe_code))]
 
 #[cfg(target_os = "macos")]
-pub use crate::mac::handoff::run_if_asked;
+pub use crate::mac::handoff::{drain_prev_pid_asn, run_if_asked};
 
 #[cfg(windows)]
 pub use self::windows_apply::run_if_asked;

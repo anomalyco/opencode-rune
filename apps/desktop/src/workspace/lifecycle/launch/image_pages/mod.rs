@@ -140,6 +140,11 @@ enum Mode {
     All,
     /// Stored list unconditionally without probing (benchmark arm).
     Listed,
+    /// macOS update handoff already issued `F_RDADVISE` on `__TEXT` + `__DATA_CONST`: skip
+    /// pre-frame cold-page probing and `madvise(MADV_WILLNEED)`, going straight to
+    /// `WaitingFirstFrame` so `mincore` still snapshots Frame 1 for subsequent cold launches.
+    #[cfg(target_os = "macos")]
+    WarmedCaptureOnly,
 }
 
 /// Explicit lifecycle state of the `image-pages` worker thread.
@@ -193,6 +198,13 @@ fn step(state: &mut State, event: Event, image: &Image, can_touch: bool, can_sav
     match (std::mem::replace(state, State::Done), event) {
         (State::Init { mode, listed }, Event::Started) => {
             let wanted = match (&listed, mode) {
+                #[cfg(target_os = "macos")]
+                (_, Mode::WarmedCaptureOnly) => {
+                    let (next, mut effects) = wait_or_done(listed, Vec::new(), can_save);
+                    *state = next;
+                    effects.insert(0, Effect::Mark("image.pages.update_warmed"));
+                    return effects;
+                }
                 (Some(runs), Mode::Auto | Mode::Listed) => Some(runs.clone()),
                 (None, Mode::Listed) => None,
                 (_, Mode::All) => Some(image.sections.clone()),
@@ -270,7 +282,18 @@ pub fn ask() {
         Some("off") => return,
         Some("all") => Mode::All,
         Some("listed") => Mode::Listed,
-        _ => Mode::Auto,
+        _ => {
+            #[cfg(target_os = "macos")]
+            if super::update_ready::update_warmed() {
+                Mode::WarmedCaptureOnly
+            } else {
+                Mode::Auto
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Mode::Auto
+            }
+        }
     };
     let config = os::Config::from_env();
     // macOS: discover `_mh_execute_header` and already-loaded layer dylibs synchronously while
