@@ -55,8 +55,26 @@ impl StateStore<'_> {
     /// [`Self::text`] when backing storage is unavailable.
     pub fn text_fresh(&self, name: &str, key: &str) -> Option<Arc<str>> {
         match self.storage.read_state_cold(name, key) {
-            ColdRead::Present(v) => Some(v),
-            ColdRead::Absent => None,
+            ColdRead::Present(v) => {
+                #[cfg(target_arch = "wasm32")]
+                if !crate::cache::is_cold_boot_row(name, key) {
+                    let mut cache = self.storage.cache();
+                    if !matches!(cache.get(name, key), Lookup::Ready(Some(ref cur)) if *cur == v) {
+                        cache.set(name, key.to_owned(), Some(v.clone()));
+                    }
+                }
+                Some(v)
+            }
+            ColdRead::Absent => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let mut cache = self.storage.cache();
+                    if matches!(cache.get(name, key), Lookup::Ready(Some(_))) {
+                        cache.set(name, key.to_owned(), None);
+                    }
+                }
+                None
+            }
             ColdRead::Unavailable => self.text(name, key),
         }
     }

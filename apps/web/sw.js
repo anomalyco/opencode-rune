@@ -73,14 +73,37 @@ self.addEventListener('message', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
+    const priorBuilds = [];
     for (const name of await caches.keys()) {
-      if ((name.startsWith(PREFIX) && name !== CACHE) || LEGACY_CACHE.test(name)) {
+      if (LEGACY_CACHE.test(name)) {
         await caches.delete(name);
+      } else if (name.startsWith(PREFIX) && name !== CACHE) {
+        priorBuilds.push(name);
       }
+    }
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    // When sibling tabs are open during an upgrade, keep the single most recent prior build cache
+    // so older tabs are never stranded on deleted lazy assets before they reload. Once only one
+    // tab is open on a later activation, prune all older build caches to stay lean on iOS PWAs.
+    const toDelete = windows.length > 1 ? priorBuilds.slice(0, -1) : priorBuilds;
+    for (const name of toDelete) {
+      await caches.delete(name);
     }
     await self.clients.claim();
   })());
 });
+
+async function matchPriorBuildCache(key) {
+  const keys = await caches.keys();
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const name = keys[i];
+    if (!name.startsWith(PREFIX) || name === CACHE) continue;
+    const prior = await caches.open(name);
+    const hit = await prior.match(key);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 self.addEventListener('fetch', event => {
   const request = event.request;
@@ -101,12 +124,25 @@ self.addEventListener('fetch', event => {
     const cache = await cachePromise;
     const kept = await cache.match(key);
     if (kept) return kept;
-    const response = await fetch(path === 'app_bg.wasm' ? WASM_URL : page ? key : request);
-    if (response.ok) {
-      const copy = response.clone();
-      writePromise = cache.put(key, copy).catch(() => {});
+    try {
+      const response = await fetch(path === 'app_bg.wasm' ? WASM_URL : page ? key : request);
+      if (response.ok) {
+        const copy = response.clone();
+        writePromise = cache.put(key, copy).catch(() => {});
+        return response;
+      }
+      if (!page && LATER.test(path)) {
+        const fallback = await matchPriorBuildCache(key);
+        if (fallback) return fallback;
+      }
+      return response;
+    } catch (err) {
+      if (!page && LATER.test(path)) {
+        const fallback = await matchPriorBuildCache(key);
+        if (fallback) return fallback;
+      }
+      throw err;
     }
-    return response;
   })();
   // Register both `respondWith` and `waitUntil` synchronously during dispatch (WebKit throws
   // `InvalidStateError` if `waitUntil` is invoked after an `await`).

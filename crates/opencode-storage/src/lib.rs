@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub use boot_packet::{BootPacket, BootSource};
 pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
-pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
+pub use outbox::{OutboxBuild, OutboxEntry, OutboxLease, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate, acquire_outbox_lease, release_outbox_lease};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
 pub use stores::{CacheStore, DocumentStore, PreviewStore, StateClaim, StateStore, WindowStore};
 
@@ -408,7 +408,13 @@ impl Storage {
     pub fn trim_cold(&self) -> usize {
         let evict_docs = self.inner.backend.evictable_docs();
         let evict_state = self.inner.backend.evictable_state();
-        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs, evict_state));
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| {
+            let mut n = c.trim_cold(evict_docs, evict_state);
+            if evict_state {
+                n = n.saturating_add(c.trim_cold_global_boot_rows());
+            }
+            n
+        });
         if evict_docs {
             self.inner.backend.shrink_memory();
         }

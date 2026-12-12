@@ -463,6 +463,7 @@ pub fn tick_outbox(host: &mut dyn SendFailedHost, tx: &mut rune::Tx) -> bool {
         tx.wake_at(at);
     }
     if !host.unsent().waiting_for_link() {
+        release_lease_if_idle(host);
         return changed;
     }
     let due = match host.unsent().retry {
@@ -479,6 +480,17 @@ pub fn tick_outbox(host: &mut dyn SendFailedHost, tx: &mut rune::Tx) -> bool {
     };
     tx.wake_after(Duration::from_secs_f64((next - host.clock()).max(0.01)));
     changed
+}
+
+fn release_lease_if_idle(host: &dyn SendFailedHost) {
+    let unsent = host.unsent_untracked();
+    let Some(server) = unsent.store.server() else { return };
+    let active = unsent.sent.iter().any(|s| {
+        s.journaled && matches!(s.phase, Phase::Waiting { .. } | Phase::Sending { .. } | Phase::Unconfirmed { .. })
+    });
+    if !active {
+        opencode_storage::release_outbox_lease(server);
+    }
 }
 
 /// Sends each session's oldest eligible prompt. Its Sending row commits before its write
@@ -498,7 +510,20 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
         s.journaled && matches!(s.phase, Phase::Waiting { .. })
             && !host.is_queue_busy(&s.session) && blocked.insert(&s.session)
     }).filter_map(|s| s.prompt.clone().map(|prompt| (s.id.clone(), s.session.clone(), prompt, s.operation.clone()))).collect();
-    let changed = !ready.is_empty();
+    if ready.is_empty() {
+        release_lease_if_idle(host);
+        return false;
+    }
+    // Serialize per-server outbox pumping across duplicate browser tabs (`navigator.locks` / TTL lease).
+    if !host.unsent().store.is_memory()
+        && let Some(server) = host.unsent().store.server().map(str::to_owned)
+    {
+        let wake = host.waker().map(|w| Box::new(move || w()) as Box<dyn FnOnce() + Send>);
+        if opencode_storage::acquire_outbox_lease(&server, wake) != opencode_storage::OutboxLease::Held {
+            return false;
+        }
+    }
+    let changed = true;
     for (id, session, prompt, operation) in ready {
         let by = host.peer_token();
         let now = host.clock();

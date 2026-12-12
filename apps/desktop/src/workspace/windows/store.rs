@@ -27,6 +27,80 @@ pub fn new_id() -> String {
     id.strip_prefix("ses_").unwrap_or(&id).to_owned()
 }
 
+/// Maximum number of per-tab browser window namespaces retained per server before pruning.
+#[cfg(target_arch = "wasm32")]
+const MAX_WEB_TAB_WINDOWS: usize = 8;
+
+#[cfg(target_arch = "wasm32")]
+fn session_storage_get(key: &str) -> Option<String> {
+    use wasm_bindgen::JsCast;
+    let win = web_sys::window()?;
+    let ss = js_sys::Reflect::get(&win, &"sessionStorage".into()).ok()?;
+    if ss.is_null() || ss.is_undefined() {
+        return None;
+    }
+    let get_item: js_sys::Function = js_sys::Reflect::get(&ss, &"getItem".into()).ok()?.dyn_into().ok()?;
+    get_item.call1(&ss, &key.into()).ok()?.as_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn session_storage_set(key: &str, value: &str) {
+    use wasm_bindgen::JsCast;
+    let Some(win) = web_sys::window() else { return };
+    let Ok(ss) = js_sys::Reflect::get(&win, &"sessionStorage".into()) else { return };
+    if ss.is_null() || ss.is_undefined() {
+        return;
+    }
+    if let Ok(set_item) = js_sys::Reflect::get(&ss, &"setItem".into()).and_then(JsCast::dyn_into::<js_sys::Function>) {
+        let _ = set_item.call2(&ss, &key.into(), &value.into());
+    }
+}
+
+/// Returns this browser tab's isolated `sessionStorage`-backed window ID (`browser.<hash>.<sub8>`).
+/// Reloads reuse the existing tab ID; brand-new tabs mint a fresh sub-ID and seed their initial
+/// tabs/layout from the server's last active window snapshot without clobbering sibling tabs.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn web_tab_window_id(canonical_server: &str) -> String {
+    let hash = super::fnv1a_64(canonical_server.as_bytes());
+    let base_id = format!("browser.{hash:016x}");
+    let ss_key = format!("opencode.tab_window_id.{hash:016x}");
+    let last_key = format!("browserLastWindow.{hash:016x}");
+    let hist_key = format!("browserWindowHistory.{hash:016x}");
+    if let Some(existing) = session_storage_get(&ss_key).filter(|s| !s.is_empty()) {
+        return existing;
+    }
+    let raw = new_id();
+    let suffix = &raw[raw.len().saturating_sub(8)..];
+    let tab_id = format!("{base_id}.{suffix}");
+    session_storage_set(&ss_key, &tab_id);
+    // Seed from the last active tab for this server (falling back to the legacy shared base ID).
+    let last_id = crate::storage::text_fresh("opencode.settings", &last_key)
+        .and_then(|s| serde_json::from_str::<String>(&s).ok().or(Some(s.to_string())))
+        .filter(|s| !s.is_empty() && s != &tab_id);
+    let source_id = last_id.as_deref().unwrap_or(&base_id);
+    let seed_rows = crate::storage::window_rows(source_id);
+    if !seed_rows.is_empty() {
+        let dst_ns = opencode_storage::window_namespace(&tab_id);
+        for (k, v) in seed_rows {
+            crate::storage::set(&dst_ns, &k, v.to_string());
+        }
+    }
+    crate::storage::set_json("opencode.settings", &last_key, &Value::String(tab_id.clone()));
+    let mut history: Vec<String> = crate::storage::text_fresh("opencode.settings", &hist_key)
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    history.retain(|id| id != &tab_id);
+    history.push(tab_id.clone());
+    while history.len() > MAX_WEB_TAB_WINDOWS {
+        let old = history.remove(0);
+        if old != tab_id && old != base_id && Some(old.as_str()) != last_id.as_deref() {
+            crate::storage::clear_namespace(&opencode_storage::window_namespace(&old));
+        }
+    }
+    crate::storage::set_json("opencode.settings", &hist_key, &serde_json::json!(history));
+    tab_id
+}
+
 /// The windows a launch opens, in order, and whether the profile is new (no list was ever
 /// saved): the ids saved at the last quit, else one new id.
 ///
