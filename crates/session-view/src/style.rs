@@ -428,12 +428,12 @@ fn configure_markdown_offset<S: TimelineHost, H: rune_kit::markdown::HighlightIt
         .wrap_anywhere(true)
         .wrap_code(wrap_default)
         .code_frame_key((
-            pal.theme, pal.generation, pal.dark, pal.forced, pal.readable,
+            (pal.theme, pal.generation, pal.dark, pal.forced, pal.readable),
             opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
             &copied, wrap_default, &wrap_scope, overflow_frame.as_deref(),
-            crate::scroller::device_scale().to_bits(),
+            crate::scroller::device_scale().to_bits(), code_index_offset,
         ))
-        .code_frame(move |card, c| wrap::code_card::<S>(&pal, card, c, &copied, wrap_default, &wrap_scope, overflow_frame.as_deref()))
+        .code_frame(move |card, c| wrap::code_card::<S>(&pal, card, c, &copied, wrap_default, &wrap_scope, overflow_frame.as_deref(), code_index_offset))
         .on_link_key((check_can_open_session, instant_external, code_key));
     md = if code_links.is_none() && !check_can_open_session && !instant_external {
         md.on_link_tx(|s: &mut S, url: &str, tx: &mut Tx| match session_of_link(url) {
