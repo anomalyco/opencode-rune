@@ -470,6 +470,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     };
     let top_r = if !s.narrow() && !s.settings_open() && session::pose::timeline_owns_pose(s).is_some() { 0.0 } else { 10.0 };
     let bottom_switcher_shown = chrome().bottom && kb <= 0.0 && !opencode_ui::style::keyboard_resizes_viewport();
+    let drop_bot_r = if panel_bleed_bottom { 0.0 } else { 10.0 };
     let bot_r = if panel_bleed_bottom || (!bottom_switcher_shown && crate::surfaces::files::narrow_owns_pose(s)) { 0.0 } else { 10.0 };
     let panel_body = col()
         .key("panel-body")
@@ -494,8 +495,8 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
             Route::Automations => automations_region(s, p, [panel_sz.0, panel_sz.1]),
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_region(s, p, panel_sz),
-        } })
-        .child(crate::dropzone::overlay(s, p, panel_sz));
+        } });
+    let drop_overlay = crate::dropzone::overlay(s, p, panel_sz).clip_corners([10.0, 10.0, drop_bot_r, drop_bot_r]);
     let page = col()
         .key("panel")
         .role("main")
@@ -509,7 +510,8 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .on_drop_files(crate::dropzone::drop)
         .accepts_files(|path| !session_view::images::drag::is_own(path))
         .on_drop_hover(crate::dropzone::hover)
-        .child(panel_body);
+        .child(panel_body)
+        .child(drop_overlay);
     let panel = if inset_l + inset_r + inset_b > 0.0 {
         surface(col().key("panel-frame").pl(inset_l).pr(inset_r).pb(panel_pb)).child(page.grow(1.0).w_full().min_h(0.0))
     } else {
