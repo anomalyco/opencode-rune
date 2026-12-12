@@ -16,7 +16,7 @@ use super::{
 use crate::machine::checkpoint::IDLE_CHECKPOINT_MS;
 use crate::machine::draft_gc::{self, DraftGcEffect, DraftGcEvent};
 use crate::machine::write_behind::{self as wb, WriteBehindEvent};
-use crate::native::{boot_record, sql};
+use crate::native::{boot_record, handoff_packet, sql};
 use crate::{FlushReason, FlushReport, StorageError};
 
 /// The page size a file is rewritten to (`Writer::repage`), and the largest file rewritten.
@@ -334,6 +334,7 @@ impl Writer {
     /// lose while changes keep coming; a quiet spell's checkpoint (`IDLE_CHECKPOINT_MS`) and the
     /// quit's come sooner.
     pub(super) fn wal_unsynced(&mut self, boot: bool) {
+        self.pending_handoff = None;
         let wal_bytes = self.wal_file.len(&self.conn);
         self.tracer.note_wal(wal_bytes);
         self.wal_event(WalEvent::UnsyncedCommitted { boot, now: Instant::now(), wal_bytes });
@@ -367,6 +368,7 @@ impl Writer {
                 let wrote = self.conn.total_changes() != changes_before;
                 stats::record_durable_tx(wrote);
                 if wrote {
+                    self.pending_handoff = None;
                     let wal_bytes = self.wal_file.len(&self.conn);
                     self.tracer.note_wal(wal_bytes);
                     self.wal_event(WalEvent::DurableCommitted { boot, wal_bytes });
@@ -453,6 +455,10 @@ impl Writer {
         let (page, pages) = (get("page_size"), get("page_count"));
         if page <= REPAGE_TO || page * pages > REPAGE_MAX {
             return;
+        }
+        self.pending_handoff = None;
+        if let Some(db) = self.conn.path().filter(|p| !p.is_empty()) {
+            handoff_packet::remove(std::path::Path::new(db));
         }
         let t = Instant::now();
         // VACUUM moves every page: the draft journal's place goes with it, so it's reserved

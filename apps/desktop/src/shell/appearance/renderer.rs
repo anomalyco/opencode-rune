@@ -65,6 +65,16 @@ pub fn launch_renderer() -> Renderer {
         {
             return Renderer::default();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let saved = match boot_marker::read() {
+            Some(renderer) => renderer,
+            None => {
+                let renderer = crate::settings::load().renderer;
+                boot_marker::sync(renderer, crate::attended());
+                renderer
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
         let saved = crate::settings::load().renderer;
         #[cfg(not(target_arch = "wasm32"))]
         if saved == Renderer::Gpu && env_renderer_override().is_none() && crate::attended() {
@@ -72,6 +82,18 @@ pub fn launch_renderer() -> Renderer {
         }
         saved
     })
+}
+
+/// Synchronizes the 1-byte atomic launch renderer marker (`renderer-boot`) with saved
+/// `Settings::renderer` so subsequent launches resolve [`launch_renderer`] without waiting on
+/// `Opening::boot()`.
+pub fn sync_renderer_boot_marker(renderer: Renderer, persists: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !gpu_probe::recovery_pending() {
+        boot_marker::sync(renderer, persists);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (renderer, persists);
 }
 
 /// Effective renderer driving this launch after applying `RUNE_CPU_FIRST` over [`launch_renderer`].
@@ -131,6 +153,97 @@ pub fn poll_renderer_recovery() {
 pub fn disarm_gpu_probe_on_quit() {
     #[cfg(not(target_arch = "wasm32"))]
     gpu_probe::disarm_on_quit();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod boot_marker {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use opencode_feature_settings::Renderer;
+
+    const MARKER: &str = "renderer-boot";
+    const UNKNOWN: u8 = 0;
+
+    static CACHED: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+    fn path() -> Option<PathBuf> {
+        crate::dirs::data().map(|d| d.join(MARKER))
+    }
+
+    const fn encode(renderer: Renderer) -> u8 {
+        match renderer {
+            Renderer::Auto => b'a',
+            Renderer::Gpu => b'g',
+            Renderer::Cpu => b'c',
+        }
+    }
+
+    const fn decode(byte: u8) -> Option<Renderer> {
+        match byte {
+            b'a' => Some(Renderer::Auto),
+            b'g' => Some(Renderer::Gpu),
+            b'c' => Some(Renderer::Cpu),
+            _ => None,
+        }
+    }
+
+    pub(super) fn read() -> Option<Renderer> {
+        if let Some(cached) = decode(CACHED.load(Ordering::Acquire)) {
+            return Some(cached);
+        }
+        let path = path()?;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != 1 {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let renderer = decode(*bytes.first()?)?;
+        CACHED.store(encode(renderer), Ordering::Release);
+        Some(renderer)
+    }
+
+    pub(super) fn sync(renderer: Renderer, persists: bool) {
+        if !persists {
+            return;
+        }
+        let byte = encode(renderer);
+        if CACHED.load(Ordering::Acquire) == byte {
+            return;
+        }
+        let Some(path) = path() else {
+            return;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return;
+            }
+            if meta.is_file()
+                && meta.len() == 1
+                && std::fs::read(&path).is_ok_and(|b| b.as_slice() == [byte].as_slice())
+            {
+                CACHED.store(byte, Ordering::Release);
+                return;
+            }
+        }
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        if std::fs::write(&tmp, [byte]).is_ok() {
+            if std::fs::rename(&tmp, &path).is_ok() {
+                CACHED.store(byte, Ordering::Release);
+            } else {
+                drop(std::fs::remove_file(&tmp));
+            }
+        } else {
+            drop(std::fs::remove_file(&tmp));
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +486,13 @@ mod gpu_probe {
         }
     }
 
+    pub(super) fn recovery_pending() -> bool {
+        matches!(
+            State::from_u8(PROBE.load(Ordering::Acquire)),
+            State::Recovered | State::FlushingRecovery | State::RecoveryUnconfirmed
+        )
+    }
+
     pub(super) fn poll_recovered() {
         if State::from_u8(PROBE.load(Ordering::Acquire)) != State::Recovered {
             return;
@@ -407,6 +527,7 @@ mod gpu_probe {
         );
         PROBE.store(next as u8, Ordering::Release);
         if finish_effect == Effect::ClearMarker {
+            super::boot_marker::sync(Renderer::Auto, true);
             remove_marker();
         } else {
             eprintln!(

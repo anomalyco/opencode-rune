@@ -12,7 +12,7 @@ use super::rows::{self, cmd_name, slow};
 use super::{Msg, Stamp, Writer, ran, stats, with_unsynced};
 use crate::machine::draft_gc::{self, BLOB_GRACE_MS, DraftGcEvent, STARTUP_COLLECT_DELAY_MS};
 use crate::machine::write_behind::WriteBehindEvent;
-use crate::native::{SharedQueue, boot_record, import, lock_queue, schema, search};
+use crate::native::{SharedQueue, boot_record, handoff_packet, import, lock_queue, schema, search};
 use crate::{FlushReason, Loaded};
 
 /// Quiet delay before running background FTS5 indexing after a commit dirties a draft or copy;
@@ -161,6 +161,9 @@ impl Writer {
                     let _ = step_idle_heap(&mut idle_heap, IdleHeapEvent::Work);
                     rune_core::marks::mark("writer.flush");
                     let report = self.flush(reason, started);
+                    if reason == FlushReason::UpdateRestart {
+                        self.write_boot_handoff();
+                    }
                     reply.send(report).ok();
                     rune_core::marks::mark("writer.flushed");
                 }
@@ -179,6 +182,13 @@ impl Writer {
                     if self.tracer.is_enabled() {
                         let wal_bytes = self.wal_file.len(&self.conn);
                         self.tracer.report_final(wal_bytes);
+                    }
+                    let handoff = self.pending_handoff.take();
+                    // Close SQLite and `-wal` handles before re-stamping `<db>-handoff` so OS
+                    // close-time mtime updates settle before the relaunch validates the stamp.
+                    drop(self);
+                    if let Some((db, bytes)) = handoff {
+                        handoff_packet::write(&db, &bytes);
                     }
                     rune_core::marks::mark("writer.stopped");
                     return;
@@ -255,6 +265,30 @@ impl Writer {
             }
         }
         true
+    }
+
+    /// Serializes the current boot packet without writing to SQLite and writes `<db>-handoff`
+    /// atomically so an update relaunch can serve Stage A without opening SQLite.
+    fn write_boot_handoff(&mut self) {
+        let Some(db) = self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let bytes = if self.wal.is_clean() && self.stamp == Stamp::Carried {
+            boot_record::from_sqlite(&self.conn)
+                .ok()
+                .flatten()
+                .or_else(|| boot_record::build_bytes(&self.conn, false).ok().map(|(b, _)| b))
+        } else {
+            boot_record::build_bytes(&self.conn, false).ok().map(|(b, _)| b)
+        };
+        let Some(bytes) = bytes else {
+            self.pending_handoff = None;
+            return;
+        };
+        if handoff_packet::write(&db, &bytes) {
+            rune_core::marks::mark("writer.boot_handoff");
+            self.pending_handoff = Some((db, bytes));
+        }
     }
 
     pub(super) fn arm_search_index(&mut self) {

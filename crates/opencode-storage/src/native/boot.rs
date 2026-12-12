@@ -17,6 +17,7 @@ use std::time::Instant;
 use rusqlite::Connection;
 
 use super::boot_record::{self, BootPacket, BootSource, FastBoot};
+use super::handoff_packet;
 use super::import::{self, ImportSummary};
 use super::writer::OpenJournal;
 use super::{Backend, StorageConfig, journal, writer};
@@ -208,68 +209,88 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
     // record, or a first-run screen when the file can't even be read.
     let mut held: Option<BootPacket> = None;
     let mut owe = Owe { want_journal: true, ..Owe::default() };
-    match boot_record::read_raw(&config.path) {
-        FastBoot::Record(bytes) => {
-            report.raw_read_ns = ns(t0);
-            let t = Instant::now();
-            report.boot_bytes = bytes.len();
-            match BootPacket::parse(bytes) {
-                Some(mut p) => {
-                    report.decode_ns = ns(t);
-                    report.boot_source = BootSource::Raw;
-                    report.plugin_bytes = p.plugin_bytes();
-                    p.source = BootSource::Raw;
-                    p.read_ns = report.raw_read_ns;
-                    p.decode_ns = report.decode_ns;
-                    report.stage_a_ns = ns(t0);
-                    owe.hint = owned_journal(&p);
-                    // A record that names a journal waits for it (after the claim): what it holds
-                    // may be newer than the record, and the first frame shows the newer. One that
-                    // names none (the first launch after the update) has nothing to wait for: the
-                    // journal is reserved beside the first frame, before the first key.
-                    // A relaunch's read waits too: its old copy may still save (`profile::hold`).
-                    if owe.hint.is_some() || profile::relaunch() {
-                        owe.packet = Some(p);
-                    } else {
-                        packet = Some(p.clone());
-                        send(p);
-                    }
-                }
-                None => report.raw_miss = Some("torn record"),
-            }
-        }
-        FastBoot::Checkpointed(bytes) => {
-            report.raw_miss = Some("the WAL holds frames");
-            held = BootPacket::parse(bytes).map(|mut p| {
-                p.source = BootSource::Checkpoint;
-                p
-            });
-            owe.hint = held.as_ref().and_then(owned_journal);
-        }
-        FastBoot::Denied => {
-            report.raw_miss = Some("another process holds the file");
-            held = Some(BootPacket::held_empty());
-        }
-        // A new profile with no files of Rune's own to import: the first frame needn't wait for
-        // the database to be made (its schema takes ~13,000 µs). It is a first run, or, where
-        // Desktop left a database, what Desktop had open: read from Desktop's file here (in place
-        // when Desktop isn't writing it: a few state rows), and committed by stage B's import once
-        // the database exists (`owe.seed`). The journal is reserved beside the first frame; keys
-        // before it are held for it (`journal::hold`).
-        FastBoot::UseSqlite(why) if why == "no database file" && no_legacy_files(&config) => {
-            report.raw_miss = Some(why);
-            // Only an open that imports commits a seed.
-            let collected = config.import.as_ref().map(|import| super::seed::collect(&config.official, &config.path.parent().map_or_else(|| import.dir.clone(), std::path::Path::to_path_buf), (config.clock)()));
-            rune_core::marks::mark("storage.seed.read");
-            let p = collected.as_ref().and_then(super::seed::Collected::packet).unwrap_or_default();
-            owe.seed = collected;
-            report.boot_bytes = p.len();
-            report.plugin_bytes = p.plugin_bytes();
-            report.stage_a_ns = ns(t0);
+    let mut from_handoff = false;
+    let handoff = (!profile::relaunch()).then(|| handoff_packet::take(&config.path)).flatten();
+    if let Some(mut p) = handoff {
+        from_handoff = true;
+        report.raw_read_ns = ns(t0);
+        report.boot_bytes = p.len();
+        report.boot_source = BootSource::Raw;
+        report.plugin_bytes = p.plugin_bytes();
+        p.source = BootSource::Raw;
+        p.read_ns = report.raw_read_ns;
+        report.stage_a_ns = ns(t0);
+        owe.hint = owned_journal(&p);
+        if owe.hint.is_some() {
+            owe.packet = Some(p);
+        } else {
             packet = Some(p.clone());
             send(p);
         }
-        FastBoot::UseSqlite(why) => report.raw_miss = Some(why),
+    } else {
+        match boot_record::read_raw(&config.path) {
+            FastBoot::Record(bytes) => {
+                report.raw_read_ns = ns(t0);
+                let t = Instant::now();
+                report.boot_bytes = bytes.len();
+                match BootPacket::parse(bytes) {
+                    Some(mut p) => {
+                        report.decode_ns = ns(t);
+                        report.boot_source = BootSource::Raw;
+                        report.plugin_bytes = p.plugin_bytes();
+                        p.source = BootSource::Raw;
+                        p.read_ns = report.raw_read_ns;
+                        p.decode_ns = report.decode_ns;
+                        report.stage_a_ns = ns(t0);
+                        owe.hint = owned_journal(&p);
+                        // A record that names a journal waits for it (after the claim): what it holds
+                        // may be newer than the record, and the first frame shows the newer. One that
+                        // names none (the first launch after the update) has nothing to wait for: the
+                        // journal is reserved beside the first frame, before the first key.
+                        // A relaunch's read waits too: its old copy may still save (`profile::hold`).
+                        if owe.hint.is_some() || profile::relaunch() {
+                            owe.packet = Some(p);
+                        } else {
+                            packet = Some(p.clone());
+                            send(p);
+                        }
+                    }
+                    None => report.raw_miss = Some("torn record"),
+                }
+            }
+            FastBoot::Checkpointed(bytes) => {
+                report.raw_miss = Some("the WAL holds frames");
+                held = BootPacket::parse(bytes).map(|mut p| {
+                    p.source = BootSource::Checkpoint;
+                    p
+                });
+                owe.hint = held.as_ref().and_then(owned_journal);
+            }
+            FastBoot::Denied => {
+                report.raw_miss = Some("another process holds the file");
+                held = Some(BootPacket::held_empty());
+            }
+            // A new profile with no files of Rune's own to import: the first frame needn't wait for
+            // the database to be made (its schema takes ~13,000 µs). It is a first run, or, where
+            // Desktop left a database, what Desktop had open: read from Desktop's file here (in place
+            // when Desktop isn't writing it: a few state rows), and committed by stage B's import once
+            // the database exists (`owe.seed`). The journal is reserved beside the first frame; keys
+            // before it are held for it (`journal::hold`).
+            FastBoot::UseSqlite(why) if why == "no database file" && no_legacy_files(&config) => {
+                report.raw_miss = Some(why);
+                // Only an open that imports commits a seed.
+                let collected = config.import.as_ref().map(|import| super::seed::collect(&config.official, &config.path.parent().map_or_else(|| import.dir.clone(), std::path::Path::to_path_buf), (config.clock)()));
+                rune_core::marks::mark("storage.seed.read");
+                let p = collected.as_ref().and_then(super::seed::Collected::packet).unwrap_or_default();
+                owe.seed = collected;
+                report.boot_bytes = p.len();
+                report.plugin_bytes = p.plugin_bytes();
+                report.stage_a_ns = ns(t0);
+                packet = Some(p.clone());
+                send(p);
+            }
+            FastBoot::UseSqlite(why) => report.raw_miss = Some(why),
+        }
     }
     // SQLite takes the file's lock, and the journal is written: not before this process is the
     // app's one instance.
@@ -284,6 +305,26 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
     match profile::hold(&config, &mut report, t0, send, &mut owe, &mut packet, &mut held) {
         profile::Hold::Go => {}
         profile::Hold::Memory(why) => return profile::in_memory(&mut report, t0, send, &mut owe, packet, held, why),
+    }
+    // Once this process holds the profile lease (for example after an update relaunch waited for
+    // the old copy to finish closing), accept a freshly stamped `<db>-handoff` so Stage A skips
+    // opening SQLite and rebuilding `boot_record` on the launch critical path.
+    if packet.is_none() && owe.packet.is_none() {
+        from_handoff = false;
+        let t_handoff = Instant::now();
+        if let Some(mut p) = handoff_packet::take(&config.path) {
+            from_handoff = true;
+            report.raw_read_ns = ns(t_handoff);
+            report.raw_miss = None;
+            report.boot_bytes = p.len();
+            report.boot_source = BootSource::Raw;
+            report.plugin_bytes = p.plugin_bytes();
+            p.source = BootSource::Raw;
+            p.read_ns = report.raw_read_ns;
+            owe.hint = owned_journal(&p);
+            owe.packet = Some(p);
+            held = None;
+        }
     }
     // The record names the journal's place: mapped here, so the windows get their packet without
     // SQLite in the way (another process may hold its lock). A place that doesn't hold it any
@@ -366,7 +407,10 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
             let cache = super::shared(cache);
             let wal_dirty = report.boot_source != BootSource::Raw
                 || boot_record::wal_len(&std::path::PathBuf::from(format!("{}-wal", config.path.display()))) > 0;
-            let w = writer::Writer::new(conn, cache.clone(), config.clock, deferred, wal_dirty, owe.journal, report.created);
+            let mut w = writer::Writer::new(conn, cache.clone(), config.clock, deferred, wal_dirty, owe.journal, report.created);
+            if from_handoff && wal_dirty {
+                w.mark_boot_stale();
+            }
             (Storage::from_parts(cache, Backend::parked(w)), report)
         }
         Err(e) => {
