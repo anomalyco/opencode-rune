@@ -306,8 +306,9 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let e = crate::experiments::stream_edge_for(s.knobs(), suppress_decorative);
     let growth_spring = if suppress_decorative { rune::Spring::NONE } else { crate::knobs::growth(s.knobs()) };
     let specs = t.map(|t| rows(s, t)).unwrap_or_default();
-    let working_foot = crate::working::LANE - crate::working::LANE_TEXT_TOP - crate::working::LINE;
-    let fade_floor = (crate::jump::fade(s, lane) - working_foot).max(crate::jump::fade(s, 0.0));
+    // A pending prompt can end in a caption instead of a Working lane. Keep
+    // the full fade clear even then, without moving the tail when pills appear.
+    let fade_floor = crate::jump::fade(s, crate::jump::lane(true).max(lane));
     let scroll_key = format!("scroll-{id}");
     let select_key = scroll_key.clone();
     // Follow the live split. The start-edge hold in packages/app/src/session/timeline/virtualizer.tsx
@@ -539,14 +540,18 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let more_above = s.more_above(id);
     let nested = t.is_none() && s.partial_output(id).is_some();
     let has_inline_header = header.is_some();
-    // What this scrollport has, for the opt-in fast-scroll veto probe (one store per build).
-    marks.set_scroll_facts(crate::recall::ScrollFacts::timeline(
+    // Record the scrollport's structure for the fast-scroll probe and composer launches.
+    let mut facts = crate::recall::ScrollFacts::timeline(
         top > 0.0 || has_inline_header,
         has_inline_header,
         t.map(|_| eager),
         nested,
         more_above,
-    ));
+    );
+    if lane > 0.0 {
+        facts.0 |= crate::recall::ScrollFacts::ACTIVITY_LANE;
+    }
+    marks.set_scroll_facts(facts);
     let top_slot = header.or_else(|| {
         (top > 0.0).then(|| {
             el().key("header-spacer")
