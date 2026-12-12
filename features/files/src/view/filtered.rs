@@ -46,13 +46,13 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
             .child(text(opencode_i18n::t!("palette.empty")).font(UI_SMALL).color(p.muted));
     };
     let count = filtered.len();
-    let highlighted_idx: Option<usize> = s
+    let matched_path: Option<String> = s
         .files()
         .sessions
         .get(session_id)
         .and_then(|w| w.highlighted_filter_path.as_deref())
-        .and_then(|hp| filtered.iter().position(|p| p == hp))
-        .or(Some(0));
+        .filter(|hp| filtered.iter().any(|p| p == hp))
+        .map(str::to_owned);
     let keys_vec = Rc::clone(&filtered);
     let act_owned = active_path.map(str::to_owned);
     let pal = *p;
@@ -69,7 +69,7 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
             move |_s: &H, i| Cow::Owned(format!("ff:{}", keys_vec[i])),
             move |_s: &H, i| {
                 let path = &filtered[i];
-                let highlighted = Some(i) == highlighted_idx;
+                let highlighted = matched_path.as_deref().map_or(i == 0, |hp| hp == path);
                 let active = act_owned.as_deref() == Some(path.as_str());
                 let on = active || highlighted;
                 let trimmed = opencode_kit::path::trim(path);

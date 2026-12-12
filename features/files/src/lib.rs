@@ -189,6 +189,7 @@ struct FilteredCacheEntry {
     query: String,
     dir_ver: (usize, u64),
     search_stamp: u64,
+    locale_id: &'static str,
     keys_version: u64,
     list: std::rc::Rc<[String]>,
 }
@@ -421,12 +422,10 @@ impl SessionFiles {
         let q = query.trim();
         let dir_ver = self.dir_binding.version();
         let s_stamp = search_stamp(&self.search);
-        if let Some(hit) = self
-            .filtered_cache
-            .borrow()
-            .as_ref()
-            .filter(|c| c.dir_ver == dir_ver && c.search_stamp == s_stamp && c.query == q)
-        {
+        let locale_id = opencode_i18n::locale().id();
+        if let Some(hit) = self.filtered_cache.borrow().as_ref().filter(|c| {
+            c.dir_ver == dir_ver && c.search_stamp == s_stamp && c.locale_id == locale_id && c.query == q
+        }) {
             return (std::rc::Rc::clone(&hit.list), hit.keys_version);
         }
         let mut pool: Vec<String> = self.search.found().to_vec();
@@ -449,6 +448,7 @@ impl SessionFiles {
             query: q.to_owned(),
             dir_ver,
             search_stamp: s_stamp,
+            locale_id,
             keys_version,
             list: std::rc::Rc::clone(&list),
         });

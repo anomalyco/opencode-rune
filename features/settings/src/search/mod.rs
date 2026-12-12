@@ -203,7 +203,7 @@ pub fn find_by_id(s: &dyn SettingsHost, id: &str) -> Option<Entry> {
     cache::find_by_id(s, id)
 }
 
-pub(super) fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs) -> Vec<Entry> {
+fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs) -> Vec<Entry> {
     let mut out = Vec::new();
     let servers = &inputs.servers;
     let selected = &inputs.selected;
