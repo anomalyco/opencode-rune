@@ -60,54 +60,86 @@ pub(super) fn running_shells_stamp(s: &App, shown: &str) -> (bool, u64) {
     (on, sum)
 }
 
-/// Narrow structural session stamp covering everything rendered by `timeline-area`,
-/// `timeline-fade`, `composer-dock`, and non-cost `session-header` chrome for `id`, explicitly
-/// excluding `SessionInfo.cost` and token usage (and excluding `updated` for root sessions) so
-/// `session.usage.updated` ticks invalidate only `session-header-context`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChromeKey {
+    sessions_structural: (u64, u64), running: (u64, u64), stops: (u64, u64), inboxes: (u64, u64),
+    starts: (u64, u64), menus: (u64, u64), checkout: (u64, u64), projects: (u64, u64),
+    new_worktree: (u64, u64), sandboxes: u64, source: (u64, u64), unsent: (u64, u64),
+}
+
+struct ChromeEntry {
+    id: String, key: ChromeKey, transcript_ver: Option<(u64, u64)>, has_info: bool, checked_idle: bool, stamp: u64,
+}
+
+/// Narrow structural session stamp covering `timeline-area`, `timeline-fade`, `composer-dock`, and
+/// non-cost `session-header` chrome for `id` (excluding `SessionInfo.cost`/usage). Memoized per
+/// `(id, ChromeKey)` so streaming ticks return in O(1) while preserving `Tracked` subscriptions.
 pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
+    use rune::Tracked;
     use std::hash::{Hash, Hasher};
+    const CAP: usize = 4;
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::VecDeque<ChromeEntry>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    let key = ChromeKey {
+        sessions_structural: crate::session_cost::sessions_structural_version(s),
+        running: (Tracked::id(&s.running), Tracked::version(&s.running)),
+        stops: (Tracked::id(&s.stops), Tracked::version(&s.stops)),
+        inboxes: (Tracked::id(&s.inboxes), Tracked::version(&s.inboxes)),
+        starts: (Tracked::id(&s.queue.starts), Tracked::version(&s.queue.starts)),
+        menus: (s.kernel.slots.cell_id(&crate::session_menu::MENUS), s.kernel.slots.version(&crate::session_menu::MENUS)),
+        checkout: (Tracked::id(s.checkout.tracked()), Tracked::version(s.checkout.tracked())),
+        projects: (Tracked::id(&s.projects), Tracked::version(&s.projects)),
+        new_worktree: (s.kernel.slots.cell_id(&crate::new_worktree::NEW_WORKTREE), s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE)),
+        sandboxes: opencode_kit::model::project_sandboxes_version(),
+        source: (Tracked::id(&s.source), Tracked::version(&s.source)),
+        unsent: (Tracked::id(&s.unsent), Tracked::version(&s.unsent)),
+    };
+    let hit = CACHE.with_borrow(|entries| {
+        entries.iter().find(|e| e.id == id && e.key == key).and_then(|e| {
+            e.transcript_ver
+                .is_none_or(|t| t == (Tracked::id(&s.transcripts), s.own_transcript_version(id)))
+                .then_some((e.stamp, e.has_info, e.checked_idle))
+        })
+    });
+    if let Some((stamp, has_info, checked_idle)) = hit {
+        let _ = (&*s.stops, &*s.running, &*s.queue.starts, s.kernel.slots.get(&crate::session_menu::MENUS), crate::servers::runtime::active(s));
+        if has_info { let _ = (&*s.projects, s.kernel.slots.get(&crate::new_worktree::NEW_WORKTREE)); }
+        if checked_idle { let _ = (&*s.inboxes, &*s.source, &*s.unsent); }
+        return stamp;
+    }
     let mut h = std::hash::DefaultHasher::new();
     let info = s.session_untracked(id);
-    let busy = s.session_busy(id);
-    let executing = s.session_executing(id);
+    let (busy, executing) = (s.session_busy(id), s.session_executing(id));
     let dir = s.queue.starts.directory(id).or_else(|| info.map(|i| i.directory.as_str()));
-    let generating = s
-        .kernel
-        .slots
-        .get(&crate::session_menu::MENUS)
-        .generating(crate::servers::runtime::active(s), id);
+    let generating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), id);
     (id, info.is_some(), dir, busy, executing, generating).hash(&mut h);
+    let mut subagent_needs_t = false;
     if let Some(i) = info {
         let model = i.model.as_deref();
         let proj_id = crate::plugin_host::services::session::session_project_id(s, i);
-        // Subagent status bar (`subagents::reply::status_line`) displays outcome, elapsed duration
-        // (`busy`/`idle`/`created`/`updated`), and fallback transcript model when `info.model` is unset.
         let subagent_dock = i.parent.is_some().then(|| {
-            (
-                s.subtree_running(&i.id),
-                i.outcome_str(),
-                i.busy,
-                i.idle,
-                i.created,
-                i.updated,
-                model.is_none_or(|m| m.id.is_empty()).then(|| s.own_transcript_version(&i.id)),
-            )
+            subagent_needs_t = model.is_none_or(|m| m.id.is_empty());
+            (s.subtree_running(&i.id), i.outcome_str(), i.busy, i.idle, i.created, i.updated, subagent_needs_t.then(|| s.own_transcript_version(&i.id)))
         });
-        (
-            &*i.title,
-            i.parent.as_deref(),
-            i.project.as_str(),
-            proj_id,
-            i.revert(),
-            i.archived(),
-            i.agent.as_str(),
-            model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())),
-            subagent_dock,
-        )
-            .hash(&mut h);
+        (&*i.title, i.parent.as_deref(), i.project.as_str(), proj_id, i.revert(), i.archived(), i.agent.as_str(), model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())), subagent_dock).hash(&mut h);
         super::super::header::hash_ancestors(s, i, &mut h);
     }
-    h.finish()
+    let stamp = h.finish();
+    let stops = Tracked::untracked(&s.stops);
+    let checked_idle = !stops.pending(id) && !Tracked::untracked(&s.running).contains(id);
+    let transcript_ver = ((checked_idle && !stops.has(id)) || subagent_needs_t).then(|| (Tracked::id(&s.transcripts), s.own_transcript_version(id)));
+    CACHE.with_borrow_mut(|entries| {
+        if let Some(pos) = entries.iter().position(|e| e.id == id) {
+            let e = &mut entries[pos];
+            e.key = key; e.transcript_ver = transcript_ver; e.has_info = info.is_some(); e.checked_idle = checked_idle; e.stamp = stamp;
+        } else {
+            if entries.len() >= CAP { entries.pop_front(); }
+            entries.push_back(ChromeEntry { id: id.to_owned(), key, transcript_ver, has_info: info.is_some(), checked_idle, stamp });
+        }
+    });
+    stamp
 }
 
 /// Narrow stamp of descendant subagent `SessionInfo` fields read by `AgentRowsHost::session_info`
@@ -117,11 +149,7 @@ pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
 /// never rebuild `timeline-area` or `timeline-fade`.
 pub(super) fn subagent_children_stamp(s: &App, shown: &str, lineage: (u64, u64)) -> u64 {
     use std::hash::{Hash, Hasher};
-    struct CacheEntry {
-        lineage: (u64, u64),
-        shown: String,
-        indices: Vec<usize>,
-    }
+    struct CacheEntry { lineage: (u64, u64), shown: String, indices: Vec<usize> }
     const CAP: usize = 4;
     thread_local! {
         static CACHE: std::cell::RefCell<std::collections::VecDeque<CacheEntry>> =
@@ -165,20 +193,7 @@ pub(super) fn subagent_children_stamp(s: &App, shown: &str, lineage: (u64, u64))
         kids.len().hash(&mut h);
         for &i in kids {
             if let Some(info) = sessions.get(i) {
-                (
-                    info.id.as_str(),
-                    &*info.title,
-                    info.agent.as_str(),
-                    info.revert(),
-                    info.outcome_str(),
-                    info.busy,
-                    info.idle,
-                    info.created,
-                    info.updated,
-                    agent_rows.child_stamp(&info.id),
-                    agent_rows.is_child_running(&info.id).then(|| agent_rows.polled_ms()),
-                )
-                    .hash(&mut h);
+                (info.id.as_str(), &*info.title, info.agent.as_str(), info.revert(), info.outcome_str(), info.busy, info.idle, info.created, info.updated, agent_rows.child_stamp(&info.id), agent_rows.is_child_running(&info.id).then(|| agent_rows.polled_ms())).hash(&mut h);
             }
         }
         h.finish()
@@ -195,21 +210,10 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     use opencode_kit::model::{Message, NoticeKind, Part};
     #[derive(Clone, Copy)]
-    struct TailCursor {
-        part_idx: u32,
-        part_gen: u64,
-        append_epoch: u64,
-        scanned_bytes: usize,
-    }
+    struct TailCursor { part_idx: u32, part_gen: u64, append_epoch: u64, scanned_bytes: usize }
     struct RefCacheEntry {
-        t_cell_id: u64,
-        shown: String,
-        own_ver: u64,
-        msg_len: usize,
-        overflow: bool,
-        ids: Vec<String>,
-        tail_msg_id: String,
-        tail_cursors: Vec<TailCursor>,
+        t_cell_id: u64, shown: String, own_ver: u64, msg_len: usize, overflow: bool,
+        ids: Vec<String>, tail_msg_id: String, tail_cursors: Vec<TailCursor>,
     }
     const CAP: usize = 4;
     const MAX_IDS: usize = 64;
@@ -264,19 +268,8 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
         let agent_rows = s.kernel.slots.untracked(&crate::agent_rows::AGENT_ROWS);
         (sid, crate::session_state::is_missing(s, sid), agent_rows.child_stamp(sid), agent_rows.is_child_running(sid).then(|| agent_rows.polled_ms())).hash(h);
         if let Some(i) = s.session_untracked(sid) {
-            (
-                true,
-                &*i.title,
-                i.agent.as_str(),
-                i.revert(),
-                i.archived(),
-                i.outcome_str(),
-                (i.busy, i.idle, i.created, i.updated, i.directory.as_str(), i.project.as_str()),
-            )
-                .hash(h);
-        } else {
-            false.hash(h);
-        }
+            (true, &*i.title, i.agent.as_str(), i.revert(), i.archived(), i.outcome_str(), (i.busy, i.idle, i.created, i.updated, i.directory.as_str(), i.project.as_str())).hash(h);
+        } else { false.hash(h); }
     }
     let t_cell_id = rune::Tracked::id(&s.transcripts);
     let own_ver = s.own_transcript_version(shown);
@@ -333,14 +326,8 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
                                 entries.pop_front();
                             }
                             entries.push_back(RefCacheEntry {
-                                t_cell_id,
-                                shown: shown.to_owned(),
-                                own_ver: 0,
-                                msg_len: 0,
-                                overflow: false,
-                                ids: Vec::new(),
-                                tail_msg_id: String::new(),
-                                tail_cursors: Vec::new(),
+                                t_cell_id, shown: shown.to_owned(), own_ver: 0, msg_len: 0,
+                                overflow: false, ids: Vec::new(), tail_msg_id: String::new(), tail_cursors: Vec::new(),
                             });
                             entries.len() - 1
                         }
@@ -386,49 +373,22 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
                                         continue;
                                     }
                                     let next_cursor = match part {
-                                        Part::Text { text } => {
-                                            let epoch = t.text_append_proof(mi, pi).map_or(0, |p| p.epoch.get());
+                                        Part::Text { text } | Part::Reasoning { text, .. } => {
+                                            let epoch = if matches!(part, Part::Text { .. }) {
+                                                t.text_append_proof(mi, pi).map_or(0, |p| p.epoch.get())
+                                            } else {
+                                                t.reasoning_append_proof(mi, pi).map_or(0, |p| p.epoch.get())
+                                            };
                                             if let Some(live) = text.as_live_str() {
-                                                if let Some(c) = prev
-                                                    && epoch != 0
-                                                    && c.append_epoch == epoch
-                                                    && live.len() >= c.scanned_bytes
-                                                {
+                                                if let Some(c) = prev && epoch != 0 && c.append_epoch == epoch && live.len() >= c.scanned_bytes {
                                                     let win = scan_window_start(live, c.scanned_bytes);
-                                                    if live[win..].contains("ses_") {
-                                                        scan_text(&mut entry.ids, &mut entry.overflow, shown, live);
-                                                    }
+                                                    if live[win..].contains("ses_") { scan_text(&mut entry.ids, &mut entry.overflow, shown, live); }
                                                 } else {
                                                     scan_text(&mut entry.ids, &mut entry.overflow, shown, live);
                                                 }
                                                 TailCursor { part_idx: pi as u32, part_gen, append_epoch: epoch, scanned_bytes: live.len() }
                                             } else {
-                                                if text.may_have_session_id() {
-                                                    scan_text(&mut entry.ids, &mut entry.overflow, shown, &text.as_cow());
-                                                }
-                                                TailCursor { part_idx: pi as u32, part_gen, append_epoch: 0, scanned_bytes: 0 }
-                                            }
-                                        }
-                                        Part::Reasoning { text, .. } => {
-                                            let epoch = t.reasoning_append_proof(mi, pi).map_or(0, |p| p.epoch.get());
-                                            if let Some(live) = text.as_live_str() {
-                                                if let Some(c) = prev
-                                                    && epoch != 0
-                                                    && c.append_epoch == epoch
-                                                    && live.len() >= c.scanned_bytes
-                                                {
-                                                    let win = scan_window_start(live, c.scanned_bytes);
-                                                    if live[win..].contains("ses_") {
-                                                        scan_text(&mut entry.ids, &mut entry.overflow, shown, live);
-                                                    }
-                                                } else {
-                                                    scan_text(&mut entry.ids, &mut entry.overflow, shown, live);
-                                                }
-                                                TailCursor { part_idx: pi as u32, part_gen, append_epoch: epoch, scanned_bytes: live.len() }
-                                            } else {
-                                                if text.may_have_session_id() {
-                                                    scan_text(&mut entry.ids, &mut entry.overflow, shown, &text.as_cow());
-                                                }
+                                                if text.may_have_session_id() { scan_text(&mut entry.ids, &mut entry.overflow, shown, &text.as_cow()); }
                                                 TailCursor { part_idx: pi as u32, part_gen, append_epoch: 0, scanned_bytes: 0 }
                                             }
                                         }
@@ -535,24 +495,30 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     let (stopped, stop_pending) = (stops.has(shown), stops.pending(shown));
     let start_label = rune::Tracked::untracked(&s.queue.starts).status(shown);
 
+    // Read `s.pending` through `Tracked` so reactivity is preserved while skipping `pending_for`
+    // (zero `Vec` allocation and zero lineage walk) whenever no pending requests exist.
+    let pending_empty = s.pending.is_empty();
     let (live, executing, waiting, awaited, pending_stamp, has_secret_form) = {
         let _paused = rune::tracked::Paused::new();
-        let family = s.pending_for(shown);
-        let mut ph = DefaultHasher::new();
-        family.len().hash(&mut ph);
-        let mut secret = false;
-        for p in &family {
-            (p.id(), p.session(), std::mem::discriminant(*p)).hash(&mut ph);
-            if matches!(p, opencode_kit::model::Pending::Form { .. }) {
-                secret = true;
+        let (pending_stamp, secret) = if pending_empty {
+            (0, false)
+        } else {
+            let family = s.pending_for(shown);
+            let mut ph = DefaultHasher::new();
+            family.len().hash(&mut ph);
+            let mut secret = false;
+            for p in &family {
+                (p.id(), p.session(), std::mem::discriminant(*p)).hash(&mut ph);
+                if matches!(p, opencode_kit::model::Pending::Form { .. }) { secret = true; }
             }
-        }
+            (if family.is_empty() { 0 } else { ph.finish() }, secret)
+        };
         (
             session_view::TimelineHost::is_session_live(s, shown),
             session_view::TimelineHost::is_session_executing(s, shown),
             session_view::TimelineHost::session_waiting(s, shown),
             session_view::TimelineHost::subagents_awaited(s, shown),
-            if family.is_empty() { 0 } else { ph.finish() },
+            pending_stamp,
             secret,
         )
     };
@@ -561,21 +527,7 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     // invalidated `fade_inputs` bits.
     let fully_projected = session_view::timeline::is_fully_projected(s, shown);
     let at_end = (live || !fully_projected) && ends.at_end(shown);
-
-    let inbox_stamp = match rune::Tracked::untracked(&s.inboxes).get(shown) {
-        None => 0u64,
-        Some(ib) => {
-            let mut ih = DefaultHasher::new();
-            (ib.synced, ib.compaction.as_deref(), ib.items.len()).hash(&mut ih);
-            for item in &ib.items {
-                (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len()).hash(&mut ih);
-            }
-            for n in ib.waiting_notices() {
-                (n.id.as_str(), std::mem::discriminant(&n.kind)).hash(&mut ih);
-            }
-            ih.finish()
-        }
-    };
+    let inbox_stamp = session_inbox_stamp(s, shown);
 
     let turn_diffs = rune::Tracked::untracked(&s.turn_diffs).session_stamp(shown);
     let partial_len = rune::Tracked::untracked(&s.opening)
@@ -639,6 +591,46 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     )
         .hash(&mut h);
     h.finish()
+}
+
+/// O(1)-on-steady-stream per-session inbox content stamp cached by
+/// `(Tracked::id(&s.inboxes), Tracked::version(&s.inboxes), shown)`. Every `Inbox` mutation
+/// goes through `&mut s.inboxes` (zero interior mutability), so streaming tokens skip re-hashing
+/// multi-KB queued `item.text` bytes while unrelated inbox edits in Tab B keep Tab A's hash stable.
+fn session_inbox_stamp(s: &App, shown: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let inboxes = rune::Tracked::untracked(&s.inboxes);
+    if inboxes.is_empty() { return 0; }
+    let (cell_id, ver) = (rune::Tracked::id(&s.inboxes), rune::Tracked::version(&s.inboxes));
+    const CAP: usize = 4;
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::VecDeque<(u64, u64, String, u64)>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    CACHE.with_borrow_mut(|entries| {
+        if let Some(e) = entries.iter().find(|(cid, v, sid, _)| *cid == cell_id && *v == ver && sid == shown) {
+            return e.3;
+        }
+        let stamp = match inboxes.get(shown) {
+            None => 0u64,
+            Some(ib) => {
+                let mut ih = DefaultHasher::new();
+                (ib.synced, ib.compaction.as_deref(), ib.items.len()).hash(&mut ih);
+                for item in &ib.items {
+                    (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len()).hash(&mut ih);
+                }
+                for n in ib.waiting_notices() { (n.id.as_str(), std::mem::discriminant(&n.kind)).hash(&mut ih); }
+                ih.finish()
+            }
+        };
+        if let Some(pos) = entries.iter().position(|(cid, _, sid, _)| *cid == cell_id && sid == shown) {
+            entries[pos].1 = ver; entries[pos].3 = stamp;
+        } else {
+            if entries.len() >= CAP { entries.pop_front(); }
+            entries.push_back((cell_id, ver, shown.to_owned(), stamp));
+        }
+        stamp
+    })
 }
 
 const MEDIA_FILES: u8 = 1 << 0;
