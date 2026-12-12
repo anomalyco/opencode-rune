@@ -324,10 +324,10 @@ pub(crate) fn unread_rgba(
 }
 
 /// Single-character ASCII monogram supported by the pre-baked `Style::Desktop` raster path.
-pub(crate) fn desktop_monogram_char(letter: &str) -> Option<char> {
-    let mut chars = letter.chars();
-    let ch = chars.next()?;
-    (chars.next().is_none() && (ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '?')).then_some(ch)
+/// Maps `None` to `'?'` and folds ASCII lowercase to uppercase without allocating a `String`.
+pub(crate) fn desktop_monogram_char(first: Option<char>) -> Option<char> {
+    let ch = first.unwrap_or('?').to_ascii_uppercase();
+    (ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '?').then_some(ch)
 }
 
 /// Symmetric shadow apron in device pixels for light-mode `Style::Desktop` tiles (`0` in dark mode).
