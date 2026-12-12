@@ -415,10 +415,6 @@ impl Backend {
         }
     }
 
-    pub(crate) fn close(&self) -> FlushReport {
-        self.close_with(FlushReason::Quit)
-    }
-
     pub(crate) fn close_with(&self, reason: FlushReason) -> FlushReport {
         let report = self.flush(reason, Duration::from_secs(2));
         // Before the writer stops (its repage may move pages): the journal is clean only once

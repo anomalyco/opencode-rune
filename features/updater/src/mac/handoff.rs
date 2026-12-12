@@ -11,7 +11,8 @@
 //!    (terminating any stale sibling at the same bundle path), registers the swapped bundle via
 //!    in-process `LSRegisterURL`, and relaunches via `NSWorkspace`
 //!    `openApplicationAtURL:configuration:completionHandler:` with
-//!    `createsNewApplicationInstance = NO` so macOS reuses any pinned ("Keep in Dock") Dock tile.
+//!    `createsNewApplicationInstance = NO` so macOS reuses any pinned ("Keep in Dock") Dock tile
+//!    (falling back to `YES` if another running copy at a different path intercepts launch).
 //! 4. Rolls back with a second `RENAME_SWAP` if launch fails, logs microsecond milestones to
 //!    `<updates>/apply-timing.json` and `<updates>/apply.log`, and removes the displaced old
 //!    `.app` and `ready-*` directory after the new process has launched.
@@ -225,7 +226,7 @@ fn run() -> i32 {
             receipt::record_apply_failure(&a.updates, &a.version, &e);
             if a.relaunch {
                 drain_launch_services(a.wait, &a.dest);
-                open_bundle_retrying(&a.dest, &a.rest, !a.no_activate).ok();
+                open_bundle_retrying(&a.dest, &a.rest, !a.no_activate, a.wait, &timing).ok();
             }
             timing.flush_json(false, Some(&e));
             return 1;
@@ -250,7 +251,7 @@ fn run() -> i32 {
         }
 
         let clean_args = rune::tooling::without_relaunch_drops(a.rest.clone());
-        match open_bundle_retrying(&a.dest, &clean_args, !a.no_activate) {
+        match open_bundle_retrying(&a.dest, &clean_args, !a.no_activate, a.wait, &timing) {
             Ok(new_pid) => {
                 timing.mark("helper.open_returned");
                 timing.log(&format!("NSWorkspace launched {} (pid {new_pid})", a.dest.display()));
@@ -262,7 +263,7 @@ fn run() -> i32 {
                     timing.log(&format!("rollback also failed: {rb_err}"));
                 } else {
                     ls_register_bundle(&a.dest);
-                    open_bundle_retrying(&a.dest, &clean_args, !a.no_activate).ok();
+                    open_bundle_retrying(&a.dest, &clean_args, !a.no_activate, a.wait, &timing).ok();
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, &e);
                 timing.flush_json(false, Some(&e));
@@ -479,27 +480,75 @@ impl Drop for WakeRunLoop {
     }
 }
 
-fn open_bundle_retrying(dest: &Path, args: &[OsString], activate: bool) -> Result<i32, String> {
-    let mut last_err = match open_bundle_once(dest, args, activate) {
+enum OpenError {
+    WrongBundle { pid: i32, actual_path: PathBuf },
+    Failed(String),
+}
+
+impl OpenError {
+    fn into_message(self) -> String {
+        match self {
+            Self::WrongBundle { pid, actual_path } => format!(
+                "Launch Services activated wrong bundle at {} (pid {pid})",
+                actual_path.display()
+            ),
+            Self::Failed(msg) => msg,
+        }
+    }
+}
+
+fn open_bundle_retrying(
+    dest: &Path,
+    args: &[OsString],
+    activate: bool,
+    wait_pid: u32,
+    timing: &Timing,
+) -> Result<i32, String> {
+    let mut create_new = false;
+    let attempt = |create_new: &mut bool| -> Result<i32, OpenError> {
+        match open_bundle_once(dest, args, activate, *create_new, wait_pid) {
+            Ok(pid) => Ok(pid),
+            Err(OpenError::WrongBundle { pid, actual_path }) if !*create_new => {
+                timing.log(&format!(
+                    "NSWorkspace activated wrong bundle {} (pid {pid}) instead of {}; retrying with createsNewApplicationInstance=YES",
+                    actual_path.display(),
+                    dest.display(),
+                ));
+                *create_new = true;
+                open_bundle_once(dest, args, activate, true, wait_pid)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let mut last_err = match attempt(&mut create_new) {
         Ok(pid) => return Ok(pid),
         Err(e) => e,
     };
     for delay_ms in OPEN_RETRY_DELAYS_MS {
         std::thread::sleep(Duration::from_millis(delay_ms));
         ls_register_bundle(dest);
-        match open_bundle_once(dest, args, activate) {
+        match attempt(&mut create_new) {
             Ok(pid) => return Ok(pid),
             Err(e) => last_err = e,
         }
     }
-    Err(last_err)
+    Err(last_err.into_message())
 }
 
-fn open_bundle_once(dest: &Path, args: &[OsString], activate: bool) -> Result<i32, String> {
+fn open_bundle_once(
+    dest: &Path,
+    args: &[OsString],
+    activate: bool,
+    create_new: bool,
+    wait_pid: u32,
+) -> Result<i32, OpenError> {
     let path_str = dest
         .to_str()
-        .ok_or_else(|| "bundle path is not valid UTF-8".to_owned())?;
-    let (tx, rx) = mpsc::sync_channel::<Result<i32, String>>(1);
+        .ok_or_else(|| OpenError::Failed("bundle path is not valid UTF-8".to_owned()))?;
+    let expected_target = normalize_bundle_path(dest);
+    let self_pid = std::process::id() as i32;
+    let (tx, rx) = mpsc::sync_channel::<Result<i32, OpenError>>(1);
     let reply = Arc::new(Mutex::new(Some(tx)));
     let wake_rl = Arc::new(WakeRunLoop::current());
 
@@ -509,7 +558,7 @@ fn open_bundle_once(dest: &Path, args: &[OsString], activate: bool) -> Result<i3
         let config = NSWorkspaceOpenConfiguration::configuration();
         // SAFETY: standard macOS 10.15+ `NSWorkspaceOpenConfiguration` property setters.
         unsafe {
-            let _: () = msg_send![&*config, setCreatesNewApplicationInstance: Bool::NO];
+            let _: () = msg_send![&*config, setCreatesNewApplicationInstance: Bool::new(create_new)];
             let _: () = msg_send![&*config, setActivates: Bool::new(activate)];
         }
         if !args.is_empty() {
@@ -526,21 +575,44 @@ fn open_bundle_once(dest: &Path, args: &[OsString], activate: bool) -> Result<i3
         let done_reply = reply.clone();
         let done_rl = wake_rl.clone();
         let done = block2::RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
-            // SAFETY: AppKit passes null or live `NSRunningApplication`/`NSError` pointers for
-            // the duration of this completion callback.
-            let outcome = if let Some(err) = unsafe { error.as_ref() } {
-                Err(err.localizedDescription().to_string())
-            } else if let Some(running) = unsafe { app.as_ref() } {
-                // SAFETY: `processIdentifier` is a plain `pid_t` getter on a live object.
-                let pid: i32 = unsafe { msg_send![running, processIdentifier] };
-                if pid > 0 {
-                    Ok(pid)
+            let outcome = autoreleasepool(|_| {
+                // SAFETY: AppKit passes null or live `NSRunningApplication`/`NSError` pointers
+                // for the duration of this completion callback.
+                if let Some(err) = unsafe { error.as_ref() } {
+                    Err(OpenError::Failed(err.localizedDescription().to_string()))
+                } else if let Some(running) = unsafe { app.as_ref() } {
+                    // SAFETY: `processIdentifier` is a plain `pid_t` getter on a live object.
+                    let pid: i32 = unsafe { msg_send![running, processIdentifier] };
+                    if pid <= 0 {
+                        Err(OpenError::Failed(
+                            "Launch Services returned an application with no valid PID".to_owned(),
+                        ))
+                    } else if pid == self_pid || (wait_pid != 0 && pid == wait_pid as i32) {
+                        Err(OpenError::Failed(format!(
+                            "Launch Services returned stale/self PID {pid}"
+                        )))
+                    } else {
+                        // SAFETY: `bundleURL` returns nil or a live `NSURL`.
+                        let url: Option<Retained<NSURL>> = unsafe { msg_send![running, bundleURL] };
+                        let actual_path = url.and_then(|u| {
+                            // SAFETY: `path` returns nil or a live `NSString`.
+                            let path: Option<Retained<NSString>> = unsafe { msg_send![&*u, path] };
+                            path.map(|p| normalize_bundle_path(Path::new(&p.to_string())))
+                        });
+                        match actual_path {
+                            Some(actual_path) if actual_path == expected_target => Ok(pid),
+                            Some(actual_path) => Err(OpenError::WrongBundle { pid, actual_path }),
+                            None => Err(OpenError::Failed(format!(
+                                "Launch Services returned pid {pid} with no bundle URL"
+                            ))),
+                        }
+                    }
                 } else {
-                    Err("Launch Services returned an application with no valid PID".to_owned())
+                    Err(OpenError::Failed(
+                        "Launch Services returned neither an application nor an error".to_owned(),
+                    ))
                 }
-            } else {
-                Err("Launch Services returned neither an application nor an error".to_owned())
-            };
+            });
             if let Ok(mut slot) = done_reply.lock()
                 && let Some(sender) = slot.take()
             {
@@ -564,12 +636,18 @@ fn open_bundle_once(dest: &Path, args: &[OsString], activate: bool) -> Result<i3
     loop {
         match rx.try_recv() {
             Ok(outcome) => return outcome,
-            Err(mpsc::TryRecvError::Disconnected) => return Err("Launch Services callback dropped without result".to_owned()),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(OpenError::Failed(
+                    "Launch Services callback dropped without result".to_owned(),
+                ));
+            }
             Err(mpsc::TryRecvError::Empty) => {}
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return Err("timed out waiting for NSWorkspace openApplicationAtURL".to_owned());
+            return Err(OpenError::Failed(
+                "timed out waiting for NSWorkspace openApplicationAtURL".to_owned(),
+            ));
         }
         let step = rem.as_secs_f64().min(0.05);
         // SAFETY: runs the current thread's run loop in default mode for up to 50 ms so callbacks
