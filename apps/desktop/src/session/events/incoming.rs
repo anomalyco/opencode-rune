@@ -493,11 +493,11 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             return false;
         }
-        Incoming::Inbox { session, items } => {
+        Incoming::Inbox { session, since, items } => {
             if s.queue.starts.has(&session) {
                 s.promote_start(&session, None, tx);
             }
-            s.inbox_listed(&session, &items);
+            s.inbox_listed(&session, &items, since);
         }
         Incoming::Worktrees { project, directories, managed } => s.worktrees_listed(project, directories, managed),
         Incoming::Branches { directory, search, result } => return s.branches_listed(&directory, &search, result.ok()),

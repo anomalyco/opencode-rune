@@ -204,7 +204,7 @@ pub fn show_outbox(host: &mut dyn SendFailedHost) {
                 .flatten();
             let inbox = host.inboxes_mut().entry(s.session.clone()).or_default();
             match later_pos {
-                Some(at) => inbox.items.insert(at, item),
+                Some(at) => inbox.insert_at(at, item),
                 None => inbox.upsert(item),
             }
             opencode_kit::model::set_user_files(&s.id, s.files.clone());

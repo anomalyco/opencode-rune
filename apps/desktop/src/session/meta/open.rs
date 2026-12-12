@@ -558,7 +558,7 @@ impl App {
             // A session still starting has nothing to read yet (`new_session.rs`).
             Source::Live { .. } if self.queue.starts.has(id) => {}
             Source::Live { requests: Some(r), .. } => {
-                r.send(Request::Inbox(id.to_owned())).ok();
+                r.send(self.inbox_request(id)).ok();
                 if crate::plugin_host::dormant::goal_needs_wake(self, id) {
                     crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
                 }
@@ -609,7 +609,7 @@ impl App {
         if let Some(id) = &open_id {
             crate::subagents::jobs::list(self, id);
             if let Source::Live { requests: Some(r), .. } = &*self.source {
-                r.send(Request::Inbox(id.clone())).ok();
+                r.send(self.inbox_request(id.as_str())).ok();
             }
             self.list_children(id);
             self.read_open_requests(id);

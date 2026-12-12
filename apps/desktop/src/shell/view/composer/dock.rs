@@ -477,7 +477,7 @@ pub(in crate::shell::view) fn composer_dock_with(
         } else {
             let body_ver = body_hash.unwrap_or(0);
             rune::memo("composer-body", body_ver, || {
-                col().w_full().center().child(composer(s, p))
+                col().transition(Transition::none()).w_full().center().child(composer(s, p))
             })
         };
         col()

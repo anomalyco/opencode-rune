@@ -205,6 +205,7 @@ pub(crate) enum Retry {
 #[derive(Default)]
 struct ReceiptCheck {
     phase: Check,
+    since: u64,
     receipts: rune::Latest<Vec<(String, Result<receipt::Receipt, WireError>)>>,
     /// Set to `true` only after `receipts` publishes a result and before waking the window, so
     /// in-flight receipt HTTP requests never cause parked servers to spin while awaiting a reply.
@@ -584,6 +585,7 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
     }
     let waker = host.waker().unwrap_or_else(|| Arc::new(|| {}));
     for (session, ask) in sessions {
+        let since = host.inboxes().get(&session).map_or(0, Inbox::revision);
         let check = host.unsent_mut().checks.entry(session).or_default();
         if let Check::Checking { again: queued } = &mut check.phase {
             *queued |= again;
@@ -598,6 +600,7 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
             wake_inner();
         });
         check.phase = Check::Checking { again: false };
+        check.since = since;
         check.ready = ready;
         check.receipts = rune::Latest::new(notify);
         check.receipts.request(ask, move |ask| read_receipts(&|path| server.read_media_refs(path), ask));
@@ -609,18 +612,18 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
 pub fn poll_sends(host: &mut dyn SendFailedHost) -> bool {
     let mut changed = outbox::take_mail(host);
     let ready: Vec<_> = host.unsent_untracked().checks.iter()
-        .filter_map(|(session, check)| check.receipts.take().map(|r| (session.clone(), r))).collect();
+        .filter_map(|(session, check)| check.receipts.take().map(|r| (session.clone(), check.since, r))).collect();
     let mut again = false;
-    for (session, receipts) in ready {
+    for (session, since, receipts) in ready {
         again |= host.unsent_mut().checks.remove(&session).is_some_and(|c| matches!(c.phase, Check::Checking { again: true }));
-        apply_receipts(host, receipts);
+        apply_receipts(host, since, receipts);
         changed = true;
     }
     if again { check_sends_if_idle(host); }
     changed
 }
 
-fn apply_receipts(host: &mut dyn SendFailedHost, receipts: Vec<(String, Result<receipt::Receipt, WireError>)>) {
+fn apply_receipts(host: &mut dyn SendFailedHost, since: u64, receipts: Vec<(String, Result<receipt::Receipt, WireError>)>) {
     for (id, result) in receipts {
         // A newer SSE receipt always wins over an older absent read.
         if host.unsent().state(&id) != Some(State::Unconfirmed) {
@@ -637,12 +640,11 @@ fn apply_receipts(host: &mut dyn SendFailedHost, receipts: Vec<(String, Result<r
             }
             Ok(receipt::Receipt::Admitted(items)) => {
                 if let Some(session) = host.unsent().get(&id).map(|s| s.session.clone()) {
-                    let dropped: Vec<InboxItem> = {
-                        let inbox = host.inboxes_mut().entry(session.clone()).or_default();
-                        let previous = std::mem::take(&mut inbox.items);
-                        inbox.replace(&items);
-                        previous.into_iter().filter(|o| !inbox.items.iter().any(|i| i.id == o.id)).collect()
-                    };
+                    let dropped: Vec<InboxItem> = host
+                        .inboxes_mut()
+                        .entry(session.clone())
+                        .or_default()
+                        .merge_listed(&items, since);
                     let kept = host.unsent().keep_in_inbox(&session, dropped);
                     if !kept.is_empty() {
                         let inbox = host.inboxes_mut().entry(session).or_default();

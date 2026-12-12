@@ -100,7 +100,7 @@ impl crate::App {
     /// direction (`opencode#68219`).
     pub(crate) fn reread_inbox(&self, sid: &str) {
         if let crate::Source::Live { requests: Some(r), .. } = &*self.source {
-            r.send(opencode_kit::client::Request::Inbox(sid.to_owned())).ok();
+            r.send(self.inbox_request(sid)).ok();
         }
     }
 

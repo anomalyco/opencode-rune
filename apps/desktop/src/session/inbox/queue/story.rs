@@ -85,25 +85,50 @@ const FLY_VARIANTS: &[(&str, usize)] = &[
     ("Reduce motion", 4),
 ];
 
-fn open_fly(s: &mut App, tx: &mut Play<App>) {
+fn scene_fly(s: &mut App) {
+    crate::stories::stage(s, crate::stories::session_view);
+    seed_fly(s);
+}
+
+fn seed_fly(s: &mut App) {
     crate::scenes::busy_scene(s);
-    let v = *s.fixture_run.variant;
     let id = sid(s);
     s.settings.smooth_timeline = Some(true);
-    s.settings.reduce_motion = if v == 4 {
-        crate::appearance::ReduceMotion::On
-    } else {
-        crate::appearance::ReduceMotion::Off
-    };
-    s.apply_reduce_motion();
     s.timeline_fx.ends.set_at_end(&id, true);
-    s.set_hold_queue_replies(matches!(v, 1 | 2));
-    s.inboxes.entry(id.clone()).or_default().upsert(InboxItem {
+    s.queue_ops_mut().remove(&id);
+    s.inboxes.remove(&id);
+    s.inboxes.entry(id).or_default().upsert(InboxItem {
         id: PENDING.into(),
         text: PENDING_TEXT.into(),
         delivery: Delivery::Steer,
         files: Vec::new(),
     });
+}
+
+fn open_fly(s: &mut App, tx: &mut Play<App>) {
+    let id = sid(s);
+    let seeded = s.queue_ops().get(&id).is_none()
+        && s.inboxes.get(&id).is_some_and(|ib| {
+            ib.items.len() == 1 && ib.items[0].id == PENDING && ib.items[0].delivery == Delivery::Steer
+        });
+    if !seeded {
+        seed_fly(s);
+        tx.instant();
+    }
+    let v = *s.fixture_run.variant;
+    s.settings.smooth_timeline = Some(true);
+    let want_rm = if v == 4 {
+        crate::appearance::ReduceMotion::On
+    } else {
+        crate::appearance::ReduceMotion::Off
+    };
+    if s.settings.reduce_motion != want_rm {
+        s.settings.reduce_motion = want_rm;
+        s.apply_reduce_motion();
+        tx.instant();
+    }
+    s.timeline_fx.ends.set_at_end(&id, true);
+    s.set_hold_queue_replies(matches!(v, 1 | 2));
     tx.after(0.9, |s, tx| {
         let id = sid(s);
         s.queue_pending(&id, PENDING, tx);
@@ -152,5 +177,9 @@ fn settle_fly(s: &mut App, ok: bool, tx: &mut Play<App>) {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
-    crate::stories::Story::session("Timeline/Pending to queue", &[replay(open_fly)]).variants(FLY_VARIANTS),
+    crate::stories::Story {
+        scene: scene_fly,
+        ..crate::stories::Story::session("Timeline/Pending to queue", &[replay(open_fly)])
+    }
+    .variants(FLY_VARIANTS),
 ]);

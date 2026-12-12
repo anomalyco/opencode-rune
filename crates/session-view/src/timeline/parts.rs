@@ -224,10 +224,24 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     } else {
         base_surface
     };
-    let words = crate::fold::view(s, p, id, fold_src, words, fold, quotes.is_some() && has_body, surface);
+    let rtl = fold_src.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
+    let match_pending = |e: El| {
+        if pending && !session.is_empty() && !rtl {
+            e.matched(format!("pending-words-{session}-{id}"))
+                .matched_crop()
+                .matched_motion(opencode_ui::roll::SLIDE)
+        } else {
+            e
+        }
+    };
+    let mut words = crate::fold::view(s, p, id, fold_src, words, fold, quotes.is_some() && has_body, surface);
+    if has_body && let Some(first) = words.first_mut() {
+        let taken = std::mem::replace(first, el());
+        *first = match_pending(taken);
+    }
     let mut face = match quotes {
-        Some(quotes) if inline => bubble.child(quotes),
-        Some(cards) if !has_body => cards.key("bubble"),
+        Some(quotes) if inline => bubble.child(match_pending(quotes)),
+        Some(cards) if !has_body => match_pending(cards.key("bubble")),
         Some(cards) => bubble.w(342.0).pb(12.0).children(words).child(cards),
         None => bubble.children(words),
     };
@@ -236,7 +250,6 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         // never compete with it (`message-part.css:499-525`).
         // It stands at the end of the first line, on its right when that line reads left to right
         // and on its left when it reads right to left, so it never covers the prompt's first word.
-        let rtl = fold_src.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
         let (from, to) = if rtl { (fill, fill.alpha(0.0)) } else { (fill.alpha(0.0), fill) };
         let fade = el().key("menu-fade").w(16.0).h(20.0).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, from), (1.0, to)]);
         let under = el().key("menu-under").size(20.0, 20.0).fill(fill).child(button);

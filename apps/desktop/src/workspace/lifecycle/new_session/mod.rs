@@ -463,7 +463,7 @@ impl App {
         if let Source::Live { requests: Some(r), .. } = &*self.source {
             if !had_info { r.send(Request::Info(id.to_owned())).ok(); }
             if !self.pages.has_pool() { r.send(Request::Session(id.to_owned())).ok(); }
-            r.send(Request::Inbox(id.to_owned())).ok();
+            r.send(self.inbox_request(id)).ok();
             self.list_children(id);
             self.window_opened(id);
             if let Some(dir) = self.session(id).map(|i| i.directory.clone()) {

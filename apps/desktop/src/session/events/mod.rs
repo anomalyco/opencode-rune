@@ -466,9 +466,7 @@ impl App {
             if let Some(to) = data["to"].as_str() {
                 self.note_unloaded_revert(sid, to);
                 if let Some(inbox) = self.inboxes.get_mut(sid) && !inbox.items.is_empty() {
-                    let before = inbox.items.len();
-                    inbox.items.retain(|i| i.id.as_str() < to);
-                    changed |= inbox.items.len() != before;
+                    changed |= inbox.retain_items(|i| i.id.as_str() < to);
                     reread_inbox = true;
                 }
             }

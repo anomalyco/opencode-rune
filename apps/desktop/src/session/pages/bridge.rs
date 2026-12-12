@@ -9,7 +9,6 @@
 //! first read. A loaded message that was still running when its events were missed is read
 //! again by itself.
 
-use opencode_kit::client::Request;
 use opencode_kit::model::{CompactionStatus, Message, Part, ToolStatus, Transcript};
 use opencode_kit::wire_error::{WireError, WireKind};
 use rune::time::Instant;
@@ -289,7 +288,7 @@ impl App {
             crate::reconnect::request_active(self, false);
         }
         if self.inbox_busy(id) && let Source::Live { requests: Some(r), .. } = &*self.source {
-            r.send(Request::Inbox(id.to_owned())).ok();
+            r.send(self.inbox_request(id)).ok();
         }
         self.reload_session(id);
         changed

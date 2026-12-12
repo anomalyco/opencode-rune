@@ -1,8 +1,10 @@
 //! A session's undelivered prompts: queued or steering, as the server delivers them.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+
+const MAX_TOMBSTONES: usize = 64;
 
 /// How the server delivers a prompt sent while the session is busy: `Steer` joins the running
 /// turn at its next step boundary; `Queue` waits for the turn (and every steer) to finish. The
@@ -39,6 +41,11 @@ pub struct InboxItem {
     pub text: String,
     pub delivery: Delivery,
     pub files: Vec<Attachment>,
+}
+
+fn raw_inbox_item_id(v: &Value) -> Option<&str> {
+    let (id, item) = if v["item"].is_object() { (&v["inboxID"], &v["item"]) } else { (&v["id"], v) };
+    (item["type"] == "user").then(|| id.as_str()).flatten().filter(|s| !s.is_empty())
 }
 
 /// One user item, from the inbox list (`{id, type, payload, delivery}`) or a
@@ -188,11 +195,11 @@ pub fn step_notice(state: NoticeState, event: NoticeEvent) -> (NoticeState, Opti
 }
 
 /// One session's undelivered prompts, in admission order, kept current from
-/// `session.inbox.*` events.
-#[derive(Clone, Debug, Default)]
+/// `session.inbox.*` events and revision-stamped listings.
+#[derive(Debug, Default)]
 pub struct Inbox {
     pub items: Vec<InboxItem>,
-    /// True once a full server inbox listing (`replace`) has synced this session's inbox.
+    /// True once a full server inbox listing (`replace` / `merge_listed`) has synced this session's inbox.
     pub synced: bool,
     /// The id of a compaction the server admitted but hasn't started.
     pub compaction: Option<String>,
@@ -201,9 +208,104 @@ pub struct Inbox {
     notices: Vec<NoticeState>,
     /// The effects of the notices' steps, for the caller to take ([`Inbox::take_notice_effects`]).
     notice_effects: Vec<NoticeEffect>,
+    /// Monotonic per-session mutation revision, mirrored to `shared_rev` for off-thread reads.
+    revision: u64,
+    shared_rev: Arc<AtomicU64>,
+    compaction_rev: u64,
+    item_revs: HashMap<String, u64>,
+    notice_revs: HashMap<String, u64>,
+    tombstones: Vec<(String, u64)>,
+}
+
+impl Clone for Inbox {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            synced: self.synced,
+            compaction: self.compaction.clone(),
+            notices: self.notices.clone(),
+            notice_effects: self.notice_effects.clone(),
+            revision: self.revision,
+            shared_rev: Arc::new(AtomicU64::new(self.revision)),
+            compaction_rev: self.compaction_rev,
+            item_revs: self.item_revs.clone(),
+            notice_revs: self.notice_revs.clone(),
+            tombstones: self.tombstones.clone(),
+        }
+    }
 }
 
 impl Inbox {
+    /// Current monotonic per-session inbox revision.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Shared read-only revision handle for stamping off-thread list reads right before `GET /inbox`.
+    pub fn revision_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared_rev)
+    }
+
+    /// Last mutation revision of currently present item `id`, if any.
+    pub fn item_revision(&self, id: &str) -> Option<u64> {
+        self.item_revs.get(id).copied()
+    }
+
+    /// Revision at which `id` was most recently removed, cancelled, or delivered.
+    pub fn tombstone_revision(&self, id: &str) -> Option<u64> {
+        self.tombstones.iter().rev().find(|(tid, _)| tid == id).map(|(_, r)| *r)
+    }
+
+    /// Heap bytes owned by the revision/tombstone tracking tables (for `inboxes_bytes`).
+    pub fn revision_bytes(&self) -> usize {
+        let map_bytes = |m: &HashMap<String, u64>| {
+            let base = m.capacity().saturating_mul(size_of::<String>() + size_of::<u64>() + 1);
+            m.keys().fold(base, |acc, k| acc.saturating_add(k.capacity()))
+        };
+        let tomb_base = self.tombstones.capacity().saturating_mul(size_of::<(String, u64)>());
+        let tomb = self.tombstones.iter().fold(tomb_base, |acc, (k, _)| acc.saturating_add(k.capacity()));
+        size_of::<AtomicU64>()
+            .saturating_add(map_bytes(&self.item_revs))
+            .saturating_add(map_bytes(&self.notice_revs))
+            .saturating_add(tomb)
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.shared_rev.store(self.revision, Ordering::Release);
+        self.revision
+    }
+
+    fn touch_item(&mut self, id: &str) -> u64 {
+        let rev = self.bump_revision();
+        self.tombstones.retain(|(tid, _)| tid != id);
+        if let Some(slot) = self.item_revs.get_mut(id) {
+            *slot = rev;
+        } else {
+            self.item_revs.insert(id.to_owned(), rev);
+        }
+        rev
+    }
+
+    fn tombstone_at(&mut self, id: String, rev: u64) {
+        self.item_revs.remove(&id);
+        if self.item_revs.capacity() > self.item_revs.len().saturating_mul(2).saturating_add(32) {
+            self.item_revs.shrink_to(self.item_revs.len().max(8));
+        }
+        if let Some((_, slot)) = self.tombstones.iter_mut().find(|(tid, _)| *tid == id) {
+            *slot = rev;
+            return;
+        }
+        if self.tombstones.len() >= MAX_TOMBSTONES {
+            self.tombstones.drain(..MAX_TOMBSTONES / 2);
+            if self.tombstones.capacity() > MAX_TOMBSTONES * 2 {
+                self.tombstones.shrink_to(MAX_TOMBSTONES);
+            }
+        }
+        self.tombstones.push((id, rev));
+    }
+
     /// The notices still waiting, in admission order.
     pub fn waiting_notices(&self) -> impl Iterator<Item = &Notice> {
         self.notices.iter().filter_map(|n| match n {
@@ -215,7 +317,12 @@ impl Inbox {
     /// The waiting notices `seen` says the transcript already holds were delivered.
     pub fn settle_notices(&mut self, seen: impl Fn(&str) -> bool) {
         let ids: Vec<String> = self.waiting_notices().filter(|n| seen(&n.id)).map(|n| n.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let rev = self.bump_revision();
         for id in ids {
+            self.notice_revs.insert(id.clone(), rev);
             self.step_notice(&id, NoticeEvent::Delivered);
         }
     }
@@ -224,13 +331,14 @@ impl Inbox {
         std::mem::take(&mut self.notice_effects)
     }
 
-    /// True when the entry holds no items, compaction, notices, pending effects, or sync mark.
+    /// True when the entry holds no items, compaction, notices, pending effects, tombstones, or sync mark.
     pub fn is_prunable(&self) -> bool {
         !self.synced
             && self.items.is_empty()
             && self.compaction.is_none()
             && self.notices.is_empty()
             && self.notice_effects.is_empty()
+            && self.tombstones.is_empty()
     }
 
     /// Steps the waiting notice `id` (or a new one, when admitted), dropping it once it's done.
@@ -261,39 +369,180 @@ impl Inbox {
     /// Adds `item`, or replaces the one with its id in place.
     pub fn upsert(&mut self, item: InboxItem) {
         sync_steer_files(&item);
+        let _ = self.touch_item(&item.id);
         match self.items.iter_mut().find(|i| i.id == item.id) {
             Some(slot) => *slot = item,
             None => self.items.push(item),
         }
     }
 
+    /// Inserts `item` at `index` (clamped to `items.len()`), or updates an existing item with the
+    /// same id in place, stamping its item revision.
+    pub fn insert_at(&mut self, index: usize, item: InboxItem) {
+        sync_steer_files(&item);
+        let _ = self.touch_item(&item.id);
+        match self.items.iter_mut().find(|i| i.id == item.id) {
+            Some(slot) => *slot = item,
+            None => self.items.insert(index.min(self.items.len()), item),
+        }
+    }
+
     pub fn remove(&mut self, id: &str) -> Option<InboxItem> {
         let at = self.items.iter().position(|i| i.id == id)?;
-        Some(self.items.remove(at))
+        let item = self.items.remove(at);
+        let rev = self.bump_revision();
+        self.tombstone_at(item.id.clone(), rev);
+        Some(item)
+    }
+
+    /// Retains only items satisfying `keep`, recording terminal tombstones for every removed item.
+    pub fn retain_items(&mut self, mut keep: impl FnMut(&InboxItem) -> bool) -> bool {
+        let mut removed = Vec::new();
+        self.items.retain(|item| {
+            if keep(item) {
+                true
+            } else {
+                removed.push(item.id.clone());
+                false
+            }
+        });
+        if removed.is_empty() {
+            return false;
+        }
+        let rev = self.bump_revision();
+        for id in removed {
+            self.tombstone_at(id, rev);
+        }
+        true
+    }
+
+    /// Remaps item `old` to `next` in place (used by offline fixtures), recording `old`'s tombstone
+    /// when `old != next` and stamping `next`'s revision.
+    pub fn remap_item(&mut self, old: &str, next: &str, update: impl FnOnce(&mut InboxItem)) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == old) {
+            item.id = next.to_owned();
+            update(item);
+            sync_steer_files(item);
+        }
+        let rev = self.bump_revision();
+        if old != next {
+            self.tombstone_at(old.to_owned(), rev);
+        }
+        self.tombstones.retain(|(tid, _)| tid != next);
+        self.item_revs.insert(next.to_owned(), rev);
+    }
+
+    /// Replaces the queued subset in order (used by offline fixture reorders) while stamping a new revision.
+    pub fn replace_queued_order(&mut self, ordered: Vec<InboxItem>) {
+        let rev = self.bump_revision();
+        for item in ordered {
+            self.tombstones.retain(|(tid, _)| tid != &item.id);
+            self.item_revs.insert(item.id.clone(), rev);
+            self.items.push(item);
+        }
     }
 
     pub fn set_delivery(&mut self, id: &str, delivery: Delivery) -> bool {
-        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| {
-            let changed = std::mem::replace(&mut i.delivery, delivery) != delivery;
-            sync_steer_files(i);
-            changed
-        })
+        let Some(at) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        let changed = std::mem::replace(&mut self.items[at].delivery, delivery) != delivery;
+        sync_steer_files(&self.items[at]);
+        let _ = self.touch_item(id);
+        changed
     }
 
-    /// Reconcile the complete inbox returned by the server.
+    /// Reconciles the complete inbox returned by the server unconditionally (when no newer local
+    /// mutations have occurred since the listing started).
     pub fn replace(&mut self, rows: &[Value]) {
+        let _ = self.merge_listed(rows, self.revision);
+    }
+
+    /// Merges a server inbox listing whose read started at `since`, updating only items, notices,
+    /// and compaction state untouched since `since` and respecting terminal tombstones newer than
+    /// `since`. Returns items that were present before the merge and dropped by it.
+    pub fn merge_listed(&mut self, rows: &[Value], since: u64) -> Vec<InboxItem> {
         self.synced = true;
-        self.compaction = rows.iter().find(|i| i["type"] == "compaction").map(|i| s(&i["id"]));
-        let listed: Vec<Notice> = rows.iter().filter_map(parse_inbox_notice).collect();
-        let gone: Vec<String> = self.waiting_notices().filter(|n| !listed.iter().any(|l| l.id == n.id)).map(|n| n.id.clone()).collect();
-        for id in gone {
+        let rev = self.bump_revision();
+        if self.compaction_rev <= since {
+            let next_comp = rows.iter().find(|i| i["type"] == "compaction").map(|i| s(&i["id"]));
+            if next_comp != self.compaction {
+                self.compaction = next_comp;
+                self.compaction_rev = rev;
+            }
+        }
+        let listed_notices: Vec<Notice> = rows.iter().filter_map(parse_inbox_notice).collect();
+        let gone_notices: Vec<String> = self
+            .waiting_notices()
+            .filter(|n| {
+                !listed_notices.iter().any(|l| l.id == n.id)
+                    && self.notice_revs.get(&n.id).copied().unwrap_or(0) <= since
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        for id in gone_notices {
+            self.notice_revs.insert(id.clone(), rev);
             self.step_notice(&id, NoticeEvent::Delivered);
         }
-        for notice in listed {
-            let id = notice.id.clone();
-            self.step_notice(&id, NoticeEvent::Admitted(notice));
+        for notice in listed_notices {
+            if self.notice_revs.get(&notice.id).copied().unwrap_or(0) <= since {
+                let id = notice.id.clone();
+                self.notice_revs.insert(id.clone(), rev);
+                self.step_notice(&id, NoticeEvent::Admitted(notice));
+            }
         }
-        self.items = rows.iter().filter_map(parse_inbox_item).collect();
+        if self.notice_revs.len() > self.notices.len().saturating_add(32) {
+            self.notice_revs.retain(|id, r| {
+                *r > since || self.notices.iter().any(|n| matches!(n, NoticeState::Waiting(w) if &w.id == id))
+            });
+        }
+
+        let tombstoned_after = |tombstones: &[(String, u64)], id: &str| {
+            tombstones.iter().rev().find(|(tid, _)| tid == id).is_some_and(|(_, r)| *r > since)
+        };
+        let mut listed_items = Vec::with_capacity(rows.len());
+        for row in rows {
+            if raw_inbox_item_id(row).is_some_and(|id| tombstoned_after(&self.tombstones, id)) {
+                continue;
+            }
+            if let Some(item) = parse_inbox_item(row)
+                && !tombstoned_after(&self.tombstones, &item.id)
+            {
+                listed_items.push(item);
+            }
+        }
+
+        let previous = std::mem::take(&mut self.items);
+        let touched_after = |revs: &HashMap<String, u64>, id: &str| {
+            revs.get(id).copied().is_some_and(|r| r > since)
+        };
+        let mut next_items = Vec::with_capacity(listed_items.len().max(previous.len()));
+        for listed in listed_items {
+            if touched_after(&self.item_revs, &listed.id) {
+                if let Some(cur) = previous.iter().find(|p| p.id == listed.id)
+                    && !next_items.iter().any(|n: &InboxItem| n.id == cur.id)
+                {
+                    next_items.push(cur.clone());
+                }
+            } else if !next_items.iter().any(|n: &InboxItem| n.id == listed.id) {
+                self.item_revs.insert(listed.id.clone(), rev);
+                next_items.push(listed);
+            }
+        }
+        for cur in &previous {
+            if touched_after(&self.item_revs, &cur.id)
+                && !tombstoned_after(&self.tombstones, &cur.id)
+                && !next_items.iter().any(|n| n.id == cur.id)
+            {
+                next_items.push(cur.clone());
+            }
+        }
+        self.item_revs.retain(|id, _| next_items.iter().any(|i| &i.id == id));
+        if self.item_revs.capacity() > self.item_revs.len().saturating_mul(2).saturating_add(32) {
+            self.item_revs.shrink_to(self.item_revs.len().max(8));
+        }
+        self.items = next_items;
+        previous.into_iter().filter(|o| !self.items.iter().any(|i| i.id == o.id)).collect()
     }
 
     /// Applies one streamed `session.inbox.*` event.
@@ -305,17 +554,34 @@ impl Inbox {
             _ => self.compaction.clone(),
         };
         let moved = compaction != self.compaction;
-        self.compaction = compaction;
+        if moved {
+            self.compaction = compaction;
+            self.compaction_rev = self.bump_revision();
+        }
         let notices = self.notices.clone();
         match ty {
             "session.inbox.enqueued" => {
                 if let Some(n) = parse_inbox_notice(d) {
-                    let id = n.id.clone();
-                    self.step_notice(&id, NoticeEvent::Admitted(n));
+                    let nid = n.id.clone();
+                    let rev = self.bump_revision();
+                    self.notice_revs.insert(nid.clone(), rev);
+                    self.step_notice(&nid, NoticeEvent::Admitted(n));
                 }
             }
-            "session.inbox.cancelled" => self.step_notice(id, NoticeEvent::Cancelled),
-            "session.inbox.delivered" => self.step_notice(id, NoticeEvent::Delivered),
+            "session.inbox.cancelled" if !id.is_empty() => {
+                if self.notices.iter().any(|n| matches!(n, NoticeState::Waiting(w) if w.id == id)) {
+                    let rev = self.bump_revision();
+                    self.notice_revs.insert(id.to_owned(), rev);
+                }
+                self.step_notice(id, NoticeEvent::Cancelled);
+            }
+            "session.inbox.delivered" if !id.is_empty() => {
+                if self.notices.iter().any(|n| matches!(n, NoticeState::Waiting(w) if w.id == id)) {
+                    let rev = self.bump_revision();
+                    self.notice_revs.insert(id.to_owned(), rev);
+                }
+                self.step_notice(id, NoticeEvent::Delivered);
+            }
             _ => {}
         }
         let moved = moved || notices != self.notices;
@@ -329,12 +595,29 @@ impl Inbox {
                 None => false,
             },
             "session.inbox.delivery.changed" => Delivery::parse(&d["delivery"]).is_some_and(|to| self.set_delivery(id, to)),
-            "session.inbox.cancelled" => self.remove(id).is_some(),
+            "session.inbox.cancelled" => {
+                if let Some(item) = self.remove(id) {
+                    let _ = item;
+                    true
+                } else {
+                    if !id.is_empty() {
+                        let rev = self.bump_revision();
+                        self.tombstone_at(id.to_owned(), rev);
+                    }
+                    false
+                }
+            }
             "session.inbox.delivered" => {
                 forget_inbox_payload(id);
                 match self.remove(id) {
                     Some(item) => return InboxChange::Delivered(item),
-                    None => false,
+                    None => {
+                        if !id.is_empty() {
+                            let rev = self.bump_revision();
+                            self.tombstone_at(id.to_owned(), rev);
+                        }
+                        false
+                    }
                 }
             }
             _ => false,

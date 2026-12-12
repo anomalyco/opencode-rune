@@ -438,6 +438,12 @@ impl App {
         inbox_for(self, session)
     }
 
+    pub(crate) fn inbox_request(&self, session: impl Into<String>) -> opencode_kit::client::Request {
+        let session = session.into();
+        let since = self.inboxes.get(&session).map_or(0, Inbox::revision);
+        opencode_kit::client::Request::Inbox { session, since }
+    }
+
     pub fn admit(&mut self, session: &str, prompt: Prompt, delivery: Delivery) {
         admit(self, session, prompt, delivery);
     }
@@ -518,8 +524,8 @@ impl App {
         inbox_landed(self, ty, data, sid)
     }
 
-    pub fn inbox_listed(&mut self, sid: &str, rows: &[serde_json::Value]) {
-        inbox_listed(self, sid, rows);
+    pub fn inbox_listed(&mut self, sid: &str, rows: &[serde_json::Value], since: u64) {
+        inbox_listed(self, sid, rows, since);
     }
 
     pub fn settle_inbox(&mut self, session: &str, fetched: &[String]) {
