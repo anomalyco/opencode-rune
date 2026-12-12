@@ -1,11 +1,12 @@
 //! Deferred scheduling for `windows.persist` off busy/interactive frames.
 //!
-//! Keeps tear-out drag cancellation and Inbox drop-strip clearing synchronous every tick, while
-//! gating storage and OS persistence (`PlacementSaveEvent::Poll`, `knobs::persist`,
-//! `poll_taskbar`, `jump_list::poll`, `reopen::poll`, `reopen::poll_asked`, one-shot prompt
-//! history hydration, and AppKit frame autosave) on `!crate::tick::is_persist_frame_busy()` with
-//! a bounded trailing wake (`WINDOWS_PERSIST_WAKE_KEY`, 120 ms quiet settle, 5 s hard cap) and
-//! unconditional flush on hide, rest, close, and quit.
+//! Keeps tear-out drag cancellation, Inbox drop-strip clearing, and lock-free atomic-guarded
+//! `reopen::poll` / `reopen::poll_asked` synchronous every tick so completed reopens are never
+//! stranded, while gating storage and OS persistence (`PlacementSaveEvent::Poll`,
+//! `knobs::persist`, `poll_taskbar`, `jump_list::poll`, one-shot prompt history hydration, and
+//! AppKit frame autosave) on `!crate::tick::is_persist_frame_busy()` with a bounded trailing wake
+//! (`WINDOWS_PERSIST_WAKE_KEY`, 120 ms quiet settle, 5 s hard cap) and unconditional flush on
+//! hide, rest, close, and quit.
 
 use std::cell::Cell;
 
@@ -106,6 +107,13 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     s.poll_window_sync();
+    // Atomic-guarded fast path (zero mutex locks on steady frames): keep completed window reopens
+    // synchronous so a window already removed from `rune.closedWindows` is never stranded.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::windows::reopen::poll(s);
+        crate::windows::reopen::poll_asked(s);
+    }
     let busy = crate::tick::can_throttle(s) && crate::tick::is_persist_frame_busy();
     let slot = s.kernel.slots.get_or_default_untracked(&WINDOWS_PERSIST);
     let mut state = slot.0.get();
@@ -113,11 +121,6 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     slot.0.set(state);
     if !apply_defer_effect(effect, Some(tx)) {
         return false;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        crate::windows::reopen::poll(s);
-        crate::windows::reopen::poll_asked(s);
     }
     if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
         s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
@@ -135,8 +138,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     false
 }
 
-/// Flushes deferred `knobs::persist` and cancels any armed `WINDOWS_PERSIST_WAKE_KEY` on hide/rest
-/// (`tx = Some`) or window close / app quit (`tx = None`).
+/// Flushes deferred `knobs::persist`, drains any queued window reopens when not quitting, and
+/// cancels any armed `WINDOWS_PERSIST_WAKE_KEY` on hide/rest (`tx = Some`) or close/quit (`tx = None`).
 pub(crate) fn flush_deferred(s: &App, tx: Option<&mut Tx>) {
     if let Some(slot) = s.kernel.slots.try_untracked(&WINDOWS_PERSIST) {
         let mut state = slot.0.get();
@@ -145,6 +148,11 @@ pub(crate) fn flush_deferred(s: &App, tx: Option<&mut Tx>) {
         let _ = apply_defer_effect(effect, tx);
     }
     if s.persists() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !rune::quitting() {
+            crate::windows::reopen::poll(s);
+            crate::windows::reopen::poll_asked(s);
+        }
         crate::knobs::persist(s);
     }
 }

@@ -284,7 +284,9 @@ mod native {
             }
             let id = rune::Tracked::untracked(&self.window).id.clone();
             if !rune::Tracked::untracked(&self.window).is_settings() {
-                store::save_ids(&saved_ids());
+                let mut ids = saved_ids();
+                super::super::reopen::include_pending_for_quit(&mut ids);
+                store::save_ids(&ids);
             }
             let pending = rune::Tracked::untracked(&self.window).placement_save.get().pending();
             if let Some(frame) = self.window_frame().or(pending) {

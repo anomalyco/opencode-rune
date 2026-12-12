@@ -322,7 +322,27 @@ mod native {
             reopen(s, &id);
         }
     }
+
+    /// Persists frames and appends any completed reopen ids still queued in [`BACK`] during quit so
+    /// multi-window `on_quit` passes never overwrite `saved_ids` without a window whose
+    /// `rune.closedWindows` snapshot was already removed.
+    pub(crate) fn include_pending_for_quit(ids: &mut Vec<String>) {
+        if !HAS_BACK.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = BACK.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, frame) in guard.iter_mut() {
+            if let Some(frame) = frame.take() {
+                super::super::store::save_frame(id, frame);
+            }
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::include_pending_for_quit;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{expire, keep_orphans, poll, poll_asked, reopen, reopen_newest, sweep_lost};
