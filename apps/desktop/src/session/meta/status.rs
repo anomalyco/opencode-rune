@@ -6,7 +6,8 @@
 //! Pending permissions and forms load as Desktop's data store syncs them
 //! (`session.permission.sync`, `session.form.sync`): each session's once per connection, for the
 //! open session and what runs below it (`session/requests/model.ts`), an inactive tab whose family
-//! runs (`tab-strip.tsx`) and a root that works, for the Inbox (`inbox-settle-machine.ts`) and
+//! runs (`tab-strip.tsx`) and a root that works, for the Inbox (promoting waiting working roots
+//! to Needs attention reactively) and
 //! for Home's rows, so a row waiting on a person shows its unread dot as Desktop's does. The
 //! `permission.*` and `form.*` events keep them current (`session::events`).
 
@@ -54,13 +55,29 @@ fn apply_effects(s: &mut App, effects: Vec<ReadEffect>, mut tx: Option<&mut Tx>)
 impl App {
     /// `id`'s marks, across its family.
     pub fn marks(&self, id: &str) -> Marks {
-        let (permission, form) = self.family_requests(id);
+        self.marks_scoped(id, true)
+    }
+
+    /// `id`'s marks: across its family when `root` is true, or for its own work (and subtree
+    /// requests) when `root` is false (`useSessionTabAvatarState`, `sessionStatus`,
+    /// `project-session-row.tsx` `opencode#69978`).
+    pub fn marks_scoped(&self, id: &str, root: bool) -> Marks {
+        let (permission, form) = if root { self.family_requests(id) } else { self.subtree_requests(id) };
         let attention = permission.is_some() || form.is_some();
+        let busy = !attention && if root { self.family_busy(id) } else { self.own_busy(id) };
         Marks {
             attention,
-            busy: !attention && self.family_busy(id),
+            busy,
             unread: attention || self.session_untracked(id).is_some_and(SessionInfo::unread) || crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), id),
         }
+    }
+
+    /// Whether `id` itself runs, has a prompt or compaction waiting in its inbox, or holds a live
+    /// permission request waiting on approval (`sessionBusy` when `root` is false).
+    fn own_busy(&self, id: &str) -> bool {
+        self.running.contains(id)
+            || self.inboxes.get(id).is_some_and(|inbox| !inbox.items.is_empty() || inbox.compaction.is_some())
+            || self.pending.iter().any(|p| matches!(p, Pending::Permission { .. }) && p.session() == id)
     }
 
     /// Whether anything in `root`'s family runs, has a prompt or compaction waiting in its inbox,
@@ -89,10 +106,20 @@ impl App {
     /// id (`sessionPermissionRequest`, `sessionFormRequest`). A permission with a reply on its way,
     /// or one auto-accept answers, doesn't wait (`needsUser`).
     pub fn family_requests(&self, root: &str) -> (Option<&str>, Option<&str>) {
+        self.requests_matching(|session| self.root_of(session) == root)
+    }
+
+    /// The permission and the form waiting on a person in `id`'s own subtree (itself and its
+    /// descendants, `sessionRequests(..., root: false)`).
+    fn subtree_requests(&self, id: &str) -> (Option<&str>, Option<&str>) {
+        self.requests_matching(|session| self.descends(session, id))
+    }
+
+    fn requests_matching(&self, matches: impl Fn(&str) -> bool) -> (Option<&str>, Option<&str>) {
         let mut found: (Option<&str>, Option<&str>) = (None, None);
         let asked = |id: &str| self.sidebar_inbox.asked.get(id).copied().unwrap_or(i64::MAX);
         for (session, id) in &self.requests {
-            if self.root_of(session) != root {
+            if !matches(session) {
                 continue;
             }
             let (form, required) = match self.pending.iter().find(|p| p.id() == id) {
@@ -135,9 +162,9 @@ impl App {
         owned_unique(ids)
     }
 
-    /// Session ids whose pending requests the Inbox reads and waits on before settling: each
-    /// working or request-holding root plus every running or request-holding descendant
-    /// (`inbox-model.ts:278-287`, `UP-115`).
+    /// Session ids whose pending requests the Inbox reads so waiting runs promote reactively from
+    /// Working to Needs attention: each working or request-holding root plus every running or
+    /// request-holding descendant (`inbox-model.ts:278-287`, `UP-115`).
     pub(crate) fn inbox_request_ids(&self) -> Vec<String> {
         let mut ids: Vec<&str> = Vec::new();
         for sid in self.request_candidates() {
@@ -224,6 +251,13 @@ impl App {
     }
 }
 
+fn needs_inbox_requests(s: &App, layout: TabLayout) -> bool {
+    let settings = rune::Tracked::untracked(&s.settings);
+    layout == TabLayout::Inbox
+        || (settings.new_navigation_enabled()
+            && settings.new_navigation.mode == opencode_feature_settings::new_navigation::NavMode::Sessions)
+}
+
 fn active_tab_settled(s: &App, open_id: Option<&str>) -> bool {
     if crate::reconnect::down(s) || !rune::Tracked::untracked(&s.stops).active_sync.synced() {
         return false;
@@ -256,7 +290,7 @@ pub(crate) fn parked_readiness(
     let layout = s.tab_layout();
     let (sessions_id, sessions_ver) =
         crate::session_cost::sessions_lineage_version_for(s, cells.sessions.0, cells.sessions.1);
-    let flags = u8::from(layout == TabLayout::Inbox) | (u8::from(settled) << 1);
+    let flags = u8::from(needs_inbox_requests(s, layout)) | (u8::from(settled) << 1);
     let stamp: StatusPollStamp = (
         [
             sessions_ver, cells.running.1, cells.requests.1, cells.pending.1,
@@ -301,7 +335,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     };
     let stamp_of = |s: &App, settled: bool| -> StatusPollStamp {
         let (sessions_id, sessions_ver) = crate::session_cost::sessions_lineage_version(s);
-        let flags = u8::from(layout == TabLayout::Inbox)
+        let flags = u8::from(needs_inbox_requests(s, layout))
             | (u8::from(settled) << 1)
             | (u8::from(deferring) << 2);
         (
@@ -390,7 +424,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
-        if layout == TabLayout::Inbox || s.settings_open() {
+        if needs_inbox_requests(s, layout) || s.settings_open() {
             let rr = rune::Tracked::untracked(&s.request_reads);
             for sid in s.inbox_request_ids() {
                 if !rr.is_read_or_active(&sid) {

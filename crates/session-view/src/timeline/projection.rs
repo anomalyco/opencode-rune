@@ -182,8 +182,16 @@ impl Session {
     }
 }
 
-/// The sessions whose projections are kept hot, and the subset preserved across unhinted idle rest.
+/// The sessions whose projections are kept hot (sized on native desktop to cover large
+/// multi-project / multi-server open-tab sets without cold projection rebuilds), and the subset
+/// preserved across unhinted idle rest.
+#[cfg(not(target_arch = "wasm32"))]
+const KEPT: usize = 32;
+#[cfg(target_arch = "wasm32")]
 const KEPT: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_KEPT: usize = 16;
+#[cfg(target_arch = "wasm32")]
 const REST_KEPT: usize = 4;
 
 thread_local! {
@@ -229,8 +237,10 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
             .filter(|k| k.global == global && k.version == version && k.tail == tail)
             .map(|k| k.rows.clone())
     }) {
+        s.record_cache_lookup(true);
         return rows;
     }
+    s.record_cache_lookup(false);
     rebuild_projection_miss_cold(s, t, &inp, global, version, tail, partial, source_id)
 }
 
@@ -363,7 +373,11 @@ fn update<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, mut k: Session, 
         // Messages that landed above the projected ones (an older page) move them down.
         let top = k.top();
         let moved = match &k.top {
-            Some(id) => (top..messages.len()).find(|&i| messages[i].id() == id).map(|i| i - top),
+            Some(id) => t
+                .hot_index_of(id)
+                .filter(|&i| i >= top && i < messages.len())
+                .or_else(|| (top..messages.len()).find(|&i| messages[i].id() == id))
+                .map(|i| i - top),
             None => Some(0),
         };
         let Some(by) = moved else { return Err(k.global) };
@@ -395,17 +409,14 @@ fn update<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, mut k: Session, 
         // into a long transcript compares its own span, not every message above it.
         let from = if by > 0 { 0 } else { s.transcript_changed_from(&t.session, k.version).unwrap_or(0) };
         dirty = from;
-        if !k.spans.is_empty() {
-            let mut user_shells = super::UserShells::new(messages);
-            for sp in &mut k.spans {
-                if let Some(stamp) = span_stamp(messages, inp, &sp.range, from, &mut user_shells)
-                    && sp.stamp != stamp
-                {
-                    k.heights_generation = next_heights_generation();
-                    sp.out = span::project(s, t, inp, sp.range.clone(), false);
-                    sp.stamp = stamp;
-                    structure_dirty = true;
-                }
+        for sp in &mut k.spans {
+            if let Some(stamp) = span_stamp(t, inp, &sp.range, from)
+                && sp.stamp != stamp
+            {
+                k.heights_generation = next_heights_generation();
+                sp.out = span::project(s, t, inp, sp.range.clone(), false);
+                sp.stamp = stamp;
+                structure_dirty = true;
             }
         }
         let next_top = messages.get(k.top()).map(Message::id);
@@ -516,10 +527,8 @@ fn project_stamped<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, range: 
 }
 
 fn stamp_all(t: &Transcript, inp: &Inputs, spans: &mut [Kept]) {
-    let messages = &t.messages[..inp.shown];
-    let mut user_shells = super::UserShells::new(messages);
     for sp in spans {
-        if let Some(stamp) = span_stamp(messages, inp, &sp.range, 0, &mut user_shells) { sp.stamp = stamp; }
+        if let Some(stamp) = span_stamp(t, inp, &sp.range, 0) { sp.stamp = stamp; }
     }
 }
 
@@ -527,13 +536,14 @@ fn hasher() -> impl Hasher { std::hash::BuildHasherDefault::<rustc_hash::FxHashe
 
 /// One span's stamp: everything about its messages its rows show, the prompts that start the
 /// next span, and the run under way where it starts. Returns `None` when `end <= from`.
-fn span_stamp(messages: &[Message], inp: &Inputs, r: &Range<usize>, from: usize, user_shells: &mut super::UserShells<'_>) -> Option<u64> {
+fn span_stamp(t: &Transcript, inp: &Inputs, r: &Range<usize>, from: usize) -> Option<u64> {
+    let messages = &t.messages[..inp.shown];
     let end = if r.end < messages.len() { super::delivery::end(0..0, &[], messages, r.end, &inp.detail) } else { r.end };
     if end <= from { return None; }
     let mut h = hasher();
-    (span::run_at(messages, r.start), (r.start == 0).then_some(inp.older())).hash(&mut h);
-    for m in &messages[r.start..end.min(messages.len())] {
-        shape(m, &inp.detail, inp.full_codemode(), inp.flatten_code_mode(), user_shells).hash(&mut h);
+    (span::run_at(t, r.start), (r.start == 0).then_some(inp.older())).hash(&mut h);
+    for i in r.start..end.min(messages.len()) {
+        shape(t, inp.shown, i, &inp.detail, inp.full_codemode(), inp.flatten_code_mode()).hash(&mut h);
     }
     Some(h.finish())
 }
@@ -543,9 +553,8 @@ fn refresh_shapes(t: &Transcript, inp: &Inputs, range: Range<usize>, from: usize
     let mut changed = old_len != range.len();
     kept.resize(range.len(), 0);
     let from = from.max(range.start).min(range.start + old_len).min(range.end);
-    let mut user_shells = super::UserShells::new(&t.messages[..inp.shown]);
     for i in from..range.end {
-        let value = shape(&t.messages[i], &inp.detail, inp.full_codemode(), inp.flatten_code_mode(), &mut user_shells);
+        let value = shape(t, inp.shown, i, &inp.detail, inp.full_codemode(), inp.flatten_code_mode());
         let slot = &mut kept[i - range.start];
         changed |= *slot != value;
         *slot = value;
@@ -555,31 +564,31 @@ fn refresh_shapes(t: &Transcript, inp: &Inputs, range: Range<usize>, from: usize
 
 /// What a row shows of message `m`, hashed: its kind and id, what makes its parts show or not
 /// and how they fold, and nothing of what the row draws from it as it builds.
-fn shape(m: &Message, detail: &crate::detail::Detail, script_diffs: bool, flatten_cm: bool, user_shells: &mut super::UserShells<'_>) -> u64 {
+fn shape(t: &Transcript, shown: usize, mi: usize, detail: &crate::detail::Detail, script_diffs: bool, flatten_cm: bool) -> u64 {
+    let m = &t.messages[mi];
     let execute_block = script_diffs && !flatten_cm;
     let mut h = hasher();
     let step = |h: &mut _, a: &model::Assistant| {
         (&a.id, a.completed.is_some(), a.has_error(), a.retry().is_some(), a.failure().map(|f| super::interrupted(&f.kind)), a.changed(), a.parts.len()).hash(h);
         a.text_phases().hash(h);
         crate::sources_chip::hash_assistant_sources(a, h);
-        for p in &a.parts {
+        for (pi, p) in a.parts.iter().enumerate() {
             match p {
                 Part::Text { text } => {
                     if let Some(live) = text.as_live_str() {
-                        // `footer_top(Some(text), sources)` depends only on `ends_with_code` and
-                        // `prose_bottom_trim`, so hashing each once replaces five line scans with one.
+                        let proof = t.text_append_proof(mi, pi);
+                        if proof.is_some() && a.completed.is_none() {
+                            super::row_height::text_scan(a.part_gen(pi), proof, live, true);
+                        }
+                        let facts = super::row_height::reply_facts(live, proof.map(|p| p.epoch.get()));
                         (
                             0u8,
                             live.trim().is_empty(),
                             rhythm::prose_top_inset(live).to_bits(),
-                            rhythm::prose_bottom_trim(live).to_bits(),
-                            super::parts::ends_with_code(live),
+                            facts.trim.to_bits(),
+                            facts.code,
+                            facts.urls,
                         ).hash(h);
-                        if live.contains("://") {
-                            for tok in live.split_whitespace().filter(|w| w.contains("://")) {
-                                tok.hash(h);
-                            }
-                        }
                     } else {
                         // Compressed settled prose is immutable; hash cached `(len, content_hash)` in O(1).
                         (0u8, 1u8, text.is_blank(), text.len(), text.content_hash()).hash(h);
@@ -613,7 +622,7 @@ fn shape(m: &Message, detail: &crate::detail::Detail, script_diffs: bool, flatte
             step(&mut h, s);
         }
         Message::Notice(n) => {
-            (3u8, &n.id, std::mem::discriminant(&n.kind), user_shells.echoes(n), crate::detail::notice_placement(n, detail), crate::turn_errors::is_divider(n)).hash(&mut h);
+            (3u8, &n.id, std::mem::discriminant(&n.kind), super::echoes_user_shell_in(t, shown, n), crate::detail::notice_placement(n, detail), crate::turn_errors::is_divider(n)).hash(&mut h);
             match &n.kind {
                 NoticeKind::Finished(f) => (&f.agent, f.subagent, std::mem::discriminant(&f.outcome), &f.shell, &f.child).hash(&mut h),
                 NoticeKind::Job { id, script, required, .. } => (id, script.map(|s| std::mem::discriminant(&s)), required).hash(&mut h),
@@ -632,8 +641,7 @@ fn inbox_hash<S: TimelineHost>(s: &S, t: &Transcript, shown: usize) -> u64 {
             (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len()).hash(&mut h);
         }
         i.compaction.hash(&mut h);
-        let mut user_shells = super::UserShells::new(&t.messages[..shown]);
-        for n in i.waiting_notices().filter(|n| !user_shells.echoes(n)) {
+        for n in i.waiting_notices().filter(|n| !super::echoes_user_shell_in(t, shown, n)) {
             (&n.id, matches!(n.kind, NoticeKind::Job { .. })).hash(&mut h);
         }
     }
@@ -662,6 +670,10 @@ pub(super) fn cache_bytes(seen_rc: &mut std::collections::HashSet<usize>) -> usi
 /// Where the timeline's region learns a partial projection was filled in: an input of the
 /// region that moves when it is.
 pub fn wanted() -> u64 { WANTED.get() }
+
+/// True while any cached session has partial older spans left to climb (`CLIMBING_COUNT > 0`).
+#[inline]
+pub fn is_climbing() -> bool { CLIMBING_COUNT.get() > 0 }
 
 /// Has the open session's partial projection project the rest, and asks for the next frame,
 /// whose build of the timeline shows it ([`wanted`]).

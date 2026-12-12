@@ -98,10 +98,12 @@ pub(crate) fn apply_loaded(
     tx: &mut Tx,
 ) {
     let wrap = host.wrap_lines();
+    let live = host.live_server().is_some();
     {
         let review = host.review_mut();
-        let (diff_mode, expand_mode) = (review.diff_mode, review.expand_mode);
+        let (preferred_mode, expand_mode) = (review.diff_mode, review.expand_mode);
         let Some(sr) = review.sessions.get_mut(sid) else { return };
+        let diff_mode = sr.effective_diff_mode(preferred_mode);
         if sr.mode != mode || sr.generation != generation {
             return;
         }
@@ -133,7 +135,7 @@ pub(crate) fn apply_loaded(
                 if sr.payloads.is_full() {
                     let mut files = sr.diffs.take_files();
                     files.extend(rows.files);
-                    sr.land(files, meta, paths, diff_mode, expand_mode, wrap);
+                    sr.land(files, meta, paths, diff_mode, expand_mode, wrap, live);
                 } else {
                     sr.land_summary(meta, crate::SharedSlice::from(paths));
                     if !rows.files.is_empty() {

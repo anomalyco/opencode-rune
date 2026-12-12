@@ -1,6 +1,6 @@
 //! Host-authoritative browser tab visibility, pre-resize, and hidden-surface LRU eviction.
 
-#[cfg(all(feature = "engine", target_os = "linux"))]
+#[cfg(feature = "engine")]
 use std::sync::PoisonError;
 
 use crate::protocol::HostMsg;
@@ -8,7 +8,7 @@ use crate::protocol::HostMsg;
 use super::super::BrowserHost;
 
 /// Bounded host-authoritative hidden-tab snapshot LRU (evictions emit `HostMsg::DropHiddenFrame`).
-const MAX_RETAINED_HIDDEN_SURFACES: usize = 6;
+const MAX_RETAINED_HIDDEN_SURFACES: usize = 2;
 
 impl BrowserHost {
     /// Currently tracked visible browser tab ids (read-only fast path for callers behind `Tracked`).
@@ -16,8 +16,78 @@ impl BrowserHost {
         &self.visible_tabs
     }
 
-    /// Drops Linux dmabuf buffers held by the rx thread while a tab hides (preserving tombstone).
+    /// Whether any non-focused background tab currently holds a retained hidden surface snapshot.
+    pub fn has_retained_hidden_surfaces(&self) -> bool {
+        self.retained_hidden.iter().any(|&id| self.focused_tab != Some(id))
+            || self.tabs.iter().any(|t| {
+                self.focused_tab != Some(t.id)
+                    && matches!(
+                        t.residency,
+                        crate::residency::TabResidency::Hidden {
+                            snapshot: crate::residency::HiddenSnapshot::Retained,
+                            ..
+                        }
+                    )
+            })
+    }
+
+    /// Drops one non-active background tab's retained last-frame surface snapshot, releasing its
+    /// host surface, CPU SHM slots, Linux dmabuf pool, and engine-side retained GPU texture.
+    /// Preserves `self.focused_tab` so temporarily occluded active tabs never flash blank on return.
+    pub fn drop_hidden_surface(&mut self, tab_id: u64) -> bool {
+        if self.visible_tabs.contains(&tab_id)
+            || self.unthrottled_tabs.contains(&tab_id)
+            || self.focused_tab == Some(tab_id)
+        {
+            return false;
+        }
+        let was_queued = self.retained_hidden.contains(&tab_id);
+        self.retained_hidden.retain(|&x| x != tab_id);
+        let mut was_retained = false;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            was_retained = matches!(
+                t.residency,
+                crate::residency::TabResidency::Hidden {
+                    snapshot: crate::residency::HiddenSnapshot::Retained,
+                    ..
+                }
+            );
+            if was_queued || was_retained {
+                t.surface.clear();
+                crate::residency::step(
+                    &mut t.residency,
+                    crate::residency::ResidencyEvent::DropHiddenSnapshot,
+                );
+            }
+        }
+        if !was_queued && !was_retained {
+            return false;
+        }
+        self.forget_dmabuf_pool(tab_id);
+        if self.is_connected() && self.caps.tab_lifecycle() && self.caps.retain_hidden_frame() {
+            self.send(HostMsg::DropHiddenFrame { tab_id });
+        }
+        true
+    }
+
+    /// Releases host-owned CPU shared-memory slots and staging buffer for `tab_id`.
+    fn release_cpu_slots(&self, tab_id: u64) {
+        #[cfg(feature = "engine")]
+        {
+            let outer = self.cpu_slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let shared = outer.clone();
+            drop(outer);
+            if let Some(shared) = shared {
+                shared.release_tab(tab_id);
+            }
+        }
+        #[cfg(not(feature = "engine"))]
+        let _ = tab_id;
+    }
+
+    /// Drops Linux dmabuf buffers and CPU SHM slots while a tab hides/evicts.
     pub(crate) fn forget_dmabuf_pool(&self, tab_id: u64) {
+        self.release_cpu_slots(tab_id);
         #[cfg(all(feature = "engine", target_os = "linux"))]
         {
             let outer = self.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner);
@@ -27,12 +97,11 @@ impl BrowserHost {
                 shared.request(tab_id, crate::dmabuf::PoolOp::Forget);
             }
         }
-        #[cfg(not(all(feature = "engine", target_os = "linux")))]
-        let _ = tab_id;
     }
 
-    /// Drops Linux dmabuf buffers and tombstone when a tab closes permanently.
+    /// Drops Linux dmabuf buffers, tombstone, and CPU SHM slots when a tab closes permanently.
     pub(crate) fn close_dmabuf_pool(&self, tab_id: u64) {
+        self.release_cpu_slots(tab_id);
         #[cfg(all(feature = "engine", target_os = "linux"))]
         {
             let outer = self.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner);
@@ -42,8 +111,6 @@ impl BrowserHost {
                 shared.request(tab_id, crate::dmabuf::PoolOp::Close);
             }
         }
-        #[cfg(not(all(feature = "engine", target_os = "linux")))]
-        let _ = tab_id;
     }
 
     /// Replays `SetTabUnthrottled` and `SetVisibleTabs` after a `CloseTab`+`OpenTab` context switch

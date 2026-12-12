@@ -72,11 +72,15 @@ fn open_tab_menu(host: &mut dyn NarrowHost, uid: &str, press: PointerPress, tx: 
 /// hover overlay while its drawer is open.
 pub fn trigger<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
     let current = s.current_tab_uid();
-    let tab = current.as_deref().and_then(|uid| s.narrow_tab(uid));
-    let lead = match &tab {
-        None => icon(&SESSIONS_STACK, 16.0).color(p.icon),
-        Some(t) if t.is_draft => icon(&ic::EDIT, 16.0).color(p.icon),
-        Some(t) => s.tab_avatar(p, &t.uid),
+    let (tab, avatar) = match current.as_deref().and_then(|uid| s.narrow_tab_with_avatar(p, uid)) {
+        Some((tab, avatar)) => (Some(tab), avatar),
+        None => (None, None),
+    };
+    let lead = match (&tab, avatar) {
+        (None, _) => icon(&SESSIONS_STACK, 16.0).color(p.icon),
+        (Some(t), _) if t.is_draft => icon(&ic::EDIT, 16.0).color(p.icon),
+        (Some(_), Some(avatar)) => avatar,
+        (Some(t), None) => s.tab_avatar(p, &t.uid),
     };
     let title = match &tab {
         None => t!("home.title").to_owned(),
@@ -171,13 +175,16 @@ pub fn drawer<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
         )
 }
 
-/// A drawer button: 28 tall, `px-2 gap-2`, 6 pt corners, `glyph` at `size` and `label`.
+/// A drawer button: 28 tall (44 tall under `touch_controls()`, matching `tab_row`),
+/// `px-2 gap-2`, 6 pt corners, `glyph` at `size` and `label`.
 fn button(key: &str, washed: Option<rune::Color>, glyph: &'static rune::Icon, size: f32, label: &str, ink: rune::Color, glyph_ink: rune::Color) -> El {
+    let h = if opencode_ui::style::touch_controls() { 44.0 } else { 28.0 };
     row()
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .h(28.0)
+        .min_h(h)
+        .h(h)
         .px(8.0)
         .gap(8.0)
         .center_y()

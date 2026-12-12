@@ -33,7 +33,6 @@ fn commit_pages_on_demand() {
             mi_option_set(40, 1);
         }
     }
-    opencode_plugin_runtime::tasks::configure_on_idle(collect_thread_heap);
 }
 
 /// No-op on Windows and macOS: `std::alloc::System` runs on `SegmentHeap` (Windows, via
@@ -42,9 +41,11 @@ fn commit_pages_on_demand() {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn commit_pages_on_demand() {}
 
-/// Per-thread idle cleanup registered with `rune::task::on_idle` on all native targets: drops
-/// idle thread-local libzstd contexts (`~670 KiB+` C `malloc` per thread) across `opencode-fetch`,
-/// shared task-pool workers, and `rune::task::idle()` loops, then collects mimalloc heaps on Linux.
+/// Per-thread idle cleanup registered with both `rune::task::on_idle` and
+/// `opencode_plugin_runtime::tasks::configure_on_idle` on all native targets: drops idle
+/// thread-local libzstd contexts (`~670 KiB+` C `malloc` per thread) across `opencode-fetch`,
+/// plugin/restore task-pool workers, and `rune::task::idle()` loops, then collects mimalloc heaps
+/// on Linux.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_worker_idle() {
     opencode_kit::model::release_tls_zstd_contexts();
@@ -307,14 +308,17 @@ pub(crate) fn init_features() {
 /// `mmap` eager and lazy PUA files from the bundle at launch (with PUA pages unfaulted and
 /// unparsed until first PUA glyph) and open/`mmap` `CommitMono` files only when selected;
 /// browsers embed zero font bytes (`FONTS = &[]`), fetch WOFF2 `EAGER_FONT_URLS` before Frame 0
-/// (preloaded in `apps/web/index.html` in parallel with `app_bg.wasm`), and fetch `LATE_FONTS` /
-/// `TERMINAL_FONTS` after Frame 1 or on demand (`scripts/web.ps1`).
+/// (preloaded in `apps/web/index.html` in parallel with `app_bg.wasm`), and fetch WOFF2
+/// `LATE_FONTS` / `TERMINAL_FONTS` (plus on-demand CommitMono OTF cuts) after Frame 1 or on
+/// demand (`scripts/web.ps1`).
 macro_rules! define_fonts {
     (
         eager: [$($e:literal),+],
         eager_web: [$($w:literal),+],
         italic: [$($i:literal),+],
+        italic_web: [$($iw:literal),+],
         terminal: [$($t:literal),+],
+        terminal_web: [$($tw:literal),+],
         commit: [$($c:literal),+]
     ) => {
         #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
@@ -337,16 +341,18 @@ macro_rules! define_fonts {
         #[cfg(target_arch = "wasm32")]
         pub(crate) const EAGER_FONT_URLS: &[&str] = &[$(concat!("fonts/", $w),)+];
         #[cfg(target_arch = "wasm32")]
-        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $i),)+ $(concat!("fonts/", $c),)+];
+        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $iw),)+ $(concat!("fonts/", $c),)+];
         #[cfg(target_arch = "wasm32")]
-        pub(crate) const TERMINAL_FONTS: &[&str] = &[$(concat!("fonts/", $t),)+];
+        pub(crate) const TERMINAL_FONTS: &[&str] = &[$(concat!("fonts/", $tw),)+];
     };
 }
 define_fonts!(
     eager: ["InterVariable.ttf", "OpenMono-Regular.ttf", "OpenMono-Bold.ttf"],
     eager_web: ["InterVariable.woff2", "OpenMono-Regular.woff2", "OpenMono-Bold.woff2"],
     italic: ["OpenMono-Italic.ttf"],
+    italic_web: ["OpenMono-Italic.woff2"],
     terminal: ["OpenMono-Icons.ttf"],
+    terminal_web: ["OpenMono-Icons.woff2"],
     commit: ["CommitMono-400-Regular.otf", "CommitMono-700-Regular.otf", "CommitMono-400-Italic.otf", "CommitMono-700-Italic.otf"]
 );
 #[cfg(all(not(target_arch = "wasm32"), bundle_assets))]
@@ -396,6 +402,9 @@ pub(crate) fn spec(init: fn() -> App) -> AppSpec<App> {
 /// drags) and focus gain lift immediately to full display refresh rate, while unsteered
 /// background motion (long streaming replies, loaders) paces cleanly at 60 Hz.
 pub(crate) const AMBIENT_FPS: f32 = 60.0;
+/// Reveal-only frame cap (Hz) for idle-between-commits `.reveal(fade)` tails so word fades
+/// wake at 30 Hz instead of full display refresh rate while scroll and springs stay display-rate.
+pub(crate) const REVEAL_FPS: f32 = 30.0;
 /// Frame cap (Hz) for visible unfocused workspace windows: keeps streaming transcripts live on
 /// secondary displays without spinning unfocused windows at 120–160 Hz.
 pub(crate) const UNFOCUSED_FPS: f32 = 30.0;
@@ -416,6 +425,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
         app
             .gpu_backend(rune::GpuBackend::Metal)
             .ambient_fps(AMBIENT_FPS)
+            .reveal_fps(REVEAL_FPS)
             .unfocused_fps(UNFOCUSED_FPS)
             // Windows: opt into Rune's drag-only synchronized resize path so top/left-edge drags
             // keep text anchored instead of lurching and right/bottom expansion stays in step with
@@ -465,81 +475,36 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
                 drag_regions: true,
             }),
     );
+    let app = app.on_active_trim(App::active_trim);
     #[cfg(not(target_arch = "wasm32"))]
     let app = app
         .lazy_pua_fonts(lazy_pua_fonts())
-        .on_open_files(diag_viewer::on_open_files)
-        .on_active_trim(App::active_trim);
+        .on_open_files(diag_viewer::on_open_files);
     // Windows: a later launch's task flag from the Electron app's jump list (`deep_links::task`).
     #[cfg(windows)]
     let app = app.on_open_args(deep_links::open_args);
     app
 }
 
-/// The windows' last step on the way out (`rune::fast_exit`), on the UI thread once every window's
-/// quit hook ran: the database's last write, an install-on-quit's helper
-/// (it must exist before this process ends), the launch trace, then a training build's profile.
-/// Rune's fast exit raises every thread to normal priority before the process ends itself, so an
-/// idle one can't hold it.
-#[cfg(not(target_arch = "wasm32"))]
-fn quit_last() {
-    // Clear an armed GPU startup probe marker before teardown so quitting cleanly while background
-    // GPU init is still pending is not misclassified as a crash on the next launch.
-    appearance::disarm_gpu_probe_on_quit();
-    // Run plugin `App.BeforeQuit` / `ctx.Disposing("quit")`, flush detached spawns, and clean temp dirs.
-    plugin_host::finish_app_quit();
-    // Release waiters on local server startup and stop the local daemon when the user turned
-    // off "Keep running in the background" (`opencode#66499`).
-    servers::sidecar::shutdown_on_quit(background_notice::should_stop_service_on_quit());
-    // First, so its threads have left their writes by the time the process ends.
-    browser_pane::installer::quit();
-    #[cfg(feature = "office")]
-    office::quit();
-    rune::marks::mark("browser.engine.stopped");
-    // Arm the exit deadline before `storage::close()` so a wedged storage join, flush, or
-    // writer teardown can never bypass the process exit cap. Normal quit allows enough budget
-    // for `storage::close()`'s bounded join/flush plus post-storage teardown. A training build
-    // (`apps/desktop/scripts/pgo.ps1`) writes ~50 MB of counts last; on a loaded machine that
-    // outlasted a short deadline and left truncated, unmergeable files. A macOS install-on-quit
-    // verifies and swaps the staged `.app` before exit.
-    let deadline = if cfg!(pgo_generate) {
-        120
-    } else if updater::installs_on_quit() {
-        60
-    } else {
-        10
-    };
-    rune::exit_deadline(std::time::Duration::from_secs(deadline));
-    // Landed and closed: the file's lock goes before the update helper takes over.
-    storage::close();
-    rune::marks::mark("storage.flushed");
-    // A launch handed on while the app quit claims it now, unless an update replaces it.
-    if !updater::installs_on_quit() {
-        rune::release_instance();
-    }
-    // The engine's download had the storage's flush to stop in. What it writes is closed before
-    // the process ends: left open, the process's own teardown closes it, with Defender's scan of a
-    // half-written DLL inside that close (seconds before an update's helper sees the app gone).
-    rune::marks::mark(if browser_pane::installer::quit_wait() { "browser.engine.closed" } else { "browser.engine.open" });
-    updater::finish_quit();
-    rune::marks::mark("quit.update_handed_off");
-    launch::trace::finish(windows::opened());
-    launch::write_profile();
-}
-
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
-    // Before anything else starts: an AppImage update's install run ends here with no side effects.
+    // Short-lived Windows self-trampoline for detached server spawning: exits before any runtime init.
+    #[cfg(windows)]
+    servers::sidecar::trampoline::run_if_asked();
+    // Before anything else starts: a macOS/Linux update helper exits here before AppKit/runtime init.
+    #[cfg(target_os = "macos")]
+    updater::apply::run_if_asked();
     #[cfg(target_os = "linux")]
     launch::exit_after_appimage_install_if_asked();
     // Configure mimalloc on Linux before any `run_native` helper allocates on the main thread so
     // initial small pages commit in 16 KiB steps on demand (no-op on Windows/macOS system heaps).
     commit_pages_on_demand();
     // Release idle TLS libzstd contexts on all native platforms (and collect Linux mimalloc heaps)
-    // before shared task-pool workers (`opencode-fetch`, `opencode-write`, `bg-drop`, retiring
-    // burst workers) and `rune::task::idle()` loops park idle.
+    // before shared task-pool workers (`opencode-fetch`, `opencode-write`, `bg-drop`, plugin/restore
+    // workers, retiring burst workers) and `rune::task::idle()` loops park idle.
     rune::task::on_idle(on_worker_idle);
+    opencode_plugin_runtime::tasks::configure_on_idle(on_worker_idle);
     // Before anything is started: what this process starts doesn't inherit the installer's layer.
     #[cfg(windows)]
     launch::compat_layer::shed();
@@ -572,6 +537,12 @@ pub fn run_native() {
     #[cfg(windows)]
     install::run_if_asked();
     launch::print_version_if_asked();
+    #[cfg(target_os = "macos")]
+    launch::stage_warm_if_asked();
+    #[cfg(target_os = "macos")]
+    launch::update_ready::signal_main_entered();
+    #[cfg(target_os = "macos")]
+    rune::promote_launch_qos();
     #[cfg(feature = "office")]
     office::check_if_asked();
     launch::unwind_check_if_asked();
@@ -583,7 +554,7 @@ pub fn run_native() {
     }
     // The exe's own pages for this launch, asked for at once on a thread instead of one disk
     // read per page fault (a new build's first start, or memory pressure since the last one).
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     launch::image_pages::ask();
     // The app's state, read on its own thread beside the instance claim (`storage::start`). A
     // launch while the app runs hands its links (`deep_links`) to it and ends here.
@@ -604,10 +575,17 @@ pub fn run_native() {
     }
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`), unless the
-    // local server is disabled via CLI/env override or the synchronized boot marker.
+    // local server is disabled via CLI/env override or the synchronized boot marker. Runs before
+    // `effective_launch_renderer()` so sidecar startup never waits on `Opening::boot()`.
     if !headless() && !drive && !servers::local_server_disabled() {
         servers::sidecar::start();
         launch::head_start();
+    }
+    // macOS: start Metal device + metallib prewarm right after sidecar/head-start launch so GPU
+    // init overlaps hooks, theme warm, and platform setup. Skipped under `Renderer::Cpu`.
+    #[cfg(target_os = "macos")]
+    if !headless() && !drive && appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     launch::last_exit::init_hooks();
     notifications::take_activation(rune::extra_args());
@@ -615,16 +593,11 @@ pub fn run_native() {
     #[cfg(windows)]
     deep_links::take_startup(rune::extra_args());
     glyph_masks::start();
-    // The first view's theme tokens (OpenCode's kit and the default theme's palette, both
-    // appearances from one parse), built while the window is made rather than in its first frame.
-    std::thread::Builder::new()
-        .name("theme-warm".into())
-        .spawn(|| {
-            for dark in [true, false] {
-                session_view::palette::kit(&session_view::palette::pal(dark));
-            }
-        })
-        .ok();
+    // Warm the launch's actual saved theme and active polarity first on a background thread
+    // (skipping the unused polarity for explicit light/dark schemes and non-window `drive` runs).
+    if !drive {
+        std::thread::Builder::new().name("theme-warm".into()).spawn(appearance::warm_launch_theme).ok();
+    }
     opencode_kit::client::set_download_dir(dirs::downloads());
     // With `HARNESS_OPEN_EXTERNAL_LOG` set, a debug build or a headless run records every external
     // open instead of making it; a window does so only in a harness run rooted in its own folders,
@@ -648,6 +621,8 @@ pub fn run_native() {
     // Drive's run has no window: none of a window launch's platform hooks (the Mac app's launch,
     // the notification identity, the GPU/font warm-ups, the app icon) apply.
     if drive {
+        #[cfg(target_os = "macos")]
+        launch::update_ready::signal_first_frame_ready();
         return launch::drive::run();
     }
     telemetry::startup("launch.platform", rune_mac::launch);
@@ -666,24 +641,24 @@ pub fn run_native() {
     // instead of falling back asynchronously. No-op on macOS and Windows.
     telemetry::startup("launch.fonts", rune::text::prewarm_system_fonts);
     telemetry::startup("launch.icon", launch::apply_app_icon);
+    #[cfg(target_os = "macos")]
+    launch::update_ready::drain_prev_pid_asn();
     if !headless() {
         launch::defer();
-        // macOS: skip the desktop app's early `prewarm_gpu()` call when `Renderer::Cpu` or
-        // `RUNE_CPU_FIRST=only` is active, after `launch::defer()` so the launch cache isn't
-        // frozen early; `windows::launch()` also passes `launch_cpu_first()` to
-        // `rune::run_windows_with_cpu_first` so Rune skips its internal Metal prewarm too.
-        #[cfg(target_os = "macos")]
-        if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
-            telemetry::startup("launch.gpu", rune::prewarm_gpu);
-        }
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).
-        rune::fast_exit(quit_last);
+        rune::fast_exit(launch::quit_last);
         // Every window saved at the last quit, each with its own tabs (`windows`).
         windows::launch();
-        quit_last();
+        launch::quit_last();
         return;
+    }
+    // Non-realtime headless runs intentionally skip live window presentation; signal ready now
+    // so an update relaunch carrying headless CLI flags never triggers a false rollback.
+    #[cfg(target_os = "macos")]
+    if !realtime() {
+        launch::update_ready::signal_first_frame_ready();
     }
     // The harness's `--realtime` probes launch as a window does: the server's first reads
     // wait for `on_ready`, which only a realtime run calls (after its first frame).
@@ -730,6 +705,8 @@ pub fn run_native() {
             files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
+            #[cfg(target_os = "macos")]
+            launch::update_ready::signal_first_frame_ready();
             appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);
@@ -750,6 +727,9 @@ pub fn run_native() {
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
             s.workspace_panes.browser.host.shutdown_sidecar();
+            if let Ok(mut h) = s.workspace_panes.browser.history.try_borrow_mut() {
+                *h = None;
+            }
             plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             plugin_host::aux_windows::close_all(s);
             plugin_host::native::embeds::close_all(s);

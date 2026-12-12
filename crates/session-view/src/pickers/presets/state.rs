@@ -19,13 +19,43 @@ pub enum PresetView {
     All,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum SpeedMenu {
+    #[default]
+    Closed,
+    Open(usize),
+}
+
+pub(super) enum SpeedEvent {
+    OpenAt(usize),
+    Move { delta: isize, last: usize },
+    Close,
+}
+
+impl SpeedMenu {
+    pub(super) fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    pub(super) fn step(&mut self, event: SpeedEvent) {
+        *self = match (*self, event) {
+            (_, SpeedEvent::Close) | (Self::Closed, SpeedEvent::Move { .. }) => Self::Closed,
+            (_, SpeedEvent::OpenAt(index)) => Self::Open(index),
+            (Self::Open(index), SpeedEvent::Move { delta, last }) => {
+                Self::Open(index.saturating_add_signed(delta).min(last))
+            }
+        };
+    }
+}
+
 /// Ephemeral UI state while the composer preset menu is open.
 #[derive(Clone, Debug, Default)]
 pub struct PresetMenuState {
     pub view: PresetView,
+    pub(super) drag: super::reorder::State,
     pub active: String,
     pub tweak: HashMap<String, Preset>,
-    pub speeds_open: Option<usize>,
+    pub(super) speed_menu: SpeedMenu,
     /// The one list's Recent models (`super::list`), as they stood when the menu opened: a click
     /// applies a row with the menu open, and the rows must not move under the pointer.
     pub recent: Vec<String>,
@@ -34,9 +64,10 @@ pub struct PresetMenuState {
 impl PresetMenuState {
     pub fn reset(&mut self) {
         self.view = PresetView::Presets;
+        self.drag = Default::default();
         self.active.clear();
         self.tweak.clear();
-        self.speeds_open = None;
+        self.speed_menu.step(SpeedEvent::Close);
         self.recent.clear();
     }
 }
@@ -227,7 +258,11 @@ pub fn valid_presets<S: PickerHost>(s: &S) -> Vec<ValidPreset<'_>> {
         .enumerate()
         .filter_map(|(index, saved)| {
             let preset = resolve_preset(pk, &saved);
-            let model = pk.catalog.models.find_key(&preset.key()).filter(|m| !m.is_speed())?;
+            let model = pk
+                .catalog
+                .models
+                .find_key(&preset.key())
+                .filter(|m| !m.is_speed() && pk.prefs.visibility(&m.key) != Some(false))?;
             Some(ValidPreset { preset, model, index })
         })
         .collect();
@@ -469,29 +504,53 @@ pub fn entries<'a, S: PickerHost>(s: &'a S) -> Vec<Entry<'a>> {
         }
 
         let (asked_speeds, speed_text) = speed_query(query);
-        let hits: Vec<Row<'_>> = keep_named(
-            by_provider(pk, &valid, listed_models(pk))
+        let raw_hits: Vec<(Row<'_>, bool)> = by_provider(pk, &valid, listed_models(pk))
+            .into_iter()
+            .filter_map(|model| {
+                let fields = [model.name.as_ref(), model.id(), model.group.as_ref()];
+                let whole = search::score(query, &fields).map(search::named);
+                if whole == Some(true) {
+                    return Some((catalog_row(model, None), true));
+                }
+                // The model at the speed asked for, when the rest of the query finds it.
+                let at_speed = asked_speeds
+                    .and_then(|ids| speed_for(ids, &pk.speeds_for(&model.key)))
+                    .and_then(|sp| {
+                        let named = speed_text.is_empty() || search::named(search::score(&speed_text, &fields)?);
+                        Some((catalog_row(model, Some(sp)), named))
+                    });
+                match at_speed {
+                    Some((row, true)) => Some((row, true)),
+                    other => other.or_else(|| whole.map(|_| (catalog_row(model, None), false))),
+                }
+            })
+            .collect();
+        let has_named_visible = raw_hits.iter().any(|(_, named)| *named);
+        let hidden: Vec<&Model> = pk.catalog.models.iter().filter(|m| pk.discoverable_in_search(m)).collect();
+        let hidden_hits: Vec<Row<'_>> = if hidden.is_empty() {
+            Vec::new()
+        } else {
+            by_provider(pk, &valid, hidden)
                 .into_iter()
-                .filter_map(|model| {
-                    let fields = [model.name.as_ref(), model.id(), model.group.as_ref()];
-                    let whole = search::score(query, &fields).map(search::named);
-                    if whole == Some(true) {
-                        return Some((catalog_row(model, None), true));
-                    }
-                    // The model at the speed asked for, when the rest of the query finds it.
-                    let at_speed = asked_speeds
-                        .and_then(|ids| speed_for(ids, &pk.speeds_for(&model.key)))
-                        .and_then(|sp| {
-                            let named = speed_text.is_empty() || search::named(search::score(&speed_text, &fields)?);
-                            Some((catalog_row(model, Some(sp)), named))
-                        });
-                    match at_speed {
-                        Some((row, true)) => Some((row, true)),
-                        other => other.or_else(|| whole.map(|_| (catalog_row(model, None), false))),
+                .filter(|model| {
+                    if has_named_visible {
+                        search::score(query, &[model.name.as_ref(), model.id()]).is_some_and(search::named)
+                    } else {
+                        search::score(query, &[model.name.as_ref(), model.id(), model.group.as_ref()]).is_some_and(search::named)
                     }
                 })
-                .collect(),
-        );
+                .map(|model| catalog_row(model, None))
+                .collect()
+        };
+        let hits: Vec<Row<'_>> = if has_named_visible {
+            let mut out = keep_named(raw_hits);
+            out.extend(hidden_hits);
+            out
+        } else if !hidden_hits.is_empty() {
+            hidden_hits
+        } else {
+            keep_named(raw_hits)
+        };
         let speed_count = hits.iter().filter(|r| r.preset.speed.is_some()).count();
         let rows = renumber_search(group_rows(pk, &valid, hits, true));
         if let Some(ids) = asked_speeds {

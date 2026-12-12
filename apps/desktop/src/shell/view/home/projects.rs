@@ -178,6 +178,7 @@ pub(super) fn project_row(s: &App, p: &Pal, server: &ServerKey, proj: &model::Pr
             crate::projects::home::toggle(s, &server, &dir);
             s.project_state.home_menu_open = false;
             super::picked(s, tx);
+            crate::shell::memory_reclaim::on_navigation_cold_trim(s, tx);
         })
     };
     let mut r = row()
@@ -301,7 +302,8 @@ impl App {
         self.project_state.home_menu_open = false;
         *self.default_dir = dir.to_owned();
         *self.opening = None;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
         tx.settle();
     }
 

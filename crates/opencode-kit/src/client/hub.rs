@@ -18,7 +18,7 @@ use rune_core::time::Instant;
 pub use self::coalesce::{CoalesceOutcome, try_coalesce_delta, try_coalesce_stream_event};
 use self::coalesce::{is_coalesce_barrier, try_coalesce_stream_event_from};
 #[cfg(target_arch = "wasm32")]
-use super::worker::read_events;
+use super::web::{WebStreamHandle, start_events as start_web_events};
 #[cfg(not(target_arch = "wasm32"))]
 use super::worker::start_events;
 use super::worker::spawn_workers;
@@ -42,16 +42,17 @@ pub struct EventHub {
     fan: Arc<Mutex<Fan>>,
     #[cfg(not(target_arch = "wasm32"))]
     stream: Option<Arc<super::streams::Stream>>,
+    #[cfg(target_arch = "wasm32")]
+    stream: Option<WebStreamHandle>,
 }
 
 /// Where a hub's stream goes.
 enum Fan {
-    /// To these subscribers, each woken once per batch. On native targets `inbox` is stored here
-    /// so `EventHub::drop` disconnects the sender immediately and stream delivery drains it
-    /// in-order under the mutex without a dedicated `opencode-events-fan` thread.
+    /// To these subscribers, each woken once per batch. `inbox` is stored here on all targets so
+    /// `EventHub::drop` disconnects the sender immediately and stream delivery drains it in-order
+    /// under the mutex without a dedicated `opencode-events-fan` thread or task.
     Open {
         subs: Vec<Sub>,
-        #[cfg(not(target_arch = "wasm32"))]
         inbox: Receiver<Incoming>,
     },
     /// Nowhere: the hub dropped, its inbox closed, and its socket closes on the shared poller.
@@ -100,10 +101,19 @@ impl Wakes {
 
 struct SubQueue {
     items: VecDeque<Incoming>,
-    /// Earliest index in `items` eligible for coalescing; bumped to `items.len()` whenever a
-    /// filtered-out barrier message passes this subscription so snapshots on opposite sides of a
-    /// barrier never collapse together.
-    coalesce_floor: usize,
+    /// Barrier generation of each queued item (strictly parallel to `items`), so multiple
+    /// barriers inside `items` (`P1 -> barrier -> P2 -> barrier -> P3`) are preserved exactly.
+    item_gens: VecDeque<u64>,
+    /// Monotonic barrier generation; incremented on every filtered-out barrier regardless of
+    /// whether `items` is empty or non-empty.
+    barrier_gen: u64,
+    /// Earliest index in `items` whose generation equals `barrier_gen` (O(1) coalescing floor
+    /// for enqueued items in the current generation).
+    current_gen_floor: usize,
+    /// Latest drained `(barrier_gen, dst_floor)` segment in the caller's `dst` buffer for
+    /// `drain_coalesced_into`, ensuring bounded drains never coalesce across a barrier into
+    /// pre-barrier `dst` entries.
+    dst_segment: Option<(u64, usize)>,
     /// Set by `EventReceiver::drop` so `EventHub` prunes dead subscribers on the next send.
     rx_closed: bool,
     /// Set by `Sub::drop` (when `EventHub` closes) so `try_recv` returns `Disconnected`.
@@ -117,6 +127,36 @@ impl SubQueue {
             bits |= QUEUE_TX_CLOSED;
         }
         bits
+    }
+
+    fn record_barrier(&mut self) {
+        self.barrier_gen = self.barrier_gen.wrapping_add(1);
+        self.current_gen_floor = self.items.len();
+    }
+
+    fn push_coalesced(&mut self, m: Incoming, retired: &mut Vec<Incoming>) {
+        let floor = self.current_gen_floor;
+        match try_coalesce_stream_event_from(&mut self.items, m, floor) {
+            CoalesceOutcome::Coalesced(old) => retired.push(old),
+            CoalesceOutcome::Unchanged(m) => {
+                self.items.push_back(m);
+                self.item_gens.push_back(self.barrier_gen);
+            }
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<(u64, Incoming)> {
+        let m = self.items.pop_front()?;
+        let item_gen = self.item_gens.pop_front().unwrap_or(self.barrier_gen);
+        self.current_gen_floor = self.current_gen_floor.saturating_sub(1);
+        Some((item_gen, m))
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.items.is_empty() && self.items.capacity() > SUB_QUEUE_SHRINK_TRIGGER {
+            self.items.shrink_to(SUB_QUEUE_SHRINK_FLOOR);
+            self.item_gens.shrink_to(SUB_QUEUE_SHRINK_FLOOR);
+        }
     }
 }
 
@@ -162,12 +202,11 @@ impl EventReceiver {
             });
         }
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let item = q.items.pop_front();
-        q.coalesce_floor = q.coalesce_floor.saturating_sub(1);
-        let empty = q.items.is_empty();
-        if empty && q.items.capacity() > SUB_QUEUE_SHRINK_TRIGGER {
-            q.items.shrink_to(SUB_QUEUE_SHRINK_FLOOR);
+        let item = q.pop_front().map(|(_, m)| m);
+        if item.is_some() {
+            q.dst_segment = None;
         }
+        q.shrink_if_oversized();
         let tx_closed = q.tx_closed;
         self.state.store(q.state_bits(), Ordering::Release);
         match item {
@@ -196,25 +235,25 @@ impl EventReceiver {
         }
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = 0usize;
-        let mut dst_floor = 0usize;
         while drained < limit
-            && let Some(m) = q.items.pop_front()
+            && let Some((item_gen, m)) = q.pop_front()
         {
-            let floor_before = q.coalesce_floor;
-            q.coalesce_floor = floor_before.saturating_sub(1);
+            let dst_floor = match q.dst_segment {
+                Some((seg_gen, floor)) if seg_gen == item_gen && floor <= dst.len() => floor,
+                _ => {
+                    let floor = dst.len();
+                    q.dst_segment = Some((item_gen, floor));
+                    floor
+                }
+            };
             drained += 1;
             match try_coalesce_stream_event_from(dst, m, dst_floor) {
                 CoalesceOutcome::Coalesced(old) => dropped.push(old),
                 CoalesceOutcome::Unchanged(m) => dst.push_back(m),
             }
-            if floor_before == 1 {
-                dst_floor = dst.len();
-            }
         }
         let more = !q.items.is_empty();
-        if !more && q.items.capacity() > SUB_QUEUE_SHRINK_TRIGGER {
-            q.items.shrink_to(SUB_QUEUE_SHRINK_FLOOR);
-        }
+        q.shrink_if_oversized();
         self.state.store(q.state_bits(), Ordering::Release);
         (drained, more)
     }
@@ -227,6 +266,7 @@ impl EventReceiver {
         q.items
             .capacity()
             .saturating_mul(std::mem::size_of::<Incoming>())
+            .saturating_add(q.item_gens.capacity().saturating_mul(std::mem::size_of::<u64>()))
             .saturating_add(q.items.iter().fold(0usize, |acc, m| acc.saturating_add(m.heap_bytes_dedup(seen))))
     }
 }
@@ -236,7 +276,9 @@ impl Drop for EventReceiver {
         let drained = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.rx_closed = true;
-            q.coalesce_floor = 0;
+            q.current_gen_floor = 0;
+            q.dst_segment = None;
+            q.item_gens.clear();
             let items = std::mem::take(&mut q.items);
             self.state.store(q.state_bits(), Ordering::Release);
             items
@@ -267,6 +309,7 @@ impl Sub {
         self.only.is_none_or(|ty| {
             matches!(m, Incoming::Event { ty: t, .. } if t == ty)
                 || (ty == "session.tool.progress" && matches!(m, Incoming::ToolProgress { .. }))
+                || matches!(m, Incoming::ToolEvent(ev) if ev.event_type() == ty)
         })
     }
 
@@ -274,19 +317,15 @@ impl Sub {
     /// lifecycle/completion/delete message passes by so unread snapshots on opposite sides of the
     /// barrier never collapse together.
     fn note_barrier(&self) {
-        if (self.state.load(Ordering::Acquire) & QUEUE_NON_EMPTY) == 0 {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.rx_closed {
             return;
         }
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.coalesce_floor = q.items.len();
+        q.record_barrier();
     }
 
     fn push_locked(q: &mut SubQueue, state: &AtomicU8, m: Incoming, retired: &mut Vec<Incoming>) {
-        let floor = q.coalesce_floor;
-        match try_coalesce_stream_event_from(&mut q.items, m, floor) {
-            CoalesceOutcome::Coalesced(old) => retired.push(old),
-            CoalesceOutcome::Unchanged(m) => q.items.push_back(m),
-        }
+        q.push_coalesced(m, retired);
         state.store(q.state_bits(), Ordering::Release);
     }
 
@@ -326,7 +365,6 @@ impl Sub {
         SendOutcome::Sent
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn send_cloned(&self, batch: &VecDeque<Incoming>, any_barrier: bool, retired: &mut Vec<Incoming>) -> SendOutcome {
         if !batch.iter().any(|m| self.wants(m)) {
             if self.only.is_some() && any_barrier {
@@ -365,13 +403,12 @@ impl Sub {
         for step in steps {
             match step {
                 Some(m) => Self::push_locked(&mut q, &self.state, m, retired),
-                None => q.coalesce_floor = q.items.len(),
+                None => q.record_barrier(),
             }
         }
         SendOutcome::Sent
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn send_owned(&self, batch: VecDeque<Incoming>, retired: &mut Vec<Incoming>) -> SendOutcome {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.rx_closed {
@@ -386,7 +423,7 @@ impl Sub {
                 sent = true;
             } else {
                 if self.only.is_some() && is_coalesce_barrier(&m) {
-                    q.coalesce_floor = q.items.len();
+                    q.record_barrier();
                 }
                 retired.push(m);
             }
@@ -410,41 +447,21 @@ impl EventHub {
     pub fn start(server: Server, idle: Duration) -> EventHub {
         let (events, inbox) = channel();
         let base = server.base.clone();
-        // The page has no threads: the stream is a task on its event loop, and Rune drains what
-        // it heard to the subscribers.
+        let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new(), inbox }));
+        let to = fan.clone();
+        let wake: Waker = Arc::new(move || drain_fan(&to));
         #[cfg(target_arch = "wasm32")]
-        let fan = {
-            let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new() }));
-            let to = fan.clone();
-            let wake: Waker = Arc::new(|| {});
-            if let Err(e) = rune_core::task::serve("opencode-events-fan", inbox, move |m| fan_one(m, &to)) {
-                eprintln!("opencode-kit: couldn't start opencode-events-fan task: {e}");
-                close_fan(&fan);
-            } else {
-                read_events(&server, idle, &events, &wake);
-            }
-            fan
-        };
+        let stream = Some(start_web_events(&server, idle, &events, &wake));
         #[cfg(not(target_arch = "wasm32"))]
-        let (fan, stream) = {
-            let fan = Arc::new(Mutex::new(Fan::Open { subs: Vec::new(), inbox }));
-            let to = fan.clone();
-            let wake: Waker = Arc::new(move || drain_fan(&to));
-            match start_events(&server, idle, &events, &wake) {
-                Ok(stream) => (fan, Some(stream)),
-                Err(e) => {
-                    eprintln!("opencode-kit: couldn't start opencode-events task: {e}");
-                    close_fan(&fan);
-                    (fan, None)
-                }
+        let stream = match start_events(&server, idle, &events, &wake) {
+            Ok(stream) => Some(stream),
+            Err(e) => {
+                eprintln!("opencode-kit: couldn't start opencode-events task: {e}");
+                close_fan(&fan);
+                None
             }
         };
-        EventHub {
-            base,
-            fan,
-            #[cfg(not(target_arch = "wasm32"))]
-            stream,
-        }
+        EventHub { base, fan, stream }
     }
 
     /// The server whose stream this is.
@@ -467,13 +484,15 @@ impl EventHub {
     fn add(&self, wake: Waker, only: Option<&'static str>) -> EventReceiver {
         let queue = Arc::new(Mutex::new(SubQueue {
             items: VecDeque::new(),
-            coalesce_floor: 0,
+            item_gens: VecDeque::new(),
+            barrier_gen: 0,
+            current_gen_floor: 0,
+            dst_segment: None,
             rx_closed: false,
             tx_closed: false,
         }));
         let state = Arc::new(AtomicU8::new(0));
         let sub = Sub { queue: Arc::clone(&queue), state: Arc::clone(&state), wake, only };
-        #[cfg(not(target_arch = "wasm32"))]
         let (wakes, dead, retired, dropped_sub) = {
             let mut guard = self.fan.lock().unwrap_or_else(|e| e.into_inner());
             match &mut *guard {
@@ -485,27 +504,10 @@ impl EventHub {
                 Fan::Closed => (Wakes::None, Vec::new(), Vec::new(), Some(sub)),
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            drop(dropped_sub);
-            drop(retired);
-            drop(dead);
-            wakes.wake_all();
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let dropped_sub = {
-                let mut guard = self.fan.lock().unwrap_or_else(|e| e.into_inner());
-                match &mut *guard {
-                    Fan::Open { subs } => {
-                        subs.push(sub);
-                        None
-                    }
-                    Fan::Closed => Some(sub),
-                }
-            };
-            drop(dropped_sub);
-        }
+        drop(dropped_sub);
+        drop(retired);
+        drop(dead);
+        wakes.wake_all();
         EventReceiver { queue, state }
     }
 }
@@ -513,9 +515,9 @@ impl EventHub {
 impl Drop for EventHub {
     fn drop(&mut self) {
         close_fan(&self.fan);
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(stream) = self.stream.take() {
             stream.close();
+            #[cfg(not(target_arch = "wasm32"))]
             super::sse_reactor::on_stream_closed();
         }
     }
@@ -597,7 +599,6 @@ fn deliver_one(subs: &mut Vec<Sub>, m: Incoming) -> (Wakes, Vec<Sub>, Vec<Incomi
 
 /// Non-blocking fan-out of a batch across `subs`, moving ownership into the last subscriber that
 /// matches at least one message in `batch` while preserving coalescing barriers on filtered subs.
-#[cfg(not(target_arch = "wasm32"))]
 fn deliver_batch(
     subs: &mut Vec<Sub>,
     batch: VecDeque<Incoming>,
@@ -655,7 +656,6 @@ fn deliver_batch(
 /// Drains `inbox` into `subs` under the `fan` mutex; every subscriber uses an in-memory coalescing
 /// queue, so sending never blocks the SSE reader. Returned wakers, removed subscribers, and
 /// superseded payloads are run and dropped only after the caller releases the lock.
-#[cfg(not(target_arch = "wasm32"))]
 fn flush_inbox(subs: &mut Vec<Sub>, inbox: &Receiver<Incoming>) -> (Wakes, Vec<Sub>, Vec<Incoming>) {
     let Ok(mut first) = inbox.try_recv() else {
         return (Wakes::None, Vec::new(), Vec::new());
@@ -689,9 +689,8 @@ fn flush_inbox(subs: &mut Vec<Sub>, inbox: &Receiver<Incoming>) -> (Wakes, Vec<S
     }
 }
 
-/// Direct delivery hook invoked by `opencode-events` (and `opencode-verify`) after pushing onto
-/// the hub's channel.
-#[cfg(not(target_arch = "wasm32"))]
+/// Direct delivery hook invoked by `opencode-events`, `opencode-verify`, and browser SSE chunks
+/// after pushing onto the hub's channel.
 fn drain_fan(fan: &Mutex<Fan>) {
     let (wakes, dead, retired) = {
         let mut guard = fan.lock().unwrap_or_else(|e| e.into_inner());
@@ -701,22 +700,6 @@ fn drain_fan(fan: &Mutex<Fan>) {
     drop(retired);
     drop(dead);
     wakes.wake_all();
-}
-
-/// [`drain_fan`] for one message, on the web, where Rune drains the stream's channel.
-#[cfg(target_arch = "wasm32")]
-fn fan_one(mut m: Incoming, fan: &Mutex<Fan>) -> std::ops::ControlFlow<()> {
-    let epoch = *EPOCH.get_or_init(Instant::now);
-    stamp_heard(&mut m, epoch.elapsed().as_micros() as u64);
-    let (wakes, dead, retired) = {
-        let mut guard = fan.lock().unwrap_or_else(|e| e.into_inner());
-        let Fan::Open { subs } = &mut *guard else { return std::ops::ControlFlow::Break(()) };
-        deliver_one(subs, m)
-    };
-    drop(retired);
-    drop(dead);
-    wakes.wake_all();
-    std::ops::ControlFlow::Continue(())
 }
 
 /// [`super::connect_with_idle`] for one window of several: its own serial fetch and write queues

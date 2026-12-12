@@ -11,7 +11,8 @@ use super::read::FrameCmdState;
 use super::wake::{WakePolicy, WakePoll};
 use super::{
     ActiveCommand, ExecPhase, StepOutcome, capture, dialog, engine_failure_outcome, files, input,
-    nav, op_fail, profile, read, snapshot, verify_authorized_state, wake,
+    nav, op_fail, profile, read, recover_engine, runs_without_engine, snapshot,
+    verify_authorized_state, wake,
 };
 use crate::App;
 
@@ -50,6 +51,7 @@ fn record_started_step(
 }
 
 /// Starts one fetched `experimental.browser` command for `att`.
+/// Returns `true` when a synchronous dialog mutation completed and requires UI commit.
 pub(in super::super) fn start_command(
     att: &mut SessionAttachment,
     app: &mut App,
@@ -59,19 +61,39 @@ pub(in super::super) fn start_command(
     now: Instant,
     waker: Option<Waker>,
     tx: &mut Tx,
-) {
+) -> bool {
     if !att.attach.is_request_in_flight(&connection_id, &request_id) {
-        return;
+        return false;
     }
     att.last_activity = now;
+    // A crash or hang left the engine dead: this command spawns one fresh engine and waits for it,
+    // instead of failing on the dead one's last stderr for the rest of the run. Every command
+    // starts here, and nothing mid-command does, so a respawn that dies during this command
+    // surfaces its own failure instead of retrying underneath the command.
+    if should_recover_engine(att, app, &cmd) {
+        recover_engine(app);
+    }
+    let current_epoch = app.workspace_panes.browser.host.renderer_epoch();
+    let _ = att.sync_renderer_epoch_to(app, current_epoch);
     let _ = att.sync_tabs(app);
     let policy = wake::classify_command(&cmd);
     let target_hid = cmd.tab_id().and_then(|wid| att.resolve_tab(app, wid).ok());
-    let residency = target_hid.and_then(|hid| app.workspace_panes.browser.host.tab(hid).map(|t| t.residency()));
+    let (residency, unconfirmed_engine_tab) = target_hid
+        .and_then(|hid| {
+            app.workspace_panes.browser.host.tab(hid).map(|t| {
+                (
+                    Some(t.residency()),
+                    !app.use_mock_browser() && t.has_engine_tab() && !t.engine_confirmed(),
+                )
+            })
+        })
+        .unwrap_or((None, false));
     let is_hibernated_or_waking = matches!(
         residency,
         Some(browser_pane::TabResidency::Hibernated { .. } | browser_pane::TabResidency::Waking)
     );
+    let needs_engine_wake = is_hibernated_or_waking
+        || (unconfirmed_engine_tab && !runs_without_engine(cmd.action_type().unwrap_or_default()));
     if let Some(hid) = target_hid {
         let should_hold = !matches!(residency, Some(browser_pane::TabResidency::Hibernated { .. }))
             || (policy == WakePolicy::DirectTarget && !cmd.is_inspect())
@@ -81,7 +103,7 @@ pub(in super::super) fn start_command(
         }
     }
     if policy == WakePolicy::WakeBeforeDispatch
-        && is_hibernated_or_waking
+        && needs_engine_wake
         && let Some(hid) = target_hid
     {
         if !cmd.is_inspect() && (cmd.generation.is_some() || cmd.target.is_some()) {
@@ -96,21 +118,39 @@ pub(in super::super) fn start_command(
                 ),
                 now,
             );
-            return;
+            return false;
         }
         let is_dialog = cmd.is_inspect() || cmd.action_type() == Some("tabs.focus");
         let step = wake::begin_wake(att, app, hid, cmd, now);
         record_started_step(att, app, connection_id, request_id, is_dialog, now, step);
-        return;
+        return false;
     }
     if cmd.is_inspect() {
         let step = read::start_inspect(att, app, cmd);
         record_started_step(att, app, connection_id, request_id, true, now, step);
-        return;
+        return false;
     }
     let is_dialog = cmd.action_type() == Some("dialog");
-    let step = dispatch_command_after_wake(att, app, cmd, now, waker, tx);
+    let (step, dialog_mutated) = dispatch_command_after_wake(att, app, cmd, now, waker, tx);
     record_started_step(att, app, connection_id, request_id, is_dialog, now, step);
+    dialog_mutated
+}
+
+fn should_recover_engine(att: &SessionAttachment, app: &App, cmd: &Command) -> bool {
+    let Some(ty) = cmd.action_type() else {
+        return false;
+    };
+    if runs_without_engine(ty) {
+        return false;
+    }
+    if ty == "preview" {
+        return cmd
+            .action
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|p| super::super::pending_previews::is_html_preview_request(att, app, p));
+    }
+    true
 }
 
 fn dispatch_command_after_wake(
@@ -120,23 +160,24 @@ fn dispatch_command_after_wake(
     now: Instant,
     waker: Option<Waker>,
     tx: &mut Tx,
-) -> StepOutcome {
+) -> (StepOutcome, bool) {
     if read::needs_live_frame_verify(&cmd) {
         if let Err(outcome) = verify_authorized_state(att, app, &cmd, cmd.generation, None) {
-            return StepOutcome::Done(outcome);
+            return (StepOutcome::Done(outcome), false);
         }
         if let Some(wire_id) = cmd.tab_id()
             && let Ok(host_id) = att.resolve_tab(app, wire_id)
+            && matches!(app.workspace_panes.browser.host.status(), browser_pane::EngineStatus::Ready)
             && app.workspace_panes.browser.host.tab_open_in_engine(host_id)
         {
             let pending = read::queue_live_frame_refresh(att, app, host_id);
             if !pending.is_empty() {
-                return StepOutcome::Pending(ExecPhase::VerifyFrames(FrameCmdState { host_id, pending, cmd }));
+                return (StepOutcome::Pending(ExecPhase::VerifyFrames(FrameCmdState { host_id, pending, cmd })), false);
             }
         }
     }
     if let Err(outcome) = verify_authorized_state(att, app, &cmd, cmd.generation, cmd.target.as_ref()) {
-        return StepOutcome::Done(outcome);
+        return (StepOutcome::Done(outcome), false);
     }
     dispatch_verified_command(att, app, &cmd, now, waker, tx)
 }
@@ -170,13 +211,15 @@ fn dispatch_verified_command(
     now: Instant,
     waker: Option<Waker>,
     tx: &mut Tx,
-) -> StepOutcome {
-    nav::try_start(att, app, cmd, now, tx)
+) -> (StepOutcome, bool) {
+    if let Some(res) = dialog::try_start(att, app, cmd, tx) {
+        return res;
+    }
+    let step = nav::try_start(att, app, cmd, now, tx)
         .or_else(|| snapshot::try_start(att, app, cmd))
         .or_else(|| read::try_start(att, app, cmd, now))
         .or_else(|| capture::try_start(att, app, cmd, waker))
         .or_else(|| input::try_start(att, app, cmd))
-        .or_else(|| dialog::try_start(att, app, cmd))
         .or_else(|| files::try_start(att, app, cmd))
         .or_else(|| profile::try_start(att, app, cmd, now))
         .unwrap_or_else(|| {
@@ -185,13 +228,13 @@ fn dispatch_verified_command(
                 failure_code::UNSUPPORTED,
                 format!("browser.{name} is not supported yet by this desktop build."),
             ))
-        })
+        });
+    (step, false)
 }
 
 fn advance_active_phase(
     cmd: &mut ActiveCommand,
     status: &browser_pane::EngineStatus,
-    changed: &mut bool,
     now: Instant,
     step: StepOutcome,
 ) -> Option<Outcome> {
@@ -207,13 +250,12 @@ fn advance_active_phase(
             cmd.deadline = deadline;
             cmd.engine_wait = engine_wait;
             cmd.phase = next_phase;
-            *changed = true;
             None
         }
     }
 }
 
-/// Advances all in-flight non-blocking commands for `att`. Returns `(changed, earliest_wake)`.
+/// Advances all in-flight non-blocking commands for `att`. Returns `(dialog_mutated, earliest_wake)`.
 pub(in super::super) fn poll_commands(
     att: &mut SessionAttachment,
     app: &mut App,
@@ -222,7 +264,7 @@ pub(in super::super) fn poll_commands(
     waker: Option<Waker>,
     tx: &mut Tx,
 ) -> (bool, Option<Instant>) {
-    let mut changed = false;
+    let mut dialog_mutated = false;
     let mut earliest: Option<Instant> = None;
     let cmds = std::mem::take(&mut att.active_commands);
     let mut still_running = Vec::with_capacity(cmds.len());
@@ -233,7 +275,6 @@ pub(in super::super) fn poll_commands(
         let other_waking = || still_running.iter().chain(iter.as_slice()).any(|c| c.is_waking_tab(host_id));
         if !att.attach.is_request_in_flight(&cmd.connection_id, &cmd.request_id) {
             cmd.cancel_cleanup_with(att, app, Some(tx), other_waking());
-            changed = true;
             continue;
         }
         let mid_guard_fail = if !cmd.is_dialog {
@@ -295,13 +336,14 @@ pub(in super::super) fn poll_commands(
                     WakePoll::Failed(outcome) => Some(outcome),
                     WakePoll::Ready => {
                         let wake_cmd = st.cmd.clone();
-                        let step = if st.inspect {
-                            read::start_inspect(att, app, wake_cmd)
+                        let (step, dlg) = if st.inspect {
+                            (read::start_inspect(att, app, wake_cmd), false)
                         } else {
                             dispatch_command_after_wake(att, app, wake_cmd, now, waker.clone(), tx)
                         };
+                        dialog_mutated |= dlg;
                         let next_status = app.workspace_panes.browser.host.status();
-                        advance_active_phase(&mut cmd, &next_status, &mut changed, now, step)
+                        advance_active_phase(&mut cmd, &next_status, now, step)
                     }
                 },
                 ExecPhase::Inspect(st) => read::step_inspect(att, app, st),
@@ -320,9 +362,10 @@ pub(in super::super) fn poll_commands(
                             ) {
                                 Some(o)
                             } else {
-                                let step = dispatch_verified_command(att, app, &verified_cmd, now, waker.clone(), tx);
+                                let (step, dlg) = dispatch_verified_command(att, app, &verified_cmd, now, waker.clone(), tx);
+                                dialog_mutated |= dlg;
                                 let next_status = app.workspace_panes.browser.host.status();
-                                advance_active_phase(&mut cmd, &next_status, &mut changed, now, step)
+                                advance_active_phase(&mut cmd, &next_status, now, step)
                             }
                         }
                     }
@@ -339,7 +382,14 @@ pub(in super::super) fn poll_commands(
                 ExecPhase::Screenshot(st) => capture::step_screenshot(att, app, st, waker.clone()),
                 ExecPhase::NetworkGet(st) => capture::step_network_get(att, app, st),
                 ExecPhase::Input(st) => input::step_input(att, app, st, now),
-                ExecPhase::Dialog(st) => dialog::step_dialog(att, app, st),
+                ExecPhase::Dialog(st) => {
+                    let out = dialog::step_dialog(att, app, st);
+                    if out.is_some() {
+                        dialog_mutated = true;
+                        tx.wake_after(Duration::ZERO);
+                    }
+                    out
+                }
                 ExecPhase::Upload(st) => files::step_upload(att, app, st),
                 ExecPhase::Profile(st) => profile::step_profile(att, app, st, now),
             }
@@ -347,7 +397,6 @@ pub(in super::super) fn poll_commands(
 
         if let Some(outcome) = done {
             finish_and_reply(att, app, &cmd.connection_id, cmd.request_id, outcome, now);
-            changed = true;
         } else {
             let wake = cmd.phase.next_wake().map_or(cmd.deadline, |w| w.min(cmd.deadline));
             earliest = Some(earliest.map_or(wake, |cur| cur.min(wake)));
@@ -356,7 +405,7 @@ pub(in super::super) fn poll_commands(
     }
 
     att.active_commands = still_running;
-    (changed, earliest)
+    (dialog_mutated, earliest)
 }
 
 fn finish_and_reply(

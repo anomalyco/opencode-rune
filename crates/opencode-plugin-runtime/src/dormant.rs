@@ -82,7 +82,7 @@ pub struct Asleep {
     /// In a cell: keeping an event for a sleeping plugin shows nothing, so it must not write the
     /// host's tracked state (every region showing a plugin surface would build again for each
     /// text piece of a streaming reply).
-    pub events: std::cell::RefCell<VecDeque<(String, String, serde_json::Value)>>,
+    pub events: std::cell::RefCell<VecDeque<(String, String, std::sync::Arc<serde_json::Value>)>>,
     pub wait: Wait,
 }
 
@@ -106,6 +106,8 @@ pub enum Records {
 pub enum RecordsEvent {
     Loaded(Option<BTreeMap<String, Record>>),
     Note { id: String, record: Record },
+    /// Merges plugin records persisted by another tab/window without overwriting locally noted ids.
+    MergeMissing(BTreeMap<String, Record>),
     Save,
 }
 
@@ -194,7 +196,7 @@ impl Asleep {
             total = total.saturating_add(
                 events
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<(String, String, serde_json::Value)>()),
+                    .saturating_mul(std::mem::size_of::<(String, String, std::sync::Arc<serde_json::Value>)>()),
             );
             for (srv, ty, data) in events.iter() {
                 total = total
@@ -256,6 +258,20 @@ impl Records {
                     records.insert(id, record);
                 }
                 *self = Self::Dirty { records, old_file };
+                None
+            }
+            (Self::Dirty { mut records, old_file }, RecordsEvent::MergeMissing(other)) => {
+                for (id, record) in other {
+                    records.entry(id).or_insert(record);
+                }
+                *self = Self::Dirty { records, old_file };
+                None
+            }
+            (Self::Clean { mut records, old_file }, RecordsEvent::MergeMissing(other)) => {
+                for (id, record) in other {
+                    records.entry(id).or_insert(record);
+                }
+                *self = Self::Clean { records, old_file };
                 None
             }
             (Self::Dirty { records, old_file }, RecordsEvent::Save) => {

@@ -8,6 +8,7 @@
 //! to, so a run finishing while it stays open is reported too.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use opencode_kernel::Slot;
@@ -190,6 +191,84 @@ fn send(s: &App, root: &str, idle: i64, attempt: u32) -> bool {
     writes.send(Write::Tracked { ticket, write: Box::new(Write::View { session: root.to_owned(), idle }) }).is_ok()
 }
 
+/// Bounded per-`Tracked::id(&sessions)` capacity for UI-thread-shared `.viewed`-only bump counts.
+const MAX_VIEWED_BUMP_CELLS: usize = 128;
+
+thread_local! {
+    /// Per-`Tracked::id(&sessions)` counter of pure `SessionInfo.viewed`-only version bumps so
+    /// plugin `Sessions.Changed` / `Dep::Sessions` sweeps (which never read `.viewed`) stay warm
+    /// across `session_viewed::mark` and `"session.viewed"` SSE echoes while still advancing on
+    /// every other `sessions` mutation or server checkout swap.
+    static VIEWED_BUMPS: RefCell<VecDeque<(u64, u64, u64)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn record_viewed_only_bump(id: u64, before: u64, after: u64) {
+    let delta = after.wrapping_sub(before);
+    if delta == 0 {
+        return;
+    }
+    VIEWED_BUMPS.with_borrow_mut(|entries| {
+        if let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) {
+            let (_, last_ver, bumps) = &mut entries[pos];
+            if before < *last_ver {
+                entries.swap_remove_back(pos);
+            } else {
+                *last_ver = after;
+                *bumps = bumps.wrapping_add(delta);
+            }
+        } else {
+            if entries.len() >= MAX_VIEWED_BUMP_CELLS {
+                entries.pop_front();
+            }
+            entries.push_back((id, after, delta));
+        }
+    });
+}
+
+enum ViewedVersionLookup {
+    Hit(u64),
+    Stale(usize),
+    Miss,
+}
+
+/// Effective `(Tracked::id, version)` of `app.sessions` with pure `.viewed`-only bumps subtracted.
+/// Any non-`.viewed` mutation advances the returned version; server swaps change `Tracked::id`.
+pub(crate) fn sessions_version_excluding_viewed(app: &App) -> (u64, u64) {
+    let id = rune::Tracked::id(&app.sessions);
+    let ver = rune::Tracked::version(&app.sessions);
+    let lookup = VIEWED_BUMPS.with_borrow(|entries| {
+        let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) else {
+            return ViewedVersionLookup::Miss;
+        };
+        let (_, last_ver, bumps) = entries[pos];
+        if ver >= last_ver {
+            ViewedVersionLookup::Hit(ver.wrapping_sub(bumps))
+        } else {
+            ViewedVersionLookup::Stale(pos)
+        }
+    });
+    match lookup {
+        ViewedVersionLookup::Hit(effective) => (id, effective),
+        ViewedVersionLookup::Stale(pos) => {
+            VIEWED_BUMPS.with_borrow_mut(|entries| {
+                entries.swap_remove_back(pos);
+            });
+            (id, ver)
+        }
+        ViewedVersionLookup::Miss => (id, ver),
+    }
+}
+
+/// Updates `s.sessions[idx].viewed` in place, keeping cost, lineage, and plugin-visible
+/// `Sessions.Changed` versions stable.
+pub(crate) fn set_viewed_at(s: &mut App, idx: usize, viewed: opencode_kit::model::OptTimestamp) {
+    let id = rune::Tracked::id(&s.sessions);
+    let before = rune::Tracked::version(&s.sessions);
+    s.write_session_meta_at(idx, |info| info.viewed = viewed);
+    let after = rune::Tracked::version(&s.sessions);
+    record_viewed_only_bump(id, before, after);
+}
+
 /// Reports `id`'s root as viewed up to its latest idle mark when it isn't viewed up to it yet
 /// (`markViewed`). The window shows it read at once.
 pub fn mark(s: &mut App, id: &str) {
@@ -203,6 +282,7 @@ pub fn mark(s: &mut App, id: &str) {
     }
     let after = rune::Tracked::version(&s.sessions);
     crate::session_cost::record_non_cost_lineage_bump(s, cell_id, before, after);
+    record_viewed_only_bump(cell_id, before, after);
     crate::windows::peer::touch(s);
     if matches!(*s.source, Source::Live { .. }) && s.fixture_run.stage.is_none() {
         dispatch(s, &root, Event::View { idle });
@@ -219,6 +299,54 @@ pub fn settled(s: &mut App, root: &str, attempt: u32, result: Result<Option<Sess
         }
     };
     dispatch(s, root, event);
+}
+
+/// Prunes settled/unreported entries for closed sessions (and dead servers when `single_window`)
+/// on maintenance sweeps, preserving every in-flight `Reporting` entry, any live window's `Failed`
+/// retry or server watermark, and every kept session.
+pub(crate) fn prune_settled(
+    single_window: bool,
+    keep_server: &dyn Fn(&ServerKey) -> bool,
+    keep_session: &dyn Fn(&str) -> bool,
+) {
+    if !single_window {
+        // Multi-window mode: another live window may hold background tabs or server retries not
+        // listed in this window's checkouts, so leave shared REPORTS entries intact until single-window.
+        return;
+    }
+    REPORTS.with_borrow_mut(|reports| {
+        reports.retain(|(srv, sid), report| {
+            matches!(report, Report::Reporting { .. })
+                || (keep_server(srv) && (matches!(report, Report::Failed { .. }) || keep_session(sid)))
+        });
+        if reports.is_empty() {
+            if reports.capacity() > 0 {
+                reports.shrink_to_fit();
+            }
+        } else if reports.capacity() > reports.len().max(16).saturating_mul(2) {
+            let len = reports.len();
+            reports.shrink_to(len);
+        }
+    });
+}
+
+/// Approximate heap bytes retained by UI-thread `REPORTS` and `VIEWED_BUMPS`.
+pub(crate) fn estimated_bytes() -> usize {
+    let reports_bytes = REPORTS.with(|cell| {
+        let Ok(reports) = cell.try_borrow() else { return 0 };
+        let mut total = reports
+            .capacity()
+            .saturating_mul(size_of::<(ServerKey, String)>() + size_of::<Report>() + 1);
+        for (_, sid) in reports.keys() {
+            total = total.saturating_add(sid.capacity());
+        }
+        total
+    });
+    let bumps_bytes = VIEWED_BUMPS.with(|cell| {
+        cell.try_borrow()
+            .map_or(0, |b| b.capacity().saturating_mul(size_of::<(u64, u64, u64)>()))
+    });
+    reports_bytes.saturating_add(bumps_bytes)
 }
 
 /// The server answers again: reports that gave up while it was away go again.

@@ -84,6 +84,114 @@ struct Heard {
 }
 
 impl Quotes {
+    /// Approximate heap bytes retained by queued composer quotes, active quote-comment editors,
+    /// timeline selection buffers, and expanded-quote tracking.
+    pub fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let opt_cap = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let ident_b = |id: &Ident| {
+            id.capacity()
+                .saturating_mul(size_of::<(String, std::ops::Range<usize>)>())
+                .saturating_add(id.iter().fold(0usize, |a, (p, _)| a.saturating_add(p.capacity())))
+        };
+        let marks_b = |m: &[rune::TextMark]| m.len().saturating_mul(size_of::<rune::TextMark>());
+        let anchor_b = |a: &comment::Anchor| {
+            let bounds_b = match &a.bounds {
+                comment::Bounds::Timeline(s) | comment::Bounds::Element(s) => s.capacity(),
+            };
+            bounds_b
+                .saturating_add(a.path.capacity())
+                .saturating_add(a.rects.capacity().saturating_mul(size_of::<[f32; 4]>()))
+        };
+        let mention_b = |m: &comment::Mention| match m {
+            comment::Mention::Idle => 0,
+            comment::Mention::Dismissed { query, .. } => query.capacity(),
+            comment::Mention::Loading { token, items, .. }
+            | comment::Mention::Open { token, items, .. } => token
+                .query
+                .capacity()
+                .saturating_add(items.capacity().saturating_mul(size_of::<String>()))
+                .saturating_add(items.iter().fold(0usize, |a, s| a.saturating_add(s.capacity()))),
+        };
+        let mut total = self
+            .items
+            .capacity()
+            .saturating_mul(size_of::<Pending>())
+            .saturating_add(self.more.capacity().saturating_mul(size_of::<String>() + 1))
+            .saturating_add(self.more.iter().fold(0usize, |a, s| a.saturating_add(s.capacity())))
+            .saturating_add(self.spare.text.capacity());
+        for item in &self.items {
+            total = total.saturating_add(marks_b(&item.source));
+            let c_bytes = match &item.comment {
+                PromptComment::Quote(q) => q
+                    .text
+                    .capacity()
+                    .saturating_add(opt_cap(&q.comment))
+                    .saturating_add(q.source.as_ref().map_or(0, opencode_kit::json::value_heap_bytes)),
+                PromptComment::File(f) => f
+                    .path
+                    .capacity()
+                    .saturating_add(f.comment.capacity())
+                    .saturating_add(opt_cap(&f.preview))
+                    .saturating_add(opt_cap(&f.id)),
+                PromptComment::Note(n) => n
+                    .origin
+                    .capacity()
+                    .saturating_add(n.label.capacity())
+                    .saturating_add(opt_cap(&n.title))
+                    .saturating_add(opt_cap(&n.subtitle))
+                    .saturating_add(opt_cap(&n.icon))
+                    .saturating_add(n.subject.capacity())
+                    .saturating_add(n.comment.capacity())
+                    .saturating_add(opt_cap(&n.href))
+                    .saturating_add(opt_cap(&n.live_subject))
+                    .saturating_add(opt_cap(&n.live_href)),
+            };
+            total = total.saturating_add(c_bytes);
+        }
+        match &self.comment {
+            machine::Comment::Closed => {}
+            machine::Comment::Open { draft, anchor, field, .. }
+            | machine::Comment::Failed { draft, anchor, field, .. } => {
+                total = total
+                    .saturating_add(draft.text.capacity())
+                    .saturating_add(anchor.as_ref().map_or(0, anchor_b))
+                    .saturating_add(mention_b(&field.mention));
+            }
+            machine::Comment::Sending { draft, anchor, field, prompt, .. } => {
+                total = total
+                    .saturating_add(draft.text.capacity())
+                    .saturating_add(anchor.as_ref().map_or(0, anchor_b))
+                    .saturating_add(mention_b(&field.mention))
+                    .saturating_add(opt_cap(prompt));
+            }
+        }
+        match &self.toolbar.phase {
+            machine::Phase::Idle => {}
+            machine::Phase::Shown(o) => {
+                total = total
+                    .saturating_add(o.session.capacity())
+                    .saturating_add(o.text.capacity());
+            }
+            machine::Phase::Dismissed(id) => {
+                total = total.saturating_add(ident_b(id));
+            }
+        }
+        if let Some(h) = &self.selection {
+            total = total
+                .saturating_add(h.session.capacity())
+                .saturating_add(h.text.capacity())
+                .saturating_add(ident_b(&h.ident))
+                .saturating_add(marks_b(&h.source));
+        }
+        if let Ok(placed) = self.placed.try_borrow()
+            && let Some(a) = placed.as_ref()
+        {
+            total = total.saturating_add(anchor_b(a));
+        }
+        total
+    }
+
     /// Connects the window waker to the comment editor's `@` file search.
     pub fn set_waker(&mut self, waker: Waker) {
         self.mention_fetch.set_waker(waker);
@@ -130,15 +238,50 @@ impl Quotes {
         }
     }
 
-    /// The comments to send, leaving the composer without them.
+    /// The comments to send, leaving the composer without them. A comment typed in the open
+    /// editor goes with its quote ([`Self::keep_typed`]).
     pub fn take(&mut self) -> Vec<PromptComment> {
+        self.keep_typed();
         self.comment = machine::Comment::Closed;
         std::mem::take(&mut self.items).into_iter().map(|q| q.comment).collect()
     }
 
-    /// The comments the next send carries.
+    /// The comments the next send carries, a comment typed in the open editor with its quote.
     pub fn quotes(&self) -> Vec<PromptComment> {
-        self.items.iter().map(|q| q.comment.clone()).collect()
+        self.items.iter().map(|q| self.with_typed(q)).collect()
+    }
+
+    /// What the open editor's draft says when it differs from its quote's saved comment: words
+    /// typed but not yet saved with Return or the tick. Not while its send is in flight, which
+    /// already carries them.
+    fn typed(&self, item: &Pending) -> Option<String> {
+        let (machine::Comment::Open { key, draft, .. } | machine::Comment::Failed { key, draft, .. }) = &self.comment else { return None };
+        let saved = item.quote().map(|q| q.comment.as_deref().unwrap_or("").trim())?;
+        let typed = draft.text.trim();
+        (*key == item.key && typed != saved).then(|| typed.to_owned())
+    }
+
+    fn with_typed(&self, item: &Pending) -> PromptComment {
+        let mut comment = item.comment.clone();
+        if let (Some(typed), Some(quote)) = (self.typed(item), comment.quote_mut()) {
+            quote.comment = Some(typed);
+        }
+        comment
+    }
+
+    /// The open editor's typed comment becomes its quote's, as its tick saves it: whatever
+    /// closes the editor other than Cancel or Escape (its card's click, a send from the
+    /// composer, the draft parked as its session is left) never drops what was written.
+    /// Deliberate difference: Desktop's card toggle and submit drop an unsaved draft
+    /// (`composer/editor/editor.tsx:957`, `composer/submit.ts`), which loses the words a reader
+    /// wrote once the editor has scrolled away with its text (Kit, t1564).
+    pub fn keep_typed(&mut self) {
+        let typed = self.items.iter().find_map(|item| self.typed(item).map(|t| (item.key, t)));
+        if let Some((key, typed)) = typed
+            && let Some(quote) = self.items.iter_mut().find(|q| q.key == key).and_then(|q| q.comment.quote_mut())
+        {
+            quote.comment = Some(typed);
+        }
     }
 
     pub fn any(&self) -> bool {

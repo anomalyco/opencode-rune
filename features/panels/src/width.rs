@@ -210,17 +210,44 @@ pub fn side_bar_hidden(host: &dyn PanelsHost) -> bool {
 }
 
 /// `sessionPanelWidthMax`: the widest the chat panel gets in `available` (the row less its gap).
+///
+/// When `available` cannot satisfy both the chat floor (`SESSION_FIT_W` / `SESSION_MIN_W`) and
+/// `SIDE_PANE_MIN_W` (for example on a narrow desktop window or when a docked `window.right` panel
+/// shrinks `window-main`), both panes share `available` proportionally (matching
+/// `split_drag::ratio_bounds`) so the side panel never collapses to `0 pt`.
 pub fn session_width_max(available: f32, split: bool, resized: bool) -> f32 {
-    if resized {
-        return SESSION_MIN_W.max(available - SIDE_PANE_MIN_W);
+    if !available.is_finite() || available <= 0.0 {
+        return 0.0;
     }
-    let pane = if split { REVIEW_FIT_SPLIT_W } else { REVIEW_FIT_W };
-    SESSION_FIT_W.max(available - pane)
+    let chat_floor = if resized { SESSION_MIN_W } else { SESSION_FIT_W };
+    let min_total = chat_floor + SIDE_PANE_MIN_W;
+    if available < min_total {
+        return available * (chat_floor / min_total);
+    }
+    let pane = if resized {
+        SIDE_PANE_MIN_W
+    } else if split {
+        REVIEW_FIT_SPLIT_W
+    } else {
+        REVIEW_FIT_W
+    };
+    chat_floor.max(available - pane)
 }
 
 /// `clampSessionPanelWidth`: a stored width, raised to the minimum and kept below the maximum.
 pub fn clamp_session_width(width: f32, available: f32, split: bool, resized: bool) -> f32 {
-    width.max(SESSION_MIN_W).min(session_width_max(available, split, resized))
+    if !available.is_finite() || available <= 0.0 {
+        return 0.0;
+    }
+    let max_w = session_width_max(available, split, resized);
+    let min_w = SESSION_MIN_W.min(max_w);
+    width.max(min_w).min(max_w)
+}
+
+/// Outer `side-region` slot width (`w + ROW_GAP` when open with positive width, else `0.0`).
+#[inline]
+pub fn side_slot_width(w: f32) -> f32 {
+    if w.is_finite() && w > 0.0 { w + ROW_GAP } else { 0.0 }
 }
 
 /// The session row's width less the gap between its panes (`available` in `screen-layout.ts`),
@@ -229,13 +256,10 @@ pub fn session_row_available(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
     (zoomed_w - host.sidebar_shown_w() - ROW_INSET * 2.0 - ROW_GAP).max(0.0)
 }
 
-/// Coarse 32 pt floor-bucket step for active horizontal divider drags (matches
-/// `plugin_host::ui::panels::RESIZE_BUCKET_PX`). Outer wrapper widths track the pointer at 1 px
-/// so Taffy flex reflows text softly every frame; inner panel body rebuilds step per 32 pt bucket
-/// and snap exact on `Phase::Up`.
+/// Coarse drag step for plugins that consume dimensions and for terminal grid updates.
 pub(crate) const DRAG_BUCKET_PX: f32 = 32.0;
 
-pub(crate) fn quantize_bucket(v: f32) -> f32 {
+pub fn quantize_bucket(v: f32) -> f32 {
     if !v.is_finite() || v <= 0.0 {
         0.0
     } else {
@@ -252,7 +276,7 @@ pub fn drag_bucket_crossed(slot: &std::cell::Cell<Option<f32>>, exact: f32) -> b
 /// Holds the starting exact dimension while dragging: when `bucket_step` is `false`, keeps the
 /// exact drag-start dimension across the entire drag (0 view rebuilds); when `bucket_step` is
 /// `true`, steps on 32 pt bucket boundaries. Bypasses/clears while compact and snaps exact idle.
-pub(crate) fn quantize_drag_w(
+pub fn quantize_drag_w(
     slot: &std::cell::Cell<Option<f32>>,
     exact: f32,
     resizing: bool,
@@ -295,6 +319,10 @@ pub fn side_wide(host: &dyn PanelsHost) -> bool {
 pub fn chat_width(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
     let avail = session_row_available(host, zoomed_w);
     if active_compact_in_pane(host, SessionPane::Side).is_some() {
+        let min_total = SESSION_MIN_W + COMPACT_SIDE_W;
+        if avail < min_total {
+            return avail * (SESSION_MIN_W / min_total);
+        }
         return (avail - COMPACT_SIDE_W).max(SESSION_MIN_W).min(avail);
     }
     let (width, resized) = stored_session_width(host);
@@ -304,9 +332,6 @@ pub fn chat_width(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
 /// The side region's open width: what the chat panel leaves of the row.
 pub fn side_width(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
     let avail = session_row_available(host, zoomed_w);
-    if active_compact_in_pane(host, SessionPane::Side).is_some() {
-        return COMPACT_SIDE_W.min((avail - SESSION_MIN_W).max(0.0)).max(0.0);
-    }
     (avail - chat_width(host, zoomed_w)).max(0.0)
 }
 

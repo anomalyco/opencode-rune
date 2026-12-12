@@ -1,5 +1,6 @@
-//! The OS saying the network changed (or, on Windows, that the machine woke): Darwin posts a
-//! notification when SystemConfiguration's network state changes; Windows calls back (below).
+//! The OS (or browser) saying the network changed (or, on Windows, that the machine woke): Darwin
+//! posts a notification when SystemConfiguration's network state changes; Windows calls back; in a
+//! browser (`wasm32`) `window`'s `online` event fires.
 //! One reader for the process; a closed window doesn't retain its waker.
 use std::sync::{
     Arc,
@@ -16,9 +17,68 @@ impl Change {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32")))]
 pub(super) fn subscribe(_: rune::Waker) -> Option<Arc<Change>> {
     None
+}
+
+/// Browser (`wasm32`): listens to `window`'s `online` event so `Link` steps `Event::NetworkChanged`,
+/// nudges health, and pumps the outbox. Chromium `navigator.connection` `change` events are handled
+/// non-disruptively inside `opencode_kit::client::web::lifecycle` (filtered on `(type, effectiveType)`)
+/// so `NetworkQualityEstimator` jitter never double-fires `/api/info` pairs.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn subscribe(wake: rune::Waker) -> Option<Arc<Change>> {
+    use std::cell::RefCell;
+    use std::sync::Weak;
+
+    use wasm_bindgen::{JsCast, closure::Closure};
+
+    struct WebWatch {
+        windows: Vec<Weak<Change>>,
+        _on_online: Closure<dyn FnMut()>,
+    }
+
+    thread_local! {
+        static WATCH: RefCell<Option<WebWatch>> = const { RefCell::new(None) };
+    }
+
+    fn notify() {
+        opencode_kit::client::Server::wake_reconnects();
+        let wake_list: Vec<Arc<Change>> = WATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(watch) = slot.as_mut() else { return Vec::new() };
+            let mut list = Vec::new();
+            watch.windows.retain(|w| {
+                let Some(w) = w.upgrade() else { return false };
+                list.push(w);
+                true
+            });
+            list
+        });
+        for w in wake_list {
+            w.changed.store(true, Ordering::Release);
+            (w._wake)();
+        }
+    }
+
+    let window = web_sys::window()?;
+    let w = Arc::new(Change { changed: AtomicBool::new(false), _wake: wake });
+    let weak = Arc::downgrade(&w);
+    let subscribed = WATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(watch) = slot.as_mut() {
+            watch.windows.retain(|existing| existing.strong_count() > 0);
+            watch.windows.push(weak);
+            return true;
+        }
+        let online_cb = Closure::<dyn FnMut()>::new(notify);
+        if window.add_event_listener_with_callback("online", online_cb.as_ref().unchecked_ref()).is_err() {
+            return false;
+        }
+        *slot = Some(WebWatch { windows: vec![weak], _on_online: online_cb });
+        true
+    });
+    subscribed.then_some(w)
 }
 
 /// Windows' notifications ring here; the one thread hears them (below).

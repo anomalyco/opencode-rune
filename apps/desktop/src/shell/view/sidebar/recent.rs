@@ -151,7 +151,7 @@ pub(crate) fn recent(s: &App, p: &Pal) -> El {
         let size = recent.len();
         for (i, info) in recent.iter().enumerate() {
             let shortcut = nav_order.iter().take(9).position(|u| crate::tabs::session_uid_eq(here, &info.id, u)).map(|k| k + 1);
-            lines.push(RecentLine::Session { id: info.id.to_string(), pos: i + 1, size, shortcut });
+            lines.push(RecentLine::session(None, info.id.to_string(), i + 1, size, shortcut));
         }
         if more {
             lines.push(RecentLine::More);
@@ -167,11 +167,10 @@ pub(crate) fn recent(s: &App, p: &Pal) -> El {
             .child(virtual_list(p, "recent-tabs", here.clone(), lines, false, false, ROW_H + ROW_GAP));
         list = list.child(group);
     }
-    if drafts.is_empty() && pinned.is_empty() && recent.is_empty() && !more {
+    if drafts.is_empty() && pinned.is_empty() && recent.is_empty() && !more && !(s.live() && crate::launch::waiting(s)) {
         list = list.child(text(t!("sidebar.recent.empty")).key("recent-empty").font(UI).color(p.faint).px(6.0).py(8.0));
     }
-    let viewport = col().grow(1.0).shrink().min_h(0.0);
-    let scroll = session_view::scroller::scroller("recent-scroll").build::<App>(p, viewport, list);
+    let scroll = session_view::scroller::scroller("recent-scroll").build::<App>(p, super::rows::recent_viewport(s), list);
     col().key("sidebar-recent").w_full().grow(1.0).shrink().min_h(0.0).child(scroll)
 }
 
@@ -234,7 +233,7 @@ pub(crate) fn consolidated_list_visible_uids(s: &App) -> Vec<String> {
     consolidated_uids_from(s, &drafts, &groups)
 }
 
-fn recent_status(s: &App, here: &opencode_kit::servers::ServerKey, id: &str) -> RecentStatus {
+pub(super) fn recent_status(s: &App, here: &opencode_kit::servers::ServerKey, id: &str) -> RecentStatus {
     let muted = preferences::muted(here, id);
     match s.tab_status(id) {
         Some(crate::TabStatus::Attention) => RecentStatus::Attention,
@@ -374,7 +373,7 @@ pub(crate) fn recent_consolidated(s: &App, p: &Pal) -> El {
             let size = rows.len();
             for (i, info) in rows.iter().enumerate() {
                 let shortcut = nav_order.iter().take(9).position(|u| crate::tabs::session_uid_eq(&here, &info.id, u)).map(|k| k + 1);
-                lines.push(RecentLine::Session { id: info.id.to_string(), pos: i + 1, size, shortcut });
+                lines.push(RecentLine::session(Some(&g.key), info.id.to_string(), i + 1, size, shortcut));
             }
         }
         if more {
@@ -382,11 +381,10 @@ pub(crate) fn recent_consolidated(s: &App, p: &Pal) -> El {
         }
         let est = if view.metadata { TWO_LINE_H + ROW_GAP } else { ROW_H + ROW_GAP };
         list = list.child(virtual_list(p, "sidebar-recent-groups", here, lines, true, hide_avatars, est).pb(10.0));
-    } else if drafts.is_empty() && crate::tabs::pins::state(s).doc.items.is_empty() {
+    } else if drafts.is_empty() && crate::tabs::pins::state(s).doc.items.is_empty() && !(s.live() && crate::launch::waiting(s)) {
         list = list.child(text(t!("sidebar.recent.empty")).key("recent-empty").font(UI).color(p.faint).px(6.0).py(8.0));
     }
-    let viewport = col().grow(1.0).shrink().min_h(0.0);
-    let scroll = session_view::scroller::scroller("recent-scroll").build::<App>(p, viewport, list);
+    let scroll = session_view::scroller::scroller("recent-scroll").build::<App>(p, super::rows::recent_viewport(s), list);
     col().key("sidebar-recent").w_full().grow(1.0).shrink().min_h(0.0).child(scroll)
 }
 
@@ -518,8 +516,8 @@ fn virtual_list(
                 let above = super::rows::recent_space_above(&built, i);
                 let child = match &built[i] {
                     RecentLine::Header { key, data } => group_header(s, &pal, key, data),
-                    RecentLine::Session { id, pos, size, shortcut } => {
-                        session_row(s, &pal, &here, id, *pos, *size, *shortcut, consolidated, hide_avatars)
+                    RecentLine::Session { vkey, id, pos, size, shortcut } => {
+                        session_row(s, &pal, &here, vkey, id, *pos, *size, *shortcut, consolidated, hide_avatars)
                     }
                     RecentLine::More => super::rows::ghost_button(&pal, "recent-more", t!("sidebar.inbox.showMore"), false).on_press(|s: &mut App, tx: &mut Tx| {
                         tx.instant();
@@ -538,6 +536,7 @@ fn session_row(
     s: &App,
     p: &Pal,
     here: &opencode_kit::servers::ServerKey,
+    vkey: &str,
     id: &str,
     pos: usize,
     size: usize,
@@ -563,6 +562,7 @@ fn session_row(
     let selection_key = format!("recent:{}", key(here.as_str(), id));
     let build = |editor: Option<El>, subtitle: Option<String>, selection_key: String| {
         let row_data = super::rows::RecentTabRow {
+            vkey,
             info,
             pos,
             size,
@@ -598,8 +598,8 @@ fn session_row(
             (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
             opencode_i18n::locale().id(),
             session_view::scroller::device_scale().to_bits(),
-            (crate::icons::finish(s), rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons)),
-            (here.as_str(), id, &*info.title, project_key, subtitle.as_deref()),
+            (rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons)),
+            (here.as_str(), vkey, id, &*info.title, project_key, subtitle.as_deref()),
             (pos, size, shortcut, active, marked, multi_selected),
             (muted, raw_mark, mark, hide_avatars, show_hints, consolidated),
         )
@@ -761,7 +761,7 @@ fn open_menu(
         s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = None;
         tx.instant();
         let Some(picked) = picked else { return };
-        if consolidated && crate::tabs::pins::run_menu(s, &srv, &sid, picked) {
+        if consolidated && crate::tabs::pins::run_menu(s, &srv, &sid, picked, tx) {
             return;
         }
         let visible = || pinned_keys(s);

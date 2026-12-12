@@ -154,12 +154,13 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
         })
         .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon));
     let chev = opencode_ui::focus::split_half(chev, p, 6.0, true);
+    // Outer corners are rounded directly on `main` ([6, 0, 0, 6]) and `chev` ([0, 6, 6, 0]) via
+    // `split_half` (mirrored automatically by Rune in RTL), avoiding a container `clip_rounded` layer.
     Some(
         row()
             .key(key)
             .h(28.0)
             .radius(6.0)
-            .clip_rounded(6.0)
             .box_shadow(Shadow { spread: 1.0, color: p.border_muted, inset: true, ..Shadow::default() })
             .center_y()
             .child(main)
@@ -393,9 +394,7 @@ fn artifact_menu(host: &dyn FilesHost, path: &str, source: bool, previewable: bo
         };
         menu = menu.item(Item::new("mode", label));
     }
-    // A file outside the session's folder (`links::open_outside_file`) can be shown in the file
-    // manager where the server shares this machine's files, and nothing else: no app opens it
-    // and the browser pane does not take it.
+    // Workspace previews take relative paths only.
     let outside = crate::data::is_outside(path);
     if !outside && host.opens_as_page(path) {
         menu = menu.item(Item::new("open-browser", opencode_i18n::t!("plugin.file.view.openInBrowser")));

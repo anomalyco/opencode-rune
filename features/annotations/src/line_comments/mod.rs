@@ -223,6 +223,101 @@ pub struct LineComments {
 }
 
 impl LineComments {
+    /// Approximate heap bytes retained across all sessions' line comments, open drafts,
+    /// selection toolbar offers, and persistence queues.
+    pub fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let spot_b = |s: &Spot| s.session.capacity().saturating_add(s.path.capacity());
+        let mention_b = |m: &crate::quote::comment::Mention| match m {
+            crate::quote::comment::Mention::Idle => 0,
+            crate::quote::comment::Mention::Dismissed { query, .. } => query.capacity(),
+            crate::quote::comment::Mention::Loading { token, items, .. }
+            | crate::quote::comment::Mention::Open { token, items, .. } => token
+                .query
+                .capacity()
+                .saturating_add(items.capacity().saturating_mul(size_of::<String>()))
+                .saturating_add(items.iter().fold(0usize, |a, s| a.saturating_add(s.capacity()))),
+        };
+        let draft_b = |d: &machine::Draft| {
+            d.text
+                .text
+                .capacity()
+                .saturating_add(d.original.capacity())
+                .saturating_add(mention_b(&d.field.mention))
+        };
+        let mut total = self
+            .sessions
+            .capacity()
+            .saturating_mul(size_of::<(String, SessionComments)>() + 1)
+            .saturating_add(self.spare.text.capacity())
+            .saturating_add(self.mention_for.as_ref().map_or(0, spot_b))
+            .saturating_add(self.plus_quiet.as_ref().map_or(0, spot_b))
+            .saturating_add(self.saved.estimated_bytes());
+        match &self.selection {
+            selection::State::Settling { offer, .. } | selection::State::Shown(offer) => {
+                total = total
+                    .saturating_add(offer.viewer.capacity())
+                    .saturating_add(spot_b(&offer.spot));
+            }
+            selection::State::Idle | selection::State::Pressing => {}
+        }
+        for (sid, sess) in &self.sessions {
+            total = total
+                .saturating_add(sid.capacity())
+                .saturating_add(sess.list.capacity().saturating_mul(size_of::<LineComment>()))
+                .saturating_add(sess.modes.capacity().saturating_mul(
+                    size_of::<(Surface, HashMap<String, Mode>)>() + 1,
+                ));
+            for c in &sess.list {
+                total = total
+                    .saturating_add(c.id.capacity())
+                    .saturating_add(c.file.capacity())
+                    .saturating_add(c.comment.capacity());
+            }
+            match &sess.focus {
+                focus::Focus::Idle => {}
+                focus::Focus::Active(t) => {
+                    total = total
+                        .saturating_add(t.file.capacity())
+                        .saturating_add(t.id.capacity());
+                }
+                focus::Focus::Pending { target, active, .. } => {
+                    total = total
+                        .saturating_add(target.file.capacity())
+                        .saturating_add(target.id.capacity())
+                        .saturating_add(active.as_ref().map_or(0, |a| {
+                            a.file.capacity().saturating_add(a.id.capacity())
+                        }));
+                }
+            }
+            for by_path in sess.modes.values() {
+                total = total.saturating_add(
+                    by_path
+                        .capacity()
+                        .saturating_mul(size_of::<(String, Mode)>() + 1),
+                );
+                for (path, mode) in by_path {
+                    total = total.saturating_add(path.capacity());
+                    match mode {
+                        Mode::Idle | Mode::Selecting { .. } => {}
+                        Mode::Viewing { id, .. } => {
+                            total = total.saturating_add(id.capacity());
+                        }
+                        Mode::Drafting { draft, .. } => {
+                            total = total.saturating_add(draft_b(draft));
+                        }
+                        Mode::Editing { id, draft, .. } => {
+                            total = total
+                                .saturating_add(id.capacity())
+                                .saturating_add(draft_b(draft));
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
     /// Connects the window waker to the line-comment editor's `@` file search.
     pub fn set_waker(&mut self, waker: Waker) {
         self.mention_fetch.set_waker(waker);
@@ -350,6 +445,88 @@ impl LineComments {
             .and_then(|m| m.get_mut(&spot.path))
             .and_then(Mode::draft_mut)
             .map_or(&mut self.spare, |d| &mut d.text)
+    }
+
+    /// Whether `self` retains prunable per-session line-comment state for any session rejected by
+    /// `keep` (either an empty session entry or transient open/editing UI modes).
+    pub fn has_prunable_sessions(&self, keep: impl Fn(&str) -> bool) -> bool {
+        self.sessions
+            .iter()
+            .any(|(id, sc)| !keep(id) && (sc.list.is_empty() || !sc.modes.is_empty()))
+            || self.plus_quiet.as_ref().is_some_and(|q| !keep(&q.session))
+            || self.mention_for.as_ref().is_some_and(|m| !keep(&m.session))
+    }
+
+    /// Releases transient UI modes (and removes empty entries) for closed session `sid`, keeping
+    /// persisted `list` rows intact so reopening the session restores its saved comments.
+    pub fn forget_session(&mut self, sid: &str) -> bool {
+        let mut changed = false;
+        if let Some(sc) = self.sessions.get_mut(sid) {
+            if sc.list.is_empty() {
+                self.sessions.remove(sid);
+                changed = true;
+            } else if !sc.modes.is_empty() {
+                sc.modes.clear();
+                sc.modes.shrink_to_fit();
+                sc.focus = focus::Focus::default();
+                changed = true;
+            }
+        }
+        if self.plus_quiet.as_ref().is_some_and(|q| q.session == sid) {
+            self.plus_quiet = None;
+            changed = true;
+        }
+        if self.mention_for.as_ref().is_some_and(|m| m.session == sid) {
+            self.mention_for = None;
+            changed = true;
+        }
+        if changed {
+            self.shrink_sessions();
+        }
+        changed
+    }
+
+    /// Prunes closed sessions' transient modes and empty entries across `self.sessions`.
+    pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let mut changed = false;
+        let prev = self.sessions.len();
+        self.sessions.retain(|id, sc| {
+            if keep(id) {
+                return true;
+            }
+            if sc.list.is_empty() {
+                return false;
+            }
+            if !sc.modes.is_empty() {
+                sc.modes.clear();
+                sc.modes.shrink_to_fit();
+                sc.focus = focus::Focus::default();
+                changed = true;
+            }
+            true
+        });
+        changed |= self.sessions.len() != prev;
+        if self.plus_quiet.as_ref().is_some_and(|q| !keep(&q.session)) {
+            self.plus_quiet = None;
+            changed = true;
+        }
+        if self.mention_for.as_ref().is_some_and(|m| !keep(&m.session)) {
+            self.mention_for = None;
+            changed = true;
+        }
+        if changed {
+            self.shrink_sessions();
+        }
+        changed
+    }
+
+    fn shrink_sessions(&mut self) {
+        if self.sessions.is_empty() {
+            self.sessions.shrink_to_fit();
+        } else if self.sessions.capacity() > self.sessions.len().max(8).saturating_mul(2) {
+            let len = self.sessions.len();
+            self.sessions.shrink_to(len);
+        }
     }
 }
 

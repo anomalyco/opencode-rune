@@ -34,7 +34,51 @@ pub(crate) fn hot_side_hash(tabs: &[RestoreTab], route: &RestoreRoute) -> u64 {
 /// Open tabs and the active routed session live in `side` and never count against this cap.
 /// At ~330 B/entry (3,600 sessions made `side.rest` 1.2 MB), 150 keeps the row under ~60 KiB
 /// while retaining recently closed, drafted, pinned, and recently updated sessions.
-const SIDE_REST_MAX_SESSIONS: usize = 150;
+pub const SIDE_REST_MAX_SESSIONS: usize = 150;
+
+/// Extended host boundary for zero-`Value` native `SideState` stamping, top-`N` selection,
+/// off-UI `SideSnapshot` JSON serialization, and liveness-cached preview polling, keeping
+/// `opencode-feature-restore` free of any cross-feature dependency on `opencode-feature-panels`.
+pub trait RestoreSideHost: RestoreHost {
+    fn as_restore_host(&self) -> &dyn RestoreHost;
+    fn as_restore_host_mut(&mut self) -> &mut dyn RestoreHost;
+
+    /// Persists the hot `"side"` row for session keys matching `is_hot`.
+    /// When `sync == false`, stamps `&SideState` directly (0 allocations when unchanged) and
+    /// serializes a cloned `SideSnapshot` off the UI thread when dirty.
+    /// When `sync == true`, serializes and writes synchronously for close/quit durability.
+    /// Returns `true` when a write was dispatched or committed.
+    fn persist_hot_side(&mut self, is_hot: &dyn Fn(&str) -> bool, sync: bool) -> bool;
+
+    /// Persists the bounded cold `"side.rest"` row (`<= SIDE_REST_MAX_SESSIONS`) for keys
+    /// matching `is_rest`. Returns `(verified_stamp, wrote)`.
+    fn persist_rest_side(
+        &mut self,
+        is_rest: &dyn Fn(&str) -> bool,
+        sync: bool,
+    ) -> (Option<(u64, u64)>, bool);
+
+    /// Clears cached native `"side.rest"` stamp when the window is not yet hydrated.
+    fn clear_side_persist_rest_cache(&self) {}
+
+    /// Whether an async off-UI `"side"` or `"side.rest"` write is still in flight or uncommitted.
+    fn has_pending_side_writes(&self) -> bool { false }
+
+    /// Whether the latest async off-UI `"side"` or `"side.rest"` write was dropped/aborted before
+    /// committing (e.g. worker spawn failure or panic) and must be retried.
+    fn has_aborted_side_writes(&self) -> bool { false }
+
+    /// Monotonic liveness version tuple covering `is_session_busy`, `is_cold_transcript`, and
+    /// `has_pages_gap` inputs so `compute_preview_poll_stamp` skips `is_session_busy(id)`
+    /// whenever route, checkout, transcript, and liveness versions are unchanged.
+    fn preview_liveness_ver(&self) -> Option<[u64; 9]> { None }
+
+    /// Last verified `preview_liveness_ver` paired with `Restore::preview_poll_stamp`.
+    fn cached_preview_liveness_ver(&self) -> Option<[u64; 9]> { None }
+
+    /// Updates the verified `preview_liveness_ver` paired with `Restore::preview_poll_stamp`.
+    fn set_cached_preview_liveness_ver(&self, _ver: Option<[u64; 9]>) {}
+}
 
 fn entry_closed_ms(entry: &Value) -> Option<i64> {
     entry["closed"].as_array()?.iter().filter_map(|c| c["closedMs"].as_i64()).max()
@@ -101,12 +145,31 @@ pub(super) fn side_rest_json(host: &dyn RestoreHost, is_rest: &dyn Fn(&str) -> b
 pub(super) fn clear_side_rest_cache(r: &crate::Restore) {
     r.side_rest_stamp.set(None);
     r.side_rest_ver.set(None);
+    r.side_rest_dirty.set(false);
+}
+
+/// Latches `side_rest_dirty` whenever `tabs` mutates or `route` leaves the last persisted hot set
+/// between debounced flushes, so a session entering and leaving the hot set before
+/// `PersistDebounce` flushes can never skip `side_stamp_where(&is_rest)`.
+pub(super) fn note_hot_versions(host: &dyn RestoreHost, v: RestoreVersions) {
+    let r = host.restore();
+    let cur = (v.tabs, v.route);
+    let Some((prev_tabs, prev_route)) = r.last_seen_hot_ver.replace(Some(cur)) else { return };
+    if prev_tabs != v.tabs {
+        r.side_rest_dirty.set(true);
+    } else if prev_route != v.route && !r.side_rest_dirty.get() {
+        let (tabs, route) = (host.tabs(), host.route());
+        if r.hot_side_hash.get() != Some(hot_side_hash(&tabs, &route)) {
+            r.side_rest_dirty.set(true);
+        }
+    }
 }
 
 pub(super) fn sync_side_restore(host: &mut dyn RestoreHost, prev: Option<RestoreVersions>, v: RestoreVersions, deferred: bool, now: bool) {
     let side_or_hydration = prev.is_none_or(|p| p.side != v.side || p.hydrated != v.hydrated);
     let hot_inputs_changed = prev.is_none_or(|p| p.tabs != v.tabs || p.route != v.route);
-    if !deferred && !side_or_hydration && !hot_inputs_changed { return; }
+    let rest_dirty = host.restore().side_rest_dirty.get();
+    if !deferred && !side_or_hydration && !hot_inputs_changed && !rest_dirty { return; }
     if !now && host.side_resizing() {
         let r = host.restore();
         r.side_deferred.set(true);
@@ -117,7 +180,7 @@ pub(super) fn sync_side_restore(host: &mut dyn RestoreHost, prev: Option<Restore
     let ids = hot_side_ids(&tabs, &route);
     let hash = hash_hot_ids(&ids);
     let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
-    if deferred || side_or_hydration || hot_changed {
+    if deferred || side_or_hydration || hot_changed || rest_dirty {
         let is_hot = |k: &str| ids.binary_search(&k).is_ok();
         let side = host.side_json_where(&is_hot);
         save_window_if_changed(host, "side", side);
@@ -126,12 +189,21 @@ pub(super) fn sync_side_restore(host: &mut dyn RestoreHost, prev: Option<Restore
             let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
             let snap = host.take_side_resize_only(&is_hot);
             let r = host.restore();
-            let resize_only_ok = !newly_hydrated && !hot_changed && r.side_rest_stamp.get().is_some()
-                && snap.zip(r.side_rest_ver.get()).is_some_and(|((cv, cb, all_hot), (pv, pb))| {
-                    all_hot && cv.checked_sub(pv).is_some_and(|dv| cb.checked_sub(pb) == Some(dv))
-                });
+            // Skip cold-row hashing only when `SIDE` did not mutate at all or every mutation
+            // since the last verified `side.rest` baseline was a proven hot-only resize write
+            // (a `shared_open` or non-resize mutation advances `cv` without advancing `cb`).
+            let hot_only_resize = snap.zip(r.side_rest_ver.get()).is_some_and(
+                |((cv, cb, all_hot), (bv, bb))| all_hot && cv.wrapping_sub(bv) == cb.wrapping_sub(bb),
+            );
+            let side_unchanged = prev.is_some_and(|p| p.side == v.side);
+            let skip_rest = !now
+                && !newly_hydrated
+                && !hot_changed
+                && !r.side_rest_dirty.get()
+                && r.side_rest_stamp.get().is_some()
+                && (side_unchanged || hot_only_resize);
             let ver = snap.map(|(cv, cb, _)| (cv, cb));
-            if resize_only_ok {
+            if skip_rest {
                 if ver.is_some() { r.side_rest_ver.set(ver); }
             } else {
                 // `side_stamp_where(&is_rest)` filters `sessions` by `!is_hot(k)`, so any session
@@ -143,10 +215,87 @@ pub(super) fn sync_side_restore(host: &mut dyn RestoreHost, prev: Option<Restore
                     save_window_if_changed(host, "side.rest", side_rest);
                     host.restore().side_rest_stamp.set(rest_stamp);
                 }
-                host.restore().side_rest_ver.set(rest_stamp.and(ver));
+                let r = host.restore();
+                r.side_rest_ver.set(rest_stamp.and(ver));
+                r.side_rest_dirty.set(false);
             }
         } else {
             clear_side_rest_cache(host.restore());
+        }
+        host.restore().hot_side_hash.set(Some(hash));
+    }
+    host.restore().side_deferred.set(false);
+}
+
+/// Native `SideState` counterpart of [`sync_side_restore`]: checks structural stamps directly
+/// over `&SideState`, selects top [`SIDE_REST_MAX_SESSIONS`] cold keys without building
+/// `serde_json::Value` DOMs, and offloads JSON serialization of dirty snapshots to a worker thread.
+pub(super) fn sync_side_restore_native(
+    host: &mut dyn RestoreSideHost,
+    prev: Option<RestoreVersions>,
+    v: RestoreVersions,
+    deferred: bool,
+    now: bool,
+) {
+    let side_or_hydration = prev.is_none_or(|p| p.side != v.side || p.hydrated != v.hydrated);
+    let hot_inputs_changed = prev.is_none_or(|p| p.tabs != v.tabs || p.route != v.route);
+    let rest_dirty = host.restore().side_rest_dirty.get();
+    let aborted = host.has_aborted_side_writes();
+    let force_side = deferred || aborted || (now && host.has_pending_side_writes());
+    if !force_side && !side_or_hydration && !hot_inputs_changed && !rest_dirty { return; }
+    if !now && host.side_resizing() {
+        let r = host.restore();
+        r.side_deferred.set(true);
+        if !v.hydrated || prev.is_none_or(|p| !p.hydrated) {
+            clear_side_rest_cache(r);
+            host.clear_side_persist_rest_cache();
+        }
+        return;
+    }
+    let (tabs, route) = (host.tabs(), host.route());
+    let ids = hot_side_ids(&tabs, &route);
+    let hash = hash_hot_ids(&ids);
+    let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
+    if force_side || side_or_hydration || hot_changed || rest_dirty {
+        let is_hot = |k: &str| ids.binary_search(&k).is_ok();
+        if host.persist_hot_side(&is_hot, now) {
+            host.restore().written.borrow_mut().keys.remove("side");
+        }
+        if v.hydrated {
+            let is_rest = |k: &str| !is_hot(k);
+            let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
+            let snap = host.take_side_resize_only(&is_hot);
+            let r = host.restore();
+            // Skip cold-row hashing only when `SIDE` did not mutate at all or every mutation
+            // since the last verified `side.rest` baseline was a proven hot-only resize write
+            // (a `shared_open` or non-resize mutation advances `cv` without advancing `cb`).
+            let hot_only_resize = snap.zip(r.side_rest_ver.get()).is_some_and(
+                |((cv, cb, all_hot), (bv, bb))| all_hot && cv.wrapping_sub(bv) == cb.wrapping_sub(bb),
+            );
+            let side_unchanged = prev.is_some_and(|p| p.side == v.side);
+            let skip_rest = !now
+                && !aborted
+                && !newly_hydrated
+                && !hot_changed
+                && !r.side_rest_dirty.get()
+                && r.side_rest_stamp.get().is_some()
+                && (side_unchanged || hot_only_resize);
+            let ver = snap.map(|(cv, cb, _)| (cv, cb));
+            if skip_rest {
+                if ver.is_some() { r.side_rest_ver.set(ver); }
+            } else {
+                let (rest_stamp, wrote) = host.persist_rest_side(&is_rest, now);
+                let r = host.restore();
+                if wrote {
+                    r.written.borrow_mut().keys.remove("side.rest");
+                }
+                r.side_rest_stamp.set(rest_stamp);
+                r.side_rest_ver.set(rest_stamp.and(ver));
+                r.side_rest_dirty.set(false);
+            }
+        } else {
+            clear_side_rest_cache(host.restore());
+            host.clear_side_persist_rest_cache();
         }
         host.restore().hot_side_hash.set(Some(hash));
     }

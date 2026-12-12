@@ -22,7 +22,7 @@ pub static PEEK: Slot<SidebarPeekState> = Slot::new();
 pub(crate) struct PeekInput {
     pointer: Cell<PeekPointer>,
     dwell: Cell<f64>,
-    queued: RefCell<Vec<PeekEvent>>,
+    pub(crate) queued: RefCell<Vec<PeekEvent>>,
 }
 
 pub(crate) static PEEK_INPUT: Slot<PeekInput> = Slot::new();
@@ -308,11 +308,6 @@ impl App {
         self.gestures.tab_drag.cancel();
         self.finish_rename(true);
         self.peek_event(PeekEvent::Disabled, *self.clock);
-        // The Inbox shows its cards in the switch's own frame when it can, so the active
-        // session's tab has a card to fly into.
-        if layout == TabLayout::Inbox {
-            crate::inbox_model::settle_now(self, tx);
-        }
         tx.animated();
         // The tabs and Home, Search and New session fly between the titlebar and the sidebar,
         // which clip them at either end; they fly above both.
@@ -347,7 +342,7 @@ impl App {
 
 /// Runs out the machines' deadlines on the poll clock, and wakes for the next one.
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let dwell = f64::from(s.diag.knobs.get(&crate::view::PEEK_DELAY));
+    let dwell = f64::from(crate::view::PEEK_DELAY);
     let due = |at: Option<f64>| at.is_some_and(|at| now + 1e-9 >= at);
     // Borrow `s.layout` mutably only when the tab-layout switch itself is due, and `PEEK`
     // only when the hover-peek state actually transitions, so regions stay reused.

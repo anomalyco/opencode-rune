@@ -67,6 +67,7 @@ pub use poll::{key_files, poll_files, poll_reply_links};
 pub use tree_machine::{
     TreeLoad, TreeLoadEffect, TreeLoadEvent, TreeRefresh, TreeRefreshEffect, TreeRefreshEvent,
 };
+pub use view::tree_scroll_tls_bytes;
 
 pub struct SessionFiles {
     pub docs: HashMap<String, CodeDocState>,
@@ -83,6 +84,8 @@ pub struct SessionFiles {
     pub highlighted_filter_path: Option<String>,
     /// The server's search for the filter's query.
     pub search: Search,
+    /// Single-slot cached result of sidebar filtered-file ranking.
+    filtered_cache: std::cell::RefCell<Option<FilteredCacheEntry>>,
     pub pending_jump: HashMap<String, (u32, u32)>,
     /// Files a link asked for, opened once they load.
     pub link_opens: HashMap<String, LinkOpen>,
@@ -181,6 +184,23 @@ impl Search {
     }
 }
 
+/// Single-slot cached result of sidebar filtered-file ranking on [`SessionFiles`].
+struct FilteredCacheEntry {
+    query: String,
+    dir_ver: (usize, u64),
+    search_stamp: u64,
+    locale_id: &'static str,
+    keys_version: u64,
+    list: std::rc::Rc<[String]>,
+}
+
+fn search_stamp(search: &Search) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    search.hash(&mut h);
+    h.finish()
+}
+
 /// Where a link asked to land in the file it opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkOpen {
@@ -201,6 +221,7 @@ impl Default for SessionFiles {
             recent: VecDeque::new(),
             highlighted_filter_path: None,
             search: Search::Idle,
+            filtered_cache: std::cell::RefCell::new(None),
             pending_jump: HashMap::new(),
             link_opens: HashMap::new(),
             md: HashMap::new(),
@@ -329,6 +350,7 @@ impl SessionFiles {
     /// Releases all buffers (code, decoded images, video players, tables, HTML, code-path checks,
     /// pending jumps/link opens) when a file side tab closes or a preview tab is displaced.
     pub fn close_file(&mut self, path: &str) {
+        self.clear_filtered_cache();
         self.invalidate_document(path);
         self.remove_image(path);
         self.tab_opened.remove(path);
@@ -356,6 +378,19 @@ impl SessionFiles {
         markdown::shows_rendered(self, path).then(|| self.html.get(path)).flatten()
     }
 
+    /// Whether `viewer::code_area_on` renders `path` through `CodeViewer` rather than any built-in
+    /// preview or media stage (HTML, table, diagram, image, video, PDF, or rendered Markdown).
+    pub fn shows_source(&self, path: &str) -> bool {
+        self.shown_html(path).is_none()
+            && self.shown_table(path).is_none()
+            && self.shown_diagram(path).is_none()
+            && image::showing(self, path).is_none()
+            && image::evicted(self, path).is_none()
+            && !self.videos.contains_key(path)
+            && !self.pdfs.contains_key(path)
+            && !(markdown::is_markdown(path) && markdown::shows_rendered(self, path))
+    }
+
     pub(crate) fn previewable(&self, path: &str) -> bool {
         self.docs.get(path).is_some_and(|d| {
             d.content().is_text()
@@ -372,8 +407,57 @@ impl SessionFiles {
         self.dir_binding.query(q, limit)
     }
 
+    pub(crate) fn clear_filtered_cache(&mut self) {
+        *self.filtered_cache.get_mut() = None;
+    }
+
+    /// Cached filtered file paths for `query`, keyed on `(trimmed query, dir_binding.version(),
+    /// search stamp)` so redraws and selection changes reuse one `Rc<[String]>` without re-ranking.
+    pub fn filtered_files_cached(&self, query: &str) -> std::rc::Rc<[String]> {
+        self.filtered_files_cached_versioned(query).0
+    }
+
+    pub(crate) fn filtered_files_cached_versioned(&self, query: &str) -> (std::rc::Rc<[String]>, u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let q = query.trim();
+        let dir_ver = self.dir_binding.version();
+        let s_stamp = search_stamp(&self.search);
+        let locale_id = opencode_i18n::locale().id();
+        if let Some(hit) = self.filtered_cache.borrow().as_ref().filter(|c| {
+            c.dir_ver == dir_ver && c.search_stamp == s_stamp && c.locale_id == locale_id && c.query == q
+        }) {
+            return (std::rc::Rc::clone(&hit.list), hit.keys_version);
+        }
+        let mut pool: Vec<String> = self.search.found().to_vec();
+        let (clean, _) = data::parse_path_and_line(q);
+        let local = self.local_files(clean.trim(), 100);
+        let list: std::rc::Rc<[String]> = if pool.is_empty() {
+            std::rc::Rc::from(local)
+        } else {
+            for f in local {
+                if !pool.contains(&f) {
+                    pool.push(f);
+                }
+            }
+            std::rc::Rc::from(data::rank_file_query(&pool, q))
+        };
+        let mut kh = DefaultHasher::new();
+        list.hash(&mut kh);
+        let keys_version = kh.finish();
+        *self.filtered_cache.borrow_mut() = Some(FilteredCacheEntry {
+            query: q.to_owned(),
+            dir_ver,
+            search_stamp: s_stamp,
+            locale_id,
+            keys_version,
+            list: std::rc::Rc::clone(&list),
+        });
+        (list, keys_version)
+    }
+
     /// The known files changed: their index builds again, off the UI thread.
     pub fn reindex(&mut self, waker: Option<&Waker>) {
+        self.clear_filtered_cache();
         let packed = std::sync::Arc::clone(&self.known_files);
         match &mut self.dir_binding {
             path_index::DirBinding::Unbound(paths) => {
@@ -548,6 +632,34 @@ impl FilesPane {
 
     pub fn docs_version(&self, sid: &str) -> u64 {
         self.sessions.get(sid).map_or(0, |ws| ws.docs_rev)
+    }
+
+    /// Whether any session still holds a loaded code or preview document in [`FilesPane`].
+    pub fn has_open_docs(&self) -> bool {
+        self.sessions.values().any(|ws| !ws.docs.is_empty())
+    }
+
+    /// Whether [`FilesPane`] last observed an actually visible Files or Code View surface
+    /// (a concrete visible file tab, active file tab, or visible workspace file tree).
+    pub fn has_shown_surface(&self) -> bool {
+        !self.shown_visible.is_empty() || self.shown.is_some() || self.shown_tree.is_some()
+    }
+
+    /// Releases per-file buffers, pins, unused image decoder cache, and cached Markdown virtual
+    /// plans immediately when a file side tab closes.
+    pub fn close_file_tab(&mut self, sid: &str, path: &str) {
+        self.reads.clear(sid, path);
+        self.forget_video_auth(sid, path);
+        self.mounted_image_pins.retain(|(s, p)| !(s == sid && p == path));
+        self.mounted_script_pins.borrow_mut().retain(|(s, p)| !(s == sid && p == path));
+        if let Some(ws) = self.sessions.get_mut(sid) {
+            ws.close_file(path);
+        }
+        self.maybe_drop_image_cache();
+        crate::markdown::evict_doc(sid, path);
+        if !self.has_open_docs() && crate::markdown::has_trimmable_cache() {
+            crate::markdown::rest_trim_cache();
+        }
     }
 
     /// Queues an asynchronous read for an expanded patchless script file row on the next

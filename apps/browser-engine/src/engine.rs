@@ -60,6 +60,7 @@ pub(crate) struct ManagedTab {
     /// Whether it's currently visible in a desktop pane, to preserve visibility on transport reset.
     shown: bool,
     frames: FrameRing,
+    pub(crate) cpu_shm: Arc<Mutex<crate::cpu_transport::TabCpuShm>>,
     #[cfg(target_os = "linux")]
     pub(crate) accel_watchdog: crate::dmabuf_frames::AccelWatchdog,
     #[cfg(not(target_os = "linux"))]
@@ -70,7 +71,48 @@ pub(crate) struct ManagedTab {
 impl ManagedTab {
     pub(super) fn set_focus(&self, focused: bool) {
         self.clipboard_gate.set_focused(focused);
+        #[cfg(windows)]
+        if crate::modal_pump::is_active() {
+            let host = self.host.clone();
+            if crate::cef_runtime::post_ui_task(move || {
+                host.set_focus(i32::from(focused));
+            }) {
+                return;
+            }
+        }
         self.host.set_focus(i32::from(focused));
+    }
+
+    /// Detaches the tab's DevTools observer registration before closing the CEF browser.
+    /// On Windows outside final engine shutdown, defers observer removal and `close_browser(1)`
+    /// onto `ThreadId::UI` via `cef::post_task` so nested modal loops / callbacks never re-enter
+    /// Chromium's non-reentrant `base::ObserverList`.
+    pub(super) fn close_cef(&mut self, defer_on_windows: bool, events: &std::sync::mpsc::Sender<crate::Event>) {
+        let reg = self._cdp_reg.take();
+        let host = self.host.clone();
+        #[cfg(windows)]
+        if defer_on_windows {
+            let pending = Arc::new(Mutex::new(Some((reg, host))));
+            let task_pending = Arc::clone(&pending);
+            if crate::cef_runtime::post_ui_task(move || {
+                if let Some((reg, host)) = task_pending.lock().unwrap().take() {
+                    drop(reg);
+                    host.close_browser(1);
+                }
+            }) {
+                let _ = events.send(crate::Event::Pump(0));
+                return;
+            }
+            if let Some((reg, host)) = pending.lock().unwrap().take() {
+                drop(reg);
+                host.close_browser(1);
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = (defer_on_windows, events);
+        drop(reg);
+        host.close_browser(1);
     }
 }
 
@@ -129,6 +171,8 @@ pub struct EngineManager {
     transport: crate::dmabuf_frames::Transport,
     /// Cross-platform software OSR mode & bounded first-displayable-frame watchdog state.
     software_mode: software_mode::SoftwareModeState,
+    /// True once the connected host negotiated `cpu_shm_version >= 1` in `Hello`.
+    cpu_shm_enabled: bool,
 }
 
 impl EngineManager {
@@ -196,6 +240,7 @@ impl EngineManager {
                 #[cfg(target_os = "macos")]
                 { launch_mode.is_software() }
             }),
+            cpu_shm_enabled: false,
             #[cfg(windows)]
             gpu,
             #[cfg(target_os = "linux")]
@@ -208,6 +253,10 @@ impl EngineManager {
     }
 
     pub fn on_host_disconnected(&mut self) {
+        self.cpu_shm_enabled = false;
+        for t in self.tabs.values() {
+            t.cpu_shm.lock().unwrap().reset_for_disconnect();
+        }
         self.previews.cancel_all_proxies();
         self.downloads.cancel_all_pending_saves();
         self.on_disconnect_lifecycle();
@@ -231,12 +280,13 @@ impl EngineManager {
         self.previews.cancel_tab_proxies(tab_id);
     }
 
-    fn teardown_tab_handles(&self, tab_id: u64, t: &ManagedTab) {
+    fn teardown_tab_handles(&self, tab_id: u64, t: &mut ManagedTab, defer_on_windows: bool) {
+        t.cpu_shm.lock().unwrap().release(&self.out_tx);
         self.release_preview(tab_id, t.preview.as_ref());
         t.menu.cancel_all();
         t.prompts.dismiss_all();
         t.download_alive.store(false, Ordering::Release);
-        t.host.close_browser(1);
+        t.close_cef(defer_on_windows, &self.events);
     }
 
     fn send_refused(&self, tab_id: u64, reason: impl Into<String>) {
@@ -299,6 +349,7 @@ mod dispatch;
 mod emulation;
 mod extensions;
 mod frames;
+mod guards;
 mod lifecycle;
 mod nav;
 mod open_tab;

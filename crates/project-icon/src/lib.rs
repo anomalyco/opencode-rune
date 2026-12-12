@@ -24,7 +24,6 @@ mod retro;
 mod sprites;
 mod pixels;
 mod styles;
-mod tint;
 mod unread;
 
 use std::cell::{Cell, RefCell};
@@ -98,8 +97,10 @@ const RECHECK: Duration = Duration::from_secs(120);
 /// Repo icons' pixels per side: 16 pt at 2× is the 32 px mip; the full level covers 32 pt.
 const PX: u32 = 64;
 /// Caps on previously unbounded per-`Icons` render and lookup caches.
-const MAX_MARKS: usize = 256;
-const MAX_LIGHTS: usize = 64;
+pub(crate) const MAX_MARKS: usize = 256;
+/// Hard decoded-pixel byte budget for [`Icons::marks`] (`2 MiB`), enforced alongside [`MAX_MARKS`].
+pub(crate) const MAX_MARKS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ADAPTED: usize = 64;
 const MAX_VECTORS: usize = 128;
 const MAX_FOUND: usize = 256;
 
@@ -146,11 +147,10 @@ fn trim_found(found: &mut HashMap<String, Found>, incoming: &str) {
     }
 }
 
-/// Seed (empty for Desktop), dark, colour, pixels, look, finish, and whether its ring is left off.
-type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish, bool);
+use styles::{MarkKey, MarkSeed, Marks, desktop_palette_hash, procedural_palette_hash};
 
-/// Content-addressed identity for theme-adapted monochrome icons and icon hues (`Image::id()`
-/// BLAKE3 digest for rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
+/// Content-addressed identity for theme-adapted monochrome icons (`Image::id()` BLAKE3 digest for
+/// rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum AdaptedKey {
     Raster([u8; 32]),
@@ -166,10 +166,8 @@ pub struct Icons {
     look: Cell<Look>,
     finish: Cell<Finish>,
     inner: RefCell<Option<Inner>>,
-    marks: RefCell<HashMap<MarkKey, Image>>,
-    lights: RefCell<HashMap<(Finish, bool, u32, u32), Image>>,
+    marks: RefCell<Marks>,
     adapted: RefCell<HashMap<(AdaptedKey, bool), Option<Image>>>,
-    hues: RefCell<HashMap<AdaptedKey, Option<f32>>>,
     vectors: RefCell<HashMap<(u64, u32), Image>>,
     unread: RefCell<unread::Tiles>,
 }
@@ -334,6 +332,14 @@ impl Icons {
     pub fn set_finish(&self, finish: Finish) { self.finish.set(finish); }
     pub fn finish(&self) -> Finish { self.finish.get() }
 
+    /// Trims cold rasterized mark tiles down to a compact warm working set and shrinks excess
+    /// table capacity at rest.
+    pub fn trim_unused(&self) {
+        if let Ok(mut marks) = self.marks.try_borrow_mut() {
+            marks.trim(MAX_MARKS / 4, MAX_MARKS_BYTES / 4);
+        }
+    }
+
     fn scale(&self) -> f32 {
         let s = self.scale.get();
         if s > 0.0 { s } else { 2.0 }
@@ -454,130 +460,119 @@ impl Icons {
             .unwrap_or_else(|| self.mark_with_label(pal, project, size_pt, self.look(), held))
     }
 
-    /// What lies over a tile in the current finish: Desktop's inset ring in `ring`, or the light,
-    /// which draws its own edge.
-    fn top(&self, size_pt: f32, image: bool, ring_color: Color) -> El {
-        let finish = self.finish();
-        let radius = size_pt * styles::RADIUS;
-        let mut top = el().key("ring").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius);
-        if finish.ringed() && ring_color.a > 0.0 {
-            top = top.box_shadow(ring(ring_color));
-        }
-        if !finish.lit() {
-            return top;
-        }
-        let px = self.pixel_size(size_pt);
-        let key = (finish, image, px, (size_pt * 4.0).round() as u32);
-        let img = cached_or(&self.lights, MAX_LIGHTS, key, || {
-            self.rgba_image(px, px, finish::light(finish, image, size_pt, px))
-        });
-        let light = el().key("light").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
-        top.child(light)
-    }
-
-    /// A finished tile: soft candy dome casts a light-mode shadow; lit finishes cast theirs.
-    fn lift(&self, pal: &Palette, tile: El, size_pt: f32) -> El {
-        match self.finish() {
-            Finish::Dome => keycap::lift(pal, tile, size_pt),
-            finish if finish.lit() => finish::shadows(finish, tile, size_pt, pal.dark),
-            _ => tile,
-        }
-    }
-
     /// The project's real icon at `size_pt` square, or None while there's none (no mark).
     pub fn image<'a>(&self, pal: &Palette, project: impl Into<Project<'a>>, size_pt: f32) -> Option<El> {
         self.found_view(pal, &project.into(), size_pt, None)
     }
 
     fn adapted_image(&self, id: AdaptedKey, src: &RgbaImage, dark: bool) -> Option<Image> {
-        cached_or(&self.adapted, MAX_LIGHTS, (id, dark), || {
+        cached_or(&self.adapted, MAX_ADAPTED, (id, dark), || {
             keycap::adapt_monochrome(src, dark).map(|rgba| self.rgba_image(src.width(), src.height(), rgba))
         })
     }
 
     fn found_view(&self, pal: &Palette, project: &Project, size_pt: f32, held: Option<&str>) -> Option<El> {
         let shown = self.found(project)?;
-        if self.finish() == Finish::Dome {
-            if let Some(num) = held {
-                return Some(keycap::shortcut(pal, num, size_pt));
-            }
-            let img_el = |img: Image, fit: SurfaceFit| el().key("image").pixels_fit(img.pixels(), fit);
-            let body = match shown {
-                Shown::Tile(img, src) => keycap::Body::Full(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fill)),
-                Shown::Mark(img, src) => keycap::Body::Mark(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fit)),
-                Shown::Vector(bytes, hash, src) => {
-                    let use_img = self.adapted_image(AdaptedKey::Vector(hash), &src, pal.dark).unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
-                    keycap::Body::Full(img_el(use_img, SurfaceFit::Fill))
-                }
-            };
-            return Some(keycap::tile(pal, body, size_pt));
+        if let Some(num) = held {
+            return Some(keycap::shortcut(pal, num, size_pt));
         }
-        let radius = size_pt * styles::RADIUS;
-        let variant = chosen_color(project.color).unwrap_or(8);
-        Some(match shown {
-            Shown::Tile(img, _) => self.picture(pal, &img, variant, size_pt, held),
-            Shown::Mark(img, _) => {
-                let inner = el().key("image").size(size_pt * 0.75, size_pt * 0.75).pixels_fit(img.pixels(), SurfaceFit::Fit);
-                let surface = el().size(size_pt, size_pt).radius(radius).fill(pal.tile);
-                // The neutral tile can be near white in light mode: the number brings its avatar
-                // colour, so it never sits white on white.
-                self.framed(pal, surface, inner, pal.ring, size_pt, held, Some(pal.avatars[variant].0))
+        let img_el = |img: Image, fit: SurfaceFit| el().key("image").pixels_fit(img.pixels(), fit);
+        let body = match shown {
+            Shown::Tile(img, src) => keycap::Body::Full(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fill)),
+            Shown::Mark(img, src) => keycap::Body::Mark(img_el(self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img), SurfaceFit::Fit)),
+            Shown::Vector(bytes, hash, src) => {
+                let use_img = self.adapted_image(AdaptedKey::Vector(hash), &src, pal.dark).unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
+                keycap::Body::Full(img_el(use_img, SurfaceFit::Fill))
             }
-            Shown::Vector(bytes, hash, _) => self.picture(pal, &self.vector(&bytes, hash, size_pt), variant, size_pt, held),
-        })
+        };
+        Some(keycap::tile(pal, body, size_pt))
     }
 
-    /// An image on the letter tile's own surface (`project-avatar.css`): the avatar colour, gray
-    /// unless one is chosen, with its sheen, so a transparent logo sits on the same squircle as
-    /// a letter, and the ring drawn once, over the image, so every icon keeps its edge.
-    fn picture(&self, pal: &Palette, img: &Image, variant: usize, size_pt: f32, held: Option<&str>) -> El {
-        let radius = size_pt * styles::RADIUS;
-        let pic = el().key("image").size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
-        let surface = self.face(pal, "", variant, Look::style(Style::Desktop), size_pt, true);
-        self.framed(pal, surface, pic, pal.avatars[variant].1, size_pt, held, None)
+    /// Single-quad pre-baked `Style::Desktop` monogram tile cached in [`Self::marks`].
+    ///
+    /// Collapses the 5-6 live primitives (surface rect + glyph + 2-segment radial dome + gradient
+    /// ring + light-mode drop shadow) into one device-pixel-aligned `Kind::Image` leaf so shrunk
+    /// unread tabs hit Rune's `InlineCutout` fast path and `image_fast` / 1:1 nearest promotion.
+    /// Returns `None` for forced-colors themes, invalid sizes, or while an off-thread decode is
+    /// still pending, falling back cleanly to [`keycap::tile`].
+    fn desktop_monogram(&self, pal: &Palette, ch: char, chosen: Option<usize>, size_pt: f32) -> Option<El> {
+        if pal.forced || !size_pt.is_finite() || size_pt <= 0.0 {
+            return None;
+        }
+        let scale = self.scale();
+        let px = (size_pt * scale).round().clamp(1.0, 1024.0) as u32;
+        let pad_px = keycap::desktop_pad_px(pal.dark, size_pt, scale);
+        let canvas = px.checked_add(pad_px.checked_mul(2)?)?;
+        let variant = chosen.unwrap_or(8);
+        let key = MarkKey {
+            seed: MarkSeed::Initial(ch),
+            dark: pal.dark,
+            variant,
+            px,
+            pad_px,
+            pt_bits: size_pt.to_bits(),
+            look: (Style::Desktop, 0, 0),
+            palette_hash: desktop_palette_hash(pal, chosen),
+        };
+        let img = if let Some(hit) = self.marks.borrow_mut().touch(&key) {
+            hit
+        } else {
+            let rgba = keycap::desktop_rgba(pal, ch, chosen, size_pt, px, pad_px)?;
+            let img = self.rgba_image(canvas, canvas, rgba);
+            self.marks.borrow_mut().insert(key, img.clone(), canvas);
+            img
+        };
+        if !img.is_ready() {
+            return None;
+        }
+        if pad_px == 0 {
+            // `desktop_rgba` already 4x4-supersamples the rounded squircle into alpha; omit GPU
+            // `.radius()` so corners are never double-antialiased.
+            return Some(el().size(size_pt, size_pt).pixels_fit(img.pixels(), SurfaceFit::Fill));
+        }
+        // Light mode bakes the soft `lift` drop shadow into a symmetric `pad_px` apron centred in
+        // the `size_pt × size_pt` box so layout stays exact without fractional-scale drift while
+        // emitting one `Kind::Image` leaf (`InlineCutout` + 1:1 texel alignment).
+        let canvas_pt = canvas as f32 / scale;
+        let offset_pt = (size_pt - canvas_pt) * 0.5;
+        Some(
+            el().size(size_pt, size_pt).child(
+                el().key("tile")
+                    .absolute(offset_pt, offset_pt)
+                    .size(canvas_pt, canvas_pt)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            ),
+        )
     }
 
-    /// `content` on `surface`, snapping to `held` when Mod is held (on `label_bg`), and the
-    /// finish (ring or light, and its shadow) over both.
-    #[allow(clippy::too_many_arguments)]
-    fn framed(&self, pal: &Palette, surface: El, content: El, border: Color, size_pt: f32, held: Option<&str>, label_bg: Option<Color>) -> El {
-        let tile = swap(pal, surface, vec![content], held, label_bg, size_pt);
-        self.lift(pal, tile.child(self.top(size_pt, true, border)), size_pt)
-    }
-
-    /// A mark's tile before its letter: one image per look, colour, size and finish, shared by
-    /// every project that draws the same (the flat avatar colour until it's ready). `ringless`
-    /// leaves Desktop's ring off, for a tile whose ring is drawn over what it holds.
-    fn face(&self, pal: &Palette, seed: &str, variant: usize, look: Look, size_pt: f32, ringless: bool) -> El {
-        let finish = self.finish();
-        let desktop = look.style == Style::Desktop;
-        let ringless = ringless && desktop;
-        // Desktop's letter tile under a light that draws its own edge gets a ringless body.
-        let lit_body = desktop && !finish.ringed();
+    /// A procedural mark's tile before its letter: one image per seed, look, colour and size
+    /// (the flat avatar colour until it's ready).
+    fn face(&self, pal: &Palette, seed: &str, variant: usize, look: Look, size_pt: f32) -> El {
         let px = self.pixel_size(size_pt);
-        // Desktop's tile is its colour, size and finish alone (the letter is text over it): every
-        // project of a colour shares one image, so a list of projects draws one tile, not one each.
-        let named = if desktop { String::new() } else { seed.to_owned() };
-        let key = (named, pal.dark, variant, px, look.key(), if desktop { finish } else { Finish::Flat }, ringless && !lit_body);
-        let img = cached_or(&self.marks, MAX_MARKS, key, || {
-            let rgba = if lit_body {
-                finish::body(pal, variant, finish, px)
-            } else if ringless {
-                styles::desktop_body(pal, variant, size_pt, px)
-            } else {
-                styles::draw(pal, seed, variant, &look, size_pt, px)
-            };
-            self.rgba_image(px, px, rgba)
-        });
+        let pt_bits = if size_pt == 0.0 { 0 } else { size_pt.to_bits() };
+        let key = MarkKey {
+            seed: MarkSeed::Seed(seed.to_owned()),
+            dark: pal.dark,
+            variant,
+            px,
+            pad_px: 0,
+            pt_bits,
+            look: look.key(),
+            palette_hash: procedural_palette_hash(pal, seed, variant),
+        };
+        let img = if let Some(hit) = self.marks.borrow_mut().touch(&key) {
+            hit
+        } else {
+            let img = self.rgba_image(px, px, styles::draw(pal, seed, variant, &look, size_pt, px));
+            self.marks.borrow_mut().insert(key, img.clone(), px);
+            img
+        };
         let radius = size_pt * styles::RADIUS;
         if img.is_ready() {
             return el().size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
         }
         let (bg, border) = pal.avatars[variant];
-        let tile = el().size(size_pt, size_pt).radius(radius).fill(bg);
-        // A lifted tile keeps the drop shadows it has once its image is ready, in their places,
-        // so they don't morph from the placeholder's ring when it arrives.
-        if (desktop && finish.lit()) || ringless { tile } else { tile.box_shadow(ring(border)) }
+        el().size(size_pt, size_pt).radius(radius).fill(bg).box_shadow(ring(border))
     }
 
     /// The procedural mark alone, in `look`.
@@ -589,25 +584,24 @@ impl Icons {
         let project = project.into();
         let seed = if project.name.is_empty() { project.id } else { project.name };
         let chosen = chosen_color(project.color);
-        if look.style == Style::Desktop && self.finish() == Finish::Dome {
+        if look.style == Style::Desktop {
             if let Some(num) = held {
                 return keycap::shortcut(pal, num, size_pt);
             }
-            return keycap::tile(pal, keycap::Body::Letter(desktop_initial(&project, seed), chosen.filter(|&v| v < 8)), size_pt);
+            let first = desktop_first_char(&project, seed);
+            let chosen_idx = chosen.filter(|&v| v < 8);
+            if let Some(ch) = keycap::desktop_monogram_char(first)
+                && let Some(baked) = self.desktop_monogram(pal, ch, chosen_idx, size_pt)
+            {
+                return baked;
+            }
+            return keycap::tile(pal, keycap::Body::Letter(initial_letter(first), chosen_idx), size_pt);
         }
-        // Desktop shows gray unless a colour is chosen; the others pick one from the name.
-        let variant = match look.style {
-            Style::Desktop => chosen.unwrap_or(8),
-            _ => chosen.unwrap_or((styles::hash(seed) % 8) as usize),
-        };
-        let tile = self.face(pal, seed, variant, look, size_pt, false);
-        let lifted = look.style == Style::Desktop && self.finish().lit();
+        let variant = chosen.unwrap_or((styles::hash(seed) % 8) as usize);
+        let tile = self.face(pal, seed, variant, look, size_pt);
         let mut content = Vec::new();
         if look.style.lettered() {
-            // Desktop: the first character of the name (an unnamed project's folder), upper-cased;
-            // the others skip punctuation.
-            let letter = if look.style == Style::Desktop { desktop_initial(&project, seed) } else { initial_letter(seed.chars().find(|c| c.is_alphanumeric())) };
-            // Desktop's 11 px semibold letter in a 16 px tile.
+            let letter = initial_letter(seed.chars().find(|c| c.is_alphanumeric()));
             content.push(text(letter).key("avatar-initial").font(TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt)).color(pal.fg));
         }
         if look.style == Style::Pop {
@@ -622,13 +616,7 @@ impl Icons {
         }
         // Art drawn into the tile itself stays put, so the number brings the avatar colour over it.
         let label_bg = (!look.style.lettered()).then(|| pal.avatars[variant].0);
-        let mut tile = swap(pal, tile, content, held, label_bg, size_pt);
-        if lifted {
-            // The light goes over the letter, as iOS's does.
-            tile = tile.child(self.top(size_pt, false, Color::TRANSPARENT));
-            return self.lift(pal, tile, size_pt);
-        }
-        tile
+        swap(pal, tile, content, held, label_bg, size_pt)
     }
 }
 
@@ -646,9 +634,9 @@ fn swap(pal: &Palette, tile: El, content: Vec<El>, held: Option<&str>, label_bg:
 }
 fn initial_letter(first: Option<char>) -> String { first.map_or_else(|| "?".to_owned(), |c| c.to_uppercase().to_string()) }
 
-fn desktop_initial(project: &Project, seed: &str) -> String {
+fn desktop_first_char(project: &Project, seed: &str) -> Option<char> {
     let source = if project.name.is_empty() { opencode_kit::path::basename(project.directory) } else { project.name };
-    initial_letter(source.chars().next().or_else(|| seed.chars().next()))
+    source.chars().next().or_else(|| seed.chars().next())
 }
 
 /// Records what the lookup found for `dir`; true when what its tile shows changed.
@@ -685,7 +673,10 @@ fn run(cache: &ImageCache, job: &Job) -> Option<(Key, Option<Shown>)> {
         match find::data_url(url) {
             Some(Data::Svg(bytes)) => {
                 let hash = styles::fnv(&bytes);
+                #[cfg(not(target_arch = "wasm32"))]
                 let miniature = unread::svg_miniature(&bytes)?;
+                #[cfg(target_arch = "wasm32")]
+                let miniature = unread::svg_miniature(&bytes).unwrap_or_else(RgbaImage::empty);
                 return Some((key, Some(Shown::Vector(bytes.into(), hash, Arc::new(miniature)))));
             }
             Some(Data::Raster(bytes)) => {

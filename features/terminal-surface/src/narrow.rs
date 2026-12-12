@@ -10,7 +10,7 @@ use opencode_ui::palette::Pal;
 use opencode_ui::style::{INSTANT, UI};
 use opencode_ui::tab::TabExt;
 
-use crate::{TerminalSurfaceHost, grid, ops, side_ops};
+use crate::{TerminalSurfaceHost, grid, ops, side_ops, touch_keys};
 
 fn pick_tab(host: &mut dyn TerminalSurfaceHost, wk: &str, id: &str, tx: &mut Tx) {
     tx.instant();
@@ -59,7 +59,16 @@ pub fn view<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, sid: &str) -> El {
             .px(16.0)
             .child(text(why).font(UI).color(p.muted)),
         (None, Some(id)) => {
-            let el = grid::render_narrow_terminal_pane(s, p, &wk, Some(id), size, 1.0, !s.is_composer_focused(), true);
+            let el = grid::render_narrow_terminal_pane(
+                s,
+                p,
+                &wk,
+                Some(id),
+                size,
+                opencode_ui::scroller::device_scale(),
+                !s.is_composer_focused(),
+                true,
+            );
             grid::mark_tab_narrow_shown(id);
             if ws.is_some_and(|w| w.tabs.iter().any(|t| t.id == id && matches!(t.mount, crate::mount::Mount::Unmounted))) {
                 ops::terminal_waker(s)();
@@ -73,16 +82,20 @@ pub fn view<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, sid: &str) -> El {
             .center()
             .child(text(t!("plugin.terminal.loading")).font(UI).color(p.muted)),
     };
-    frame_shell(p, bar_shell(p, tabs, add), body)
+    let touch_bar = (opencode_ui::style::touch_controls() && ws.is_none_or(|w| w.failure.is_none()))
+        .then(|| active.as_deref().map(|id| touch_keys::bar::<H>(s, p, &wk, id)))
+        .flatten();
+    frame_shell(p, bar_shell(p, tabs, add), body, touch_bar)
 }
 
 fn tab_shell(p: &Pal, id: &str, title: String, on: bool, close_btn: El) -> El {
+    let h = if opencode_ui::style::touch_controls() { 36.0 } else { 28.0 };
     row()
         .key(format!("narrow-terminal-tab-{id}"))
         .role("tab")
         .label(title.clone())
         .focus_selected(on)
-        .h(28.0)
+        .h(h)
         .pl(10.0)
         .pr(4.0)
         .gap(6.0)
@@ -96,11 +109,12 @@ fn tab_shell(p: &Pal, id: &str, title: String, on: bool, close_btn: El) -> El {
 }
 
 fn close_button_shell(p: &Pal) -> El {
+    let sz = if opencode_ui::style::touch_controls() { 32.0 } else { 20.0 };
     row()
         .key("close")
         .role("button")
         .label_static(t!("common.closeTab"))
-        .size(20.0, 20.0)
+        .size(sz, sz)
         .center()
         .radius(4.0)
         .hover(p.hover)
@@ -108,13 +122,14 @@ fn close_button_shell(p: &Pal) -> El {
 }
 
 fn add_button_shell(p: &Pal) -> El {
+    let sz = if opencode_ui::style::touch_controls() { 40.0 } else { 28.0 };
     row()
         .key("narrow-terminal-new")
         .role("button")
         .label_static(t!("plugin.terminal.command.new"))
         .help(t!("plugin.terminal.command.new"))
         .help_keys(TERMINAL_NEW.keycaps())
-        .size(28.0, 28.0)
+        .size(sz, sz)
         .center()
         .radius(6.0)
         .hover(p.hover)
@@ -137,7 +152,7 @@ fn bar_shell(p: &Pal, tabs: El, add: El) -> El {
         .child(add)
 }
 
-fn frame_shell(p: &Pal, bar: El, body: El) -> El {
+fn frame_shell(p: &Pal, bar: El, body: El, touch_bar: Option<El>) -> El {
     col()
         .key("narrow-terminal")
         .w_full()
@@ -146,4 +161,5 @@ fn frame_shell(p: &Pal, bar: El, body: El) -> El {
         .fill(p.bg_base)
         .child(bar)
         .child(el().key("narrow-terminal-body").w_full().grow(1.0).min_h(0.0).child(body))
+        .children(touch_bar)
 }

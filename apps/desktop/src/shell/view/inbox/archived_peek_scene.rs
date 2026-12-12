@@ -23,7 +23,7 @@ fn open_archived_peek(s: &mut App) {
         updated,
         idle: opencode_kit::model::OptTimestamp::some(updated),
         viewed: opencode_kit::model::OptTimestamp::some(updated),
-        cold: opencode_kit::model::SessionCold::pack(None, None, opencode_kit::model::OptTimestamp::from_option(archived), opencode_kit::model::SessionMetadata::EMPTY),
+        cold: opencode_kit::model::SessionCold::pack(None, None, opencode_kit::model::OptTimestamp::from_option(archived)),
         ..SessionInfo::default()
     };
     *s.sessions = vec![make("ses_peek_active", "Active session", t0, None)];
@@ -32,8 +32,6 @@ fn open_archived_peek(s: &mut App) {
         make("ses_peek_archived_selected", "Selected archived session", t0 - 50, Some(t0 + 10)),
     ];
     *s.route = crate::Route::Session { id: "ses_peek_archived_selected".into(), server: here };
-    s.sidebar_inbox.heard_sessions();
-    crate::inbox_model::settle_now(s, &mut rune::Tx::default());
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [

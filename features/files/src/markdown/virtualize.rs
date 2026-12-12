@@ -14,7 +14,7 @@ use std::rc::Rc;
 use opencode_ui::palette::{Elevate as _, Pal};
 use opencode_ui::style::markdown_mark;
 use rune::{El, GrowthSpec, ScrollAnchor, TextSelection, Tx, col, el, memo};
-use rune_kit::markdown::{Block, Inline, parse};
+use rune_kit::markdown::{Block, Inline, parse_with};
 use rustc_hash::FxHashSet;
 
 use super::blocks::unpad_inline;
@@ -36,9 +36,32 @@ struct SharedRowCtx {
     base: Rc<str>,
     found: Rc<FxHashSet<String>>,
     pal: Pal,
+    read_w: f32,
     env_stamp: u64,
     style_stamp: u64,
+    table_layout_stamp: u64,
     paths_rev: Option<u64>,
+}
+
+/// Resolves the actual reading-column width from the scroller's last drawn viewport rect
+/// (quantized to whole points so subpixel jitter never invalidates `TablePlan` caches),
+/// falling back to `768.0` in artifact-sheet `page` mode and `READ_W` in standard panel mode.
+fn effective_read_width(slot: &VirtualSlot, page: bool) -> f32 {
+    let [_, _, vw, _] = slot.recall.view_drawn.get();
+    let max_w = if page { 768.0 } else { super::READ_W };
+    if !(vw > 0.0 && vw.is_finite()) {
+        return max_w;
+    }
+    let avail = if page {
+        if vw <= 600.0 {
+            vw - 48.0
+        } else {
+            vw * 0.75 - opencode_ui::scroller::GUTTER * 0.25
+        }
+    } else {
+        vw - 56.0
+    };
+    avail.clamp(160.0, max_w).round()
 }
 
 fn compute_env_stamp(p: &Pal) -> u64 {
@@ -48,6 +71,7 @@ fn compute_env_stamp(p: &Pal) -> u64 {
         p.readable,
         opencode_ui::readability::stamp(),
         rune::text::font_epoch(),
+        rune_kit::mermaid::web_ready_generation(),
     )
         .hash(&mut h);
     h.finish()
@@ -63,6 +87,7 @@ fn compute_style_stamp(p: &Pal, env_stamp: u64) -> u64 {
         env_stamp,
         opencode_i18n::locale().id(),
         crate::link_tip::version(),
+        (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
     )
         .hash(&mut h);
     h.finish()
@@ -113,15 +138,26 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     shown: PropertiesShown,
     paths: Option<&crate::code_paths::CodePaths>,
     slot: &VirtualSlot,
+    page: bool,
 ) -> El {
     let vdoc = Rc::clone(&slot.doc);
     let heights = Rc::clone(&slot.heights);
     let recall = Rc::clone(&slot.recall);
+    let tables = Rc::clone(&slot.tables);
+    let fences = Rc::clone(&slot.fences);
     let mount_guard = recall.acquire_mount();
 
+    let read_w = effective_read_width(slot, page);
     let env_stamp = compute_env_stamp(p);
     let style_stamp = compute_style_stamp(p, env_stamp);
-    let height_gen = heights.borrow().generation();
+    let paths_rev = paths.map(|c| c.rev);
+    let table_layout_stamp = super::tables::table_layout_stamp(
+        vdoc.keys_rev,
+        vdoc.doc_rev,
+        style_stamp,
+        paths_rev,
+        read_w,
+    );
 
     let base: Rc<str> = Rc::from(opencode_kit::path::parent(path));
     let found = slot.resolve_found(paths);
@@ -131,9 +167,11 @@ pub(super) fn build_body<H: FilesHost + 'static>(
         base,
         found,
         pal: *p,
+        read_w,
         env_stamp,
         style_stamp,
-        paths_rev: paths.map(|c| c.rev),
+        table_layout_stamp,
+        paths_rev,
     });
 
     let count = vdoc.rows.len();
@@ -141,17 +179,29 @@ pub(super) fn build_body<H: FilesHost + 'static>(
 
     let est_vdoc = Rc::clone(&vdoc);
     let est_heights = Rc::clone(&heights);
+    let est_tables = Rc::clone(&tables);
     let estimate_fn = move |_: &H, row_idx: usize| -> Option<f32> {
-        let min_h = est_vdoc.rows.get(row_idx)?.min_height;
+        let row = est_vdoc.rows.get(row_idx)?;
+        let fallback = row
+            .table_piece()
+            .and_then(|(tidx, ord)| {
+                let tbls = est_tables.try_borrow().ok()?;
+                let plan = tbls.get_for_layout(tidx, table_layout_stamp)?;
+                super::tables::estimate_piece_height(plan, ord, read_w)
+                    .map(|h| h + row.top_margin)
+            })
+            .unwrap_or(row.min_height);
         let h = est_heights
             .try_borrow()
-            .map_or(min_h, |tbl| tbl.estimate(env_stamp, row_idx, min_h));
+            .map_or(fallback, |tbl| tbl.estimate(env_stamp, row_idx, fallback));
         Some(h)
     };
 
     let build_vdoc = Rc::clone(&vdoc);
     let build_heights = Rc::clone(&heights);
     let build_recall = Rc::clone(&recall);
+    let build_tables = Rc::clone(&tables);
+    let build_fences = Rc::clone(&fences);
     let build_ctx = Rc::clone(&ctx);
     let build_fn = move |s: &H, row_idx: usize| -> El {
         let _keep_mounted = &mount_guard;
@@ -161,6 +211,8 @@ pub(super) fn build_body<H: FilesHost + 'static>(
             &build_vdoc,
             &build_heights,
             &build_recall,
+            &build_tables,
+            &build_fences,
             row_idx,
         )
     };
@@ -184,10 +236,10 @@ pub(super) fn build_body<H: FilesHost + 'static>(
             move |_: &H, row_idx| Cow::Owned(key_vdoc.row_key(row_idx)),
             build_fn,
         )
-        .virtual_rows_version((vdoc.keys_rev, vdoc.doc_rev, vdoc.pane_tag))
+        .virtual_rows_version((vdoc.keys_rev, vdoc.doc_rev, vdoc.pane_tag, rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()))
         .virtual_overscan(BLOCK_OVERSCAN_VP, BLOCK_EDGE_VP)
         .virtual_row_estimates(estimate_fn)
-        .virtual_row_estimates_version((vdoc.keys_rev, vdoc.doc_rev, env_stamp, height_gen))
+        .virtual_row_estimates_version((vdoc.keys_rev, vdoc.doc_rev, env_stamp, table_layout_stamp))
         .selection_copy(move |sel| {
             // Yield to Rune's native `CopyJoin` + `copy_html()` for all normal (`<= 10,000`-row)
             // selections; engage source-backed plain-text synthesis only if a massive selection
@@ -211,12 +263,15 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_virtual_row<H: FilesHost + 'static>(
     host: &H,
     ctx: &SharedRowCtx,
     vdoc: &Rc<VirtualDoc>,
     heights: &Rc<std::cell::RefCell<super::cache::HeightTable>>,
     recall: &Rc<super::cache::DocRecall>,
+    tables: &Rc<std::cell::RefCell<super::tables::TablePlanCache>>,
+    fences: &Rc<std::cell::RefCell<super::index::fences::FenceSyntaxCache>>,
     row_idx: usize,
 ) -> El {
     let Some(&row_meta) = vdoc.rows.get(row_idx) else {
@@ -249,17 +304,22 @@ fn render_virtual_row<H: FilesHost + 'static>(
         _ => (0..0, None, 0u64),
     };
 
+    let fence_syntax_state = row_meta
+        .fence_piece()
+        .map_or((0u8, 0u64), |(fi, ord)| fences.borrow().band_state(fi, ord));
     let row_memo_key = vdoc.row_key(row_idx);
     let memo_stamp = (
         vdoc.keys_rev,
         vdoc.doc_rev,
         ctx.style_stamp,
+        ctx.read_w.to_bits(),
         ctx.paths_rev,
         (row_meta.source_idx, row_meta.diff_idx, row_meta.task_idx),
         applied_hash,
         match_range.start,
         match_range.end,
         active_in_row,
+        fence_syntax_state,
     );
 
     let live_rect = recall.row_live(row_idx as u32);
@@ -270,6 +330,40 @@ fn render_virtual_row<H: FilesHost + 'static>(
         let Some(body) = vdoc.body_str(doc.text()) else {
             return el();
         };
+        if let Some((table_idx, ordinal)) = row_meta.table_piece() {
+            return super::tables::render_piece::<H>(
+                &ctx.pal,
+                ctx.read_w,
+                &ctx.sid,
+                &ctx.path,
+                &ctx.base,
+                &ctx.found,
+                ctx.table_layout_stamp,
+                vdoc,
+                body,
+                find_view,
+                tables,
+                table_idx,
+                ordinal,
+            );
+        }
+        if let Some((fence_idx, ordinal)) = row_meta.fence_piece() {
+            return super::index::fences::render_piece::<H>(
+                &ctx.pal,
+                &ctx.sid,
+                &ctx.path,
+                vdoc,
+                body,
+                row_meta,
+                find_view,
+                match_range,
+                active_in_row,
+                fences,
+                host.files().waker.as_ref(),
+                fence_idx,
+                ordinal,
+            );
+        }
         let Some(raw_slice) = body.get(row_meta.src_range()) else {
             return el();
         };
@@ -312,6 +406,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
 
         build_markdown_slice::<H>(
             &ctx.pal,
+            ctx.read_w,
             &ctx.sid,
             &ctx.path,
             &ctx.base,
@@ -357,6 +452,62 @@ fn truncated_copy_fallback(vdoc: &VirtualDoc, sel: &TextSelection) -> Option<Str
 /// Source-backed plain-text formatter used if a massive (`> 10,000`-row) selection hits Rune's
 /// default `MAX_VIRTUAL_COPY_ROWS` cap (`TextSelection::truncated() == true`).
 fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> String {
+    let mut pieces: Vec<([u8; 2], String)> = Vec::new();
+    let mut cur = rows.start;
+    while cur < rows.end {
+        if let Some((fi, ord0)) = vdoc.rows.get(cur).and_then(super::index::RowEntry::fence_piece)
+            && let Some(meta) = vdoc.split_fences.get(fi as usize)
+        {
+            let mut end = cur + 1;
+            while end < rows.end
+                && vdoc
+                    .rows
+                    .get(end)
+                    .and_then(super::index::RowEntry::fence_piece)
+                    .is_some_and(|(f, _)| f == fi)
+            {
+                end += 1;
+            }
+            let last_ord = vdoc.rows[end - 1].piece_ordinal;
+            let c0 = if ord0 == 0 { meta.body_start as usize } else { vdoc.rows[cur].src_start as usize };
+            let c1 = if last_ord.saturating_add(1) >= meta.band_count {
+                meta.body_end as usize
+            } else {
+                vdoc.rows[end - 1].src_end as usize
+            };
+            if let Some(raw) = src.get(c0..c1.min(src.len())) {
+                pieces.push(([2, 2], raw.trim_end_matches('\n').to_owned()));
+            }
+            cur = end;
+            continue;
+        }
+        let mut end = cur + 1;
+        while end < rows.end && vdoc.rows.get(end).and_then(super::index::RowEntry::fence_piece).is_none() {
+            end += 1;
+        }
+        let s0 = vdoc.rows.get(cur).map_or(0, |r| r.src_start as usize);
+        let s1 = vdoc.rows.get(end - 1).map_or(src.len(), |r| r.src_end as usize);
+        if let Some(span_src) = src.get(s0..s1.min(src.len())) {
+            append_plain_blocks(span_src, &vdoc.ref_defs, &mut pieces);
+        }
+        cur = end;
+    }
+
+    let cap: usize = pieces.iter().map(|(_, t)| t.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
+    let mut prev_after = 0u8;
+    for (i, (breaks, text)) in pieces.into_iter().enumerate() {
+        if i > 0 {
+            let nl = usize::from(prev_after.max(breaks[0]).max(1));
+            out.extend(std::iter::repeat_n('\n', nl));
+        }
+        out.push_str(&text);
+        prev_after = breaks[1];
+    }
+    out
+}
+
+fn append_plain_blocks(span_src: &str, ref_defs: &str, pieces: &mut Vec<([u8; 2], String)>) {
     enum Step<'a> {
         Blocks {
             slice: &'a [Block],
@@ -374,23 +525,11 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
         },
     }
 
-    let s0 = vdoc
-        .rows
-        .get(rows.start)
-        .map_or(0, |r| r.src_start as usize);
-    let s1 = vdoc
-        .rows
-        .get(rows.end.saturating_sub(1))
-        .map_or(src.len(), |r| r.src_end as usize);
-    let Some(span_src) = src.get(s0..s1.min(src.len())) else {
-        return String::new();
-    };
-    let blocks = if !vdoc.ref_defs.is_empty() && span_src.contains('[') {
-        parse(&format!("{span_src}\n\n{}", vdoc.ref_defs))
+    let blocks = if !ref_defs.is_empty() && span_src.contains('[') {
+        parse_with(&format!("{span_src}\n\n{ref_defs}"), super::DIALECT)
     } else {
-        parse(span_src)
+        parse_with(span_src, super::DIALECT)
     };
-    let mut pieces: Vec<([u8; 2], String)> = Vec::new();
     let mut stack = vec![Step::Blocks {
         slice: &blocks,
         idx: 0,
@@ -500,19 +639,8 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
         }
     }
 
-    let cap: usize = pieces.iter().map(|(_, t)| t.len() + 2).sum();
-    let mut out = String::with_capacity(cap);
-    let mut prev_after = 0u8;
-    for (i, (breaks, text)) in pieces.into_iter().enumerate() {
-        if i > 0 {
-            let nl = usize::from(prev_after.max(breaks[0]).max(1));
-            out.extend(std::iter::repeat_n('\n', nl));
-        }
-        out.push_str(&text);
-        prev_after = breaks[1];
-    }
-    out
 }
+
 /// Wraps `body` inside the single `scroller(scroll_key)` owner (either the raised `page` sheet
 /// with `stable_gutter` or the standard panel scroller), attaching reading-anchor restoration when
 /// `virtual_slot` is active.
@@ -527,35 +655,28 @@ pub(super) fn wrap_scroller<H: FilesHost + 'static>(
     let key = scroll_key(sid, path);
     if page {
         let pane = format!("{key}-pane");
-        let (narrow, pad_x_bits) = memo::layout_with(&pane, |r| {
-            let w = r[2];
-            let narrow = w <= 600.0;
-            let pad_x = if narrow {
-                24.0
-            } else {
-                ((w - 40.0) * 0.125).clamp(24.0, 134.0)
-            };
-            (narrow, pad_x.to_bits())
-        })
-        .unwrap_or((false, 95.0f32.to_bits()));
-        let (gutter, pad_y, pad_x) = if narrow {
-            (12.0, 32.0, 24.0)
-        } else {
-            (20.0, 64.0, f32::from_bits(pad_x_bits))
-        };
-        let foot = if narrow { 12.0 } else { 20.0 };
+        let narrow = memo::layout_with(&pane, |r| r[2] <= 600.0).unwrap_or(false);
+        let (gutter, pad_y) = if narrow { (12.0, 32.0) } else { (20.0, 64.0) };
         let viewport = col()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll_anchor()
             .scroll_fade(top_fade());
+        // packages/gui-plugins/src/file/artifact-view.css: 12.5% padding on each side
+        // of the sheet. The scroller already removed GUTTER from its width S, so inset
+        // 75% of (S - GUTTER) by GUTTER/8 per side to get 0.75*S - GUTTER. The 768 pt
+        // cap binds before the CSS padding reaches its 134 pt maximum.
+        let column = if narrow {
+            col().w_full().px(24.0)
+        } else {
+            col().w_frac(0.75).px(opencode_ui::scroller::GUTTER * 0.125)
+        };
         let content = col()
             .w_full()
             .items_center()
-            .px(pad_x)
             .py(pad_y)
-            .child(body.w_full().max_w(768.0));
+            .child(column.items_center().child(body.w_full().max_w(768.0)));
         let (viewport, content) = match virtual_slot {
             Some(slot) => attach_scroll_recall::<H>(sid, path, slot, viewport, content),
             None => (viewport, content),
@@ -592,7 +713,7 @@ pub(super) fn wrap_scroller<H: FilesHost + 'static>(
             .min_h(0.0)
             .px(gutter)
             .pt(1.0)
-            .pb(foot)
+            .pb(gutter)
             .fill(p.layer1)
             .child(sheet);
     }

@@ -127,18 +127,38 @@ fn landing_step(state: &mut Landing, event: Visit) -> Option<String> {
 
 fn landing(host: &mut dyn ProjectsHost, tx: &mut Tx) -> bool {
     let project_nav = host.project_navigation();
-    if project_nav
-        && !host.settings_open()
-        && let Some(tab) = host.current_tab()
-    {
-        let h: &dyn ProjectsHost = host;
-        let directory = h
-            .session(&tab.id)
-            .and_then(|ses| project_for_session(h, ses))
-            .map_or_else(|| tab.directory.clone(), |p| p.directory.clone());
-        let next = (tab.server, directory);
-        if host.home_state().last_project.as_ref() != Some(&next) {
-            host.home_state_mut().last_project = Some(next);
+    if project_nav && !host.settings_open() && !host.is_home_route() {
+        let already_synced = {
+            let h: &dyn ProjectsHost = host;
+            h.active_session_id().is_some_and(|sid| {
+                let Some((last_srv, last_dir)) = h.home_state().last_project.as_ref() else {
+                    return false;
+                };
+                let root = h.panel_root(sid);
+                h.session(root)
+                    .and_then(|ses| project_for_session(h, ses))
+                    .is_some_and(|p| p.directory == *last_dir && *last_srv == h.active_server())
+            })
+        };
+        if !already_synced
+            && let Some(tab) = host.current_tab()
+        {
+            let next_opt = {
+                let h: &dyn ProjectsHost = host;
+                let directory = h
+                    .session(&tab.id)
+                    .and_then(|ses| project_for_session(h, ses))
+                    .map_or(tab.directory.as_str(), |p| p.directory.as_str());
+                let unchanged = h
+                    .home_state()
+                    .last_project
+                    .as_ref()
+                    .is_some_and(|(s, d)| *s == tab.server && d == directory);
+                (!unchanged).then(|| (tab.server, directory.to_owned()))
+            };
+            if let Some(next) = next_opt {
+                host.home_state_mut().last_project = Some(next);
+            }
         }
     }
     let visit = if project_nav && host.is_home_route() && !host.settings_open() {
@@ -209,7 +229,17 @@ fn slot(timer: Timer) -> usize {
 
 /// What the session list shows (`selectHomeSessionsListView`).
 pub fn list_view(host: &dyn ProjectsHost) -> home_load::ListView {
-    host.home_state().load.list_view(!host.sessions().is_empty())
+    let view = host.home_state().load.list_view(!host.sessions().is_empty());
+    // Before the first `poll` steps `home_load` out of `Idle` (e.g. Frame 0 on web startup or the
+    // first frame returning to Home), treat a live focused server whose first reads haven't landed
+    // yet as loading rather than flashing the empty state.
+    if matches!(host.home_state().load, home_load::State::Idle { .. }) && host.is_live() && !host.is_offline() {
+        let key = server(host);
+        if !host.is_server_connected(&key) && !host.lists_saved_sessions(&key) {
+            return home_load::ListView::Loading { skeleton: false };
+        }
+    }
+    view
 }
 
 /// The list's Retry: probe the servers, and read the list again.

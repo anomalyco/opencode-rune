@@ -15,11 +15,15 @@ use std::rc::{Rc, Weak};
 use rune::Live;
 use rustc_hash::FxHashSet;
 
+use super::index::fences::FenceSyntaxCache;
 use super::index::{HeadingEntry, VirtualDoc};
+use super::tables::TablePlanCache;
 use crate::frontmatter::Property;
 
-pub(super) use store::{evict_doc, evict_slot_id, prepare_doc, tls_estimated_bytes};
-pub use store::{has_trimmable_cache, rest_trim_cache};
+pub(crate) use store::{has_pending_fence_syntax, install_prebuilt_plan, step_pending_fence_syntax};
+pub(in crate::markdown) use store::enforce_budget_after_growth;
+pub(super) use store::{evict_slot_id, prepare_doc, tls_estimated_bytes};
+pub use store::{evict_doc, evict_session, has_trimmable_cache, rest_trim_cache};
 
 /// Resolves the cached [`PreparedDoc`] for rendered Find or heading navigation.
 pub(super) use self::prepare_doc as resolve_plan_for_nav;
@@ -256,12 +260,11 @@ impl Drop for MountGuard {
     }
 }
 
-/// Dense `O(1)` per-row measured height table invalidated automatically on column width, DPI scale,
-/// readability, or font-epoch change.
+/// Last measured height per row. Width changes keep offscreen rows as provisional
+/// estimates; mounted rows replace their own estimate on layout. Only changes to the
+/// rendering environment (DPI, fonts, readability) invalidate the whole table.
 pub(super) struct HeightTable {
     env_stamp: u64,
-    width_bits: u32,
-    generation: u64,
     heights: Box<[f32]>,
 }
 
@@ -269,8 +272,6 @@ impl HeightTable {
     fn new(row_count: usize) -> Self {
         Self {
             env_stamp: 0,
-            width_bits: 0,
-            generation: 1,
             heights: vec![0.0; row_count].into_boxed_slice(),
         }
     }
@@ -279,14 +280,9 @@ impl HeightTable {
         if !(width > 0.0 && width.is_finite() && height > 0.0 && height.is_finite()) {
             return;
         }
-        let w_bits = width.to_bits();
-        if self.env_stamp != env_stamp || (self.width_bits != 0 && self.width_bits != w_bits) {
+        if self.env_stamp != env_stamp {
             self.heights.fill(0.0);
             self.env_stamp = env_stamp;
-            self.width_bits = w_bits;
-            self.generation = self.generation.wrapping_add(1);
-        } else if self.width_bits == 0 {
-            self.width_bits = w_bits;
         }
         if let Some(slot) = self.heights.get_mut(row_idx)
             && (*slot - height).abs() > 0.01
@@ -298,18 +294,12 @@ impl HeightTable {
     #[inline]
     pub(super) fn estimate(&self, env_stamp: u64, row_idx: usize, min_height: f32) -> f32 {
         if self.env_stamp == env_stamp
-            && self.width_bits != 0
             && let Some(&h) = self.heights.get(row_idx)
             && h > 0.0
         {
             return h;
         }
         min_height
-    }
-
-    #[inline]
-    pub(super) fn generation(&self) -> u64 {
-        self.generation
     }
 
     #[inline]
@@ -320,7 +310,7 @@ impl HeightTable {
 
 pub(super) type FoundCache = RefCell<Option<(u64, Rc<FxHashSet<String>>)>>;
 
-/// Handle returned to `rendered(...)` for an eager (`< MIN_VIRTUAL_BLOCKS` or fallback) document.
+/// Handle returned to `rendered(...)` for an eager (small or fallback) document.
 #[derive(Clone)]
 pub(super) struct EagerSlot {
     pub slot_id: NonZeroU64,
@@ -337,6 +327,8 @@ pub(super) struct VirtualSlot {
     pub heights: Rc<RefCell<HeightTable>>,
     pub recall: Rc<DocRecall>,
     pub found: Rc<FoundCache>,
+    pub tables: Rc<RefCell<TablePlanCache>>,
+    pub fences: Rc<RefCell<FenceSyntaxCache>>,
 }
 
 impl VirtualSlot {

@@ -6,7 +6,7 @@ use crate::address::resolve_address;
 use crate::installer::EngineStatus;
 #[cfg(feature = "engine")]
 use crate::machine::{EngineEffect, EngineEvent};
-use crate::protocol::{ContextKind, HostMsg, PickedElement, PreviewSpec};
+use crate::protocol::{ContextKind, HostMsg, PickedElement, PreviewSpec, RemoteScope};
 
 use super::BrowserHost;
 
@@ -169,7 +169,8 @@ impl BrowserHost {
         }
         // If this tab never opened in the engine (e.g. `RemoteServer` opened before proxy was live),
         // either promote it now that a valid proxy exists or keep failing closed (never infinite spin).
-        let mut promote_open: Option<((f32, f32), f32, ContextKind, bool, bool)> = None;
+        type PromoteOpen = ((f32, f32), f32, ContextKind, bool, bool);
+        let mut promote_open: Option<PromoteOpen> = None;
         if !t.has_engine_tab {
             if !t.context.resolve_cached_proxy(remote_proxies, false, false) {
                 t.fail_refusal("browser.proxy.required");
@@ -408,9 +409,14 @@ impl BrowserHost {
     /// The engine went away with pages open: they open again in the next one, where they were.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn requeue_tabs(&mut self) {
-        for t in &self.tabs {
-            if t.has_engine_tab && !self.pending_opens.iter().any(|(id, _)| *id == t.id) {
-                self.pending_opens.push((t.id, t.url.clone()));
+        for t in &mut self.tabs {
+            if t.has_engine_tab {
+                t.refusal = None;
+                t.engine_confirmed = false;
+                t.loading = true;
+                if !self.pending_opens.iter().any(|(id, _)| *id == t.id) {
+                    self.pending_opens.push((t.id, t.url.clone()));
+                }
             }
         }
     }
@@ -532,8 +538,13 @@ impl BrowserHost {
                 if engine_preview {
                     ("about:blank".into(), Some(spec))
                 } else {
-                    if let PreviewSpec::Local { document, .. } = spec {
-                        self.unsupported_local_previews.push((tab_id, document));
+                    match spec {
+                        PreviewSpec::Local { document, .. } => self.unsupported_local_previews.push((tab_id, document)),
+                        PreviewSpec::Remote { root, document, scope: RemoteScope::Document, .. } => {
+                            // Files needs the absolute path, not a same-named workspace file.
+                            self.unsupported_local_previews.push((tab_id, format!("{root}/{document}")));
+                        }
+                        _ => {}
                     }
                     t.abort_pending_open("browser.preview.unsupported");
                     skip_open = true;

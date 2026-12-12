@@ -359,17 +359,27 @@ pub(super) fn step_wake(
 /// Returns `true` when `host_id` is hibernated or waking so `WaitLoad` treats the navigation
 /// as a fresh engine tab load rather than settling on a prior wake's commit.
 pub(super) fn is_fresh_residency(app: &App, host_id: u64) -> bool {
-    app.workspace_panes
-        .browser
-        .host
-        .tab(host_id)
-        .is_some_and(|t| t.residency().is_hibernated() || t.residency().is_waking())
+    app.workspace_panes.browser.host.tab(host_id).is_some_and(|t| {
+        t.residency().is_hibernated()
+            || t.residency().is_waking()
+            || (!app.use_mock_browser() && t.has_engine_tab() && !t.engine_confirmed())
+    })
 }
 
 /// Reloads `host_id`, waking a hibernated tab at its saved URL (and avoiding a duplicate reload
-/// if the tab is already waking).
+/// if the tab is already waking or requeued for a respawning engine).
 pub(super) fn reload_or_wake(app: &mut App, host_id: u64, ignore_cache: bool) -> Result<(), Outcome> {
-    let residency = app.workspace_panes.browser.host.tab(host_id).map(|t| t.residency());
+    let (residency, unconfirmed) = app
+        .workspace_panes
+        .browser
+        .host
+        .tab(host_id)
+        .map_or((None, false), |t| {
+            (
+                Some(t.residency()),
+                !app.use_mock_browser() && t.has_engine_tab() && !t.engine_confirmed(),
+            )
+        });
     if matches!(residency, Some(browser_pane::TabResidency::Hibernated { .. })) {
         if !app.wake_browser_tab(host_id, false) {
             let reason = app
@@ -384,7 +394,7 @@ pub(super) fn reload_or_wake(app: &mut App, host_id: u64, ignore_cache: bool) ->
                 format!("Could not wake hibernated browser tab ({reason})."),
             ));
         }
-    } else if !matches!(residency, Some(browser_pane::TabResidency::Waking)) {
+    } else if !matches!(residency, Some(browser_pane::TabResidency::Waking)) && !unconfirmed {
         if ignore_cache {
             app.workspace_panes.browser.host.reload_ignore_cache(host_id);
         } else {
@@ -397,10 +407,18 @@ pub(super) fn reload_or_wake(app: &mut App, host_id: u64, ignore_cache: bool) ->
 /// Returns `true` if `tab_id` or its owning session currently has active agent RPC work,
 /// live trace/CPU/heap profiling, or a busy agent turn (O(1) via `EventRouter`).
 pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
-    if let Some(sid) = app.browser_tab_session(tab_id)
-        && (app.session_busy(sid) || app.subtree_busy(sid))
-    {
-        return true;
+    let active_srv = crate::servers::runtime::active(app);
+    if let Some(sid) = app.browser_tab_session(tab_id) {
+        let srv = app.browser_server_for_session(Some(sid));
+        let busy = if srv == *active_srv {
+            app.session_busy(sid) || app.subtree_busy(sid)
+        } else {
+            super::super::reconcile::session_busy_on(app, &srv, sid)
+                || super::super::reconcile::parked_session_busy(app, &srv, sid)
+        };
+        if busy {
+            return true;
+        }
     }
     let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
     if st.active_trace_host == Some(tab_id) {
@@ -408,6 +426,12 @@ pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
     }
     st.router.owners_of(tab_id).iter().any(|owner| {
         st.sessions.get(&owner.key).is_some_and(|att| {
+            let session_busy = if att.server_key == *active_srv {
+                app.session_busy(&att.session_id) || app.subtree_busy(&att.session_id)
+            } else {
+                super::super::reconcile::session_busy_on(app, &att.server_key, &att.session_id)
+                    || super::super::reconcile::parked_session_busy(app, &att.server_key, &att.session_id)
+            };
             att.generation == owner.generation
                 && (att.active_commands.iter().any(|c| c.target_host_tab() == tab_id)
                     || att
@@ -419,8 +443,7 @@ pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
                         .get(&tab_id)
                         .is_some_and(|r| r.auto_stopped.is_none())
                     || att.heap_chunks.contains_key(&tab_id)
-                    || (att.host_to_wire.contains_key(&tab_id)
-                        && (app.session_busy(&att.session_id) || app.subtree_busy(&att.session_id))))
+                    || (att.host_to_wire.contains_key(&tab_id) && session_busy))
         })
     })
 }

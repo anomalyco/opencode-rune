@@ -19,6 +19,16 @@ pub const MOD_SHIFT: u8 = 1 << 0;
 pub const MOD_CTRL: u8 = 1 << 1;
 pub const MOD_ALT: u8 = 1 << 2;
 pub const MOD_CMD: u8 = 1 << 3;
+/// Version of the damage-aware shared-memory CPU OSR transport negotiated in `Hello`/`Ready`.
+pub const CPU_SHM_PROTOCOL_VERSION: u32 = 1;
+
+/// Pixel format stored inside host-allocated CPU shared-memory slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuPixelFormat {
+    #[default]
+    Bgra8Premul,
+}
 
 pub(super) fn default_true() -> bool {
     true
@@ -141,11 +151,26 @@ pub enum PreviewKindTag {
     Artifact,
 }
 
+/// The host authorizes every server-backed read, including requests for page resources.
+/// The engine has no disk access for either scope and uses the same remote wire format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteScope {
+    #[default]
+    Document,
+    Workspace,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreviewSpec {
     Local { root: String, document: String },
-    Remote { root: String, session_prefix: String, document: String },
+    Remote {
+        root: String,
+        session_prefix: String,
+        document: String,
+        #[serde(skip)]
+        scope: RemoteScope,
+    },
     Artifact { artifact_id: String, path: String },
 }
 

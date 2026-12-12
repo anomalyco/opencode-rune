@@ -5,6 +5,8 @@
 //! no cost to a scroll (`El::drawn_rect_into`, `El::on_visible_rows`). The place is the first
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
+mod bytes;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,9 +28,65 @@ pub struct Recall {
 const ROWS_KEPT: usize = 256;
 /// The row handles a timeline holds before it lets the oldest go.
 const ROWS_MAX: usize = 2 * ROWS_KEPT;
+/// Bounded sticky-header mark cache per session (only open sticky disclosures insert).
+const STICKY_KEPT: usize = 128;
+const STICKY_MAX: usize = 2 * STICKY_KEPT;
+
+thread_local! {
+    static CURRENT_MARKS: RefCell<Option<Rc<Marks>>> = const { RefCell::new(None) };
+}
+
+/// Restores the previously building timeline's [`Marks`] on drop.
+pub(crate) struct CurrentGuard(Option<Rc<Marks>>);
+
+impl Drop for CurrentGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CURRENT_MARKS.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// Scopes `marks` as the currently building timeline's [`Marks`] so nested disclosures bind to
+/// the displayed session rather than `active_session_id()`.
+pub(crate) fn enter(marks: Rc<Marks>) -> CurrentGuard {
+    let prev = CURRENT_MARKS.with(|slot| slot.borrow_mut().replace(marks));
+    CurrentGuard(prev)
+}
+
+/// Tracks a sticky disclosure header on the currently building timeline's [`Marks`], if any.
+pub(crate) fn track_sticky_header(header_key: &str, inset: f32, header: El) -> (Option<El>, El) {
+    let marks = CURRENT_MARKS.with(|slot| slot.borrow().clone());
+    match marks {
+        Some(m) => {
+            let (anchor, tracked) = m.sticky_header(header_key, inset, header);
+            (Some(anchor), tracked)
+        }
+        None => (None, header),
+    }
+}
+
+/// Drawn rects of a sticky disclosure header and its non-sticky in-flow anchor (at the header's
+/// natural top), plus its `sticky_top` inset.
+struct StickyMark {
+    anchor: Live<[f32; 4]>,
+    header: Live<[f32; 4]>,
+    inset: Cell<f32>,
+    touched: u64,
+}
 
 /// Each row's drawn rect, and when it was last built or shown (`touched`).
 type RowMarks = FxHashMap<String, RowMark>;
+
+/// The step a staged tall-group rise last showed, and the rise it belongs to.
+struct TailSight {
+    session: String,
+    group: String,
+    skip: usize,
+    rise: u64,
+    generation: u64,
+    /// First visible step below sticky chrome (preferring wholly visible over overlapping).
+    step: Option<String>,
+}
 
 struct RowMark {
     id: u64,
@@ -46,17 +104,24 @@ pub struct Marks {
     stack: Live<[f32; 4]>,
     header_h: Cell<f32>,
     at_top: Cell<bool>,
-    /// First rendered step key of an `OpeningTail` group, used as a `keep_on_screen` fallback
-    /// if the reader detaches from the bottom before the staged rise settles.
-    tail_anchors: RefCell<FxHashMap<String, String>>,
+    /// The step a staged `OpeningTail` group shows under the sticky chrome, recorded from the
+    /// rows the frame actually draws, so settling holds a visible step (never the first planned
+    /// key, which may sit above the header or be unmounted).
+    tail_sight: RefCell<Option<TailSight>>,
+    /// Bumped whenever a group's staged rise starts afresh (a new skip, deadline, or session), so a
+    /// sight from an earlier rise can never settle the current one.
+    tail_generation: Cell<u64>,
     /// Each row's drawn rect, and when it was last built or shown (`touched`), so the rows a
     /// virtual list still mounts above and below the viewport keep theirs.
     rows: RefCell<RowMarks>,
+    /// Open sticky disclosure headers (outer and nested) paired with their natural-top anchors.
+    sticky: RefCell<FxHashMap<String, StickyMark>>,
     touched: Cell<u64>,
-    /// Monotonic counter bumped whenever any shaped row mark is rotated/cleared, changes target
-    /// width/height, or is evicted from the LRU. Paired with `id` so `forget`/`retain` followed
-    /// by recreation produces a distinct stamp.
-    resting_gen: Rc<Cell<u64>>,
+    /// Monotonic counter bumped only when an already-seeded row mark's shape rotates. Live layout
+    /// rect updates, new mark insertions, and LRU evictions deliberately do NOT bump this counter
+    /// so scrolling never triggers `VirtualList::invalidate_generation()` storms; cold/restored
+    /// lists still seed from `Marks::height_for` on mount.
+    resting_gen: Cell<u64>,
     visible: RefCell<Vec<String>>,
     /// The scrollport's direct root facts from its last build ([`ScrollFacts`]).
     facts: Cell<ScrollFacts>,
@@ -91,26 +156,36 @@ impl ScrollFacts {
     pub const NESTED_SCROLLER: u16 = 1 << 7;
     /// Older messages still to land above (the `above` spacer is mounted).
     pub const MORE_ABOVE: u16 = 1 << 8;
+    /// Stationary session identity header sits over the timeline's top (wide mode, `top > 0.0`).
+    pub const IDENTITY_HEADER: u16 = 1 << 9;
+    /// `STICK_BOTTOM` is certified by `rune#6503` threshold bounds when detached from bottom.
+    pub const CERTIFIED_STICK_BOTTOM: u16 = 1 << 10;
+    /// `ROWS_OBSERVER` (`on_visible_rows`) returns `false` and is certified quiet by `rune#6503`.
+    pub const CERTIFIED_ROWS_OBSERVER: u16 = 1 << 11;
+    /// The timeline mask protects a floating pill lane above the composer.
+    pub const ACTIVITY_LANE: u16 = 1 << 12;
     /// Set on every build, so an unbuilt scrollport is never read as "no blockers".
     pub const BUILT: u16 = 1 << 15;
 
-    /// The facts of `timeline::timeline`'s scrollport: always `stick_bottom` with a fade.
-    /// `list`: `None` without rows, `Some(eager)` with them (rows always get a visible-rows observer).
+    /// Structural facts of `timeline::timeline` / `timeline::timeline_with_top`'s scrollport:
+    /// truthfully records every installed feature (`STICK_BOTTOM`, `ROWS_OBSERVER`,
+    /// `IDENTITY_HEADER` vs legacy `STICKY_HEADER`) alongside `rune#6503` certification bits so
+    /// `timeline_veto` separates installed-and-certified features from remaining blockers.
     pub fn timeline(
         header: bool,
+        sticky_header: bool,
         list: Option<bool>,
         nested: bool,
         more_above: bool,
-        observer: bool,
     ) -> Self {
         let flag = |on: bool, bit: u16| if on { bit } else { 0 };
         Self(
             Self::BUILT
                 | Self::STICK_BOTTOM
-                | Self::FADE
-                | flag(header, Self::STICKY_HEADER)
-                | flag(observer, Self::ROOT_OBSERVER)
-                | flag(list.is_some(), Self::ROWS_OBSERVER)
+                | Self::CERTIFIED_STICK_BOTTOM
+                | flag(header && !sticky_header, Self::IDENTITY_HEADER)
+                | flag(sticky_header, Self::STICKY_HEADER)
+                | flag(list.is_some(), Self::ROWS_OBSERVER | Self::CERTIFIED_ROWS_OBSERVER)
                 | flag(list == Some(true), Self::EAGER_LIST)
                 | flag(list.is_none(), Self::NO_LIST)
                 | flag(nested, Self::NESTED_SCROLLER)
@@ -146,10 +221,12 @@ impl Recall {
             stack: Live::new([0.0; 4]),
             header_h: Cell::new(0.0),
             at_top: Cell::new(false),
-            tail_anchors: RefCell::default(),
+            tail_sight: RefCell::default(),
+            tail_generation: Cell::new(0),
             rows: RefCell::default(),
+            sticky: RefCell::default(),
             touched: Cell::new(0),
-            resting_gen: Rc::new(Cell::new(0)),
+            resting_gen: Cell::new(0),
             visible: RefCell::default(),
             facts: Cell::new(ScrollFacts::default()),
             probe_top: Cell::new(f32::NAN),
@@ -179,6 +256,12 @@ impl Recall {
             let [_, y, _, h] = rows.get(key)?.drawn.get();
             (h > 0.0 && y + h > top + 0.5).then(|| (key.clone(), y, top))
         })
+    }
+
+    /// Current vertical scroll offset of `session`'s timeline from quiet `drawn_rect_into` rects.
+    pub fn scroll_offset(&self, session: &str) -> Option<f32> {
+        let marks = self.marks.borrow().get(session)?.clone();
+        marks.scroll_offset()
     }
 
     pub fn forget(&self, session: &str) {
@@ -231,6 +314,11 @@ impl Marks {
         el.drawn_rect_into(&self.stack)
     }
 
+    /// Does a composer launch cross any floating pills on this scrollport?
+    pub(crate) fn has_activity_lane(&self) -> bool {
+        self.facts.get().has(ScrollFacts::ACTIVITY_LANE)
+    }
+
     /// Records the scrollport's direct root facts from this build ([`ScrollFacts::timeline`]).
     #[inline]
     pub fn set_scroll_facts(&self, facts: ScrollFacts) {
@@ -269,19 +357,22 @@ impl Marks {
         self.at_top.set(at_top);
     }
 
-    /// How far the timeline's first row is scrolled above the viewport's content top when row 0 is
-    /// visible (so virtualized `before` is zero). Assumes no `"above"` spacer is mounted
-    /// (`!more_above`); returns `None` once row 0 scrolls out of view or before the first draw.
-    pub fn scrolled_above(&self) -> Option<f32> {
-        if !self.at_top.get() {
-            return None;
-        }
+    /// Quiet vertical scroll offset read from the last drawn `view` and `stack` rects
+    /// (`(vy + header_h - sy).max(0.0)`), or `None` before both rects draw.
+    pub fn scroll_offset(&self) -> Option<f32> {
         let [_, vy, _, vh] = self.view.get();
         let [_, sy, _, sh] = self.stack.get();
         if vh <= 0.0 || sh <= 0.0 {
             return None;
         }
         Some((vy + self.header_h.get() - sy).max(0.0))
+    }
+
+    /// How far the timeline's first row is scrolled above the viewport's content top when row 0 is
+    /// visible (so virtualized `before` is zero). Assumes no `"above"` spacer is mounted
+    /// (`!more_above`); returns `None` once row 0 scrolls out of view or before the first draw.
+    pub fn scrolled_above(&self) -> Option<f32> {
+        self.at_top.get().then(|| self.scroll_offset()).flatten()
     }
 
     /// The timeline viewport's drawn height from the last frame, once drawn.
@@ -299,22 +390,93 @@ impl Marks {
         vh > 0.0 && sh > 0.0 && (sy + sh) + reserve <= (vy + vh) + overscan_vp * vh
     }
 
-    /// Records the first mounted step key for staged tall-group `group_key`.
-    pub fn set_tail_anchor(&self, group_key: &str, step_key: &str) {
-        let mut anchors = self.tail_anchors.borrow_mut();
-        if let Some(cur) = anchors.get_mut(group_key) {
-            if cur != step_key {
-                cur.clear();
-                cur.push_str(step_key);
-            }
+    /// Records that staged tall-group `group` is rising over `keys`, keeping an existing
+    /// selection for the same rise. The first key is a fallback until the frame reports what shows.
+    pub fn set_tail_group(&self, session: &str, group: &str, skip: usize, rise: u64, keys: &[String]) {
+        if session.is_empty() || group.is_empty() || keys.is_empty() {
+            return;
+        }
+        let mut sight = self.tail_sight.borrow_mut();
+        let same = sight.as_ref().is_some_and(|s| s.session == session && s.group == group && s.skip == skip && s.rise == rise);
+        if same {
+            return;
+        }
+        let generation = self.tail_generation.get().wrapping_add(1);
+        self.tail_generation.set(generation);
+        *sight = Some(TailSight {
+            session: session.to_owned(),
+            group: group.to_owned(),
+            skip,
+            rise,
+            generation,
+            step: keys.first().cloned(),
+        });
+    }
+
+    /// Records the step the last frame actually showed inside the sticky viewport (preferring the
+    /// first wholly visible row below the header), clearing `step` whenever none overlap.
+    pub fn set_tail_visible(&self, session: &str, group: &str, keys: &[String], visible: &rune::VisibleRows) {
+        let mut sight = self.tail_sight.borrow_mut();
+        let Some(sight) = sight.as_mut().filter(|s| s.session == session && s.group == group) else {
+            return;
+        };
+        if keys.is_empty() || visible.overlapping.is_empty() {
+            sight.step = None;
+            return;
+        }
+        let last = keys.len() - 1;
+        let idx = if !visible.fully_visible.is_empty() {
+            visible.fully_visible.start.min(last)
         } else {
-            anchors.insert(group_key.to_owned(), step_key.to_owned());
+            visible.overlapping.start.min(last)
+        };
+        sight.step = Some(keys[idx].clone());
+    }
+
+    /// Takes the visible step recorded for `group`'s `rise` on `session`.
+    pub fn take_tail_anchor(&self, session: &str, group: &str, rise: u64) -> Option<String> {
+        let current = self.tail_generation.get();
+        let sight = self.tail_sight.borrow_mut().take();
+        sight.filter(|s| s.session == session && s.group == group && s.rise == rise && s.generation == current)?.step
+    }
+
+    /// Drops a staged rise's saved sight (a reversal, refold, forget, or settle).
+    pub fn clear_tail_anchor(&self, group: &str) {
+        let mut sight = self.tail_sight.borrow_mut();
+        if sight.as_ref().is_some_and(|s| s.group == group) {
+            *sight = None;
         }
     }
 
-    /// Takes the recorded step anchor for staged tall-group `group_key`.
-    pub fn take_tail_anchor(&self, group_key: &str) -> Option<String> {
-        self.tail_anchors.borrow_mut().remove(group_key)
+    /// Whether `group` is currently shown and spans the timeline's sticky top (its trigger has
+    /// reached or passed `sticky_top` while its body still extends below that 28 pt stuck header).
+    pub fn group_spans_sticky_top(&self, group: &str) -> bool {
+        let [_, vy, _, vh] = self.view.get();
+        if vh <= 0.0 || !self.visible.borrow().iter().any(|k| k == group) {
+            return false;
+        }
+        let rows = self.rows.borrow();
+        let Some(mark) = rows.get(group) else { return false };
+        let [_, gy, _, gh] = mark.drawn.get();
+        let sticky_y = vy + self.header_h.get();
+        gh > 28.0 && gy <= sticky_y + 0.5 && gy + gh > sticky_y + 28.0 && sticky_y < vy + vh
+    }
+
+    /// Drawn and laid-out target `Live` handles for `key`, so a settling row can write its target
+    /// and check whether `drawn` already rests there even while unshaped.
+    pub fn drawn_and_target(&self, key: &str) -> Option<[Live<[f32; 4]>; 2]> {
+        self.rows.borrow().get(key).map(|mark| [mark.drawn.clone(), mark.target.clone()])
+    }
+
+    /// Whether `key`'s drawn rect has reached its laid-out target: a growth track still in flight
+    /// has not, so a settling handoff can acknowledge an already-resting row at once.
+    pub fn at_rest(&self, key: &str) -> bool {
+        let rows = self.rows.borrow();
+        rows.get(key).is_some_and(|mark| {
+            let [_, _, w, h] = mark.drawn.get();
+            let [_, _, tw, th] = mark.target.get();
+            h > 0.0 && w > 0.0 && (h - th).abs() < 0.001 && (w - tw).abs() < 0.001
+        })
     }
 
     /// The height row `key` drew last frame, once it has drawn: live in an event handler,
@@ -323,6 +485,64 @@ impl Marks {
         let rows = self.rows.borrow();
         let [_, _, _, h] = rows.get(key)?.drawn.get();
         (h > 0.0).then_some(h)
+    }
+
+    /// The height sticky header `header_key` drew last frame, once it has drawn.
+    pub fn header_height(&self, header_key: &str) -> Option<f32> {
+        let [_, _, _, h] = self.sticky.borrow().get(header_key)?.header.get();
+        (h > 0.0).then_some(h)
+    }
+
+    /// Tracks a sticky disclosure header (`header_key`, e.g. `r-*/head`, `c-*/trigger`,
+    /// `tail-*/lane`, `cm-*/bar`) together with a zero-height in-flow anchor at its natural top
+    /// and its exact `sticky_top(inset)` value.
+    pub fn sticky_header(&self, header_key: &str, inset: f32, header: El) -> (El, El) {
+        let at = self.touch();
+        let mut map = self.sticky.borrow_mut();
+        let (anchor_live, header_live) = {
+            let mark = map.entry(header_key.to_owned()).or_insert_with(|| StickyMark {
+                anchor: Live::new([0.0; 4]),
+                header: Live::new([0.0; 4]),
+                inset: Cell::new(inset),
+                touched: at,
+            });
+            mark.inset.set(inset);
+            mark.touched = at;
+            (mark.anchor.clone(), mark.header.clone())
+        };
+        if map.len() > STICKY_MAX {
+            let mut whens: Vec<u64> = map.values().map(|m| m.touched).collect();
+            let cut = whens.len() - STICKY_KEPT;
+            let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
+            let oldest_kept = *oldest_kept;
+            map.retain(|_, m| m.touched >= oldest_kept);
+        }
+        drop(map);
+        (
+            rune::el().key("sticky-anchor").w_full().h(0.0).drawn_rect_into(&anchor_live),
+            header.drawn_rect_into(&header_live),
+        )
+    }
+
+    /// Whether sticky header `header_key` was genuinely clamped at its `sticky_top` inset on the
+    /// last drawn frame: its natural top scrolled past `view_y + inset` and Rune shifted the
+    /// presented header below that anchor (`hy - ay > 0.5`, matching `fold_hidden_above`).
+    pub fn is_header_stuck(&self, header_key: &str) -> bool {
+        let [_, vy, _, vh] = self.view.get();
+        if vh <= 0.0 {
+            return false;
+        }
+        let sticky = self.sticky.borrow();
+        let Some(mark) = sticky.get(header_key) else {
+            return false;
+        };
+        let [_, ay, aw, _] = mark.anchor.get();
+        let [_, hy, _, hh] = mark.header.get();
+        if aw <= 0.0 || hh <= 0.0 {
+            return false;
+        }
+        let clamp_top = vy + mark.inset.get();
+        ay < clamp_top - 0.5 && hy - ay > 0.5
     }
 
     pub fn row(&self, key: &str, el: El) -> El {
@@ -352,16 +572,16 @@ impl Marks {
         if let Some(mark) = rows.get_mut(key) {
             mark.touched = at;
             if mark.shape != shape {
+                let had_seed = mark.shape.is_some();
                 mark.target.set([0.0; 4]);
                 mark.shape = shape;
-                self.bump_resting();
+                if had_seed {
+                    self.bump_resting();
+                }
             }
             return mark.id;
         }
         let id = NEXT_MARK_ID.fetch_add(1, Ordering::Relaxed);
-        if shape.is_some() {
-            self.bump_resting();
-        }
         rows.insert(key.to_owned(), RowMark {
             id,
             drawn: Live::new([0.0; 4]),
@@ -372,7 +592,8 @@ impl Marks {
         id
     }
 
-    /// Unique identity and monotonic resting-height mark generation for this session's `Marks`.
+    /// Unique identity and shape-rotation generation for this session's `Marks` (decoupled from
+    /// live layout rect updates, new mark insertions, and LRU evictions during scrolling).
     #[inline]
     pub fn resting_stamp(&self) -> (u64, u64) {
         (self.id, self.resting_gen.get())
@@ -391,14 +612,8 @@ impl Marks {
         let el = el.drawn_rect_into(&mark.drawn);
         if !shaped { return el; }
         let target = mark.target.clone();
-        let resting = self.resting_gen.clone();
         el.on_layout_any(move |rect, tx| {
-            let prev = target.get();
-            if target.set(rect)
-                && (prev[2].to_bits() != rect[2].to_bits() || prev[3].to_bits() != rect[3].to_bits())
-            {
-                resting.set(resting.get().wrapping_add(1));
-            }
+            target.set(rect);
             tx.live_only();
         })
     }
@@ -441,17 +656,7 @@ impl Marks {
             let cut = whens.len() - ROWS_KEPT;
             let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
             let oldest_kept = *oldest_kept;
-            let mut dropped_shaped = false;
-            rows.retain(|_, mark| {
-                let keep = mark.touched >= oldest_kept;
-                if !keep && mark.shape.is_some() {
-                    dropped_shaped = true;
-                }
-                keep
-            });
-            if dropped_shaped {
-                self.bump_resting();
-            }
+            rows.retain(|_, mark| mark.touched >= oldest_kept);
         }
     }
 }

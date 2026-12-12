@@ -14,8 +14,7 @@ use crate::App;
 
 /// Resolves the certified `RetainedLayerId` when `(sid, path)` is this window's single designated
 /// `PoseOnly` Files HTML scroll owner (`None` for non-HTML, tables, Find bar open, custom plugin
-/// `FileViewer` overrides, active resizes/flights/drags, zoomed windows, or secondary `ui.codeView`
-/// surfaces).
+/// `FileViewer` overrides, active resizes/flights/drags, or secondary `ui.codeView` surfaces).
 pub(super) fn html_pose_layer_id(
     app: &App,
     p: &Pal,
@@ -55,6 +54,19 @@ fn is_html_path(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
 }
 
+fn has_custom_file_viewer(app: &App, path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    rune::Tracked::untracked(&app.plugins)
+        .listed()
+        .any(|(_, p)| {
+            p.half.contribs.borrow().file_viewers.iter().any(|c| {
+                c.spec.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+            })
+        })
+}
+
 fn has_custom_html_viewer(app: &App) -> bool {
     rune::Tracked::untracked(&app.plugins)
         .listed()
@@ -73,12 +85,7 @@ fn certified_html_page(
     sid: &str,
     path: &str,
 ) -> Option<(u64, Arc<crate::files::html::Page>)> {
-    let zoom = app.effective_zoom_untracked();
-    if !is_html_path(path)
-        || (zoom - 1.0).abs() > 1e-4
-        || app.settings_open()
-        || app.fixture_run.stage.is_some()
-    {
+    if !is_html_path(path) || app.settings_open() || app.fixture_run.stage.is_some() {
         return None;
     }
     if rune::Tracked::untracked(&app.workspace_panes.panel_sidebar).is_dragging()
@@ -107,6 +114,9 @@ pub(crate) fn pane_pose_bottom_corners(
     tab_key: &str,
     pane_w: f32,
 ) -> Option<[f32; 2]> {
+    if crate::view::pose::timeline_owns_pose(app).is_some() {
+        return None;
+    }
     let path = tab_key.strip_prefix("file:").and_then(data::file_tab_path)?;
     let _ = certified_html_page(app, session_id, &path)?;
     let ps = rune::Tracked::untracked(&app.workspace_panes.panel_sidebar);
@@ -148,6 +158,7 @@ pub(crate) fn pose_chrome_stamp(app: &App) -> u64 {
     let mut h = DefaultHasher::new();
     (
         view_sid,
+        crate::view::pose::timeline_owns_pose(app).is_some(),
         app.effective_zoom_untracked().to_bits(),
         opencode_i18n::direction() == opencode_i18n::Direction::Rtl,
         ps.files_tree_shown,
@@ -185,6 +196,9 @@ fn designated_html_pose_slot(
     sid: &str,
     path: &str,
 ) -> Option<(u8, u64, Arc<crate::files::html::Page>)> {
+    if crate::view::pose::timeline_owns_pose(app).is_some() {
+        return None;
+    }
     let (doc_rev, page) = certified_html_page(app, sid, path)?;
     let side = app.kernel.slots.untracked(&crate::panels::SIDE);
     let reg = crate::panels::peek_resolved_side_region(side)?;
@@ -253,16 +267,14 @@ fn narrow_files_selected(app: &App, sid: &str) -> Option<String> {
 
 /// The pose key of the narrow Files view's selected file `path` in `sid`, drawn as source (not
 /// HTML) by a document `CodeDocState::pose_scroll_candidate` certifies, with quiet line comments,
-/// in a window at zoom 1, left to right, outside Settings and fixtures (`None` otherwise). The
+/// in a left-to-right window, outside Settings and fixtures (`None` otherwise). The
 /// viewer adds the measured overflow after its build commits it. O(1) in documents and highlight
 /// chunks.
 ///
 /// Reads `LINE_COMMENTS` tracked: the narrow view caches on `Dep::Files` only, so a comment,
 /// selection, focus or mode change must rebuild it (dropping the layer) through this stamp.
 fn certified_narrow_code(app: &App, sid: &str, path: &str) -> Option<u64> {
-    let zoom = app.effective_zoom_untracked();
-    if (zoom - 1.0).abs() > 1e-4
-        || app.settings_open()
+    if app.settings_open()
         || app.fixture_run.stage.is_some()
         || opencode_i18n::direction() == opencode_i18n::Direction::Rtl
     {
@@ -270,7 +282,7 @@ fn certified_narrow_code(app: &App, sid: &str, path: &str) -> Option<u64> {
     }
     let files = app.kernel.slots.untracked(&FILES);
     let ws = files.sessions.get(sid)?;
-    if ws.shown_html(path).is_some() {
+    if !ws.shows_source(path) || has_custom_file_viewer(app, path) {
         return None;
     }
     let doc = ws.docs.get(path)?;
@@ -330,6 +342,28 @@ pub(super) fn code_pose_layer_id(
     Some(rune::present::RetainedLayerId(
         (u64::from(owner32) << 32) | u64::from(gen32),
     ))
+}
+
+/// Whether the narrow Files view currently owns this window's slot 7 `PoseOnly` scroll layer.
+/// Narrow Files renders inside the built-in `file` plugin (where `html_pose_layer_id` declines
+/// narrow plugin renders), so only the wrapped source-code pilot (`code_pose_layer_id`) can own
+/// slot 7.
+pub(crate) fn narrow_owns_pose(app: &App) -> bool {
+    if !app.narrow() || app.settings_open() || !app.narrow_view().starts_with("file") {
+        return false;
+    }
+    if !rune::Tracked::untracked(&app.plugins).is_builtin_plugin("file") {
+        return false;
+    }
+    let side = app.kernel.slots.untracked(&crate::panels::SIDE);
+    let Some(reg) = crate::panels::peek_resolved_side_region(side) else {
+        return false;
+    };
+    let sid = reg.view_session.as_str();
+    let Some(path) = narrow_files_selected(app, sid) else {
+        return false;
+    };
+    certified_narrow_code(app, sid, &path).is_some()
 }
 
 /// Narrow `Dep::Files` stamp (`0` unless the narrow Files view's selected source file in `sid` is

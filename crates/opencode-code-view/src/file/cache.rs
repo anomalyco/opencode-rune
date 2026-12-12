@@ -55,20 +55,34 @@ impl CodeDocState {
         }
     }
 
-    /// Approximate heap bytes held by this document (source text, line index, line IDs,
-    /// cached highlight chunks, Find slab, and active Find matches).
+    /// Approximate heap bytes held by this document (path, source text, line index, line IDs,
+    /// cached highlight chunks, Find slab, active Find matches, per-line match buckets, and
+    /// sparse laid-out row heights).
     pub fn resident_bytes(&self) -> usize {
         let line_id_bytes = self.line_ids.len().saturating_mul(std::mem::size_of::<u32>());
         let match_bytes = self
             .matches
             .capacity()
             .saturating_mul(std::mem::size_of::<(u32, Range<usize>)>());
-        self.source
-            .estimated_bytes()
+        let by_line_bytes = self
+            .by_line_matches
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u32, Vec<(Range<usize>, bool)>)>() + 1)
+            .saturating_add(self.by_line_matches.values().fold(0usize, |acc, v| {
+                acc.saturating_add(
+                    v.capacity()
+                        .saturating_mul(std::mem::size_of::<(Range<usize>, bool)>()),
+                )
+            }));
+        self.path
+            .capacity()
+            .saturating_add(self.source.estimated_bytes())
             .saturating_add(line_id_bytes)
             .saturating_add(self.highlight_bytes())
             .saturating_add(self.find_slab_bytes())
             .saturating_add(match_bytes)
+            .saturating_add(by_line_bytes)
+            .saturating_add(self.heights.estimated_bytes())
     }
 
     /// Drops all cached 128-line syntax highlight chunks and shrinks the map to `0` buckets,
@@ -76,6 +90,8 @@ impl CodeDocState {
     /// this tab stays instant (only the visible viewport re-lexes lazily). Returns `true` if
     /// anything was freed.
     pub fn clear_highlights_off_ui(&mut self) -> bool {
+        self.last_web_gen.set(rune_kit::syntax::web_ready_generation());
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         let mut cache = self.chunks.borrow_mut();
@@ -111,6 +127,7 @@ impl CodeDocState {
     /// Find matches) onto the background drop worker when large, resetting this doc to empty
     /// `Loading` state before removal.
     pub fn release_buffers_off_ui(&mut self) {
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         let large = self.source.text().len() >= OFF_UI_MIN_BYTES
@@ -139,6 +156,8 @@ impl CodeDocState {
     }
 
     pub(super) fn reset_syntax_state(&mut self, floor: usize) {
+        self.last_web_gen.set(rune_kit::syntax::web_ready_generation());
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         self.content_id = next_content_id();
@@ -180,13 +199,80 @@ impl CodeDocState {
         );
     }
 
-    /// Whether any cached chunk in this document still holds `LineStatus::Pending` lines.
+    #[inline]
+    pub(super) fn reset_fallback_count(&self) {
+        #[cfg(target_arch = "wasm32")]
+        self.fallback_count.set(0);
+    }
+
+    #[inline]
+    pub(super) fn sync_fallback_count(&self, cache: &crate::ChunkMap<u32>) {
+        #[cfg(target_arch = "wasm32")]
+        self.fallback_count
+            .set(cache.values().filter(|ch| ch.is_fallback_auto()).count());
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = cache;
+    }
+
+    #[inline]
+    fn has_fallback_auto_chunks(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.fallback_count.get() > 0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    /// Web syntax generation scoped to documents that actually hold temporary `Engine::Auto`
+    /// fallback chunks, so unrelated RW01 Web Worker completions never invalidate settled files.
+    #[inline]
+    pub(crate) fn web_syntax_version(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            0
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.fallback_count.get() > 0 {
+            rune_kit::syntax::web_ready_generation()
+        } else {
+            0
+        }
+    }
+
+    /// Drops settled `Engine::Auto` fallback chunks and pooled sessions when browser
+    /// `highlights.wasm` finishes compiling (`rune_kit::syntax::web_ready_generation` advances).
+    pub(super) fn sync_web_syntax_gen(&self) -> bool {
+        let ready_gen = rune_kit::syntax::web_ready_generation();
+        if self.last_web_gen.get() == ready_gen {
+            return false;
+        }
+        self.last_web_gen.set(ready_gen);
+        if !self.has_fallback_auto_chunks() {
+            return false;
+        }
+        self.reset_fallback_count();
+        self.has_pending.set(false);
+        remove_file_doc(self.syntax_doc.id());
+        let mut cache = self.chunks.borrow_mut();
+        let had = !cache.is_empty();
+        cache.clear();
+        had
+    }
+
+    /// Whether any cached chunk in this document still holds `LineStatus::Pending` lines, or
+    /// settled fallback chunks need upgrading after browser `highlights.wasm` becomes ready.
     pub fn has_pending_highlights(&self) -> bool {
         self.has_pending.get()
+            || (self.last_web_gen.get() != rune_kit::syntax::web_ready_generation()
+                && self.has_fallback_auto_chunks())
     }
 
     pub(super) fn chunk_of_pooled(&self, line: u32) -> Option<Arc<HighlightChunk>> {
         let lang = lang_for_path(&self.path)?;
+        let _ = self.sync_web_syntax_gen();
         let c = line.saturating_sub(1) / CHUNK_LINES;
         let epoch_before = settled_epoch();
         let existing = self.chunks.borrow().get(&c).cloned();
@@ -218,6 +304,7 @@ impl CodeDocState {
         crate::insert_chunk(&mut cache, c, Arc::clone(&built), |&k| {
             k.abs_diff(c) <= crate::KEEP_CHUNK_RADIUS
         });
+        self.sync_fallback_count(&cache);
         if !built.is_pending() && self.has_pending.get() {
             self.has_pending.set(cache.values().any(|ch| ch.is_pending()));
         }
@@ -227,6 +314,10 @@ impl CodeDocState {
     /// Refreshes cached `Pending` chunks whose lines settled in the background syntax worker.
     /// Returns `true` when at least one chunk changed (bumping `self.rev`).
     pub fn poll_highlights(&mut self) -> bool {
+        if self.sync_web_syntax_gen() {
+            self.rev = self.rev.wrapping_add(1);
+            return true;
+        }
         if !self.has_pending.get() {
             return false;
         }
@@ -290,7 +381,10 @@ impl CodeDocState {
                         match cache.entry(c) {
                             Entry::Occupied(mut e) => {
                                 let old = e.get();
-                                if !old.same_hashes(&fresh) || old.is_pending() != next_pending {
+                                if !old.same_hashes(&fresh)
+                                    || old.is_pending() != next_pending
+                                    || old.is_fallback_auto() != fresh.is_fallback_auto()
+                                {
                                     e.insert(fresh);
                                     changed = true;
                                 }
@@ -321,6 +415,7 @@ impl CodeDocState {
                 }
             }
         }
+        self.sync_fallback_count(&cache);
         drop(cache);
         if !any_busy {
             self.last_hl_epoch.set(epoch);

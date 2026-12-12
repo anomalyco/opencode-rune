@@ -164,10 +164,8 @@ impl SettingsHost for App {
         fn project_has_unread(&self, project: &Project) -> bool;
         fn clear_project_notifications(&mut self, project: &Project, tx: &mut Tx);
     }
-    crate::kernel::forward_self_to!(session_view::copied =>
-        fn is_copied(&self, key: &str) -> bool = is_copied;
-        fn mark_copied(&mut self, key: &str, tx: &mut Tx) = mark_copied;
-    );
+    fn is_copied(&self, key: &str) -> bool { App::copied(self, key) }
+    fn mark_copied(&mut self, key: &str, tx: &mut Tx) { App::mark_copied(self, key, tx); }
     crate::kernel::forward_self_to!(crate::servers::registry =>
         fn server_is_hidden(&self, key: &ServerKey) -> bool = is_hidden;
         fn server_can_hide(&self, key: &ServerKey) -> bool = can_hide;
@@ -246,6 +244,7 @@ impl SettingsHost for App {
                 return;
             }
             crate::storage::flush(opencode_storage::FlushReason::Close, true);
+            crate::appearance::sync_renderer_boot_marker_on_save(self.settings.renderer, self.persists());
             crate::background_notice::mark_relaunch();
             tx.relaunch();
         }
@@ -588,6 +587,7 @@ impl SettingsHost for App {
     fn on_settings_changed(&mut self) {
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         crate::servers::sync_local_server_disabled(self.settings.disable_local_server, self.persists());
+        crate::appearance::sync_renderer_boot_marker_on_save(self.settings.renderer, self.persists());
         if !self.window.id.is_empty() {
             crate::windows::sync_settings(&self.window.id, &self.settings);
         }

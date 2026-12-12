@@ -29,7 +29,6 @@ pub struct FamilyRequest {
 pub struct NavSession {
     pub key: Box<str>,
     pub uid: Box<str>,
-    pub vkey: Box<str>,
     pub server: ServerKey,
     pub id: String,
     pub parent_id: OptParentId,
@@ -137,11 +136,18 @@ pub enum StatusBucket {
 pub enum SectionHeading {
     Pinned,
     Status(StatusBucket),
-    Project { server: Option<ServerKey>, project_id: Option<String>, name: String },
+    Project { server: Option<ServerKey>, project_id: Option<String>, name: String, shelf: Option<RunningLink> },
     Server { name: String },
     Group(NavGroup),
     Running,
     Archived,
+}
+
+/// When all of a project's rows moved to Running, its heading links there instead of folding.
+#[derive(Clone, Debug)]
+pub struct RunningLink {
+    pub first_uid: Box<str>,
+    pub count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +181,7 @@ impl SubagentMore {
 
 #[derive(Clone, Debug)]
 pub struct SessionRow {
+    pub vkey: Box<str>,
     pub session: Rc<NavSession>,
     pub status: Status,
     pub depth: usize,
@@ -223,7 +230,7 @@ impl Row {
     }
 
     pub fn vkey(&self) -> &str {
-        match self { Self::Draft(d) => &d.vkey, Self::Session(s) => &s.session.vkey }
+        match self { Self::Draft(d) => &d.vkey, Self::Session(s) => &s.vkey }
     }
 
     pub fn element_key(&self) -> String {

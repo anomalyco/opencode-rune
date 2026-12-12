@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use opencode_kit::client::{PathAttachment, Server};
 use opencode_kit::model::{Attachment, Transcript};
+use opencode_kit::servers::ServerKey;
 use rune::machine::{Attempt, Seq};
 use rune::{Tracked, Tx, Waker};
 
@@ -27,15 +28,26 @@ pub use session_view::composer::attachments::{
 pub use session_view::images::{
     MediaStore, PreparedImage, identity, inline_images, prepare_images, view_image, viewer,
 };
-pub use transfer::{attach_path, cancel_upload, poll_uploads};
+pub use transfer::{attach_path, cancel_upload, poll_uploads, stage_incompatible_audio, upload_clipboard};
+
+/// Active metadata for one in-flight remote upload, scoped to the [`ServerKey`] it started on so
+/// a server switch never lands Server A's upload path into Server B's composer.
+pub(crate) struct UploadRun {
+    source: Arc<transfer::UploadSource>,
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) tag: String,
+    pub(crate) server: ServerKey,
+    pub(crate) draft: Option<String>,
+}
 
 /// Running remote upload tasks and channel bridge owned by [`Attach`].
 pub(crate) struct UploadRunner {
     pub(crate) seq: Seq,
     pub(crate) uploads_tx: Sender<Copied>,
     pub(crate) uploads_rx: Receiver<Copied>,
-    /// Each running upload's stop (Desktop's `runs`, its `AbortController`) and the draft it lands in.
-    pub(crate) runs: HashMap<Attempt, (Arc<AtomicBool>, Option<String>)>,
+    /// Each running upload's stop flag (Desktop's `runs`, its `AbortController`), owning server,
+    /// and target draft key.
+    pub(crate) runs: HashMap<Attempt, UploadRun>,
 }
 
 impl Default for UploadRunner {
@@ -149,6 +161,13 @@ impl AttachMut<'_> {
 }
 
 impl<C> Attach<C> {
+    /// An inline recording being staged already has a chip. The upload toast tracks its progress.
+    pub fn upload_cards(&self) -> impl Iterator<Item = &uploads::Upload> {
+        self.uploads.list().iter().filter(|u| {
+            !self.runner.runs.get(&u.attempt).is_some_and(|r| matches!(&*r.source, transfer::UploadSource::Inline(_)))
+        })
+    }
+
     /// Something to send besides text.
     pub fn any(&self) -> bool {
         !self.files.is_empty() || !self.paths.is_empty()
@@ -237,9 +256,18 @@ pub enum Copied {
     Done(Attempt, Result<PathAttachment, Option<Failed>>),
 }
 
+/// Structured classification for an upload failure so auth/SSO refusals trigger server recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    Other,
+    Unauthorized(u16),
+    Redirected(u16),
+}
+
 /// An upload that didn't reach the server, and why.
 pub struct Failed {
     pub error: String,
+    pub kind: FailKind,
 }
 
 /// Object-safe host boundary for attaching files from disk, running/polling/cancelling remote
@@ -260,22 +288,34 @@ pub trait AttachmentsHost: opencode_kernel::AppFeedback {
     fn draft_key(&self) -> Option<String> {
         None
     }
+    /// Active server key the window is currently checked out on.
+    fn active_server(&self) -> ServerKey {
+        ServerKey::sidecar()
+    }
     /// Live OpenCode server connection, when connected (remote servers trigger uploads).
     fn live_server(&self) -> Option<Server> {
         None
     }
 
-    /// What the selected model reads natively besides text (images, PDFs; `attachments.ts:75`).
+    /// What the selected model reads natively besides text (images, PDFs, audio; `attachments.ts:75`).
     fn attachment_input(&self) -> session_view::pickers::AttachmentInput {
-        session_view::pickers::AttachmentInput { image: true, pdf: true }
+        session_view::pickers::AttachmentInput { image: true, pdf: true, audio: false }
     }
     /// Notifies the host that the draft changed (for example, ending prompt-history recall).
     fn on_draft_edited(&mut self) {}
+    /// Retarget any mentions when the same attachment moves from inline bytes to a path.
+    fn on_attachment_replaced(&mut self, _file: &Attachment, _path: &str) {}
     /// Ensures the persistent upload progress toast is visible in the toast stack.
     fn on_uploads_shown(&mut self) {}
-    /// Lands a completed remote upload in `draft` (or the shown composer when it matches).
-    fn land_upload(&mut self, draft: Option<&str>, attachment: PathAttachment) {
+    /// Notifies the host that an upload to `server` hit an auth (`401`/`403`) or SSO redirect.
+    fn on_upload_auth_failed(&mut self, _server: &ServerKey, _status: u16, _redirected: bool) {}
+    /// Lands a completed remote upload from `server` in `draft` (or the shown composer when both
+    /// the server and draft match).
+    fn land_upload(&mut self, server: &ServerKey, draft: Option<&str>, attachment: PathAttachment) {
         let _ = draft;
+        if self.active_server() != *server {
+            return;
+        }
         if !self.attach_mut().add_path(attachment) {
             self.toast_say(opencode_i18n::t!("prompt.toast.attachmentDuplicate.title").into(), String::new());
         }

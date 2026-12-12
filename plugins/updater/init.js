@@ -203,39 +203,35 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     settingsEntries.push({ id: "settings-check-updates", title: I18n.T("check.title") });
 
-    // A check or download under way, in words for the Check for updates row: the step, the bytes
-    // and the percent, as the host's progress toast says them. `null` when nothing runs.
+    // A download or staging step under way, in concise words for the Check for updates row:
+    // version and transferred MB (or the staging step) without repeating the button's verb or
+    // percent. `null` while idle or checking (when the button's spinner carries the status).
     function progressLine(state) {
-        if (!state) {
+        if (!state || state.phase === "checking") {
             return null;
-        }
-        if (state.phase === "checking") {
-            return I18n.T("toast.checking");
         }
         // Behind a ready update, a newer release stages: name that one.
         const staging = state.stagingVersion || state.version || "";
+        const versionLabel = staging ? I18n.T("toast.staging.description", { version: staging }) : "";
         const stage = state.stage;
         if (!stage) {
-            return state.phase === "downloading"
-                ? I18n.T("toast.downloading.title", { version: staging })
-                : null;
+            return state.phase === "downloading" && versionLabel ? versionLabel : null;
         }
-        const percent = state.progress != null ? Math.floor(state.progress * 100) : null;
         if (stage === "downloading" && state.totalBytes) {
             const mb = (bytes) => (bytes / 1000000).toFixed(1);
-            const line = I18n.T("toast.downloading.description", {
+            const bytes = I18n.T("row.downloading.bytes", {
                 done: mb(state.bytesDownloaded || 0),
                 total: mb(state.totalBytes),
-                percent: percent || 0,
             });
-            return `${I18n.T("toast.downloading.title", { version: staging })} ${line}`;
+            return versionLabel ? `${versionLabel} · ${bytes}` : bytes;
         }
         if (stage === "patching" || stage === "unpacking") {
-            return percent != null
-                ? `${I18n.T("toast.applying.title")} ${percent}%`
-                : I18n.T("toast.applying.title");
+            return versionLabel ? `${I18n.T("toast.applying.title")} · ${versionLabel}` : I18n.T("toast.applying.title");
         }
-        return stage === "verifying" ? I18n.T("toast.verifying.title") : null;
+        if (stage === "verifying") {
+            return versionLabel ? `${I18n.T("toast.verifying.title")} · ${versionLabel}` : I18n.T("toast.verifying.title");
+        }
+        return null;
     }
 
     ctx.AddSettingsPage({
@@ -248,7 +244,6 @@ module.exports = plugin.defineWindow((ctx) => {
             const current = getAction()(state, windowState);
             const line = progressLine(state);
             const busy = state != null && (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing");
-            const bar = state != null && state.stage != null && state.progress != null ? state.progress : null;
             const enabled = boolPref(releaseNotes.Get(), true);
             const updaterDisabled = state == null || state.phase === "disabled";
             const installOnQuitDisabled = updaterDisabled || state.phase === "download-required";
@@ -256,7 +251,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const quitOn = boolPref(installOnQuit.Get(), false);
             return v.Memo(
                 "updates",
-                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}:${line || ""}:${busy}:${bar}`,
+                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}:${line || ""}:${busy}`,
                 () =>
                     getView().section(I18n, v, {
                         releaseNotes: enabled,
@@ -270,7 +265,6 @@ module.exports = plugin.defineWindow((ctx) => {
                         description: current.description,
                         progressLine: line,
                         busy,
-                        progress: bar,
                         // Disabled while the action runs, or with no updater in this build.
                         enabled: current.run != null && state != null,
                         toggle(on) {
@@ -331,31 +325,49 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     });
 
-    let highlightIndex = 0;
     ctx.AddDialog({
         id: "release",
-        size: "large",
+        title: I18n.T("releaseNotes.title"),
+        size: "tall",
         render(v, props) {
             const data = props.data || {};
-            const highlights = data.highlights || [];
-            // The shown feature's picture landing or failing, or its video failing, rebuilds the dialog.
-            const feature = highlights[highlightIndex];
-            const media = feature && feature.media;
-            const picture =
-                media && media.type === "image"
-                    ? Images.State(Images.Load(media.src)).status
-                    : media && media.type === "video" && Images.VideoFailed(media.src)
-                      ? "failed"
-                      : "";
+            const highlights = Array.isArray(data.highlights) ? data.highlights : [];
+            // Any highlight's picture landing or failing, or its video failing, rebuilds the dialog.
+            const mediaStates = [];
+            const failedMedia = {};
+            const itemsKey = [];
+            for (let i = 0; i < highlights.length; i++) {
+                const feature = highlights[i];
+                const media = feature && feature.media;
+                itemsKey.push(`${(feature && feature.title) || ""}\u001e${(feature && feature.description) || ""}\u001e${(media && media.type) || ""}\u001e${(media && media.src) || ""}\u001e${(media && media.alt) || ""}`);
+                if (!media) {
+                    continue;
+                }
+                if (media.type === "image") {
+                    const status = Images.State(Images.Load(media.src)).status;
+                    mediaStates.push(`${i}:${status}`);
+                    if (status === "failed") {
+                        failedMedia[i] = true;
+                    }
+                } else if (media.type === "video") {
+                    const failed = Images.VideoFailed(media.src);
+                    mediaStates.push(`${i}:${failed ? "failed" : "ok"}`);
+                    if (failed) {
+                        failedMedia[i] = true;
+                    }
+                }
+            }
             const dark = Theme.IsDark();
-            return v.Memo("release-dialog", `${highlightIndex}:${picture}:${dark}:${I18n.Locale().id}`, () =>
+            const hidden = !boolPref(releaseNotes.Get(), true);
+            const memoKey = `${highlights.length}:${itemsKey.join("\u001f")}:${mediaStates.join(",")}:${hidden}:${dark}:${I18n.Locale().id}`;
+            return v.Memo("release-dialog", memoKey, () =>
                 getView().highlights(I18n, v, {
                     highlights,
-                    index: highlightIndex,
+                    failedMedia,
                     dark,
-                    go(i) {
-                        highlightIndex = i;
-                        changed.Fire();
+                    hidden,
+                    setHidden(hide) {
+                        releaseNotes.Set({ enabled: !hide });
                     },
                     close() {
                         Dialog.Close();
@@ -370,25 +382,28 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // What's New after an update (`whats-new-machine.ts`). Skip loading `whatsnew.js` on
-    // unchanged versions, first runs, and disabled release notes (same transition as `whatsnew.init`).
+    // unchanged versions, first runs, disabled release notes, and dev builds (same transition as
+    // `whatsnew.init`).
+    const currentVersion = typeof App.Version === "string" && App.Version.trim() !== "" ? App.Version.trim() : null;
     const previous = asObject(seen.Get());
-    const previousVersion = typeof previous.version === "string" ? previous.version : null;
+    const previousVersion = typeof previous.version === "string" && previous.version.trim() !== "" ? previous.version.trim() : null;
     const previousTag = typeof previous.tag === "string" && previous.tag.trim() !== "" ? previous.tag.trim() : null;
     const notesEnabled = boolPref(releaseNotes.Get(), true);
     let whatsState;
     let startEffects;
-    if (!App.Version || previousVersion === App.Version) {
+    if (!currentVersion || previousVersion === currentVersion) {
         whatsState = { status: "done" };
         startEffects = [];
-    } else if (!previousVersion || !notesEnabled) {
+    } else if (!previousVersion || !notesEnabled || App.Channel === "dev" || getWhatsNew().isDevVersion(currentVersion)) {
         whatsState = { status: "done" };
-        startEffects = [{ type: "mark-seen", version: App.Version, tag: previousTag }];
+        startEffects = [{ type: "mark-seen", version: currentVersion, tag: previousTag }];
     } else {
         [whatsState, startEffects] = getWhatsNew().init({
-            version: App.Version,
+            version: currentVersion,
             previousVersion,
             previousTag,
             enabled: notesEnabled,
+            channel: App.Channel,
         });
     }
     let timer = null;
@@ -406,7 +421,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 timer = null;
             }
         } else if (effect.type === "open") {
-            highlightIndex = 0;
             Dialog.Open("release", { highlights: effect.content.highlights });
         } else if (effect.type === "load") {
             timer = task.delay(effect.timeout, () => {
@@ -429,6 +443,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     dispatchWhatsNew({
                         type: "loaded",
                         tag: resolved.tag,
+                        published: resolved.published,
                         content: {
                             highlights: resolved.highlights,
                         },

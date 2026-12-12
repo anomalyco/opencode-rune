@@ -12,7 +12,7 @@ use super::{RowContent, RowSpec};
 
 pub(super) use text_scan::{
     FLAG_FENCE, FLAG_IMG, FLAG_INDENT_FENCE, FLAG_LINK, FLAG_MATH, FLAG_MERMAID, FLAG_PIPE,
-    FLAG_SES, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, text_scan, text_scan_prefix, text_scan_prose,
+    FLAG_SES, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, reply_facts, with_reply, text_scan, text_scan_prefix, text_scan_prose,
 };
 
 /// Minimum column width (pt) below which cold estimation bails out rather than clamping upward.
@@ -32,16 +32,10 @@ const USER_PAD_Y: f32 = 12.0;
 /// Strictly below the real folded user-bubble height (`8 * 21 + 26 toggle + 16 pad = 210 pt`).
 const USER_FOLDED_CAP: f32 = (crate::fold::SHOW as f32) * USER_LINE_H + 20.0;
 
-/// Layout fingerprint and quantized upper-bound column width from one `memo::layout_with` read.
 #[derive(Clone, Copy)]
-pub(super) struct LayoutInfo {
-    pub(super) hash: u64,
-    pub(super) col_w: Option<f32>,
-}
+pub(super) struct LayoutInfo { pub(super) hash: u64, pub(super) col_w: Option<f32> }
 
-/// Clamps and buckets a timeline viewport width inside `layout_with` so resizing side chrome
-/// while the chat pane stays at least `content_w + sides` wide produces zero region rebuilds.
-/// Narrower panes round to 4 pt buckets; zero, negative, or non-finite widths map to bucket `0`.
+/// Clamp to the reading column; narrower panes round to 4 pt buckets, invalid widths to zero.
 fn col_bucket(r: [f32; 4]) -> u32 {
     let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
     if !r[2].is_finite() || !max_w.is_finite() || !sides.is_finite() || max_w <= 0.0 { return 0; }
@@ -54,8 +48,19 @@ fn col_bucket(r: [f32; 4]) -> u32 {
     if w >= max_w { u32::MAX } else { (w / 4.0).round() as u32 }
 }
 
-/// Upper-bound column width from [`col_bucket`] so wrapped line counts stay conservative lower
-/// bounds. Returns `None` for zero, negative, non-finite, or sub-160 pt panes.
+/// Exact clamped column width bits for wrap-sensitive `Calls::Files` height-shape checks.
+pub(super) fn exact_col_w<S: TimelineHost>(s: &S) -> Option<u32> {
+    let bits = |r: [f32; 4]| {
+        let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
+        if !r[2].is_finite() || !max_w.is_finite() || !sides.is_finite() || max_w <= 0.0 { return 0; }
+        let raw = (r[2] - sides).max(0.0);
+        if raw >= max_w { u32::MAX } else { raw.to_bits() }
+    };
+    rune::memo::layout_with("timeline-estimate-width", bits).or_else(|| rune::memo::layout_with("timeline", bits))
+        .or_else(|| s.timeline_frame().and_then(|f| rune::memo::layout_with(f, bits)))
+}
+
+/// Upper bucket edge keeps settled wrap estimates conservative; skip sub-160 pt columns.
 fn col_width_from_bucket(bucket: Option<u32>, max_w: f32) -> Option<f32> {
     if !max_w.is_finite() || max_w < MIN_ESTIMATE_COL_W { return None; }
     let w = match bucket {
@@ -70,15 +75,18 @@ fn col_width_from_bucket(bucket: Option<u32>, max_w: f32) -> Option<f32> {
 
 pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> LayoutInfo {
     let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
-    // Read held `"timeline"` landing width first so side-panel springs avoid 4 pt seed churn.
-    let bucket = rune::memo::layout_with("timeline", col_bucket)
+    // Both horizontal dividers publish the same fixed estimate width during a drag.
+    // Keep the live rect available for release/cancel without tracking its changes.
+    let held = rune::memo::layout_with("timeline-estimate-width", col_bucket);
+    if held.is_some() { let _ = rune::memo::layout_with("timeline", |_| ()); }
+    let bucket = held.or_else(|| rune::memo::layout_with("timeline", col_bucket))
         .or_else(|| rune::memo::layout_with(s.timeline_frame().unwrap_or(scroll_key), col_bucket));
     let mut h = DefaultHasher::new();
     (
         s.transcript_source_id(),
         [s.content_width().to_bits(), max_w.to_bits(), sides.to_bits(), crate::scroller::device_scale().to_bits()],
-        bucket, p.generation, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
-        s.timeline_detail(), [s.wrap_code_blocks(), s.timeline_tiles()], s.knobs().get(&crate::compaction::DIVIDER_GAP).to_bits(),
+        (held.is_some(), bucket), p.generation, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
+        s.timeline_detail(), [s.wrap_code_blocks(), s.timeline_tiles()],
     ).hash(&mut h);
     LayoutInfo { hash: h.finish(), col_w: col_width_from_bucket(bucket, max_w) }
 }
@@ -126,17 +134,17 @@ pub(super) fn math_row_version_tracked(key: &str) -> u64 {
 /// `timeline-fade` region to extra cells (`media_store`, `speech`, etc.). Covers every
 /// non-`Tracked` / session-wide input read inside `.virtual_row_heights(...)`,
 /// `Marks::height_for`, `layout`, and `shape` so steady-state commits (composer keystrokes,
-/// `plugin:perf` ticks, warm tab returns) skip scanning `0..specs.len()`.
+/// `plugin:perf` ticks, live scrolling, warm tab returns) skip scanning `0..specs.len()`.
+/// `marks.resting_stamp()` is decoupled from live layout rect updates, new mark insertions,
+/// and LRU evictions so scrolling never triggers `invalidate_generation()` storms.
 ///
 /// Tail content and appended row count deliberately do not enter the stamp: the newest span
 /// of a busy turn has no supplied known heights, so Rune measures it while keeping the prefix. Edits
 /// before that span and new turn boundaries advance `Projection::heights_generation`.
 ///
-/// `Tracked` cells read by `shape` (`expanded`, `code_wrap_overrides`, `working_state`,
-/// `diagrams`, `media_store`, `user_status_version`, `user_glow_at`,
-/// and `MATH_GEN`) are captured per-scan by Rune's `tracked_reads` inside
-/// `sync_known_heights_checked` (including across warm `RecentVirtuals` restores), avoiding both
-/// `timeline-fade` over-invalidation and `O(disclosures)` scans on streaming deltas.
+/// Includes per-session stamps for untracked `TimelineHost` accessors (`expanded`, `working_state`,
+/// `line_hold`, `code_wrap_overrides`) so warm `RecentVirtuals` height scans stay reactive without
+/// subscribing to global `Tracked` cells across unrelated tabs.
 pub(super) fn heights_version<S: TimelineHost>(
     s: &S,
     session: &str,
@@ -150,9 +158,9 @@ pub(super) fn heights_version<S: TimelineHost>(
     (
         (s.transcript_source_id(), session, specs.heights_generation),
         (layout, marks.resting_stamp(), [crate::style::narrow(), s.fold_user_messages(), s.assistive()]),
-        (opencode_kit::model::prompt_extras_generation(), crate::diagram::shown_id()),
-        (media.markdown.version(), media.videos.version(), math_version()),
-        // A clip's tile shows once its file is known to be there, which makes its row taller.
+        (opencode_kit::model::prompt_extras_generation(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation()),
+        (media.markdown.version(), media.videos.version(), math_version(), rune::text::font_epoch(), s.session_directory(session)),
+        (s.expanded().session_stamp(session), s.working_state().settling_activity(session).is_some(), s.line_hold().session_stamp(session), s.code_wrap_overrides().filter(|m| !m.is_empty()).map_or(0u64, |m| m.iter().fold(m.len() as u64, |a, p| { let mut x = DefaultHasher::new(); p.hash(&mut x); a.wrapping_add(x.finish()) }))),
         s.transcript_media().then(|| s.reply_media_version(session)),
     )
         .hash(&mut h);
@@ -185,12 +193,11 @@ fn quote_open_stamp(expanded: &crate::disclosure::Disclosures, id: &str) -> Opti
     Some(sum)
 }
 
-/// Whether the nearest preceding prompt before `message` is still in `Handoff::Settling`.
+/// Whether `TurnText` row `row_key` on `session` is currently in `Handoff::Settling`.
 /// Reads `working_state` tracked so `VirtualList::row_reads` invalidates on `Settling -> Settled`.
 #[inline]
-pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> bool {
-    let w = s.working_state();
-    super::prompt_before(t, message).is_some_and(|id| w.is_settling(&t.session, id))
+pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, session: &str, row_key: &str) -> bool {
+    s.working_state().is_settling_row_key(session, row_key)
 }
 
 pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
@@ -232,7 +239,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
             };
             let md_shape = (user_md && crate::user_markdown::has_markdown(&text_cow)).then(|| {
                 let math_v = if text.may_have_math() { record_math_read(); rune_kit::math::version(&r.key) } else { 0 };
-                (super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key), s.diagrams().hidden_in(&text_cow), s.media_store().markdown.version(), math_v)
+                (super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key), s.diagrams().hidden_in(&text_cow), text.may_have_mermaid().then(rune_kit::mermaid::web_ready_generation), s.media_store().markdown.version(), math_v)
             });
             (viewport, md_shape)
         } else {
@@ -248,20 +255,54 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
             .hash(&mut h);
         return Some(h.finish());
     }
+    if let RowContent::Turn { start, pt, detail, .. } = &r.content {
+        if r.streaming || detail.live { return None; }
+        let super::TurnRowKind::Calls { kind: crate::turns::Calls::Files, after_changes, script_loc, group } = &detail.kind else { return None };
+        let (script_diffs, flatten_cm) = (s.full_codemode(&t.session), s.flatten_code_mode());
+        let eff_script = script_loc.filter(|_| script_diffs && !flatten_cm);
+        let last_entry = group.last()?.entry;
+        let hi_entry = eff_script.map_or(last_entry, |sl| sl.entry.max(last_entry));
+        let slice = t.messages.get(*start..(*start + hi_entry as usize + 1).min(t.messages.len()))?;
+        let steps = super::group_hash::steps_from_locs(group, slice, script_diffs)?;
+        let expanded = s.expanded();
+        if steps.iter().any(|st| st.tool_ref().is_some_and(|tp| *tp.status != opencode_kit::model::ToolStatus::Completed))
+            || crate::tools::script::has_open_fallback(s, &t.session, &steps)
+            || super::group_hash::steps_has_shutting_disclosure(expanded, &t.session, &steps)
+        { return None; }
+        let mut h = DefaultHasher::new();
+        if let Some(sl) = eff_script {
+            let st = sl.step(slice, script_diffs)?;
+            let tp = st.tool_ref()?;
+            if *tp.status != opencode_kit::model::ToolStatus::Completed || expanded.any_shutting_parts("tool:", tp.id, "") { return None; }
+            (tp.id, tp.summary().metadata_hash, tp.summary().input.input_hash, expanded.stamp_parts("tool:", tp.id, "")).hash(&mut h);
+        }
+        let col_w = exact_col_w(s);
+        ((layout, col_w, rune::text::font_epoch(), &t.session, &r.key, *start, pt.to_bits()),
+            (*after_changes, eff_script, group.as_ref(), script_diffs, flatten_cm, s.session_directory(&t.session),
+            super::group_hash::steps_disclosure_stamp(expanded, &t.session, &steps))).hash(&mut h);
+        for st in &steps {
+            if let Some(tp) = st.tool_ref() { (tp.summary().metadata_hash, tp.summary().input.input_hash).hash(&mut h); }
+            else if let crate::turns::Step::Change { file, payload, .. } = st {
+                (payload.summary().metadata_hash, payload.summary().input.input_hash, &*file.file, file.raw_index, file.is_card()).hash(&mut h);
+            }
+        }
+        return Some(h.finish());
+    }
     let RowContent::TurnText { message, part, live: false, pt } = &r.content else { return None };
     if r.streaming || crate::disclosure::is_shutting(s, &r.key) { return None; }
     let Message::Assistant(a) = t.messages.get(*message)? else { return None };
     {
         let _paused = prefix.then(rune::tracked::Paused::new);
         if !s.line_hold().is_empty() && s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
-        if is_turn_text_settling(s, t, *message) { return None; }
+        if is_turn_text_settling(s, &t.session, &r.key) { return None; }
     }
     let Part::Text { text: body } = a.parts.get(*part)? else { return None };
     let scan = text_scan_prose(a.part_gen(*part), t.text_append_proof(*message, *part), body, false);
     let mut h = DefaultHasher::new();
     let hidden_diagram = scan.has(FLAG_FENCE).then(|| body.with_str(|b| s.diagrams().hidden_in(b))).flatten();
+    let mermaid_gen = scan.has(FLAG_MERMAID).then(rune_kit::mermaid::web_ready_generation);
     (layout, &t.session, &r.key, &a.id, part, scan.hash, body.len(), pt.to_bits(),
-        hidden_diagram, s.expanded().stamp(&r.key)).hash(&mut h);
+        hidden_diagram, mermaid_gen, s.expanded().stamp(&r.key)).hash(&mut h);
     // Same row-local keys as the Markdown element memo, without sorting/copying strings.
     super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key).hash(&mut h);
     // Async media/math can resize text without a transcript edit.
@@ -280,31 +321,19 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
 /// Version stamp for `El::virtual_row_estimates_version`: omits `marks.resting_stamp()` and async
 /// media/math versions so recalled writes, image decodes, and tail token deltas never trigger a
 /// `0..specs.len()` scan. Rune skips already-measured rows even when this version bumps.
-pub(super) fn estimates_version<S: TimelineHost>(s: &S, session: &str, specs: &super::Projection, layout: u64) -> u64 {
+pub(super) fn estimates_version<S: TimelineHost>(s: &S, session: &str, specs: &super::Projection, layout: u64, settling: Option<&str>) -> u64 {
     let _paused = rune::tracked::Paused::new();
     let mut h = DefaultHasher::new();
-    (s.transcript_source_id(), session, specs.heights_generation, layout,
-        crate::style::narrow(), s.fold_user_messages(), s.wrap_code_blocks()).hash(&mut h);
+    (s.transcript_source_id(), session, specs.heights_generation, layout, s.session_directory(session),
+        s.expanded().file_diff_stamp(), crate::style::narrow(), s.fold_user_messages(), s.wrap_code_blocks(), settling).hash(&mut h);
     h.finish()
 }
 
-/// First `User` message index of the active settling turn (if any), computed once per timeline
-/// view under `Paused` so `estimate` skips settling rows in O(1). `last_activity` clears on
-/// `Idle`/`Settled` and persists across `Handoff::Settling` (`working.rs:482-486`).
-pub(super) fn settling_from<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usize> {
+/// Active `Handoff::Settling` `TurnText` row key on `session` (if any), snapshotted once per
+/// timeline build under `Paused` so `estimate` skips only that settling row in O(1).
+pub(super) fn settling_row<S: TimelineHost>(s: &S, session: &str) -> Option<Box<str>> {
     let _paused = rune::tracked::Paused::new();
-    let w = s.working_state();
-    if w.settling_activity(&t.session).is_none() || s.is_session_live(&t.session) { return None; }
-    let vis = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-    let mut saw_body = false;
-    for (i, m) in vis.iter().enumerate().rev() {
-        match m {
-            Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => if saw_body { break; },
-            Message::User { id, .. } => { saw_body = true; if w.is_settling(&t.session, id) { return Some(i); } }
-            _ => saw_body = true,
-        }
-    }
-    None
+    (!s.is_session_live(session)).then(|| s.working_state().settling_row_key(session).map(Box::from)).flatten()
 }
 
 pub(super) fn rest_trim(has_active: bool, full_rest: bool) {
@@ -325,16 +354,16 @@ fn has_unwrap_override<S: TimelineHost>(s: &S, row_key: &str) -> bool {
 /// Only estimates `User` prompts and settled `TurnText` rows; collapsible/media rows return `None`.
 /// Caller (`timeline/mod.rs`) holds `rune::tracked::Paused` around this call.
 pub(super) fn estimate<S: TimelineHost>(
-    s: &S, t: &Transcript, r: &RowSpec, col_w: f32, fold_user: bool, wrap_code: bool, settling_from: Option<usize>,
+    s: &S, t: &Transcript, r: &RowSpec, col_w: f32, fold_user: bool, wrap_code: bool, settling_row: Option<&str>,
 ) -> Option<f32> {
     if !col_w.is_finite() || col_w < MIN_ESTIMATE_COL_W { return None; }
     match &r.content {
         RowContent::User { message, .. } => match t.messages.get(*message)? {
-            Message::User { id, text, .. } => text.with_str(|t_str| estimate_user(id, t_str, col_w, fold_user)),
+            Message::User { id, text, .. } => summary::cached_user_estimate(id, text, col_w, fold_user),
             _ => None,
         },
         RowContent::TurnText { message, part, live: false, .. } => {
-            if r.streaming || settling_from.is_some_and(|from| *message > from) { return None; }
+            if r.streaming || settling_row == Some(r.key.as_str()) { return None; }
             let Message::Assistant(a) = t.messages.get(*message)? else { return None };
             let Part::Text { text: body } = a.parts.get(*part)? else { return None };
             if body.is_empty() || crate::disclosure::is_shutting(s, &r.key) { return None; }
@@ -343,6 +372,13 @@ pub(super) fn estimate<S: TimelineHost>(
             let effective_wrap = wrap_code && !has_unwrap_override(s, &r.key);
             let col_w_tenths = (col_w * 10.0).ceil() as usize;
             (col_w_tenths > 0).then(|| summary::cached_markdown_estimate(a.part_gen(*part), body, col_w_tenths, effective_wrap)).flatten()
+        }
+        RowContent::Turn { start, detail, .. } if !r.streaming && !detail.live => {
+            let super::TurnRowKind::Calls { kind: crate::turns::Calls::Files, group, .. } = &detail.kind else { return None };
+            let last = group.last()?;
+            let slice = t.messages.get(*start..(*start + last.entry as usize + 1).min(t.messages.len()))?;
+            let steps = super::group_hash::steps_from_locs(group, slice, s.full_codemode(&t.session))?;
+            crate::tools::script::estimate_files_row_lower_bound(s, &t.session, &steps).and_then(finalize_estimate)
         }
         _ => None,
     }

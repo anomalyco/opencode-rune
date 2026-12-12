@@ -4,7 +4,8 @@
 //! Every emitted span name and system/plugin label is a trusted compile-time `&'static str`:
 //! non-bundled or overridden plugins collapse unconditionally to `"plugin:external"`.
 
-use rune_perf_monitor::{HostSpanHandle, HostSpanId, HostSpanTable, HostSpanToken};
+use rune_perf_monitor::HostSpanTable;
+pub use rune_perf_monitor::{HostSpanHandle, HostSpanId, HostSpanToken};
 
 use crate::plugin_host::Tier;
 
@@ -39,6 +40,7 @@ define_host_spans!(
     POLL_PERSIST_TAIL = "poll.persist_tail" => 12,
     VIEW_PLUGIN_SURFACE = "view.plugin_surface" => 13,
     INPUT_ON_KEY = "input.on_key" => 14,
+    INPUT_ACTION = "input.action" => 15,
 );
 
 /// Returns the validated static [`HostSpanTable`] for `WindowMonitor::with_host_span_table`.
@@ -59,6 +61,7 @@ pub fn table() -> HostSpanTable {
 pub fn span_for_system(stage: &'static str, name: &'static str) -> HostSpanId {
     match name {
         "servers.runtime" => POLL_SERVERS_RUNTIME,
+        "servers.background" => POLL_BG_SERVERS,
         "plugin_host.poll" => POLL_PLUGINS_MEDIA_REQ,
         _ => match stage {
             "ingest.stream" => POLL_STREAM,
@@ -177,6 +180,6 @@ pub fn run_scheduled<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let id = span_for_system(stage, name);
-    let sample = (!matches!(name, "plugin_host.poll" | "servers.runtime")).then_some(name);
+    let sample = (!matches!(name, "plugin_host.poll" | "servers.runtime" | "servers.background")).then_some(name);
     record_with_sample(handle, id, sample, f)
 }

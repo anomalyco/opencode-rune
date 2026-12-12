@@ -366,8 +366,8 @@ pub(crate) fn progress_pill(app: &App) -> Option<String> {
     }
 }
 
-/// Settings › Updates' line while a check or download runs, and how far its bar is.
-pub(crate) fn progress_summary(app: &App) -> Option<(String, Option<f32>)> {
+/// Settings › Updates' description line while a download or staging step runs.
+pub(crate) fn progress_summary(app: &App) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         progress::summary(app)
@@ -468,13 +468,13 @@ pub(crate) fn needs_whats_new() -> bool {
     struct SeenPref {
         version: Option<String>,
     }
-    let version = build_version();
+    let version = build_version().trim();
     if version.is_empty() {
         return false;
     }
     let seen = crate::plugin_host::stores::text("updater", "plugin.updater", "seen")
         .and_then(|raw| serde_json::from_str::<SeenPref>(&raw).ok()?.version);
-    seen.as_deref() != Some(version)
+    seen.as_deref().map(str::trim) != Some(version)
 }
 
 /// Running version shown in Settings › About (bundle version once reported, else build version).
@@ -495,15 +495,22 @@ pub(crate) fn display_version(s: &App) -> String {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod apply {
     pub fn run_if_asked() {
-        // The helper is the new version's own executable (a hard link to it): what it reads of
-        // itself while it waits for the old version to exit is in memory when it starts the new one.
-        if std::env::args().nth(1).as_deref() == Some("--apply-update") {
-            crate::launch::image_pages::warm();
+        #[cfg(windows)]
+        {
+            // The helper is the new version's own executable (a hard link to it): what it reads of
+            // itself while it waits for the old version to exit is in memory when it starts the new one.
+            if std::env::args().nth(1).as_deref() == Some("--apply-update") {
+                crate::launch::image_pages::warm();
+            }
+            opencode_feature_updater::apply::run_if_asked(crate::launch::product);
         }
-        opencode_feature_updater::apply::run_if_asked(crate::launch::product);
+        #[cfg(target_os = "macos")]
+        {
+            opencode_feature_updater::apply::run_if_asked(crate::dirs::data);
+        }
     }
 }
 
@@ -619,6 +626,10 @@ impl UpdaterHost for App {
 
     fn updater_mut(&mut self) -> &mut Updater {
         self.kernel.slots.get_mut(&UPDATER)
+    }
+
+    fn app_focused(&self) -> bool {
+        crate::windows::app_focused(self)
     }
 }
 

@@ -22,7 +22,8 @@ use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct PdfEntry {
     safe_name: String,
@@ -42,11 +43,36 @@ impl Drop for ConnGuard {
     }
 }
 
+static SERVER: OnceLock<Result<Arc<PdfHttpServer>, String>> = OnceLock::new();
+
 impl PdfHttpServer {
     /// Returns the process-wide lazy loopback PDF server, binding `127.0.0.1:0` on first use.
     pub(super) fn global() -> Result<Arc<Self>, String> {
-        static SERVER: OnceLock<Result<Arc<PdfHttpServer>, String>> = OnceLock::new();
         SERVER.get_or_init(Self::start).clone()
+    }
+
+    /// Approximate heap bytes retained by the loopback PDF preview server when already started,
+    /// counting `PdfEntry::bytes` only when exclusively owned here so bytes shared with
+    /// `SessionFiles::pdfs` are never double-counted.
+    pub(super) fn estimated_bytes_if_started() -> usize {
+        let Some(Ok(srv)) = SERVER.get() else {
+            return 0;
+        };
+        let Ok(map) = srv.entries.try_read() else {
+            return 0;
+        };
+        let mut total = map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, PdfEntry)>() + 1);
+        for (tok, entry) in map.iter() {
+            total = total
+                .saturating_add(tok.capacity())
+                .saturating_add(entry.safe_name.capacity());
+            if Arc::strong_count(&entry.bytes) == 1 {
+                total = total.saturating_add(entry.bytes.len());
+            }
+        }
+        total
     }
 
     fn start() -> Result<Arc<Self>, String> {
@@ -122,8 +148,8 @@ fn handle_connection(
     port: u16,
     entries: &RwLock<HashMap<String, PdfEntry>>,
 ) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Some(req_bytes) = read_http_head(&mut stream) else {
         return;
     };

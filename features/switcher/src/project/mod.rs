@@ -41,7 +41,7 @@ pub trait ProjectSwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppOve
     // Route & draft state
     fn is_draft_route(&self) -> bool;
     fn is_stage(&self) -> bool { false }
-    fn open_draft_tab(&mut self);
+    fn open_draft_tab(&mut self, tx: &mut Tx);
     fn set_composer_focused(&mut self, focused: bool);
     /// Focuses the composer after picking a project/worktree when appropriate.
     fn auto_focus_composer(&mut self, tx: &mut Tx);
@@ -54,7 +54,7 @@ pub trait ProjectSwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppOve
     fn close_branch_picker(&mut self, _tx: &mut Tx) {}
     fn choose_new_worktree(&mut self, project_id: &str, directory: String);
     fn set_draft_base(&mut self, base: Option<String>);
-    fn set_draft_dir(&mut self, directory: String);
+    fn set_draft_dir(&mut self, directory: String, tx: &mut Tx);
     fn note_existing_worktree(&mut self, project_id: &str, directory: String);
     fn touch_project(&mut self, project_id: &str);
     fn sort_projects(&mut self);
@@ -359,7 +359,7 @@ pub fn toggle(host: &mut dyn ProjectSwitcherHost, tx: &mut Tx) {
     // Outside a new session's page it opens one and searches there, so the pick is that
     // draft's project (`titlebar.tsx:478-492`); the page's own command searches in place.
     if !host.is_draft_route() && !host.is_stage() {
-        host.open_draft_tab();
+        host.open_draft_tab(tx);
         if !opencode_ui::style::touch_controls() {
             host.set_composer_focused(true);
         }
@@ -563,7 +563,7 @@ fn choose_here(host: &mut dyn ProjectSwitcherHost, row: SwitcherRow, worktree: b
             tx.instant();
             close(host, false);
             if !host.is_draft_route() {
-                host.open_draft_tab();
+                host.open_draft_tab(tx);
             }
             host.choose_new_worktree(&project_id, directory);
             host.set_draft_base(base);
@@ -580,7 +580,7 @@ fn choose_here(host: &mut dyn ProjectSwitcherHost, row: SwitcherRow, worktree: b
             host.sort_projects();
             close(host, false);
             if host.is_draft_route() {
-                host.set_draft_dir(directory);
+                host.set_draft_dir(directory, tx);
                 host.auto_focus_composer(tx);
             } else {
                 host.open_project_dir(&directory, true, tx);

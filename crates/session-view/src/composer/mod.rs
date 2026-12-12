@@ -28,24 +28,13 @@ pub const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 /// Shell mode's editor (`editor.tsx:322`): the prompt's 13/20 at 440 in the mono face, -0.04 tracking.
 pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
-/// Where sent prompt `local` shows up. Under Smooth Timeline (`!reduced_motion()`), a detached
-/// timeline glides smoothly to its end via `tx.scroll_to(..., 0.0, f32::MAX)` (matching
-/// `packages/app/src/session/timeline/virtualizer.tsx` `behavior: "smooth"`): when the tail sits
-/// inside the mounted `0.5`-viewport bottom overscan, the prompt also rises cleanly out of the
-/// composer on `SLIDE`; further up, Rune's two-viewport pre-jump remounts under `Commit::Instant`
-/// and glides down smoothly without re-fading settled history rows (`#2713`). Under Reduce Motion
-/// (or with Smooth Timeline off), `tx.scroll_to_y(..., f32::MAX)` snaps straight to the end.
+/// Follow the timeline to its end (packages/app/src/session/timeline/virtualizer.tsx).
+/// While catching up, let the new row rise with the scroll rather than launching
+/// toward a mounted but off-screen destination behind the composer.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     let at_end = s.ends().at_end(session);
     let smooth = s.smooth_timeline() && !s.reduced_motion();
     let smooth_scroll = s.smooth_scroll() && !s.reduced_motion();
-    let has_attachments = !opencode_kit::mention::user_path_attachments(local).is_empty()
-        || !opencode_kit::model::user_files(local).is_empty()
-        || !opencode_kit::model::user_secrets(local).is_empty();
-    let reserve = if has_attachments { 80.0 } else { 0.0 };
-    let tail_mounted = at_end
-        || (!s.ends().far(session)
-            && s.ends().recall.marks(session).tail_in_overscan(crate::timeline::BOTTOM_OVERSCAN, reserve));
     if !at_end {
         let target = format!("scroll-{session}");
         if smooth_scroll {
@@ -55,49 +44,28 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
             tx.scroll_to_y(target, f32::MAX);
         }
     }
-    if !smooth && !at_end && smooth_scroll {
-        // Preserve the scroll-to-bottom glide requested above (`tx.instant()` would strip `glide`
-        // in `finish_scroll_requests`) without opting into decorative prompt flights.
+    if !smooth {
         s.working_state().fades.cut();
-        tx.animated();
-    } else {
-        launch_at_end(s, session, local, from, smooth, tail_mounted, tx);
+        // An instant commit would also cancel the independent scroll glide.
+        if !at_end && smooth_scroll { tx.animated(); } else { tx.instant(); }
+        return;
     }
-}
-
-fn launch_at_end<S: TimelineHost>(
-    s: &mut S,
-    session: &str,
-    local: &str,
-    from: &str,
-    smooth: bool,
-    launch: bool,
-    tx: &mut Tx,
-) {
-    if smooth {
-        // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
-        // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
-        tx.animated();
-        tx.motion(opencode_ui::roll::SLIDE);
-        tx.follow_edge();
-        if launch {
-            tx.unclipped_flights();
-            attachments::launch_prompt(s, session, local, from, tx);
-        } else {
-            s.working_state().fades.cut();
-        }
+    tx.animated();
+    tx.motion(opencode_ui::roll::SLIDE);
+    tx.follow_edge();
+    if at_end && s.ends().can_launch_prompt(session) {
+        tx.unclipped_flights();
+        attachments::launch_prompt(s, session, local, from, tx);
     } else {
         s.working_state().fades.cut();
-        tx.instant();
     }
 }
 
 /// Like [`land`], but keeps a scrolled-up timeline where it is instead of jumping to the end.
 pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
-    let smooth = s.smooth_timeline() && !s.reduced_motion();
     if s.ends().at_end(session) {
-        launch_at_end(s, session, local, from, smooth, true, tx);
-    } else if smooth {
+        land(s, session, local, from, tx);
+    } else if s.smooth_timeline() && !s.reduced_motion() {
         s.working_state().fades.cut();
         tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
@@ -141,22 +109,13 @@ pub fn is_stop_shortcut(ev: &KeyEvent) -> bool { crate::keymap::Bind::Stop.match
 pub fn is_stop_shortcut_tx(ev: &KeyEvent, tx: &Tx) -> bool { crate::keymap::Bind::Stop.matches_tx(ev, tx) }
 
 /// Ghost toolbar button around any label: `button-v2` ghost-muted at size normal
-/// (`button.css:41-44, 247-283`), 28 tall with 6 pt corners and 11 in from its start.
+/// (`button.css:41-44, 247-283`), 28 tall with 6 pt corners and 11 in from its start. The chevron
+/// (`editor.tsx:1108`, `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in from the
+/// end, in `icon-icon-muted` (`icon-icon-base` while `open`). Its keyboard ring sits 2 inside it
+/// (`editor.css:70-73`).
 pub fn ghost_with(p: &Pal, key: &str, label: El, chevron: bool, open: bool) -> El {
-    ghost_caret(p, key, label, if chevron { crate::knobs::Caret::Always } else { crate::knobs::Caret::Never }, open)
-}
-
-/// [`ghost_with`] with a [`Caret`](crate::knobs::Caret) mode. The chevron (`editor.tsx:1108`,
-/// `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in from the end, in
-/// `icon-icon-muted` (`icon-icon-base` while `open`); in `Hover` its 16 pt box stays in layout so
-/// hovering never shifts neighbours. Its keyboard ring sits 2 inside it (`editor.css:70-73`).
-pub fn ghost_caret(p: &Pal, key: &str, label: El, caret: crate::knobs::Caret, open: bool) -> El {
-    let room = caret.takes_room();
-    let chevron = room.then(|| {
-        let g = icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(if open { p.icon } else { p.icon_muted }).opacity_motion(crate::style::INSTANT);
-        if caret == crate::knobs::Caret::Hover && !open && !crate::style::hover_none() { g.group_opacity(0.0, 1.0) } else { g }
-    });
-    let b = row()
+    let room = chevron;
+    row()
         .key(key)
         .role("button")
         .h(28.0)
@@ -170,8 +129,7 @@ pub fn ghost_caret(p: &Pal, key: &str, label: El, caret: crate::knobs::Caret, op
         .hover_motion(crate::style::INSTANT, crate::style::INSTANT)
         .focus_inset(p)
         .child(label)
-        .children(chevron);
-    if caret == crate::knobs::Caret::Hover { b.hover_group() } else { b }
+        .children(room.then(|| icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(if open { p.icon } else { p.icon_muted }).opacity_motion(crate::style::INSTANT)))
 }
 
 /// The `/` between a provider and its model (`slash.css`): the neighbouring text's size and

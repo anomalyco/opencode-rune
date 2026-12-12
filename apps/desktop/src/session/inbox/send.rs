@@ -36,11 +36,15 @@ impl App {
     /// `QueueFirst`).
     pub fn submit_mode(&mut self, mode: SubmitMode, tx: &mut Tx) {
         let alternate = mode == SubmitMode::Alternate;
+        if !self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() && attachments::stage_incompatible_audio(self) {
+            crate::status_toast::say(self, opencode_i18n::t!("rune.send.uploading.title"), opencode_i18n::t!("rune.send.uploading.description"));
+            return;
+        }
         // An undo of a queued prompt holds the submit; a queued prompt open in the composer goes
         // back to the queue (Return / Alt+Return) or steers (Mod+Return) instead of a new send
         // (`composer/model.ts:540-560`).
         if let Route::Session { id, .. } = (*self.route).clone()
-            && let Some(q) = self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id)
+            && let Some(q) = crate::queue::QueueHost::queue_ops(self).get(&id)
         {
             if q.undoing() {
                 return;
@@ -99,7 +103,7 @@ impl App {
                 // The row `steer_first` will steer, from the key it shows under: none while a change
                 // is on its way or the first row is pending, so no flight launches for nothing.
                 if let Some(first) = crate::queue::first_steerable(self, &id) {
-                    let from = crate::queue::row_key(self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id), &first);
+                    let from = crate::queue::row_key(crate::queue::QueueHost::queue_ops(self).get(&id), &first);
                     crate::queue::launch_row_steer(self, &id, &from, &first.id, &first.steer_target_key(), tx);
                 } else {
                     tx.instant();
@@ -255,6 +259,8 @@ impl App {
             crate::surfaces::browser::rpc::person_came(self, &id);
         }
         if prompt.command.is_some() {
+            // `send_command` moves `composer_ext.attach.files` into `PendingExec` on send so
+            // they never leak into the next prompt and restore cleanly if the command fails.
             return self.send_command(prompt, alternate, tx);
         }
         let quotes = prompt.comments.clone();

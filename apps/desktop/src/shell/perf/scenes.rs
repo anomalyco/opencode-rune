@@ -99,6 +99,7 @@ fn seeded_remount() -> RemountFastPathsReport {
             boundary_style: 14,
             interior_hazard: 32,
             cross_boundary: 18,
+            cross_boundary_reasons: Default::default(),
             post_check: 3,
         },
     }
@@ -144,10 +145,12 @@ impl FastPathsSeed {
             Self::Gpu => Some(FastPathsReport {
                 remount: seeded_remount(),
                 upload: Some(seeded_upload()),
+                damage: None,
             }),
             Self::CpuOnly => Some(FastPathsReport {
                 remount: seeded_remount(),
                 upload: None,
+                damage: None,
             }),
         }
     }
@@ -426,6 +429,7 @@ fn build_seeded(preset: Preset) -> PanelSnapshot {
         },
         worst: worst_detail,
         caches,
+        drawn_frame_count: frames.len(),
         frames,
     };
     PanelSnapshot { window, process: ProcessMetrics::from_history(&ph, 24) }

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use opencode_kit::model::{Message, Part, ToolPart, ToolStatus, Transcript};
 use rune::{El, Icon, Shape, TextStyle, Tween, Tx, canvas, col, el, icon, row, text};
-use rune_knobs::{Group, Knob, Knobs};
+use rune_knobs::Knobs;
 use serde_json::Value;
 use session_view::focus::FocusExt;
 use session_view::palette::Pal;
@@ -235,9 +235,10 @@ pub fn shown_todos(host: &dyn TodosHost, id: &str) -> Vec<Todo> {
     shown_todos_rc(host, id).to_vec()
 }
 
-pub const CLOSE: Knob = Knob::new("Todo ring", 0.0, 0.8, 0.4).step(0.01).label("Ring closes in").about("Seconds a finished todo's fill takes to close");
-pub const BOUNCE: Knob = Knob::new("Todo bounce", 0.0, 0.7, 0.4).step(0.01).label("Ring bounce").about("How far the fill springs past full");
-pub const GROUP: Group = Group::new("Todo pill", "todos", &[CLOSE, BOUNCE]).under("Composer");
+/// Seconds a finished todo's fill takes to close.
+pub const CLOSE: f32 = 0.4;
+/// How far the fill springs past full.
+pub const BOUNCE: f32 = 0.4;
 
 /// The open session's plan as last seen, and the todos that finished while it showed, each
 /// filling its circle and striking its words on tracks of its own (t1150).
@@ -247,6 +248,8 @@ pub struct Ticks {
     session: String,
     seen: Rc<[Todo]>,
     growing: HashMap<usize, Fill>,
+    /// App-clock deadline of the latest unfinished fill in `growing`, cleared once settled.
+    active_until: Option<f64>,
     /// The host's clock as of the last poll, which a filling todo is drawn at.
     now: f64,
     /// Last checked `(running, has_transcript, summary_version, revert)` while `growing` is empty.
@@ -261,9 +264,19 @@ impl Default for Ticks {
             session: String::new(),
             seen: empty_todos(),
             growing: HashMap::new(),
+            active_until: None,
             now: 0.0,
             seen_ver: RefCell::new(None),
         }
+    }
+}
+
+impl Ticks {
+    /// True while at least one todo completion fill is still animating or awaiting its final
+    /// settled frame in [`sync`] (O(1); false once settled even while completed fills remain).
+    #[inline]
+    pub fn has_active_fills(&self, now: f64) -> bool {
+        self.active_until.is_some_and(|until| now <= until || self.now <= until)
     }
 }
 
@@ -274,6 +287,7 @@ impl Default for Ticks {
 struct Fill {
     from: Status,
     start: f64,
+    end_at: f64,
     secs: f32,
     bounce: f32,
     strike: Tween<[f32; 4]>,
@@ -287,9 +301,12 @@ impl Fill {
         // later never cuts a finished strike; it opens at zero halfway through the fill.
         let (from_w, to_w) = (-w / 2.0, WIDEST);
         let strike = Duration::from_secs_f32(secs * (to_w - from_w) / w);
+        let close = secs * SWEEP_SHARE;
+        let settle = rune::Spring::new(secs, bounce).settling_duration_from(1.0, KICK, 1.0, 0.002);
         Fill {
             from,
             start: now,
+            end_at: now + f64::from(close) + f64::from(settle) + 1e-4,
             secs,
             bounce,
             strike: Tween::linear([0.0, 0.0, from_w, TALLEST], [0.0, 0.0, to_w, TALLEST], strike),
@@ -341,7 +358,7 @@ pub fn sync(host: &mut dyn TodosHost, now: f64, tx: &mut Tx) -> bool {
         }
     }
     let todos = shown_todos_rc(host, id_ref);
-    let (secs, bounce) = (host.knobs().get(&CLOSE), host.knobs().get(&BOUNCE));
+    let (secs, bounce) = (CLOSE, BOUNCE);
     // Every poll comes here: with no fill growing and the list as last seen, nothing below
     // changes, so the ticks aren't written.
     let seen = host.todo_ticks();
@@ -385,7 +402,14 @@ pub fn sync(host: &mut dyn TodosHost, now: f64, tx: &mut Tx) -> bool {
     ticks.seen = Rc::clone(&todos);
     *ticks.seen_ver.borrow_mut() = Some((running, has_t, t_ver, revert_owned));
     ticks.growing.retain(|k, _| todos.get(*k).is_some_and(|t| t.status == Status::Completed));
-    let filling = ticks.growing.values().any(|f| f.at(now).is_some());
+    let mut active_until: Option<f64> = None;
+    for f in ticks.growing.values() {
+        if f.at(now).is_some() {
+            active_until = Some(active_until.map_or(f.end_at, |cur| cur.max(f.end_at)));
+        }
+    }
+    ticks.active_until = active_until;
+    let filling = active_until.is_some();
     if filling {
         tx.wake_after(Duration::ZERO);
     }

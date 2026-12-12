@@ -31,10 +31,11 @@ use rune_kit::diff::{DiffMode, FileDiff};
 use serde_json::Value;
 
 pub use engine::{
-    apply_reply, ensure_session, ensure_session_summary, execute_job, note_branch_updated, note_event,
-    open_for_session, poll, prefetch_vcs, refresh, refresh_on_open, rehydrate_if_reclaimed,
-    request_file_text, request_missing_file_texts, set_diff_mode, set_expand_mode, set_mode,
-    set_session_mode, show, sync_narrow_wrap,
+    apply_reply, ensure_session, ensure_session_summary, execute_job, flush_deferred_pane_widths,
+    note_branch_updated, note_event, open_for_session, poll, prefetch_vcs, refresh,
+    refresh_on_open, rehydrate_if_reclaimed, request_file_text, request_missing_file_texts,
+    seed_pane_width, set_diff_mode, set_expand_mode, set_mode, set_pane_width, set_session_mode,
+    show, sync_narrow_wrap,
 };
 pub use focus::{Anchor, Located, focus_change, locate};
 pub use folders::expand_folder;
@@ -45,6 +46,73 @@ pub use session::{DiffPayloads, DiffPayloadsEvent, Load, SessionReview};
 
 /// The review panel's one tab (Desktop's `review:changes`).
 pub const REVIEW_KEY: &str = "review:changes";
+
+/// Minimum rendered review diff pane width (in logical points) required for side-by-side split
+/// diffs. Below this width (e.g. iPad portrait `768–1024 pt` beside the timeline or narrow split
+/// desktop panes), rendered diffs auto-switch to [`DiffMode::Unified`] without mutating the user's
+/// saved [`ReviewPane::diff_mode`] preference.
+pub const SPLIT_MIN_PANE_W: f32 = 680.0;
+
+/// Hysteresis band (in logical points) above [`SPLIT_MIN_PANE_W`] required before leaving
+/// [`DiffWidthMode::Compact`], preventing fractional DPI rounding (`680.0 <-> 679.75 pt`) from
+/// oscillating across frames.
+pub const SPLIT_HYSTERESIS_W: f32 = 2.0;
+
+/// Explicit per-session responsive width band for a rendered wide Review diff pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffWidthMode {
+    /// Unmeasured or at least [`SPLIT_MIN_PANE_W`]: honor the user's saved [`ReviewPane::diff_mode`].
+    #[default]
+    Wide,
+    /// Strictly below [`SPLIT_MIN_PANE_W`]: render unified without mutating saved preference.
+    Compact,
+}
+
+/// Events driving [`DiffWidthMode::step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiffWidthEvent {
+    /// The rendered review diff pane laid out at `width` logical points. While `flight_active` is
+    /// `true` (sidebar spring flight or active horizontal divider drag), holds the current width
+    /// band so mid-flight frames do not thrash `Split <-> Unified`.
+    Measured { width: f32, flight_active: bool },
+}
+
+/// Effects returned by [`DiffWidthMode::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffWidthEffect {
+    /// Pane width remained in the same band (or was held mid-flight / unmeasured / non-positive).
+    Unchanged,
+    /// Pane width crossed the responsive threshold: sync this session's diff to effective mode.
+    Crossed,
+}
+
+impl DiffWidthMode {
+    pub fn step(&mut self, event: DiffWidthEvent) -> DiffWidthEffect {
+        let DiffWidthEvent::Measured { width, flight_active } = event;
+        if flight_active || !width.is_finite() || width <= 0.0 {
+            return DiffWidthEffect::Unchanged;
+        }
+        let next = match *self {
+            Self::Wide if width < SPLIT_MIN_PANE_W => Self::Compact,
+            Self::Compact if width >= SPLIT_MIN_PANE_W + SPLIT_HYSTERESIS_W => Self::Wide,
+            state => state,
+        };
+        if next == *self {
+            DiffWidthEffect::Unchanged
+        } else {
+            *self = next;
+            DiffWidthEffect::Crossed
+        }
+    }
+
+    /// Computes the effective render [`DiffMode`] for a saved user `preferred` mode.
+    pub const fn effective(self, preferred: DiffMode) -> DiffMode {
+        match self {
+            Self::Wide => preferred,
+            Self::Compact => DiffMode::Unified,
+        }
+    }
+}
 
 /// Trailing-edge 100 ms debounce on `filesystem.changed`, matching Desktop's
 /// `debounce(..., 100)` (`packages/gui-plugins/src/review/model.ts:403-420`), so a burst of
@@ -249,6 +317,17 @@ impl Default for ReviewPane {
 }
 
 impl ReviewPane {
+    /// Effective diff layout style applied to session `sid`'s rendered review diff: forces
+    /// [`DiffMode::Unified`] while that session's [`SessionReview::diff_width`] is
+    /// [`DiffWidthMode::Compact`] (`< 680 pt`) without mutating the user's saved
+    /// [`Self::diff_mode`] preference.
+    pub fn effective_diff_mode(&self, sid: &str) -> DiffMode {
+        self.sessions
+            .get(sid)
+            .map_or(DiffWidthMode::Wide, |sr| sr.diff_width)
+            .effective(self.diff_mode)
+    }
+
     pub(crate) fn asked_covers(&self, sid: &str, mode: ChangeMode, rev: u64, scope: ReviewFetchScope) -> bool {
         self.asked.as_ref().is_some_and(|(id, m, r, s)| {
             id == sid && *m == mode && *r == rev && (*s == ReviewFetchScope::Full || *s == scope)
@@ -263,11 +342,20 @@ impl ReviewPane {
         }) || self.asked_covers(sid, mode, self.revision, scope)
     }
 
-    /// Whether any session needs full diff hydration and no full diff fetch is already in flight.
+    /// Whether any session needs full diff hydration (reclaimed/summary-only) or a stale-revision
+    /// refresh (invalidated while hidden) once a Review diff surface becomes visible.
     pub fn needs_rehydrate_check(&self) -> bool {
         let full_in_flight = self.diff_fetch.is_pending()
             && self.asked.as_ref().is_some_and(|(_, _, _, scope)| *scope == ReviewFetchScope::Full);
-        !full_in_flight && self.sessions.values().any(SessionReview::needs_full_hydration)
+        if full_in_flight {
+            return false;
+        }
+        let idle_refresh = matches!(self.refresh, Refresh::Idle);
+        let rev = self.revision;
+        self.sessions.values().any(|sr| {
+            sr.needs_full_hydration()
+                || (idle_refresh && !sr.satisfies_read(sr.mode, rev, ReviewFetchScope::Full))
+        })
     }
 
     /// Session `sid`'s changes were wanted before the server listed it: what was said about it

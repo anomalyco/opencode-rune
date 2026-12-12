@@ -181,7 +181,7 @@ impl SendFailedHost for App {
     }
 
     fn is_queue_busy(&self, session: &str) -> bool {
-        self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(session).is_some_and(crate::queue::machine::Queue::busy)
+        crate::queue::QueueHost::queue_ops(self).get(session).is_some_and(crate::queue::machine::Queue::busy)
     }
 
     fn on_admitted_first(&mut self, session: &str, id: &str, after: Vec<String>, force: bool) {
@@ -204,6 +204,12 @@ impl App {
     }
 
     pub fn send_failed(&mut self, id: &str, error: &WireError) -> bool {
+        if error.is_auth_or_redirect() {
+            crate::reconnect::call_failed(self, error, &mut Tx::default());
+        }
+        if self.fail_pending_exec(id, error) {
+            return true;
+        }
         send_failed(self, id, error)
     }
 
@@ -228,7 +234,8 @@ impl App {
     }
 
     pub(crate) fn admitted_send(&mut self, id: &str) -> bool {
-        admitted_send(self, id)
+        let confirmed = self.confirm_pending_exec(id);
+        admitted_send(self, id) || confirmed
     }
 
     pub(crate) fn open_outbox(&mut self) {

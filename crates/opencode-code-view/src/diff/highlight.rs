@@ -14,7 +14,8 @@ use rune_kit::diff::{
 use crate::highlight::{
     ChunkQuery, DiffDocGuard, PendingFlag, RefreshOutcome, SessionKey, has_any_diff_job,
     has_job_for, next_content_id, prewarm_diff_chunk, queue_has_capacity, remove_diff_doc,
-    request_recovery, request_settle, settled_epoch, try_refresh_chunk, ui_chunk, worker_available,
+    remove_if_content, remove_session, request_recovery, request_settle, settled_epoch,
+    try_refresh_chunk, ui_chunk, worker_available,
 };
 use crate::{CHUNK_LINES, ChunkMap, HighlightChunk, lang_for_path};
 
@@ -22,6 +23,13 @@ use crate::{CHUNK_LINES, ChunkMap, HighlightChunk, lang_for_path};
 pub const MAX_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub const MAX_FULL_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Tighter active full-text byte budget enforced in single-file wide Review preview
+/// (`only == Some(_)`), keeping the currently viewed file resident while evicting inactive
+/// files' attached/deferred full texts and highlight chunks.
+#[cfg(not(target_arch = "wasm32"))]
+pub const ACTIVE_FULL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub const ACTIVE_FULL_TEXT_BYTES: usize = MAX_FULL_TEXT_BYTES;
 /// Default cap on unindexed non-active `Side::New` texts kept in `deferred` for live working-tree
 /// single-file diffs (`ChangeMode::Git` with `only.is_some()`). `PreparedDiff::strip_sources()`
 /// strips `FileDiff` source bodies, so switching to an uncached live Git file falls back to an
@@ -71,6 +79,7 @@ pub(crate) struct DiffSyntaxData {
     content_id: u64,
     has_pending: PendingFlag,
     last_hl_epoch: u64,
+    last_web_gen: u64,
     chunks: ChunkMap<(u32, Side, u32)>,
     pub(crate) attached: Vec<(usize, SharedLines)>,
     /// Unindexed `Side::New` texts kept for non-active files in single-file `only == Some(_)`
@@ -84,7 +93,41 @@ pub(crate) struct DiffSyntaxData {
 
 impl DiffSyntaxData {
     pub(crate) fn empty() -> Self {
-        Self { doc: DiffDocGuard::new(), content_id: next_content_id(), has_pending: PendingFlag::default(), last_hl_epoch: 0, chunks: HashMap::new(), attached: Vec::new(), deferred: Vec::new(), source_fingerprints: Vec::new() }
+        Self { doc: DiffDocGuard::new(), content_id: next_content_id(), has_pending: PendingFlag::default(), last_hl_epoch: 0, last_web_gen: rune_kit::syntax::web_ready_generation(), chunks: HashMap::new(), attached: Vec::new(), deferred: Vec::new(), source_fingerprints: Vec::new() }
+    }
+
+    fn has_fallback_auto_chunks(&self) -> bool {
+        self.chunks.values().any(|ch| ch.is_fallback_auto())
+    }
+
+    fn sync_web_syntax_gen(&mut self) -> bool {
+        let ready_gen = rune_kit::syntax::web_ready_generation();
+        if self.last_web_gen == ready_gen {
+            return false;
+        }
+        self.last_web_gen = ready_gen;
+        let mut stale_sessions: Vec<(u32, Side)> = Vec::new();
+        let before = self.chunks.len();
+        self.chunks.retain(|&(file, side, _), ch| {
+            if ch.is_fallback_auto() {
+                if !stale_sessions.contains(&(file, side)) {
+                    stale_sessions.push((file, side));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if self.chunks.len() == before {
+            return false;
+        }
+        let doc = self.doc.id();
+        for (file, side) in stale_sessions {
+            remove_session(SessionKey::Diff { doc, file, side });
+        }
+        self.has_pending
+            .set(self.chunks.values().any(|ch| ch.is_pending()));
+        true
     }
 
     pub(crate) fn attached_src(&self, f: usize) -> Option<&SharedLines> { self.attached.iter().find(|(i, _)| *i == f).map(|(_, s)| s) }
@@ -176,7 +219,12 @@ impl DiffSyntax {
     pub(crate) fn clear_files(&self) { self.0.borrow_mut().0 = empty_shared_files(); }
     pub(crate) fn set_files(&self, files: SharedFileDiffs) { self.0.borrow_mut().0 = files; }
     pub(crate) fn attached_bytes(&self) -> usize { self.0.borrow().1.attached_bytes() }
-    pub(crate) fn has_pending(&self) -> bool { self.0.borrow().1.has_pending.get() }
+    pub(crate) fn has_pending(&self) -> bool {
+        let d = &self.0.borrow().1;
+        d.has_pending.get()
+            || (d.last_web_gen != rune_kit::syntax::web_ready_generation()
+                && d.has_fallback_auto_chunks())
+    }
     pub(crate) fn set_attached(&self, a: Vec<(usize, SharedLines)>) -> Vec<(usize, SharedLines)> { std::mem::replace(&mut self.0.borrow_mut().1.attached, a) }
 
     pub(crate) fn take_data(&self) -> DiffSyntaxData {
@@ -187,6 +235,7 @@ impl DiffSyntax {
 
     pub(crate) fn reset(&self, floor: usize) {
         let d = &mut self.0.borrow_mut().1;
+        d.last_web_gen = rune_kit::syntax::web_ready_generation();
         d.has_pending.set(false);
         remove_diff_doc(d.doc.id());
         d.content_id = next_content_id();
@@ -232,10 +281,16 @@ impl DiffSyntax {
         std::mem::take(def)
     }
 
-    pub(crate) fn attach(&self, file: usize, text: Arc<str>, active: Option<usize>) -> Option<(Vec<(usize, SharedLines)>, Vec<Arc<str>>)> {
+    pub(crate) fn attach(
+        &self,
+        file: usize,
+        text: Arc<str>,
+        active: Option<usize>,
+        max_bytes: usize,
+    ) -> Option<(Vec<(usize, SharedLines)>, Vec<Arc<str>>)> {
         let (src, d) = (SharedLines::new(text), &mut self.0.borrow_mut().1);
         if let Some(act) = active.filter(|&a| a != file)
-            && d.attached_src(act).map_or(0, SharedLines::bytes).saturating_add(src.bytes()) > MAX_FULL_TEXT_BYTES
+            && d.attached_src(act).map_or(0, SharedLines::bytes).saturating_add(src.bytes()) > max_bytes
         { return None; }
         let mut evicted = Vec::new();
         let mut evicted_deferred = Vec::new();
@@ -248,7 +303,7 @@ impl DiffSyntax {
         }
         if let Some(pos) = d.attached.iter().position(|(f, _)| *f == file) { evicted.push(d.attached.remove(pos)); }
         d.attached.push((file, src));
-        while d.attached_bytes() > MAX_FULL_TEXT_BYTES {
+        while d.attached_bytes() > max_bytes {
             if let Some(pos) = d.deferred.iter().position(|(f, _)| *f != file && active != Some(*f)) {
                 evicted_deferred.push(d.deferred.remove(pos).1);
                 continue;
@@ -259,6 +314,83 @@ impl DiffSyntax {
         }
         if d.deferred.is_empty() && d.deferred.capacity() > 0 { d.deferred.shrink_to_fit(); }
         Some((evicted, evicted_deferred))
+    }
+
+    /// Trims non-active caches for single-file preview while always preserving `active`.
+    ///
+    /// - When `strip_sources` is `true` (live, reloadable working-tree review), evicts non-active
+    ///   deferred and attached full-file texts above `max_bytes` (oldest first), drops non-active
+    ///   highlight chunks, and cancels pooled syntax sessions for evicted files.
+    /// - When `strip_sources` is `false` (historical Turn/Branch snapshots or offline/fixture
+    ///   reviews), never drops unrecoverable source text: demotes non-active `attached` entries
+    ///   back to raw `deferred` `Arc<str>`s (freeing dual `u32` line-start tables), drops
+    ///   non-active highlight chunks, and cancels their pooled syntax sessions.
+    pub(crate) fn trim_inactive(
+        &self,
+        active: usize,
+        max_bytes: usize,
+        strip_sources: bool,
+    ) -> (Vec<(usize, SharedLines)>, Vec<Arc<str>>, Vec<Arc<HighlightChunk>>) {
+        let (doc_id, cid, detached, evicted_deferred, evicted_chunks) = {
+            let d = &mut self.0.borrow_mut().1;
+            let mut detached = Vec::new();
+            let mut evicted_deferred = Vec::new();
+            if strip_sources {
+                while d.attached_bytes() > max_bytes {
+                    if let Some(pos) = d.deferred.iter().position(|(f, _)| *f != active) {
+                        evicted_deferred.push(d.deferred.remove(pos).1);
+                        continue;
+                    }
+                    let Some(pos) = d.attached.iter().position(|(f, _)| *f != active) else {
+                        break;
+                    };
+                    detached.push(d.attached.remove(pos));
+                }
+            } else {
+                let mut keep = Vec::with_capacity(d.attached.len().min(1));
+                for (f, src) in d.attached.drain(..) {
+                    if f == active {
+                        keep.push((f, src));
+                    } else {
+                        if !d.deferred.iter().any(|(df, _)| *df == f) {
+                            d.deferred.push((f, Arc::clone(&src.text)));
+                        }
+                        detached.push((f, src));
+                    }
+                }
+                d.attached = keep;
+            }
+            if d.deferred.is_empty() && d.deferred.capacity() > 0 {
+                d.deferred.shrink_to_fit();
+            }
+            if d.attached.capacity() > d.attached.len().max(2).saturating_mul(2) {
+                let len = d.attached.len();
+                d.attached.shrink_to(len);
+            }
+            let active_u32 = active as u32;
+            let mut evicted_chunks = Vec::new();
+            if d.chunks.keys().any(|&(f, _, _)| f != active_u32) {
+                let mut still_pending = false;
+                let prev = std::mem::take(&mut d.chunks);
+                for (k, ch) in prev {
+                    if k.0 == active_u32 {
+                        still_pending |= ch.is_pending();
+                        d.chunks.insert(k, ch);
+                    } else {
+                        evicted_chunks.push(ch);
+                    }
+                }
+                crate::shrink_map_slack(&mut d.chunks, 16);
+                d.has_pending.set(still_pending);
+            }
+            (d.doc.id(), d.content_id, detached, evicted_deferred, evicted_chunks)
+        };
+        for (ev, _) in &detached {
+            for side in [Side::Old, Side::New] {
+                remove_if_content(SessionKey::Diff { doc: doc_id, file: *ev as u32, side }, cid);
+            }
+        }
+        (detached, evicted_deferred, evicted_chunks)
     }
 
     pub(crate) fn clear_attached(&self) -> (Vec<SharedLines>, Vec<Arc<str>>) {
@@ -272,7 +404,7 @@ impl DiffSyntax {
         (out, def)
     }
 
-    pub(crate) fn attached_matches(&self, other: &DiffSyntaxData, only: Option<usize>) -> bool {
+    pub(crate) fn attached_matches(&self, other: &DiffSyntaxData, only: Option<usize>, reloadable: bool) -> bool {
         let d = &self.0.borrow().1;
         if !other.source_fingerprints.is_empty() && d.source_fingerprints != other.source_fingerprints {
             return false;
@@ -283,13 +415,14 @@ impl DiffSyntax {
             return false;
         }
         let cur_bytes = d.attached_bytes();
+        let budget = if reloadable && only.is_some() { ACTIVE_FULL_TEXT_BYTES } else { MAX_FULL_TEXT_BYTES };
         let check = |f: usize, want: &Arc<str>, want_bytes: usize, deferred: bool| -> bool {
             if only == Some(f) {
                 return d.attached_src(f).is_some_and(|c| c.text == *want);
             }
             match d.source_text(f) {
                 Some(cur) => *cur == *want,
-                None => deferred || cur_bytes.saturating_add(want_bytes) > MAX_FULL_TEXT_BYTES,
+                None => deferred || cur_bytes.saturating_add(want_bytes) > budget,
             }
         };
         other.attached.iter().all(|(f, s)| check(*f, &s.text, s.bytes(), false))
@@ -299,6 +432,7 @@ impl DiffSyntax {
     pub(crate) fn chunk_of(&self, f: usize, side: Side, n: u32) -> Option<Arc<HighlightChunk>> {
         let mut g = self.0.borrow_mut();
         let (files, d) = &mut *g;
+        let _ = d.sync_web_syntax_gen();
         let (file, c, epoch) = (files.get(f)?, n.saturating_sub(1) / CHUNK_LINES, settled_epoch());
         let (lang, key) = (lang_for_path(file.path())?, (f as u32, side, c));
         let prev = match d.chunks.get(&key) {
@@ -315,6 +449,7 @@ impl DiffSyntax {
     pub(crate) fn poll(&self, near: impl Fn(u32, u32) -> bool) -> bool {
         let mut g = self.0.borrow_mut();
         let (files, d) = &mut *g;
+        if d.sync_web_syntax_gen() { return true; }
         if !d.has_pending.get() { return false; }
         let (doc_id, cid, epoch) = (d.doc.id(), d.content_id, settled_epoch());
         if epoch == d.last_hl_epoch && (has_any_diff_job(doc_id, cid) || !queue_has_capacity()) { return false; }
@@ -351,6 +486,13 @@ impl DiffSyntax {
     pub(crate) fn chunks_bytes(&self) -> usize {
         let Ok(g) = self.0.try_borrow() else { return 0 };
         g.1.chunks.values().fold(g.1.chunks.capacity() * size_of::<((u32, Side, u32), Arc<HighlightChunk>)>(), |a, ch| a.saturating_add(ch.estimated_bytes()))
+    }
+
+    pub(crate) fn source_fingerprints_bytes(&self) -> usize {
+        let Ok(g) = self.0.try_borrow() else { return 0 };
+        g.1.source_fingerprints
+            .capacity()
+            .saturating_mul(size_of::<(usize, u64, usize)>())
     }
 }
 
@@ -392,7 +534,9 @@ fn replace_chunk(chunks: &mut ChunkMap<(u32, Side, u32)>, key: (u32, Side, u32),
     match chunks.entry(key) {
         Entry::Occupied(mut e) => {
             let o = e.get();
-            let diff = !o.same_hashes(&fresh) || o.is_pending() != fresh.is_pending();
+            let diff = !o.same_hashes(&fresh)
+                || o.is_pending() != fresh.is_pending()
+                || o.is_fallback_auto() != fresh.is_fallback_auto();
             if diff {
                 e.insert(fresh);
             }

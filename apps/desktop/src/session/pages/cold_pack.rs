@@ -27,9 +27,13 @@
 //!   above the visible viewport** (`ACTIVE_VIEWPORT_MARGIN = 12` messages above the first visible
 //!   turn row, keeping `>= 48` hot messages or `>= 24` when the packable prefix retains `>= 256 KiB`).
 //!
-//! Disjoint from `shell/tab_hibernate.rs` (which evicts entire untouched background tabs outside
-//! the 2-tab MRU buffer after 90 s). Uses a single per-server keyed wake (`cold_pack_wake_key`)
-//! with zero perpetual idle polling.
+//! **INVARIANT (Desktop open-tab residency):** On native desktop, `shell/tab_hibernate.rs` NEVER
+//! evicts open session tabs (it evicts only completed, non-routed, non-open-tab child subagents
+//! after 30 s; only `wasm32` hibernates background tabs for grow-only linear memory and mobile
+//! Safari Jetsam safety). `cold_pack` is the primary memory reducer for all open tabs across
+//! active and parked servers, compressing completed off-screen turns off-UI into zstd cold chunks
+//! while retaining the hot tail (`BG_KEEP_TAIL = 24`), saved scroll anchors, and unfinished work.
+//! Uses a single per-server keyed wake (`cold_pack_wake_key`) with zero perpetual idle polling.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +42,8 @@ mod inspect;
 
 pub(crate) use self::driver::ParkedFingerprint;
 pub(super) use self::driver::Driver;
+#[cfg(target_arch = "wasm32")]
+use self::driver::{WasmPackGateEffect, WasmPackGateEvent, step_wasm_pack_gate};
 use self::driver::{
     CompletedPackJob, DriverEffect, DriverEvent, Fingerprint, PackJobEffect, PackJobEvent,
     PackJobStart, TabIdle, step_driver,
@@ -102,6 +108,38 @@ const ACTIVE_VEC_CUSHION: usize = 8;
 const UNPACK_GRACE: Duration = Duration::from_secs(30);
 /// Pacing between consecutive 1-chunk pack ticks when more chunks remain eligible.
 const CHUNK_PACE: Duration = Duration::from_millis(250);
+/// Quiet input window after user scroll/click/key before native desktop scans 40 tabs for cold packing.
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_PACK_INPUT_IDLE: Duration = Duration::from_millis(750);
+/// Hard cap on consecutive scroll/input deferrals on native desktop so cold packing never starves.
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_PACK_MAX_DEFER: Duration = Duration::from_secs(2);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum NativePackGate { #[default] Ready, Deferred { since: Instant } }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativePackGateEffect { Allow, Defer { until: Instant } }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_native_pack_gate(state: &mut NativePackGate, now: Instant, interactive: bool) -> NativePackGateEffect {
+    if !interactive { *state = NativePackGate::Ready; return NativePackGateEffect::Allow; }
+    let since = match *state { NativePackGate::Ready => now, NativePackGate::Deferred { since } => since };
+    let hard_cap = since + NATIVE_PACK_MAX_DEFER;
+    if now >= hard_cap { *state = NativePackGate::Ready; return NativePackGateEffect::Allow; }
+    *state = NativePackGate::Deferred { since };
+    NativePackGateEffect::Defer { until: (now + CHUNK_PACE).min(hard_cap) }
+}
+
+/// Per-window untracked bounded deferral gate for native desktop cold-pack candidate scans.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct NativePackGateSlot(std::cell::Cell<NativePackGate>);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static NATIVE_PACK_GATE: opencode_kernel::Slot<NativePackGateSlot> = opencode_kernel::Slot::new();
 
 /// Domain-separation salt mixed with `ServerKey` so active and parked servers keep independent
 /// cold-pack wake timers (one server entering `Settled` / `Rest` never cancels another's cooldown).
@@ -140,9 +178,9 @@ impl App {
         if added == 0 {
             return false;
         }
-        // Clear `near_top` just like `merge_joined` on `page.history`: the virtual list reports
-        // where anchoring left the reader on the next frame; only unpack further if still near top.
-        self.pages.clear_near_top(Some(id));
+        // Enter `Settling` just like `land_polled_page` on `page.history`: wait one frame for
+        // anchoring to commit, then reconcile proximity from raw state and drawn rects.
+        self.pages.note_page_landed(id, tx);
         if !self.land_place(id, tx) {
             self.timeline_fx.ends.progress(id);
         }
@@ -163,13 +201,24 @@ impl App {
             > 0
     }
 
-    /// Unpacks cold chunks for `id` if a staged/committed revert `boundary` is not in the hot
-    /// tail of `Transcript::messages` (IDs do not sort in transcript order, `opencode#68219`).
+    /// Unpacks only the cold suffix down to the chunk containing a staged/committed revert
+    /// `boundary` (or one chunk earlier when `boundary` sits at that chunk's start) using
+    /// `ColdChunks`'s `O(1)` directory, instead of unpacking every cold chunk back to turn 0
+    /// (IDs do not sort in transcript order, `opencode#68219`).
     pub(crate) fn unpack_cold_for_revert(&mut self, id: &str, boundary: &str) -> bool {
         let needs = Tracked::untracked(&self.transcripts).get(id).is_some_and(|t| {
-            t.has_cold() && !t.messages.iter().any(|m| m.id() == boundary)
+            t.has_cold() && !t.contains_hot_id(boundary) && t.cold.contains_id(boundary)
         });
-        needs && self.unpack_all_cold(id)
+        if !needs {
+            return false;
+        }
+        self.transcript_edits
+            .edit(&mut self.transcripts, id, |t| {
+                let n = t.unpack_to_id_for_revert(boundary);
+                ((n > 0).then_some(0), n)
+            })
+            .unwrap_or(0)
+            > 0
     }
 
     /// A place coming back whose row is older than what's loaded (`session_view::returning`)
@@ -196,11 +245,25 @@ impl App {
     }
 
     /// Unpacks one local cold chunk FIRST before sending an older HTTP history request when the
-    /// open session's timeline nears the top (`watch_top`).
-    pub(super) fn load_older(&mut self, tx: &mut rune::Tx) -> bool {
+    /// open session's timeline nears the top (`NearTopState`).
+    pub(super) fn load_older(&mut self, tx: &mut rune::Tx, landed_this_poll: bool) -> bool {
         let Route::Session { id, .. } = &*self.route else { return false };
         let ends = Tracked::untracked(&self.timeline_fx.ends);
-        if *self.pages.near_top.borrow() != *id || ends.at_end(id) || ends.due(id) {
+        let at_end_or_due = ends.at_end(id) || ends.due(id);
+        let rect_near = ends
+            .recall
+            .scroll_offset(id)
+            .map(|y| y < session_view::timeline::NEAR_TOP_PT);
+        let (is_near, touched) = self.pages.near_top.borrow_mut().reconcile_poll(
+            id,
+            at_end_or_due,
+            landed_this_poll,
+            rect_near,
+        );
+        if touched {
+            rune::Tracked::touch(self.pages.near_top_track.as_ref());
+        }
+        if !is_near {
             return false;
         }
         let id = id.clone();
@@ -219,15 +282,9 @@ impl App {
     /// thread via [`PackJobState`]; never touches `&mut self.pages` on no-op ticks and never arms
     /// perpetual idle wakes.
     pub(super) fn poll_cold_pack(&mut self, tx: &mut rune::Tx) -> bool {
-        if tx.input_waiting()
-            || Tracked::untracked(&self.opening).is_some()
-            || crate::launch::trace::held().is_some()
-        {
-            // Never strand a finished compression job or pending wake cancel when the worker's
-            // wakeup lands on an input/opening frame: schedule a calm retry via `cold_pack_wake_key`.
+        if Tracked::untracked(&self.opening).is_some() || crate::launch::trace::held().is_some() {
             if Tracked::untracked(&self.pages).cold_pack.borrow().needs_deferred_retry() {
-                let wake_key = cold_pack_wake_key(crate::servers::runtime::active(self));
-                tx.wake_after_key(wake_key, CHUNK_PACE);
+                tx.wake_after_key(cold_pack_wake_key(crate::servers::runtime::active(self)), CHUNK_PACE);
             }
             return false;
         }
@@ -239,6 +296,7 @@ impl App {
         };
         let active_server = crate::servers::runtime::active(self).clone();
         let wake_key = cold_pack_wake_key(&active_server);
+        // Always drain already-completed off-UI pack jobs first so continuous input never strands them.
         let completed_job = {
             let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
             if matches!(step_driver(&mut driver.state, DriverEvent::ClearCancel, now), DriverEffect::CancelWake) {
@@ -251,6 +309,27 @@ impl App {
         };
         if let Some(job) = completed_job {
             return self.finish_cold_pack_job(job, &active_server, wake_key, now, tx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if tx.input_waiting() {
+            return self.finish_cold_pack_phase(wake_key, Some(now + CHUNK_PACE), fp, now, false, tx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let interactive = tx.input_waiting()
+                || tx.pressing()
+                || tx.is_app_dragging()
+                || crate::tick::is_resize_dragging(self)
+                || crate::tick::is_scroll_or_drag_active()
+                || rune::last_input()
+                    .is_some_and(|at| now.saturating_duration_since(at) < NATIVE_PACK_INPUT_IDLE);
+            let slot = self.kernel.slots.untracked(&NATIVE_PACK_GATE);
+            let mut gate = slot.0.get();
+            let effect = step_native_pack_gate(&mut gate, now, interactive);
+            slot.0.set(gate);
+            if let NativePackGateEffect::Defer { until } = effect {
+                return self.finish_cold_pack_phase(wake_key, Some(until), fp, now, false, tx);
+            }
         }
 
         let pfp = fp.parked();
@@ -307,6 +386,38 @@ impl App {
 
         let (chosen, mut next_due) = self.pick_cold_candidate(active_id.as_deref(), now);
         let mut active_packed = false;
+        #[cfg(target_arch = "wasm32")]
+        let chosen = match chosen {
+            Some(cand) => {
+                let interactive = tx.pressing()
+                    || tx.is_app_dragging()
+                    || crate::tick::is_resize_dragging(self)
+                    || crate::tick::is_scroll_or_drag_active();
+                let effect = {
+                    let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                    step_wasm_pack_gate(
+                        &mut driver.wasm_gate,
+                        WasmPackGateEvent::CandidateReady {
+                            now,
+                            last_input: rune::last_input(),
+                            interactive,
+                        },
+                    )
+                };
+                match effect {
+                    WasmPackGateEffect::Defer { until } => {
+                        next_due = min_instant(next_due, Some(until));
+                        None
+                    }
+                    WasmPackGateEffect::Allow => Some(cand),
+                }
+            }
+            None => {
+                let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                let _ = step_wasm_pack_gate(&mut driver.wasm_gate, WasmPackGateEvent::Reset);
+                None
+            }
+        };
         if let Some(cand) = chosen {
             let cushion = if cand.is_active || cand.is_live { ACTIVE_VEC_CUSHION } else { 0 };
             let prepared = Tracked::untracked(&self.transcripts)
@@ -331,7 +442,7 @@ impl App {
                         true,
                     );
                     let (out, rx) = std::sync::mpsc::channel();
-                    let spawned = rune::task::spawn("cold-pack", move || {
+                    let spawned = rune::task::spawn_background("cold-pack", move || {
                         let chunk = prepared.compress();
                         if out.send(chunk).is_ok() {
                             waker();
@@ -533,5 +644,140 @@ fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
         (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
         (x, None) => x,
         (None, y) => y,
+    }
+}
+
+/// Explicit state machine tracking timeline top proximity across `El::on_near_top_if`,
+/// bottom-pinned short-overflow sessions (`max < 200 pt`), and post-page-load anchoring frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum NearTopState {
+    #[default]
+    Far,
+    /// Scrollport reported `offset < NEAR_TOP_PT` while pinned at the bottom (`at_end || due`).
+    AtBottomNear(String),
+    /// Actively near top and off bottom (`!at_end && !due`).
+    Near(String),
+    /// A history page / cold unpack just landed; wait one post-layout frame before reconciling.
+    Settling { session: String, raw_still_near: bool },
+}
+
+impl NearTopState {
+    #[inline]
+    pub(super) fn active_str(&self) -> &str {
+        match self {
+            Self::Near(s) => s.as_str(),
+            Self::Far | Self::AtBottomNear(_) | Self::Settling { .. } => "",
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_active_for(&self, id: &str) -> bool {
+        matches!(self, Self::Near(s) if s == id)
+    }
+
+    #[inline]
+    pub(super) fn wants_poll(&self, id: &str) -> bool {
+        matches!(self, Self::Near(s) | Self::Settling { session: s, .. } if s == id)
+    }
+
+    /// Updates from an `El::on_near_top_if` crossing; returns whether `active_str()` changed.
+    pub(super) fn on_raw(&mut self, id: &str, raw_near: bool, at_end_or_due: bool) -> bool {
+        let was_active = self.is_active_for(id);
+        if raw_near {
+            *self = if at_end_or_due {
+                Self::AtBottomNear(id.to_owned())
+            } else {
+                Self::Near(id.to_owned())
+            };
+        } else if self.matches_session(id) {
+            *self = Self::Far;
+        }
+        self.is_active_for(id) != was_active
+    }
+
+    /// Enters `Settling` after a history page or cold chunk lands; returns whether active changed.
+    pub(super) fn on_page_landed(&mut self, id: &str) -> bool {
+        let was_active = self.is_active_for(id);
+        let raw_still_near = matches!(
+            self,
+            Self::Near(s) | Self::AtBottomNear(s) if s == id
+        ) || matches!(self, Self::Settling { session: s, raw_still_near: true } if s == id);
+        if raw_still_near || was_active {
+            *self = Self::Settling { session: id.to_owned(), raw_still_near };
+        }
+        was_active
+    }
+
+    /// Clears state for `id` (or all sessions when `None`); returns whether active changed.
+    pub(super) fn clear(&mut self, id: Option<&str>) -> bool {
+        let was_active = match id {
+            Some(id) => self.is_active_for(id),
+            None => matches!(self, Self::Near(_)),
+        };
+        let hit = match id {
+            Some(id) => self.matches_session(id),
+            None => !matches!(self, Self::Far),
+        };
+        if hit {
+            *self = Self::Far;
+        }
+        was_active
+    }
+
+    /// Reconciles effective near-top state during `load_older`, returning `(is_near, active_changed)`.
+    pub(super) fn reconcile_poll(
+        &mut self,
+        id: &str,
+        at_end_or_due: bool,
+        landed_this_poll: bool,
+        rect_near: Option<bool>,
+    ) -> (bool, bool) {
+        let was_active = self.is_active_for(id);
+        if at_end_or_due {
+            if matches!(self, Self::Near(s) if s == id) {
+                *self = Self::AtBottomNear(id.to_owned());
+            }
+            return (false, self.is_active_for(id) != was_active);
+        }
+        match self {
+            Self::Near(s) if s == id => (true, false),
+            Self::AtBottomNear(s) if s == id => {
+                if rect_near != Some(false) {
+                    *self = Self::Near(id.to_owned());
+                    (true, true)
+                } else {
+                    *self = Self::Far;
+                    (false, false)
+                }
+            }
+            Self::Settling { session, raw_still_near } if session == id => {
+                if landed_this_poll {
+                    return (false, false);
+                }
+                if rect_near.unwrap_or(*raw_still_near) {
+                    *self = Self::Near(id.to_owned());
+                    (true, true)
+                } else {
+                    *self = Self::Far;
+                    (false, false)
+                }
+            }
+            _ => {
+                if !landed_this_poll && rect_near == Some(true) {
+                    *self = Self::Near(id.to_owned());
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_session(&self, id: &str) -> bool {
+        matches!(
+            self,
+            Self::Near(s) | Self::AtBottomNear(s) | Self::Settling { session: s, .. } if s == id
+        )
     }
 }

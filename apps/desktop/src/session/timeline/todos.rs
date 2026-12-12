@@ -13,7 +13,7 @@ use crate::keymap::Bind;
 use crate::{App, Route};
 
 pub(crate) static TODO_OPEN: Slot<bool> = Slot::new();
-static TODO_TICKS: Slot<Ticks> = Slot::new();
+pub(crate) static TODO_TICKS: Slot<Ticks> = Slot::new();
 
 impl TodosHost for App {
     fn is_session_running(&self, id: &str) -> bool {
@@ -193,6 +193,7 @@ impl Feature<App> for TimelineExtrasFeature {
                     && !*s.appearance_state.reduced_motion
                     && session_view::activity::tiles::timer_of(&s.diag.knobs)
                         == session_view::activity::tiles::SubagentTimer::Rolling
+                    && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
                 {
                     tx.animated();
                 }

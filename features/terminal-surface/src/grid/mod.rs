@@ -263,12 +263,26 @@ struct ScrollbarIslandCfg {
     body_h: f32,
 }
 
-fn screen_a11y_attrs(target: El, tab: &TerminalTab) -> El {
+#[derive(Clone)]
+struct MarksIslandCfg {
+    ws_key: String,
+    tab_id: String,
+    cell_h: f32,
+    avail_h: f32,
+}
+
+fn screen_a11y_attrs<H: TerminalSurfaceHost + 'static>(target: El, tab: &TerminalTab) -> El {
     target
         .key(SCREEN_KEY)
         .focusable(true)
         // The caret shows focus, never a ring (`packages/gui-plugins/src/terminal/terminal.tsx`: `outline-none`).
         .no_focus_ring()
+        .on_focus_change(|s: &mut H, focused: bool, _tx: &mut rune::Tx| {
+            let _ = s.terminal_untracked().sync_screen_focus(focused);
+            if !focused {
+                let _ = crate::touch_keys::reset_ctrl_latch(s);
+            }
+        })
         // A name that holds while a command runs: a shell retitles its window per command, and
         // each change of the focused element's name is said again. The tab shows the shell's.
         .label(opencode_i18n::t!(
@@ -424,7 +438,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
         // Screen reader active: mount focusable `SCREEN_KEY` directly on `rune::grid` outside
         // `RetainedRegion` so AccessKit exposes terminal text runs and caret on the focused node.
         populate_screen_layer(canvas_base, s, p, tab, (snap_gen, snap), &screen_cfg, |grid_el| {
-            text_drag(screen_a11y_attrs(grid_el, tab))
+            text_drag(screen_a11y_attrs::<H>(grid_el, tab))
         })
     } else {
         let screen_island = el()
@@ -437,7 +451,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
         // `SCREEN_KEY` sits as the focusable parent of `terminal-screen-region` (never inside it),
         // preserving Tab stop, keyboard/speech routing, and pointer drag while letting Rune splice
         // `terminal-screen-region` via `CommitKind::Retained` without hitting `FocusOrIme`.
-        let rows_host = text_drag(screen_a11y_attrs(el().w(clip_w).h(avail_h), tab)).child(screen_island);
+        let rows_host = text_drag(screen_a11y_attrs::<H>(el().w(clip_w).h(avail_h), tab)).child(screen_island);
         canvas_base.child(rows_host)
     };
 
@@ -501,8 +515,32 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
             })
     };
 
+    let marks = if a11y_active {
+        el().key("terminal-marks-a11y")
+            .absolute(0.0, PAD_Y)
+            .w(PAD_X)
+            .h(avail_h)
+            .clip_soft(0.0)
+            .children(render_marks(p, snap, cell_h))
+    } else {
+        let marks_cfg = MarksIslandCfg {
+            ws_key: ws_key.to_owned(),
+            tab_id: tab.id.clone(),
+            cell_h,
+            avail_h,
+        };
+        el().key("terminal-marks-region")
+            .absolute(0.0, PAD_Y)
+            .w(PAD_X)
+            .h(avail_h)
+            .clip_soft(0.0)
+            .retained(&tab.retained.marks, move |host: &H, cx: &mut Cx<H>| {
+                build_marks_island(host, cx, &marks_cfg)
+            })
+    };
+
     outer
-        .children(render_marks(p, snap, cell_h))
+        .child(marks)
         .child(canvas_layer)
         .child(spacer())
         .child(scrollbar)
@@ -550,6 +588,30 @@ fn build_scrollbar_island<H: TerminalSurfaceHost + 'static>(
         }
     }
     el().key("terminal-scrollbar-empty").w(SCROLLBAR_W).h(cfg.body_h)
+}
+
+/// Isolated [`rune::RetainedRegion`] builder for OSC 133 finished-command margin marks.
+fn build_marks_island<H: TerminalSurfaceHost + 'static>(
+    host: &H,
+    cx: &mut Cx<H>,
+    cfg: &MarksIslandCfg,
+) -> El {
+    let p = host.terminal_palette(cx.system_dark(), cx.system_contrast(), cx.system_increased_contrast());
+    let pane = host.terminal_untracked();
+    let base = el().key("terminal-marks-live").w(PAD_X).h(cfg.avail_h);
+    if let Some(tab) = pane
+        .workspaces
+        .get(&cfg.ws_key)
+        .and_then(|ws| ws.tabs.iter().find(|t| t.id == cfg.tab_id))
+    {
+        let snap = tab.session.peek();
+        let marks_hash = crate::retained::hash_marks(&snap);
+        tab.retained.last_marks_hash.set(marks_hash);
+        if !snap.marks.is_empty() {
+            return base.children(render_marks(&p, &snap, cfg.cell_h));
+        }
+    }
+    base
 }
 
 /// The selection's last row and the first selected column on it.

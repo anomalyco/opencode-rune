@@ -182,7 +182,7 @@ mod enabled {
     /// Whether this launch needs the collected scene/story tables (`--scene`, `--list-scenes`,
     /// `--playground`, `--plan`, or an enabled storybook). Normal windowed release launches skip
     /// allocating `STORY_LIST`, `SCENE_LIST`, and boxed storybook closures at boot.
-    fn scenes_needed() -> bool {
+    pub(crate) fn scenes_needed() -> bool {
         if playground_enabled() {
             return true;
         }
@@ -357,9 +357,10 @@ mod enabled {
         rune_knobs::inline(&s.diag.knobs, knobs, knobs_style(p), |s: &mut App| &mut s.diag.knobs, active)
     }
 
-    /// The stage: the story's component alone on the window's ground.
+    /// The stage: the story's component alone on the window's ground (`zoom` provides opaque `p.bg_deep`).
     pub fn page(s: &App, p: &Pal, st: Stage) -> El {
-        col().key("story-stage").w_full().h_full().fill(p.bg_deep).padding(24.0).center().child((st.view)(s, p))
+        let stage = col().key("story-stage").w_full().h_full().padding(24.0).center().child((st.view)(s, p));
+        if p.bg_deep.a < 1.0 { stage.fill(p.bg_deep) } else { stage }
     }
 
     /// A component's frame on the stage: the panel's surface, as wide as the timeline's column.
@@ -458,7 +459,7 @@ mod enabled {
             ]).knobs(&[Group::new("Images", "stage", &[IMAGE_FLIGHT, ROW_GROWTH])]),
             Story::session("Timeline/Turn actions", &[replay(|s, tx| { finish_running(s); tx.after(1.0, finish); }), Trigger::key('w', "Start working", start), Trigger::key('f', "Finish", finish)])
                 .knobs(&[Group::new("Turn actions", "stage", &[ACTIONS_TAIL])]),
-            Story::session("Timeline/Copy tick", &[replay(copy_last)]).knobs(&[crate::copied::GROUP]),
+            Story::session("Timeline/Copy tick", &[replay(copy_last)]),
         ]);
 
         const SEND_TEXT: &str = "Can you also check the reconnect jitter?";
@@ -694,7 +695,9 @@ mod enabled {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
-pub use enabled::{Stage, page, playground, scenes};
+pub use enabled::{Stage, page, playground, scenes, stories};
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+pub(crate) use enabled::scenes_needed;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 #[allow(unused_imports)]
 pub(crate) use enabled::{COMPOSER_STORY_PATH, composer_view, frame, long_paste, sid, stage};

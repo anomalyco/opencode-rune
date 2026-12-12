@@ -19,11 +19,13 @@ mod process;
 mod pty_handoff;
 mod service;
 mod shell_env;
+#[cfg(windows)]
+pub(crate) mod trampoline;
 mod version_notice;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, mpsc};
 
 use opencode_kit::client::Server;
@@ -69,6 +71,7 @@ struct Inner {
 
 struct Manager {
     inner: Mutex<Inner>,
+    published_version: AtomicU64,
     disposed: AtomicBool,
 }
 
@@ -88,11 +91,14 @@ fn wake_all() {
 /// explicit --server, OPENCODE_SERVER_URL, --no-local-server / disabled local server, --fixture,
 /// or --demo).
 pub fn managed() -> bool {
-    !(crate::headless()
-        || super::has_explicit_server()
-        || super::local_server_disabled()
-        || crate::arg("--fixture").is_some()
-        || crate::demo::requested())
+    static ENV_ALLOWED: OnceLock<bool> = OnceLock::new();
+    let allowed = *ENV_ALLOWED.get_or_init(|| {
+        !(crate::headless()
+            || super::has_explicit_server()
+            || crate::arg("--fixture").is_some()
+            || crate::demo::requested())
+    });
+    allowed && !super::local_server_disabled()
 }
 
 /// Starts (or restarts after [`disable`]) the background service machine, matching
@@ -136,7 +142,9 @@ pub fn disable() {
             let old = std::mem::replace(&mut inner.cancel, Arc::new(AtomicBool::new(false)));
             old.store(true, Ordering::Release);
             inner.published = None;
-            inner.published_version = inner.published_version.wrapping_add(1);
+            let next_ver = inner.published_version.wrapping_add(1);
+            inner.published_version = next_ver;
+            m.published_version.store(next_ver, Ordering::Release);
             for effect in inner.state.reset("Local server is disabled") {
                 if let Effect::Reject { replies, error } = effect {
                     for id in replies {
@@ -236,7 +244,7 @@ pub fn current() -> Option<Server> {
 /// Monotonic version bumped whenever Effect::Publish updates the active sidecar endpoint.
 pub fn published_version() -> u64 {
     let Some(m) = MANAGER.get() else { return 0 };
-    m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).published_version
+    m.published_version.load(Ordering::Acquire)
 }
 
 /// Captures `(published_version, notice_service_gen)` atomically before a health probe runs so
@@ -420,6 +428,7 @@ fn manager() -> &'static Manager {
                 cancel: Arc::new(AtomicBool::new(false)),
                 active: true,
             }),
+            published_version: AtomicU64::new(0),
             disposed: AtomicBool::new(false),
         }
     });
@@ -478,7 +487,9 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
                 Effect::Verify { attempt } => verifies.push(attempt),
                 Effect::Publish(data) => {
                     inner.published = Some(data);
-                    inner.published_version = inner.published_version.wrapping_add(1);
+                    let next_ver = inner.published_version.wrapping_add(1);
+                    inner.published_version = next_ver;
+                    m.published_version.store(next_ver, Ordering::Release);
                     published_now = true;
                     should_wake = true;
                 }
@@ -680,10 +691,20 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
 /// BackgroundService.ensure (packages/desktop/src/main/service/background-service.ts:52-156).
 fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBool) -> Result<ConnectedService, String> {
     let (reuse, isolated) = server_flags();
-    let env = shell_env::service_env(isolated);
+    let mut env = shell_env::service_env(isolated);
     let resolved = cli::resolve(&env, isolated)?;
     let file =
         registration_file(reuse, isolated, Some(&env)).ok_or_else(|| "Could not resolve service registration path".to_owned())?;
+    if let Some(saved) = shell_env::saved_service_env(&file, &env)
+        && !saved.is_empty()
+    {
+        let keys: Vec<&str> = saved.keys().map(String::as_str).collect();
+        eprintln!(
+            "opencode-rune: applying saved background service env keys: {}",
+            keys.join(", ")
+        );
+        shell_env::apply_saved_service_env(&mut env, saved);
+    }
 
     let bundled_version = if reuse || !resolved.bundled { None } else { resolved.version.clone() };
     let version = match policy {

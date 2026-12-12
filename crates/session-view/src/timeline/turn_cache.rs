@@ -18,8 +18,14 @@ use crate::detail::{Category, Detail, Placement};
 use crate::turns::{self, Block, Entry, Step};
 
 const CHUNK: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 const KEPT: usize = 64;
+#[cfg(target_arch = "wasm32")]
+const KEPT: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
 const REST_KEPT: usize = 4;
+#[cfg(target_arch = "wasm32")]
+const REST_KEPT: usize = 1;
 
 type Flags = (Detail, bool, bool, bool, bool, u32);
 
@@ -311,8 +317,10 @@ fn relocate_rows(rows: &mut [RowSpec], start: usize, from: usize, blocks: usize,
                     }
                 };
                 match &mut detail.kind {
-                    super::TurnRowKind::Group { group, .. }
-                    | super::TurnRowKind::Events { group }
+                    super::TurnRowKind::Group { group, .. } => {
+                        if by != 0 { Rc::make_mut(group).shift(by); }
+                    }
+                    super::TurnRowKind::Events { group }
                     | super::TurnRowKind::Thought { group, .. } => shift_group(group),
                     super::TurnRowKind::Subagent { loc } | super::TurnRowKind::Question { loc } | super::TurnRowKind::Secret { loc } => {
                         loc.entry += by;
@@ -528,7 +536,7 @@ pub fn turn_rows(
         let kind = if direct {
             match &mut b {
                 Block::Group { key, steps, at } => {
-                    TurnRowKind::Group { after_changes, group: take_locs(at), fold: group_fold(key, steps) }
+                    TurnRowKind::Group { after_changes, group: Rc::new(super::GroupLocs::new(std::mem::take(at))), fold: group_fold(key, steps) }
                 }
                 Block::Events { at, .. } => TurnRowKind::Events { group: take_locs(at) },
                 Block::Subagent { at, .. } => TurnRowKind::Subagent { loc: *at },

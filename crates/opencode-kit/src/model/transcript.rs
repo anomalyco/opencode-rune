@@ -4,13 +4,14 @@ mod append_proof;
 mod eq;
 mod retained;
 mod streaming;
+mod tool_events;
 pub(crate) use self::streaming::store_bytes as streaming_store_bytes;
 
 pub use self::append_proof::TextAppendProof;
 pub(super) use self::append_proof::{AppendEvent, TextAppendTracker};
 pub(super) use self::retained::shrink_messages_slack;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::Value;
 
@@ -21,8 +22,8 @@ use self::streaming::{
 
 use self::eq::message_eq;
 use super::{
-    Assistant, CompactionStatus, Message, OptTimestamp, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus,
-    compaction, intern_agent, model_of, notice, parse_attachments, s, set_user_created, strings, tool,
+    Assistant, CompactionStatus, Message, OptTimestamp, Part, Retry, StepError, Tokens, ToolStatus,
+    compaction, intern_agent, model_of, notice, s, set_user_created, strings, tool,
 };
 
 /// In a dropped stream's gapped steps (`Transcript::apply_caught_from`): a step not known yet when
@@ -38,9 +39,37 @@ pub struct Transcript {
     pub cold: super::Packing,
     /// Tiny bounded sidecar tracking verified append-only epochs for streaming `Part::Text` and `Part::Reasoning` slots.
     pub(super) append_proofs: TextAppendTracker,
+    /// Monotonic structural revision bumped on creation, page merge/replace, cold pack/unpack, and message list mutations.
+    pub(super) structural_rev: u64,
+    /// Incremental `O(1)` / `O(log T)` index sidecar (auto-resyncs on external direct `messages` edits).
+    pub(super) index: super::turn::IndexCell,
+}
+
+static NEXT_TRANSCRIPT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(super) fn next_transcript_rev() -> u64 {
+    NEXT_TRANSCRIPT_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Transcript {
+    /// Structural revision of this transcript's message list (`0` is never returned).
+    #[inline]
+    pub fn structural_rev(&self) -> u64 { self.structural_rev }
+
+    /// Advances [`Self::structural_rev`] and invalidates the incremental index after direct
+    /// external in-place mutations to `self.messages`.
+    #[inline]
+    pub fn bump_structural_rev(&mut self) {
+        self.structural_rev = next_transcript_rev();
+        self.index.get_mut().invalidate();
+    }
+
+    #[inline]
+    pub(super) fn advance_structural_rev(&mut self) {
+        self.structural_rev = next_transcript_rev();
+    }
+
     /// Verified append-only lineage proof for `Part::Text` at `(message, part)`.
     pub fn text_append_proof(&self, message: usize, part: usize) -> Option<TextAppendProof> {
         let Message::Assistant(a) = self.messages.get(message)? else { return None };
@@ -68,12 +97,25 @@ impl Transcript {
     }
 
     fn assistant_at(&mut self, id: &str) -> Option<(usize, &mut Assistant)> {
-        self.last_assistant_mut(|a| a.id == id)
+        let idx = self
+            .hot_index_of(id)
+            .filter(|&i| matches!(self.messages.get(i), Some(Message::Assistant(a)) if a.id == id))
+            .or_else(|| {
+                self.messages.iter().enumerate().rev().find_map(|(i, m)| match m {
+                    Message::Assistant(a) if a.id == id => Some(i),
+                    _ => None,
+                })
+            })?;
+        match self.messages.get_mut(idx) {
+            Some(Message::Assistant(a)) => Some((idx, a)),
+            _ => None,
+        }
     }
 
     fn with_assistant_mut(&mut self, id: &str, f: impl FnOnce(&mut Assistant)) -> Option<usize> {
         let (at, a) = self.assistant_at(id)?;
         f(a);
+        self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
         Some(at)
     }
 
@@ -85,10 +127,7 @@ impl Transcript {
             || matches!(last, Some(Message::User { .. }))
     }
 
-    /// The latest assistant step while it's unfinished: the reply whose calls are running. Only
-    /// the newest step can be; an older one left without its end (a stream that dropped) isn't
-    /// the one at work. It stops at the newest assistant step, so it reads a few messages at any
-    /// transcript size.
+    /// The latest assistant step while it's unfinished: the reply whose calls are running.
     pub fn open_reply(&self) -> Option<&Assistant> {
         self.messages.iter().rev().find_map(|m| match m {
             Message::Assistant(a) => Some(a),
@@ -99,10 +138,19 @@ impl Transcript {
     /// What a stream that drops now leaves mid-text: the assistant steps still open, and
     /// ([`UNSEEN`]) any step the drop hides the start of, until the next page read says.
     pub fn open_steps(&self) -> HashSet<String> {
-        self.messages.iter().filter_map(|m| match m {
-            Message::Assistant(a) if a.completed.is_none() && !a.has_error() => Some(a.id.clone()),
-            _ => None,
-        }).chain(std::iter::once(UNSEEN.to_owned())).collect()
+        self.index.with_synced(&self.messages, self.structural_rev, |idx| {
+            let mut out = HashSet::with_capacity(idx.open_step_count() + 1);
+            for &mi in idx.incomplete_steps() {
+                if let Some(Message::Assistant(a)) = self.messages.get(mi)
+                    && a.completed.is_none()
+                    && !a.has_error()
+                {
+                    out.insert(a.id.clone());
+                }
+            }
+            out.insert(UNSEEN.to_owned());
+            out
+        })
     }
 
     /// [`Transcript::apply_from`] after the stream dropped while the steps in `gapped` were open
@@ -168,15 +216,21 @@ impl Transcript {
             fresh.shrink_to_fit();
             self.append_proofs.step(AppendEvent::ClearAll);
             self.messages = fresh;
+            self.advance_structural_rev();
+            self.index.get_mut().rebuild(&self.messages, self.structural_rev);
             return 0;
         }
+        self.index.get_mut().ensure_synced(&self.messages, self.structural_rev);
         let mut changed = if unpacked { 0 } else { usize::MAX };
         let mut prev_idx: Option<usize> = None;
-        let mut index_map: Option<HashMap<String, usize>> = None;
         for mut m in fresh {
             let is_assistant = matches!(m, Message::Assistant(_));
             let after = prev_idx;
-            if let Some(index) = find_message_index(&self.messages, &mut index_map, m.id(), after) {
+            let hit_idx = after
+                .map(|a| a + 1)
+                .filter(|&next| self.messages.get(next).is_some_and(|o| o.id() == m.id()))
+                .or_else(|| self.index.get_mut().hot_index_of(m.id()));
+            if let Some(index) = hit_idx {
                 prev_idx = Some(index);
                 let slot = &mut self.messages[index];
                 let mut keep_streaming: Vec<(bool, usize)> = Vec::new();
@@ -247,7 +301,8 @@ impl Transcript {
                     self.append_proofs.step(AppendEvent::InvalidateMessage { msg_id: m.id() });
                 }
                 restamp_message(&mut m);
-                *slot = m;
+                let old = std::mem::replace(&mut self.messages[index], m);
+                self.index.get_mut().on_replace(index, &old, &self.messages, self.structural_rev);
                 changed = changed.min(index);
             } else {
                 if is_assistant {
@@ -256,31 +311,25 @@ impl Transcript {
                 }
                 // After the page's previous message, so a steered prompt stays where the server put it.
                 let at = after.map_or_else(|| self.messages.partition_point(|o| o.id() < m.id()), |a| a + 1);
-                if let Some(map) = &mut index_map {
-                    for v in map.values_mut() { if *v >= at { *v += 1; } }
-                    map.insert(m.id().to_owned(), at);
-                }
                 restamp_message(&mut m);
                 self.messages.insert(at, m);
+                self.index.get_mut().on_insert(at, &self.messages, self.structural_rev);
                 prev_idx = Some(at);
                 changed = changed.min(at);
             }
         }
+        if changed != usize::MAX {
+            self.advance_structural_rev();
+        }
         shrink_messages_slack(&mut self.messages, 8);
+        self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
         changed
     }
 
     /// How many messages show under a staged revert at `boundary`: those before `boundary`'s place
-    /// in the transcript. Message IDs do not sort in transcript order (queued prompts keep their
-    /// admission ID, automation prompts are `msg_aut_*`), so match the boundary itself first and
-    /// fall back to ID order only when the boundary is not loaded (`opencode#68219`).
+    /// in the transcript (`O(1)` via incremental index, `opencode#68219`).
     pub fn visible_len(&self, boundary: Option<&str>) -> usize {
-        let Some(b) = boundary else { return self.messages.len() };
-        self.messages
-            .iter()
-            .position(|m| m.id() == b)
-            .or_else(|| self.messages.iter().position(|m| m.id() >= b))
-            .unwrap_or(self.messages.len())
+        self.index.with_synced(&self.messages, self.structural_rev, |idx| idx.visible_len(&self.messages, boundary))
     }
 
     /// Whether event `ty` is handled by [`Transcript::apply`] / [`Transcript::apply_caught_from`].
@@ -316,27 +365,6 @@ impl Transcript {
 
     /// Applies one `/api/event` payload for this session; returns whether anything changed.
     pub fn apply(&mut self, ty: &str, d: &Value, now: i64) -> bool { self.apply_from(ty, d, now).is_some() }
-
-    /// Zero-DOM fast path for `session.tool.progress` carrying a raw JSON object `meta_raw`
-    /// (matches [`Self::apply_from`]'s `"session.tool.progress"` arm, including cold-chunk unpack
-    /// and the running-only guard).
-    pub fn apply_tool_progress_raw(&mut self, sid: &str, mid: &str, id: &str, meta_raw: &str) -> Option<usize> {
-        if sid != self.session.as_str() || !meta_raw.trim_start().starts_with('{') {
-            return None;
-        }
-        let unpacked = self.has_cold() && !mid.is_empty() && self.unpack_to_id(mid) > 0;
-        let hit = self.assistant_at(mid).and_then(|(msg_at, a)| {
-            let updated = a.parts.update_each(|_, p| {
-                if let Part::Tool(tool) = p && &*tool.id == id && tool.status == ToolStatus::Running {
-                    tool.payload.replace_metadata_raw(&tool.name, meta_raw);
-                    return true;
-                }
-                false
-            });
-            updated.then_some(msg_at)
-        });
-        if unpacked { Some(0) } else { hit }
-    }
 
     /// Applies one `/api/event` payload for this session; returns the earliest modified message
     /// index when anything changed (including any prior open/retrying assistant settled by
@@ -379,7 +407,9 @@ impl Transcript {
                         break;
                     }
                 }
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
                 self.messages.push(Message::User { id, text: super::ProseText::live(text) });
+                self.index.get_mut().on_push(was_synced, &self.messages, self.structural_rev);
                 Some(at)
             }
             "session.shell.started" => {
@@ -404,24 +434,29 @@ impl Transcript {
                     "time": { "created": now },
                 });
                 let failed = status == "timeout" || (status == "exited" && shell["exit"].as_i64().is_some_and(|e| e != 0));
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
                 self.messages.push(Message::Note {
                     text: format!("$ {command}"),
                     failed,
                     step: Box::new(tool::shell_step(&id, &msg)),
                     id,
                 });
+                self.index.get_mut().on_push(was_synced, &self.messages, self.structural_rev);
                 Some(at)
             }
             "session.shell.ended" => {
                 // `packages/client/src/solid/data.ts:1129-1139`: update matching composer shell message.
                 let shell = &d["shell"];
                 let shell_id = shell["id"].as_str().filter(|id| !id.is_empty())?;
-                let find_shell = |msgs: &[Message]| msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
-                    Message::Note { step, .. } if step.parts.iter().any(|p| matches!(p, Part::Tool(t) if t.payload.summary().shell_id() == Some(shell_id))) => Some(i),
-                    _ => None,
-                });
-                let unpacked = find_shell(&self.messages).is_none() && self.has_cold() && self.unpack_all() > 0;
-                let Some(at) = find_shell(&self.messages) else { return unpacked.then_some(0); };
+                let find_shell = |t: &Transcript| {
+                    let cached = t.index.with_synced(&t.messages, t.structural_rev, |i| i.user_shell_latest_index(shell_id));
+                    cached
+                        .filter(|&i| t.messages.get(i).is_some_and(|m| super::turn::user_shell_id(m) == Some(shell_id)))
+                        .or_else(|| t.messages.iter().enumerate().rev().find_map(|(i, m)| (super::turn::user_shell_id(m) == Some(shell_id)).then_some(i)))
+                };
+                let unpacked = find_shell(self).is_none() && self.has_cold() && self.unpack_all() > 0;
+                let Some(at) = find_shell(self) else { return unpacked.then_some(0); };
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
                 let Message::Note { failed, step, .. } = &mut self.messages[at] else { return unpacked.then_some(0); };
                 let status = shell["status"].as_str().unwrap_or("exited");
                 *failed = status == "timeout" || (status == "exited" && shell["exit"].as_i64().is_some_and(|e| e != 0));
@@ -439,6 +474,7 @@ impl Transcript {
                     }
                 });
                 if status != "running" { step.shrink_settled(); }
+                self.index.get_mut().on_meta_only(was_synced, &self.messages, self.structural_rev);
                 Some(if unpacked { 0 } else { at })
             }
             "session.step.started" => {
@@ -458,6 +494,7 @@ impl Transcript {
                         a.agent = agent.or(a.agent.take());
                         a.restamp_parts();
                         self.append_proofs.step(AppendEvent::InvalidateMessage { msg_id: &mid });
+                        self.index.get_mut().on_step_open_changed(true, at, &self.messages, self.structural_rev);
                         Some(at)
                     }
                     None => {
@@ -465,18 +502,28 @@ impl Transcript {
                         // (`packages/client/src/solid/data.ts:1163-1167`, `opencode#68113`), tracking
                         // the earliest modified message index so incremental caches invalidate it.
                         let mut low = self.messages.len();
-                        if let Some((idx, prev)) = self.last_assistant_mut(|a| a.completed.is_none()) {
-                            prev.completed = OptTimestamp::some(now);
-                            prev.shrink_settled();
-                            clear_streaming_message(&prev.id);
-                            low = low.min(idx);
+                        let orphan = self.index.with_synced(&self.messages, self.structural_rev, |i| i.incomplete_steps().last().copied());
+                        if let Some(idx) = orphan {
+                            let settled = if let Some(Message::Assistant(prev)) = self.messages.get_mut(idx)
+                                && prev.completed.is_none()
+                            {
+                                prev.completed = OptTimestamp::some(now);
+                                prev.shrink_settled();
+                                clear_streaming_message(&prev.id);
+                                true
+                            } else {
+                                false
+                            };
+                            if settled {
+                                low = low.min(idx);
+                                self.index.get_mut().on_step_open_changed(true, idx, &self.messages, self.structural_rev);
+                            }
                         }
-                        if let Some((idx, latest)) = self.last_assistant_mut(|_| true)
-                            && latest.take_retry().is_some()
-                        {
+                        if let Some((idx, latest)) = self.last_assistant_mut(|_| true) && latest.take_retry().is_some() {
                             low = low.min(idx);
                         }
                         self.messages.push(Message::Assistant(Assistant { id: mid, created: started, model, agent, ..Default::default() }));
+                        self.index.get_mut().on_push(true, &self.messages, self.structural_rev);
                         Some(low)
                     }
                 }
@@ -486,11 +533,15 @@ impl Transcript {
             "session.retry.scheduled" => self.with_assistant_mut(&mid, |a| a.set_retry(Retry::parse(d))),
             "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
                 // The run ends, as the idle message the server records says (a shutdown resumes it).
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
                 let before = self.messages.len();
                 clear_streaming_transcript(&self.messages);
                 self.append_proofs.step(AppendEvent::ClearAll);
+                self.advance_structural_rev();
+                self.index.get_mut().on_meta_only(was_synced, &self.messages, self.structural_rev);
                 let ending = !(ty == "session.execution.interrupted" && d["reason"] == "shutdown");
-                let mut low = (ending && self.apply_idle(d)).then_some(before);
+                let pushed_idle = ending && self.apply_idle(d);
+                let mut low = pushed_idle.then_some(before);
                 if let Some((idx, a)) = self.last_assistant_mut(|_| true) {
                     if ending { a.shrink_settled(); }
                     if a.take_retry().is_some() { low = Some(low.map_or(idx, |l| l.min(idx))); }
@@ -501,11 +552,22 @@ impl Transcript {
                     }
                     shrink_messages_slack(&mut self.messages, 8);
                 }
+                if pushed_idle {
+                    self.index.get_mut().on_push(true, &self.messages, self.structural_rev);
+                } else {
+                    self.index.get_mut().on_meta_only(was_synced, &self.messages, self.structural_rev);
+                }
                 low
             }
             ty if notice::is_notice_event(ty) => {
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
                 let at = self.messages.len();
-                self.apply_notice(ty, d).then_some(at)
+                if self.apply_notice(ty, d) {
+                    self.index.get_mut().on_push(was_synced, &self.messages, self.structural_rev);
+                    Some(at)
+                } else {
+                    None
+                }
             }
             "session.text.started" | "session.reasoning.started" => {
                 let (msg_at, a) = self.assistant_at(&mid)?;
@@ -524,6 +586,9 @@ impl Transcript {
                 if let Some(part_gen) = a.part_gen(idx) {
                     self.append_proofs.step(AppendEvent::Start { msg_id: &mid, part_idx: idx, part_gen, len: 0 });
                 }
+                if is_text {
+                    self.index.get_mut().on_assistant_text_changed(true, msg_at, &self.messages, self.structural_rev);
+                }
                 Some(msg_at)
             }
             "session.text.delta" | "session.reasoning.delta" => {
@@ -537,15 +602,11 @@ impl Transcript {
                         Some(Part::Text { text }) => {
                             // A part read mid-stream came back empty and missed earlier deltas; wait
                             // for `session.text.ended`'s full text (`data.ts:1239`, `opencode#68097`).
-                            if !is_streaming(&mid, want_text, ord) && text.is_empty() {
-                                return None;
-                            }
+                            if !is_streaming(&mid, want_text, ord) && text.is_empty() { return None; }
                             (a.part_gen(k), text.len())
                         }
                         Some(Part::Reasoning { text, .. }) => {
-                            if !is_streaming(&mid, want_text, ord) && text.is_empty() {
-                                return None;
-                            }
+                            if !is_streaming(&mid, want_text, ord) && text.is_empty() { return None; }
                             (a.part_gen(k), text.len())
                         }
                         _ => unreachable!(),
@@ -561,14 +622,15 @@ impl Transcript {
                         });
                     }
                 } else {
-                    if !is_streaming(&mid, want_text, ord) {
-                        return None;
-                    }
+                    if !is_streaming(&mid, want_text, ord) { return None; }
                     let idx = a.parts.len();
                     a.push_part(new_stream_part(want_text, delta.to_owned(), now, OptTimestamp::NONE));
                     if let Some(part_gen) = a.part_gen(idx) {
                         self.append_proofs.step(AppendEvent::Start { msg_id: &mid, part_idx: idx, part_gen, len: delta.len() });
                     }
+                }
+                if want_text {
+                    self.index.get_mut().on_assistant_text_changed(true, msg_at, &self.messages, self.structural_rev);
                 }
                 Some(msg_at)
             }
@@ -583,26 +645,18 @@ impl Transcript {
                     let mut final_len = 0usize;
                     a.parts.update(k, |part| match part {
                         Part::Text { text } => {
-                            if let Some(f) = full {
-                                text.replace_live(f.to_owned());
-                            }
+                            if let Some(f) = full { text.replace_live(f.to_owned()); }
                             text.shrink_live_slack();
                             final_len = text.len();
                         }
                         Part::Reasoning { text, completed, .. } => {
-                            if let Some(f) = full {
-                                text.set_settled(f);
-                            } else {
-                                text.settle();
-                            }
+                            if let Some(f) = full { text.set_settled(f); } else { text.settle(); }
                             *completed = OptTimestamp::some(now);
                             final_len = text.len();
                         }
                         Part::Tool(_) => {}
                     });
-                    if want_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) {
-                        a.set_text_phase(k, phase);
-                    }
+                    if want_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) { a.set_text_phase(k, phase); }
                     let after_gen = (!had_full).then(|| a.part_gen(k)).flatten();
                     if had_full {
                         self.append_proofs.step(AppendEvent::InvalidatePart { msg_id: &mid, part_idx: k });
@@ -615,111 +669,70 @@ impl Transcript {
                     let part = if want_text {
                         Part::Text { text: super::ProseText::live(f.to_owned()) }
                     } else {
-                        Part::Reasoning {
-                            text: super::ReasoningText::settled(f),
-                            started: now,
-                            completed: OptTimestamp::some(now),
-                        }
+                        Part::Reasoning { text: super::ReasoningText::settled(f), started: now, completed: OptTimestamp::some(now) }
                     };
                     a.push_part(part);
-                    if want_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) {
-                        a.set_text_phase(idx, phase);
-                    }
+                    if want_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) { a.set_text_phase(idx, phase); }
                     self.append_proofs.step(AppendEvent::InvalidatePart { msg_id: &mid, part_idx: idx });
+                }
+                if want_text {
+                    self.index.get_mut().on_assistant_text_changed(true, msg_at, &self.messages, self.structural_rev);
                 }
                 Some(msg_at)
             }
-            "session.tool.input.started" | "session.tool.called" => self.with_assistant_mut(&mid, |a| {
-                let id = d["id"].as_str().unwrap_or("");
-                let called = ty == "session.tool.called";
-                match a.parts.iter().position(|p| matches!(p, Part::Tool(t) if &*t.id == id)) {
-                    Some(pi) if called => {
-                        a.parts.update(pi, |part| {
-                            if let Part::Tool(tool) = part {
-                                tool.status = ToolStatus::Running;
-                                // `packages/client/src/solid/data.ts:1254-1261`: record when the tool began running.
-                                tool.payload.set_called(&tool.name, &d["input"], now);
-                            }
-                        });
+            "session.tool.input.started" | "session.tool.called" => self.apply_tool_started_or_called(&mid, ty, d, now),
+            "session.tool.progress" => self.apply_tool_progress_value(&mid, d),
+            "session.tool.success" | "session.tool.failed" => self.apply_tool_finished_value(&mid, ty, d),
+            "session.step.ended" | "session.step.failed" => {
+                let hit = self.with_assistant_mut(&mid, |a| {
+                    clear_streaming_message(&mid);
+                    a.completed = OptTimestamp::some(d["eventCreated"].as_i64().unwrap_or(now));
+                    a.cost = d["cost"].as_f64().unwrap_or(a.cost);
+                    if d["tokens"].is_object() { a.set_tokens(Some(Tokens::parse(&d["tokens"]))); }
+                    a.set_retry(None);
+                    if d["files"].is_array() { a.set_changed(strings(&d["files"])); }
+                    if ty == "session.step.failed" {
+                        a.set_error(Some(d["error"]["message"].as_str().unwrap_or("The step failed").to_owned()));
+                        a.set_failure(StepError::parse(&d["error"]));
                     }
-                    Some(_) => {}
-                    None => {
-                        let name = d["name"].as_str().unwrap_or("");
-                        let payload = ToolPayload::from_values(name, &d["input"], &Value::Null, None, None, called.then_some(now));
-                        a.push_part(Part::tool(
-                            id, name, if called { ToolStatus::Running } else { ToolStatus::Pending }, Vec::new(), payload,
-                        ));
-                    }
-                }
-            }),
-            "session.tool.progress" => {
-                let (msg_at, a) = self.assistant_at(&mid)?;
-                let id = d["id"].as_str().unwrap_or("");
-                let hit = a.parts.update_each(|_, p| {
-                    // Progress counts only while the call runs, as the official reducer takes it:
-                    // a late report never rewrites a finished call (a completed script reading
-                    // as backgrounded).
-                    if let Part::Tool(tool) = p
-                        && &*tool.id == id
-                        && tool.status == ToolStatus::Running
-                        && d["metadata"].is_object()
-                    {
-                        tool.payload.replace_metadata(&tool.name, &d["metadata"]);
-                        return true;
-                    }
-                    false
+                    a.shrink_settled();
                 });
-                hit.then_some(msg_at)
+                if let Some(at) = hit {
+                    self.index.get_mut().on_step_open_changed(true, at, &self.messages, self.structural_rev);
+                }
+                hit
             }
-            "session.tool.success" | "session.tool.failed" => self.with_assistant_mut(&mid, |a| {
-                let id = d["id"].as_str().unwrap_or("");
-                let ok = ty == "session.tool.success";
-                a.parts.update_each(|_, p| {
-                    if let Part::Tool(tool) = p && &*tool.id == id {
-                        tool.status = if ok { ToolStatus::Completed } else { ToolStatus::Error };
-                        tool.payload.finish_call(
-                            &tool.name,
-                            d["metadata"].is_object().then_some(&d["metadata"]),
-                            (!ok).then_some(&d["error"]),
-                            &d["content"],
-                        );
-                        let got = parse_attachments(&d["content"]);
-                        if !got.is_empty() { tool.set_files(got); }
-                        return true;
-                    }
-                    false
-                });
-            }),
-            "session.step.ended" | "session.step.failed" => self.with_assistant_mut(&mid, |a| {
-                clear_streaming_message(&mid);
-                a.completed = OptTimestamp::some(d["eventCreated"].as_i64().unwrap_or(now));
-                a.cost = d["cost"].as_f64().unwrap_or(a.cost);
-                if d["tokens"].is_object() { a.set_tokens(Some(Tokens::parse(&d["tokens"]))); }
-                a.set_retry(None);
-                if d["files"].is_array() { a.set_changed(strings(&d["files"])); }
-                if ty == "session.step.failed" {
-                    a.set_error(Some(d["error"]["message"].as_str().unwrap_or("The step failed").to_owned()));
-                    a.set_failure(StepError::parse(&d["error"]));
-                }
-                a.shrink_settled();
-            }),
             "session.compaction.started" | "session.compaction.delta" | "session.compaction.ended" | "session.compaction.failed" => {
                 let (skip, unpacked) = if self.has_cold() { self.prepare_compaction_event(ty, d) } else { (false, false) };
                 if skip { return None; }
-                (compaction::apply(&mut self.messages, ty, d, now) || unpacked).then_some(0)
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
+                let before_len = self.messages.len();
+                let applied = compaction::apply(&mut self.messages, ty, d, now);
+                if self.messages.len() == before_len + 1 {
+                    self.index.get_mut().on_push(was_synced, &self.messages, self.structural_rev);
+                } else if self.messages.len() != before_len {
+                    self.index.get_mut().rebuild(&self.messages, self.structural_rev);
+                }
+                (applied || unpacked).then_some(0)
             }
             "session.revert.committed" => {
                 let Some(to) = d["to"].as_str() else { return None };
-                let unpacked = self.has_cold() && !self.messages.iter().any(|m| m.id() == to) && self.unpack_all() > 0;
+                let unpacked = self.has_cold() && !self.contains_hot_id(to) && self.unpack_to_id_for_revert(to) > 0;
                 // Message IDs do not sort in transcript order, so cut only at the boundary itself;
                 // an unloaded boundary is replaced on the next head read (`opencode#68219`).
-                let Some(at) = self.messages.iter().position(|m| m.id() == to) else {
+                let Some(at) = self.hot_index_of(to) else {
                     return unpacked.then_some(0);
                 };
+                let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
                 clear_streaming_transcript(&self.messages[at..]);
                 self.append_proofs.step(AppendEvent::InvalidateMessages(&self.messages[at..]));
+                if was_synced {
+                    self.index.get_mut().before_truncate(at, &self.messages);
+                }
+                self.advance_structural_rev();
                 self.messages.truncate(at);
                 shrink_messages_slack(&mut self.messages, 8);
+                self.index.get_mut().after_truncate(was_synced, at, &self.messages, self.structural_rev);
                 Some(0)
             }
             _ => None,
@@ -762,19 +775,6 @@ fn all_unique_non_empty(messages: &[Message]) -> bool {
     }
     let mut seen = HashSet::with_capacity(messages.len());
     messages.iter().all(|m| !m.id().is_empty() && seen.insert(m.id()))
-}
-
-fn find_message_index(messages: &[Message], index_map: &mut Option<HashMap<String, usize>>, id: &str, after: Option<usize>) -> Option<usize> {
-    if let Some(next) = after.map(|a| a + 1) && messages.get(next).is_some_and(|o| o.id() == id) { return Some(next); }
-    if let Some(map) = index_map.as_ref() { return map.get(id).copied(); }
-    let tail_start = messages.len().saturating_sub(64);
-    if let Some(off) = messages[tail_start..].iter().position(|o| o.id() == id) { return Some(tail_start + off); }
-    if tail_start == 0 { return None; }
-    let mut map = HashMap::with_capacity(messages.len());
-    for (i, m) in messages.iter().enumerate() { map.entry(m.id().to_owned()).or_insert(i); }
-    let found = map.get(id).copied();
-    *index_map = Some(map);
-    found
 }
 
 fn restamp_message(m: &mut Message) {

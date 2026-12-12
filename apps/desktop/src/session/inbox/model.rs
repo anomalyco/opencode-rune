@@ -18,12 +18,10 @@ use crate::{App, Route};
 
 mod archived;
 mod sections;
-mod settle;
 
 use self::archived::{load_archived, needs_archived};
 pub(crate) use self::archived::{ARCHIVED_LIMIT, Archive, parked_archived_readiness, reset_archived, retry_failed_archived};
 pub use self::sections::Sections;
-use self::settle::{Settle, SettleEffect, SettleEvent};
 
 /// Recent shows this many before Show more (`RECENT_LIMIT`).
 pub const RECENT_LIMIT: usize = 10;
@@ -285,8 +283,9 @@ pub struct SidebarInboxState {
     /// The archives and unarchives sent and not answered yet.
     pub(crate) moves: super::moves::Moves,
     /// The root sessions of each server the window isn't checked out on, in listing order, as of
-    /// its last checkout (`snap`).
-    pub(super) servers: Vec<(ServerKey, Vec<Row>)>,
+    /// its last checkout (`snap`), paired with a monotonic `other_servers_gen` counter bumped
+    /// strictly on mutation so `other_servers_hash` stays O(1).
+    pub(super) servers: ParkedServers,
     /// Version stamp of each server's last `snap`, skipping unchanged rebuilds during `runtime::poll`.
     /// Stored behind `RefCell` so no-op snapshots record their stamp without bumping `Tracked`.
     pub(super) snap_stamps: std::cell::RefCell<HashMap<ServerKey, super::snap::SnapStamp>>,
@@ -294,8 +293,6 @@ pub struct SidebarInboxState {
     pub(super) servers_order_ver: std::cell::Cell<Option<u64>>,
     /// Another server's rows changed since the inbox last drew.
     pub(crate) redraw: bool,
-    /// The first load, which shows Desktop's loader in the inbox's place.
-    settle: Settle,
     /// The rows in order, as last read (`inbox_order`), and the reading whose folders went
     /// to the branch reads.
     pub(crate) order: crate::inbox_order::Kept,
@@ -312,35 +309,80 @@ enum TickWake { #[default] Idle, Armed { due_ms: i64, due_clock: f64 } }
 /// Branch lookups each run git on the server, so a few at a time (`BRANCH_BATCH`).
 pub use super::branches::Branches;
 
+/// Cached non-active-server inbox snapshots with an O(1) monotonic generation counter bumped
+/// strictly when `servers` mutates (`DerefMut` / `IndexMut`), replacing per-poll string hashing.
+#[derive(Default)]
+pub(super) struct ParkedServers {
+    list: Vec<(ServerKey, Vec<Row>)>,
+    other_servers_gen: u64,
+}
+
+impl ParkedServers {
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.other_servers_gen
+    }
+}
+
+impl std::ops::Deref for ParkedServers {
+    type Target = Vec<(ServerKey, Vec<Row>)>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for ParkedServers {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.other_servers_gen = self.other_servers_gen.wrapping_add(1);
+        &mut self.list
+    }
+}
+
+impl std::ops::Index<usize> for ParkedServers {
+    type Output = (ServerKey, Vec<Row>);
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.list[index]
+    }
+}
+
+impl std::ops::IndexMut<usize> for ParkedServers {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.other_servers_gen = self.other_servers_gen.wrapping_add(1);
+        &mut self.list[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a ParkedServers {
+    type Item = &'a (ServerKey, Vec<Row>);
+    type IntoIter = std::slice::Iter<'a, (ServerKey, Vec<Row>)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
 impl SidebarInboxState {
-    /// What of the other servers' rows a row's place depends on (`inbox_order`).
+    /// O(1) generation stamp over the other servers' cached rows (`inbox_order`,
+    /// `sidebar::list_stamp`), bumped only when `servers` mutates.
     pub(crate) fn other_servers_hash(&self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-        for (server, rows) in &self.servers {
-            server.hash(h);
-            rows.len().hash(h);
-            for r in rows {
-                (
-                    &r.session.id,
-                    &r.session.title,
-                    &r.session.directory,
-                    r.session.updated,
-                    r.session.created,
-                    r.session.busy,
-                    r.session.idle,
-                    r.session.archived(),
-                    r.status,
-                    r.since,
-                )
-                    .hash(h);
-            }
-        }
+        self.servers.generation().hash(h);
     }
 
     /// Whether cached snapshots from non-active servers are present for multi-server Inbox.
     #[inline]
     pub(crate) fn has_other_servers(&self) -> bool {
         !self.servers.is_empty()
+    }
+
+    /// Whether any cached non-active server snapshot currently holds at least one row.
+    #[inline]
+    pub(crate) fn has_other_server_rows(&self) -> bool {
+        self.servers.iter().any(|(_, rows)| !rows.is_empty())
     }
 
     /// Descending `(active_ms, settled_ts)` timestamps of cached non-active-server rows so
@@ -365,31 +407,6 @@ impl SidebarInboxState {
 
     /// A request arrived live at `at`.
     pub fn asked(&mut self, id: &str, at: i64) { self.asked.entry(id.to_owned()).or_insert(at); }
-    /// Whether the inbox still shows its loader.
-    pub fn loading(&self) -> bool { matches!(self.settle, Settle::Loading { .. }) }
-    /// The server's session list arrived.
-    pub fn heard_sessions(&mut self) { self.settle.step(SettleEvent::HeardSessions); }
-    pub fn settled(&self) -> bool { matches!(self.settle, Settle::Settled) }
-    /// A session's pending requests arrived.
-    pub fn heard_pending(&mut self, session: &str) -> bool { matches!(self.settle.step(SettleEvent::HeardPending(session)), SettleEffect::PendingAdded) }
-
-    /// Starts or finishes the first load at `now` (wall ms), waiting on the requests of the
-    /// `working` roots: a source with nothing to wait for (a fixture) settles at once. True when
-    /// the loader goes.
-    fn settle(&mut self, live: bool, working: &[String], now: i64, tx: &mut Tx) -> bool {
-        match self.settle.step(SettleEvent::Sync { live, working, now }) {
-            SettleEffect::WakeAfter(after) => { tx.wake_after(after); false }
-            SettleEffect::Settled => true,
-            SettleEffect::None | SettleEffect::PendingAdded => false,
-        }
-    }
-}
-
-/// The first load's settling, now rather than at the next poll.
-pub fn settle_now(s: &mut App, tx: &mut Tx) -> bool {
-    if s.sidebar_inbox.settled() { return false; }
-    let (live, working) = (s.live(), s.inbox_request_ids());
-    s.sidebar_inbox.settle(live, &working, *s.now_ms, tx)
 }
 
 /// The inbox's clock: ages tick each second while something works and each minute otherwise,
@@ -420,20 +437,22 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         if draft_dir.is_none() && hovered.is_none() && revealed.is_empty() && nav_dirs.is_empty() { return archived; }
         return archived | sync_branches(s, draft_dir, hovered.into_iter().chain(revealed).chain(nav_dirs), now, tx);
     }
-    // A working root's pending requests load in `session_status::poll`, so a run waiting on a
-    // person shows in Needs attention rather than Working (`inbox-settle-machine`).
+    // A working root's pending requests load in `session_status::poll`, promoting any waiting
+    // run from Working to Needs attention reactively once `/permission` and `/form` land
+    // (intentional latency improvement over official `packages/app/src/shell/titlebar/inbox.tsx:538, 731-734`,
+    // which still gates rendering on its 10 s `inbox.loading()` settle machine).
     // Read first: writing the inbox's state every poll would build the sidebar again each frame.
     if s.sidebar_inbox.focus_next.is_some() && let Some((key, ring)) = s.sidebar_inbox.focus_next.take() {
         tx.focus(key, ring);
     }
-    let mut changed = super::cutoff::reconcile_app(s) | settle_now(s, tx);
+    let mut changed = super::cutoff::reconcile_app(s);
     if s.sidebar_inbox.redraw {
         s.sidebar_inbox.redraw = false;
         changed = true;
     }
     changed |= load_archived(s, now, tx);
-    s.record_inbox_shown();
     let order = s.inbox_order();
+    s.record_inbox_shown_with(&order);
     let working = order.rows.iter().any(|r| r.working);
     // The rows' folders go to the branch reads once per reading of the rows, not every poll.
     // Check untracked so idle polls never bump `Tracked`, and write through `DerefMut` when

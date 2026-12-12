@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use opencode_kit::client::{Incoming, Request};
 use opencode_kit::model::Transcript;
@@ -18,11 +19,12 @@ mod child_summary;
 mod edits;
 pub mod incoming;
 mod invalidate;
+mod react;
 pub mod stream;
 mod tool_progress;
 
 pub(crate) use edits::TranscriptEdits;
-pub(crate) use tool_progress::{RawToolProgress, rc_heard_bytes};
+pub(crate) use tool_progress::{RawPreparedTool, RawToolProgress, rc_heard_bytes};
 
 /// A stream message after `apply_shared`, for each window's `react`.
 pub enum Heard {
@@ -59,9 +61,12 @@ pub(crate) static STREAM_GAPS: opencode_kernel::Slot<StreamGaps> = opencode_kern
 
 pub struct StreamEvent {
     pub ty: String,
-    pub data: Value,
+    pub data: Arc<Value>,
     /// Deferred raw `session.tool.progress` payload materialized lazily only on windows that listen.
     pub raw_progress: Option<Box<RawToolProgress>>,
+    /// Deferred lossless `session.tool.{called,success,failed}` wire payload materialized lazily
+    /// only on windows where a running/dormant plugin or fixture recorder listens.
+    pub prepared_tool: Option<Box<RawPreparedTool>>,
     pub done: Done,
     /// The notification and the sound the event calls for, which one window posts or plays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -103,6 +108,10 @@ pub struct Done {
     pub inbox_notice: bool,
     /// The delivered item occupied the queue, not a Pending row in the transcript.
     pub queued_delivery: bool,
+    /// The timeline row and face a queued delivery mounts (`u-{id}`/`u-{id}/bubble`, or
+    /// `ui-{id}`/`ui-{id}/attachments` for files alone), read while the inbox still held the
+    /// item so the flight and the tray's room hand off to the row that actually mounts.
+    pub queued_face: Option<crate::queue::TimelineEnds>,
     /// The delivered item was a Pending steer under the run's tail.
     pub steer_delivery: bool,
     /// A revert's mark moved.
@@ -122,6 +131,8 @@ pub struct Done {
     pub project: bool,
     /// Session and descendant IDs removed by `session.deleted`.
     pub deleted: Vec<String>,
+    /// First surviving ancestor of a deleted session, snapshotted before `apply_deleted` prunes `sessions`.
+    pub(crate) deleted_parent: Option<String>,
 }
 
 /// A session-scoped live event that changes what the open timeline shows, its tail included: a
@@ -167,27 +178,60 @@ impl App {
     /// A stream message into the server's copy for this window alone (fixtures, direct replies).
     pub(crate) fn apply_shared(&mut self, m: Incoming) -> Heard {
         let keep_meta = self.wants_tool_progress_meta();
-        self.apply_shared_for_peer(m, keep_meta)
+        let keep_tool_data = self.wants_tool_event_data();
+        self.apply_shared_for_peer(m, keep_meta, keep_tool_data)
     }
 
     /// A stream message into the server's copy, once (`windows::peer::heard`), keeping raw
-    /// `session.tool.progress` metadata when `keep_tool_progress_meta` is true for any peer window.
-    pub(crate) fn apply_shared_for_peer(&mut self, m: Incoming, keep_tool_progress_meta: bool) -> Heard {
+    /// `session.tool.progress` metadata when `keep_tool_progress_meta` is true and lossless tool
+    /// event wire data when `keep_tool_event_data` is true for any peer window.
+    pub(crate) fn apply_shared_for_peer(
+        &mut self,
+        m: Incoming,
+        keep_tool_progress_meta: bool,
+        keep_tool_event_data: bool,
+    ) -> Heard {
         match m {
-            Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
-                self.apply_tool_progress_shared(
-                    session_id, assistant_message_id, id, location, raw_metadata, keep_tool_progress_meta,
-                )
-            }
+            Incoming::ToolProgress {
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+                prepared,
+            } => self.apply_tool_progress_shared(
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+                prepared,
+                keep_tool_progress_meta,
+            ),
+            Incoming::ToolEvent(ev) => self.apply_tool_event_shared(ev, keep_tool_event_data),
             Incoming::Event { ty, mut data } => {
                 let done = self.apply_event_shared(&ty, &data);
                 if ty == "session.tool.progress" {
                     tool_progress::strip_tool_progress_metadata(&mut data, keep_tool_progress_meta);
                 }
-                Heard::Event(StreamEvent { ty, data, raw_progress: None, done, notice: Cell::default(), sound: Cell::default() })
+                Heard::Event(StreamEvent {
+                    ty,
+                    data: Arc::new(data),
+                    raw_progress: None,
+                    prepared_tool: None,
+                    done,
+                    notice: Cell::default(),
+                    sound: Cell::default(),
+                })
             }
             Incoming::Opened => { crate::reconnect::request_active(self, false); Heard::Message(Box::new(Incoming::Opened)) }
-            Incoming::Reconnected => { self.resync_shared(); Heard::Message(Box::new(Incoming::Reconnected)) }
+            // Arm `STREAM_GAPS` before any post-resync delta in the same batch is applied (crucial
+            // when deliberate lifecycle resyncs reopen at 0 ms without emitting `Incoming::StreamDown`).
+            Incoming::Reconnected => {
+                crate::reconnect::arm_stream_gaps(self);
+                self.resync_shared();
+                Heard::Message(Box::new(Incoming::Reconnected))
+            }
             other => Heard::Message(Box::new(other)),
         }
     }
@@ -202,99 +246,6 @@ impl App {
     pub(crate) fn live_event(&mut self, ty: String, data: Value, tx: &mut Tx) -> bool {
         let Heard::Event(e) = self.apply_shared(Incoming::Event { ty, data }) else { return false };
         self.react_live(&e, tx)
-    }
-
-    pub(crate) fn react_live(&mut self, e: &StreamEvent, tx: &mut Tx) -> bool {
-        let ty = e.ty.as_str();
-        // Promote a pending start as soon as the server emits any event for its session ID
-        // (or roll it back quietly if the server deleted it).
-        let mut promoted = false;
-        if ty.starts_with("session.") && let Some(id) = e.data["sessionID"].as_str() && !id.is_empty() {
-            promoted = self.note_start_event(ty, id, tx);
-        }
-        if !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Page)
-            && let Some(id) = e.data["sessionID"].as_str()
-            && self.showing_here(id)
-        {
-            // Opt Smooth timeline commits into motion when they open the queued-prompt tray, start
-            // a new streamed text block (linear reveal mask), or update tool-call counts (rolling
-            // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise. A Code
-            // Mode script's nested calls arrive as `session.tool.progress`, so its "Ran N
-            // commands" rolls only when progress animates too; a call that fails ends on
-            // `session.tool.failed` (`opencode_kit::model::transcript`, official `data.ts`).
-            let smooth = session_view::TimelineHost::smooth_timeline(self);
-            let delivery_open = |kind: &str| {
-                e.done.inbox && !e.done.transcript
-                    && ((ty == "session.inbox.enqueued" && e.data["item"]["type"] == "user" && e.data["item"]["delivery"] == kind)
-                        || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == kind))
-            };
-            let (queue_open, steer_open) = (delivery_open("queue"), delivery_open("steer"));
-            // A delivered steer's Pending fades as its prompt lands.
-            let animate = smooth && (queue_open || steer_open || e.done.inbox_notice || e.done.queued_delivery || e.done.steer_delivery
-                || (e.done.transcript && animates_transcript(ty)));
-            if animate { tx.animated(); }
-            if smooth && (queue_open || e.done.queued_delivery) { tx.follow_edge(); }
-            if smooth && e.done.inbox { tx.unclipped_flights(); }
-            // A queued delivery launches out of the tray into its new bubble while the tray
-            // collapses smoothly in lockstep with the timeline (only when pinned at the tail so a
-            // scrolled-up timeline never flies a bubble downward over the composer).
-            let from = if smooth
-                && e.done.queued_delivery
-                && e.data["sessionID"].as_str().is_some_and(|sid| self.timeline_fx.ends.at_end(sid))
-            {
-                if let Some(qid) = e.data["inboxID"].as_str() {
-                    tx.motion(opencode_ui::roll::SLIDE);
-                    let gate = session_view::TimelineHost::working_state(self).fades.launch(qid);
-                    tx.launch_gated(format!("queued-{qid}"), format!("u-{qid}/bubble"), gate);
-                }
-                e.data["inboxID"].as_str().map(|id| format!("u-{id}"))
-            } else {
-                None
-            };
-            let live = (e.done.transcript || e.done.inbox || e.done.status) && tail_event(ty);
-            let is_none = !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Live { .. } | TailChange::Page);
-            if from.is_some() || (live && is_none) {
-                let route = (*self.route).clone();
-                *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
-            }
-        }
-        self.react_with(e, Some(tx)) | promoted
-    }
-
-    fn showing_here(&self, sid: &str) -> bool {
-        matches!(&*self.route, Route::Session { server, id } if id == sid && *server == servers::runtime::current())
-    }
-
-    /// The shown session's tail changes without a stream event: Stop turns a run's actions back
-    /// to Send, and a resumed run turns them around again. Opt the tail in as a stream event does,
-    /// so the resized row glides on its springs instead of snapping.
-    pub(crate) fn tail_moves(&mut self, sid: &str) {
-        if !self.showing_here(sid) || matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Live { .. } | TailChange::Page) { return; }
-        let route = (*self.route).clone();
-        *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from: None };
-    }
-
-    pub(crate) fn tail_page(&mut self, sid: &str) {
-        if self.showing_here(sid) { *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Page; }
-    }
-
-    pub(crate) fn finish_tail_change(&mut self, tx: &mut Tx) {
-        if matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::None) { return; }
-        let TailChange::Live { route, from } = std::mem::take(self.kernel.slots.get_mut(&TAIL_CHANGE)) else { return };
-        let Route::Session { id, .. } = &route else { return };
-        // Only a step the drop left open is a gap: `UNSEEN` alone marks none yet.
-        let has_gap = self.kernel.slots.untracked(&STREAM_GAPS).0.get(id).is_some_and(|g| g.iter().any(|s| s != opencode_kit::model::UNSEEN));
-        if *self.route != route || !self.timeline_fx.ends.at_end(id) || self.timeline_fx.ends.due(id) || has_gap { return; }
-        let stack = format!("scroll-{id}/timeline");
-        if !session_view::TimelineHost::smooth_timeline(self) {
-            // The shipped live-row growth and reordering stay on in either presentation.
-            tx.grow_visible_tail(stack);
-            return;
-        }
-        // The tray's room is keyed inside the composer's region: the handoff names both, or
-        // Rune's key path finds no such panel and the row grows against a snapping viewport.
-        if let Some(from) = from { tx.grow_visible_tail_from(stack.clone(), from, "composer-dock/queue-room"); }
-        tx.grow_visible_tail_with_ink(stack);
     }
 
     fn apply_transcript_event(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> (bool, bool) {
@@ -338,6 +289,10 @@ impl App {
             let waiting = |i: &opencode_kit::model::Inbox, id: &str| i.waiting_notices().any(|n| n.id == id) || i.compaction.as_deref() == Some(id);
             let delivered = |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered" && in_inbox(&self.inboxes, of);
             done.queued_delivery = delivered(|i, id| i.queued().any(|item| item.id == id));
+            if done.queued_delivery && let Some(id) = data["inboxID"].as_str() {
+                let item = self.inboxes.get(sid).and_then(|i| i.items.iter().find(|i| i.id == id));
+                done.queued_face = item.and_then(crate::queue::delivered_ends);
+            }
             done.steer_delivery = delivered(|i, id| i.steering().any(|item| item.id == id));
             let compaction_delivery = delivered(|i, id| i.compaction.as_deref() == Some(id));
             let had_waiting = in_inbox(&self.inboxes, waiting);
@@ -352,21 +307,31 @@ impl App {
         done.selected = self.apply_selected(ty, data, sid);
         done.info = done.selected.as_ref().is_some_and(|s| s.has_durable) | self.apply_created(ty, data, sid, now) | self.apply_archive(ty, data, sid);
         if ty == "session.deleted" && !sid.is_empty() {
-            let (removed, deleted) = self.apply_deleted(sid);
-            (done.info, done.deleted) = (done.info | removed, deleted);
+            let (removed, deleted, deleted_parent) = self.apply_deleted(sid);
+            (done.info, done.deleted, done.deleted_parent) = (done.info | removed, deleted, deleted_parent);
         }
         if Transcript::may_apply(ty) {
             (done.transcript, done.child_summary) = self.apply_transcript_event(ty, data, sid, now);
         }
-        // An echo can land before its inbox delivery: it is the steer's row (fade: `react_live`).
-        if done.transcript && matches!(ty, "session.user.message" | "session.prompted")
+        // An echo can land before its inbox delivery: drop its inbox entry so it never mounts twice,
+        // and fly a queued delivery once from its strip row instead of replaying on the late delivery.
+        if done.transcript
+            && matches!(ty, "session.user.message" | "session.prompted")
             && let Some(id) = data["messageID"].as_str()
-            && self.inboxes.get(sid).is_some_and(|i| i.steering().any(|item| item.id == id))
-            && let Some(item) = self.inboxes.get_mut(sid).and_then(|i| i.remove(id))
+            && let Some(item) = crate::queue::prompt_delivered(self, sid, id)
         {
-            if !item.files.is_empty() { opencode_kit::model::set_user_files(id, item.files); }
             self.prune_empty_inbox(sid);
-            done.inbox = true; done.steer_delivery = true;
+            done.inbox = true;
+            match item.delivery {
+                opencode_kit::model::Delivery::Queue => {
+                    // `apply_transcript_event` mounted `Message::User` from wire `data["text"]`
+                    // (non-blank on path-attachment prompts even when `item.text` is empty).
+                    let has_words = data["text"].as_str().is_some_and(|t| !t.trim().is_empty());
+                    done.queued_delivery = true;
+                    done.queued_face = crate::queue::ends_for(&item.id, has_words, !item.files.is_empty());
+                }
+                opencode_kit::model::Delivery::Steer => done.steer_delivery = true,
+            }
         }
         if !sid.is_empty()
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
@@ -456,7 +421,7 @@ impl App {
                 let resolved = old.max(incoming);
                 let changed = resolved != old;
                 if changed {
-                    self.write_session_meta_at(idx, |s| s.viewed = resolved);
+                    crate::session_viewed::set_viewed_at(self, idx, resolved);
                 }
                 if incoming.is_some() && !rune::Tracked::untracked(&self.sessions)[idx].unread() {
                     let root = self.root_of(sid).to_owned();
@@ -546,189 +511,6 @@ impl App {
             .is_some_and(|shown| shown == sid || self.root_of(shown) == self.root_of(sid))
     }
 
-    /// An event the server's copy took, in this window: what it shows and does. True when its
-    /// view changed.
-    pub(crate) fn react(&mut self, e: &StreamEvent) -> bool { self.react_with(e, None) }
-
-    fn react_with(&mut self, e: &StreamEvent, tx: Option<&mut Tx>) -> bool {
-        let (ty, data, done) = (e.ty.as_str(), &e.data, &e.done);
-        let sid = data["sessionID"].as_str().unwrap_or("");
-        if let Some(raw) = e.raw_progress.as_deref() {
-            if self.wants_tool_progress_meta() && let Some(full) = raw.materialize_data(sid) {
-                if matches!(rune::Tracked::untracked(&self.source), Source::Fixture) {
-                    self.fixture_run.served.record(ty, &full);
-                }
-                crate::plugin_host::server_event(self, ty, &full);
-                opencode_ui::drop_off_ui(full);
-            }
-        } else {
-            if matches!(*self.source, Source::Fixture) { self.fixture_run.served.record(ty, data); }
-            crate::plugin_host::server_event(self, ty, data);
-        }
-        if matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.tool.progress") {
-            crate::speech::event(self, ty, data, sid);
-            let shows_family = (ty == "session.text.delta").then(|| {
-                let shows = self.shows_transcript(sid);
-                if shows { crate::telemetry::streamed(&self.window.id, sid, data); }
-                shows
-            });
-            return done.transcript
-                && (self.showing_transcript_directly(sid)
-                    || (done.child_summary && shows_family.unwrap_or_else(|| self.shows_transcript(sid))));
-        }
-        let mut changed = (is_execution_ended(ty) || matches!(ty, "session.tool.called" | "session.reasoning.started" | "session.execution.started"))
-            && self.note_agent(ty, data, sid);
-        changed |= crate::subagents::marks::event(self, ty, data, sid, &done.deleted);
-        changed |= done.status | self.status_landed(ty, data) | self.note_review_event(ty, data);
-        crate::files::watch::on_event(self, ty, data, sid);
-        if ty.starts_with("pty.") || ty.starts_with("persistent-pty.") { changed |= self.apply_pty_event(ty, data); }
-        if matches!(ty, "session.execution.succeeded" | "session.execution.failed" | "permission.asked" | "form.created") {
-            crate::notifications::event(self, e, sid);
-            crate::sounds::event(self, e, sid);
-        }
-        crate::speech::event(self, ty, data, sid);
-        if ty.starts_with("session.inbox.") && !sid.is_empty() {
-            let landed = self.inbox_landed(ty, data, sid);
-            if landed { self.tail_moves(sid); }
-            changed |= done.inbox | landed;
-            crate::background::admitted(self, ty, data, sid);
-        }
-        if ty.starts_with("shell.") { changed |= crate::subagents::shells::event(self, ty, data); }
-        if opencode_kit::model::is_job_event(ty) { changed |= crate::subagents::jobs::event(self, ty, data); }
-        if ty.starts_with("session.revert.") && !sid.is_empty() {
-            changed |= done.revert | self.revert_landed(ty, data, sid);
-            if done.reread_inbox { self.reread_inbox(sid); }
-        }
-        if !sid.is_empty() { self.pages_on_history_event(ty, sid); }
-        if let Some(selected) = &done.selected { self.selected_landed(sid, selected); }
-        changed |= done.info || (done.usage_only && self.shows_session_usage(sid));
-        // What the tab saved of its session (its folder) follows the move.
-        if ty == "session.moved" && done.info { self.note_tab_titles(); self.ensure_session_worktrees(sid, true); }
-        if matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") { self.session_search.invalidate(); }
-        if matches!(ty, "session.deleted" | "session.archived" | "session.unarchived" | "session.created" | "session.renamed" | "session.moved") {
-            changed |= self.sync_home_project_sessions_event(&servers::runtime::active(self).clone(), ty, data, &done.deleted);
-        }
-        // A transcript shows only in its own family's page, and a child's steady text/reasoning
-        // deltas leave its parent card unchanged unless the child itself is open.
-        changed |= done.transcript && (self.showing_transcript_directly(sid) || (done.child_summary && self.shows_transcript(sid)));
-        if ty == "session.step.failed" {
-            changed |= crate::free_limit::on_step_failed(self, data);
-            if matches!(&*self.route, Route::Session { id, .. } if id.as_str() == sid) {
-                changed |= crate::connect::on_step_failed(self, data);
-                changed |= crate::rewind::take_back::recall_on_limit(self, sid, data);
-            }
-        }
-        changed |= crate::go_limit::on_event(self, ty, sid, data, &done.deleted, done.selected.is_some());
-        if !sid.is_empty() {
-            let reloads = &self.kernel.slots.untracked(&STREAM_GAPS).1;
-            match ty {
-                "session.execution.started" | "session.inbox.delivered" | "session.prompted" | "session.user.message"
-                    if self.showing_here(sid) || rune::Tracked::untracked(&self.transcripts).contains_key(sid) =>
-                {
-                    let mut set = reloads.borrow_mut();
-                    if set.len() >= 64 { set.retain(|id| rune::Tracked::untracked(&self.transcripts).contains_key(id)); }
-                    set.insert(sid.to_owned());
-                }
-                "session.deleted" => {
-                    let mut set = reloads.borrow_mut();
-                    set.remove(sid);
-                    for del in &done.deleted { set.remove(del); }
-                }
-                t if is_execution_ended(t) && !is_shutdown_interrupt(ty, data) => { reloads.borrow_mut().remove(sid); }
-                "session.step.started" if self.showing_here(sid) => {
-                    // Re-read only on the first step after a new execution, prompt, or inbox delivery,
-                    // or when not yet synced/running or recovering from a stream gap.
-                    let prompted = reloads.borrow_mut().remove(sid);
-                    if prompted || !rune::Tracked::untracked(&self.running).contains(sid)
-                        || !rune::Tracked::untracked(&self.transcripts).contains_key(sid)
-                        || !self.pages.sync.live(sid) || self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(sid)
-                    {
-                        self.reload_session(sid);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if ty == "worktree.updated" && let Some(project) = data["projectID"].as_str() { self.worktree_updated(project); }
-        if ty == "plugin.updated" {
-            crate::settings::pages::extensions::on_plugin_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, data["eventLocation"]["directory"].as_str());
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        match ty {
-            "plugin.updated" => {
-                let srv = servers::runtime::active(self).clone();
-                crate::surfaces::browser::rpc::on_plugin_updated(self, &srv);
-            }
-            t if t == opencode_kit::browser_rpc::CONTROL_EVENT => {
-                let srv = servers::runtime::active(self).clone();
-                crate::surfaces::browser::rpc::on_control_event(self, &srv, data);
-                changed = true;
-            }
-            "session.created" | "session.moved" | "session.deleted" if !sid.is_empty() => {
-                let srv = servers::runtime::active(self).clone();
-                crate::surfaces::browser::rpc::on_session_lifecycle(self, &srv, ty, sid);
-            }
-            "location.shutdown" => {
-                if let Some(dir) = data["eventLocation"]["directory"].as_str().filter(|d| !d.is_empty()) {
-                    let srv = servers::runtime::active(self).clone();
-                    crate::surfaces::browser::rpc::on_location_shutdown(self, &srv, dir);
-                }
-            }
-            _ => {}
-        }
-        changed |= self.invalidate_catalogs_on_event(ty, data, tx);
-        changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
-        if done.project || done.renamed { self.session_search.invalidate(); changed = true; }
-        changed
-    }
-
-    /// After `apply_status`, in this window: its sidebar's request times, its question dock and
-    /// replies on their way. A focused window reports the open session's new idle mark viewed
-    /// (`session_viewed::poll`).
-    fn status_landed(&mut self, ty: &str, data: &Value) -> bool {
-        match ty {
-            "vcs.branch.updated" => {
-                let Some(dir) = data["eventLocation"]["directory"].as_str() else { return false };
-                let branch = data["branch"].as_str().map(str::to_owned);
-                let server = servers::runtime::active(self).clone();
-                let detached = branch.as_deref().is_none_or(str::is_empty);
-                self.sidebar_inbox.branches.updated_vcs(&server, dir, branch.clone(), detached);
-                crate::view::location_card::branch_updated(self, &server, dir, branch.clone());
-                self.note_review_branch_updated(dir, branch);
-                true
-            }
-            "permission.asked" | "form.created" => {
-                let id = if data["form"].is_object() { &data["form"]["id"] } else { &data["id"] };
-                if let Some(id) = id.as_str() { self.sidebar_inbox.asked(id, event_ms(data, *self.now_ms)); }
-                false
-            }
-            "permission.replied" | "form.replied" | "form.cancelled" => {
-                let rid = reply_request_id(ty, data);
-                self.kernel.slots.get_mut(&crate::question::QUESTION).forget(rid);
-                self.kernel.slots.get_mut(&crate::permission::PERMISSION_SENT).0.remove(rid);
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// After `apply_revert`, in this window: a revert it asked for keeps its own mark over a
-    /// stale event's.
-    fn revert_landed(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
-        if let Some(next) = crate::rewind::landed(self, ty, data, sid)
-            && let Some(idx) = self.session_index(sid)
-            && rune::Tracked::untracked(&self.sessions)[idx].revert() != next.as_deref()
-        {
-            let boundary = next.clone();
-            self.write_session_meta_at(idx, |info| info.set_revert(next));
-            if let Some(b) = boundary.as_deref() { self.unpack_cold_for_revert(sid, b); }
-            crate::windows::peer::touch(self);
-            return true;
-        }
-        false
-    }
-
     /// Records newly created child sessions synchronously on the SSE stream so `has_running_child`,
     /// `root_of`, and family status know `parent` before the server read settles, then fetches the
     /// authoritative `SessionInfo` (`packages/client/src/solid/data.ts:901-905` calls `session.sync`).
@@ -753,12 +535,6 @@ impl App {
             model: opencode_kit::model::intern_model_opt(opencode_kit::model::ModelRef::parse(&data["model"])),
             agent: opencode_kit::model::intern_agent_opt(data["agent"].as_str().unwrap_or("")),
             created,
-            cold: opencode_kit::model::SessionCold::pack(
-                None,
-                None,
-                opencode_kit::model::OptTimestamp::NONE,
-                opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
-            ),
             browser: opencode_kit::model::BrowserGrant::of(&data["permissions"]),
             ..Default::default()
         });
@@ -766,19 +542,12 @@ impl App {
         true
     }
 
-    /// Archives and metadata changed from other clients (`inbox-archive.ts`, `opencode#67546`).
+    /// Archives changed from other clients (`inbox-archive.ts`, `opencode#67546`).
     fn apply_archive(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         match ty {
             "session.unarchived" => {
                 self.unarchive_session_locally(sid);
                 if self.session(sid).is_none() { self.fetch_info(sid); return false; }
-                true
-            }
-            "session.metadata.updated" => {
-                let Some(idx) = self.session_index(sid) else { return false };
-                let next = opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]);
-                if *rune::Tracked::untracked(&self.sessions)[idx].metadata() == next { return false; }
-                self.write_session_meta_at(idx, |s| s.set_metadata(next));
                 true
             }
             "session.archived" => {

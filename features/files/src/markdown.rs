@@ -1,11 +1,12 @@
 //! Markdown files read as prose in the file viewer: drawn with the replies' renderer and look,
-//! virtualized by verified top-level document structure above [`MIN_VIRTUAL_BLOCKS`], with a
+//! virtualized by verified document structure and rendering cost, with a
 //! toolbar toggle to the source, ⌘F over the rendered text, and persisted wrap defaults.
 
 mod actions;
 mod blocks;
 mod cache;
 mod index;
+mod tables;
 mod virtualize;
 
 use std::cell::Cell;
@@ -23,17 +24,24 @@ use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 pub use actions::{file_find_step, scroll_to_heading, set_file_wrap, sync_rendered_find, toggle_rendered};
-pub use cache::{has_trimmable_cache, rest_trim_cache};
+pub(crate) use cache::{has_pending_fence_syntax, install_prebuilt_plan, step_pending_fence_syntax};
+pub use cache::{evict_doc, evict_session, has_trimmable_cache, rest_trim_cache};
 pub use index::MIN_VIRTUAL_BLOCKS;
+pub(crate) use index::{PrebuiltPlan, precompute_plan};
 
 use crate::{FilesHost, FilesPane, SessionFiles};
 use cache::PreparedDoc;
+
+/// Parse dialect for rendered Markdown files: enables clickable HTTP(S) URLs inside inline code
+/// spans while keeping parse caches unified across rendering, block indexing, and ⌘F search.
+pub(crate) const DIALECT: rune_kit::markdown::Dialect =
+    rune_kit::markdown::Dialect::new().autolink_code(true);
 
 /// The rendered column's width: a comfortable line for reading.
 pub const READ_W: f32 = 720.0;
 
 /// Bigger Markdown files open as source by default (`PreviewMode::Auto`), while explicit
-/// `Preview` renders documents of any size with block virtualization above [`MIN_VIRTUAL_BLOCKS`].
+/// `Preview` renders documents of any size with cost-based block virtualization.
 pub use opencode_code_view::data::RENDER_LIMIT;
 
 /// Storage namespace for persisted per-kind line wrap preferences.
@@ -113,6 +121,7 @@ pub struct MdView {
     /// Kit's pick, rendered (`Preview`) or source (`Source`); `Auto` is rendered up to [`RENDER_LIMIT`].
     pub mode: PreviewMode,
     applied: String,
+    applied_mermaid_gen: u64,
     /// Matches in the rendered body (`frontmatter::split`'s `body`), not the file's text.
     pub matches: Vec<Vec<Range<usize>>>,
     pub active: usize,
@@ -126,6 +135,7 @@ impl MdView {
     /// `mode` and `properties`.
     pub(crate) fn clear_find(&mut self) {
         self.applied.clear();
+        self.applied_mermaid_gen = 0;
         self.matches.clear();
         self.active = 0;
         if let Some(id) = self.virtual_slot.take() {
@@ -319,24 +329,30 @@ pub(super) struct MdSliceOpts<M> {
     pub join_outer_selection: bool,
 }
 
-/// Shared `rune_kit::Markdown` builder used by both the flat path (`< MIN_VIRTUAL_BLOCKS`) and
-/// each mounted virtual row (`>= MIN_VIRTUAL_BLOCKS`), ensuring 100% identical link, tooltip,
-/// verified inline-code path, selection, and wrapping semantics.
-pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
+/// Shared `Markdown` configuration used by both [`build_markdown_slice`] and
+/// [`tables::build_table_plan`] so selection, links, tooltips, and wrapping stay identical with a
+/// single `.selectable(true)` site.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn configure_markdown_slice<H: FilesHost + 'static>(
+    md: Markdown,
     p: &Pal,
+    read_w: f32,
     sid: &str,
     path: &str,
     base: &Rc<str>,
     found: &Rc<FxHashSet<String>>,
-    src: &str,
-    opts: MdSliceOpts<(Vec<Range<usize>>, rune_kit::Highlight)>,
-) -> El {
+    highlights: Vec<(Vec<Range<usize>>, rune_kit::Highlight)>,
+    block_keys: Vec<(usize, String)>,
+    inherited_dir: Option<Direction>,
+) -> Markdown {
     let (sid_link, path_link) = (sid.to_owned(), path.to_owned());
-    let mut md = Markdown::borrowed()
-        // Outside the timeline, so not its selection colour (`quote-highlight.css`).
-        .style(markdown_style(p, p.text, READ_W).selection(p.selection))
-        .highlights(opts.highlights)
-        .block_keys(opts.block_keys)
+    let mut md = md
+        .dialect(DIALECT)
+        // Outside the timeline, so not its selection colour (`quote-highlight.css`); Files
+        // Markdown renders with `scroll_wide == false`, so disable unused horizontal table fade.
+        .style(markdown_style(p, p.text, read_w).selection(p.selection).table_fade(0.0))
+        .highlights(highlights)
+        .block_keys(block_keys)
         .selectable(true)
         // Official Markdown sets `overflow-wrap: break-word` (`packages/session-ui/src/components/markdown.css:54`).
         .wrap_anywhere(true)
@@ -357,9 +373,36 @@ pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
             let found = Rc::clone(found);
             move |code| found.contains(code).then(|| code.to_owned())
         });
-    if let Some(dir) = opts.inherited_dir {
+    if let Some(dir) = inherited_dir {
         md = md.dir_tentative(dir);
     }
+    md
+}
+
+/// Both eager documents and virtual rows use the same links, tooltips, selection and wrapping.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
+    p: &Pal,
+    read_w: f32,
+    sid: &str,
+    path: &str,
+    base: &Rc<str>,
+    found: &Rc<FxHashSet<String>>,
+    src: &str,
+    opts: MdSliceOpts<(Vec<Range<usize>>, rune_kit::Highlight)>,
+) -> El {
+    let md = configure_markdown_slice::<H>(
+        Markdown::borrowed(),
+        p,
+        read_w,
+        sid,
+        path,
+        base,
+        found,
+        opts.highlights,
+        opts.block_keys,
+        opts.inherited_dir,
+    );
     let built = md.build_str(&kit(p), src);
     if opts.join_outer_selection {
         built.selection_group(false)
@@ -391,7 +434,7 @@ pub fn rendered<H: FilesHost + 'static>(
             if let Some(v) = view {
                 v.bind_slot(slot.slot_id);
             }
-            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot);
+            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot, page);
             (body, Some(slot))
         }
         PreparedDoc::Eager(eager) => {
@@ -411,6 +454,7 @@ pub fn rendered<H: FilesHost + 'static>(
                     opencode_ui::readability::stamp(),
                     opencode_i18n::locale().id(),
                     crate::link_tip::version(),
+                    (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
                     find_ver,
                     paths.map(|c| c.rev),
                     shown,
@@ -440,6 +484,7 @@ pub fn rendered<H: FilesHost + 'static>(
                         .collect();
                     let text = build_markdown_slice::<H>(
                         p,
+                        if page { 768.0 } else { READ_W },
                         sid,
                         path,
                         &base,

@@ -27,7 +27,9 @@ fn key_store() -> &'static RwLock<Arc<[Box<str>]>> {
     BAND_KEYS.get_or_init(|| RwLock::new(Arc::from([])))
 }
 
-fn rest_band_keys() {
+/// Shrinks the shared `"cb0"..` band-key table back to [`REST_INTERNED_BANDS`] when a prior
+/// oversized document grew it; open large docs retain their own `Arc` snapshot until closed.
+pub fn rest_band_keys() {
     let Some(store) = BAND_KEYS.get() else { return };
     let Ok(mut guard) = store.try_write() else { return };
     // Reset the global table regardless of existing clones: open large docs keep their own `Arc`
@@ -68,6 +70,20 @@ pub fn ensure_band_keys(bands: usize) {
         vec.push(format!("cb{b}").into_boxed_str());
     }
     *guard = vec.into();
+}
+
+/// Approximate heap bytes retained by the global `"cb0"..` band-key table (`BAND_KEYS`).
+pub fn band_keys_bytes() -> usize {
+    let Some(store) = BAND_KEYS.get() else {
+        return 0;
+    };
+    let Ok(guard) = store.try_read() else {
+        return 0;
+    };
+    let slice_bytes = guard.len().saturating_mul(std::mem::size_of::<Box<str>>());
+    guard
+        .iter()
+        .fold(slice_bytes, |acc, k| acc.saturating_add(k.len()))
 }
 
 /// Snapshot of the interned `"cb0"..` band-key table for `lines` total lines.
@@ -368,7 +384,7 @@ impl PreparedDiffDoc {
             && current.expand_mode() == expand_mode
             && self.hide_file_headers == current.hide_file_headers
             && self.prepared.files() == current.files()
-            && current.syntax.attached_matches(&self.syntax, current.only())
+            && current.syntax.attached_matches(&self.syntax, current.only(), current.can_reload_working_tree())
     }
 
     pub fn into_state(self) -> DiffDocState {

@@ -186,7 +186,9 @@ fn tab_is_focused(
     if host.is_window_blurred() {
         return false;
     }
-    if has_cached_rows && grid::is_tab_narrow_shown(&tab.id) {
+    if (host.narrow_terminal_active() && active_workspace_key_untracked(host) == Some(wk))
+        || (has_cached_rows && grid::is_tab_narrow_shown(&tab.id))
+    {
         return !host.is_composer_focused() && ws_active_id(ws) == Some(tab.id.as_str());
     }
     focus_matches(host, side_focus, wk, &tab.id)
@@ -212,11 +214,12 @@ enum TabCommit<'a> {
         ime: (ImeSyncState, PendingImeWake),
         screen: RegionToken,
         scrollbar_token: Option<RegionToken>,
+        marks_token: Option<RegionToken>,
     },
 }
 
 /// Routes pure live PTY output and 2 Hz cursor blink updates atomically into each mounted tab's
-/// `RetainedRegion` handles (`screen` + `scrollbar`) via `Tx::invalidate_region`.
+/// `RetainedRegion` handles (`screen` + `scrollbar` + `marks`) via `Tx::invalidate_region`.
 ///
 /// Validates EVERY dirty tab before mutating any `Cell` or `Tx` wake, returning `true` only when
 /// every visible dirty tab was spliced through its mounted `RetainedRegion` with zero outer
@@ -244,7 +247,7 @@ fn try_route_retained_updates(
             if !gen_changed && !(blink_flipped && tab_focused) {
                 continue;
             }
-            let mounted = tab.retained.both_mounted();
+            let mounted = tab.retained.all_mounted();
             let shown = mounted
                 || is_tab_shown(host, &tab.id)
                 || (story && active_id == Some(tab.id.as_str()));
@@ -287,6 +290,7 @@ fn try_route_retained_updates(
                     }
                 }
                 let sb_changed = snap.scrollbar != tab.retained.last_scrollbar.get();
+                let marks_changed = retained::hash_marks(&snap) != tab.retained.last_marks_hash.get();
                 commits.push(TabCommit::Content {
                     tab,
                     snap_gen: cur_gen,
@@ -294,6 +298,7 @@ fn try_route_retained_updates(
                     ime: (next_ime, ime_wake),
                     screen: tab.retained.screen.token(),
                     scrollbar_token: sb_changed.then(|| tab.retained.scrollbar.token()),
+                    marks_token: marks_changed.then(|| tab.retained.marks.token()),
                 });
             } else {
                 commits.push(TabCommit::Blink(tab.retained.screen.token()));
@@ -312,6 +317,7 @@ fn try_route_retained_updates(
                 ime: (next_ime, wake),
                 screen,
                 scrollbar_token,
+                marks_token,
             } => {
                 tab.retained.ime_sync.set(next_ime);
                 match wake {
@@ -325,6 +331,9 @@ fn try_route_retained_updates(
                 tab.retained.last_gen.set(snap_gen);
                 tx.invalidate_region(screen);
                 if let Some(token) = scrollbar_token {
+                    tx.invalidate_region(token);
+                }
+                if let Some(token) = marks_token {
                     tx.invalidate_region(token);
                 }
             }
@@ -342,6 +351,9 @@ fn try_route_retained_updates(
 /// mutations, route through mounted `RetainedRegion` handles via `Tx::invalidate_region`, and return
 /// `false` so Rune splices only the terminal islands without running root `App::view()`.
 pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
+    let screen_focused = tx.focused() == Some(grid::SCREEN_KEY);
+    let screen_focus_lost =
+        host.terminal_untracked().sync_screen_focus(screen_focused) && !screen_focused;
     let mut claim_ran = false;
     if host.terminal_untracked().focus_claim.is_pending() {
         claim_ran = true;
@@ -366,7 +378,13 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
     let now = host.clock();
     let pty_peek = host.terminal_untracked().dirty_flag.load(Ordering::Acquire);
     let bell_ringing = !matches!(host.terminal_untracked().bell, Bell::Quiet);
-    let sampled_focus = match try_skip_quiescent_poll(host, now, claim_ran, pty_peek, bell_ringing)
+    let sampled_focus = match try_skip_quiescent_poll(
+        host,
+        now,
+        claim_ran || (screen_focus_lost && host.terminal_untracked().ctrl_latch.is_active()),
+        pty_peek,
+        bell_ringing,
+    )
     {
         ProbeOutcome::Skip => return false,
         ProbeOutcome::Run(focus) => focus,
@@ -514,6 +532,24 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
         needs_root_rebuild = true;
     }
 
+    if host.terminal_untracked().ctrl_latch.is_active() {
+        let active_bar_mounted = crate::touch_keys::is_bar_active(host)
+            && active_workspace_key_untracked(host).is_some_and(|wk| {
+                host.terminal_untracked()
+                    .workspaces
+                    .get(wk)
+                    .is_some_and(|ws| ws.failure.is_none() && !ws.tabs.is_empty())
+            });
+        if !active_bar_mounted
+            || host.is_window_blurred()
+            || host.is_composer_focused()
+            || focus_lost
+            || screen_focus_lost
+        {
+            needs_root_rebuild |= crate::touch_keys::reset_ctrl_latch(host);
+        }
+    }
+
     if host.terminal_untracked().bell.expired(now) {
         for effect in host.terminal_mut().bell.step(BellEvent::Tick { now }) {
             if matches!(effect, BellEffect::Expired) {
@@ -583,7 +619,7 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
             let any_visible = host.terminal_untracked().workspaces.values().any(|ws| {
                 let active_id = ws_active_id(ws);
                 ws.tabs.iter().any(|tab| {
-                    tab.retained.both_mounted()
+                    tab.retained.all_mounted()
                         || is_tab_shown(host, &tab.id)
                         || (story && active_id == Some(tab.id.as_str()))
                 })

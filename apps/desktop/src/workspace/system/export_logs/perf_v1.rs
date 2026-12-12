@@ -20,7 +20,7 @@ use rune_perf_monitor::{
 use serde_json::{Map, Value, json};
 
 use super::perf_export::{
-    build_perf_json, fast_paths_json, pose_telemetry_json, stage_name,
+    build_perf_json_with, fast_paths_json, pose_telemetry_json, stage_name,
 };
 use crate::shell::perf;
 use crate::{App, Route};
@@ -32,13 +32,13 @@ const MAX_SPIKES: usize = 16;
 /// (`opencode.export.perf-lite.v1`) on the UI thread with zero disk I/O and zero new perf sampling
 /// leases.
 pub(super) fn build_perf_pair(app: &App, iso: &str) -> (Value, Value) {
-    let summary_perf = build_perf_json(app, iso);
-    let v1 = build_rune_perf_v1(app, iso, &summary_perf);
+    let snap = perf::snapshot_for_export(app);
+    let summary_perf = build_perf_json_with(app, iso, &snap);
+    let v1 = build_rune_perf_v1(app, iso, &summary_perf, &snap);
     (summary_perf, v1)
 }
 
-fn build_rune_perf_v1(app: &App, iso: &str, live_perf: &Value) -> Value {
-    let snap = perf::snapshot_for_window(app);
+fn build_rune_perf_v1(app: &App, iso: &str, live_perf: &Value, snap: &perf::snapshot::PerfSnapshot) -> Value {
     let w = &*snap.window;
     let p = &*snap.process;
     let panel_open = perf::active_edge(app).is_some();
@@ -222,11 +222,11 @@ fn build_summary_json(w: &WindowMetrics, observed: bool) -> Value {
         },
         "caches": caches_v1(w.caches),
         "ring": {
-            "retained": w.frames.len(),
+            "retained": w.frame_count(),
             "capacity": PLOT_CAPACITY,
             "spanMs": span_ms,
             "outcomeCounts": {
-                "drawn": w.frames.len(),
+                "drawn": w.frame_count(),
                 "unchanged": Value::Null,
                 "skipped": Value::Null,
             },
@@ -395,12 +395,25 @@ fn build_memory_json(
         let delta = p.last_rest_drop_bytes.and_then(|d| i64::try_from(d).ok())?;
         Some(json!({ "atMs": finite(at), "deltaBytes": delta }))
     });
+    let last_maint = perf::maintenance_reclaim_for_window(app).and_then(|r| {
+        let at_ms = finite(r.at_ms_since(launch_origin()))?;
+        Some(json!({
+            "atMs": at_ms,
+            "kind": r.kind.as_str(),
+            "deltaBytes": r.delta_bytes,
+            "primaryDeltaBytes": r.primary_delta_bytes,
+            "commitDeltaBytes": r.commit_delta_bytes,
+            "heapLiveDeltaBytes": r.heap_live_delta_bytes,
+            "count": r.count,
+        }))
+    });
 
     let mut mem = Map::new();
     mem.insert("status".into(), json!(status));
     mem.insert("primary".into(), json!(primary));
     mem.insert("slopeRssBytesPerSec".into(), json!(finite_opt(p.rss_slope_bytes_per_sec)));
     mem.insert("lastRestReclaim".into(), last_reclaim.unwrap_or(Value::Null));
+    mem.insert("lastMaintenanceReclaim".into(), last_maint.unwrap_or(Value::Null));
     if !breakdown.is_empty() {
         mem.insert("breakdown".into(), Value::Object(breakdown));
     }

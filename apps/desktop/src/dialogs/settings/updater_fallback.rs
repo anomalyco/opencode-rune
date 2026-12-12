@@ -152,11 +152,11 @@ fn view(app: &App, p: &Pal) -> El {
     let notes_title = msg("releaseNotes.title", "Release notes");
     let notes_desc = msg("releaseNotes.description", "Show What's New popups after updates");
     let check_title = msg("check.title", "Check for updates");
-    // While a check or download runs, the row says how far it is, with the bar under the button.
+    // While a download or staging step runs, the row shows version/bytes beside the button's loader.
     let summary = crate::updater::progress_summary(app);
-    let check_desc = match (&summary, phase) {
+    let check_desc = match (summary, phase) {
         (_, Some("disabled")) => disabled_description(updater_error(app).as_deref()),
-        (Some((line, _)), _) => line.clone(),
+        (Some(line), _) => line,
         (None, _) => msg(desc_key, desc_fallback),
     };
     let btn_label = msg(label_key, label_fallback);
@@ -183,13 +183,9 @@ fn view(app: &App, p: &Pal) -> El {
         btn = btn.on_press(move |s: &mut App, tx: &mut Tx| run_action(s, tx, action));
     }
     let button = btn.build(&kit).key("check-updates-button");
-    let check_control = match summary.and_then(|(_, fraction)| fraction) {
-        Some(fraction) => rune::col().key("check-updates-control").gap(6.0).items_end().child(button).child(progress_bar(p, fraction)),
-        None => button,
-    };
 
     let notes_row = crate::settings::setting(p, "settings-release-notes", &notes_title, &notes_desc, notes_control);
-    let check_row = crate::settings::setting(p, "settings-check-updates", &check_title, &check_desc, check_control);
+    let check_row = crate::settings::setting(p, "settings-check-updates", &check_title, &check_desc, button);
     let lit_notes = crate::settings::search::reveal_of(app, "settings-release-notes");
     let lit_check = crate::settings::search::reveal_of(app, "settings-check-updates");
     let mut rows = vec![crate::settings::pages::revealed(p, lit_notes, 20.0, notes_row)];
@@ -259,13 +255,6 @@ fn view(app: &App, p: &Pal) -> El {
         .key("plugin-page-updater.updates")
         .w_full()
         .child(crate::settings::pages::section(p, &format!("plugin-section-{section_title}"), Some(&section_title), card))
-}
-
-/// The row's inline bar under Check now: 3 pt, the toast's track and fill.
-fn progress_bar(p: &Pal, fraction: f32) -> El {
-    let k = opencode_ui::palette::kit(p);
-    let fill = rune::el().key("fill").h_full().w_frac(fraction.clamp(0.0, 1.0)).radius(1.5).fill(p.icon);
-    rune::row().key("check-updates-progress").w(120.0).h(3.0).radius(1.5).fill(k.c.surface_base).clip_rounded(1.5).a11y_hidden().child(fill)
 }
 
 fn run_action(s: &mut App, tx: &mut Tx, action: &'static str) {
