@@ -51,6 +51,35 @@ thread_local! {
     pub static EAGER_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Logical input ranges visited by reply discovery, not Markdown parser bytes.
+/// `full` is the work of visiting every eligible source from byte zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReplyScans {
+    pub full: u64,
+    pub visited: u64,
+    pub resumed: u64,
+    pub cold: u64,
+}
+
+thread_local! {
+    static REPLY_SCANS: std::cell::Cell<ReplyScans> = const {
+        std::cell::Cell::new(ReplyScans { full: 0, visited: 0, resumed: 0, cold: 0 })
+    };
+}
+
+pub fn take_reply_scans() -> ReplyScans {
+    REPLY_SCANS.take()
+}
+
+fn record_reply_scan(start: usize, len: usize) {
+    let mut scans = REPLY_SCANS.get();
+    scans.full += len as u64;
+    scans.visited += (len - start) as u64;
+    scans.resumed += u64::from(start != 0);
+    scans.cold += u64::from(start == 0);
+    REPLY_SCANS.set(scans);
+}
+
 pub fn timeline_reset_row_builds() {
     ROW_BUILDS.set(0);
 }
@@ -146,13 +175,44 @@ pub enum RowContent {
     TurnDiff { from: Box<str>, detail: Box<TurnDiffDetail> },
 }
 
+/// Turn-relative positions and their memo signature. A group can move within its turn
+/// during chunk assembly; only that relocation changes the signature.
+#[derive(Clone, PartialEq)]
+pub struct GroupLocs {
+    locs: Box<[turns::Loc]>,
+    pub(crate) digest: u64,
+}
+
+impl GroupLocs {
+    pub(crate) fn new(locs: Vec<turns::Loc>) -> Self {
+        Self { digest: Self::signature(&locs), locs: locs.into_boxed_slice() }
+    }
+
+    fn shift(&mut self, by: u32) {
+        for loc in &mut self.locs { loc.entry += by; }
+        self.digest = Self::signature(&self.locs);
+    }
+
+    fn signature(locs: &[turns::Loc]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        locs.hash(&mut h);
+        h.finish()
+    }
+}
+
+impl std::ops::Deref for GroupLocs {
+    type Target = [turns::Loc];
+    fn deref(&self) -> &Self::Target { &self.locs }
+}
+
 /// Direct block kind on [`TurnRow`] so virtual rows reconstruct their steps from `loc` /
 /// `group` without re-folding the turn.
 #[derive(Clone, PartialEq)]
 pub enum TurnRowKind {
     Group {
         after_changes: bool,
-        group: std::rc::Rc<[turns::Loc]>,
+        group: std::rc::Rc<GroupLocs>,
         /// Disclosure key when different from [`RowSpec::key`] (thought-only or work-only group);
         /// `None` when the disclosure key equals `RowSpec::key`.
         fold: Option<Box<str>>,
@@ -306,10 +366,13 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let e = crate::experiments::stream_edge_for(s.knobs(), suppress_decorative);
     let growth_spring = if suppress_decorative { rune::Spring::NONE } else { crate::knobs::growth(s.knobs()) };
     let specs = t.map(|t| rows(s, t)).unwrap_or_default();
-    let working_foot = crate::working::LANE - crate::working::LANE_TEXT_TOP - crate::working::LINE;
-    let fade_floor = (crate::jump::fade(s, lane) - working_foot).max(crate::jump::fade(s, 0.0));
+    // A pending prompt can end in a caption instead of a Working lane. Keep
+    // the full fade clear even then, without moving the tail when pills appear.
+    let fade_floor = crate::jump::fade(s, crate::jump::lane(true).max(lane));
     let scroll_key = format!("scroll-{id}");
     let select_key = scroll_key.clone();
+    // Follow the live split. The start-edge hold in packages/app/src/session/timeline/virtualizer.tsx
+    // makes end-aligned bubbles jump and would offset rows a second time on close.
     let mut stack = col()
         .key("timeline")
         .w_full()
@@ -327,10 +390,6 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
         .selection_group(true)
         .tab_index(-1).no_focus_ring()
         .on_selection_change(move |s: &mut S, change: &rune::SelectionChange, tx: &mut Tx| on_selection_change(s, &select_key, change, tx))
-        // While a panel's spring moves the timeline's edge, rows take the width they land at,
-        // so their text wraps once, and glide from where the first in view was
-        // (`virtualizer.tsx:254-268`, `panel-motion.ts` `holdLandingWidth`).
-        .hold_landing_width()
         // Rows stack on whole points, as Desktop's virtualizer rounds each row's measured
         // height and places it at the running total (`virtualizer.tsx:362,370,1081`).
         .whole_rows()
@@ -541,14 +600,18 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let more_above = s.more_above(id);
     let nested = t.is_none() && s.partial_output(id).is_some();
     let has_inline_header = header.is_some();
-    // What this scrollport has, for the opt-in fast-scroll veto probe (one store per build).
-    marks.set_scroll_facts(crate::recall::ScrollFacts::timeline(
+    // Record the scrollport's structure for the fast-scroll probe and composer launches.
+    let mut facts = crate::recall::ScrollFacts::timeline(
         top > 0.0 || has_inline_header,
         has_inline_header,
         t.map(|_| eager),
         nested,
         more_above,
-    ));
+    );
+    if lane > 0.0 {
+        facts.0 |= crate::recall::ScrollFacts::ACTIVITY_LANE;
+    }
+    marks.set_scroll_facts(facts);
     let top_slot = header.or_else(|| {
         (top > 0.0).then(|| {
             el().key("header-spacer")

@@ -397,6 +397,7 @@ impl App {
         *self.settings = settings::load();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         let setting_changed = servers::sync_local_server_disabled(self.settings.disable_local_server, attended());
+        appearance::reconcile_settings_renderer(&mut *self.settings, attended());
         let local_disabled = servers::local_server_disabled();
         #[cfg(not(target_arch = "wasm32"))]
         if setting_changed {
@@ -513,8 +514,6 @@ impl App {
             launch::saved_catalog::restore(self);
             launch::saved_gutters::restore(self);
         }
-        // After the saved list: a restored session's folder is its info's.
-        crate::location_missing::restore(self);
         if !is_settings {
             tabs::navigation_switch::sync(self, &mut Tx::default());
         }
