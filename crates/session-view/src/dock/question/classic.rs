@@ -20,6 +20,12 @@ pub(super) const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).trackin
 /// `option-description` (`packages/session-ui/src/components/question-prompt.css`) & `question-custom-input` (`question-prompt.css:397-420`).
 pub(super) const DESC: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(0.05);
 pub(super) const INPUT: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0);
+/// Compact question counter (`3 / 38`): muted tabular digits so width stays steady while stepping.
+const COUNTER: TextStyle = TextStyle::new(12.0, 440.0).lh(20.0).features("\"tnum\"");
+/// Maximum questions drawn as individual clickable dashes (`20 pt` + `2 pt` gap each) before
+/// switching to the compact stepper/counter so the header never squeezes out the question text.
+const MAX_PROGRESS_DASHES: usize = 8;
+const MAX_PROGRESS_DASHES_NARROW: usize = 5;
 
 const TRAY_H: f32 = 53.0;
 const TUCK: f32 = 9.0;
@@ -190,9 +196,9 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .min_h(28.0)
         .gap(12.0)
         .center_y()
-        .child(text(title).key("q-title").font(HEAD).color(p.muted).wrap_anywhere().shrink())
-        .child(spacer())
-        .child(row().key("q-header-actions").gap(8.0).center_y().children((total > 1).then(|| progress(s, p, &f, tab, live))).child(chevron::<S>(p, minimized, live)));
+        .child(text(title).key("q-title").font(HEAD).color(p.muted).wrap_anywhere().shrink().min_w(0.0))
+        .child(spacer().min_w(0.0))
+        .child(row().key("q-header-actions").gap(8.0).center_y().children((total > 1).then(|| progress(s, p, &f, tab, live, false))).child(chevron::<S>(p, minimized, live)));
     let hint = if multi { opencode_i18n::t!("ui.question.classic.multiHint") } else { opencode_i18n::t!("ui.question.singleHint") };
     let text_and_hint = col()
         .w_full()
@@ -270,8 +276,88 @@ fn card(p: &Pal, picked: bool, ring: bool, keyboard: bool) -> El {
     c.child(el().key("wash").absolute(0.0, 0.0).w_full().h_full().radius(6.0).fill(p.layer2).opacity(if picked { 1.0 } else { 0.0 }).opacity_motion(feedback(keyboard)))
 }
 
-pub(super) fn progress<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, live: bool) -> El {
-    row().key("q-progress").gap(2.0).center_y().children((0..f.fields.len()).map(|i| {
+fn progress_step_btn<S: DockHost>(
+    p: &Pal,
+    key: &'static str,
+    label: &'static str,
+    keys: Option<Vec<String>>,
+    glyph: El,
+    target: Option<usize>,
+) -> El {
+    let b = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .focus_inset(p)
+        .center()
+        .child(glyph);
+    if let Some(target) = target {
+        let b = b.hover(p.hover).press(p.pressed).help(label).help_above();
+        let b = match keys {
+            Some(k) => b.help_keys(k),
+            None => b,
+        };
+        b.on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(f) = asking(s) {
+                s.dock().note_interacted(&f.id);
+                jump(s, &f, target, tx);
+            }
+        })
+    } else {
+        b.opacity(0.35).disabled(true).focusable(false).hit()
+    }
+}
+
+pub(super) fn progress<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, live: bool, show_counter: bool) -> El {
+    let total = f.fields.len();
+    let dash_limit = if crate::style::narrow() { MAX_PROGRESS_DASHES_NARROW } else { MAX_PROGRESS_DASHES };
+    if total > dash_limit {
+        let prev_glyph = icon(&ic::CHEVRON_RIGHT, 14.0)
+            .color(p.icon_muted)
+            .icon_rotation(PI)
+            .motion(Spring::NONE)
+            .mirror_in_rtl();
+        let next_glyph = icon(&ic::CHEVRON_RIGHT, 14.0)
+            .color(p.icon_muted)
+            .mirror_in_rtl();
+        let prev = progress_step_btn::<S>(
+            p,
+            "q-progress-prev",
+            opencode_i18n::t!("ui.common.back"),
+            Some(crate::keymap::Bind::QuestionBack.keycaps()),
+            prev_glyph,
+            (live && tab > 0).then(|| tab - 1),
+        );
+        let next = progress_step_btn::<S>(
+            p,
+            "q-progress-next",
+            opencode_i18n::t!("ui.common.next"),
+            None,
+            next_glyph,
+            (live && tab + 1 < total).then(|| tab + 1),
+        );
+        let counter = show_counter.then(|| {
+            text(format!("{} / {}", tab + 1, total))
+                .key("q-progress-count")
+                .dir(rune::Direction::Ltr)
+                .font(COUNTER)
+                .color(p.muted)
+                .px(4.0)
+                .help(opencode_i18n::t!("session.question.progress", current = tab + 1, total = total))
+                .help_above()
+        });
+        return row()
+            .key("q-progress")
+            .gap(2.0)
+            .center_y()
+            .hit()
+            .child(prev)
+            .children(counter)
+            .child(next);
+    }
+    row().key("q-progress").gap(2.0).center_y().children((0..total).map(|i| {
         let color = if i == tab { p.icon_muted } else if answered(s, f, i) { p.bg_accent } else { p.q.layer4 };
         let seg = el()
             .key(format!("q-seg-{i}"))

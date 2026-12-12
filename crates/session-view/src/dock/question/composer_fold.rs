@@ -323,7 +323,7 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, details:
 
     let mut actions = row().key("q-header-actions").mr(-3.0).gap(8.0).center_y().hit();
     if total > 1 {
-        let dashes = progress(s, p, f, tab, live)
+        let dashes = progress(s, p, f, tab, live, true)
             .opacity(if !minimized && fold_focused { 0.0 } else { 1.0 })
             .opacity_motion(tint_ease());
         // Keep `q-fold-swap/q-fold-overlay/q-minimize/chevron` at the same hierarchical `NodePath`
@@ -342,7 +342,7 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, details:
             }
             // Progress sits after the hidden fold button so dashes catch all pointer hovers/clicks;
             // keyboard focus on `q-minimize` raises the chevron and hides the dashes.
-            row().key("q-fold-swap").min_h(24.0).center_y().child(fold_overlay).child(dashes)
+            row().key("q-fold-swap").min_h(24.0).min_w(24.0).center_y().child(fold_overlay).child(dashes)
         };
         actions = actions.child(swap).child(dismiss_button::<S>(p, live, false));
     } else if minimized {
@@ -368,6 +368,7 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, details:
         .py(v_pad)
         .gap(12.0)
         .items_start()
+        .clip_x()
         .child(tint_bg)
         .child(col().key("q-details-wrap").grow(1.0).shrink().min_w(0.0).child(details))
         .child(actions);
