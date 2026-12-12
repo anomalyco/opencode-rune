@@ -370,11 +370,10 @@ impl Link {
         }
     }
 
-    /// Bumps all 10 outgoing `ServerData` `Tracked` cells on a permanent switch away from either an
-    /// unjoined (`local`) or joined (`peer.vault`) server, so any view `region` reading only
-    /// `ServerData` cells invalidates immediately. For joined servers this bumps the shared vault
-    /// cells' versions without setting `Edit::Dirty` or calling `stale_others`: another open window
-    /// on the same server is not woken immediately and at most rebuilds once on its next draw.
+    /// Explicitly bumps all 10 `ServerData` `Tracked` cells on a replaced server listing (`refit`),
+    /// covering both unjoined (`local`) and joined (`peer.vault`) links without setting
+    /// `Edit::Dirty` or waking other windows. Routine active-server switches (`enter`/`switch`) do
+    /// not call this so cold per-session memos stay valid when returning to a parked server.
     pub(crate) fn touch_server_data(&self) {
         match &self.peer {
             Some(peer) => {

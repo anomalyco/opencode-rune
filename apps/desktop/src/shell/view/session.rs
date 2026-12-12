@@ -58,11 +58,13 @@ pub(crate) fn session_page(s: &App, p: &Pal, id: &str) -> El {
 /// The session page: the timeline with its header stuck over it (`with_header`), and what sits
 /// under it.
 ///
-/// Wrapped as a top-level page region (`session` / `conversation`, matching `home`, `draft`,
-/// `automations`, and `settings`) so global edge-slot refreshes (such as 4 Hz `plugin:perf` in
-/// `window.bottom` / `window.right`) and unrelated sidebar/panel updates reuse the entire session
-/// subtree whole. Inside, `timeline-area` isolates `over_scroll` + `pills` + `timeline-fade` from
-/// composer keystrokes, and `timeline-fade` keeps activity-pill churn from rebuilding the timeline.
+/// Wrapped as a per-session top-level page region (`session-page-{target}` /
+/// `conversation-page-{target}`) inside a thin `col().key(page_key)` frame so each tab keeps its
+/// own cold memo entry across tab switches while global edge-slot refreshes (such as 4 Hz
+/// `plugin:perf` in `window.bottom` / `window.right`) and unrelated sidebar/panel updates reuse
+/// the entire session subtree whole and `timeline_frame()` (`"session"`) / `"conversation"` layout
+/// paths remain stable. Inside, `timeline-area` isolates `over_scroll` + `pills` + `timeline-fade`
+/// from composer keystrokes, and `timeline-fade` keeps activity-pill churn from rebuilding the timeline.
 ///
 /// Stays `region_with` rather than `RetainedRegion`: Rune's retained splicer rejects subtrees
 /// containing `scroll`, `virtual_rows`, `growth`, `sticky`, `portal`, or `input` (as well as
@@ -179,7 +181,10 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
     );
     let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_chrome_id)));
     let content_inputs = (timeline_area_inputs, header_page_inputs);
-    let page = rune::region_with(page_key, (header_target, content_inputs, composer_hash), || {
+    let page_region_prefix = if page_key == "conversation" { "conversation-page-" } else { "session-page-" };
+    let (mut page_key_buf, mut page_key_owned) = ([0u8; 160], String::new());
+    let page_region_key = stack_region_key(&mut page_key_buf, &mut page_key_owned, page_region_prefix, header_target);
+    let page_inner = rune::region_with(page_region_key, (header_target, content_inputs, composer_hash), || {
     let (mut content_key_buf, mut content_key_owned) = ([0u8; 160], String::new());
     let content_key = stack_region_key(&mut content_key_buf, &mut content_key_owned, "session-content-", header_target);
     let content = rune::region_with(content_key, content_inputs, || {
@@ -347,9 +352,19 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
             .children(narrow_find)
             .child(timeline_stack)
     });
+    // Omit inner `.key(...)`: `rune::region_with` keys the returned root with `page_region_key`.
     // Unconditional `.shrink().min_h(0.0)` keeps the flex spine above `scroll-{id}` definite under
     // Flexbox §4.5 so Rune's bounded `CommitKind::Remount` validates 100% of timeline scrollports.
     col()
+        .transition(rune::Transition::none())
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .w_full()
+        .child(content)
+        .child(composer_dock_with(s, p, composer_hash))
+    });
+    let page = col()
         .key(page_key)
         .transition(rune::Transition::none())
         .grow(1.0)
@@ -363,9 +378,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
             }
             tx.live_only();
         })
-        .child(content)
-        .child(composer_dock_with(s, p, composer_hash))
-    });
+        .child(page_inner);
     if *s.diag.debug {
         col()
             .key("session-debug-wrap")

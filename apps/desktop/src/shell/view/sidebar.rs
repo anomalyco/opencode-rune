@@ -10,6 +10,7 @@ use opencode_i18n::t;
 
 mod auto_sections;
 pub(crate) mod customized;
+mod list_rows;
 mod list_stamp;
 mod menu;
 pub(crate) mod grouping;
@@ -311,6 +312,12 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
             crate::projects::home::store_version(),
             opencode_kit::model::project_sandboxes_version(),
         ),
+        // Action-row active states read untracked so `sidebar-contents` avoids a direct `&*s.route`
+        // subscription across Session A -> Session B switches while still updating on Home/Automations.
+        (
+            matches!(rune::Tracked::untracked(&s.route), Route::Home),
+            matches!(rune::Tracked::untracked(&s.route), Route::Automations),
+        ),
         // Native gutters are measured after layout, outside Tracked state. A list must
         // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
         ["tab-groups-scroll", "customize-scroll", "recent-scroll", "consolidated-scroll",
@@ -333,8 +340,9 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
     let show_actions = s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions;
     let actions_el = show_actions.then(|| {
         let settings_open = s.settings_open();
-        let home = s.route == Route::Home && !settings_open;
-        let automations_open = *s.route == Route::Automations && !settings_open;
+        let route = rune::Tracked::untracked(&s.route);
+        let home = *route == Route::Home && !settings_open;
+        let automations_open = *route == Route::Automations && !settings_open;
         let nav_proto = s.settings.navigation_prototype();
         let proj_nav = s.project_navigation();
         let actions_inputs = (
@@ -354,7 +362,6 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
     });
     let header_slots = crate::plugin_host::sidebar_header_slots(s, p);
     let has_native_header = chrome.sidebar_header();
-    let header_in_row = has_native_header && !header_slots.is_empty();
     let header_standalone = !has_native_header && !header_slots.is_empty();
     let mut header_slots_iter = Some(header_slots);
     col()
@@ -369,31 +376,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         // Shares the session header's 48px centre line with the traffic lights; drags the window.
         // A titlebar row above holds the toggle instead (`titlebar.tsx` on Windows).
         .children(has_native_header.then(|| {
-            row()
-                .key("sidebar-header")
-                .w_full()
-                .h(48.0)
-                .mb(2.0)
-                .gap(8.0)
-                .center_y()
-                .window_drag()
-                // The lights' end, less the sidebar's start padding.
-                .child(el().key("lights").w((chrome.lights_end - INSET_START).max(0.0)).h(28.0))
-                // Linux has no titlebar row with side tabs, so its app menu leads this header
-                // (official `titlebar.tsx`'s `linux()` branch, opencode#65912): its glyph sits 2
-                // further into its slot than the sidebar's icons sit into their rows (`-ms-0.5`).
-                .children(cfg!(target_os = "linux").then(|| crate::app_menu::button(s, p).ml(-2.0)))
-                .child(spacer())
-                .children(header_in_row.then(|| {
-                    row()
-                        .key("plugin-sidebar-header")
-                        .gap(4.0)
-                        .center_y()
-                        .no_window_drag()
-                        .children(header_slots_iter.take().unwrap_or_default())
-                }))
-                // The toggle floats above (see `sidebar_toggle`); its slot keeps the row's shape.
-                .child(el().key("toggle-slot").size(28.0, 28.0))
+            list_rows::native_header(s, p, chrome.lights_end, header_slots_iter.take().unwrap_or_default())
         }))
         .children(header_standalone.then(|| {
             row()
@@ -490,8 +473,8 @@ fn list(s: &App, p: &Pal) -> El {
         NavSurface::Customize => customized::customized(s, p),
         NavSurface::Recent => recent::recent(s, p),
         NavSurface::ConsolidatedList => recent::recent_consolidated(s, p),
-        NavSurface::ConsolidatedSections => sections::list(s, p, pinned_area::vertical(s, p, true)),
-        NavSurface::ConsolidatedTabs => pinned_area::side_tabs(s, p),
+        NavSurface::ConsolidatedSections => sections::list(s, p, list_rows::pinned_vertical(s, p, true)),
+        NavSurface::ConsolidatedTabs => list_rows::consolidated_side_tabs(s, p),
         NavSurface::TabGroups => tab_groups::list(s, p),
         NavSurface::Sections => sections::list(s, p, None),
         NavSurface::NewNavSessions => crate::shell::navigation::list::view(s, p),
