@@ -23,7 +23,7 @@ pub(super) fn poll_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) -> boo
     }
     if host.wait_place(&id, now) {
         host.read_toward_place(&id, tx);
-        tx.wake_at(now + 0.25);
+        tx.wake_at(now + 0.05);
         return false;
     }
     true

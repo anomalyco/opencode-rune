@@ -107,6 +107,8 @@ struct ColdChunkInner {
     last_id: Box<str>,
     min_id: Box<str>,
     max_id: Box<str>,
+    min_created: i64,
+    max_created: i64,
     /// Single allocation holding every message ID in this chunk prefixed by varint byte length.
     ids_packed: Box<[u8]>,
     /// User message IDs in this chunk (`< 200 B` typical), registered in `LIVE_COLD_USERS` for
@@ -131,6 +133,8 @@ impl ColdChunk {
     #[inline] pub fn last_id(&self) -> &str { &self.0.last_id }
     #[inline] pub fn min_id(&self) -> &str { &self.0.min_id }
     #[inline] pub fn max_id(&self) -> &str { &self.0.max_id }
+    #[inline] pub fn min_created(&self) -> i64 { self.0.min_created }
+    #[inline] pub fn max_created(&self) -> i64 { self.0.max_created }
     #[inline] pub fn msg_count(&self) -> usize { usize::from(self.0.msg_count) }
     #[inline] pub fn raw_len(&self) -> usize { self.0.raw_len as usize }
     #[inline] pub fn raw_hash(&self) -> u64 { self.0.raw_hash }
@@ -177,6 +181,8 @@ pub struct PreparedColdPack {
     last_id: Box<str>,
     min_id: Box<str>,
     max_id: Box<str>,
+    min_created: i64,
+    max_created: i64,
     ids_packed: Box<[u8]>,
     user_ids: Box<[Box<str>]>,
     msg_count: u16,
@@ -195,11 +201,15 @@ impl PreparedColdPack {
     /// [`ColdChunk`]. Safe to run on any background worker thread; allocates no persistent TLS
     /// zstd context and registers `user_ids` atomically with `ColdChunkInner` ownership.
     pub fn compress(self) -> ColdChunk {
-        let Self { first_id, last_id, min_id, max_id, ids_packed, user_ids, msg_count, raw_len, raw_hash, raw } = self;
+        let Self {
+            first_id, last_id, min_id, max_id, min_created, max_created,
+            ids_packed, user_ids, msg_count, raw_len, raw_hash, raw,
+        } = self;
         let payload = compress_or_raw(raw);
         register_user_ids(&user_ids);
         ColdChunk(Arc::new(ColdChunkInner {
-            first_id, last_id, min_id, max_id, ids_packed, user_ids, msg_count, raw_len, raw_hash, payload,
+            first_id, last_id, min_id, max_id, min_created, max_created,
+            ids_packed, user_ids, msg_count, raw_len, raw_hash, payload,
         }))
     }
 }
@@ -443,12 +453,25 @@ impl Transcript {
         let mut out = Vec::new();
         let cold_hit = self.cold.chunk_index_of(b);
         let in_cold = cold_hit.is_some();
+        let b_synth = super::transcript::order::is_non_ulid_synthetic(b);
+        let b_ts = (!b_synth).then(|| super::transcript::order::ulid_timestamp_ms(b)).flatten();
         for (ci, c) in self.cold.chunks().iter().enumerate() {
             let hit = cold_hit == Some(ci);
             for id in c.user_ids() {
-                if id.as_ref() == b { return out; }
-                if !in_cold && id.as_ref() >= b { continue; }
-                out.push(id.as_ref());
+                let id_str = id.as_ref();
+                if id_str == b { return out; }
+                if !in_cold {
+                    let id_synth = super::transcript::order::is_non_ulid_synthetic(id_str);
+                    let u_ts = super::user_created(id_str)
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| (!id_synth).then(|| super::transcript::order::ulid_timestamp_ms(id_str)).flatten());
+                    let at_or_after = match (u_ts, b_ts) {
+                        (Some(ut), Some(bt)) => ut >= bt,
+                        _ => id_synth == b_synth && id_str >= b,
+                    };
+                    if at_or_after { continue; }
+                }
+                out.push(id_str);
             }
             if hit { return out; }
         }
@@ -492,12 +515,17 @@ impl Transcript {
         let first_id: Box<str> = slice[0].id().into();
         let last_id: Box<str> = slice[count - 1].id().into();
         let (mut min_s, mut max_s) = (slice[0].id(), slice[0].id());
+        let (mut min_created, mut max_created) = (0i64, 0i64);
         let mut ids_w = W::with_capacity(count.saturating_mul(32));
         let mut user_ids = Vec::new();
         for m in slice {
             let id = m.id();
             if id < min_s { min_s = id; }
             if id > max_s { max_s = id; }
+            if let Some(ts) = super::transcript::order::message_created(m) {
+                min_created = if min_created == 0 { ts } else { min_created.min(ts) };
+                max_created = max_created.max(ts);
+            }
             ids_w.s(id);
             if let Message::User { id, .. } = m { user_ids.push(id.as_str().into()); }
         }
@@ -506,6 +534,8 @@ impl Transcript {
             last_id,
             min_id: min_s.into(),
             max_id: max_s.into(),
+            min_created,
+            max_created,
             ids_packed: ids_w.into_inner().into_boxed_slice(),
             user_ids: user_ids.into_boxed_slice(),
             msg_count: count as u16,
@@ -590,9 +620,16 @@ impl Transcript {
     /// containing `id` (or one chunk earlier when `id` sits at that chunk's start so preceding
     /// turns remain visible immediately) through the newest cold chunk, keeping older chunks cold.
     pub fn unpack_to_id_for_revert(&mut self, id: &str) -> usize {
-        let Some(idx) = self.cold.chunk_index_of(id) else { return 0; };
-        let from = if idx > 0 && self.cold.chunks()[idx].first_id() == id { idx - 1 } else { idx };
-        self.unpack_from(from)
+        if !self.has_cold() || self.contains_hot_id(id) {
+            return 0;
+        }
+        match self.cold.chunk_index_of(id) {
+            Some(idx) => {
+                let from = if idx > 0 && self.cold.chunks()[idx].first_id() == id { idx - 1 } else { idx };
+                self.unpack_from(from)
+            }
+            None => self.unpack_all(),
+        }
     }
 
     /// Unpacks chunks `idx..` back into `self.messages`. Leaves `self.cold` intact on decode error.
@@ -640,18 +677,23 @@ impl Transcript {
     }
 
     /// Unpacks only the cold suffix that intersects or follows any message in `fresh`.
-    /// Normal newest-page refreshes (all IDs `>= self.messages[0].id()`) do zero decompression.
+    /// Normal newest-page refreshes (no message preceding `self.messages[0]`) do zero decompression.
     pub(super) fn unpack_for_merge(&mut self, fresh: &[Message]) -> usize {
         let chunks = self.cold.chunks();
         if chunks.is_empty() || fresh.is_empty() { return 0; }
-        let first_hot = self.messages.first().map(Message::id);
         let mut earliest: Option<usize> = None;
         for m in fresh {
             let id = m.id();
             if let Some(idx) = self.cold.chunk_index_of(id) {
                 earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
-            } else if first_hot.is_none_or(|h| id < h) {
-                let idx = chunks.iter().position(|c| id <= c.max_id()).unwrap_or(chunks.len() - 1);
+            } else if self.messages.is_empty() || super::transcript::order::precedes_at(m, &self.messages, 0) {
+                let idx = match super::transcript::order::message_created(m) {
+                    Some(m_ts) => chunks
+                        .iter()
+                        .position(|c| c.0.max_created == 0 || m_ts <= c.0.max_created)
+                        .unwrap_or(chunks.len() - 1),
+                    None => 0,
+                };
                 earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
             }
         }
