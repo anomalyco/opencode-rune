@@ -94,6 +94,7 @@ fn notice_at(t: &Transcript, j: u32) -> Option<&model::Notice> {
 
 fn notice_memo_ver<S: TimelineHost>(s: &S, t: &Transcript, ctx: &TimelineRowCtx, base: super::group_hash::BaseStamp<'_>, n: &model::Notice, meta: (Option<u32>, Option<u32>, crate::compaction::Run, f32)) -> Option<u64> {
     use model::NoticeKind;
+    if s.expanded().get_prefixed("ev-", &n.id).is_some() { return None; }
     let (alongside, from, run, pt) = meta;
     let mut h = DefaultHasher::new();
     (ctx.turn(base), ctx.fold_bounce_bits, n.id.as_str()).hash(&mut h);

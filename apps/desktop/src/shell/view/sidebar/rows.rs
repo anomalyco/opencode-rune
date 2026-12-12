@@ -397,50 +397,9 @@ pub(super) fn recent_tab_row(
     row_data: RecentTabRow<'_>,
     on_menu: impl Fn(&mut App, rune::PointerPress, &mut Tx) + 'static,
 ) -> El {
-    let multi_selected = super::selection::is_selected(s, &row_data.selection_key);
-    if row_data.editor.is_some() {
-        return recent_tab_row_inner(s, p, row_data, multi_selected, on_menu);
-    }
-    let need_avatar = !(row_data.hide_avatar && !(row_data.show_hints && row_data.shortcut.is_some()));
-    let icons_ver = need_avatar.then(|| {
-        let _ = &*s.appearance_state.icons;
-        (rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons))
-    });
-    let project_key = need_avatar
-        .then(|| s.project_for_session(row_data.info))
-        .flatten()
-        .map(|pr| (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str()));
-    let row_ver = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        (
-            (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
-            opencode_i18n::locale().id(),
-            session_view::scroller::device_scale().to_bits(),
-            session_view::style::hover_none(),
-            icons_ver,
-            std::mem::discriminant(&s.nav_surface()),
-            crate::servers::runtime::active(s).as_str(),
-            (row_data.vkey, row_data.info.id.as_str(), &*row_data.info.title, project_key, row_data.subtitle.as_deref(), row_data.selection_key.as_str()),
-            (row_data.pos, row_data.size, row_data.shortcut, row_data.active, row_data.marked, multi_selected),
-            (row_data.muted, row_data.raw_mark, row_data.mark, row_data.hide_avatar, row_data.show_hints),
-        )
-            .hash(&mut h);
-        h.finish()
-    };
-    let memo_key = format!("recent-tab-{}", row_data.vkey);
-    rune::memo(memo_key.as_str(), row_ver, || recent_tab_row_inner(s, p, row_data, multi_selected, on_menu))
-}
-
-fn recent_tab_row_inner(
-    s: &App,
-    p: &Pal,
-    row_data: RecentTabRow<'_>,
-    multi_selected: bool,
-    on_menu: impl Fn(&mut App, rune::PointerPress, &mut Tx) + 'static,
-) -> El {
     use rune_kit::shell::TabItemStatus;
     let id = &row_data.info.id;
+    let multi_selected = super::selection::is_selected(s, &row_data.selection_key);
     let highlighted = row_data.active || multi_selected;
     let title = crate::tabs::tab_title(&row_data.info.title);
     let editing = row_data.editor.is_some();
