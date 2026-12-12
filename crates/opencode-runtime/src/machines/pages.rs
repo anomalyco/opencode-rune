@@ -156,8 +156,9 @@ pub enum HistoryEvent<'a> {
     /// The window polls.
     Tick { now: Instant },
     /// The history page asked for with `sent` landed with `cursor` above it (`None`: the start),
-    /// raw server oldest position `oldest`, and `added` newly-inserted UI messages.
-    Landed { sent: &'a str, cursor: Option<String>, oldest: Option<Oldest>, added: usize },
+    /// raw server oldest position `oldest`, `added` newly-inserted UI messages, and whether a
+    /// boot-preview gap island under the preview is still open (`gap_open`).
+    Landed { sent: &'a str, cursor: Option<String>, oldest: Option<Oldest>, added: usize, gap_open: bool, now: Instant },
     /// The history read for `sent` failed.
     Failed { sent: &'a str, now: Instant },
     /// The history read for `sent` was rejected with `400 InvalidCursorError`. When `exhaust` is
@@ -221,8 +222,21 @@ impl History {
                     (keep(), Effects::one(WakeAfter(due.saturating_duration_since(now))))
                 }
             }
-            (Some(History::Filling { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added }) if sent == expected => {
-                (Some(above(expected, prev.as_ref(), cursor, oldest, added)), Effects::one(Settle))
+            (Some(History::Filling { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added, gap_open, now }) if sent == expected => {
+                let next_state = above(expected, prev.as_ref(), cursor, oldest, added);
+                if gap_open && let History::Idle { cursor: next_cursor, oldest: next_oldest } = next_state {
+                    let mut effects = Effects::two(
+                        Read { key: None, cursor: next_cursor.clone(), limit: FIRST },
+                        WakeAfter(LOAD_TIMEOUT),
+                    );
+                    effects.push(Settle);
+                    (
+                        Some(History::Filling { cursor: next_cursor, oldest: next_oldest, attempt: seq.next(), at: now }),
+                        effects,
+                    )
+                } else {
+                    (Some(next_state), Effects::one(Settle))
+                }
             }
             (Some(History::Filling { cursor: expected, oldest, .. }), HistoryEvent::Failed { sent, now }) if sent == expected => (
                 Some(History::Failed { cursor: expected.clone(), oldest: oldest.clone(), until: now + COOLDOWN }),
@@ -257,7 +271,7 @@ impl History {
                     (keep(), Effects::one(WakeAfter(until.saturating_duration_since(now))))
                 }
             }
-            (Some(History::Loading { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added }) if sent == expected => {
+            (Some(History::Loading { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added, .. }) if sent == expected => {
                 (Some(above(expected, prev.as_ref(), cursor, oldest, added)), Effects::one(Repaint))
             }
             (Some(History::Loading { cursor: expected, oldest, .. }), HistoryEvent::Failed { sent, now }) if sent == expected => (

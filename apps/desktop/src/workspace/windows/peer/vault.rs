@@ -175,6 +175,7 @@ impl ServerData {
         for (id, transcript) in std::mem::take(&mut *from.transcripts) {
             self.transcripts.entry(id).or_insert(transcript);
         }
+        self.transcript_edits.absorb_gaps(&mut from.transcript_edits);
         self.running.extend(std::mem::take(&mut *from.running));
         self.stops
             .active_sync

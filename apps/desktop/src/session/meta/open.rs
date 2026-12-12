@@ -588,6 +588,17 @@ impl App {
         if need_default_dir && let Source::Live { requests: Some(r), .. } = &*self.source {
             r.send(Request::DefaultDirectory).ok();
         }
+        let to_reload: Vec<String> = rune::Tracked::untracked(&self.transcripts)
+            .keys()
+            .filter(|sid| {
+                rune::Tracked::untracked(&self.running).contains(sid.as_str())
+                    || self.transcript_edits.has_step_gap(sid)
+            })
+            .cloned()
+            .collect();
+        for sid in to_reload {
+            self.reload_session(&sid);
+        }
     }
 
     /// The event stream came back, in each window: reset per-window request and worktree marks,
