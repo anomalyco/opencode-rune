@@ -115,7 +115,7 @@ pub(super) struct Image {
     pub(super) text: Runs,
     pub(super) sections: Runs,
     #[cfg(target_os = "macos")]
-    pub(super) extra_layers: Vec<macos::ExtraImage>,
+    extra_layers: Vec<macos::ExtraImage>,
 }
 
 impl Image {

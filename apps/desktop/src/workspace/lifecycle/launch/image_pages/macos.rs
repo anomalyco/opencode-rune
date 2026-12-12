@@ -25,17 +25,34 @@ const MAX_COLD_BYTES: usize = 32 * 1024 * 1024;
 const ASK_JOIN_BYTES: usize = 64 * 1024;
 /// One `madvise(MADV_WILLNEED)` call's byte size (128 KiB: aligned to both 16 KiB and 4 KiB).
 const ASK: usize = 128 * 1024;
+/// 64-bit Mach-O header magic (`MH_MAGIC_64` from `<mach-o/loader.h>`).
+const MH_MAGIC_64: u32 = 0xfeed_facf;
 /// Mach-O load command ID for the 16-byte build UUID (`LC_UUID`).
 const LC_UUID: u32 = 0x1b;
 /// Pages queried per `mincore` call (4096 pages = 64 MiB on 16 KiB Apple Silicon, 4 KiB vec).
 const MINCORE_CHUNK_PAGES: usize = 4096;
 
+/// 64-bit Mach-O header (`struct mach_header_64` from `<mach-o/loader.h>`), defined locally
+/// because `libc::mach_header_64` is deprecated and `mach2` omits the 64-bit header struct.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MachHeader64 {
+    magic: u32,
+    _cputype: i32,
+    _cpusubtype: i32,
+    _filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    _flags: u32,
+    _reserved: u32,
+}
+
 unsafe extern "C" {
     /// Linker-synthesized header of the main Mach-O executable, mapped and immutable for the
     /// lifetime of the process.
-    static _mh_execute_header: libc::mach_header_64;
+    static _mh_execute_header: MachHeader64;
     fn _dyld_image_count() -> u32;
-    fn _dyld_get_image_header(image_index: u32) -> *const libc::mach_header_64;
+    fn _dyld_get_image_header(image_index: u32) -> *const MachHeader64;
     fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
     fn _dyld_get_image_name(image_index: u32) -> *const c_char;
 }
@@ -134,14 +151,14 @@ fn is_layer_dylib(name: *const c_char) -> bool {
     file.starts_with("libopencode_layer_") && file.ends_with(".dylib")
 }
 
-fn parse_macho(header: *const libc::mach_header_64, slide: Option<isize>, page: usize) -> Option<ParsedImage> {
+fn parse_macho(header: *const MachHeader64, slide: Option<isize>, page: usize) -> Option<ParsedImage> {
     if header.is_null() {
         return None;
     }
     // SAFETY: `header` points to a mapped process-lifetime `mach_header_64` (`_mh_execute_header`
     // or a statically linked layer dylib captured on the main thread at startup).
     let hdr = unsafe { header.read_unaligned() };
-    if hdr.magic != libc::MH_MAGIC_64 {
+    if hdr.magic != MH_MAGIC_64 {
         return None;
     }
     let base_ptr = header.cast::<u8>();
