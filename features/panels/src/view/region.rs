@@ -1,5 +1,8 @@
 //! The animated side column and the layout of its visible panes.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use opencode_ui::palette::{Elevate as _, Pal};
 use rune::{Anim, Curve, Cx, Easing, El, col, el};
 
@@ -8,6 +11,7 @@ use crate::SessionPane;
 use crate::drag::note_zones;
 use crate::host::PanelsHost;
 use crate::keys::closing_side_entry;
+use crate::resize::SlotPhase;
 use crate::state::flight::PaneFlight;
 use crate::state::{
     CloseTabGuardEvent, ResolvedRegion, SPLIT_DEFAULT_RATIO, peek_resolved_side_region,
@@ -54,28 +58,16 @@ const SIDE_BLEED: f32 = 4.0;
 const CARD_RADIUS: f32 = 10.0;
 
 const SLOT_EPS: f32 = 0.5;
-const MAX_SLOT_PHASES: usize = 32;
-
-/// Explicit flight state for a width slot (`side-region` / `header-side-slot`) that detaches
-/// `El::live_width` at rest so settled exterior shell nodes never trip Rune's
-/// `node_has_boundary_hazard` or block `ParkedSubtrees`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SlotPhase {
-    /// Settled at `width` with static `El::w(width)` and no `live_width` binding.
-    Resting(f32),
-    /// First commit entering a `SIDE_SPRING` flight from rest: `live_width` attaches at `from` so
-    /// Rune's initial `LatchOp::Snap` seeds `P_LIVE_W` at `from`, and an `on_layout_any` arming
-    /// handler publishes `slot.set(target)` on the next frame to launch the spring smoothly.
-    Arming { from: f32, target: f32 },
-    /// Actively animating on `SIDE_SPRING` toward `target` with `live_width` already latched.
-    Flying { target: f32 },
-    /// Actively tracking a resize drag with unsmoothed `El::live_width`.
-    Dragging,
-}
 
 #[derive(Clone, Copy, Debug)]
 enum SlotEvent {
-    View { target: f32, flight: PaneFlight, dragging: bool, at_target: bool },
+    View {
+        target: f32,
+        flight: PaneFlight,
+        dragging: bool,
+        at_target: bool,
+        retarget_idle: bool,
+    },
     Armed,
 }
 
@@ -96,7 +88,7 @@ fn step_slot_phase(state: &mut SlotPhase, event: SlotEvent) -> SlotEffect {
                 SlotEffect::Fly { publish: None }
             }
         }
-        SlotEvent::View { target, flight, dragging, at_target } => {
+        SlotEvent::View { target, flight, dragging, at_target, retarget_idle } => {
             if dragging {
                 *state = SlotPhase::Dragging;
                 return SlotEffect::Drag(target);
@@ -112,8 +104,10 @@ fn step_slot_phase(state: &mut SlotPhase, event: SlotEvent) -> SlotEffect {
                     }
                 }
                 SlotPhase::Arming { from, target: prev } => {
-                    if flight == PaneFlight::Owed {
-                        if (target - from).abs() <= SLOT_EPS {
+                    if (flight == PaneFlight::Owed || retarget_idle)
+                        && (target - prev).abs() > SLOT_EPS
+                    {
+                        if (target - from).abs() <= SLOT_EPS || at_target {
                             *state = SlotPhase::Resting(target);
                             SlotEffect::Static(target)
                         } else {
@@ -128,10 +122,17 @@ fn step_slot_phase(state: &mut SlotPhase, event: SlotEvent) -> SlotEffect {
                     }
                 }
                 SlotPhase::Flying { target: prev } => {
-                    if flight == PaneFlight::Owed && (target - prev).abs() > SLOT_EPS {
+                    // Check `at_target` before retargeting so a rapid reversal back to the
+                    // laid-out width before the first spring tick settles cleanly to `Resting`.
+                    if at_target {
+                        *state = SlotPhase::Resting(target);
+                        SlotEffect::Static(target)
+                    } else if (flight == PaneFlight::Owed || retarget_idle)
+                        && (target - prev).abs() > SLOT_EPS
+                    {
                         *state = SlotPhase::Flying { target };
                         SlotEffect::Fly { publish: Some(target) }
-                    } else if (target - prev).abs() <= SLOT_EPS && !at_target {
+                    } else if (target - prev).abs() <= SLOT_EPS {
                         SlotEffect::Fly { publish: None }
                     } else {
                         *state = SlotPhase::Resting(target);
@@ -147,62 +148,36 @@ fn step_slot_phase(state: &mut SlotPhase, event: SlotEvent) -> SlotEffect {
     }
 }
 
-thread_local! {
-    static SLOT_PHASES: std::cell::RefCell<Vec<(usize, SlotPhase)>> = const { std::cell::RefCell::new(Vec::new()) };
+fn step_cell(cell: &Cell<SlotPhase>, event: SlotEvent) -> SlotEffect {
+    let mut phase = cell.get();
+    let effect = step_slot_phase(&mut phase, event);
+    cell.set(phase);
+    effect
 }
 
-fn slot_id(slot: &rune::Live<f32>) -> usize {
-    std::sync::Arc::as_ptr(&slot.source) as usize
-}
-
-fn peek_slot_phase(slot: &rune::Live<f32>) -> SlotPhase {
-    let id = slot_id(slot);
-    SLOT_PHASES.with_borrow(|map| {
-        map.iter()
-            .find_map(|&(k, phase)| (k == id).then_some(phase))
-            .unwrap_or_else(|| SlotPhase::Resting(slot.get()))
-    })
-}
-
-fn with_slot_phase<R>(slot: &rune::Live<f32>, f: impl FnOnce(&mut SlotPhase) -> R) -> R {
-    let id = slot_id(slot);
-    SLOT_PHASES.with_borrow_mut(|map| {
-        if let Some((_, phase)) = map.iter_mut().find(|(k, _)| *k == id) {
-            return f(phase);
-        }
-        if map.len() >= MAX_SLOT_PHASES {
-            if let Some(pos) = map.iter().position(|(_, p)| matches!(p, SlotPhase::Resting(_))) {
-                map.remove(pos);
-            } else {
-                map.remove(0);
-            }
-        }
-        let idx = map.len();
-        map.push((id, SlotPhase::Resting(slot.get())));
-        f(&mut map[idx].1)
-    })
-}
-
-fn arm_slot(slot: &rune::Live<f32>) {
-    let effect = with_slot_phase(slot, |phase| step_slot_phase(phase, SlotEvent::Armed));
-    if let SlotEffect::Fly { publish: Some(target) } = effect {
+fn arm_slot(slot: &rune::Live<f32>, phase: &Cell<SlotPhase>) {
+    if let SlotEffect::Fly { publish: Some(target) } = step_cell(phase, SlotEvent::Armed) {
         slot.set(target);
     }
 }
 
 /// Applies static `El::w(target)` when settled at rest, unsmoothed `El::live_width` during drags,
 /// and smoothed `SIDE_SPRING` `El::live_width` only while a pane flight is arming or in-flight.
+#[allow(clippy::too_many_arguments)]
 fn apply_slot_width(
     node: El,
     slot: &rune::Live<f32>,
+    phase: &Rc<Cell<SlotPhase>>,
     target: f32,
     flight: PaneFlight,
     dragging: bool,
     at_target: bool,
+    retarget_idle: bool,
 ) -> El {
-    let effect = with_slot_phase(slot, |phase| {
-        step_slot_phase(phase, SlotEvent::View { target, flight, dragging, at_target })
-    });
+    let effect = step_cell(
+        phase,
+        SlotEvent::View { target, flight, dragging, at_target, retarget_idle },
+    );
     match effect {
         SlotEffect::Static(w) => {
             slot.snap(w);
@@ -211,8 +186,9 @@ fn apply_slot_width(
         SlotEffect::Arm { from } => {
             slot.snap(from);
             let live = slot.clone();
+            let phase_rc = Rc::clone(phase);
             node.live_width(slot.smooth(SIDE_SPRING)).on_layout_any(move |_, tx| {
-                arm_slot(&live);
+                arm_slot(&live, &phase_rc);
                 tx.live_only();
             })
         }
@@ -237,17 +213,18 @@ fn apply_slot_width(
 pub fn header_slot_width(host: &dyn PanelsHost, reserve: bool, node: El) -> El {
     let side = host.side_untracked();
     let slot = &side.live_size.header_slot_w;
+    let phase = &side.live_size.header_slot_phase;
     let target = if reserve { 36.0 } else { 0.0 };
     let flight = side.pane_flight.get();
     let active = flight == PaneFlight::Owed
-        || matches!(peek_slot_phase(slot), SlotPhase::Arming { .. } | SlotPhase::Flying { .. });
+        || matches!(phase.get(), SlotPhase::Arming { .. } | SlotPhase::Flying { .. });
     let at_target = if active {
         rune::memo::layout_with("header-side-slot", move |r| (r[2] - target).abs() <= SLOT_EPS)
             .unwrap_or(false)
     } else {
         true
     };
-    apply_slot_width(node, slot, target, flight, false, at_target)
+    apply_slot_width(node, slot, phase, target, flight, false, at_target, false)
 }
 
 /// Right-hand column of `Side` tabs, animated on `SIDE_SPRING`.
@@ -268,10 +245,12 @@ pub fn side_region<H: PanelsHost + 'static>(
     note_zones(host);
     let flight = crate::state::flight::note_committed(host);
     // Until the window is first measured, the last width it had.
+    let prev_laid_w = host.side().laid_w.get();
     if zoomed_w > 0.0 {
         host.side().laid_w.set(zoomed_w);
     }
     let laid_w = host.side().laid_w.get();
+    let window_resized = zoomed_w > 0.0 && (laid_w - prev_laid_w).abs() > 0.01;
     let active_sid = host.active_session_id();
     let on_session = active_sid.is_some() && !host.settings_open();
     let col_open = on_session && side_open(host);
@@ -294,7 +273,24 @@ pub fn side_region<H: PanelsHost + 'static>(
     // As in packages/app/src/session/screen.tsx, move the split by layout while sliding or
     // dragging so the header, timeline, pills and composer stay on the same frame, and detach
     // `live_width` once settled so resting shell nodes never block timeline boundary remounts.
-    let at_target = if col_open { !sliding } else { !shown };
+    let side_phase = side.live_size.side_slot_phase.get();
+    let side_active = flight == PaneFlight::Owed
+        || matches!(side_phase, SlotPhase::Arming { .. } | SlotPhase::Flying { .. });
+    let at_target = if !col_open {
+        !shown
+    } else if side_active {
+        cx.layout_with("side-region", move |r| (r[2] - slot_w).abs() <= SLOT_EPS).unwrap_or(false)
+    } else {
+        !sliding
+    };
+    let retarget_idle = match side_phase {
+        SlotPhase::Arming { target: prev, .. } | SlotPhase::Flying { target: prev } => {
+            (window_resized || side.edge_flight.is_flying())
+                && prev > SLOT_EPS
+                && slot_w > SLOT_EPS
+        }
+        SlotPhase::Resting(_) | SlotPhase::Dragging => false,
+    };
     let outer = apply_slot_width(
         el().key("side-region")
             .role("complementary")
@@ -305,10 +301,12 @@ pub fn side_region<H: PanelsHost + 'static>(
             // ring and shadow keep their resting profile mid-flight instead of blending.
             .motion_snaps(),
         &side.live_size.side_slot_w,
+        &side.live_size.side_slot_phase,
         slot_w,
         flight,
         resizing_w,
         at_target,
+        retarget_idle,
     );
     // Keep the clip outset and the card's matching inset constant. Animating the
     // inset separately from the live clip would halve the gutter on the first frame.
