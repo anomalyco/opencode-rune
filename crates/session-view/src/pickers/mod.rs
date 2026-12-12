@@ -698,59 +698,19 @@ fn speed_meta(m: &Value) -> Option<(&str, &str)> {
     Some((base, id))
 }
 
-fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let split = s.len().checked_sub(suffix.len())?;
-    let (head, tail) = s.split_at_checked(split)?;
-    tail.eq_ignore_ascii_case(suffix).then_some(head)
-}
-
 /// Speed-tier partition for default family deduplication so a standalone speed variant
-/// (e.g. `<base>-fast`) does not evict the standard model sharing `(providerID, family)`.
+/// (e.g. `<base>-fast` or `<base>-fast-20261212`) does not evict the standard model sharing
+/// `(providerID, family)`.
 fn speed_tier(m: &Value) -> &str {
-    const SUFFIXES: &[(&str, &str)] = &[
-        ("-ultra-fast", "ultrafast"),
-        (":ultra-fast", "ultrafast"),
-        ("-ultrafast", "ultrafast"),
-        (":ultrafast", "ultrafast"),
-        ("-ultra-speed", "ultraspeed"),
-        (":ultra-speed", "ultraspeed"),
-        ("-ultraspeed", "ultraspeed"),
-        (":ultraspeed", "ultraspeed"),
-        ("-high-speed", "highspeed"),
-        (":high-speed", "highspeed"),
-        ("-highspeed", "highspeed"),
-        (":highspeed", "highspeed"),
-        ("-fast", "fast"),
-        (":fast", "fast"),
-        ("-priority", "priority"),
-        (":priority", "priority"),
-        ("-flex", "flex"),
-        (":flex", "flex"),
-        ("-standby", "standby"),
-        (":standby", "standby"),
-    ];
-    if let Some((_, sid)) = speed_meta(m) {
-        return sid;
-    }
-    let id = m["id"].as_str().unwrap_or("");
-    let tail = id.rsplit('/').next().unwrap_or(id);
-    let stem = strip_ascii_suffix_ci(tail, "-latest").filter(|s| !s.is_empty()).unwrap_or(tail);
-    for &(suffix, tier) in SUFFIXES {
-        if let Some(prefix) = strip_ascii_suffix_ci(stem, suffix)
-            && !prefix.is_empty()
-        {
-            return tier;
-        }
-    }
-    ""
+    speed_meta(m).map_or_else(|| order::speed_tier_of_id(m["id"].as_str().unwrap_or("")), |(_, sid)| sid)
 }
 
 /// Desktop's default model list (`models.tsx:128-140` `visible`): each provider's newest model
 /// per `(family, free, speed_tier)` released in the last six months, OpenCode's free models, and
 /// models with no release date (`time.released == 0`, `global-sync/utils.ts:122`). Speed variants
 /// folded onto an existing base via `experimental.speed` are skipped so they never evict their
-/// base model. Manage models controls explicit visibility; an explicit picker search can also
-/// discover default-collapsed models when no visible model matches by name/id.
+/// base model. Manage models controls explicit visibility; an explicit picker search also
+/// discovers default-collapsed models matching the query by name or ID.
 fn shown_models(models: &[&Value], now_ms: i64) -> HashSet<String> {
     const SIX_MONTHS: f64 = 6.0 * 30.436875 * 24.0 * 3600.0 * 1000.0;
     let present: HashSet<(&str, &str)> = models
