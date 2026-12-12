@@ -218,15 +218,17 @@ const WATCH_EMBEDS: u32 = 1 << 23;
 const WATCH_WINDOWS: u32 = 1 << 24;
 
 const WATCH_CHECKOUT_MASK: u32 =
-    WATCH_SESSIONS | WATCH_MODELS | WATCH_TABS | WATCH_SERVER_CONNECTED;
+    WATCH_SESSIONS | WATCH_MODELS | WATCH_TABS | WATCH_SERVER_CONNECTED | WATCH_TIMELINE | WATCH_BROWSER;
 const WATCH_ROUTE_MASK: u32 = WATCH_ROUTED
     | WATCH_COMPOSER_FOCUS
     | WATCH_TIMELINE
     | WATCH_TIMELINE_ACTIVE
     | WATCH_COMMENTS
     | WATCH_TABS
-    | WATCH_DIFF;
-const WATCH_SESSIONS_STAMP_MASK: u32 = WATCH_SESSIONS | WATCH_TABS | WATCH_TIMELINE | WATCH_ROUTED | WATCH_DIFF;
+    | WATCH_DIFF
+    | WATCH_BROWSER;
+const WATCH_SESSIONS_STAMP_MASK: u32 =
+    WATCH_SESSIONS | WATCH_TABS | WATCH_TIMELINE | WATCH_ROUTED | WATCH_DIFF | WATCH_BROWSER;
 
 fn watch_signal_bit(name: &str) -> u32 {
     match name {
@@ -294,6 +296,22 @@ fn embeds_stamp(app: &App) -> (u64, u64) {
 }
 
 #[inline]
+fn pdf_previews_stamp(app: &App) -> (u64, u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.kernel
+            .slots
+            .try_tracked(&crate::surfaces::files::pdf::PDF_PREVIEWS)
+            .map_or((0, 0), tracked_stamp)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        (0, 0)
+    }
+}
+
+#[inline]
 fn aux_windows_stamp(app: &App) -> (u64, u64) {
     app.kernel
         .slots
@@ -315,6 +333,8 @@ pub(super) struct WatchedFastKey {
     projects: (u64, u64),
     running: (u64, u64),
     inboxes: (u64, u64),
+    stops: (u64, u64),
+    starts: (u64, u64),
     context_windows: (u64, u64),
     tabs: (u64, u64),
     review: (u64, u64),
@@ -334,6 +354,8 @@ pub(super) struct WatchedFastKey {
     composer: (u64, u64),
     line_comments: (u64, u64),
     embeds: (u64, u64),
+    pdf_previews: (u64, u64),
+    side_struct: (u64, u64),
     aux_windows: (u64, u64),
     servers: (u64, u64, u64, u64, u64),
     theme_active: usize,
@@ -368,7 +390,7 @@ fn sessions_watched_stamp(app: &App, signal_mask: u32) -> (u64, u64) {
         tracked_stamp(&app.sessions)
     } else if signal_mask & (WATCH_TABS | WATCH_TIMELINE) != 0 {
         crate::session_cost::sessions_structural_version(app)
-    } else if signal_mask & (WATCH_ROUTED | WATCH_DIFF) != 0 {
+    } else if signal_mask & (WATCH_ROUTED | WATCH_DIFF | WATCH_BROWSER) != 0 {
         crate::session_cost::sessions_lineage_version(app)
     } else {
         (0, 0)
@@ -409,9 +431,27 @@ pub(super) fn capture_watched_fast_key(app: &App, signal_mask: u32) -> WatchedFa
         } else {
             (0, 0)
         },
-        inboxes: if watch_sessions { tracked_stamp(&app.inboxes) } else { (0, 0) },
+        inboxes: if signal_mask & (WATCH_SESSIONS | WATCH_TIMELINE) != 0 {
+            tracked_stamp(&app.inboxes)
+        } else {
+            (0, 0)
+        },
+        stops: if signal_mask & WATCH_TIMELINE != 0 {
+            tracked_stamp(&app.stops)
+        } else {
+            (0, 0)
+        },
+        starts: if signal_mask & WATCH_TIMELINE != 0 {
+            tracked_stamp(&app.queue.starts)
+        } else {
+            (0, 0)
+        },
         context_windows: if watch_sessions { tracked_stamp(&app.context_windows) } else { (0, 0) },
-        tabs: if signal_mask & WATCH_TABS != 0 { tracked_stamp(&app.tabs) } else { (0, 0) },
+        tabs: if signal_mask & (WATCH_TABS | WATCH_BROWSER) != 0 {
+            tracked_stamp(&app.tabs)
+        } else {
+            (0, 0)
+        },
         review: if signal_mask & WATCH_DIFF != 0 { slot_stamp(app, &crate::review::REVIEW) } else { (0, 0) },
         server_links: if signal_mask & WATCH_SERVER_CONNECTED != 0 {
             tracked_stamp(&app.services.server_links)
@@ -453,7 +493,7 @@ pub(super) fn capture_watched_fast_key(app: &App, signal_mask: u32) -> WatchedFa
         } else {
             None
         },
-        source: if signal_mask & (WATCH_SERVER_CONNECTED | WATCH_DIFF) != 0 {
+        source: if signal_mask & (WATCH_SERVER_CONNECTED | WATCH_DIFF | WATCH_TIMELINE) != 0 {
             tracked_stamp(&app.source)
         } else {
             (0, 0)
@@ -468,7 +508,21 @@ pub(super) fn capture_watched_fast_key(app: &App, signal_mask: u32) -> WatchedFa
         } else {
             (0, 0)
         },
-        embeds: if signal_mask & WATCH_EMBEDS != 0 { embeds_stamp(app) } else { (0, 0) },
+        embeds: if signal_mask & (WATCH_EMBEDS | WATCH_BROWSER) != 0 {
+            embeds_stamp(app)
+        } else {
+            (0, 0)
+        },
+        pdf_previews: if signal_mask & WATCH_BROWSER != 0 {
+            pdf_previews_stamp(app)
+        } else {
+            (0, 0)
+        },
+        side_struct: if signal_mask & WATCH_BROWSER != 0 {
+            structural_version(app)
+        } else {
+            (0, 0)
+        },
         aux_windows: if signal_mask & WATCH_WINDOWS != 0 { aux_windows_stamp(app) } else { (0, 0) },
         servers: if signal_mask & WATCH_SERVERS != 0 {
             crate::plugin_host::services::servers_version_parts(app)
@@ -534,12 +588,14 @@ pub(super) fn plugin_watched_stamp(app: &App) -> (u64, u32) {
         sessions_watched_stamp(app, mask).hash(&mut h);
     }
     if mask & (WATCH_SESSIONS | WATCH_TIMELINE) != 0 {
-        tracked_stamp(&app.running).hash(&mut h);
+        (tracked_stamp(&app.running), tracked_stamp(&app.inboxes)).hash(&mut h);
+    }
+    if mask & WATCH_TIMELINE != 0 {
+        (tracked_stamp(&app.stops), tracked_stamp(&app.queue.starts)).hash(&mut h);
     }
     if mask & WATCH_SESSIONS != 0 {
         (
             tracked_stamp(&app.projects),
-            tracked_stamp(&app.inboxes),
             tracked_stamp(&app.context_windows),
             tracked_stamp(&app.requests),
             tracked_stamp(&app.pending),
@@ -550,13 +606,13 @@ pub(super) fn plugin_watched_stamp(app: &App) -> (u64, u32) {
         )
             .hash(&mut h);
     }
-    if mask & WATCH_TABS != 0 {
+    if mask & (WATCH_TABS | WATCH_BROWSER) != 0 {
         tracked_stamp(&app.tabs).hash(&mut h);
     }
     if mask & WATCH_DIFF != 0 {
         slot_stamp(app, &crate::review::REVIEW).hash(&mut h);
     }
-    if mask & (WATCH_SERVER_CONNECTED | WATCH_DIFF) != 0 {
+    if mask & (WATCH_SERVER_CONNECTED | WATCH_DIFF | WATCH_TIMELINE) != 0 {
         match Tracked::untracked(&app.source) {
             crate::Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),
             crate::Source::Fixture => (false, "").hash(&mut h),
@@ -617,12 +673,17 @@ pub(super) fn plugin_watched_stamp(app: &App) -> (u64, u32) {
         crate::updater::revision_untracked(app).hash(&mut h);
     }
     if mask & WATCH_BROWSER != 0 {
-        tracked_stamp(&app.workspace_panes.browser).hash(&mut h);
+        (
+            tracked_stamp(&app.workspace_panes.browser),
+            pdf_previews_stamp(app),
+            structural_version(app),
+        )
+            .hash(&mut h);
     }
     if mask & WATCH_STORES != 0 {
         crate::plugin_host::services::store::generation().hash(&mut h);
     }
-    if mask & WATCH_EMBEDS != 0 {
+    if mask & (WATCH_EMBEDS | WATCH_BROWSER) != 0 {
         embeds_stamp(app).hash(&mut h);
     }
     if mask & WATCH_WINDOWS != 0 {

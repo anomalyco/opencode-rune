@@ -323,7 +323,7 @@ pub(crate) fn goal_needs_wake(app: &App, session: &str) -> bool {
 
 /// Records a settled `opencode.goal/get` RPC outcome at once (no 45 s active-sleep sweep wait),
 /// keeping the `reconnect::down` gate, active-server scope, TTL, caps, and epoch guard.
-pub(crate) fn note_goal_settled(
+fn note_goal_settled(
     app: &App,
     server_id: &str,
     session_id: &str,

@@ -10,12 +10,16 @@ machine.SNAPSHOT_TIMEOUT = 15;
 machine.COMMAND_TIMEOUT = 15;
 // Leading-edge cooldown and trailing debounce (seconds) when cycling sessions rapidly.
 machine.ATTACH_DEBOUNCE_S = 0.15;
-// Bounded cache of confirmed no-goal sessions kept across detaches until invalidated by
-// `rpc.opencode.goal.changed` or `Server.Connected`.
+// Bounded cache of confirmed no-goal `(server, session)` pairs kept across detaches until
+// invalidated by `rpc.opencode.goal.changed` or `Server.Connected`.
 const MAX_EMPTY_ENTRIES = 64;
 // Waits before the 1st, 2nd and 3rd refetch of a snapshot that failed; then the session shows no
 // goal.
 const RETRY_DELAYS = [1, 2, 4];
+
+machine.sessionKey = function (server, session) {
+    return `${typeof server === "string" ? server : ""}\0${session}`;
+};
 
 machine.new = function () {
     return {
@@ -66,6 +70,10 @@ function next(state) {
     return state.issued;
 }
 
+function validNow(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
 function forgetEmpty(state, key) {
     const idx = state.emptyOrder.indexOf(key);
     if (idx !== -1) {
@@ -85,18 +93,24 @@ function rememberEmpty(state, key) {
     }
 }
 
-function clearEmpty(state) {
+function clearEmptyForServer(state, server) {
+    const prefix = typeof server === "string" && server !== "" ? `${server}\0` : null;
+    const kept = [];
     for (let i = 0; i < state.emptyOrder.length; i++) {
         const key = state.emptyOrder[i];
-        if (state.sessions[key] && state.sessions[key].kind === "empty") {
-            delete state.sessions[key];
+        if (prefix === null || key.startsWith(prefix)) {
+            if (state.sessions[key] && state.sessions[key].kind === "empty") {
+                delete state.sessions[key];
+            }
+        } else {
+            kept.push(key);
         }
     }
-    state.emptyOrder.length = 0;
+    state.emptyOrder = kept;
 }
 
-// Leaving the routed session keeps a goal it showed as `stale`, and a confirmed no-goal answer
-// as bounded `empty` so revisiting the tab skips a redundant RPC and timer wake.
+// Leaving the routed session keeps a goal it showed as `stale`, and an explicit confirmed
+// `null` goal as bounded `empty` so revisiting the tab skips a redundant RPC and timer wake.
 function detach(state) {
     const target = state.target;
     if (target == null) {
@@ -108,7 +122,7 @@ function detach(state) {
     if (shown) {
         forgetEmpty(state, target.key);
         state.sessions[target.key] = { kind: "stale", goal: shown };
-    } else if (prev && prev.kind === "live" && prev.goal == null) {
+    } else if (prev && prev.kind === "live" && prev.goal === null) {
         rememberEmpty(state, target.key);
     } else {
         forgetEmpty(state, target.key);
@@ -134,6 +148,20 @@ function snapshotAttempt(state) {
     return entry && (entry.kind === "loading" || entry.kind === "retrying") ? entry.attempt : null;
 }
 
+function refetchTarget(state, target, now) {
+    const cached = machine.goal(state, target.key);
+    const attempt = next(state);
+    const wasDebouncing = state.pace.kind === "debouncing";
+    state.pace = { kind: "idle", until: now + machine.ATTACH_DEBOUNCE_S };
+    forgetEmpty(state, target.key);
+    state.sessions[target.key] = { kind: "loading", attempt, retries: 0, cached };
+    const effects = [{ type: "fetch", attempt, session: target.session, directory: target.directory }];
+    if (wasDebouncing) {
+        effects.unshift({ type: "cancel-attach" });
+    }
+    return effects;
+}
+
 machine.step = function (state, event) {
     const previous = snapshotAttempt(state);
     const effects = transition(state, event);
@@ -143,22 +171,21 @@ machine.step = function (state, event) {
     return effects;
 };
 
-function validNow(v) {
-    return typeof v === "number" && Number.isFinite(v) ? v : 0;
-}
-
 function transition(state, event) {
     if (event.type === "attach") {
+        const server = typeof event.server === "string" ? event.server : "";
+        const session = event.session;
+        const key = machine.sessionKey(server, session);
         const t = state.target;
-        if (t && t.key === event.key && t.directory === event.directory) {
+        if (t && t.key === key && t.directory === event.directory) {
             return [];
         }
         detach(state);
-        const old = state.sessions[event.key];
+        const old = state.sessions[key];
         if (old && old.kind === "empty") {
-            forgetEmpty(state, event.key);
-            state.target = { key: event.key, directory: event.directory };
-            state.sessions[event.key] = { kind: "live", goal: null };
+            forgetEmpty(state, key);
+            state.target = { key, server, session, directory: event.directory };
+            state.sessions[key] = { kind: "live", goal: null };
             if (state.pace.kind === "debouncing") {
                 state.pace = { kind: "idle", until: 0 };
                 return [{ type: "cancel-attach" }];
@@ -167,24 +194,24 @@ function transition(state, event) {
         }
         const now = validNow(event.now);
         const cached = old && old.kind === "stale" ? old.goal : null;
-        state.target = { key: event.key, directory: event.directory };
+        state.target = { key, server, session, directory: event.directory };
         const inCooldown =
             state.pace.kind === "idle" &&
             now < state.pace.until &&
             now >= state.pace.until - machine.ATTACH_DEBOUNCE_S;
         if (state.pace.kind === "idle" && !inCooldown) {
             const attempt = next(state);
-            state.sessions[event.key] = { kind: "loading", attempt, retries: 0, cached };
+            state.sessions[key] = { kind: "loading", attempt, retries: 0, cached };
             state.pace = { kind: "idle", until: now + machine.ATTACH_DEBOUNCE_S };
-            return [{ type: "fetch", attempt, session: event.key, directory: event.directory }];
+            return [{ type: "fetch", attempt, session, directory: event.directory }];
         }
         const token = next(state);
-        state.sessions[event.key] = { kind: "debouncing", token, cached };
-        state.pace = { kind: "debouncing", token, key: event.key, directory: event.directory };
+        state.sessions[key] = { kind: "debouncing", token, cached };
+        state.pace = { kind: "debouncing", token, key, session, directory: event.directory };
         return [{ type: "schedule-attach", token, delay: machine.ATTACH_DEBOUNCE_S }];
     } else if (event.type === "attach.due") {
         if (state.pace.kind === "debouncing" && state.pace.token === event.token) {
-            const { key, directory } = state.pace;
+            const { key, session, directory } = state.pace;
             const now = validNow(event.now);
             state.pace = { kind: "idle", until: 0 };
             const target = state.target;
@@ -198,7 +225,7 @@ function transition(state, event) {
             const attempt = next(state);
             state.sessions[key] = { kind: "loading", attempt, retries: 0, cached: cur.cached };
             state.pace = { kind: "idle", until: now + machine.ATTACH_DEBOUNCE_S };
-            return [{ type: "fetch", attempt, session: key, directory }];
+            return [{ type: "fetch", attempt, session, directory }];
         }
         return [];
     } else if (event.type === "detach") {
@@ -210,23 +237,50 @@ function transition(state, event) {
         state.pace = { kind: "idle", until: 0 };
         return [];
     } else if (event.type === "server.connected") {
-        clearEmpty(state);
+        const server = typeof event.server === "string" ? event.server : "";
+        const effects = [];
+        // Detach the previous server's target before clearing so switching `A:X -> B:Y`
+        // records `A:X` under server `A` (never polluting server `B`).
+        if (state.target != null && state.target.server !== server) {
+            detach(state);
+            if (state.pace.kind === "debouncing") {
+                state.pace = { kind: "idle", until: 0 };
+                effects.push({ type: "cancel-attach" });
+            }
+        }
+        clearEmptyForServer(state, server);
         if (!event.up) {
-            return [];
+            return effects;
         }
         const target = state.target;
-        if (target != null && event.routedKey === target.key && event.routedDirectory === target.directory) {
-            const now = validNow(event.now);
-            const cached = machine.goal(state, target.key);
-            const attempt = next(state);
-            const wasDebouncing = state.pace.kind === "debouncing";
-            state.pace = { kind: "idle", until: now + machine.ATTACH_DEBOUNCE_S };
-            state.sessions[target.key] = { kind: "loading", attempt, retries: 0, cached };
-            const effects = [{ type: "fetch", attempt, session: target.key, directory: target.directory }];
-            if (wasDebouncing) {
-                effects.unshift({ type: "cancel-attach" });
+        if (
+            target != null &&
+            target.server === server &&
+            event.routedSession === target.session &&
+            event.routedDirectory === target.directory
+        ) {
+            const refetch = refetchTarget(state, target, validNow(event.now));
+            for (let i = 0; i < refetch.length; i++) {
+                effects.push(refetch[i]);
             }
-            return effects;
+        }
+        return effects;
+    } else if (event.type === "invalidate") {
+        const server = typeof event.server === "string" ? event.server : "";
+        const target = state.target;
+        if (event.key != null) {
+            forgetEmpty(state, event.key);
+            if (target != null && target.key === event.key) {
+                return refetchTarget(state, target, validNow(event.now));
+            }
+            if (state.sessions[event.key] && state.sessions[event.key].kind === "empty") {
+                delete state.sessions[event.key];
+            }
+            return [];
+        }
+        clearEmptyForServer(state, server);
+        if (target != null && (server === "" || target.server === server)) {
+            return refetchTarget(state, target, validNow(event.now));
         }
         return [];
     } else if (event.type === "changed") {
@@ -277,7 +331,7 @@ function transition(state, event) {
             return [];
         }
         state.sessions[target.key] = { kind: "loading", attempt: e.attempt, retries: e.retries, cached: null };
-        return [{ type: "fetch", attempt: e.attempt, session: target.key, directory: target.directory }];
+        return [{ type: "fetch", attempt: e.attempt, session: target.session, directory: target.directory }];
     } else if (event.type === "command") {
         // A second click while the first is in flight would fail on the server.
         if (state.commands[event.key] != null) {
@@ -285,7 +339,7 @@ function transition(state, event) {
         }
         const attempt = next(state);
         state.commands[event.key] = { attempt, action: event.action };
-        return [{ type: "command", attempt, session: event.key, action: event.action }];
+        return [{ type: "command", attempt, key: event.key, session: event.session, action: event.action }];
     }
     // A command settled, with the server's message when it failed, or timed out.
     const c = state.commands[event.key];
@@ -304,7 +358,12 @@ function transition(state, event) {
             const cached = machine.goal(state, event.key);
             const attempt = next(state);
             state.sessions[event.key] = { kind: "loading", attempt, retries: 0, cached };
-            effects.push({ type: "fetch", attempt, session: event.key, directory: state.target.directory });
+            effects.push({
+                type: "fetch",
+                attempt,
+                session: state.target.session,
+                directory: state.target.directory,
+            });
         }
         return effects;
     }
