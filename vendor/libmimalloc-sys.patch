@@ -1,4 +1,4 @@
-# libmimalloc-sys 0.1.49 as published (mimalloc 3.3), plus two rune-desktop patches:
+# libmimalloc-sys 0.1.49 as published (mimalloc 3.3), plus three rune-desktop patches:
 # 1. Small (64 KiB) pages commit on demand in 16 KiB steps, as medium and large pages already do with
 #    `mi_option_page_commit_on_demand`. Measured in OpenCode: mimalloc's committed bytes at Home
 #    57.8 MB to 46.2 MB, after ten tabs closed back to Home 101.5 MB to 75.4 MB; launch and frame times unchanged.
@@ -6,6 +6,8 @@
 #    instead of process-wide `prctl(PR_SET_THP_DISABLE, 1)` (which inherits into child shells/agents; Android
 #    keeps upstream `prctl`). Prevents Fedora/Debian `THP=always` from promoting sparse 64 KiB slices in
 #    mimalloc's 1 GiB arena to 2 MiB huge pages (~46 MiB less anon RSS on Linux Home, ~43-53 MiB on sessions).
+# 3. Windows: keep the generated MSVC C++ wrapper ASCII by including `static.c` through the existing
+#    source include directory, avoiding C1083 when a non-ASCII checkout path is decoded as ANSI.
 diff --git a/c_src/mimalloc/v3/include/mimalloc/types.h b/vendor/libmimalloc-sys/c_src/mimalloc/v3/include/mimalloc/types.h
 index 31fdace9..dc0db9cc 100644
 --- a/c_src/mimalloc/v3/include/mimalloc/types.h
@@ -33,10 +35,21 @@ index a5686d55..eb59a0ce 100644
    page = mi_arenas_page_alloc_fresh(theap, slice_count, block_size, 1, commit);
    if (page == NULL) return NULL;
 diff --git a/build.rs b/vendor/libmimalloc-sys/build.rs
-index 0f3fcda9..7f9bfcb7 100644
+index 0f3fcda9..c410a333 100644
 --- a/build.rs
 +++ b/vendor/libmimalloc-sys/build.rs
-@@ -96,6 +96,13 @@ fn main() {
+@@ -54,7 +54,8 @@ fn main() {
+         let wrapper =
+             PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set")).join("mimalloc-static.cc");
+-        let include = static_source.to_string_lossy().replace('\\', "/");
+-        fs::write(&wrapper, format!("#include \"{include}\"\n"))
++        // MSVC may read this wrapper in the ANSI code page. Use the existing
++        // source include directory so non-ASCII checkout paths stay out of it.
++        fs::write(&wrapper, "#include \"static.c\"\n")
+             .expect("failed to write mimalloc C++ wrapper");
+         build.file(wrapper);
+     } else {
+@@ -96,6 +97,13 @@ fn main() {
          }
      }
  
