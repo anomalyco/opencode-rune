@@ -20,6 +20,36 @@ use crate::{App, Route};
 
 pub(crate) static SIDE: Slot<SideState> = Slot::new();
 
+const MAX_PANEL_ROOT_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PanelRootCacheKey {
+    tabs_id: u64,
+    tabs_ver: u64,
+    sessions_lineage_ver: (u64, u64),
+    server_key: opencode_kit::servers::ServerKey,
+}
+
+#[derive(Clone, Copy)]
+enum CachedPanelRoot {
+    SelfId,
+    TabIndex(usize),
+}
+
+#[derive(Default)]
+struct PanelRootCacheInner {
+    key: Option<PanelRootCacheKey>,
+    entries: rustc_hash::FxHashMap<Box<str>, CachedPanelRoot>,
+}
+
+/// Bounded per-window untracked cache for `App::panel_root`, invalidated on
+/// `(tabs_id, tabs_ver, sessions_lineage_ver, server_key)` so repeated lookups avoid O(tabs)
+/// scans and ancestor walks.
+#[derive(Default)]
+pub(crate) struct PanelRootCache(std::cell::RefCell<PanelRootCacheInner>);
+
+pub(crate) static PANEL_ROOT_CACHE: Slot<PanelRootCache> = Slot::new();
+
 /// Non-resize structural version of `SIDE`: advances on every non-resize `get_mut(&SIDE)`
 /// call and stays constant across pure width/height `step_resize_drag` frames.
 #[inline]
@@ -363,17 +393,75 @@ impl App {
     /// whose parents aren't loaded, or whose root has no tab, keeps its own.
     pub fn panel_root<'a>(&'a self, sid: &'a str) -> &'a str {
         let server = crate::servers::runtime::active(self);
-        let tab = |id: &str| {
-            self.tabs
-                .iter()
-                .any(|t| t.id == id && !t.is_draft() && t.server == *server)
+        let tabs = &*self.tabs;
+        let tab_idx = |id: &str| {
+            tabs.iter()
+                .position(|t| t.id == id && !t.is_draft() && t.server == *server)
         };
-        // A tab's own session, the usual page, with no look at its family.
-        if tab(sid) {
-            return sid;
+        let held_page_tab = matches!(
+            rune::Tracked::untracked(&self.launch).page_tab,
+            crate::launch::saved::page_tab::PageTab::Held { .. }
+        );
+        if held_page_tab {
+            if tab_idx(sid).is_some() {
+                return sid;
+            }
+            let root = crate::launch::saved::page_tab::root_of(self, sid);
+            return if root != sid && let Some(idx) = tab_idx(root) {
+                tabs[idx].id.as_str()
+            } else {
+                sid
+            };
         }
-        let root = crate::launch::saved::page_tab::root_of(self, sid);
-        if root != sid && tab(root) { root } else { sid }
+        let tabs_id = rune::Tracked::id(&self.tabs);
+        let tabs_ver = rune::Tracked::version(&self.tabs);
+        let sessions_lineage_ver = crate::session_cost::sessions_lineage_version(self);
+        let cache_slot = self.kernel.slots.try_untracked(&PANEL_ROOT_CACHE);
+        if let Some(slot) = cache_slot {
+            let mut cache = slot.0.borrow_mut();
+            let key_matches = cache.key.as_ref().is_some_and(|k| {
+                k.tabs_id == tabs_id
+                    && k.tabs_ver == tabs_ver
+                    && k.sessions_lineage_ver == sessions_lineage_ver
+                    && k.server_key == *server
+            });
+            if !key_matches {
+                cache.entries.clear();
+                if cache.entries.capacity() > MAX_PANEL_ROOT_CACHE_ENTRIES {
+                    cache.entries.shrink_to(MAX_PANEL_ROOT_CACHE_ENTRIES);
+                }
+                cache.key = Some(PanelRootCacheKey {
+                    tabs_id,
+                    tabs_ver,
+                    sessions_lineage_ver,
+                    server_key: server.clone(),
+                });
+            } else if let Some(&hit) = cache.entries.get(sid) {
+                return match hit {
+                    CachedPanelRoot::SelfId => sid,
+                    CachedPanelRoot::TabIndex(idx) => tabs.get(idx).map_or(sid, |t| t.id.as_str()),
+                };
+            }
+        }
+        // A tab's own session, the usual page, with no look at its family.
+        let (cached, resolved) = if tab_idx(sid).is_some() {
+            (CachedPanelRoot::SelfId, sid)
+        } else {
+            let root = crate::launch::saved::page_tab::root_of(self, sid);
+            if root != sid && let Some(idx) = tab_idx(root) {
+                (CachedPanelRoot::TabIndex(idx), tabs[idx].id.as_str())
+            } else {
+                (CachedPanelRoot::SelfId, sid)
+            }
+        };
+        if let Some(slot) = cache_slot {
+            let mut cache = slot.0.borrow_mut();
+            if cache.entries.len() >= MAX_PANEL_ROOT_CACHE_ENTRIES {
+                cache.entries.clear();
+            }
+            cache.entries.insert(Box::from(sid), cached);
+        }
+        resolved
     }
 
     /// Whether session `sid`'s side panel is the one on the page (`AppEnv::panel_shows`).
@@ -476,14 +564,7 @@ impl App {
         let mut pre_static_key: Option<u64> = None;
         let mut pre_fk: Option<fast_keys::PanelsPollFastKey> = None;
         if self.active_session_id().is_some() && side_quiet(self) {
-            if clean.has_visits() {
-                let sk = fast_keys::static_strip_key(self);
-                if clean.revisit(sk) {
-                    return false;
-                }
-                pre_static_key = Some(sk);
-            }
-            if let Some((previous, generation)) = clean.current.get()
+if let Some((previous, generation)) = clean.current.get()
                 && self.kernel.slots.untracked(&SIDE).resolved_gen() == generation
             {
                 let fk = fast_keys::capture_panels_poll_fast_key(self);
@@ -491,6 +572,13 @@ impl App {
                     return false;
                 }
                 pre_fk = Some(fk);
+            }
+            if clean.has_visits() {
+                let sk = fast_keys::static_strip_key(self);
+                if clean.revisit(sk) {
+                    return false;
+                }
+                pre_static_key = Some(sk);
             }
         }
         let half_fp = |app: &App| {
@@ -703,6 +791,7 @@ impl Feature<App> for PanelsFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder
             .register_slot(&SIDE)
+            .register_slot(&PANEL_ROOT_CACHE)
             .register_slot(&fast_keys::PANEL_TABS_STAMP)
             .register_slot(&fast_keys::PANELS_POLL_CLEAN)
             .register_slot(&fast_keys::PLUGIN_WATCHED_STAMP)

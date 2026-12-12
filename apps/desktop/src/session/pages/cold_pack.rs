@@ -272,6 +272,10 @@ impl App {
         if let Some(job) = completed_job {
             return self.finish_cold_pack_job(job, &active_server, wake_key, now, tx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::tick::is_scroll_or_anim_active() {
+            return self.finish_cold_pack_phase(wake_key, Some(now + CHUNK_PACE), fp, now, false, tx);
+        }
 
         let pfp = fp.parked();
         if fp.transcripts_len == 0 {
