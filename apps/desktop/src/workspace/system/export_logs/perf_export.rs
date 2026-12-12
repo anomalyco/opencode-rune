@@ -327,7 +327,9 @@ pub(super) fn stage_name(s: FrameStage) -> &'static str {
         FrameStage::Present => 14,
         FrameStage::TextWarm => 15,
         FrameStage::SystemFontFallback => 16,
-        _ => 17,
+        FrameStage::Input => 17,
+        FrameStage::Motion => 18,
+        _ => STAGE_NAMES.len() - 1,
     };
     STAGE_NAMES[idx]
 }
@@ -525,7 +527,7 @@ fn window_metrics_json(
         "caches": caches_json(w.caches),
         "poseTelemetry": pose_telemetry_json(pose),
         "fastPaths": fast_paths.map(fast_paths_json),
-        "totalFrameSamples": w.frames.len(),
+        "totalFrameSamples": w.frame_count(),
         "recentFrames": recent_frames,
     })
 }

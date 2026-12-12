@@ -222,11 +222,11 @@ fn build_summary_json(w: &WindowMetrics, observed: bool) -> Value {
         },
         "caches": caches_v1(w.caches),
         "ring": {
-            "retained": w.frames.len(),
+            "retained": w.frame_count(),
             "capacity": PLOT_CAPACITY,
             "spanMs": span_ms,
             "outcomeCounts": {
-                "drawn": w.frames.len(),
+                "drawn": w.frame_count(),
                 "unchanged": Value::Null,
                 "skipped": Value::Null,
             },
