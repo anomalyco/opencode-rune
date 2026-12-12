@@ -180,6 +180,26 @@ fn job_id_of(metadata_raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Stamp of the background job a completed media call follows, so its row rebuilds as job
+/// progress arrives and again when the job leaves the running set.
+pub fn job_stamp<S: TimelineHost>(s: &S, name: &str, payload: &ToolPayload) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    media_tool(name)?;
+    let id = job_id_of(&payload.raw_metadata())?;
+    let mut h = std::hash::DefaultHasher::new();
+    match s.running_job(&id).filter(JobInfo::is_running) {
+        Some(job) => {
+            true.hash(&mut h);
+            if let Some(p) = job.progress.as_ref() {
+                [p.progress, p.total, p.eta_seconds].map(|v| v.map(f64::to_bits)).hash(&mut h);
+                (&p.message, &p.phase, &p.previews).hash(&mut h);
+            }
+        }
+        None => false.hash(&mut h),
+    }
+    Some(h.finish())
+}
+
 fn live_job<S: TimelineHost>(s: &S, c: &Call) -> Option<JobInfo> {
     let meta = c.payload.raw_metadata();
     let id = job_id_of(&meta)?;
