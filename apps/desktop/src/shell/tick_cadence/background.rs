@@ -41,6 +41,41 @@ impl ParkedReadiness {
     }
 }
 
+/// O(1) UI-thread structural stamp covering non-waker inputs read by `Half::parked_readiness`
+/// (server switches, layout changes to Inbox, launch/route/tab/link/queue mutations).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BgUiStamp {
+    pub(crate) parked_len: usize,
+    pub(crate) checkout_ver: u64,
+    pub(crate) runtime_ver: u64,
+    pub(crate) launch_ver: u64,
+    pub(crate) route_ver: u64,
+    pub(crate) tabs_ver: u64,
+    pub(crate) layout_ver: u64,
+    pub(crate) server_links_ver: u64,
+    pub(crate) session_states_ver: u64,
+    pub(crate) queue_ver: u64,
+    pub(crate) sidebar_redraw: bool,
+}
+
+#[inline]
+pub(crate) fn capture_bg_ui_stamp(s: &crate::App) -> BgUiStamp {
+    use rune::Tracked;
+    BgUiStamp {
+        parked_len: crate::servers::runtime::parked_count(s),
+        checkout_ver: s.checkout.version(),
+        runtime_ver: crate::servers::runtime::version(),
+        launch_ver: Tracked::version(&s.launch),
+        route_ver: Tracked::version(&s.route),
+        tabs_ver: Tracked::version(&s.tabs),
+        layout_ver: Tracked::version(&s.layout),
+        server_links_ver: Tracked::version(&s.services.server_links),
+        session_states_ver: Tracked::version(&s.services.session_states),
+        queue_ver: Tracked::version(&s.queue.starts) ^ Tracked::version(&s.inboxes).rotate_left(17),
+        sidebar_redraw: s.sidebar_inbox.state_untracked().redraw,
+    }
+}
+
 /// Keyed wake state while [`BgServerCadence::Quiescent`] waits for a future parked deadline.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum QuiescentWake { #[default] Idle, Armed { at: f64, due: rune::time::Instant } }
@@ -51,15 +86,29 @@ pub(crate) enum BgServerCadence {
     Idle,
     Throttled { last_polled_at: f64, wake: CadenceWake },
     Dragging { last_polled_at: f64, wake: CadenceWake },
-    /// All parked servers reported `Idle` or `DueAt(due)`: `BG_SRV_WAKE_KEY` is cancelled on
-    /// `Idle` or armed once at the earliest future `due`; `last_polled_at` preserves the 10 Hz cap.
-    Quiescent { last_polled_at: Option<f64>, wake: QuiescentWake },
+    /// All parked servers reported `Idle` or `DueAt(due)` at `(wake_seq, ui_stamp)`:
+    /// `BG_SRV_WAKE_KEY` is cancelled on `Idle` or armed once at the earliest future `due`;
+    /// `Precheck` skips O(n) parked probes while `wake_seq` & `ui_stamp` match and `now < at`.
+    Quiescent {
+        last_polled_at: Option<f64>,
+        wake: QuiescentWake,
+        wake_seq: u64,
+        ui_stamp: BgUiStamp,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum BgServerEvent {
-    Precheck { now: f64, throttle: bool, dragging: bool },
-    Poll { now: f64, now_inst: rune::time::Instant, throttle: bool, dragging: bool, readiness: ParkedReadiness },
+    Precheck { now: f64, throttle: bool, dragging: bool, wake_seq: u64, ui_stamp: BgUiStamp },
+    Poll {
+        now: f64,
+        now_inst: rune::time::Instant,
+        throttle: bool,
+        dragging: bool,
+        readiness: ParkedReadiness,
+        wake_seq: u64,
+        ui_stamp: BgUiStamp,
+    },
     Deferred { now: f64, throttle: bool, dragging: bool },
     Empty,
 }
@@ -73,12 +122,66 @@ impl BgServerCadence {
             Self::Throttled { wake, .. } | Self::Dragging { wake, .. } => wake,
         }
     }
+
+    /// Read-only O(1) check for `SkipPlan` (`SKIP_BG_SERVERS_QUIESCENT`): true when
+    /// `servers.background` needs neither a wake update nor a parked-server scan this tick.
+    pub(crate) fn can_skip_in_plan(
+        self,
+        s: &crate::App,
+        now: f64,
+        throttle: bool,
+        dragging: bool,
+        wake_seq: u64,
+    ) -> bool {
+        if !s.live() {
+            return true;
+        }
+        if s.sidebar_inbox.state_untracked().redraw {
+            return false;
+        }
+        if crate::servers::runtime::parked_count(s) == 0 {
+            return matches!(self, Self::Idle);
+        }
+        if !throttle || crate::servers::runtime::has_waiting_server(s) {
+            return false;
+        }
+        match self {
+            Self::Throttled { last_polled_at, wake: CadenceWake::Armed(due) } => {
+                !dragging
+                    && within_interval(now, last_polled_at, QUIET_BG_SRV_INTERVAL_SECS)
+                    && due.to_bits() == (last_polled_at + QUIET_BG_SRV_INTERVAL_SECS).to_bits()
+            }
+            Self::Dragging { last_polled_at, wake: CadenceWake::Armed(due) } => {
+                dragging
+                    && within_interval(now, last_polled_at, DRAG_BG_INTERVAL_SECS)
+                    && due.to_bits() == (last_polled_at + DRAG_BG_INTERVAL_SECS).to_bits()
+            }
+            Self::Quiescent { wake: QuiescentWake::Idle, wake_seq: prev_seq, ui_stamp, .. } => {
+                wake_seq == prev_seq && capture_bg_ui_stamp(s) == ui_stamp
+            }
+            Self::Quiescent { wake: QuiescentWake::Armed { at, .. }, wake_seq: prev_seq, ui_stamp, .. } => {
+                wake_seq == prev_seq && now + 1e-4 < at && capture_bg_ui_stamp(s) == ui_stamp
+            }
+            _ => false,
+        }
+    }
+
+    /// Earliest window-clock deadline before which `can_skip_in_plan` remains valid (`INFINITY` if none).
+    #[inline]
+    pub(crate) fn next_due_clock(self) -> f64 {
+        match self {
+            Self::Idle | Self::Quiescent { wake: QuiescentWake::Idle, .. } => f64::INFINITY,
+            Self::Quiescent { wake: QuiescentWake::Armed { at, .. }, .. } => at - 1e-4,
+            Self::Throttled { last_polled_at, .. } => last_polled_at + QUIET_BG_SRV_INTERVAL_SECS - 1e-4,
+            Self::Dragging { last_polled_at, .. } => last_polled_at + DRAG_BG_INTERVAL_SECS - 1e-4,
+        }
+    }
 }
 
 /// Event-driven cadence for parked background server halves: skips probing inside an active
-/// `Throttled` / `Dragging` window, cancels `BG_SRV_WAKE_KEY` on `ParkedReadiness::Idle`, arms
-/// once at `earliest` on `ParkedReadiness::DueAt(earliest)`, enforces 10 Hz on bursts, and flushes
-/// immediately on drag release or after an idle gap.
+/// `Throttled`, `Dragging`, or clean `Quiescent` window, cancels `BG_SRV_WAKE_KEY` on
+/// `ParkedReadiness::Idle`, arms once at `earliest` on `ParkedReadiness::DueAt(earliest)`,
+/// enforces 10 Hz on bursts, and flushes immediately on drag release or after an idle gap.
 pub(crate) fn step_bg_server_cadence(state: &mut BgServerCadence, event: BgServerEvent) -> (bool, WakeEffect) {
     let mut armed = state.armed_wake();
     match event {
@@ -115,7 +218,7 @@ pub(crate) fn step_bg_server_cadence(state: &mut BgServerCadence, event: BgServe
                 }
             }
         }
-        BgServerEvent::Precheck { now, throttle, dragging } => {
+        BgServerEvent::Precheck { now, throttle, dragging, wake_seq, ui_stamp } => {
             if !throttle { return (false, WakeEffect::None); }
             match *state {
                 BgServerCadence::Throttled { last_polled_at, mut wake }
@@ -132,10 +235,20 @@ pub(crate) fn step_bg_server_cadence(state: &mut BgServerCadence, event: BgServe
                     *state = BgServerCadence::Dragging { last_polled_at, wake };
                     (true, fx)
                 }
+                BgServerCadence::Quiescent { wake: QuiescentWake::Idle, wake_seq: prev_seq, ui_stamp: prev_ui, .. }
+                    if wake_seq == prev_seq && ui_stamp == prev_ui =>
+                {
+                    (true, WakeEffect::None)
+                }
+                BgServerCadence::Quiescent { wake: QuiescentWake::Armed { at, .. }, wake_seq: prev_seq, ui_stamp: prev_ui, .. }
+                    if wake_seq == prev_seq && ui_stamp == prev_ui && now + 1e-4 < at =>
+                {
+                    (true, WakeEffect::None)
+                }
                 _ => (false, WakeEffect::None),
             }
         }
-        BgServerEvent::Poll { now, now_inst, throttle, dragging, readiness } => {
+        BgServerEvent::Poll { now, now_inst, throttle, dragging, readiness, wake_seq, ui_stamp } => {
             if !throttle {
                 let wake = want_wake(&mut armed, WakeEffect::Cancel);
                 *state = if dragging { BgServerCadence::Dragging { last_polled_at: now, wake: armed } }
@@ -154,20 +267,21 @@ pub(crate) fn step_bg_server_cadence(state: &mut BgServerCadence, event: BgServe
                         BgServerCadence::Throttled { last_polled_at, .. } | BgServerCadence::Dragging { last_polled_at, .. } => Some(last_polled_at),
                     };
                     let wake = want_wake(&mut armed, WakeEffect::Cancel);
-                    *state = BgServerCadence::Quiescent { last_polled_at, wake: QuiescentWake::Idle };
+                    *state = BgServerCadence::Quiescent { last_polled_at, wake: QuiescentWake::Idle, wake_seq, ui_stamp };
                     return (false, wake);
                 }
                 ParkedReadiness::DueAt(due) => {
                     let (last_polled_at, prev_q) = match *state {
                         BgServerCadence::Idle => (None, QuiescentWake::Idle),
-                        BgServerCadence::Quiescent { last_polled_at, wake } => (last_polled_at, wake),
+                        BgServerCadence::Quiescent { last_polled_at, wake, .. } => (last_polled_at, wake),
                         BgServerCadence::Throttled { last_polled_at, .. } | BgServerCadence::Dragging { last_polled_at, .. } => (Some(last_polled_at), QuiescentWake::Idle),
                     };
                     if let QuiescentWake::Armed { at, due: prev_due } = prev_q && prev_due == due && now + 1e-4 < at {
+                        *state = BgServerCadence::Quiescent { last_polled_at, wake: prev_q, wake_seq, ui_stamp };
                         return (false, WakeEffect::None);
                     }
                     let target = now + due.saturating_duration_since(now_inst).as_secs_f64().max(0.001);
-                    *state = BgServerCadence::Quiescent { last_polled_at, wake: QuiescentWake::Armed { at: target, due } };
+                    *state = BgServerCadence::Quiescent { last_polled_at, wake: QuiescentWake::Armed { at: target, due }, wake_seq, ui_stamp };
                     return (false, WakeEffect::At(target));
                 }
                 ParkedReadiness::ReadyNow => {}
