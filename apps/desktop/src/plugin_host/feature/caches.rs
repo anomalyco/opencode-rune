@@ -80,6 +80,13 @@ fn keep_panel_answer(key: &crate::plugin_host::panels::AnswerKey, plugins: &[cra
     })
 }
 
+fn drag_key_session<'a>(key: &'a str, plugins: &[crate::plugin_host::Plugin]) -> Option<&'a str> {
+    plugins.iter().find_map(|p| {
+        let contribs = p.half.contribs.borrow();
+        surface_key_session(key, &contribs)
+    })
+}
+
 impl PluginHostFeature {
     /// Inserts every distinct session ID referenced by plugin caches into `out` so quiet 30 s
     /// sweeps evaluate liveness strictly against cached entries rather than cloning every subagent
@@ -241,22 +248,16 @@ impl PluginHostFeature {
             let mut drag_sizes = plugins.panel_drag_sizes.borrow_mut();
             let before = drag_sizes.len();
             if before > 0 {
-                let key_sid = |key: &str| {
-                    plugins.list.iter().find_map(|p| {
-                        let contribs = p.half.contribs.borrow();
-                        surface_key_session(key, &contribs)
-                    })
-                };
-                drag_sizes.retain(|key, _| key_sid(key).is_none_or(keep));
+                drag_sizes.retain(|key, _| drag_key_session(key, &plugins.list).is_none_or(keep));
                 if drag_sizes.len() > MAX_PANEL_DRAG_SIZES {
                     // Evict only unrecognized/non-session keys first, preserving every live kept session.
-                    drag_sizes.retain(|key, _| key_sid(key).is_some());
+                    drag_sizes.retain(|key, _| drag_key_session(key, &plugins.list).is_some());
                 }
                 if drag_sizes.len() > MAX_PANEL_DRAG_SIZES {
                     // If still over cap, retain active-route entries and trim non-active overflow.
                     let mut excess = drag_sizes.len() - MAX_PANEL_DRAG_SIZES;
                     drag_sizes.retain(|key, _| {
-                        if excess == 0 || key_sid(key) == active_sid {
+                        if excess == 0 || drag_key_session(key, &plugins.list) == active_sid {
                             true
                         } else {
                             excess -= 1;
