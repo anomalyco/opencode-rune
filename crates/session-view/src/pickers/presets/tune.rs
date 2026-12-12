@@ -2,7 +2,7 @@
 //! (`packages/app/src/providers/models/preset-menu.tsx`, `opencode#69456`).
 
 use opencode_kit::model::effort_label;
-use rune::{Align, Color, El, Side, Spring, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
+use rune::{Align, Color, El, Side, Spring, TextStyle, Transition, Tx, col, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
 use super::actions::{flip_speed, open_speeds, set_effort, set_speed};
@@ -11,8 +11,7 @@ use super::view::{
     HEADING, ROW_TEXT, SMALL, SMALL_MED, alt_label, keys_label, mod_label, promo_pill, speed_icon,
 };
 use super::{
-    Speed, effort_scale, format_factor, ordered_speeds, short_effort_label, speed_description,
-    speed_name, toggle_speed,
+    Speed, bolts_of, effort_scale, format_factor, ordered_speeds, short_effort_label, speed_description, speed_name,
 };
 use crate::palette::{Elevate as _, Pal};
 use crate::pickers::PickerHost;
@@ -28,7 +27,6 @@ pub(super) fn tune_bar<S: PickerHost>(
     s: &S,
     p: &Pal,
     row_item: &Row<'_>,
-    has_any_speeds: bool,
     offered: &[Speed],
 ) -> El {
     let mut levels: Vec<Option<String>> = vec![None];
@@ -95,100 +93,6 @@ pub(super) fn tune_bar<S: PickerHost>(
         level_track = level_track.child(btn);
     }
 
-    let speed_chip = has_any_speeds.then(|| {
-        let speed_on = row_item.preset.speed.is_some();
-        let disabled = offered.is_empty();
-        let shown = row_item
-            .preset
-            .speed
-            .clone()
-            .or_else(|| toggle_speed(offered))
-            .unwrap_or_else(|| "fast".to_owned());
-        let factor = offered.iter().find(|sp| sp.id == shown).and_then(|sp| sp.factor);
-        let mut tip_parts = vec![speed_name(Some(&shown))];
-        if let Some(f) = factor {
-            tip_parts.push(format_factor(f));
-        }
-        tip_parts.push(keys_label(&[alt_label(), "F"]));
-        let tip = tip_parts.join(" · ");
-
-        let fg = if disabled {
-            p.icon_faint
-        } else if speed_on {
-            p.text
-        } else {
-            p.muted
-        };
-        let fallback_speed = [Speed { id: "fast".into(), faster: true, factor: None, promotion: None }];
-        let icon_list = if offered.is_empty() { &fallback_speed[..] } else { offered };
-
-        let mut toggle = row()
-            .key("model-presets-speed-toggle")
-            .role("button")
-            .label(speed_name(Some(&shown)))
-            .checked(speed_on)
-            .tab_index(-1)
-            .preserve_focus_on_press(true)
-            .h_full()
-            .pl(10.0)
-            .pr(if offered.len() > 1 { 8.0 } else { 10.0 })
-            .gap(5.0)
-            .center_y()
-            .child(speed_icon(Some(&shown), icon_list, fg))
-            .child(text(speed_name(Some(&shown))).font(if speed_on { SMALL_MED } else { SMALL }).color(fg));
-        if disabled {
-            toggle = toggle.disabled(true);
-        } else {
-            toggle = toggle.help(tip).help_above().hover(p.hover).on_press(|s: &mut S, tx: &mut Tx| {
-                tx.instant();
-                flip_speed(s, true);
-            });
-        }
-
-        let more = (offered.len() > 1).then(|| {
-            let expanded = s.pickers().preset_menu.speeds_open.is_some();
-            let more_tip = format!(
-                "{} · {}",
-                opencode_i18n::t!("model.presets.speeds"),
-                keys_label(&[alt_label(), "⇧", "F"])
-            );
-            row()
-                .key("model-presets-speed-more")
-                .role("button")
-                .label_static(opencode_i18n::t!("model.presets.speeds"))
-                .help(more_tip)
-                .help_above()
-                .expanded(expanded)
-                .tab_index(-1)
-                .preserve_focus_on_press(true)
-                .h_full()
-                .px(6.0)
-                .center()
-                .hover(p.hover)
-                .child(icon(&ic::CHEVRON_DOWN, 14.0).color(if expanded { p.text } else { fg }))
-                .on_press(|s: &mut S, tx: &mut Tx| {
-                    tx.instant();
-                    let open = s.pickers().preset_menu.speeds_open.is_none();
-                    open_speeds(s, open);
-                })
-        });
-
-        let divider = (offered.len() > 1).then(|| el().w(1.0).h(16.0).fill(p.border));
-        row()
-            .key("model-presets-speed")
-            .role("group")
-            .label_static(opencode_i18n::t!("model.presets.speed"))
-            .h(28.0)
-            .radius(6.0)
-            .clip_rounded(6.0)
-            .center_y()
-            .fill(if speed_on { p.layer2 } else { Color::TRANSPARENT })
-            .box_shadow(Pal::ring_in(if speed_on { p.border } else { p.border_muted }))
-            .child(toggle)
-            .children(divider)
-            .children(more)
-    });
-
     col()
         .key("model-presets-tune-wrap")
         .w_full()
@@ -201,8 +105,59 @@ pub(super) fn tune_bar<S: PickerHost>(
                 .gap(6.0)
                 .center_y()
                 .child(level_track)
-                .children(speed_chip),
+                .children(speed_button::<S>(s, p, row_item.preset.speed.as_deref(), offered)),
         )
+}
+
+// Rune Inline replaces the split controls in packages/app/src/providers/models/preset-menu.tsx.
+// A single alternative toggles; several need a price menu.
+fn speed_button<S: PickerHost>(s: &S, p: &Pal, current: Option<&str>, offered: &[Speed]) -> Option<El> {
+    if offered.is_empty() {
+        return None;
+    }
+    let button = row()
+        .key("model-presets-speed")
+        .role("button")
+        .tab_index(-1)
+        .preserve_focus_on_press(true)
+        .size(28.0, 28.0)
+        .center()
+        .hover_group()
+        .help_above();
+
+    let (button, mut label, factor, shortcut) = if let [only] = offered {
+        let toggle = button.checked(current.is_some()).on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            flip_speed(s, true);
+        });
+        (toggle, speed_name(Some(&only.id)), only.factor, keys_label(&[alt_label(), "F"]))
+    } else {
+        let menu = button.expanded(s.pickers().preset_menu.speed_menu.is_open()).on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            open_speeds(s, !s.pickers().preset_menu.speed_menu.is_open());
+        });
+        let label = format!("{} · {}", opencode_i18n::t!("model.presets.speeds"), speed_name(current));
+        (menu, label, speed_factor(current, offered), keys_label(&[alt_label(), "⇧", "F"]))
+    };
+    if let Some(factor) = factor {
+        label.push_str(" · ");
+        label.push_str(&format_factor(factor));
+    }
+    let mark = match current {
+        Some(speed) => speed_icon(p, bolts_of(speed, offered)),
+        None => {
+            let bolts = u8::from(offered.iter().any(|speed| speed.faster));
+            speed_icon(p, bolts).group_opacity(0.60, 1.0)
+        }
+    };
+    Some(button.help(format!("{label} · {shortcut}")).label(label).child(mark))
+}
+
+fn speed_factor(speed: Option<&str>, offered: &[Speed]) -> Option<f64> {
+    match speed {
+        None => Some(1.0),
+        Some(id) => offered.iter().find(|sp| sp.id == id).and_then(|sp| sp.factor),
+    }
 }
 
 pub(super) fn speed_submenu<S: PickerHost>(
@@ -211,14 +166,21 @@ pub(super) fn speed_submenu<S: PickerHost>(
     row_item: &Row<'_>,
     offered: &[Speed],
     active_idx: usize,
+    menu_w: f32,
 ) -> El {
     let pk = s.pickers();
+    // Leave space for “Fastest” beside a dated promotion, within the parent menu.
+    let width = if offered.iter().any(|sp| sp.promotion.is_some()) {
+        SPEED_MENU_W + 32.0
+    } else {
+        SPEED_MENU_W
+    };
     let title = opencode_i18n::t!("model.presets.speeds.title", model = &*row_item.model.name);
     let mut list = col()
         .key("model-presets-speeds")
         .role("menu")
         .label_static(opencode_i18n::t!("model.presets.speeds"))
-        .w(SPEED_MENU_W)
+        .w(width.min(menu_w - 16.0))
         .padding(4.0)
         .radius(8.0)
         .fill(p.layer2)
@@ -242,10 +204,7 @@ pub(super) fn speed_submenu<S: PickerHost>(
         let checked = row_item.preset.speed == sp;
         let is_active = place == active_idx;
         let offer = sp.as_deref().and_then(|id| row_offer(pk, row_item.model, Some(id)));
-        let factor = match sp.as_deref() {
-            None => Some(1.0),
-            Some(id) => offered.iter().find(|x| x.id == id).and_then(|x| x.factor),
-        };
+        let factor = speed_factor(sp.as_deref(), offered);
         let pick_sp = sp.clone();
         let mut opt = row()
             .key(format!("speed-option-{}", sp.as_deref().unwrap_or("standard")))
@@ -263,7 +222,7 @@ pub(super) fn speed_submenu<S: PickerHost>(
                 row()
                     .w(20.0)
                     .center()
-                    .child(speed_icon(sp.as_deref(), offered, p.icon_muted)),
+                    .children(sp.as_deref().map(|id| speed_icon(p, bolts_of(id, offered)))),
             )
             .child(text(speed_name(sp.as_deref())).font(ROW_TEXT).color(p.text))
             .child(
