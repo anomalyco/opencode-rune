@@ -290,7 +290,9 @@ impl TabRetained {
         let stamp = compute_outer_stamp(tab, snap, ime_pos, a11y_active);
         self.last_outer.set(Some(stamp));
         self.last_scrollbar.set(snap.scrollbar);
-        self.last_marks_hash.set(hash_marks(snap));
+        if a11y_active || !self.marks.is_mounted() {
+            self.last_marks_hash.set(0);
+        }
         self.last_gen.set(snap_gen);
     }
 

@@ -178,7 +178,14 @@ impl NarrowHost for App {
         Some(crate::view::location::trigger(self, p, project, &name, worktree.as_deref(), collapse))
     }
 
-    fn render_narrow_panel(&self, p: &Pal, session_id: &str, view: &str, view_title: Option<&str>, width: f32) -> El {
+    fn render_narrow_panel(
+        &self,
+        p: &Pal,
+        session_id: &str,
+        view: &str,
+        view_title: Option<&str>,
+        size: (f32, f32),
+    ) -> El {
         let Some(reg) = self.resolve_side_region() else { return rune::el() };
         let fallback;
         let plugin_tab = crate::panels::split_panel_key(view).and_then(|(plugin, tab)| {
@@ -208,30 +215,13 @@ impl NarrowHost for App {
                 }
             }
         };
-        let viewport_h = self.layout.narrow.height();
-        let pane_h = if viewport_h > 0.0 {
-            let chrome = crate::view::chrome();
-            let kb_hides_switcher = chrome.bottom
-                && (opencode_ui::style::keyboard_inset() > 0.0
-                    || opencode_ui::style::keyboard_resizes_viewport());
-            let switcher_h = if kb_hides_switcher {
-                0.0
-            } else if opencode_ui::style::touch_controls() {
-                44.0
-            } else {
-                36.0
-            };
-            (viewport_h - (chrome.top() + chrome.foot()) - switcher_h).max(160.0)
-        } else {
-            600.0
-        };
         let ctx = crate::panels::PanelViewCtx {
             plugin: provider.plugin,
             session_id: &reg.view_session,
             directory: &reg.directory,
             project_id: &reg.project_id,
             pane: crate::panels::SessionPane::Side,
-            pane_size: (width, pane_h),
+            pane_size: size,
             env_scale: opencode_ui::scroller::device_scale(),
             tab,
             visible: true,

@@ -62,6 +62,7 @@ fn narrow_tabs_trigger(s: &App, p: &Pal) -> El {
                 (
                     pr.id.as_str(),
                     pr.name.as_str(),
+                    pr.directory.as_str(),
                     pr.icon.url.as_str(),
                     pr.icon.override_url.as_str(),
                     pr.icon.color.as_str(),

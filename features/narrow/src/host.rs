@@ -110,10 +110,17 @@ pub trait NarrowHost: opencode_kernel::AppEnv {
         let _ = (p, session_id);
         None
     }
-    /// Renders narrow panel view `view` for `session_id` at `width` (`mobile: true`).
+    /// Renders narrow panel view `view` for `session_id` at `size` (`(width, height)`, `mobile: true`).
     /// `view_title` is `Some` when `view` matches an entry from [`Self::narrow_views`].
-    fn render_narrow_panel(&self, p: &Pal, session_id: &str, view: &str, view_title: Option<&str>, width: f32) -> El {
-        let _ = (p, session_id, view, view_title, width);
+    fn render_narrow_panel(
+        &self,
+        p: &Pal,
+        session_id: &str,
+        view: &str,
+        view_title: Option<&str>,
+        size: (f32, f32),
+    ) -> El {
+        let _ = (p, session_id, view, view_title, size);
         rune::el()
     }
 

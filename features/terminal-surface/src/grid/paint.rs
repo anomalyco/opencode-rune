@@ -11,13 +11,12 @@ use crate::{HoverLink, input, links};
 
 /// Finished commands (the shell's OSC 133 marks): a dot in the margin beside each one's prompt,
 /// the success colour for exit 0 and the danger colour for any other, saying how it ended.
-/// `y_offset` is `PAD_Y` in direct AccessKit mode or `0.0` inside the `PAD_Y`-offset
-/// `terminal-marks-region` retained container.
+/// Coordinates are relative to the `PAD_Y`-offset marks container (`terminal-marks-region` or
+/// `terminal-marks-a11y`).
 pub(super) fn render_marks<'a>(
     p: &'a Pal,
     snap: &'a TerminalSnapshot,
     cell_h: f32,
-    y_offset: f32,
 ) -> impl Iterator<Item = El> + 'a {
     let dot = 6.0;
     snap.marks.iter().map(move |&(row, mark)| {
@@ -28,7 +27,7 @@ pub(super) fn render_marks<'a>(
             None => (p.muted, opencode_i18n::t!("rune.terminal.mark.finished", duration = took)),
         };
         el().key(format!("terminal-mark-{row}"))
-            .absolute((PAD_X - dot) / 2.0, y_offset + f32::from(row) * cell_h + (cell_h - dot) / 2.0)
+            .absolute((PAD_X - dot) / 2.0, f32::from(row) * cell_h + (cell_h - dot) / 2.0)
             .size(dot, dot)
             .radius(dot / 2.0)
             .fill(color)

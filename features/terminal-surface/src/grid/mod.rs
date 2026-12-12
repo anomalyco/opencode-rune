@@ -517,10 +517,11 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
 
     let marks = if a11y_active {
         el().key("terminal-marks-a11y")
-            .absolute(0.0, 0.0)
+            .absolute(0.0, PAD_Y)
             .w(PAD_X)
-            .h(PAD_Y + avail_h)
-            .children(render_marks(p, snap, cell_h, PAD_Y))
+            .h(avail_h)
+            .clip_soft(0.0)
+            .children(render_marks(p, snap, cell_h))
     } else {
         let marks_cfg = MarksIslandCfg {
             ws_key: ws_key.to_owned(),
@@ -532,6 +533,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
             .absolute(0.0, PAD_Y)
             .w(PAD_X)
             .h(avail_h)
+            .clip_soft(0.0)
             .retained(&tab.retained.marks, move |host: &H, cx: &mut Cx<H>| {
                 build_marks_island(host, cx, &marks_cfg)
             })
@@ -603,8 +605,10 @@ fn build_marks_island<H: TerminalSurfaceHost + 'static>(
         .and_then(|ws| ws.tabs.iter().find(|t| t.id == cfg.tab_id))
     {
         let snap = tab.session.peek();
+        let marks_hash = crate::retained::hash_marks(&snap);
+        tab.retained.last_marks_hash.set(marks_hash);
         if !snap.marks.is_empty() {
-            return base.children(render_marks(&p, &snap, cfg.cell_h, 0.0));
+            return base.children(render_marks(&p, &snap, cfg.cell_h));
         }
     }
     base

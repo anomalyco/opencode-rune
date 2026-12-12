@@ -236,15 +236,25 @@ fn location_bar(host: &dyn NarrowHost, p: &Pal, id: &str, hairline: f32) -> El {
 
 /// The picked panel's narrow view, filling the rest of the panel.
 fn view(host: &dyn NarrowHost, p: &Pal, id: &str, shown: &str, all: &[NarrowView]) -> El {
-    col().key(format!("narrow-view-{shown}-body")).w_full().grow(1.0).min_h(0.0).child(panel(host, p, id, shown, all))
+    let body_key = format!("narrow-view-{shown}-body");
+    let height = rune::memo::layout_size(&body_key)
+        .map(|[_, h]| h)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(600.0);
+    col()
+        .key(body_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(panel(host, p, id, shown, all, height))
 }
 
 /// A panel's own render as a narrow view: delegates to [`NarrowHost::render_narrow_panel`]
-/// with the matched narrow view's title and shell width.
-fn panel(host: &dyn NarrowHost, p: &Pal, id: &str, view: &str, all: &[NarrowView]) -> El {
+/// with the matched narrow view's title, shell width, and measured body height.
+fn panel(host: &dyn NarrowHost, p: &Pal, id: &str, view: &str, all: &[NarrowView], height: f32) -> El {
     let title = all.iter().find(|v| v.id == view).map(|v| v.title.as_str());
     let width = host.narrow_state().width() - 2.0;
-    host.render_narrow_panel(p, id, view, title, width)
+    host.render_narrow_panel(p, id, view, title, (width, height))
 }
 
 /// The More drawer's contents (`session-mobile-view-options`): a raised card of rows, 44 tall,
@@ -271,13 +281,26 @@ pub fn more<H: NarrowHost + 'static>(s: &H, p: &Pal) -> El {
                     .on_press(|s: &mut H, tx: &mut Tx| more_back(s, tx)),
             )
         });
-        let body = col().key(format!("narrow-more-{view}-body")).w_full().min_h(0.0);
+        let body_key = format!("narrow-more-{view}-body");
+        let content_key = format!("narrow-more-{view}-content");
+        let height = rune::memo::layout_size(&content_key)
+            .filter(|[_, h]| h.is_finite() && *h > 0.0)
+            .or_else(|| {
+                rune::memo::layout_size(&body_key).filter(|[_, h]| h.is_finite() && *h > 0.0)
+            })
+            .map_or(600.0, |[_, h]| h);
+        let body = col().key(body_key).w_full().min_h(0.0);
         // The drawer's hidden heading names the nested view (`MobileDrawerLabel`).
         let body = match s.narrow_state().more.nested() {
             Some(n) => body.role("group").label(n.title.clone()),
             None => body,
         };
-        return body.children(back).child(panel(s, p, id, view, &all));
+        let content = col()
+            .key(content_key)
+            .w_full()
+            .min_h(0.0)
+            .child(panel(s, p, id, view, &all, height));
+        return body.children(back).child(content);
     }
     let shown = crate::narrow_view(s).to_owned();
     let mut card = col()

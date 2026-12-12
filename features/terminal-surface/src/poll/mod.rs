@@ -211,7 +211,6 @@ enum TabCommit<'a> {
         tab: &'a TerminalTab,
         snap_gen: u64,
         scrollbar: Option<terminal::ScrollbarSnapshot>,
-        marks_hash: Option<u64>,
         ime: (ImeSyncState, PendingImeWake),
         screen: RegionToken,
         scrollbar_token: Option<RegionToken>,
@@ -291,13 +290,11 @@ fn try_route_retained_updates(
                     }
                 }
                 let sb_changed = snap.scrollbar != tab.retained.last_scrollbar.get();
-                let marks_hash = retained::hash_marks(&snap);
-                let marks_changed = marks_hash != tab.retained.last_marks_hash.get();
+                let marks_changed = retained::hash_marks(&snap) != tab.retained.last_marks_hash.get();
                 commits.push(TabCommit::Content {
                     tab,
                     snap_gen: cur_gen,
                     scrollbar: sb_changed.then_some(snap.scrollbar),
-                    marks_hash: marks_changed.then_some(marks_hash),
                     ime: (next_ime, ime_wake),
                     screen: tab.retained.screen.token(),
                     scrollbar_token: sb_changed.then(|| tab.retained.scrollbar.token()),
@@ -317,7 +314,6 @@ fn try_route_retained_updates(
                 tab,
                 snap_gen,
                 scrollbar,
-                marks_hash,
                 ime: (next_ime, wake),
                 screen,
                 scrollbar_token,
@@ -331,9 +327,6 @@ fn try_route_retained_updates(
                 }
                 if let Some(sb) = scrollbar {
                     tab.retained.last_scrollbar.set(sb);
-                }
-                if let Some(mh) = marks_hash {
-                    tab.retained.last_marks_hash.set(mh);
                 }
                 tab.retained.last_gen.set(snap_gen);
                 tx.invalidate_region(screen);
