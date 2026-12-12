@@ -143,6 +143,7 @@ fn decorate_slot(
     sel_mod: bool,
     sel_on: bool,
     sel_key: String,
+    can_delete: bool,
     target: Target,
 ) -> El {
     let slot = if let Some(bell_el) = bell {
@@ -171,7 +172,10 @@ fn decorate_slot(
         slot
     };
     // The arrows open the tab they reach as they pass it; its menu on a right-click.
-    let slot = slot.on_key(move |s: &mut App, ev, _: &mut Tx| s.prefetch_navigation(&nav_ids, index, ev));
+    let delete = can_delete.then(|| crate::session_menu::sidebar_delete_key(target.clone()));
+    let slot = slot.on_key(move |s: &mut App, ev, tx: &mut Tx| {
+        delete.as_ref().is_some_and(|handle| handle(s, ev, tx)) || s.prefetch_navigation(&nav_ids, index, ev)
+    });
     // A layout switch flies the tab between the titlebar and the sidebar on GLIDE.
     let slot = if switching { slot.motion(GLIDE) } else { slot };
     // The active tab is the session's place in every layout: it flies into its Inbox card,
@@ -270,6 +274,8 @@ pub(super) fn item<'a>(
         false
     };
     let dragging = ctx.dragging_idx == Some(index);
+    // As in packages/app/src/shell/titlebar/tab-nav.tsx, Delete waits for a loaded session.
+    let can_delete = ctx.vertical && !editing && face.session_title.is_some();
     let drag_active = ctx.drag_active;
     let label_overlay = (!editing).then_some(label).flatten().map(|lbl| {
         let active_pill = is_active || dragging;
@@ -296,7 +302,7 @@ pub(super) fn item<'a>(
             (title_str.as_str(), drag_active, marked, active, flight.as_deref()),
             (strip_key, ctx.vertical, index, tab_index, ctx.count, ctx.viewport_bits, ctx.width_lock_bits, ctx.nav_ids_ver, ctx.order_ver, prev_id),
             (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
-            (draft, hide_avatar, shortcut, show_hints, project_key, fallback_name),
+            (draft, can_delete, hide_avatar, shortcut, show_hints, project_key, fallback_name),
             (switching, spring.map(|sp| (sp.duration.to_bits(), sp.bounce.to_bits()))),
             (sel_on, sel_mod, ctx.sel_active, ctx.can_tear, ctx.touch_controls, ctx.hover_none),
             label_overlay.as_ref().map(|(lbl, _, _, _, active_pill, max_w)| (lbl.as_str(), *active_pill, max_w.to_bits())),
@@ -329,6 +335,7 @@ pub(super) fn item<'a>(
                     sel_mod,
                     sel_on,
                     sel_key,
+                    can_delete,
                     target,
                 )
                 .position_in_set(index + 1, count)
@@ -354,6 +361,7 @@ pub(super) fn item<'a>(
                 sel_mod,
                 sel_on,
                 sel_key,
+                can_delete,
                 target,
             )
         }

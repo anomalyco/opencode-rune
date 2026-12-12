@@ -8,7 +8,7 @@ use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::WireError;
 use opencode_ui::popup::{Menu, PopupAnchor};
-use rune::{El, FileDialogOptions, Tx};
+use rune::{El, FileDialogOptions, Key, KeyEvent, KeyPlatform, Tx};
 use serde_json::Value;
 use session_view::palette::Pal;
 
@@ -23,6 +23,21 @@ pub fn on(e: El, t: Target) -> El {
 /// [`on`] for a Home row: Open and Open in background lead its menu.
 pub fn on_home(e: El, t: Target) -> El {
     opencode_feature_session_menu::on_home::<App>(e, t)
+}
+
+/// Keyboard equivalent of the row menu's confirmDelete (packages/app/src/shell/navigation/row.tsx).
+/// Only the row itself, never an inline action or rename field, owns this shortcut.
+pub(crate) fn sidebar_delete_key(target: Target) -> impl Fn(&mut App, &KeyEvent, &mut Tx) -> bool {
+    move |s, ev, tx| {
+        // The key labelled Delete on a Mac sends Backspace.
+        let delete = ev.key == Key::Delete || (ev.key == Key::Backspace && KeyPlatform::current() == KeyPlatform::Mac);
+        if !delete || !ev.mods.is_empty() || !tx.key_on_focused() || tx.key_repeat() {
+            return false;
+        }
+        s.ask_delete_on(&target.server, &target.id);
+        tx.instant();
+        true
+    }
 }
 
 pub(crate) static MENUS: Slot<Menus> = Slot::new();
@@ -42,6 +57,8 @@ impl SessionMenuHost for App {
 
     fn session(&self, id: &str) -> Option<&SessionInfo> {
         App::session(self, id)
+            // Archived sidebar rows can come from a separate page on this server.
+            .or_else(|| self.inbox_archived().iter().find(|a| a.id == id))
             .or_else(|| self.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(id))
     }
 
@@ -262,6 +279,9 @@ impl SessionMenuHost for App {
     }
 
     fn on_sessions_hidden(&mut self, server: &ServerKey, ids: &[String]) {
+        if let Some(archive) = self.sidebar_inbox.archives.get_mut(server) {
+            archive.list.retain(|a| !ids.iter().any(|id| id == &a.id));
+        }
         self.hide_home_project_sessions(server, ids);
         self.session_search.invalidate();
     }

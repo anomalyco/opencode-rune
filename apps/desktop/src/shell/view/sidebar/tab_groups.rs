@@ -439,6 +439,9 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         .child(title_el)
         .children(tail);
 
+    if !is_editing && face.session_title.is_some() {
+        slot = slot.on_key(crate::session_menu::sidebar_delete_key(target.clone()));
+    }
     if let Some((color, _)) = combine {
         let c = tint(color, p.dark);
         slot = slot.fill(c.bg).box_shadow(Pal::ring_in(c.rail));

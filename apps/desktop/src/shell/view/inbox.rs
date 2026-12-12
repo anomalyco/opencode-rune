@@ -4,6 +4,7 @@ use std::rc::Rc;
 use crate::inbox_model::{Entry, InboxStatus, age};
 use crate::inbox_order::{Folds, Group, Order};
 use crate::restore::{InboxUi, WorkingPlacement};
+use crate::session_menu::{Spot, Target};
 use crate::tabs::pins::{self, PinRef};
 use opencode_i18n::t;
 
@@ -579,6 +580,7 @@ fn card(
         // to a surviving neighbour on removal or section collapse; show ring and scroll only when
         // driven by NAVIGATION keys (`focus-rescue.tsx:58-209`, `inbox.tsx:329`, `opencode#65690`, `opencode#66547`).
         let mut card = inbox_card_base(s, p, card_key.clone(), title, project, &name, selected, highlighted, pin, sub)
+            .on_key(crate::session_menu::sidebar_delete_key(Target::on(e.server, &info.id, Spot::Row)))
             .on_focus_change(move |s: &mut App, focused: bool, tx: &mut Tx| {
                 on_card_focus_change(s, focused, &follow_key, group, in_shelf, &card_epoch, tx);
             })

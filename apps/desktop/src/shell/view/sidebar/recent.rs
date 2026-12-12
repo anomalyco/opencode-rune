@@ -582,6 +582,7 @@ fn session_row(
         super::rows::recent_tab_row(s, p, row_data, move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
             open_menu(s, &server, &menu_id, None, consolidated, press, tx)
         })
+        .on_key(crate::session_menu::sidebar_delete_key(target))
     };
     if editor.is_some() {
         return build(editor, subtitle, selection_key);
@@ -639,6 +640,7 @@ fn pinned_strip(s: &App, p: &Pal, strip_key: &str, sessions: &[&SessionInfo], pi
         item.decorate(move |slot, _| {
             let slot = if muted { super::pins::marked_slot(slot, super::pins::muted_mark(p), raw_mark) } else { slot };
             let slot = if sel_mod { slot.press_on_down() } else { slot };
+            let slot = slot.on_key(crate::session_menu::sidebar_delete_key(target));
             slot.non_closable_tab::<App>().on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
                 if super::selection::handle_context_menu(s, &sel_key, press, tx) {
                     return;

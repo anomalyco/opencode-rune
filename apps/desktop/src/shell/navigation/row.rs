@@ -377,6 +377,7 @@ fn render_session_row(
             .fill(if highlighted || marked { p.pressed } else { Color::TRANSPARENT })
             .hover(if highlighted { p.pressed } else { p.hover })
             .press(p.pressed)
+            .on_key(crate::session_menu::sidebar_delete_key(target_mark))
             .on_press(move |s: &mut App, tx: &mut Tx| {
                 if crate::view::sidebar::selection::handle_press(s, &sel_press, tx) {
                     return;

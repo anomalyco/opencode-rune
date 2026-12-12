@@ -251,6 +251,7 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
         .fill(if highlighted { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
         .hover(if highlighted || marked { Color::TRANSPARENT } else { p.hover })
         .hover_motion(INSTANT, INSTANT)
+        .on_key(crate::session_menu::sidebar_delete_key(target))
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if super::selection::handle_press(s, &sel_press, tx) {
                 return;
