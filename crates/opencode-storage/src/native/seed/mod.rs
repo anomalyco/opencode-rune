@@ -351,7 +351,6 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
         &native_settings,
         raw_layout.as_ref(),
         globals.raw_review_panel.as_ref(),
-        ext.raw_v3.as_ref(),
         &mut plugin_budget,
         &mut notes,
     )?;

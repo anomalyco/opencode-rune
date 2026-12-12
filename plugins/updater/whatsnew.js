@@ -28,9 +28,9 @@ whatsnew.isDevVersion = function (version) {
 };
 
 whatsnew.init = function (input) {
-    const version = text(input.version);
-    const previousVersion = text(input.previousVersion);
-    const previousTag = text(input.previousTag);
+    const version = trimmedString(input.version);
+    const previousVersion = trimmedString(input.previousVersion);
+    const previousTag = trimmedString(input.previousTag);
     if (!version || previousVersion === version) {
         return [DONE, []];
     }
@@ -66,6 +66,15 @@ whatsnew.transition = function (state, event) {
     seen.push({ type: "open", content });
     return [DONE, seen];
 };
+
+// A trimmed, non-empty string (rejects non-strings such as numbers so startup state agrees with `init.js`).
+function trimmedString(value) {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const trimmed = value.trim();
+    return trimmed === "" ? null : trimmed;
+}
 
 // A trimmed, non-empty string, or a number written out.
 function text(value) {

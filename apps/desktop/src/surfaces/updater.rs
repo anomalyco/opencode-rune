@@ -468,7 +468,7 @@ pub(crate) fn needs_whats_new() -> bool {
     struct SeenPref {
         version: Option<String>,
     }
-    let version = build_version();
+    let version = build_version().trim();
     if version.is_empty() {
         return false;
     }
