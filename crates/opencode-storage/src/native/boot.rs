@@ -226,18 +226,17 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
                     p.source = BootSource::Raw;
                     p.read_ns = report.raw_read_ns;
                     p.decode_ns = report.decode_ns;
+                    report.stage_a_ns = ns(t0);
                     owe.hint = owned_journal(&p);
-                    // Only hold back Stage A when the journal header is dirty/unreadable (so
-                    // un-checkpointed mmap drafts must be replayed onto the first frame), or when
-                    // a relaunch or handoff file may supersede the on-disk record. On a clean
-                    // normal launch the journal has zero pending records, so publish Stage A
-                    // before `gate.wait()` and attach the live mmap journal right after the claim.
-                    let needs_journal_overlay = journal::SUPPORTED
-                        && owe.hint.as_ref().is_some_and(|loc| !journal_header_clean(&config.path, loc));
-                    if needs_journal_overlay || profile::relaunch() || has_handoff {
+                    // A record that names a journal waits for it (after the claim): what it holds
+                    // may be newer than the record, and the first frame shows the newer. One that
+                    // names none (the first launch after the update) has nothing to wait for: the
+                    // journal is reserved beside the first frame, before the first key.
+                    // A relaunch's read or a pending handoff waits too: its old copy may still save
+                    // (`profile::hold`).
+                    if owe.hint.is_some() || profile::relaunch() || has_handoff {
                         owe.packet = Some(p);
                     } else {
-                        report.stage_a_ns = ns(t0);
                         packet = Some(p.clone());
                         send(p);
                     }
@@ -326,12 +325,6 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
         report.stage_a_ns = ns(t0);
         packet = Some(p.clone());
         send(p);
-    } else if journal::SUPPORTED
-        && packet.as_ref().is_some_and(|p| p.source == BootSource::Raw)
-        && let Some(loc) = owe.hint.take()
-        && attach_journal(&config, &mut report, &mut owe, &loc, false)
-    {
-        journal::decided();
     }
     let mut result = match held.take() {
         Some(fallback) => held_open(&config, &mut report, t0, send, &mut owe, &mut early, gate, fallback, &mut packet),
@@ -480,43 +473,6 @@ fn shows_the_same(conn: &Connection, shown: &BootPacket) -> bool {
         Ok(Some(bytes)) => BootPacket::parse(bytes).is_some_and(|p| p.shown_entries().eq(shown.shown_entries())),
         _ => false,
     }
-}
-
-/// Read-only pre-claim check of the draft journal's two 64-byte header slots at segment 0.
-/// Returns `true` only when the newest valid header matches `loc.instance` and is marked clean
-/// (set solely on clean close after every draft settled in SQLite), proving no un-checkpointed
-/// journal records can supersede Stage A's `BootPacket`. Any read error or mismatch returns
-/// `false` so Stage A waits for `gate.wait()` + full `attach_journal()` replay.
-fn journal_header_clean(db: &std::path::Path, loc: &journal::Location) -> bool {
-    const HEADER_MAGIC: u32 = u32::from_le_bytes(*b"RNJH");
-    const SLOT: usize = 64;
-    if loc.pages.len() < 3 || !(512..=65536).contains(&loc.page_size) || !loc.page_size.is_power_of_two() {
-        return false;
-    }
-    let Some(&first_page) = loc.pages.first().filter(|&&p| p > 0) else {
-        return false;
-    };
-    let offset = u64::from(first_page - 1) * u64::from(loc.page_size) + 4;
-    let Ok(file) = std::fs::File::open(db) else {
-        return false;
-    };
-    let mut buf = [0u8; 2 * SLOT];
-    if boot_record::read_some(&file, &mut buf, offset) != Some(buf.len()) {
-        return false;
-    }
-    let parse_slot = |b: &[u8]| -> Option<(u64, u64, bool)> {
-        let word = |i: usize| b.get(i..i + 4)?.try_into().ok().map(u32::from_le_bytes);
-        let long = |i: usize| b.get(i..i + 8)?.try_into().ok().map(u64::from_le_bytes);
-        if word(0)? != HEADER_MAGIC || word(4)? != 1 || twox_hash::XxHash3_64::oneshot(b.get(..56)?) != long(56)? {
-            return None;
-        }
-        Some((long(8)?, long(16)?, word(44)? != 0))
-    };
-    [&buf[..SLOT], &buf[SLOT..]]
-        .into_iter()
-        .filter_map(parse_slot)
-        .max_by_key(|&(hseq, _, _)| hseq)
-        .is_some_and(|(_, instance, clean)| instance == loc.instance && clean)
 }
 
 /// No file Rune kept before the database to import (a profile's first launch).

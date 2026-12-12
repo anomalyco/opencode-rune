@@ -38,28 +38,27 @@ const UNSYNCED_BYTES: u64 = 16 * 1024 * 1024;
 /// `-wal` unboundedly even as `SyncWal` advances `base_bytes` every 30 s.
 const MAX_WAL_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Active `(synchronous, wal_autocheckpoint)` mode applied to the writer's SQLite connection so
-/// consecutive writes with the same durability tier skip redundant `PRAGMA` batches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PragmaMode { Synced, Unsynced, Durable }
-
-impl PragmaMode {
-    const fn sql(self) -> &'static str {
-        match self { Self::Synced => SYNCED, Self::Unsynced => UNSYNCED, Self::Durable => DURABLE }
-    }
+/// Explicit `(synchronous, wal_autocheckpoint)` state of the writer's SQLite connection.
+/// Updated only after SQLite confirms `execute_batch(...)` returned `Ok(())`, and reset to
+/// `Unknown` on any `Err` or external helper call that may toggle connection PRAGMAs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PragmaMode {
+    #[default]
+    Unknown,
+    Synced,
+    Unsynced,
+    Durable,
 }
 
-/// Snapshot of writer state that changes whenever any path outside `durability.rs` resets SQLite
-/// back to `SYNCED` (`with_unsynced`, `with_unsynced_pragmas`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PragmaStamp { seq: Attempt, search_phase: u8, deferred_pending: bool }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PragmaTrack {
-    #[default]
-    Synced,
-    Unknown,
-    Active(PragmaMode, PragmaStamp),
+impl PragmaMode {
+    const fn sql(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            Self::Synced => Some(SYNCED),
+            Self::Unsynced => Some(UNSYNCED),
+            Self::Durable => Some(DURABLE),
+        }
+    }
 }
 
 /// Lazily opened handle to `<db>-wal` plus the connection's active [`PragmaMode`] tracker, kept
@@ -69,34 +68,22 @@ pub(super) enum PragmaTrack {
 pub(super) enum WalFile {
     #[default]
     Unopened,
-    UnopenedWith(PragmaTrack),
-    Open(std::fs::File, PragmaTrack),
+    UnopenedWith(PragmaMode),
+    Open(std::fs::File, PragmaMode),
 }
 
 impl WalFile {
-    fn pragma(&self) -> PragmaTrack {
-        match self { Self::Unopened => PragmaTrack::Synced, Self::UnopenedWith(p) | Self::Open(_, p) => *p }
-    }
-
-    fn set_pragma(&mut self, next: PragmaTrack) {
-        match self { Self::Unopened => *self = Self::UnopenedWith(next), Self::UnopenedWith(p) | Self::Open(_, p) => *p = next }
-    }
-
-    fn active_pragma(&self, stamp: Option<PragmaStamp>) -> Option<PragmaMode> {
-        match self.pragma() {
-            PragmaTrack::Synced => Some(PragmaMode::Synced),
-            PragmaTrack::Unknown => None,
-            PragmaTrack::Active(mode, saved) => (stamp == Some(saved)).then_some(mode),
+    fn pragma(&self) -> PragmaMode {
+        match self {
+            Self::Unopened => PragmaMode::Unknown,
+            Self::UnopenedWith(m) | Self::Open(_, m) => *m,
         }
     }
 
-    fn refresh_pragma(&mut self, before: Option<PragmaStamp>, after: Option<PragmaStamp>) {
-        if let PragmaTrack::Active(mode, saved) = self.pragma() {
-            let next = match (before, after) {
-                (Some(prev), Some(next)) if prev == saved => PragmaTrack::Active(mode, next),
-                _ => PragmaTrack::Unknown,
-            };
-            self.set_pragma(next);
+    fn set_pragma(&mut self, next: PragmaMode) {
+        match self {
+            Self::Unopened => *self = Self::UnopenedWith(next),
+            Self::UnopenedWith(m) | Self::Open(_, m) => *m = next,
         }
     }
 
@@ -382,36 +369,36 @@ impl Writer {
     /// lose while changes keep coming; a quiet spell's checkpoint (`IDLE_CHECKPOINT_MS`) and the
     /// quit's come sooner.
     pub(super) fn wal_unsynced(&mut self, boot: bool) {
+        // Callers outside `durability.rs` (`with_unsynced`, `with_unsynced_pragmas`) toggle
+        // `synchronous` / `wal_autocheckpoint` directly on `self.conn`: invalidate cached mode.
+        self.wal_file.set_pragma(PragmaMode::Unknown);
+        self.wal_unsynced_inner(boot);
+    }
+
+    fn wal_unsynced_inner(&mut self, boot: bool) {
         self.pending_handoff = None;
         let wal_bytes = self.wal_file.len(&self.conn);
         self.tracer.note_wal(wal_bytes);
         self.wal_event(WalEvent::UnsyncedCommitted { boot, now: Instant::now(), wal_bytes });
     }
 
-    fn pragma_stamp(&self) -> Option<PragmaStamp> {
-        use super::super::search::{State as S, Work as W};
-        if matches!(self.reservation, Reservation::Owed(_)) { return None; }
-        let search_phase = match self.search {
-            S::BeforeFrame => 0, S::Ready(W::Pending) => return None,
-            S::Ready(W::Cooling) => 1, S::Ready(W::Drained) => 2, S::Unavailable(_) => 3,
-        };
-        Some(PragmaStamp { seq: self.seq.current(), search_phase, deferred_pending: self.deferred.pending() })
-    }
-
-    /// Switches SQLite to `target` only when the connection is not already known to be in it.
+    /// Switches SQLite to `target` only when the connection is not already confirmed in it.
+    /// Updates cached [`PragmaMode`] strictly after `execute_batch` returns `Ok(())`, and marks
+    /// `Unknown` on any `Err`.
     fn ensure_pragma(&mut self, target: PragmaMode) -> rusqlite::Result<()> {
-        let stamp = self.pragma_stamp();
-        if self.wal_file.active_pragma(stamp) == Some(target) { return Ok(()); }
-        match self.conn.execute_batch(target.sql()) {
+        let Some(sql) = target.sql() else { return Ok(()) };
+        if self.wal_file.pragma() == target {
+            return Ok(());
+        }
+        match self.conn.execute_batch(sql) {
             Ok(()) => {
-                self.wal_file.set_pragma(match (target, stamp) {
-                    (PragmaMode::Synced, _) => PragmaTrack::Synced,
-                    (mode, Some(s)) => PragmaTrack::Active(mode, s),
-                    (_, None) => PragmaTrack::Unknown,
-                });
+                self.wal_file.set_pragma(target);
                 Ok(())
             }
-            Err(e) => { self.wal_file.set_pragma(PragmaTrack::Unknown); Err(e) }
+            Err(e) => {
+                self.wal_file.set_pragma(PragmaMode::Unknown);
+                Err(e)
+            }
         }
     }
 
@@ -448,7 +435,10 @@ impl Writer {
                 }
                 Ok(out)
             }
-            Err(e) => Err(StorageError(e.to_string())),
+            Err(e) => {
+                let _ = self.ensure_pragma(PragmaMode::Synced);
+                Err(StorageError(e.to_string()))
+            }
         }
     }
 
@@ -469,11 +459,14 @@ impl Writer {
                 let wrote = self.conn.total_changes() != changes_before;
                 stats::record_tx(wrote);
                 if wrote {
-                    self.wal_unsynced(false);
+                    self.wal_unsynced_inner(false);
                 }
                 Ok(out)
             }
-            Err(e) => Err(StorageError(e.to_string())),
+            Err(e) => {
+                let _ = self.ensure_pragma(PragmaMode::Synced);
+                Err(StorageError(e.to_string()))
+            }
         }
     }
 
@@ -484,6 +477,7 @@ impl Writer {
     pub(super) fn flush(&mut self, reason: FlushReason, started: Instant) -> FlushReport {
         let quit = matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart);
         if !self.has_pending() && (!quit || self.wal.is_clean()) {
+            let _ = self.ensure_pragma(PragmaMode::Synced);
             if reason == FlushReason::Hide {
                 self.conn.execute_batch("PRAGMA shrink_memory").ok();
             }
@@ -499,13 +493,14 @@ impl Writer {
         let had_batches = !batches.is_empty();
         self.commit(batches);
         if had_batches {
-            self.wal_file.set_pragma(PragmaTrack::Synced);
+            self.wal_file.set_pragma(PragmaMode::Unknown);
         }
         // At quit / session-end / update-restart, complete the checkpoint (or fallback WAL sync)
         // before returning FlushReport so callers and `close()`'s `journal::finish` never observe
         // a clean/checkpointed answer while frames are still unsynced in the WAL.
         let had_wal = !self.wal.is_clean();
         self.quit_checkpoint(reason);
+        let _ = self.ensure_pragma(PragmaMode::Synced);
         if quit {
             rune_core::marks::mark("writer.checkpointed");
         } else if reason == FlushReason::Hide {
@@ -531,6 +526,11 @@ impl Writer {
         if page <= REPAGE_TO || page * pages > REPAGE_MAX {
             return;
         }
+        // Restore `synchronous = NORMAL` before any mutation (`handoff_packet::remove`,
+        // `DELETE FROM journal*`, `VACUUM`), aborting `repage` cleanly if SQLite refuses.
+        if self.ensure_pragma(PragmaMode::Synced).is_err() {
+            return;
+        }
         self.pending_handoff = None;
         if let Some(db) = self.conn.path().filter(|p| !p.is_empty()) {
             handoff_packet::remove(std::path::Path::new(db));
@@ -539,7 +539,6 @@ impl Writer {
         // VACUUM moves every page: the draft journal's place goes with it, so it's reserved
         // again at the next launch (closed and clean by now: `journal::finish`).
         self.conn.execute_batch("DELETE FROM journal_meta; DELETE FROM journal;").ok();
-        let _ = self.ensure_pragma(PragmaMode::Synced);
         // Drop the extra handle to `<db>-wal` before switching journal modes so `-wal` cannot be
         // left delete-pending on Windows or bound to an unlinked inode if SQLite deletes it.
         self.wal_file.close();
@@ -575,8 +574,9 @@ impl Writer {
         let had_batches = !batches.is_empty();
         let committed = self.commit(batches);
         if had_batches {
-            self.wal_file.set_pragma(PragmaTrack::Synced);
+            self.wal_file.set_pragma(PragmaMode::Unknown);
         }
+        let _ = self.ensure_pragma(PragmaMode::Synced);
         if !deferred_docs.is_empty() && !wb::is_closed(&self.docs) {
             for (key, value) in deferred_docs {
                 self.docs_event(WriteBehindEvent::Set { key, value });
@@ -634,7 +634,10 @@ impl Writer {
         self.windows_event(WriteBehindEvent::CloseRequested);
         self.previews_event(WriteBehindEvent::CloseRequested);
         self.caches_event(WriteBehindEvent::CloseRequested);
-        self.wal_file.set_pragma(PragmaTrack::Unknown);
+        // Restore `Synced` explicitly before connection close (`CloseRequested` may have run
+        // `with_unsynced`, so invalidate cached mode first).
+        self.wal_file.set_pragma(PragmaMode::Unknown);
+        let _ = self.ensure_pragma(PragmaMode::Synced);
     }
 
     /// The reservation's pages reached the file through an unsynced checkpoint that also emptied
@@ -667,7 +670,7 @@ impl Writer {
                         Ok((oldest, deleted)) => {
                             self.touched.retain(|_, t| *t >= before_ms);
                             if deleted > 0 {
-                                self.wal_unsynced(false);
+                                self.wal_unsynced_inner(false);
                             }
                             DraftGcEvent::CollectSucceeded { attempt, at_ms, oldest_orphan_ms: oldest }
                         }
@@ -682,7 +685,6 @@ impl Writer {
     }
 
     pub(super) fn wal_event(&mut self, event: WalEvent) {
-        let mut pragma_before = self.pragma_stamp();
         let mut queue: VecDeque<WalEffect> = wal_step(&mut self.seq, &mut self.wal, event).into_iter().collect();
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -696,7 +698,6 @@ impl Writer {
                     // Never checkpoint at `synchronous = OFF` (power cut could leave half-written
                     // main DB pages); restoring `Synced` is a zero-pragma no-op when already there.
                     let synced = self.ensure_pragma(PragmaMode::Synced).is_ok();
-                    pragma_before = self.pragma_stamp();
                     // SQLite's PASSIVE checkpoint can return busy == 0 even when a reader blocked
                     // progress (checkpointed < log), so require all logged frames to be checkpointed.
                     let complete = synced
@@ -728,7 +729,6 @@ impl Writer {
                 }
                 WalEffect::Checkpoint { rebuild_boot } => {
                     let synced = self.ensure_pragma(PragmaMode::Synced).is_ok();
-                    pragma_before = self.pragma_stamp();
                     let boot_dirty = matches!(self.wal, Wal::BootStale | Wal::Dirty { boot_stale: true, .. });
                     // When truncating mid-session without rebuilding `boot`, ensure `application_id`
                     // no longer matches the stored record's generation so a crash before clean quit
@@ -771,7 +771,5 @@ impl Writer {
                 }
             }
         }
-        let pragma_after = self.pragma_stamp();
-        self.wal_file.refresh_pragma(pragma_before, pragma_after);
     }
 }

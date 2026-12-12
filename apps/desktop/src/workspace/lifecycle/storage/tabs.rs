@@ -1,7 +1,6 @@
 //! Window/tab persistence and multi-tab `localStorage` isolation helpers extracted from `storage.rs`.
 
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use opencode_storage::Lookup;
@@ -16,111 +15,36 @@ use super::{set_json_owned, text, with};
 use super::text_fresh;
 
 /// Changes part of a JSON value shared by several owners (`layout`, `server`, `settings.v3`): `f`
-/// edits the stored value in place (an object when absent) without deep-cloning the tree, and
-/// hands changed objects directly to [`set_json_owned`] (off-UI `json_writer` on native).
+/// edits the stored value (an object when absent). On native, mutates the loaded object in place
+/// without deep-cloning the tree and hands it directly to [`set_json_owned`] (off-UI `json_writer`
+/// serializes and `Storage::state` skips unchanged text, with zero false-negative suppression).
 /// On `wasm32`, reads `before` via [`text_fresh`] so concurrent browser tabs merge rather than
 /// clobber each other's `opencode.global.dat` keys.
 pub fn update(name: &str, key: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
     #[cfg(target_arch = "wasm32")]
-    let mut value = text_fresh(name, key)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| Value::Object(Default::default()));
+    {
+        let before = text_fresh(name, key)
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let mut after = before.clone();
+        if let Some(map) = after.as_object_mut() {
+            f(map);
+        }
+        if after != before {
+            set_json_owned(name, key, after);
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let mut value = super::json(name, key)
-        .filter(Value::is_object)
-        .unwrap_or_else(|| Value::Object(Default::default()));
-    let before = json_digest(&value);
-    if let Some(map) = value.as_object_mut() {
-        f(map);
-    }
-    if json_digest(&value) != before {
-        set_json_owned(name, key, value);
-    }
-}
-
-struct JsonDigestWriter {
-    len: usize,
-    h1: DefaultHasher,
-    h2: DefaultHasher,
-}
-
-impl JsonDigestWriter {
-    fn new() -> Self {
-        let mut h2 = DefaultHasher::new();
-        h2.write(&[0x5a, 0xa5, 0x3c, 0xc3, 0x96, 0x69, 0xf0, 0x0f]);
-        Self { len: 0, h1: DefaultHasher::new(), h2 }
-    }
-
-    fn finish_digest(self) -> (usize, u64, u64) {
-        (self.len, self.h1.finish(), self.h2.finish())
-    }
-}
-
-impl Hasher for JsonDigestWriter {
-    fn write(&mut self, bytes: &[u8]) {
-        self.len = self.len.saturating_add(bytes.len());
-        self.h1.write(bytes);
-        self.h2.write(bytes);
-    }
-
-    fn finish(&self) -> u64 {
-        self.h1.finish()
-    }
-}
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-/// Zero-alloc order-independent structural fingerprint matching `serde_json::Value` equality.
-fn json_digest(value: &Value) -> (usize, u64, u64) {
-    let mut writer = JsonDigestWriter::new();
-    hash_json_value(value, &mut writer);
-    writer.finish_digest()
-}
-
-fn hash_json_value(value: &Value, writer: &mut JsonDigestWriter) {
-    std::mem::discriminant(value).hash(writer);
-    match value {
-        Value::Null => {}
-        Value::Bool(v) => v.hash(writer),
-        Value::Number(v) => {
-            let tag = if v.is_u64() { b'u' } else if v.is_i64() { b'i' } else { b'f' };
-            tag.hash(writer);
-            v.hash(writer);
+    {
+        let existing = super::json(name, key).filter(Value::is_object);
+        let was_absent = existing.is_none();
+        let mut value = existing.unwrap_or_else(|| Value::Object(Default::default()));
+        if let Some(map) = value.as_object_mut() {
+            f(map);
         }
-        Value::String(v) => v.hash(writer),
-        Value::Array(values) => {
-            values.len().hash(writer);
-            for item in values {
-                hash_json_value(item, writer);
-            }
-        }
-        Value::Object(map) => {
-            map.len().hash(writer);
-            let (mut xor1, mut sum1, mut xor2, mut sum2, mut len_sum) = (0u64, 0u64, 0u64, 0u64, 0u64);
-            for (k, v) in map {
-                let mut entry = JsonDigestWriter::new();
-                k.hash(&mut entry);
-                hash_json_value(v, &mut entry);
-                let (elen, e1, e2) = entry.finish_digest();
-                let m1 = splitmix64(e1 ^ splitmix64((elen as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)));
-                let m2 = splitmix64(e2 ^ splitmix64(e1.wrapping_add(0x517c_c1b7_2722_0a95)));
-                xor1 ^= m1;
-                sum1 = sum1.wrapping_add(m1);
-                xor2 ^= m2;
-                sum2 = sum2.wrapping_add(m2);
-                len_sum = len_sum.wrapping_add(elen as u64);
-            }
-            len_sum.hash(writer);
-            xor1.hash(writer);
-            sum1.hash(writer);
-            xor2.hash(writer);
-            sum2.hash(writer);
+        if !(was_absent && value.as_object().is_some_and(serde_json::Map::is_empty)) {
+            set_json_owned(name, key, value);
         }
     }
 }
