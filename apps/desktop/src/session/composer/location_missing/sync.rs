@@ -8,10 +8,8 @@
 //! The folder is asked about when the session's page shows and each time the server's stream
 //! comes back; there is no timer and no file watch, as in Desktop.
 //!
-//! Beyond Desktop: a folder its server last said was missing (`known_missing`) shows as missing
-//! at once when a session there is opened again or the app starts, while the server is asked
-//! again, as Desktop already does across a reconnect. So the card doesn't give way to the
-//! composer for one request's time, and a launch draws it in its first frame.
+//! Like the provider in `packages/app/src/workspaces/location.tsx`, a missing result lives
+//! only for the mounted session. A reconnect keeps it visible while checking again.
 
 use rune::machine::{Attempt, Effects, Seq};
 
@@ -22,11 +20,18 @@ pub const RETRY_DELAY: f64 = 0.5;
 /// `LOCATION_SYNC_TIMEOUT`.
 pub const TIMEOUT: f64 = 30.0;
 
-/// A folder on a server (`LocationRef`, with the server it is on).
+/// The session page and the folder it is checking on its server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
+    pub session: String,
     pub server: String,
     pub directory: String,
+}
+
+impl Location {
+    pub fn matches(&self, session: &str, server: &str, directory: &str) -> bool {
+        self.session == session && self.server == server && self.directory == directory
+    }
 }
 
 /// `LocationSyncState`. `missing` on an attempt: the folder was missing before, so the card
@@ -50,8 +55,10 @@ pub struct Check {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// `target.updated`: the page's folder, and whether its server's stream is up.
-    Target { location: Location, connected: bool, known_missing: bool, now: f64 },
+    /// The page's server stream changed.
+    Connection { connected: bool, now: f64 },
+    /// The server validated a move to this exact location, even if its path didn't change.
+    Moved,
     /// The server resolved the folder, so it exists (`info.resolved`, `sync.succeeded`).
     Found { attempt: Attempt },
     /// The server's `LocationNotFoundError` (`sync.missing`).
@@ -70,18 +77,16 @@ pub enum Effect {
 }
 
 impl Check {
-    /// `createLocationSyncState`, for a folder that was or wasn't missing when last asked.
-    pub fn new(location: Location, known_missing: bool) -> Check {
-        Check { location, state: State::Offline { missing: known_missing } }
+    pub fn new(location: Location) -> Check {
+        Check { location, state: State::Offline { missing: false } }
     }
 
     pub fn connected(&self) -> bool {
         !matches!(self.state, State::Offline { .. })
     }
 
-    /// `missingLocation`: only the exact folder on the server that reported it missing.
-    pub fn missing(&self, server: &str, directory: &str) -> bool {
-        self.location.server == server && self.location.directory == directory && matches!(
+    pub fn missing(&self) -> bool {
+        matches!(
             self.state,
             State::Missing | State::Offline { missing: true } | State::Syncing { missing: true, .. } | State::WaitingRetry { missing: true, .. }
         )
@@ -99,22 +104,21 @@ impl Check {
 /// `transitionLocationSync`.
 pub fn step(sync: &mut Check, issued: &mut Seq, event: Event) -> Effects<Effect> {
     match (sync.state, event) {
-        (_, Event::Target { location, connected, known_missing, now }) => {
-            if sync.location == location && sync.connected() == connected {
-                return Effects::none();
-            }
-            sync.location = location;
-            if !connected {
-                sync.state = State::Offline { missing: known_missing };
-                return Effects::none();
-            }
-            ask(sync, issued, 0, known_missing, now)
+        (State::Offline { missing }, Event::Connection { connected: true, now }) => ask(sync, issued, 0, missing, now),
+        (_, Event::Connection { connected: false, .. }) => {
+            sync.state = State::Offline { missing: sync.missing() };
+            Effects::none()
+        }
+        (_, Event::Moved) => {
+            // A late not-found response from before the move no longer owns this check.
+            sync.state = State::Synced;
+            Effects::none()
         }
         (State::Syncing { attempt, .. }, Event::Found { attempt: of }) if attempt == of => {
             sync.state = State::Synced;
             Effects::none()
         }
-        // A typed not-found answer is final; retrying cannot succeed until the folder changes.
+        // A typed not-found answer waits for a move, a new page or a reconnect.
         (State::Syncing { attempt, .. }, Event::Missing { attempt: of }) if attempt == of => {
             sync.state = State::Missing;
             Effects::none()
