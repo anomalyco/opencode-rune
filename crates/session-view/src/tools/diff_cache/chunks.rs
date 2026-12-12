@@ -1,8 +1,11 @@
 //! Chunked lazy syntax-highlight slices for inline tool diffs (`tools::diff_cache`).
 //!
-//! Splits each hunk or expanded unchanged gap into bounded `<= 128`-line / `<= 16 KiB` slices so
-//! Frame 1 of a 4,000-line Write/Edit diff lexes only the visible viewport chunk(s) and retains
-//! zero token RAM for off-screen lines until scrolled into view.
+//! Splits each hunk or expanded unchanged gap into bounded `<= 128`-line / `<= 16 KiB` slices
+//! (including the `+1` synthetic `\n` per line) so Frame 1 of a large Write/Edit diff lexes only
+//! the visible viewport chunk(s) instead of the entire hunk. Single lines exceeding `16 KiB`
+//! (including `\n`) form a 1-line chunk that draws plain; multi-line block comments or strings
+//! spanning a chunk boundary reset at the chunk boundary (small hunks `<= 128` lines / `<= 16 KiB`
+//! stay in a single chunk with full cross-line context).
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -42,7 +45,7 @@ impl PreparedChunk {
         if n == 0 || lang.is_none_or(|l| !rune_kit::syntax::known(l)) {
             return Self::empty();
         }
-        if n == 1 && slice[0].text.len() > HUNK_CHUNK_MAX_BYTES {
+        if n == 1 && slice[0].text.len().saturating_add(1) > HUNK_CHUNK_MAX_BYTES {
             return Self::empty();
         }
         let mut old_cap: usize = 0;
@@ -141,7 +144,7 @@ impl PreparedChunk {
                 .unwrap_or("");
             cap = cap.saturating_add(line.len().saturating_add(1));
         }
-        if n == 1 && cap > HUNK_CHUNK_MAX_BYTES.saturating_add(1) {
+        if n == 1 && cap > HUNK_CHUNK_MAX_BYTES {
             return Self::empty();
         }
         let mut text = String::with_capacity(cap);

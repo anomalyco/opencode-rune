@@ -49,8 +49,7 @@ pub(crate) static CUSTOM_DIFFS: Slot<CustomDiffStore> = Slot::new();
 impl CustomDiffStore {
     /// Approximate heap bytes retained by all active and pending custom plugin diff documents.
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let mut seen = std::collections::HashSet::new();
-        let mut entry_bytes = |e: &CustomDiffEntry| -> usize {
+        fn entry_bytes(e: &CustomDiffEntry, seen: &mut std::collections::HashSet<usize>) -> usize {
             let applied = e
                 .applied_props
                 .as_ref()
@@ -60,15 +59,16 @@ impl CustomDiffStore {
                 .capacity()
                 .saturating_add(e.active_path.as_ref().map_or(0, String::capacity))
                 .saturating_add(applied)
-                .saturating_add(e.diffs.estimated_bytes_dedup(&mut seen))
-        };
+                .saturating_add(e.diffs.estimated_bytes_dedup(seen))
+        }
+        let mut seen = std::collections::HashSet::new();
         let mut total = self
             .entries
             .capacity()
             .saturating_mul(std::mem::size_of::<(u64, CustomDiffEntry)>() + 1)
             .saturating_add(self.empty.estimated_bytes_dedup(&mut seen));
         for e in self.entries.values() {
-            total = total.saturating_add(entry_bytes(e));
+            total = total.saturating_add(entry_bytes(e, &mut seen));
         }
         if let Ok(pending) = self.pending.try_borrow() {
             total = total.saturating_add(
@@ -77,7 +77,7 @@ impl CustomDiffStore {
                     .saturating_mul(std::mem::size_of::<CustomDiffEntry>()),
             );
             for e in pending.iter() {
-                total = total.saturating_add(entry_bytes(e));
+                total = total.saturating_add(entry_bytes(e, &mut seen));
             }
         }
         total

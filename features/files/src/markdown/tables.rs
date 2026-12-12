@@ -146,8 +146,8 @@ pub(super) fn split_table_row_ranges(
     Some(out)
 }
 
-/// Per-document bounds for [`TablePlanCache`] so scrolling through many large split tables
-/// stays within `MD_VIRTUAL_CACHE`'s 2 MiB active budget.
+/// Per-document hard bounds for [`TablePlanCache`] (`<= 8` plans and `<= 1 MiB` retained;
+/// oversized single plans exceeding `MAX_TABLE_CACHE_BYTES` render directly without caching).
 const MAX_TABLE_PLANS: usize = 8;
 const MAX_TABLE_CACHE_BYTES: usize = 1024 * 1024;
 
@@ -192,9 +192,10 @@ impl TablePlanCache {
     pub(super) fn get_with_stamp(&mut self, table_idx: u16, stamp: u64) -> Option<TablePlan> {
         let tick = self.tick.wrapping_add(1);
         let entry = self.entries.get_mut(&table_idx).filter(|e| e.stamp == stamp)?;
-        self.tick = tick;
         entry.last_used = tick;
-        Some(entry.plan.clone())
+        let plan = entry.plan.clone();
+        self.tick = tick;
+        Some(plan)
     }
 
     pub(super) fn insert(
@@ -204,7 +205,20 @@ impl TablePlanCache {
         stamp: u64,
         plan: TablePlan,
         approx_bytes: usize,
-    ) {
+    ) -> bool {
+        let single_min = size_of::<Self>()
+            .saturating_add(size_of::<(u16, CachedTablePlan)>() + 1)
+            .saturating_add(approx_bytes);
+        if single_min > MAX_TABLE_CACHE_BYTES {
+            self.entries.remove(&table_idx);
+            let target = self.entries.len().max(4);
+            if self.entries.is_empty() {
+                self.entries.shrink_to_fit();
+            } else if self.entries.capacity() > target.saturating_mul(2) {
+                self.entries.shrink_to(target);
+            }
+            return false;
+        }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         self.entries.insert(
@@ -223,16 +237,25 @@ impl TablePlanCache {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(&k, _)| k != table_idx)
+                .filter(|&(&k, _)| k != table_idx)
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(&k, _)| k);
             let Some(k) = victim else { break };
             self.entries.remove(&k);
         }
+        if self.estimated_bytes() > MAX_TABLE_CACHE_BYTES {
+            self.entries.shrink_to_fit();
+            if self.estimated_bytes() > MAX_TABLE_CACHE_BYTES {
+                self.entries.remove(&table_idx);
+                self.entries.shrink_to_fit();
+                return false;
+            }
+        }
         let target = self.entries.len().max(4);
         if self.entries.capacity() > target.saturating_mul(2) {
             self.entries.shrink_to(target);
         }
+        true
     }
 
     pub(super) fn estimated_bytes(&self) -> usize {
@@ -405,10 +428,12 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
             ) else {
                 return el();
             };
-            cache
+            if cache
                 .borrow_mut()
-                .insert(table_idx, layout_stamp, plan_stamp, built.clone(), approx_bytes);
-            super::cache::enforce_budget_after_growth(sid, path);
+                .insert(table_idx, layout_stamp, plan_stamp, built.clone(), approx_bytes)
+            {
+                super::cache::enforce_budget_after_growth(sid, path);
+            }
             built
         }
     };

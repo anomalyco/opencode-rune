@@ -9,9 +9,11 @@ use super::{EagerSlot, FoundCache, HeightTable, PreparedDoc, VirtualSlot};
 use crate::frontmatter::{self, Property};
 use crate::markdown::index::{DocPlan, HeadingEntry, PrebuiltPlan, RawDocPlan, build_plan, pane_tag};
 
-/// Maximum number of Markdown document plans (eager + virtual) retained during active browsing.
+/// Maximum number of Markdown document plans (eager + virtual) retained during active browsing
+/// (mounted/pinned tabs stay resident; unmounted entries evict oldest-first above these caps).
 const ACTIVE_MAX_DOCS: usize = 16;
-/// Maximum total heap bytes retained across `MD_VIRTUAL_CACHE` during active browsing (`2 MiB`).
+/// Maximum active heap bytes across unmounted `MD_VIRTUAL_CACHE` entries (`2 MiB`; currently
+/// mounted/pinned documents remain resident while unmounted entries evict oldest-first).
 const ACTIVE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
@@ -120,7 +122,7 @@ impl CachedDoc {
             PreparedDoc::Virtual(slot) => {
                 let h_bytes = slot.heights.try_borrow().map_or(0, |h| h.estimated_bytes());
                 let t_bytes = slot.tables.try_borrow().map_or(0, |t| t.estimated_bytes());
-                let f_bytes = slot.fences.try_borrow().map_or(0, |f| f.estimated_bytes());
+                let f_bytes = slot.fences.try_borrow().map_or(0, |f| f.export_bytes());
                 let kind_b = slot
                     .doc
                     .estimated_bytes()
