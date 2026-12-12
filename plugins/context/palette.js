@@ -61,6 +61,11 @@ function hex(c) {
     return "#" + h2(c.r) + h2(c.g) + h2(c.b) + h2(c.a === undefined ? 255 : c.a);
 }
 
+function withAlpha(c, alpha) {
+    const baseA = c.a === undefined ? 255 : c.a;
+    return "#" + h2(c.r) + h2(c.g) + h2(c.b) + h2(baseA * alpha);
+}
+
 function rgbHex(c) {
     return "#" + h2(c.r) + h2(c.g) + h2(c.b);
 }
@@ -132,12 +137,16 @@ function resolve(theme) {
     const layer1 = flat("surface-1");
     const layer2 = flat("surface-2");
     const layer3 = flat("surface-3");
+    const surfaceInverse = flat("surface-inverse");
 
     const borderWeak = flat("border-weak");
     const borderBase = flat("border-base");
+    const borderStrong = flat("border-strong");
     const textStrong = flat("text-chrome");
     const textMuted = flat("text-muted");
     const textFaint = flat("text-faint");
+    const iconBase = flat("icon-base");
+    const iconWeak = flat("icon-weak");
     const accent = flat("accent");
     const warning = flat("status-warning");
     const danger = flat("status-danger");
@@ -224,11 +233,15 @@ function resolve(theme) {
         layer1,
         layer2,
         layer3,
+        surfaceInverse,
         borderWeak,
         borderBase,
+        borderStrong,
         textStrong,
         textMuted,
         textFaint,
+        iconBase,
+        iconWeak,
         accent,
         warning,
         danger,
@@ -254,4 +267,4 @@ function cat(pal, id) {
     return pal.cats[id] || pal.cats.unattributed;
 }
 
-module.exports = { mix, hex, rgbHex, resolve, cat };
+module.exports = { mix, hex, withAlpha, rgbHex, resolve, cat };
