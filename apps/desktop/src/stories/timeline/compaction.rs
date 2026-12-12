@@ -176,6 +176,7 @@ pub const LONG_KEYS: &[Trigger] = &[
 ];
 
 pub const LONG: &str = "msg_zzlongcompaction";
+const OLDER_FIRST: &str = "msg_zzlongolder_u0";
 
 fn long_summary_messages() -> Vec<Message> {
     let tokens = Tokens { input: 181_000, output: 4_300, ..Default::default() };
@@ -220,6 +221,9 @@ fn setup_prepend_while_stuck(s: &mut App, id: &str) {
 
 fn prepend_older_page(s: &mut App, _tx: &mut Play<App>) {
     let id = sid(s);
+    if s.transcripts.get(&id).is_some_and(|t| t.contains_id(OLDER_FIRST)) {
+        return;
+    }
     let older: Vec<Message> = (0..4)
         .flat_map(|i| {
             let uid = format!("msg_zzlongolder_u{i}");
@@ -277,7 +281,22 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
     }),
 ]);
 
+fn long_session_view(s: &App, p: &crate::palette::Pal) -> rune::El {
+    if *s.fixture_run.variant == 1 {
+        crate::stories::frame(p, "story-session")
+            .h_full()
+            .max_h(680.0)
+            .child(crate::view::story_session_with_header(s, p))
+            .children(crate::popup::view(s, p))
+    } else {
+        crate::stories::session_view(s, p)
+    }
+}
+
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
     crate::stories::Story::session("Timeline/Compaction", KEYS).knobs(KNOBS).variants(VARIANTS),
-    crate::stories::Story::session("Timeline/Compacted summary", LONG_KEYS).knobs(LONG_KNOBS).variants(LONG_VARIANTS),
+    crate::stories::Story {
+        scene: |s| crate::stories::stage(s, long_session_view),
+        ..crate::stories::Story::session("Timeline/Compacted summary", LONG_KEYS).knobs(LONG_KNOBS).variants(LONG_VARIANTS)
+    },
 ]);

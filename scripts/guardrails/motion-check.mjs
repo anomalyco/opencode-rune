@@ -213,7 +213,7 @@ function walkMethodChain(src, pos) {
   return methods;
 }
 
-const QUICK_RE = /\.h\s*\(\s*0|body-wrap|steps-box|summary-box|body_slot|\bopen\s*\|\|\s*(?:shutting|closing)\b|\.virtual_rows\s*\(|Drum::new|\.mt\s*\(\s*-|\.sticky_top\s*\(/;
+const QUICK_RE = /\.h\s*\(\s*0|body-wrap|steps-box|summary-box|body_slot|\bopen\s*\|\|\s*(?:shutting|closing)\b|\b(?:shutting|closing)\s*\|\|\s*open\b|\.virtual_rows\s*\(|Drum::new|\.mt\s*\(\s*-|\.sticky_top\s*\(/;
 const files = gitLsFiles(root, "crates/session-view/src/*.rs", "crates/session-view/src/**/*.rs");
 const violations = [];
 
@@ -342,14 +342,29 @@ for (const rel of files) {
     }
   }
   {
-    const negMtRe = /\b(head|trigger|bar|lane|out)\s*(?:=\s*\1)?[\s\S]{0,80}?\.mt\s*\(\s*-/g;
+    const checkNegMt = (binding, chainPos) => {
+      for (const meth of walkMethodChain(clean, chainPos)) {
+        if (meth.name !== "mt") continue;
+        const openParen = clean.indexOf("(", meth.offset);
+        const bal = openParen === -1 ? null : extractBalanced(clean, openParen, "(", ")");
+        if (!bal || !bal.content.trim().startsWith("-")) continue;
+        const lineNum = lineAt(meth.offset);
+        if (escapeOk(rawLines, lineNum)) continue;
+        violations.push(
+          `${rel}:${lineNum}: disclosure header/wrapper \`${binding}\` uses negative \`.mt(-...)\` (leaks outside header box)`
+        );
+      }
+    };
+    const recvRe = /\b(head|trigger|bar|lane|out)\b/g;
     let m;
-    while ((m = negMtRe.exec(clean)) !== null) {
-      const lineNum = lineAt(m.index);
-      if (escapeOk(rawLines, lineNum)) continue;
-      violations.push(
-        `${rel}:${lineNum}: disclosure header/wrapper \`${m[1]}\` uses negative \`.mt(-...)\` (leaks outside header box)`
-      );
+    while ((m = recvRe.exec(clean)) !== null) {
+      const prev = m.index > 0 ? clean[m.index - 1] : "";
+      if (prev === "." || prev === ":") continue;
+      checkNegMt(m[1], m.index + m[0].length);
+    }
+    const initRe = /\blet\s+(?:mut\s+)?(head|trigger|bar|lane|out)\s*=\s*(?:col|row|el)\s*\(\s*\)/g;
+    while ((m = initRe.exec(clean)) !== null) {
+      checkNegMt(m[1], m.index + m[0].length);
     }
   }
 
@@ -403,7 +418,7 @@ for (const rel of files) {
       list.push({ kind: bm[2], fnStart: fnScope.start, fnEnd: fnScope.end });
       boxVars.set(bm[1], list);
     }
-    const childRe = /\.child\s*\(/g;
+    const childRe = /\.child(?:ren)?\s*\(/g;
     let cm;
     while ((cm = childRe.exec(clean)) !== null) {
       const openParen = clean.indexOf("(", cm.index);
@@ -466,7 +481,7 @@ for (const rel of files) {
   // box geometry (`.pt(`, `.pb(`, `.py(`, `.mt(`, `.mb(`, `.my(`) on disclosure headers
   // (`head`, `trigger`, `bar`, `lane`) or outer wrappers (`out`, `c`, `card`).
   {
-    const condRe = /\bif\b[^{;]*?\bopen\s*\|\|\s*(?:shutting|closing)\b[^{;]*?\{/g;
+    const condRe = /\bif\b[^{;]*?(?:\bopen\s*\|\|\s*(?:shutting|closing)\b|\b(?:shutting|closing)\s*\|\|\s*open\b)[^{;]*?\{/g;
     const vboxMethods = new Set(["pt", "pb", "py", "mt", "mb", "my"]);
     let cm;
     while ((cm = condRe.exec(clean)) !== null) {

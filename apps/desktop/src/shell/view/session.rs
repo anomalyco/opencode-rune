@@ -498,6 +498,12 @@ pub(crate) fn story_session(s: &App, p: &Pal) -> El {
     session_body(s, p, id, "session", false)
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+pub(crate) fn story_session_with_header(s: &App, p: &Pal) -> El {
+    let Route::Session { id, .. } = &*s.route else { return el() };
+    session_body(s, p, id, "session", true)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn story_header(s: &App, p: &Pal) -> El {
     let Route::Session { id, .. } = &*s.route else { return el() };
