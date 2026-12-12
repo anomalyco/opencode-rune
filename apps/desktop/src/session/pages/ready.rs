@@ -14,8 +14,11 @@ use super::{Key, Page};
 
 /// Maximum metadata stubs (including `Loaded` + `Adopted`) retained on active servers so warm tab
 /// switches preserve `(epoch, key, explicit_open, cursor, oldest stub)` freshness without duplicating data.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const META_ENTRIES: usize = 64;
+#[cfg(target_arch = "wasm32")]
 pub(super) const META_ENTRIES: usize = 32;
-/// Tighter metadata-stub cap enforced on parked servers during memory reclamation sweeps.
+/// Tighter unkept metadata-stub cap enforced on parked servers during memory reclamation sweeps.
 const PARKED_META_ENTRIES: usize = 4;
 /// Age after which unopened speculative `ReadyEntry::Loaded` pages are evicted on `SweepMode::Active`.
 const SPECULATIVE_TTL: Duration = Duration::from_secs(60);
@@ -141,12 +144,42 @@ pub(super) fn insert_loaded(
 
 /// Caps metadata-only `ReadyEntry::Adopted` stubs at `cap`, never evicting `ReadyEntry::Loaded` bodies.
 fn trim_meta(ready: &mut VecDeque<ReadyEntry>, cap: usize) {
-    let mut adopted = ready.iter().filter(|e| !e.is_loaded()).count();
-    while adopted > cap {
-        let Some(pos) = ready.iter().position(|e| !e.is_loaded()) else { break };
-        ready.remove(pos);
-        adopted -= 1;
+    trim_meta_keeping(ready, cap, &|_| false);
+}
+
+/// Caps metadata-only `ReadyEntry::Adopted` stubs outside `keep` at `unkept_cap`, never evicting
+/// `ReadyEntry::Loaded` bodies or `Adopted` stubs for sessions in `keep`.
+///
+/// INVARIANT (Desktop open-tab residency): On parked servers, `keep` includes every open session
+/// tab on that server. Evicting an open tab's `Adopted` freshness stub (`epoch`, `key`,
+/// `explicit_open`, `cursor`, oldest stub) forces `take_for_open` to return `OpenCache::Miss`
+/// (`fresh == false`) on switch-back, triggering a redundant foreground HTTP re-fetch even when
+/// the tab's `Transcript` is still resident.
+fn trim_meta_keeping(
+    ready: &mut VecDeque<ReadyEntry>,
+    unkept_cap: usize,
+    keep: &dyn Fn(&str) -> bool,
+) {
+    let is_evictable = |e: &ReadyEntry| match e {
+        ReadyEntry::Adopted(p) => !keep(&p.key.id),
+        ReadyEntry::Loaded { .. } => false,
+    };
+    let mut excess = ready
+        .iter()
+        .filter(|e| is_evictable(e))
+        .count()
+        .saturating_sub(unkept_cap);
+    if excess == 0 {
+        return;
     }
+    ready.retain(|e| {
+        if excess > 0 && is_evictable(e) {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// Replaces `Loaded(slot)` matching `page` by pointer identity with `Adopted(meta_stub(page))`
@@ -255,7 +288,7 @@ pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {
 }
 
 impl super::State {
-    /// Rests pages to `keep`, additionally capping parked servers' `Adopted` stubs to `PARKED_META_ENTRIES`.
+    /// Rests pages to `keep`, additionally capping parked servers' unkept `Adopted` stubs to `PARKED_META_ENTRIES`.
     pub fn rest_with(&mut self, keep: &dyn Fn(&str) -> bool, parked: bool) {
         self.rest_with_inner(keep, parked, false);
     }
@@ -274,15 +307,15 @@ impl super::State {
         if let Some(pool) = &self.pool {
             let mut guard = pool.shared.lock_mut();
             if let super::QueueState::Running(q) = &mut *guard {
-                trim_meta(&mut q.ready, PARKED_META_ENTRIES);
+                trim_meta_keeping(&mut q.ready, PARKED_META_ENTRIES, keep);
             }
         }
     }
 
     /// Active-sweep reclamation (immutable `&self` so callers read `Tracked::untracked(&s.pages)`
     /// without bumping reactive versions): evicts unopened speculative `ReadyEntry::Loaded` entries
-    /// older than `SPECULATIVE_TTL` (60 s) outside `keep`, trims parked servers' `Adopted` stubs to
-    /// `PARKED_META_ENTRIES` (`4`), and offloads dropped loaded pages via `drop_off_ui`.
+    /// older than `SPECULATIVE_TTL` (60 s) outside `keep`, trims parked servers' unkept `Adopted`
+    /// stubs to `PARKED_META_ENTRIES` (`4`), and offloads dropped loaded pages via `drop_off_ui`.
     pub fn trim_active(&self, keep: &dyn Fn(&str) -> bool, parked: bool) {
         let Some(pool) = &self.pool else { return };
         let mut dropped = Vec::new();
@@ -308,7 +341,7 @@ impl super::State {
                     }
                 }
                 if parked {
-                    trim_meta(&mut q.ready, PARKED_META_ENTRIES);
+                    trim_meta_keeping(&mut q.ready, PARKED_META_ENTRIES, keep);
                 }
             }
         }
