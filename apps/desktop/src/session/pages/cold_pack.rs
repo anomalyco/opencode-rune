@@ -30,10 +30,10 @@
 //! **INVARIANT (Desktop open-tab residency):** On native desktop, `shell/tab_hibernate.rs` NEVER
 //! evicts open session tabs (it evicts only completed, non-routed, non-open-tab child subagents
 //! after 30 s; only `wasm32` hibernates background tabs for grow-only linear memory and mobile
-//! Safari Jetsam safety). `cold_pack` is the primary memory bound for all open tabs across active
-//! and parked servers, keeping each tab's hot window resident (~0.2–0.5 MB/tab) while compressing
-//! older turns off-UI. Uses a single per-server keyed wake (`cold_pack_wake_key`) with zero
-//! perpetual idle polling.
+//! Safari Jetsam safety). `cold_pack` is the primary memory reducer for all open tabs across
+//! active and parked servers, compressing completed off-screen turns off-UI into zstd cold chunks
+//! while retaining the hot tail (`BG_KEEP_TAIL = 24`), saved scroll anchors, and unfinished work.
+//! Uses a single per-server keyed wake (`cold_pack_wake_key`) with zero perpetual idle polling.
 
 #![forbid(unsafe_code)]
 

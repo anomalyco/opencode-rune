@@ -320,9 +320,10 @@ fn eval_current_server(
         // across BOTH the active checked-out server and all `ServerHalf::Parked` servers and
         // across every tab-group / section / pin navigation mode. Unloading an open tab forces
         // an `Opening` hold / Frame-0 blank flash and HTTP re-fetch when rapidly cycling open
-        // tabs. Open-tab RAM stays bounded (~0.2-0.5 MB/tab) via `session::pages::cold_pack`
-        // (`BG_KEEP_TAIL = 24` hot messages + off-UI zstd cold chunks); closed tabs unload
-        // immediately via `memory_reclaim::on_tab_closed`, and non-tab sessions via `ServerKeep`.
+        // tabs. `session::pages::cold_pack` compresses completed off-screen turns off-UI into zstd
+        // cold chunks while retaining the hot tail (`BG_KEEP_TAIL = 24`), saved scroll anchors, and
+        // unfinished work; closed tabs unload immediately via `memory_reclaim::on_tab_closed`, and
+        // non-tab sessions via `ServerKeep`.
         // Only `wasm32` (grow-only linear memory + mobile Safari `ImmediateHidden` Jetsam
         // protection) may hibernate open background tabs.
         if is_tab && !policy.evicts_open_tabs() {

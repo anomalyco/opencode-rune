@@ -3,7 +3,7 @@
 //! `Vec<PreparedImage>`, and `telemetry::Read::prepared` image handles while retaining the tiny
 //! metadata stub needed for `open_page` freshness checks and `schedule_history`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -115,6 +115,7 @@ pub(super) fn should_store(ready: &VecDeque<ReadyEntry>, page: &Page) -> bool {
 
 pub(super) fn insert_loaded(
     ready: &mut VecDeque<ReadyEntry>,
+    protected: &HashSet<String>,
     page: Arc<Page>,
     body_cap: usize,
     byte_cap: usize,
@@ -139,22 +140,19 @@ pub(super) fn insert_loaded(
         let Some(pos) = ready.iter().position(ReadyEntry::is_loaded) else { break };
         ready.remove(pos);
     }
-    trim_meta(ready, META_ENTRIES);
-}
-
-/// Caps metadata-only `ReadyEntry::Adopted` stubs at `cap`, never evicting `ReadyEntry::Loaded` bodies.
-fn trim_meta(ready: &mut VecDeque<ReadyEntry>, cap: usize) {
-    trim_meta_keeping(ready, cap, &|_| false);
+    trim_meta_keeping(ready, META_ENTRIES, &|id| protected.contains(id));
 }
 
 /// Caps metadata-only `ReadyEntry::Adopted` stubs outside `keep` at `unkept_cap`, never evicting
-/// `ReadyEntry::Loaded` bodies or `Adopted` stubs for sessions in `keep`.
+/// `ReadyEntry::Loaded` bodies or `Adopted` stubs for sessions in `keep`. Returns immediately
+/// without looping when all `Adopted` entries are protected or within `unkept_cap`.
 ///
-/// INVARIANT (Desktop open-tab residency): On parked servers, `keep` includes every open session
-/// tab on that server. Evicting an open tab's `Adopted` freshness stub (`epoch`, `key`,
-/// `explicit_open`, `cursor`, oldest stub) forces `take_for_open` to return `OpenCache::Miss`
-/// (`fresh == false`) on switch-back, triggering a redundant foreground HTTP re-fetch even when
-/// the tab's `Transcript` is still resident.
+/// INVARIANT (Desktop open-tab residency): Both active-server trimming (`insert_loaded` /
+/// `adopt_arc` via `Queue::protected_tabs`) and parked-server trimming (`rest_with_inner` /
+/// `trim_active` via `keep`) protect every open session tab on that server. Evicting an open
+/// tab's `Adopted` freshness stub (`epoch`, `key`, `explicit_open`, `cursor`, oldest stub) forces
+/// `take_for_open` to return `OpenCache::Miss` (`fresh == false`) on switch-back, triggering a
+/// redundant foreground HTTP re-fetch even when the tab's `Transcript` is still resident.
 fn trim_meta_keeping(
     ready: &mut VecDeque<ReadyEntry>,
     unkept_cap: usize,
@@ -185,7 +183,11 @@ fn trim_meta_keeping(
 /// Replaces `Loaded(slot)` matching `page` by pointer identity with `Adopted(meta_stub(page))`
 /// so the caller's `Arc::try_unwrap(page)` moves `messages` with zero clones. Also records an
 /// `Adopted` stub when an oversized explicit newest page skipped `Loaded` storage.
-pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
+pub(super) fn adopt_arc(
+    ready: &mut VecDeque<ReadyEntry>,
+    protected: &HashSet<String>,
+    page: &Arc<Page>,
+) {
     if page.history {
         return;
     }
@@ -204,7 +206,7 @@ pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
         return;
     }
     ready.push_back(ReadyEntry::Adopted(meta_stub(page)));
-    trim_meta(ready, META_ENTRIES);
+    trim_meta_keeping(ready, META_ENTRIES, &|id| protected.contains(id));
 }
 
 /// Takes a `Loaded` page out for `open_page`, demoting its cache slot to `Adopted` in place.
@@ -287,7 +289,45 @@ pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {
         .collect()
 }
 
+impl super::Pages {
+    /// Mirrors open non-draft session tab IDs for `server` into `Queue::protected_tabs` whenever
+    /// `App::tabs`'s tracked version advances. Steady-state frames short-circuit in O(1) via
+    /// `tabs_ver` without locking `Queue`.
+    pub(super) fn sync_protected_tabs(
+        &self,
+        tabs_ver: u64,
+        server: &opencode_kit::servers::ServerKey,
+        tabs: &[crate::tabs::Tab],
+    ) {
+        if self.tabs_ver.get() == tabs_ver {
+            return;
+        }
+        self.tabs_ver.set(tabs_ver);
+        self.with_queue_mut((), |q| {
+            q.protected_tabs.clear();
+            for t in tabs {
+                if !t.is_draft() && t.server == *server {
+                    q.protected_tabs.insert(t.id.clone());
+                }
+            }
+        });
+    }
+}
+
 impl super::State {
+    /// Syncs `Queue::protected_tabs` from `App::tabs` when its tracked version changes so both
+    /// worker-side `insert_loaded` and UI-side `adopt_arc` preserve every open tab's `Adopted` stub.
+    pub(super) fn sync_protected_tabs(
+        &self,
+        tabs_ver: u64,
+        server: &opencode_kit::servers::ServerKey,
+        tabs: &[crate::tabs::Tab],
+    ) {
+        if let Some(pool) = &self.pool {
+            pool.sync_protected_tabs(tabs_ver, server, tabs);
+        }
+    }
+
     /// Rests pages to `keep`, additionally capping parked servers' unkept `Adopted` stubs to `PARKED_META_ENTRIES`.
     pub fn rest_with(&mut self, keep: &dyn Fn(&str) -> bool, parked: bool) {
         self.rest_with_inner(keep, parked, false);

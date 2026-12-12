@@ -8,7 +8,8 @@
 //!   servers (both active and `ServerHalf::Parked`, across every group/section/pin mode)
 //!   permanently keeps its `Transcript`, `Pages` state, and `ContextWindows` resident so rapidly
 //!   switching open tabs stays instant with zero loading flash, while `session::pages::cold_pack`
-//!   compresses older turns off-UI to keep RAM tiny (~0.2–0.5 MB/tab).
+//!   compresses completed off-screen turns off-UI (retaining the `BG_KEEP_TAIL = 24` hot tail,
+//!   saved scroll anchors, and unfinished work).
 //! - **`wasm32`:** preserves `SweepPolicy::Timed` background-tab hibernation
 //!   (`WARM_BACKGROUND_TABS = 1`, `TAB_IDLE_SECS = 30.0`) and `SweepPolicy::ImmediateHidden`
 //!   (`0` warm tabs, `0 s` grace) for grow-only Wasm linear memory and mobile Safari Jetsam safety.
