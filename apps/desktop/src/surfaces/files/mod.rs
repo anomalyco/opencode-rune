@@ -7,7 +7,8 @@ mod pose;
 pub(crate) mod reply;
 
 pub(crate) use self::pose::{
-    code_pose_stamp, html_pose_doc_stamp, pane_pose_bottom_corners, pose_chrome_stamp,
+    code_pose_stamp, html_pose_doc_stamp, narrow_owns_pose, pane_pose_bottom_corners,
+    pose_chrome_stamp,
 };
 #[cfg(not(target_arch = "wasm32"))]
 mod link_tip_stories;
@@ -397,7 +398,16 @@ impl FilesHost for App {
     }
 
     fn opens_as_page(&self, path: &str) -> bool {
-        App::opens_as_page_for_session(self, self.active_session_id(), path)
+        !data::is_outside(path) && App::opens_as_page_for_session(self, self.active_session_id(), path)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_open_outside_html(&mut self, sid: &str, path: &str, tx: &mut Tx) -> bool {
+        let Some((url, spec)) = self.outside_html_preview(sid, path) else { return false };
+        self.show_pane_tab(tx, |s| {
+            s.open_resolved_preview_tab(Some(sid), &url, spec, None, true, None);
+        });
+        true
     }
 
     fn can_preview_in_browser(&self, sid: &str) -> bool {

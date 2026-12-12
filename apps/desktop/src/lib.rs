@@ -33,7 +33,6 @@ fn commit_pages_on_demand() {
             mi_option_set(40, 1);
         }
     }
-    opencode_plugin_runtime::tasks::configure_on_idle(collect_thread_heap);
 }
 
 /// No-op on Windows and macOS: `std::alloc::System` runs on `SegmentHeap` (Windows, via
@@ -42,9 +41,11 @@ fn commit_pages_on_demand() {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn commit_pages_on_demand() {}
 
-/// Per-thread idle cleanup registered with `rune::task::on_idle` on all native targets: drops
-/// idle thread-local libzstd contexts (`~670 KiB+` C `malloc` per thread) across `opencode-fetch`,
-/// shared task-pool workers, and `rune::task::idle()` loops, then collects mimalloc heaps on Linux.
+/// Per-thread idle cleanup registered with both `rune::task::on_idle` and
+/// `opencode_plugin_runtime::tasks::configure_on_idle` on all native targets: drops idle
+/// thread-local libzstd contexts (`~670 KiB+` C `malloc` per thread) across `opencode-fetch`,
+/// plugin/restore task-pool workers, and `rune::task::idle()` loops, then collects mimalloc heaps
+/// on Linux.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_worker_idle() {
     opencode_kit::model::release_tls_zstd_contexts();
@@ -474,11 +475,11 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
                 drag_regions: true,
             }),
     );
+    let app = app.on_active_trim(App::active_trim);
     #[cfg(not(target_arch = "wasm32"))]
     let app = app
         .lazy_pua_fonts(lazy_pua_fonts())
-        .on_open_files(diag_viewer::on_open_files)
-        .on_active_trim(App::active_trim);
+        .on_open_files(diag_viewer::on_open_files);
     // Windows: a later launch's task flag from the Electron app's jump list (`deep_links::task`).
     #[cfg(windows)]
     let app = app.on_open_args(deep_links::open_args);
@@ -549,9 +550,10 @@ pub fn run_native() {
     // initial small pages commit in 16 KiB steps on demand (no-op on Windows/macOS system heaps).
     commit_pages_on_demand();
     // Release idle TLS libzstd contexts on all native platforms (and collect Linux mimalloc heaps)
-    // before shared task-pool workers (`opencode-fetch`, `opencode-write`, `bg-drop`, retiring
-    // burst workers) and `rune::task::idle()` loops park idle.
+    // before shared task-pool workers (`opencode-fetch`, `opencode-write`, `bg-drop`, plugin/restore
+    // workers, retiring burst workers) and `rune::task::idle()` loops park idle.
     rune::task::on_idle(on_worker_idle);
+    opencode_plugin_runtime::tasks::configure_on_idle(on_worker_idle);
     // Before anything is started: what this process starts doesn't inherit the installer's layer.
     #[cfg(windows)]
     launch::compat_layer::shed();
@@ -627,16 +629,11 @@ pub fn run_native() {
     #[cfg(windows)]
     deep_links::take_startup(rune::extra_args());
     glyph_masks::start();
-    // The first view's theme tokens (OpenCode's kit and the default theme's palette, both
-    // appearances from one parse), built while the window is made rather than in its first frame.
-    std::thread::Builder::new()
-        .name("theme-warm".into())
-        .spawn(|| {
-            for dark in [true, false] {
-                session_view::palette::kit(&session_view::palette::pal(dark));
-            }
-        })
-        .ok();
+    // Warm the launch's actual saved theme and active polarity first on a background thread
+    // (skipping the unused polarity for explicit light/dark schemes and non-window `drive` runs).
+    if !drive {
+        std::thread::Builder::new().name("theme-warm".into()).spawn(appearance::warm_launch_theme).ok();
+    }
     opencode_kit::client::set_download_dir(dirs::downloads());
     // With `HARNESS_OPEN_EXTERNAL_LOG` set, a debug build or a headless run records every external
     // open instead of making it; a window does so only in a harness run rooted in its own folders,

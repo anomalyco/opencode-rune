@@ -255,7 +255,7 @@ pub(crate) fn estimate_changes_height<S: TimelineHost>(
     s: &S,
     session: &str,
     list: &[(&str, &str, usize, &ToolFileSummary, &ToolPayload)],
-    output_after: &std::collections::HashMap<String, (&str, String)>,
+    output_after: &std::collections::HashMap<String, (String, String)>,
 ) -> f32 {
     let mut total = 0.0f32;
     let mut key_buf = String::new();
@@ -408,13 +408,13 @@ fn block_has_open_fallback<S: TimelineHost>(
 /// The non-empty script `Output` placed after change `(msg, script, index)`. Builds the
 /// [`change_id`] lookup key into the reused `key_buf` (no per-change `format!`) and skips it
 /// entirely when no script places an `Output` row (`output_after` empty, the common case).
-fn output_at<'m, 'a>(
-    output_after: &'m std::collections::HashMap<String, (&'a str, String)>,
+fn output_at<'m, Id>(
+    output_after: &'m std::collections::HashMap<String, (Id, String)>,
     key_buf: &mut String,
     msg: &str,
     script: &str,
     index: usize,
-) -> Option<&'m (&'a str, String)> {
+) -> Option<&'m (Id, String)> {
     if output_after.is_empty() {
         return None;
     }
@@ -438,9 +438,9 @@ pub struct OutputPlacement<'a> {
 
 /// Splits `list` into stacked card blocks, breaking only after a change that places a non-empty
 /// script `Output` row below it.
-fn blocks(
+fn blocks<Id>(
     list: &[(&str, &str, usize, &ToolFileSummary, &ToolPayload)],
-    output_after: &std::collections::HashMap<String, (&str, String)>,
+    output_after: &std::collections::HashMap<String, (Id, String)>,
 ) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0;
@@ -463,12 +463,12 @@ fn blocks(
 /// and extracting `script_payload.file_patch(raw_index)` only when a file row opens or chains) and non-diff
 /// counts rows sorted to the bottom directly from [`ToolFileSummary`]; a non-empty script `Output`
 /// row splits blocks and sits `M - 2` below its block.
-pub fn changes<S: TimelineHost>(
+pub fn changes<S: TimelineHost, Id: AsRef<str>>(
     s: &S,
     p: &Pal,
     cx: Ctx,
     list: &[(&str, &str, usize, &ToolFileSummary, &ToolPayload)],
-    output_after: &std::collections::HashMap<String, (&str, String)>,
+    output_after: &std::collections::HashMap<String, (Id, String)>,
 ) -> El {
     let mut out = col().key("script-changes").w_full();
     let mut has_above = false;
@@ -532,7 +532,7 @@ pub fn changes<S: TimelineHost>(
             last_index,
         ) {
             // `margin-top: calc(var(--timeline-gap-m) - var(--execute-line-trim))` (20 - 2 = 18 pt, `timeline-next.css:80`, `opencode#67434`).
-            out = out.child(super::execute::output_row(s, p, cx.session, script_id, text, true).mt(crate::timeline::rhythm::M - 2.0));
+            out = out.child(super::execute::output_row(s, p, cx.session, script_id.as_ref(), text, true).mt(crate::timeline::rhythm::M - 2.0));
         }
     }
     out

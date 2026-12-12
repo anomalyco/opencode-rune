@@ -8,11 +8,12 @@
 
 mod quiescence;
 
+use quiescence::QuiescentCleanEntry;
 pub(crate) use quiescence::{
-    ZeroVmStamp, check_quiescent, check_zero_vm_quiescent, is_zero_vm_quiescent, settle,
+    ZeroVmStamp, check_quiescent, check_zero_vm_quiescent, is_plugins_quiescent, settle,
 };
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Tx, WakeKey};
@@ -463,6 +464,39 @@ pub(crate) struct PluginPollSlot {
     state: Cell<PluginPollState>,
     timer_wake: Cell<TimerWakeState>,
     app_clock_offset: Cell<Option<f64>>,
+    clean_cert: Cell<Option<QuiescentCleanEntry>>,
+    pub(super) last_polled_wake_seq: Cell<u64>,
+    last_vm_ver: RefCell<Vec<(u64, u64)>>,
+}
+
+impl PluginPollSlot {
+    #[inline]
+    pub(super) fn last_vm_version(&self, vm: u64) -> Option<u64> {
+        self.last_vm_ver
+            .borrow()
+            .iter()
+            .find(|&&(id, _)| id == vm)
+            .map(|&(_, v)| v)
+    }
+
+    #[inline]
+    pub(super) fn set_vm_version(&self, vm: u64, ver: u64) {
+        let mut list = self.last_vm_ver.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|(id, _)| *id == vm) {
+            entry.1 = ver;
+        } else {
+            list.push((vm, ver));
+        }
+    }
+
+    pub(super) fn retain_vms(&self, keep: impl Fn(u64) -> bool) {
+        let mut list = self.last_vm_ver.borrow_mut();
+        list.retain(|&(id, _)| keep(id));
+        let target = list.len().max(8);
+        if list.capacity() > target.saturating_mul(2) {
+            list.shrink_to(target);
+        }
+    }
 }
 
 /// Registered in `PluginHostFeature::register`.
@@ -497,6 +531,7 @@ pub(crate) fn mark_dirty(app: &App) {
         let mut st = slot.state.get();
         let _ = step(&mut st, PollEvent::MarkDirty);
         slot.state.set(st);
+        slot.clean_cert.set(None);
     }
 }
 

@@ -36,9 +36,11 @@ pub const SESSION_INDEX_LIMIT: usize = 500;
 /// active roots out of the 500-row page; Inbox and Search fetch archived sessions separately.
 pub const SESSION_INDEX_PATH: &str = "/api/session?parentID=null&archived=false&order=desc&limit=500";
 
-/// Auth-refused (`401`/`403`) reconnect backoff ladder (`5 s -> 15 s -> 30 s -> 60 s`) so an
-/// expired session cookie or password stops hammering `/api/event` at 1 req/s while locked or
-/// idle; `wake_reconnects()` (Sign In / `Online` / `NetworkChange`) interrupts and resets at 0 ms.
+/// Auth-refused (`401`/`403`), proxy-redirected (`WireKind::Redirected`), and captive-portal /
+/// HTML login-wall (`WireKind::NotOpenCode`) reconnect backoff ladder (`5 s -> 15 s -> 30 s ->
+/// 60 s`) so an expired cookie, Cloudflare Access / SSO redirect, or proxy wall stops hammering
+/// `/api/event` at 1 req/s while locked or idle; `wake_reconnects()` (Sign In / `Online` /
+/// `NetworkChange`) interrupts and resets at 0 ms.
 const AUTH_RETRY_DELAYS_MS: [u64; 4] = [5_000, 15_000, 30_000, 60_000];
 
 /// Lifecycle of one `/api/event` stream worker, matching `packages/client/src/solid/connection.ts`:
@@ -92,6 +94,9 @@ pub(super) enum StreamEvent {
     /// The connection attempt failed, timed out, returned an unexpected response, rejected
     /// handshake, or ended (EOF).
     Failed { error: WireError, loopback: bool, now: rune_core::time::Instant },
+    /// Like [`StreamEvent::Failed`], carrying an optional parsed HTTP `Retry-After` duration.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    FailedWithRetryAfter { error: WireError, loopback: bool, now: rune_core::time::Instant, retry_after: Option<Duration> },
     /// The retry sleep elapsed naturally.
     WaitElapsed,
     /// The retry sleep was interrupted early by `wake_reconnects()` (Sign In, `Online`,
@@ -124,6 +129,7 @@ pub(super) enum StreamEffect {
 
 fn is_auth_refused(error: &WireError) -> bool {
     matches!(error.status(), Some(401 | 403))
+        || matches!(error.kind, WireKind::Redirected { .. } | WireKind::NotOpenCode { .. })
 }
 
 fn auth_retry_delay_ms(auth_attempt: u32) -> u64 {
@@ -167,8 +173,13 @@ pub(super) fn stream_step(state: &mut StreamState, event: StreamEvent) -> Effect
             | StreamState::Initial
             | StreamState::Reconnecting { .. }
             | StreamState::AuthReconnecting { .. }),
-            StreamEvent::Failed { error, loopback, now },
+            ev @ (StreamEvent::Failed { .. } | StreamEvent::FailedWithRetryAfter { .. }),
         ) => {
+            let (error, loopback, now, retry_after) = match ev {
+                StreamEvent::Failed { error, loopback, now } => (error, loopback, now, None),
+                StreamEvent::FailedWithRetryAfter { error, loopback, now, retry_after } => (error, loopback, now, retry_after),
+                _ => unreachable!(),
+            };
             if is_auth_refused(&error) {
                 let (prev_auth, wake) = match prev {
                     StreamState::AuthReconnecting { auth_attempt, last_error } => (auth_attempt, last_error != error),
@@ -193,7 +204,7 @@ pub(super) fn stream_step(state: &mut StreamState, event: StreamEvent) -> Effect
                     _ => unreachable!(),
                 };
                 let next_attempt = base.saturating_add(1);
-                let delay_ms = reconnect_delay_ms(loopback, next_attempt, &error);
+                let delay_ms = reconnect_delay_ms(loopback, next_attempt, &error, retry_after);
                 *state = StreamState::Waiting { attempt: next_attempt, last_error: error.clone() };
                 Effects::two(StreamEffect::ReportDown { error, wake }, StreamEffect::Wait { delay_ms })
             }
@@ -217,11 +228,46 @@ pub(super) fn stream_step(state: &mut StreamState, event: StreamEvent) -> Effect
     }
 }
 
+/// Maximum exponential backoff ceiling for remote SSE `429`/`502`/`503`/`504` retries (`30 s`).
+const REMOTE_BACKOFF_MAX_MS: u64 = 30_000;
+
+fn jitter_ms(max_jitter: u64) -> u64 {
+    if max_jitter == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 4];
+    if getrandom::fill(&mut buf).is_err() {
+        return 0;
+    }
+    (u32::from_ne_bytes(buf) as u64) % (max_jitter.saturating_add(1))
+}
+
 /// Loopback reconnects pick up a restarted local server within 150 ms once the socket starts
 /// listening, while backing off cleanly (250 -> 500 -> 1,000 ms) during a 503 shutdown drain.
-/// Remote servers keep official flat `RECONNECT_DELAY_MS` (`connection.ts:33`).
-fn reconnect_delay_ms(loopback: bool, attempt: u32, error: &WireError) -> u64 {
+/// Remote servers back off exponentially with jitter (capped at 30 s, honouring `Retry-After`)
+/// on `429`/`502`/`503`/`504` instead of hammering at 1 req/s, and keep official flat
+/// `RECONNECT_DELAY_MS` (`connection.ts:33`) for ordinary stream drops.
+fn reconnect_delay_ms(loopback: bool, attempt: u32, error: &WireError, retry_after: Option<Duration>) -> u64 {
     if !loopback {
+        let max_retry_after_ms = crate::wire_error::MAX_RETRY_AFTER_SECS.saturating_mul(1_000);
+        let retry_floor = retry_after.map_or(0, |d| {
+            (d.as_millis().min(u64::MAX as u128) as u64).min(max_retry_after_ms)
+        });
+        let rate_or_gateway = matches!(error.status(), Some(429 | 502..=504)) && !error.is_skill_load_error();
+        if rate_or_gateway || retry_floor > 0 {
+            let exp = if rate_or_gateway {
+                (RECONNECT_DELAY_MS << attempt.saturating_sub(1).min(5)).min(REMOTE_BACKOFF_MAX_MS)
+            } else {
+                RECONNECT_DELAY_MS
+            };
+            let base = exp.max(retry_floor);
+            let ceiling = if retry_floor > REMOTE_BACKOFF_MAX_MS {
+                max_retry_after_ms
+            } else {
+                REMOTE_BACKOFF_MAX_MS
+            };
+            return base.saturating_add(jitter_ms(base / 4)).min(ceiling);
+        }
         return RECONNECT_DELAY_MS;
     }
     if error.status() == Some(503) {
@@ -421,13 +467,15 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                         w => (None, w),
                     };
                     let mut forked = None;
-                    let prompt_id = match &w {
+                    let mut prompt_id = match &w {
                         Write::Send { session, prompt }
                         | Write::SendFromRevert { session, prompt }
                         | Write::StartAs { session, prompt, .. }
                         | Write::StartInNewWorktree { session, prompt, .. } => {
                             prompt.id.clone().map(|id| (session.clone(), id))
                         }
+                        Write::Start { prompt, .. } => prompt.id.clone().map(|id| (String::new(), id)),
+                        Write::Shell { session, id, .. } => id.clone().map(|id| (session.clone(), id)),
                         _ => None,
                     };
                     // A dock's reply: its request, so the dock hears it was taken.
@@ -505,6 +553,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                                 }
                                 // Promote the draft tab before posting so a long-running `/command`
                                 // never leaves the tab stuck on "Starting..." or stalls the lane.
+                                prompt_id = prompt.id.clone().map(|id| (info.id.to_string(), id));
                                 inbox_tx.send(Incoming::Created(info.clone())).ok();
                                 wake();
                                 if prompt.command.is_some() && ticket.is_none() {

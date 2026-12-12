@@ -38,6 +38,16 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     if opencode_code_view::any_pending_docs() {
         changed |= poll_syntax_highlights(host, tx);
     }
+    if markdown::has_pending_fence_syntax() {
+        let (settled, still_pending) = markdown::step_pending_fence_syntax();
+        if still_pending {
+            tx.wake_after(std::time::Duration::from_millis(4));
+        }
+        if settled {
+            tx.instant();
+            changed = true;
+        }
+    }
     if host.files().any_paths_building() {
         changed |= host.files_mut().poll_paths();
     }
@@ -400,17 +410,29 @@ fn poll_decoded_images(host: &mut dyn FilesHost) -> (bool, bool) {
 }
 
 fn poll_syntax_highlights(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    if opencode_code_view::step_wasm_slice() {
-        tx.wake_after(std::time::Duration::from_millis(4));
-    }
-    let has_pending = host
+    let any_pending = host
         .files()
         .sessions
         .values()
         .any(|ws| ws.docs.values().any(opencode_code_view::CodeDocState::has_pending_highlights));
-    if !has_pending {
+    if !any_pending {
         return false;
+    }
+    let visible = host.visible_file_tabs();
+    let side_open = host.side_open();
+    let has_visible_pending = host.files().sessions.iter().any(|(sid, ws)| {
+        ws.docs.iter().any(|(path, doc)| {
+            doc.has_pending_highlights()
+                && (visible.iter().any(|(s, p)| s == sid && p == path)
+                    || (side_open && !ws.tab_opened.contains(path)))
+        })
+    });
+    if !has_visible_pending {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if opencode_code_view::step_wasm_slice() {
+        tx.wake_after(std::time::Duration::from_millis(4));
     }
     let mut updated = false;
     for ws in host.files_mut().sessions.values_mut() {

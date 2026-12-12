@@ -12,7 +12,7 @@ use super::{RowContent, RowSpec};
 
 pub(super) use text_scan::{
     FLAG_FENCE, FLAG_IMG, FLAG_INDENT_FENCE, FLAG_LINK, FLAG_MATH, FLAG_MERMAID, FLAG_PIPE,
-    FLAG_SES, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, text_scan, text_scan_prefix, text_scan_prose,
+    FLAG_SES, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, reply_facts, with_reply, text_scan, text_scan_prefix, text_scan_prose,
 };
 
 /// Minimum column width (pt) below which cold estimation bails out rather than clamping upward.
@@ -134,7 +134,9 @@ pub(super) fn math_row_version_tracked(key: &str) -> u64 {
 /// `timeline-fade` region to extra cells (`media_store`, `speech`, etc.). Covers every
 /// non-`Tracked` / session-wide input read inside `.virtual_row_heights(...)`,
 /// `Marks::height_for`, `layout`, and `shape` so steady-state commits (composer keystrokes,
-/// `plugin:perf` ticks, warm tab returns) skip scanning `0..specs.len()`.
+/// `plugin:perf` ticks, live scrolling, warm tab returns) skip scanning `0..specs.len()`.
+/// `marks.resting_stamp()` is decoupled from live layout rect updates, new mark insertions,
+/// and LRU evictions so scrolling never triggers `invalidate_generation()` storms.
 ///
 /// Tail content and appended row count deliberately do not enter the stamp: the newest span
 /// of a busy turn has no supplied known heights, so Rune measures it while keeping the prefix. Edits
@@ -277,7 +279,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
         let col_w = exact_col_w(s);
         ((layout, col_w, rune::text::font_epoch(), &t.session, &r.key, *start, pt.to_bits()),
             (*after_changes, eff_script, group.as_ref(), script_diffs, flatten_cm, s.session_directory(&t.session),
-            super::group_hash::steps_disclosure_stamp(expanded, &t.session, None, &steps))).hash(&mut h);
+            super::group_hash::steps_disclosure_stamp(expanded, &t.session, &steps))).hash(&mut h);
         for st in &steps {
             if let Some(tp) = st.tool_ref() { (tp.summary().metadata_hash, tp.summary().input.input_hash).hash(&mut h); }
             else if let crate::turns::Step::Change { file, payload, .. } = st {
@@ -357,7 +359,7 @@ pub(super) fn estimate<S: TimelineHost>(
     if !col_w.is_finite() || col_w < MIN_ESTIMATE_COL_W { return None; }
     match &r.content {
         RowContent::User { message, .. } => match t.messages.get(*message)? {
-            Message::User { id, text, .. } => text.with_str(|t_str| estimate_user(id, t_str, col_w, fold_user)),
+            Message::User { id, text, .. } => summary::cached_user_estimate(id, text, col_w, fold_user),
             _ => None,
         },
         RowContent::TurnText { message, part, live: false, .. } => {

@@ -57,7 +57,14 @@ pub(crate) fn restore(s: &mut App) -> bool {
     if !s.persists() || !crate::servers::runtime::active(s).is_sidecar() || !s.sessions.is_empty() || s.launch.saved_list.is_some() || !super::super::boot::reached() {
         return false;
     }
-    let Some(saved) = crate::storage::json(GLOBAL, KEY).filter(|v| v["v"].as_u64() == Some(VERSION)) else { return false };
+    let crate::Source::Live { server, .. } = &*s.source else { return false };
+    let server_base = server.base.clone();
+    let (storage_key, server_id) = super::scope(&server_base, KEY);
+    let Some(saved) = crate::storage::json(GLOBAL, &storage_key)
+        .filter(|v| v["v"].as_u64() == Some(VERSION) && v["server"].as_str() == Some(server_id.as_str()))
+    else {
+        return false;
+    };
     let projects = opencode_kit::model::parse_projects(&saved["projects"]);
     let mut sessions = opencode_kit::model::parse_sessions(&saved["sessions"]);
     if sessions.is_empty() {
@@ -69,10 +76,7 @@ pub(crate) fn restore(s: &mut App) -> bool {
     let ids = sessions.iter().map(|x| x.id.to_string()).collect();
     *s.projects = projects;
     s.sessions_listed(sessions);
-    let used = match &*s.source {
-        crate::Source::Live { server, .. } => crate::tabs::load_projects(&server.base).unwrap_or_default(),
-        crate::Source::Fixture => Vec::new(),
-    };
+    let used = crate::tabs::load_projects(&server_base).unwrap_or_default();
     s.init_used_projects(Some(used));
     s.sort_projects();
     s.launch.saved_list = Some(SavedList { sessions: ids });
@@ -86,6 +90,7 @@ pub(crate) fn save(s: &App) {
     if !s.persists() || !own.is_sidecar() || s.launch.saved_list.is_some() || !matches!(s.launch.phase(own.as_str()), Some(super::super::Phase::Connected)) {
         return;
     }
+    let crate::Source::Live { server, .. } = &*s.source else { return };
     let tabs: FxHashSet<&str> = s.tabs.iter().filter(|t| !t.is_draft()).map(|t| t.id.as_str()).collect();
     let mut roots: Vec<&SessionInfo> = s.sessions.iter().filter(|x| x.parent.is_none() && !x.is_archived()).collect();
     // Only which roots are the newest `SESSIONS` matters (the list keeps the server's order), so
@@ -101,9 +106,19 @@ pub(crate) fn save(s: &App) {
         return;
     }
     let projects: Vec<Value> = s.projects.iter().map(project_json).collect();
-    let value = json!({ "v": VERSION, "projects": projects, "sessions": sessions });
+    let (storage_key, server_id) = super::scope(&server.base, KEY);
+    let value = json!({ "v": VERSION, "server": server_id.as_str(), "projects": projects, "sessions": sessions });
     // An unchanged list writes nothing (`storage::set`).
-    crate::storage::set_json(GLOBAL, KEY, &value);
+    crate::storage::set_json(GLOBAL, &storage_key, &value);
+}
+
+/// Evicts the consumed `rune.launch.list` boot row from storage RAM once post-boot reads
+/// complete, keeping its persisted SQLite/`localStorage` copy intact for the next launch.
+pub(crate) fn evict(server_base: &str) {
+    let (storage_key, _) = super::scope(server_base, KEY);
+    crate::storage::with_storage(move |st| {
+        let _ = st.evict_cold_state(GLOBAL, &storage_key);
+    });
 }
 
 /// A session as the server lists it (`opencode_kit::model::parse_session` reads it back).
@@ -136,9 +151,6 @@ fn session_json(x: &SessionInfo) -> Value {
     }
     if let Some(message) = x.revert() {
         v["revert"] = json!({ "messageID": message });
-    }
-    if !x.metadata().is_empty() {
-        v["metadata"] = x.metadata().to_value();
     }
     v
 }

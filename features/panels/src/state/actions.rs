@@ -93,10 +93,11 @@ fn pane_enter_target(
     Some((entry.provider, entry.tab.id.clone()))
 }
 
-pub fn finish_show_pane_tab(host: &dyn PanelsHost, was: (bool, bool), tx: &mut Tx) {
+pub fn finish_show_pane_tab(host: &mut dyn PanelsHost, was: (bool, bool), tx: &mut Tx) {
     if !animate_if_panes_moved(host, was, tx) {
         tx.instant();
     }
+    host.on_side_visibility_changed(tx);
 }
 
 /// Lands a tab shown with `show` at once when its pane was already on screen, as switching
@@ -246,7 +247,9 @@ fn toggle_side_region_inner(host: &mut dyn PanelsHost, tx: &mut Tx, from_toggle:
             if returning { side.focus.blur(); }
         }
         if returning { host.blur_panel_fields(); }
+        tx.request_cold_trim();
         animate_if_panes_moved(host, was, tx);
+        host.on_side_visibility_changed(tx);
         return;
     }
 
@@ -272,6 +275,7 @@ fn toggle_side_region_inner(host: &mut dyn PanelsHost, tx: &mut Tx, from_toggle:
         host.set_composer_focused(false);
     }
     animate_if_panes_moved(host, was, tx);
+    host.on_side_visibility_changed(tx);
 }
 
 /// Desktop's New tab `sync` (`new-tab-machine.ts`): a side region open with nothing in its
@@ -327,7 +331,9 @@ pub fn toggle_bottom_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
             host.blur_panel_fields();
             tx.return_focus("prompt", tx.focus_visible());
         }
+        tx.request_cold_trim();
         animate_if_panes_moved(host, was, tx);
+        host.on_side_visibility_changed(tx);
         return;
     }
 
@@ -347,6 +353,7 @@ pub fn toggle_bottom_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
         provider.enter(host, &view, &tab_id);
     }
     animate_if_panes_moved(host, was, tx);
+    host.on_side_visibility_changed(tx);
 }
 
 /// Hides the pane showing `key` (Desktop's `layout.hide`): the bottom pane, or the side region.
@@ -371,7 +378,9 @@ pub fn hide_side_tab(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
             host.blur_panel_fields();
             tx.return_focus("prompt", tx.focus_visible());
         }
+        tx.request_cold_trim();
         animate_if_panes_moved(host, was, tx);
+        host.on_side_visibility_changed(tx);
         return;
     }
     if side_stored_open(host) {
@@ -408,7 +417,7 @@ pub fn select_side_tab(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
 
     let view = view_session(host, &sid);
     focus_panel_tab(host, &view, key);
-    host.on_side_visibility_changed();
+    host.on_side_visibility_changed(tx);
 }
 
 pub fn move_side_tab(host: &mut dyn PanelsHost, key: &str, pane: SessionPane, before: Option<&str>, tx: &mut Tx) {
@@ -438,7 +447,7 @@ pub fn move_side_tab(host: &mut dyn PanelsHost, key: &str, pane: SessionPane, be
     if !was_open {
         host.wake_pane_plugins(&sid, pane == SessionPane::Bottom);
     }
-    host.on_side_visibility_changed();
+    host.on_side_visibility_changed(tx);
 }
 
 pub fn promote_preview_tab(host: &mut dyn PanelsHost, key: &str) {

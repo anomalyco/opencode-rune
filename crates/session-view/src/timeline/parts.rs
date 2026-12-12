@@ -303,21 +303,15 @@ fn no_assistant_text_in(messages: &[Message]) -> bool {
     !messages.iter().any(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(is_non_empty_text)))
 }
 
-/// The last non-empty assistant `(message, part)` in `t`, computed once per timeline build so
-/// `footer_text` checks on mounted rows stay `O(1)` instead of scanning `t.messages[message + 1..]`.
+/// The last non-empty assistant `(message, part)` in `t` (`O(1)` via `Transcript`'s index).
 pub(super) fn last_text_part(t: &Transcript) -> Option<(usize, usize)> {
-    t.messages.iter().enumerate().rev().find_map(|(mi, m)| match m {
-        Message::Assistant(a) => a.parts.iter().rposition(is_non_empty_text).map(|pi| (mi, pi)),
-        _ => None,
-    })
+    t.last_text_part()
 }
 
 /// Whether part `part` of message `message` is the reply text the turn's footer copies: the
-/// last text of the last reply with any (`copyContentID`).
+/// last text of the last reply with any (`copyContentID`, `O(1)` via `Transcript::last_text_part`).
 pub fn footer_text(t: &Transcript, message: usize, part: usize) -> bool {
-    let Some(Message::Assistant(a)) = t.messages.get(message) else { return false };
-    a.parts.iter().rposition(is_non_empty_text) == Some(part)
-        && no_assistant_text_in(&t.messages[message + 1..])
+    t.last_text_part() == Some((message, part))
 }
 
 /// Whether part `part` of message `message` ends a turn a later prompt follows: the last text of
@@ -328,8 +322,8 @@ pub fn turn_footer_text(t: &Transcript, message: usize, part: usize) -> bool {
     if a.parts.iter().rposition(is_non_empty_text) != Some(part) {
         return false;
     }
-    let Some(next) = t.messages[message + 1..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })) else { return false };
-    no_assistant_text_in(&t.messages[message + 1..message + 1 + next])
+    let Some(next) = t.next_turn_boundary_from(message + 1) else { return false };
+    no_assistant_text_in(&t.messages[message + 1..next])
 }
 
 /// Allocation-free predicate matching [`reply_hover`] for `RowContent::TurnText` memo keys.
@@ -354,14 +348,7 @@ pub fn settled_hover(id: &str) -> String {
 /// timeline build by walking backwards from the last non-live message, so each row check is `O(1)`
 /// even in a 10,000-message session.
 pub fn latest_copy_message<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usize> {
-    let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-    let busy = s.run_state(&t.session).is_running();
-    let live = if busy {
-        visible.iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. })).unwrap_or(0)
-    } else {
-        visible.len()
-    };
-    visible.get(..live)?.iter().rposition(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(is_non_empty_text)))
+    t.latest_copy_message(s.session_revert(&t.session), s.run_state(&t.session).is_running())
 }
 
 /// The footer's items after Copy (`text-part-meta`): the model's name (and a variant other
@@ -467,7 +454,7 @@ fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
         })
         .flatten()
         .filter(|m| !m.id.is_empty() || !m.provider.is_empty());
-    let prompt = t.messages[..message].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
+    let prompt = t.prev_turn_boundary_before(message);
     let started = prompt.and_then(|i| match &t.messages[i] {
         Message::User { id, .. } => model::user_created(id),
         _ => None,
@@ -478,7 +465,7 @@ fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
         _ => None,
     });
     // The turn runs to the next prompt: its own last step's end, not the session's.
-    let end = t.messages[message..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| message + n);
+    let end = t.next_turn_boundary_from(message).unwrap_or(t.messages.len());
     let done = t.messages[from..end].iter().rev().find_map(|m| match m {
         Message::Assistant(a) => a.completed.get(),
         _ => None,
@@ -487,7 +474,7 @@ fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
         (done, ((done - since).max(0) as f64 / 1000.0).round() as i64)
     });
     let last = t.messages[message..end].iter().rposition(|m| matches!(m, Message::Assistant(_))).map_or(message, |n| message + n);
-    let tps = model::turn::tokens_per_second(&t.messages, last);
+    let tps = t.tokens_per_second(last);
     TurnFooterFacts { narrow, model, duration, tps }
 }
 
@@ -544,61 +531,30 @@ pub(crate) fn sources_of<S: TimelineHost>(s: &S, t: &Transcript, index: usize) -
     (s.knobs().get(&crate::knobs::SOURCES_ENABLED) > 0.5).then(|| crate::sources_chip::of(t, index)).flatten()
 }
 
-/// A reply's last words, which its footer sits under.
-pub(crate) fn last_reply_text(message: &Message) -> Option<&model::ProseText> {
+fn last_reply_part(message: &Message) -> Option<(usize, &model::ProseText)> {
     let Message::Assistant(a) = message else { return None };
-    a.parts.iter().rev().find_map(|part| match part {
-        Part::Text { text } if !text.is_blank() => Some(text),
+    a.parts.iter().enumerate().rev().find_map(|(i, part)| match part {
+        Part::Text { text } if !text.is_blank() => Some((i, text)),
         _ => None,
     })
 }
 
-/// How far under a reply's `last_text` its footer row sits, Copy's or the Sources chip's
-/// leading it (`sources`, 16 under): as much lower as the prose trimmed its bottom half-leading
-/// (`RowSpec::text_row`), and past a closing code block's 24, which the gap collapses into.
-pub(crate) fn footer_top(last_text: Option<&model::ProseText>, sources: bool) -> f32 {
-    use crate::working::COPY_AT;
-    let gap = if sources { 16.0 } else { COPY_AT.1 };
-    let Some(t) = last_text else { return gap };
-    t.with_str(|s| {
-        let code = t.may_have_fence() && ends_with_code(s);
-        let trim = if code { 0.0 } else { super::rhythm::prose_bottom_trim(s).round() };
-        gap.max(if code { COPY_AT.1 + 16.0 } else { 0.0 }) + trim
-    })
+pub(crate) fn last_reply_text(message: &Message) -> Option<&model::ProseText> {
+    last_reply_part(message).map(|(_, text)| text)
 }
 
-/// Whether a Markdown reply ends with a fenced code block (`pre` inside `[data-component="markdown-code"]`
-/// keeps its `margin-bottom: 24px`, collapsing with `[data-slot="text-part-copy-wrapper"]`'s `margin-top: 8px`
-/// to `24px`, i.e. 16 pt below `COPY_AT.1`, `markdown.css:486-488`).
-pub(super) fn ends_with_code(src: &str) -> bool {
-    if !src.contains("```") && !src.contains("~~~") {
-        return false;
-    }
-    let mut fence: Option<(u8, usize)> = None;
-    let mut last_code = false;
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let bytes = trimmed.as_bytes();
-        let mark = bytes[0];
-        let run = bytes.iter().take_while(|&&b| b == mark).count();
-        if let Some((open, len)) = fence {
-            if mark == open && run >= len && bytes[run..].iter().all(|b| b.is_ascii_whitespace()) {
-                fence = None;
-                last_code = true;
-            }
-            continue;
-        }
-        if (mark == b'`' || mark == b'~') && run >= 3 && (mark == b'~' || !bytes[run..].contains(&b'`')) {
-            fence = Some((mark, run));
-            last_code = true;
-        } else {
-            last_code = false;
-        }
-    }
-    last_code && fence.is_none()
+/// The footer follows the received reply, even while Drip shows a shorter prefix.
+/// A closed code block's 24 px margin collapses with Copy's 8 (markdown.css:486-488).
+pub(super) fn footer_top(t: &Transcript, reply: Option<usize>, sources: bool) -> f32 {
+    use crate::working::COPY_AT;
+    let gap = if sources { 16.0 } else { COPY_AT.1 };
+    let Some(mi) = reply else { return gap };
+    let Some((pi, text)) = last_reply_part(&t.messages[mi]) else { return gap };
+    let epoch = t.text_append_proof(mi, pi).map(|p| p.epoch.get());
+    text.with_str(|body| {
+        let facts = super::row_height::reply_facts(body, epoch);
+        if facts.code { gap.max(COPY_AT.1 + 16.0) } else { gap + facts.trim.round() }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

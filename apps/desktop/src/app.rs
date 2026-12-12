@@ -62,7 +62,7 @@ pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
 pub(crate) static DISPLAY_HZ: Slot<DisplayHz> = Slot::new();
 pub(crate) static ACTIVE_RENDERER: Slot<ActiveRenderer> = Slot::new();
 /// Per-code-block soft-wrap overrides keyed by `"{row_key}:{block_index}"` (the timeline's Wrap button).
-pub(crate) static CODE_WRAP: Slot<HashMap<String, bool>> = Slot::new();
+pub(crate) static CODE_WRAP: Slot<crate::view::CodeWrapState> = Slot::new();
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
@@ -71,8 +71,8 @@ pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
 pub(crate) static FRAMED: Slot<bool> = Slot::new();
 /// Monotonic fixture send counter for synthetic reply/prompt IDs.
 pub(crate) static FIXTURE_SENDS: Slot<u32> = Slot::new();
-/// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
-pub(crate) static AGENT_HOVER: Slot<Option<String>> = Slot::new();
+/// The subagent call whose row is under the pointer, scoped by session (`subagent_card`).
+pub(crate) static AGENT_HOVER: Slot<Option<(String, String)>> = Slot::new();
 
 #[derive(Default)]
 pub struct App {
@@ -266,6 +266,7 @@ impl App {
         let arrived = self.route != Route::Home;
         if arrived {
             *self.gestures.home_return_tab = self.current_tab();
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
         }
         self.close_settings();
         *self.opening = None;
@@ -323,8 +324,7 @@ impl App {
     }
 
     pub(crate) fn new() -> App {
-        // A harness run that writes keeps a real window's rows, so its tabs and drafts come back.
-        Self::new_window(if harness_writes() { windows::first_saved() } else { windows::Window::unsaved() })
+        Self::new_window(windows::initial_window())
     }
 
     /// Initializes an unsaved built-in fixture world on the live `streaming` scene for the
@@ -395,9 +395,10 @@ impl App {
     #[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
     pub(crate) fn load_fixture(&mut self, _src: &str) {}
     pub(crate) fn load_live(&mut self, server: Server, fallback_fixture: bool) -> bool {
-        *self.settings = settings::load();
+        *self.settings = appearance::load_cached_settings();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         let setting_changed = servers::sync_local_server_disabled(self.settings.disable_local_server, attended());
+        appearance::reconcile_settings_renderer(&mut *self.settings, attended());
         let local_disabled = servers::local_server_disabled();
         #[cfg(not(target_arch = "wasm32"))]
         if setting_changed {
@@ -434,7 +435,9 @@ impl App {
             servers::runtime::bind(self, server)
         };
         let is_settings = self.window.is_settings();
-        let doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
+        let mut doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
+        let explicit_session = arg("--session");
+        if explicit_session.is_some() { doc.last_active_url = None; }
         if !is_settings {
             let saved_tabs = doc.tabs.as_ref().map(|list| list.iter().map(|t| Tab::from_doc(t, doc.info(&t.key()))).collect());
             self.kernel.slots.get_mut(&restore::RESTORE).unread_tabs = doc.unread_tabs.clone();
@@ -483,6 +486,9 @@ impl App {
         crate::pickers::saved::restore(self);
         if !is_settings {
             telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
+            if let Some(id) = explicit_session.as_deref().and_then(crate::switcher::parse_session_id) {
+                *self.route = Route::Session { id: id.to_owned(), server: ServerKey::sidecar() };
+            }
             if local_disabled {
                 let on_sidecar = match &*self.route {
                     Route::Session { server, .. } => server.is_sidecar(),
@@ -509,8 +515,6 @@ impl App {
             launch::saved_catalog::restore(self);
             launch::saved_gutters::restore(self);
         }
-        // After the saved list: a restored session's folder is its info's.
-        crate::location_missing::restore(self);
         if !is_settings {
             tabs::navigation_switch::sync(self, &mut Tx::default());
         }
@@ -632,18 +636,17 @@ impl App {
 
     /// `App::on_active_trim`: bounded periodic sweep on Rune's 30 s sustained active drawing
     /// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Returns `false` (no redraw).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool { crate::shell::memory_reclaim::active_trim(s, tx) }
 
-    /// `id` and its loaded parents, up to 32 steps.
+    /// `id` and its loaded (or `session_states`-remembered) parents, up to 32 steps.
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::successors(Some(id), |cur| self.session_untracked(cur)?.parent.as_deref()).take(33)
+        crate::session_state::ancestors_here(self, id)
     }
 
-    /// The first session in `id`'s parent chain (itself included) that isn't loaded, so a
-    /// running subagent can be traced to its tab.
+    /// The first session in `id`'s parent chain (itself included) that isn't loaded or known missing,
+    /// so a running subagent or restored child can be traced to its tab.
     pub(crate) fn missing_ancestor(&self, id: &str) -> Option<String> {
-        self.ancestors(id).take(32).last().filter(|cur| self.session_untracked(cur).is_none()).map(str::to_owned)
+        self.ancestors(id).take(32).find(|cur| self.session_untracked(cur).is_none() && !crate::session_state::is_missing(self, cur)).map(str::to_owned)
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> { let _ = &*self.sessions; self.session_untracked(id) }

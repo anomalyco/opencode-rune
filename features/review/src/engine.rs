@@ -46,7 +46,11 @@ pub fn apply_reply(host: &mut dyn ReviewHost, reply: ReviewReply, tx: &mut Tx) {
 
 /// Lands the reads in flight; reads again after file events while the changes show.
 pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
-    let mut changed = if opencode_code_view::any_pending_docs() { crate::mobile::poll_syntax(host, tx) } else { false };
+    let mut changed = if host.review_surface_visible() && opencode_code_view::any_pending_docs() {
+        crate::mobile::poll_syntax(host, tx)
+    } else {
+        false
+    };
     if let Some((server_base, dkey, vcs)) = host.review().vcs_fetch.take()
         && apply_fetched_vcs(host, server_base, dkey, vcs)
     {
@@ -90,6 +94,10 @@ pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
         Refresh::Idle => {
             host.review().wake_due.set(None);
             RefreshEffect::None
+        }
+        Refresh::Waiting(_) if !host.review_surface_visible() => {
+            host.review().wake_due.set(None);
+            host.review_mut().refresh.step(RefreshEvent::Clear)
         }
         Refresh::Waiting(due) if now < due => {
             let (delay, clock) = (due - now, host.clock());
@@ -157,17 +165,24 @@ pub fn show(host: &mut dyn ReviewHost, sid: &str, tx: &mut Tx) {
 }
 
 /// Records an incoming server event that may invalidate session diffs and schedules a debounced
-/// or immediate refresh when the changes surface is visible.
+/// refresh when a Review diff surface is visible, or an immediate lightweight summary refresh on
+/// step/execution/revert events while the side pane or a Review surface is shown.
 pub fn note_event(host: &mut dyn ReviewHost, ty: &str, data: &Value) -> bool {
     if !matches!(ty, "filesystem.changed" | "session.execution.succeeded" | "session.step.ended" | "session.revert.committed") {
         return false;
     }
-    host.review_mut().revision += 1;
-    if !host.review_shown() || (host.is_live() && !event_matches_active(host, data)) {
+    if host.is_live() && !event_matches_active(host, data) {
         return false;
     }
+    host.review_mut().revision += 1;
     if ty == "filesystem.changed" && host.is_live() {
+        if !host.review_surface_visible() {
+            return false;
+        }
         host.review_mut().refresh.step(RefreshEvent::Debounced(Instant::now()));
+        return false;
+    }
+    if !host.review_shown() {
         return false;
     }
     host.review_mut().refresh.step(RefreshEvent::Immediate) == RefreshEffect::WakeNow
@@ -208,15 +223,29 @@ pub fn set_diff_mode(host: &mut dyn ReviewHost, mode: DiffMode) {
 /// Records the rendered review diff pane width (in logical points) for session `sid` and switches
 /// only that session's diff between [`DiffMode::Unified`] (`< 680 pt`) and the user's saved
 /// [`ReviewPane::diff_mode`] (`>= 682 pt`) without mutating `ReviewPane::diff_mode` or
-/// interfering with other sessions' panes. Returns `true` when rendered diffs changed mode and
-/// need a redraw.
-pub fn set_pane_width(host: &mut dyn ReviewHost, sid: &str, width: f32) -> bool {
+/// interfering with other sessions' panes. While `flight_active` is `true`, holds the current
+/// [`DiffWidthMode`] and stashes `width` in [`SessionReview::deferred_pane_width`] (without
+/// dirtying `ReviewPane`) so it resolves cleanly once settled. Returns `true` when rendered diffs
+/// changed mode and need a redraw.
+pub fn set_pane_width(
+    host: &mut dyn ReviewHost,
+    sid: &str,
+    width: f32,
+    flight_active: bool,
+) -> bool {
     let review = host.review();
     let Some(sr) = review.sessions.get(sid) else {
         return false;
     };
+    if flight_active && width.is_finite() && width > 0.0 {
+        sr.deferred_pane_width.set(Some(width));
+    } else if !flight_active {
+        sr.deferred_pane_width.set(None);
+    }
     let mut next_width = sr.diff_width;
-    if next_width.step(DiffWidthEvent::Measured { width }) == DiffWidthEffect::Unchanged {
+    if next_width.step(DiffWidthEvent::Measured { width, flight_active })
+        == DiffWidthEffect::Unchanged
+    {
         return false;
     }
     let preferred = review.diff_mode;
@@ -232,6 +261,44 @@ pub fn set_pane_width(host: &mut dyn ReviewHost, sid: &str, width: f32) -> bool 
     sr_mut.diffs.set_mode(next_effective);
     sr_mut.stamp += 1;
     true
+}
+
+/// Pre-seeds session `sid`'s [`DiffWidthMode`] from an estimated settled panel width when no
+/// deferred measured layout width is pending and the estimate changed since the last seed or
+/// authoritative measurement (never clobbering a pending or conflicting real measurement).
+pub fn seed_pane_width(host: &mut dyn ReviewHost, sid: &str, width: f32) -> bool {
+    if !width.is_finite() || width <= 0.0 {
+        return false;
+    }
+    let Some(sr) = host.review().sessions.get(sid) else {
+        return false;
+    };
+    if sr.deferred_pane_width.get().is_some() {
+        return false;
+    }
+    let bits = Some(width.to_bits());
+    if sr.seeded_pane_width.get() == bits {
+        return false;
+    }
+    sr.seeded_pane_width.set(bits);
+    set_pane_width(host, sid, width, false)
+}
+
+/// Flushes any [`SessionReview::deferred_pane_width`] measurements recorded during an active
+/// horizontal layout flight or divider drag once settled. Returns `true` when any session's
+/// rendered diff changed mode and needs a redraw.
+pub fn flush_deferred_pane_widths(host: &mut dyn ReviewHost) -> bool {
+    let pending: Vec<(String, f32)> = host
+        .review()
+        .sessions
+        .iter()
+        .filter_map(|(sid, sr)| sr.deferred_pane_width.take().map(|w| (sid.clone(), w)))
+        .collect();
+    let mut changed = false;
+    for (sid, width) in pending {
+        changed |= set_pane_width(host, &sid, width, false);
+    }
+    changed
 }
 
 /// Steps the unchanged-context expand mode across every session, requesting full file text when
@@ -259,15 +326,22 @@ fn spawn_file_text_fetch(host: &mut dyn ReviewHost, srv: Server, sid: String, pa
     });
 }
 
-/// Re-hydrates a reclaimed or summary-only session (`Load::Loading`, or `Load::Ready` with
-/// `DiffPayloads::SummaryOnly`, when no full diff fetch is in flight and not waiting on server
-/// listing) once Review, narrow Changes, or a mounted `ui.diffView` is visible for `sid`.
+/// Re-hydrates a reclaimed, summary-only, or stale-revision session (when no full diff fetch is
+/// in flight and not waiting on server listing) once Review, narrow Changes, or a mounted
+/// `ui.diffView` is visible for `sid`.
 pub fn rehydrate_if_reclaimed(host: &mut dyn ReviewHost, sid: &str, tx: &mut Tx) -> bool {
     let needs = {
         let r = host.review();
         let full_in_flight = r.diff_fetch.is_pending()
             && r.asked.as_ref().is_some_and(|(_, _, _, scope)| *scope == ReviewFetchScope::Full);
-        !full_in_flight && !r.waiting.contains(sid) && r.sessions.get(sid).is_some_and(SessionReview::needs_full_hydration)
+        let idle_refresh = matches!(r.refresh, Refresh::Idle);
+        let rev = r.revision;
+        !full_in_flight
+            && !r.waiting.contains(sid)
+            && r.sessions.get(sid).is_some_and(|sr| {
+                sr.needs_full_hydration()
+                    || (idle_refresh && !sr.satisfies_read(sr.mode, rev, ReviewFetchScope::Full))
+            })
     };
     if !needs || (host.is_live() && host.session_directory(sid).is_none_or(str::is_empty)) {
         return false;

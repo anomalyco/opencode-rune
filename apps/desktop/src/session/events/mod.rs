@@ -108,6 +108,10 @@ pub struct Done {
     pub inbox_notice: bool,
     /// The delivered item occupied the queue, not a Pending row in the transcript.
     pub queued_delivery: bool,
+    /// The timeline row and face a queued delivery mounts (`u-{id}`/`u-{id}/bubble`, or
+    /// `ui-{id}`/`ui-{id}/attachments` for files alone), read while the inbox still held the
+    /// item so the flight and the tray's room hand off to the row that actually mounts.
+    pub queued_face: Option<crate::queue::TimelineEnds>,
     /// The delivered item was a Pending steer under the run's tail.
     pub steer_delivery: bool,
     /// A revert's mark moved.
@@ -127,6 +131,8 @@ pub struct Done {
     pub project: bool,
     /// Session and descendant IDs removed by `session.deleted`.
     pub deleted: Vec<String>,
+    /// First surviving ancestor of a deleted session, snapshotted before `apply_deleted` prunes `sessions`.
+    pub(crate) deleted_parent: Option<String>,
 }
 
 /// A session-scoped live event that changes what the open timeline shows, its tail included: a
@@ -186,11 +192,22 @@ impl App {
         keep_tool_event_data: bool,
     ) -> Heard {
         match m {
-            Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
-                self.apply_tool_progress_shared(
-                    session_id, assistant_message_id, id, location, raw_metadata, keep_tool_progress_meta,
-                )
-            }
+            Incoming::ToolProgress {
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+                prepared,
+            } => self.apply_tool_progress_shared(
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+                prepared,
+                keep_tool_progress_meta,
+            ),
             Incoming::ToolEvent(ev) => self.apply_tool_event_shared(ev, keep_tool_event_data),
             Incoming::Event { ty, mut data } => {
                 let done = self.apply_event_shared(&ty, &data);
@@ -208,7 +225,13 @@ impl App {
                 })
             }
             Incoming::Opened => { crate::reconnect::request_active(self, false); Heard::Message(Box::new(Incoming::Opened)) }
-            Incoming::Reconnected => { self.resync_shared(); Heard::Message(Box::new(Incoming::Reconnected)) }
+            // Arm `STREAM_GAPS` before any post-resync delta in the same batch is applied (crucial
+            // when deliberate lifecycle resyncs reopen at 0 ms without emitting `Incoming::StreamDown`).
+            Incoming::Reconnected => {
+                crate::reconnect::arm_stream_gaps(self);
+                self.resync_shared();
+                Heard::Message(Box::new(Incoming::Reconnected))
+            }
             other => Heard::Message(Box::new(other)),
         }
     }
@@ -266,6 +289,10 @@ impl App {
             let waiting = |i: &opencode_kit::model::Inbox, id: &str| i.waiting_notices().any(|n| n.id == id) || i.compaction.as_deref() == Some(id);
             let delivered = |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered" && in_inbox(&self.inboxes, of);
             done.queued_delivery = delivered(|i, id| i.queued().any(|item| item.id == id));
+            if done.queued_delivery && let Some(id) = data["inboxID"].as_str() {
+                let item = self.inboxes.get(sid).and_then(|i| i.items.iter().find(|i| i.id == id));
+                done.queued_face = item.and_then(crate::queue::delivered_ends);
+            }
             done.steer_delivery = delivered(|i, id| i.steering().any(|item| item.id == id));
             let compaction_delivery = delivered(|i, id| i.compaction.as_deref() == Some(id));
             let had_waiting = in_inbox(&self.inboxes, waiting);
@@ -280,18 +307,31 @@ impl App {
         done.selected = self.apply_selected(ty, data, sid);
         done.info = done.selected.as_ref().is_some_and(|s| s.has_durable) | self.apply_created(ty, data, sid, now) | self.apply_archive(ty, data, sid);
         if ty == "session.deleted" && !sid.is_empty() {
-            let (removed, deleted) = self.apply_deleted(sid);
-            (done.info, done.deleted) = (done.info | removed, deleted);
+            let (removed, deleted, deleted_parent) = self.apply_deleted(sid);
+            (done.info, done.deleted, done.deleted_parent) = (done.info | removed, deleted, deleted_parent);
         }
         if Transcript::may_apply(ty) {
             (done.transcript, done.child_summary) = self.apply_transcript_event(ty, data, sid, now);
         }
-        // An echo can land before its inbox delivery: drop its inbox entry so it never mounts twice.
-        if done.transcript && matches!(ty, "session.user.message" | "session.prompted")
-            && data["messageID"].as_str().is_some_and(|id| crate::queue::prompt_delivered(self, sid, id))
+        // An echo can land before its inbox delivery: drop its inbox entry so it never mounts twice,
+        // and fly a queued delivery once from its strip row instead of replaying on the late delivery.
+        if done.transcript
+            && matches!(ty, "session.user.message" | "session.prompted")
+            && let Some(id) = data["messageID"].as_str()
+            && let Some(item) = crate::queue::prompt_delivered(self, sid, id)
         {
             self.prune_empty_inbox(sid);
-            (done.inbox, done.steer_delivery) = (true, true);
+            done.inbox = true;
+            match item.delivery {
+                opencode_kit::model::Delivery::Queue => {
+                    // `apply_transcript_event` mounted `Message::User` from wire `data["text"]`
+                    // (non-blank on path-attachment prompts even when `item.text` is empty).
+                    let has_words = data["text"].as_str().is_some_and(|t| !t.trim().is_empty());
+                    done.queued_delivery = true;
+                    done.queued_face = crate::queue::ends_for(&item.id, has_words, !item.files.is_empty());
+                }
+                opencode_kit::model::Delivery::Steer => done.steer_delivery = true,
+            }
         }
         if !sid.is_empty()
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
@@ -495,12 +535,6 @@ impl App {
             model: opencode_kit::model::intern_model_opt(opencode_kit::model::ModelRef::parse(&data["model"])),
             agent: opencode_kit::model::intern_agent_opt(data["agent"].as_str().unwrap_or("")),
             created,
-            cold: opencode_kit::model::SessionCold::pack(
-                None,
-                None,
-                opencode_kit::model::OptTimestamp::NONE,
-                opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
-            ),
             browser: opencode_kit::model::BrowserGrant::of(&data["permissions"]),
             ..Default::default()
         });
@@ -508,19 +542,12 @@ impl App {
         true
     }
 
-    /// Archives and metadata changed from other clients (`inbox-archive.ts`, `opencode#67546`).
+    /// Archives changed from other clients (`inbox-archive.ts`, `opencode#67546`).
     fn apply_archive(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         match ty {
             "session.unarchived" => {
                 self.unarchive_session_locally(sid);
                 if self.session(sid).is_none() { self.fetch_info(sid); return false; }
-                true
-            }
-            "session.metadata.updated" => {
-                let Some(idx) = self.session_index(sid) else { return false };
-                let next = opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]);
-                if *rune::Tracked::untracked(&self.sessions)[idx].metadata() == next { return false; }
-                self.write_session_meta_at(idx, |s| s.set_metadata(next));
                 true
             }
             "session.archived" => {

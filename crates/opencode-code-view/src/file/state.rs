@@ -43,6 +43,8 @@ pub struct CodeDocState {
     pub(super) has_pending: crate::highlight::PendingFlag,
     pub(super) last_hl_epoch: Cell<u64>,
     pub(super) last_web_gen: Cell<u64>,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fallback_count: Cell<usize>,
     pub(super) chunks: RefCell<ChunkMap<u32>>,
     pub find_input: TextEdit,
     find: DocFind,
@@ -60,6 +62,8 @@ pub struct CodeDocState {
     /// The line (1-based) the keyboard's line cursor is on: the view's one Tab stop, which Up
     /// and Down move (a roving tab index).
     pub(super) cursor: u32,
+    /// Line (1-based) currently under the pointer so `plus_button` mounts lazily on hover.
+    pub(super) hovered_line: Option<u32>,
     /// Counts Find's open, close, query and step transitions, so a `PoseOnly` scroll key
     /// (`CodeDocState::pose_scroll_key`) never replays rows lit for an earlier find state.
     pub(super) pose_epoch: u32,
@@ -103,6 +107,8 @@ impl CodeDocState {
             has_pending: crate::highlight::PendingFlag::default(),
             last_hl_epoch: Cell::new(0),
             last_web_gen: Cell::new(rune_kit::syntax::web_ready_generation()),
+            #[cfg(target_arch = "wasm32")]
+            fallback_count: Cell::new(0),
             chunks: RefCell::new(HashMap::new()),
             find_input: TextEdit::new(""),
             find: DocFind::Closed,
@@ -114,6 +120,7 @@ impl CodeDocState {
             rev: 1,
             keys_rev: 1,
             cursor: 1,
+            hovered_line: None,
             pose_epoch: 0,
         };
         if !content.is_empty() {
@@ -142,6 +149,7 @@ impl CodeDocState {
         self.row_keys = band_keys(count);
         crate::prepared::register_band_keys_rest(self.row_keys.len());
         self.digits = digits_for(count);
+        self.hovered_line = None;
         self.reset_syntax_state(16);
         self.heights.clear();
         self.slab = Slab::Absent;
@@ -182,6 +190,7 @@ impl CodeDocState {
             for (c, chunk) in prepared.chunks {
                 cache.insert(c, chunk);
             }
+            self.sync_fallback_count(&cache);
             cache.iter().filter_map(|(&c, ch)| ch.is_pending().then_some(c)).max()
         };
         self.heights.retain_prefix(prepared.prefix_rows);
@@ -200,6 +209,9 @@ impl CodeDocState {
         }
         self.digits = digits_for(self.line_count());
         self.cursor = self.cursor.min(self.lines().max(1));
+        if self.hovered_line.is_some_and(|n| n as usize > self.line_count()) {
+            self.hovered_line = None;
+        }
         self.find.restart();
         match prepared.find {
             Some(find) if self.find_open() => {
@@ -219,6 +231,26 @@ impl CodeDocState {
             }
         }
         self.bump_keys();
+    }
+
+    #[inline]
+    pub(crate) fn hovered_line(&self) -> Option<u32> {
+        self.hovered_line
+    }
+
+    pub(crate) fn set_hovered_line(&mut self, n: u32, inside: bool) -> bool {
+        let next = if inside {
+            Some(n)
+        } else if self.hovered_line == Some(n) {
+            None
+        } else {
+            return false;
+        };
+        if self.hovered_line == next {
+            return false;
+        }
+        self.hovered_line = next;
+        true
     }
 
     pub fn line_id(&self, n: u32) -> u32 { self.line_ids.get((n as usize).wrapping_sub(1)).copied().unwrap_or(0) }
@@ -256,6 +288,7 @@ impl CodeDocState {
             (self.line_ids, self.row_keys) = (Arc::from([]), Arc::from([]));
             self.reset_syntax_state(0);
             self.heights.clear();
+            self.hovered_line = None;
             (self.matches, self.by_line_matches) = (Vec::new(), HashMap::new());
             self.bump_keys();
         }

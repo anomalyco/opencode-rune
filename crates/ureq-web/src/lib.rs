@@ -8,13 +8,18 @@
 #![cfg(target_arch = "wasm32")]
 #![forbid(unsafe_code)]
 
+mod abort;
+mod limits;
+
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
 use std::time::Duration;
 
+pub use abort::{abort_tag, abort_tag_prefix, with_abort_tag};
 pub use http;
+use limits::{RawAnswer, default_body_limit, effective_limit, field, is_immutable_media_get, is_message_url, js_limit_arg, parse_answer};
 use rune_core::time::Instant;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -52,11 +57,13 @@ impl std::error::Error for Error {}
 pub struct Agent {
     status_errors: bool,
     timeout: Option<Duration>,
+    max_redirects: Option<u32>,
 }
 
 pub struct Config {
     status_errors: bool,
     timeout: Option<Duration>,
+    max_redirects: Option<u32>,
 }
 
 /// ureq's per-method `Agent` shorthands (`agent.get(url)`, ...).
@@ -70,7 +77,7 @@ macro_rules! methods {
 
 impl Agent {
     pub fn config_builder() -> Config {
-        Config { status_errors: true, timeout: None }
+        Config { status_errors: true, timeout: None, max_redirects: None }
     }
     methods! {
         get("GET") -> WithoutBody, head("HEAD") -> WithoutBody, delete("DELETE") -> WithoutBody,
@@ -81,11 +88,21 @@ impl Agent {
         let (parts, body) = request.into_parts();
         let bytes = body.into_bytes().map_err(|e| Error::Io(e.to_string()))?;
         let headers: Vec<(&str, &str)> = parts.headers.iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?))).collect();
-        call(parts.method.as_str(), &parts.uri.to_string(), &headers, (!bytes.is_empty()).then_some(bytes.as_slice()), self.status_errors, self.timeout)
+        let opts = FetchOpts { timeout: self.timeout, manual_redirect: self.max_redirects == Some(0), max_body_bytes: None };
+        call(parts.method.as_str(), &parts.uri.to_string(), &headers, (!bytes.is_empty()).then_some(bytes.as_slice()), self.status_errors, opts)
     }
 
     fn request<B>(&self, method: &'static str, url: impl AsRef<str>) -> RequestBuilder<B> {
-        RequestBuilder { method, url: url.as_ref().to_owned(), headers: Vec::new(), status_errors: self.status_errors, timeout: self.timeout, body: PhantomData }
+        RequestBuilder {
+            method,
+            url: url.as_ref().to_owned(),
+            headers: Vec::new(),
+            status_errors: self.status_errors,
+            timeout: self.timeout,
+            max_redirects: self.max_redirects,
+            max_body_bytes: None,
+            body: PhantomData,
+        }
     }
 }
 
@@ -107,11 +124,14 @@ impl Config {
         self.status_errors = on;
         self
     }
-    // Settings the browser owns: connect/read timeouts, HTTPS enforcement, redirects (a page
-    // follows them whatever it asks; a cross-origin one fails CORS), proxy, and connections.
+    pub fn max_redirects(mut self, max: u32) -> Self {
+        self.max_redirects = Some(max);
+        self
+    }
+    // Settings the browser owns: connect/read timeouts, HTTPS enforcement, proxy, and connections.
     ignored_settings! {
         timeout_connect(Option<Duration>), timeout_per_read(Option<Duration>), https_only(bool),
-        max_redirects(u32), proxy(Option<Proxy>), max_idle_age(Duration)
+        proxy(Option<Proxy>), max_idle_age(Duration)
     }
     pub fn build(self) -> Self {
         self
@@ -121,12 +141,22 @@ impl Config {
 /// ureq's proxy setting, which a page has no say in.
 pub struct Proxy;
 
-/// A request's own settings (`RequestBuilder::config`), overriding the agent's global timeout.
+/// A request's own settings (`RequestBuilder::config`), overriding the agent's global timeout,
+/// redirect policy, and explicit per-request JS body byte cap.
 pub struct RequestConfig<B>(RequestBuilder<B>);
 
 impl<B> RequestConfig<B> {
     pub fn timeout_global(mut self, timeout: Option<Duration>) -> Self {
         self.0.timeout = timeout;
+        self
+    }
+    pub fn max_redirects(mut self, max: u32) -> Self {
+        self.0.max_redirects = Some(max);
+        self
+    }
+    /// Sets the explicit response body byte cap enforced in `body.js` before Wasm allocation.
+    pub fn max_body_bytes(mut self, limit: u64) -> Self {
+        self.0.max_body_bytes = Some(limit);
         self
     }
     pub fn build(self) -> RequestBuilder<B> {
@@ -136,7 +166,7 @@ impl<B> RequestConfig<B> {
 
 impl From<Config> for Agent {
     fn from(config: Config) -> Agent {
-        Agent { status_errors: config.status_errors, timeout: config.timeout }
+        Agent { status_errors: config.status_errors, timeout: config.timeout, max_redirects: config.max_redirects }
     }
 }
 
@@ -145,18 +175,29 @@ pub fn get(url: impl AsRef<str>) -> RequestBuilder<WithoutBody> {
     Agent::from(Agent::config_builder()).get(url)
 }
 
-fn call(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, status_errors: bool, timeout: Option<Duration>) -> Result<Response, Error> {
-    let (status, list, bytes) = request_with_timeout(method, url, headers, body, timeout)?;
-    if status_errors && status >= 400 {
-        return Err(Error::StatusCode(status));
+#[derive(Clone, Copy, Default)]
+struct FetchOpts {
+    timeout: Option<Duration>,
+    manual_redirect: bool,
+    max_body_bytes: Option<u64>,
+}
+
+fn call(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, status_errors: bool, opts: FetchOpts) -> Result<Response, Error> {
+    let raw = request_with_timeout(method, url, headers, body, opts)?;
+    if status_errors && raw.status >= 400 {
+        return Err(Error::StatusCode(raw.status));
     }
     let mut headers = http::HeaderMap::new();
-    for (k, v) in list {
+    for (k, v) in raw.headers {
         if let (Ok(k), Ok(v)) = (http::HeaderName::from_bytes(k.as_bytes()), http::HeaderValue::from_str(&v)) {
             headers.append(k, v);
         }
     }
-    Ok(Response { status: http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK), headers, body: Body(bytes) })
+    Ok(Response {
+        status: http::StatusCode::from_u16(raw.status).unwrap_or(http::StatusCode::OK),
+        headers,
+        body: Body { bytes: raw.bytes, exceeded: raw.exceeded },
+    })
 }
 
 pub struct WithBody;
@@ -168,6 +209,8 @@ pub struct RequestBuilder<B> {
     headers: Vec<(String, String)>,
     status_errors: bool,
     timeout: Option<Duration>,
+    max_redirects: Option<u32>,
+    max_body_bytes: Option<u64>,
     body: PhantomData<B>,
 }
 
@@ -183,7 +226,12 @@ impl<B> RequestBuilder<B> {
 
     fn run(self, body: Option<&[u8]>) -> Result<Response, Error> {
         let headers: Vec<(&str, &str)> = self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        call(self.method, &self.url, &headers, body, self.status_errors, self.timeout)
+        let opts = FetchOpts {
+            timeout: self.timeout,
+            manual_redirect: self.max_redirects == Some(0),
+            max_body_bytes: self.max_body_bytes,
+        };
+        call(self.method, &self.url, &headers, body, self.status_errors, opts)
     }
 }
 
@@ -192,7 +240,16 @@ impl RequestBuilder<WithoutBody> {
         self.run(None)
     }
     pub fn force_send_body(self) -> RequestBuilder<WithBody> {
-        RequestBuilder { method: self.method, url: self.url, headers: self.headers, status_errors: self.status_errors, timeout: self.timeout, body: PhantomData }
+        RequestBuilder {
+            method: self.method,
+            url: self.url,
+            headers: self.headers,
+            status_errors: self.status_errors,
+            timeout: self.timeout,
+            max_redirects: self.max_redirects,
+            max_body_bytes: self.max_body_bytes,
+            body: PhantomData,
+        }
     }
 }
 
@@ -272,23 +329,52 @@ impl Response {
     }
 }
 
-pub struct Body(Vec<u8>);
+pub struct Body {
+    bytes: Vec<u8>,
+    exceeded: Option<u64>,
+}
 
 impl Body {
     pub fn read_to_string(&mut self) -> Result<String, Error> {
-        String::from_utf8(std::mem::take(&mut self.0)).map_err(|e| Error::Io(e.to_string()))
+        if let Some(limit) = self.exceeded {
+            return Err(Error::BodyExceedsLimit(limit));
+        }
+        String::from_utf8(std::mem::take(&mut self.bytes)).map_err(|e| Error::Io(e.to_string()))
     }
     pub fn read_to_vec(&mut self) -> Result<Vec<u8>, Error> {
-        Ok(std::mem::take(&mut self.0))
+        if let Some(limit) = self.exceeded {
+            return Err(Error::BodyExceedsLimit(limit));
+        }
+        Ok(std::mem::take(&mut self.bytes))
+    }
+    /// Moves the buffered bytes and any JS-side overflow limit out with zero copies.
+    pub fn into_parts(self) -> (Vec<u8>, Option<u64>) {
+        (self.bytes, self.exceeded)
     }
     pub fn with_config(&mut self) -> BodyConfig<'_> {
         BodyConfig { body: self, limit: u64::MAX }
     }
     pub fn into_reader(self) -> impl Read {
-        Cursor::new(self.0)
+        BodyReader { cursor: Cursor::new(self.bytes), exceeded: self.exceeded }
     }
     pub fn as_reader(&mut self) -> impl Read + '_ {
-        Cursor::new(std::mem::take(&mut self.0))
+        BodyReader { cursor: Cursor::new(std::mem::take(&mut self.bytes)), exceeded: self.exceeded }
+    }
+}
+
+/// Streaming [`Read`] adapter for [`Body`] that surfaces JS-side overflow as an explicit
+/// `io::Error` wrapping [`Error::BodyExceedsLimit`] instead of silently yielding truncated bytes.
+struct BodyReader {
+    cursor: Cursor<Vec<u8>>,
+    exceeded: Option<u64>,
+}
+
+impl Read for BodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.exceeded {
+            return Err(std::io::Error::other(Error::BodyExceedsLimit(limit)));
+        }
+        self.cursor.read(buf)
     }
 }
 
@@ -311,7 +397,10 @@ impl BodyConfig<'_> {
         self.body.read_to_vec()
     }
     fn check(&self) -> Result<(), Error> {
-        let within = self.body.0.len() as u64 <= self.limit;
+        if let Some(limit) = self.body.exceeded {
+            return Err(Error::BodyExceedsLimit(limit.min(self.limit)));
+        }
+        let within = self.body.bytes.len() as u64 <= self.limit;
         within.then_some(()).ok_or(Error::BodyExceedsLimit(self.limit))
     }
 }
@@ -319,19 +408,23 @@ impl BodyConfig<'_> {
 const CONN_FAILED: &str = "connection failed: the browser couldn't reach the server";
 
 /// Makes an HTTP request, returning the status code, lowercased response headers, and body bytes,
-/// or why the browser couldn't ask (no server there, or CORS refuses this page's origin). From task
+/// or why the browser couldn't ask (no server, or CORS refuses this page's origin). From task
 /// work (`rune_core::task` fibers) it's a `fetch` the work waits on while the page draws and takes
 /// input; anywhere else a synchronous `XMLHttpRequest` holds the page until the answer comes.
 pub fn request_with_headers(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
-    request_with_timeout(method, url, headers, body, None).map_err(|e| match e {
+    let raw = request_with_timeout(method, url, headers, body, FetchOpts::default()).map_err(|e| match e {
         Error::Io(msg) => msg,
         other => other.to_string(),
-    })
+    })?;
+    if let Some(limit) = raw.exceeded {
+        return Err(Error::BodyExceedsLimit(limit).to_string());
+    }
+    Ok((raw.status, raw.headers, raw.bytes))
 }
 
-fn request_with_timeout(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Result<(u16, Vec<(String, String)>, Vec<u8>), Error> {
+fn request_with_timeout(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, opts: FetchOpts) -> Result<RawAnswer, Error> {
     let failed = |_| Error::Io(CONN_FAILED.to_owned());
-    if let Some(answer) = fetch(method, url, headers, body, timeout) {
+    if let Some(answer) = fetch(method, url, headers, body, opts) {
         return answer;
     }
     // A synchronous XHR cannot stop at a body budget. File and transcript reads must run
@@ -347,18 +440,23 @@ fn request_with_timeout(method: &str, url: &str, headers: &[(&str, &str)], body:
     }
     let raw = xhr.get_all_response_headers().unwrap_or_default();
     let list = raw.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned())).collect();
-    Ok((status, list, body_bytes(&xhr)))
+    let bytes = body_bytes(&xhr);
+    let requested = effective_limit(url, opts.max_body_bytes);
+    let exceeded = (!method.eq_ignore_ascii_case("HEAD") && status < 300 && bytes.len() as u64 > requested).then_some(requested);
+    Ok(RawAnswer { status, headers: list, bytes, exceeded })
 }
 
 /// A GET [`start_get`] began, for the next GET of `url` with `auth` from task work to take up.
-/// `entry` is `{ promise, done }`: the promise resolves to `{ status, headers, body }` once the
-/// whole answer is in, and `done` then holds it, so a later read takes it without waiting (the
-/// page's first reads, asked before the module loaded, are usually in before its first frame).
+/// `entry` is `{ promise, done }`: the promise resolves to `{ status, headers, body, exceeded,
+/// limit }` once the whole answer is in, and `done` then holds it, so a later read takes it
+/// without waiting (the page's first reads, asked before the module loaded, are usually in before
+/// its first frame).
 struct Started {
     url: String,
     /// Its `Authorization`, empty for none.
     auth: String,
     at: Instant,
+    limit: u64,
     entry: JsValue,
     abort: Option<web_sys::AbortController>,
 }
@@ -367,11 +465,6 @@ impl Started {
     fn is_done(&self) -> bool {
         field(&self.entry, "done").is_object()
     }
-}
-
-fn is_message_url(url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or(url);
-    path.contains("/api/session/") && path.contains("/message")
 }
 
 /// Drops expired prefetch entries (past `STARTED_KEEP`), aborting any still-in-flight request so
@@ -395,7 +488,7 @@ fn prune_expired(started: &mut Vec<Started>) {
 extern "C" {
     /// `{ promise, done }` for a `fetch`'s promise (see [`Started`]).
     #[wasm_bindgen(js_name = readAhead)]
-    fn read_ahead(promise: &js_sys::Promise, url: &str) -> JsValue;
+    fn read_ahead(promise: &js_sys::Promise, url: &str, max_bytes: Option<f64>) -> JsValue;
 }
 
 thread_local! {
@@ -442,18 +535,20 @@ fn arm_sweep_after(window: &web_sys::Window, delay: Duration) {
 pub fn start_get(url: &str, headers: &[(&str, &str)]) {
     let Some(window) = web_sys::window() else { return };
     let auth = authorization(headers).to_owned();
+    let limit = default_body_limit(url);
     let has_entries = STARTED.with_borrow_mut(|started| {
         started.extend(page_started(&window));
         prune_expired(started);
         if !started.iter().any(|s| s.url == url && s.auth == auth) {
             let abort = web_sys::AbortController::new().ok();
             let signal = abort.as_ref().map(web_sys::AbortController::signal);
-            if let Ok(request) = build("GET", url, headers, None, signal.as_ref()) {
+            if let Ok(request) = build("GET", url, headers, None, signal.as_ref(), true) {
                 started.push(Started {
                     url: url.to_owned(),
                     auth,
                     at: Instant::now(),
-                    entry: read_ahead(&window.fetch_with_request(&request), url),
+                    limit,
+                    entry: read_ahead(&window.fetch_with_request(&request), url, js_limit_arg(limit)),
                     abort,
                 });
             }
@@ -476,13 +571,10 @@ fn page_started(window: &web_sys::Window) -> Vec<Started> {
     map.for_each(&mut |entry, url| {
         let (Some(url), Some(auth)) = (url.as_string(), field(&entry, "auth").as_string()) else { return };
         let abort = field(&entry, "controller").dyn_into::<web_sys::AbortController>().ok();
-        out.push(Started { url, auth, at: now, entry, abort });
+        let limit = default_body_limit(&url);
+        out.push(Started { url, auth, at: now, limit, entry, abort });
     });
     out
-}
-
-fn field(object: &JsValue, name: &str) -> JsValue {
-    js_sys::Reflect::get(object, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 
 fn authorization<'a>(headers: &[(&str, &'a str)]) -> &'a str {
@@ -523,8 +615,9 @@ pub fn started_in(urls: &[String], headers: &[(&str, &str)]) -> bool {
     ready
 }
 
-/// The started GET of `url`, taken up: only one whose answer is in, unless the caller can wait.
-fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool) -> Option<Started> {
+/// The started GET of `url`, taken up: only one whose answer is in (unless the caller can wait)
+/// and whose body cap covers `requested_limit`.
+fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool, requested_limit: u64) -> Option<Started> {
     let auth = authorization(headers);
     let window = web_sys::window();
     let (taken, has_entries) = STARTED.with_borrow_mut(|started| {
@@ -534,7 +627,7 @@ fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool) -> Option<S
         prune_expired(started);
         let taken = started
             .iter()
-            .position(|s| s.url == url && s.auth == auth && (can_wait || s.is_done()))
+            .position(|s| s.url == url && s.auth == auth && s.limit >= requested_limit && (can_wait || s.is_done()))
             .map(|i| started.swap_remove(i));
         (taken, !started.is_empty())
     });
@@ -546,18 +639,15 @@ fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool) -> Option<S
     taken
 }
 
-/// A started GET's answer (`{ status, headers, body }`, [`Started`]).
-fn answer(done: &JsValue) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    let status = field(done, "status").as_f64().unwrap_or(0.0) as u16;
-    let headers = js_sys::Array::from(&field(done, "headers")).iter().filter_map(|pair| {
-        let pair = js_sys::Array::from(&pair);
-        Some((pair.get(0).as_string()?.to_ascii_lowercase(), pair.get(1).as_string()?))
-    }).collect();
-    (status, headers, js_sys::Uint8Array::new(&field(done, "body")).to_vec())
-}
-fn build(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, signal: Option<&web_sys::AbortSignal>) -> Result<web_sys::Request, JsValue> {
+fn build(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, signal: Option<&web_sys::AbortSignal>, manual_redirect: bool) -> Result<web_sys::Request, JsValue> {
     let init = web_sys::RequestInit::new();
     init.set_method(method);
+    if manual_redirect {
+        init.set_redirect(web_sys::RequestRedirect::Manual);
+    }
+    if !is_immutable_media_get(method, url) {
+        init.set_cache(web_sys::RequestCache::NoStore);
+    }
     if let Some(signal) = signal {
         init.set_signal(Some(signal));
     }
@@ -606,74 +696,73 @@ fn wait_started(
     abort: Option<&web_sys::AbortController>,
     window: &web_sys::Window,
     timeout: Option<Duration>,
+    aborted: Option<&Cell<bool>>,
 ) -> Option<Result<JsValue, Error>> {
+    let fail = || if aborted.is_some_and(Cell::get) { Error::Io("request aborted".to_owned()) } else { Error::Io(CONN_FAILED.to_owned()) };
     let Some(limit) = timeout else {
-        return Some(rune_core::task::wait(promise)?.map_err(|_| Error::Io(CONN_FAILED.to_owned())));
+        return Some(rune_core::task::wait(promise)?.map_err(|_| fail()));
     };
     if limit.is_zero() {
-        if let Some(abort) = abort {
-            abort.abort();
-        }
+        if let Some(abort) = abort { abort.abort(); }
         return Some(Err(Error::Timeout(Timeout)));
     }
     const SENTINEL: &str = "__ureq_web_timeout__";
     let mut handle = None;
     let ms = limit.as_millis().min(i32::MAX as u128) as i32;
     let timer = js_sys::Promise::new(&mut |resolve, _| {
-        handle = window
-            .set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, ms, &JsValue::from_str(SENTINEL))
-            .ok();
+        handle = window.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, ms, &JsValue::from_str(SENTINEL)).ok();
     });
     let _clear = TimeoutGuard { window: window.clone(), handle, _callback: None };
     let raced = js_sys::Promise::race(&js_sys::Array::of2(promise, &timer));
     match rune_core::task::wait(&raced)? {
         Ok(v) if v.as_string().as_deref() == Some(SENTINEL) => {
-            if let Some(abort) = abort {
-                abort.abort();
-            }
+            if let Some(abort) = abort { abort.abort(); }
             Some(Err(Error::Timeout(Timeout)))
         }
         Ok(v) => Some(Ok(v)),
-        Err(_) => Some(Err(Error::Io(CONN_FAILED.to_owned()))),
+        Err(_) => Some(Err(fail())),
     }
 }
 
 /// A `fetch` task work waits on, or a started GET's answer already in; `None` outside task work.
-fn fetch(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Option<Result<(u16, Vec<(String, String)>, Vec<u8>), Error>> {
+fn fetch(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, opts: FetchOpts) -> Option<Result<RawAnswer, Error>> {
     let can_wait = rune_core::task::can_wait();
-    if let Some(started) = (method == "GET" && body.is_none()).then(|| take_started(url, headers, can_wait)).flatten() {
+    let requested_limit = effective_limit(url, opts.max_body_bytes);
+    if let Some(started) = (method == "GET" && body.is_none()).then(|| take_started(url, headers, can_wait, requested_limit)).flatten() {
         // In already: no wait at all.
         let done = field(&started.entry, "done");
-        if done.is_object() { return Some(Ok(answer(&done))); }
+        if done.is_object() { return Some(Ok(parse_answer(&done, opts.manual_redirect, method, requested_limit))); }
         let promise: js_sys::Promise = field(&started.entry, "promise").unchecked_into();
+        let (in_flight, aborted_flag) = abort::register_in_flight_abort(started.abort.as_ref());
         let waited = match web_sys::window() {
-            Some(window) => wait_started(&promise, started.abort.as_ref(), &window, timeout)?,
-            None => rune_core::task::wait(&promise)?.map_err(|_| Error::Io(CONN_FAILED.to_owned())),
+            Some(window) => wait_started(&promise, started.abort.as_ref(), &window, opts.timeout, aborted_flag.as_deref())?,
+            None => rune_core::task::wait(&promise)?.map_err(|_| {
+                if aborted_flag.as_deref().is_some_and(Cell::get) { Error::Io("request aborted".to_owned()) } else { Error::Io(CONN_FAILED.to_owned()) }
+            }),
         };
-        return Some(waited.map(|done| answer(&done)));
+        drop(in_flight);
+        return Some(waited.map(|done| parse_answer(&done, opts.manual_redirect, method, requested_limit)));
     }
     // Outside task work nothing can wait: the fetch, and the XMLHttpRequest after it, would go out.
-    if !can_wait {
-        return None;
-    }
-    if timeout.is_some_and(|d| d.is_zero()) {
-        return Some(Err(Error::Timeout(Timeout)));
-    }
+    if !can_wait { return None; }
+    if opts.timeout.is_some_and(|d| d.is_zero()) { return Some(Err(Error::Timeout(Timeout))); }
     let window = web_sys::window()?;
-    let Ok(abort) = web_sys::AbortController::new() else {
-        return Some(Err(Error::Io(CONN_FAILED.to_owned())));
-    };
-    let promise = match build(method, url, headers, body, Some(&abort.signal())) {
+    let Ok(abort) = web_sys::AbortController::new() else { return Some(Err(Error::Io(CONN_FAILED.to_owned()))); };
+    let promise = match build(method, url, headers, body, Some(&abort.signal()), opts.manual_redirect) {
         Ok(request) => window.fetch_with_request(&request),
         Err(_) => return Some(Err(Error::Io(CONN_FAILED.to_owned()))),
     };
-    let _guard = timeout.and_then(|limit| arm_timeout(&window, &abort, limit));
-    let entry = read_ahead(&promise, url);
+    let (in_flight, aborted_flag) = abort::register_in_flight_abort(Some(&abort));
+    let guard = opts.timeout.and_then(|limit| arm_timeout(&window, &abort, limit));
+    let entry = read_ahead(&promise, url, js_limit_arg(requested_limit));
     let result: js_sys::Promise = field(&entry, "promise").unchecked_into();
     let waited = rune_core::task::wait(&result)?;
-    drop(_guard);
+    let was_aborted = aborted_flag.as_deref().is_some_and(Cell::get);
+    drop(in_flight);
+    drop(guard);
     match waited {
-        Ok(done) => Some(Ok(answer(&done))),
+        Ok(done) => Some(Ok(parse_answer(&done, opts.manual_redirect, method, requested_limit))),
+        Err(_) if was_aborted => Some(Err(Error::Io("request aborted".to_owned()))),
         Err(_) if abort.signal().aborted() => Some(Err(Error::Timeout(Timeout))),
         Err(_) => Some(Err(Error::Io(CONN_FAILED.to_owned()))),
     }

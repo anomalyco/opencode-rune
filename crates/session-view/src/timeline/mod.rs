@@ -2,7 +2,7 @@
 //! reveal, disclosure glides, scroll follower, and edge fades (`p255`).
 
 use opencode_kit::model::{self, InboxItem, Message, Part, Transcript};
-use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, GrowthSpec, KeyboardDismissMode, ScrollSpec, Tx, col, el, row, text};
 
 use crate::TimelineHost;
 use crate::compaction::Run;
@@ -49,6 +49,51 @@ pub use tls::tls_cache_bytes;
 thread_local! {
     pub static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static EAGER_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULLY_PROJECTED: std::cell::RefCell<lru::SessionLru<lru::OwnedSessionKey, (), 32>> =
+        std::cell::RefCell::new(lru::SessionLru::new());
+}
+
+/// Whether `session`'s transcript is already fully projected (no unprojected tail slicing pending).
+/// Used to gate `at_end` in `timeline_fx_stamp` so scrolling 1 px off/onto bottom on a settled,
+/// already-projected transcript invalidates zero `fade_inputs` bits.
+pub fn is_fully_projected<S: TimelineHost>(s: &S, session: &str) -> bool {
+    if projection::is_climbing() {
+        return false;
+    }
+    if s.with_transcript(session, |t| t.messages.len() <= 300) == Some(true) {
+        return true;
+    }
+    let lookup = (s.transcript_source_id(), session);
+    FULLY_PROJECTED.with_borrow(|m| m.get(&lookup as &dyn lru::SessionKey).is_some())
+}
+
+/// Logical input ranges visited by reply discovery, not Markdown parser bytes.
+/// `full` is the work of visiting every eligible source from byte zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReplyScans {
+    pub full: u64,
+    pub visited: u64,
+    pub resumed: u64,
+    pub cold: u64,
+}
+
+thread_local! {
+    static REPLY_SCANS: std::cell::Cell<ReplyScans> = const {
+        std::cell::Cell::new(ReplyScans { full: 0, visited: 0, resumed: 0, cold: 0 })
+    };
+}
+
+pub fn take_reply_scans() -> ReplyScans {
+    REPLY_SCANS.take()
+}
+
+fn record_reply_scan(start: usize, len: usize) {
+    let mut scans = REPLY_SCANS.get();
+    scans.full += len as u64;
+    scans.visited += (len - start) as u64;
+    scans.resumed += u64::from(start != 0);
+    scans.cold += u64::from(start == 0);
+    REPLY_SCANS.set(scans);
 }
 
 pub fn timeline_reset_row_builds() {
@@ -146,13 +191,44 @@ pub enum RowContent {
     TurnDiff { from: Box<str>, detail: Box<TurnDiffDetail> },
 }
 
+/// Turn-relative positions and their memo signature. A group can move within its turn
+/// during chunk assembly; only that relocation changes the signature.
+#[derive(Clone, PartialEq)]
+pub struct GroupLocs {
+    locs: Box<[turns::Loc]>,
+    pub(crate) digest: u64,
+}
+
+impl GroupLocs {
+    pub(crate) fn new(locs: Vec<turns::Loc>) -> Self {
+        Self { digest: Self::signature(&locs), locs: locs.into_boxed_slice() }
+    }
+
+    fn shift(&mut self, by: u32) {
+        for loc in &mut self.locs { loc.entry += by; }
+        self.digest = Self::signature(&self.locs);
+    }
+
+    fn signature(locs: &[turns::Loc]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        locs.hash(&mut h);
+        h.finish()
+    }
+}
+
+impl std::ops::Deref for GroupLocs {
+    type Target = [turns::Loc];
+    fn deref(&self) -> &Self::Target { &self.locs }
+}
+
 /// Direct block kind on [`TurnRow`] so virtual rows reconstruct their steps from `loc` /
 /// `group` without re-folding the turn.
 #[derive(Clone, PartialEq)]
 pub enum TurnRowKind {
     Group {
         after_changes: bool,
-        group: std::rc::Rc<[turns::Loc]>,
+        group: std::rc::Rc<GroupLocs>,
         /// Disclosure key when different from [`RowSpec::key`] (thought-only or work-only group);
         /// `None` when the disclosure key equals `RowSpec::key`.
         fold: Option<Box<str>>,
@@ -226,6 +302,12 @@ pub fn entries<'a>(messages: &'a [Message], detail: &crate::detail::Detail) -> V
     entries_in(messages, messages, detail)
 }
 
+/// `O(1)` check whether `n` echoes a composer (`!`) shell command in `t.messages[..shown]`.
+#[inline]
+pub(crate) fn echoes_user_shell_in(t: &Transcript, shown: usize, n: &model::Notice) -> bool {
+    finished_shell_id(n).is_some_and(|shell_id| t.has_user_shell_before(shell_id, shown))
+}
+
 /// Like [`entries`], checking echoed composer-shell notices against the full visible transcript
 /// `all` so a delivered notice in a later turn or span still sees its originating `Message::Note`.
 pub(crate) fn entries_in<'a>(all: &[Message], messages: &'a [Message], detail: &crate::detail::Detail) -> Vec<Entry<'a>> {
@@ -235,6 +317,18 @@ pub(crate) fn entries_in<'a>(all: &[Message], messages: &'a [Message], detail: &
         Message::Note { step, .. } => Entry::Step(step),
         Message::Notice(n) if n.kind == model::NoticeKind::Idle => Entry::Idle,
         Message::Notice(n) if user_shells.echoes(n) => Entry::Skip,
+        Message::Notice(n) if crate::detail::notice_folds(n, detail) => Entry::Notice(n),
+        _ => Entry::Skip,
+    }).collect()
+}
+
+/// Like [`entries_in`], using `t`'s `O(1)` user-shell index over `t.messages[..shown]`.
+pub(crate) fn entries_for<'a>(t: &Transcript, shown: usize, messages: &'a [Message], detail: &crate::detail::Detail) -> Vec<Entry<'a>> {
+    messages.iter().map(|m| match m {
+        Message::Assistant(a) => Entry::Step(a),
+        Message::Note { step, .. } => Entry::Step(step),
+        Message::Notice(n) if n.kind == model::NoticeKind::Idle => Entry::Idle,
+        Message::Notice(n) if echoes_user_shell_in(t, shown, n) => Entry::Skip,
         Message::Notice(n) if crate::detail::notice_folds(n, detail) => Entry::Notice(n),
         _ => Entry::Skip,
     }).collect()
@@ -306,10 +400,23 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let e = crate::experiments::stream_edge_for(s.knobs(), suppress_decorative);
     let growth_spring = if suppress_decorative { rune::Spring::NONE } else { crate::knobs::growth(s.knobs()) };
     let specs = t.map(|t| rows(s, t)).unwrap_or_default();
-    let working_foot = crate::working::LANE - crate::working::LANE_TEXT_TOP - crate::working::LINE;
-    let fade_floor = (crate::jump::fade(s, lane) - working_foot).max(crate::jump::fade(s, 0.0));
+    if let Some(t) = t {
+        let lookup = (s.transcript_source_id(), t.session.as_str());
+        FULLY_PROJECTED.with_borrow_mut(|m| {
+            if projection::is_climbing() {
+                m.remove(&lookup as &dyn lru::SessionKey);
+            } else {
+                m.insert_or_evict(lru::OwnedSessionKey(lookup.0, t.session.clone()), ());
+            }
+        });
+    }
+    // A pending prompt can end in a caption instead of a Working lane. Keep
+    // the full fade clear even then, without moving the tail when pills appear.
+    let fade_floor = crate::jump::fade(s, crate::jump::lane(true).max(lane));
     let scroll_key = format!("scroll-{id}");
     let select_key = scroll_key.clone();
+    // Follow the live split. The start-edge hold in packages/app/src/session/timeline/virtualizer.tsx
+    // makes end-aligned bubbles jump and would offset rows a second time on close.
     let mut stack = col()
         .key("timeline")
         .w_full()
@@ -327,10 +434,6 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
         .selection_group(true)
         .tab_index(-1).no_focus_ring()
         .on_selection_change(move |s: &mut S, change: &rune::SelectionChange, tx: &mut Tx| on_selection_change(s, &select_key, change, tx))
-        // While a panel's spring moves the timeline's edge, rows take the width they land at,
-        // so their text wraps once, and glide from where the first in view was
-        // (`virtualizer.tsx:254-268`, `panel-motion.ts` `holdLandingWidth`).
-        .hold_landing_width()
         // Rows stack on whole points, as Desktop's virtualizer rounds each row's measured
         // height and places it at the running total (`virtualizer.tsx:362,370,1081`).
         .whole_rows()
@@ -512,7 +615,7 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
             let session=id.to_owned();
             stack=stack.child(col().key("output-preview").w_full().max_w(crate::style::content_w()).padding(12.0).gap(4.0).fill(p.bg_base)
                 .child(text(opencode_i18n::t!("plugin.file.view.preview")).font(crate::style::UI_MED).color(p.text))
-                .child(crate::scroller::scroller("output-head").hidden(col().w_full().max_h(240.0),crate::tools::preview_words::<S>(p,head)))
+                .child(crate::scroller::scroller("output-head").dismiss_keyboard_on_drag().hidden(col().w_full().max_h(240.0),crate::tools::preview_words::<S>(p,head)))
                 .child(row().key("copy-preview").self_start().role("button").focusable(true).label(copy_label.clone()).px(8.0).min_h(28.0).center().radius(6.0).hover(p.hover).fill(p.layer2)
                     .on_press(move |s:&mut S,tx:&mut Tx|{if let Some(part)=s.partial_output(&session){tx.copy(part.to_owned());}})
                     .child(text(copy_label).font(UI).color(p.text))));
@@ -541,14 +644,18 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let more_above = s.more_above(id);
     let nested = t.is_none() && s.partial_output(id).is_some();
     let has_inline_header = header.is_some();
-    // What this scrollport has, for the opt-in fast-scroll veto probe (one store per build).
-    marks.set_scroll_facts(crate::recall::ScrollFacts::timeline(
+    // Record the scrollport's structure for the fast-scroll probe and composer launches.
+    let mut facts = crate::recall::ScrollFacts::timeline(
         top > 0.0 || has_inline_header,
         has_inline_header,
         t.map(|_| eager),
         nested,
         more_above,
-    ));
+    );
+    if lane > 0.0 {
+        facts.0 |= crate::recall::ScrollFacts::ACTIVITY_LANE;
+    }
+    marks.set_scroll_facts(facts);
     let top_slot = header.or_else(|| {
         (top > 0.0).then(|| {
             el().key("header-spacer")
@@ -564,8 +671,15 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
         .key(scroll_key)
         .grow(1.0)
         .shrink()
+        .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec { stick_bottom: true })
+        // On touch devices, dragging the conversation dismisses the software keyboard (iOS Messages UX).
+        .keyboard_dismiss_mode(if crate::style::touch_controls() {
+            KeyboardDismissMode::OnDrag
+        } else {
+            KeyboardDismissMode::None
+        })
         // It scrolls with the keys once a click focuses it but is no Tab stop, as Desktop's
         // `ScrollView` (`tabIndex={-1}` and its own `onKeyDown`, `scroll-view.tsx`,
         // opencode#65758), with no ring: the rows inside show focus (opencode#65690).
@@ -618,7 +732,7 @@ pub fn row_message<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> Option<
         RowContent::Compaction { message: i, .. } | RowContent::Notice { message: i, .. } | RowContent::TurnTail { anchor: i, .. } | RowContent::TurnFooter { anchor: i, .. } | RowContent::ToolImages { start: i, .. } => Some(*i as usize),
         RowContent::Turn { start, .. } => Some(*start),
         RowContent::TurnDiff { detail, .. } => Some(detail.idle as usize),
-        RowContent::UserImages { id, .. } => t.messages.iter().position(|m| m.id() == id),
+        RowContent::UserImages { id, .. } => t.hot_index_of(id),
         RowContent::Gap { .. } | RowContent::Pending { .. } | RowContent::PendingFooter | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
     }
 }
@@ -666,16 +780,15 @@ pub fn part_gap(prev: Option<bool>, tool: bool) -> f32 {
 /// An abort or interruption, which Desktop doesn't report as an error: the turn's tail says
 /// Interrupted instead (`tail::turn_tail`).
 pub fn interrupted(kind: &str) -> bool {
-    let k = kind.to_lowercase();
-    k.contains("abort") || k.contains("interrupt")
+    let bytes = kind.as_bytes();
+    bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"abort"))
+        || bytes.windows(9).any(|w| w.eq_ignore_ascii_case(b"interrupt"))
 }
 
 /// The direction of the prompt message `mi` answers (the last prompt at or before it), which its
-/// reply reads in until its own words arrive.
+/// reply reads in until its own words arrive (`O(log U)` via `Transcript`'s user index).
 fn prompt_dir(t: &Transcript, mi: usize) -> Option<rune::Direction> {
-    let upto = (mi + 1).min(t.messages.len());
-    t.messages[..upto].iter().rev().find_map(|m| match m {
-        Message::User { text, .. } => Some(text.with_str(rune::Direction::of)),
-        _ => None,
-    })?
+    let idx = t.prev_user_at_or_before(mi)?;
+    let Message::User { text, .. } = t.messages.get(idx)? else { return None };
+    text.with_str(rune::Direction::of)
 }

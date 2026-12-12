@@ -20,10 +20,159 @@ use crate::{
     send_failed, subagents, working,
 };
 
+/// Per-code-block soft-wrap overrides paired with per-session monotonic versions so toggling
+/// Wrap in Session B produces zero hash changes in Session A's `timeline_fx_stamp`.
+#[derive(Default)]
+pub(crate) struct CodeWrapState {
+    pub(super) overrides: HashMap<String, bool>,
+    key_sessions: HashMap<String, String>,
+    session_vers: HashMap<String, u64>,
+    fallback: u64,
+}
+
+impl CodeWrapState {
+    pub(super) fn get(&self, key: &str) -> Option<bool> {
+        self.overrides.get(key).copied()
+    }
+
+    pub(super) fn set(&mut self, session: Option<&str>, key: String, value: Option<bool>) -> bool {
+        let sid_opt = session.filter(|s| !s.is_empty());
+        let changed = match value {
+            Some(v) => {
+                match sid_opt {
+                    Some(sid) => {
+                        self.key_sessions.insert(key.clone(), sid.to_owned());
+                    }
+                    None => {
+                        self.key_sessions.remove(&key);
+                    }
+                }
+                self.overrides.insert(key, v) != Some(v)
+            }
+            None => {
+                self.key_sessions.remove(&key);
+                self.overrides.remove(&key).is_some()
+            }
+        };
+        if changed {
+            match sid_opt {
+                Some(sid) => {
+                    if let Some(v) = self.session_vers.get_mut(sid) {
+                        *v = v.wrapping_add(1);
+                    } else {
+                        self.session_vers.insert(sid.to_owned(), 1);
+                    }
+                }
+                None => self.fallback = self.fallback.wrapping_add(1),
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn session_stamp(&self, session: &str) -> u64 {
+        let sv = self.session_vers.get(session).copied().unwrap_or(0);
+        if self.fallback == 0 {
+            sv
+        } else {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            (sv, self.fallback).hash(&mut h);
+            h.finish()
+        }
+    }
+
+    /// Untracked pre-check whether any closed session's wrap overrides, version counters, or
+    /// oversized map slack can be reclaimed.
+    pub(crate) fn has_prunable_sessions(&self, keep: impl Fn(&str) -> bool) -> bool {
+        let has_slack = |len: usize, cap: usize| (len == 0 && cap > 0) || cap > len.max(16).saturating_mul(2);
+        self.session_vers.keys().any(|sid| !keep(sid))
+            || self.key_sessions.values().any(|sid| !keep(sid))
+            || has_slack(self.overrides.len(), self.overrides.capacity())
+            || has_slack(self.key_sessions.len(), self.key_sessions.capacity())
+            || has_slack(self.session_vers.len(), self.session_vers.capacity())
+    }
+
+    /// Retains wrap overrides and per-session version stamps belonging to `keep` sessions.
+    pub(crate) fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let before = self.overrides.len() + self.key_sessions.len() + self.session_vers.len();
+        self.session_vers.retain(|sid, _| keep(sid));
+        let mut drop_keys = Vec::new();
+        self.key_sessions.retain(|k, sid| {
+            if keep(sid) {
+                true
+            } else {
+                drop_keys.push(k.clone());
+                false
+            }
+        });
+        for k in drop_keys {
+            self.overrides.remove(&k);
+        }
+        shrink_code_wrap_map(&mut self.overrides);
+        shrink_code_wrap_map(&mut self.key_sessions);
+        shrink_code_wrap_map(&mut self.session_vers);
+        self.overrides.len() + self.key_sessions.len() + self.session_vers.len() != before
+    }
+
+    /// Drops wrap overrides and version counter for closed session `sid`.
+    pub(crate) fn forget_session(&mut self, sid: &str) -> bool {
+        self.retain_sessions(|id| id != sid)
+    }
+
+    /// Approximate heap bytes retained by `CodeWrapState` maps and keys.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .overrides
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<bool>() + 1)
+            .saturating_add(
+                self.key_sessions
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<String>() + 1),
+            )
+            .saturating_add(
+                self.session_vers
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + size_of::<u64>() + 1),
+            );
+        for k in self.overrides.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        for (k, v) in &self.key_sessions {
+            total = total.saturating_add(k.capacity()).saturating_add(v.capacity());
+        }
+        for k in self.session_vers.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        total
+    }
+}
+
+fn shrink_code_wrap_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        if map.capacity() > 0 {
+            map.shrink_to_fit();
+        }
+    } else if map.capacity() > map.len().max(16).saturating_mul(2) {
+        let len = map.len();
+        map.shrink_to(len);
+    }
+}
+
 #[inline]
 pub(super) fn active_session_id(app: &App) -> Option<&str> {
     match rune::Tracked::untracked(&app.route) {
         Route::Session { id, .. } => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) fn active_displayed_session(app: &App) -> Option<&str> {
+    let _paused = rune::tracked::Paused::new();
+    match rune::Tracked::untracked(&app.route) {
+        Route::Session { id, .. } => Some(app.displayed_session(id).unwrap_or(id.as_str())),
         _ => None,
     }
 }
@@ -133,7 +282,7 @@ pub(super) fn ends(app: &App) -> &jump::Ends {
 
 #[inline]
 pub(super) fn code_wrap_overrides(app: &App) -> Option<&HashMap<String, bool>> {
-    Some(app.kernel.slots.untracked(&CODE_WRAP))
+    Some(&app.kernel.slots.untracked(&CODE_WRAP).overrides)
 }
 
 #[inline]
@@ -159,11 +308,15 @@ pub(super) fn tool_row_action_version(app: &App, id: &str) -> u64 {
 pub(super) fn resolve_subagent<'a>(
     app: &'a App,
     parent: &str,
-    session: Option<&'a str>,
-    title: &str,
+    target: session_view::activity::events::SubagentTarget<'a>,
 ) -> Option<&'a str> {
     let _paused = rune::tracked::Paused::new();
-    subagents::child_of(app, parent, session, title)
+    if let session_view::activity::events::SubagentTarget::Unconfirmed(id) = target
+        && crate::session_state::is_missing(app, id)
+    {
+        return None;
+    }
+    subagents::resolve_target(app, parent, target)
 }
 
 #[inline]
@@ -199,7 +352,13 @@ pub(super) fn shell_running(app: &App, shell: &str) -> bool {
 
 #[inline]
 pub(super) fn subagent_hover(app: &App) -> Option<&str> {
-    app.kernel.slots.untracked(&AGENT_HOVER).as_deref()
+    let active = active_displayed_session(app);
+    app.kernel
+        .slots
+        .untracked(&AGENT_HOVER)
+        .as_ref()
+        .filter(|(sid, _)| sid.is_empty() || active == Some(sid.as_str()))
+        .map(|(_, call)| call.as_str())
 }
 
 #[inline]
@@ -280,7 +439,7 @@ pub(super) fn user_menu_open_on(app: &App, id: &str) -> bool {
 
 #[inline]
 pub(super) fn quote_more_open(app: &App, id: &str) -> bool {
-    app.kernel.slots.untracked(&crate::quote::QUOTE).more.contains(id)
+    crate::quote::is_more_open(app, id)
 }
 
 #[inline]

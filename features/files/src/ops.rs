@@ -6,10 +6,7 @@ use opencode_kit::client::Server;
 use rune::Tx;
 use rune::time::Instant;
 
-use crate::data::{
-    fetch_live_dir, fetch_live_find, file_tab_key, load_fixture_workspace, parse_path_and_line,
-    rank_file_query,
-};
+use crate::data::{fetch_live_dir, fetch_live_find, file_tab_key, load_fixture_workspace};
 use crate::{
     DirBatch, FilesHost, FilesJob, FilesReply, TreeLoadEvent, TreeRefreshEffect, TreeRefreshEvent,
     code_paths, delimited, html, narrow, path_index, video, watch,
@@ -341,8 +338,8 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
             // workspace directory (`packages/app/src/workspaces/files/model.tsx`), so fall back to
             // `directory` (matching `boot.rs`'s markdown image fetch); `video::source` still enforces
             // strict `browser_policy::verify_within_root` (`O_NOFOLLOW`/non-reparse, local fixed
-            // drive, existing regular file strictly inside `video_dir`), so refused symlink/junction,
-            // UNC/autofs, and missing paths remain rejected.
+            // drive) for relative paths and verifies absolute files directly. Symlink/junction,
+            // UNC/autofs and missing paths remain rejected.
             let video_dir = if server.is_local() {
                 host.session_physical_directory(session_id).unwrap_or_else(|| directory.clone())
             } else {
@@ -445,7 +442,12 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
         let ws = host.files().sessions.get(sid);
         let doc = ws.and_then(|w| w.docs.get(path));
         let find = doc.and_then(|d| d.find_query());
-        let prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
+        let mut prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
+        if let Some(&(start, end)) = ws.and_then(|w| w.pending_jump.get(path)) {
+            let lo = start.saturating_sub(opencode_code_view::CHUNK_LINES / 2).max(1);
+            let hi = end.max(start).saturating_add(opencode_code_view::CHUNK_LINES);
+            prior.mounted = (lo, hi);
+        }
         let forced_source = ws.is_some_and(|w| w.is_forced_source(path));
         let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
         (find, prior, need_cache)
@@ -591,14 +593,20 @@ fn open_workspace_file_in_viewer(
             ws.close_preview(path);
             ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
         }
+        // Record `pending_jump` *before* `ensure_file_loaded` so `start_read` seeds
+        // `Prior::mounted` around the jump target and prewarms its highlight chunks on Frame 1.
+        if let Some((start, end)) = lines
+            && ws.docs.get(path).is_none_or(|d| d.content().is_loading())
+        {
+            ws.pending_jump.insert(path.to_owned(), (start, end));
+        }
     }
     if host.files().sessions.get(sid).is_some_and(|w| w.tree_load.is_failed()) {
         retry_workspace_files(host, sid);
     }
     ensure_file_loaded(host, sid, path);
     watch::watch(host, sid, path);
-    // A file outside the session's folder (`links::open_outside_file`), and a skill's virtual
-    // file, is not in its tree.
+    // Absolute paths and virtual files have no row in the session's tree.
     let outside = crate::data::is_outside(path);
     let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
     ws.narrow = ws.narrow.step(narrow::NarrowFilesEvent::Opened);
@@ -615,6 +623,7 @@ fn open_workspace_file_in_viewer(
         if let Some(doc) = ws.docs.get_mut(path)
             && !doc.content().is_loading()
         {
+            ws.pending_jump.remove(path);
             let scroll_key = format!("file-code-{sid}-{path}-scroll");
             doc.scroll_to_lines(&scroll_key, start, end, tx);
         } else {
@@ -690,22 +699,10 @@ pub fn filtered_sidebar_files(host: &dyn FilesHost, session_id: &str) -> Vec<Str
 /// The files of `session_id`'s workspace whose path holds `query`, best first: the server's
 /// finds, then the files the tree has listed.
 pub fn filtered_files(host: &dyn FilesHost, session_id: &str, query: &str) -> Vec<String> {
-    let q = query.trim();
     let Some(ws) = host.files().sessions.get(session_id) else {
         return Vec::new();
     };
-    let mut pool: Vec<String> = ws.search.found().to_vec();
-    let (clean, _) = parse_path_and_line(q);
-    let local = ws.local_files(clean.trim(), 100);
-    if pool.is_empty() {
-        return local;
-    }
-    for f in local {
-        if !pool.contains(&f) {
-            pool.push(f);
-        }
-    }
-    rank_file_query(&pool, q)
+    ws.filtered_files_cached(query).to_vec()
 }
 
 pub fn submit_files_filter(host: &mut dyn FilesHost, tx: &mut Tx) {

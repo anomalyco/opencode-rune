@@ -61,11 +61,6 @@ function hex(c) {
     return "#" + h2(c.r) + h2(c.g) + h2(c.b) + h2(c.a === undefined ? 255 : c.a);
 }
 
-function withAlpha(c, alpha) {
-    const baseA = c.a === undefined ? 255 : c.a;
-    return "#" + h2(c.r) + h2(c.g) + h2(c.b) + h2(baseA * alpha);
-}
-
 function rgbHex(c) {
     return "#" + h2(c.r) + h2(c.g) + h2(c.b);
 }
@@ -98,10 +93,12 @@ function ensureContrast(fg, bg, target, minRatio) {
     return best;
 }
 
-function makeCat(id, label, short, dot, fill, edge, target, minIconContrast) {
+function makeCat(id, label, short, dot, fill, edge, target, minIconContrast, trayBg) {
     // Account for ~6% white top sheen sitting behind icons at the top of Map tiles.
     const topBg = target.r > 128 ? mix(fill, { r: 255, g: 255, b: 255, a: 255 }, 0.06) : fill;
     const icon = ensureContrast(dot, topBg, target, minIconContrast || 6.4);
+    const fillDimHover = mix(trayBg, fill, 0.62);
+    const fillDimSel = mix(trayBg, fill, 0.42);
     return {
         id,
         label,
@@ -115,6 +112,8 @@ function makeCat(id, label, short, dot, fill, edge, target, minIconContrast) {
         iconHex: hex(icon),
         iconRgb: rgbHex(icon),
         fillHex: hex(fill),
+        fillDimHoverHex: hex(fillDimHover),
+        fillDimSelHex: hex(fillDimSel),
         fillRgb: rgbHex(fill),
         edgeHex: hex(edge),
         edgeRgb: rgbHex(edge),
@@ -137,16 +136,12 @@ function resolve(theme) {
     const layer1 = flat("surface-1");
     const layer2 = flat("surface-2");
     const layer3 = flat("surface-3");
-    const surfaceInverse = flat("surface-inverse");
 
     const borderWeak = flat("border-weak");
     const borderBase = flat("border-base");
-    const borderStrong = flat("border-strong");
     const textStrong = flat("text-chrome");
     const textMuted = flat("text-muted");
     const textFaint = flat("text-faint");
-    const iconBase = flat("icon-base");
-    const iconWeak = flat("icon-weak");
     const accent = flat("accent");
     const warning = flat("status-warning");
     const danger = flat("status-danger");
@@ -206,24 +201,24 @@ function resolve(theme) {
 
     // Keep tile fills slightly darker & crisper on dark oc-2 so lifted tinted icons pop cleanly across every hue.
     const cats = {
-        shell: makeCat("shell", "Shell", "Shell", shDot, shFill, shEdge, dotLift, 6.4),
-        agents: makeCat("agents", "Subagents", "Subagents", agDot, agFill, agEdge, dotLift, 6.4),
-        codemode: makeCat("codemode", "Code Mode", "Code Mode", cmDot, cmFill, cmEdge, dotLift, 6.4),
-        files: makeCat("files", "Files", "Files", flDot, flFill, flEdge, dotLift, 6.4),
-        skills: makeCat("skills", "Skills", "Skills", skDot, skFill, skEdge, dotLift, 6.4),
-        agents_global: makeCat("agents_global", "AGENTS.md (global)", "Global AGENTS", ggDot, ggFill, ggEdge, dotLift, 6.4),
-        agents_local: makeCat("agents_local", "AGENTS.md (project)", "Project AGENTS", glDot, glFill, glEdge, dotLift, 6.4),
-        mcp: makeCat("mcp", "MCP instructions", "MCP", mcDot, mcFill, mcEdge, dotLift, 6.4),
-        cm_catalog: makeCat("cm_catalog", "Tool catalog", "Catalog", ccDot, ccFill, ccEdge, dotLift, 6.4),
-        baseline: makeCat("baseline", "System", "System", syDot, syFill, syEdge, dotLift, 5.8),
-        chat: makeCat("chat", "Messages", "Messages", chDot, chFill, chEdge, dotLift, 6.8),
-        reasoning: makeCat("reasoning", "Thinking", "Thinking", rsDot, rsFill, rsEdge, dotLift, 6.4),
-        media: makeCat("media", "Images", "Images", mdDot, mdFill, mdEdge, dotLift, 6.4),
-        compaction: makeCat("compaction", "Checkpoint", "Checkpoint", cpDot, cpFill, cpEdge, dotLift, 6.0),
-        notices: makeCat("notices", "Notices", "Notices", ntDot, ntFill, ntEdge, dotLift, 5.8),
-        unattributed: makeCat("unattributed", "Unattributed", "Unattributed", unDot, unFill, unEdge, dotLift, 6.2),
-        free: makeCat("free", "Free", "Free", textFaint, frFill, borderWeak, dotLift, 3.0),
-        reserve: makeCat("reserve", "Reserve", "Reserve", warning, rvFill, borderWeak, dotLift, 3.0),
+        shell: makeCat("shell", "Shell", "Shell", shDot, shFill, shEdge, dotLift, 6.4, layer1),
+        agents: makeCat("agents", "Subagents", "Subagents", agDot, agFill, agEdge, dotLift, 6.4, layer1),
+        codemode: makeCat("codemode", "Code Mode", "Code Mode", cmDot, cmFill, cmEdge, dotLift, 6.4, layer1),
+        files: makeCat("files", "Files", "Files", flDot, flFill, flEdge, dotLift, 6.4, layer1),
+        skills: makeCat("skills", "Skills", "Skills", skDot, skFill, skEdge, dotLift, 6.4, layer1),
+        agents_global: makeCat("agents_global", "AGENTS.md (global)", "Global AGENTS", ggDot, ggFill, ggEdge, dotLift, 6.4, layer1),
+        agents_local: makeCat("agents_local", "AGENTS.md (project)", "Project AGENTS", glDot, glFill, glEdge, dotLift, 6.4, layer1),
+        mcp: makeCat("mcp", "MCP instructions", "MCP", mcDot, mcFill, mcEdge, dotLift, 6.4, layer1),
+        cm_catalog: makeCat("cm_catalog", "Tool catalog", "Catalog", ccDot, ccFill, ccEdge, dotLift, 6.4, layer1),
+        baseline: makeCat("baseline", "System", "System", syDot, syFill, syEdge, dotLift, 5.8, layer1),
+        chat: makeCat("chat", "Messages", "Messages", chDot, chFill, chEdge, dotLift, 6.8, layer1),
+        reasoning: makeCat("reasoning", "Thinking", "Thinking", rsDot, rsFill, rsEdge, dotLift, 6.4, layer1),
+        media: makeCat("media", "Images", "Images", mdDot, mdFill, mdEdge, dotLift, 6.4, layer1),
+        compaction: makeCat("compaction", "Checkpoint", "Checkpoint", cpDot, cpFill, cpEdge, dotLift, 6.0, layer1),
+        notices: makeCat("notices", "Notices", "Notices", ntDot, ntFill, ntEdge, dotLift, 5.8, layer1),
+        unattributed: makeCat("unattributed", "Unattributed", "Unattributed", unDot, unFill, unEdge, dotLift, 6.2, layer1),
+        free: makeCat("free", "Free", "Free", textFaint, frFill, borderWeak, dotLift, 3.0, layer1),
+        reserve: makeCat("reserve", "Reserve", "Reserve", warning, rvFill, borderWeak, dotLift, 3.0, layer1),
     };
 
     cached = {
@@ -233,15 +228,11 @@ function resolve(theme) {
         layer1,
         layer2,
         layer3,
-        surfaceInverse,
         borderWeak,
         borderBase,
-        borderStrong,
         textStrong,
         textMuted,
         textFaint,
-        iconBase,
-        iconWeak,
         accent,
         warning,
         danger,
@@ -252,6 +243,11 @@ function resolve(theme) {
         layer3Rgb: rgbHex(layer3),
         borderWeakRgb: rgbHex(borderWeak),
         borderBaseRgb: rgbHex(borderBase),
+        borderDimHoverHex: hex(mix(layer1, borderBase, 0.62)),
+        borderDimSelHex: hex(mix(layer1, borderBase, 0.42)),
+        trackDimHoverHex: hex(mix(bg, layer3, 0.70)),
+        trackDimSelHex: hex(mix(bg, layer3, 0.54)),
+        trackDimOtherHex: hex(mix(bg, layer3, 0.52)),
         textStrongRgb: rgbHex(textStrong),
         textMutedRgb: rgbHex(textMuted),
         textFaintRgb: rgbHex(textFaint),
@@ -267,4 +263,4 @@ function cat(pal, id) {
     return pal.cats[id] || pal.cats.unattributed;
 }
 
-module.exports = { mix, hex, withAlpha, rgbHex, resolve, cat };
+module.exports = { mix, hex, rgbHex, resolve, cat };

@@ -35,16 +35,17 @@ pub use find_bar::{FindBar, find_bar, over};
 pub use highlight::step_wasm_slice;
 pub use highlight::{
     HighlightChunk, SYNTAX_POOL_ACTIVE_SWEEP_BYTES, SYNTAX_POOL_MAX_BYTES,
-    SYNTAX_POOL_MAX_SESSIONS, any_pending_docs, register_syntax_waker, sweep_syntax_pool,
-    syntax_pool_overhead_bytes,
+    SYNTAX_POOL_MAX_SESSIONS, any_pending_docs, compact_syntax_pool, register_syntax_waker,
+    sweep_syntax_pool, syntax_pool_overhead_bytes,
 };
 pub use notes::{Handoff, LineNotes, LineRange, diff_range};
-pub use prepared::{BAND_LINES, Prepared, Prior, band_keys, drop_off_ui, ensure_band_keys, fresh_line_ids};
+pub use prepared::{BAND_LINES, Prepared, Prior, band_keys, band_keys_bytes, drop_off_ui, ensure_band_keys, fresh_line_ids};
 pub use look::{CodeLook, DiffTints};
 pub(crate) use scroll::ScrollMetrics;
 pub use scroll::{scroll_bar, scroll_gutter};
 pub use spans::layer_spans;
-pub use tabs::{expand_tabs, visual_columns};
+pub(crate) use tabs::expand_tabs_color_cow;
+pub use tabs::{expand_tabs, expand_tabs_color, visual_columns};
 
 /// Desktop's code row: Pierre's line at session-ui's `--diffs-line-height: 24px`
 /// (`session-ui/src/pierre/index.ts:325`), in its 13 px mono (`--font-size-small`, `:324`).
@@ -239,6 +240,18 @@ pub struct RowHeights(std::cell::RefCell<HashMap<String, f32>>);
 impl RowHeights {
     pub fn is_empty(&self) -> bool {
         self.0.borrow().is_empty()
+    }
+
+    /// Approximate heap bytes retained by sparse laid-out row height overrides.
+    pub fn estimated_bytes(&self) -> usize {
+        let Ok(map) = self.0.try_borrow() else {
+            return 0;
+        };
+        let table = map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, f32)>() + 1);
+        map.keys()
+            .fold(table, |acc, k| acc.saturating_add(k.capacity()))
     }
 
     pub fn get(&self, key: &str) -> Option<f32> {

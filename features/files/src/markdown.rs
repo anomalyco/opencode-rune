@@ -24,8 +24,10 @@ use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 pub use actions::{file_find_step, scroll_to_heading, set_file_wrap, sync_rendered_find, toggle_rendered};
-pub use cache::{has_trimmable_cache, rest_trim_cache};
+pub(crate) use cache::{has_pending_fence_syntax, install_prebuilt_plan, step_pending_fence_syntax};
+pub use cache::{evict_doc, evict_session, has_trimmable_cache, rest_trim_cache};
 pub use index::MIN_VIRTUAL_BLOCKS;
+pub(crate) use index::{PrebuiltPlan, precompute_plan};
 
 use crate::{FilesHost, FilesPane, SessionFiles};
 use cache::PreparedDoc;
@@ -346,8 +348,9 @@ pub(super) fn configure_markdown_slice<H: FilesHost + 'static>(
     let (sid_link, path_link) = (sid.to_owned(), path.to_owned());
     let mut md = md
         .dialect(DIALECT)
-        // Outside the timeline, so not its selection colour (`quote-highlight.css`).
-        .style(markdown_style(p, p.text, read_w).selection(p.selection))
+        // Outside the timeline, so not its selection colour (`quote-highlight.css`); Files
+        // Markdown renders with `scroll_wide == false`, so disable unused horizontal table fade.
+        .style(markdown_style(p, p.text, read_w).selection(p.selection).table_fade(0.0))
         .highlights(highlights)
         .block_keys(block_keys)
         .selectable(true)

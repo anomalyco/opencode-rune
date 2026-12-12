@@ -37,7 +37,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 pub use opencode_kit::model::{AttachmentInput, Model};
-use opencode_kit::model::ModelRef;
+use opencode_kit::model::{ModelInputs, ModelRef};
 use rune::{TextEdit, Tracked};
 use serde_json::Value;
 
@@ -310,7 +310,7 @@ impl Pickers {
             let mut variant_pool = Vec::new();
             let parsed: Vec<Model> = fixture["models"].as_array().into_iter().flatten().map(|v| {
                 let id = v["id"].as_str().unwrap_or("");
-                let provider = v["provider"].as_str().unwrap_or("");
+                let provider = v["provider"].as_str().or_else(|| v["providerID"].as_str()).unwrap_or("");
                 let raw_group = v["group"].as_str().unwrap_or("");
                 let group = intern_group(&mut groups, raw_group);
                 let variants = Model::intern_variants(
@@ -318,11 +318,11 @@ impl Pickers {
                     v["variants"].as_array().into_iter().flatten().filter_map(Value::as_str).map(tight_string).collect(),
                 );
                 let input = &v["capabilities"]["input"];
-                let has = |kind: &str| input.as_array().map_or_else(|| input[kind].as_bool().unwrap_or(false), |list| list.iter().any(|x| x == kind));
                 Model::new(provider, id, group, v["name"].as_str().unwrap_or(""))
                     .with_variants(variants)
                     .with_released(v["time"]["released"].as_f64().map_or(0, |r| r as i64))
-                    .with_inputs(Model::inputs_from_flags(has("text"), has("image"), has("pdf"), has("audio"), has("video")))
+                    .with_inputs(ModelInputs::from_input(input))
+                    .with_audio_package(v["package"].as_str())
                     .with_tools(v["capabilities"]["tools"].as_bool().unwrap_or(false))
             }).collect();
             cat.set_models_arc(Arc::new(shared::ParsedModels::from_models_with_limits(parsed, &fixture["models"], 0)));
@@ -456,20 +456,31 @@ impl Pickers {
         self.prefs.visibility(&m.key).unwrap_or(!m.hidden())
     }
 
-    /// Whether the model reads images and PDFs itself (`capabilities.input`), as Desktop's composer
-    /// asks the selected model (`destination.ts:25`, `session/composer/controller.ts:79`); neither
-    /// for a model the server doesn't list.
+    /// Whether a default-collapsed model (`!visible(m)`) may still be discovered by an explicit
+    /// picker search: only active catalog models not explicitly hidden in Manage models.
+    pub(crate) fn discoverable_in_search(&self, m: &Model) -> bool {
+        !m.is_speed() && m.hidden() && self.prefs.visibility(&m.key).is_none()
+    }
+
+    /// What the selected model reads itself (Desktop's `composer/attachments/destination.ts`).
     pub fn attachment_input(&self, m: &ModelRef) -> AttachmentInput {
+        self.attachment_input_for_server(m, None)
+    }
+
+    /// A live server must also support the provider's audio protocol.
+    pub fn attachment_input_for_server(&self, m: &ModelRef, version: Option<&str>) -> AttachmentInput {
         let models = &self.catalog.models;
         let mut image = false;
         let mut pdf = false;
+        let mut audio = false;
         for x in models {
             if x.id() == m.id && x.provider() == m.provider {
                 image |= x.inputs.supports_image();
                 pdf |= x.inputs.supports_pdf();
+                audio |= x.supports_audio_on(version);
             }
         }
-        AttachmentInput { image, pdf }
+        AttachmentInput { image, pdf, audio }
     }
 
     /// The standard catalog key (`provider:base_id`) standing in for `key` when `key` is a speed variant.
@@ -629,7 +640,6 @@ fn parse_model_list(models: &Value, names: &HashMap<String, String>, now: i64) -
         let group_label = names.get(provider).map_or(provider, String::as_str);
         let group = intern_group(&mut groups, group_label);
         let input = &v["capabilities"]["input"];
-        let has_in = |kind: &str| input.as_array().map_or_else(|| input[kind].as_bool().unwrap_or(false), |list| list.iter().any(|x| x == kind));
         let variants = Model::intern_variants(
             &mut variant_pool,
             v["variants"].as_array().into_iter().flatten()
@@ -643,7 +653,8 @@ fn parse_model_list(models: &Value, names: &HashMap<String, String>, now: i64) -
             .with_free(is_free(v))
             .with_latest(latest)
             .with_released(v["time"]["released"].as_f64().map_or(0, |r| r as i64))
-            .with_inputs(Model::inputs_from_flags(has_in("text"), has_in("image"), has_in("pdf"), has_in("audio"), has_in("video")))
+            .with_inputs(ModelInputs::from_input(input))
+            .with_audio_package(v["package"].as_str())
             .with_tools(v["capabilities"]["tools"].as_bool().unwrap_or(false))
     }).collect()
 }
@@ -683,24 +694,51 @@ fn is_free(m: &Value) -> bool {
     m["providerID"] == "opencode" && m["cost"].as_array().and_then(|c| c.iter().find(|c| c.get("tier").is_none()).or(c.first())).is_none_or(|c| c["input"].as_f64() == Some(0.0))
 }
 
+/// Structured speed-variant metadata (`experimental.speed` or `speed`), returning `(base, id)`
+/// when both are non-empty.
+fn speed_meta(m: &Value) -> Option<(&str, &str)> {
+    let sp = if m["experimental"]["speed"].is_object() { &m["experimental"]["speed"] } else { &m["speed"] };
+    let base = sp["base"].as_str().filter(|s| !s.is_empty())?;
+    let id = sp["id"].as_str().filter(|s| !s.is_empty())?;
+    Some((base, id))
+}
+
+/// Speed-tier partition for default family deduplication so a standalone speed variant
+/// (e.g. `<base>-fast` or `<base>-fast-20261212`) does not evict the standard model sharing
+/// `(providerID, family)`.
+fn speed_tier(m: &Value) -> &str {
+    speed_meta(m).map_or_else(|| order::speed_tier_of_id(m["id"].as_str().unwrap_or("")), |(_, sid)| sid)
+}
+
 /// Desktop's default model list (`models.tsx:128-140` `visible`): each provider's newest model
-/// in a family released in the last six months, OpenCode's free models, and models with no
-/// release date. A search finds the rest. `time.released` 0 is no date
-/// (`global-sync/utils.ts:122`), so a configured model the server knows no date for stays listed.
+/// per `(family, free, speed_tier)` released in the last six months, OpenCode's free models, and
+/// models with no release date (`time.released == 0`, `global-sync/utils.ts:122`). Speed variants
+/// folded onto an existing base via `experimental.speed` are skipped so they never evict their
+/// base model. Manage models controls explicit visibility; an explicit picker search also
+/// discovers default-collapsed models matching the query by name or ID.
 fn shown_models(models: &[&Value], now_ms: i64) -> HashSet<String> {
     const SIX_MONTHS: f64 = 6.0 * 30.436875 * 24.0 * 3600.0 * 1000.0;
-    let key = |m: &Value| format!("{}:{}", m["providerID"].as_str().unwrap_or(""), m["id"].as_str().unwrap_or(""));
-    let free = |m: &Value| is_free(m);
+    let present: HashSet<(&str, &str)> = models
+        .iter()
+        .map(|m| (m["providerID"].as_str().unwrap_or(""), m["id"].as_str().unwrap_or("")))
+        .collect();
     let mut out = HashSet::new();
-    let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+    let mut newest: HashMap<(&str, &str, bool, &str), (i64, String)> = HashMap::new();
     for m in models {
-        let Some(released) = m["time"]["released"].as_f64().filter(|r| *r != 0.0) else { out.insert(key(m)); continue };
-        if free(m) { out.insert(key(m)); }
+        let provider = m["providerID"].as_str().unwrap_or("");
+        let id = m["id"].as_str().unwrap_or("");
+        if speed_meta(m).is_some_and(|(base, _)| base != id && present.contains(&(provider, base))) {
+            continue;
+        }
+        let key = format!("{provider}:{id}");
+        let Some(released) = m["time"]["released"].as_f64().filter(|r| *r != 0.0) else { out.insert(key); continue };
+        let free = is_free(m);
+        if free { out.insert(key.clone()); }
         if (now_ms as f64 - released).abs() >= SIX_MONTHS { continue; }
-        let family = format!("{}/{}/{}", m["providerID"].as_str().unwrap_or(""), m["family"].as_str().unwrap_or(""), free(m));
+        let bucket = (provider, m["family"].as_str().unwrap_or(""), free, speed_tier(m));
         // A tie keeps the first listed.
-        if newest.get(&family).is_none_or(|(t, _)| released as i64 > *t) {
-            newest.insert(family, (released as i64, key(m)));
+        if newest.get(&bucket).is_none_or(|(t, _)| released as i64 > *t) {
+            newest.insert(bucket, (released as i64, key));
         }
     }
     out.extend(newest.into_values().map(|(_, k)| k));

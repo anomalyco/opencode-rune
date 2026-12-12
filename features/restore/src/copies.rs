@@ -104,6 +104,9 @@ pub struct Copies {
     /// Sessions asked for: answered or not, each is asked once a run (one with no copy gets one
     /// only by being shown, which fills its transcript anyway).
     asked: HashSet<String>,
+    /// Sessions with an outstanding storage-thread copy read, protected from `asked` pruning
+    /// until `poll_copies` drains the response.
+    in_flight_reads: RefCell<HashSet<String>>,
 }
 
 impl Copies {
@@ -182,6 +185,12 @@ impl Copies {
         for k in &self.asked {
             total = total.saturating_add(k.capacity());
         }
+        if let Ok(reading) = self.in_flight_reads.try_borrow() {
+            total = total.saturating_add(reading.capacity().saturating_mul(size_of::<String>() + 1));
+            for id in reading.iter() {
+                total = total.saturating_add(id.capacity());
+            }
+        }
         let departed = self.dirty_departed.try_borrow();
         if let Ok(departed) = departed {
             total = total.saturating_add(departed.capacity().saturating_mul(size_of::<(ServerKey, String)>()));
@@ -229,7 +238,19 @@ pub fn encode(messages: &[Message]) -> Vec<u8> {
     // Keep the byte budget while encoding, as the boot preview does. Serializing all 200
     // messages and retrying progressively shorter suffixes made the first visit to each
     // heavy tab do several full copies on the UI thread.
-    preview::encode_suffix_within(&messages[messages.len().saturating_sub(MESSAGES)..], BYTES)
+    // On `wasm32`, emit uncompressed `v7` `CODEC_RAW` bytes directly when `<= BYTES` so
+    // background JSPI fibers avoid `flate2` deflate stalls on the single main thread, falling back
+    // to compression (or an empty `v7` marker if still oversized) when a single final message
+    // exceeds `BYTES` (existing `CODEC_DEFLATE` rows still decode transparently).
+    let slice = &messages[messages.len().saturating_sub(MESSAGES)..];
+    #[cfg(target_arch = "wasm32")]
+    {
+        preview::encode_suffix_raw_within(slice, BYTES).finish_raw_or_compress_within(BYTES)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        preview::encode_suffix_within(slice, BYTES)
+    }
 }
 
 /// The tab of `id` on `server` opens without its transcript in memory: its copy is asked for.
@@ -237,13 +258,17 @@ pub fn ask_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
     if !host.persists() || host.has_transcript(id) || host.restore().copies.asked.contains(id) {
         return;
     }
-    let (arrived, has_arrived) = {
+    let (arrived, has_arrived, should_prune) = {
         let copies = &mut host.restore_mut().copies;
         if !copies.asked.insert(id.to_owned()) {
             return;
         }
-        (copies.arrived.clone(), copies.has_arrived.clone())
+        copies.in_flight_reads.get_mut().insert(id.to_owned());
+        (copies.arrived.clone(), copies.has_arrived.clone(), copies.asked.len() > 64)
     };
+    if should_prune {
+        prune_maps(host, id);
+    }
     let wake = host.waker();
     let (server, id) = (server.as_str().to_owned(), id.to_owned());
     host.with_storage(Box::new(move |s| {
@@ -333,6 +358,7 @@ pub fn poll_copies(host: &mut dyn RestoreHost, tx: &mut Tx) -> bool {
     );
     let mut changed = false;
     for (server, id, messages, sig) in arrived {
+        host.restore().copies.in_flight_reads.borrow_mut().remove(&id);
         if messages.is_empty() || host.active_server().as_str() != server || host.has_transcript(&id) {
             continue;
         }
@@ -593,15 +619,32 @@ fn enforce_deferred_budget(host: &mut dyn RestoreHost, prefer_keep: &str) {
 }
 
 fn prune_maps(host: &mut dyn RestoreHost, keep_id: &str) {
-    if host.restore().copies.written.len() <= 64 {
+    let copies = &host.restore().copies;
+    if copies.written.len() <= 64 && copies.asked.len() <= 64 {
         return;
     }
+    let routed = host.route().session_id().map(str::to_owned);
     let tabs = host.session_tab_ids();
-    let Copies { written, written_sig, last_write, pending, deferred, .. } = &mut host.restore_mut().copies;
-    let keep = |s: &String| s == keep_id || tabs.contains(s) || pending.contains_key(s) || deferred.contains_key(s);
+    let Copies { written, written_sig, last_write, pending, deferred, asked, in_flight_reads, .. } =
+        &mut host.restore_mut().copies;
+    let reading = in_flight_reads.get_mut();
+    let keep = |s: &String| {
+        s == keep_id
+            || routed.as_deref() == Some(s.as_str())
+            || tabs.contains(s)
+            || pending.contains_key(s)
+            || deferred.contains_key(s)
+            || reading.contains(s)
+    };
     written.retain(|s, _| keep(s));
     written_sig.retain(|s, _| keep(s));
     last_write.retain(|s, _| keep(s));
+    asked.retain(keep);
+    crate::state::shrink_map_2x(written);
+    crate::state::shrink_map_2x(written_sig);
+    crate::state::shrink_map_2x(last_write);
+    crate::state::shrink_set_2x(asked);
+    crate::state::shrink_set_2x(reading);
 }
 
 /// Persists `bytes` (already encoded as `v7`) to `cache` and updates `rune.copies/index` unless

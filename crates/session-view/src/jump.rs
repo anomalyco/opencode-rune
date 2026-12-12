@@ -1,6 +1,7 @@
 //! "Jump to latest": the arrow over the timeline's bottom edge while you read more than a screen
 //! up (`session/timeline/virtualizer.tsx`, `interaction.ts`). Pressing it glides to the end, and
 //! the timeline follows new content again once it lands.
+mod bytes;
 pub mod styles;
 
 use std::collections::{HashMap, HashSet};
@@ -157,13 +158,14 @@ impl Look {
         if shown == was.shown && !settled {
             return;
         }
-        if settled {
-            // At rest, nothing on screen moves: put both layers back on this state's place.
+        if settled && !was.shown {
+            // At rest while hidden (`fade == 0`), nothing shows: put both layers back on the hidden
+            // place so repeated crossings never drift without snapping `jump-rise` while visible.
             let rest = |live: &Live<[f32; 2]>, at: [f32; 2]| {
                 if live.get() != at { live.snap(at); }
             };
             rest(&self.rise_in, [0.0; 2]);
-            rest(&self.rise_out, [0.0, if was.shown { 0.0 } else { rise }]);
+            rest(&self.rise_out, [0.0, rise]);
         }
         if shown == was.shown {
             self.moved.set(Moved { rise, ..was });
@@ -219,6 +221,12 @@ impl Ends {
 
     /// Whether session `id`'s timeline follows its end, where what lands shows.
     pub fn at_end(&self, id: &str) -> bool { self.follow.get(id).is_none_or(Follow::following) }
+
+    /// A window-level launch bypasses the timeline mask. Use it only when
+    /// the destination is pinned and the way out of the composer is clear.
+    pub fn can_launch_prompt(&self, id: &str) -> bool {
+        self.at_end(id) && !self.recall.marks(id).has_activity_lane()
+    }
 
     /// A timeline that mounts afresh starts on its end.
     pub fn forget(&mut self, id: &str) { self.reset_follow(id); self.recall.forget(id); }
@@ -555,6 +563,7 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
         el().key("timeline-top-mask")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(top)
+            .corners([10.0, 10.0, 0.0, 0.0])
             .fill(p.bg_base)
             .inert()
             .a11y_hidden()
@@ -569,7 +578,7 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
             .inert()
             .a11y_hidden()
     });
-    // `packages/app/src/index.css:99-106`: solid `bg_base` through `clear`, then 4-segment
+    // `packages/app/src/index.css` session-timeline-scroll: solid through the pills, then a 20 pt
     // smoothstep fade (0.16 / 0.50 / 0.84 / 1.0) into transparent.
     let bottom_fade = (edge > 0.0).then(|| {
         let t0 = (clear / edge).clamp(0.0, 1.0);
@@ -590,18 +599,23 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
             .inert()
             .a11y_hidden()
     });
-    col()
+    let stage = col()
+        .key(format!("timeline-stage-{id}"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(scroll);
+    let fade = col()
         .key(format!("timeline-fade-{id}"))
         .grow(1.0)
         .shrink()
         .min_h(0.0)
         .w_full()
         .fill(p.bg_base)
-        .clip_soft(0.0)
-        .child(scroll)
-        .children(top_mask)
-        .children(top_fade)
-        .children(bottom_fade)
+        .clip_soft(0.0);
+    let fade = if top > 0.0 { fade.corners([10.0, 10.0, 0.0, 0.0]) } else { fade };
+    fade.child(stage).children(top_mask).children(top_fade).children(bottom_fade)
 }
 
 /// The timeline `scroll` with the button and the `pills` (the subagent capsule, the todo pill)
@@ -639,7 +653,6 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
     let executing = s.is_session_executing(id);
     let rim_attached = matches!(styles::placement(style), styles::Placement::ComposerRim { .. }) && s.composer_rim_card();
     let mut button = styles::face_styled(p, style, s.knobs(), executing, quiet, shown, rim_attached)
-        .live_opacity(look.fade.smooth_with(enter).rest_with(leave))
         .live_offset(look.rise_out.smooth_with(leave))
     .on_press(move |s: &mut S, tx: &mut Tx| {
         // Hidden, or fading out, it does nothing (`inert`, `virtualizer.tsx:1171`).
@@ -662,7 +675,7 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
     // Hidden, it leaves the Tab order, accessibility tree and hit testing (`inert`), so clicks
     // pass through to the timeline while fading out; [`far`] rebuilds when `shown` flips back.
     if !shown { button = button.inert(); }
-    let button = el().key("jump-rise").shrink_by(0.0).live_offset(look.rise_in.smooth_with(enter)).child(button);
+    let button = el().key("jump-rise").shrink_by(0.0).live_opacity(look.fade.smooth_with(enter).rest_with(leave)).live_offset(look.rise_in.smooth_with(enter)).child(button);
     let has_pills = pill_count > 0 && !pills.is_empty();
     let align = s.lane_align();
     let pills_key = format!("activity-pills-{id}");

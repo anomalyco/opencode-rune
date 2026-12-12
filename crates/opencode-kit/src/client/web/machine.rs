@@ -30,6 +30,15 @@ impl ClockSample {
         let wall_ms = if wall_delta.is_finite() { wall_delta.max(0.0) as u64 } else { 0 };
         mono_ms.max(wall_ms)
     }
+
+    /// How much further wall-clock (`Date.now()`) advanced than monotonic (`performance.now()`)
+    /// since `earlier`, detecting laptop sleep / iOS freeze wakes where monotonic time paused.
+    pub(super) fn sleep_jump_ms(self, earlier: Self) -> u64 {
+        let mono_ms = self.mono.saturating_duration_since(earlier.mono).as_millis().min(u64::MAX as u128) as u64;
+        let wall_delta = self.wall_ms - earlier.wall_ms;
+        let wall_ms = if wall_delta.is_finite() { wall_delta.max(0.0) as u64 } else { 0 };
+        wall_ms.saturating_sub(mono_ms)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,13 +226,16 @@ pub(super) fn page_step(state: &mut PageState, event: PageEvent) -> (PageEffect,
             *state = foreground_or_background(visibility == Visibility::Visible, now);
             (PageEffect::ResyncAll, wake)
         }
-        (PageState::Background { .. }, PageEvent::NetworkChange { online: true, now }) => {
-            *state = PageState::Background { last_activity: now };
-            (PageEffect::ResyncAll, None)
+        // Already online: probe non-disruptively (1.5 s single-flight `/api/info`) and only abort
+        // & reconnect if the probe fails, rather than killing a healthy stream on `navigator.connection`
+        // tier changes.
+        (PageState::Background { last_activity }, PageEvent::NetworkChange { online: true, .. }) => {
+            *state = PageState::Background { last_activity };
+            (PageEffect::Probe, None)
         }
-        (PageState::Foreground { .. }, PageEvent::NetworkChange { online: true, now }) => {
-            *state = PageState::Foreground { last_activity: now };
-            (PageEffect::ResyncAll, None)
+        (PageState::Foreground { last_activity }, PageEvent::NetworkChange { online: true, .. }) => {
+            *state = PageState::Foreground { last_activity };
+            (PageEffect::Probe, None)
         }
 
         (prev, PageEvent::PageShow { online: false, visible, .. }) => {
@@ -308,5 +320,25 @@ pub(super) fn page_step(state: &mut PageState, event: PageEvent) -> (PageEffect,
                 (PageEffect::None, None)
             }
         }
+    }
+}
+
+/// Snapshot of `navigator.connection` fields indicating an interface or quality-tier transition,
+/// ignoring pure `rtt`/`downlink` jitter from Chromium's `NetworkQualityEstimator`.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ConnectionSnapshot {
+    pub(super) online: bool,
+    kind: Option<String>,
+    effective_type: Option<String>,
+}
+
+impl ConnectionSnapshot {
+    pub(super) fn read(target: &web_sys::EventTarget, online: bool) -> Self {
+        let prop = |key: &str| {
+            js_sys::Reflect::get(target, &wasm_bindgen::JsValue::from_str(key))
+                .ok()
+                .and_then(|v| v.as_string())
+        };
+        Self { online, kind: prop("type"), effective_type: prop("effectiveType") }
     }
 }

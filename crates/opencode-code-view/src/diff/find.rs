@@ -24,6 +24,42 @@ pub struct DiffFind {
     rev: u64,
 }
 
+impl DiffFind {
+    #[inline]
+    pub(super) fn clear_slab(&mut self) {
+        self.slab = None;
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let slab_bytes = self.slab.as_ref().map_or(0, |(_, lines, slab)| {
+            lines
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ShownLine>())
+                .saturating_add(slab.estimated_bytes())
+        });
+        let hits_bytes = self
+            .hits
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(ShownLine, Range<usize>)>());
+        let by_line_bytes = self
+            .by_line
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(LineId, Vec<(Range<usize>, bool)>)>() + 1)
+            .saturating_add(self.by_line.values().fold(0usize, |acc, v| {
+                acc.saturating_add(
+                    v.capacity()
+                        .saturating_mul(std::mem::size_of::<(Range<usize>, bool)>()),
+                )
+            }));
+        self.input
+            .text
+            .capacity()
+            .saturating_add(slab_bytes)
+            .saturating_add(hits_bytes)
+            .saturating_add(by_line_bytes)
+    }
+}
+
 impl DiffDocState {
     pub fn find_open(&self) -> bool { matches!(self.find.state, DocFind::Open { .. }) }
     pub fn find_query(&self) -> Option<String> { self.find_open().then(|| self.find.input.text.clone()) }
@@ -43,7 +79,7 @@ impl DiffDocState {
 
     pub fn carry_find_from(&mut self, prev: &Self) {
         if !prev.find_open() {
-            if self.find_open() { self.set_find_open(false); }
+            if self.find_open() { self.set_find_open(false); } else { self.find.slab = None; }
             return;
         }
         if !self.find_open() { self.find.state.step(DocFindEvent::Open); }
@@ -56,6 +92,8 @@ impl DiffDocState {
             self.find.input = TextEdit::new("");
             self.find.slab = None;
             self.refind();
+        } else if !open {
+            self.find.slab = None;
         }
         self.find.input.focused = open;
     }
@@ -93,9 +131,13 @@ impl DiffDocState {
     pub(super) fn refind(&mut self) {
         self.find.hits.clear();
         let query = self.find.state.query().to_owned();
-        if query.is_empty() {
+        if !self.find_open() || query.is_empty() {
             self.find.by_line.clear();
-            if !self.find_open() { self.find.hits.shrink_to_fit(); self.find.by_line.shrink_to_fit(); }
+            if !self.find_open() {
+                self.find.slab = None;
+                self.find.hits.shrink_to_fit();
+                self.find.by_line.shrink_to_fit();
+            }
             self.find.rev = self.find.rev.wrapping_add(1);
             self.state.invalidate_highlights();
             return;

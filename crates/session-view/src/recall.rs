@@ -5,6 +5,8 @@
 //! no cost to a scroll (`El::drawn_rect_into`, `El::on_visible_rows`). The place is the first
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
+mod bytes;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,10 +117,11 @@ pub struct Marks {
     /// Open sticky disclosure headers (outer and nested) paired with their natural-top anchors.
     sticky: RefCell<FxHashMap<String, StickyMark>>,
     touched: Cell<u64>,
-    /// Monotonic counter bumped whenever any shaped row mark is rotated/cleared, changes target
-    /// width/height, or is evicted from the LRU. Paired with `id` so `forget`/`retain` followed
-    /// by recreation produces a distinct stamp.
-    resting_gen: Rc<Cell<u64>>,
+    /// Monotonic counter bumped only when an already-seeded row mark's shape rotates. Live layout
+    /// rect updates, new mark insertions, and LRU evictions deliberately do NOT bump this counter
+    /// so scrolling never triggers `VirtualList::invalidate_generation()` storms; cold/restored
+    /// lists still seed from `Marks::height_for` on mount.
+    resting_gen: Cell<u64>,
     visible: RefCell<Vec<String>>,
     /// The scrollport's direct root facts from its last build ([`ScrollFacts`]).
     facts: Cell<ScrollFacts>,
@@ -159,6 +162,8 @@ impl ScrollFacts {
     pub const CERTIFIED_STICK_BOTTOM: u16 = 1 << 10;
     /// `ROWS_OBSERVER` (`on_visible_rows`) returns `false` and is certified quiet by `rune#6503`.
     pub const CERTIFIED_ROWS_OBSERVER: u16 = 1 << 11;
+    /// The timeline mask protects a floating pill lane above the composer.
+    pub const ACTIVITY_LANE: u16 = 1 << 12;
     /// Set on every build, so an unbuilt scrollport is never read as "no blockers".
     pub const BUILT: u16 = 1 << 15;
 
@@ -221,7 +226,7 @@ impl Recall {
             rows: RefCell::default(),
             sticky: RefCell::default(),
             touched: Cell::new(0),
-            resting_gen: Rc::new(Cell::new(0)),
+            resting_gen: Cell::new(0),
             visible: RefCell::default(),
             facts: Cell::new(ScrollFacts::default()),
             probe_top: Cell::new(f32::NAN),
@@ -307,6 +312,11 @@ impl Marks {
     /// Records the timeline growth stack's presented rect on each drawn frame.
     pub fn stack(&self, el: El) -> El {
         el.drawn_rect_into(&self.stack)
+    }
+
+    /// Does a composer launch cross any floating pills on this scrollport?
+    pub(crate) fn has_activity_lane(&self) -> bool {
+        self.facts.get().has(ScrollFacts::ACTIVITY_LANE)
     }
 
     /// Records the scrollport's direct root facts from this build ([`ScrollFacts::timeline`]).
@@ -477,6 +487,12 @@ impl Marks {
         (h > 0.0).then_some(h)
     }
 
+    /// The height sticky header `header_key` drew last frame, once it has drawn.
+    pub fn header_height(&self, header_key: &str) -> Option<f32> {
+        let [_, _, _, h] = self.sticky.borrow().get(header_key)?.header.get();
+        (h > 0.0).then_some(h)
+    }
+
     /// Tracks a sticky disclosure header (`header_key`, e.g. `r-*/head`, `c-*/trigger`,
     /// `tail-*/lane`, `cm-*/bar`) together with a zero-height in-flow anchor at its natural top
     /// and its exact `sticky_top(inset)` value.
@@ -556,16 +572,16 @@ impl Marks {
         if let Some(mark) = rows.get_mut(key) {
             mark.touched = at;
             if mark.shape != shape {
+                let had_seed = mark.shape.is_some();
                 mark.target.set([0.0; 4]);
                 mark.shape = shape;
-                self.bump_resting();
+                if had_seed {
+                    self.bump_resting();
+                }
             }
             return mark.id;
         }
         let id = NEXT_MARK_ID.fetch_add(1, Ordering::Relaxed);
-        if shape.is_some() {
-            self.bump_resting();
-        }
         rows.insert(key.to_owned(), RowMark {
             id,
             drawn: Live::new([0.0; 4]),
@@ -576,7 +592,8 @@ impl Marks {
         id
     }
 
-    /// Unique identity and monotonic resting-height mark generation for this session's `Marks`.
+    /// Unique identity and shape-rotation generation for this session's `Marks` (decoupled from
+    /// live layout rect updates, new mark insertions, and LRU evictions during scrolling).
     #[inline]
     pub fn resting_stamp(&self) -> (u64, u64) {
         (self.id, self.resting_gen.get())
@@ -595,14 +612,8 @@ impl Marks {
         let el = el.drawn_rect_into(&mark.drawn);
         if !shaped { return el; }
         let target = mark.target.clone();
-        let resting = self.resting_gen.clone();
         el.on_layout_any(move |rect, tx| {
-            let prev = target.get();
-            if target.set(rect)
-                && (prev[2].to_bits() != rect[2].to_bits() || prev[3].to_bits() != rect[3].to_bits())
-            {
-                resting.set(resting.get().wrapping_add(1));
-            }
+            target.set(rect);
             tx.live_only();
         })
     }
@@ -645,17 +656,7 @@ impl Marks {
             let cut = whens.len() - ROWS_KEPT;
             let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
             let oldest_kept = *oldest_kept;
-            let mut dropped_shaped = false;
-            rows.retain(|_, mark| {
-                let keep = mark.touched >= oldest_kept;
-                if !keep && mark.shape.is_some() {
-                    dropped_shaped = true;
-                }
-                keep
-            });
-            if dropped_shaped {
-                self.bump_resting();
-            }
+            rows.retain(|_, mark| mark.touched >= oldest_kept);
         }
     }
 }
