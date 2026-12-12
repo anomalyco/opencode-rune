@@ -3,8 +3,9 @@
 
 use opencode_i18n::t;
 use opencode_kit::servers::ServerKey;
-use opencode_ui::palette::Pal;
+use opencode_ui::palette::{Pal, kit};
 use rune::{Anim, Direction, El, TextStyle, Tx, col, icon, row, text};
+use rune_kit::syntax::SyntaxTheme;
 use rune_theme_opencode::icons as ic;
 use session_view::focus::FocusExt as _;
 
@@ -118,8 +119,10 @@ pub(super) fn copy_path_button(s: &App, p: &Pal, id: &str, shown: String, full_p
 
 /// Code/prompt surface card (`CodeSurface`, `code-block.tsx:37-46`): `layer-01` fill, 0.5 pt
 /// muted border, 6 pt corners, selectable content (folding past `fold::OVER` lines), and a top-right
-/// copy button with `automations.copy` / `automations.copied` feedback.
-pub(super) fn body_card(s: &App, p: &Pal, id: &str, slot: &'static str, body: &str, style: TextStyle, ltr: bool) -> El {
+/// copy button with `automations.copy` / `automations.copied` feedback. `lang` highlights the body
+/// as `HighlightedCode` does; `None` leaves it plain.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn body_card(s: &App, p: &Pal, id: &str, slot: &'static str, body: &str, style: TextStyle, ltr: bool, lang: Option<&'static str>) -> El {
     const INSET: f32 = 8.0;
     const TEXT_X: f32 = 6.0;
     const TEXT_Y: f32 = 2.0;
@@ -129,7 +132,11 @@ pub(super) fn body_card(s: &App, p: &Pal, id: &str, slot: &'static str, body: &s
     let fold_key = fold_key(id, slot);
     let open = s.kernel.slots.get(&AUTOMATIONS).folds.get(&fold_key) == Fold::Open;
 
-    let words = selectable_text(body.to_owned(), style, p.text, if ltr { Direction::Ltr } else { Direction::Auto });
+    let mut words = selectable_text(body.to_owned(), style, p.text, if ltr { Direction::Ltr } else { Direction::Auto });
+    if let Some(lang) = lang {
+        let theme = p.syntax.syntax(SyntaxTheme::from_kit(kit(p)), p.diff_add, p.diff_del);
+        words = words.spans(theme.spans(&rune_kit::syntax::highlight(Some(lang), body), 0));
+    }
     let mut clip = col().key(clip_key).w_full().child(words);
     if long && !open {
         clip = clip.max_h(fold::SHOW as f32 * style.line_px()).clip_fade(0.0, 0.0, 0.0, fold::FADE);

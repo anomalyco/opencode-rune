@@ -50,7 +50,7 @@ pub(super) fn inspector(s: &App, p: &Pal, entry: &Entry, context: &[String]) -> 
             p,
             t!("automations.args"),
             Some(text(t!("automations.argsHint")).font(BODY).color(p.muted).wrap()),
-            body_card(s, p, &entry.key, "auto-do-args", &pretty, CODE, true),
+            body_card(s, p, &entry.key, "auto-do-args", &pretty, CODE, true, Some("json")),
         ));
     }
 
@@ -72,7 +72,7 @@ pub(super) fn inspector(s: &App, p: &Pal, entry: &Entry, context: &[String]) -> 
             p,
             t!("automations.lastOutput"),
             desc,
-            body_card(s, p, &entry.key, "auto-last-output", out, CODE, true),
+            body_card(s, p, &entry.key, "auto-last-output", out, CODE, true, None),
         ));
     }
 
@@ -281,7 +281,7 @@ fn failure_card(s: &App, p: &Pal, entry: &Entry, busy: bool) -> El {
 }
 
 fn action_section(p: &Pal, s: &App, entry: &Entry) -> El {
-    let (desc, body, style, ltr) = match &entry.row.action {
+    let (desc, body, style, ltr, lang) = match &entry.row.action {
         AutomationAction::Prompt { prompt, to } => {
             let desc = match to {
                 AutomationTarget::Session(id) => {
@@ -290,18 +290,18 @@ fn action_section(p: &Pal, s: &App, entry: &Entry) -> El {
                 }
                 AutomationTarget::Subagent(agent) => text(t!("automations.do.subagent", agent = agent)).font(BODY).color(p.muted).wrap(),
             };
-            (desc, prompt.as_str(), BODY, false)
+            (desc, prompt.as_str(), BODY, false, None)
         }
         AutomationAction::Code { code, .. } => {
             let desc = sentence(t!("automations.do.code", token = SLOT), inline_token(p, "send"), p.muted);
-            (desc, code.as_str(), CODE, true)
+            (desc, code.as_str(), CODE, true, Some("javascript"))
         }
         AutomationAction::Shell { command } => {
             let desc = text(t!("automations.do.shell")).font(BODY).color(p.muted).wrap();
-            (desc, command.as_str(), SHELL_CODE, true)
+            (desc, command.as_str(), SHELL_CODE, true, Some("bash"))
         }
     };
-    subject_section("auto-section-action", p, t!("automations.action"), Some(desc), body_card(s, p, &entry.key, DO_BODY, body, style, ltr))
+    subject_section("auto-section-action", p, t!("automations.action"), Some(desc), body_card(s, p, &entry.key, DO_BODY, body, style, ltr, lang))
 }
 
 fn footer_meta(s: &App, p: &Pal, entry: &Entry) -> El {
