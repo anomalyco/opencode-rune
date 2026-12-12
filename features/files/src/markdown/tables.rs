@@ -18,7 +18,7 @@ use rune_kit::Markdown;
 use rune_kit::markdown::TablePlan;
 use rustc_hash::FxHashSet;
 
-use super::index::{VirtualDoc, decode_dir_flag, uses_ref_defs_flag};
+use super::index::{RowEntry, VirtualDoc, decode_dir_flag, uses_ref_defs_flag};
 use super::configure_markdown_slice;
 use crate::FilesHost;
 
@@ -60,6 +60,55 @@ impl SplitTableMeta {
     }
 }
 
+/// Emits split header + body-row [`RowEntry`] items for a tall top-level `Block::Table`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_push_split_table(
+    src: &str,
+    src_range: Range<usize>,
+    body_rows: usize,
+    top_margin: f32,
+    flags: u8,
+    counters: (u32, u32, u32),
+    split_tables: &mut Vec<SplitTableMeta>,
+    rows: &mut Vec<RowEntry>,
+) -> bool {
+    if body_rows < MIN_SPLIT_TABLE_BODY_ROWS || split_tables.len() >= u16::MAX as usize {
+        return false;
+    }
+    let Some(piece_ranges) = split_table_row_ranges(src, src_range.clone(), body_rows) else {
+        return false;
+    };
+    let table_idx = split_tables.len() as u16;
+    split_tables.push(SplitTableMeta {
+        src_start: src_range.start as u32,
+        src_end: src_range.end as u32,
+        body_rows: body_rows as u32,
+        flags,
+    });
+    for (ordinal, piece) in piece_ranges.into_iter().enumerate() {
+        let piece_top = if ordinal == 0 { top_margin } else { 0.0 };
+        let piece_min = if ordinal == 0 {
+            (piece_top + TABLE_HEADER_MIN_H).max(1.0)
+        } else {
+            TABLE_BODY_MIN_H
+        };
+        rows.push(RowEntry {
+            src_start: piece.start as u32,
+            src_end: piece.end as u32,
+            top_margin: piece_top,
+            min_height: piece_min,
+            source_idx: counters.0,
+            diff_idx: counters.1,
+            task_idx: counters.2,
+            heading_idx: u32::MAX,
+            piece_ordinal: ordinal as u32,
+            piece_idx: table_idx,
+            flags,
+        });
+    }
+    true
+}
+
 /// Splits a top-level GFM table's source span into `1 + body_rows` monotonic UTF-8 byte ranges
 /// (`ordinal 0` = header + delimiter lines, `ordinal 1..=body_rows` = each body row line) so ⌘F
 /// binary search lands directly on the exact table row. Returns `None` if the line count does not
@@ -97,11 +146,17 @@ pub(super) fn split_table_row_ranges(
     Some(out)
 }
 
+/// Per-document hard bounds for [`TablePlanCache`] (`<= 8` plans and `<= 1 MiB` retained;
+/// oversized single plans exceeding `MAX_TABLE_CACHE_BYTES` render directly without caching).
+const MAX_TABLE_PLANS: usize = 8;
+const MAX_TABLE_CACHE_BYTES: usize = 1024 * 1024;
+
 struct CachedTablePlan {
     layout_stamp: u64,
     stamp: u64,
     plan: TablePlan,
     approx_bytes: usize,
+    last_used: u64,
 }
 
 /// Per-document cache of compiled [`TablePlan`] instances for split virtual tables, stored on
@@ -110,6 +165,7 @@ struct CachedTablePlan {
 #[derive(Default)]
 pub(super) struct TablePlanCache {
     entries: HashMap<u16, CachedTablePlan>,
+    tick: u64,
 }
 
 impl TablePlanCache {
@@ -133,11 +189,13 @@ impl TablePlanCache {
             .map(|e| &e.plan)
     }
 
-    pub(super) fn get_with_stamp(&self, table_idx: u16, stamp: u64) -> Option<TablePlan> {
-        self.entries
-            .get(&table_idx)
-            .filter(|e| e.stamp == stamp)
-            .map(|e| e.plan.clone())
+    pub(super) fn get_with_stamp(&mut self, table_idx: u16, stamp: u64) -> Option<TablePlan> {
+        let tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(&table_idx).filter(|e| e.stamp == stamp)?;
+        entry.last_used = tick;
+        let plan = entry.plan.clone();
+        self.tick = tick;
+        Some(plan)
     }
 
     pub(super) fn insert(
@@ -147,7 +205,22 @@ impl TablePlanCache {
         stamp: u64,
         plan: TablePlan,
         approx_bytes: usize,
-    ) {
+    ) -> bool {
+        let single_min = size_of::<Self>()
+            .saturating_add(size_of::<(u16, CachedTablePlan)>() + 1)
+            .saturating_add(approx_bytes);
+        if single_min > MAX_TABLE_CACHE_BYTES {
+            self.entries.remove(&table_idx);
+            let target = self.entries.len().max(4);
+            if self.entries.is_empty() {
+                self.entries.shrink_to_fit();
+            } else if self.entries.capacity() > target.saturating_mul(2) {
+                self.entries.shrink_to(target);
+            }
+            return false;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
         self.entries.insert(
             table_idx,
             CachedTablePlan {
@@ -155,8 +228,34 @@ impl TablePlanCache {
                 stamp,
                 plan,
                 approx_bytes,
+                last_used: tick,
             },
         );
+        while self.entries.len() > MAX_TABLE_PLANS
+            || self.estimated_bytes() > MAX_TABLE_CACHE_BYTES
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|&(&k, _)| k != table_idx)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&k, _)| k);
+            let Some(k) = victim else { break };
+            self.entries.remove(&k);
+        }
+        if self.estimated_bytes() > MAX_TABLE_CACHE_BYTES {
+            self.entries.shrink_to_fit();
+            if self.estimated_bytes() > MAX_TABLE_CACHE_BYTES {
+                self.entries.remove(&table_idx);
+                self.entries.shrink_to_fit();
+                return false;
+            }
+        }
+        let target = self.entries.len().max(4);
+        if self.entries.capacity() > target.saturating_mul(2) {
+            self.entries.shrink_to(target);
+        }
+        true
     }
 
     pub(super) fn estimated_bytes(&self) -> usize {
@@ -230,7 +329,7 @@ fn build_table_plan<H: FilesHost + 'static>(
     highlights: Vec<(Vec<Range<usize>>, rune_kit::Highlight)>,
     inherited_dir: Option<Direction>,
 ) -> Option<TablePlan> {
-    let style = markdown_style(p, p.text, read_w).selection(p.selection);
+    let style = markdown_style(p, p.text, read_w).selection(p.selection).table_fade(0.0);
     configure_markdown_slice::<H>(
         Markdown::new(render_src),
         p,
@@ -282,7 +381,7 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
     (layout_stamp, f_stamp).hash(&mut sh);
     let plan_stamp = sh.finish();
 
-    let cached = cache.borrow().get_with_stamp(table_idx, plan_stamp);
+    let cached = cache.borrow_mut().get_with_stamp(table_idx, plan_stamp);
     let plan = match cached {
         Some(plan) => plan,
         None => {
@@ -329,9 +428,12 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
             ) else {
                 return el();
             };
-            cache
+            if cache
                 .borrow_mut()
-                .insert(table_idx, layout_stamp, plan_stamp, built.clone(), approx_bytes);
+                .insert(table_idx, layout_stamp, plan_stamp, built.clone(), approx_bytes)
+            {
+                super::cache::enforce_budget_after_growth();
+            }
             built
         }
     };

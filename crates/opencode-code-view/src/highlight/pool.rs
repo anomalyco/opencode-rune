@@ -28,8 +28,6 @@ pub const SYNTAX_POOL_MAX_BYTES: usize = 3 * 1024 * 1024;
 pub const SYNTAX_POOL_ACTIVE_SWEEP_BYTES: usize = 1536 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub const SYNTAX_POOL_ACTIVE_SWEEP_BYTES: usize = 512 * 1024;
-/// Minimum evicted session bytes before offloading `SyntaxSession` drop from the UI thread.
-const OFF_UI_DROP_MIN_BYTES: usize = 64 * 1024;
 
 static POOL: OnceLock<Mutex<PoolState>> = OnceLock::new();
 
@@ -42,6 +40,7 @@ struct SessionMeta {
     content_id: u64,
     base_line: u32,
     web_gen: u64,
+    fallback_auto: bool,
     last_touch: u64,
 }
 
@@ -81,7 +80,10 @@ impl PoolState {
     pub(super) fn matches(&self, key: SessionKey, lang: &'static str, content_id: u64, base_line: u32) -> bool {
         let ready_gen = rune_kit::syntax::web_ready_generation();
         self.meta.get(&key).is_some_and(|m| {
-            m.lang == lang && m.content_id == content_id && m.base_line == base_line && m.web_gen == ready_gen
+            m.lang == lang
+                && m.content_id == content_id
+                && m.base_line == base_line
+                && (!m.fallback_auto || m.web_gen == ready_gen)
         })
     }
 
@@ -128,6 +130,7 @@ impl PoolState {
             return false;
         }
         let touch = self.bump_touch();
+        let fallback_auto = session.stamp().lexer_digest != rune_kit::syntax::LEXER_DIGEST;
         let mut evicted = Vec::new();
         self.pool.put_session(key, session, &mut evicted);
         self.sync_evicted(evicted, dropped);
@@ -138,6 +141,7 @@ impl PoolState {
                 content_id,
                 base_line,
                 web_gen: rune_kit::syntax::web_ready_generation(),
+                fallback_auto,
                 last_touch: touch,
             },
         );
@@ -152,10 +156,18 @@ impl PoolState {
     ) -> Option<R> {
         let touch = self.bump_touch();
         let mut evicted = Vec::new();
-        let out = self.pool.with_session_into(&key, &mut evicted, f)?;
+        let (out, fallback_auto) = self.pool.with_session_into(&key, &mut evicted, |s| {
+            let out = f(s);
+            let fb = s.stamp().lexer_digest != rune_kit::syntax::LEXER_DIGEST;
+            (out, fb)
+        })?;
         self.sync_evicted(evicted, dropped);
         if let Some(m) = self.meta.get_mut(&key) {
             m.last_touch = touch;
+            m.fallback_auto = fallback_auto;
+            if fallback_auto {
+                m.web_gen = rune_kit::syntax::web_ready_generation();
+            }
         }
         Some(out)
     }
@@ -189,6 +201,11 @@ impl PoolState {
                     self.sync_evicted(evicted, dropped);
                     self.pool.compact_capacity();
                 }
+                CancelFilter::Key(key) => {
+                    if let Some(old) = self.take_session(key) {
+                        dropped.push(old);
+                    }
+                }
                 CancelFilter::Exact(key, content_id) => {
                     if self.meta.get(&key).is_some_and(|m| m.content_id == content_id)
                         && let Some(old) = self.take_session(key)
@@ -200,11 +217,26 @@ impl PoolState {
         }
     }
 
+    fn compact_scratch_only(&mut self, dropped: &mut Vec<SyntaxSession>) {
+        let mut evicted = Vec::new();
+        for (_, session) in self.pool.iter_mut() {
+            if !session.freeze_if_ready() {
+                session.shrink_scratch();
+                let _ = session.compact_if_bloated();
+            }
+        }
+        self.pool.evict_over_budget_into(&mut evicted);
+        self.sync_evicted(evicted, dropped);
+        self.pool.compact_capacity();
+    }
+
     fn sweep_active(&mut self, dropped: &mut Vec<SyntaxSession>) {
         let mut evicted = Vec::new();
         for (_, session) in self.pool.iter_mut() {
-            session.shrink_scratch();
-            let _ = session.compact_if_bloated();
+            if !session.freeze_if_ready() {
+                session.shrink_scratch();
+                let _ = session.compact_if_bloated();
+            }
         }
         self.pool.evict_over_budget_into(&mut evicted);
         while self.pool.total_bytes() > SYNTAX_POOL_ACTIVE_SWEEP_BYTES {
@@ -270,12 +302,52 @@ fn try_lock_pool_drained() -> Option<(MutexGuard<'static, PoolState>, Vec<Syntax
 }
 
 fn release_sessions_off_ui(dropped: Vec<SyntaxSession>) {
-    if dropped.is_empty() {
+    if !dropped.is_empty() {
+        crate::prepared::drop_off_ui(dropped);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_bg_sweep(evict_lru: bool) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    const COMPACT_BIT: u8 = 0b001;
+    const ACTIVE_BIT: u8 = 0b010;
+    const QUEUED_BIT: u8 = 0b100;
+    static PENDING: AtomicU8 = AtomicU8::new(0);
+    static SWEEP_QUEUE: OnceLock<rune::task::Queue<()>> = OnceLock::new();
+
+    let bit = if evict_lru { ACTIVE_BIT } else { COMPACT_BIT };
+    let prev = PENDING.fetch_or(bit | QUEUED_BIT, Ordering::AcqRel);
+    if (prev & QUEUED_BIT) != 0 {
         return;
     }
-    let bytes: usize = dropped.iter().map(SyntaxSession::memory_bytes).sum();
-    if bytes >= OFF_UI_DROP_MIN_BYTES {
-        crate::prepared::drop_off_ui(dropped);
+    let queue = SWEEP_QUEUE.get_or_init(|| {
+        rune::task::queue("syntax-sweep", |()| {
+            loop {
+                let flags = PENDING.swap(0, Ordering::AcqRel);
+                let run_active = (flags & ACTIVE_BIT) != 0;
+                let run_compact = (flags & COMPACT_BIT) != 0;
+                if !run_active && !run_compact {
+                    break;
+                }
+                if POOL.get().is_some() {
+                    with_pool_lock(|state, dropped| {
+                        if run_active {
+                            state.sweep_active(dropped);
+                        } else {
+                            state.compact_scratch_only(dropped);
+                        }
+                    });
+                }
+                if PENDING.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+    });
+    if queue.send(()).is_err() {
+        PENDING.store(0, Ordering::Release);
     }
 }
 
@@ -345,8 +417,24 @@ pub(crate) fn remove_file_doc(doc_id: u64) { cancel_and_flush(CancelFilter::File
 /// Non-blocking removal of all `(file, side)` pooled syntax sessions for `diff_doc_id`.
 pub(crate) fn remove_diff_doc(diff_doc_id: u64) { cancel_and_flush(CancelFilter::DiffDoc(diff_doc_id)); }
 
+/// Non-blocking removal of one pooled syntax session by exact [`SessionKey`].
+pub(crate) fn remove_session(key: SessionKey) { cancel_and_flush(CancelFilter::Key(key)); }
+
 /// Non-blocking removal of an unapplied `Prepared` session lease matching `(key, content_id)`.
 pub(crate) fn remove_if_content(key: SessionKey, content_id: u64) { cancel_and_flush(CancelFilter::Exact(key, content_id)); }
+
+/// Off-UI scratch shrink and bloated-lexer compaction for the shared [`SyntaxSessionPool`]
+/// without LRU-evicting still-mounted documents (used on explicit view/tab close when other
+/// documents or windows remain open).
+pub fn compact_syntax_pool() {
+    if POOL.get().is_none() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    dispatch_bg_sweep(false);
+    #[cfg(target_arch = "wasm32")]
+    let _ = try_with_pool_off_ui(|state, dropped| state.compact_scratch_only(dropped));
+}
 
 /// Active and rest memory sweep for the shared [`SyntaxSessionPool`].
 ///
@@ -373,6 +461,9 @@ pub fn sweep_syntax_pool(full_rest: bool) {
         return;
     }
     if POOL.get().is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
+        dispatch_bg_sweep(true);
+        #[cfg(target_arch = "wasm32")]
         let _ = try_with_pool_off_ui(|state, dropped| state.sweep_active(dropped));
     }
 }

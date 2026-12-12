@@ -2,8 +2,10 @@
 
 mod fast_keys;
 mod focus;
+mod root_cache;
 mod tabs_stamp;
 pub(crate) use focus::{blur_side_focus, sync_main_focus};
+pub(crate) use root_cache::{PANEL_ROOT_CACHE, trim_panel_root_cache};
 
 pub use opencode_feature_panels::*;
 
@@ -19,6 +21,25 @@ use session_view::palette::Pal;
 use crate::{App, Route};
 
 pub(crate) static SIDE: Slot<SideState> = Slot::new();
+
+
+
+/// Untracked O(1) verification that `App::poll_plugins`'s cached `watched_stamp` still equals
+/// `expected` (covering projects, review state, server links, sessions, permissions, theme, etc.)
+/// without recomputing the full watched hash.
+pub(crate) fn plugin_watched_stamp_matches(app: &App, expected: u64) -> bool {
+    if crate::plugin_host::runtime::lifecycle::running_vm_count(app) == 0 {
+        return expected == 0;
+    }
+    let Some(slot) = app.kernel.slots.try_untracked(&fast_keys::PLUGIN_WATCHED_STAMP) else {
+        return false;
+    };
+    let Some(prev) = slot.0.get() else {
+        return false;
+    };
+    prev.base == expected
+        && fast_keys::capture_watched_fast_key(app, prev.signal_mask) == prev.fast_key
+}
 
 /// Non-resize structural version of `SIDE`: advances on every non-resize `get_mut(&SIDE)`
 /// call and stays constant across pure width/height `step_resize_drag` frames.
@@ -267,6 +288,7 @@ impl PanelsHost for App {
         session_id: &str,
         key: &str,
         pane: crate::panels::SessionPane,
+        tx: &mut Tx,
     ) {
         if let Some(tid) = key
             .strip_prefix("browser:")
@@ -278,15 +300,20 @@ impl PanelsHost for App {
             .strip_prefix("file:")
             .and_then(crate::files::data::file_tab_path)
         {
-            let files = self.kernel.slots.get_mut(&crate::files::FILES);
-            files.reads.clear(session_id, &path);
-            files.forget_video_auth(session_id, &path);
-            if let Some(ws) = files.sessions.get_mut(session_id) {
-                ws.close_file(&path);
-            }
+            self.kernel
+                .slots
+                .get_mut(&crate::files::FILES)
+                .close_file_tab(session_id, &path);
             crate::surfaces::files::pdf::close_preview(self, session_id, &path);
             crate::files::watch::unwatch(self, session_id, &path);
+            crate::shell::memory_reclaim::on_heavy_view_closed(self, tx);
+            return;
         }
+        if key == crate::review::REVIEW_KEY {
+            crate::shell::memory_reclaim::on_review_closed(self, session_id, tx);
+            return;
+        }
+        tx.request_cold_trim();
     }
 
     fn pose_chrome_stamp(&self) -> u64 {
@@ -302,8 +329,10 @@ impl PanelsHost for App {
         crate::surfaces::files::pane_pose_bottom_corners(self, session_id, tab_key, pane_w)
     }
 
-    fn on_side_visibility_changed(&mut self) {
+    fn on_side_visibility_changed(&mut self, tx: &mut Tx) {
         self.sync_visible_browser_tabs();
+        trim_panel_root_cache(self, false);
+        crate::shell::memory_reclaim::on_panel_visibility_changed(self, tx);
     }
 }
 
@@ -355,18 +384,7 @@ impl App {
     /// (official `host-apis.tsx` `panelSessionID`: the root of the tab that holds it). A session
     /// whose parents aren't loaded, or whose root has no tab, keeps its own.
     pub fn panel_root<'a>(&'a self, sid: &'a str) -> &'a str {
-        let server = crate::servers::runtime::active(self);
-        let tab = |id: &str| {
-            self.tabs
-                .iter()
-                .any(|t| t.id == id && !t.is_draft() && t.server == *server)
-        };
-        // A tab's own session, the usual page, with no look at its family.
-        if tab(sid) {
-            return sid;
-        }
-        let root = crate::launch::saved::page_tab::root_of(self, sid);
-        if root != sid && tab(root) { root } else { sid }
+        root_cache::resolve(self, sid)
     }
 
     /// Whether session `sid`'s side panel is the one on the page (`AppEnv::panel_shows`).
@@ -461,22 +479,71 @@ impl App {
     pub fn poll_panels(&mut self, tx: &mut Tx) -> bool {
         let side_quiet = |s: &App| {
             let side = s.kernel.slots.untracked(&SIDE);
-            !side.edge_flight.is_flying()
+            !side.edge_flight.due(*s.clock)
                 && side.closing.session().is_none()
                 && matches!(side.empty_span, EmptySpan::Outside)
         };
         let clean = self.kernel.slots.untracked(&fast_keys::PANELS_POLL_CLEAN);
-        if self.active_session_id().is_some() && side_quiet(self) {
-            if clean.has_visits() && clean.revisit(fast_keys::static_strip_key(self)) {
-                return false;
-            }
+        let mut pre_static_key: Option<u64> = None;
+        let mut pre_fk: Option<fast_keys::PanelsPollFastKey> = None;
+        if self.active_session_id().is_none() {
+            trim_panel_root_cache(self, rune::Tracked::untracked(&self.tabs).is_empty());
+        } else if side_quiet(self) {
             if let Some((previous, generation)) = clean.current.get()
                 && self.kernel.slots.untracked(&SIDE).resolved_gen() == generation
-                && fast_keys::capture_panels_poll_fast_key(self) == previous
             {
-                return false;
+                let fk = fast_keys::capture_panels_poll_fast_key(self);
+                if fk == previous {
+                    return false;
+                }
+                pre_fk = Some(fk);
+            }
+            if clean.has_visits() {
+                let sk = fast_keys::static_strip_key(self);
+                if clean.revisit(sk) {
+                    return false;
+                }
+                pre_static_key = Some(sk);
             }
         }
+        let half_fp = |app: &App| {
+            let plugins = rune::Tracked::untracked(&app.plugins);
+            let mut acc = plugins.list.len() as u64;
+            let mix = |a: u64, v: u64| a.rotate_left(13) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for p in &plugins.list {
+                let state_bits = u64::from(p.life.listed()) | (u64::from(p.running()) << 1);
+                acc = mix(acc, state_bits);
+                acc = mix(acc, p.half.adopted_vm.get().unwrap_or(0));
+                acc = mix(acc, p.half.epoch.get());
+                if let Some(s) = p.script() {
+                    acc = mix(acc, s.vm_id().unwrap_or(0));
+                    if !p.half.owns_redraw {
+                        acc = mix(acc, s.version());
+                    }
+                }
+            }
+            acc
+        };
+        let pre_static_guard = pre_static_key.map(|_| {
+            (
+                rune::tracked::current_mutation_epoch(),
+                crate::plugin_host::contrib::epoch(),
+                crate::servers::runtime::version(),
+            )
+        });
+        let pre_fk_guard = pre_fk.map(|_| {
+            (
+                rune::tracked::current_mutation_epoch(),
+                crate::plugin_host::epoch(),
+                crate::plugin_host::contrib::epoch(),
+                crate::plugin_host::services::store::generation(),
+                crate::plugin_host::console::version(),
+                self.kernel.slots.untracked(&SIDE).resolved_gen(),
+                crate::updater::revision_untracked(self),
+                opencode_i18n::I18N.locale_untracked(),
+                half_fp(self),
+            )
+        });
         struct Guard(PollSurfaces);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -489,9 +556,9 @@ impl App {
             match self.panel_session_id() {
                 None => None,
                 Some(sid) => {
-                    let after_fk = fast_keys::capture_panels_poll_fast_key(self);
                     let side = self.kernel.slots.untracked(&SIDE);
                     let tabs = side.sessions.get(sid).map(|s| &s.tab_state);
+                    let has_all_tabs = tabs.is_some_and(|s| !s.tabs.all.is_empty());
                     let empty = tabs.is_none_or(|s| {
                         let t = &s.tabs;
                         t.all.is_empty()
@@ -501,24 +568,56 @@ impl App {
                             && s.preview.is_none()
                     });
                     let closed_empty = empty && !side_stored_open(self);
-                    let checked = self
+                    let cached_stamp = self
                         .kernel
                         .slots
                         .untracked(&fast_keys::PANEL_TABS_STAMP)
                         .0
-                        .get()
-                        .filter(|c| {
-                            c.fast_key == after_fk && tabs.is_some_and(|s| !s.tabs.all.is_empty())
-                        });
-                    let can_cache = closed_empty || checked.is_some();
-                    if closed_empty || checked.is_some_and(|c| c.static_strip) {
-                        self.kernel
-                            .slots
-                            .untracked(&fast_keys::PANELS_POLL_CLEAN)
-                            .remember(fast_keys::static_strip_key(self));
+                        .get();
+                    if !closed_empty && (!has_all_tabs || cached_stamp.is_none()) {
+                        None
+                    } else {
+                        let fk_unchanged = |fk: fast_keys::PanelsPollFastKey| {
+                            pre_fk_guard.is_some_and(|(tr, pe, ce, sg, cv, rg, ur, loc, hf)| {
+                                rune::tracked::current_mutation_epoch() == tr
+                                    && crate::plugin_host::epoch() == pe
+                                    && crate::plugin_host::contrib::epoch() == ce
+                                    && crate::plugin_host::services::store::generation() == sg
+                                    && crate::plugin_host::console::version() == cv
+                                    && self.kernel.slots.untracked(&SIDE).resolved_gen() == rg
+                                    && crate::updater::revision_untracked(self) == ur
+                                    && opencode_i18n::I18N.locale_untracked() == loc
+                                    && half_fp(self) == hf
+                                    && crate::plugin_host::native::browser::dep_fast_stamp(self)
+                                        == fk.browser_dep
+                            })
+                        };
+                        let after_fk = match pre_fk {
+                            Some(fk) if fk_unchanged(fk) => fk,
+                            _ => fast_keys::capture_panels_poll_fast_key(self),
+                        };
+                        let checked = cached_stamp.filter(|c| c.fast_key == after_fk && has_all_tabs);
+                        let can_cache = closed_empty || checked.is_some();
+                        if closed_empty || checked.is_some_and(|c| c.static_strip) {
+                            let static_unchanged = pre_static_guard.is_some_and(|(tr, ce, sv)| {
+                                rune::tracked::current_mutation_epoch() == tr
+                                    && crate::plugin_host::contrib::epoch() == ce
+                                    && crate::servers::runtime::version() == sv
+                            });
+                            let sk = match pre_static_key {
+                                Some(sk) if static_unchanged => sk,
+                                _ => fast_keys::static_strip_key(self),
+                            };
+                            self.kernel
+                                .slots
+                                .untracked(&fast_keys::PANELS_POLL_CLEAN)
+                                .remember(sk);
+                        }
+                        can_cache.then_some((
+                            after_fk,
+                            self.kernel.slots.untracked(&SIDE).resolved_gen(),
+                        ))
                     }
-                    can_cache
-                        .then_some((after_fk, self.kernel.slots.untracked(&SIDE).resolved_gen()))
                 }
             }
         } else {
@@ -535,6 +634,7 @@ impl App {
     }
 
     pub(crate) fn poll_plugins(&mut self, tx: &mut Tx) -> bool {
+        crate::plugin_host::runtime::event_wakes::drain_goal_settlements(self);
         let has_running_vm =
             crate::plugin_host::runtime::lifecycle::running_vm_count(self) > 0;
         let transcript = fast_keys::tracked_stamp(&self.transcripts);
@@ -617,6 +717,7 @@ impl Feature<App> for PanelsFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder
             .register_slot(&SIDE)
+            .register_slot(&PANEL_ROOT_CACHE)
             .register_slot(&fast_keys::PANEL_TABS_STAMP)
             .register_slot(&fast_keys::PANELS_POLL_CLEAN)
             .register_slot(&fast_keys::PLUGIN_WATCHED_STAMP)

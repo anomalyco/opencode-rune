@@ -33,26 +33,58 @@ fn extend_unique(order: &mut Vec<String>, items: impl IntoIterator<Item = String
 
 impl App {
     pub(crate) fn save_tabs(&mut self) {
-        // Keep titles fresh for sessions outside the loaded list next launch.
+        // Keep titles fresh for sessions outside the loaded list next launch without bumping
+        // `Tracked::version(&self.tabs)` when nothing actually changed.
         let here = crate::servers::runtime::active(self).clone();
-        for t in self.tabs.iter_mut().filter(|t| t.kind == TabKind::Session && t.server == here) {
-            if let Some(s) = self.sessions.iter().find(|s| s.id == t.id) {
-                (&*s.title).clone_into(&mut t.title);
-                s.directory.as_str().clone_into(&mut t.directory);
+        let sessions = rune::Tracked::untracked(&self.sessions);
+        let has_here_tab = rune::Tracked::untracked(&self.tabs)
+            .iter()
+            .any(|t| t.kind == TabKind::Session && t.server == here);
+        if has_here_tab && !sessions.is_empty() {
+            let by_id: rustc_hash::FxHashMap<&str, (&str, &str)> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), (&*s.title, s.directory.as_str())))
+                .collect();
+            let any_stale = rune::Tracked::untracked(&self.tabs)
+                .iter()
+                .filter(|t| t.kind == TabKind::Session && t.server == here)
+                .any(|t| {
+                    by_id.get(t.id.as_str()).is_some_and(|&(title, dir)| {
+                        title != t.title.as_str() || dir != t.directory.as_str()
+                    })
+                });
+            if any_stale {
+                for t in self
+                    .tabs
+                    .iter_mut()
+                    .filter(|t| t.kind == TabKind::Session && t.server == here)
+                {
+                    if let Some(&(title, dir)) = by_id.get(t.id.as_str()) {
+                        if t.title.as_str() != title {
+                            title.clone_into(&mut t.title);
+                        }
+                        if t.directory.as_str() != dir {
+                            dir.clone_into(&mut t.directory);
+                        }
+                    }
+                }
             }
         }
         if self.persists() {
             // The mixed list and what `tabs.info` keeps of each, as Desktop's window file has them.
-            let (mut list, info): (Vec<_>, serde_json::Map<String, Value>) = self.tabs.iter().map(Tab::to_doc).fold((Vec::new(), serde_json::Map::new()), |(mut list, mut info), (tab, i)| {
-                if !i.is_empty() {
-                    info.insert(tab.key().encode(), i.to_json());
-                }
-                list.push(tab.to_json());
-                (list, info)
-            });
-            list.extend(self.kernel.slots.get(&crate::restore::RESTORE).unread_tabs.iter().cloned());
-            crate::windows::store::save(&self.window, "tabs", &Value::Array(list));
-            crate::windows::store::save(&self.window, "tabs.info", &Value::Object(info));
+            let (mut list, info): (Vec<_>, serde_json::Map<String, Value>) = rune::Tracked::untracked(&self.tabs)
+                .iter()
+                .map(Tab::to_doc)
+                .fold((Vec::new(), serde_json::Map::new()), |(mut list, mut info), (tab, i)| {
+                    if !i.is_empty() {
+                        info.insert(tab.key().encode(), i.to_json());
+                    }
+                    list.push(tab.to_json());
+                    (list, info)
+                });
+            list.extend(self.kernel.slots.untracked(&crate::restore::RESTORE).unread_tabs.iter().cloned());
+            crate::windows::store::save_owned(&self.window, "tabs", Value::Array(list));
+            crate::windows::store::save_owned(&self.window, "tabs.info", Value::Object(info));
         }
     }
 
@@ -61,9 +93,24 @@ impl App {
     /// saved only when the tabs themselves changed).
     pub(crate) fn note_tab_titles(&mut self) {
         let here = crate::servers::runtime::active(self).clone();
-        let stale = self.tabs.iter().filter(|t| t.kind == TabKind::Session && t.server == here).any(|t| {
-            self.sessions.iter().find(|s| s.id == t.id).is_some_and(|s| &*s.title != t.title.as_str() || s.directory != t.directory)
-        });
+        let tabs = rune::Tracked::untracked(&self.tabs);
+        let sessions = rune::Tracked::untracked(&self.sessions);
+        let has_here = tabs.iter().any(|t| t.kind == TabKind::Session && t.server == here);
+        let stale = if has_here && !sessions.is_empty() {
+            let by_id: rustc_hash::FxHashMap<&str, (&str, &str)> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), (&*s.title, s.directory.as_str())))
+                .collect();
+            tabs.iter()
+                .filter(|t| t.kind == TabKind::Session && t.server == here)
+                .any(|t| {
+                    by_id.get(t.id.as_str()).is_some_and(|&(title, dir)| {
+                        title != t.title.as_str() || dir != t.directory.as_str()
+                    })
+                })
+        } else {
+            false
+        };
         if stale {
             self.save_tabs();
         }
@@ -259,8 +306,7 @@ impl App {
                 .kernel
                 .slots
                 .get_mut(&crate::panels::SIDE)
-                .edge_flight
-                .step(crate::panels::EdgeFlightEvent::Started { now: *self.clock })
+                .step_edge_flight(crate::panels::EdgeFlightEvent::Started { now: *self.clock })
         {
             tx.wake_after(after);
         }
@@ -402,7 +448,7 @@ impl App {
         crate::tabs::strip_motion::cancel_user_close(self, &tab.uid());
         let changing = self.current_tab().as_deref() != Some(tab.uid().as_str());
         if changing && tab.server != *crate::servers::runtime::active(self) {
-            crate::shell::memory_reclaim::on_tab_switched(self, None);
+            crate::shell::memory_reclaim::on_tab_switched(self, None, tx);
         }
         // The window works against the tab's server from here on (`servers::runtime`).
         crate::servers::runtime::switch(self, &tab.server);
@@ -417,7 +463,7 @@ impl App {
         crate::session::meta::open::cancel_pending_side_effects(self, tx);
         let _ = self.show_draft();
         if changing {
-            crate::shell::memory_reclaim::on_tab_switched(self, None);
+            crate::shell::memory_reclaim::on_tab_switched(self, None, tx);
         }
         if !crate::auto_focus_composer(tx) {
             if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
@@ -507,14 +553,19 @@ impl App {
                 }
             }
         }
+        let mut any_closed_session = false;
         for (server, id) in closed_sessions {
-            crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, shown);
+            any_closed_session = true;
+            crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, shown, tx);
             let still_open = self.tabs.iter().any(|t| !t.is_draft() && t.id == id)
                 || matches!(&*self.route, Route::Session { id: rid, .. } if rid == &id);
             if !still_open {
                 self.leave_session_queue_edit(&id);
                 self.hibernate_browser_tabs_for_session(&id);
             }
+        }
+        if !any_closed_session {
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
         }
         self.save_tabs();
     }
@@ -635,7 +686,7 @@ impl App {
         match &*self.route {
             Route::Draft(id) => self.tabs.iter().find(|t| t.id == *id).map(Tab::uid),
             Route::Session { id, server } => {
-                let root = self.root_of(id);
+                let root = crate::session_state::tab_root_of(self, server, id);
                 self.tabs.iter().find(|t| t.id == root && !t.is_draft() && t.server == *server).map(Tab::uid)
             }
             Route::Home | Route::Automations => None,

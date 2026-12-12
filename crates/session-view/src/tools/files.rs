@@ -6,11 +6,18 @@
 //! starts where the last ended (`patchFileGroups`), else their diffs one after another. Files
 //! start shut. With no file known yet, the first tool's title alone.
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
+mod caches;
 
-use rune::{El, Span, col, icon, rich, row, text};
+use std::cell::OnceCell;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+pub(super) use caches::{
+    cached_fallback_diff, counts_cache_bytes, forget_sessions, open_diffs_cache_bytes, rest_trim,
+};
+use caches::{cached_chained_counts, cached_chained_diff, cached_edit_counts, cached_open_input_diff};
+
+use rune::{El, Span, col, el, icon, rich, row, text};
 use rune_kit::diff::{FileDiff, parse};
 
 use crate::turn_diff::{TurnDiffFile, TurnDiffStatus};
@@ -124,130 +131,6 @@ impl<'a> Source<'a> {
     }
 }
 
-type CountsCache = VecDeque<((Box<str>, u64), Option<(u64, u64)>)>;
-thread_local! {
-    static EDIT_COUNTS: RefCell<CountsCache> = const { RefCell::new(VecDeque::new()) };
-    static CHAINED_COUNTS: RefCell<VecDeque<(u64, (u64, u64))>> = const { RefCell::new(VecDeque::new()) };
-}
-
-fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
-    let hash = c.summary().input.input_hash;
-    super::fifo_cache(&EDIT_COUNTS, 64, |(id, h)| *h == hash && id.as_ref() == c.id, || {
-        let inp = c.payload.input();
-        let counts = match (inp["oldString"].as_str(), inp["newString"].as_str()) {
-            (Some(old), Some(new)) => {
-                let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
-                let (a, d) = (fd.additions() as u64, fd.deletions() as u64);
-                (a + d > 0).then_some((a, d))
-            }
-            _ => None,
-        };
-        ((c.id.into(), hash), counts)
-    })
-}
-
-const OPEN_DIFFS_CAP: usize = 32;
-const OPEN_DIFFS_MAX_BYTES: usize = 4 << 20;
-type OpenDiffKey = (Box<str>, u64, Box<str>);
-
-thread_local! {
-    static OPEN_DIFFS: RefCell<VecDeque<(OpenDiffKey, usize, std::rc::Rc<FileDiff>)>> = const { RefCell::new(VecDeque::new()) };
-    static OPEN_DIFFS_REST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-const OPEN_DIFFS_MAINT_CAP: usize = 2;
-const OPEN_DIFFS_MAINT_BYTES: usize = 512 << 10;
-
-fn rest_open_diffs() { rest_trim(true); }
-
-pub(super) fn rest_trim(full_rest: bool) {
-    super::byte_lru_rest_trim(&OPEN_DIFFS, full_rest, OPEN_DIFFS_MAINT_CAP, OPEN_DIFFS_MAINT_BYTES);
-    if full_rest {
-        EDIT_COUNTS.with(|c| if let Ok(mut v) = c.try_borrow_mut() { v.clear(); v.shrink_to_fit(); });
-        CHAINED_COUNTS.with(|c| if let Ok(mut v) = c.try_borrow_mut() { v.clear(); v.shrink_to_fit(); });
-    }
-}
-
-pub(super) fn counts_cache_bytes() -> usize {
-    let edit = EDIT_COUNTS.with(|c| c.try_borrow().map_or(0, |v| {
-        v.iter().fold(v.capacity().saturating_mul(std::mem::size_of::<((Box<str>, u64), Option<(u64, u64)>)>()), |a, ((id, _), _)| a.saturating_add(id.len()))
-    }));
-    let chained = CHAINED_COUNTS.with(|c| c.try_borrow().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<(u64, (u64, u64))>())));
-    edit.saturating_add(chained)
-}
-
-pub(super) fn open_diffs_cache_bytes() -> usize {
-    super::byte_lru_cache_bytes(&OPEN_DIFFS)
-}
-
-fn file_diff_bytes(fd: &FileDiff) -> usize {
-    let hunks = fd.hunks.iter().fold(0usize, |acc, hk| {
-        let lines = hk.lines.iter().fold(0usize, |a, l| {
-            a.saturating_add(std::mem::size_of_val(l))
-                .saturating_add(l.text.len())
-                .saturating_add(l.changes.len().saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()))
-        });
-        acc.saturating_add(std::mem::size_of_val(hk)).saturating_add(hk.section.len()).saturating_add(lines)
-    });
-    let side_bytes = |side: rune_kit::diff::Side| {
-        fd.text(side).map_or(0, |t| {
-            let lines = t.as_bytes().iter().filter(|&&b| b == b'\n').count()
-                + usize::from(!t.is_empty() && !t.ends_with('\n'));
-            t.len().saturating_add(lines.saturating_mul(std::mem::size_of::<(u32, u32)>()))
-        })
-    };
-    std::mem::size_of_val(fd)
-        .saturating_add(hunks)
-        .saturating_add(fd.old_path.as_ref().map_or(0, String::len))
-        .saturating_add(fd.new_path.as_ref().map_or(0, String::len))
-        .saturating_add(side_bytes(rune_kit::diff::Side::Old))
-        .saturating_add(side_bytes(rune_kit::diff::Side::New))
-}
-
-pub(super) fn cached_fallback_diff(
-    tag: &str,
-    hash: u64,
-    path: &str,
-    build: impl FnOnce() -> FileDiff,
-) -> std::rc::Rc<FileDiff> {
-    super::byte_lru_cache(
-        &OPEN_DIFFS,
-        &OPEN_DIFFS_REST,
-        rest_open_diffs,
-        OPEN_DIFFS_CAP,
-        OPEN_DIFFS_MAX_BYTES,
-        |(id, h, p)| *h == hash && id.as_ref() == tag && p.as_ref() == path,
-        || {
-            let fd = build();
-            let bytes = tag.len().saturating_add(path.len()).saturating_add(file_diff_bytes(&fd));
-            ((tag.into(), hash, path.into()), bytes, std::rc::Rc::new(fd))
-        },
-    )
-}
-
-fn cached_open_input_diff(c: &Call, path: &str) -> std::rc::Rc<FileDiff> {
-    let hash = c.summary().input.input_hash;
-    super::byte_lru_cache(
-        &OPEN_DIFFS,
-        &OPEN_DIFFS_REST,
-        rest_open_diffs,
-        OPEN_DIFFS_CAP,
-        OPEN_DIFFS_MAX_BYTES,
-        |(id, h, p)| *h == hash && id.as_ref() == c.id && p.as_ref() == path,
-        || {
-            let inp = c.payload.input();
-            let (old, new) = if c.name == "write" {
-                ("", inp["content"].as_str().unwrap_or(""))
-            } else {
-                (inp["oldString"].as_str().unwrap_or(""), inp["newString"].as_str().unwrap_or(""))
-            };
-            let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
-            let bytes = c.id.len().saturating_add(path.len()).saturating_add(file_diff_bytes(&fd));
-            ((c.id.into(), hash, path.into()), bytes, std::rc::Rc::new(fd))
-        },
-    )
-}
-
 /// One change to a path, as one call reported it.
 struct Entry<'a> {
     call: Call<'a>,
@@ -274,13 +157,38 @@ impl Item<'_> {
         }
     }
 
-    /// The net diff when each change starts where the one before ended.
-    fn chained(&self) -> Option<FileDiff> {
+    fn chain_digest(&self) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        self.path.hash(&mut h);
+        for e in &self.entries {
+            (e.call.id, e.call.summary().metadata_hash, e.additions, e.deletions, e.kind as u8).hash(&mut h);
+            match &e.source {
+                Source::Patch(p) => (0u8, *p).hash(&mut h),
+                Source::LazyPatch { raw_index, .. } => (1u8, *raw_index).hash(&mut h),
+                Source::LazyInput(_) => 2u8.hash(&mut h),
+                Source::LazyFile { msg } => (3u8, *msg).hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+
+    /// The net diff when each change starts where the one before ended (unmemoized compute).
+    fn compute_chained(&self) -> Option<FileDiff> {
         if self.entries.len() < 2 || !self.entries.iter().all(|e| e.source.can_chain()) {
             return None;
         }
         let contents: Vec<(String, String)> = self.entries.iter().map(|e| e.source.contents()).collect::<Option<_>>()?;
         contents.windows(2).all(|w| w[0].1 == w[1].0).then(|| FileDiff::from_texts_with_context(self.path, &contents[0].0, &contents[contents.len() - 1].1, TEXT_CONTEXT))
+    }
+
+    /// Memoized net diff for open multi-edit cards, returning a stable `Rc<FileDiff>` so
+    /// `diff_cache::prepare` hits Tier-1 `Weak<FileDiff>` without re-diffing or dual-hashing.
+    fn chained(&self, session: &str) -> Option<Rc<FileDiff>> {
+        if self.entries.len() < 2 || !self.entries.iter().all(|e| e.source.can_chain()) {
+            return None;
+        }
+        let digest = self.chain_digest();
+        cached_chained_diff(session, self.path, digest, || self.compute_chained())
     }
 
     fn counts(&self, chained: Option<&FileDiff>) -> (u64, u64) {
@@ -294,13 +202,8 @@ impl Item<'_> {
         if self.entries.len() < 2 || !self.entries.iter().all(|e| e.source.can_chain()) {
             return self.counts(None);
         }
-        let mut h = std::hash::DefaultHasher::new();
-        self.path.hash(&mut h);
-        for e in &self.entries {
-            (e.call.id, e.call.summary().metadata_hash, e.additions, e.deletions).hash(&mut h);
-        }
-        let key = h.finish();
-        super::fifo_cache(&CHAINED_COUNTS, 16, |k| *k == key, || (key, self.counts(self.chained().as_ref())))
+        let key = self.chain_digest();
+        cached_chained_counts(key, || self.counts(self.compute_chained().as_ref()))
     }
 
     fn last_lazy_file_msg(&self) -> Option<&str> {
@@ -310,9 +213,9 @@ impl Item<'_> {
         })
     }
 
-    fn patch_diffs(&self, chained: Option<FileDiff>) -> Vec<std::rc::Rc<FileDiff>> {
+    fn patch_diffs(&self, chained: Option<Rc<FileDiff>>) -> Vec<Rc<FileDiff>> {
         match chained {
-            Some(fd) => vec![std::rc::Rc::new(fd)],
+            Some(fd) => vec![fd],
             None => self
                 .entries
                 .iter()
@@ -541,8 +444,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let (name, words) = path_name_and_label(p, shown);
     let kind = item.kind();
     let (chained, counts) = if open {
-        let ch = item.chained();
-        let cnt = if kind == Kind::Update { item.counts(ch.as_ref()) } else { (0, 0) };
+        let ch = item.chained(cx.session);
+        let cnt = if kind == Kind::Update { item.counts(ch.as_deref()) } else { (0, 0) };
         (ch, cnt)
     } else {
         (None, if kind == Kind::Update { item.collapsed_update_counts() } else { (0, 0) })
@@ -625,10 +528,11 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     // away. Square and on `bg-base` behind the row (`[data-scope="apply-patch"]
     // [data-slot="accordion-header"]`), so the lines scrolling under it don't show at its
     // rounded corners.
-    // Only attach `sticky_top` when the item has content below the header; a closed row has
-    // height equal to `header` so it can never stick, and omitting `sticky` keeps it `PaintKeep`-clean.
+    // Only attach `sticky_top` when the item is expanded; a closed row (even with 1–3 inline
+    // diagnostic lines) stays short and matches `timeline::pose::has_sticky_disclosure` so
+    // `PoseOnly` scrolling is never blocked by a collapsed file card.
     let mut header = row().key("head").w_full().fill(p.bg_base);
-    if open || errors.is_some() {
+    if open {
         header = header.sticky_top(cx.sticky);
     }
     let header = header.child(trigger);
@@ -636,14 +540,16 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let mut out = col().key(format!("item-{}", shown.replace(['/', '\\'], ":"))).w_full();
     if shape.overlap {
         // Stacked accordion items overlap by 1 pt so adjacent borders stay 1 pt (`accordion.css:15`).
-        out = out.mt(-1.0);
+        out = out.mt(-1.0); // motion-check: ok
     }
     out = out.child(header);
     if open {
         let corner = if shape.last && end { RADIUS } else { 0.0 };
+        let inner = (corner - 1.0).max(0.0);
         let diffs = item.patch_diffs(chained);
         let has_patches = !diffs.is_empty();
         let diff_count = diffs.len();
+        let fallback_msg = item.last_lazy_file_msg();
         let plain_add = kind == Kind::Add;
         let mut views = col()
             .key("views")
@@ -652,50 +558,43 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
                 let mut sh = std::collections::hash_map::DefaultHasher::new();
                 (s.timeline_frame(), cx.session, &k, di).hash(&mut sh);
                 let gap_prefix = super::diff::diff_gap_prefix(cx.session, &k, di);
-                super::diff::view::<S>(s, p, fd, plain_add, &gap_prefix, sh.finish())
+                let row_r = if fallback_msg.is_none() && di + 1 == diff_count { inner } else { 0.0 };
+                super::diff::view::<S>(s, p, fd, plain_add, &gap_prefix, sh.finish(), row_r)
             }));
-        if let Some(msg) = item.last_lazy_file_msg() {
+        if let Some(msg) = fallback_msg {
             let fb_kind = if has_patches { Kind::Update } else { kind };
             let mut sh = std::collections::hash_map::DefaultHasher::new();
             (s.timeline_frame(), cx.session, &k, diff_count).hash(&mut sh);
             let fb_prefix = super::diff::fallback_gap_prefix(cx.session, &k);
-            views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish())));
+            views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish()), inner));
         }
-        // Flush under the row, 1 pt up so a uniform 1 pt border overlaps the header's bottom
-        // border cleanly and paints continuous rounded bottom corners (non-uniform `border_sides`
-        // with `clip_corners` cuts off curved corners). Inner body clips to `corner - 1` so diff
-        // lines stay inside the border without clipping the border stroke. No reveal transition:
-        // official mounts the diff directly (`patch.tsx:157-167`, `accordion.css`) without
-        // re-animating sibling rows or the enclosing group.
+        // Flush under the row, 1 pt up so the border overlaps the header's bottom edge cleanly.
         let body = col().key("body").w_full().child(readable(p, views));
         out = out.child(stacked_section(p, "content", p.layer1, corner, body).transition(rune::Transition::none()));
     }
     if let Some(errors) = errors {
-        // An intentional Rune extra: Desktop lists a file's errors under a lone edit or write but
-        // never in a group's file card. Here they close the file's part of the card, 1 pt up so a
-        // uniform 1 pt border overlaps the row or change above and keeps rounded bottom corners.
         let err_r = if shape.last { RADIUS } else { 0.0 };
+        let err_inner = (err_r - 1.0).max(0.0);
+        let errors = if err_inner > 0.0 { errors.corners([0.0, 0.0, err_inner, err_inner]) } else { errors };
         out = out.child(stacked_section(p, "errors", p.bg_base, err_r, errors));
     }
     out
 }
 
+// Axis-aligned `clip_soft(0.0)` keeps multi-hundred-line diffs off ancestor `clip_corners`, while
+// bottom-most leaf rows round themselves to `corner - 1` so the outer corner area stays transparent
+// over highlighted timeline rows (`row_build.rs:119`).
 fn stacked_section(p: &Pal, key: &'static str, fill: rune::Color, corner: f32, body: El) -> El {
-    let inner = (corner - 1.0).max(0.0);
-    let body = if inner > 0.0 {
-        body.corners([0.0, 0.0, inner, inner]).clip_corners([0.0, 0.0, inner, inner])
+    let mut out = col().key(key).w_full().mt(-1.0).fill(fill).corners([0.0, 0.0, corner, corner]).clip_soft(0.0); // motion-check: ok
+    if corner > 0.0 {
+        out = out.padding(1.0).child(body.clip_soft(0.0)).child(
+            el().key("border").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([0.0, 0.0, corner, corner]).border(1.0, p.border).a11y_hidden(),
+        );
     } else {
-        body.clip_soft(0.0)
-    };
-    col()
-        .key(key)
-        .w_full()
-        .mt(-1.0)
-        .border(1.0, p.border)
-        .border_layout()
-        .fill(fill)
-        .corners([0.0, 0.0, corner, corner])
-        .child(body)
+        out = out.border(1.0, p.border).border_layout().child(body.clip_soft(0.0));
+    }
+    out
 }
 
 fn path_name_and_label<'a>(p: &Pal, shown: &'a str) -> (&'a str, El) {
@@ -767,7 +666,7 @@ pub(super) fn counts_row_summary<S: TimelineHost>(
         .child(icon(rune_theme_opencode::file_icons::file(name), 16.0).key("icon").color(p.text).a11y_hidden())
         .child(words)
         .children(change);
-    if shape.overlap { out.mt(-1.0) } else { out }
+    if shape.overlap { out.mt(-1.0) } else { out } // motion-check: ok
 }
 
 /// A file's errors after the change (severity 1, the first three), as Desktop's

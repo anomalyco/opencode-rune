@@ -10,11 +10,28 @@ use crate::model::{OutboxRow, WindowFrame};
 mod bytes;
 mod trim;
 
-/// Whether `(name, key)` is a large boot-only row evictable to [`StateVal::Stored`] during
-/// `trim_cold` once clean (keeping `opencode.window.*.dat` resident so window-close snapshots
-/// never block the UI thread).
+/// Whether `(name, key)` is a large boot-only row evictable to [`StateVal::Stored`] once clean
+/// (keeping `opencode.window.*.dat` resident so window-close snapshots never block the UI thread).
 pub(crate) fn is_cold_boot_row(name: &str, key: &str) -> bool {
-    name == "rune.dev" && key == "plugins.contributions"
+    (name == "rune.dev" && key == "plugins.contributions")
+        || (name == "opencode.global.dat"
+            && (key == "legacy"
+                || key == "rune.launch.list"
+                || key.starts_with("rune.launch.list.")
+                || key == "rune.launch.catalog"
+                || key.starts_with("rune.launch.catalog.")))
+}
+
+/// Whether `(name, key)` is a consumed launch first-screen row (`rune.launch.*` in
+/// `opencode.global.dat`): stays eager in `BootPacket` at startup (including on `wasm32`), then
+/// evicts to [`StateVal::Stored`] after post-boot reads complete. On native, late reads of an
+/// evicted launch row return `Lookup::Pending` without blocking a second window's UI thread on
+/// SQLite; on `wasm32`, `localStorage` re-reads are synchronous and instant.
+pub(crate) fn is_launch_boot_row(name: &str, key: &str) -> bool {
+    name == "opencode.global.dat"
+        && (matches!(key, "rune.launch.list" | "rune.launch.catalog" | "rune.launch.gutters")
+            || key.starts_with("rune.launch.list.")
+            || key.starts_with("rune.launch.catalog."))
 }
 
 /// A `state` row's value in memory.
@@ -67,6 +84,10 @@ pub(crate) enum Doc {
     Present(Arc<str>),
     /// Stored but not read yet: it loads on the storage thread.
     Stored,
+    /// Deleted while `DocsIndex::Loading`: prevents `index_documents` from resurrecting a buffered
+    /// delete as `Doc::Stored`; pruned once `DocsIndex::Ready`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Absent,
 }
 
 /// Explicit eviction guard for freshly loaded documents so `trim_cold` never drops a document
@@ -447,6 +468,30 @@ impl Cache {
         }
     }
 
+    /// Evicts clean boot-only rows in `opencode.global.dat` (`rune.launch.list*`,
+    /// `rune.launch.catalog*`, `legacy`) back to [`StateVal::Stored`] after boot reads.
+    pub fn trim_cold_global_boot_rows(&mut self) -> usize {
+        const GLOBAL: &str = "opencode.global.dat";
+        let Some(Namespace::Loaded { rows, .. }) = self.state.get_mut(GLOBAL) else { return 0 };
+        let dirty = self.dirty_state.get(GLOBAL);
+        let mut freed = 0usize;
+        for (key, val) in rows {
+            if !is_cold_boot_row(GLOBAL, key) || dirty.is_some_and(|m| m.contains_key(key)) {
+                continue;
+            }
+            if let StateVal::Present(text) = val {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let sum = (text.len(), twox_hash::XxHash3_64::oneshot(text.as_bytes()));
+                    self.state_sums.entry(GLOBAL.to_owned()).or_default().insert(key.clone(), sum);
+                }
+                freed = freed.saturating_add(text.len());
+                *val = StateVal::Stored;
+            }
+        }
+        freed
+    }
+
     pub fn clear(&mut self, name: &str) -> u64 {
         self.dirty_state.remove(name);
         self.state_guards.remove(name);
@@ -461,6 +506,33 @@ impl Cache {
         1
     }
 
+    /// Evicts one clean cold boot row (`name`, `key`) from [`StateVal::Present`] to
+    /// [`StateVal::Stored`], caching its `(len, xxh3)` digest on native so subsequent unchanged
+    /// writes skip both RAM allocation and SQLite I/O.
+    pub fn evict_cold_row(&mut self, name: &str, key: &str) -> usize {
+        if (!is_cold_boot_row(name, key) && !is_launch_boot_row(name, key))
+            || self.dirty_state.get(name).is_some_and(|m| m.contains_key(key))
+        {
+            return 0;
+        }
+        let Some(Namespace::Loaded { rows, .. }) = self.state.get_mut(name) else {
+            return 0;
+        };
+        let Some(val) = rows.get_mut(key) else {
+            return 0;
+        };
+        let StateVal::Present(text) = val else {
+            return 0;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let sum = (text.len(), twox_hash::XxHash3_64::oneshot(text.as_bytes()));
+            self.state_sums.entry(name.to_owned()).or_default().insert(key.to_owned(), sum);
+        }
+        let freed = text.len();
+        *val = StateVal::Stored;
+        freed
+    }
 }
 
 /// A read from memory.

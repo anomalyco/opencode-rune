@@ -72,14 +72,16 @@ pub fn trim_caches_active(keep_sessions: &[&str]) {
     tools::plain::retain_viewable_sessions(keep_sessions);
 }
 
-/// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code
-/// TLS caches (`projection`, `turn_cache`, `group_hash`, `stamp_cache`, `turn_of`, `VIEWABLE`).
+/// Trims inline tool diff TLS caches (`OPEN_DIFFS`, `CHAINED_DIFFS`, `DIFF_PREP_CACHE`) on tab switch.
+pub fn trim_diff_caches() { tools::trim_diff_caches(); }
+
+/// Immediately drops closed/hibernated `session_ids` from timeline and tool TLS caches.
 pub fn forget_sessions(session_ids: &[String]) {
     if session_ids.is_empty() {
         return;
     }
     timeline::forget_sessions(session_ids);
-    tools::plain::forget_viewable_sessions(session_ids);
+    tools::forget_sessions(session_ids);
 }
 pub mod user_parts;
 pub mod user_quotes;
@@ -484,8 +486,8 @@ pub trait TimelineHost: Sized + 'static {
         None
     }
     fn set_subagent_hover(&mut self, _call: Option<String>) {}
-    fn resolve_subagent<'a>(&'a self, _parent: &str, session: Option<&'a str>, _title: &str) -> Option<&'a str> {
-        session
+    fn resolve_subagent<'a>(&'a self, _parent: &str, target: activity::events::SubagentTarget<'a>) -> Option<&'a str> {
+        target.confirmed()
     }
     fn subagent_run(&self, _parent: &str, _call: &str, _child: Option<&str>, status: &ToolStatus) -> subagent_card::Run {
         subagent_card::Run::from_status(status)

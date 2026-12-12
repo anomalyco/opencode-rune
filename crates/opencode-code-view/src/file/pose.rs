@@ -113,11 +113,12 @@ impl CodeDocState {
             self.rev,
             self.keys_rev,
             self.pose_epoch,
+            self.hovered_line,
             self.wrap(),
             self.line_count(),
             self.digits(),
             m.view_w.get().to_bits(),
-            rune_kit::syntax::web_ready_generation(),
+            self.web_syntax_version(),
         )
             .hash(&mut h);
         h.finish()

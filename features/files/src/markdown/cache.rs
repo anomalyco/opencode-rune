@@ -15,12 +15,15 @@ use std::rc::{Rc, Weak};
 use rune::Live;
 use rustc_hash::FxHashSet;
 
+use super::index::fences::FenceSyntaxCache;
 use super::index::{HeadingEntry, VirtualDoc};
 use super::tables::TablePlanCache;
 use crate::frontmatter::Property;
 
-pub(super) use store::{evict_doc, evict_slot_id, prepare_doc, tls_estimated_bytes};
-pub use store::{has_trimmable_cache, rest_trim_cache};
+pub(crate) use store::{has_pending_fence_syntax, install_prebuilt_plan, step_pending_fence_syntax};
+pub(in crate::markdown) use store::enforce_budget_after_growth;
+pub(super) use store::{evict_slot_id, prepare_doc, tls_estimated_bytes};
+pub use store::{evict_doc, evict_session, has_trimmable_cache, rest_trim_cache};
 
 /// Resolves the cached [`PreparedDoc`] for rendered Find or heading navigation.
 pub(super) use self::prepare_doc as resolve_plan_for_nav;
@@ -325,6 +328,7 @@ pub(super) struct VirtualSlot {
     pub recall: Rc<DocRecall>,
     pub found: Rc<FoundCache>,
     pub tables: Rc<RefCell<TablePlanCache>>,
+    pub fences: Rc<RefCell<FenceSyntaxCache>>,
 }
 
 impl VirtualSlot {

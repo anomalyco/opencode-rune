@@ -73,8 +73,8 @@
 //!     `HeapSetInformation(NULL, HeapOptimizeResources, ...)` plus gated
 //!     `HeapCompact(GetProcessHeap(), 0)` under a shared 90 s process-wide compaction cooldown
 //!     (coordinated with `App::on_rest`) when user input has been quiet for `>= 2.0 s` and
-//!     either `Maintenance` excess `(anon - live)` `>= 16 MiB` / excess `(private_commit - live)`
-//!     `>= 48 MiB` / live drop `>= 8 MiB` or `Active` sharp live drop `>= 16 MiB` / excess
+//!     either `Maintenance` excess `(anon - live)` `>= 8 MiB` / excess `(private_commit - live)`
+//!     `>= 48 MiB` / live drop `>= 4 MiB` or `Active` sharp live drop `>= 16 MiB` / excess
 //!     `(anon - live)` `> 24 MiB` / excess `(private_commit - live)` `>= 48 MiB`.
 //!
 //! Intentionally kept strictly `full_rest`-only:
@@ -313,10 +313,18 @@ pub(super) fn run_tail_hooks(
     input_waiting: bool,
 ) {
     super::trim::trim_caches_post_sweep(s, mode);
+    crate::panels::trim_panel_root_cache(s, !matches!(mode, SweepMode::Active));
+    if mode.is_rest_or_maintenance() {
+        Tracked::untracked(&s.appearance_state.icons).trim_unused();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::surfaces::browser::rpc::trim_reconcile_scratch(s);
     match mode {
         SweepMode::FullRest => {
             storage_cold_trim::mark_trimmed();
             trim_session_view_tls(s, true);
+            rune_kit::markdown::trim_unused();
+            rune_kit::syntax::trim_unused();
             let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -423,7 +431,10 @@ fn run_quiet_cleanups(s: &mut App) {
 /// single atomic load when no Perf Panel holds an active sampling lease).
 pub(super) fn begin_maintenance_reclaim(mode: SweepMode) {
     if mode == SweepMode::Maintenance {
-        crate::shell::perf::process::note_maintenance_begin(rune::time::now());
+        crate::shell::perf::process::note_maintenance_begin(
+            rune::time::now(),
+            crate::shell::perf::process::MaintenanceReclaimKind::MaintenanceSweep,
+        );
     }
 }
 
@@ -486,6 +497,17 @@ pub(super) fn note_windows_input_activity() {
 #[cfg(target_os = "windows")]
 pub(super) fn can_windows_rest_compact() -> bool {
     win_optimize::can_rest_compact()
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn poll_windows_post_boot(s: &App, now: f64, input_waiting: bool) {
+    let launch_ready = matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready);
+    win_optimize::poll_post_boot(launch_ready, windows_input_quiet(s, now, input_waiting));
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn on_windows_view_closed() {
+    win_optimize::on_view_closed();
 }
 
 #[cfg(target_os = "windows")]

@@ -9,6 +9,7 @@ use std::{cell::RefCell, collections::VecDeque};
 use rune::Tx;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod bytes;
 mod drip;
 mod snap;
 mod wake;
@@ -139,8 +140,17 @@ impl Hold {
     }
 
     /// True when no streaming text parts are currently tracked by Adaptive Drip.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.drip.borrow().is_empty()
+    }
+
+    /// App-clock deadline of an armed Adaptive Drip wake, or `None` when disarmed.
+    #[inline]
+    pub fn next_wake_due(&self) -> Option<f64> {
+        match self.wake.get() {
+            WakeState::Armed { due, .. } => Some(due),
+            WakeState::Disarmed => None,
+        }
     }
 
     /// Narrow per-session drip progress stamp (`0` in O(1) for every idle or inactive tab).

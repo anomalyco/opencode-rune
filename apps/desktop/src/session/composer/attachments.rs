@@ -47,6 +47,10 @@ impl AttachmentsHost for App {
         crate::restore::draft_key(&self.route)
     }
 
+    fn active_server(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn live_server(&self) -> Option<Server> {
         match &*self.source {
             Source::Live { server, .. } => Some(server.clone()),
@@ -62,12 +66,31 @@ impl AttachmentsHost for App {
         self.suggest_edited();
     }
 
+    fn on_attachment_replaced(&mut self, file: &opencode_kit::model::Attachment, path: &str) {
+        let old = format!("attachment:{}", opencode_kit::prompt::inline_attachment_key(file));
+        if self.composer.pills().any(|(_, id)| id == old) {
+            let mut marks = self.composer.marks().to_vec();
+            for mark in &mut marks {
+                if let rune::Mark::Pill(id) = &mut mark.mark && *id == old {
+                    *id = format!("attachment:{}", opencode_kit::prompt::path_attachment_key(path));
+                }
+            }
+            self.composer.set_marks(marks);
+        }
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
+        self.suggest_edited();
+    }
+
     fn on_uploads_shown(&mut self) {
         crate::status_toast::uploads_shown(self);
     }
 
-    fn land_upload(&mut self, draft: Option<&str>, attachment: PathAttachment) {
-        App::land_upload(self, draft, attachment);
+    fn on_upload_auth_failed(&mut self, server: &opencode_kit::servers::ServerKey, status: u16, redirected: bool) {
+        crate::reconnect::upload_auth_failed(self, server, status, redirected);
+    }
+
+    fn land_upload(&mut self, server: &opencode_kit::servers::ServerKey, draft: Option<&str>, attachment: PathAttachment) {
+        App::land_upload(self, server, draft, attachment);
     }
 
     fn auto_focus_composer(&self, tx: &Tx) -> bool {

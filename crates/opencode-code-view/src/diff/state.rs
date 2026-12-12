@@ -125,7 +125,7 @@ impl DiffDocState {
                 }
             }
         }
-        if (self.state.only() != prev || attached) && self.find_open() { self.refind(); }
+        if !self.find_open() { self.find.clear_slab(); } else if self.state.only() != prev || attached { self.refind(); }
     }
 
     pub fn set_wrap(&mut self, wrap: bool) { if self.state.wrap() != wrap { self.heights.clear(); self.state.set_wrap(wrap); } }
@@ -151,6 +151,7 @@ impl DiffDocState {
         self.syntax.clear_files();
         self.heights.clear();
         self.overview.clear();
+        if !self.find_open() { self.find.clear_slab(); }
         let (s, (src, def)) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
         if !s.is_empty() || !src.is_empty() || !def.is_empty() { drop_off_ui((s, src, def)); }
         self.syntax.reset(16);
@@ -224,7 +225,7 @@ impl DiffDocState {
         if !s.is_empty() || !src.is_empty() || !def.is_empty() { drop_off_ui((s, src, def)); }
         self.heights.clear();
         self.syntax.reset(16);
-        if self.find_open() { self.refind(); }
+        if self.find_open() { self.refind(); } else { self.find.clear_slab(); }
         true
     }
 
@@ -262,7 +263,14 @@ impl DiffDocState {
 
     pub fn estimated_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
         let files = if !self.files().is_empty() && seen.insert(self.files_ptr()) { files_bytes(self.files()) } else { 0 };
-        files.saturating_add(self.syntax.attached_bytes()).saturating_add(self.syntax.chunks_bytes()).saturating_add(self.state.row_count() * 48).saturating_add(self.overview.estimated_bytes())
+        files
+            .saturating_add(self.syntax.attached_bytes())
+            .saturating_add(self.syntax.chunks_bytes())
+            .saturating_add(self.syntax.source_fingerprints_bytes())
+            .saturating_add(self.state.row_count() * 48)
+            .saturating_add(self.heights.estimated_bytes())
+            .saturating_add(self.find.estimated_bytes())
+            .saturating_add(self.overview.estimated_bytes())
     }
 }
 
