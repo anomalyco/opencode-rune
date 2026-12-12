@@ -169,9 +169,9 @@ impl Platform for Mac {
         let found = self.engine.found().ok_or_else(|| "No update to download".to_owned())?;
         let in_mem = self.staged.lock().ok().and_then(|slot| {
             let st = slot.as_ref()?;
-            Some((st.version.clone(), st.sha256.clone(), st.app.clone()))
+            Some((st.version.clone(), st.sha256.clone(), st.dir.clone(), st.app.clone()))
         });
-        if let Some((version, sha256, app)) = &in_mem
+        if let Some((version, sha256, _, app)) = &in_mem
             && version == &found.version
             && found.matches_sha256(sha256)
             && app.exists()
@@ -181,33 +181,36 @@ impl Platform for Mac {
         let mut persisted_base: Option<(String, String, PathBuf)> = None;
         if let Some(r) = read_staged_receipt(&self.engine.facts.updates) {
             let ready_dir = self.engine.facts.updates.join(&r.dir);
-            let verified_app = find_app_bundle(&ready_dir.join("unpacked")).ok().filter(|app| {
-                file_id(&app.join(&self.exe_rel)) == Some((r.exe_dev, r.exe_ino))
-                    && verify_bundle(app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper).is_ok()
-                    && bundle_info(app).is_ok_and(|info| info.version == r.version)
-            });
-            match verified_app {
-                Some(app) if found.matches_sha256(&r.sha256) && r.version == found.version => {
-                    let adopted = Staged { version: found.version.clone(), dir: ready_dir.clone(), app, sha256: r.sha256 };
-                    let prev = self.staged.lock().ok().and_then(|mut slot| slot.replace(adopted));
-                    if let Some(prev) = prev && prev.dir != ready_dir {
-                        std::fs::remove_dir_all(prev.dir).ok();
+            let owned_by_active = in_mem.as_ref().is_some_and(|(_, _, dir, _)| *dir == ready_dir);
+            if !owned_by_active {
+                let verified_app = find_app_bundle(&ready_dir.join("unpacked")).ok().filter(|app| {
+                    file_id(&app.join(&self.exe_rel)) == Some((r.exe_dev, r.exe_ino))
+                        && verify_bundle(app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper).is_ok()
+                        && bundle_info(app).is_ok_and(|info| info.version == r.version)
+                });
+                match verified_app {
+                    Some(app) if found.matches_sha256(&r.sha256) && r.version == found.version => {
+                        let adopted = Staged { version: found.version.clone(), dir: ready_dir.clone(), app, sha256: r.sha256 };
+                        let prev = self.staged.lock().ok().and_then(|mut slot| slot.replace(adopted));
+                        if let Some(prev) = prev && prev.dir != ready_dir {
+                            std::fs::remove_dir_all(prev.dir).ok();
+                        }
+                        eprintln!("updater: reused persisted staged bundle {}", found.version);
+                        return Ok(());
                     }
-                    eprintln!("updater: reused persisted staged bundle {}", found.version);
-                    return Ok(());
-                }
-                Some(app) if !found.matches_sha256(&r.sha256) => {
-                    persisted_base = Some((r.sha256, r.version, app));
-                }
-                _ => {
-                    clear_staged_receipt(&self.engine.facts.updates);
-                    std::fs::remove_dir_all(&ready_dir).ok();
+                    Some(app) if !found.matches_sha256(&r.sha256) => {
+                        persisted_base = Some((r.sha256, r.version, app));
+                    }
+                    _ => {
+                        clear_staged_receipt(&self.engine.facts.updates);
+                        std::fs::remove_dir_all(&ready_dir).ok();
+                    }
                 }
             }
         }
         let preferred_base = in_mem
-            .filter(|(_, _, app)| app.exists())
-            .map(|(version, sha256, app)| (sha256, version, app))
+            .filter(|(_, _, _, app)| app.exists())
+            .map(|(version, sha256, _, app)| (sha256, version, app))
             .or(persisted_base);
         let delta_base = preferred_base
             .as_ref()
