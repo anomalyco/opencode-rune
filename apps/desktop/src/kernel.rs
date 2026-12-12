@@ -686,9 +686,7 @@ struct DockMorphStamp {
     permission_sent: (u64, u64),
     composer_secrets: (u64, u64),
     settings: u64,
-    sessions_lineage: (u64, u64),
     dock: (u64, u64),
-    projects: u64,
     source: (u64, u64),
 }
 
@@ -707,25 +705,27 @@ fn dock_morph_stamp(s: &App) -> DockMorphStamp {
         permission_sent: (sl.cell_id(&crate::permission::PERMISSION_SENT), sl.version(&crate::permission::PERMISSION_SENT)),
         composer_secrets: (sl.cell_id(&crate::session::composer::secrets::COMPOSER_SECRETS), sl.version(&crate::session::composer::secrets::COMPOSER_SECRETS)),
         settings: Tracked::version(&s.settings),
-        sessions_lineage: crate::session_cost::sessions_lineage_version(s),
         dock: (sl.cell_id(&crate::question::QUESTION), sl.version(&crate::question::QUESTION)),
-        projects: Tracked::version(&s.projects),
         source: cell_tv(&s.source),
     }
 }
 
-/// Stamp-gates `permission::sync` + `dock_face_changed_since_stream` so steady frames skip
-/// redundant `dock_face_str()` evaluations.
+/// Stamp-gates `permission::sync` + `dock_face_changed_since_stream` when `pending` is empty
+/// so steady frames skip redundant `dock_face_str()` evaluations while non-empty pending queues
+/// always reconcile `auto_accepts()` eligibility.
 fn poll_dock_morph(s: &mut App, tx: &mut rune::Tx) -> bool {
-    let cur = dock_morph_stamp(s);
-    if s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.get() == Some(cur) {
-        return false;
+    if rune::Tracked::untracked(&s.pending).is_empty() {
+        let cur = dock_morph_stamp(s);
+        if s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.get() == Some(cur) {
+            return false;
+        }
     }
     session_view::dock::permission::sync(s);
     if s.dock_face_changed_since_stream() {
         s.morph(tx);
     }
-    s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.set(Some(dock_morph_stamp(s)));
+    let next = rune::Tracked::untracked(&s.pending).is_empty().then(|| dock_morph_stamp(s));
+    s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.set(next);
     false
 }
 

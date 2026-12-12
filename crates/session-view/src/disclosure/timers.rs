@@ -52,7 +52,7 @@ impl Clone for WakeCell {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WakeEvent {
-    Sync(Option<f64>),
+    Sync { now: Option<f64>, due: Option<f64> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,14 +63,16 @@ enum WakeEffect {
 }
 
 impl WakeState {
-    fn step(&mut self, WakeEvent::Sync(due): WakeEvent) -> WakeEffect {
+    fn step(&mut self, WakeEvent::Sync { now, due }: WakeEvent) -> WakeEffect {
         match (*self, due) {
             (Self::Disarmed, None) => WakeEffect::None,
             (Self::Armed { key, .. }, None) => {
                 *self = Self::Disarmed;
                 WakeEffect::Cancel(key)
             }
-            (Self::Armed { due: armed, .. }, Some(next)) if (armed - next).abs() <= 1e-6 => {
+            (Self::Armed { due: armed, .. }, Some(next))
+                if armed.to_bits() == next.to_bits() && now.is_none_or(|t| t + 1e-9 < armed) =>
+            {
                 WakeEffect::None
             }
             (Self::Armed { key, .. }, Some(next)) => {
@@ -129,7 +131,7 @@ impl Timers {
                 self.earliest_due.set(EarliestDue::Known(updated));
             }
             (Some(_), _, _) => self.earliest_due.set(EarliestDue::Unknown),
-            (None, _, EarliestDue::Unknown) => {}
+            (None, None, _) | (None, Some(_), EarliestDue::Unknown) => {}
         }
     }
 
@@ -174,12 +176,13 @@ impl Timers {
         due
     }
 
-    /// Reconciles this instance's keyed wake against `due` (`None` cancels an armed wake; steady
-    /// disarmed or already-matching frames perform zero `Tx` calls and zero allocations).
+    /// Reconciles this instance's keyed wake against `due` (`None` cancels an armed wake;
+    /// when `now` is given, a consumed wake with `now + 1e-9 >= armed` is re-armed rather than
+    /// deduplicated).
     #[inline]
-    pub(super) fn sync_wake(&self, due: Option<f64>, tx: &mut Tx) {
+    pub(super) fn sync_wake(&self, now: Option<f64>, due: Option<f64>, tx: &mut Tx) {
         let mut state = self.wake.0.get();
-        let effect = state.step(WakeEvent::Sync(due));
+        let effect = state.step(WakeEvent::Sync { now, due });
         match effect {
             WakeEffect::None => {}
             WakeEffect::WakeAt(key, target) => {

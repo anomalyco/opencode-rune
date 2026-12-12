@@ -328,7 +328,7 @@ impl Disclosures {
     #[inline]
     fn next_due(&self) -> Option<f64> { self.3.earliest_due(&self.0) }
     #[inline]
-    fn sync_wake(&self, tx: &mut Tx) { self.3.sync_wake(self.next_due(), tx); }
+    fn sync_wake(&self, now: Option<f64>, tx: &mut Tx) { self.3.sync_wake(now, self.next_due(), tx); }
 }
 
 impl Extend<String> for Disclosures {
@@ -364,10 +364,10 @@ pub fn open_tail_secs(k: &Knobs) -> f64 {
     2.0 * crate::knobs::secs(k, &crate::knobs::ROW_GROWTH)
 }
 
-fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, effects: Effects<Effect>) {
+fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, now: Option<f64>, effects: Effects<Effect>) {
     for effect in effects {
         match effect {
-            Effect::WakeAt(_) => if let Some(tx) = tx.as_deref_mut() { s.expanded().sync_wake(tx); },
+            Effect::WakeAt(_) => if let Some(tx) = tx.as_deref_mut() { s.expanded().sync_wake(now, tx); },
             Effect::ClearTail { session, group } => s.ends().recall.marks(&session).clear_tail_anchor(&group),
             Effect::SettleTail { session, group, rise } => {
                 s.note_tail_settled(&session);
@@ -390,7 +390,7 @@ pub fn toggle_expanded<S: TimelineHost>(s: &mut S, key: &str) -> bool {
     let opening = !s.expanded().contains(key);
     let sid = s.active_session_id().map(str::to_owned);
     let fx = s.expanded_mut().step_for(sid.as_deref(), key, if opening { Event::Open } else { Event::Forget });
-    apply_effects(s, None, fx);
+    apply_effects(s, None, None, fx);
     s.expanded().set_fold_mask(key, !opening, false);
     opening
 }
@@ -408,7 +408,7 @@ pub fn set_open<S: TimelineHost>(s: &mut S, key: &str, open: bool) { shut_or_ope
 fn shut_or_open<S: TimelineHost>(s: &mut S, key: &str, open: bool, default_open: bool) {
     let sid = s.active_session_id().map(str::to_owned);
     let fx = s.expanded_mut().step_for(sid.as_deref(), key, if open { Event::Open } else { Event::Shut { default_open } });
-    apply_effects(s, None, fx);
+    apply_effects(s, None, None, fx);
     s.expanded().set_fold_mask(key, !open, false);
 }
 
@@ -669,7 +669,7 @@ fn fold_to<S: TimelineHost>(s: &mut S, key: &str, opening: bool, default_open: b
     // The fold's own wake comes from `poll`, which runs after every event.
     let sid = s.active_session_id().map(str::to_owned);
     let fx = s.expanded_mut().step_for(sid.as_deref(), key, event);
-    apply_effects(s, None, fx);
+    apply_effects(s, None, None, fx);
     s.expanded().set_fold_mask(key, !opening, true);
     opening
 }
@@ -731,9 +731,10 @@ pub(crate) fn press_group_lazy<S: TimelineHost>(
         };
         let owner = session.map(str::to_owned).or_else(|| s.active_session_id().map(str::to_owned));
         if let (Some(skip), Some(sid)) = (skip.filter(|&n| n > 0), owner.as_deref()) {
-            let until = s.clock() + open_tail_secs(s.knobs());
+            let now = s.clock();
+            let until = now + open_tail_secs(s.knobs());
             let fx = s.expanded_mut().step_for(Some(sid), key, Event::OpenTail { session: sid, until, skip });
-            apply_effects(s, Some(tx), fx);
+            apply_effects(s, Some(tx), Some(now), fx);
             // Land the sticky header's opaque `bg_base` fill immediately so rising steps never bleed.
             tx.color_motion(Spring::NONE);
             return;
@@ -764,15 +765,15 @@ pub fn collapse_group<S: TimelineHost>(key: String) -> impl Fn(&mut S, &mut Tx) 
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     let expanded = s.expanded();
     let Some(due) = expanded.next_due() else {
-        expanded.3.sync_wake(None, tx);
+        expanded.3.sync_wake(Some(now), None, tx);
         return false;
     };
     if now + 1e-9 < due {
-        expanded.3.sync_wake(Some(due), tx);
+        expanded.3.sync_wake(Some(now), Some(due), tx);
         return false;
     }
     let effects = s.expanded_mut().step("", Event::Tick { now });
-    apply_effects(s, Some(tx), effects);
-    s.expanded().sync_wake(tx);
+    apply_effects(s, Some(tx), Some(now), effects);
+    s.expanded().sync_wake(Some(now), tx);
     true
 }
