@@ -145,8 +145,13 @@ pub fn view<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, id: &str, pro
         .on_input_key(|s: &mut H, ev, tx| crate::key(s, ev, tx));
 
     let trailing: Vec<El> = remote.into_iter().collect();
-    let mut list = pop::List::new("connect-models-list", LIST).stuck_headers(p);
     let multi = group_count > 1;
+    // One provider has no header to start right under the hairline, so its rows start 6 pt
+    // below it (`[data-slot=search-list-results]:!pt-1.5`, connected-models.tsx). The room is
+    // the list's own, counted in its height: a padding on the scroll ate into the rows and
+    // scrolled a list that fits.
+    let list = pop::List::new("connect-models-list", LIST).stuck_headers(p);
+    let mut list = if multi { list } else { list.pad_top(LIST.inset) };
     let mut last_group = "";
     for r in &rows {
         if multi && r.provider.id != last_group {
@@ -191,7 +196,6 @@ pub fn view<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, id: &str, pro
     }
 
     let results = list.build("connect-models-scroll", f32::MAX).shrink().min_h(0.0);
-    let results = if multi { results } else { results.pt(6.0) };
 
     col()
         .key("connect-body")

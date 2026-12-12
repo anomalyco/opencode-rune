@@ -260,6 +260,14 @@ impl List {
         self
     }
 
+    /// `top` points above the first row or header, counted in the list's height so the scroll
+    /// still fits its rows (a padding on the scroll itself would eat into them and scroll).
+    pub fn pad_top(mut self, top: f32) -> Self {
+        self.h += top - self.top;
+        self.top = top;
+        self
+    }
+
     pub fn row(&mut self, e: El) {
         let h = self.look.row_h;
         self.push(e, h);
