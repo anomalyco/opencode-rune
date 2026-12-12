@@ -36,13 +36,16 @@ use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
-pub use self::comes_back::{on_location_shutdown, person_came};
+pub use self::comes_back::{on_browser_plugin_changed, on_location_shutdown, person_came};
 use self::effects::apply_batch_effects;
 /// True when `browser.poll` ingested CDP events, dropped events, or advanced the renderer epoch
 /// earlier in this same tick (even if `browser.poll` returned `changed == false`), preventing
 /// `SKIP_BROWSER_RPC_QUIET` from deferring same-tick CDP delivery.
 #[inline]
 pub(crate) fn has_same_tick_browser_events(app: &App) -> bool {
+    if !app.live() || !app.browser_rpc_enabled() {
+        return false;
+    }
     let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
     host.has_cdp_events()
@@ -291,6 +294,9 @@ pub fn on_sse_connected(app: &mut App, server_key: &ServerKey) {
             st.server_verdicts.remove(server_key);
         }
     }
+    if !app.browser_rpc_enabled() {
+        return;
+    }
     collect_and_apply_session_effects(
         app,
         server_key,
@@ -308,11 +314,17 @@ pub fn on_plugin_updated(app: &mut App, server_key: &ServerKey) {
         st.probe_gen = st.probe_gen.saturating_add(1);
         st.server_verdicts.remove(server_key);
     }
+    if !app.browser_rpc_enabled() {
+        return;
+    }
     collect_and_apply_session_effects(app, server_key, |_| true, || AttachEvent::PluginUpdated);
 }
 
 /// Routes an SSE `rpc.experimental.browser.control` frame to the owning attachment in O(1) via `EventRouter`.
 pub fn on_control_event(app: &mut App, server_key: &ServerKey, data: &Value) {
+    if !app.browser_rpc_enabled() {
+        return;
+    }
     let Some(conn_id) = data.get("connectionID").and_then(Value::as_str) else { return };
     let target = {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
@@ -355,6 +367,9 @@ pub fn on_control_event(app: &mut App, server_key: &ServerKey, data: &Value) {
 
 /// Called when `session.created`, `session.moved`, or `session.deleted` arrives over SSE.
 pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, session_id: &str) {
+    if !app.browser_rpc_enabled() {
+        return;
+    }
     let event = match ty {
         "session.created" => AttachEvent::SessionCreated,
         "session.moved" => AttachEvent::SessionMoved,
@@ -452,6 +467,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
     if stamp::is_dormant_poll(app) {
         return false;
+    }
+    if !app.live() || !app.browser_rpc_enabled() {
+        return comes_back::deactivate_if_active(app);
     }
     let started = Instant::now();
     let now = started;
