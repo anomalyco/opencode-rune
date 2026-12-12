@@ -126,12 +126,11 @@ pub(super) fn sync_side_restore(host: &mut dyn RestoreHost, prev: Option<Restore
             let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
             let snap = host.take_side_resize_only(&is_hot);
             let r = host.restore();
-            let resize_only_ok = !newly_hydrated && !hot_changed && r.side_rest_stamp.get().is_some()
-                && snap.zip(r.side_rest_ver.get()).is_some_and(|((cv, cb, all_hot), (pv, pb))| {
-                    all_hot && cv.checked_sub(pv).is_some_and(|dv| cb.checked_sub(pb) == Some(dv))
-                });
+            // Mutating an already-hot session's side panel cannot change `side.rest`; only
+            // hydration, a change in the hot session set, or an invalidated baseline can alter it.
+            let skip_rest = !newly_hydrated && !hot_changed && r.side_rest_stamp.get().is_some();
             let ver = snap.map(|(cv, cb, _)| (cv, cb));
-            if resize_only_ok {
+            if skip_rest {
                 if ver.is_some() { r.side_rest_ver.set(ver); }
             } else {
                 // `side_stamp_where(&is_rest)` filters `sessions` by `!is_hot(k)`, so any session

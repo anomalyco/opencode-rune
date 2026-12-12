@@ -12,6 +12,8 @@
 //! else) is joined off the UI thread, writes made meanwhile are handed to it, and every window is
 //! woken to take what the packet didn't hold (closed tabs, the other drafts, prompt history).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod json_writer;
 mod notice;
 mod queued;
 
@@ -332,6 +334,10 @@ fn with<R>(ready: impl FnOnce(&Storage) -> R, booting: impl FnOnce(&BootPacket, 
 /// A `state` value (JSON text): `name` is Desktop's storage name (`opencode.global.dat`, a
 /// window's `opencode.window.<id>.dat`, `plugin.file`), `key` its key.
 pub fn text(name: &str, key: &str) -> Option<Arc<str>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pending) = json_writer::pending_text(name, key) {
+        return Some(pending);
+    }
     with(|s| s.state().text(name, key), |boot, queued| queued.current_state(boot, name, key))
 }
 
@@ -342,7 +348,13 @@ pub fn text_fresh(name: &str, key: &str) -> Option<Arc<str>> {
     with(|s| s.state().text_fresh(name, key), |boot, queued| queued.current_state(boot, name, key))
 }
 
-pub fn json(name: &str, key: &str) -> Option<Value> { serde_json::from_str(&text(name, key)?).ok() }
+pub fn json(name: &str, key: &str) -> Option<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pending) = json_writer::pending_json(name, key) {
+        return Some(pending);
+    }
+    serde_json::from_str(&text(name, key)?).ok()
+}
 
 /// Outcome of reading one JSON state row with cold backing-storage fallback.
 pub enum ColdJson {
@@ -355,6 +367,10 @@ pub enum ColdJson {
 /// evicted (`StateVal::Stored`). Distinguishes confirmed absence from timeout/offline failure.
 /// For background worker threads only (`terminal-saves`).
 pub fn json_cold(name: &str, key: &str) -> ColdJson {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pending) = json_writer::pending_json(name, key) {
+        return ColdJson::Present(pending);
+    }
     let cold = with(
         |s| s.state().read_cold(name, key),
         |boot, queued| match queued.current_state(boot, name, key) {
@@ -374,6 +390,17 @@ pub fn json_cold(name: &str, key: &str) -> ColdJson {
 /// Sets `name`/`key` to `value` (JSON text). An unchanged value writes nothing.
 pub fn set(name: &str, key: &str, value: String) { put(name, key, Some(Arc::from(value))); }
 pub fn set_json(name: &str, key: &str, value: &Value) { set(name, key, value.to_string()); }
+/// Sets `name`/`key` to `value`, serializing JSON off the UI thread on native builds.
+pub fn set_json_owned(name: &str, key: &str, value: Value) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        json_writer::enqueue(name, key, value);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        set(name, key, value.to_string());
+    }
+}
 pub fn delete(name: &str, key: &str) { put(name, key, None); }
 
 /// Atomically claims `name`/`key` via synchronous SQLite CAS (`BEGIN IMMEDIATE`) when
@@ -411,6 +438,17 @@ pub fn set_and_commit(name: &str, key: &str, value: String) {
 }
 
 fn put(name: &str, key: &str, value: Option<Arc<str>>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        json_writer::put_sync(name, key, value);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        put_raw(name, key, value);
+    }
+}
+
+fn put_raw(name: &str, key: &str, value: Option<Arc<str>>) {
     with(
         |s| match &value {
             Some(v) => { s.state().set(name, key, v.clone()); }
@@ -424,13 +462,20 @@ fn put(name: &str, key: &str, value: Option<Arc<str>>) {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn flush_ready_nonblocking(reason: FlushReason) {
+    if let Some(storage) = ready_storage() {
+        storage.flush(reason, Duration::ZERO);
+    }
+}
+
 /// Changes part of a JSON value shared by several owners (`layout`, `server`): `f` edits the
 /// stored value (an object when absent), and it's written only when it changed.
 pub fn update(name: &str, key: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
     let before = json(name, key).filter(Value::is_object).unwrap_or_else(|| Value::Object(Default::default()));
     let mut after = before.clone();
     if let Some(map) = after.as_object_mut() { f(map); }
-    if after != before { set_json(name, key, &after); }
+    if after != before { set_json_owned(name, key, after); }
 }
 
 /// A document's JSON text (drafts, prompt history); `None` when absent, `Pending` while it waits
@@ -485,7 +530,7 @@ pub fn window_ids() -> Option<Vec<String>> {
     Some(ids.into_iter().filter(|id| !id.is_empty()).collect())
 }
 
-pub fn save_window_ids(ids: &[String]) { set_json("opencode.settings", "windowIds", &serde_json::json!(ids)); }
+pub fn save_window_ids(ids: &[String]) { set_json_owned("opencode.settings", "windowIds", serde_json::json!(ids)); }
 
 /// Window `id`'s frame as last saved.
 #[cfg(not(target_arch = "wasm32"))]
@@ -503,11 +548,19 @@ pub fn set_frame(id: &str, frame: WindowFrame) {
 }
 
 /// Every stored key of `name` (including cold evicted lazy plugin rows); none while unloaded.
-pub fn keys(name: &str) -> Option<Vec<String>> { with(|s| s.state().keys(name), |_, _| None) }
+pub fn keys(name: &str) -> Option<Vec<String>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    json_writer::drain();
+    with(|s| s.state().keys(name), |_, _| None)
+}
 
 /// Every row of a namespace the first frame doesn't draw (`plugin.terminal`); none until it's loaded
 /// (`StateStore::load`, through [`with_storage`]).
-pub fn items(name: &str) -> Option<Vec<(String, Arc<str>)>> { with(|s| s.state().items(name), |_, _| None) }
+pub fn items(name: &str) -> Option<Vec<(String, Arc<str>)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    json_writer::drain();
+    with(|s| s.state().items(name), |_, _| None)
+}
 
 /// Whether this run keeps its state in memory by design (headless, fixtures): everything is there.
 pub fn in_memory() -> bool {
@@ -527,6 +580,10 @@ pub fn is_loading_state(name: &str) -> bool { with(|s| s.state().is_loading(name
 /// A plugin's value (a `plugin.<id>` row): from memory, or before stage B from the boot packet;
 /// `Pending` when neither has it yet (a namespace not loaded, a value too large for the record).
 pub fn plugin_value(name: &str, key: &str) -> Lookup {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pending) = json_writer::pending_text(name, key) {
+        return Lookup::Ready(Some(pending));
+    }
     with(
         |s| s.state().get(name, key),
         |boot, queued| queued.state(name, key).map_or_else(|| boot.plugin_value(name, key), Lookup::Ready),
@@ -586,12 +643,15 @@ pub fn with_storage(f: impl FnOnce(&Storage) + Send + 'static) {
 /// Window `id` closed for good: its frame, tabs, panes and drafts go (Desktop's `registry.closed`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn forget_window(id: &str) {
+    json_writer::drain();
     with(|s| { s.windows().forget(id); s.commit_soon(); }, |_, queued| queued.forgotten.push(id.to_owned()));
 }
 
 /// Window `id`'s own namespace (`opencode.window.<id>.dat`), every row of it: what the packet
 /// holds before stage B, everything after.
 pub fn window_rows(id: &str) -> BTreeMap<String, Arc<str>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    json_writer::drain();
     let name = opencode_storage::window_namespace(id);
     with(
         |s| s.state().items(&name).unwrap_or_default().into_iter().collect(),
@@ -632,6 +692,15 @@ const QUIT_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lands every queued write. `wait`: block until it's durable (close, quit, session end), else
 /// ask the writer and go on (a window hidden).
 pub fn flush(reason: FlushReason, wait: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !wait
+        && !matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart)
+        && json_writer::enqueue_flush(reason)
+    {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    json_writer::drain();
     if matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart) {
         send(Event::Quit);
         let guard = lock();
@@ -660,6 +729,7 @@ pub fn boot_writes_drained() -> bool {
 /// and the writer confirmed either a clean state or committed rows).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn flush_confirmed(reason: FlushReason) -> bool {
+    json_writer::drain();
     let Some(storage) = ready_storage() else { return false };
     let report = storage.flush(reason, Duration::from_secs(2));
     !report.timed_out && opencode_storage::write_trouble().is_none() && (report.clean || report.rows > 0)

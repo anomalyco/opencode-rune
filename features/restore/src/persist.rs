@@ -224,7 +224,7 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
 fn save_window_if_changed(host: &mut dyn RestoreHost, key: &'static str, value: Value) {
     let digest = digest_value(&value);
     if host.restore().written.borrow().keys.get(key) != Some(&digest) {
-        doc::save_window_key(host, key, &value);
+        doc::save_window_key_owned(host, key, value);
         host.restore().written.borrow_mut().keys.insert(key, digest);
     }
 }
@@ -262,7 +262,7 @@ fn save_global_if_changed(host: &mut dyn RestoreHost, key: &'static str, value: 
                 }
             });
         }
-        _ => host.storage_set_json(GLOBAL, key, &value),
+        _ => host.storage_set_json_owned(GLOBAL, key, value),
     }
     host.restore().written.borrow_mut().keys.insert(key, digest);
 }
@@ -479,6 +479,7 @@ fn poll_restore_debounced_with(
         current: v,
         persisted,
         deferred_ready,
+        busy: host.persist_frame_busy(),
         now,
     };
     match step_cell(&host.restore().debounce, event, PersistDebounce::step) {
