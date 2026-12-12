@@ -13,12 +13,13 @@ use crate::tools::details::assistant_parts;
 const VIEWABLE_KEPT: usize = 32;
 #[cfg(target_arch = "wasm32")]
 const VIEWABLE_KEPT: usize = 4;
-/// Total heap byte ceiling for cached `VIEWABLE` sets (`2 MiB`); single entries above this cap
-/// are skipped rather than pinned in TLS.
+/// Total retained heap byte ceiling for `VIEWABLE` (`2 MiB`), including the backing `entries`
+/// vector, session string capacities, full hash-table bucket/control allocations, and boxed
+/// call-id strings. Single entries above this cap are kept only transiently for the active pass.
 const VIEWABLE_MAX_BYTES: usize = 2 << 20;
 
 /// `(source, session)`, transcript version, viewable `execute` call ids (frozen `Box<str>` ids
-/// in an `FxHashSet`; call ids come from the app's own server), and retained heap byte count.
+/// in an `FxHashSet`; call ids come from the app's own server), and per-entry heap byte count.
 struct ViewableEntry {
     source: u64,
     session: String,
@@ -35,6 +36,27 @@ struct ViewableCache {
 impl ViewableCache {
     const fn new() -> Self {
         Self { entries: Vec::new(), total_bytes: 0 }
+    }
+
+    /// Exact retained heap bytes reported by [`viewable_cache_bytes`] and enforced against
+    /// [`VIEWABLE_MAX_BYTES`]: backing `entries` vector allocation plus all per-entry heap bytes.
+    fn retained_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ViewableEntry>())
+            .saturating_add(self.total_bytes)
+    }
+
+    fn projected_bytes_after_push(&self, next_entry_bytes: usize) -> usize {
+        let next_cap = if self.entries.len() < self.entries.capacity() {
+            self.entries.capacity()
+        } else {
+            self.entries.capacity().saturating_mul(2).max(4)
+        };
+        next_cap
+            .saturating_mul(std::mem::size_of::<ViewableEntry>())
+            .saturating_add(self.total_bytes)
+            .saturating_add(next_entry_bytes)
     }
 
     fn clear(&mut self) {
@@ -62,17 +84,64 @@ impl ViewableCache {
     }
 
     fn trim_to_budget(&mut self, max_entries: usize, max_bytes: usize) {
-        while (self.entries.len() > max_entries || self.total_bytes > max_bytes)
+        while (self.entries.len() > max_entries || self.retained_bytes() > max_bytes)
             && !self.entries.is_empty()
         {
             self.remove_at(0);
+            if self.entries.is_empty() {
+                self.entries.shrink_to_fit();
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
         }
     }
 }
 
+/// Non-persistent single-pass cache for an oversized (`> 2 MiB`) transcript so per-tool loops
+/// stay O(N) during a render pass and retain 0 B in persistent TLS once the pass exits.
+struct TransientViewable {
+    source: u64,
+    session: String,
+    version: u64,
+    ids: rustc_hash::FxHashSet<Box<str>>,
+}
+
+/// Scoped guard enabling single-pass reuse of oversized uncached `VIEWABLE` sets; dropping the
+/// outermost guard releases the transient set immediately.
+#[must_use]
+pub(crate) struct ViewablePass;
+
+impl Drop for ViewablePass {
+    fn drop(&mut self) {
+        TRANSIENT.with_borrow_mut(|(depth, slot)| {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                *slot = None;
+            }
+        });
+    }
+}
+
+pub(crate) fn enter_viewable_pass() -> ViewablePass {
+    TRANSIENT.with_borrow_mut(|(depth, _)| *depth += 1);
+    ViewablePass
+}
+
 fn entry_bytes(session_cap: usize, ids: &rustc_hash::FxHashSet<Box<str>>) -> usize {
-    let set_bytes = ids
-        .capacity()
+    // `hashbrown` allocates power-of-two buckets (max load factor 7/8): account for full backing
+    // table buckets plus control bytes and boxed call-id strings.
+    let buckets = if ids.capacity() == 0 {
+        0
+    } else {
+        ids.capacity()
+            .saturating_mul(8)
+            .div_ceil(7)
+            .max(4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+    };
+    let set_bytes = buckets
         .saturating_mul(std::mem::size_of::<Box<str>>() + 1)
         .saturating_add(ids.iter().fold(0usize, |a, s| a.saturating_add(s.len())));
     session_cap.saturating_add(set_bytes)
@@ -81,6 +150,7 @@ fn entry_bytes(session_cap: usize, ids: &rustc_hash::FxHashSet<Box<str>>) -> usi
 thread_local! {
     static VIEWABLE: RefCell<ViewableCache> = const { RefCell::new(ViewableCache::new()) };
     static VIEWABLE_REST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRANSIENT: RefCell<(usize, Option<TransientViewable>)> = const { RefCell::new((0, None)) };
 }
 
 fn is_viewable_execute(part: &opencode_kit::model::Part) -> Option<&str> {
@@ -111,6 +181,7 @@ pub(in crate::tools) fn viewable_rest_trim(keep_sessions: Option<&[&str]>) {
                     }
                     keep
                 });
+                c.entries.shrink_to_fit();
                 c.trim_to_budget(VIEWABLE_KEPT, VIEWABLE_MAX_BYTES);
             }
             None => {
@@ -136,14 +207,7 @@ pub(in crate::tools) fn forget_viewable_sessions(ids: &[String]) {
 }
 
 pub(in crate::tools) fn viewable_cache_bytes() -> usize {
-    VIEWABLE.with(|cell| {
-        cell.try_borrow().map_or(0, |c| {
-            c.entries
-                .capacity()
-                .saturating_mul(std::mem::size_of::<ViewableEntry>())
-                .saturating_add(c.total_bytes)
-        })
-    })
+    VIEWABLE.with(|cell| cell.try_borrow().map_or(0, |c| c.retained_bytes()))
 }
 
 /// Whether parent `execute` call `id` has finished streaming non-empty code (`canViewExecuteCode`,
@@ -162,6 +226,16 @@ pub(in crate::tools) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id:
     let Some(ver) = s.transcript_version(session).filter(|_| source != 0) else {
         return s.with_transcript(session, |t| assistant_parts(t).any(|p| is_viewable_execute(p) == Some(id))).unwrap_or(false);
     };
+    if let Some(hit) = TRANSIENT.with_borrow(|(depth, slot)| {
+        if *depth == 0 {
+            return None;
+        }
+        slot.as_ref()
+            .filter(|t| t.source == source && t.version == ver && t.session == session)
+            .map(|t| t.ids.contains(id))
+    }) {
+        return hit;
+    }
     if let Some(hit) = VIEWABLE.with_borrow_mut(|cache| {
         let pos = cache.entries.iter().position(|e| e.source == source && e.session == session)?;
         if cache.entries[pos].version == ver {
@@ -181,17 +255,27 @@ pub(in crate::tools) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id:
         return false;
     };
     let hit = ids.contains(id);
-    if entry_bytes(session.len(), &ids) <= VIEWABLE_MAX_BYTES {
-        let session_owned = session.to_owned();
-        let bytes = entry_bytes(session_owned.capacity(), &ids);
-        if bytes <= VIEWABLE_MAX_BYTES {
-            VIEWABLE.with_borrow_mut(|cache| {
-                cache.retain_matching(|e| !(e.source == source && e.session == session));
-                while (cache.entries.len() >= KEPT || cache.total_bytes.saturating_add(bytes) > VIEWABLE_MAX_BYTES)
-                    && !cache.entries.is_empty()
-                {
-                    cache.remove_at(0);
+    let session_owned = session.to_owned();
+    let bytes = entry_bytes(session_owned.capacity(), &ids);
+    let mut pending = Some((session_owned, ids));
+    if std::mem::size_of::<ViewableEntry>().saturating_add(bytes) <= VIEWABLE_MAX_BYTES {
+        VIEWABLE.with_borrow_mut(|cache| {
+            cache.retain_matching(|e| !(e.source == source && e.session == session));
+            while (cache.entries.len() >= KEPT || cache.projected_bytes_after_push(bytes) > VIEWABLE_MAX_BYTES)
+                && !cache.entries.is_empty()
+            {
+                cache.remove_at(0);
+                if cache.entries.is_empty() {
+                    cache.entries.shrink_to_fit();
                 }
+            }
+            if cache.entries.is_empty() && cache.projected_bytes_after_push(bytes) > VIEWABLE_MAX_BYTES {
+                cache.entries.reserve_exact(1);
+            }
+            if cache.entries.len() < KEPT
+                && cache.projected_bytes_after_push(bytes) <= VIEWABLE_MAX_BYTES
+                && let Some((session_owned, ids)) = pending.take()
+            {
                 cache.total_bytes = cache.total_bytes.saturating_add(bytes);
                 cache.entries.push(ViewableEntry {
                     source,
@@ -200,8 +284,22 @@ pub(in crate::tools) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id:
                     ids,
                     bytes,
                 });
-            });
-        }
+            } else if cache.entries.is_empty() {
+                cache.entries.shrink_to_fit();
+            }
+        });
+    }
+    if let Some((session_owned, ids)) = pending {
+        TRANSIENT.with_borrow_mut(|(depth, slot)| {
+            if *depth > 0 {
+                *slot = Some(TransientViewable {
+                    source,
+                    session: session_owned,
+                    version: ver,
+                    ids,
+                });
+            }
+        });
     }
     hit
 }
