@@ -134,6 +134,7 @@ pub(super) fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut
                         let text_cow = text.as_cow();
                         let effects = d.step(DripEvent {
                             text: &text_cow,
+                            epoch: t.text_append_proof(mi, pi).map(|p| p.epoch.get()),
                             live: d.role.is_live(),
                             superseded: d.role.is_superseded(),
                             instant,
@@ -234,7 +235,7 @@ pub(super) fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut
             if text.is_blank() {
                 if let Some(d) = drip_mut(&mut drip, sid, &a.id, i) && d.last_len > 0 {
                     Hold::unmark_seen(&mut seen, sid, &a.id, i);
-                    let _ = d.step(DripEvent { text: "", live: false, superseded: false, instant: true, coalesce: false, now, step_dt });
+                    let _ = d.step(DripEvent { text: "", epoch: None, live: false, superseded: false, instant: true, coalesce: false, now, step_dt });
                     tail_stepped = true;
                 }
                 continue;
@@ -262,7 +263,8 @@ pub(super) fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut
             let was_draining = d.shown < d.last_len;
             d.message = mi;
             d.role = DripRole::from_flags(part_live, superseded);
-            let effects = d.step(DripEvent { text: &text_cow, live: part_live, superseded, instant, coalesce, now, step_dt });
+            let epoch = t.text_append_proof(mi, i).map(|p| p.epoch.get());
+            let effects = d.step(DripEvent { text: &text_cow, epoch, live: part_live, superseded, instant, coalesce, now, step_dt });
             tail_stepped |= created_behind || effects.shown_changed || (!coalesce && (d.shown < d.last_len) != was_draining);
             if let Some(w) = effects.next_wake {
                 next = next.min(w);

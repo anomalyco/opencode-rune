@@ -110,7 +110,7 @@ impl CodeWrap {
 /// Scans only CommonMark fence opening lines (backtick or tilde fences after optional container prefix)
 /// for a `mermaid` language tag or HTML/backslash escape (`&` / `\\`, e.g. `merm&#97;id`),
 /// skipping prose scans and avoiding `diagram_frame` wiring on regular code blocks.
-pub(super) fn may_have_mermaid_diagram(s: &str) -> bool {
+pub(crate) fn may_have_mermaid_diagram(s: &str) -> bool {
     for line in s.lines() {
         let mut rest = line.as_bytes();
         while let Some(&b) = rest.first() {

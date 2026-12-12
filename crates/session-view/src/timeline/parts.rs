@@ -643,6 +643,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
     let msg_rc: Option<std::rc::Rc<str>> = message.map(std::rc::Rc::from);
     let make_media = || Some(crate::images::markdown::MdMedia { message: msg_rc.clone(), scope: Some(std::rc::Rc::from(row_key)), ..crate::images::md_media(s, session) });
     let hints = scan.map(super::row_height::TextScan::markdown_hints);
+    let animate = s.smooth_timeline() && !s.software_decorative_reduced() && !s.reduced_motion();
     // A reply with a ```ui outline in it draws it as parts (`genui`); any other takes this path.
     let render = |body: &str, section_hits, highlights| -> (El, f32, f32) {
         if scan.is_none_or(|sc| super::row_build::scan_may_have_ui(sc, streaming, body))
@@ -653,7 +654,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
         let (style, bool_code_ov, row_max_w, row_pl) = table_bleed_style(s, p, body, allow_bleed, scan);
         if streaming && section_hits.is_none()
             && let Some(split_el) = super::stream_prefix::try_render_split(
-                s, p, session, row_key, body, fade, message, prompt, scan, &tips, stream_key,
+                s, p, session, row_key, body, fade, animate, message, prompt, scan, &tips, stream_key,
                 &style, bool_code_ov, row_max_w, row_pl, msg_rc.as_ref(), &make_media,
             )
         {
@@ -662,7 +663,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
         let wrap = crate::style::CodeWrap::of(s, row_key)
             .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
         let el = crate::style::markdown_styled_wrap_scanned::<S, _>(
-            p, body, fade, streaming, style, highlights, crate::copied::current(s),
+            p, body, fade, streaming, animate, style, highlights, crate::copied::current(s),
             msg_rc.clone(), make_media, &tips, prompt, links.clone(), wrap, hints, stream_key,
         );
         (el, row_max_w, row_pl)

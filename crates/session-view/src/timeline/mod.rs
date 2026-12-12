@@ -753,6 +753,12 @@ pub fn part_gap(prev: Option<bool>, tool: bool) -> f32 {
     }
 }
 
+/// The pacer and the displayed row share the verified reply scanner. A diagram's
+/// final newline and closing marker are meaningful even without a following word.
+pub(crate) fn diagram_tail(body: &str, epoch: Option<u64>) -> bool {
+    row_height::reply_facts(body, epoch).diagram
+}
+
 /// An abort or interruption, which Desktop doesn't report as an error: the turn's tail says
 /// Interrupted instead (`tail::turn_tail`).
 pub fn interrupted(kind: &str) -> bool {

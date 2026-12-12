@@ -22,6 +22,7 @@ mod wrap;
 
 pub use opencode_ui::style::*;
 pub use self::wrap::CodeWrap;
+pub(crate) use self::wrap::may_have_mermaid_diagram;
 
 /// Parse dialect for assistant replies, reasoning thoughts, GenUI Markdown, and tinted Markdown
 /// views: enables clickable HTTP(S) URLs inside inline code spans.
@@ -274,6 +275,7 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
             body_cow.as_ref(),
             reveal,
             part.streaming,
+            true,
             style,
             Vec::new(),
             Vec::new(),
@@ -534,13 +536,13 @@ pub fn markdown_styled_wrap<S: TimelineHost, H: rune_kit::markdown::HighlightIte
     tentative: Option<rune::Direction>, code_links: Option<CodeLinks>, code_wrap: CodeWrap,
 ) -> El {
     markdown_styled_wrap_scanned::<S, H>(
-        p, src, fade, streaming, style, highlights, copied, None, || media, chips, tentative, code_links, code_wrap, None, None,
+        p, src, fade, streaming, true, style, highlights, copied, None, || media, chips, tentative, code_links, code_wrap, None, None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost, H: rune_kit::markdown::HighlightItem>(
-    p: &Pal, src: &str, fade: f32, streaming: bool, style: MarkdownStyle, highlights: Vec<H>,
+    p: &Pal, src: &str, fade: f32, streaming: bool, animate: bool, style: MarkdownStyle, highlights: Vec<H>,
     copied: Vec<String>, message: Option<Rc<str>>, make_media: impl FnOnce() -> Option<MdMedia>,
     chips: &[(String, String)], tentative: Option<rune::Direction>, code_links: Option<CodeLinks>,
     code_wrap: CodeWrap, hints: Option<MarkdownHints>, stream_key: Option<rune_kit::markdown::StreamSourceKey>,
@@ -574,9 +576,21 @@ pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost, H: rune_kit::markdow
         let base = verified_key.map_or_else(|| Markdown::borrowed().streaming(streaming), Markdown::for_stream);
         let has_fence = hints.map_or_else(|| md_src.contains("```") || md_src.contains("~~~"), |h| h.has_fence)
             && wrap::may_have_mermaid_diagram(md_src);
+        // A Markdown root key takes precedence over the transient append proof in Rune's
+        // FenceId. Keep the same row owner at EOF. Transformed bytes have no original
+        // offsets, so never carry a held scene across a rewrite.
+        let base = if has_fence && !code_wrap.scope.is_empty() {
+            if rewritten.is_some() || enhanced.is_edited() {
+                let mut h = rustc_hash::FxHasher::default();
+                md_src.hash(&mut h);
+                base.key(format!("{}-edited-{:x}", code_wrap.scope, h.finish()))
+            } else {
+                base.key(format!("{}-markdown", code_wrap.scope))
+            }
+        } else { base };
         let mut md = configure_markdown::<S, _>(
             p,
-            base,
+            base.streaming_motion(animate),
             MarkdownExtras {
                 style,
                 highlights: remapped_highlights,
@@ -591,7 +605,7 @@ pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost, H: rune_kit::markdow
         );
         // Leave `Markdown`'s `-1.0` sentinel untouched when `fade <= 0.0` so settled
         // replies never register word-reveal state (`rune-kit/src/markdown/render/inline.rs:247`).
-        if fade > 0.0 { md = md.reveal(fade); }
+        if animate && fade > 0.0 { md = md.reveal(fade); }
         // Each block reads the way its own words do, code always left to right; until a reply's
         // first words arrive it reads the way its prompt does.
         if let Some(d) = tentative { md = md.dir_tentative(d); }
