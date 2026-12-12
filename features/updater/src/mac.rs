@@ -453,6 +453,10 @@ impl Platform for Mac {
         }
     }
 
+    fn has_staged(&self) -> bool {
+        self.staged.lock().ok().is_some_and(|s| s.is_some())
+    }
+
     fn take_last_error(&self) -> Option<String> {
         take_apply_failure(&self.engine.facts.updates)
     }

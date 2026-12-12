@@ -158,6 +158,8 @@ pub enum Event {
     StageFallback(Attempt, String, String),
     RestartSucceeded(Attempt),
     RestartFailed(Attempt, String),
+    /// Install failed and invalidated/removed the staged bundle; leave `Ready` and clear persisted state.
+    RestartInvalidated(Attempt, String),
     /// In-app install failed on a platform with a manual download link (Linux): report error and offer download.
     RestartFallback(Attempt, String, String),
     ExternalSucceeded(Attempt),
@@ -536,6 +538,10 @@ fn restart_settled(meta: &Meta, version: &str, plan: &Plan, installs: &[Waiter],
                 Effect::RejectInstalls(installs.to_vec(), message),
             ],
         ),
+        (Plan::Restarting { .. }, Event::RestartInvalidated(_, message)) => (
+            State::Error { meta: Box::new(meta.clone()), message: message.clone() },
+            vec![Effect::PersistClear, Effect::RejectInstalls(installs.to_vec(), message)],
+        ),
         (Plan::Restarting { .. }, Event::RestartFailed(_, message)) => {
             (ready_state(meta.clone(), version.to_owned(), None), vec![Effect::RejectInstalls(installs.to_vec(), message)])
         }
@@ -615,6 +621,7 @@ fn attempt_of(event: &Event) -> Option<Attempt> {
         | Event::StageFallback(a, _, _)
         | Event::RestartSucceeded(a)
         | Event::RestartFailed(a, _)
+        | Event::RestartInvalidated(a, _)
         | Event::RestartFallback(a, _, _)
         | Event::ExternalSucceeded(a)
         | Event::ExternalFailed(a, _) => Some(*a),

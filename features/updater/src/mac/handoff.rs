@@ -285,8 +285,8 @@ fn run() -> i32 {
 
 fn pid_gone(pid: u32) -> bool {
     // SAFETY: `kill(pid, 0)` only checks process existence without delivering a signal.
-    unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
-        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Waits for `pid` to exit using macOS `kqueue` (`EVFILT_PROC` / `NOTE_EXIT`), waking within
@@ -427,10 +427,14 @@ fn drain_launch_services(wait_pid: u32, dest: &Path) {
             }
             signalled = true;
         }
-        if Instant::now() >= deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             return;
         }
-        std::thread::sleep(ASN_DRAIN_POLL);
+        let step = rem.as_secs_f64().min(ASN_DRAIN_POLL.as_secs_f64());
+        // SAFETY: advances the main run loop in default mode for up to 2 ms so `NSWorkspace`
+        // refreshes its `runningApplications` snapshot as Launch Services notifications arrive.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, step, 1) };
     }
 }
 
@@ -529,9 +533,13 @@ fn open_bundle_once(dest: &Path, args: &[OsString], activate: bool) -> Result<i3
             } else if let Some(running) = unsafe { app.as_ref() } {
                 // SAFETY: `processIdentifier` is a plain `pid_t` getter on a live object.
                 let pid: i32 = unsafe { msg_send![running, processIdentifier] };
-                Ok(pid)
+                if pid > 0 {
+                    Ok(pid)
+                } else {
+                    Err("Launch Services returned an application with no valid PID".to_owned())
+                }
             } else {
-                Ok(0)
+                Err("Launch Services returned neither an application nor an error".to_owned())
             };
             if let Ok(mut slot) = done_reply.lock()
                 && let Some(sender) = slot.take()

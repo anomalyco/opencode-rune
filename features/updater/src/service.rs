@@ -604,6 +604,7 @@ impl Worker {
                     Ok(()) => Event::RestartSucceeded(a),
                     Err(e) => match platform.fallback_download_url() {
                         Some(url) => Event::RestartFallback(a, url, e),
+                        None if !platform.has_staged() => Event::RestartInvalidated(a, e),
                         None => Event::RestartFailed(a, e),
                     },
                 };

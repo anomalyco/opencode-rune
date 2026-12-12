@@ -174,11 +174,14 @@ impl Writer {
                     rune_core::marks::mark("writer.stop");
                     self.reserve_stopped();
                     self.flush(reason, Instant::now());
-                    if reason == FlushReason::UpdateRestart {
-                        // Skip SQLite's implicit close-time checkpoint so the file lock releases
-                        // immediately; committed WAL frames are already synced and replayed on boot.
+                    if reason == FlushReason::UpdateRestart && self.wal.is_synced() {
+                        // Skip SQLite's implicit close-time checkpoint only when WAL frames are
+                        // confirmed synced; if sync failed, fall back to normal checkpointing.
                         self.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).ok();
                     } else {
+                        if reason == FlushReason::UpdateRestart {
+                            self.flush(FlushReason::Quit, Instant::now());
+                        }
                         self.repage();
                     }
                     self.close_machines();

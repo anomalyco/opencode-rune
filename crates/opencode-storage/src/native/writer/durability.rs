@@ -120,6 +120,11 @@ impl Wal {
     pub(super) fn is_clean(self) -> bool {
         self == Self::Clean
     }
+
+    /// True when every committed WAL frame is durably synced (or no frames remain).
+    pub(super) fn is_synced(self) -> bool {
+        !matches!(self, Self::Dirty { sync: WalSync::Unsynced { .. }, .. })
+    }
 }
 
 pub(super) enum WalEvent {
@@ -431,7 +436,8 @@ impl Writer {
             if reason == FlushReason::Hide {
                 self.conn.execute_batch("PRAGMA shrink_memory").ok();
             }
-            return FlushReport { clean: true, micros: super::super::micros(started), ..FlushReport::default() };
+            let clean = !update_restart || self.wal.is_clean();
+            return FlushReport { clean, micros: super::super::micros(started), ..FlushReport::default() };
         }
         self.written = 0;
         let mut batches: Vec<Batch> = Vec::new();
@@ -448,7 +454,7 @@ impl Writer {
         self.quit_checkpoint(reason);
         if full_quit {
             rune_core::marks::mark("writer.checkpointed");
-        } else if update_restart {
+        } else if update_restart && self.wal.is_synced() {
             rune_core::marks::mark("writer.wal_synced");
         } else if reason == FlushReason::Hide {
             self.conn.execute_batch("PRAGMA shrink_memory").ok();
