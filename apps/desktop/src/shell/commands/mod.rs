@@ -464,6 +464,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         )
         .describe("Show or hide the live Performance monitor")
         .section("general")
-        .keybind("mod+shift+f3"),
+        .keybind("mod+shift+f3")
+        .when(|_| cfg!(feature = "perf-monitor")),
     );
 }

@@ -70,7 +70,7 @@ pub enum Request {
         instant: bool,
     },
     SetPanelCompact { panel: String, compact: bool },
-    PerfControl(rune_perf_monitor::Control),
+    PerfControl(crate::shell::perf::Control),
     ClosePanel { panel: String, instance: Option<String> },
     HidePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
     ResizeSide(f32),

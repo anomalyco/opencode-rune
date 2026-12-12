@@ -100,8 +100,68 @@ if (-not $NoBuild) {
     if (-not $env:CARGO_PROFILE_DEV_DEBUG) { $cargoArgs += @('--config', 'profile.dev.debug=0') }
   }
   if (-not $SkipCargo) {
+    # Remap workspace, Cargo registry/git, and rustc sysroot prefixes so core::panic::Location
+    # paths do not bloat .rodata in app_bg.wasm (matching mermaid.wasm and spell.wasm below).
+    $sep = [char]0x1f
+    $mainFlags = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrEmpty($env:CARGO_ENCODED_RUSTFLAGS)) {
+      foreach ($flag in ($env:CARGO_ENCODED_RUSTFLAGS -split [string]$sep)) {
+        if ($flag.Length -gt 0) { $mainFlags.Add($flag) }
+      }
+    } else {
+      # Preserve .cargo/config.toml [target.wasm32-unknown-unknown] flags and any caller flags
+      # because CARGO_ENCODED_RUSTFLAGS takes precedence over RUSTFLAGS and target rustflags.
+      $mainFlags.Add('--cfg')
+      $mainFlags.Add('getrandom_backend="wasm_js"')
+      $mainFlags.Add('-C')
+      $mainFlags.Add('target-feature=+simd128')
+      foreach ($raw in @($env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS, $env:RUSTFLAGS)) {
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+          foreach ($tok in ($raw -split '\s+')) {
+            if ($tok.Length -gt 0) { $mainFlags.Add($tok) }
+          }
+        }
+      }
+    }
+    if (-not ($mainFlags | Where-Object { $_ -match '-zstack-size=' })) {
+      $mainFlags.Add('-C')
+      $mainFlags.Add('link-arg=-zstack-size=2097152')
+    }
+    $rootNorm = $root.TrimEnd('\', '/')
+    $mainFlags.Add("--remap-path-prefix=$rootNorm=/app")
+    $cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+      $env:CARGO_HOME
+    } else {
+      $homeDir = if ($HOME) { $HOME } else { $env:USERPROFILE }
+      if (-not [string]::IsNullOrWhiteSpace($homeDir)) { Join-Path $homeDir '.cargo' } else { $null }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($cargoHome)) {
+      $cargoHomeNorm = $cargoHome.TrimEnd('\', '/')
+      $cargoReg = Join-Path (Join-Path $cargoHomeNorm 'registry') 'src'
+      $cargoGit = Join-Path (Join-Path $cargoHomeNorm 'git') 'checkouts'
+      $mainFlags.Add("--remap-path-prefix=$cargoReg=/cargo/reg")
+      $mainFlags.Add("--remap-path-prefix=$cargoGit=/cargo/git")
+    }
+    $rustcSysroot = ((& rustc --print sysroot) | Out-String).Trim().TrimEnd('\', '/')
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rustcSysroot)) {
+      $mainFlags.Add("--remap-path-prefix=$rustcSysroot=/rustc")
+    }
+    $prevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+    $prevRustflags = $env:RUSTFLAGS
+    $prevWasmRustflags = $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS
     Push-Location $root
-    try { & $runCargo @wrap @cargoArgs; if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
+    try {
+      $env:RUSTFLAGS = $null
+      $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = $null
+      $env:CARGO_ENCODED_RUSTFLAGS = ($mainFlags.ToArray()) -join $sep
+      & $runCargo @wrap @cargoArgs
+      if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" }
+    } finally {
+      $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustflags
+      $env:RUSTFLAGS = $prevRustflags
+      $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = $prevWasmRustflags
+      Pop-Location
+    }
   }
 
   $meta = & $runCargo @wrap metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json

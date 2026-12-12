@@ -195,9 +195,9 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     return Ok(ctx.new_str("invalidArgument"));
                 }
                 match ctx.as_str(arg1).as_deref() {
-                    Some("live") => rune_perf_monitor::Control::Resume,
-                    Some("armed") => rune_perf_monitor::Control::Arm,
-                    Some("frozen") => rune_perf_monitor::Control::Freeze,
+                    Some("live") => crate::shell::perf::Control::Resume,
+                    Some("armed") => crate::shell::perf::Control::Arm,
+                    Some("frozen") => crate::shell::perf::Control::Freeze,
                     _ => return Ok(ctx.new_str("invalidArgument")),
                 }
             }
@@ -205,7 +205,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                 if args.len() > 2 || !arg1.is_nullish() {
                     return Ok(ctx.new_str("invalidArgument"));
                 }
-                rune_perf_monitor::Control::Clear
+                crate::shell::perf::Control::Clear
             }
             _ => return Ok(ctx.new_str("invalidAction")),
         };
