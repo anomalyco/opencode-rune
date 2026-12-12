@@ -191,6 +191,12 @@ impl BrowserHost {
         self.shared_probe.status_seq()
     }
 
+    /// Lock-free monotonic epoch bumped whenever a connected or ready engine disconnects.
+    #[inline]
+    pub fn renderer_epoch(&self) -> u64 {
+        self.shared_probe.renderer_epoch()
+    }
+
     /// Advisory deadline for the startup DNR extension filter gate, if currently waiting.
     #[inline]
     pub fn filter_gate_deadline(&self) -> Option<rune::time::Instant> {
@@ -206,7 +212,7 @@ impl BrowserHost {
 
     /// Dequeues strictly one message (buffered peek first, then sidecar inbox) via exclusive
     /// `RefCell::get_mut` access so bursts never drain unboundedly or pay `RefCell` borrow traffic.
-    fn dequeue_one(&mut self) -> Option<EngineMsg> {
+    fn dequeue_one(&mut self) -> Option<(u64, EngineMsg)> {
         let held = self.held.get_mut();
         let msg = held.pop_front();
         if held.is_empty() && held.capacity() > HELD_SHRINK_THRESHOLD {
@@ -264,6 +270,7 @@ impl BrowserHost {
         }
         let has_waker = self.message_waker.is_some() || self.waker.is_some();
         let mut batch = PollBatchState::Active { processed: 0 };
+        let mut current_gen: Option<u64> = None;
         loop {
             if let PollBatchState::Active { processed } = batch
                 && has_waker
@@ -280,11 +287,21 @@ impl BrowserHost {
                 }
                 break;
             }
-            let Some(msg) = self.dequeue_one() else {
+            let Some((engine_gen, msg)) = self.dequeue_one() else {
                 let _ = step_poll_batch(&mut batch, PollBatchEvent::Empty);
                 break;
             };
-            self.dispatch_engine_msg(msg, &mut flags);
+            let live_gen = *current_gen.get_or_insert_with(|| {
+                let s = self.lock_shared();
+                s.generation
+            });
+            if engine_gen == live_gen {
+                let is_ready = matches!(msg, EngineMsg::Ready { .. });
+                self.dispatch_engine_msg(engine_gen, msg, &mut flags);
+                if is_ready {
+                    current_gen = None;
+                }
+            }
             let _ = step_poll_batch(&mut batch, PollBatchEvent::Handled);
         }
         self.poll_engine_lifecycle(&mut flags);
@@ -407,7 +424,7 @@ impl BrowserHost {
     /// One-shot restart of an accelerated sidecar into `--cpu-frames` software OSR mode when
     /// Rune settles on a software tier after an accelerated engine was already spawned or reused.
     #[cfg(feature = "engine")]
-    pub(super) fn restart_engine_for_software_frames(&mut self, flags: &mut PollFlags) {
+    fn restart_engine_for_software_frames(&mut self, flags: &mut PollFlags) {
         if self.software_restart_done || !self.prefers_software_frames() {
             return;
         }

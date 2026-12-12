@@ -19,11 +19,11 @@ pub use crate::ended::Ended;
 #[cfg(feature = "engine")]
 pub(crate) use net_trust::sidecar::{debug_env_os as dev_override, is_reparse_or_symlink};
 
-/// The engine programs this build speaks to: an engine's version is CEF's (`156.0.26`) and this
-/// revision (`156.0.26.1`). Bump it when the app needs an engine built from newer engine code (a
+/// The engine programs this build speaks to: an engine's version is CEF's (`158.0.7`) and this
+/// revision (`158.0.7.49`). Bump it when the app needs an engine built from newer engine code (a
 /// protocol change); a release of a newer CEF with the same revision is an update for every app
 /// that accepts it.
-pub const ENGINE_REVISION: u32 = 56;
+pub const ENGINE_REVISION: u32 = 58;
 pub const ENGINE_BUNDLE_NAME: &str = if cfg!(any(windows, target_os = "linux")) {
     "OpenCode Browser Engine"
 } else {
@@ -136,6 +136,14 @@ impl Fault {
         !matches!(self, Self::NotPublished)
     }
 
+    /// Whether the engine can simply be started again: it ran and stopped or stopped answering
+    /// (a crash, a hang, a computer out of memory), rather than the download, install or launch
+    /// being unusable. The host respawns one of these on its own (at most once per generation);
+    /// the rest wait for the person.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Stopped { .. } | Self::OutOfMemory | Self::Hung | Self::Exited(_))
+    }
+
     /// `url`'s host, as a fault names it.
     #[cfg(feature = "engine")]
     pub(crate) fn host(url: &str) -> String {
@@ -187,7 +195,8 @@ impl std::fmt::Display for Fault {
 ///             Paused(reason)  Failed(retry_at) ─► Downloading (at retry_at, or Retry)
 ///                                  ▲
 ///                                  └─ the engine process went away, or stopped answering
-///                                     (Retry starts it again; a late answer takes it back)
+///                                     (the next page command starts one fresh engine, or Retry
+///                                     does; a late answer takes it back)
 /// ```
 ///
 /// `Downloading` is the download a page waits for (full speed, one try). A launch that finds no
@@ -275,7 +284,7 @@ impl PauseReason {
 }
 
 /// An engine's version: CEF's three numbers, then the engine revision (`ENGINE_REVISION`).
-/// Written `156.0.26.1` (its folder) or `156.0.26-1` (the index's release version).
+/// Written `158.0.7.49` (its folder) or `158.0.7-49` (the index's release version).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub cef: [u32; 3],

@@ -244,7 +244,6 @@ module.exports = plugin.defineWindow((ctx) => {
             const current = getAction()(state, windowState);
             const line = progressLine(state);
             const busy = state != null && (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing");
-            const bar = state != null && state.stage != null && state.progress != null ? state.progress : null;
             const enabled = boolPref(releaseNotes.Get(), true);
             const updaterDisabled = state == null || state.phase === "disabled";
             const installOnQuitDisabled = updaterDisabled || state.phase === "download-required";
@@ -252,7 +251,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const quitOn = boolPref(installOnQuit.Get(), false);
             return v.Memo(
                 "updates",
-                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}:${line || ""}:${busy}:${bar}`,
+                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}:${line || ""}:${busy}`,
                 () =>
                     getView().section(I18n, v, {
                         releaseNotes: enabled,
@@ -266,7 +265,6 @@ module.exports = plugin.defineWindow((ctx) => {
                         description: current.description,
                         progressLine: line,
                         busy,
-                        progress: bar,
                         // Disabled while the action runs, or with no updater in this build.
                         enabled: current.run != null && state != null,
                         toggle(on) {
@@ -386,21 +384,22 @@ module.exports = plugin.defineWindow((ctx) => {
     // What's New after an update (`whats-new-machine.ts`). Skip loading `whatsnew.js` on
     // unchanged versions, first runs, disabled release notes, and dev builds (same transition as
     // `whatsnew.init`).
+    const currentVersion = typeof App.Version === "string" && App.Version.trim() !== "" ? App.Version.trim() : null;
     const previous = asObject(seen.Get());
-    const previousVersion = typeof previous.version === "string" ? previous.version : null;
+    const previousVersion = typeof previous.version === "string" && previous.version.trim() !== "" ? previous.version.trim() : null;
     const previousTag = typeof previous.tag === "string" && previous.tag.trim() !== "" ? previous.tag.trim() : null;
     const notesEnabled = boolPref(releaseNotes.Get(), true);
     let whatsState;
     let startEffects;
-    if (!App.Version || previousVersion === App.Version) {
+    if (!currentVersion || previousVersion === currentVersion) {
         whatsState = { status: "done" };
         startEffects = [];
-    } else if (!previousVersion || !notesEnabled || App.Channel === "dev" || getWhatsNew().isDevVersion(App.Version)) {
+    } else if (!previousVersion || !notesEnabled || App.Channel === "dev" || getWhatsNew().isDevVersion(currentVersion)) {
         whatsState = { status: "done" };
-        startEffects = [{ type: "mark-seen", version: App.Version, tag: previousTag }];
+        startEffects = [{ type: "mark-seen", version: currentVersion, tag: previousTag }];
     } else {
         [whatsState, startEffects] = getWhatsNew().init({
-            version: App.Version,
+            version: currentVersion,
             previousVersion,
             previousTag,
             enabled: notesEnabled,

@@ -513,10 +513,13 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         .per_server(|s, _, tx| { s.poll_server_jobs(tx); false });
 
     b.schedule(stage::INGEST_STREAM, "tick.stream", crate::tick::poll_stream).per_server(|s, now, tx| {
-        crate::incoming::poll(s, tx);
+        crate::incoming::poll_background(s, tx);
         crate::stop::poll(s, now, tx);
         false
     });
+    // Active server drains first in `tick.stream`; parked servers share remaining frame slice in round-robin order.
+    b.schedule(stage::INGEST_STREAM, "servers.background", |s, _, tx| crate::servers::runtime::poll_background(s, tx))
+        .after("tick.stream");
     // Known: `tick.submit` commits staged reverts and mutates `composer`/`inboxes`/`transcripts`/`route`.
     b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx))
         .after("history.jump")
@@ -530,7 +533,6 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         .per_server(|s, _, tx| { crate::session_viewed::poll_retries(s, tx); false });
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
-    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx));
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
         session_view::dock::permission::sync(s);
         if s.dock_face_changed_since_stream() {
@@ -549,12 +551,17 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
             && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned)
         {
             s.tail_moves(&sid);
-            if session_view::TimelineHost::smooth_timeline(s) {
+            if session_view::TimelineHost::smooth_timeline(s)
+                && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
+            {
                 tx.animated();
             }
         }
         outcome.changed()
     });
+    // Known: reads `line_hold` drained by `line_reveal.poll` so final drip steps enter `Handoff::Settling` immediately.
+    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx))
+        .after("line_reveal.poll");
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);
     b.schedule(stage::DERIVE_TIMELINE, "timeline.images", |s, now, tx| session_view::images::poll(s, now, tx));

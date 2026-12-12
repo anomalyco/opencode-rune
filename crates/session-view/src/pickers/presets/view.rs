@@ -121,8 +121,7 @@ pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
             .child(words),
         None => words,
     };
-    let caret = crate::pickers::view::caret_for(s.knobs(), Kind::Model, chevron);
-    let mut button = crate::composer::ghost_caret(p, Kind::Model.key(), body, caret, open)
+    let mut button = crate::composer::ghost_with(p, Kind::Model.key(), body, chevron, open)
         .label_static(Kind::Model.choose_label())
         .expanded(open)
         .motion(Spring::NONE)
@@ -266,6 +265,7 @@ fn search_header<S: PickerHost>(
         .on_edit(|s: &mut S| &mut s.pickers_mut().search)
         .on_input_change(|s: &mut S, tx: &mut Tx| {
             let pm = &mut s.pickers_mut().preset_menu;
+            pm.drag.cancel();
             pm.active.clear();
             pm.speeds_open = None;
             tx.scroll_to_y("model-presets-scroll", 0.0);

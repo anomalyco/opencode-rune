@@ -403,14 +403,14 @@ impl session_view::TimelineHost for App {
     fn reply_video_source(&self, session: &str, url: &str) -> Option<String> {
         crate::files::reply::video(self, session, url)
     }
-    fn load_reply_video(&mut self, session: &str, url: &str, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_video(self, session, url)
+    fn load_reply_video(&mut self, key: &session_view::media::ClipKey, token: u64, url: &str, _tx: &mut Tx) -> session_view::media::ReplyMediaLoad {
+        crate::files::reply::load_video(self, key, token, url)
     }
     fn reply_media_sources(&self, session: &str, files: &[(&str, Option<&str>)], lookup: bool) -> Vec<Option<String>> {
         crate::files::reply::media_sources(self, session, files, lookup)
     }
-    fn load_reply_media(&mut self, session: &str, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_media(self, session, path, folder, lookup)
+    fn load_reply_media(&mut self, kind: session_view::media::ClipKind, key: &session_view::media::ClipKey, token: u64, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> session_view::media::ReplyMediaLoad {
+        crate::files::reply::load_media(self, kind, key, token, path, folder, lookup)
     }
     fn context_menu(&mut self, at: session_view::images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
         popup::context::open(self, at, press, tx);
@@ -545,14 +545,11 @@ impl session_view::TimelineHost for App {
                 .is_some_and(opencode_kit::model::Transcript::has_cold)
             || self.launch.cold_transcripts.get(session).copied().unwrap_or(false)
     }
-    fn watch_scroll_top(&self, session: &str) -> Option<Box<dyn Fn(rune::ScrollPos)>> {
-        // `watch()` only clones an internal `Rc<Cell<f32>>`; read untracked so layout updates to
-        // `MESSAGE_NAV.view` / `page` during window resizes don't invalidate `timeline-fade`.
-        let (pages, nav) = (self.pages.watch_top(session), self.kernel.slots.untracked(&crate::message_nav::MESSAGE_NAV).watch());
-        Some(Box::new(move |at| {
-            pages(at);
-            nav(at);
-        }))
+    fn on_timeline_near_top(&mut self, session: &str, near_top: bool) -> bool {
+        super::pose::on_near_top(self, session, near_top)
+    }
+    fn timeline_pose_layer_id(&self, p: &palette::Pal, session: &str) -> Option<rune::present::RetainedLayerId> {
+        super::pose::layer_id(self, p, session)
     }
     fn on_timeline_selection_change(s: &mut Self, change: &rune::SelectionChange, tx: &mut Tx) {
         quote::selection_changed(s, change, tx);
@@ -639,6 +636,7 @@ impl session_view::TimelineHost for App {
         self.kernel.slots.get_mut(&crate::question::QUESTION).secret.forget(form_id);
         self.dismiss_form(form_id);
     }
+    fn note_tail_settled(&mut self, session: &str) { self.tail_page(session); }
 }
 
 /// Returns the first user prompt of the run containing `msg` (matching `TurnDiffs`'s storage key

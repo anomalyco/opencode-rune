@@ -448,38 +448,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // the tabs slide under its edges between the titlebar and the sidebar rather than over the
     // page. The titlebar row comes and goes at once, and below the panel while it does.
     let switching = s.switching_layout();
-    // The titlebar rebuilds only when what it shows changed: the `Tracked` state it reads (the
-    // tabs, the route, the sessions behind them, menus, the drag), and what isn't tracked, as
-    // inputs: the palette, the chrome, the locale, the zoom and whether a tab can be torn out.
-    let chrome_now = chrome();
-    let band = (chrome_now.row_h > 0.0)
-        .then(|| {
-            let insets = cx.chrome_insets();
-            let top = chrome_now.layout == crate::layout_state::TabLayout::Horizontal;
-            let include_pins = top
-                && !chrome_now.narrow
-                && (s.settings.navigation_prototype() || s.settings.new_navigation_enabled());
-            let bar_inputs = (
-                (p.theme, p.generation, p.dark),
-                chrome_now,
-                [insets.leading.to_bits(), insets.trailing.to_bits(), insets.height.to_bits(), insets.top.to_bits()],
-                opencode_i18n::locale().id(),
-                s.effective_zoom_for(cx.system_text_scale()).to_bits(),
-                *s.sidebar_open,
-                s.can_tear(),
-                crate::tab_hints::shown(s),
-                (top || chrome_now.narrow || !*s.sidebar_open)
-                    .then(|| tab_strip::open_tabs_sessions_stamp(s, include_pins)),
-                crate::plugin_host::titlebar_surfaces_version(s, top),
-                crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"]),
-            );
-            rune::region_with("titlebar", bar_inputs, || titlebar::titlebar(s, p, cx).unwrap_or_else(el))
-        })
-        .map(|bar| {
-            // Settings › Bottom navigation moves a narrow window's row to its foot (`order-last`).
-            let band = el().key("titlebar-band").role("banner").h(chrome().row_h).pl(inset_l).pr(inset_r).transition(rune::Transition::none()).child(bar);
-            if chrome().bottom { band.pin(Some(0.0), None, Some(0.0), Some(0.0)) } else { band.pin(Some(0.0), Some(0.0), Some(0.0), None) }
-        });
+    let band = titlebar::band::titlebar_band(s, p, cx, inset_l, inset_r);
     let (band_below, band) = if switching { (band, None) } else { (None, band) };
     // Desktop's `<main>` has `contain: content` (`shell.tsx`), so Chromium rounds its origin to a
     // device pixel on its own and everything in it against that: at 1.875x, 44 pt is 82.5 px and
@@ -499,7 +468,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         let frame = if panel_bleed_bottom { frame.corners([10.0, 10.0, 0.0, 0.0]) } else { frame.radius(10.0) };
         if switching { frame.motion(GLIDE).raise() } else { frame.motion(crate::panels::view::SIDE_SPRING).motion_snaps() }
     };
-    let page = scope_draft_exit(s, col()
+    let page = col()
         .key("panel")
         .role("main")
         .on_background_press(|s: &mut App| {
@@ -529,7 +498,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_region(s, p, panel_sz),
         } })
-        .child(crate::dropzone::overlay(s, p, panel_sz)));
+        .child(crate::dropzone::overlay(s, p, panel_sz));
     let panel = if inset_l + inset_r + inset_b > 0.0 {
         surface(col().key("panel-frame").pl(inset_l).pr(inset_r).pb(panel_pb)).child(page.grow(1.0).w_full().min_h(0.0))
     } else {
@@ -740,7 +709,7 @@ fn draft_region(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     );
     let page = rune::region_with("draft", inputs, || draft_page(s, p, panel_sz));
     if *s.diag.debug {
-        draft::apply_draft_root_transition(s, col().key("draft-debug-wrap"))
+        col().key("draft-debug-wrap").transition(rune::Transition::none())
             .grow(1.0)
             .w_full()
             .min_h(0.0)

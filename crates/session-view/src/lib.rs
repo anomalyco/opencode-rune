@@ -89,7 +89,7 @@ use std::ops::Range;
 
 use opencode_kit::client::Request;
 use opencode_kit::model::{Inbox, InboxItem, ModelRef, ToolStatus, Transcript};
-use rune::{Cx, El, ScrollPos, SelectionChange, TextHighlight, Tx, Waker};
+use rune::{Cx, El, SelectionChange, TextHighlight, Tx, Waker, col};
 use rune_knobs::Knobs;
 
 /// Bundled per-window state for a host that embeds a session timeline.
@@ -371,7 +371,7 @@ pub trait TimelineHost: Sized + 'static {
     /// Settings › Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
     fn transcript_media(&self) -> bool { false }
     fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
-    fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    fn load_reply_video(&mut self, _key: &media::ClipKey, _token: u64, _url: &str, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
     /// The display path of each video or audio file a gallery names in reply inline code (its
     /// path and folder hint), in order, once the host knows the file is there; `None` while it
     /// checks or when the path names nothing. The call itself does no disk or network I/O.
@@ -380,7 +380,7 @@ pub trait TimelineHost: Sized + 'static {
     /// galleries build again.
     fn reply_media_version(&self, _session: &str) -> u64 { 0 }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
-    fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
+    fn load_reply_media(&mut self, _kind: media::ClipKind, _key: &media::ClipKey, _token: u64, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
 
     fn open_link(&mut self, _url: &str, _tx: &mut Tx) {}
     /// Opens a validated external URL in the user's browser (`platform.openExternal`, `<a target="_blank">`).
@@ -534,9 +534,9 @@ pub trait TimelineHost: Sized + 'static {
     fn assistive(&self) -> bool {
         true
     }
-    #[allow(clippy::type_complexity)]
-    fn watch_scroll_top(&self, _session: &str) -> Option<Box<dyn Fn(ScrollPos)>> {
-        None
+    fn on_timeline_near_top(&mut self, _session: &str, _near_top: bool) -> bool { false }
+    fn timeline_pose_layer_id(&self, p: &palette::Pal, session: &str) -> Option<rune::present::RetainedLayerId> {
+        (!self.assistive()).then(|| timeline::pose_layer_id(1, session, p, scroller::device_scale()))
     }
     fn on_timeline_selection_change(_s: &mut Self, _change: &SelectionChange, _tx: &mut Tx) {}
     /// Key handler checked on the timeline viewport ahead of Rune's `caret_browsing` keys when
@@ -716,16 +716,22 @@ pub trait TimelineHost: Sized + 'static {
     fn secret_dismiss(&mut self, _form_id: &str, _tx: &mut Tx) {}
     /// Records one per-window timeline cache (`projection`, `stamp_cache`, `group_hash`) lookup.
     fn record_cache_lookup(&self, _hit: bool) {}
+    /// Marks `session`'s current poll frame as a non-live prefix prepend (`SettleTail`).
+    fn note_tail_settled(&mut self, _session: &str) {}
 }
 
-/// Full timeline region: virtualized message stack, linear bottom fade, live overlay scroll bar,
-/// and floating `pills` + "Jump to latest" button. A session `header` sticks over the
-/// timeline's top as rows scroll under it (`timeline::timeline`).
+/// Full timeline region: virtualized message stack, stationary top/bottom edge overlays, live
+/// overlay scroll bar, and floating `pills` + "Jump to latest" button. A session `header` is
+/// hoisted as a stationary top-pinned overlay above `jump::over` so `scroll-{id}` stays sticky-free.
 pub fn timeline_area<S: TimelineHost>(s: &S, p: &palette::Pal, id: &str, t: Option<&Transcript>, pills: Vec<El>, header: Option<El>) -> El {
     style::set_content_w(s.content_width());
     let lane = jump::lane(!pills.is_empty());
     let top = if header.is_some() { style::HEADER_H } else { 0.0 };
-    jump::over(s, p, id, timeline::timeline(s, p, id, t, lane, header), pills, top)
+    let body = jump::over(s, p, id, timeline::timeline_with_top(s, p, id, t, lane, top), pills, top);
+    let Some(hdr) = header else { return body };
+    col().key("timeline-stack").grow(1.0).shrink().min_h(0.0).w_full()
+        .child(col().key("session-header-overlay").pin(Some(0.0), Some(0.0), Some(0.0), None).paint_order(1).fill(p.bg_base).child(hdr))
+        .child(body)
 }
 
 /// Read-only session timeline region (`timeline_area` with no composer activity pills).
@@ -757,10 +763,10 @@ pub(crate) fn plain_click(tx: &Tx) -> bool {
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     changed |= turn_errors::poll(s, tx);
-    changed |= working::sync(s, tx);
     changed |= disclosure::poll(s, now, tx);
     changed |= timeline::projection_poll(s, tx);
     changed |= line_reveal::poll(s, now, tx);
+    changed |= working::sync(s, tx);
     changed |= copied::poll(s, now, tx);
     changed |= diagram::poll(s, now, tx);
     changed |= images::poll(s, now, tx);
@@ -787,6 +793,4 @@ pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TABLES,
     disclosure::GROUP,
     knobs::WORKING,
-    compaction::GROUP,
-    copied::GROUP,
 ];
