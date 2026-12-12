@@ -1147,9 +1147,13 @@ async function boot() {
   }
   if (!isPlayground) {
     noFrameTimer = setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status?.textContent ?? ''); }, 45000);
-    // Only a head start: reuses an in-flight speculative batch for the same `(server, auth)` or
-    // starts one now before messages finish loading.
-    try { startFirstReads(); } catch {}
+    // Only prefetch when `knock()` validated a 200 OK `/api/info`: never leave speculative
+    // `window.opencodeStarted` entries on an unreachable server.
+    if (serverVerified) {
+      try { startFirstReads(); } catch {}
+    } else {
+      clearFirstReads();
+    }
   }
   try {
     // The app's work waits on the network on fibers (JS Promise Integration).
@@ -1407,13 +1411,19 @@ async function knock(server, pw) {
     });
     lastKnock = { status: response.status, challenge: response.headers.has('www-authenticate'), bodyTag: '' };
     if (response.status === 401 || response.status === 403) {
-      lastKnock.bodyTag = await response.json().then(b => String(b?._tag ?? ''), () => 'not-json');
+      try {
+        const body = await response.json();
+        lastKnock.bodyTag = String(body?._tag ?? '');
+      } catch (err) {
+        if (controller.signal.aborted || err?.name === 'AbortError') throw err;
+        lastKnock.bodyTag = 'not-json';
+      }
       return 'password';
     }
     // Official `packages/server/src/process.ts:223-226, 244-258` returns 503 while starting or
     // stopping (and proxies return 502/504 during restarts): treat as unreachable so `open()`
     // proceeds into the app's retry loop instead of rejecting as `'notServer'`.
-    if (response.status === 502 || response.status === 503 || response.status === 504) return 'unreachable';
+    if (response.status === 502 || response.status === 503 || response.status === 504) { clearFirstReads(); return 'unreachable'; }
     if (!response.ok) return 'notServer';
     const contentType = response.headers.get('content-type') ?? '';
     if (contentType && !/\bjson\b/i.test(contentType)) return 'notServer';
@@ -1429,6 +1439,7 @@ async function knock(server, pw) {
     }
     return 'ok';
   } catch {
+    clearFirstReads();
     return 'unreachable';
   } finally {
     clearTimeout(timer);
@@ -1508,6 +1519,7 @@ async function report(stage, server, pw, source) {
 // How this open signed in: 'offer' (with a password typed or in the address: the page offers to
 // keep it), 'kept' (with the one kept on the device) or 'none'.
 let signIn = 'none';
+let serverVerified = false;
 const queryServer = params.get('server');
 let server = isPlayground ? null : (queryServer ?? remembered());
 const serverFromRemembered = !isPlayground && !queryServer && !!server;
@@ -1519,12 +1531,15 @@ window.opencodeSignOut = async () => {
 // Remembered only once it answered, so a mistyped address never becomes the next start.
 function connect(next, answered) {
   server = next;
+  serverVerified = !!answered;
   if (isSameOrigin(next)) hostedByServer = true;
   params.set('server', next);
   history.replaceState(null, '', `${location.pathname}?${params}`);
   if (answered) {
     try { localStorage.setItem(SERVER_KEY, next); } catch {}
     writeCookie(SERVER_COOKIE, next);
+  } else {
+    clearFirstReads();
   }
   boot();
 }

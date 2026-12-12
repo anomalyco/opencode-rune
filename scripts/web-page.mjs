@@ -133,9 +133,9 @@ writeFileSync(join(out, "index.html"), html)
 writeFileSync(join(out, "boot.js"), bootJs)
 writeFileSync(join(out, "warm.js"), warmJs)
 
-// Keep install precache minimal: only the lightweight boot shell. Heavy assets (`app_bg.wasm`,
-// `check.js`, `icons/*`, `fonts/*`, `i18n/*`, `spell/*`, `sounds/*`) stay lazy-cached on demand
-// by `sw.js` (and `app_bg.wasm` stays on the browser's HTTP cache online to preserve compiled code).
+// Keep SHELL minimal: `sw.js` caches `SHELL` and `app_bg.wasm?v=<build>` atomically during install
+// (reusing the browser's byte-0 preload HTTP cache for Wasm), while heavy lazy assets (`check.js`,
+// `icons/*`, `fonts/*`, `i18n/*`, `spell/*`, `sounds/*`) stay cached on demand.
 const shell = [
   "",
   "boot.js",

@@ -8,7 +8,7 @@
 #![cfg(target_arch = "wasm32")]
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
@@ -400,11 +400,39 @@ extern "C" {
 
 thread_local! {
     static STARTED: RefCell<Vec<Started>> = const { RefCell::new(Vec::new()) };
+    static SWEEP_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How long a started GET waits to be taken up before it's dropped, so slow cold boots never
 /// trigger prefetch eviction cascades while stale unconsumed reads still expire cleanly.
 const STARTED_KEEP: Duration = Duration::from_secs(60);
+
+/// Arms a single `setTimeout` sweep so abandoned `STARTED` entries expire and abort cleanly at
+/// `STARTED_KEEP` (`60 s`) even when no further GET calls arrive.
+fn arm_sweep_after(window: &web_sys::Window, delay: Duration) {
+    if SWEEP_ARMED.replace(true) {
+        return;
+    }
+    let ms = delay.as_millis().min(i32::MAX as u128) as i32;
+    let callback = Closure::once(move || {
+        SWEEP_ARMED.set(false);
+        let remaining = STARTED.with_borrow_mut(|started| {
+            prune_expired(started);
+            started.iter().map(|s| STARTED_KEEP.saturating_sub(s.at.elapsed())).min()
+        });
+        if let (Some(wait), Some(window)) = (remaining, web_sys::window()) {
+            arm_sweep_after(&window, wait.max(Duration::from_millis(50)));
+        }
+    });
+    if window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(callback.as_ref().unchecked_ref(), ms)
+        .is_ok()
+    {
+        let _ = callback.into_js_value();
+    } else {
+        SWEEP_ARMED.set(false);
+    }
+}
 
 /// Starts a GET of `url` now with the headers its request will send: the browser makes it while
 /// the page does other work, and the next GET of `url` from task work takes its answer instead of
@@ -414,24 +442,27 @@ const STARTED_KEEP: Duration = Duration::from_secs(60);
 pub fn start_get(url: &str, headers: &[(&str, &str)]) {
     let Some(window) = web_sys::window() else { return };
     let auth = authorization(headers).to_owned();
-    STARTED.with_borrow_mut(|started| {
+    let has_entries = STARTED.with_borrow_mut(|started| {
         started.extend(page_started(&window));
         prune_expired(started);
-        if started.iter().any(|s| s.url == url && s.auth == auth) {
-            return;
+        if !started.iter().any(|s| s.url == url && s.auth == auth) {
+            let abort = web_sys::AbortController::new().ok();
+            let signal = abort.as_ref().map(web_sys::AbortController::signal);
+            if let Ok(request) = build("GET", url, headers, None, signal.as_ref()) {
+                started.push(Started {
+                    url: url.to_owned(),
+                    auth,
+                    at: Instant::now(),
+                    entry: read_ahead(&window.fetch_with_request(&request), url),
+                    abort,
+                });
+            }
         }
-        let abort = web_sys::AbortController::new().ok();
-        let signal = abort.as_ref().map(web_sys::AbortController::signal);
-        if let Ok(request) = build("GET", url, headers, None, signal.as_ref()) {
-            started.push(Started {
-                url: url.to_owned(),
-                auth,
-                at: Instant::now(),
-                entry: read_ahead(&window.fetch_with_request(&request), url),
-                abort,
-            });
-        }
+        !started.is_empty()
     });
+    if has_entries {
+        arm_sweep_after(&window, STARTED_KEEP);
+    }
 }
 
 /// What the page started before the module loaded, taken out of the page with a fresh retention
@@ -480,23 +511,39 @@ pub fn forget_started() {
 pub fn started_in(urls: &[String], headers: &[(&str, &str)]) -> bool {
     let Some(window) = web_sys::window() else { return false };
     let auth = authorization(headers);
-    STARTED.with_borrow_mut(|started| {
+    let (ready, has_entries) = STARTED.with_borrow_mut(|started| {
         started.extend(page_started(&window));
-        urls.iter().all(|url| started.iter().any(|s| s.url == *url && s.auth == auth && s.at.elapsed() < STARTED_KEEP && s.is_done()))
-    })
+        prune_expired(started);
+        let ready = urls.iter().all(|url| started.iter().any(|s| s.url == *url && s.auth == auth && s.at.elapsed() < STARTED_KEEP && s.is_done()));
+        (ready, !started.is_empty())
+    });
+    if has_entries {
+        arm_sweep_after(&window, STARTED_KEEP);
+    }
+    ready
 }
 
 /// The started GET of `url`, taken up: only one whose answer is in, unless the caller can wait.
 fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool) -> Option<Started> {
     let auth = authorization(headers);
-    STARTED.with_borrow_mut(|started| {
-        if let Some(window) = web_sys::window() {
-            started.extend(page_started(&window));
+    let window = web_sys::window();
+    let (taken, has_entries) = STARTED.with_borrow_mut(|started| {
+        if let Some(window) = &window {
+            started.extend(page_started(window));
         }
         prune_expired(started);
-        let i = started.iter().position(|s| s.url == url && s.auth == auth && (can_wait || s.is_done()))?;
-        Some(started.swap_remove(i))
-    })
+        let taken = started
+            .iter()
+            .position(|s| s.url == url && s.auth == auth && (can_wait || s.is_done()))
+            .map(|i| started.swap_remove(i));
+        (taken, !started.is_empty())
+    });
+    if has_entries
+        && let Some(window) = &window
+    {
+        arm_sweep_after(window, STARTED_KEEP);
+    }
+    taken
 }
 
 /// A started GET's answer (`{ status, headers, body }`, [`Started`]).

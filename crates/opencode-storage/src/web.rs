@@ -82,26 +82,51 @@ unsafe impl Sync for Backend {}
 
 pub(crate) fn now_ms() -> i64 { js_sys::Date::now() as i64 }
 
-enum ActiveWindows { Fresh, Empty, Listed(HashSet<String>) }
+enum ActiveWindows { Empty, Active(HashSet<String>) }
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn active_browser_namespace(sidecar: Option<&str>) -> Option<String> {
+    let base = sidecar?.trim().trim_end_matches('/');
+    if base.is_empty() { return None; }
+    Some(format!("opencode.window.browser.{:016x}.dat", fnv1a_64(base.as_bytes())))
+}
 
 fn parse_window_ids(raw: &str) -> Option<Vec<String>> {
     let ids = serde_json::from_str::<Vec<String>>(raw).ok()?;
     Some(ids.into_iter().filter(|id| !id.is_empty()).map(|id| crate::window_namespace(&id)).collect())
 }
 
-fn read_active_windows(ls: Option<&web_sys::Storage>) -> ActiveWindows {
-    let Some(raw) = ls.and_then(|ls| ls.get_item("opencode.settings:windowIds").ok().flatten()) else { return ActiveWindows::Fresh };
-    let Some(names) = parse_window_ids(&raw) else { return ActiveWindows::Fresh };
-    if names.is_empty() { ActiveWindows::Empty } else { ActiveWindows::Listed(names.into_iter().collect()) }
+fn read_active_windows(ls: Option<&web_sys::Storage>, sidecar: Option<&str>) -> ActiveWindows {
+    let mut active = HashSet::new();
+    active.insert("opencode.window.browser.dat".to_owned());
+    if let Some(ns) = active_browser_namespace(sidecar) {
+        active.insert(ns);
+    }
+    if let Some(raw) = ls.and_then(|ls| ls.get_item("opencode.settings:windowIds").ok().flatten())
+        && let Some(names) = parse_window_ids(&raw)
+    {
+        if names.is_empty() { return ActiveWindows::Empty; }
+        active.extend(names);
+    }
+    ActiveWindows::Active(active)
 }
 
+/// Defers only rows that never break boot-packet plugin coverage or `StateStore::items(&window_ns)`:
+/// truly lazy plugin namespaces (`plugin.terminal`), cold boot rows (`rune.dev:plugins.contributions`),
+/// and inactive other-server `opencode.window.browser.*` namespaces. Active windows and normal
+/// `plugin.*` namespaces stay eager so `restore` and `BootPacket::plugin_value` are always exact.
 fn is_lazy_web_row(name: &str, key: &str, active: &ActiveWindows) -> bool {
     crate::is_lazy_plugin_namespace(name)
-        || (name.starts_with("plugin.") && !crate::is_boot_namespace(name))
         || crate::cache::is_cold_boot_row(name, key)
-        || crate::is_window_lazy_key(name, key)
-        || (name.starts_with("opencode.window.browser.")
-            && match active { ActiveWindows::Fresh => true, ActiveWindows::Empty => false, ActiveWindows::Listed(s) => !s.contains(name) })
+        || (name.starts_with("opencode.window.browser.") && matches!(active, ActiveWindows::Active(s) if !s.contains(name)))
 }
 
 fn normalize_sidecar(raw: Option<String>) -> Option<String> {
@@ -132,21 +157,6 @@ fn rehydrate_keys(c: &mut crate::cache::Cache, ls: &web_sys::Storage, name: &str
     c.rehydrate_web(name, found, &absent);
 }
 
-fn rehydrate_active_window_lazy_keys(web: &Rc<RefCell<Web>>) {
-    let (ls, cache) = { let w = web.borrow(); (w.ls.clone(), w.cache.clone()) };
-    let Some(ls) = ls else { return };
-    let mut c = lock_cache(&cache);
-    let names = match c.get("opencode.settings", "windowIds") {
-        crate::Lookup::Ready(Some(raw)) => parse_window_ids(&raw).filter(|n| !n.is_empty()),
-        _ => None,
-    }
-    .unwrap_or_else(|| c.state.keys().filter(|n| n.starts_with("opencode.window.") && !n.starts_with("opencode.window.browser.")).cloned().collect());
-    for name in names {
-        let keys: Vec<String> = c.evicted_state_keys(&name).into_iter().filter(|k| crate::is_window_lazy_key(&name, k)).collect();
-        if !keys.is_empty() { rehydrate_keys(&mut c, &ls, &name, keys); }
-    }
-}
-
 impl Storage {
     /// Opens the browser's stores: hot boot keys read from `localStorage` now, cold/lazy rows
     /// indexed as `StateVal::Stored` without `ls.get_item`, IndexedDB opening behind.
@@ -156,7 +166,7 @@ impl Storage {
         let start = js_sys::Date::now();
         let mut report = BootReport::default();
         let ls = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
-        let active_windows = read_active_windows(ls.as_ref());
+        let active_windows = read_active_windows(ls.as_ref(), sidecar.as_deref());
         let mut cache = crate::cache::Cache { complete: true, docs_index: DocsIndex::Loading, ..Default::default() };
         let mut rows: BTreeMap<String, BTreeMap<String, crate::cache::StateVal>> = BTreeMap::new();
         if let Some(ls) = &ls {
@@ -210,16 +220,7 @@ impl Backend {
         FlushReport { clean: false, rows, ..FlushReport::default() }
     }
 
-    pub(crate) fn first_frame(&self, done: Option<crate::Loaded>) {
-        let Some(web) = self.web.clone() else {
-            if let Some(done) = done { done(); }
-            return;
-        };
-        later(0, move || {
-            rehydrate_active_window_lazy_keys(&web);
-            if let Some(done) = done { done(); }
-        });
-    }
+    pub(crate) fn first_frame(&self, done: Option<crate::Loaded>) { if let Some(done) = done { done(); } }
     pub(crate) fn close(&self) -> FlushReport { self.flush(FlushReason::Quit, std::time::Duration::ZERO) }
     pub(crate) fn evictable_docs(&self) -> bool { self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_))) }
     pub(crate) fn evictable_state(&self) -> bool { self.web.as_ref().is_some_and(|w| w.borrow().ls.is_some()) }
