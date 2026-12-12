@@ -85,8 +85,34 @@ impl ColdPackStamp {
     }
 }
 
+/// Returns `true` when `cold_pack` returned `Idle` strictly because an off-UI compression job is
+/// still running (in which case `parked_readiness` ignores the fingerprint), so `Settled` probes
+/// keep polling `job.has_ready()` instead of certifying a tracked epoch.
+#[inline]
+fn cold_pack_is_compressing(
+    cold_pack: &super::cold_pack::Driver,
+    mut pfp: ParkedFingerprint,
+    anchor: Instant,
+) -> bool {
+    pfp.active_server_ver = pfp.active_server_ver.wrapping_add(1);
+    pfp.transcripts_len = 1;
+    matches!(cold_pack.parked_readiness(pfp, anchor), ParkedReadiness::Idle)
+}
+
+impl super::State {
+    /// Lightweight `(cell_id, version)` stamp of active `near_top` flips (zero `RefCell` borrow).
+    #[inline]
+    pub(crate) fn near_top_version(&self) -> (u64, u64) {
+        (
+            Tracked::id(self.near_top_track.as_ref()),
+            Tracked::version(self.near_top_track.as_ref()),
+        )
+    }
+}
+
 /// Explicit probe state machine mirroring `cold_pack::Driver` readiness across idle `poll_pages`
-/// frames so cooled-down (`Armed`) and `Settled` frames avoid repeated `Instant::now()` calls.
+/// frames so cooled-down (`Armed`) and `Settled` frames avoid repeated `Instant::now()` calls,
+/// 14-field `ColdPackStamp::capture`, and `cold_pack.borrow()` when the tracked epoch holds.
 #[derive(Clone, Copy, Default)]
 pub(super) enum ColdPackProbe {
     #[default]
@@ -94,10 +120,12 @@ pub(super) enum ColdPackProbe {
     Settled {
         stamp: ColdPackStamp,
         anchor: Instant,
+        certified_tracked_epoch: Option<(u64, u64)>,
     },
     Armed {
         stamp: ColdPackStamp,
         due_clock: f64,
+        certified_tracked_epoch: Option<(u64, u64)>,
     },
 }
 
@@ -107,6 +135,7 @@ enum ColdPackProbeEvent {
         now_inst: Instant,
         now_clock: f64,
         readiness: ParkedReadiness,
+        certified_tracked_epoch: Option<(u64, u64)>,
     },
 }
 
@@ -116,15 +145,18 @@ fn step_cold_pack_probe(state: &mut ColdPackProbe, event: ColdPackProbeEvent) {
         now_inst,
         now_clock,
         readiness,
+        certified_tracked_epoch,
     } = event;
     *state = match readiness {
         ParkedReadiness::Idle => ColdPackProbe::Settled {
             stamp,
             anchor: now_inst,
+            certified_tracked_epoch,
         },
         ParkedReadiness::DueAt(due) => ColdPackProbe::Armed {
             stamp,
             due_clock: now_clock + due.saturating_duration_since(now_inst).as_secs_f64(),
+            certified_tracked_epoch,
         },
         ParkedReadiness::ReadyNow => ColdPackProbe::Unknown,
     };
@@ -163,23 +195,48 @@ impl crate::App {
             return false;
         }
         let pages = Tracked::untracked(&self.pages);
+        let cur_epoch = (rune::tracked::current_mutation_epoch(), self.checkout.version());
         match pages.cold_pack_probe.get() {
             ColdPackProbe::Unknown => false,
-            ColdPackProbe::Armed { stamp, due_clock } => {
-                matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
-                    && *self.clock + COLD_PACK_CLOCK_SLACK_SECS < due_clock
-                    && stamp == ColdPackStamp::capture(self, pages_ver)
+            ColdPackProbe::Armed { stamp, due_clock, certified_tracked_epoch } => {
+                if *self.clock + COLD_PACK_CLOCK_SLACK_SECS >= due_clock {
+                    return false;
+                }
+                if certified_tracked_epoch == Some(cur_epoch) {
+                    return true;
+                }
+                let ok = matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
+                    && stamp == ColdPackStamp::capture(self, pages_ver);
+                if ok {
+                    pages.cold_pack_probe.set(ColdPackProbe::Armed {
+                        stamp,
+                        due_clock,
+                        certified_tracked_epoch: Some(cur_epoch),
+                    });
+                }
+                ok
             }
-            ColdPackProbe::Settled { stamp, anchor } => {
+            ColdPackProbe::Settled { stamp, anchor, certified_tracked_epoch } => {
+                if certified_tracked_epoch == Some(cur_epoch) {
+                    return true;
+                }
                 let cur = ColdPackStamp::capture(self, pages_ver);
-                stamp == cur
-                    && matches!(
-                        pages
-                            .cold_pack
-                            .borrow()
-                            .parked_readiness(cur.parked(), anchor),
-                        ParkedReadiness::Idle
-                    )
+                if stamp != cur {
+                    return false;
+                }
+                let cold_pack = pages.cold_pack.borrow();
+                let parked = cur.parked();
+                if !matches!(cold_pack.parked_readiness(parked, anchor), ParkedReadiness::Idle) {
+                    return false;
+                }
+                if !cold_pack_is_compressing(&cold_pack, parked, anchor) {
+                    pages.cold_pack_probe.set(ColdPackProbe::Settled {
+                        stamp,
+                        anchor,
+                        certified_tracked_epoch: Some(cur_epoch),
+                    });
+                }
+                true
             }
         }
     }
@@ -414,10 +471,21 @@ impl crate::App {
             let pages_ver_after = Tracked::version(&self.pages);
             let stamp = ColdPackStamp::capture(self, pages_ver_after);
             let now_inst = Instant::now();
-            let readiness = Tracked::untracked(&self.pages)
-                .cold_pack
-                .borrow()
-                .parked_readiness(stamp.parked(), now_inst);
+            let parked = stamp.parked();
+            let cold_pack = Tracked::untracked(&self.pages).cold_pack.borrow();
+            let readiness = cold_pack.parked_readiness(parked, now_inst);
+            let cur_epoch = (rune::tracked::current_mutation_epoch(), self.checkout.version());
+            let certified_tracked_epoch = match readiness {
+                ParkedReadiness::Idle => {
+                    (!cold_pack_is_compressing(&cold_pack, parked, now_inst)).then_some(cur_epoch)
+                }
+                ParkedReadiness::DueAt(_) => {
+                    matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
+                        .then_some(cur_epoch)
+                }
+                ParkedReadiness::ReadyNow => None,
+            };
+            drop(cold_pack);
             let mut probe = ColdPackProbe::Unknown;
             step_cold_pack_probe(
                 &mut probe,
@@ -426,6 +494,7 @@ impl crate::App {
                     now_inst,
                     now_clock: *self.clock,
                     readiness,
+                    certified_tracked_epoch,
                 },
             );
             probe
