@@ -36,8 +36,8 @@ pub(crate) fn sync(s: &App) {
         let state = JsValue::from(index as u32);
         match seen.as_ref() {
             Some(v) if v.url == url => {}
-            Some(v) if index == v.index + 1 => drop(history.push_state_with_url(&state, "", Some(&url))),
-            Some(v) if v.index != index => drop(history.go_with_delta(index as i32 - v.index as i32)),
+            Some(v) if index > v.index => drop(history.push_state_with_url(&state, "", Some(&url))),
+            Some(v) if index < v.index => drop(history.go_with_delta(index as i32 - v.index as i32)),
             _ => drop(history.replace_state_with_url(&state, "", Some(&url))),
         }
         *seen = Some(Seen { index, session: session.map(str::to_owned), settings, url });
@@ -68,7 +68,7 @@ pub(crate) fn listen(handle: rune::AppHandle<App>) {
 }
 
 /// The page's address for where the app is: its own query (the server and flags) with the
-/// session open, if any.
+/// session open, if any, omitting a bare `?` when the query is empty and preserving `location.hash`.
 fn address(s: &App) -> String {
     let Some(location) = web_sys::window().map(|w| w.location()) else { return String::new() };
     let Ok(params) = web_sys::UrlSearchParams::new_with_str(&location.search().unwrap_or_default()) else { return String::new() };
@@ -80,7 +80,13 @@ fn address(s: &App) -> String {
     if web_api::settings_open(s) {
         params.set("settings", "");
     }
-    let (path, query) = (location.pathname().unwrap_or_default(), String::from(params.to_string()));
-    // Exact-size: the path, `?` and the query, in one allocation.
-    [path.as_str(), "?", query.as_str()].concat()
+    let path = location.pathname().unwrap_or_default();
+    let query = String::from(params.to_string());
+    let hash = location.hash().unwrap_or_default();
+    // Exact-size: the path, optional `?query`, and preserved `#hash`, in one allocation.
+    if query.is_empty() {
+        [path.as_str(), hash.as_str()].concat()
+    } else {
+        [path.as_str(), "?", query.as_str(), hash.as_str()].concat()
+    }
 }

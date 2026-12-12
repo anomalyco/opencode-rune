@@ -1,6 +1,6 @@
 //! The browser entry: the desktop app's window, as the page. The page's query names the server
 //! (`?server=http://127.0.0.1:4096`) and the page-safe options [`page_args`] accepts (`?session=…`,
-//! `?debug`, `?zoom=1.25`, `?theme=dark`); unknown or malformed query parameters are ignored so a
+//! `?settings`, `?debug`, `?zoom=1.25`, `?theme=dark`); unknown or malformed query parameters are ignored so a
 //! shared link never traps the module. The page (index.html) takes a password out of its address
 //! before it loads this, and hands it to [`start`].
 
@@ -11,7 +11,7 @@ use wasm_bindgen::{JsCast, closure::Closure, prelude::wasm_bindgen};
 
 use crate::{browser_history, icons};
 
-#[wasm_bindgen(inline_js = "export function initialPointer() {\n  const hoverNone = matchMedia('(hover: none)').matches;\n  const coarse = matchMedia('(pointer: coarse)').matches;\n  return (hoverNone ? 1 : 0) | (hoverNone && coarse ? 2 : 0);\n}\nexport function initialCpuCanvasOnly() {\n  return !(globalThis.navigator && 'gpu' in globalThis.navigator) || globalThis.RUNE_CPU_FIRST === 'only';\n}\nexport function watchPermanentCpuCanvas(onChange) {\n  const permanentMarks = new Set(['web.gpu.failed', 'web.handover.failed']);\n  let settled = false;\n  let obs = null;\n  const finishPermanent = () => {\n    if (settled) return;\n    settled = true;\n    obs?.disconnect();\n    window.removeEventListener('runegpufallback', onFallback);\n    onChange(true);\n  };\n  const onFallback = () => finishPermanent();\n  window.addEventListener('runegpufallback', onFallback);\n  if (typeof PerformanceObserver !== 'undefined') {\n    obs = new PerformanceObserver(list => {\n      for (const entry of list.getEntries()) {\n        if (settled) return;\n        if (permanentMarks.has(entry.name)) {\n          finishPermanent();\n          return;\n        }\n        if (entry.name === 'web.gpu.lost') {\n          onChange(true);\n        } else if (entry.name === 'web.gpu.restored') {\n          onChange(false);\n        }\n      }\n    });\n    try { obs.observe({ type: 'mark', buffered: true }); } catch {}\n  }\n}\nexport function watchKeyboardDismiss(onDismiss) {\n  let touchDown = 0;\n  window.addEventListener('touchstart', () => { touchDown++; }, { passive: true, capture: true });\n  const end = () => { touchDown = Math.max(0, touchDown - 1); };\n  window.addEventListener('touchend', end, { passive: true, capture: true });\n  window.addEventListener('touchcancel', end, { passive: true, capture: true });\n  window.addEventListener('focusout', ev => {\n    const tag = ev.target?.tagName;\n    if (tag !== 'TEXTAREA' && tag !== 'INPUT') return;\n    queueMicrotask(() => {\n      if (touchDown > 0) return;\n      const a = document.activeElement?.tagName;\n      if (a === 'TEXTAREA' || a === 'INPUT') return;\n      onDismiss();\n    });\n  });\n}\nexport function watchDevicePixelRatio(onChange) {\n  const read = () => {\n    const dpr = window.devicePixelRatio;\n    return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 0;\n  };\n  let last = read();\n  let media = null;\n  const watch = () => {\n    media?.removeEventListener('change', onMediaChange);\n    media = null;\n    if (last <= 0 || typeof matchMedia !== 'function') return;\n    let m = matchMedia(`(resolution: ${last}dppx)`);\n    if (!m.matches) {\n      const wk = matchMedia(`(-webkit-device-pixel-ratio: ${last})`);\n      if (wk.matches) m = wk;\n    }\n    media = m;\n    media.addEventListener('change', onMediaChange, { once: true });\n  };\n  const onMediaChange = () => {\n    const next = read();\n    if (next === last) { watch(); return; }\n    last = next;\n    watch();\n    if (next > 0) onChange(next);\n  };\n  const onResize = () => {\n    const next = read();\n    if (next === last) return;\n    last = next;\n    watch();\n    if (next > 0) onChange(next);\n  };\n  watch();\n  window.addEventListener('resize', onResize, { passive: true });\n  window.visualViewport?.addEventListener('resize', onResize, { passive: true });\n}\n")]
+#[wasm_bindgen(inline_js = "export function initialPointer() {\n  const hoverNone = matchMedia('(hover: none)').matches;\n  const coarse = matchMedia('(pointer: coarse)').matches;\n  return (hoverNone ? 1 : 0) | (hoverNone && coarse ? 2 : 0);\n}\nexport function initialCpuCanvasOnly() {\n  return !(globalThis.navigator && 'gpu' in globalThis.navigator) || globalThis.RUNE_CPU_FIRST === 'only';\n}\nexport function watchPermanentCpuCanvas(onChange) {\n  const permanentMarks = new Set(['web.gpu.failed', 'web.handover.failed']);\n  let settled = false;\n  let obs = null;\n  const finishPermanent = () => {\n    if (settled) return;\n    settled = true;\n    obs?.disconnect();\n    window.removeEventListener('runegpufallback', onFallback);\n    onChange(true);\n  };\n  const onFallback = () => finishPermanent();\n  window.addEventListener('runegpufallback', onFallback);\n  if (typeof PerformanceObserver !== 'undefined') {\n    obs = new PerformanceObserver(list => {\n      for (const entry of list.getEntries()) {\n        if (settled) return;\n        if (permanentMarks.has(entry.name)) {\n          finishPermanent();\n          return;\n        }\n        if (entry.name === 'web.gpu.lost') {\n          onChange(true);\n        } else if (entry.name === 'web.gpu.restored') {\n          onChange(false);\n        }\n      }\n    });\n    try { obs.observe({ type: 'mark', buffered: true }); } catch {}\n  }\n}\nexport function watchKeyboardDismiss(onDismiss) {\n  let touchDown = 0;\n  window.addEventListener('touchstart', () => { touchDown++; }, { passive: true, capture: true });\n  const end = () => { touchDown = Math.max(0, touchDown - 1); };\n  window.addEventListener('touchend', end, { passive: true, capture: true });\n  window.addEventListener('touchcancel', end, { passive: true, capture: true });\n  window.addEventListener('focusout', ev => {\n    const tag = ev.target?.tagName;\n    if (tag !== 'TEXTAREA' && tag !== 'INPUT') return;\n    queueMicrotask(() => {\n      if (touchDown > 0) return;\n      const a = document.activeElement?.tagName;\n      if (a === 'TEXTAREA' || a === 'INPUT') return;\n      onDismiss();\n    });\n  });\n}\nexport function watchDevicePixelRatio(onChange) {\n  const read = () => {\n    const dpr = window.devicePixelRatio;\n    return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 0;\n  };\n  let last = read();\n  let media = null;\n  const watch = () => {\n    media?.removeEventListener('change', onMediaChange);\n    media = null;\n    if (last <= 0 || typeof matchMedia !== 'function') return;\n    let m = matchMedia(`(resolution: ${last}dppx)`);\n    if (!m.matches) {\n      const wk = matchMedia(`(-webkit-device-pixel-ratio: ${last})`);\n      if (wk.matches) m = wk;\n    }\n    media = m;\n    media.addEventListener('change', onMediaChange, { once: true });\n  };\n  const onMediaChange = () => {\n    const next = read();\n    if (next === last) { watch(); return; }\n    last = next;\n    watch();\n    if (next > 0) onChange(next);\n  };\n  watch();\n}\n")]
 extern "C" {
     #[wasm_bindgen(js_name = initialPointer)]
     fn initial_pointer() -> u32;
@@ -26,7 +26,7 @@ extern "C" {
 }
 
 thread_local! {
-    /// Cached `window.devicePixelRatio`, initialized once at boot and updated by resize / DPR
+    /// Cached `window.devicePixelRatio`, initialized once at boot and updated by DPR
     /// media-query listeners so `poll` never crosses JS FFI on every frame.
     static CACHED_DPR: Cell<Option<f32>> = const { Cell::new(None) };
 }
@@ -136,6 +136,7 @@ pub fn start(password: Option<String>) {
     CACHED_DPR.set(device_scale());
     // The page's arguments first: the storage and the app's spec read them.
     let args = page_args();
+    let open_settings = args.iter().any(|a| a == "--settings");
     rune::tooling::set_extra_args(args.clone());
     #[cfg(feature = "playground")]
     {
@@ -174,6 +175,9 @@ pub fn start(password: Option<String>) {
         }
         web_api::attach_perf(app, move || {
             let mut s = web_api::new_preview_app();
+            if open_settings && !web_api::settings_open(&s) {
+                s.open_settings();
+            }
             if let Some(dpr) = CACHED_DPR.get() {
                 let _ = web_api::set_window_scale(&mut s, dpr);
                 opencode_ui::scroller::set_device_scale(web_api::view_scale(&s));
@@ -235,6 +239,9 @@ pub fn start(password: Option<String>) {
         flush_on_pagehide();
         web_api::attach_perf(app, move || {
             let mut s = web_api::new_app();
+            if open_settings && !web_api::settings_open(&s) {
+                s.open_settings();
+            }
             if let Some(dpr) = CACHED_DPR.get() {
                 let _ = web_api::set_window_scale(&mut s, dpr);
                 opencode_ui::scroller::set_device_scale(web_api::view_scale(&s));
@@ -294,8 +301,8 @@ fn viewport_width() -> Option<f32> {
         .filter(|&v| v.is_finite() && v > 0.0)
 }
 
-/// Keeps `CACHED_DPR` and `App::window.scale` synced on resize, visual-viewport resize, and DPR
-/// media-query changes without crossing JS FFI on every `poll`.
+/// Keeps `CACHED_DPR` and `App::window.scale` synced on DPR media-query changes without
+/// duplicating Rune's `resize` / `visualViewport` listeners or crossing JS FFI on every `poll`.
 fn sync_device_scale(handle: rune::AppHandle<App>) {
     let on_change = Closure::<dyn FnMut(f64)>::new(move |dpr: f64| {
         let dpr = dpr as f32;
@@ -418,7 +425,7 @@ fn page_args() -> Vec<String> {
                 out.push("--egg-seed".into());
                 out.push(value);
             }
-            "debug" | "reduced-motion" | "sidebar-closed" | "read-only" | "no-plugins" | "plugins-eager" | "no-stream" => {
+            "debug" | "reduced-motion" | "sidebar-closed" | "read-only" | "no-plugins" | "plugins-eager" | "no-stream" | "settings" => {
                 if !matches!(value.as_str(), "0" | "false") {
                     out.push(["--", key.as_str()].concat());
                 }
