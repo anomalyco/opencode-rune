@@ -1,8 +1,8 @@
-commit c5a8528321ce15a0178399798cab3757faaddcdc
-rune ec8729ef2605a4ad771a85b986cc357e63b79d62
+commit 9f6f5a5cfb01d7f0dcb0d0c52968957459e84457
+rune 5f247285e0524a0dce00b1ab65682428e6e19eb3
 rustc rustc 1.99.1 (58cf8f9c3 2026-10-13)
 processes 19
 parts 5 with a window (the first launch, two later launches, two with scrolling and typing; against a server), 14 headless (Home, session typing and scrolling, demo, queue, Settings, tab badges; English and German)
 instrumented build by PR CI: #1007 (that commit + the training script)
-Total functions: 9260
-re-keyed: 9260 of 10336 functions kept, 619 dropped (their code changed), 457 gone
+Total functions: 7599
+re-keyed: 7599 of 9260 functions kept, 434 dropped (their code changed), 1227 gone
