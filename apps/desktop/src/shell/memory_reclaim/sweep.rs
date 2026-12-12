@@ -313,14 +313,16 @@ fn nav_trim_ready(now: f64, until: f64) -> bool {
         || now + NAV_COLD_TRIM_COOLDOWN_SECS < until
 }
 
-fn cooling_at(now: f64) -> NavColdTrim {
+fn deferred_due(now: f64) -> Option<f64> {
     let clamped = now.max(0.0);
-    let until = now
-        .is_finite()
+    now.is_finite()
         .then(|| clamped + NAV_COLD_TRIM_COOLDOWN_SECS)
-        .filter(|u| u.is_finite());
-    match until {
-        Some(until) => NavColdTrim::Cooling { armed_at: clamped, until },
+        .filter(|u| u.is_finite())
+}
+
+fn cooling_at(now: f64) -> NavColdTrim {
+    match deferred_due(now) {
+        Some(until) => NavColdTrim::Cooling { armed_at: now.max(0.0), until },
         None => NavColdTrim::Idle,
     }
 }
@@ -354,19 +356,29 @@ fn step_nav_cold_trim(
             // Another navigation hook fired on the same tick/handler that already requested a trim.
             NavColdTrimEffect::None
         }
-        (NavColdTrim::Cooling { until, .. }, NavColdTrimEvent::Navigate { .. }) => {
-            *state = NavColdTrim::Deferred { due: until };
-            NavColdTrimEffect::WakeAt(until)
-        }
-        (NavColdTrim::Deferred { due }, NavColdTrimEvent::Navigate { now })
-            if nav_trim_ready(now, due) =>
-        {
-            *state = cooling_at(now);
-            NavColdTrimEffect::TrimNow
-        }
-        (NavColdTrim::Deferred { .. }, NavColdTrimEvent::Navigate { .. }) => {
-            NavColdTrimEffect::None
-        }
+        (NavColdTrim::Cooling { .. }, NavColdTrimEvent::Navigate { now }) => match deferred_due(now) {
+            Some(due) => {
+                *state = NavColdTrim::Deferred { due };
+                NavColdTrimEffect::WakeAt(due)
+            }
+            None => {
+                *state = NavColdTrim::Idle;
+                NavColdTrimEffect::TrimNow
+            }
+        },
+        (NavColdTrim::Deferred { due }, NavColdTrimEvent::Navigate { now }) => match deferred_due(now) {
+            Some(new_due) if (new_due - due).abs() <= NAV_COLD_TRIM_EPS_SECS => {
+                NavColdTrimEffect::None
+            }
+            Some(new_due) => {
+                *state = NavColdTrim::Deferred { due: new_due };
+                NavColdTrimEffect::WakeAt(new_due)
+            }
+            None => {
+                *state = NavColdTrim::Idle;
+                NavColdTrimEffect::TrimNow
+            }
+        },
         (NavColdTrim::Deferred { due }, NavColdTrimEvent::Poll { now })
             if nav_trim_ready(now, due) =>
         {
