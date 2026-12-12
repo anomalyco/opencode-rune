@@ -80,6 +80,7 @@ pub struct MaintenanceReclaim {
     pub count: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl MaintenanceReclaim {
     /// Signed milliseconds elapsed between `origin` and `self.at` (matching
     /// `ProcessMetrics::from_history_with_origin` for `Export Logs` snapshots).
@@ -232,10 +233,14 @@ enum MaintenanceReclaimState {
     Idle,
     /// `SweepMode::Maintenance` is running on the UI thread with pre-sweep `before`.
     InSweep { before: rune_perf_monitor::MemorySample, kind: MaintenanceReclaimKind },
-    /// Off-UI Windows `SegmentHeap` compaction worker is running (`from_sweep` preserves UI-sweep
-    /// fallback if `compact_windows_heap_bg` returns `SpawnBusy`).
+    /// Off-UI Windows `SegmentHeap` compaction spawned inside `SweepMode::Maintenance` (reverts
+    /// to `InSweep` if `compact_windows_heap_bg` returns `SpawnBusy`).
     #[cfg(target_os = "windows")]
-    AwaitingCompact { before: rune_perf_monitor::MemorySample, kind: MaintenanceReclaimKind, from_sweep: bool },
+    AwaitingSweepCompact { before: rune_perf_monitor::MemorySample, kind: MaintenanceReclaimKind },
+    /// Standalone off-UI Windows `SegmentHeap` compaction outside a 5-minute maintenance sweep
+    /// (post-boot or active-sweep compaction; reverts to `Idle` on `SpawnBusy`).
+    #[cfg(target_os = "windows")]
+    AwaitingStandaloneCompact { before: rune_perf_monitor::MemorySample, kind: MaintenanceReclaimKind },
     /// Waiting for an asynchronous `ProcessSampler` read strictly after `ready_at`.
     AwaitingSample { before: rune_perf_monitor::MemorySample, kind: MaintenanceReclaimKind, ready_at: Instant },
 }
@@ -250,7 +255,7 @@ enum MaintenanceReclaimEvent {
     #[cfg(target_os = "windows")]
     CompactCancelled,
     #[cfg(target_os = "windows")]
-    CompactFinished { finished_at: Instant, kind: MaintenanceReclaimKind },
+    CompactFinished { finished_at: Instant },
     Sample { after: rune_perf_monitor::MemorySample },
     Reset,
 }
@@ -277,27 +282,33 @@ fn step_maintenance_reclaim(
             Eff::None
         }
         #[cfg(target_os = "windows")]
-        (St::AwaitingCompact { .. }, Ev::SweepBegin { .. }) => Eff::None,
+        (
+            St::AwaitingSweepCompact { .. } | St::AwaitingStandaloneCompact { .. },
+            Ev::SweepBegin { .. } | Ev::CompactStarted { .. },
+        ) => Eff::None,
         (_, Ev::SweepBegin { before, kind }) => {
             *state = St::InSweep { before, kind };
             Eff::None
         }
         #[cfg(target_os = "windows")]
         (St::InSweep { before, kind }, Ev::CompactStarted { .. }) => {
-            *state = St::AwaitingCompact { before, kind, from_sweep: true };
+            *state = St::AwaitingSweepCompact { before, kind };
             Eff::None
         }
-        #[cfg(target_os = "windows")]
-        (St::AwaitingCompact { .. }, Ev::CompactStarted { .. }) => Eff::None,
         #[cfg(target_os = "windows")]
         (St::Idle | St::AwaitingSample { .. }, Ev::CompactStarted { fallback_before, kind }) => {
             *state = fallback_before
-                .map_or(St::Idle, |before| St::AwaitingCompact { before, kind, from_sweep: false });
+                .map_or(St::Idle, |before| St::AwaitingStandaloneCompact { before, kind });
             Eff::None
         }
         #[cfg(target_os = "windows")]
-        (St::AwaitingCompact { before, kind, from_sweep }, Ev::CompactCancelled) => {
-            *state = if from_sweep { St::InSweep { before, kind } } else { St::Idle };
+        (St::AwaitingSweepCompact { before, kind }, Ev::CompactCancelled) => {
+            *state = St::InSweep { before, kind };
+            Eff::None
+        }
+        #[cfg(target_os = "windows")]
+        (St::AwaitingStandaloneCompact { .. }, Ev::CompactCancelled) => {
+            *state = St::Idle;
             Eff::None
         }
         #[cfg(target_os = "windows")]
@@ -309,10 +320,9 @@ fn step_maintenance_reclaim(
         (_, Ev::SweepEnd { .. }) => Eff::None,
         #[cfg(target_os = "windows")]
         (
-            St::AwaitingCompact { before, kind, from_sweep },
-            Ev::CompactFinished { finished_at, kind: finished_kind },
+            St::AwaitingSweepCompact { before, kind } | St::AwaitingStandaloneCompact { before, kind },
+            Ev::CompactFinished { finished_at },
         ) => {
-            let kind = if from_sweep { kind } else { finished_kind };
             *state = St::AwaitingSample { before, kind, ready_at: finished_at };
             Eff::RequestSample
         }
@@ -615,7 +625,7 @@ pub(crate) fn note_compact_started(now: Instant, kind: MaintenanceReclaimKind) {
     }
 }
 
-/// Reverts `AwaitingCompact` when `compact_windows_heap_bg` was busy and did not spawn.
+/// Reverts awaiting-compaction state when `compact_windows_heap_bg` was busy and did not spawn.
 #[cfg(target_os = "windows")]
 pub(crate) fn note_compact_cancelled() {
     if !HAS_ACTIVE_LEASE.load(Ordering::Acquire) {
@@ -631,7 +641,7 @@ pub(crate) fn note_compact_cancelled() {
 /// Arms an asynchronous post-compaction OS sample right after the off-UI Windows `SegmentHeap`
 /// compaction worker completes.
 #[cfg(target_os = "windows")]
-pub(crate) fn note_compact_finished(finished_at: Instant, kind: MaintenanceReclaimKind) {
+pub(crate) fn note_compact_finished(finished_at: Instant) {
     if !HAS_ACTIVE_LEASE.load(Ordering::Acquire) {
         return;
     }
@@ -639,7 +649,7 @@ pub(crate) fn note_compact_finished(finished_at: Instant, kind: MaintenanceRecla
         let mut st = shared().lock().unwrap_or_else(|e| e.into_inner());
         let eff = step_maintenance_reclaim(
             &mut st.maintenance_reclaim,
-            MaintenanceReclaimEvent::CompactFinished { finished_at, kind },
+            MaintenanceReclaimEvent::CompactFinished { finished_at },
         );
         (eff == MaintenanceReclaimEffect::RequestSample)
             .then(|| request_active_sample_if_leased(&st))

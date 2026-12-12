@@ -632,17 +632,17 @@ enum CompactOutcome {
     },
 }
 
-struct FinishGuard { kind: MaintenanceReclaimKind, outcome: CompactOutcome }
+struct FinishGuard(CompactOutcome);
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         let finished_at = rune::time::now();
-        let (live, os) = match self.outcome {
+        let (live, os) = match self.0 {
             CompactOutcome::Aborted => (None, OsSample::default()),
             CompactOutcome::Sampled { live, os } => (live, os),
         };
         store_compact_done(CompactDone { finished_at, live, os });
-        crate::shell::perf::process::note_compact_finished(finished_at, self.kind);
+        crate::shell::perf::process::note_compact_finished(finished_at);
     }
 }
 
@@ -657,11 +657,11 @@ fn mark_post_boot_done() {
 fn spawn_compact_bg(now: Instant, kind: MaintenanceReclaimKind) -> bool {
     crate::shell::perf::process::note_compact_started(now, kind);
     if !crate::compact_windows_heap_bg(move |compact_now| {
-        let mut guard = FinishGuard { kind, outcome: CompactOutcome::Aborted };
+        let mut guard = FinishGuard(CompactOutcome::Aborted);
         compact_now();
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
-        guard.outcome = CompactOutcome::Sampled { live, os };
+        guard.0 = CompactOutcome::Sampled { live, os };
     }) {
         crate::shell::perf::process::note_compact_cancelled();
         let _ = step_gate(Event::SpawnBusy);
