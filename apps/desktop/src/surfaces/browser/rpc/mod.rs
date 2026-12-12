@@ -172,6 +172,10 @@ pub struct BrowserRpcState {
     live_tabs_cache: std::cell::Cell<LiveTabsCache>,
     holds_quiet_cache: std::cell::Cell<Option<(stamp::HoldsQuietStamp, Option<Instant>)>>,
     holds_busy_cache: std::cell::Cell<Option<stamp::HoldsBusyCache>>,
+    /// True while `sessions` is temporarily moved out during `poll` or `apply_batch_effects`.
+    polling: bool,
+    /// Deferred `on_browser_plugin_changed` run once `sessions` is restored.
+    reconcile_deferred: bool,
     /// Narrow `Tracked` cell bumped only when UI-visible RPC ownership or suppression changes,
     /// isolating UI readers from internal poll/command/CDP/timer ticks on `BROWSER_RPC`.
     ui_tracked: rune::Tracked<()>,
@@ -196,6 +200,7 @@ impl Default for BrowserRpcState {
             reconcile_stamp: Default::default(), tabs_sync_stamp: Default::default(),
             session_summary: Default::default(), live_tabs_cache: Default::default(),
             holds_quiet_cache: Default::default(), holds_busy_cache: Default::default(),
+            polling: false, reconcile_deferred: false,
             ui_tracked: rune::Tracked::new(()),
             ui_digest: std::cell::Cell::new(0),
         };
@@ -534,6 +539,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let mut step4_mutated_state = !fetched_commands.is_empty();
     let (mut sessions, mut preserved_captures, mut holds, mut dirty_sync, mut ref_counter, waker) = {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+        st.polling = true;
         (
             std::mem::take(&mut st.sessions),
             std::mem::take(&mut st.preserved_captures),
@@ -664,8 +670,18 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let had_tick_effects = !tick_effects.is_empty();
     apply_batch_effects(app, tick_effects, Some(tx));
     stamp::finish_step4(app, pre, step4_mutated_state, had_tick_effects);
-    if released_pin {
+    let deferred = {
+        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+        st.polling = false;
+        std::mem::take(&mut st.reconcile_deferred)
+    };
+    if deferred {
+        comes_back::on_browser_plugin_changed(app);
+    } else if released_pin {
         let _ = reconcile_sessions(app, now);
+    }
+    if !app.live() || !app.browser_rpc_enabled() {
+        earliest_wake = None;
     }
     let browser_changed = super::poll_fast::effective_browser_cell(app) != pre_browser_ver;
     let side_changed = app.kernel.slots.version(&crate::panels::SIDE) != pre_side_ver;

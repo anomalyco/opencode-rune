@@ -347,6 +347,7 @@ fn is_settled_core(app: &App, now: Instant) -> bool {
     let cell_id = app.kernel.slots.cell_id(&BROWSER_RPC);
     if has_peeked_worker_msg(cell_id)
         || st.held_worker_msg.is_some()
+        || st.reconcile_deferred
         || !st.start_waiters.is_empty()
         || !st.router.dirty_sync_sessions.is_empty()
     {
