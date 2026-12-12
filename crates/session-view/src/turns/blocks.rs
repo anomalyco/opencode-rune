@@ -369,7 +369,7 @@ pub(super) fn prefixed_file_key(prefix: &str, st: &Step) -> String {
     out.push_str(prefix);
     match st {
         Step::Change { msg, script, index, .. } => {
-            let _ = write!(out, "{msg}-{script}-file-{index}");
+            write!(out, "{msg}-{script}-file-{index}").ok();
         }
         st => {
             if let Some(t) = st.tool_ref() {
@@ -398,40 +398,6 @@ type ScriptChangeItem<'a> = (
     &'a opencode_kit::model::ToolPayload,
 );
 
-/// Bridges both borrowed (`&HashMap<String, (&str, String)>`) and owned
-/// (`&HashMap<String, (String, String)>`) `output_after` maps into [`file_runs`] without cloning
-/// the group's full map on every file-run step render.
-trait OutputAfterMap {
-    fn call_script_changes<S: TimelineHost>(&self, s: &S, p: &Pal, cx: crate::tools::Ctx, list: &[ScriptChangeItem<'_>]) -> El;
-}
-
-impl OutputAfterMap for std::collections::HashMap<String, (&'_ str, String)> {
-    fn call_script_changes<S: TimelineHost>(&self, s: &S, p: &Pal, cx: crate::tools::Ctx, list: &[ScriptChangeItem<'_>]) -> El {
-        crate::tools::script::changes(s, p, cx, list, self)
-    }
-}
-
-impl OutputAfterMap for std::collections::HashMap<String, (String, String)> {
-    fn call_script_changes<S: TimelineHost>(&self, s: &S, p: &Pal, cx: crate::tools::Ctx, list: &[ScriptChangeItem<'_>]) -> El {
-        // `tools::script::changes` only probes `change_id(msg, script, index)` for entries in
-        // `list` with non-empty output; keep an empty map (0 allocs) when none match instead of
-        // cloning the entire group's `output_after` map.
-        let mut scoped: std::collections::HashMap<String, (&str, String)> = std::collections::HashMap::new();
-        if !self.is_empty() {
-            for &(msg, script, index, _, _) in list {
-                with_key(format_args!("{msg}-{script}-file-{index}"), |k| {
-                    if let Some((sid, txt)) = self.get(k)
-                        && !txt.is_empty()
-                    {
-                        scoped.insert(k.to_owned(), (sid.as_str(), txt.clone()));
-                    }
-                });
-            }
-        }
-        crate::tools::script::changes(s, p, cx, list, &scoped)
-    }
-}
-
 /// Edits and a script's changes in one row, as runs in the order they happened
 /// (`session-ui/src/tools/file-runs.ts`'s `fileRuns`, `FileChangeRuns`): calls one after another
 /// share one card of files, and each script's changes follow as its own cards
@@ -446,12 +412,12 @@ pub(super) fn file_runs_owned<S: TimelineHost>(
     file_runs(s, p, cx, steps, output_after)
 }
 
-fn file_runs<S: TimelineHost, M: OutputAfterMap>(
+fn file_runs<S: TimelineHost, Id: AsRef<str>>(
     s: &S,
     p: &Pal,
     cx: crate::tools::Ctx,
     steps: &[Step],
-    output_after: &M,
+    output_after: &std::collections::HashMap<String, (Id, String)>,
 ) -> El {
     let Some(first) = steps.first() else { return col() };
     let mut out = with_prefixed_file_key("files-", first, |k| col().key(k)).w_full().gap(crate::tools::script::CARD_GAP);
@@ -465,7 +431,7 @@ fn file_runs<S: TimelineHost, M: OutputAfterMap>(
                 Step::Change { msg, script, index, file, payload } => Some((*msg, *script, *index, *file, *payload)),
                 _ => None,
             }).collect();
-            let el = output_after.call_script_changes(s, p, cx, &list);
+            let el = crate::tools::script::changes(s, p, cx, &list, output_after);
             with_prefixed_file_key("run-", &run[0], |k| el.key(k))
         } else {
             let calls: Vec<crate::tools::Call> = run.iter().filter_map(call).collect();
