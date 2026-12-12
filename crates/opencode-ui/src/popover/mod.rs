@@ -128,6 +128,9 @@ impl List {
     pub fn stuck_headers(self, p: &Pal) -> Self {
         Self(self.0.stuck_headers(p))
     }
+    pub fn pad_top(self, top: f32) -> Self {
+        Self(self.0.pad_top(top))
+    }
     pub fn row(&mut self, e: El) {
         self.0.row(e);
     }
