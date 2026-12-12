@@ -2,9 +2,12 @@
 //! worker-prepared O(1) [`PreparedToolPayload`] (`session.tool.called`, `session.tool.success`,
 //! `session.tool.failed`), and lossless `serde_json::Value` fallback helpers.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::Transcript;
+use super::super::tool::PreparedToolProgress;
 use super::super::{Part, PreparedToolPayload, ToolPayload, ToolStatus, parse_attachments};
 
 impl Transcript {
@@ -29,6 +32,44 @@ impl Transcript {
                     && tool.status == ToolStatus::Running
                 {
                     tool.payload.replace_metadata_raw(&tool.name, meta_raw);
+                    return true;
+                }
+                false
+            });
+            updated.then_some(msg_at)
+        });
+        if unpacked { Some(0) } else { hit }
+    }
+
+    /// Worker-prepared O(1) fast path for `session.tool.progress` carrying a raw JSON object
+    /// `meta_raw: &Arc<str>`. Installs the SSE worker's pre-scanned [`PreparedToolProgress`]
+    /// (rebinding `input`, `summary.input`, `ran`, and `metadata_hash` in O(1) without UI-thread
+    /// `wire_scan` or `scan_output_facts`), falling back losslessly to
+    /// [`ToolPayload::replace_metadata_raw`] on cache miss or edge cases.
+    pub fn apply_tool_progress_prepared(
+        &mut self,
+        sid: &str,
+        mid: &str,
+        id: &str,
+        meta_raw: &Arc<str>,
+    ) -> Option<usize> {
+        if sid != self.session.as_str() || !meta_raw.trim_start().starts_with('{') {
+            return None;
+        }
+        let unpacked = self.has_cold() && !mid.is_empty() && self.unpack_to_id(mid) > 0;
+        let mut prepared: Option<Option<Arc<PreparedToolProgress>>> = None;
+        let hit = self.assistant_at(mid).and_then(|(msg_at, a)| {
+            let updated = a.parts.update_each(|_, p| {
+                if let Part::Tool(tool) = p
+                    && &*tool.id == id
+                    && tool.status == ToolStatus::Running
+                {
+                    let slot = prepared
+                        .get_or_insert_with(|| ToolPayload::lookup_prepared_progress(meta_raw));
+                    match slot.as_deref() {
+                        Some(p) => tool.payload.apply_prepared_progress(&tool.name, p, meta_raw),
+                        None => tool.payload.replace_metadata_raw(&tool.name, meta_raw),
+                    }
                     return true;
                 }
                 false

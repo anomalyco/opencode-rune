@@ -1,11 +1,13 @@
-//! Worker-side prepared tool SSE payloads (`session.tool.called`, `session.tool.success`,
-//! `session.tool.failed`): streaming `content` / `error` parsing, `wire_scan` summary extraction,
-//! dead-member splicing, and `ColdStr` compression (`zstd -1` native / `flate2` `wasm32`) run off
-//! the UI poll loop so the UI thread installs [`ToolPayload`] without `json_or_null`
-//! re-serialization or UI-thread compression.
+//! Worker-side prepared tool SSE payloads (`session.tool.called`, `session.tool.progress`,
+//! `session.tool.success`, `session.tool.failed`): streaming `content` / `error` parsing,
+//! `wire_scan` summary extraction, dead-member splicing, and `ColdStr` compression (`zstd -1`
+//! native / `flate2` `wasm32`) run off the UI poll loop so the UI thread installs [`ToolPayload`]
+//! in O(1) without `json_or_null` re-serialization, UI-thread `wire_scan`, or UI-thread
+//! compression.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use serde::de::{self, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, value::RawValue};
@@ -48,6 +50,61 @@ pub struct PreparedToolFinish {
     pub(crate) prepared: ToolPayload,
     /// Parsed file attachments from `content[]`.
     pub files: Vec<Attachment>,
+}
+
+/// Worker-prepared `session.tool.progress` payload: `metadata` already scanned and spliced
+/// (with `compress: false` so streaming progress updates pay zero compression overhead) off the UI
+/// poll loop so [`ToolPayload::apply_prepared_progress`] rebinds `input` and `ran` in O(1).
+pub struct PreparedToolProgress {
+    /// Tool name used when scanning `metadata` on the SSE worker (`None` if unknown).
+    pub(crate) scanned_name: Option<Box<str>>,
+    /// Pre-built plain (uncompressed) `ToolPayload` with placeholder `input` and `ran = None`.
+    pub(crate) prepared: ToolPayload,
+}
+
+impl PreparedToolProgress {
+    /// Scans and splices `clean_meta` (`keep_meta_out: true`, `compress: false`) off the UI poll
+    /// loop so [`ToolPayload::apply_prepared_progress`] installs it in O(1).
+    pub fn build(known_name: Option<&str>, clean_meta: &str) -> Self {
+        let scan_name = known_name.unwrap_or("");
+        // Set `has_code = true` so `scan_output_facts` computes `clean_output_lines` while
+        // uncompressed output text is hot in cache; `rebind_from_running` clears it if unneeded.
+        #[allow(clippy::field_reassign_with_default)]
+        let placeholder_input = {
+            let mut res = InputScanResult::default();
+            res.has_code = true;
+            res
+        };
+        let inner = wire_scan::scan_metadata_with_input(
+            scan_name,
+            ColdStr::Empty,
+            placeholder_input,
+            clean_meta,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        Self {
+            scanned_name: known_name.map(Box::from),
+            prepared: ToolPayload(Arc::new(inner)),
+        }
+    }
+}
+
+const MAX_PREPARED_PROGRESS_CACHE: usize = 64;
+
+struct PreparedProgressEntry {
+    key: usize,
+    raw: Weak<str>,
+    prepared: Arc<PreparedToolProgress>,
+}
+
+fn prepared_progress_cache() -> &'static Mutex<VecDeque<PreparedProgressEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<PreparedProgressEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 /// Worker-prepared tool lifecycle SSE payload (`session.tool.called`, `session.tool.success`,
@@ -238,6 +295,110 @@ impl PreparedToolFinish {
 }
 
 impl ToolPayload {
+    /// Worker-side `session.tool.progress` preparation: runs `wire_scan::scan_metadata_with_input`
+    /// (`keep_meta_out: true`, `compress: false`) + `scan_output_facts` off the UI thread and
+    /// caches the pre-scanned payload against `raw_metadata`'s live `Arc<str>` allocation for O(1)
+    /// UI-thread installation in [`crate::model::Transcript::apply_tool_progress_prepared`].
+    pub(crate) fn prepare_progress_for_raw(known_name: Option<&str>, raw_metadata: &Arc<str>) {
+        if !raw_metadata.trim_start().starts_with('{') {
+            return;
+        }
+        let prepared = Arc::new(PreparedToolProgress::build(known_name, raw_metadata));
+        let key = Arc::as_ptr(raw_metadata).cast::<()>() as usize;
+        let raw = Arc::downgrade(raw_metadata);
+        let mut evicted = Vec::new();
+        {
+            let mut cache = prepared_progress_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut i = 0;
+            while i < cache.len() {
+                if cache[i].raw.strong_count() == 0 {
+                    if let Some(old) = cache.remove(i) {
+                        evicted.push(old.prepared);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            while cache.len() >= MAX_PREPARED_PROGRESS_CACHE {
+                if let Some(old) = cache.pop_front() {
+                    evicted.push(old.prepared);
+                }
+            }
+            cache.push_back(PreparedProgressEntry { key, raw, prepared });
+        }
+        drop(evicted);
+    }
+
+    /// Looks up a worker-prepared `session.tool.progress` payload matching `raw_metadata`'s live
+    /// `Arc<str>` allocation. Removes the entry immediately when `raw_metadata` is uniquely held
+    /// (`Arc::strong_count == 1`), or clones the `Arc` when shared across subscribers.
+    pub(crate) fn lookup_prepared_progress(
+        raw_metadata: &Arc<str>,
+    ) -> Option<Arc<PreparedToolProgress>> {
+        let key = Arc::as_ptr(raw_metadata).cast::<()>() as usize;
+        let unique = Arc::strong_count(raw_metadata) == 1;
+        let mut cache = prepared_progress_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pos = cache.iter().rposition(|entry| {
+            entry.key == key
+                && entry.raw.strong_count() > 0
+                && entry.raw.as_ptr().cast::<()>() as usize == key
+        })?;
+        if unique {
+            cache.remove(pos).map(|entry| entry.prepared)
+        } else {
+            Some(Arc::clone(&cache[pos].prepared))
+        }
+    }
+
+    /// Installs a worker-prepared `session.tool.progress` payload in O(1) by rebinding `input`,
+    /// `summary.input`, `ran`, and `metadata_hash` onto the worker-scanned `ToolPayload`, falling
+    /// back losslessly to [`Self::replace_metadata_raw`] on edge cases (e.g. reconnect mid-call
+    /// for a spliced built-in tool or pre-existing `content_output` / `error`).
+    pub(crate) fn apply_prepared_progress(
+        &mut self,
+        name: &str,
+        progress: &PreparedToolProgress,
+        meta_raw: &str,
+    ) {
+        let error_ok = self.0.summary.error().is_none();
+        let content_ok = self.0.tail.content_output().is_none();
+        let name_ok = progress.scanned_name.as_deref() == Some(name)
+            || (progress.scanned_name.is_none()
+                && !wire_scan::splices_file_diff_meta(name)
+                && !wire_scan::splices_tool_calls_meta(name));
+        if name_ok && error_ok && content_ok {
+            let input = self.0.input.clone();
+            let ran = self.0.summary.ran();
+            let mut summary = progress.prepared.0.summary.clone();
+            let metadata_hash = wire_scan::mix_ran_hash(summary.metadata_hash, ran);
+            let keep_lines = self.0.summary.input.has_code
+                || summary.execute().is_some()
+                || !summary.job_id_is_absent()
+                || matches!(
+                    progress.prepared.0.metadata.as_plain_str(),
+                    Some("{}" | "null")
+                );
+            summary.rebind_from_running(
+                self.0.summary.input.clone(),
+                ran,
+                metadata_hash,
+                keep_lines,
+            );
+            *self = Self(Arc::new(ToolPayloadInner {
+                summary,
+                input,
+                metadata: progress.prepared.0.metadata.clone(),
+                tail: progress.prepared.0.tail.clone(),
+            }));
+            return;
+        }
+        self.replace_metadata_raw(name, meta_raw);
+    }
+
     /// Installs a worker-prepared `session.tool.called` payload for a new `Part::Tool`, reusing
     /// pre-scanned `input_scan` and worker-compressed `input_cold` with zero UI-thread
     /// `json_or_null` re-serialization or zstd/deflate compression.
