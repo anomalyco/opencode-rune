@@ -19,6 +19,38 @@ use super::{BG_IDLE, BG_KEEP_TAIL, BG_MIN_PACK_EXTRA, CHUNK_PACE, ColdPackTiming
 use crate::App;
 use crate::tick::ParkedReadiness;
 
+/// Quiet delay after the last user input before `wasm32` starts a main-thread JSPI
+/// cold-pack compression fiber.
+#[cfg(target_arch = "wasm32")]
+const WASM_PACK_INPUT_IDLE: Duration = Duration::from_millis(750);
+/// Recheck deferral while actively scrolling, pressing, or dragging on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const WASM_PACK_SCROLL_DEFER: Duration = Duration::from_millis(250);
+
+/// Explicit idle/non-scrolling gate for `wasm32` cold-pack compression fibers (which share the
+/// browser main thread via JSPI).
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WasmPackGate {
+    Ready,
+    Deferred { until: Instant },
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn eval_wasm_pack_gate(
+    now: Instant,
+    last_input: Option<Instant>,
+    interactive: bool,
+) -> WasmPackGate {
+    let idle_due = last_input.map(|at| at + WASM_PACK_INPUT_IDLE).filter(|&due| due > now);
+    let scroll_due = interactive.then(|| now + WASM_PACK_SCROLL_DEFER);
+    match (idle_due, scroll_due) {
+        (Some(a), Some(b)) => WasmPackGate::Deferred { until: a.max(b) },
+        (Some(d), None) | (None, Some(d)) => WasmPackGate::Deferred { until: d },
+        (None, None) => WasmPackGate::Ready,
+    }
+}
+
 /// Per-session idle and post-unpack grace state tracked by [`Driver`].
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TabIdle {
