@@ -20,9 +20,8 @@ use super::index::{HeadingEntry, VirtualDoc};
 use super::tables::TablePlanCache;
 use crate::frontmatter::Property;
 
-pub(super) use store::{
-    evict_doc, evict_slot_id, install_prebuilt_plan, prepare_doc, tls_estimated_bytes,
-};
+pub(crate) use store::{has_pending_fence_syntax, install_prebuilt_plan, step_pending_fence_syntax};
+pub(super) use store::{evict_doc, evict_slot_id, prepare_doc, tls_estimated_bytes};
 pub use store::{has_trimmable_cache, rest_trim_cache};
 
 /// Resolves the cached [`PreparedDoc`] for rendered Find or heading navigation.

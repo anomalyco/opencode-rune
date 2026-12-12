@@ -304,6 +304,9 @@ fn render_virtual_row<H: FilesHost + 'static>(
         _ => (0..0, None, 0u64),
     };
 
+    let fence_syntax_state = row_meta
+        .fence_piece()
+        .map_or((0u8, 0u64), |(fi, ord)| fences.borrow().band_state(fi, ord));
     let row_memo_key = vdoc.row_key(row_idx);
     let memo_stamp = (
         vdoc.keys_rev,
@@ -316,6 +319,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
         match_range.start,
         match_range.end,
         active_in_row,
+        fence_syntax_state,
     );
 
     let live_rect = recall.row_live(row_idx as u32);
@@ -355,6 +359,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
                 match_range,
                 active_in_row,
                 fences,
+                host.files().waker.as_ref(),
                 fence_idx,
                 ordinal,
             );
@@ -447,6 +452,62 @@ fn truncated_copy_fallback(vdoc: &VirtualDoc, sel: &TextSelection) -> Option<Str
 /// Source-backed plain-text formatter used if a massive (`> 10,000`-row) selection hits Rune's
 /// default `MAX_VIRTUAL_COPY_ROWS` cap (`TextSelection::truncated() == true`).
 fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> String {
+    let mut pieces: Vec<([u8; 2], String)> = Vec::new();
+    let mut cur = rows.start;
+    while cur < rows.end {
+        if let Some((fi, ord0)) = vdoc.rows.get(cur).and_then(super::index::RowEntry::fence_piece)
+            && let Some(meta) = vdoc.split_fences.get(fi as usize)
+        {
+            let mut end = cur + 1;
+            while end < rows.end
+                && vdoc
+                    .rows
+                    .get(end)
+                    .and_then(super::index::RowEntry::fence_piece)
+                    .is_some_and(|(f, _)| f == fi)
+            {
+                end += 1;
+            }
+            let last_ord = vdoc.rows[end - 1].piece_ordinal;
+            let c0 = if ord0 == 0 { meta.body_start as usize } else { vdoc.rows[cur].src_start as usize };
+            let c1 = if last_ord.saturating_add(1) >= meta.band_count {
+                meta.body_end as usize
+            } else {
+                vdoc.rows[end - 1].src_end as usize
+            };
+            if let Some(raw) = src.get(c0..c1.min(src.len())) {
+                pieces.push(([2, 2], raw.trim_end_matches('\n').to_owned()));
+            }
+            cur = end;
+            continue;
+        }
+        let mut end = cur + 1;
+        while end < rows.end && vdoc.rows.get(end).and_then(super::index::RowEntry::fence_piece).is_none() {
+            end += 1;
+        }
+        let s0 = vdoc.rows.get(cur).map_or(0, |r| r.src_start as usize);
+        let s1 = vdoc.rows.get(end - 1).map_or(src.len(), |r| r.src_end as usize);
+        if let Some(span_src) = src.get(s0..s1.min(src.len())) {
+            append_plain_blocks(span_src, &vdoc.ref_defs, &mut pieces);
+        }
+        cur = end;
+    }
+
+    let cap: usize = pieces.iter().map(|(_, t)| t.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
+    let mut prev_after = 0u8;
+    for (i, (breaks, text)) in pieces.into_iter().enumerate() {
+        if i > 0 {
+            let nl = usize::from(prev_after.max(breaks[0]).max(1));
+            out.extend(std::iter::repeat_n('\n', nl));
+        }
+        out.push_str(&text);
+        prev_after = breaks[1];
+    }
+    out
+}
+
+fn append_plain_blocks(span_src: &str, ref_defs: &str, pieces: &mut Vec<([u8; 2], String)>) {
     enum Step<'a> {
         Blocks {
             slice: &'a [Block],
@@ -464,25 +525,11 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
         },
     }
 
-    let s0 = vdoc.rows.get(rows.start).map_or(0, |r| {
-        r.fence_piece()
-            .and_then(|(fi, _)| vdoc.split_fences.get(fi as usize))
-            .map_or(r.src_start as usize, |f| f.src_start as usize)
-    });
-    let s1 = vdoc.rows.get(rows.end.saturating_sub(1)).map_or(src.len(), |r| {
-        r.fence_piece()
-            .and_then(|(fi, _)| vdoc.split_fences.get(fi as usize))
-            .map_or(r.src_end as usize, |f| f.src_end as usize)
-    });
-    let Some(span_src) = src.get(s0..s1.min(src.len())) else {
-        return String::new();
-    };
-    let blocks = if !vdoc.ref_defs.is_empty() && span_src.contains('[') {
-        parse_with(&format!("{span_src}\n\n{}", vdoc.ref_defs), super::DIALECT)
+    let blocks = if !ref_defs.is_empty() && span_src.contains('[') {
+        parse_with(&format!("{span_src}\n\n{ref_defs}"), super::DIALECT)
     } else {
         parse_with(span_src, super::DIALECT)
     };
-    let mut pieces: Vec<([u8; 2], String)> = Vec::new();
     let mut stack = vec![Step::Blocks {
         slice: &blocks,
         idx: 0,
@@ -592,19 +639,8 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
         }
     }
 
-    let cap: usize = pieces.iter().map(|(_, t)| t.len() + 2).sum();
-    let mut out = String::with_capacity(cap);
-    let mut prev_after = 0u8;
-    for (i, (breaks, text)) in pieces.into_iter().enumerate() {
-        if i > 0 {
-            let nl = usize::from(prev_after.max(breaks[0]).max(1));
-            out.extend(std::iter::repeat_n('\n', nl));
-        }
-        out.push_str(&text);
-        prev_after = breaks[1];
-    }
-    out
 }
+
 /// Wraps `body` inside the single `scroller(scroll_key)` owner (either the raised `page` sheet
 /// with `stable_gutter` or the standard panel scroller), attaching reading-anchor restoration when
 /// `virtual_slot` is active.

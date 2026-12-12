@@ -8,9 +8,9 @@ use std::rc::Rc;
 
 use opencode_ui::palette::{Pal, kit};
 use opencode_ui::style::{CODE, UI_SMALL, text_mark};
-use rune::{Color, ColorSpan, Direction, El, TextHighlight, Tx, col, el, icon, row, text};
+use rune::{Color, ColorSpan, Direction, El, Span, TextHighlight, Tx, col, el, icon, rich, row, text};
 use rune_kit::markdown::{Block, Inline, parse_cached_with, parse_with};
-use rune_kit::syntax::{Highlight, StepBudget, SyntaxSession, SyntaxTheme, known};
+use rune_kit::syntax::{Highlight, Paint, StepBudget, Syntax, SyntaxSession, SyntaxTheme, known};
 use rune_theme_opencode::icons as ic;
 
 use super::super::blocks::{
@@ -218,12 +218,25 @@ fn has_bare_cr(s: &str) -> bool {
     bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
 }
 
+struct FenceSessionEntry {
+    session: SyntaxSession,
+    target_end: usize,
+    pending: bool,
+    settled_gen: u64,
+}
+
+enum BandSpans {
+    Empty,
+    Color(Rc<[ColorSpan]>),
+    Full(Vec<Span>),
+}
+
 /// Per-document incremental [`SyntaxSession`] cache for split fenced code blocks, stored on
 /// [`super::super::cache::VirtualSlot`], cleared on `rest_trim_cache` / eviction, and accounted in
 /// `tls_estimated_bytes()`.
 #[derive(Default)]
 pub(in crate::markdown) struct FenceSyntaxCache {
-    entries: HashMap<u16, SyntaxSession>,
+    entries: HashMap<u16, FenceSessionEntry>,
 }
 
 impl FenceSyntaxCache {
@@ -241,15 +254,68 @@ impl FenceSyntaxCache {
         let map_b = self
             .entries
             .capacity()
-            .saturating_mul(size_of::<(u16, SyntaxSession)>() + 1);
+            .saturating_mul(size_of::<(u16, FenceSessionEntry)>() + 1);
         let sess_b = self
             .entries
             .values()
-            .fold(0usize, |acc, s| acc.saturating_add(s.memory_bytes()));
+            .fold(0usize, |acc, e| acc.saturating_add(e.session.memory_bytes()));
         size_of::<Self>().saturating_add(map_b).saturating_add(sess_b)
     }
 
-    fn band_color_spans(
+    /// Memo key fingerprint `(phase, settled_gen)` for split-fence band `(fence_idx, ordinal)`:
+    /// stays `(0, 0)` for bands that settle synchronously on Frame 1, flips to `(1, gen)` while a
+    /// deep-jumped band is pending, and transitions to `(2, gen + 1)` once background stepping
+    /// settles it so no unhighlighted band is ever memoized permanently.
+    pub(in crate::markdown) fn band_state(&self, fence_idx: u16, ordinal: u32) -> (u8, u64) {
+        let Some(entry) = self.entries.get(&fence_idx) else {
+            return (0, 0);
+        };
+        let first = (ordinal as usize).saturating_mul(FENCE_BAND_LINES);
+        let end = first.saturating_add(FENCE_BAND_LINES).min(entry.session.line_count());
+        let ready = first >= end
+            || entry.session.is_viewport_ready(first..end)
+            || entry.session.is_faulted();
+        if !ready {
+            (1, entry.settled_gen)
+        } else if entry.settled_gen > 0 {
+            (2, entry.settled_gen)
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub(in crate::markdown) fn has_pending(&self) -> bool {
+        self.entries.values().any(|e| e.pending)
+    }
+
+    /// Advances any deep-jumped pending split-fence `SyntaxSession` by one bounded slice.
+    /// Returns `(settled_any, still_pending_any)`.
+    pub(in crate::markdown) fn step_pending(&mut self) -> (bool, bool) {
+        let mut settled_any = false;
+        let mut still_pending_any = false;
+        for entry in self.entries.values_mut() {
+            if !entry.pending {
+                continue;
+            }
+            let end = entry.target_end.min(entry.session.line_count());
+            let res = entry.session.step(0..end, StepBudget::new(2_048, 512 * 1024));
+            let made_progress = res.lines_processed > 0 || res.bytes_processed > 0;
+            let done = end == 0
+                || entry.session.is_viewport_ready(0..end)
+                || entry.session.is_faulted()
+                || !made_progress;
+            if done {
+                entry.pending = false;
+                entry.settled_gen = entry.settled_gen.wrapping_add(1).max(1);
+                settled_any = true;
+            } else {
+                still_pending_any = true;
+            }
+        }
+        (settled_any, still_pending_any)
+    }
+
+    fn band_spans(
         &mut self,
         fence_idx: u16,
         lang: &str,
@@ -257,35 +323,71 @@ impl FenceSyntaxCache {
         band_code: &str,
         first_line: usize,
         theme: &SyntaxTheme,
-    ) -> Rc<[ColorSpan]> {
-        let session = self
-            .entries
-            .entry(fence_idx)
-            .or_insert_with(|| SyntaxSession::new(Some(lang), full_code));
+    ) -> (BandSpans, bool) {
+        let entry = self.entries.entry(fence_idx).or_insert_with(|| FenceSessionEntry {
+            session: SyntaxSession::new(Some(lang), full_code),
+            target_end: 0,
+            pending: false,
+            settled_gen: 0,
+        });
         let band_lines = band_code.split('\n').count();
-        let end_line = (first_line + band_lines).min(session.line_count());
-        if first_line < end_line && !session.is_viewport_ready(first_line..end_line) && !session.is_faulted() {
-            let _ = session.step(first_line..end_line, StepBudget::new(2_048, 512 * 1024));
+        let end_line = (first_line + band_lines).min(entry.session.line_count());
+        let mut is_pending = false;
+        if first_line < end_line
+            && !entry.session.is_viewport_ready(first_line..end_line)
+            && !entry.session.is_faulted()
+        {
+            let _ = entry
+                .session
+                .step(first_line..end_line, StepBudget::new(2_048, 512 * 1024));
+            if !entry.session.is_viewport_ready(first_line..end_line) && !entry.session.is_faulted() {
+                entry.target_end = entry.target_end.max(end_line);
+                entry.pending = true;
+                is_pending = true;
+            }
         }
-        let mut out: Vec<ColorSpan> = Vec::new();
+        let mut color_out: Vec<ColorSpan> = Vec::new();
+        let mut full_out: Option<Vec<Span>> = None;
         let mut hl_buf: Vec<Highlight> = Vec::new();
         let mut rel_off = 0usize;
         for (i, raw_line) in band_code.split('\n').enumerate() {
             let clean_len = raw_line.strip_suffix('\r').map_or(raw_line.len(), str::len);
-            if clean_len > 0 && session.line_highlights_into(first_line + i, &mut hl_buf).is_some() {
+            if clean_len > 0 && entry.session.line_highlights_into(first_line + i, &mut hl_buf).is_some() {
                 for (r, paint) in &hl_buf {
                     let a = r.start.min(clean_len);
                     let b = r.end.min(clean_len);
                     if a < b
                         && let (Ok(s), Ok(e)) = (u32::try_from(rel_off + a), u32::try_from(rel_off + b))
                     {
-                        out.push(ColorSpan::new(s, e, theme.paint(*paint)));
+                        let color = theme.paint(*paint);
+                        let is_heading = *paint == Paint::Kind(Syntax::Heading);
+                        if is_heading && full_out.is_none() {
+                            let mut promoted: Vec<Span> = Vec::with_capacity(color_out.len() + 8);
+                            promoted.extend(color_out.drain(..).map(ColorSpan::to_span));
+                            full_out = Some(promoted);
+                        }
+                        if let Some(full) = full_out.as_mut() {
+                            full.push(Span {
+                                color: Some(color),
+                                weight: is_heading.then_some(700.0),
+                                ..Span::new(s as usize, e as usize)
+                            });
+                        } else {
+                            color_out.push(ColorSpan::new(s, e, color));
+                        }
                     }
                 }
             }
             rel_off = rel_off.saturating_add(raw_line.len()).saturating_add(1);
         }
-        out.into()
+        let spans = if let Some(full) = full_out {
+            BandSpans::Full(full)
+        } else if color_out.is_empty() {
+            BandSpans::Empty
+        } else {
+            BandSpans::Color(color_out.into())
+        };
+        (spans, is_pending)
     }
 }
 
@@ -303,6 +405,7 @@ pub(in crate::markdown) fn render_piece<H: FilesHost + 'static>(
     match_range: Range<usize>,
     active_in_row: Option<usize>,
     cache: &std::cell::RefCell<FenceSyntaxCache>,
+    waker: Option<&rune::Waker>,
     fence_idx: u16,
     ordinal: u32,
 ) -> El {
@@ -363,7 +466,7 @@ pub(in crate::markdown) fn render_piece<H: FilesHost + 'static>(
             let code_el = if !is_shell && !is_plain && let Some(full_code) = body.get(meta.body_range()) {
                 let theme = p.syntax.syntax(SyntaxTheme::from_kit(&kit(p)), p.diff_add, p.diff_del);
                 let first_line = (ordinal as usize).saturating_mul(FENCE_BAND_LINES);
-                let cspans = cache.borrow_mut().band_color_spans(
+                let (spans, pending) = cache.borrow_mut().band_spans(
                     fence_idx,
                     lang,
                     full_code,
@@ -371,10 +474,13 @@ pub(in crate::markdown) fn render_piece<H: FilesHost + 'static>(
                     first_line,
                     &theme,
                 );
-                if cspans.is_empty() {
-                    text(band_code.to_owned())
-                } else {
-                    text(band_code.to_owned()).color_spans_shared(cspans)
+                if pending && let Some(w) = waker {
+                    w();
+                }
+                match spans {
+                    BandSpans::Empty => text(band_code.to_owned()),
+                    BandSpans::Color(cspans) => text(band_code.to_owned()).color_spans_shared(cspans),
+                    BandSpans::Full(full) => rich(band_code.to_owned(), full),
                 }
             } else {
                 text(band_code.to_owned())

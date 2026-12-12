@@ -215,9 +215,8 @@ impl LabelDoc for Page {
         if self.items.len() >= MIN_VIRTUAL_ITEMS
             && let Some(&item_idx) = self.run_item.get(hit.row)
         {
-            let ik = item_key(item_idx);
-            tx.scroll_center_in_instant(&sc, ik.clone());
-            tx.scroll_into_view_in(sc, [ik.as_str(), "/", key(hit.row).as_str()].concat());
+            let target = [item_key(item_idx).as_str(), "/", key(hit.row).as_str()].concat();
+            tx.scroll_center_in_instant(sc, target);
             return;
         }
         tx.scroll_center_in_instant(sc, key(hit.row))
@@ -430,10 +429,9 @@ pub(crate) fn view<H: 'static>(
                 ITEM_EST_H,
                 |_: &H, n| Cow::Owned(item_key(n)),
                 move |_: &H, n| {
-                    doc_v
-                        .items
-                        .get(n)
-                        .map_or_else(el, |item| paint_item(&pal, &doc_v, item, &marks))
+                    doc_v.items.get(n).map_or_else(el, |item| {
+                        col().w_full().child(paint_item(&pal, &doc_v, item, &marks))
+                    })
                 },
             )
             .virtual_overscan(0.5, 0.25)

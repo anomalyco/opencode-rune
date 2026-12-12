@@ -305,7 +305,7 @@ pub(in crate::markdown) fn prepare_doc(
 
 /// Installs a background-precomputed Markdown plan into `MD_VIRTUAL_CACHE` when a file read lands
 /// so Frame 1 `markdown::rendered` hits the cached plan without parsing synchronously on UI.
-pub(in crate::markdown) fn install_prebuilt_plan(
+pub(crate) fn install_prebuilt_plan(
     sid: &str,
     path: &str,
     keys_rev: u64,
@@ -331,6 +331,48 @@ pub(in crate::markdown) fn install_prebuilt_plan(
         cache.map.insert(key, entry);
         cache.enforce_active_budget(Some((sid, path)));
     });
+}
+
+/// True when any cached virtual Markdown document has a split-fence syntax session still catching
+/// up after a deep jump.
+pub(crate) fn has_pending_fence_syntax() -> bool {
+    MD_VIRTUAL_CACHE
+        .try_with(|cell| {
+            cell.try_borrow().is_ok_and(|c| {
+                c.map.values().any(|entry| match &entry.slot {
+                    PreparedDoc::Virtual(slot) => {
+                        slot.fences.try_borrow().is_ok_and(|f| f.has_pending())
+                    }
+                    PreparedDoc::Eager(_) => false,
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Advances any pending split-fence syntax sessions by one bounded slice.
+/// Returns `(settled_any, still_pending_any)`.
+pub(crate) fn step_pending_fence_syntax() -> (bool, bool) {
+    MD_VIRTUAL_CACHE
+        .try_with(|cell| {
+            let Ok(cache) = cell.try_borrow() else {
+                return (false, false);
+            };
+            let mut settled_any = false;
+            let mut still_pending_any = false;
+            for entry in cache.map.values() {
+                if let PreparedDoc::Virtual(slot) = &entry.slot
+                    && let Ok(mut fences) = slot.fences.try_borrow_mut()
+                    && fences.has_pending()
+                {
+                    let (settled, pending) = fences.step_pending();
+                    settled_any |= settled;
+                    still_pending_any |= pending;
+                }
+            }
+            (settled_any, still_pending_any)
+        })
+        .unwrap_or((false, false))
 }
 
 /// Evicts a specific cached slot by `slot_id` (invoked on `MdView::clear_find` and `Drop`).
