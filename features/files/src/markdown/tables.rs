@@ -432,7 +432,7 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
                 .borrow_mut()
                 .insert(table_idx, layout_stamp, plan_stamp, built.clone(), approx_bytes)
             {
-                super::cache::enforce_budget_after_growth(sid, path);
+                super::cache::enforce_budget_after_growth();
             }
             built
         }

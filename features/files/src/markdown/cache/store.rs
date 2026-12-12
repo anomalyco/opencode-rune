@@ -9,11 +9,13 @@ use super::{EagerSlot, FoundCache, HeightTable, PreparedDoc, VirtualSlot};
 use crate::frontmatter::{self, Property};
 use crate::markdown::index::{DocPlan, HeadingEntry, PrebuiltPlan, RawDocPlan, build_plan, pane_tag};
 
-/// Maximum number of Markdown document plans (eager + virtual) retained during active browsing
-/// (mounted/pinned tabs stay resident; unmounted entries evict oldest-first above these caps).
+/// Maximum number of Markdown document plans (eager + virtual) retained during active browsing.
+/// Unmounted entries evict first (oldest-first); inserts protect the newly inserted document and
+/// only evict other mounted tabs if total cache bytes still exceed [`ACTIVE_MAX_BYTES`].
 const ACTIVE_MAX_DOCS: usize = 16;
-/// Maximum active heap bytes across unmounted `MD_VIRTUAL_CACHE` entries (`2 MiB`; currently
-/// mounted/pinned documents remain resident while unmounted entries evict oldest-first).
+/// Internal active eviction budget for `MD_VIRTUAL_CACHE` (`2 MiB`, including `FenceSyntaxCache`
+/// `SyntaxSession` memory). Unmounted entries evict first; lazy growth trims unmounted entries,
+/// while inserts protect the newly inserted doc and may evict other mounted tabs if still over cap.
 const ACTIVE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
@@ -111,18 +113,24 @@ impl CachedDoc {
     }
 
     fn refresh_bytes(&mut self) -> usize {
-        self.bytes = self.content_bytes();
+        self.bytes = self.budget_bytes();
         self.bytes
     }
 
-    fn content_bytes(&self) -> usize {
+    fn doc_bytes(&self, include_syntax_sessions: bool) -> usize {
         match &self.slot {
             PreparedDoc::Eager(slot) => properties_bytes(slot.properties.as_ref())
                 .saturating_add(headings_bytes(&slot.headings)),
             PreparedDoc::Virtual(slot) => {
                 let h_bytes = slot.heights.try_borrow().map_or(0, |h| h.estimated_bytes());
                 let t_bytes = slot.tables.try_borrow().map_or(0, |t| t.estimated_bytes());
-                let f_bytes = slot.fences.try_borrow().map_or(0, |f| f.export_bytes());
+                let f_bytes = slot.fences.try_borrow().map_or(0, |f| {
+                    if include_syntax_sessions {
+                        f.budget_bytes()
+                    } else {
+                        f.export_bytes()
+                    }
+                });
                 let kind_b = slot
                     .doc
                     .estimated_bytes()
@@ -134,6 +142,18 @@ impl CachedDoc {
                 properties_bytes(slot.properties.as_ref()).saturating_add(kind_b)
             }
         }
+    }
+
+    /// Disjoint bytes reported under `app.files.markdown` (excludes `SyntaxSession::memory_bytes()`
+    /// already attributed by Rune under `rune.kit.syntax`).
+    fn content_bytes(&self) -> usize {
+        self.doc_bytes(false)
+    }
+
+    /// Full bytes (including `FenceSyntaxCache` `SyntaxSession` memory) used for internal
+    /// `MD_VIRTUAL_CACHE` eviction against [`ACTIVE_MAX_BYTES`].
+    fn budget_bytes(&self) -> usize {
+        self.doc_bytes(true)
     }
 }
 
@@ -373,10 +393,10 @@ pub(crate) fn has_pending_fence_syntax() -> bool {
         .unwrap_or(false)
 }
 
-/// Re-enforces active byte/doc caps on `MD_VIRTUAL_CACHE` after lazy `TablePlanCache` or
-/// `FenceSyntaxCache` growth on `(sid, path)`.
-pub(in crate::markdown) fn enforce_budget_after_growth(sid: &str, path: &str) {
-    with_cache_mut(|cache| cache.enforce_active_budget(Some((sid, path))));
+/// Trims oldest unmounted `MD_VIRTUAL_CACHE` entries after lazy `TablePlanCache` or
+/// `FenceSyntaxCache` growth without evicting currently mounted virtual Markdown tabs.
+pub(in crate::markdown) fn enforce_budget_after_growth() {
+    with_cache_mut(MdVirtualCache::trim_unmounted_over_budget);
 }
 
 /// Advances any pending split-fence syntax sessions by one bounded slice.
