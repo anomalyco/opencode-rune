@@ -7,7 +7,7 @@ use std::sync::Arc;
 use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_search::file_rank::{file_tab_path, parse_path_and_line};
-use opencode_search::query::cycle;
+use opencode_search::query::{Highlight, cycle};
 use opencode_ui::keymap::Bind;
 use rune::{Chord, Key, KeyEvent};
 
@@ -75,11 +75,12 @@ pub struct Entry {
 struct MatchesStamp {
     mode: SwitcherMode,
     is_home: bool,
-    locale: usize,
+    locale: &'static str,
     sessions_ver: (u64, u64),
     projects_ver: (u64, u64),
     search_ver: (u64, u64),
     host_rev: u64,
+    loaded_rev: u64,
     files_settled_rev: u64,
     remotes_hash: u64,
     loaded_hash: u64,
@@ -92,8 +93,8 @@ pub(crate) struct MatchesCache {
     stamp: Option<MatchesStamp>,
     /// Up to 2 cached `(query, ranked_entries)` slots: active query plus any held `shown.held(q)`.
     matches: Vec<(String, Arc<[Entry]>)>,
-    /// Last presented `(query, entries)` after `Order::present`.
-    presented: Option<(String, Arc<[Entry]>)>,
+    /// Last presented `(query, selection_anchor, entries)` after `Order::present`.
+    presented: Option<(String, Option<String>, Arc<[Entry]>)>,
 }
 
 impl MatchesCache {
@@ -124,7 +125,7 @@ fn matches_stamp(host: &dyn SwitcherHost) -> Option<MatchesStamp> {
     let mut lh = DefaultHasher::new();
     sw.loaded.len().hash(&mut lh);
     for s in &sw.loaded {
-        (s.id.as_str(), s.updated, s.is_archived()).hash(&mut lh);
+        (s.id.as_str(), s.updated, s.is_archived(), s.title.as_str(), s.project.as_str(), s.directory.as_str()).hash(&mut lh);
     }
     Some(MatchesStamp {
         mode: sw.mode,
@@ -134,6 +135,7 @@ fn matches_stamp(host: &dyn SwitcherHost) -> Option<MatchesStamp> {
         projects_ver: host.projects_version(),
         search_ver: host.session_search().version(),
         host_rev,
+        loaded_rev: sw.loaded_rev,
         files_settled_rev: sw.files_settled_rev,
         remotes_hash: rh.finish(),
         loaded_hash: lh.finish(),
@@ -382,10 +384,20 @@ pub(crate) fn entries_cached(host: &dyn SwitcherHost) -> Arc<[Entry]> {
     let Some(stamp) = stamp else {
         return Arc::from(sw.order.borrow_mut().present(q, rows.to_vec(), &sw.active));
     };
+    let anchor = match &sw.active {
+        Highlight::Chosen { key, .. } => Some(key.as_str()),
+        Highlight::First => None,
+    };
     if let Some(hit) = {
         let cache = sw.matches_cache.borrow();
         (cache.stamp == Some(stamp))
-            .then(|| cache.presented.as_ref().filter(|(pq, _)| pq == q).map(|(_, p)| Arc::clone(p)))
+            .then(|| {
+                cache
+                    .presented
+                    .as_ref()
+                    .filter(|(pq, pa, _)| pq == q && pa.as_deref() == anchor)
+                    .map(|(_, _, p)| Arc::clone(p))
+            })
             .flatten()
     } {
         return hit;
@@ -393,7 +405,7 @@ pub(crate) fn entries_cached(host: &dyn SwitcherHost) -> Arc<[Entry]> {
     let presented: Arc<[Entry]> = Arc::from(sw.order.borrow_mut().present(q, rows.to_vec(), &sw.active));
     let mut cache = sw.matches_cache.borrow_mut();
     cache.sync_stamp(stamp);
-    cache.presented = Some((q.to_owned(), Arc::clone(&presented)));
+    cache.presented = Some((q.to_owned(), anchor.map(str::to_owned), Arc::clone(&presented)));
     presented
 }
 

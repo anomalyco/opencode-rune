@@ -35,7 +35,7 @@ use opencode_search::query::{Highlight, HighlightEvent};
 use opencode_ui::keymap::Bind;
 use opencode_ui::palette::Pal;
 use rune::machine::Seq;
-use rune::{Chord, Direction, El, KeyEvent, Latest, RetainedRegion, SystemContrast, TextEdit, Tx, Waker};
+use rune::{Chord, Cx, Direction, El, KeyEvent, Latest, RetainedRegion, TextEdit, Tx, Waker};
 
 pub use actions::{close, key, nav, open, open_archived_search, open_command_search, open_file_search, open_mode, open_session_search, open_with_tx, run_action};
 pub(crate) use actions::{nav_or_shortcut, prefetch, row_drag, row_key, row_pointer_move, unhide_and_close};
@@ -226,9 +226,13 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn session_avatar(&self, p: &Pal, project: Option<&Project>, name: &str, open: bool, unread: bool) -> El;
     /// Memo invalidation token for session avatars (icon finish, icon cache version, projects version).
     fn avatar_memo_version(&self) -> u64 { 0 }
-    /// Resolves the active window [`Pal`] inside isolated [`RetainedRegion`] splices.
-    fn switcher_palette(&self, system_dark: bool, _system_contrast: Option<SystemContrast>, _increased_contrast: bool) -> Arc<Pal> {
-        opencode_ui::palette::pal(system_dark)
+}
+
+/// Window palette sync hook used by isolated [`RetainedRegion`] builders in [`view`].
+pub trait SwitcherPalette: SwitcherHost + Sized + 'static {
+    fn with_retained_palette<R>(&self, cx: &Cx<Self>, f: impl FnOnce(&Pal) -> R) -> R {
+        let p = opencode_ui::palette::pal(cx.system_dark());
+        f(&p)
     }
 }
 
@@ -303,13 +307,15 @@ pub struct Switcher {
     pub(crate) remotes: Vec<servers::Remote>,
     /// The session last prefetched since it opened ([`prefetch`]).
     pub(crate) prefetched: RefCell<Option<String>>,
-    /// Monotonic revision bumped whenever `files` settles or searches reset.
+    /// Monotonic revision bumped whenever `loaded` merges server hits or searches reset.
+    pub(crate) loaded_rev: u64,
+    /// Monotonic revision bumped whenever `files` settles (answer, error, timeout) or searches reset.
     pub(crate) files_settled_rev: u64,
     /// Cached ranked and presented entries keyed on `(query, mode, data_rev / versions)` so
     /// `poll` and `view::dialog` share one ranking pass per frame.
     pub(crate) matches_cache: RefCell<entries::MatchesCache>,
-    /// Isolated retained boundary for the switcher dialog results list (`view.rs`).
-    pub(crate) list_region: RetainedRegion,
+    /// Per-section isolated retained boundaries for switcher rows (sticky headings stay outside).
+    pub(crate) section_regions: [RetainedRegion; 6],
 }
 
 impl Switcher {
@@ -379,6 +385,7 @@ impl Switcher {
         self.fixture_find = None;
         self.sessions = search::Source::default();
         self.files = search::Source::default();
+        self.loaded_rev = self.loaded_rev.wrapping_add(1);
         self.files_settled_rev = self.files_settled_rev.wrapping_add(1);
         self.matches_cache.get_mut().clear();
         self.restore = match std::mem::take(&mut self.restore) {

@@ -23,7 +23,7 @@ pub use snippet::{snippet_line, snippet_line_parts};
 
 use crate::entries::{Action, Entry, active, empty, entries_cached};
 use crate::shown::Empty;
-use crate::{FullTextRow, SwitcherHost, SwitcherMode};
+use crate::{FullTextRow, SwitcherHost, SwitcherMode, SwitcherPalette};
 
 /// Non-last section bottom padding (`dialog.css:185-187`: `padding-bottom: 4px`).
 const SECTION_PB: f32 = 4.0;
@@ -64,7 +64,7 @@ fn width_in(s: &str, spans: &[Span], style: TextStyle, dir: Direction) -> f32 {
 
 /// The scrim, and the dialog where Desktop puts it: `<Dialog size="large" fit>`
 /// (`shell/commands/dialog.tsx`), as tall as its rows and growing down from the top edge.
-pub fn view<H: SwitcherHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] {
+pub fn view<H: SwitcherPalette>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] {
     let win = cx.layout_size("window").or_else(|| cx.layout_size("zoomed")).unwrap_or([1280.0, 820.0]);
     let size = DialogSize::Large;
     let w = size.width(win[0]);
@@ -72,7 +72,7 @@ pub fn view<H: SwitcherHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] {
 }
 
 /// The dialog itself, `w` wide and as tall as its rows up to `max_h`.
-pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> El {
+pub fn dialog<H: SwitcherPalette>(s: &H, p: &Pal, w: f32, max_h: f32) -> El {
     let host: &dyn SwitcherHost = s;
     let q = host.switcher().query();
     let rows = entries_cached(host);
@@ -97,23 +97,48 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
     let search_metrics = dlg::SearchRowMetrics { h: entry_height(false) - 4.0, ..dlg::COMPACT_SEARCH_ROW };
     let search = dlg::compact_search_row("switcher-field", search_metrics, dlg::compact_search_icon(p), input, None);
 
-    let content_h = measure_results_height(host, &rows, q, &fulltext);
+    let mut results = col().key("switcher-results").w_full().px(6.0).pb(6.0);
+    let mut content_h = 0.0_f32;
+    let window = host.switcher().band.window(max_h - dlg::COMPACT_HEAD_H - entry_height(false) + dlg::COMPACT_ROW_H);
+    let mode = host.switcher().mode;
+    let rows_w = (w - 12.0).max(0.0);
+    let mut i = 0;
+    let mut sec_idx = 0usize;
+    while i < rows.len() {
+        let group = rows[i].group;
+        let end = rows[i..].iter().position(|e| e.group != group).map_or(rows.len(), |n| i + n);
+        let last = end == rows.len();
+        let bare = i == 0 && last && matches!(mode, SwitcherMode::Commands | SwitcherMode::Sessions | SwitcherMode::Archived);
+        // Keep sticky section headings outside `RetainedRegion` so Rune's retained splicer never
+        // rejects section row splices with `UnsupportedSubtree`.
+        let mut section = section_shell(p, group, bare, last);
+        let sec_top = content_h + if bare { 4.0 } else { dlg::COMPACT_SECTION_H + dlg::COMPACT_ROW_GAP };
+        let mut sec_rows_h = 0.0_f32;
+        for e in &rows[i..end] {
+            sec_rows_h += height(host, e, q, &fulltext) + dlg::COMPACT_ROW_GAP;
+        }
+        sec_rows_h = (sec_rows_h - dlg::COMPACT_ROW_GAP).max(0.0);
+        if let Some(region) = host.switcher().section_regions.get(sec_idx) {
+            let rows_host = col()
+                .key(format!("sw-rows-region-{group}"))
+                .w(rows_w)
+                .h(sec_rows_h)
+                .retained(region, move |s: &H, cx: &mut Cx<H>| {
+                    s.with_retained_palette(cx, |pal| build_section_rows(s, pal, group, w, max_h))
+                });
+            section = section.child(rows_host);
+        } else {
+            section = section.child(build_section_rows(s, p, group, w, max_h));
+        }
+        content_h = sec_top + sec_rows_h + if last { 0.0 } else { SECTION_PB };
+        results = results.child(section);
+        i = end;
+        sec_idx += 1;
+    }
+    host.switcher().band.built(&window);
+    let (results, content_h) = finish_results(host, p, results, rows.is_empty(), content_h);
     let header = dlg::COMPACT_HEAD_H + entry_height(false) - dlg::COMPACT_ROW_H;
     let scroll_h = content_h.min(max_h - header).max(0.0);
-    // Mount the switcher results body inside an isolated `RetainedRegion` (keeping `switcher-input`,
-    // `switcher-scroll`, and `.modal(...)` outside so focus/IME and scroll state stay valid).
-    let results = col()
-        .key("switcher-results-region")
-        .w(w)
-        .h(content_h)
-        .retained(&host.switcher().list_region, move |s: &H, cx: &mut Cx<H>| {
-            let pal = s.switcher_palette(
-                cx.system_dark(),
-                cx.system_contrast(),
-                cx.system_increased_contrast(),
-            );
-            build_results_body(s, &pal, w, max_h)
-        });
     // `MenuScroll`: the thumb shows while the list scrolls (`search-list.tsx:311`).
     let scroll = opencode_ui::scroller::scroller("switcher-scroll")
         .bar(opencode_ui::scroller::Bar::MenuScroll)
@@ -122,85 +147,56 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
     dlg::compact_dialog_card(p, card, [w, header + scroll_h], search, None, scroll).modal(true, |s: &mut H| crate::close(s, true))
 }
 
-/// Pure layout-height calculation for the results list (matches [`build_results_body`] without
-/// allocating `El` trees) so `switcher-scroll` and the `RetainedRegion` container carry definite bounds.
-fn measure_results_height(host: &dyn SwitcherHost, rows: &[Entry], q: &str, fulltext: &[FullTextRow]) -> f32 {
-    let mut content_h = 0.0_f32;
-    let mode = host.switcher().mode;
-    let mut i = 0;
-    while i < rows.len() {
-        let group = rows[i].group;
-        let end = rows[i..].iter().position(|e| e.group != group).map_or(rows.len(), |n| i + n);
-        let last = end == rows.len();
-        let bare = i == 0 && last && matches!(mode, SwitcherMode::Commands | SwitcherMode::Sessions | SwitcherMode::Archived);
-        let mut top = content_h + if bare { 4.0 } else { dlg::COMPACT_SECTION_H + dlg::COMPACT_ROW_GAP };
-        for e in &rows[i..end] {
-            top += height(host, e, q, fulltext) + dlg::COMPACT_ROW_GAP;
-        }
-        content_h = top - dlg::COMPACT_ROW_GAP + if last { 0.0 } else { SECTION_PB };
-        i = end;
-    }
-    let partial = host.palette_indexing_history();
-    if rows.is_empty() && !partial {
-        match empty(host) {
-            Empty::Blank | Empty::Loading => content_h = dlg::COMPACT_ROW_H + 6.0,
-            Empty::NoResults | Empty::Failed => content_h = dlg::COMPACT_EMPTY_H,
-        }
-    } else {
-        content_h += 6.0;
-    }
-    if partial {
-        content_h += dlg::COMPACT_ROW_H;
-    }
-    content_h
-}
-
-/// Isolated [`rune::RetainedRegion`] builder for the switcher results list (`switcher-results`).
-fn build_results_body<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> El {
+/// Isolated [`rune::RetainedRegion`] builder for one section's rows (`sw-rows-{group}`), keeping
+/// sticky section headings, the search input, scroller, and modal outside the retained subtree.
+fn build_section_rows<H: SwitcherHost + 'static>(s: &H, p: &Pal, target_group: &'static str, w: f32, max_h: f32) -> El {
     let host: &dyn SwitcherHost = s;
     let q = host.switcher().query();
     let rows = entries_cached(host);
     let lit_key = active(host, &rows);
     let fulltext = host.palette_fulltext_rows();
-    let mut results = col().key("switcher-results").w_full().px(6.0).pb(6.0);
-    let mut content_h = 0.0_f32;
-    // Only rows near the scroll view are built (`band`); the highlighted one always is.
     let window = host.switcher().band.window(max_h - dlg::COMPACT_HEAD_H - entry_height(false) + dlg::COMPACT_ROW_H);
     let mode = host.switcher().mode;
+    let mut out = col().key(format!("sw-rows-{target_group}")).w_full().gap(dlg::COMPACT_ROW_GAP);
+    let mut content_h = 0.0_f32;
     let mut i = 0;
     while i < rows.len() {
         let group = rows[i].group;
         let end = rows[i..].iter().position(|e| e.group != group).map_or(rows.len(), |n| i + n);
         let last = end == rows.len();
         let bare = i == 0 && last && matches!(mode, SwitcherMode::Commands | SwitcherMode::Sessions | SwitcherMode::Archived);
-        let mut section = section_shell(p, group, bare, last);
-        let size = end - i;
         let mut top = content_h + if bare { 4.0 } else { dlg::COMPACT_SECTION_H + dlg::COMPACT_ROW_GAP };
-        // Rows left out since the last built one: their count and heights.
-        let mut skipped = (0usize, 0.0_f32);
-        for (n, e) in rows[i..end].iter().enumerate() {
-            let h = height(host, e, q, &fulltext);
-            let lit = lit_key.as_deref() == Some(e.key.as_str());
-            if lit || (top < window.end && top + h > window.start) {
-                if skipped.0 > 0 {
-                    section = section.child(gap_for(group, n, skipped));
-                    skipped = (0, 0.0);
+        if group == target_group {
+            let size = end - i;
+            let mut skipped = (0usize, 0.0_f32);
+            for (n, e) in rows[i..end].iter().enumerate() {
+                let h = height(host, e, q, &fulltext);
+                let lit = lit_key.as_deref() == Some(e.key.as_str());
+                if lit || (top < window.end && top + h > window.start) {
+                    if skipped.0 > 0 {
+                        out = out.child(gap_for(group, n, skipped));
+                        skipped = (0, 0.0);
+                    }
+                    out = out.child(memo_row(s, p, e, lit, q, w, (n + 1, size), &fulltext));
+                } else {
+                    skipped = (skipped.0 + 1, skipped.1 + h);
                 }
-                section = section.child(memo_row(s, p, e, lit, q, w, (n + 1, size), &fulltext));
-            } else {
-                skipped = (skipped.0 + 1, skipped.1 + h);
+                top += h + dlg::COMPACT_ROW_GAP;
             }
-            top += h + dlg::COMPACT_ROW_GAP;
+            if skipped.0 > 0 {
+                out = out.child(gap_for(group, size, skipped));
+            }
+            host.switcher().band.built(&window);
+            return out;
         }
-        if skipped.0 > 0 {
-            section = section.child(gap_for(group, size, skipped));
+        for e in &rows[i..end] {
+            top += height(host, e, q, &fulltext) + dlg::COMPACT_ROW_GAP;
         }
         content_h = top - dlg::COMPACT_ROW_GAP + if last { 0.0 } else { SECTION_PB };
-        results = results.child(section);
         i = end;
     }
     host.switcher().band.built(&window);
-    finish_results(host, p, results, rows.is_empty(), content_h).0
+    out
 }
 
 fn dialog_placeholder(s: &dyn SwitcherHost) -> &'static str {

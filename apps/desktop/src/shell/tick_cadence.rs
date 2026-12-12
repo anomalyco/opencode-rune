@@ -288,10 +288,14 @@ impl CadenceCells {
         {
             return;
         }
+        let mutated = app_changed
+            || rune::tracked::current_mutation_epoch() != pre.tracked_epoch
+            || crate::plugin_host::epoch() != pre.plugin_epoch
+            || crate::plugin_host::contrib::epoch() != pre.contrib_epoch;
         let post_stamp = if mode == PollMode::Drag { pre.stamp } else { capture_quiet_stamp(s, tx) };
         let mut post_active_mask = if skipped_mask != 0 {
             let mut m = capture_idle_activity(s).active_gate_mask();
-            if (skipped_mask & SKIP_BROWSER_IDLE) != 0 && browser::is_active(s, now) {
+            if mutated && (skipped_mask & SKIP_BROWSER_IDLE) != 0 && browser::is_active(s, now) {
                 m |= SKIP_BROWSER_IDLE;
             }
             m

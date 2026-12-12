@@ -27,21 +27,25 @@ static REMOTE_SEEDS_CACHE: Slot<RemoteSeedsCache> = Slot::new();
 struct PaletteCommandStamp {
     route: u64,
     sessions: (u64, u64),
+    projects: (u64, u64),
     tabs: u64,
     source: (u64, u64),
     settings: u64,
     layout: u64,
     running: u64,
+    stops: u64,
+    queue_starts: u64,
     inboxes: u64,
     transcripts: u64,
     background: u64,
+    reduced_motion: (u64, u64),
     pickers_catalog: (u64, u64),
+    pickers_prefs_hash: u64,
     checkout: u64,
-    slots: [u64; 7],
-    plugins: (u64, u64, u64),
+    slots: [u64; 10],
+    plugins_hash: u64,
     keymap: u64,
-    locale: usize,
-    model_hash: u64,
+    locale: &'static str,
     flags: u8,
 }
 
@@ -72,44 +76,84 @@ fn slot_ver<T: 'static>(app: &App, slot: &'static Slot<T>) -> u64 {
 }
 
 fn palette_command_stamp(app: &App) -> PaletteCommandStamp {
-    let mut mh = DefaultHasher::new();
+    let mut pk_h = DefaultHasher::new();
     let sel = app.selection();
-    (&*sel.model.provider, &*sel.model.id).hash(&mut mh);
+    (sel.model.provider.as_str(), sel.model.id.as_str(), sel.agent.as_str()).hash(&mut pk_h);
+    let pk = &*app.composer_ext.pickers;
+    pk.prefs.favorites.hash(&mut pk_h);
+    if let Some(saved) = pk.presets_store.saved() {
+        saved.len().hash(&mut pk_h);
+        for pr in saved {
+            (pr.provider_id.as_str(), pr.model_id.as_str(), pr.variant.as_deref(), pr.speed.as_deref())
+                .hash(&mut pk_h);
+        }
+    }
+    let mut pl_h = DefaultHasher::new();
+    (
+        Tracked::version(&app.plugins),
+        crate::plugin_host::epoch(),
+        crate::plugin_host::contrib::epoch(),
+        crate::plugin_host::services::store::generation(),
+        crate::plugin_host::console::version(),
+        crate::updater::revision_untracked(app),
+        crate::servers::version(),
+        crate::servers::runtime::version(),
+        crate::servers::health::version(),
+        Tracked::version(&app.workspace_panes.browser),
+        Tracked::version(&app.diag.debug),
+    )
+        .hash(&mut pl_h);
+    for (i, p) in Tracked::untracked(&app.plugins).running() {
+        if !p.half.contribs.borrow().commands.is_empty() {
+            (i, p.half.surface_version(p.adopted_script())).hash(&mut pl_h);
+        }
+    }
+    let open_root_exporting = app
+        .open_root_session()
+        .is_some_and(|id| app.exporting(crate::servers::runtime::active(app), &id));
     let flags = u8::from(Tracked::untracked(&app.window).is_settings())
-        | (u8::from(app.narrow()) << 1);
+        | (u8::from(app.narrow()) << 1)
+        | (u8::from(open_root_exporting) << 2)
+        | (u8::from(crate::plugin_host::services::diag::memory_log_active()) << 3);
     PaletteCommandStamp {
         route: Tracked::version(&app.route),
         sessions: app.sessions_version(),
+        projects: app.projects_version(),
         tabs: Tracked::version(&app.tabs),
         source: (Tracked::id(&app.source), Tracked::version(&app.source)),
         settings: Tracked::version(&app.settings),
         layout: Tracked::version(&app.layout),
         running: Tracked::version(&app.running),
+        stops: Tracked::version(&app.stops),
+        queue_starts: Tracked::version(&app.queue.starts),
         inboxes: Tracked::version(&app.inboxes),
         transcripts: Tracked::version(&app.transcripts),
         background: Tracked::version(&app.appearance_state.background),
+        reduced_motion: (
+            Tracked::version(&app.appearance_state.reduced_motion),
+            Tracked::version(&app.appearance_state.motion),
+        ),
         pickers_catalog: (
             Tracked::id(&app.composer_ext.pickers.catalog),
             Tracked::version(&app.composer_ext.pickers.catalog),
         ),
+        pickers_prefs_hash: pk_h.finish(),
         checkout: app.checkout.version(),
         slots: [
             slot_ver(app, &crate::add_menu::ADD_MENU),
             slot_ver(app, &crate::new_worktree::NEW_WORKTREE),
             slot_ver(app, &crate::panels::SIDE),
-            slot_ver(app, &crate::session_menu::MENUS),
             slot_ver(app, &crate::settings::SETTINGS_SCREEN),
             slot_ver(app, &crate::session::meta::flags::FLAGS),
             slot_ver(app, &crate::egg::EGG),
+            slot_ver(app, &crate::files::FILES),
+            slot_ver(app, &crate::rewind::REWIND),
+            slot_ver(app, &crate::terminal::TERMINAL),
+            slot_ver(app, &crate::review::REVIEW),
         ],
-        plugins: (
-            Tracked::version(&app.plugins),
-            crate::plugin_host::epoch(),
-            crate::plugin_host::contrib::epoch(),
-        ),
+        plugins_hash: pl_h.finish(),
         keymap: crate::keymap::overrides::version(),
         locale: opencode_i18n::locale().id(),
-        model_hash: mh.finish(),
         flags,
     }
 }
@@ -171,6 +215,13 @@ pub(crate) fn is_search_open(s: &App) -> bool {
         search.focused || !search.text.is_empty()
     };
     palette || home
+}
+
+impl SwitcherPalette for App {
+    fn with_retained_palette<R>(&self, cx: &rune::Cx<Self>, f: impl FnOnce(&Pal) -> R) -> R {
+        let p = crate::view::WindowPalette::sync_retained(self, cx);
+        f(&p)
+    }
 }
 
 impl SwitcherHost for App {
@@ -269,30 +320,21 @@ impl SwitcherHost for App {
             };
             let tag = (count >= 2 && !crate::servers::runtime::is_local_sidecar(&key))
                 .then(|| crate::servers::registry::label_of(self, &key));
-            let cached_hit = self
-                .kernel
-                .slots
-                .try_untracked(&REMOTE_SEEDS_CACHE)
-                .and_then(|cache| {
-                    let map = cache.entries.borrow();
-                    let entry = map.get(&key)?;
-                    if entry.home_stamp != home_stamp || entry.base != conn.base {
-                        return None;
-                    }
-                    let used_other = if !include_used_projects {
-                        Some((empty_projects_arc(), empty_projects_arc()))
-                    } else if entry.used_stamp == checkout_home_stamp {
-                        Some((Arc::clone(&entry.used), Arc::clone(&entry.other)))
-                    } else {
-                        None
-                    };
-                    Some((
-                        Arc::clone(&entry.known),
-                        Arc::clone(&entry.indexed),
-                        Arc::clone(&entry.projects),
-                        used_other,
-                    ))
-                });
+            let cached_hit = self.kernel.slots.try_untracked(&REMOTE_SEEDS_CACHE).and_then(|cache| {
+                let map = cache.entries.borrow();
+                let entry = map.get(&key)?;
+                if entry.home_stamp != home_stamp || entry.base != conn.base {
+                    return None;
+                }
+                let used_other = if !include_used_projects {
+                    Some((empty_projects_arc(), empty_projects_arc()))
+                } else if entry.used_stamp == checkout_home_stamp {
+                    Some((Arc::clone(&entry.used), Arc::clone(&entry.other)))
+                } else {
+                    None
+                };
+                Some((Arc::clone(&entry.known), Arc::clone(&entry.indexed), Arc::clone(&entry.projects), used_other))
+            });
             let (known, indexed, projects, used, other) = if let Some((known, indexed, projects, used_other)) = cached_hit {
                 match used_other {
                     Some((used, other)) => (known, indexed, projects, used, other),
@@ -402,14 +444,21 @@ impl SwitcherHost for App {
     }
 
     fn palette_data_rev(&self) -> Option<u64> {
+        let ft_stamp = self
+            .kernel
+            .slots
+            .try_untracked(&crate::fulltext::FULLTEXT)
+            .map_or((0u8, 0usize, 0usize), |ft| match ft.shown(crate::fulltext::Surface::Palette) {
+                crate::fulltext::Shown::Nothing => (0, 0, 0),
+                crate::fulltext::Shown::Off => (1, 0, 0),
+                crate::fulltext::Shown::Rows(rows) => (2, Arc::as_ptr(&rows).cast::<()>().addr(), rows.len()),
+            });
         let mut h = DefaultHasher::new();
         (
             palette_command_stamp(self),
-            self.projects_version(),
             Tracked::version(&self.project_state.used),
             Tracked::version(&self.project_state.closed),
-            slot_ver(self, &crate::files::FILES),
-            slot_ver(self, &crate::fulltext::FULLTEXT),
+            ft_stamp,
             slot_ver(self, &crate::settings::SETTINGS_PAGES),
             Tracked::version(&self.fixture_run.fixture),
         )
@@ -474,11 +523,21 @@ impl SwitcherHost for App {
         let restore = self.composer.focused || self.kernel.slots.get(&crate::project_switcher::PROJECT_SWITCHER).restore_composer();
         self.close_picker(false);
         self.close_project_switcher(false);
-        self.project_state.home_menu_open = false;
-        self.kernel.slots.get_mut(&crate::session_menu::MENUS).edit.focused = false;
-        self.composer.focused = false;
-        self.search.focused = false;
-        self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+        if self.project_state.home_menu_open {
+            self.project_state.home_menu_open = false;
+        }
+        if self.kernel.slots.untracked(&crate::session_menu::MENUS).edit.focused {
+            self.kernel.slots.get_mut(&crate::session_menu::MENUS).edit.focused = false;
+        }
+        if Tracked::untracked(&self.composer).focused {
+            self.composer.focused = false;
+        }
+        if Tracked::untracked(&self.search).focused {
+            self.search.focused = false;
+        }
+        if self.kernel.slots.untracked(&crate::find::FIND).input.focused {
+            self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+        }
         restore
     }
 
@@ -530,44 +589,10 @@ impl SwitcherHost for App {
         (Tracked::version(&self.appearance_state.icons), Tracked::version(&self.projects)).hash(&mut h);
         h.finish()
     }
-
-    fn switcher_palette(
-        &self,
-        system_dark: bool,
-        system_contrast: Option<rune::SystemContrast>,
-        increased_contrast: bool,
-    ) -> Arc<Pal> {
-        let settings = Tracked::untracked(&self.settings);
-        let settings_open = self
-            .kernel
-            .slots
-            .try_untracked(&crate::settings::SETTINGS_SCREEN)
-            .is_some_and(|screen| screen.is_open());
-        let theme_id = if settings_open
-            && let Some(preview) = self
-                .kernel
-                .slots
-                .try_untracked(&crate::settings::SETTINGS_PAGES)
-                .and_then(|pages| pages.theme_picker.preview_id())
-        {
-            preview
-        } else {
-            settings.theme.as_str()
-        };
-        match system_contrast {
-            Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
-            None => crate::themes::set_active(theme_id),
-        }
-        crate::themes::set_raised_contrast(increased_contrast);
-        let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
-        crate::palette::pal(dark)
-    }
 }
 
 impl App {
-    pub fn open_switcher(&mut self) {
-        open(self);
-    }
+    pub fn open_switcher(&mut self) { open(self); }
 
     /// Search sessions (⇧⌘F): opens the session palette, or under Consolidated opens Home with
     /// its inline search field focused (`titlebar.tsx`'s `session.search.dialog`).
@@ -581,9 +606,7 @@ impl App {
         self.focus_home_search(tx);
     }
 
-    pub fn open_command_search(&mut self, tx: &mut Tx) {
-        open_command_search(self, tx);
-    }
+    pub fn open_command_search(&mut self, tx: &mut Tx) { open_command_search(self, tx); }
 
     /// ⌘O: Quick Open, except in the draft's project picker, whose Add project row keeps it
     /// (the window's shortcuts run before the picker's keys).
@@ -594,57 +617,19 @@ impl App {
         open_quick_open(self, tx);
     }
 
-    pub fn open_file_search(&mut self, tx: &mut Tx) {
-        open_file_search(self, tx);
-    }
-
-    pub fn open_archived_search(&mut self, tx: &mut Tx) {
-        open_archived_search(self, tx);
-    }
-
-    pub fn close_switcher(&mut self, restore: bool) {
-        close(self, restore);
-    }
-
-    pub fn switcher_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        key(self, ev, tx)
-    }
-
-    pub(crate) fn switcher_restore_replied(&mut self, id: String, ok: bool, why: &str, tx: &mut Tx) {
-        restore_replied(self, id, ok, why, tx);
-    }
-
-    pub fn poll_switcher(&mut self, tx: &mut Tx, local_answers: bool) -> bool {
-        poll(self, tx, local_answers)
-    }
-
-    pub(crate) fn poll_session_search(&mut self, now: f64, tx: &mut Tx) -> bool {
-        poll_session_search(self, now, tx)
-    }
-
-    pub(crate) fn rest_session_search(&mut self) {
-        rest_session_search(self);
-    }
-
-    pub(crate) fn find_sessions(&self, scope: Scope, q: &str, limit: usize) -> Vec<(i32, i64, Box<str>)> {
-        find_sessions(self, scope, q, limit)
-    }
-
-    pub(crate) fn search_session(&self, id: &str) -> Option<&SessionInfo> {
-        search_session(self, id)
-    }
-
-    pub(crate) fn session_search_building(&self) -> bool {
-        session_search_building(self)
-    }
-
-    pub(crate) fn merged_roots<'a>(&'a self, extra: &'a [SessionInfo]) -> Vec<&'a SessionInfo> {
-        merged_roots_for(self, extra)
-    }
-
-    pub(crate) fn project_label(&self, s: &SessionInfo) -> String {
-        project_label(self, s)
-    }
+    pub fn open_file_search(&mut self, tx: &mut Tx) { open_file_search(self, tx); }
+    pub fn open_archived_search(&mut self, tx: &mut Tx) { open_archived_search(self, tx); }
+    pub fn close_switcher(&mut self, restore: bool) { close(self, restore); }
+    pub fn switcher_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool { key(self, ev, tx) }
+    pub(crate) fn switcher_restore_replied(&mut self, id: String, ok: bool, why: &str, tx: &mut Tx) { restore_replied(self, id, ok, why, tx); }
+    pub fn poll_switcher(&mut self, tx: &mut Tx, local_answers: bool) -> bool { poll(self, tx, local_answers) }
+    pub(crate) fn poll_session_search(&mut self, now: f64, tx: &mut Tx) -> bool { poll_session_search(self, now, tx) }
+    pub(crate) fn rest_session_search(&mut self) { rest_session_search(self); }
+    pub(crate) fn find_sessions(&self, scope: Scope, q: &str, limit: usize) -> Vec<(i32, i64, Box<str>)> { find_sessions(self, scope, q, limit) }
+    pub(crate) fn search_session(&self, id: &str) -> Option<&SessionInfo> { search_session(self, id) }
+    pub(crate) fn session_search_building(&self) -> bool { session_search_building(self) }
+    pub(crate) fn merged_roots<'a>(&'a self, extra: &'a [SessionInfo]) -> Vec<&'a SessionInfo> { merged_roots_for(self, extra) }
+    pub(crate) fn project_label(&self, s: &SessionInfo) -> String { project_label(self, s) }
 }
 
 /// Kernel feature registration for the command/file/session palette and project switcher.

@@ -297,9 +297,10 @@ pub(crate) fn remote_matches(host: &dyn SwitcherHost, q: &str, group: &'static s
         let mut rows: Vec<&SessionInfo> = if r.extra_known.is_empty() {
             r.base_known.iter().filter(keep).collect()
         } else {
+            let extra_ids: HashSet<&str> = r.extra_known.iter().map(|e| e.id.as_str()).collect();
             let mut merged: Vec<&SessionInfo> = r.extra_known.iter().filter(keep).collect();
             for s in r.base_known.iter() {
-                if keep(&s) && !r.extra_known.iter().any(|e| e.id == s.id) {
+                if keep(&s) && !extra_ids.contains(s.id.as_str()) {
                     merged.push(s);
                 }
             }
@@ -380,13 +381,17 @@ pub(crate) fn poll_remotes(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -
                     }
                     if !roots.is_empty() {
                         // Seed `extra_known` with any newer base copy so `upsert_latest` preserves newest metadata.
-                        for s in &roots {
-                            if !r.extra_known.iter().any(|e| e.id == s.id)
-                                && let Some(base) = r.base_known.iter().find(|b| b.id == s.id && b.updated > s.updated)
-                            {
-                                r.extra_known.push(base.clone());
-                            }
-                        }
+                        let to_seed: Vec<SessionInfo> = {
+                            let extra_ids: HashSet<&str> = r.extra_known.iter().map(|e| e.id.as_str()).collect();
+                            let base_by_id: HashMap<&str, &SessionInfo> = r.base_known.iter().map(|b| (b.id.as_str(), b)).collect();
+                            roots
+                                .iter()
+                                .filter(|s| !extra_ids.contains(s.id.as_str()))
+                                .filter_map(|s| base_by_id.get(s.id.as_str()).copied().filter(|b| b.updated > s.updated))
+                                .cloned()
+                                .collect()
+                        };
+                        r.extra_known.extend(to_seed);
                         upsert_latest(&mut r.extra_known, roots, |a, b| a.id == b.id, |s| s.updated);
                         r.rev = next_remote_rev();
                     }

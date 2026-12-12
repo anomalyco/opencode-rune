@@ -640,7 +640,7 @@ const BROWSER_POLL_WAKE_KEY: WakeKey = WakeKey::new(0x6272_7773_706f_6c6c);
 #[cfg(not(target_arch = "wasm32"))]
 fn sync_browser_hovered_cursor(app: &App, tx: &mut Tx) {
     let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
-    if browser.host.tabs().is_empty() {
+    if browser.host.tabs().is_empty() && !browser.host.has_pending_hovered_cursor_update() {
         return;
     }
     let cursor_occluded = !matches!(browser.overlay.state, crate::surfaces::browser::comment::Overlay::Idle)

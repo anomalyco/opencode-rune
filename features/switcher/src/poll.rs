@@ -52,7 +52,9 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
         let event = match reply.items {
             Ok(sessions) => {
                 if current && !sessions.is_empty() {
-                    upsert_latest(&mut host.switcher_mut().loaded, sessions, |a, b| a.id == b.id, |s| s.updated);
+                    let sw = host.switcher_mut();
+                    upsert_latest(&mut sw.loaded, sessions, |a, b| a.id == b.id, |s| s.updated);
+                    sw.loaded_rev = sw.loaded_rev.wrapping_add(1);
                 }
                 search::Event::Answered { attempt: reply.attempt, items: Vec::new() }
             }
@@ -128,11 +130,14 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
     }
     changed |= step_shown(host, has_rows, tx);
     if !changed && band_moved {
-        if host.switcher().list_region.is_mounted() {
-            tx.invalidate_region(host.switcher().list_region.token());
-            return false;
+        let mut invalidated = false;
+        for region in &host.switcher().section_regions {
+            if region.is_mounted() {
+                tx.invalidate_region(region.token());
+                invalidated = true;
+            }
         }
-        return true;
+        return !invalidated;
     }
     changed
 }
@@ -176,13 +181,17 @@ fn sessions_step(host: &mut dyn SwitcherHost, event: search::Event<()>, tx: &mut
 
 /// The files matching the query, in the session's folder (a typed `:line` left out).
 fn files_step(host: &mut dyn SwitcherHost, event: search::Event<String>, tx: &mut Tx) {
-    let settled = matches!(event, search::Event::Answered { .. } | search::Event::Failed { .. });
+    let direct_settle = matches!(event, search::Event::Answered { .. } | search::Event::Failed { .. });
     let effects = {
         let sw = host.switcher_mut();
-        if settled {
+        let was_loading = sw.files.loading();
+        let fx = search::step(&mut sw.seq, &mut sw.files, event);
+        // Bump on direct answers/failures and on `Event::Tick` timeout transitions (`Loading -> Failed`)
+        // which also replace `settled` in `search::step`.
+        if direct_settle || (was_loading && sw.files.failed()) {
             sw.files_settled_rev = sw.files_settled_rev.wrapping_add(1);
         }
-        search::step(&mut sw.seq, &mut sw.files, event)
+        fx
     };
     for effect in effects {
         match effect {
