@@ -146,53 +146,65 @@ impl SessionReview {
 }
 
 impl ReviewPane {
+    /// Whether any session in [`ReviewPane`] currently retains loaded heavy diff hunks.
+    pub fn has_heavy_diffs(&self) -> bool {
+        self.sessions.values().any(SessionReview::has_heavy_diffs)
+    }
+
     /// Fast read-only check whether explicitly closing Review for `session_id` has heavy diff
-    /// buffers, `full_texts`, or oversized (`> 512 KiB`) cached snapshots to release immediately.
+    /// buffers, `full_texts`, or oversized (`> 512 KiB`) session-scoped `Turn` snapshots to
+    /// release immediately (never touching other open sessions or shared `Vcs` snapshots).
     pub fn has_closed_session_prunable(
         &self,
         session_id: &str,
         ctx: ReviewSweepContext<'_>,
     ) -> bool {
-        let session_heavy = !ctx.visible_sessions.contains(&session_id)
-            && !self.is_session_in_flight(session_id)
-            && self
-                .sessions
-                .get(session_id)
-                .is_some_and(|sr| sr.has_heavy_diffs() || sr.has_full_texts());
-        let oversized_cache = self
-            .cache
-            .values()
-            .any(|v| cache_entry_total_bytes(v) > CLOSED_CACHE_MAX_BYTES);
-        session_heavy || oversized_cache
+        if ctx.visible_sessions.contains(&session_id) || self.is_session_in_flight(session_id) {
+            return false;
+        }
+        let session_heavy = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|sr| sr.has_heavy_diffs() || sr.has_full_texts());
+        let oversized_turn_cache = self.cache.iter().any(|(k, v)| {
+            matches!(k, ReviewCacheKey::Turn { session_id: sid, .. } if sid.as_str() == session_id)
+                && cache_entry_total_bytes(v) > CLOSED_CACHE_MAX_BYTES
+        });
+        session_heavy || oversized_turn_cache
     }
 
-    /// Immediately releases heavy diff payloads, `full_texts`, and oversized (`> 512 KiB`) cached
-    /// snapshots off the UI thread when the user explicitly closes Review for `session_id` on a
-    /// live server, preserving lightweight summary metadata and navigation state.
+    /// Immediately releases heavy diff payloads, `full_texts`, and oversized (`> 512 KiB`)
+    /// session-scoped `Turn` snapshots off the UI thread when the user explicitly closes Review
+    /// for `session_id` on a live server, preserving lightweight summary metadata, navigation
+    /// state, other sessions' caches, and shared `Vcs` snapshots.
     pub fn release_closed_session(
         &mut self,
         session_id: &str,
         ctx: ReviewSweepContext<'_>,
     ) -> bool {
+        if ctx.visible_sessions.contains(&session_id) || self.is_session_in_flight(session_id) {
+            return false;
+        }
         let mut released = false;
-        if !ctx.visible_sessions.contains(&session_id) && !self.is_session_in_flight(session_id) {
-            if let Some(sr) = self.sessions.get_mut(session_id) {
-                if sr.release_heavy_diffs() {
-                    released = true;
-                }
-                if sr.has_full_texts() {
-                    sr.clear_full_texts();
-                    released = true;
-                }
+        if let Some(sr) = self.sessions.get_mut(session_id) {
+            if sr.release_heavy_diffs() {
+                released = true;
             }
-            if released && self.asked.as_ref().is_some_and(|(sid, ..)| sid.as_str() == session_id) {
-                self.asked = None;
+            if sr.has_full_texts() {
+                sr.clear_full_texts();
+                released = true;
             }
+        }
+        if released && self.asked.as_ref().is_some_and(|(sid, ..)| sid.as_str() == session_id) {
+            self.asked = None;
         }
         let drop_keys: Vec<ReviewCacheKey> = self
             .cache
             .iter()
-            .filter(|(_, v)| cache_entry_total_bytes(v) > CLOSED_CACHE_MAX_BYTES)
+            .filter(|(k, v)| {
+                matches!(k, ReviewCacheKey::Turn { session_id: sid, .. } if sid.as_str() == session_id)
+                    && cache_entry_total_bytes(v) > CLOSED_CACHE_MAX_BYTES
+            })
             .map(|(k, _)| k.clone())
             .collect();
         if !drop_keys.is_empty() {

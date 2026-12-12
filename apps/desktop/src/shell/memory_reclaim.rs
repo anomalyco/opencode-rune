@@ -55,7 +55,7 @@ pub(crate) struct SweepSlot {
     maintenance: MaintenanceState,
     closed_review: std::cell::Cell<trim::ClosedReviewState>,
     last_input: std::cell::Cell<InputActivity>,
-    /// Bit 0: Files visible; Bit 1: Review visible; Bit 2: suppress duplicate same-event vis trim.
+    /// Bit 0: Files visible; Bit 1: Review visible; Bit 2: suppress same-event vis trim; Bit 3: initialized.
     heavy_surfaces: std::cell::Cell<u8>,
 }
 
@@ -78,11 +78,9 @@ fn record_input_activity(s: &mut App, event: InputEvent) -> InputActivity {
     InputActivity::Quiet
 }
 
-fn run_periodic_sweep(s: &mut App, tx: &mut rune::Tx, now: f64, input_waiting: bool) {
+fn run_periodic_sweep(s: &mut App, now: f64, input_waiting: bool) {
     let mode = take_periodic_mode(s, now, input_waiting);
-    if sweep_all(s, mode, now, input_waiting) {
-        tx.request_cold_trim();
-    }
+    sweep_all(s, mode, now, input_waiting);
     #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
     linux_purge::run_active_purge(linux_purge::SweepKind::Periodic);
 }
@@ -104,7 +102,7 @@ pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool {
     if matches!(effect, SweepEffect::Run) {
         #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
         if matches!(prev, MemorySweep::DropScheduled { .. }) { linux_purge::cancel_fast_sweep(); }
-        run_periodic_sweep(s, tx, now, false);
+        run_periodic_sweep(s, now, false);
     }
     false
 }
@@ -147,19 +145,15 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
     if next != prev { commit_phase(s, prev, next, now); }
     match effect {
         SweepEffect::None if matches!(next, MemorySweep::Rested) && take_rested_due(s, now, tx) => {
-            if sweep_all(s, SweepMode::Maintenance, now, false) {
-                tx.request_cold_trim();
-            }
+            sweep_all(s, SweepMode::Maintenance, now, false);
         }
         SweepEffect::None => {}
         #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
         SweepEffect::Schedule(due) => tx.wake_at(due),
-        SweepEffect::Run => run_periodic_sweep(s, tx, now, input_waiting),
+        SweepEffect::Run => run_periodic_sweep(s, now, input_waiting),
         #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
         SweepEffect::RunFastDrop { epoch } if linux_purge::claim_fast_sweep(epoch) => {
-            if sweep_all(s, SweepMode::Active, now, input_waiting) {
-                tx.request_cold_trim();
-            }
+            sweep_all(s, SweepMode::Active, now, input_waiting);
             linux_purge::run_active_purge(linux_purge::SweepKind::FastDrop);
         }
         #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
@@ -197,7 +191,7 @@ pub(crate) fn rest_all(s: &mut App, tx: &mut rune::Tx) -> bool {
     };
     #[cfg(not(target_arch = "wasm32"))]
     let mode = SweepMode::FullRest;
-    let _ = sweep_all(s, mode, tx.clock(), false);
+    sweep_all(s, mode, tx.clock(), false);
     opencode_storage::trim_cold();
     #[cfg(target_arch = "wasm32")]
     opencode_platform::web_fetch::clear();
@@ -252,12 +246,13 @@ pub(crate) fn drop_transcripts_now(transcripts: Vec<opencode_kit::model::Transcr
     drop_transcripts_sync(transcripts);
 }
 
-const HEAVY_FILES_BIT: u8 = 0b001;
-const HEAVY_REVIEW_BIT: u8 = 0b010;
-const HEAVY_SUPPRESS_NEXT_VIS_BIT: u8 = 0b100;
+const HEAVY_FILES_BIT: u8 = 0b0001;
+const HEAVY_REVIEW_BIT: u8 = 0b0010;
+const HEAVY_SUPPRESS_NEXT_VIS_BIT: u8 = 0b0100;
+const HEAVY_TRACKED_BIT: u8 = 0b1000;
 
 fn pack_heavy_surfaces(files_vis: bool, review_vis: bool) -> u8 {
-    u8::from(files_vis) | (u8::from(review_vis) << 1)
+    HEAVY_TRACKED_BIT | u8::from(files_vis) | (u8::from(review_vis) << 1)
 }
 
 fn set_heavy_surfaces(s: &mut App, bits: u8) {
@@ -274,14 +269,26 @@ fn sweep_code_view_after_close(s: &App, files_vis: bool, review_vis: bool) {
     if !files_vis && files::markdown::has_trimmable_cache() {
         files::markdown::rest_trim_cache();
     }
+    let win_id = &Tracked::untracked(&s.window).id;
+    let single_window = !windows::any_other_live_window(win_id)
+        && !windows::any_other_window_unreported(win_id);
     let files_has_docs = s
         .kernel
         .slots
         .try_untracked(&files::FILES)
         .is_some_and(files::FilesPane::has_open_docs);
-    let full_pool_clear = (!files_has_docs && !review_vis)
-        || (!s.side_open() && !s.bottom_open() && !files_vis && !review_vis);
-    opencode_code_view::sweep_syntax_pool(full_pool_clear);
+    let review_has_heavy = s
+        .kernel
+        .slots
+        .try_untracked(&crate::review::REVIEW)
+        .is_some_and(crate::review::ReviewPane::has_heavy_diffs);
+    if single_window && !files_has_docs && !review_has_heavy && !files_vis && !review_vis {
+        opencode_code_view::sweep_syntax_pool(true);
+    } else {
+        // Closed file/diff docs already cancelled and removed their exact syntax sessions; only
+        // compact scratch off the UI thread so mounted docs across tabs/windows are never evicted.
+        opencode_code_view::compact_syntax_pool();
+    }
     opencode_code_view::prepared::rest_band_keys();
 }
 
@@ -315,8 +322,8 @@ pub(crate) fn on_review_closed(s: &mut App, session_id: &str, tx: &mut rune::Tx)
     on_heavy_view_closed(s, tx);
 }
 
-/// Event-driven cold trim when hiding a side/bottom panel or switching tabs unmounts a heavy
-/// Files, Code View, or Review surface.
+/// Event-driven cold trim when hiding a side/bottom panel or switching tabs unmounts an actually
+/// visible Files, Code View, or Review surface.
 pub(crate) fn on_panel_visibility_changed(s: &mut App, tx: &mut rune::Tx) {
     let (files_vis, review_vis) = (s.files_visible(), s.review_surface_visible());
     let prev = s
@@ -329,17 +336,20 @@ pub(crate) fn on_panel_visibility_changed(s: &mut App, tx: &mut rune::Tx) {
     if (prev & HEAVY_SUPPRESS_NEXT_VIS_BIT) != 0 {
         return;
     }
-    let prev_files = (prev & HEAVY_FILES_BIT) != 0
-        || s.kernel
-            .slots
-            .try_untracked(&files::FILES)
-            .is_some_and(files::FilesPane::has_shown_surface);
-    let prev_review = (prev & HEAVY_REVIEW_BIT) != 0
-        || (trim::is_review_open(s)
-            && s.kernel
+    let (prev_files, prev_review) = if (prev & HEAVY_TRACKED_BIT) != 0 {
+        ((prev & HEAVY_FILES_BIT) != 0, (prev & HEAVY_REVIEW_BIT) != 0)
+    } else {
+        (
+            s.kernel
+                .slots
+                .try_untracked(&files::FILES)
+                .is_some_and(files::FilesPane::has_shown_surface),
+            s.kernel
                 .slots
                 .try_untracked(&crate::review::REVIEW)
-                .is_some_and(crate::review::ReviewPane::has_retained_state));
+                .is_some_and(crate::review::ReviewPane::has_heavy_diffs),
+        )
+    };
     trim::note_review_visibility(s, review_vis);
     if (!files_vis && prev_files) || (!review_vis && prev_review) {
         reclaim_after_view_close(s, tx, files_vis, review_vis);
@@ -485,7 +495,7 @@ struct SweepAccum {
     rest_search: bool,
 }
 
-fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) -> bool {
+fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
     begin_maintenance_reclaim(mode);
     let full_rest = mode.is_full_rest();
     let other_unreported = windows::any_other_window_unreported(&Tracked::untracked(&s.window).id);
@@ -507,16 +517,14 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) -> boo
     if !full_rest && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || review_plan.check) {
         (acc.kept_ids, acc.keep_dirs) = collect_all_kept(s, &keys, !review_gone.is_empty() || review_plan.check);
     }
-    let mut evicted_heavy = false;
     if full_rest || !review_gone.is_empty() || review_plan.check {
-        evicted_heavy |= trim::prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode, review_plan);
+        trim::prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode, review_plan);
     }
     if full_rest || !files_gone.is_empty() {
         s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
         for id in &files_gone { forget_files_session_all(s, id); }
-        evicted_heavy |= !files_gone.is_empty();
     }
-    evicted_heavy |= trim::prune_files(s, mode);
+    trim::prune_files(s, mode);
     if full_rest || acc.removed_any {
         s.turn_diffs.retain(&|id| acc.kept_ids.contains(id));
         s.timeline_fx.ends.retain_bounded(&|id| acc.kept_ids.contains(id), 50);
@@ -544,7 +552,6 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) -> boo
         opencode_kit::model::release_tls_zstd_contexts();
     }
     end_maintenance_reclaim(mode);
-    evicted_heavy
 }
 
 fn sweep_current_server(

@@ -568,11 +568,10 @@ impl FilesPane {
         self.sessions.values().any(|ws| !ws.docs.is_empty())
     }
 
-    /// Whether [`FilesPane`] last observed a mounted Files or Code View surface.
+    /// Whether [`FilesPane`] last observed an actually visible Files or Code View surface
+    /// (a concrete visible file tab, active file tab, or visible workspace file tree).
     pub fn has_shown_surface(&self) -> bool {
-        !self.shown_visible.is_empty()
-            || self.shown.is_some()
-            || (self.shown_side_open && self.has_open_docs())
+        !self.shown_visible.is_empty() || self.shown.is_some() || self.shown_tree.is_some()
     }
 
     /// Releases per-file buffers, pins, unused image decoder cache, and cached Markdown virtual

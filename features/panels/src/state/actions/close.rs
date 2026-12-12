@@ -113,7 +113,6 @@ pub fn close_side_tab(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
     }
     if was_pane == SessionPane::Bottom {
         finish_show_pane_tab(host, was, tx);
-        host.on_side_visibility_changed(tx);
         return;
     }
     // Remaining tabs close the gap at once (docs/kit-design.md: immediate).
@@ -144,8 +143,10 @@ pub fn reopen_closed_side_tab(host: &mut dyn PanelsHost, key: Option<&str>, tx: 
         && let Some(prov) = find_panel(host, plugin)
         && prov.restore(host, &view, tab_id, closed.data.as_deref(), tx)
     {
+        host.on_side_visibility_changed(tx);
         return true;
     }
     open_side_tab_for_session(host, &sid, &closed.key, None, false, false);
+    host.on_side_visibility_changed(tx);
     true
 }

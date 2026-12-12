@@ -93,10 +93,11 @@ fn pane_enter_target(
     Some((entry.provider, entry.tab.id.clone()))
 }
 
-pub fn finish_show_pane_tab(host: &dyn PanelsHost, was: (bool, bool), tx: &mut Tx) {
+pub fn finish_show_pane_tab(host: &mut dyn PanelsHost, was: (bool, bool), tx: &mut Tx) {
     if !animate_if_panes_moved(host, was, tx) {
         tx.instant();
     }
+    host.on_side_visibility_changed(tx);
 }
 
 /// Lands a tab shown with `show` at once when its pane was already on screen, as switching

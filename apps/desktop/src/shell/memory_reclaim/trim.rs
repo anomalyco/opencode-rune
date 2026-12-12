@@ -179,8 +179,7 @@ fn set_closed_review_state(s: &mut App, next: ClosedReviewState) {
     }
 }
 
-/// Whether `SWEEP.closed_review` still treats Review as open (used for panel-hide transition checks).
-pub(super) fn is_review_open(s: &App) -> bool {
+fn is_review_open(s: &App) -> bool {
     s.kernel
         .slots
         .try_untracked(&super::SWEEP)
@@ -257,7 +256,7 @@ pub(super) fn release_closed_review_session(s: &mut App, session_id: &str) -> bo
 /// Removes evicted review sessions and runs `review.prune_cache` + `review.trim_maintenance` on
 /// `FullRest`, stale sessions (`!review_gone.is_empty()`), `Maintenance`, or closed-panel 30 s
 /// `Active` sweeps when prunable state exists (checked untracked first so clean windows skip
-/// bumping `REVIEW`). Returns `true` when Review caches or heavy diffs were pruned.
+/// bumping `REVIEW`).
 pub(super) fn prune_review(
     s: &mut App,
     review_gone: &[String],
@@ -265,20 +264,20 @@ pub(super) fn prune_review(
     keep_dirs: &HashSet<String>,
     mode: SweepMode,
     plan: ReviewSweepPlan,
-) -> bool {
+) {
     let has_state = s
         .kernel
         .slots
         .try_untracked(&crate::review::REVIEW)
         .is_some_and(crate::review::ReviewPane::has_retained_state);
     if !has_state && review_gone.is_empty() {
-        return false;
+        return;
     }
     let force = mode.is_full_rest() || !review_gone.is_empty();
     let review_mode = plan.mode;
     let active_closed = mode == SweepMode::Active && !review_mode.is_shown();
     if !force && mode != SweepMode::Maintenance && !active_closed {
-        return false;
+        return;
     }
     let (active_session, active_dir, active_server) = active_session_dir_server(s);
     let visible_diff_sids: Vec<String> = if review_mode.is_shown() {
@@ -301,7 +300,7 @@ pub(super) fn prune_review(
                 || (trim_inactive && r.has_prunable_maintenance(&shown_refs, ctx, review_mode))
         })
     {
-        return false;
+        return;
     }
     let review = s.kernel.slots.get_mut(&crate::review::REVIEW);
     for id in review_gone {
@@ -311,12 +310,11 @@ pub(super) fn prune_review(
     if trim_inactive {
         review.trim_maintenance(&shown_refs, ctx, review_mode);
     }
-    true
 }
 
 /// Sweeps hidden `FilesPane` caches using a fast untracked pre-check so clean windows never bump
-/// `FILES` or allocate. Returns `true` when any Files or Markdown cache was reclaimed.
-pub(super) fn prune_files(s: &mut App, mode: SweepMode) -> bool {
+/// `FILES` or allocate.
+pub(super) fn prune_files(s: &mut App, mode: SweepMode) {
     let files_mode = match mode {
         SweepMode::Active => crate::files::FilesSweepMode::ActiveClosed,
         SweepMode::Maintenance => crate::files::FilesSweepMode::Maintenance,
@@ -337,12 +335,13 @@ pub(super) fn prune_files(s: &mut App, mode: SweepMode) -> bool {
         _ => {
             if crate::files::markdown::has_trimmable_cache() {
                 crate::files::markdown::rest_trim_cache();
-                return true;
             }
-            return false;
+            false
         }
     };
-    should_sweep && crate::files::sweep_files(s, files_mode)
+    if should_sweep {
+        let _ = crate::files::sweep_files(s, files_mode);
+    }
 }
 
 /// Trims cold `TurnDiffs` entries after an untracked `has_trimmable` pre-check so clean windows
