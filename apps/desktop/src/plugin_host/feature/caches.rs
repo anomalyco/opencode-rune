@@ -63,6 +63,8 @@ pub(crate) fn surface_key_session<'a>(
 const MAX_PANEL_ANSWERS: usize = 512;
 /// Maximum memoized `cx::answer` command flag entries retained after live-command pruning.
 const MAX_COMMAND_ANSWERS: usize = 512;
+/// Maximum cached panel drag-size surface entries retained after session pruning.
+const MAX_PANEL_DRAG_SIZES: usize = 256;
 
 fn resource_key_session(key: &str) -> Option<&str> {
     let path = key.split_once('\n').map_or(key, |(_, p)| p);
@@ -102,6 +104,15 @@ impl PluginHostFeature {
         }
         for ((_, sid), _) in plugins.pill_answers.borrow().iter() {
             insert(sid);
+        }
+        for key in plugins.panel_drag_sizes.borrow().keys() {
+            for p in &plugins.list {
+                let contribs = p.half.contribs.borrow();
+                if let Some(sid) = surface_key_session(key, &contribs) {
+                    insert(sid);
+                    break;
+                }
+            }
         }
         for p in &plugins.list {
             for key in p.half.resources.borrow().keys() {
@@ -222,6 +233,32 @@ impl PluginHostFeature {
             }
             shrink_map_slack(&mut command_answers);
         }
+        {
+            let mut drag_sizes = plugins.panel_drag_sizes.borrow_mut();
+            let before = drag_sizes.len();
+            if before > 0 {
+                drag_sizes.retain(|key, _| {
+                    let sid = plugins.list.iter().find_map(|p| {
+                        let contribs = p.half.contribs.borrow();
+                        surface_key_session(key, &contribs)
+                    });
+                    sid.is_none_or(keep)
+                });
+                if drag_sizes.len() > MAX_PANEL_DRAG_SIZES {
+                    drag_sizes.clear();
+                }
+                pruned |= drag_sizes.len() != before;
+            }
+            shrink_map_slack(&mut drag_sizes);
+        }
+        let prune_seen = mode != CachePruneMode::Active;
+        let live_sessions: rustc_hash::FxHashSet<&str> = if prune_seen
+            && plugins.list.iter().any(|p| p.half.seen.borrow().keys().any(|k| k.starts_with("Sessions.Changed:")))
+        {
+            rune::Tracked::untracked(&s.sessions).iter().map(|info| info.id.as_str()).collect()
+        } else {
+            rustc_hash::FxHashSet::default()
+        };
         for p in plugins.list.iter() {
             let mut resources = p.half.resources.borrow_mut();
             let res_before = resources.len();
@@ -268,6 +305,17 @@ impl PluginHostFeature {
                 p.half.epoch.set(p.half.epoch.get().wrapping_add(1));
             }
             shrink_set_slack(&mut empty);
+            drop(empty);
+            if prune_seen {
+                let mut seen = p.half.seen.borrow_mut();
+                let seen_before = seen.len();
+                seen.retain(|key, _| match key.strip_prefix("Sessions.Changed:") {
+                    Some(sid) => keep(sid) || live_sessions.contains(sid),
+                    None => true,
+                });
+                pruned |= seen.len() != seen_before;
+                shrink_map_slack(&mut seen);
+            }
         }
         pruned
     }

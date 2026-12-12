@@ -2,7 +2,7 @@
 //! for, a quiet one-time lookup for one the window hasn't listed, and the chip's right-click menu.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use opencode_kit::client::Request;
 use opencode_kit::mention::SessionRef;
@@ -28,30 +28,108 @@ pub struct ContextMenuSpec {
     pub items: Vec<ContextMenuItem>,
 }
 
-/// The ids asked about once (a row asks on every build, even after a miss).
+/// Hard upper bound on session-lookup miss/hit IDs held in memory between maintenance sweeps.
+const MAX_ASKED: usize = 512;
+
+#[derive(Default)]
+struct LookupsInner {
+    asked: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+/// The ids asked about once (a row asks on every build, even after a miss), bounded in FIFO order.
 #[derive(Default)]
 pub struct Lookups {
-    asked: RefCell<HashSet<String>>,
+    inner: RefCell<LookupsInner>,
 }
 
 impl Lookups {
     /// Marks `id` as looked up; returns `true` the first time `id` is seen.
     pub fn mark_asked(&self, id: &str) -> bool {
-        self.asked.borrow_mut().insert(id.to_owned())
+        let mut inner = self.inner.borrow_mut();
+        if inner.asked.contains(id) {
+            return false;
+        }
+        while inner.order.len() >= MAX_ASKED
+            && let Some(oldest) = inner.order.pop_front()
+        {
+            inner.asked.remove(&oldest);
+        }
+        let owned = id.to_owned();
+        inner.asked.insert(owned.clone());
+        inner.order.push_back(owned);
+        true
+    }
+
+    /// Prunes recorded lookups to `keep` sessions plus up to `max_closed` most-recently-asked IDs
+    /// so visible missing-session chips stay deduplicated without monotonic multi-hour growth.
+    pub fn prune(&self, keep: &dyn Fn(&str) -> bool, max_closed: usize) -> bool {
+        let Ok(mut inner) = self.inner.try_borrow_mut() else {
+            return false;
+        };
+        let before = inner.asked.len();
+        if before == 0 {
+            if inner.asked.capacity() > 0 {
+                inner.asked.shrink_to_fit();
+            }
+            if inner.order.capacity() > 0 {
+                inner.order.shrink_to_fit();
+            }
+            return false;
+        }
+        let closed_count = inner.order.iter().filter(|id| !keep(id)).count();
+        if closed_count > max_closed {
+            let mut drop_closed = closed_count - max_closed;
+            let mut removed = Vec::with_capacity(drop_closed);
+            inner.order.retain(|id| {
+                if drop_closed > 0 && !keep(id) {
+                    drop_closed -= 1;
+                    removed.push(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in removed {
+                inner.asked.remove(&id);
+            }
+        }
+        if inner.asked.is_empty() {
+            if inner.asked.capacity() > 0 { inner.asked.shrink_to_fit(); }
+            if inner.order.capacity() > 0 { inner.order.shrink_to_fit(); }
+        } else {
+            if inner.asked.capacity() > inner.asked.len().max(16).saturating_mul(2) {
+                let len = inner.asked.len();
+                inner.asked.shrink_to(len);
+            }
+            if inner.order.capacity() > inner.order.len().max(16).saturating_mul(2) {
+                inner.order.shrink_to_fit();
+            }
+        }
+        inner.asked.len() != before
     }
 
     /// Clears recorded lookup state.
     pub fn clear(&mut self) {
-        self.asked.get_mut().clear();
+        let inner = self.inner.get_mut();
+        inner.asked.clear();
+        inner.order.clear();
     }
 
-    /// Approximate heap bytes retained by the recorded session-lookup set.
+    /// Approximate heap bytes retained by the recorded session-lookup set and FIFO order queue.
     pub fn estimated_bytes(&self) -> usize {
-        let Ok(asked) = self.asked.try_borrow() else {
+        let Ok(inner) = self.inner.try_borrow() else {
             return 0;
         };
-        let mut total = asked.capacity().saturating_mul(size_of::<String>() + 1);
-        for id in asked.iter() {
+        let mut total = inner
+            .asked
+            .capacity()
+            .saturating_mul(size_of::<String>() + 1)
+            .saturating_add(inner.order.capacity().saturating_mul(size_of::<String>()));
+        for id in &inner.asked {
+            total = total.saturating_add(id.capacity());
+        }
+        for id in &inner.order {
             total = total.saturating_add(id.capacity());
         }
         total

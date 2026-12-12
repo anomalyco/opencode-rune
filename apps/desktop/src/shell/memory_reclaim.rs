@@ -463,6 +463,13 @@ pub(crate) fn on_tab_closed(
         crate::panels::width::forget_session_compact(s, sid);
         if s.kernel
             .slots
+            .try_untracked(&crate::app::CODE_WRAP)
+            .is_some_and(|cw| cw.has_prunable_sessions(|id| id != sid.as_str()))
+        {
+            let _ = s.kernel.slots.get_mut(&crate::app::CODE_WRAP).forget_session(sid);
+        }
+        if s.kernel
+            .slots
             .try_untracked(&crate::line_comments::LINE_COMMENTS)
             .is_some_and(|lc| lc.has_prunable_sessions(|id| id != sid.as_str()))
         {
@@ -518,6 +525,7 @@ fn forget_files_session_all(s: &mut App, sid: &str) {
 struct SweepAccum {
     kept_ids: HashSet<String>,
     keep_dirs: HashSet<String>,
+    live_flag_dirs: Vec<(ServerKey, String)>,
     transcript_hashes: Vec<u64>,
     removed_any: bool,
     rest_search: bool,
@@ -526,10 +534,11 @@ struct SweepAccum {
 fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
     begin_maintenance_reclaim(mode);
     let full_rest = mode.is_full_rest();
+    let full_keep = mode.is_rest_or_maintenance();
     let other_unreported = windows::any_other_window_unreported(&Tracked::untracked(&s.window).id);
     let initial_active = crate::servers::runtime::active(s).clone();
     let keys = s.checkout.keys();
-    let candidates = (!full_rest).then(|| collect_active_candidates(s));
+    let candidates = (!full_keep).then(|| collect_active_candidates(s));
     let mut acc = SweepAccum {
         rest_search: mode == SweepMode::Maintenance && !crate::switcher::is_search_open(s),
         ..Default::default()
@@ -542,7 +551,7 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
     }
     let (review_gone, files_gone) = stale_slot_keys(s, &acc.kept_ids);
     let review_plan = trim::review_sweep_plan(s, mode);
-    if !full_rest && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || review_plan.check) {
+    if !full_keep && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || review_plan.check) {
         (acc.kept_ids, acc.keep_dirs) = collect_all_kept(s, &keys, !review_gone.is_empty() || review_plan.check);
     }
     if full_rest || !review_gone.is_empty() || review_plan.check {
@@ -553,7 +562,7 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
         for id in &files_gone { forget_files_session_all(s, id); }
     }
     trim::prune_files(s, mode);
-    if full_rest || acc.removed_any {
+    if full_keep || acc.removed_any {
         s.turn_diffs.retain(&|id| acc.kept_ids.contains(id));
         s.timeline_fx.ends.retain_bounded(&|id| acc.kept_ids.contains(id), 50);
         if Tracked::untracked(&s.timeline_fx.working).has_prunable_sessions(&|id| acc.kept_ids.contains(id)) {
@@ -564,17 +573,25 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
         }
         if s.kernel
             .slots
+            .try_untracked(&crate::app::CODE_WRAP)
+            .is_some_and(|cw| cw.has_prunable_sessions(|id| acc.kept_ids.contains(id)))
+        {
+            let _ = s.kernel.slots.get_mut(&crate::app::CODE_WRAP).retain_sessions(|id| acc.kept_ids.contains(id));
+        }
+        if s.kernel
+            .slots
             .try_untracked(&crate::line_comments::LINE_COMMENTS)
             .is_some_and(|lc| lc.has_prunable_sessions(|id| acc.kept_ids.contains(id)))
         {
             let _ = s.kernel.slots.get_mut(&crate::line_comments::LINE_COMMENTS).retain_sessions(|id| acc.kept_ids.contains(id));
         }
+        let panel_sid = s.panel_session_id().map(str::to_owned);
         if s.kernel
             .slots
             .try_untracked(&crate::panels::SIDE)
-            .is_some_and(|side| side.has_prunable_transient_sessions(|id| acc.kept_ids.contains(id)))
+            .is_some_and(|side| side.has_prunable_transient_sessions(|id| acc.kept_ids.contains(id) || panel_sid.as_deref() == Some(id)))
         {
-            let _ = s.kernel.slots.get_mut(&crate::panels::SIDE).retain_transient_sessions(|id| acc.kept_ids.contains(id));
+            let _ = s.kernel.slots.get_mut(&crate::panels::SIDE).retain_transient_sessions(|id| acc.kept_ids.contains(id) || panel_sid.as_deref() == Some(id));
         }
     }
     trim::trim_turn_diffs(s, mode);
@@ -589,7 +606,28 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
         s.kernel.slots.get(&crate::app::MATH).rest();
     }
     run_tail_hooks(s, mode, &acc.kept_ids, now, input_waiting);
-    if mode.is_rest_or_maintenance() {
+    if full_keep {
+        if s.kernel
+            .slots
+            .try_untracked(&crate::mentions::MENTIONS)
+            .is_some_and(|m| m.has_prunable(&|srv| keys.contains(srv), &|id| acc.kept_ids.contains(id)))
+        {
+            let _ = s.kernel.slots.get_mut(&crate::mentions::MENTIONS).prune_maintenance(
+                &|srv| keys.contains(srv),
+                &|id| acc.kept_ids.contains(id),
+            );
+        }
+        let _ = crate::mentions::MentionsHost::session_refs(s).prune(&|id| acc.kept_ids.contains(id), 128);
+        let draft_dir = s.draft_dir().to_owned();
+        if !draft_dir.is_empty() {
+            acc.live_flag_dirs.push((initial_active.clone(), draft_dir));
+        }
+        crate::session::meta::flags::prune_maintenance(s, &keys, &acc.live_flag_dirs);
+        if !other_unreported {
+            crate::session_viewed::prune_settled(&|srv| keys.contains(srv), &|id| acc.kept_ids.contains(id));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::plugin_host::native::browser::github_pr::prune_expired();
         opencode_kit::model::prune_interners();
         opencode_kit::model::release_tls_zstd_contexts();
     }
@@ -647,6 +685,16 @@ fn sweep_current_server(
             #[cfg(not(target_arch = "wasm32"))]
             s.pages.rest_with(&keep_id, !is_initial);
             s.context_windows.retain(active_server.as_str(), &keep_id);
+            if mode.is_rest_or_maintenance() {
+                let requests = Tracked::untracked(&s.requests);
+                let pending = Tracked::untracked(&s.pending);
+                let live_req = |rid: &str| {
+                    requests.iter().any(|(_, id)| id == rid) || pending.iter().any(|p| p.id() == rid)
+                };
+                if Tracked::untracked(&s.request_reads).has_prunable(&keep_id, &live_req) {
+                    s.request_reads.prune_maintenance(&keep_id, &live_req);
+                }
+            }
         } else { Tracked::untracked(&s.pages).trim_active(&keep_id, !is_initial); }
         if !is_initial || mode.is_rest_or_maintenance() {
             let mut keep_dirs: Vec<&str> = Vec::new();
@@ -673,6 +721,11 @@ fn sweep_current_server(
                 keep_dirs.push(dir);
             }
             let _ = s.jobs.server.picker_reads.trim_parked(&keep_dirs);
+            if mode.is_rest_or_maintenance() {
+                for dir in &keep_dirs {
+                    acc.live_flag_dirs.push((active_server.clone(), (*dir).to_owned()));
+                }
+            }
         }
         (any_tab_here, route_here, draft_route_here, opening_here, gone)
     };
