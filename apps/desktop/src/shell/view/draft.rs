@@ -1,32 +1,5 @@
 use super::*;
 
-/// Keeps the outgoing `Route::Draft` page under the incoming session (`paint_order(-1)`) and
-/// cuts it on frame 0. `scope_draft_exit` lets the root leave during a launch, but the page
-/// itself has no exit: the `location` footer (`No branch • path`) and wordmark must never ghost
-/// behind or above the descending composer. The card's editor is still a match source, and the
-/// prompt still launches into its bubble, so only those two objects survive the takeoff.
-pub(super) fn apply_draft_root_transition(root: El) -> El {
-    root.paint_order(-1).transition(rune::Transition::none())
-}
-
-/// Lets an outgoing `Route::Draft` page leave at once, strictly when this commit transitions into
-/// the `Route::Session` launched from that draft; `settings_open()` toggling or another route
-/// mounting keeps the same `Transition::none()` removal. The page's own root has no exit
-/// (`apply_draft_root_transition`), so nothing of it lingers under the flight.
-pub(crate) fn scope_draft_exit(s: &App, container: El) -> El {
-    let launching_session = !s.settings_open()
-        && matches!(rune::Tracked::untracked(&s.route), Route::Session { .. })
-        && !session_view::TimelineHost::reduced_motion(s)
-        && super::composer::composer_launch_token(s).is_some();
-    if launching_session {
-        container
-    } else {
-        container
-            .child_exit(rune::Transition::none())
-            .child_exit_opacity_motion(rune::Anim::INSTANT)
-    }
-}
-
 /// Untracked inputs shared between `draft` and its nested `draft-composer` region.
 pub(super) fn composer_stamp(s: &App, p: &Pal) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -54,7 +27,6 @@ pub(super) fn composer_stamp(s: &App, p: &Pal) -> u64 {
             rune::Tracked::id(&s.composer),
             rune::Tracked::version(&s.composer),
             super::composer::composer_launch_token(s),
-            session_view::TimelineHost::reduced_motion(s),
         ),
     )
         .hash(&mut h);
@@ -130,7 +102,11 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         Some(h) => el().key("above").h(h).shrink(),
         None => el().key("above").grow(0.3),
     };
-    let root = apply_draft_root_transition(col().key("draft")).grow(1.0).w_full();
+    // Cut the outgoing `Route::Draft` root on frame 0 (`Transition::none()`) so the wordmark and
+    // location footer never ghost behind the descending composer; `capture_launch` and
+    // `match_elements` run before `retire_removed_nodes`, so the prompt launch and editor match
+    // still take off cleanly.
+    let root = col().key("draft").transition(rune::Transition::none()).grow(1.0).w_full();
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::under(s).into_iter().flatten());
     let root = root
