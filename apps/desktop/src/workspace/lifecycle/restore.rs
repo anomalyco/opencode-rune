@@ -156,7 +156,7 @@ impl RestoreAsyncGuard {
 impl Drop for RestoreAsyncGuard { fn drop(&mut self) { self.finish(); } }
 
 #[derive(Clone, Copy)]
-struct CleanPersistTick { tracked_epoch: u64, checkout_ver: u64, async_outcome_gen: u64, next_due_clock: f64, is_settings: bool }
+struct CleanPersistTick { tracked_epoch: (u64, u64), checkout_ver: u64, async_outcome_gen: u64, next_due_clock: f64, is_settings: bool }
 
 /// Per-window untracked caches (`Cell`/`Arc` — zero slot bumps) for native `SideState` stamping,
 /// off-UI `SideSnapshot` barriers, `preview_liveness`, and the clean-epoch `restore.persist` gate.

@@ -85,20 +85,6 @@ impl ColdPackStamp {
     }
 }
 
-/// Returns `true` when `cold_pack` returned `Idle` strictly because an off-UI compression job is
-/// still running (in which case `parked_readiness` ignores the fingerprint), so `Settled` probes
-/// keep polling `job.has_ready()` instead of certifying a tracked epoch.
-#[inline]
-fn cold_pack_is_compressing(
-    cold_pack: &super::cold_pack::Driver,
-    mut pfp: ParkedFingerprint,
-    anchor: Instant,
-) -> bool {
-    pfp.active_server_ver = pfp.active_server_ver.wrapping_add(1);
-    pfp.transcripts_len = 1;
-    matches!(cold_pack.parked_readiness(pfp, anchor), ParkedReadiness::Idle)
-}
-
 impl super::State {
     /// Lightweight `(cell_id, version)` stamp of active `near_top` flips (zero `RefCell` borrow).
     #[inline]
@@ -120,12 +106,12 @@ pub(super) enum ColdPackProbe {
     Settled {
         stamp: ColdPackStamp,
         anchor: Instant,
-        certified_tracked_epoch: Option<(u64, u64)>,
+        certified_tracked_epoch: Option<((u64, u64), u64)>,
     },
     Armed {
         stamp: ColdPackStamp,
         due_clock: f64,
-        certified_tracked_epoch: Option<(u64, u64)>,
+        certified_tracked_epoch: Option<((u64, u64), u64)>,
     },
 }
 
@@ -135,7 +121,7 @@ enum ColdPackProbeEvent {
         now_inst: Instant,
         now_clock: f64,
         readiness: ParkedReadiness,
-        certified_tracked_epoch: Option<(u64, u64)>,
+        certified_tracked_epoch: Option<((u64, u64), u64)>,
     },
 }
 
@@ -229,7 +215,7 @@ impl crate::App {
                 if !matches!(cold_pack.parked_readiness(parked, anchor), ParkedReadiness::Idle) {
                     return false;
                 }
-                if !cold_pack_is_compressing(&cold_pack, parked, anchor) {
+                if !cold_pack.is_compressing() {
                     pages.cold_pack_probe.set(ColdPackProbe::Settled {
                         stamp,
                         anchor,
@@ -476,9 +462,7 @@ impl crate::App {
             let readiness = cold_pack.parked_readiness(parked, now_inst);
             let cur_epoch = (rune::tracked::current_mutation_epoch(), self.checkout.version());
             let certified_tracked_epoch = match readiness {
-                ParkedReadiness::Idle => {
-                    (!cold_pack_is_compressing(&cold_pack, parked, now_inst)).then_some(cur_epoch)
-                }
+                ParkedReadiness::Idle => (!cold_pack.is_compressing()).then_some(cur_epoch),
                 ParkedReadiness::DueAt(_) => {
                     matches!(Tracked::untracked(&self.source), crate::Source::Live { .. })
                         .then_some(cur_epoch)

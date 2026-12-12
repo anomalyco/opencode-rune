@@ -587,7 +587,7 @@ pub fn poll_persist_tick(
     crate::copies::poll_copies(host, tx)
 }
 
-/// Lock-free O(1) check whether any draft attachment blob read or deferred queue-edit
+/// Returns `true` when any draft attachment blob read has arrived or a deferred queue-edit
 /// reconciliation is pending on `r`.
 #[inline]
 pub fn has_pending_restore_blobs(r: &crate::Restore) -> bool {
@@ -618,15 +618,15 @@ pub fn clean_tick_next_due(
     }
     let mut next_due = f64::INFINITY;
     if !is_settings {
-        if let PersistDebounce::Pending { due, .. } = r.debounce.get() {
-            let limit = due - 1e-5;
+        if let PersistDebounce::Pending { due, wake_armed, .. } = r.debounce.get() {
+            let limit = due.min(wake_armed) - 1e-5;
             if !limit.is_finite() || now >= limit {
                 return None;
             }
             next_due = next_due.min(limit);
         }
-        if let RouteDraftDebounce::Pending { due, .. } = r.route_draft_debounce.get() {
-            let limit = due - 1e-5;
+        if let RouteDraftDebounce::Pending { due, wake_armed, .. } = r.route_draft_debounce.get() {
+            let limit = due.min(wake_armed) - 1e-5;
             if !limit.is_finite() || now >= limit {
                 return None;
             }

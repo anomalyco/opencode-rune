@@ -14,8 +14,10 @@ use crate::question::reply::Action;
 struct DockFaceStamp {
     pending: (u64, u64),
     route: (u64, u64),
-    sessions_lineage: (u64, u64),
+    sessions_structural: (u64, u64),
+    session_states: (u64, u64),
     projects: (u64, u64),
+    project_sandboxes: u64,
     settings: u64,
     question: (u64, u64),
     new_worktree: (u64, u64),
@@ -77,8 +79,13 @@ impl App {
         DockFaceStamp {
             pending: (Tracked::id(&self.pending), Tracked::version(&self.pending)),
             route: (Tracked::id(&self.route), Tracked::version(&self.route)),
-            sessions_lineage: crate::session_cost::sessions_lineage_version(self),
+            sessions_structural: crate::session_cost::sessions_structural_version(self),
+            session_states: (
+                Tracked::id(&self.services.session_states),
+                Tracked::version(&self.services.session_states),
+            ),
             projects: (Tracked::id(&self.projects), Tracked::version(&self.projects)),
+            project_sandboxes: opencode_kit::model::project_sandboxes_version(),
             settings: Tracked::version(&self.settings),
             question: (sl.cell_id(&crate::question::QUESTION), sl.version(&crate::question::QUESTION)),
             new_worktree: (
@@ -106,8 +113,10 @@ impl App {
             && cached == stamp
         {
             Tracked::token(&self.sessions).record();
+            Tracked::token(&self.services.session_states).record();
             Tracked::token(&self.projects).record();
             Tracked::token(&self.settings).record();
+            let _ = &*self.checkout.state;
             let _ = self.kernel.slots.get(&crate::question::QUESTION);
             let _ = self.kernel.slots.get(&crate::new_worktree::NEW_WORKTREE);
             return idx.and_then(|i| self.pending.get(i)).map(Pending::id);

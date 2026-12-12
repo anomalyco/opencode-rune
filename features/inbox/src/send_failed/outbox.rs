@@ -14,11 +14,17 @@ pub(super) use super::machine::Operation;
 use super::store::{self, Forward, Mail, Store};
 use super::{AfterCheck, Event, Log, Phase, Retry, SendFailedHost, Sent, State, machine};
 
+const MAX_LISTENED_TOKENS: usize = 64;
 thread_local! { static LISTENED_TOKENS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) }; }
 
 fn note_listened(unsent: &Log, server: &str, token: u64) {
     if token != 0 {
-        LISTENED_TOKENS.with_borrow_mut(|s| if !s.iter().any(|(t, srv)| *t == token && srv == server) { s.push((token, server.to_owned())); });
+        LISTENED_TOKENS.with_borrow_mut(|s| {
+            if !s.iter().any(|(t, srv)| *t == token && srv == server) {
+                if s.len() >= MAX_LISTENED_TOKENS { s.clear(); }
+                s.push((token, server.to_owned()));
+            }
+        });
     }
     unsent.listened_token.set(Some(token));
 }

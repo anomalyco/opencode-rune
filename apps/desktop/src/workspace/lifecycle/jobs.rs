@@ -110,7 +110,7 @@ pub(crate) struct ServerJobs {
     last_picker_stamp: Cell<Option<crate::connect::SyncActiveStamp>>,
     /// Certified `(current_mutation_epoch(), checkout.version(), picker_reads.rev())` matching
     /// `last_picker_stamp` so unchanged frames skip building the 10-field `SyncActiveStamp`.
-    last_picker_epoch: Cell<Option<(u64, u64, u64)>>,
+    last_picker_epoch: Cell<Option<((u64, u64), u64, u64)>>,
 }
 
 impl ServerJobs {
