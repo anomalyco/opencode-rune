@@ -191,6 +191,9 @@ struct Render {
     rendered_s: Option<f64>,
     duration_s: Option<f64>,
     eta_s: Option<f64>,
+    phase: Option<String>,
+    refine_step: Option<u64>,
+    refine_total: Option<u64>,
     previews: Vec<String>,
 }
 
@@ -206,6 +209,14 @@ fn render_progress(raw: &str, input: &Value) -> Render {
     let whole = |keys: &[&str]| {
         let obj = obj?;
         keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_u64))
+    };
+    let text_field = |keys: &[&str]| {
+        let obj = obj?;
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
     let previews = obj
         .and_then(|o| ["previewUrls", "preview_urls"].iter().find_map(|k| o.get(*k).and_then(Value::as_array)))
@@ -226,6 +237,9 @@ fn render_progress(raw: &str, input: &Value) -> Render {
         duration_s: num(&["durationSeconds", "duration_s"])
             .or_else(|| input["duration"].as_f64().filter(|v| v.is_finite() && *v > 0.0)),
         eta_s: num(&["etaSeconds", "eta_s"]),
+        phase: text_field(&["phase"]),
+        refine_step: whole(&["refineStep", "refine_step"]),
+        refine_total: whole(&["refineTotal", "refine_total"]),
         previews,
     }
 }
@@ -328,7 +342,21 @@ fn running_body<S: TimelineHost>(s: &S, p: &Pal, c: &Call, kind: MediaTag) -> El
     let mut meta_left = row().key("meta-left").gap(10.0).center_y().shrink().min_w(0.0);
     let mut has_left = false;
 
-    if let (Some(w), Some(total)) = (r.window, r.total_windows) {
+    let refining = r.phase.as_deref().is_some_and(|ph| ph.eq_ignore_ascii_case("refining"));
+    if refining && let (Some(step), Some(total)) = (r.refine_step, r.refine_total) {
+        has_left = true;
+        let label = opencode_i18n::t!("rune.mediaTool.render.refiningStep", step = step, total = total).to_string();
+        meta_left = meta_left.child(
+            odometer(format!("media-refine-{}", c.id), label, step as f64, UI_SMALL, p.muted),
+        );
+    } else if refining {
+        has_left = true;
+        meta_left = meta_left.child(
+            text(opencode_i18n::t!("rune.mediaTool.render.refining").to_string())
+                .font(UI_SMALL)
+                .color(p.muted),
+        );
+    } else if let (Some(w), Some(total)) = (r.window, r.total_windows) {
         has_left = true;
         let label = opencode_i18n::t!("rune.mediaTool.render.window", window = w, total = total).to_string();
         meta_left = meta_left.child(

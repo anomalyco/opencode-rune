@@ -305,6 +305,8 @@
   "rune.mediaTool.image": "Generate image",
   "rune.mediaTool.render.eta": "ETA ~{{seconds}}s",
   "rune.mediaTool.render.preview": "Preview window",
+  "rune.mediaTool.render.refining": "Refining…",
+  "rune.mediaTool.render.refiningStep": "Refining {{step}} of {{total}}",
   "rune.mediaTool.render.rendering": "Rendering…",
   "rune.mediaTool.render.window": "Window {{window}} of {{total}}",
   "rune.mediaTool.saved": "Saved",
