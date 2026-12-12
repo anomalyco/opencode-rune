@@ -10,7 +10,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
-use rune::{El, Span, col, icon, rich, row, text};
+use rune::{El, Span, col, el, icon, rich, row, text};
 use rune_kit::diff::{FileDiff, parse};
 
 use crate::turn_diff::{TurnDiffFile, TurnDiffStatus};
@@ -661,12 +661,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
             let fb_prefix = super::diff::fallback_gap_prefix(cx.session, &k);
             views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish())));
         }
-        // Flush under the row, 1 pt up so a uniform 1 pt border overlaps the header's bottom
-        // border cleanly and paints continuous rounded bottom corners (non-uniform `border_sides`
-        // with `clip_corners` cuts off curved corners). Inner body clips to `corner - 1` so diff
-        // lines stay inside the border without clipping the border stroke. No reveal transition:
-        // official mounts the diff directly (`patch.tsx:157-167`, `accordion.css`) without
-        // re-animating sibling rows or the enclosing group.
+        // Flush under the row, 1 pt up so the border overlaps the header's bottom edge cleanly.
+        // No reveal transition: official mounts the diff directly (`patch.tsx:157-167`).
         let body = col().key("body").w_full().child(readable(p, views));
         out = out.child(stacked_section(p, "content", p.layer1, corner, body).transition(rune::Transition::none()));
     }
@@ -680,22 +676,20 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     out
 }
 
+// Axis-aligned `clip_soft(0.0)` keeps multi-hundred-line diffs off `clip_corners` (which collides
+// with timeline `ScrollFade` into dozens of off-screen passes), while the pinned leaf overlay
+// paints the crisp rounded bottom border and masks outer corner wedges in `p.bg_base`.
 fn stacked_section(p: &Pal, key: &'static str, fill: rune::Color, corner: f32, body: El) -> El {
-    let inner = (corner - 1.0).max(0.0);
-    let body = if inner > 0.0 {
-        body.corners([0.0, 0.0, inner, inner]).clip_corners([0.0, 0.0, inner, inner])
+    let mut out = col().key(key).w_full().mt(-1.0).fill(fill).corners([0.0, 0.0, corner, corner]).clip_soft(0.0);
+    if corner > 0.0 {
+        out = out.padding(1.0).child(body.clip_soft(0.0)).child(
+            el().key("corners").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([0.0, 0.0, corner, corner]).border(1.0, p.border).outline(corner, 0.0, p.bg_base).a11y_hidden(),
+        );
     } else {
-        body.clip_soft(0.0)
-    };
-    col()
-        .key(key)
-        .w_full()
-        .mt(-1.0)
-        .border(1.0, p.border)
-        .border_layout()
-        .fill(fill)
-        .corners([0.0, 0.0, corner, corner])
-        .child(body)
+        out = out.border(1.0, p.border).border_layout().child(body.clip_soft(0.0));
+    }
+    out
 }
 
 fn path_name_and_label<'a>(p: &Pal, shown: &'a str) -> (&'a str, El) {
