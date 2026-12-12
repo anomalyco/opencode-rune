@@ -129,7 +129,7 @@ fn native_enabled(s: &App, id: &str) -> bool {
     match id {
         "context" => with_header_plugins(s, |e| e.context_on),
         "details" => with_header_plugins(s, |e| e.details_on),
-        _ => compute_native_enabled(rune::Tracked::untracked(&s.plugins), id),
+        _ => compute_native_enabled(rune::Tracked::untracked(&s.plugins).as_ref(), id),
     }
 }
 

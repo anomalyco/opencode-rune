@@ -371,26 +371,28 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
                                     {
                                         continue;
                                     }
-                                    let next_cursor = match part {
-                                        Part::Text { text } | Part::Reasoning { text, .. } => {
-                                            let epoch = if matches!(part, Part::Text { .. }) {
-                                                t.text_append_proof(mi, pi).map_or(0, |p| p.epoch.get())
+                                    #[allow(clippy::too_many_arguments)]
+                                    fn scan_tail<'t>(
+                                        ids: &mut Vec<String>, overflow: &mut bool, shown: &str,
+                                        pi: usize, part_gen: u64, prev: Option<TailCursor>, epoch: u64,
+                                        live: Option<&str>, may_have: bool, cow: impl FnOnce() -> std::borrow::Cow<'t, str>,
+                                    ) -> TailCursor {
+                                        if let Some(live) = live {
+                                            if let Some(c) = prev && epoch != 0 && c.append_epoch == epoch && live.len() >= c.scanned_bytes {
+                                                let win = scan_window_start(live, c.scanned_bytes);
+                                                if live[win..].contains("ses_") { scan_text(ids, overflow, shown, live); }
                                             } else {
-                                                t.reasoning_append_proof(mi, pi).map_or(0, |p| p.epoch.get())
-                                            };
-                                            if let Some(live) = text.as_live_str() {
-                                                if let Some(c) = prev && epoch != 0 && c.append_epoch == epoch && live.len() >= c.scanned_bytes {
-                                                    let win = scan_window_start(live, c.scanned_bytes);
-                                                    if live[win..].contains("ses_") { scan_text(&mut entry.ids, &mut entry.overflow, shown, live); }
-                                                } else {
-                                                    scan_text(&mut entry.ids, &mut entry.overflow, shown, live);
-                                                }
-                                                TailCursor { part_idx: pi as u32, part_gen, append_epoch: epoch, scanned_bytes: live.len() }
-                                            } else {
-                                                if text.may_have_session_id() { scan_text(&mut entry.ids, &mut entry.overflow, shown, &text.as_cow()); }
-                                                TailCursor { part_idx: pi as u32, part_gen, append_epoch: 0, scanned_bytes: 0 }
+                                                scan_text(ids, overflow, shown, live);
                                             }
+                                            TailCursor { part_idx: pi as u32, part_gen, append_epoch: epoch, scanned_bytes: live.len() }
+                                        } else {
+                                            if may_have { scan_text(ids, overflow, shown, &cow()); }
+                                            TailCursor { part_idx: pi as u32, part_gen, append_epoch: 0, scanned_bytes: 0 }
                                         }
+                                    }
+                                    let next_cursor = match part {
+                                        Part::Text { text } => scan_tail(&mut entry.ids, &mut entry.overflow, shown, pi, part_gen, prev, t.text_append_proof(mi, pi).map_or(0, |p| p.epoch.get()), text.as_live_str(), text.may_have_session_id(), || text.as_cow()),
+                                        Part::Reasoning { text, .. } => scan_tail(&mut entry.ids, &mut entry.overflow, shown, pi, part_gen, prev, t.reasoning_append_proof(mi, pi).map_or(0, |p| p.epoch.get()), text.as_live_str(), text.may_have_session_id(), || text.as_cow()),
                                         Part::Tool(tool) => {
                                             scan_tool(&mut entry.ids, &mut entry.overflow, shown, tool);
                                             TailCursor { part_idx: pi as u32, part_gen, append_epoch: 0, scanned_bytes: 0 }
