@@ -35,13 +35,18 @@ const GROUP_VARIANTS: &[(&str, usize)] = &[
     ("Tall Code Mode (64 actions)", 3),
     ("Settled (40 tools, measured)", 4),
     ("Simultaneous drip", 5),
+    ("Settled (400 tools, measured)", 6),
 ];
 
 /// Ends session `session` with a prompt, a turn that used [`TOOLS`] tools, and its answer.
 pub fn add_long_group(s: &mut App, session: &str) {
+    add_settled_group(s, session, TOOLS);
+}
+
+fn add_settled_group(s: &mut App, session: &str, count: usize) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
     let names = ["read", "grep", "shell", "glob", "read", "execute", "skill"];
-    let parts: Vec<Part> = (0..TOOLS)
+    let parts: Vec<Part> = (0..count)
         .map(|k| {
             let name = names[k % names.len()];
             Part::tool(
@@ -80,6 +85,8 @@ fn tall_tool_part(k: usize) -> Part {
 /// Code Mode `execute` blocks, as in Kit's capture (Hex annotation `1796882700705`): a group of
 /// 64 rows that used to open with a 1-2 frame slam to the top.
 fn add_tall_group(s: &mut App, session: &str) {
+    // Keep one row per execute: flattening changes the trigger to the first nested call.
+    s.settings.new_code_mode_timeline = Some(false);
     let dir = s.session(session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
     let Some(t) = s.transcripts.get_mut(session) else { return };
@@ -159,8 +166,8 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(0.8, |s, tx| flip(s, tx));
             tx.after(2.2, |s, tx| flip(s, tx));
         }
-        4 => {
-            add_long_group(s, &id);
+        4 | 6 => {
+            add_settled_group(s, &id, if *s.fixture_run.variant == 6 { 400 } else { TOOLS });
             tx.after(0.6, |s, tx| flip(s, tx));
             tx.after(0.95, |s, tx| scroll(s, tx));
             tx.after(2.8, |s, tx| flip(s, tx));
@@ -175,12 +182,12 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     }
 }
 
-/// Opens or shuts the group, as a press on its header does. Variants 3–5 call
+/// Opens or shuts the group, as a press on its header does. Variants 3–6 call
 /// [`session_view::turns::press_group`] directly to exercise the lazy backward height estimator.
 fn flip(s: &mut App, tx: &mut Tx) {
     match *s.fixture_run.variant {
         3 => return crate::turns::press_group(s, tx, &sid(s), TALL_GROUP),
-        4 | 5 => return crate::turns::press_group(s, tx, &sid(s), GROUP),
+        4..=6 => return crate::turns::press_group(s, tx, &sid(s), GROUP),
         _ => {}
     }
     let count = if matches!(*s.fixture_run.variant, 1 | 2) { LIVE_TOOLS } else { TOOLS };
@@ -191,7 +198,8 @@ fn flip(s: &mut App, tx: &mut Tx) {
 fn scroll(s: &mut App, tx: &mut Tx) {
     let (group, prefix) = if *s.fixture_run.variant == 3 { (TALL_GROUP, "tool-call_tall_") } else { (GROUP, "tool-call_fold_") };
     if s.timeline_fx.expanded.contains(group) {
-        let idx = s.timeline_fx.expanded.opening_tail_skip(group).map_or(20, |skip| (skip + 4).min(TOOLS - 1));
+        let count = if *s.fixture_run.variant == 6 { 400 } else { TOOLS };
+        let idx = s.timeline_fx.expanded.opening_tail_skip(group).map_or(20, |skip| (skip + 4).min(count - 1));
         tx.scroll_key_to(format!("{prefix}{idx:02}"), 160.0);
     }
 }
