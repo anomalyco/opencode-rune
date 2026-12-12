@@ -204,7 +204,7 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{
         AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
         GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
@@ -230,10 +230,11 @@ mod win {
     const TRAMPOLINE_KILL_WAIT_MS: u32 = 500;
 
     pub(super) enum TrampolineError {
-        /// Safe to fall back to `spawn_direct`: the target server demonstrably never started.
+        /// Safe to fall back to `spawn_direct`: failed strictly before `START_TOKEN` was
+        /// delivered to the helper, so the target server could not have been spawned.
         Fallback(String),
-        /// Do NOT fall back to `spawn_direct`: either the target command itself failed to launch
-        /// or ownership handoff failed after the target may already have started.
+        /// Do NOT fall back to `spawn_direct`: occurred after `START_TOKEN` was delivered (or
+        /// target launch itself returned `ERR`), so spawning a direct copy risks a duplicate server.
         Fail(io::Error),
     }
 
@@ -241,6 +242,7 @@ mod win {
         Line(String),
         EmptyEof,
         Malformed(String),
+        IoError(io::Error),
         TimedOut,
     }
 
@@ -267,35 +269,44 @@ mod win {
             cmd.current_dir(home);
         }
         let mut trampoline = cmd.spawn().map_err(|e| TrampolineError::Fallback(format!("spawn helper: {e}")))?;
-        let mut stdin = trampoline.stdin.take();
+        let Some(mut stdin) = trampoline.stdin.take() else {
+            abort_trampoline(None, trampoline.stdout.take(), &mut trampoline, None);
+            return Err(TrampolineError::Fallback("missing helper stdin pipe".into()));
+        };
         let stderr = trampoline.stderr.take();
         let Some(mut stdout) = trampoline.stdout.take() else {
-            finish_trampoline(stdin, None, &mut trampoline, None);
+            abort_trampoline(Some(stdin), None, &mut trampoline, None);
             return Err(TrampolineError::Fallback("missing helper stdout pipe".into()));
         };
 
-        // Release the helper's pre-launch gate before reading its single-line response.
-        let gate_ok = stdin
-            .as_mut()
-            .is_some_and(|pipe| pipe.write_all(&[START_TOKEN]).and_then(|()| pipe.flush()).is_ok());
-        if !gate_ok {
-            finish_trampoline(stdin, Some(stdout), &mut trampoline, None);
-            return Err(TrampolineError::Fallback("failed to send helper start token".into()));
+        // Release the helper's pre-launch gate. If writing `START_TOKEN` itself fails, 0 bytes
+        // reached the helper pipe so fallback to `spawn_direct` is still safe. Once `START_TOKEN`
+        // is delivered, every subsequent failure MUST return `TrampolineError::Fail` (no fallback).
+        if let Err(err) = stdin.write_all(&[START_TOKEN]).and_then(|()| stdin.flush()) {
+            abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, None);
+            return Err(TrampolineError::Fallback(format!("send helper start token: {err}")));
         }
 
         let deadline = Instant::now() + TRAMPOLINE_HANDSHAKE_TIMEOUT;
         let line = match read_line_bounded(&mut stdout, &trampoline, deadline) {
             LineOutcome::Line(line) => line,
             LineOutcome::EmptyEof => {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline, None);
-                return Err(TrampolineError::Fallback("helper exited without response".into()));
+                abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, None);
+                return Err(TrampolineError::Fail(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "detached spawn helper exited before reporting child pid",
+                )));
+            }
+            LineOutcome::IoError(err) => {
+                abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                return Err(TrampolineError::Fail(err));
             }
             LineOutcome::Malformed(reason) => {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
                 return Err(TrampolineError::Fail(io::Error::other(reason)));
             }
             LineOutcome::TimedOut => {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
                 return Err(TrampolineError::Fail(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "timed out waiting for detached spawn helper",
@@ -305,32 +316,32 @@ mod win {
 
         if let Some(rest) = line.strip_prefix("OK ") {
             let Ok(pid) = rest.trim().parse::<u32>() else {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
                 return Err(TrampolineError::Fail(io::Error::other(format!(
                     "invalid pid in helper response: {line:?}"
                 ))));
             };
             if pid == 0 {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
                 return Err(TrampolineError::Fail(io::Error::other("helper reported pid 0")));
             }
             // Acquire a handle to the grandchild while the trampoline still holds its own handle
-            // open; send `ACK_TOKEN` on success or `ABORT_TOKEN` on failure so the trampoline
-            // kills an unowned child instead of leaving an untracked duplicate server behind.
+            // open, then confirm `ACK_TOKEN` delivery and clean helper exit code `0` before
+            // returning ownership. Any failure returns `TrampolineError::Fail` (never fallback).
             return match open_process_handle(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) {
-                Ok(handle) => {
-                    finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ACK_TOKEN));
-                    Ok(DetachedChild { pid, stderr, inner: DetachedInner::Grandchild(handle) })
-                }
+                Ok(handle) => match ack_and_confirm_trampoline(stdin, stdout, &mut trampoline) {
+                    Ok(()) => Ok(DetachedChild { pid, stderr, inner: DetachedInner::Grandchild(handle) }),
+                    Err(err) => Err(TrampolineError::Fail(err)),
+                },
                 Err(err) => {
-                    finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                    abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
                     Err(TrampolineError::Fail(err))
                 }
             };
         }
 
         if let Some(rest) = line.strip_prefix("ERR ") {
-            finish_trampoline(stdin, Some(stdout), &mut trampoline, None);
+            abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, None);
             let (code_str, msg) = rest.split_once(' ').unwrap_or((rest, ""));
             let code = code_str.parse::<i32>().unwrap_or(0);
             let err = if code != 0 {
@@ -342,7 +353,7 @@ mod win {
             return Err(TrampolineError::Fail(err));
         }
 
-        finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+        abort_trampoline(Some(stdin), Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
         Err(TrampolineError::Fail(io::Error::other(format!("unexpected helper response: {line:?}"))))
     }
 
@@ -364,14 +375,18 @@ mod win {
                 )
             };
             if ok == 0 {
-                return if buf.is_empty() {
-                    LineOutcome::EmptyEof
-                } else {
-                    LineOutcome::Malformed(format!(
-                        "incomplete helper response without newline: {:?}",
-                        String::from_utf8_lossy(&buf)
-                    ))
-                };
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                    return if buf.is_empty() {
+                        LineOutcome::EmptyEof
+                    } else {
+                        LineOutcome::Malformed(format!(
+                            "incomplete helper response without newline: {:?}",
+                            String::from_utf8_lossy(&buf)
+                        ))
+                    };
+                }
+                return LineOutcome::IoError(err);
             }
             if avail > 0 {
                 let room = TRAMPOLINE_MAX_LINE_BYTES.saturating_sub(buf.len());
@@ -408,7 +423,7 @@ mod win {
                         }
                         continue;
                     }
-                    Err(err) => return LineOutcome::Malformed(format!("read helper stdout: {err}")),
+                    Err(err) => return LineOutcome::IoError(err),
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -433,7 +448,49 @@ mod win {
         Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
-    fn finish_trampoline(
+    /// Sends `ACK_TOKEN` to complete ownership transfer, closes the helper's control pipes,
+    /// waits boundedly for exit, and verifies exit code `0`. Any write error, timeout, or
+    /// non-zero exit returns `Err` because the helper may have timed out and killed the server.
+    fn ack_and_confirm_trampoline(
+        mut stdin: ChildStdin,
+        stdout: ChildStdout,
+        trampoline: &mut Child,
+    ) -> io::Result<()> {
+        let write_res = stdin.write_all(&[ACK_TOKEN]).and_then(|()| stdin.flush());
+        drop(stdin);
+        drop(stdout);
+        let raw = trampoline.as_raw_handle();
+        if let Err(err) = write_res {
+            wait_or_kill_trampoline(trampoline);
+            return Err(io::Error::new(
+                err.kind(),
+                format!("failed to send ownership ack to detached spawn helper: {err}"),
+            ));
+        }
+        // SAFETY: `raw` is a valid process handle owned by `trampoline`.
+        if unsafe { WaitForSingleObject(raw, TRAMPOLINE_EXIT_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+            let _ = trampoline.kill().ok();
+            // SAFETY: bounded post-kill wait so handshake cleanup can never hang.
+            let _ = unsafe { WaitForSingleObject(raw, TRAMPOLINE_KILL_WAIT_MS) };
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "detached spawn helper did not exit after ownership ack",
+            ));
+        }
+        let mut code: u32 = 0;
+        // SAFETY: helper already signaled `WAIT_OBJECT_0`, so `GetExitCodeProcess` returns its real exit code.
+        if unsafe { GetExitCodeProcess(raw, &raw mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if code != 0 {
+            return Err(io::Error::other(format!(
+                "detached spawn helper exited with status {code} during ownership handoff"
+            )));
+        }
+        Ok(())
+    }
+
+    fn abort_trampoline(
         mut stdin: Option<ChildStdin>,
         stdout: Option<ChildStdout>,
         trampoline: &mut Child,
@@ -446,13 +503,17 @@ mod win {
         }
         drop(stdin);
         drop(stdout);
+        wait_or_kill_trampoline(trampoline);
+    }
+
+    fn wait_or_kill_trampoline(trampoline: &mut Child) {
         let raw = trampoline.as_raw_handle();
         // SAFETY: `raw` is a valid process handle owned by `trampoline`.
         if unsafe { WaitForSingleObject(raw, TRAMPOLINE_EXIT_TIMEOUT_MS) } == WAIT_OBJECT_0 {
             return;
         }
         let _ = trampoline.kill().ok();
-        // SAFETY: bounded post-kill wait so `finish_trampoline` can never block indefinitely.
+        // SAFETY: bounded post-kill wait so cleanup can never block indefinitely.
         let _ = unsafe { WaitForSingleObject(raw, TRAMPOLINE_KILL_WAIT_MS) };
     }
 

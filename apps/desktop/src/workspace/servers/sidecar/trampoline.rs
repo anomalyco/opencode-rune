@@ -15,21 +15,22 @@
 //! bounded two-phase single-owner protocol:
 //!
 //! 1. **Pre-launch gate:** the helper waits (bounded) on its `stdin` pipe for [`START_TOKEN`]
-//!    (`b'G'`) before spawning anything, preventing external or accidental `--spawn-detached`
-//!    invocations from launching arbitrary commands.
+//!    (`b'G'`) before spawning anything, guarding against accidental external `--spawn-detached`
+//!    invocations (not cryptographic caller authentication).
 //! 2. **Handle hygiene:** before spawning the server, the helper clears `HANDLE_FLAG_INHERIT` on
-//!    its `stdin` and `stdout` control pipes so the server only inherits `stderr` and can never
-//!    hold the handshake pipes open.
+//!    its `stdin` and `stdout` control pipes (failing without spawning if either handle cannot be
+//!    secured) so the server only inherits `stderr` and can never hold the handshake pipes open.
 //! 3. **Ownership transfer:** the helper spawns the server with [`spawn_command_detached`],
 //!    writes `OK <pid>\n` over `stdout`, and holds the child handle open (preventing PID reuse or
 //!    early-exit races) while waiting (bounded) on `stdin` for [`ACK_TOKEN`] (`b'K'`). Once
 //!    acknowledged, the helper drops the handle and exits `0`, leaving the server's
 //!    `InheritedFromUniqueProcessId` pointing to a dead PID. On [`ABORT_TOKEN`] (`b'A'`), broken
-//!    pipe, or timeout, the helper terminates the child before exiting so no untracked duplicate
-//!    server is ever left behind.
+//!    pipe, or timeout, the helper terminates the child before exiting non-zero so no untracked
+//!    duplicate server is ever left behind.
 //!
-//! This module uses only `std` + three `kernel32` calls so `apps/desktop-thin` mounts it directly
-//! with zero crate dependencies and exits before calling `LoadLibraryW("opencode-desktop.dll")`.
+//! This module uses only `std` + four `kernel32` calls (`GetStdHandle`, `SetHandleInformation`,
+//! `PeekNamedPipe`, `WaitForSingleObject`) so `apps/desktop-thin` mounts it directly with zero
+//! crate dependencies and exits before calling `LoadLibraryW("opencode-desktop.dll")`.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -91,7 +92,15 @@ fn run_trampoline(mut args: impl Iterator<Item = OsString>) -> i32 {
     if win_pipe::read_control_byte(HANDSHAKE_TIMEOUT) != Some(START_TOKEN) {
         return 2;
     }
-    win_pipe::prevent_control_pipe_inheritance();
+    if let Err(err) = win_pipe::clear_control_pipe_inheritance() {
+        let code = err.raw_os_error().unwrap_or(0);
+        let msg = sanitize_single_line(
+            &format!("failed to clear control pipe inheritance: {err}"),
+            MAX_ERR_MSG_BYTES,
+        );
+        write_err(code, &msg);
+        return 1;
+    }
 
     let Some(program) = args.next() else {
         write_err(0, "missing target program");
@@ -104,7 +113,7 @@ fn run_trampoline(mut args: impl Iterator<Item = OsString>) -> i32 {
         .stderr(Stdio::inherit());
 
     match spawn_command_detached(&mut cmd) {
-        Ok(mut child) => {
+        Ok(child) => {
             let pid = child.id();
             let wrote = {
                 let mut out = io::stdout().lock();
@@ -116,19 +125,11 @@ fn run_trampoline(mut args: impl Iterator<Item = OsString>) -> i32 {
                         drop(child);
                         return 0;
                     }
-                    Some(ABORT_TOKEN) => {
-                        let _ = child.kill().ok();
-                        win_pipe::wait_bounded(&child, ABORT_KILL_WAIT_MS);
-                        drop(child);
-                        return 3;
-                    }
+                    Some(ABORT_TOKEN) => return abort_child(child, true),
                     Some(_) | None => {}
                 }
             }
-            let _ = child.kill().ok();
-            win_pipe::wait_bounded(&child, ABORT_KILL_WAIT_MS);
-            drop(child);
-            1
+            abort_child(child, false)
         }
         Err(err) => {
             let code = err.raw_os_error().unwrap_or(0);
@@ -137,6 +138,24 @@ fn run_trampoline(mut args: impl Iterator<Item = OsString>) -> i32 {
             1
         }
     }
+}
+
+/// Terminates an unacknowledged child and waits boundedly for exit confirmation so no untracked
+/// process survives an aborted handshake. Returns `3` on explicit parent abort, `1` on broken
+/// pipe / timeout / write failure, or `4` if termination could not be confirmed.
+fn abort_child(mut child: Child, aborted_by_parent: bool) -> i32 {
+    let terminated = match child.try_wait() {
+        Ok(Some(_)) => true,
+        Ok(None) | Err(_) => match child.kill() {
+            Ok(()) => win_pipe::wait_bounded(&child, ABORT_KILL_WAIT_MS),
+            Err(_) => matches!(child.try_wait(), Ok(Some(_))),
+        },
+    };
+    drop(child);
+    if !terminated {
+        return 4;
+    }
+    if aborted_by_parent { 3 } else { 1 }
 }
 
 fn write_err(code: i32, msg: &str) {
@@ -169,6 +188,7 @@ mod win_pipe {
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
     const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const WAIT_OBJECT_0: u32 = 0;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -197,13 +217,21 @@ mod win_pipe {
 
     /// Clears `HANDLE_FLAG_INHERIT` on `stdin` and `stdout` before spawning the server so
     /// Rust's `bInheritHandles = TRUE` spawn passes only `stderr` to `opencode-cli.exe`.
-    pub(super) fn prevent_control_pipe_inheritance() {
+    /// Fails if either standard handle is missing/invalid or `SetHandleInformation` fails.
+    pub(super) fn clear_control_pipe_inheritance() -> io::Result<()> {
         for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
-            if let Some(handle) = std_handle(which) {
-                // SAFETY: `handle` is a valid standard handle owned by this process.
-                let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            let Some(handle) = std_handle(which) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "missing standard control pipe handle",
+                ));
+            };
+            // SAFETY: `handle` is a valid non-null, non-invalid standard handle owned by this process.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(io::Error::last_os_error());
             }
         }
+        Ok(())
     }
 
     /// Polls `STD_INPUT_HANDLE` as a pipe up to `timeout` and reads a single control byte.
@@ -242,8 +270,8 @@ mod win_pipe {
         }
     }
 
-    pub(super) fn wait_bounded(child: &Child, millis: u32) {
+    pub(super) fn wait_bounded(child: &Child, millis: u32) -> bool {
         // SAFETY: `child.as_raw_handle()` is a valid process handle owned by `child`.
-        let _ = unsafe { WaitForSingleObject(child.as_raw_handle(), millis) };
+        unsafe { WaitForSingleObject(child.as_raw_handle(), millis) == WAIT_OBJECT_0 }
     }
 }
