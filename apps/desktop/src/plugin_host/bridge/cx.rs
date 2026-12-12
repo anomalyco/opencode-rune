@@ -70,6 +70,7 @@ pub enum Request {
         instant: bool,
     },
     SetPanelCompact { panel: String, compact: bool },
+    #[cfg(feature = "perf-monitor")]
     PerfControl(crate::shell::perf::Control),
     ClosePanel { panel: String, instance: Option<String> },
     HidePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
