@@ -270,7 +270,10 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
                 #[cfg(not(target_arch = "wasm32"))]
                 if {
                     let host = &rune::Tracked::untracked(&s.workspace_panes.browser).host;
-                    host.extension_popup().is_some() || host.popup_focused() || host.popup_needs_focus() || host.tabs().iter().any(|t| host.has_extension_popup_for(t.id))
+                    host.extension_popup().is_some()
+                        || host.popup_focused()
+                        || host.popup_needs_focus()
+                        || (host.engine_extensions() && !host.extension_actions().is_empty())
                 } {
                     s.workspace_panes.browser.host.close_extension_popup_without_engine_focus();
                 }

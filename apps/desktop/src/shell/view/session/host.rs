@@ -2,7 +2,7 @@
 
 mod state;
 
-pub(super) use state::CodeWrapState;
+pub(crate) use state::CodeWrapState;
 
 use opencode_kit::client::Request;
 use opencode_kit::model::{Inbox, Transcript};

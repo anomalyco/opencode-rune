@@ -62,7 +62,7 @@ pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
 pub(crate) static DISPLAY_HZ: Slot<DisplayHz> = Slot::new();
 pub(crate) static ACTIVE_RENDERER: Slot<ActiveRenderer> = Slot::new();
 /// Per-code-block soft-wrap overrides keyed by `"{row_key}:{block_index}"` (the timeline's Wrap button).
-pub(crate) static CODE_WRAP: Slot<crate::view::session::CodeWrapState> = Slot::new();
+pub(crate) static CODE_WRAP: Slot<crate::view::CodeWrapState> = Slot::new();
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();

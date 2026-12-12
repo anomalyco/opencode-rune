@@ -10,7 +10,7 @@
 mod settled;
 
 pub use settled::settled_tail;
-use settled::{apply_after_fade_opacity, copy_button, interrupted_tail, meta_row};
+use settled::{copy_button, interrupted_tail, meta_row};
 
 use opencode_kit::model::{CompactionStatus, Message, Retry, Transcript};
 use rune::{El, col, el, row, text};
@@ -453,10 +453,20 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     }
     let poll_clock = s.working_state().poll_clock();
     let quiet = s.reduced_motion() || s.software_decorative_reduced();
+    // Keep `.live_opacity(...)` continuously bound on any live, landing, fading, or active-session
+    // turn so enter and exit handoffs never hit `LatchOp::Snap`; emit static `.opacity(...)` only
+    // when the turn is opened already settled (no live-session fade state) or under `quiet`, so
+    // settled `TurnTail` rows stay `PaintKeep`-keepable (`static_ok == true`).
+    let use_live_fades = !quiet
+        && fades.is_some_and(|f| live || landing || !f.resting() || s.working_state().has_session_state(session));
     let faded_interrupted = |tail: El, on: bool| match fades {
+        Some(f) if use_live_fades => {
+            f.interrupted.show(&tk, on, poll_clock, quiet);
+            tail.live_opacity(f.interrupted.binding_after_fade())
+        }
         Some(f) => {
-            let visible = f.interrupted.show(&tk, on, poll_clock, quiet);
-            apply_after_fade_opacity(tail, &f.interrupted, &tk, on, visible, poll_clock, quiet)
+            f.interrupted.show(&tk, on, poll_clock, quiet);
+            tail.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(INSTANT)
         }
         None => tail.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
@@ -467,9 +477,13 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     };
     let button = copy_button(s, p, session, copy_id, shown);
     let footer_row = |content: El| match fades {
+        Some(f) if use_live_fades => {
+            f.footer.show(&tk, shown, poll_clock, quiet);
+            content.live_opacity(f.footer.binding_after_fade())
+        }
         Some(f) => {
-            let visible = f.footer.show(&tk, shown, poll_clock, quiet);
-            apply_after_fade_opacity(content, &f.footer, &tk, shown, visible, poll_clock, quiet)
+            f.footer.show(&tk, shown, poll_clock, quiet);
+            content.opacity(if shown { 1.0 } else { 0.0 }).opacity_motion(INSTANT)
         }
         None => content.opacity(if shown { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
@@ -488,9 +502,13 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         let lane = lane.child(combined);
         return (wrap_tail(lane_anchor, lane, None, None, plugin_footer), TailFold::Actions);
     }
-    let lane = match fades {
-        Some(_) => lane.child(faded_interrupted(interrupted_tail(p, Vec::new(), false).pin(Some(0.0), Some(copy_y), Some(0.0), None), false).inert().a11y_hidden()),
-        None => lane,
+    let lane = if use_live_fades {
+        lane.child(faded_interrupted(interrupted_tail(p, Vec::new(), false).pin(Some(0.0), Some(copy_y), Some(0.0), None), false).inert().a11y_hidden())
+    } else {
+        if let Some(f) = fades {
+            f.interrupted.show(&tk, false, poll_clock, quiet);
+        }
+        lane
     };
     // Unified `reply-footer / reply-footer-items / copy` structure matching `settled_tail`, so
     // `seal()` keeps hover and identity seamless with zero flicker.
@@ -602,7 +620,9 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
             .matched_motion(opencode_ui::roll::SLIDE);
     }
     let status_pair = match fades {
-        Some(f) if working || drawn => status_pair.live_opacity(f.working.binding_working(delay_in)),
+        Some(f) if !quiet && (working || drawn || landing || !f.resting() || s.working_state().has_session_state(session)) => {
+            status_pair.live_opacity(f.working.binding_working(delay_in))
+        }
         _ => status_pair.opacity(if working { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
     let hint = retry.or_else(|| s.turn_tail_extra(p, session, hint_lane));

@@ -372,7 +372,15 @@ fn sample(probe: &mut Probe, app: &App, pose: Option<PoseTelemetry>) {
                 Some(d) if d.wheel > 0 => Route::Wheel,
                 Some(_) => Route::NoWheel,
             };
-            let pose_declined = crate::view::session::pose::timeline_owns_pose(app).is_none();
+            let displayed = match rune::Tracked::untracked(&app.route) {
+                crate::Route::Session { id, .. } => {
+                    let _paused = rune::tracked::Paused::new();
+                    app.displayed_session(id)
+                }
+                _ => None,
+            };
+            let pose_declined = displayed
+                .is_none_or(|shown| crate::view::pose::timeline_owns_pose(app) != Some(shown));
             r.record(blocker_mask(t, pose, pose_declined), route, t.facts, pose);
         }
         (1, Some(_)) => {

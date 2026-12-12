@@ -1,14 +1,7 @@
-//! Settled turn footers (`settled_tail`) and keepable fade-opacity helpers for `TurnTail`.
-//!
-//! Settled `TurnTail` rows emit static `.opacity(...)` once their `Fade` track lands at `0.0` or
-//! `1.0`, attaching `.live_opacity(...)` only while actively entering or leaving so settled rows
-//! pass `PaintKeep::static_ok` (`n.live.is_empty()`) without fragmenting `UploadCleanSpans`.
-
-use std::cell::RefCell;
+//! Settled turn footers (`settled_tail`) and shared footer widgets for `TurnTail` / `TurnFooter`.
 
 use opencode_kit::model::{Message, Part, Transcript};
 use rune::{El, Tx, col, row, text};
-use rustc_hash::FxHashMap;
 
 use super::super::parts::{META, footer_top, reply_meta, settled_hover, sources_of};
 use super::{render_turn_media, turn_footer_info};
@@ -16,109 +9,7 @@ use crate::TimelineHost;
 use crate::focus::FocusExt as _;
 use crate::palette::Pal;
 use crate::style::{INSTANT, interrupted_label};
-use crate::working::{COPY, COPY_AT, COPY_GLYPH, Fade};
-
-/// Duration of `Fade::binding_after_fade()` entry (`HANDOFF_DELAY` 90 ms + `FADE_IN` 140 ms).
-const ENTER_SETTLE_SECS: f64 = 0.09 + 0.14;
-/// Bound on tracked fade-slot entries across windows/reloads.
-const TRACK_CAP: usize = 32;
-
-/// Explicit settle state machine for one `Fade` track's `live_opacity` vs static `opacity` choice.
-#[derive(Clone, Debug, PartialEq)]
-enum TrackState {
-    /// Settled at `on` (`0.0` or `1.0`): emit static `.opacity(...)` (`static_ok == true`).
-    Settled { key: String, on: bool },
-    /// Actively fading `0.0 -> 1.0` until `until` on `poll_clock`.
-    Entering { key: String, until: f64 },
-    /// Actively fading `1.0 -> 0.0` while `Fade` is in `Phase::Leaving`.
-    Leaving { key: String },
-}
-
-enum TrackEvent<'a> {
-    Observe { key: &'a str, on: bool, visible: bool, now: f64, quiet: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpacityMode {
-    Live,
-    Static(bool),
-}
-
-fn step_track(state: &mut Option<TrackState>, event: TrackEvent<'_>) -> OpacityMode {
-    let TrackEvent::Observe { key, on, visible, now, quiet } = event;
-    if quiet {
-        *state = Some(TrackState::Settled { key: key.to_owned(), on });
-        return OpacityMode::Static(on);
-    }
-    let same_key = state.as_ref().is_some_and(|s| match s {
-        TrackState::Settled { key: k, .. }
-        | TrackState::Entering { key: k, .. }
-        | TrackState::Leaving { key: k } => k == key,
-    });
-    if !same_key {
-        // Matches `Fade`: a fresh `(session, run_key)` snaps immediately to `on` (0 ms).
-        *state = Some(TrackState::Settled { key: key.to_owned(), on });
-        return OpacityMode::Static(on);
-    }
-    if !on {
-        return if visible {
-            *state = Some(TrackState::Leaving { key: key.to_owned() });
-            OpacityMode::Live
-        } else {
-            *state = Some(TrackState::Settled { key: key.to_owned(), on: false });
-            OpacityMode::Static(false)
-        };
-    }
-    match state.as_ref() {
-        Some(TrackState::Settled { on: true, .. }) => OpacityMode::Static(true),
-        Some(TrackState::Entering { until, .. }) => {
-            if now >= *until {
-                *state = Some(TrackState::Settled { key: key.to_owned(), on: true });
-                OpacityMode::Static(true)
-            } else {
-                OpacityMode::Live
-            }
-        }
-        _ => {
-            *state = Some(TrackState::Entering { key: key.to_owned(), until: now + ENTER_SETTLE_SECS });
-            OpacityMode::Live
-        }
-    }
-}
-
-thread_local! {
-    static TRACKS: RefCell<FxHashMap<usize, TrackState>> = RefCell::new(FxHashMap::default());
-}
-
-/// Applies `.live_opacity(fade.binding_after_fade())` only while `fade` is actively entering or
-/// leaving for `key`; once settled at `0.0` or `1.0`, emits static `.opacity(...)` so the row
-/// stays `PaintKeep`-keepable (`static_ok == true`).
-pub(super) fn apply_after_fade_opacity(
-    el: El,
-    fade: &Fade,
-    key: &str,
-    on: bool,
-    visible: bool,
-    now: f64,
-    quiet: bool,
-) -> El {
-    let slot_id = std::ptr::from_ref(fade).addr();
-    let mode = TRACKS.with_borrow_mut(|map| {
-        if map.len() >= TRACK_CAP && !map.contains_key(&slot_id) {
-            map.clear();
-        }
-        let mut cur = map.remove(&slot_id);
-        let mode = step_track(&mut cur, TrackEvent::Observe { key, on, visible, now, quiet });
-        if let Some(next) = cur {
-            map.insert(slot_id, next);
-        }
-        mode
-    });
-    match mode {
-        OpacityMode::Live => el.live_opacity(fade.binding_after_fade()),
-        OpacityMode::Static(shown) => el.opacity(if shown { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
-    }
-}
+use crate::working::{COPY, COPY_AT, COPY_GLYPH};
 
 /// A finished turn's tail under its reply's words (`text-part-copy-wrapper`): 8 under them
 /// (lower by the prose's trimmed half-leading, and past a closing code block), 20 tall, Copy
