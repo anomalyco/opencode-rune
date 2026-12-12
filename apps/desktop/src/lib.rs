@@ -307,14 +307,17 @@ pub(crate) fn init_features() {
 /// `mmap` eager and lazy PUA files from the bundle at launch (with PUA pages unfaulted and
 /// unparsed until first PUA glyph) and open/`mmap` `CommitMono` files only when selected;
 /// browsers embed zero font bytes (`FONTS = &[]`), fetch WOFF2 `EAGER_FONT_URLS` before Frame 0
-/// (preloaded in `apps/web/index.html` in parallel with `app_bg.wasm`), and fetch `LATE_FONTS` /
-/// `TERMINAL_FONTS` after Frame 1 or on demand (`scripts/web.ps1`).
+/// (preloaded in `apps/web/index.html` in parallel with `app_bg.wasm`), and fetch WOFF2
+/// `LATE_FONTS` / `TERMINAL_FONTS` (plus on-demand CommitMono OTF cuts) after Frame 1 or on
+/// demand (`scripts/web.ps1`).
 macro_rules! define_fonts {
     (
         eager: [$($e:literal),+],
         eager_web: [$($w:literal),+],
         italic: [$($i:literal),+],
+        italic_web: [$($iw:literal),+],
         terminal: [$($t:literal),+],
+        terminal_web: [$($tw:literal),+],
         commit: [$($c:literal),+]
     ) => {
         #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
@@ -337,16 +340,18 @@ macro_rules! define_fonts {
         #[cfg(target_arch = "wasm32")]
         pub(crate) const EAGER_FONT_URLS: &[&str] = &[$(concat!("fonts/", $w),)+];
         #[cfg(target_arch = "wasm32")]
-        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $i),)+ $(concat!("fonts/", $c),)+];
+        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $iw),)+ $(concat!("fonts/", $c),)+];
         #[cfg(target_arch = "wasm32")]
-        pub(crate) const TERMINAL_FONTS: &[&str] = &[$(concat!("fonts/", $t),)+];
+        pub(crate) const TERMINAL_FONTS: &[&str] = &[$(concat!("fonts/", $tw),)+];
     };
 }
 define_fonts!(
     eager: ["InterVariable.ttf", "OpenMono-Regular.ttf", "OpenMono-Bold.ttf"],
     eager_web: ["InterVariable.woff2", "OpenMono-Regular.woff2", "OpenMono-Bold.woff2"],
     italic: ["OpenMono-Italic.ttf"],
+    italic_web: ["OpenMono-Italic.woff2"],
     terminal: ["OpenMono-Icons.ttf"],
+    terminal_web: ["OpenMono-Icons.woff2"],
     commit: ["CommitMono-400-Regular.otf", "CommitMono-700-Regular.otf", "CommitMono-400-Italic.otf", "CommitMono-700-Italic.otf"]
 );
 #[cfg(all(not(target_arch = "wasm32"), bundle_assets))]
@@ -530,6 +535,9 @@ fn quit_last() {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    // Short-lived Windows self-trampoline for detached server spawning: exits before any runtime init.
+    #[cfg(windows)]
+    servers::sidecar::trampoline::run_if_asked();
     // Before anything else starts: an AppImage update's install run ends here with no side effects.
     #[cfg(target_os = "linux")]
     launch::exit_after_appimage_install_if_asked();
@@ -750,6 +758,9 @@ pub fn run_native() {
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
             s.workspace_panes.browser.host.shutdown_sidecar();
+            if let Ok(mut h) = s.workspace_panes.browser.history.try_borrow_mut() {
+                *h = None;
+            }
             plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             plugin_host::aux_windows::close_all(s);
             plugin_host::native::embeds::close_all(s);

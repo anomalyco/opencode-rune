@@ -7,7 +7,7 @@ use super::history::{self, push_undo};
 use super::{
     Color, ManualGroup, Mode, Rename, RenameEffect, RenameEvent, canonicalize_now, drag,
     effective_mode, groups_for, layout, model, on, remember_auto, reorder, state, state_mut,
-    tab_key, tab_keys, update,
+    tab_key, tab_keys, untracked, update,
 };
 use crate::App;
 use crate::tabs::Tab;
@@ -79,9 +79,12 @@ fn unnamed(n: usize) -> String {
     opencode_i18n::t!("tabs.groups.unnamed", number = n)
 }
 
-pub fn create(s: &mut App, seed: Option<&str>) {
-    let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid));
-    let Some(key) = uid.and_then(|uid| s.tab(&uid).map(tab_key)) else { return };
+pub fn create(s: &mut App, seed: Option<&str>) -> Option<String> {
+    let uid = seed
+        .map(str::to_owned)
+        .or_else(|| s.current_tab())
+        .or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid))?;
+    let key = s.tab(&uid).map(tab_key)?;
     push_undo(s, true);
     let id = crate::windows::store::new_id();
     update(s, |d| {
@@ -93,6 +96,7 @@ pub fn create(s: &mut App, seed: Option<&str>) {
         history::prune_manual_meta(d);
     });
     canonicalize_now(s);
+    Some(uid)
 }
 
 pub fn assign(s: &mut App, uid: &str, id: Option<&str>) {
@@ -104,7 +108,10 @@ pub fn assign(s: &mut App, uid: &str, id: Option<&str>) {
     update(s, |d| {
         d.mode = Mode::None;
         match id {
-            Some(id) => _ = d.manual_assignments.insert(key, id.to_owned()),
+            Some(id) => {
+                d.manual_assignments.insert(key, id.to_owned());
+                d.collapsed.insert(format!("manual:{id}"), false);
+            }
             None => _ = d.manual_assignments.remove(&key),
         }
         history::prune_manual_meta(d);
@@ -141,7 +148,7 @@ pub fn set_mode(s: &mut App, mode: Mode) {
 
 pub fn drag_step(s: &mut App, event: drag::Event, tx: &mut Tx) {
     match drag::step(&mut state_mut(s).drag, event) {
-        drag::Effect::None | drag::Effect::Click => {}
+        drag::Effect::None | drag::Effect::Click | drag::Effect::SwallowClick => {}
         drag::Effect::Redraw { wake_after } => {
             tx.animated();
             if let Some(d) = wake_after { tx.wake_after(d); }
@@ -149,6 +156,16 @@ pub fn drag_step(s: &mut App, event: drag::Event, tx: &mut Tx) {
         drag::Effect::Commit { blocks, intent } => {
             tx.animated();
             let all = tab_keys(s);
+            let reveal_key: Option<&str> = match &intent {
+                drag::Intent::JoinGroup { tab_key, .. } => Some(tab_key.as_str()),
+                drag::Intent::CombineTabs { source_tab, .. } => Some(source_tab.as_str()),
+                drag::Intent::PlaceTab { tab_key, target_manual_id: Some(mid), .. }
+                    if state(s).doc.manual_assignments.get(tab_key).map(String::as_str) != Some(mid.as_str()) =>
+                {
+                    Some(tab_key.as_str())
+                }
+                _ => None,
+            };
             let c = drag::commit(&all, &state(s).doc, &blocks, &intent, &crate::windows::store::new_id, &unnamed);
             let doc = &state(s).doc;
             let changed = c.manual_groups != doc.manual_groups || c.manual_assignments != doc.manual_assignments
@@ -168,6 +185,12 @@ pub fn drag_step(s: &mut App, event: drag::Event, tx: &mut Tx) {
             });
             reorder(s, &c.tabs);
             state_mut(s).seen_tabs = tab_keys(s);
+            if changed
+                && let Some(key) = reveal_key
+                && let Some(uid) = s.tabs.iter().find(|t| tab_key(t) == key).map(Tab::uid)
+            {
+                reveal_tab(s, &uid, tx);
+            }
         }
     }
 }
@@ -208,13 +231,18 @@ pub fn handle_tab_tear(s: &mut App, uid: &str, tab_index: usize, d: &rune::Drag,
 
 pub fn header_press(s: &mut App, key: &str, tx: &mut Tx) {
     tx.instant();
-    if drag::step(&mut state_mut(s).drag, drag::Event::Press) == drag::Effect::Click {
+    if drag::step(&mut state_mut(s).drag, drag::Event::Press(None)) == drag::Effect::Click {
         toggle_collapsed(s, key);
     }
 }
 
 pub fn tab_press(s: &mut App, uid: &str, tx: &mut Tx) {
-    if drag::step(&mut state_mut(s).drag, drag::Event::Press) == drag::Effect::Click {
+    let effect = if matches!(untracked(s).drag, drag::State::Idle) {
+        drag::Effect::Click
+    } else {
+        drag::step(&mut state_mut(s).drag, drag::Event::Press(Some(uid.to_owned())))
+    };
+    if effect == drag::Effect::Click {
         s.select_tab(uid, tx);
     }
 }
@@ -261,16 +289,34 @@ pub fn tab_menu(s: &App, uid: &str) -> Vec<crate::session_menu::Line> {
     vec![Line::Sub { id: "tab-group:add".into(), title: opencode_i18n::t!("tabs.groups.addToGroup").into(), menu }]
 }
 
-pub fn run_tab_menu(s: &mut App, uid: &str, id: &str) -> bool {
+pub fn reveal_tab(s: &App, uid: &str, tx: &mut Tx) {
+    if s.nav_surface() == crate::tabs::actions::NavSurface::TabGroups
+        && let Some(t) = s.tab(uid)
+    {
+        if let Some(gid) = state(s).doc.manual_assignments.get(&tab_key(t)) {
+            tx.scroll_into_view_in("tab-groups-scroll", format!("tg-head-manual:{gid}"));
+        }
+        tx.scroll_into_view_in("tab-groups-scroll", format!("tg-tab-{}", t.uid()));
+    }
+}
+
+pub fn run_tab_menu(s: &mut App, uid: &str, id: &str, tx: &mut Tx) -> bool {
     let Some(rest) = id.strip_prefix("tab-group:") else { return false };
     match rest {
-        "new" => create(s, Some(uid)),
+        "new" => {
+            if let Some(uid) = create(s, Some(uid)) {
+                reveal_tab(s, &uid, tx);
+            }
+        }
         "out" => assign(s, uid, None),
         _ => match rest.strip_prefix("in:") {
             Some(g) => {
                 let current = s.tab(uid).and_then(|t| state(s).doc.manual_assignments.get(&tab_key(t)).cloned());
                 let next = (current.as_deref() != Some(g)).then_some(g);
                 assign(s, uid, next);
+                if next.is_some() {
+                    reveal_tab(s, uid, tx);
+                }
             }
             None => return false,
         },

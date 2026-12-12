@@ -182,8 +182,15 @@ impl Session {
     }
 }
 
-/// The sessions whose projections are kept hot, and the subset preserved across unhinted idle rest.
+/// The sessions whose projections are kept hot (matching `RecentVirtuals::RECENT_VIRTUALS_CAP` on
+/// native desktop), and the subset preserved across unhinted idle rest.
+#[cfg(not(target_arch = "wasm32"))]
+const KEPT: usize = 16;
+#[cfg(target_arch = "wasm32")]
 const KEPT: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_KEPT: usize = 8;
+#[cfg(target_arch = "wasm32")]
 const REST_KEPT: usize = 4;
 
 thread_local! {
@@ -229,8 +236,10 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
             .filter(|k| k.global == global && k.version == version && k.tail == tail)
             .map(|k| k.rows.clone())
     }) {
+        s.record_cache_lookup(true);
         return rows;
     }
+    s.record_cache_lookup(false);
     rebuild_projection_miss_cold(s, t, &inp, global, version, tail, partial, source_id)
 }
 
@@ -662,6 +671,10 @@ pub(super) fn cache_bytes(seen_rc: &mut std::collections::HashSet<usize>) -> usi
 /// Where the timeline's region learns a partial projection was filled in: an input of the
 /// region that moves when it is.
 pub fn wanted() -> u64 { WANTED.get() }
+
+/// True while any cached session has partial older spans left to climb (`CLIMBING_COUNT > 0`).
+#[inline]
+pub fn is_climbing() -> bool { CLIMBING_COUNT.get() > 0 }
 
 /// Has the open session's partial projection project the rest, and asks for the next frame,
 /// whose build of the timeline shows it ([`wanted`]).

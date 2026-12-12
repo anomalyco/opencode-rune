@@ -33,7 +33,7 @@ pub fn sync_picker_filter(app: &mut App, query: &str, focus: bool) {
     let edit = super::super::editors::get_mut(app, PLUGIN, FILTER_EDITOR);
     edit.replace_text(query);
     edit.focused = focus;
-    super::super::bump();
+    super::super::bump_scope(super::super::SurfaceScope::Panels);
 }
 
 /// Keeps `FilesPane.filter`, narrow browse state, and keyboard focus aligned when the built-in
@@ -435,6 +435,7 @@ fn hash_doc_state(
         d.match_count(),
         d.active_match_index(),
         d.text().len(),
+        (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
     )
         .hash(h);
     (&d.find_input.text, d.find_input.focused).hash(h);

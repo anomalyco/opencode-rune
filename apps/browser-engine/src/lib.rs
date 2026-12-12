@@ -2,7 +2,7 @@
 //!
 //! Listens on a private Unix domain socket (AF_UNIX on Windows too), streams GPU frames (2x
 //! Retina `IOSurface`s over Mach ports on macOS, D3D11 shared textures on Windows), survives UI
-//! hot-reloads (15s reconnect grace window), and exits cleanly after 60s with 0 tabs.
+//! hot-reloads (15s reconnect grace window), and exits cleanly after 300s with 0 tabs.
 //!
 //! The main thread sleeps until something happens: a message from the app, a connection, or
 //! the time CEF asked to do its work at (`external_message_pump`). Nothing polls.
@@ -36,6 +36,7 @@ mod clear_storage;
 mod clipboard_gate;
 mod cookie_batch;
 mod cookies;
+mod cpu_transport;
 mod diagnostics;
 mod favicon;
 mod frame_authority;
@@ -75,7 +76,7 @@ use crate::wire::HostMsg;
 /// How long the engine waits for its app to come back after it disconnected without a Shutdown.
 const RECONNECT_GRACE: Duration = Duration::from_secs(15);
 /// How long the engine stays up with no tab open, so a page opened again soon starts at once.
-const EMPTY_GRACE: Duration = Duration::from_secs(60);
+const EMPTY_GRACE: Duration = Duration::from_secs(300);
 /// Maximum queued host events or macOS `CFRunLoop` iterations drained per main-loop turn so no
 /// single hot producer can starve CEF work or incoming IPC.
 const MAX_DRAIN: usize = 64;
@@ -106,7 +107,7 @@ pub enum Event {
     /// Connection `id`, and the half the engine writes to; its messages follow as `Host`.
     Connected { id: u64, writer: UnixStream },
     Disconnected { id: u64 },
-    Host(Box<HostMsg>),
+    Host { id: u64, msg: Box<HostMsg> },
     /// CEF wants `cef::do_message_loop_work` in this many milliseconds (now when 0 or less).
     Pump(i64),
     /// Background parallel SHA-256 tree verification finished for startup `--extension` specs.
@@ -124,6 +125,8 @@ pub enum Event {
     /// Linux: a tab's frames can't come the way they do.
     #[cfg(target_os = "linux")]
     FramesFailed(dmabuf_frames::Failure),
+    /// Host granted bounded shared-memory ring slots for a tab's software OSR frames.
+    CpuShmGrant { id: u64, grant: cpu_transport::ShmGrantPayload },
 }
 
 /// Explicit state machine governing the sidecar's safety fallback pump cadence.
@@ -306,12 +309,26 @@ pub fn run_browser(
     let listener = startup::bind_socket(&sock_path);
     step("listening");
 
+    // Prepare profile and Unix `TMPDIR` strictly single-threaded BEFORE spawning ANY worker
+    // thread pool (`PreviewRegistry` / `preview-io-*`, `CdpPipe`, `engine-ext-verify`,
+    // `engine-sock-accept`), `NSApplication`, or CEF.
+    let profile = profile::Profile::open();
+    let profile_temp = match startup::prepare_profile_temp(&profile) {
+        Ok(temp) => temp,
+        Err(err) => {
+            eprintln!("browser engine: {err}");
+            if !ext_specs.is_empty() {
+                extensions::pipe::release_reserved_unix_fds();
+            }
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_path);
+            return 1;
+        }
+    };
+
     // Lossless unbounded control event channel (`TabMeta`, `Pump`, `FramesFailed`, `Host` control
     // messages are never dropped and never wait behind preview stream bytes).
     let (events, rx) = mpsc::channel::<Event>();
-    let previews = preview::PreviewRegistry::new();
-    let profile = profile::Profile::open();
-    startup::prepare_profile_temp(&profile);
 
     // Fast (<1 ms) pre-CEF preparation: validate only MV3 manifest + key->id and write 100-byte
     // inert exemption stubs (0 perms, 0 scripts, 0 DNR) so `--disable-extensions-except` locks
@@ -378,6 +395,7 @@ pub fn run_browser(
                 let _ = verify_tx.send(Event::ExtensionsVerified(res));
             });
     }
+    let previews = preview::PreviewRegistry::new();
     let client_writer: Arc<Mutex<Option<(u64, Arc<UnixStream>)>>> = Arc::default();
     startup::accept_connections(listener, events.clone(), Arc::clone(&previews));
 
@@ -403,6 +421,7 @@ pub fn run_browser(
         .expect("spawn engine-gpu");
     let _cef = CefRuntime::initialize(
         profile,
+        profile_temp,
         adapter_luid,
         launch_mode,
         locale.as_deref(),
@@ -494,6 +513,7 @@ pub fn run_browser(
     );
     step("manager");
     let mut first_message = true;
+    let mut active_conn_id: u64 = 0;
     let start = Instant::now();
     let (mut client, mut tabs) = (Presence::AbsentSince(start), Presence::AbsentSince(start));
     let mut pump_at = Some(start);
@@ -505,6 +525,10 @@ pub fn run_browser(
         ($event:expr) => {
             match $event {
                 Event::Connected { id, writer } => {
+                    if active_conn_id != 0 {
+                        manager.on_host_disconnected();
+                    }
+                    active_conn_id = id;
                     if let Some((_, old)) = client_writer.lock().unwrap().replace((id, Arc::new(writer))) {
                         let _ = old.shutdown(std::net::Shutdown::Both);
                     }
@@ -520,31 +544,49 @@ pub fn run_browser(
                             false
                         }
                     };
+                    if active_conn_id == id {
+                        active_conn_id = 0;
+                    }
                     if disconnected_current {
                         manager.on_host_disconnected();
                     }
                     true
                 }
-                Event::Host(msg) => {
-                    let now = Instant::now();
-                    step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
-                    if matches!(
-                        msg.as_ref(),
-                        HostMsg::Wheel { .. }
-                            | HostMsg::MouseMove { .. }
-                            | HostMsg::MouseButton { .. }
-                            | HostMsg::Key { .. }
-                    ) {
-                        pump_at = Some(now);
+                Event::Host { id, msg } => {
+                    if id != active_conn_id {
+                        true
+                    } else {
+                        let now = Instant::now();
+                        step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
+                        if matches!(
+                            msg.as_ref(),
+                            HostMsg::Wheel { .. }
+                                | HostMsg::MouseMove { .. }
+                                | HostMsg::MouseButton { .. }
+                                | HostMsg::Key { .. }
+                        ) {
+                            pump_at = Some(now);
+                        }
+                        if std::mem::take(&mut first_message) {
+                            step("first_message");
+                        }
+                        manager.handle(*msg)
                     }
-                    if std::mem::take(&mut first_message) {
-                        step("first_message");
-                    }
-                    manager.handle(*msg)
                 }
                 #[cfg(target_os = "linux")]
                 Event::FramesFailed(failure) => {
                     manager.frames_failed(failure);
+                    true
+                }
+                Event::CpuShmGrant { id, mut grant } => {
+                    if id == active_conn_id {
+                        let now = Instant::now();
+                        step_pump_cadence(&mut pump_state, PumpEvent::Activity(now));
+                        pump_at = Some(now);
+                        manager.handle_cpu_shm_grant(grant);
+                    } else {
+                        grant.close_validated_handles();
+                    }
                     true
                 }
                 Event::Pump(delay_ms) => {

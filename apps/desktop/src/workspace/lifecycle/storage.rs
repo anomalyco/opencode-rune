@@ -19,7 +19,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use opencode_storage::{AppStorage, BootPacket, FlushReason, ImportGroup, Lookup, Opening, PluginRecord, Storage, StorageConfig, WindowFrame};
+#[cfg(not(target_arch = "wasm32"))]
+use opencode_storage::WindowFrame;
+use opencode_storage::{AppStorage, BootPacket, FlushReason, ImportGroup, Lookup, Opening, PluginRecord, Storage, StorageConfig};
 use rune::Waker;
 use serde_json::Value;
 
@@ -333,6 +335,13 @@ pub fn text(name: &str, key: &str) -> Option<Arc<str>> {
     with(|s| s.state().text(name, key), |boot, queued| queued.current_state(boot, name, key))
 }
 
+/// Reads the latest committed backing-storage text directly on `wasm32` (`localStorage`), so
+/// concurrent browser tabs merge rather than clobber incremental writes.
+#[cfg(target_arch = "wasm32")]
+pub fn text_fresh(name: &str, key: &str) -> Option<Arc<str>> {
+    with(|s| s.state().text_fresh(name, key), |boot, queued| queued.current_state(boot, name, key))
+}
+
 pub fn json(name: &str, key: &str) -> Option<Value> { serde_json::from_str(&text(name, key)?).ok() }
 
 /// Outcome of reading one JSON state row with cold backing-storage fallback.
@@ -485,6 +494,7 @@ pub fn frame(id: &str) -> Option<WindowFrame> {
 }
 
 /// Records window `id`'s frame (coalesced under `WINDOWS_MS`; call when a move or resize settles and on close).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn set_frame(id: &str, frame: WindowFrame) {
     with(
         |s| { s.windows().set_frame(id, frame); },
@@ -574,6 +584,7 @@ pub fn with_storage(f: impl FnOnce(&Storage) + Send + 'static) {
 }
 
 /// Window `id` closed for good: its frame, tabs, panes and drafts go (Desktop's `registry.closed`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn forget_window(id: &str) {
     with(|s| { s.windows().forget(id); s.commit_soon(); }, |_, queued| queued.forgotten.push(id.to_owned()));
 }

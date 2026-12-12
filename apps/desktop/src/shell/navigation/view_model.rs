@@ -274,6 +274,12 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
             body_sessions.push(idx);
         }
     }
+    let shelf_entries = build_entries(shelf_list, &cmp_started);
+    let surfaced_groups: FxHashSet<&str> = pinned_entries
+        .iter()
+        .chain(shelf_entries.iter())
+        .filter_map(|e| input.groups.membership.get(&*input.sessions[e.idx].key).map(String::as_str))
+        .collect();
 
     let mut specs = vec![
         Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: SpecEntries::Drafts(draft_rows) },
@@ -381,7 +387,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
     }
 
     specs.push(Spec::sessions("archived", SectionKind::Archived, Some(SectionHeading::Archived), archived_entries));
-    specs.push(Spec::sessions("working", SectionKind::Working, Some(SectionHeading::Running), build_entries(shelf_list, &cmp_started)));
+    specs.push(Spec::sessions("working", SectionKind::Working, Some(SectionHeading::Running), shelf_entries));
 
     let make_session_row = |idx: usize, depth: usize, more: Vec<SubagentMore>| -> Row {
         let s = &input.sessions[idx];
@@ -404,19 +410,30 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
         }
         finished.push(finish(item, input, settings, &requests, &status_of, &make_session_row));
     }
-    // A project or server with nothing inside Show's window drops out, and projects get no Show
-    // more, unless none of them would keep a row; then they all stay with Show more so older
-    // sessions stay reachable (`view.ts`, `opencode#69404`).
-    let headed = |sec: &Section| matches!(sec.heading, Some(SectionHeading::Project { .. } | SectionHeading::Server { .. }));
-    let has_headed_rows = finished.iter().any(|sec| headed(sec) && !sec.rows.is_empty());
-    let sections: Vec<Section> = if has_headed_rows {
+    // Under a time-window filter, any project, server, or manual group with nothing inside Show's
+    // window drops out (and projects get no Show more), unless no group or main section would keep
+    // a row; then they stay with Show more so older sessions stay reachable (`view.ts`,
+    // `opencode#69404`). Keep manual groups whose assigned sessions are currently surfaced in
+    // Pinned or the Running shelf so newly created/assigned groups stay visible. Check window
+    // membership independently of collapse state so collapsing active sections or moving recent
+    // sessions into a manual group never restores inactive ones.
+    let windowed = show_window_days(settings).is_some();
+    let headed = |sec: &Section| match &sec.heading {
+        Some(SectionHeading::Project { .. } | SectionHeading::Server { .. }) => true,
+        Some(SectionHeading::Group(g)) => windowed && !surfaced_groups.contains(g.id.as_str()),
+        _ => false,
+    };
+    let has_window_rows = finished
+        .iter()
+        .any(|(sec, in_window)| matches!(sec.kind, SectionKind::Group | SectionKind::Main) && *in_window);
+    let sections: Vec<Section> = if has_window_rows {
         finished
             .into_iter()
-            .filter_map(|mut sec| {
+            .filter_map(|(mut sec, in_window)| {
                 if !headed(&sec) {
                     return Some(sec);
                 }
-                if !sec.collapsed && sec.rows.is_empty() {
+                if !in_window {
                     return None;
                 }
                 if matches!(sec.heading, Some(SectionHeading::Project { .. })) {
@@ -426,7 +443,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
             })
             .collect()
     } else {
-        finished
+        finished.into_iter().map(|(sec, _)| sec).collect()
     };
     let total_rows: usize = sections.iter().map(|sec| sec.rows.len()).sum();
     let mut order = Vec::with_capacity(total_rows);

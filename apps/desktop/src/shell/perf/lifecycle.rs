@@ -7,7 +7,7 @@ use rune_perf_monitor::ui::PanelPollOutcome;
 
 use super::{
     CacheBaseline, PERF, PanelMode, SelfDrawFilter, export, hide_panel, panel, pending_frozen_residency, perf_slot,
-    plugin_cache_counts, process, residency,
+    process, residency, sample_app_caches,
 };
 use crate::App;
 
@@ -20,15 +20,15 @@ pub fn toggle(app: &mut App, tx: &mut Tx) {
     }
     let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
     let on_fixture = app.fixture_run.stage.is_some();
-    let (hits, renders) = plugin_cache_counts(app);
+    let caches = sample_app_caches(app);
     let layout = panel::load_saved_layout();
     let slot = app.kernel.slots.get_or_default(&PERF);
     slot.mode = PanelMode::Open;
     slot.state.set_layout(layout);
     if !on_fixture {
-        let _ = slot.open_capture(waker, now, clock, hits, renders, tx);
+        let _ = slot.open_capture(waker, now, clock, caches, tx);
     } else {
-        slot.cache_baseline = CacheBaseline::Synced { hits, renders };
+        slot.cache_baseline = CacheBaseline::Synced(caches);
     }
     residency::sync_detail(app);
     tx.instant();
@@ -44,13 +44,13 @@ pub fn on_visibility(app: &mut App, shown: bool, tx: &mut Tx) {
     });
     if !action_needed { return; }
     let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
-    let (hits, renders) = plugin_cache_counts(app);
+    let caches = sample_app_caches(app);
     let res_snap = (!shown).then(|| pending_frozen_residency(app)).flatten();
     let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else { return };
     if !shown {
         slot.pause_capture(now, clock, res_snap, tx);
     } else {
-        let _ = slot.open_capture(waker, now, clock, hits, renders, tx);
+        let _ = slot.open_capture(waker, now, clock, caches, tx);
         tx.instant();
     }
     residency::sync_detail(app);
@@ -90,7 +90,7 @@ pub fn on_rest(app: &mut App, tx: &mut Tx) {
 pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
     if perf_slot(app).is_some_and(|s| s.mode == PanelMode::Seeded) { return; }
     let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
-    let (hits, renders) = plugin_cache_counts(app);
+    let caches = sample_app_caches(app);
     let res_snap = matches!(control, Control::Freeze).then(|| residency::window_snapshot(app)).flatten();
     let slot = app.kernel.slots.get_or_default(&PERF);
     let visible = slot.state.is_visible();
@@ -98,12 +98,14 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
     let was_frozen = slot.state.is_frozen();
     slot.self_draw_filter.set(SelfDrawFilter::Normal);
     slot.reset_poll_clock(Some(tx));
-    if visible && !was_frozen && matches!(control, Control::Freeze) { slot.flush_cache_delta(hits, renders); }
+    if visible && !was_frozen && matches!(control, Control::Freeze) { slot.flush_cache_delta(caches); }
     if visible { process::ingest_outside_lock(); }
     let unfreeze = matches!(control, Control::Clear | Control::Resume | Control::Arm);
     let outcome = process::with_feed(|shared| {
         if visible && !was_frozen && matches!(control, Control::Freeze) {
+            slot.frozen_at.set(Some(now));
             slot.frozen_allocator = shared.latest_allocator_for_history();
+            slot.freeze_maintenance_if_live(shared);
             slot.frozen_residency = res_snap.map(Box::new);
             slot.pose_telemetry.freeze_if_unset();
             slot.timeline_veto.freeze_if_unset();
@@ -111,6 +113,13 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
             slot.clear_frozen();
         }
         slot.state.control(control, now, &shared.feed);
+        if matches!(control, Control::Clear) && slot.state.is_frozen() {
+            slot.frozen_at.set(Some(now));
+            slot.captured_maintenance = super::CapturedMaintenance::Frozen {
+                reclaim: None,
+                origin: None,
+            };
+        }
         let out = if visible {
             slot.state.poll_with_clock(&mut shared.feed, now, clock, true)
         } else {
@@ -122,11 +131,12 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
         out
     });
     if unfreeze {
-        slot.cache_baseline = CacheBaseline::Synced { hits, renders };
+        slot.cache_baseline = CacheBaseline::Synced(caches);
         slot.cached_residency.borrow_mut().clear();
         slot.cached_allocator.set(None);
     }
     if matches!(control, Control::Clear) {
+        slot.monitor_epoch.set(None);
         slot.timeline_veto.reset_live();
         crate::plugin_host::ui::dep_stamps::reset();
     }
@@ -167,17 +177,17 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         return toast_changed;
     }
 
-    let (clock, (hits, renders)) = (*app.clock, plugin_cache_counts(app));
+    let (clock, caches) = (*app.clock, sample_app_caches(app));
     let deferred_cache_dirty = (displayed && state_visible).then(|| {
         perf_slot(app).and_then(|slot| {
             panel::try_defer_live_poll(slot, clock, app_changed, tx).then(|| {
-                !slot.state.is_frozen() && slot.cache_baseline != CacheBaseline::Synced { hits, renders }
+                !slot.state.is_frozen() && slot.cache_baseline != CacheBaseline::Synced(caches)
             })
         })
     }).flatten();
     if let Some(cache_dirty) = deferred_cache_dirty {
         if cache_dirty && let Some(slot) = app.kernel.slots.try_get_mut(&PERF) {
-            slot.flush_cache_delta(hits, renders);
+            slot.flush_cache_delta(caches);
         }
         return toast_changed;
     }
@@ -192,17 +202,20 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         return true;
     }
     if !slot.state.is_visible() {
-        let opened = slot.open_capture(waker, now, clock, hits, renders, tx);
+        let opened = slot.open_capture(waker, now, clock, caches, tx);
         residency::sync_detail(app);
         return opened || toast_changed;
     }
     process::ingest_outside_lock();
-    slot.flush_cache_delta(hits, renders);
+    slot.flush_cache_delta(caches);
     let outcome = process::with_feed(|shared| {
-        if slot.state.is_frozen() { slot.fill_frozen(|| shared.latest_allocator_for_history(), res_snap); }
+        if slot.state.is_frozen() {
+            slot.fill_frozen(shared, res_snap);
+        }
         let out = slot.state.poll_with_clock(&mut shared.feed, now, clock, app_changed);
         if slot.state.is_frozen() {
             if slot.frozen_allocator.is_none() { slot.frozen_allocator = shared.latest_allocator_for_history(); }
+            slot.freeze_maintenance_if_live(shared);
             slot.pose_telemetry.freeze_if_unset();
             slot.timeline_veto.freeze_if_unset();
         }

@@ -20,6 +20,23 @@ pub(crate) fn markdown_tinted(p: &Pal, src: &str, fade: f32, streaming: bool, co
 pub(super) use stamps::session_chrome_stamp;
 use stamps::{running_shells_stamp, subagent_children_stamp, transcript_refs_stamp};
 
+#[inline]
+fn stack_region_key<'a>(buf: &'a mut [u8; 160], overflow: &'a mut String, prefix: &str, id: &str) -> &'a str {
+    let len = prefix.len() + id.len();
+    if let Some(dst) = buf.get_mut(..len) {
+        dst[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        dst[prefix.len()..].copy_from_slice(id.as_bytes());
+        if let Ok(s) = std::str::from_utf8(dst) {
+            return s;
+        }
+    }
+    overflow.clear();
+    overflow.reserve(len);
+    overflow.push_str(prefix);
+    overflow.push_str(id);
+    overflow.as_str()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Session
 
@@ -144,20 +161,23 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             !ends.at_end(shown) && !ends.due(shown)
         }
     });
+    let web_gen = (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation());
     let timeline_area_inputs = (
         (id, displayed, loading, loading_older, with_header, opening_inert, opening_err, jump_knobs, composer_rim),
         palette_key,
         locale_id,
         chrome_now,
         (content_w.to_bits(), session_view::style::dock_w().to_bits(), device_scale),
-        (hover_none, settled_software, speech_listening, session_view::timeline::projection_wanted()),
+        (hover_none, settled_software, speech_listening, session_view::timeline::projection_wanted(), web_gen),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
         (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, capsule_stamp, (sessions_lineage, children_stamp, id_children_stamp)),
         (session_chrome_id, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
     );
     let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_chrome_id)));
     let content_inputs = (timeline_area_inputs, header_page_inputs);
-    let content = rune::region_with("session-content", content_inputs, || {
+    let (mut content_key_buf, mut content_key_owned) = ([0u8; 160], String::new());
+    let content_key = stack_region_key(&mut content_key_buf, &mut content_key_owned, "session-content-", header_target);
+    let content = rune::region_with(content_key, content_inputs, || {
         let timeline = rune::region_with("timeline-area", timeline_area_inputs, || {
             let area = match displayed {
                 Some(shown) => {
@@ -210,6 +230,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                         (
                             speech_listening,
                             session_view::timeline::projection_wanted(),
+                            web_gen,
                             device_scale,
                             shown_extras,
                             shells_follow_ver,
@@ -221,7 +242,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                     );
                     let lane = session_view::jump::lane(has_pills);
                     let top = if with_header { session_view::style::HEADER_H } else { 0.0 };
-                    let scroll_fade = rune::region_with("timeline-fade", (shown, fade_inputs), || {
+                    let (mut fade_key_buf, mut fade_key_owned) = ([0u8; 160], String::new());
+                    let fade_key = stack_region_key(&mut fade_key_buf, &mut fade_key_owned, "timeline-fade-", shown);
+                    let scroll_fade = rune::region_with(fade_key, (shown, fade_inputs), || {
                         let t = rune::Tracked::untracked(&s.transcripts).get(shown).filter(|_| !loading);
                         // Keep an inert 48 pt `.sticky_top(0.0)` spacer inside `scroll` so
                         // `below_sticky()` clipping/fade, top clearance, and `sticky_top` stay
@@ -408,10 +431,12 @@ fn pills_region(s: &App, p: &Pal, id: &str, pills_inputs: impl std::hash::Hash) 
         return (0, Vec::new());
     }
     let built_count = Cell::new(None);
-    let region_el = rune::region_with("session-pills", &pills_inputs, || {
+    let (mut pills_key_buf, mut pills_key_owned) = ([0u8; 160], String::new());
+    let pills_region_key = stack_region_key(&mut pills_key_buf, &mut pills_key_owned, "session-pills-", id);
+    let region_el = rune::region_with(pills_region_key, &pills_inputs, || {
         let built = pills(s, p, id);
         built_count.set(Some(built.len()));
-        row().key("session-pills").shrink().min_w(0.0).center_y().children(built)
+        row().key(pills_region_key).shrink().min_w(0.0).center_y().children(built)
     });
     let count = match built_count.get() {
         Some(n) => {

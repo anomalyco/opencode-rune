@@ -206,7 +206,7 @@ impl BrowserHost {
 
     /// Dequeues strictly one message (buffered peek first, then sidecar inbox) via exclusive
     /// `RefCell::get_mut` access so bursts never drain unboundedly or pay `RefCell` borrow traffic.
-    fn dequeue_one(&mut self) -> Option<EngineMsg> {
+    fn dequeue_one(&mut self) -> Option<(u64, EngineMsg)> {
         let held = self.held.get_mut();
         let msg = held.pop_front();
         if held.is_empty() && held.capacity() > HELD_SHRINK_THRESHOLD {
@@ -280,11 +280,11 @@ impl BrowserHost {
                 }
                 break;
             }
-            let Some(msg) = self.dequeue_one() else {
+            let Some((engine_gen, msg)) = self.dequeue_one() else {
                 let _ = step_poll_batch(&mut batch, PollBatchEvent::Empty);
                 break;
             };
-            self.dispatch_engine_msg(msg, &mut flags);
+            self.dispatch_engine_msg(engine_gen, msg, &mut flags);
             let _ = step_poll_batch(&mut batch, PollBatchEvent::Handled);
         }
         self.poll_engine_lifecycle(&mut flags);
@@ -294,6 +294,22 @@ impl BrowserHost {
     fn poll_engine_lifecycle(&mut self, flags: &mut PollFlags) {
         #[cfg(feature = "engine")]
         self.check_for_update_once();
+        let probe = self.shared_probe.load();
+        #[cfg(feature = "engine")]
+        let downgrade_pending =
+            self.software_downgrade_pending.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(feature = "engine"))]
+        let downgrade_pending = false;
+        let disconnected_idle = self.pending_opens.is_empty()
+            && !self.has_engine_tabs()
+            && !matches!(self.last_polled_status, EngineStatus::Failed(_) | EngineStatus::Unsupported);
+        if !probe.needs_fresh
+            && !downgrade_pending
+            && probe.status_seq == self.last_polled_seq.get()
+            && (probe.connected || disconnected_idle)
+        {
+            return;
+        }
         #[cfg(feature = "engine")]
         let (mut seq, needs_fresh, mut connected, mut status) = {
             let s = self.lock_shared();

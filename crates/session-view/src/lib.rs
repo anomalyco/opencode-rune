@@ -371,7 +371,7 @@ pub trait TimelineHost: Sized + 'static {
     /// Settings › Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
     fn transcript_media(&self) -> bool { false }
     fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
-    fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    fn load_reply_video(&mut self, _key: &media::ClipKey, _token: u64, _url: &str, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
     /// The display path of each video or audio file a gallery names in reply inline code (its
     /// path and folder hint), in order, once the host knows the file is there; `None` while it
     /// checks or when the path names nothing. The call itself does no disk or network I/O.
@@ -380,7 +380,7 @@ pub trait TimelineHost: Sized + 'static {
     /// galleries build again.
     fn reply_media_version(&self, _session: &str) -> u64 { 0 }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
-    fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
+    fn load_reply_media(&mut self, _kind: media::ClipKind, _key: &media::ClipKey, _token: u64, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
 
     fn open_link(&mut self, _url: &str, _tx: &mut Tx) {}
     /// Opens a validated external URL in the user's browser (`platform.openExternal`, `<a target="_blank">`).
@@ -714,6 +714,8 @@ pub trait TimelineHost: Sized + 'static {
     fn secret_save(&mut self, _req: dock::secret::SaveRequest, _tx: &mut Tx) {}
     /// Dismisses/cancels a pending `env-secret` form.
     fn secret_dismiss(&mut self, _form_id: &str, _tx: &mut Tx) {}
+    /// Records one per-window timeline cache (`projection`, `stamp_cache`, `group_hash`) lookup.
+    fn record_cache_lookup(&self, _hit: bool) {}
 }
 
 /// Full timeline region: virtualized message stack, linear bottom fade, live overlay scroll bar,

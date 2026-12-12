@@ -1,6 +1,7 @@
 //! The engine's socket (Unix domain, AF_UNIX on Windows too), launch and framing threads.
 
 mod answers;
+mod cpu_slots;
 #[cfg(not(target_os = "linux"))]
 mod line;
 #[allow(unsafe_code)]
@@ -8,6 +9,7 @@ mod os_proc;
 mod paint;
 mod proc;
 
+pub(crate) use cpu_slots::SharedCpuSlots;
 pub(crate) use paint::{PaintEvent, paint_event};
 pub(crate) use os_proc::SidecarId;
 pub(crate) use proc::{kill_sidecar, spawn_and_attach, wait_exit_or_kill};
@@ -50,7 +52,7 @@ pub(crate) type Surfaces = Arc<Mutex<HashMap<u64, TabSurface>>>;
 pub(crate) struct Link {
     pub generation: u64,
     pub shared: Arc<Mutex<SharedEngine>>,
-    pub inbox_tx: Sender<EngineMsg>,
+    pub inbox_tx: Sender<(u64, EngineMsg)>,
     pub surfaces: Surfaces,
     pub waker: Option<Waker>,
     /// Its socket, removed once it's gone, so the next connect starts a new engine instead of
@@ -74,6 +76,7 @@ pub(crate) struct Link {
     pub cpu_pixels_mode: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     pub dmabuf_pools: Arc<Mutex<Option<Arc<crate::dmabuf::SharedPools>>>>,
+    pub cpu_slots: Arc<Mutex<Option<Arc<SharedCpuSlots>>>>,
 }
 
 impl Link {
@@ -181,7 +184,12 @@ pub(crate) fn wire_stream(
     link: &Link,
     origin: ConnectOrigin,
     sidecar: Option<SidecarId>,
+    spawned_pid: Option<u32>,
 ) -> WireResult {
+    #[cfg(windows)]
+    let peer_process = cpu_slots::resolve_verified_peer_process(&stream, spawned_pid);
+    #[cfg(not(windows))]
+    let _ = spawned_pid;
     let Ok(reader_stream) = stream.try_clone() else {
         drop(stream);
         return if lost(link, None) { WireResult::Failed } else { WireResult::Stale };
@@ -195,6 +203,7 @@ pub(crate) fn wire_stream(
         download_save: true,
         tab_lifecycle: true,
         software_frames: link.software_frames,
+        cpu_shm_version: crate::protocol::CPU_SHM_PROTOCOL_VERSION,
     })
     .ok();
     let mut early = EarlyOpensMap::new();
@@ -208,8 +217,13 @@ pub(crate) fn wire_stream(
             tx.send(HostMsg::SetAgentDriven { tab_id: *id, agent_driven: true }).ok();
         }
     }
+    let rx_tx = tx.clone();
     #[cfg(target_os = "linux")]
-    let frames_tx = tx.clone();
+    let frames_tx = rx_tx.clone();
+    #[cfg(unix)]
+    let pending_grant_fds: cpu_slots::PendingGrantFds = Arc::default();
+    #[cfg(unix)]
+    let tx_grant_fds = pending_grant_fds.clone();
     let tx_done = Arc::new((Mutex::new(TxState::Running), Condvar::new()));
     let attached = link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Attach {
         generation: link.generation,
@@ -231,6 +245,7 @@ pub(crate) fn wire_stream(
 
     let asked = answers.clone();
     let chunk_budget = link.preview_chunk_budget.clone();
+    let tx_gen = link.generation;
     struct TxDoneGuard {
         done: crate::machine::TxDone,
         shutdown_sent: bool,
@@ -276,7 +291,40 @@ pub(crate) fn wire_stream(
                 }
                 raw_buf.clear();
                 let mut needs_answer = false;
+                #[cfg(unix)]
+                let mut write_failed = false;
                 for msg in batch.drain(..) {
+                    #[cfg(unix)]
+                    if let HostMsg::CpuShmGrant { tab_id, generation, slots, .. } = &msg {
+                        if !raw_buf.is_empty() {
+                            if writer.write_all(&raw_buf).is_err() || writer.flush().is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                            if needs_answer {
+                                asked.ask();
+                                needs_answer = false;
+                            }
+                            raw_buf.clear();
+                        }
+                        let fds = tx_grant_fds
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&(*tab_id, *generation))
+                            .unwrap_or_default();
+                        if fds.len() == *slots as usize
+                            && let Ok(mut grant_line) = serde_json::to_vec(&msg)
+                        {
+                            grant_line.push(b'\n');
+                            if cpu_slots::write_with_fds(&writer, &grant_line, &fds).is_err()
+                                || writer.flush().is_err()
+                            {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     let mark = raw_buf.len();
                     if serde_json::to_writer(&mut raw_buf, &msg).is_ok() {
                         raw_buf.push(b'\n');
@@ -284,6 +332,10 @@ pub(crate) fn wire_stream(
                     } else {
                         raw_buf.truncate(mark);
                     }
+                }
+                #[cfg(unix)]
+                if write_failed {
+                    break;
                 }
                 if batch.capacity() > MAX_TX_BATCH {
                     batch.shrink_to(TX_BATCH_INIT_CAP);
@@ -305,7 +357,9 @@ pub(crate) fn wire_stream(
                     break;
                 }
             }
-            chunk_budget.reset();
+            #[cfg(unix)]
+            tx_grant_fds.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            chunk_budget.reset_generation(tx_gen);
             asked.end();
         });
     if tx_spawn.is_err() {
@@ -331,6 +385,19 @@ pub(crate) fn wire_stream(
             {
                 let mut slot = link.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner);
                 let prev = slot.replace(pools.clone());
+                drop(slot);
+                drop(prev);
+            }
+            let cpu_slots = Arc::new(SharedCpuSlots::new(
+                rx_tx,
+                #[cfg(unix)]
+                pending_grant_fds,
+                #[cfg(windows)]
+                peer_process,
+            ));
+            {
+                let mut slot = link.cpu_slots.lock().unwrap_or_else(PoisonError::into_inner);
+                let prev = slot.replace(cpu_slots.clone());
                 drop(slot);
                 drop(prev);
             }
@@ -450,17 +517,77 @@ pub(crate) fn wire_stream(
                         }
                         continue;
                     }
+                    EngineMsg::CpuShmRequest { tab_id, request_id, width, height, format } => {
+                        cpu_slots.on_request(&link.surfaces, tab_id, request_id, width, height, format);
+                        continue;
+                    }
+                    EngineMsg::CpuShmFrame {
+                        tab_id,
+                        generation,
+                        slot,
+                        seq,
+                        predecessor,
+                        width,
+                        height,
+                        stride,
+                        format,
+                        full,
+                        dirty_rects,
+                    } => {
+                        if cpu_slots.on_frame(
+                            &link.surfaces,
+                            tab_id,
+                            generation,
+                            slot,
+                            seq,
+                            predecessor,
+                            width,
+                            height,
+                            stride,
+                            format,
+                            full,
+                            &dirty_rects,
+                        ) {
+                            paint_event(PaintEvent::Frame);
+                            #[cfg(target_os = "linux")]
+                            {
+                                frames.step(crate::dmabuf::Frames::Bgra);
+                                pools.settle(|p| p.forget(tab_id));
+                                pools.settle(|p| {
+                                    p.ack_bgra(tab_id, seq);
+                                    None
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    EngineMsg::CpuShmRelease { tab_id, generation } => {
+                        cpu_slots.on_release(tab_id, generation);
+                        continue;
+                    }
                     EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
-                        link.preview_chunk_budget.on_credit(req_id, bytes as usize, cancel);
+                        link.preview_chunk_budget.on_credit(link.generation, req_id, bytes as usize, cancel);
                         continue;
                     }
                     ref other => match other {
-                        EngineMsg::Ready { preview_credit, os_sandbox, .. } => {
-                            engine_log::log(link.profile.as_deref(), &format!("gen={} ready os_sandbox={os_sandbox}", link.generation));
-                            link.preview_chunk_budget.set_credit_enabled(*preview_credit);
+                        EngineMsg::Ready { preview_credit, os_sandbox, cpu_shm_version, .. } => {
+                            cpu_slots.on_ready(*cpu_shm_version);
+                            engine_log::log(
+                                link.profile.as_deref(),
+                                &format!(
+                                    "gen={} ready os_sandbox={os_sandbox} cpu_shm_v={cpu_shm_version}",
+                                    link.generation,
+                                ),
+                            );
+                            link.preview_chunk_budget.set_credit_enabled(link.generation, *preview_credit);
                         }
-                        EngineMsg::PreviewFetch { req_id, tab_id, .. } => link.preview_chunk_budget.on_fetch(*req_id, *tab_id),
-                        EngineMsg::TabClosed { tab_id } => link.preview_chunk_budget.cancel_tab(*tab_id),
+                        EngineMsg::PreviewFetch { req_id, tab_id, .. } => {
+                            link.preview_chunk_budget.on_fetch(link.generation, *req_id, *tab_id);
+                        }
+                        EngineMsg::TabClosed { tab_id } => {
+                            cpu_slots.on_tab_closed(*tab_id);
+                            link.preview_chunk_budget.cancel_tab(*tab_id);
+                        }
                         EngineMsg::TabList { tabs } => {
                             let mut surfaces = link.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
                             for tab in tabs {
@@ -472,7 +599,7 @@ pub(crate) fn wire_stream(
                         _ => {}
                     },
                 }
-                link.inbox_tx.send(msg).ok();
+                link.inbox_tx.send((link.generation, msg)).ok();
                 link.wake();
             }
             #[cfg(target_os = "linux")]
@@ -486,7 +613,18 @@ pub(crate) fn wire_stream(
                 drop(slot);
                 drop(retired);
             }
-            link.preview_chunk_budget.reset();
+            {
+                let mut slot = link.cpu_slots.lock().unwrap_or_else(PoisonError::into_inner);
+                let retired = if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cpu_slots)) {
+                    slot.take()
+                } else {
+                    None
+                };
+                drop(slot);
+                drop(retired);
+            }
+            cpu_slots.clear_all();
+            link.preview_chunk_budget.reset_generation(link.generation);
             answers.end();
             lost(&link, None);
         })

@@ -20,7 +20,7 @@ const ACTION_GAP: f32 = 2.0;
 const ACTION_CLEAR_GAP: f32 = 4.0;
 pub(super) const ROW_END_PAD: f32 = 6.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArchiveAction {
     None,
     Archive,
@@ -228,7 +228,7 @@ pub(super) fn open_session_menu(
         s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = None;
         tx.instant();
         let Some(picked) = picked else { return };
-        if groups::run_group_menu(s, &key, picked) {
+        if groups::run_group_menu(s, &key, picked, tx) {
             return;
         }
         match picked {

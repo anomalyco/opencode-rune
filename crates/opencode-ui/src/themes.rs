@@ -365,12 +365,14 @@ pub(crate) fn ensure_rest_hook() {
     REST_HOOK.with(|flag| {
         if !flag.get() {
             flag.set(true);
-            rune::register_thread_rest_hook(rest_prune_inactive);
+            rune::register_thread_rest_hook(prune_inactive_on_rest);
         }
     });
 }
 
-fn rest_prune_inactive() {
+/// Releases cached parsed JSON token maps and non-active [`crate::palette::Pal`], `Kit`, and
+/// current-thread `Theme` tables for all themes except this thread's active theme.
+pub fn prune_inactive_on_rest() {
     prune_except_active();
     crate::palette::prune_inactive_on_rest();
 }
@@ -450,7 +452,7 @@ pub fn set_active(id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
         let prev = ACTIVE.with(|a| a.replace(next));
-        if next != prev && next != 0 && all().get(next).is_some_and(Info::is_pending) {
+        if next != prev && next != 0 && all().get(next).is_some_and(|info| info.is_pending()) {
             web::retry_load();
         }
     }

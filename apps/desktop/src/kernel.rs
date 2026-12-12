@@ -370,7 +370,7 @@ pub fn build() -> Kernel<App> {
         crate::popup::FALLBACK_SEQ, crate::tick::NOW_MINUTE, crate::tick::NOW_SECOND,
         crate::session::pages::HOVER_PREFETCH, crate::view::home::list::HOME_HOVER,
         crate::plugin_host::WINDOW_SLOT_REGIONS, crate::knobs::SAVED_KNOBS,
-        crate::view::splash::SPLASH,
+        crate::view::splash::SPLASH, crate::view::HEADER_FIT,
     );
     #[cfg(not(target_arch = "wasm32"))]
     b.register_slot(&crate::servers::sidecar::VERSION_NOTICE);
@@ -398,9 +398,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
     b.register_slot(&crate::shell::perf::PERF);
     b.register_slot(&WORKING_STAMP);
+    b.register_slot(&crate::keep_awake::KEEP_AWAKE);
     b.add_visibility("perf.visibility", |s, shown, tx| crate::shell::perf::on_visibility(s, shown, tx));
     b.add_close("perf.closing", |s| crate::shell::perf::on_close(s));
     b.add_close("diag_capture.closing", |s| crate::diag_capture::on_close(s));
+    b.add_close("keep_awake.closing", crate::keep_awake::on_close);
     b.add_visibility("status_toast.visibility", |s, shown, tx| crate::status_toast::visibility(s, shown, tx));
     b.add_visibility("tab_hints.visibility", |s, shown, tx| {
         if !shown {
@@ -605,8 +607,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         if !s.persists() {
             return false;
         }
-        crate::windows::reopen::poll(s);
-        crate::windows::reopen::poll_asked(s);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::windows::reopen::poll(s);
+            crate::windows::reopen::poll_asked(s);
+        }
         if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
             s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
         }
@@ -624,6 +629,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("restore.persist");
     b.schedule(stage::PERSIST_FLUSH, "tab_hibernate.poll", crate::shell::tab_hibernate::poll)
+        .after("windows.persist");
+    b.schedule(stage::PERSIST_FLUSH, "keep_awake.poll", |s, _, _| crate::keep_awake::poll(s))
         .after("windows.persist");
 }
 
@@ -699,9 +706,16 @@ fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
             Some(edited) => {
                 let active_sid = s.active_session_id();
                 let working = rune::Tracked::untracked(&s.timeline_fx.working);
+                let running = rune::Tracked::untracked(&s.running);
+                let stops = rune::Tracked::untracked(&s.stops);
                 let (mut flipped, mut active_edited) = (false, false);
                 for id in edited {
                     active_edited |= active_sid == Some(id);
+                    // While `id` is already tracked live, present in `s.running`, and not
+                    // stopping, `subtree_busy(id)` is guaranteed `true`: skip the scan.
+                    if working.since(id).is_some() && running.contains(id) && !stops.pending(id) {
+                        continue;
+                    }
                     if working.since(id).is_some() != s.subtree_busy(id) {
                         flipped = true;
                         break;

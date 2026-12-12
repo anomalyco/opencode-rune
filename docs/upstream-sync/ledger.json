@@ -1,13 +1,13 @@
 {
-  "generated_at": "2026-12-11",
+  "generated_at": "2026-12-12",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
   "upstream_head": "3310abff2ae33ecab384d84908421c4d73010434",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "c4581d760b",
-  "post_1114_commit_count": 1856,
-  "post_1114_in_ledger": 557,
+  "rune_desktop_head": "103d2e54e7",
+  "post_1114_commit_count": 1865,
+  "post_1114_in_ledger": 566,
   "post_1114_skipped": 1299,
   "post_1114_skipped_breakdown": {
     "test-only": 118,
@@ -18,10 +18,10 @@
     "server-core-ai-codemode-internal": 760
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 578,
+  "total_ledger_rows": 587,
   "status_counts": {
-    "have it": 406,
-    "not applicable": 165,
+    "have it": 410,
+    "not applicable": 170,
     "differs on purpose": 1,
     "partly": 2,
     "missing": 4
@@ -15951,6 +15951,299 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "N/A"
+    },
+    {
+      "id": "UP-558",
+      "window": "post-1120",
+      "pr": 70003,
+      "sha": "42457bb01f",
+      "title": "feat: ship LiteLLM and company sign-in",
+      "merged": "2026-12-11",
+      "packages": [
+        "cli-rs",
+        "client",
+        "core",
+        "protocol",
+        "schema"
+      ],
+      "main_files": [
+        "packages/core/src/config/plugin/identity.ts",
+        "packages/core/src/config/plugin/provider.ts",
+        "packages/core/src/identity.ts",
+        "packages/core/src/mcp/index.ts",
+        "packages/core/src/plugin/provider/litellm.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/protocol/openapi.json",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Removes the experimental server-side litellm and identities feature flags so LiteLLM provider sign-in and shared company sign-in identities are always enabled on the server, regenerating OpenAPI, TypeScript client, and cli-rs flag types and updating enterprise and provider docs.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side provider and identity flag removal only (packages/core/src/{config/plugin/{identity,provider},identity,mcp/index,plugin/provider/{kong,litellm,portkey}}.ts + core tests), removal of the experimental litellm and identities server flags from packages/schema/src/{config,config/flag,config/provider,mcp}.ts (neither was a UI flag), regenerated 2-line flag removals in packages/protocol/openapi.json, packages/client/src/promise/generated/types.ts, and packages/cli-rs/crates/{api-types/src/types.rs,local/src/generated/flags.rs,plugin/src/script/opencode-plugin.d.ts}, plus enterprise/provider docs and specs; zero watched desktop or UI packages touched. Rune desktop already ported the Connect and Settings > Providers company sign-in identity UI in #3017 (UP-520), stores GET /api/experimental/flag responses dynamically in a BTreeMap<String, bool> (apps/desktop/src/session/meta/flags.rs) with zero references to litellm across apps/, crates/, features/, or plugins/, and renders /api/integration auth methods and /api/provider models dynamically from the server with no client-side litellm or identities flag gate.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-559",
+      "window": "post-1120",
+      "pr": 70057,
+      "sha": "7e445a4722",
+      "title": "fix(app): fall back to Monday when the locale is invalid",
+      "merged": "2026-12-11",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/navigation/view.ts"
+      ],
+      "summary": "Wraps new Intl.Locale(locale) in a try/catch helper inside localeWeekStart so Linux webviews reporting \"\", \"C\", \"C.UTF-8\", or \"en_US\" fall back to Monday instead of throwing a RangeError in Group by Date.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Web/Electron JavaScript Intl.Locale RangeError guard only (packages/app/src/shell/navigation/view.ts:635-648 wraps new Intl.Locale(locale) in try/catch via weekLocale() with optional chaining in localeWeekStart(); packages/app/src/shell/navigation/view.test.ts:501-503 tests \"\", \"C\", \"C.UTF-8\", and \"en_US\"), follow-up to opencode#69418 (Group by Date in New navigation, pending in open PR #3717). Rune desktop has zero references to Intl.Locale, getWeekInfo, weekInfo, or localeWeekStart across apps/, crates/, features/, and plugins/ (the only runtime JS Intl call is wasm32 timezone lookup in apps/desktop/src/surfaces/automations/format.rs:579-586 with an empty locale array; crates/opencode-i18n/sync.ts is offline catalog generation only). Web boot locale selection (apps/web/boot.js:326-346) parses navigator.languages with plain string .toLowerCase()/.split('-') and falls back to 'en', while native i18n uses compiled CLDR catalogs plus rune_i18n::system_languages() (crates/opencode-i18n/src/lib.rs:164-167; crates/opencode-i18n/src/date.rs:1-267 has no week_start() yet). On dev, New navigation Group by Date is not yet merged (features/settings/src/new_navigation.rs:34-39 and apps/desktop/src/shell/navigation/view_model.rs:300-380 handle only None, Status, Project, and Server), Consolidated navigation List view uses a rolling 7-day window (apps/desktop/src/shell/view/sidebar/recent_view.rs:437-449), and open PR #3717's crates/opencode-i18n/src/date.rs:270-297 (week_start()/first_day()) extracts a 2-letter ASCII region subtag via infallible split(['-', '_']).skip(1).find(...) with region.map_or(1, ...) so empty, POSIX (C, C.UTF-8), or unrecognized tags never panic and fall back to Monday (1). Independently verified against dev fed807e136.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-560",
+      "window": "post-1120",
+      "pr": 68726,
+      "sha": "6eefd4e929",
+      "title": "feat(server): add experimental transcription generate route",
+      "merged": "2026-12-11",
+      "packages": [
+        "cli-rs",
+        "client",
+        "core",
+        "plugin",
+        "protocol",
+        "schema",
+        "server"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/generate.ts",
+        "packages/protocol/openapi.json",
+        "packages/schema/src/generate.ts",
+        "packages/server/src/handlers/generate.ts",
+        "packages/core/src/generate.ts",
+        "packages/core/src/model-resolver.ts",
+        "packages/plugin/src/promise/adapter.ts",
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/effect/generated/client.ts",
+        "packages/client/src/promise/generated/client.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds the server-side POST /api/experimental/generate/transcription endpoint, Generate.TranscriptionRequest/Result schemas, core transcription execution and model resolution, plugin promise adapter wiring, and regenerated OpenAPI, TypeScript client, and cli-rs API types.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side experimental generate route (POST /api/experimental/generate/transcription in packages/protocol/src/groups/generate.ts, packages/schema/src/generate.ts, packages/server/src/handlers/generate.ts, packages/core/src/{generate,model-resolver,plugin/host}.ts), plugin promise adapter exposure (packages/plugin/src/promise/adapter.ts), and regenerated OpenAPI, TypeScript client, and cli-rs API types (+ tests and plugin docs) only; zero watched desktop or UI packages touched. Neither official packages/app/ nor Rune desktop calls /api/experimental/generate/* routes (Rune dictation uses local Hex via crates/hex-client and features/dictation, with zero references to /api/experimental/generate across apps/, crates/, features/, or plugins/).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-561",
+      "window": "post-1120",
+      "pr": 70099,
+      "sha": "7a437abac0",
+      "title": "feat: ship Kong AI Gateway provider",
+      "merged": "2026-12-11",
+      "packages": [
+        "cli-rs",
+        "client",
+        "core",
+        "protocol",
+        "schema"
+      ],
+      "main_files": [
+        "packages/core/src/plugin/provider/kong.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/protocol/openapi.json",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Removes the experimental server-side kong feature flag so the Kong AI Gateway provider plugin is always enabled on the server, regenerating OpenAPI, TypeScript client, and cli-rs flag types and updating enterprise and provider docs.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side provider plugin flag removal only (packages/core/src/plugin/provider/kong.ts + provider-kong.test.ts), removal of the experimental kong server flag from packages/schema/src/config/flag.ts (not a UI flag), 1-line generated flag removals in packages/protocol/openapi.json, packages/client/src/promise/generated/types.ts, and packages/cli-rs/crates/{api-types/src/types.rs,local/src/generated/flags.rs,plugin/src/script/opencode-plugin.d.ts}, plus enterprise and provider docs (services/site/src/docs/content/{enterprise,providers}.mdx); zero watched desktop or UI packages touched (follows UP-544 #69097). Rune desktop stores GET /api/experimental/flag responses dynamically in a BTreeMap<String, bool> (apps/desktop/src/session/meta/flags.rs) with zero references to kong across Rust sources in apps/, crates/, features/, or plugins/, and connects providers dynamically from /api/integration and /api/provider with no client-side kong gate.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-562",
+      "window": "post-1120",
+      "pr": 70112,
+      "sha": "bc1dbdf145",
+      "title": "feat(server): speak text with speech models, including xAI and Zen",
+      "merged": "2026-12-11",
+      "packages": [
+        "ai",
+        "ai-rs",
+        "cli-rs",
+        "client",
+        "core",
+        "plugin",
+        "protocol",
+        "schema",
+        "server"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/generate.ts",
+        "packages/protocol/openapi.json",
+        "packages/schema/src/generate.ts",
+        "packages/schema/src/model.ts",
+        "packages/server/src/handlers/generate.ts",
+        "packages/core/src/generate.ts",
+        "packages/core/src/model-resolver.ts",
+        "packages/core/src/models-dev.ts",
+        "packages/plugin/src/effect/plugin.ts",
+        "packages/plugin/src/promise/plugin.ts",
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/effect/generated/client.ts",
+        "packages/client/src/promise/generated/client.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds the server-side POST /api/experimental/generate/speech streaming audio endpoint, Generate.SpeechRequest schema, speech Model.Type union value, xAI and Zen speech providers in packages/ai and packages/ai-rs, core speech model resolution and execution, server-only plugin omission, and regenerated OpenAPI, TypeScript client, and cli-rs API types.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side experimental speech generation route (POST /api/experimental/generate/speech in packages/protocol/src/groups/generate.ts, packages/schema/src/{generate,model}.ts, packages/server/src/handlers/generate.ts, packages/core/src/{generate,model-resolver,models-dev,provider-packages.generated}.ts), xAI and Zen speech protocols/providers in packages/ai and packages/ai-rs, plugin Context.experimental.generate omission of speech (packages/plugin/src/{effect,promise}/plugin.ts), and regenerated OpenAPI, TypeScript client, and cli-rs API types (+ tests and docs) only; zero watched desktop or UI packages touched. Neither official packages/app/ nor Rune desktop calls /api/experimental/generate/* routes (zero references across apps/, crates/, features/, or plugins/), GET /api/model defaults server-side to chat models, and Rune desktop's streaming /api/model parser (features/connect/src/picker_reads/wire/catalogs.rs) skips unknown model keys like type cleanly with no closed ModelType enum.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-563",
+      "window": "post-1120",
+      "pr": 70138,
+      "sha": "e6f7171b13",
+      "title": "feat(app): list Claude Agent under Anthropic in the connect dialog",
+      "merged": "2026-12-11",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/catalog/order.ts",
+        "packages/app/src/providers/connect/controller.ts",
+        "packages/app/src/providers/connect/dialog-machine.ts",
+        "packages/app/src/providers/connect/dialog.tsx",
+        "packages/app/src/settings/providers/providers.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Lists Claude Agent under Anthropic in the connect dialog and Settings > Providers: adds listedUnder mapping, group state and group.selected/BackTarget group breadcrumbs in the connect dialog state machine, a focused choice list (Claude Agent then API key) with no search input, hides Claude Agent under Anthropic when both are unconnected in Settings > Providers, updates dialog.provider.claudeAgent.note to Powered by Claude Code, and updates dialog.provider.anthropic.note across all 63 locales.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/dialogs/connect.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "features/connect/src/dialog.rs",
+        "features/connect/src/lib.rs",
+        "features/connect/src/steps/mod.rs",
+        "features/connect/src/view.rs",
+        "features/settings/src/pages/providers.rs"
+      ],
+      "status_evidence": "Ported in #3747 (871c7d5b3f) and completed in #3759 (809f35bb98): adds LISTED_UNDER (claude-agent under anthropic), group state/navigation/breadcrumbs, choice list with Claude Agent ahead of API key, provider_note for claude-agent, enter_group initial highlight, and preview scenes connect-list-grouped and connect-group in apps/desktop/src/dialogs/connect.rs and features/connect/src/{dialog,lib,steps/mod,view}.rs; hides claude-agent under anthropic in Settings > Providers popular list (features/settings/src/pages/providers.rs); updates dialog.provider.claudeAgent.note to Powered by Claude Code (and removes stale translations) in #3747; syncs dialog.provider.anthropic.note across all 63 crates/opencode-i18n/locales/official/*.json files and wires on_focus_change on provider_row in features/connect/src/view.rs in #3759. SolidJS unit and Playwright regression tests are N/A on Rune desktop.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3747, #3759"
+    },
+    {
+      "id": "UP-564",
+      "window": "post-1120",
+      "pr": 70010,
+      "sha": "5c46f60e2e",
+      "title": "fix(core): hint at the background service on certificate errors",
+      "merged": "2026-12-11",
+      "packages": [
+        "cli",
+        "core",
+        "desktop"
+      ],
+      "main_files": [
+        "packages/desktop/src/main/service/background-service.ts",
+        "packages/desktop/src/main/service/service-options.ts",
+        "packages/core/src/model-retry.ts",
+        "packages/core/src/session/to-session-error.ts",
+        "packages/cli/src/server-process.ts"
+      ],
+      "summary": "Injects the environment saved via opencode service set env (e.g. NODE_EXTRA_CA_CERTS, HTTPS_PROXY) from <config_dir>/<registration_basename> (stripping XDG_STATE_HOME) into the spawned background service process on desktop, stops retrying permanent TLS certificate validation failures in core, and appends a background-service restart hint to session certificate errors.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/mod.rs",
+        "apps/desktop/src/workspace/servers/sidecar/shell_env.rs"
+      ],
+      "status_evidence": "Ported in #3749 (d9a73bde3d): adds config_dir_with, SavedServiceConfig, saved_service_env, and apply_saved_service_env in apps/desktop/src/workspace/servers/sidecar/shell_env.rs to read the saved service env beside the registration filename (service.json or service-local.json), strip XDG_STATE_HOME (case-insensitively on Windows) and empty keys, preserve loopback NO_PROXY bypasses, and merge into the spawn environment in apps/desktop/src/workspace/servers/sidecar/mod.rs (ensure_service) while logging only env key names. Server/core retry classification and session error hint (packages/core/src/{model-retry,session/to-session-error}.ts, packages/cli/src/server-process.ts) and JS unit tests are N/A on Rune desktop (desktop renders server error messages verbatim).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3749"
+    },
+    {
+      "id": "UP-565",
+      "window": "post-1120",
+      "pr": 70027,
+      "sha": "f2a31d549c",
+      "title": "fix: explain unsupported CPUs instead of a bare Illegal instruction",
+      "merged": "2026-12-11",
+      "packages": [
+        "cli",
+        "cli-rs",
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/service-contender.ts",
+        "packages/cli-rs/crates/service/src/contender.rs",
+        "packages/cli/script/postinstall.mjs",
+        "install"
+      ],
+      "summary": "Detects Windows STATUS_ILLEGAL_INSTRUCTION (0xC000001D) and Unix SIGILL when a background service contender exits and appends an unsupported-CPU troubleshooting link instead of a bare exit code or signal, plus CPU feature checks in the CLI install scripts and cli-rs.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/service.rs",
+        "crates/opencode-i18n/locales/rune/en.json"
+      ],
+      "status_evidence": "Ported in #3749 (d9a73bde3d): adds WINDOWS_ILLEGAL_INSTRUCTION (0xC000_001D) and libc::SIGILL detection in contender_failure (apps/desktop/src/workspace/servers/sidecar/service.rs), casting the Windows exit status to u32 and labeling Unix signal 4 as SIGILL, and appends rune.sidecar.unsupportedCpuHint in crates/opencode-i18n/locales/rune/en.json pointing to https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup. CLI shell/npm installers (install, packages/cli/script/postinstall.mjs), standalone cli-rs service crate, and JS/Rust CLI tests are N/A on Rune desktop.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3749"
+    },
+    {
+      "id": "UP-566",
+      "window": "post-1120",
+      "pr": 66546,
+      "sha": "1fecea4022",
+      "title": "fix(desktop): give the macOS main executable its own LC_UUID",
+      "merged": "2026-12-11",
+      "packages": [
+        "app",
+        "desktop"
+      ],
+      "main_files": [
+        "packages/desktop/electron-builder.config.ts",
+        "packages/desktop/script/macho-uuid.ts",
+        "packages/app/src/runtime/i18n/desktop-native.ts"
+      ],
+      "summary": "Rewrites the stock Electron macOS main executable's LC_UUID per appId/version/arch during electron-builder afterPack so macOS Local Network privacy does not conflate OpenCode with other apps on the same Electron version, and adds NSLocalNetworkUsageDescription (desktop.localNetworkUsage) explaining local network usage for SSH servers, terminal commands, and browser pane sites.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/scripts/build-app.sh",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Ported in #3773 (103d2e54e7): updates NSLocalNetworkUsageDescription in apps/desktop/scripts/build-app.sh to match upstream copy covering SSH servers, terminal commands, and browser pane sites while preserving $ESC_PRODUCT channel branding (already present since #3558 and checked by apps/desktop/scripts/validate-app.sh), and adds desktop.localNetworkUsage in sorted order to crates/opencode-i18n/locales/official/en.json. Electron LC_UUID rewriting (packages/desktop/script/macho-uuid.ts, macho-uuid.test.ts, and electron-builder.config.ts afterPack) is N/A on Rune desktop because Rune compiles its own native Rust opencode-desktop Mach-O binary per build and target via cargo build, where the Apple linker emits a unique LC_UUID automatically (verified against opencode-desktop.dSYM via dwarfdump --uuid in apps/desktop/scripts/build-app.sh).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A",
+      "rune_pr": "#3773"
     }
   ],
   "browser_security_review": {

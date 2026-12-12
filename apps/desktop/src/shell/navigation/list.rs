@@ -101,6 +101,78 @@ pub fn visible_uids(s: &App) -> Vec<String> {
     super::cached_view(s).1.order.clone()
 }
 
+/// Scrolls `nav-sessions-scroll` to reveal newly created/activated draft `draft_id` when New
+/// navigation's Sessions list is active.
+pub fn reveal_draft(s: &App, draft_id: &str, tx: &mut Tx) {
+    if s.nav_surface() == crate::tabs::actions::NavSurface::NewNavSessions {
+        tx.scroll_into_view_in(SCROLL_KEY, format!("nav-vdraft-{draft_id}"));
+    }
+}
+
+/// Scrolls `nav-sessions-scroll` (or the Running shelf) to reveal `group_id`'s heading and session
+/// `key` when New navigation's Sessions list is active, expanding the group (and widening its
+/// `Show` window if needed) so the group name and newly grouped session are immediately visible.
+pub fn reveal_in_group(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
+    if s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions {
+        return;
+    }
+    let sec_id = format!("group:{group_id}");
+    super::state_mut(s).collapsed.remove(&sec_id);
+    if scroll_to_key(s, key, &sec_id, tx) {
+        return;
+    }
+    // If the newly grouped session sits outside the group's current Show window, widen Show more
+    // steps until it appears so adding an older session to a group doesn't immediately hide it
+    // (even when the group was initially filtered out as inactive under the time window).
+    if super::view_model::show_window_days(&s.settings.new_navigation).is_some() {
+        let prev = super::state(s).expanded.get(&sec_id).copied();
+        for _ in 0..4 {
+            *super::state_mut(s).expanded.entry(sec_id.clone()).or_insert(0) += 1;
+            if scroll_to_key(s, key, &sec_id, tx) {
+                return;
+            }
+        }
+        let expanded = &mut super::state_mut(s).expanded;
+        match prev {
+            Some(n) => _ = expanded.insert(sec_id.clone(), n),
+            None => _ = expanded.remove(&sec_id),
+        }
+    }
+    if super::cached_view(s).1.sections.iter().any(|sec| sec.id == sec_id) {
+        tx.scroll_into_view_in(SCROLL_KEY, format!("nav-vhdr-{sec_id}"));
+    }
+}
+
+fn scroll_to_key(s: &App, key: &str, group_sec_id: &str, tx: &mut Tx) -> bool {
+    let (_, list_view) = super::cached_view(s);
+    let running_at_bottom = s.settings.new_navigation.running_at_bottom;
+    let group_hdr = list_view
+        .sections
+        .iter()
+        .find(|sec| sec.heading.is_some() && sec.id.as_str() == group_sec_id)
+        .map(|sec| sec.vhdr_key.clone());
+    for sec in &list_view.sections {
+        if let Some(r) = sec.rows.iter().find(|r| match r {
+            Row::Session(sr) => &*sr.session.key == key,
+            Row::Draft(d) => &*d.draft.key == key,
+        }) {
+            // Reveal the target group's heading before the row so scrolling brings the group name
+            // into view too whenever both fit (including when the session stays on the Running
+            // shelf or in Pinned), while still keeping the added row visible.
+            if let Some(hdr) = group_hdr {
+                tx.scroll_into_view_in(SCROLL_KEY, hdr);
+            }
+            if sec.kind == SectionKind::Working && running_at_bottom {
+                tx.scroll_into_view_in(SHELF_SCROLL_KEY, r.element_key());
+            } else {
+                tx.scroll_into_view_in(SCROLL_KEY, r.vkey().to_owned());
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Scrolls row `uid` into view in `nav-sessions-scroll` (built or unbuilt) or the Running shelf
 /// (`packages/app/src/shell/navigation/list.tsx:204`).
 pub fn reveal(s: &App, uid: &str, tx: &mut Tx) {
@@ -272,7 +344,10 @@ pub fn view(s: &App, p: &Pal) -> El {
         }
     }
 
-    let body = if list_view.empty {
+    let body = if list_view.empty && s.live() && crate::launch::waiting(s) {
+        let loading = row().key("nav-loading").w_full().padding(8.0).justify_center().child(rune_kit::Loader::new().build(&crate::palette::kit(p)));
+        col().key("nav-sessions-body").w_full().pb(8.0).child(loading)
+    } else if list_view.empty {
         let empty = col().key("nav-empty").w_full().py(28.0).px(12.0).gap(4.0).center();
         let empty = empty
             .child(text(t!("navigation.empty.title")).font(UI_MED).color(p.muted))

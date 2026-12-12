@@ -263,7 +263,7 @@ impl RowSpec {
                             [*live, ui_on],
                             [pt.to_bits(), reveal.to_bits()],
                             dw,
-                            body_scan.has(FLAG_FENCE).then(|| body.with_str(|b| s.diagrams().hidden_in(paced_slice.map_or(b, |n| &b[..n])))).flatten(),
+                            body_scan.has(FLAG_FENCE).then(|| (body.with_str(|b| s.diagrams().hidden_in(paced_slice.map_or(b, |n| &b[..n]))), body_scan.has(FLAG_MERMAID).then(rune_kit::mermaid::web_ready_generation))),
                             line,
                             (copied, wrap, math_gen, pictures, chips, own, (code, videos, inline_media)),
                         );
@@ -323,7 +323,7 @@ impl RowSpec {
                                         group_file_ver = crate::tools::script::has_open_fallback(s, &t.session, &steps).then(|| s.script_file_version(&t.session));
                                         let async_ver = (
                                             has_math.then(super::row_height::math_version_tracked),
-                                            steps_have_mermaid_fence(&steps).then(|| s.diagrams().open_id()),
+                                            steps_have_mermaid_fence(&steps).then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation())),
                                             has_code_links.then(|| s.code_links_version(&t.session)),
                                             group_file_ver,
                                         );
@@ -491,7 +491,7 @@ impl RowSpec {
                                         h.finish()
                                     };
                                     let copied = (open || shutting).then(|| crate::copied::stamp(s));
-                                    let async_ver = (has_math.then(|| super::row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| s.diagrams().open_id()));
+                                    let async_ver = (has_math.then(|| super::row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation())));
                                     let ver = (turn_cx, content_hash, group.as_ref(), [live, *thinking, open, shutting], [pt.to_bits(), fade.to_bits()], copied, async_ver);
                                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_THOUGHT, ver);
                                     if let Some(w) = cache && !live {
@@ -602,7 +602,7 @@ impl RowSpec {
                     let ver = (
                         cx.base,
                         (id, &**from, &*diff.files, diff.pt.to_bits()),
-                        (ctx.fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), expanded.stamp_parts(crate::disclosure::DIFF_GAP_PREFIX, &t.session, ":tool:turn-diff-"), s.session_directory(&t.session)),
+                        (ctx.fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), crate::turn_diff::gap_stamp(expanded, &t.session, id), s.session_directory(&t.session)),
                         crate::turn_diff::state_stamp(&state, open || shutting),
                     );
                     return self.memo_row(p, shell, stamp_cache::TAG_TURN_DIFF, ver, || {

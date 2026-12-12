@@ -173,6 +173,8 @@ thread_local! {
     static NARROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POINTER: std::cell::Cell<Pointer> = const { std::cell::Cell::new(Pointer::Hover) };
     static SAFE_AREA: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
+    static KEYBOARD_INSET: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static KEYBOARD_RESIZES_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PERMANENT_CPU_CANVAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RENDER_TIER: std::cell::Cell<Option<rune::RenderTier>> = const { std::cell::Cell::new(None) };
     static STICKY_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
@@ -222,6 +224,20 @@ pub fn set_safe_area(insets: [f32; 4]) { SAFE_AREA.set(insets); }
 /// The window keeps its content clear of these and lets its surfaces (the shell's panel, a
 /// sheet, the touch bar) run under them to the screen's edge. Zero off a phone.
 pub fn safe_area() -> [f32; 4] { SAFE_AREA.get() }
+/// Sets the on-screen virtual keyboard's bottom occlusion in zoomed points for this frame.
+/// Non-finite and negative values clamp to `0.0`.
+pub fn set_keyboard_inset(v: f32) {
+    KEYBOARD_INSET.set(if v.is_finite() { v.max(0.0) } else { 0.0 });
+}
+/// The on-screen virtual keyboard's bottom occlusion in zoomed points (`0.0` when hidden or on
+/// desktop).
+pub fn keyboard_inset() -> f32 { KEYBOARD_INSET.get() }
+/// Sets whether the host currently shrank the layout viewport for an on-screen software keyboard
+/// (`Cx::keyboard_resizes_viewport`, e.g. `interactive-widget=resizes-content`).
+pub fn set_keyboard_resizes_viewport(resizes: bool) { KEYBOARD_RESIZES_VIEWPORT.set(resizes); }
+/// Whether the host currently shrank the layout viewport for an open on-screen software keyboard
+/// (in which case [`keyboard_inset`] stays `0.0` to avoid double-padding).
+pub fn keyboard_resizes_viewport() -> bool { KEYBOARD_RESIZES_VIEWPORT.get() }
 pub fn set_permanent_cpu_canvas(on: bool) { PERMANENT_CPU_CANVAS.set(on); }
 /// Pushes this frame's native accessibility activity (`Cx::a11y_active`) for lower UI crates.
 pub fn set_a11y_active(active: bool) { A11Y_ACTIVE.set(active); }
@@ -611,7 +627,7 @@ pub fn activity_ring_static(p: &Pal, size: f32) -> El {
         .label(rune::labels::label(rune::Label::Loading))
         .size(size, size)
         .pixel_snap(false)
-        .dot_cycle(rune::DotCycle { view: 16.0, color: busy_ink(&k), fps: 1.0, dots: STATIC_RADAR_DOTS })
+        .dot_cycle(rune::DotCycle { view: 16.0, color: busy_ink(&k), fps: 1.0, dots: STATIC_RADAR_DOTS, essential: false })
         .key("ring")
 }
 

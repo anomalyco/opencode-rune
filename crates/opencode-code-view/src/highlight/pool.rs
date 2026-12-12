@@ -41,6 +41,7 @@ struct SessionMeta {
     lang: &'static str,
     content_id: u64,
     base_line: u32,
+    web_gen: u64,
     last_touch: u64,
 }
 
@@ -78,9 +79,10 @@ impl PoolState {
     }
 
     pub(super) fn matches(&self, key: SessionKey, lang: &'static str, content_id: u64, base_line: u32) -> bool {
-        self.meta
-            .get(&key)
-            .is_some_and(|m| m.lang == lang && m.content_id == content_id && m.base_line == base_line)
+        let ready_gen = rune_kit::syntax::web_ready_generation();
+        self.meta.get(&key).is_some_and(|m| {
+            m.lang == lang && m.content_id == content_id && m.base_line == base_line && m.web_gen == ready_gen
+        })
     }
 
     pub(super) fn has_newer(&self, key: SessionKey, content_id: u64) -> bool {
@@ -129,7 +131,16 @@ impl PoolState {
         let mut evicted = Vec::new();
         self.pool.put_session(key, session, &mut evicted);
         self.sync_evicted(evicted, dropped);
-        self.meta.insert(key, SessionMeta { lang, content_id, base_line, last_touch: touch });
+        self.meta.insert(
+            key,
+            SessionMeta {
+                lang,
+                content_id,
+                base_line,
+                web_gen: rune_kit::syntax::web_ready_generation(),
+                last_touch: touch,
+            },
+        );
         true
     }
 
@@ -344,6 +355,15 @@ pub(crate) fn remove_if_content(key: SessionKey, content_id: u64) { cancel_and_f
 pub fn sweep_syntax_pool(full_rest: bool) {
     if full_rest {
         let cancelled = cancel_jobs(CancelFilter::All, POOL.get().is_some());
+        #[cfg(target_arch = "wasm32")]
+        let cleared_or_contended = POOL.get().is_some()
+            && try_lock_pool_drained().is_none_or(|(mut state, mut dropped)| {
+                let cleared = !dropped.is_empty() || state.clear_into(&mut dropped);
+                drop(state);
+                drop(dropped);
+                cleared
+            });
+        #[cfg(not(target_arch = "wasm32"))]
         let cleared_or_contended = POOL.get().is_some()
             && try_with_pool_off_ui(|state, dropped| !dropped.is_empty() || state.clear_into(dropped))
                 .unwrap_or(true);

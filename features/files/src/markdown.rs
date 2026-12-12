@@ -1,5 +1,5 @@
 //! Markdown files read as prose in the file viewer: drawn with the replies' renderer and look,
-//! virtualized by verified top-level document structure above [`MIN_VIRTUAL_BLOCKS`], with a
+//! virtualized by verified document structure and rendering cost, with a
 //! toolbar toggle to the source, ⌘F over the rendered text, and persisted wrap defaults.
 
 mod actions;
@@ -33,7 +33,7 @@ use cache::PreparedDoc;
 pub const READ_W: f32 = 720.0;
 
 /// Bigger Markdown files open as source by default (`PreviewMode::Auto`), while explicit
-/// `Preview` renders documents of any size with block virtualization above [`MIN_VIRTUAL_BLOCKS`].
+/// `Preview` renders documents of any size with cost-based block virtualization.
 pub use opencode_code_view::data::RENDER_LIMIT;
 
 /// Storage namespace for persisted per-kind line wrap preferences.
@@ -113,6 +113,7 @@ pub struct MdView {
     /// Kit's pick, rendered (`Preview`) or source (`Source`); `Auto` is rendered up to [`RENDER_LIMIT`].
     pub mode: PreviewMode,
     applied: String,
+    applied_mermaid_gen: u64,
     /// Matches in the rendered body (`frontmatter::split`'s `body`), not the file's text.
     pub matches: Vec<Vec<Range<usize>>>,
     pub active: usize,
@@ -126,6 +127,7 @@ impl MdView {
     /// `mode` and `properties`.
     pub(crate) fn clear_find(&mut self) {
         self.applied.clear();
+        self.applied_mermaid_gen = 0;
         self.matches.clear();
         self.active = 0;
         if let Some(id) = self.virtual_slot.take() {
@@ -319,9 +321,7 @@ pub(super) struct MdSliceOpts<M> {
     pub join_outer_selection: bool,
 }
 
-/// Shared `rune_kit::Markdown` builder used by both the flat path (`< MIN_VIRTUAL_BLOCKS`) and
-/// each mounted virtual row (`>= MIN_VIRTUAL_BLOCKS`), ensuring 100% identical link, tooltip,
-/// verified inline-code path, selection, and wrapping semantics.
+/// Both eager documents and virtual rows use the same links, tooltips, selection and wrapping.
 pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
     p: &Pal,
     sid: &str,
@@ -411,6 +411,7 @@ pub fn rendered<H: FilesHost + 'static>(
                     opencode_ui::readability::stamp(),
                     opencode_i18n::locale().id(),
                     crate::link_tip::version(),
+                    (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
                     find_ver,
                     paths.map(|c| c.rev),
                     shown,

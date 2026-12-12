@@ -398,15 +398,23 @@ pub fn rename_field(p: &Pal, field: &TextEdit, style: TextStyle) -> El {
         .child(input)
 }
 
-pub fn new_group_for(s: &mut App, key: String) {
+pub fn new_group_for(s: &mut App, key: String) -> Option<String> {
+    let mut created = None;
     update(s, |doc| {
+        let id = opencode_kit::client::session_id();
         let group = NavGroup {
-            id: opencode_kit::client::session_id(),
+            id: id.clone(),
             name: doc.next_name(),
             color: doc.next_color(),
         };
-        doc.create_group(group, &[key])
+        if doc.create_group(group, &[key]) {
+            created = Some(id);
+            true
+        } else {
+            false
+        }
     });
+    created
 }
 
 /// Visual swatch tint for a manual group's color token (matching `pinned_area.rs:33-45`).
@@ -451,11 +459,54 @@ pub fn group_menu_lines(s: &App, key: &str) -> Vec<Line> {
     }]
 }
 
+fn reveal_grouped(s: &mut App, key: &str, group_id: &str, tx: &mut Tx) {
+    {
+        let collapsed = &mut super::state_mut(s).collapsed;
+        collapsed.remove(&format!("group:{group_id}"));
+        collapsed.remove(&format!("tabgroup:{group_id}"));
+    }
+    match s.nav_surface() {
+        crate::tabs::actions::NavSurface::NewNavSessions => {
+            super::list::reveal_in_group(s, key, group_id, tx);
+        }
+        crate::tabs::actions::NavSurface::NewNavTabs
+            if s.settings.new_navigation.tab_position
+                == opencode_feature_settings::new_navigation::TabPosition::Side =>
+        {
+            let mut buf = String::new();
+            let uid = s
+                .tabs
+                .iter()
+                .find(|t| {
+                    !t.is_draft()
+                        && s.tab_in_strip(t)
+                        && !crate::tabs::pins::holds(s, t)
+                        && nav_key_in(&mut buf, &t.server, &t.id) == key
+                })
+                .map(|t| t.uid());
+            // Reveal the group's heading first, then the tab's direct `nav-tabs-scroll` anchor so
+            // both the group label and added tab appear together when they fit (and the added tab
+            // stays visible even in groups taller than the viewport). Also reveal `t-{uid}` inside
+            // the group's nested `TabStrip` scroll container.
+            tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tabgrp-hdr-{group_id}"));
+            if let Some(uid) = uid {
+                tx.scroll_into_view_in("nav-tabs-scroll", format!("nav-tab-anchor-{uid}"));
+                tx.scroll_into_view_in("nav-tabs-scroll", format!("t-{uid}"));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Handles a picked menu item emitted by [`group_menu_lines`].
-pub fn run_group_menu(s: &mut App, key: &str, menu_id: &str) -> bool {
+pub fn run_group_menu(s: &mut App, key: &str, menu_id: &str, tx: &mut Tx) -> bool {
     let Some(rest) = menu_id.strip_prefix("navgrp:") else { return false };
     match rest {
-        "new" => new_group_for(s, key.to_owned()),
+        "new" => {
+            if let Some(gid) = new_group_for(s, key.to_owned()) {
+                reveal_grouped(s, key, &gid, tx);
+            }
+        }
         "out" => update(s, |d| d.assign_group(key, None)),
         _ => match rest.strip_prefix("in:") {
             Some(gid) => {
@@ -463,7 +514,14 @@ pub fn run_group_menu(s: &mut App, key: &str, menu_id: &str) -> bool {
                 if already {
                     update(s, |d| d.assign_group(key, None));
                 } else {
-                    update(s, |d| d.assign_group(key, Some(gid)));
+                    let mut assigned = false;
+                    update(s, |d| {
+                        assigned = d.assign_group(key, Some(gid));
+                        assigned
+                    });
+                    if assigned {
+                        reveal_grouped(s, key, gid, tx);
+                    }
                 }
             }
             None => return false,
@@ -532,11 +590,11 @@ pub fn tab_menu_lines(s: &App, uid: &str) -> Vec<Line> {
 }
 
 /// Executes a New navigation tab context menu item (`SessionMenuHost::run_tab_menu_extra`).
-pub fn run_tab_menu(s: &mut App, uid: &str, menu_id: &str) -> bool {
+pub fn run_tab_menu(s: &mut App, uid: &str, menu_id: &str, tx: &mut Tx) -> bool {
     let Some(t) = s.tab(uid) else { return false };
     if t.is_draft() {
         return false;
     }
     let key = nav_key(&t.server, &t.id);
-    run_group_menu(s, &key, menu_id)
+    run_group_menu(s, &key, menu_id, tx)
 }

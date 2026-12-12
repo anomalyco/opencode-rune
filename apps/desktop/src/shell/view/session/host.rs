@@ -102,13 +102,8 @@ impl session_view::TimelineHost for App {
     fn retry_turn_diff(&mut self, session: &str, from: &str) {
         self.turn_diffs.retry(session, from);
     }
-    fn script_file_fallback(
-        &self,
-        session: &str,
-        msg: &str,
-        path: &str,
-        request_load: bool,
-    ) -> session_view::ScriptFileFallback<'_> {
+    fn record_cache_lookup(&self, hit: bool) { crate::shell::perf::record_timeline_cache(self, hit); }
+    fn script_file_fallback(&self, session: &str, msg: &str, path: &str, request_load: bool) -> session_view::ScriptFileFallback<'_> {
         use opencode_code_view::Content;
         use session_view::ScriptFileFallback;
 
@@ -408,14 +403,14 @@ impl session_view::TimelineHost for App {
     fn reply_video_source(&self, session: &str, url: &str) -> Option<String> {
         crate::files::reply::video(self, session, url)
     }
-    fn load_reply_video(&mut self, session: &str, url: &str, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_video(self, session, url)
+    fn load_reply_video(&mut self, key: &session_view::media::ClipKey, token: u64, url: &str, _tx: &mut Tx) -> session_view::media::ReplyMediaLoad {
+        crate::files::reply::load_video(self, key, token, url)
     }
     fn reply_media_sources(&self, session: &str, files: &[(&str, Option<&str>)], lookup: bool) -> Vec<Option<String>> {
         crate::files::reply::media_sources(self, session, files, lookup)
     }
-    fn load_reply_media(&mut self, session: &str, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> Option<String> {
-        crate::files::reply::load_media(self, session, path, folder, lookup)
+    fn load_reply_media(&mut self, kind: session_view::media::ClipKind, key: &session_view::media::ClipKey, token: u64, path: &str, folder: Option<&str>, lookup: bool, _tx: &mut Tx) -> session_view::media::ReplyMediaLoad {
+        crate::files::reply::load_media(self, kind, key, token, path, folder, lookup)
     }
     fn context_menu(&mut self, at: session_view::images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
         popup::context::open(self, at, press, tx);
