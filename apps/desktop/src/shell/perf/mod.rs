@@ -7,7 +7,7 @@
 //! - Stored per-window in [`PERF`] (`opencode_kernel::StateSlots`), adding zero fields to `App`.
 //! - Zero idle overhead invariant: every window starts closed with zero `SamplingLease`s, a
 //!   disabled `FrameGate`, zero timers, zero wakes, zero mutex locks, and zero allocations.
-//! - Retains app-specific [`spans`] (15 `HOST_SPAN_NAMES`), export-only `breakdown` (21 `app.*`
+//! - Retains app-specific [`spans`] (16 `HOST_SPAN_NAMES`), export-only `breakdown` (`app.*`
 //!   keys), conditional Linux `mimalloc` arena gauges via `PerfAttribution`, `rune.perf.v1` JSON
 //!   trace export, and `ui.perfChart` / `Diagnostics.Perf*` compatibility for third-party plugins.
 
@@ -44,7 +44,7 @@ use rune_perf_monitor::{CacheCounts, HostSpanHandle, MonitorConfig};
 pub use self::export::start_export;
 pub use self::lifecycle::{apply_control, on_close, on_rest, on_visibility, poll, toggle};
 pub(crate) use self::panel::{PluginLiveChart, live_chart_source};
-pub use self::panel::{dep_version, perf_theme, pub_version, render_edge, snapshot_for_window};
+pub use self::panel::{dep_version, outer_extent, perf_theme, pub_version, render_edge, snapshot_for_window};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use self::pose::on_frame_drawn;
 use self::process::AllocatorStats;
@@ -117,7 +117,8 @@ pub(super) enum CapturedMaintenance {
 }
 
 /// Per-window slot holding this window's isolated native performance monitor state.
-pub static PERF: Slot<WindowPerf> = Slot::new();
+/// Uses a split tracked cell so steady-state live polls mutate without bumping reactive epochs.
+pub static PERF: Slot<WindowPerf> = Slot::new_untracked_mut();
 
 fn new_panel_state() -> PerfPanelState {
     let config = MonitorConfig::default();
