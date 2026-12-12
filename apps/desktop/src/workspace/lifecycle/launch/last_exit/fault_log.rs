@@ -1,16 +1,15 @@
-//! Bounded, allocation-free panic diagnostic formatter for `<logs>/last-fault.txt`.
+//! Bounded, allocation-free, lock-free panic diagnostic formatter for `<logs>/last-fault.txt`.
 //!
-//! Writes a single bounded line containing the build version, UTC timestamp, sanitized source
-//! location (`file:line:col`), and truncated single-line panic message so `Export Logs`
-//! (`lastFaultLogPresent`) always captures main-thread Rust panics across macOS, Linux, and
-//! Windows without leaking local user home directories or session content.
+//! Writes only non-sensitive structural metadata (build version, sanitized source location
+//! `file:line:col`, and payload kind `static`/`dynamic`/`other`) so `Export Logs`
+//! (`lastFaultLogPresent`) captures main-thread Rust panics across macOS, Linux, and Windows
+//! without ever writing runtime panic payload strings, session text, or local user paths.
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const MAX_LINE_BYTES: usize = 512;
+const MAX_LINE_BYTES: usize = 256;
 const MAX_FILE_BYTES: usize = 160;
-const MAX_MSG_BYTES: usize = 256;
 const MAX_PANIC_LOGS: u32 = 8;
 
 static PANIC_LOGS: AtomicU32 = AtomicU32::new(0);
@@ -51,51 +50,6 @@ impl FixedBuf {
         self.push_bytes(&digits[at..]);
     }
 
-    fn push_padded(&mut self, v: i64, width: usize) {
-        let mut digits = [b'0'; 20];
-        let mut left = v.max(0) as u64;
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (left % 10) as u8;
-            left /= 10;
-            if left == 0 {
-                break;
-            }
-        }
-        let start = at.min(digits.len().saturating_sub(width));
-        self.push_bytes(&digits[start..]);
-    }
-
-    fn push_iso_utc(&mut self, ms: i64) {
-        let ms = ms.max(0);
-        let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
-        // Howard Hinnant's civil_from_days.
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = yoe + era * 400 + i64::from(m <= 2);
-        self.push_padded(y, 4);
-        self.push_bytes(b"-");
-        self.push_padded(m, 2);
-        self.push_bytes(b"-");
-        self.push_padded(d, 2);
-        self.push_bytes(b"T");
-        self.push_padded(rem / 3_600_000, 2);
-        self.push_bytes(b":");
-        self.push_padded(rem / 60_000 % 60, 2);
-        self.push_bytes(b":");
-        self.push_padded(rem / 1000 % 60, 2);
-        self.push_bytes(b".");
-        self.push_padded(rem % 1000, 3);
-        self.push_bytes(b"Z");
-    }
-
     fn push_sanitized(&mut self, s: &str, max_bytes: usize) {
         let mut written = 0usize;
         let mut enc = [0u8; 4];
@@ -118,8 +72,8 @@ impl FixedBuf {
     }
 }
 
-/// Strips any local home/prefix from an absolute compile-time panic file path so `<logs>/last-fault.txt`
-/// retains `crate/src/file.rs` without exposing local usernames.
+/// Strips any local prefix from an absolute compile-time panic file path so `<logs>/last-fault.txt`
+/// retains only a workspace/crate-relative path (or basename) and never exposes local directories.
 fn sanitize_location_file(raw: &str) -> &str {
     for marker in [
         ".cargo/registry/src/",
@@ -146,15 +100,9 @@ fn sanitize_location_file(raw: &str) -> &str {
             return &raw[pos + 1..];
         }
     }
-    // Fallback: keep at most the last 3 path components so local home folders are never written.
-    let mut cuts = 0usize;
-    for (idx, b) in raw.bytes().enumerate().rev() {
-        if b == b'/' || b == b'\\' {
-            cuts += 1;
-            if cuts == 3 {
-                return &raw[idx + 1..];
-            }
-        }
+    // Fallback for any other absolute path: basename only, never parent folders.
+    if let Some(pos) = raw.rfind(['/', '\\']) {
+        return &raw[pos + 1..];
     }
     raw
 }
@@ -166,19 +114,17 @@ pub(super) fn write_panic(info: &std::panic::PanicHookInfo<'_>) {
     if ok.is_err() {
         return;
     }
-    let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-        *s
-    } else if let Some(s) = info.payload().downcast_ref::<String>() {
-        s.as_str()
+    let payload_kind = if info.payload().is::<&str>() {
+        "static"
+    } else if info.payload().is::<String>() {
+        "dynamic"
     } else {
-        "<non-string panic payload>"
+        "other"
     };
     let mut out = FixedBuf::new();
     out.push_str("opencode-rune ");
     out.push_str(crate::updater::build_version());
-    out.push_str(": panic [");
-    out.push_iso_utc(crate::wall_ms());
-    out.push_str("] at ");
+    out.push_str(": main panic at ");
     match info.location() {
         Some(loc) => {
             out.push_sanitized(sanitize_location_file(loc.file()), MAX_FILE_BYTES);
@@ -189,8 +135,9 @@ pub(super) fn write_panic(info: &std::panic::PanicHookInfo<'_>) {
         }
         None => out.push_str("<unknown>"),
     }
-    out.push_str(": ");
-    out.push_sanitized(msg, MAX_MSG_BYTES);
+    out.push_str(" (payload=");
+    out.push_str(payload_kind);
+    out.push_str(")");
     let (buf, len) = out.finish();
     super::os::write_fault_log_file(&buf[..len]);
 }

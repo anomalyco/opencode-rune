@@ -13,7 +13,7 @@ use std::cell::UnsafeCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use super::super::imp::{TERMINAL_RECORDED, TENTATIVE_PANIC, record_fault_signal};
+use super::super::imp::record_fault_signal;
 use super::super::{
     FLAG_OS_EXCEPTION, RECORD_BYTES, SKIP_BYTES, SKIP_MAGIC, TAG_FATAL, TAG_OUT_OF_MEMORY,
     TAG_STACK_OVERFLOW, encode_record,
@@ -338,11 +338,16 @@ fn open_fault_log_raw(try_mkdir: bool) -> libc::c_int {
     }
 }
 
-pub(in super::super) fn write_fault_log_file(text: &[u8]) {
+/// Pre-creates `<logs>` once off the UI thread during `open_once()` so panic and signal
+/// handlers never call `create_dir_all` or touch `OnceLock`.
+pub(in super::super) fn prepare_fault_log_dir() {
     if let Some(dir) = LOGS_DIR.get() {
         std::fs::create_dir_all(dir).ok();
     }
-    let fd = open_fault_log_raw(false);
+}
+
+pub(in super::super) fn write_fault_log_file(text: &[u8]) {
+    let fd = open_fault_log_raw(true);
     if fd >= 0 {
         write_all_raw(fd, text);
         // SAFETY: `fd` was just opened by `open_fault_log_raw` and is closed once here.
@@ -418,19 +423,15 @@ extern "C" fn on_fatal_signal(
     _ucontext: *mut core::ffi::c_void,
 ) {
     let addr = siginfo_fault_addr(info);
-    if sig == libc::SIGABRT && TENTATIVE_PANIC.load(Ordering::Acquire) {
-        TERMINAL_RECORDED.store(true, Ordering::Release);
+    let (short, avail) = commit_short_and_avail();
+    let tag = if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && is_stack_overflow_addr(addr) {
+        if short { TAG_OUT_OF_MEMORY } else { TAG_STACK_OVERFLOW }
+    } else if sig == libc::SIGABRT && short {
+        TAG_OUT_OF_MEMORY
     } else {
-        let (short, avail) = commit_short_and_avail();
-        let tag = if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && is_stack_overflow_addr(addr) {
-            if short { TAG_OUT_OF_MEMORY } else { TAG_STACK_OVERFLOW }
-        } else if sig == libc::SIGABRT && short {
-            TAG_OUT_OF_MEMORY
-        } else {
-            TAG_FATAL
-        };
-        record_fault_signal(tag, FLAG_OS_EXCEPTION, sig as u32, 0, avail);
-    }
+        TAG_FATAL
+    };
+    record_fault_signal(tag, FLAG_OS_EXCEPTION, sig as u32, 0, avail);
     write_signal_fault_log(sig, addr);
     // Restore default disposition via async-signal-safe `sigaction(sig, SIG_DFL)` (belt-and-
     // suspenders on top of `SA_RESETHAND`). For kernel-generated synchronous faults (positive

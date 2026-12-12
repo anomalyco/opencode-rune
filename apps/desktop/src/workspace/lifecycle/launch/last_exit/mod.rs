@@ -196,8 +196,9 @@ mod imp {
     use super::os::{
         EncodedPaths, LeaseProbe, arm_fault_log, close_raw, commit_short_and_avail,
         encode_fault_record, install_os_hooks, into_raw_fd, is_valid_raw_fd, open_file,
-        open_raw_emergency, pid_alive, raw_pid, read_raw, reserve_main_stack_guarantee,
-        try_lock_profile_lease, write_raw, write_raw_truncate_emergency, write_skip_sentinel,
+        open_raw_emergency, pid_alive, prepare_fault_log_dir, raw_pid, read_raw,
+        reserve_main_stack_guarantee, try_lock_profile_lease, write_raw,
+        write_raw_truncate_emergency, write_skip_sentinel,
     };
     use super::{
         Effect, Event, FLAG_HEAP_ALLOC, FLAG_PANIC, PollPrevious, Previous, RECORD_BYTES,
@@ -210,8 +211,7 @@ mod imp {
     static STATE: Mutex<State> = Mutex::new(State::Unopened);
     static RECORD_FD: AtomicIsize = AtomicIsize::new(-1);
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    pub(super) static TERMINAL_RECORDED: AtomicBool = AtomicBool::new(false);
-    pub(super) static TENTATIVE_PANIC: AtomicBool = AtomicBool::new(false);
+    static TERMINAL_RECORDED: AtomicBool = AtomicBool::new(false);
     static TENTATIVE_WRITES: AtomicU32 = AtomicU32::new(0);
     const MAX_TENTATIVE_PANICS: u32 = 8;
     /// Pre-resolved profile ownership flags read lock-free inside POSIX signal handlers
@@ -434,6 +434,7 @@ mod imp {
         if let Some(parent) = Path::new(&paths.record).parent() {
             std::fs::create_dir_all(parent).ok();
         }
+        prepare_fault_log_dir();
         let Ok(mut file) = open_file(&paths.record) else { return };
         let mut raw = [0u8; RECORD_BYTES];
         let read_all = file.read(&mut raw).ok() == Some(RECORD_BYTES);
@@ -453,18 +454,18 @@ mod imp {
         }
         let next_seq = prev_seq.wrapping_add(1);
         SEQ.store(next_seq, Ordering::Release);
-        PREV_LOADED.store(true, Ordering::Release);
         let effect = {
             let mut guard = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             step(&mut guard, Event::Opened { seq: next_seq, previous })
         };
         if let Some(Effect::WriteRunning { seq }) = effect {
             let fd = into_raw_fd(file);
-            RECORD_FD.store(fd, Ordering::Release);
-            if !TERMINAL_RECORDED.load(Ordering::Acquire) && !TENTATIVE_PANIC.load(Ordering::Acquire) {
+            if !TERMINAL_RECORDED.load(Ordering::Acquire) {
                 let buf = encode_record(TAG_RUNNING, 0, 0, raw_pid(), 0, u64::MAX, seq, 0, 0);
                 write_raw(fd, &buf);
             }
+            RECORD_FD.store(fd, Ordering::Release);
+            PREV_LOADED.store(true, Ordering::Release);
             if matches!(previous, Previous::Ended { .. }) {
                 crate::storage::wake_all();
             }
@@ -490,26 +491,6 @@ mod imp {
                 }
                 let buf = encode_record(TAG_CLEAN, 0, 0, raw_pid(), 0, u64::MAX, seq, 0, 0);
                 write_raw(fd, &buf);
-                TENTATIVE_PANIC.store(false, Ordering::Release);
-            }
-        } else if TENTATIVE_PANIC.load(Ordering::Acquire)
-            && !TERMINAL_RECORDED.load(Ordering::Acquire)
-            && !is_blocked_by_peer(opencode_storage::holds_profile())
-        {
-            // A caught panic wrote a tentative fault record before `open_once()` ran; overwrite it
-            // with `Clean` so an early clean quit never triggers a false crash banner.
-            let fd = open_raw_emergency();
-            if is_valid_raw_fd(fd) {
-                if !TERMINAL_RECORDED.load(Ordering::Acquire) {
-                    if let Some(paths) = PATHS.get() {
-                        std::fs::remove_file(&paths.skip).ok();
-                    }
-                    let seq = SEQ.load(Ordering::Acquire).max(1);
-                    let buf = encode_record(TAG_CLEAN, 0, 0, raw_pid(), 0, u64::MAX, seq, 0, 0);
-                    write_raw(fd, &buf);
-                    TENTATIVE_PANIC.store(false, Ordering::Release);
-                }
-                close_raw(fd);
             }
         }
     }
@@ -604,7 +585,10 @@ mod imp {
                 return;
             }
         } else {
-            if TERMINAL_RECORDED.load(Ordering::Acquire) {
+            // Never let a tentative (potentially caught) panic overwrite the previous session's
+            // `last-exit.bin` before `open_once()` has read it; uncaught main-thread panics still
+            // record and latch via `MainUnwindGuard` (`terminal = true`).
+            if TERMINAL_RECORDED.load(Ordering::Acquire) || !PREV_LOADED.load(Ordering::Acquire) {
                 return;
             }
             let ok = TENTATIVE_WRITES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -684,14 +668,11 @@ mod imp {
             session_hash,
             consecutive,
         );
-        if !terminal {
-            if TERMINAL_RECORDED.load(Ordering::Acquire) {
-                if opened_temp {
-                    close_raw(fd);
-                }
-                return;
+        if !terminal && TERMINAL_RECORDED.load(Ordering::Acquire) {
+            if opened_temp {
+                close_raw(fd);
             }
-            TENTATIVE_PANIC.store(true, Ordering::Release);
+            return;
         }
         if use_truncate_write {
             write_raw_truncate_emergency(&buf);

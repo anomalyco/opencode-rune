@@ -420,7 +420,6 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
                 crate::windows::quit_saved(&s.window.id);
                 return;
             }
-            s.window.quit_closed = true;
             if !s.window.is_settings() {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
@@ -445,9 +444,6 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             s.save_on_quit();
         })
         .on_close(|s, _| {
-            if s.window.quit_closed {
-                return;
-            }
             let is_quit = !s.window.is_settings() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
             if is_quit {
                 crate::plugin_host::on_app_before_quit(Some(s));
@@ -479,7 +475,9 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
                 crate::notifications::quitting(s);
             }
             s.save_on_close();
-            s.window.quit_closed = true;
+            if is_quit {
+                s.window.quit_closed = true;
+            }
         })
         .on_rest(crate::App::rest);
     let mut spec = WindowSpec::from_app(format!("window-{id}"), app)

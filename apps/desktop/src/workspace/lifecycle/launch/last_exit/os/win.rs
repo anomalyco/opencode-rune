@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use super::super::imp::{PATHS, TERMINAL_RECORDED, TENTATIVE_PANIC, record_fault};
+use super::super::imp::{PATHS, record_fault};
 use super::super::{
     FLAG_OS_EXCEPTION, RECORD_BYTES, SKIP_BYTES, SKIP_MAGIC, TAG_FATAL, TAG_OUT_OF_MEMORY,
     TAG_STACK_OVERFLOW, encode_record,
@@ -142,6 +142,8 @@ pub(in super::super) fn arm_fault_log(logs: Option<PathBuf>) {
     super::super::place::arm(logs);
 }
 
+pub(in super::super) fn prepare_fault_log_dir() {}
+
 pub(in super::super) fn write_fault_log_file(text: &[u8]) {
     super::super::place::write_file(text);
 }
@@ -158,10 +160,6 @@ extern "C" fn on_sigabrt(_sig: i32) {
     push(crate::updater::build_version().as_bytes());
     push(b": fatal signal SIGABRT(22)\n");
     super::super::place::write_file(&line[..len]);
-    if TENTATIVE_PANIC.load(Ordering::Acquire) {
-        TERMINAL_RECORDED.store(true, Ordering::Release);
-        return;
-    }
     let (short, avail) = commit_short_and_avail();
     let tag = if short { TAG_OUT_OF_MEMORY } else { TAG_FATAL };
     record_fault(tag, FLAG_OS_EXCEPTION, 0xC000_0409, 0, avail, true);
