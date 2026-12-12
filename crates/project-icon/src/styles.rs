@@ -2,7 +2,9 @@
 //! built from the palette's avatar colours, and drawn on the CPU into a rounded tile at the
 //! device size it shows at.
 
-use rune::Color;
+use std::collections::HashMap;
+
+use rune::{Color, Image};
 
 use crate::Palette;
 use crate::pixels::Buf;
@@ -479,4 +481,90 @@ fn quilt(h: u64, x: f32, y: f32) -> f32 {
     let (fx, fy) = (gx.fract(), gy.fract());
     let gap = 0.08;
     if fx < gap || fx > 1.0 - gap || fy < gap || fy > 1.0 - gap { 0.0 } else { 1.0 }
+}
+
+/// Seed identity for a rasterized mark tile in [`crate::Icons::marks`].
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) enum MarkSeed {
+    /// Single-character `Style::Desktop` monogram initial (zero heap allocation on lookup).
+    Initial(char),
+    /// Project name/id seed for procedural styles (`Gradient`, `Mesh`, `Pixel`, ...).
+    Seed(String),
+}
+
+/// Cache key for a rasterized mark tile in [`crate::Icons::marks`].
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) struct MarkKey {
+    pub(crate) seed: MarkSeed,
+    pub(crate) dark: bool,
+    /// Chosen avatar colour (`0..8`) or neutral (`8`).
+    pub(crate) variant: usize,
+    /// Tile side in device pixels.
+    pub(crate) px: u32,
+    /// Quantized display scale (`(scale * 100.0).round() as u32`) so `0.5 pt` rims and shadows match.
+    pub(crate) scale_q: u32,
+    /// Look `(style, saturation_q, grain_q)`.
+    pub(crate) look: (Style, i32, i32),
+    /// Packed RGBA8 palette colours so theme switches never reuse stale colours.
+    pub(crate) colors: [u32; 2],
+}
+
+/// Bounded LRU cache of rasterized mark tiles (strictly capped at [`crate::MAX_MARKS`]).
+#[derive(Default)]
+pub(crate) struct Marks {
+    entries: HashMap<MarkKey, (u64, Image)>,
+    tick: u64,
+}
+
+impl Marks {
+    pub(crate) fn touch(&mut self, key: &MarkKey) -> Option<Image> {
+        let (stamp, img) = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        *stamp = self.tick;
+        Some(img.clone())
+    }
+
+    pub(crate) fn insert(&mut self, key: MarkKey, img: Image) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if self.entries.len() >= crate::MAX_MARKS && !self.entries.contains_key(&key) {
+            // Evict the oldest quarter (LRU) so hot sidebar tiles stay resident without thrashing.
+            let target = crate::MAX_MARKS * 3 / 4;
+            let drop_count = self.entries.len().saturating_sub(target);
+            let mut by_age: Vec<u64> = self.entries.values().map(|(t, _)| *t).collect();
+            if drop_count > 0 && drop_count < by_age.len() {
+                let (_, cutoff, _) = by_age.select_nth_unstable(drop_count);
+                let cutoff = *cutoff;
+                self.entries.retain(|_, (t, _)| *t >= cutoff);
+            }
+            if self.entries.len() >= crate::MAX_MARKS {
+                self.entries.clear();
+            }
+            if self.entries.capacity() > crate::MAX_MARKS.saturating_mul(2) {
+                self.entries.shrink_to(crate::MAX_MARKS);
+            }
+        }
+        self.entries.insert(key, (tick, img));
+    }
+
+    pub(crate) fn estimated_bytes(&self, add_image: &mut impl FnMut(&Image) -> usize) -> usize {
+        let mut total = self
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MarkKey>() + std::mem::size_of::<(u64, Image)>() + 1);
+        for (k, (_, img)) in &self.entries {
+            let seed_bytes = match &k.seed {
+                MarkSeed::Initial(_) => 0,
+                MarkSeed::Seed(s) => s.capacity(),
+            };
+            total = total.saturating_add(seed_bytes).saturating_add(add_image(img));
+        }
+        total
+    }
+}
+
+pub(crate) fn pack_color(c: Color) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let qc = |v: f32| q(crate::pixels::enc(v));
+    (qc(c.r) << 24) | (qc(c.g) << 16) | (qc(c.b) << 8) | q(c.a)
 }
