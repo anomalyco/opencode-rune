@@ -54,7 +54,7 @@ pub(in crate::mac) fn current_app_is_active() -> bool {
 /// `lsd`'s 2–6 ms reap window, so the first check sees `nil` and returns in ~0.05 ms without
 /// initializing `NSWorkspace.runningApplications`.
 pub fn drain_prev_pid_asn(prev_pid: u32) {
-    if prev_pid == 0 {
+    if prev_pid == 0 || prev_pid == std::process::id() {
         return;
     }
     let deadline = Instant::now() + PREV_PID_DRAIN_TIMEOUT;

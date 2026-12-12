@@ -622,6 +622,8 @@ pub fn run_native() {
     // Drive's run has no window: none of a window launch's platform hooks (the Mac app's launch,
     // the notification identity, the GPU/font warm-ups, the app icon) apply.
     if drive {
+        #[cfg(target_os = "macos")]
+        launch::update_ready::signal_first_frame_ready();
         return launch::drive::run();
     }
     telemetry::startup("launch.platform", rune_mac::launch);
@@ -652,6 +654,12 @@ pub fn run_native() {
         windows::launch();
         launch::quit_last();
         return;
+    }
+    // Non-realtime headless runs intentionally skip live window presentation; signal ready now
+    // so an update relaunch carrying headless CLI flags never triggers a false rollback.
+    #[cfg(target_os = "macos")]
+    if !realtime() {
+        launch::update_ready::signal_first_frame_ready();
     }
     // The harness's `--realtime` probes launch as a window does: the server's first reads
     // wait for `on_ready`, which only a realtime run calls (after its first frame).
@@ -698,6 +706,8 @@ pub fn run_native() {
             files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
+            #[cfg(target_os = "macos")]
+            launch::update_ready::signal_first_frame_ready();
             appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);

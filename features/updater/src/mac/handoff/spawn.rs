@@ -433,7 +433,7 @@ fn drain_pipe(
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EINTR) => continue,
-            Some(libc::EAGAIN | libc::EWOULDBLOCK) => return PipeDrain::WouldBlock,
+            Some(libc::EAGAIN) => return PipeDrain::WouldBlock,
             _ => return PipeDrain::Err(err),
         }
     }
@@ -554,42 +554,71 @@ fn fail_outcome(saw_main: bool, reason: String) -> WatchdogOutcome {
     }
 }
 
+fn try_reap(pid: libc::pid_t) -> Option<Option<libc::c_int>> {
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: non-blocking reap of our direct child `pid`.
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            return Some(Some(status));
+        }
+        if rc == 0 {
+            return None;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return Some(None),
+            _ => {
+                // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
+                let gone = unsafe { libc::kill(pid, 0) } != 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                return gone.then_some(None);
+            }
+        }
+    }
+}
+
+fn wait_until_reaped(pid: libc::pid_t, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if try_reap(pid).is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn reap_or_terminate(pid: libc::pid_t, prefix: &str) -> String {
-    let mut status: libc::c_int = 0;
-    // SAFETY: non-blocking reap of our direct child `pid`.
-    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    if waited == pid {
-        if libc::WIFSIGNALED(status) {
-            return format!("{prefix} (killed by signal {})", libc::WTERMSIG(status));
+    if let Some(status_opt) = try_reap(pid) {
+        if let Some(status) = status_opt {
+            if libc::WIFSIGNALED(status) {
+                return format!("{prefix} (killed by signal {})", libc::WTERMSIG(status));
+            }
+            if libc::WIFEXITED(status) {
+                return format!("{prefix} (exit code {})", libc::WEXITSTATUS(status));
+            }
+            return format!("{prefix} (status {status})");
         }
-        if libc::WIFEXITED(status) {
-            return format!("{prefix} (exit code {})", libc::WEXITSTATUS(status));
-        }
-        return format!("{prefix} (status {status})");
+        return prefix.to_owned();
     }
     terminate_hung_child(pid);
     prefix.to_owned()
 }
 
 fn terminate_hung_child(pid: libc::pid_t) {
-    let mut status: libc::c_int = 0;
-    // SAFETY: non-blocking check whether our direct child already exited.
-    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+    if try_reap(pid).is_some() {
         return;
     }
     // SAFETY: terminating our unresponsive direct child process.
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = Instant::now() + Duration::from_millis(150);
-    while Instant::now() < deadline {
-        // SAFETY: polling direct child exit after `SIGTERM`.
-        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != 0 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    if wait_until_reaped(pid, Duration::from_millis(150)) {
+        return;
     }
     // SAFETY: forceful kill of unresponsive direct child process after grace period.
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, &mut status, libc::WNOHANG);
-    }
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    // Confirm child exit/reap before returning so `rollback_swap` never races a dying process.
+    let _ = wait_until_reaped(pid, Duration::from_secs(2));
 }

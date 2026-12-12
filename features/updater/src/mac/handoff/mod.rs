@@ -37,6 +37,7 @@ use self::spawn::{SpawnPlan, WatchdogOutcome};
 use self::warm::WarmDone;
 
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const FALLBACK_SURVIVAL_WINDOW: Duration = Duration::from_millis(500);
 
 /// Intercepts `opencode-desktop --apply-update …` before `NSApplication` initializes and exits
 /// directly with the helper's status code. `data_dir` resolves the profile's data directory for
@@ -249,7 +250,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
             .filter(|arg| !arg.to_str().is_some_and(|s| s.starts_with("-psn_")))
             .collect();
         let ok = if force_nsworkspace_launch() {
-            relaunch_via_nsworkspace(&a, &swapped, &clean_args, "nsworkspace", warm_done.as_ref(), &mut timing)
+            relaunch_via_nsworkspace(&a, &swapped, &clean_args, "nsworkspace", false, warm_done.as_ref(), &mut timing)
         } else {
             relaunch_direct(&a, &swapped, &clean_args, warmed, warm_done.as_ref(), &mut timing)
         };
@@ -336,7 +337,7 @@ fn relaunch_direct(
         }
         WatchdogOutcome::FailedBeforeMain(reason) => {
             timing.log(&format!("direct posix_spawn failed before main ({reason}); falling back to NSWorkspace"));
-            relaunch_via_nsworkspace(a, swapped, clean_args, "nsworkspace_fallback", warm_done, timing)
+            relaunch_via_nsworkspace(a, swapped, clean_args, "nsworkspace_fallback", true, warm_done, timing)
         }
         WatchdogOutcome::FailedBeforeFirstFrame(reason) => {
             timing.log(&format!("replacement failed before Frame 1 ({reason}); rolling back to previous bundle"));
@@ -351,6 +352,7 @@ fn relaunch_via_nsworkspace(
     swapped: &bundle::Swapped,
     clean_args: &[OsString],
     via: &'static str,
+    verify_survival: bool,
     warm_done: Option<&WarmDone>,
     timing: &mut Timing,
 ) -> bool {
@@ -364,8 +366,18 @@ fn relaunch_via_nsworkspace(
     let log = |m: &str| timing.log(m);
     match ls_fallback::open_bundle_retrying(&a.dest, clean_args, !a.no_activate, a.wait, &log) {
         Ok(new_pid) => {
-            timing.launched_via = Some(via);
             timing.mark("helper.open_returned");
+            if verify_survival {
+                if let Err(why) = verify_pid_survives(new_pid, FALLBACK_SURVIVAL_WINDOW) {
+                    timing.log(&format!(
+                        "NSWorkspace fallback pid {new_pid} failed startup check ({why}); rolling back to previous bundle"
+                    ));
+                    rollback_and_reopen(a, swapped, clean_args, &why, warm_done, timing);
+                    return false;
+                }
+                timing.mark("helper.fallback_verified");
+            }
+            timing.launched_via = Some(via);
             timing.log(&format!("NSWorkspace launched {} (pid {new_pid})", a.dest.display()));
             timing.collect_warm(warm_done);
             timing.flush_json(true, None);
@@ -379,6 +391,97 @@ fn relaunch_via_nsworkspace(
     }
 }
 
+/// Verifies an `NSWorkspace`-launched replacement process survives `window` (or exits cleanly
+/// with status 0) via `kqueue(EVFILT_PROC, NOTE_EXIT | NOTE_EXITSTATUS)` before deleting the
+/// displaced previous bundle.
+fn verify_pid_survives(pid: i32, window: Duration) -> Result<(), String> {
+    if pid <= 0 {
+        return Err(format!("invalid replacement pid {pid}"));
+    }
+    let deadline = Instant::now() + window;
+    // SAFETY: `kqueue(2)` returns a new file descriptor or -1.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        while Instant::now() < deadline {
+            if pid_gone(pid as u32) {
+                return Err(format!("pid {pid} exited before survival check completed"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        return if pid_gone(pid as u32) {
+            Err(format!("pid {pid} exited before survival check completed"))
+        } else {
+            Ok(())
+        };
+    }
+
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: `kq` is an open kqueue fd and `&change` points to one initialized `kevent`.
+    let reg = unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if reg < 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: `kq` is an open file descriptor owned by this function.
+        unsafe { libc::close(kq) };
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Err(format!("pid {pid} exited immediately after launch"));
+        }
+        return Err(format!("could not monitor replacement pid {pid}: {err}"));
+    }
+
+    let outcome = loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break if pid_gone(pid as u32) {
+                Err(format!("pid {pid} exited without status during startup"))
+            } else {
+                Ok(())
+            };
+        }
+        let ts = libc::timespec {
+            tv_sec: rem.as_secs() as libc::time_t,
+            tv_nsec: rem.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: zeroed `libc::kevent` is valid as an out-parameter for `kevent(2)`.
+        let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: `kq` is valid; `out` and `ts` are valid pointers for one event with timeout.
+        let n = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, &ts) };
+        if n > 0 {
+            if (out.fflags & libc::NOTE_EXITSTATUS) != 0 {
+                let status = out.data as libc::c_int;
+                if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                    break Ok(());
+                }
+                if libc::WIFSIGNALED(status) {
+                    break Err(format!("pid {pid} crashed during startup (signal {})", libc::WTERMSIG(status)));
+                }
+                if libc::WIFEXITED(status) {
+                    break Err(format!("pid {pid} exited during startup (exit code {})", libc::WEXITSTATUS(status)));
+                }
+                break Err(format!("pid {pid} exited abnormally during startup (status {status})"));
+            }
+            break Err(format!("pid {pid} exited during startup with unknown status"));
+        }
+        if n == 0 {
+            continue;
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break Err(format!("kqueue survival wait failed: {}", io::Error::last_os_error()));
+    };
+
+    // SAFETY: `kq` is an open file descriptor closed once here.
+    unsafe { libc::close(kq) };
+    outcome
+}
+
 fn rollback_and_reopen(
     a: &Args,
     swapped: &bundle::Swapped,
@@ -387,14 +490,19 @@ fn rollback_and_reopen(
     warm_done: Option<&WarmDone>,
     timing: &mut Timing,
 ) {
+    // Persist the error receipt BEFORE reopening the restored bundle so it reads the failure on boot.
+    receipt::record_apply_failure(&a.updates, &a.version, reason);
     if let Err(rb_err) = bundle::rollback_swap(swapped, &a.dest) {
         timing.log(&format!("rollback also failed: {rb_err}"));
     } else {
         ls_fallback::ls_register_bundle(&a.dest);
         let log = |m: &str| timing.log(m);
-        ls_fallback::open_bundle_retrying(&a.dest, clean_args, !a.no_activate, a.wait, &log).ok();
+        if let Err(relaunch_err) =
+            ls_fallback::open_bundle_retrying(&a.dest, clean_args, !a.no_activate, a.wait, &log)
+        {
+            timing.log(&format!("reopening restored bundle after rollback failed: {relaunch_err}"));
+        }
     }
-    receipt::record_apply_failure(&a.updates, &a.version, reason);
     timing.collect_warm(warm_done);
     timing.flush_json(false, Some(reason));
 }

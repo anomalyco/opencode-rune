@@ -77,7 +77,7 @@ pub(crate) fn update_warmed() -> bool {
 /// Ensures Launch Services has retired the previous app PID's ASN before `EventLoop::build()`.
 pub(crate) fn drain_prev_pid_asn() {
     let prev_pid = PREV_PID.swap(0, Ordering::AcqRel);
-    if prev_pid == 0 {
+    if prev_pid == 0 || prev_pid == std::process::id() {
         return;
     }
     opencode_feature_updater::apply::drain_prev_pid_asn(prev_pid);
@@ -85,8 +85,11 @@ pub(crate) fn drain_prev_pid_asn() {
 }
 
 /// Signals Frame 1 presentation (`'R'`) to the waiting update helper and closes the pipe fd.
-/// Idempotent across multi-window restores.
+/// Fast-paths on a single relaxed load after Frame 1; idempotent across multi-window restores.
 pub(crate) fn signal_first_frame_ready() {
+    if READY_FD.load(Ordering::Relaxed) < 3 {
+        return;
+    }
     let fd = READY_FD.swap(-1, Ordering::AcqRel);
     if fd < 3 {
         return;
@@ -99,6 +102,7 @@ pub(crate) fn signal_first_frame_ready() {
 
 fn write_ready_byte(fd: libc::c_int, byte: u8) -> bool {
     let buf = [byte];
+    let mut again_retries = 0u8;
     loop {
         // SAFETY: `fd` is the owned readiness pipe write descriptor and `buf` is a 1-byte slice.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
@@ -108,7 +112,11 @@ fn write_ready_byte(fd: libc::c_int, byte: u8) -> bool {
         if n < 0 {
             match io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN | libc::EWOULDBLOCK) => return true,
+                Some(libc::EAGAIN) if again_retries < 8 => {
+                    again_retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
                 _ => return false,
             }
         }
