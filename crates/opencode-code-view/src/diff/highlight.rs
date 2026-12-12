@@ -14,7 +14,8 @@ use rune_kit::diff::{
 use crate::highlight::{
     ChunkQuery, DiffDocGuard, PendingFlag, RefreshOutcome, SessionKey, has_any_diff_job,
     has_job_for, next_content_id, prewarm_diff_chunk, queue_has_capacity, remove_diff_doc,
-    request_recovery, request_settle, settled_epoch, try_refresh_chunk, ui_chunk, worker_available,
+    remove_if_content, request_recovery, request_settle, settled_epoch, try_refresh_chunk,
+    ui_chunk, worker_available,
 };
 use crate::{CHUNK_LINES, ChunkMap, HighlightChunk, lang_for_path};
 
@@ -22,6 +23,13 @@ use crate::{CHUNK_LINES, ChunkMap, HighlightChunk, lang_for_path};
 pub const MAX_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub const MAX_FULL_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Tighter active full-text byte budget enforced in single-file wide Review preview
+/// (`only == Some(_)`), keeping the currently viewed file resident while evicting inactive
+/// files' attached/deferred full texts and highlight chunks.
+#[cfg(not(target_arch = "wasm32"))]
+pub const ACTIVE_FULL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub const ACTIVE_FULL_TEXT_BYTES: usize = MAX_FULL_TEXT_BYTES;
 /// Default cap on unindexed non-active `Side::New` texts kept in `deferred` for live working-tree
 /// single-file diffs (`ChangeMode::Git` with `only.is_some()`). `PreparedDiff::strip_sources()`
 /// strips `FileDiff` source bodies, so switching to an uncached live Git file falls back to an
@@ -136,7 +144,7 @@ impl DiffSyntaxData {
                 self.attached.push((f, src));
             } else {
                 if deferred_total.saturating_add(len) > deferred_cap
-                    || total.saturating_add(len) > MAX_FULL_TEXT_BYTES
+                    || total.saturating_add(len) > ACTIVE_FULL_TEXT_BYTES
                 {
                     continue;
                 }
@@ -250,10 +258,16 @@ impl DiffSyntax {
         std::mem::take(def)
     }
 
-    pub(crate) fn attach(&self, file: usize, text: Arc<str>, active: Option<usize>) -> Option<(Vec<(usize, SharedLines)>, Vec<Arc<str>>)> {
+    pub(crate) fn attach(
+        &self,
+        file: usize,
+        text: Arc<str>,
+        active: Option<usize>,
+        max_bytes: usize,
+    ) -> Option<(Vec<(usize, SharedLines)>, Vec<Arc<str>>)> {
         let (src, d) = (SharedLines::new(text), &mut self.0.borrow_mut().1);
         if let Some(act) = active.filter(|&a| a != file)
-            && d.attached_src(act).map_or(0, SharedLines::bytes).saturating_add(src.bytes()) > MAX_FULL_TEXT_BYTES
+            && d.attached_src(act).map_or(0, SharedLines::bytes).saturating_add(src.bytes()) > max_bytes
         { return None; }
         let mut evicted = Vec::new();
         let mut evicted_deferred = Vec::new();
@@ -266,7 +280,7 @@ impl DiffSyntax {
         }
         if let Some(pos) = d.attached.iter().position(|(f, _)| *f == file) { evicted.push(d.attached.remove(pos)); }
         d.attached.push((file, src));
-        while d.attached_bytes() > MAX_FULL_TEXT_BYTES {
+        while d.attached_bytes() > max_bytes {
             if let Some(pos) = d.deferred.iter().position(|(f, _)| *f != file && active != Some(*f)) {
                 evicted_deferred.push(d.deferred.remove(pos).1);
                 continue;
@@ -277,6 +291,61 @@ impl DiffSyntax {
         }
         if d.deferred.is_empty() && d.deferred.capacity() > 0 { d.deferred.shrink_to_fit(); }
         Some((evicted, evicted_deferred))
+    }
+
+    /// Evicts non-active deferred and attached full-file texts above `max_bytes` (oldest first,
+    /// always keeping `active`), drops non-active files' highlight chunks, and cancels pooled
+    /// syntax sessions for any evicted files without disturbing `active`'s highlights.
+    pub(crate) fn trim_inactive(
+        &self,
+        active: usize,
+        max_bytes: usize,
+    ) -> (Vec<(usize, SharedLines)>, Vec<Arc<str>>, Vec<Arc<HighlightChunk>>) {
+        let (doc_id, cid, evicted, evicted_deferred, evicted_chunks) = {
+            let d = &mut self.0.borrow_mut().1;
+            let mut evicted = Vec::new();
+            let mut evicted_deferred = Vec::new();
+            while d.attached_bytes() > max_bytes {
+                if let Some(pos) = d.deferred.iter().position(|(f, _)| *f != active) {
+                    evicted_deferred.push(d.deferred.remove(pos).1);
+                    continue;
+                }
+                let Some(pos) = d.attached.iter().position(|(f, _)| *f != active) else {
+                    break;
+                };
+                evicted.push(d.attached.remove(pos));
+            }
+            if d.deferred.is_empty() && d.deferred.capacity() > 0 {
+                d.deferred.shrink_to_fit();
+            }
+            if d.attached.capacity() > d.attached.len().max(2).saturating_mul(2) {
+                let len = d.attached.len();
+                d.attached.shrink_to(len);
+            }
+            let active_u32 = active as u32;
+            let mut evicted_chunks = Vec::new();
+            if d.chunks.keys().any(|&(f, _, _)| f != active_u32) {
+                let mut still_pending = false;
+                let prev = std::mem::take(&mut d.chunks);
+                for (k, ch) in prev {
+                    if k.0 == active_u32 {
+                        still_pending |= ch.is_pending();
+                        d.chunks.insert(k, ch);
+                    } else {
+                        evicted_chunks.push(ch);
+                    }
+                }
+                crate::shrink_map_slack(&mut d.chunks, 16);
+                d.has_pending.set(still_pending);
+            }
+            (d.doc.id(), d.content_id, evicted, evicted_deferred, evicted_chunks)
+        };
+        for (ev, _) in &evicted {
+            for side in [Side::Old, Side::New] {
+                remove_if_content(SessionKey::Diff { doc: doc_id, file: *ev as u32, side }, cid);
+            }
+        }
+        (evicted, evicted_deferred, evicted_chunks)
     }
 
     pub(crate) fn clear_attached(&self) -> (Vec<SharedLines>, Vec<Arc<str>>) {
@@ -301,13 +370,14 @@ impl DiffSyntax {
             return false;
         }
         let cur_bytes = d.attached_bytes();
+        let budget = if only.is_some() { ACTIVE_FULL_TEXT_BYTES } else { MAX_FULL_TEXT_BYTES };
         let check = |f: usize, want: &Arc<str>, want_bytes: usize, deferred: bool| -> bool {
             if only == Some(f) {
                 return d.attached_src(f).is_some_and(|c| c.text == *want);
             }
             match d.source_text(f) {
                 Some(cur) => *cur == *want,
-                None => deferred || cur_bytes.saturating_add(want_bytes) > MAX_FULL_TEXT_BYTES,
+                None => deferred || cur_bytes.saturating_add(want_bytes) > budget,
             }
         };
         other.attached.iter().all(|(f, s)| check(*f, &s.text, s.bytes(), false))

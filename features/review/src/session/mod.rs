@@ -8,6 +8,7 @@ use opencode_code_view::data::review::{
     PreparedDiffPayloads, PreparedFullPayloads, PreparedReview, ReviewFetchScope, ReviewFileMeta,
     build_change_tree, collapsed_folders,
 };
+use opencode_code_view::diff::ACTIVE_FULL_TEXT_BYTES;
 use opencode_code_view::prepared::drop_off_ui;
 use opencode_code_view::{DiffDocState, ExpandMode, SharedFileDiffs};
 use rune_kit::diff::{DiffMode, FileDiff};
@@ -172,13 +173,16 @@ impl SessionReview {
     }
 
     /// Shows `path` in the preview, alone (Desktop's `SessionReviewFilePreviewV2`), and selects it
-    /// in the tree.
+    /// in the tree, trimming inactive attached full-file texts and chunks above the single-file
+    /// active budget.
     pub fn show(&mut self, path: &str) {
         if self.active_path.as_deref() != Some(path) || self.diffs.only().is_none() {
             self.active_path = Some(path.to_owned());
             self.diffs.show_only(self.diffs.file_index(path));
             self.tree.select(path);
             self.stamp += 1;
+        } else {
+            self.diffs.trim_inactive_full_texts(ACTIVE_FULL_TEXT_BYTES);
         }
     }
 
@@ -300,6 +304,7 @@ impl SessionReview {
         next_diffs.carry_find_from(&self.diffs);
         next_diffs.set_mode(diff_mode);
         next_diffs.set_expand_mode(expand_mode);
+        next_diffs.trim_inactive_full_texts(ACTIVE_FULL_TEXT_BYTES);
         let bytes = if lines_ok { diff_bytes(next_diffs.files()) } else { usize::MAX };
         let within_budget = lines_ok && bytes <= REVIEW_CACHE_MAX_BYTES;
         let folders_list = if within_budget { prepared.folders.clone() } else { Vec::new() };

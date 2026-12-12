@@ -658,7 +658,8 @@ pub(crate) fn fifo_cache<K, V: Clone>(
 pub(crate) type ByteLruSlot<K, V> = std::thread::LocalKey<std::cell::RefCell<VecDeque<(K, usize, V)>>>;
 
 /// Bounded thread-local LRU lookup helper with both entry-count and byte budgets.
-/// Always preserves the single newest entry even when it alone exceeds `max_bytes`.
+/// Single entries whose own `bytes > max_bytes` are returned directly without caching or evicting
+/// smaller entries.
 pub(crate) fn byte_lru_cache<K, V: Clone>(
     slot: &'static ByteLruSlot<K, V>,
     registered: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
@@ -683,6 +684,9 @@ pub(crate) fn byte_lru_cache<K, V: Clone>(
             return out;
         }
         let (k, bytes, v) = make();
+        if cap == 0 || bytes > max_bytes {
+            return v;
+        }
         let mut total: usize = cache.iter().map(|(_, b, _)| *b).fold(0, usize::saturating_add);
         while (cache.len() >= cap || total.saturating_add(bytes) > max_bytes)
             && let Some((_, old_b, _)) = cache.pop_front()
@@ -707,8 +711,9 @@ pub(super) fn byte_lru_rest_trim<K, V>(
             cache.shrink_to_fit();
             return;
         }
+        cache.retain(|(_, b, _)| *b <= maint_bytes);
         let mut total: usize = cache.iter().map(|(_, b, _)| *b).fold(0, usize::saturating_add);
-        while (cache.len() > maint_cap || (cache.len() > 1 && total > maint_bytes))
+        while (cache.len() > maint_cap || total > maint_bytes)
             && let Some((_, old_b, _)) = cache.pop_front()
         {
             total = total.saturating_sub(old_b);

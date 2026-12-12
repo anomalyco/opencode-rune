@@ -12,6 +12,7 @@ use rune_kit::diff::{
     DiffHighlightProvider, DiffMode, DiffRowKind, DiffState, FileDiff, LineRef, PreparedDiff, Side,
 };
 
+pub use super::highlight::ACTIVE_FULL_TEXT_BYTES;
 use super::highlight::{DiffSyntax, DiffSyntaxData, MAX_FULL_TEXT_BYTES, empty_shared_files};
 pub use crate::prepared::PreparedDiffDoc;
 use crate::{GAP_H, HEADER_H, KeyMatch, LINE_H, NOTE_H, RowHeights, drop_off_ui};
@@ -92,6 +93,34 @@ impl DiffDocState {
     pub fn has_pending_highlights(&self) -> bool { self.syntax.has_pending() }
     pub fn side_line(&self, f: usize, side: Side, n: u32) -> Option<&str> { self.state.line_text(f, LineRef::new(side, n)) }
 
+    fn active_full_text_budget(&self) -> usize {
+        if self.state.only().is_some() { ACTIVE_FULL_TEXT_BYTES } else { MAX_FULL_TEXT_BYTES }
+    }
+
+    /// Trims inactive attached and deferred full-file texts above `max_bytes` and drops
+    /// non-active highlight chunks while viewing a single file (`only() == Some(active)`). Always
+    /// keeps the active file's full text and leaves `FileDiff` headers, hunks, and counts intact.
+    pub fn trim_inactive_full_texts(&mut self, max_bytes: usize) -> bool {
+        let Some(active) = self.state.only() else {
+            return false;
+        };
+        let (evicted, evicted_def, evicted_chunks) = self.syntax.trim_inactive(active, max_bytes);
+        let dropped_arcs: Vec<_> = evicted
+            .iter()
+            .map(|(ev, _)| *ev)
+            .filter(|&ev| ev != active)
+            .filter_map(|ev| self.state.detach_file_text(ev))
+            .collect();
+        let trimmed = !evicted.is_empty()
+            || !evicted_def.is_empty()
+            || !evicted_chunks.is_empty()
+            || !dropped_arcs.is_empty();
+        if trimmed {
+            drop_off_ui((evicted, evicted_def, evicted_chunks, dropped_arcs));
+        }
+        trimmed
+    }
+
     pub fn show_only(&mut self, file: Option<usize>) {
         let prev = self.state.only();
         self.state.show_only(file);
@@ -107,6 +136,7 @@ impl DiffDocState {
                         attached = self.attach_shared_text(f, shared, Some(f));
                     }
                 }
+                self.trim_inactive_full_texts(ACTIVE_FULL_TEXT_BYTES);
             }
             None => {
                 for (f, shared) in self.syntax.take_all_deferred() {
@@ -188,7 +218,8 @@ impl DiffDocState {
     }
 
     fn attach_shared_text(&mut self, f: usize, shared: Arc<str>, active: Option<usize>) -> bool {
-        let Some((evicted, evicted_def)) = self.syntax.attach(f, Arc::clone(&shared), active) else {
+        let budget = self.active_full_text_budget();
+        let Some((evicted, evicted_def)) = self.syntax.attach(f, Arc::clone(&shared), active, budget) else {
             return false;
         };
         let evicted_ids: Vec<usize> = evicted.iter().map(|(ev, _)| *ev).collect();
