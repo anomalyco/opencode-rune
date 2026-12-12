@@ -171,10 +171,10 @@ pub fn note_event(host: &mut dyn ReviewHost, ty: &str, data: &Value) -> bool {
     if !matches!(ty, "filesystem.changed" | "session.execution.succeeded" | "session.step.ended" | "session.revert.committed") {
         return false;
     }
-    host.review_mut().revision += 1;
     if host.is_live() && !event_matches_active(host, data) {
         return false;
     }
+    host.review_mut().revision += 1;
     if ty == "filesystem.changed" && host.is_live() {
         if !host.review_surface_visible() {
             return false;

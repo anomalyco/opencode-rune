@@ -170,13 +170,38 @@ pub(super) fn enqueue_flush(reason: FlushReason) -> bool {
     tx.send(Job::Flush(reason)).is_ok()
 }
 
-/// Blocks until every queued off-UI JSON write has been serialized and applied to storage.
-pub(super) fn drain() {
+/// Blocks up to `DRAIN_TIMEOUT` until every queued off-UI JSON write has been serialized and
+/// applied to storage; returns `true` only when the queue is confirmed empty before the deadline.
+pub(super) fn drain() -> bool {
     if PENDING_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+        return true;
     }
     let guard = lock_pending();
-    let _ = DRAINED
+    let (guard, _) = DRAINED
         .wait_timeout_while(guard, DRAIN_TIMEOUT, |st| !st.entries.is_empty())
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.entries.is_empty()
+}
+
+/// Waits for the background serializer via [`drain`], and if any pending entries remain after
+/// `DRAIN_TIMEOUT` (e.g. during close/quit), serializes and commits them synchronously on the
+/// caller's thread so no pending JSON writes are dropped before `storage.close()`.
+pub(super) fn drain_or_flush_sync() {
+    if drain() {
+        return;
+    }
+    loop {
+        let next = {
+            let st = lock_pending();
+            st.entries
+                .iter()
+                .next()
+                .map(|(k, (seq, v))| (k.clone(), *seq, v.clone()))
+        };
+        let Some((state_key, seq, value)) = next else {
+            return;
+        };
+        let text: Arc<str> = Arc::from(value.to_string());
+        commit_if_current(&state_key, seq, text);
+    }
 }

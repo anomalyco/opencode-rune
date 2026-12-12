@@ -169,11 +169,14 @@ fn send(event: Event) {
         let was_joining = matches!(&phase, Phase::Joining { .. });
         let (next, mut effect) = step(phase, event);
         let left_joining = was_joining && !matches!(&next, Phase::Joining { .. });
-        // Before the lock goes: a window that sees the storage ready sees why it's in memory too.
-        if let Some(Effect::Adopt(_, _, opened, _)) = &mut effect {
+        // Before the lock goes: a window that sees the storage ready sees why it's in memory too,
+        // and all boot-queued rows land in `storage` before `Ready`/`Early` becomes visible to any
+        // concurrent writer (including `opencode-storage-json`), preserving strict write ordering.
+        if let Some(Effect::Adopt(storage, queued, opened, _)) = &mut effect {
             let was_opened = std::mem::replace(opened, Opened::Saving { drafts_replayed: false, dropped_drafts: None, seed_failed: None });
             let held_by_another_copy = matches!(was_opened, Opened::Memory(_)) && opencode_storage::held_by_another_copy();
             told().boot.step(BootNoticeEvent::Adopted { opened: was_opened, held_by_another_copy });
+            queued.apply_rows(storage);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Phase::Booted { boot, .. } = &next { BOOT_BYTES.get_or_init(|| (boot.len(), boot.plugin_bytes())); }
@@ -192,7 +195,7 @@ fn send(event: Event) {
         }
         Some(Effect::Adopt(storage, queued, _, frame)) => {
             let notify = NotifyReady;
-            queued.apply(&storage);
+            queued.apply_later(&storage);
             #[cfg(not(target_arch = "wasm32"))]
             BOOT_WRITES_DRAINED.store(true, std::sync::atomic::Ordering::Release);
             drop(notify);
@@ -550,7 +553,7 @@ pub fn set_frame(id: &str, frame: WindowFrame) {
 /// Every stored key of `name` (including cold evicted lazy plugin rows); none while unloaded.
 pub fn keys(name: &str) -> Option<Vec<String>> {
     #[cfg(not(target_arch = "wasm32"))]
-    json_writer::drain();
+    let _ = json_writer::drain();
     with(|s| s.state().keys(name), |_, _| None)
 }
 
@@ -558,7 +561,7 @@ pub fn keys(name: &str) -> Option<Vec<String>> {
 /// (`StateStore::load`, through [`with_storage`]).
 pub fn items(name: &str) -> Option<Vec<(String, Arc<str>)>> {
     #[cfg(not(target_arch = "wasm32"))]
-    json_writer::drain();
+    let _ = json_writer::drain();
     with(|s| s.state().items(name), |_, _| None)
 }
 
@@ -643,7 +646,7 @@ pub fn with_storage(f: impl FnOnce(&Storage) + Send + 'static) {
 /// Window `id` closed for good: its frame, tabs, panes and drafts go (Desktop's `registry.closed`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn forget_window(id: &str) {
-    json_writer::drain();
+    let _ = json_writer::drain();
     with(|s| { s.windows().forget(id); s.commit_soon(); }, |_, queued| queued.forgotten.push(id.to_owned()));
 }
 
@@ -651,7 +654,7 @@ pub fn forget_window(id: &str) {
 /// holds before stage B, everything after.
 pub fn window_rows(id: &str) -> BTreeMap<String, Arc<str>> {
     #[cfg(not(target_arch = "wasm32"))]
-    json_writer::drain();
+    let _ = json_writer::drain();
     let name = opencode_storage::window_namespace(id);
     with(
         |s| s.state().items(&name).unwrap_or_default().into_iter().collect(),
@@ -692,16 +695,18 @@ const QUIT_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lands every queued write. `wait`: block until it's durable (close, quit, session end), else
 /// ask the writer and go on (a window hidden).
 pub fn flush(reason: FlushReason, wait: bool) {
+    let is_shutdown = matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart);
     #[cfg(not(target_arch = "wasm32"))]
-    if !wait
-        && !matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart)
-        && json_writer::enqueue_flush(reason)
-    {
+    if !wait && !is_shutdown && json_writer::enqueue_flush(reason) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    json_writer::drain();
-    if matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart) {
+    if is_shutdown || wait {
+        json_writer::drain_or_flush_sync();
+    } else {
+        let _ = json_writer::drain();
+    }
+    if is_shutdown {
         send(Event::Quit);
         let guard = lock();
         let (guard, wait_res) = READY
@@ -713,6 +718,8 @@ pub fn flush(reason: FlushReason, wait: bool) {
                 QUIT_JOIN_TIMEOUT.as_secs()
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        json_writer::drain_or_flush_sync();
     }
     let Some(storage) = ready_storage() else { return };
     storage.flush(reason, if wait { Duration::from_secs(2) } else { Duration::ZERO });
@@ -725,11 +732,14 @@ pub fn boot_writes_drained() -> bool {
 }
 
 /// Synchronously flushes queued writes to on-disk storage and returns `true` only when durability
-/// is confirmed (on-disk storage is ready, the flush did not time out, no write trouble occurred,
-/// and the writer confirmed either a clean state or committed rows).
+/// is confirmed (off-UI JSON serialization drained, on-disk storage is ready, the flush did not
+/// time out, no write trouble occurred, and the writer confirmed either a clean state or committed
+/// rows).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn flush_confirmed(reason: FlushReason) -> bool {
-    json_writer::drain();
+    if !json_writer::drain() {
+        return false;
+    }
     let Some(storage) = ready_storage() else { return false };
     let report = storage.flush(reason, Duration::from_secs(2));
     !report.timed_out && opencode_storage::write_trouble().is_none() && (report.clean || report.rows > 0)

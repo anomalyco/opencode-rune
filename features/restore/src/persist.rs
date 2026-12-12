@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 pub use self::drafts::{draft_document_of, draft_documents, draft_tab_key};
 use self::drafts::{drafts_now, sync_active_draft, sync_all_drafts, sync_all_drafts_stamped};
 pub(crate) use self::side::hot_side_hash;
-use self::side::{clear_side_rest_cache, side_rest_json, sync_side_restore};
+use self::side::{clear_side_rest_cache, note_hot_versions, side_rest_json, sync_side_restore};
 use crate::state::{
     Digest, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent, RouteDraftDebounce,
     RouteDraftDebounceEffect, RouteDraftDebounceEvent, digest_str, digest_value,
@@ -369,6 +369,7 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: b
     r.versions.set(after);
     r.full_drafts_ver.set(after.map(full_drafts_key));
     r.last_seen_route.set(after.map(|a| a.route));
+    r.last_seen_hot_ver.set(after.map(|a| (a.tabs, a.route)));
     RouteDraftDebounce::reset(&r.route_draft_debounce);
 }
 
@@ -468,6 +469,7 @@ fn poll_restore_debounced_with(
         mark_debounce_flushed(r);
         return Some(v);
     }
+    note_hot_versions(host, v);
     let mut persisted = host.restore().versions.get();
     if !polled_blobs && persisted.is_none_or(|p| p.attach != v.attach || p.restore != v.restore) {
         draft_doc::poll_draft_files(host);
