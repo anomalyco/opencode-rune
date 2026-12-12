@@ -114,6 +114,9 @@ pub(crate) fn pane_pose_bottom_corners(
     tab_key: &str,
     pane_w: f32,
 ) -> Option<[f32; 2]> {
+    if crate::view::pose::timeline_owns_pose(app).is_some() {
+        return None;
+    }
     let path = tab_key.strip_prefix("file:").and_then(data::file_tab_path)?;
     let _ = certified_html_page(app, session_id, &path)?;
     let ps = rune::Tracked::untracked(&app.workspace_panes.panel_sidebar);
@@ -155,6 +158,7 @@ pub(crate) fn pose_chrome_stamp(app: &App) -> u64 {
     let mut h = DefaultHasher::new();
     (
         view_sid,
+        crate::view::pose::timeline_owns_pose(app).is_some(),
         app.effective_zoom_untracked().to_bits(),
         opencode_i18n::direction() == opencode_i18n::Direction::Rtl,
         ps.files_tree_shown,
