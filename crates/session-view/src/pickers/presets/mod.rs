@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod keys;
 pub mod list;
+mod reorder;
 pub mod state;
 pub mod store;
 pub mod tune;
