@@ -15,8 +15,7 @@ pub(super) use dock::composer_dock;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use dock::composer_in;
 pub(super) use dock::{
-    composer, composer_dock_hash, composer_dock_with, composer_launch_token,
-    model_badge_stamp_for, selected_model_badge,
+    composer, composer_dock_hash, composer_dock_with, composer_launch_token, selected_model_badge,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -315,7 +314,7 @@ impl ComposerHost for App {
         self.suggest_edited();
     }
     fn composer_uploading(&self) -> Vec<(String, String, u32)> {
-        self.composer_ext.attach.uploads.list().iter().map(|u| (u.id.clone(), u.name.clone(), u.percent())).collect()
+        self.composer_ext.attach.upload_cards().map(|u| (u.id.clone(), u.name.clone(), u.percent())).collect()
     }
     fn composer_cancel_upload(&mut self, id: &str) {
         self.cancel_upload(id);

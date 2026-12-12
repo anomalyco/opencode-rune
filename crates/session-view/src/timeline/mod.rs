@@ -2,7 +2,7 @@
 //! reveal, disclosure glides, scroll follower, and edge fades (`p255`).
 
 use opencode_kit::model::{self, InboxItem, Message, Part, Transcript};
-use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, GrowthSpec, KeyboardDismissMode, ScrollSpec, Tx, col, el, row, text};
 
 use crate::TimelineHost;
 use crate::compaction::Run;
@@ -302,6 +302,12 @@ pub fn entries<'a>(messages: &'a [Message], detail: &crate::detail::Detail) -> V
     entries_in(messages, messages, detail)
 }
 
+/// `O(1)` check whether `n` echoes a composer (`!`) shell command in `t.messages[..shown]`.
+#[inline]
+pub(crate) fn echoes_user_shell_in(t: &Transcript, shown: usize, n: &model::Notice) -> bool {
+    finished_shell_id(n).is_some_and(|shell_id| t.has_user_shell_before(shell_id, shown))
+}
+
 /// Like [`entries`], checking echoed composer-shell notices against the full visible transcript
 /// `all` so a delivered notice in a later turn or span still sees its originating `Message::Note`.
 pub(crate) fn entries_in<'a>(all: &[Message], messages: &'a [Message], detail: &crate::detail::Detail) -> Vec<Entry<'a>> {
@@ -311,6 +317,18 @@ pub(crate) fn entries_in<'a>(all: &[Message], messages: &'a [Message], detail: &
         Message::Note { step, .. } => Entry::Step(step),
         Message::Notice(n) if n.kind == model::NoticeKind::Idle => Entry::Idle,
         Message::Notice(n) if user_shells.echoes(n) => Entry::Skip,
+        Message::Notice(n) if crate::detail::notice_folds(n, detail) => Entry::Notice(n),
+        _ => Entry::Skip,
+    }).collect()
+}
+
+/// Like [`entries_in`], using `t`'s `O(1)` user-shell index over `t.messages[..shown]`.
+pub(crate) fn entries_for<'a>(t: &Transcript, shown: usize, messages: &'a [Message], detail: &crate::detail::Detail) -> Vec<Entry<'a>> {
+    messages.iter().map(|m| match m {
+        Message::Assistant(a) => Entry::Step(a),
+        Message::Note { step, .. } => Entry::Step(step),
+        Message::Notice(n) if n.kind == model::NoticeKind::Idle => Entry::Idle,
+        Message::Notice(n) if echoes_user_shell_in(t, shown, n) => Entry::Skip,
         Message::Notice(n) if crate::detail::notice_folds(n, detail) => Entry::Notice(n),
         _ => Entry::Skip,
     }).collect()
@@ -598,7 +616,7 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
             let session=id.to_owned();
             stack=stack.child(col().key("output-preview").w_full().max_w(crate::style::content_w()).padding(12.0).gap(4.0).fill(p.bg_base)
                 .child(text(opencode_i18n::t!("plugin.file.view.preview")).font(crate::style::UI_MED).color(p.text))
-                .child(crate::scroller::scroller("output-head").hidden(col().w_full().max_h(240.0),crate::tools::preview_words::<S>(p,head)))
+                .child(crate::scroller::scroller("output-head").dismiss_keyboard_on_drag().hidden(col().w_full().max_h(240.0),crate::tools::preview_words::<S>(p,head)))
                 .child(row().key("copy-preview").self_start().role("button").focusable(true).label(copy_label.clone()).px(8.0).min_h(28.0).center().radius(6.0).hover(p.hover).fill(p.layer2)
                     .on_press(move |s:&mut S,tx:&mut Tx|{if let Some(part)=s.partial_output(&session){tx.copy(part.to_owned());}})
                     .child(text(copy_label).font(UI).color(p.text))));
@@ -657,6 +675,12 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
         .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec { stick_bottom: true })
+        // On touch devices, dragging the conversation dismisses the software keyboard (iOS Messages UX).
+        .keyboard_dismiss_mode(if crate::style::touch_controls() {
+            KeyboardDismissMode::OnDrag
+        } else {
+            KeyboardDismissMode::None
+        })
         // It scrolls with the keys once a click focuses it but is no Tab stop, as Desktop's
         // `ScrollView` (`tabIndex={-1}` and its own `onKeyDown`, `scroll-view.tsx`,
         // opencode#65758), with no ring: the rows inside show focus (opencode#65690).
@@ -709,7 +733,7 @@ pub fn row_message<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> Option<
         RowContent::Compaction { message: i, .. } | RowContent::Notice { message: i, .. } | RowContent::TurnTail { anchor: i, .. } | RowContent::TurnFooter { anchor: i, .. } | RowContent::ToolImages { start: i, .. } => Some(*i as usize),
         RowContent::Turn { start, .. } => Some(*start),
         RowContent::TurnDiff { detail, .. } => Some(detail.idle as usize),
-        RowContent::UserImages { id, .. } => t.messages.iter().position(|m| m.id() == id),
+        RowContent::UserImages { id, .. } => t.hot_index_of(id),
         RowContent::Gap { .. } | RowContent::Pending { .. } | RowContent::PendingFooter | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
     }
 }
@@ -757,16 +781,15 @@ pub fn part_gap(prev: Option<bool>, tool: bool) -> f32 {
 /// An abort or interruption, which Desktop doesn't report as an error: the turn's tail says
 /// Interrupted instead (`tail::turn_tail`).
 pub fn interrupted(kind: &str) -> bool {
-    let k = kind.to_lowercase();
-    k.contains("abort") || k.contains("interrupt")
+    let bytes = kind.as_bytes();
+    bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"abort"))
+        || bytes.windows(9).any(|w| w.eq_ignore_ascii_case(b"interrupt"))
 }
 
 /// The direction of the prompt message `mi` answers (the last prompt at or before it), which its
-/// reply reads in until its own words arrive.
+/// reply reads in until its own words arrive (`O(log U)` via `Transcript`'s user index).
 fn prompt_dir(t: &Transcript, mi: usize) -> Option<rune::Direction> {
-    let upto = (mi + 1).min(t.messages.len());
-    t.messages[..upto].iter().rev().find_map(|m| match m {
-        Message::User { text, .. } => Some(text.with_str(rune::Direction::of)),
-        _ => None,
-    })?
+    let idx = t.prev_user_at_or_before(mi)?;
+    let Message::User { text, .. } = t.messages.get(idx)? else { return None };
+    text.with_str(rune::Direction::of)
 }

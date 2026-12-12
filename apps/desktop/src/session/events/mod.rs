@@ -131,6 +131,8 @@ pub struct Done {
     pub project: bool,
     /// Session and descendant IDs removed by `session.deleted`.
     pub deleted: Vec<String>,
+    /// First surviving ancestor of a deleted session, snapshotted before `apply_deleted` prunes `sessions`.
+    pub(crate) deleted_parent: Option<String>,
 }
 
 /// A session-scoped live event that changes what the open timeline shows, its tail included: a
@@ -190,11 +192,22 @@ impl App {
         keep_tool_event_data: bool,
     ) -> Heard {
         match m {
-            Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
-                self.apply_tool_progress_shared(
-                    session_id, assistant_message_id, id, location, raw_metadata, keep_tool_progress_meta,
-                )
-            }
+            Incoming::ToolProgress {
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+                prepared,
+            } => self.apply_tool_progress_shared(
+                session_id,
+                assistant_message_id,
+                id,
+                location,
+                raw_metadata,
+                prepared,
+                keep_tool_progress_meta,
+            ),
             Incoming::ToolEvent(ev) => self.apply_tool_event_shared(ev, keep_tool_event_data),
             Incoming::Event { ty, mut data } => {
                 let done = self.apply_event_shared(&ty, &data);
@@ -294,8 +307,8 @@ impl App {
         done.selected = self.apply_selected(ty, data, sid);
         done.info = done.selected.as_ref().is_some_and(|s| s.has_durable) | self.apply_created(ty, data, sid, now) | self.apply_archive(ty, data, sid);
         if ty == "session.deleted" && !sid.is_empty() {
-            let (removed, deleted) = self.apply_deleted(sid);
-            (done.info, done.deleted) = (done.info | removed, deleted);
+            let (removed, deleted, deleted_parent) = self.apply_deleted(sid);
+            (done.info, done.deleted, done.deleted_parent) = (done.info | removed, deleted, deleted_parent);
         }
         if Transcript::may_apply(ty) {
             (done.transcript, done.child_summary) = self.apply_transcript_event(ty, data, sid, now);
