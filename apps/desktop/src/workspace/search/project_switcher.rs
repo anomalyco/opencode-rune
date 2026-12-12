@@ -216,6 +216,7 @@ impl ProjectSwitcherHost for App {
             self.set_draft_dir(directory);
             self.save_tabs();
             crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
+            crate::shell::memory_reclaim::on_navigation_cold_trim(self, tx);
             return;
         }
         crate::servers::runtime::switch(self, server);
