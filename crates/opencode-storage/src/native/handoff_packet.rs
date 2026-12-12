@@ -1,17 +1,14 @@
 //! Single-use Stage A boot-packet handoff across an update restart.
 //!
-//! On `FlushReason::UpdateRestart`, the writer serializes the current `RNB2` [`BootPacket`] bytes
-//! without mutating SQLite and writes them atomically beside the database (`<db>-handoff`), stamped
-//! with magic, version, `xxh3` checksum, and `(db_len, db_mtime_ns, wal_len, wal_mtime_ns)`.
-//!
-//! On launch, Stage A reads, validates, and immediately unlinks `<db>-handoff` before
-//! `boot_record::read_raw`, serving Stage A in `< 0.3 ms` even when `<db>-wal` holds frames while
-//! Stage B opens SQLite off the UI thread. Any missing, corrupt, oversized, or stale file is
-//! ignored and unlinked so boot falls back cleanly to `boot_record::read_raw` and Stage B.
+//! After a durable `FlushReason::UpdateRestart` flush, the writer closes SQLite with
+//! `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, verifies `(db_len, wal_len)`, and writes `<db>-handoff`
+//! stamped with magic, version, `xxh3` checksum, and `(db_len, db_mtime_ns, wal_len, wal_mtime_ns)`.
+//! On launch, once the profile lease is held, Stage A atomically claims via rename and unlinks it.
 
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::boot_packet::BootPacket;
@@ -25,6 +22,8 @@ const VERSION: u32 = 1;
 const HEADER_LEN: usize = 56;
 /// Reject oversized or corrupted handoff files before reading them into memory.
 const MAX_HANDOFF_BYTES: usize = 8 * 1024 * 1024;
+
+static CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -58,17 +57,24 @@ fn suffix_path(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Non-destructive check for a regular `<db>-handoff` file before the profile lease is held.
+pub(crate) fn exists(db: &Path) -> bool {
+    std::fs::symlink_metadata(suffix_path(db, "-handoff"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+/// Current `(db_len, wal_len)` for pre-/post-close mutation verification.
+pub(crate) fn lengths_of(db: &Path) -> Option<(u64, u64)> {
+    FileStamp::of(db).map(|s| (s.db_len, s.wal_len))
+}
+
 /// Atomically writes `<db>-handoff` stamped with the live `(db, wal)` metadata.
 pub(crate) fn write(db: &Path, payload: &[u8]) -> bool {
     if payload.len() > MAX_HANDOFF_BYTES.saturating_sub(HEADER_LEN) {
         return false;
     }
-    let Ok(payload_len) = u32::try_from(payload.len()) else {
-        return false;
-    };
-    let Some(stamp) = FileStamp::of(db) else {
-        return false;
-    };
+    let Ok(payload_len) = u32::try_from(payload.len()) else { return false };
+    let Some(stamp) = FileStamp::of(db) else { return false };
     let mut buf = vec![0u8; HEADER_LEN + payload.len()];
     buf[..4].copy_from_slice(MAGIC);
     buf[4..8].copy_from_slice(&VERSION.to_le_bytes());
@@ -91,20 +97,33 @@ pub(crate) fn write(db: &Path, payload: &[u8]) -> bool {
     true
 }
 
-/// Reads, validates, and immediately unlinks `<db>-handoff` (single-use).
+/// Atomically claims `<db>-handoff` via rename, validates it, and unlinks the claimed file.
 pub(crate) fn take(db: &Path) -> Option<BootPacket> {
     let path = suffix_path(db, "-handoff");
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    if meta.len() < HEADER_LEN as u64 || meta.len() > MAX_HANDOFF_BYTES as u64 {
+    if meta.file_type().is_symlink() {
         drop(std::fs::remove_file(&path));
         return None;
     }
-    let bytes = std::fs::read(&path).ok();
-    // Single-use: unlink immediately regardless of whether validation succeeds.
-    drop(std::fs::remove_file(&path));
+    if !meta.is_file() {
+        return None;
+    }
+    let seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let claim = suffix_path(db, &format!("-handoff.claim-{}-{seq}", std::process::id()));
+    if std::fs::rename(&path, &claim).is_err() {
+        return None;
+    }
+    let bytes = match std::fs::symlink_metadata(&claim) {
+        Ok(m)
+            if !m.file_type().is_symlink()
+                && m.is_file()
+                && (HEADER_LEN as u64..=MAX_HANDOFF_BYTES as u64).contains(&m.len()) =>
+        {
+            std::fs::read(&claim).ok()
+        }
+        _ => None,
+    };
+    drop(std::fs::remove_file(&claim));
     let bytes = bytes?;
     if bytes.len() < HEADER_LEN || bytes.len() > MAX_HANDOFF_BYTES || &bytes[..4] != MAGIC {
         return None;
@@ -133,7 +152,7 @@ pub(crate) fn take(db: &Path) -> Option<BootPacket> {
     BootPacket::parse(bytes[HEADER_LEN..].to_vec())
 }
 
-/// Removes any pending `<db>-handoff` file (e.g. when `repage` rewrites the database).
+/// Removes any pending `<db>-handoff` file.
 pub(crate) fn remove(db: &Path) {
     drop(std::fs::remove_file(suffix_path(db, "-handoff")));
 }

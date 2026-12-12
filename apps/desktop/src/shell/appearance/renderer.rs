@@ -84,13 +84,27 @@ pub fn launch_renderer() -> Renderer {
     })
 }
 
-/// Synchronizes the 1-byte atomic launch renderer marker (`renderer-boot`) with saved
-/// `Settings::renderer` so subsequent launches resolve [`launch_renderer`] without waiting on
-/// `Opening::boot()`.
-pub fn sync_renderer_boot_marker(renderer: Renderer, persists: bool) {
+/// Reconciles hydrated `Settings::renderer` with any pending GPU startup recovery and the
+/// 1-byte launch renderer marker (`renderer-boot`).
+pub fn reconcile_settings_renderer(settings: &mut opencode_feature_settings::Settings, persists: bool) {
     #[cfg(not(target_arch = "wasm32"))]
-    if !gpu_probe::recovery_pending() {
-        boot_marker::sync(renderer, persists);
+    if gpu_probe::recovery_pending() {
+        settings.renderer = Renderer::Auto;
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    boot_marker::sync_hydrated(settings.renderer, persists);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (settings, persists);
+}
+
+/// Synchronizes the 1-byte launch renderer marker (`renderer-boot`) only after the changed
+/// `Settings::renderer` is confirmed durable in SQLite, preventing marker/SQLite divergence on a
+/// crash before write-behind commits.
+pub fn sync_renderer_boot_marker_on_save(renderer: Renderer, persists: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if persists && !gpu_probe::recovery_pending() {
+        boot_marker::sync_on_save(renderer);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (renderer, persists);
@@ -140,11 +154,14 @@ pub fn confirm_renderer_frame(
     gpu_probe::confirm_frame(active_renderer, render_tier);
 }
 
-/// Finalizes a recovered `Auto` reset once backing storage finishes joining, flushing the reset
-/// durably before removing the stale GPU startup probe marker.
+/// Finalizes a recovered `Auto` reset (or any deferred durable renderer-marker sync) once backing
+/// storage finishes joining, flushing durably before updating the on-disk markers.
 pub fn poll_renderer_recovery() {
     #[cfg(not(target_arch = "wasm32"))]
-    gpu_probe::poll_recovered();
+    {
+        gpu_probe::poll_recovered();
+        boot_marker::poll_pending();
+    }
 }
 
 /// Clears an armed GPU startup probe marker on orderly shutdown so quitting cleanly while
@@ -166,6 +183,7 @@ mod boot_marker {
     const UNKNOWN: u8 = 0;
 
     static CACHED: AtomicU8 = AtomicU8::new(UNKNOWN);
+    static PENDING_SYNC: AtomicU8 = AtomicU8::new(UNKNOWN);
 
     fn path() -> Option<PathBuf> {
         crate::dirs::data().map(|d| d.join(MARKER))
@@ -242,6 +260,40 @@ mod boot_marker {
             }
         } else {
             drop(std::fs::remove_file(&tmp));
+        }
+    }
+
+    pub(super) fn sync_hydrated(renderer: Renderer, persists: bool) {
+        PENDING_SYNC.store(UNKNOWN, Ordering::Release);
+        sync(renderer, persists);
+    }
+
+    pub(super) fn sync_on_save(renderer: Renderer) {
+        let byte = encode(renderer);
+        if CACHED.load(Ordering::Acquire) == byte {
+            PENDING_SYNC.store(UNKNOWN, Ordering::Release);
+            return;
+        }
+        if crate::storage::flush_confirmed(opencode_storage::FlushReason::Close) {
+            PENDING_SYNC.store(UNKNOWN, Ordering::Release);
+            sync(renderer, true);
+        } else {
+            PENDING_SYNC.store(byte, Ordering::Release);
+        }
+    }
+
+    pub(super) fn poll_pending() {
+        let Some(renderer) = decode(PENDING_SYNC.load(Ordering::Acquire)) else {
+            return;
+        };
+        if !crate::storage::on_disk() || !crate::storage::boot_writes_drained() {
+            return;
+        }
+        if crate::storage::flush_confirmed(opencode_storage::FlushReason::Close) {
+            let byte = encode(renderer);
+            if PENDING_SYNC.compare_exchange(byte, UNKNOWN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                sync(renderer, true);
+            }
         }
     }
 }
@@ -418,12 +470,10 @@ mod gpu_probe {
                 }
             }
             Effect::RecoverToAuto => {
-                // Keep the marker on disk until the `Auto` reset is confirmed flushed to on-disk
-                // storage (`poll_recovered`), so an early exit or failed flush cannot leave `GPU`
-                // saved with no guard.
-                let mut saved = crate::settings::load();
-                saved.renderer = Renderer::Auto;
-                crate::settings::save(&saved);
+                // Return `Auto` immediately without calling `settings::load()` synchronously so
+                // `prewarm_gpu` never blocks on `Opening::boot()`. `State::Recovered` defers
+                // persisting the `Auto` reset and updating `renderer-boot` to `poll_recovered()`
+                // once backing storage finishes joining.
                 eprintln!(
                     "renderer: previous GPU launch did not settle; fell back to Automatic"
                 );
@@ -514,6 +564,11 @@ mod gpu_probe {
             .is_err()
         {
             return;
+        }
+        let mut saved = crate::settings::load();
+        if saved.renderer != Renderer::Auto {
+            saved.renderer = Renderer::Auto;
+            crate::settings::save(&saved);
         }
         let confirmed = crate::storage::flush_confirmed(opencode_storage::FlushReason::Close);
         let mut next = flushing;

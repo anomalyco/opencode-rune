@@ -120,6 +120,10 @@ impl Wal {
     pub(super) fn is_clean(self) -> bool {
         self == Self::Clean
     }
+
+    pub(super) fn is_durable(self) -> bool {
+        matches!(self, Self::Clean | Self::BootStale | Self::Dirty { sync: WalSync::Synced { .. }, .. })
+    }
 }
 
 pub(super) enum WalEvent {
@@ -406,7 +410,7 @@ impl Writer {
         }
     }
 
-    fn has_pending(&self) -> bool {
+    pub(super) fn has_pending(&self) -> bool {
         wb::has_pending(&self.state) || wb::has_pending(&self.docs) || wb::has_pending(&self.windows) || wb::has_pending(&self.previews) || wb::has_pending(&self.caches)
     }
 

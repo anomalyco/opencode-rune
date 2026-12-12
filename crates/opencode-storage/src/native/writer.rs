@@ -124,7 +124,7 @@ pub(crate) struct Writer {
     stamp: Stamp,
     tracer: stats::Tracer,
     sqlite_bytes: Arc<AtomicUsize>,
-    pending_handoff: Option<(std::path::PathBuf, Vec<u8>)>,
+    pending_handoff: Option<(std::path::PathBuf, Vec<u8>, u64, u64)>,
 }
 
 /// Whether the stored boot record may still carry the header's generation, which is what a raw

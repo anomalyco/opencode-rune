@@ -162,7 +162,17 @@ impl Writer {
                     rune_core::marks::mark("writer.flush");
                     let report = self.flush(reason, started);
                     if reason == FlushReason::UpdateRestart {
-                        self.write_boot_handoff();
+                        if !report.timed_out
+                            && crate::write_trouble().is_none()
+                            && !self.has_pending()
+                            && self.wal.is_durable()
+                        {
+                            self.prepare_boot_handoff();
+                        } else {
+                            self.clear_boot_handoff();
+                        }
+                    } else if !report.clean {
+                        self.pending_handoff = None;
                     }
                     reply.send(report).ok();
                     rune_core::marks::mark("writer.flushed");
@@ -176,19 +186,48 @@ impl Writer {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     rune_core::marks::mark("writer.stop");
                     self.reserve_stopped();
-                    self.flush(FlushReason::Quit, Instant::now());
-                    self.repage();
+                    let handoff = if self.pending_handoff.is_some()
+                        && !self.has_pending()
+                        && self.wal.is_durable()
+                        && crate::write_trouble().is_none()
+                    {
+                        // Skip checkpoint on close so `db_len`/`wal_len` stay stable across drop.
+                        drop(self.conn.set_db_config(
+                            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                            true,
+                        ));
+                        match self.pending_handoff.take() {
+                            Some((db, bytes, db_len, wal_len))
+                                if handoff_packet::lengths_of(&db) == Some((db_len, wal_len)) =>
+                            {
+                                Some((db, bytes, db_len, wal_len))
+                            }
+                            Some((db, ..)) => {
+                                handoff_packet::remove(&db);
+                                None
+                            }
+                            None => None,
+                        }
+                    } else {
+                        self.clear_boot_handoff();
+                        self.flush(FlushReason::Quit, Instant::now());
+                        self.repage();
+                        None
+                    };
                     self.close_machines();
                     if self.tracer.is_enabled() {
                         let wal_bytes = self.wal_file.len(&self.conn);
                         self.tracer.report_final(wal_bytes);
                     }
-                    let handoff = self.pending_handoff.take();
-                    // Close SQLite and `-wal` handles before re-stamping `<db>-handoff` so OS
-                    // close-time mtime updates settle before the relaunch validates the stamp.
+                    // Close SQLite and `-wal` handles while still holding the profile lease, verify
+                    // no unexpected DB/WAL mutation occurred during close, then write the final stamp.
                     drop(self);
-                    if let Some((db, bytes)) = handoff {
-                        handoff_packet::write(&db, &bytes);
+                    if let Some((db, bytes, db_len, wal_len)) = handoff {
+                        if handoff_packet::lengths_of(&db) == Some((db_len, wal_len)) {
+                            handoff_packet::write(&db, &bytes);
+                        } else {
+                            handoff_packet::remove(&db);
+                        }
                     }
                     rune_core::marks::mark("writer.stopped");
                     return;
@@ -267,9 +306,10 @@ impl Writer {
         true
     }
 
-    /// Serializes the current boot packet without writing to SQLite and writes `<db>-handoff`
-    /// atomically so an update relaunch can serve Stage A without opening SQLite.
-    fn write_boot_handoff(&mut self) {
+    /// Captures the current boot packet after a confirmed durable `UpdateRestart` flush and
+    /// writes `<db>-handoff` atomically, recording pre-close `(db_len, wal_len)` for close-time
+    /// verification.
+    fn prepare_boot_handoff(&mut self) {
         let Some(db) = self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from) else {
             return;
         };
@@ -281,13 +321,20 @@ impl Writer {
         } else {
             boot_record::build_bytes(&self.conn, false).ok().map(|(b, _)| b)
         };
-        let Some(bytes) = bytes else {
-            self.pending_handoff = None;
+        let (Some(bytes), Some((db_len, wal_len))) = (bytes, handoff_packet::lengths_of(&db)) else {
+            self.clear_boot_handoff();
             return;
         };
         if handoff_packet::write(&db, &bytes) {
             rune_core::marks::mark("writer.boot_handoff");
-            self.pending_handoff = Some((db, bytes));
+            self.pending_handoff = Some((db, bytes, db_len, wal_len));
+        }
+    }
+
+    fn clear_boot_handoff(&mut self) {
+        self.pending_handoff = None;
+        if let Some(db) = self.conn.path().filter(|p| !p.is_empty()) {
+            handoff_packet::remove(std::path::Path::new(db));
         }
     }
 
