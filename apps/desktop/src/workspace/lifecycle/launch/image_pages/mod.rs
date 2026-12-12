@@ -4,18 +4,22 @@
 //!
 //! Shared codec, run-list algebra, probe sampler, first-frame gate, and explicit worker state
 //! machine; OS-specific image discovery, prefetch, optional touch, thread priority, and working
-//! set queries live in `win` (Windows) and `linux` (Linux).
+//! set queries live in `win` (Windows), `linux` (Linux), and `macos` (macOS).
 //!
 //! `OPENCODE_RUNE_IMAGE_PAGES=off` skips all of it; `=all` asks for the whole code and constants
 //! and `=listed` for a list's pages, both without looking first (a bench's arms).
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod win;
 
 #[cfg(target_os = "linux")]
 use linux as os;
+#[cfg(target_os = "macos")]
+use macos as os;
 #[cfg(target_os = "windows")]
 use win as os;
 
@@ -107,7 +111,11 @@ pub(super) struct Image {
     pub(super) pages: u32,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) exec: Runs,
+    #[cfg(target_os = "macos")]
+    pub(super) text: Runs,
     pub(super) sections: Runs,
+    #[cfg(target_os = "macos")]
+    pub(super) extra_layers: Vec<macos::ExtraImage>,
 }
 
 impl Image {

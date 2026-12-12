@@ -509,7 +509,7 @@ pub mod apply {
         }
         #[cfg(target_os = "macos")]
         {
-            opencode_feature_updater::apply::run_if_asked();
+            opencode_feature_updater::apply::run_if_asked(crate::dirs::data);
         }
     }
 }

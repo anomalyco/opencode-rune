@@ -9,7 +9,7 @@ mod boot;
 pub mod drive;
 #[cfg(target_os = "windows")]
 pub mod compat_layer;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod image_pages;
 #[cfg(target_os = "windows")]
 pub mod io_trace;
@@ -28,6 +28,8 @@ pub use saved::{catalog as saved_catalog, gutters as saved_gutters, list as save
 pub use boot::{leave_install_folder, warm_gpu_if_asked};
 #[cfg(target_os = "linux")]
 pub use boot::exit_after_appimage_install_if_asked;
+#[cfg(target_os = "macos")]
+pub use boot::stage_warm_if_asked;
 pub use boot::{Accepted, FIRST_PATIENCE, First, GRACE, Ready, defer, deferred, initial_server, window_title};
 #[cfg(not(target_arch = "wasm32"))]
 pub use boot::{apply_app_icon, attach_console, head_start, instance_id, print_version_if_asked, product, unwind_check_if_asked, write_profile};
@@ -408,7 +410,7 @@ pub fn browser_waker(handle: rune::AppHandle<App>) -> rune::Waker {
 
 /// `on_ready`, after the first frame: starts the probe, Beta tab read and first server reads once.
 pub fn ready(s: &mut App, tx: &mut Tx) -> bool {
-    #[cfg(any(target_os = "windows", target_os = "linux"))] image_pages::first_frame();
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))] image_pages::first_frame();
     crate::view::splash::on_ready(s, tx);
     if s.live() {
         s.launch.network_change = (*s.waker).clone().and_then(network::subscribe);

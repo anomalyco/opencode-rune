@@ -27,7 +27,7 @@ use super::engine::{self, DeltaBase, Engine, Facts};
 use super::feed;
 use super::platform::{Platform, Report, StagePhase};
 use super::protocol::Target;
-use self::bundle::{check_replaceable, find_app_bundle, first_run, read_plist_identity, swap, unpack_zip};
+use self::bundle::{check_replaceable, find_app_bundle, read_plist_identity, swap, unpack_zip, warm_staged_bundle};
 use self::receipt::{
     StagedMeta, clear_staged_receipt, current_euid, ensure_private_dir, file_dev, file_id,
     is_private_owned_dir, read_installed_receipt, read_staged_receipt, staged_meta,
@@ -334,11 +334,20 @@ impl Platform for Mac {
                             .ok()
                             .and_then(|()| staged_meta(&app, &app.join(&self.exe_rel)))
                             .or_else(|| r.meta());
+                        let warm_app = app.clone();
+                        let warm_exe_rel = self.exe_rel.clone();
                         let adopted = Staged { version: found.version.clone(), dir: ready_dir.clone(), app, sha256: r.sha256, meta };
                         let prev = self.staged.lock().ok().and_then(|mut slot| slot.replace(adopted));
                         if let Some(prev) = prev && prev.dir != ready_dir {
                             std::fs::remove_dir_all(prev.dir).ok();
                         }
+                        // Re-warm AMFI/syspolicyd + Metal PSO cache asynchronously once on adoption:
+                        // macOS drops its in-memory vnode execution cache across reboots, so a
+                        // post-reboot Restart to Update click would otherwise hit a ~1.3 s cold spike.
+                        std::thread::Builder::new()
+                            .name("updater-adopt-warm".into())
+                            .spawn(move || warm_staged_bundle(&warm_app, &warm_exe_rel))
+                            .ok();
                         eprintln!("updater: reused persisted staged bundle {}", found.version);
                         return Ok(());
                     }
@@ -490,7 +499,7 @@ impl Mac {
             let unpacked = dir.join("unpacked");
             std::fs::create_dir_all(&unpacked).map_err(|e| format!("could not create unpack dir: {e}"))?;
             let app = build(&dir, &unpacked)?;
-            first_run(&app.join(&self.exe_rel));
+            warm_staged_bundle(&app, &self.exe_rel);
             let app_rel = app
                 .strip_prefix(&dir)
                 .map_err(|_| "staged app bundle escaped stage directory".to_owned())?

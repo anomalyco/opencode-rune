@@ -587,6 +587,8 @@ pub fn run_native() {
     #[cfg(windows)]
     install::run_if_asked();
     launch::print_version_if_asked();
+    #[cfg(target_os = "macos")]
+    launch::stage_warm_if_asked();
     #[cfg(feature = "office")]
     office::check_if_asked();
     launch::unwind_check_if_asked();
@@ -598,7 +600,7 @@ pub fn run_native() {
     }
     // The exe's own pages for this launch, asked for at once on a thread instead of one disk
     // read per page fault (a new build's first start, or memory pressure since the last one).
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     launch::image_pages::ask();
     // The app's state, read on its own thread beside the instance claim (`storage::start`). A
     // launch while the app runs hands its links (`deep_links`) to it and ends here.
@@ -616,6 +618,13 @@ pub fn run_native() {
     if flag("--profile-tabs") {
         tab_profile::run();
         return;
+    }
+    // macOS: start Metal device + metallib prewarm right after `storage::claimed()` so GPU init
+    // overlaps sidecar discovery, head-start reads, hooks, and platform setup. Skipped under
+    // `Renderer::Cpu` / `RUNE_CPU_FIRST=only`.
+    #[cfg(target_os = "macos")]
+    if !headless() && !drive && appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`), unless the
@@ -683,14 +692,6 @@ pub fn run_native() {
     telemetry::startup("launch.icon", launch::apply_app_icon);
     if !headless() {
         launch::defer();
-        // macOS: skip the desktop app's early `prewarm_gpu()` call when `Renderer::Cpu` or
-        // `RUNE_CPU_FIRST=only` is active, after `launch::defer()` so the launch cache isn't
-        // frozen early; `windows::launch()` also passes `launch_cpu_first()` to
-        // `rune::run_windows_with_cpu_first` so Rune skips its internal Metal prewarm too.
-        #[cfg(target_os = "macos")]
-        if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
-            telemetry::startup("launch.gpu", rune::prewarm_gpu);
-        }
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).

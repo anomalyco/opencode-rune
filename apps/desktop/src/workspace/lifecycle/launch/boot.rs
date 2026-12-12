@@ -106,6 +106,38 @@ pub fn print_version_if_asked() {
     }
 }
 
+/// macOS: `opencode-desktop --stage-warm`, spawned by the updater while staging or adopting a
+/// bundle (`features/updater/src/mac/bundle.rs`). Intercepted before `NSApplication` /
+/// WindowServer initialize (zero Dock icon, zero window): prints version, clears AMFI/syspolicyd
+/// on exec, runs a bounded headless `rune::prewarm_gpu_with` (`Bgra8Unorm` default Metal device
+/// + metallib PSO cache keyed to this Mach-O's `LC_UUID`, capped to 3 s, ignoring errors), and
+/// exits cleanly.
+#[cfg(target_os = "macos")]
+pub fn stage_warm_if_asked() {
+    if std::env::args().nth(1).as_deref() != Some("--stage-warm") {
+        return;
+    }
+    std::io::Write::write_fmt(
+        &mut std::io::stdout(),
+        format_args!("opencode-rune {} ({})\n", crate::updater::build_version(), crate::updater::build_channel()),
+    )
+    .ok();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    rune::prewarm_gpu_with(move |_gpu| {
+        tx.send(()).ok();
+    });
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::process::exit(0),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // SAFETY: bounded exit if `MTLCompilerService` stalls so background staging never hangs.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::_exit(0);
+            }
+        }
+    }
+}
+
 /// `opencode-desktop --unwind-check`: panics 17 frames deep, each frame holding a destructor,
 /// once under `catch_unwind` and once on a thread, and says whether both ended as panics do and
 /// every destructor ran; exit 0 when they did. The packaged macOS build changes how its

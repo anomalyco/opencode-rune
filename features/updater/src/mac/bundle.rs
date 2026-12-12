@@ -266,13 +266,50 @@ pub(super) fn check_replaceable(app: &Path) -> Result<(), String> {
 /// an M4, and more for a larger bundle. It is once per file, not per signature (a second unpack
 /// of the same build pays it again), and `codesign --verify` and `spctl --assess` don't take it.
 /// The swap renames the staged files into place, so the staged executable runs once here
-/// (`--version` prints and exits before anything else starts), and the version the app
-/// restarts into is one macOS has checked: its `main` came 27,273 µs after its start instead of
-/// 1,095,137. A run that fails, or is ended after 20 s, changes nothing: the update is staged
-/// either way.
+/// (`--stage-warm` prints version, clears AMFI/syspolicyd, pre-compiles Rune's `Bgra8Unorm`
+/// Metal PSO cache keyed to the new Mach-O's `LC_UUID`, and exits before `NSApplication` or
+/// WindowServer initialize), and the version the app restarts into is one macOS has checked:
+/// its `main` came 27,273 µs after its start instead of 1,095,137. A run that fails, or is
+/// ended after 20 s, changes nothing: the update is staged either way.
 pub(super) fn first_run(exe: &Path) {
+    first_run_arg(exe, "--stage-warm");
+}
+
+/// Clears AMFI/syspolicyd for the bundled `opencode-cli` binary (when present) during staging
+/// so a CLI version bump does not stall `content.live` by 500–650 ms on the first launch after
+/// update.
+pub(super) fn first_run_cli(cli: &Path) {
+    if cli.is_file() {
+        first_run_arg(cli, "--version");
+    }
+}
+
+/// Runs `first_run` on the staged app executable and `--version` on bundled `opencode-cli` in
+/// parallel so both clear AMFI/syspolicyd (and Metal shader caching for the app) before swap.
+pub(super) fn warm_staged_bundle(app: &Path, exe_rel: &Path) {
+    let exe = app.join(exe_rel);
+    let cli = app.join("Contents/Resources/opencode-cli");
+    if cli.is_file() {
+        std::thread::scope(|scope| {
+            scope.spawn(|| first_run_cli(&cli));
+            first_run(&exe);
+        });
+    } else {
+        first_run(&exe);
+    }
+}
+
+fn first_run_arg(exe: &Path, arg: &str) {
     use std::time::{Duration, Instant};
-    let Ok(mut child) = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
+    let Ok(mut child) = Command::new(exe)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
     let deadline = Instant::now() + Duration::from_secs(20);
     while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {
@@ -280,7 +317,7 @@ pub(super) fn first_run(exe: &Path) {
             child.wait().ok();
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

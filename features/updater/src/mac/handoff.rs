@@ -22,6 +22,7 @@
 use std::ffi::{OsString, c_void};
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -39,6 +40,9 @@ const ASN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ASN_DRAIN_POLL: Duration = Duration::from_millis(2);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const OPEN_RETRY_DELAYS_MS: [u64; 4] = [40, 80, 120, 150];
+const MAX_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
+const MAIN_EXE_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
+const RDADVISE_CHUNK: usize = 2 * 1024 * 1024;
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -61,10 +65,11 @@ pub(super) fn current_app_is_active() -> bool {
 }
 
 /// Intercepts `opencode-desktop --apply-update …` before `NSApplication` initializes and exits
-/// directly with the helper's status code.
-pub fn run_if_asked() {
+/// directly with the helper's status code. `data_dir` resolves the profile's data directory for
+/// best-effort `F_RDADVISE` page-cache prefetching beside `wait_for_exit`.
+pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
     if std::env::args().nth(1).as_deref() == Some("--apply-update") {
-        std::process::exit(run());
+        std::process::exit(run(data_dir()));
     }
 }
 
@@ -197,7 +202,118 @@ impl Timing {
     }
 }
 
-fn run() -> i32 {
+type WarmDone = Arc<Mutex<Option<(u64, u64, usize, usize)>>>;
+
+/// Issues best-effort `F_RDADVISE` page-cache hints across the staged binary's `__TEXT` head
+/// (32 MiB, packed by `startup-order.txt`), any `libopencode_layer_*.dylib`, eager bundle fonts,
+/// and the profile's SQLite/journal files, capped at 64 MiB total. Runs on a detached thread
+/// started before `kqueue` waits on the exiting PID so reads overlap 100% with `on_quit` and
+/// `storage::close()`; swap and relaunch never block on it.
+fn spawn_page_cache_warm(
+    staged: PathBuf,
+    exe_rel: PathBuf,
+    data_dir: Option<PathBuf>,
+    started_mono: Instant,
+) -> WarmDone {
+    let slot: WarmDone = Arc::new(Mutex::new(None));
+    if std::env::var_os("OPENCODE_RUNE_IMAGE_PAGES").is_some_and(|v| v == "off" || v == "helper-off") {
+        return slot;
+    }
+    let done = slot.clone();
+    std::thread::Builder::new()
+        .name("update-warm".into())
+        .spawn(move || {
+            let mut remaining = MAX_PREFETCH_BYTES;
+            let mut files = 0usize;
+
+            rdadvise_file(&staged.join(&exe_rel), MAIN_EXE_PREFETCH_BYTES, &mut remaining, &mut files);
+
+            let frameworks = staged.join("Contents/Frameworks");
+            for path in sorted_matching_files(&frameworks, "libopencode_layer_", ".dylib") {
+                rdadvise_file(&path, remaining, &mut remaining, &mut files);
+            }
+
+            let fonts = staged.join("Contents/Resources/fonts");
+            rdadvise_file(&fonts.join("InterVariable.ttf"), remaining, &mut remaining, &mut files);
+            for path in sorted_matching_files(&fonts, "OpenMono-", ".ttf") {
+                rdadvise_file(&path, remaining, &mut remaining, &mut files);
+            }
+
+            if let Some(dir) = data_dir {
+                for name in ["opencode.sqlite", "opencode.sqlite-wal", "opencode.sqlite-shm", "opencode.sqlite-boot"] {
+                    rdadvise_file(&dir.join(name), remaining, &mut remaining, &mut files);
+                }
+            }
+
+            let wall_us = now_realtime_us();
+            let delta_us = started_mono.elapsed().as_micros() as u64;
+            let warmed_bytes = MAX_PREFETCH_BYTES.saturating_sub(remaining);
+            if let Ok(mut guard) = done.lock() {
+                *guard = Some((wall_us, delta_us, warmed_bytes, files));
+            }
+        })
+        .ok();
+    slot
+}
+
+fn sorted_matching_files(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name().to_str().is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
+        })
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn rdadvise_file(path: &Path, cap: usize, remaining: &mut usize, files: &mut usize) {
+    if *remaining == 0 || cap == 0 {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return };
+    let Ok(meta) = file.metadata() else { return };
+    if !meta.is_file() {
+        return;
+    }
+    let limit = usize::try_from(meta.len()).unwrap_or(usize::MAX).min(cap).min(*remaining);
+    if limit == 0 {
+        return;
+    }
+    let fd = file.as_raw_fd();
+    let mut offset = 0usize;
+    while offset < limit {
+        let count = RDADVISE_CHUNK.min(limit - offset);
+        let radv = libc::radvisory {
+            ra_offset: offset as libc::off_t,
+            ra_count: count as libc::c_int,
+        };
+        // SAFETY: `fd` is an open read-only file descriptor for the duration of this loop and
+        // `&radv` points to an initialized `libc::radvisory` passed as a raw pointer for `F_RDADVISE`.
+        if unsafe { libc::fcntl(fd, libc::F_RDADVISE, std::ptr::from_ref(&radv)) } < 0 {
+            break;
+        }
+        offset += count;
+        *remaining = remaining.saturating_sub(count);
+    }
+    if offset > 0 {
+        *files += 1;
+    }
+}
+
+fn collect_warm_mark(timing: &mut Timing, warm_done: Option<&WarmDone>) {
+    let Some(slot) = warm_done else { return };
+    let Ok(mut guard) = slot.try_lock() else { return };
+    if let Some((wall_us, delta_us, bytes, files)) = guard.take() {
+        timing.marks.push(("helper.warm_done", wall_us, delta_us));
+        timing.log(&format!("prefetched {bytes} bytes across {files} files (done at +{delta_us} us)"));
+    }
+}
+
+fn run(data_dir: Option<PathBuf>) -> i32 {
     let Some(a) = parse() else { return 2 };
     let mut timing = Timing::new(&a);
     timing.log(&format!(
@@ -209,10 +325,15 @@ fn run() -> i32 {
         a.relaunch
     ));
 
+    let warm_done = a.relaunch.then(|| {
+        spawn_page_cache_warm(a.staged.clone(), a.exe_rel.clone(), data_dir, timing.started_mono)
+    });
+
     if a.wait != 0 && !wait_for_exit(a.wait, EXIT_WAIT_TIMEOUT) {
         let msg = format!("previous process {} did not exit within {}s", a.wait, EXIT_WAIT_TIMEOUT.as_secs());
         timing.log(&msg);
         receipt::record_apply_failure(&a.updates, &a.version, &msg);
+        collect_warm_mark(&mut timing, warm_done.as_ref());
         timing.flush_json(false, Some(&msg));
         return 1;
     }
@@ -228,6 +349,7 @@ fn run() -> i32 {
                 drain_launch_services(a.wait, &a.dest);
                 open_bundle_retrying(&a.dest, &a.rest, !a.no_activate, a.wait, &timing).ok();
             }
+            collect_warm_mark(&mut timing, warm_done.as_ref());
             timing.flush_json(false, Some(&e));
             return 1;
         }
@@ -255,6 +377,7 @@ fn run() -> i32 {
             Ok(new_pid) => {
                 timing.mark("helper.open_returned");
                 timing.log(&format!("NSWorkspace launched {} (pid {new_pid})", a.dest.display()));
+                collect_warm_mark(&mut timing, warm_done.as_ref());
                 timing.flush_json(true, None);
             }
             Err(e) => {
@@ -266,6 +389,7 @@ fn run() -> i32 {
                     open_bundle_retrying(&a.dest, &clean_args, !a.no_activate, a.wait, &timing).ok();
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, &e);
+                collect_warm_mark(&mut timing, warm_done.as_ref());
                 timing.flush_json(false, Some(&e));
                 return 1;
             }
