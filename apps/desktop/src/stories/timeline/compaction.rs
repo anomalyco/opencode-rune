@@ -163,24 +163,36 @@ fn story(s: &App) -> Option<&opencode_kit::model::Compaction> {
 // open and shut again mid-glide so it springs back, then open, page down, and shut from the stuck
 // divider.
 
+pub const LONG_VARIANTS: &[(&str, usize)] = &[
+    ("Fold and stick", 0),
+    ("Older page lands while stuck", 1),
+];
+
 pub const LONG_KEYS: &[Trigger] = &[
     replay(long_open),
     Trigger { key: 'o', label: "Open or shut the summary", run: |s, tx| crate::compaction::press(s, tx, LONG) },
     Trigger { key: 's', label: "Scroll into the summary", run: |s, tx| scroll_in(s, tx) },
+    Trigger { key: 'p', label: "Prepend older page", run: prepend_older_page },
 ];
 
 pub const LONG: &str = "msg_zzlongcompaction";
+
+fn long_summary_messages() -> Vec<Message> {
+    let tokens = Tokens { input: 181_000, output: 4_300, ..Default::default() };
+    let c = Compaction { id: LONG.into(), status: CompactionStatus::Completed, summary: long_summary(), tokens: Some(tokens), ..Default::default() };
+    let answer = vec![Part::Text { text: "Opened it in your sidebar.".into() }];
+    vec![
+        Message::Compaction(c),
+        Message::User { id: "msg_zzlongafter0".into(), text: "Open this in my sidebar.".into() },
+        Message::Assistant(Assistant { id: "msg_zzlongafter1".into(), completed: Some(1).into(), parts: answer.into(), ..Default::default() }),
+    ]
+}
 
 /// Ends session `session` with an automatic compaction whose summary runs several screens, then
 /// a prompt and its short answer.
 pub fn add_long_summary(s: &mut App, session: &str) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
-    let tokens = Tokens { input: 181_000, output: 4_300, ..Default::default() };
-    let c = Compaction { id: LONG.into(), status: CompactionStatus::Completed, summary: long_summary(), tokens: Some(tokens), ..Default::default() };
-    t.messages.push(Message::Compaction(c));
-    t.messages.push(Message::User { id: "msg_zzlongafter0".into(), text: "Open this in my sidebar.".into() });
-    let answer = vec![Part::Text { text: "Opened it in your sidebar.".into() }];
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzlongafter1".into(), completed: Some(1).into(), parts: answer.into(), ..Default::default() }));
+    t.messages.extend(long_summary_messages());
 }
 
 fn long_summary() -> String {
@@ -194,9 +206,53 @@ fn long_summary() -> String {
     out
 }
 
+/// Starts with `Compacted` as row 0 (`Over::Waiting`, `more_above = true`) and open while stuck
+/// at `sticky_top`, so prepending an older page exercises `Over::Waiting -> Over::Above` while stuck.
+fn setup_prepend_while_stuck(s: &mut App, id: &str) {
+    let msgs = long_summary_messages();
+    s.transcript_edits.edit(&mut s.transcripts, id, |t| {
+        t.messages = msgs;
+        (Some(0), ())
+    });
+    s.launch.cold_transcripts.insert(id.to_owned(), true);
+    s.timeline_fx.expanded.insert(crate::compaction::Piece::Quiet.key(LONG));
+}
+
+fn prepend_older_page(s: &mut App, _tx: &mut Play<App>) {
+    let id = sid(s);
+    let older: Vec<Message> = (0..4)
+        .flat_map(|i| {
+            let uid = format!("msg_zzlongolder_u{i}");
+            let aid = format!("msg_zzlongolder_a{i}");
+            let text = format!("Earlier turn {}: finished verifying the reconnect watchdog before compaction.", i + 1);
+            [
+                Message::User { id: uid, text: format!("Check earlier step {}.", i + 1).into() },
+                Message::Assistant(Assistant {
+                    id: aid,
+                    completed: Some(1).into(),
+                    parts: vec![Part::Text { text: text.into() }].into(),
+                    ..Default::default()
+                }),
+            ]
+        })
+        .collect();
+    s.launch.cold_transcripts.remove(&id);
+    s.transcript_edits.edit(&mut s.transcripts, &id, |t| {
+        t.messages.splice(0..0, older);
+        (Some(0), ())
+    });
+}
+
 fn long_open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
     let id = sid(s);
+    if *s.fixture_run.variant == 1 {
+        setup_prepend_while_stuck(s, &id);
+        tx.after(0.35, prepend_older_page);
+        tx.after(0.85, |s, tx| crate::compaction::press(s, tx, LONG));
+        return;
+    }
+    s.launch.cold_transcripts.remove(&id);
     add_long_summary(s, &id);
     for at in [0.6, 1.4, 2.2, 2.28, 3.0, 4.6] {
         tx.after(at, |s, tx| crate::compaction::press(s, tx, LONG));
@@ -223,5 +279,5 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
     crate::stories::Story::session("Timeline/Compaction", KEYS).knobs(KNOBS).variants(VARIANTS),
-    crate::stories::Story::session("Timeline/Compacted summary", LONG_KEYS).knobs(LONG_KNOBS),
+    crate::stories::Story::session("Timeline/Compacted summary", LONG_KEYS).knobs(LONG_KNOBS).variants(LONG_VARIANTS),
 ]);

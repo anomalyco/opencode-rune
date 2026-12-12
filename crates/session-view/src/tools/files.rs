@@ -636,7 +636,7 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let mut out = col().key(format!("item-{}", shown.replace(['/', '\\'], ":"))).w_full();
     if shape.overlap {
         // Stacked accordion items overlap by 1 pt so adjacent borders stay 1 pt (`accordion.css:15`).
-        out = out.mt(-1.0);
+        out = out.mt(-1.0); // motion-check: ok
     }
     out = out.child(header);
     if open {
@@ -767,7 +767,7 @@ pub(super) fn counts_row_summary<S: TimelineHost>(
         .child(icon(rune_theme_opencode::file_icons::file(name), 16.0).key("icon").color(p.text).a11y_hidden())
         .child(words)
         .children(change);
-    if shape.overlap { out.mt(-1.0) } else { out }
+    if shape.overlap { out.mt(-1.0) } else { out } // motion-check: ok
 }
 
 /// A file's errors after the change (severity 1, the first three), as Desktop's
