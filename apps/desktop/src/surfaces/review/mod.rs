@@ -201,11 +201,77 @@ impl App {
                 rune::Tracked::untracked(&self.gestures.sidebar_drag),
                 crate::view::sidebar::Resize::Dragging(_)
             )
+            || rune::Tracked::untracked(&self.workspace_panes.panel_sidebar).is_dragging()
     }
 
     pub fn set_review_pane_width(&mut self, sid: &str, width: f32) -> bool {
         let flight_active = self.review_width_flight_active();
         set_pane_width(self, sid, width, flight_active)
+    }
+
+    /// Pre-seeds session `sid`'s `DiffWidthMode` from a settled estimated width without ever
+    /// clobbering a pending real `on_layout_tx` measurement.
+    pub(crate) fn seed_review_pane_width(&mut self, sid: &str, width: f32) -> bool {
+        if self.review_width_flight_active() {
+            return false;
+        }
+        seed_pane_width(self, sid, width)
+    }
+
+    /// Clears any deferred mid-flight measurements (used when a drag cancel or snap changes the
+    /// panel width on release so the upcoming settled pass measures the final width fresh).
+    pub(crate) fn clear_deferred_review_pane_widths(&self) {
+        if let Some(review) = self.kernel.slots.try_untracked(&REVIEW) {
+            for sr in review.sessions.values() {
+                sr.deferred_pane_width.set(None);
+            }
+        }
+    }
+
+    /// Synchronously resolves settled Review diff pane widths: flushes any deferred real
+    /// `on_layout_tx` measurements first, then falls back to the estimated panel width only when
+    /// no real measurement was pending for the active session.
+    pub(crate) fn sync_settled_review_pane_widths(&mut self) -> bool {
+        if self.review_width_flight_active() {
+            return false;
+        }
+        let mut changed = false;
+        let active_sid = self.active_session_id().map(str::to_owned);
+        let active_had_deferred = active_sid.as_deref().is_some_and(|sid| {
+            self.kernel
+                .slots
+                .try_untracked(&REVIEW)
+                .and_then(|r| r.sessions.get(sid))
+                .is_some_and(|sr| sr.deferred_pane_width.get().is_some())
+        });
+        if self
+            .kernel
+            .slots
+            .try_untracked(&REVIEW)
+            .is_some_and(|r| r.sessions.values().any(|sr| sr.deferred_pane_width.get().is_some()))
+        {
+            changed |= flush_deferred_pane_widths(self);
+        }
+        if self.builtin_review_visible()
+            && let Some(sid) = active_sid
+        {
+            let known_w = self.known_builtin_review_diff_width();
+            if known_w > 0.0 {
+                if active_had_deferred {
+                    if let Some(sr) = self
+                        .kernel
+                        .slots
+                        .try_untracked(&REVIEW)
+                        .and_then(|r| r.sessions.get(&sid))
+                    {
+                        sr.seeded_pane_width.set(Some(known_w.to_bits()));
+                    }
+                } else {
+                    changed |= seed_pane_width(self, &sid, known_w);
+                }
+            }
+        }
+        changed
     }
 
     /// Known settled diff-pane width for the built-in wide Review panel, derived from the
@@ -321,32 +387,14 @@ fn rehydrate_check_stamp(s: &App) -> RehydrateCheckStamp {
     }
 }
 
-/// Synchronously pre-seeds settled Review diff pane widths before `view()` / `DiffViewer::build`
-/// and flushes any measurements deferred during a horizontal layout flight or divider drag.
+/// Synchronously resolves settled Review diff pane widths before `view()` / `DiffViewer::build`.
 fn sync_settled_pane_widths(s: &mut App, tx: &mut Tx) -> bool {
-    if s.review_width_flight_active() {
-        return false;
-    }
-    let mut changed = false;
-    if s.builtin_review_visible()
-        && let Some(sid) = s.active_session_id().map(str::to_owned)
-    {
-        let known_w = s.known_builtin_review_diff_width();
-        if known_w > 0.0 && set_pane_width(s, &sid, known_w, false) {
-            tx.instant();
-            changed = true;
-        }
-    }
-    if s.kernel
-        .slots
-        .try_untracked(&REVIEW)
-        .is_some_and(|r| r.sessions.values().any(|sr| sr.deferred_pane_width.get().is_some()))
-        && flush_deferred_pane_widths(s)
-    {
+    if s.sync_settled_review_pane_widths() {
         tx.instant();
-        changed = true;
+        true
+    } else {
+        false
     }
-    changed
 }
 
 /// Kernel feature registration for the Review changes engine.

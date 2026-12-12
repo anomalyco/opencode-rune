@@ -263,6 +263,27 @@ pub fn set_pane_width(
     true
 }
 
+/// Pre-seeds session `sid`'s [`DiffWidthMode`] from an estimated settled panel width when no
+/// deferred measured layout width is pending and the estimate changed since the last seed or
+/// authoritative measurement (never clobbering a pending or conflicting real measurement).
+pub fn seed_pane_width(host: &mut dyn ReviewHost, sid: &str, width: f32) -> bool {
+    if !width.is_finite() || width <= 0.0 {
+        return false;
+    }
+    let Some(sr) = host.review().sessions.get(sid) else {
+        return false;
+    };
+    if sr.deferred_pane_width.get().is_some() {
+        return false;
+    }
+    let bits = Some(width.to_bits());
+    if sr.seeded_pane_width.get() == bits {
+        return false;
+    }
+    sr.seeded_pane_width.set(bits);
+    set_pane_width(host, sid, width, false)
+}
+
 /// Flushes any [`SessionReview::deferred_pane_width`] measurements recorded during an active
 /// horizontal layout flight or divider drag once settled. Returns `true` when any session's
 /// rendered diff changed mode and needs a redraw.

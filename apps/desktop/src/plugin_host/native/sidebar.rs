@@ -464,15 +464,16 @@ fn handle(width: f32, min: f32, max: f32, at: Side) -> El {
                 Phase::Up => {
                     let was = ps_u.drag_was.take();
                     let event = if d.cancelled() { SplitDragEvent::Cancel } else { SplitDragEvent::Release };
+                    let mut commit = false;
+                    let mut width_mutated = false;
                     match ps_u.step_drag(event, &cfg).effect {
                         Some(SplitDragEffect::Cancel { .. }) => {
                             if ps_u.width.map(f32::to_bits) != was.map(f32::to_bits) {
-                                tx.instant();
                                 let ps = &mut *s.workspace_panes.panel_sidebar;
                                 ps.width = was;
                                 ps.save();
-                            } else {
-                                tx.live_only();
+                                commit = true;
+                                width_mutated = true;
                             }
                         }
                         Some(SplitDragEffect::Commit { value, changed }) => {
@@ -481,18 +482,27 @@ fn handle(width: f32, min: f32, max: f32, at: Side) -> El {
                             } else {
                                 ps_u.width
                             };
-                            if ps_u.width.map(f32::to_bits) != target.map(f32::to_bits)
-                                || target.map(f32::to_bits) != was.map(f32::to_bits)
-                            {
-                                tx.instant();
+                            let moved = ps_u.width.map(f32::to_bits) != target.map(f32::to_bits);
+                            if moved || target.map(f32::to_bits) != was.map(f32::to_bits) {
                                 let ps = &mut *s.workspace_panes.panel_sidebar;
                                 ps.width = target;
                                 ps.save();
-                            } else {
-                                tx.live_only();
+                                commit = true;
+                                width_mutated = moved;
                             }
                         }
-                        _ => tx.live_only(),
+                        _ => {}
+                    }
+                    let review_changed = if width_mutated {
+                        s.clear_deferred_review_pane_widths();
+                        false
+                    } else {
+                        s.sync_settled_review_pane_widths()
+                    };
+                    if commit || review_changed {
+                        tx.instant();
+                    } else {
+                        tx.live_only();
                     }
                 }
             }

@@ -111,7 +111,6 @@ pub fn side_region<H: PanelsHost + 'static>(
         || cx.layout_with("side-region", move |r| r[2] + 0.5 < slot_w).unwrap_or(false);
 
     let side = host.side();
-    let flying = side.edge_flight.is_flying();
     let resizing_w = side.chat_resize.dragging() || host.sidebar_resizing();
     let resizing_split = side.split_resize.dragging();
     let resizing_bottom = side.bottom_resize.dragging();
@@ -168,11 +167,6 @@ pub fn side_region<H: PanelsHost + 'static>(
             .no_focus_ring()
             .grow(1.0)
             .min_h(0.0);
-        // Apply `instant_changes` on `card` rather than inside `"side-body"` so `side.edge_flight`
-        // transitions (`t=0` and `t=0.61s`) never invalidate `"side-body"`'s region cache.
-        if !flying {
-            card = card.instant_changes();
-        }
         if shown && side_mounted(host) {
             let body = if !col_open {
                 // Closing flight (`CLOSE_FADE`): validate the cached `ResolvedRegion` against the
@@ -256,7 +250,7 @@ pub fn side_region<H: PanelsHost + 'static>(
                 };
                 let pose_scroll = crate::menus::launcher_pose_scroll(host.knobs());
                 let pose_chrome = host.pose_chrome_stamp();
-                let flying_pose = (pose_scroll || pose_chrome != 0) && flying;
+                let flying_pose = (pose_scroll || pose_chrome != 0) && side.edge_flight.is_flying();
                 let clip_rounded = !sliding;
                 let body_inputs = (
                     (p.theme, p.generation, p.dark),
@@ -359,7 +353,6 @@ pub fn story_card<H: PanelsHost + 'static>(host: &H, p: &Pal, width: f32, height
     let geom_known = width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0;
     let ratio = split_ratio(host);
     card_frame(p)
-        .instant_changes()
         .child(region_body(host, p, &reg, width, height, height, 2.0, geom_known, ratio, true))
         .key("side-panel")
         .size(width, height)

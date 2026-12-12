@@ -113,6 +113,9 @@ pub struct SessionReview {
     /// Last rendered diff pane width measured while a horizontal layout flight or divider drag
     /// was active, flushed once settled without dirtying `ReviewPane` mid-flight.
     pub deferred_pane_width: std::cell::Cell<Option<f32>>,
+    /// Bit pattern of the last estimated diff pane width pre-seeded (or superseded by a real
+    /// measured width) so unchanged estimates never override authoritative `on_layout_tx` widths.
+    pub seeded_pane_width: std::cell::Cell<Option<u32>>,
     pub meta: SharedSlice<Arc<ReviewFileMeta>>,
     pub root_count: usize,
     pub(crate) generation: u64,
@@ -142,6 +145,7 @@ impl Default for SessionReview {
         Self {
             mode: ChangeMode::Git, payloads: DiffPayloads::Empty, diffs: DiffDocState::default(),
             diff_width: DiffWidthMode::Wide, deferred_pane_width: std::cell::Cell::new(None),
+            seeded_pane_width: std::cell::Cell::new(None),
             meta: SharedSlice::default(), root_count: 0,
             generation: 0, folders: HashMap::new(), listed: SharedSlice::default(),
             tree: TreeModel::new().key("review-tree"), active_path: None,

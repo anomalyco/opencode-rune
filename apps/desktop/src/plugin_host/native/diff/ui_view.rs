@@ -60,7 +60,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 if let Some(w) = known_w {
-                    let _ = s.set_review_pane_width(&id, w);
+                    let _ = s.seed_review_pane_width(&id, w);
                 }
                 s.set_review_diff_mode(mode);
                 s.set_review_expand_mode(expand);

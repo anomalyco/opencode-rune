@@ -34,8 +34,8 @@ pub use engine::{
     apply_reply, ensure_session, ensure_session_summary, execute_job, flush_deferred_pane_widths,
     note_branch_updated, note_event, open_for_session, poll, prefetch_vcs, refresh,
     refresh_on_open, rehydrate_if_reclaimed, request_file_text, request_missing_file_texts,
-    set_diff_mode, set_expand_mode, set_mode, set_pane_width, set_session_mode, show,
-    sync_narrow_wrap,
+    seed_pane_width, set_diff_mode, set_expand_mode, set_mode, set_pane_width, set_session_mode,
+    show, sync_narrow_wrap,
 };
 pub use focus::{Anchor, Located, focus_change, locate};
 pub use folders::expand_folder;
