@@ -69,9 +69,6 @@ mod native {
     /// Conservative per-connection heap estimate for `rustls::ClientConnection` internal TLS record
     /// deframer, plaintext/send queues, and cipher state (`~36 KiB` per live/pooled TLS stream).
     const RUSTLS_CONN_ESTIMATE_BYTES: usize = 36 * 1024;
-    /// Bounded per-entry TLS 1.3 session ticket cache estimate (`ClientSessionMemoryCache::new(256)`).
-    const TLS_SESSION_ENTRY_BYTES: usize = 1536;
-    const TLS_SESSION_CACHE_CAP: usize = 256;
 
     fn base_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         ureq::Agent::config_builder()
@@ -105,7 +102,7 @@ mod native {
     pub fn agent_config_for(
         base: &str,
     ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-        if base.len() >= 7 && base[..7].eq_ignore_ascii_case("http://") {
+        if base.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
             base_config()
         } else {
             agent_config()
@@ -220,7 +217,6 @@ mod native {
     static SHARED_RUSTLS_BYTES: AtomicUsize = AtomicUsize::new(0);
     static BUILTIN_RUSTLS_BYTES: AtomicUsize = AtomicUsize::new(0);
     static LIVE_POOL_BYTES: AtomicUsize = AtomicUsize::new(0);
-    static TLS_HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
 
     /// Approximate Rust-heap bytes retained by the process-wide shared TLS root stores and
     /// `rustls::ClientConfig`s (`0` if TLS has not been initialized yet).
@@ -233,19 +229,11 @@ mod native {
     }
 
     /// Approximate Rust-heap bytes retained by live/pooled `SharedRustlsTransport` and
-    /// `TlsTcpStream` buffers, `rustls::ClientConnection` record buffers, and bounded TLS
-    /// session-resumption cache entries. Strictly disjoint from [`estimated_bytes`].
+    /// `TlsTcpStream` buffers and `rustls::ClientConnection` record buffers (incremented on live
+    /// transport/buffer allocation and decremented on `Drop`). Strictly disjoint from
+    /// [`estimated_bytes`].
     pub fn estimated_pool_bytes() -> usize {
-        let live = LIVE_POOL_BYTES.load(Ordering::Relaxed);
-        let sessions = if SHARED_RUSTLS.get().is_some() || BUILTIN_RUSTLS.get().is_some() {
-            TLS_HANDSHAKES
-                .load(Ordering::Relaxed)
-                .min(TLS_SESSION_CACHE_CAP)
-                .saturating_mul(TLS_SESSION_ENTRY_BYTES)
-        } else {
-            0
-        };
-        live.saturating_add(sessions)
+        LIVE_POOL_BYTES.load(Ordering::Relaxed)
     }
 
     /// Loads the OS trust store and parses all roots once on a default-stack helper thread so
@@ -271,11 +259,11 @@ mod native {
     fn builtin_rustls_config() -> Arc<rustls::ClientConfig> {
         BUILTIN_RUSTLS
             .get_or_init(|| {
-                let mut store = rustls::RootCertStore::empty();
-                let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                    .iter()
-                    .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref()));
-                store.add_parsable_certificates(certs);
+                // Construct directly from `webpki_roots::TLS_SERVER_ROOTS` (matching ureq's
+                // `RootCerts::WebPki`) so externally supplied name constraints stay intact.
+                let mut store = rustls::RootCertStore {
+                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                };
                 store.roots.shrink_to_fit();
                 let store_bytes = root_store_bytes(&store);
                 let config = finish_client_config(store);
@@ -516,7 +504,6 @@ mod native {
                 .saturating_add(RUSTLS_CONN_ESTIMATE_BYTES);
             let buf_budget = input_sz.saturating_add(output_sz);
             LIVE_POOL_BYTES.fetch_add(base_bytes, Ordering::Relaxed);
-            TLS_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
             Ok(Some(Either::B(SharedRustlsTransport {
                 buffers,
                 stream,
@@ -700,7 +687,6 @@ mod native {
                 }
             }
             LIVE_POOL_BYTES.fetch_add(RUSTLS_CONN_ESTIMATE_BYTES, Ordering::Relaxed);
-            TLS_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
             Ok(Self { stream: rustls::StreamOwned::new(conn, tcp) })
         }
 

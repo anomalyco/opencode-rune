@@ -248,6 +248,9 @@ pub struct WindowPerf {
     right_region: RetainedRegion,
     /// Forces one full root rebuild on the next tick when a root-overlay toast was pushed.
     needs_root_rebuild: Cell<bool>,
+    /// Per-window accessibility state latched in root `view::app()` for multi-window retained
+    /// palette sync without calling `cx.a11y_active()` inside `RetainedRegion` builders.
+    pub(crate) a11y_active: Cell<bool>,
     /// Live per-window residency snapshot cached per `proc_rev` (`1 Hz`, or `pub_rev` during warmup/freeze).
     cached_residency: RefCell<residency::ResidencyCache>,
     /// Live per-window allocator stats cached per shared process-feed revision `(feed_rev, stats)`.
@@ -301,6 +304,7 @@ impl Default for WindowPerf {
             bottom_region: RetainedRegion::default(),
             right_region: RetainedRegion::default(),
             needs_root_rebuild: Cell::new(false),
+            a11y_active: Cell::new(false),
             cached_residency: RefCell::new(residency::ResidencyCache::default()),
             cached_allocator: Cell::new(None),
             timeline_hits: Cell::new(0),

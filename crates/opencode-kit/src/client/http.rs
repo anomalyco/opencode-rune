@@ -84,12 +84,12 @@ impl Server {
         }
     }
 
-    /// Approximate Rust-heap bytes retained by this server's lazily initialized HTTP agent and
-    /// connection-pool metadata (`0` if already visited via `seen`).
+    /// Approximate Rust-heap bytes retained by this server's lazily initialized HTTP agent
+    /// metadata (`0` if already visited via `seen`).
     ///
-    /// Excludes `SharedRustlsTransport` TLS buffers (already counted under
-    /// `net_trust::estimated_pool_bytes()`), adding plain-TCP transport buffer overhead only for
-    /// initialized `http://` agents so the two breakdown rows remain strictly disjoint.
+    /// Reports only the live `OnceLock`, cached base-URL string, and `ureq::config::Config`
+    /// allocations without charging flat per-connection guesses; live TLS transport buffers are
+    /// tracked separately in `net_trust::estimated_pool_bytes()`.
     pub fn estimated_agent_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
         if !seen.insert(std::sync::Arc::as_ptr(&self.agent) as usize) {
             return 0;
@@ -101,16 +101,7 @@ impl Server {
         let base = base_cell.saturating_add(cached_base.capacity());
         #[cfg(not(target_arch = "wasm32"))]
         {
-            const AGENT_POOL_OVERHEAD_BYTES: usize = 2048;
-            const PLAIN_HTTP_TCP_BUFFER_BYTES: usize = 24 * 1024;
-            let tcp_bufs = if cached_base.len() >= 7 && cached_base[..7].eq_ignore_ascii_case("http://") {
-                PLAIN_HTTP_TCP_BUFFER_BYTES
-            } else {
-                0
-            };
             base.saturating_add(std::mem::size_of::<ureq::config::Config>())
-                .saturating_add(AGENT_POOL_OVERHEAD_BYTES)
-                .saturating_add(tcp_bufs)
         }
         #[cfg(target_arch = "wasm32")]
         {
