@@ -36,7 +36,12 @@ pub(crate) fn restore(s: &mut App) {
     if !s.persists() || !crate::servers::runtime::active(s).is_sidecar() || !s.composer_ext.pickers.catalog.models.is_empty() {
         return;
     }
-    let Some(saved) = crate::storage::json(GLOBAL, KEY).filter(|v| v["v"].as_u64() == Some(VERSION)) else { return };
+    let crate::Source::Live { server, .. } = &*s.source else { return };
+    let Some(saved) = crate::storage::json(GLOBAL, KEY)
+        .filter(|v| v["v"].as_u64() == Some(VERSION) && v["server"].as_str() == Some(server.base.as_str()))
+    else {
+        return;
+    };
     rune::marks::mark("state.catalog");
     let pickers = &mut s.composer_ext.pickers;
     pickers.load_providers(&saved["providers"]);
@@ -55,6 +60,7 @@ pub(crate) fn save(s: &App) {
     if !s.persists() || !own.is_sidecar() || s.launch.saved_list.is_some() || !matches!(s.launch.phase(own.as_str()), Some(super::super::Phase::Connected)) || catalog.models.is_empty() {
         return;
     }
+    let crate::Source::Live { server, .. } = &*s.source else { return };
     // The models on screen first: the open session's pick, the tabs' sessions', then what a new
     // session would start with.
     let mut wanted: Vec<ModelRef> = Vec::new();
@@ -114,7 +120,7 @@ pub(crate) fn save(s: &App) {
         .iter()
         .map(|m| json!({ "type": "document", "info": { "model": { "providerID": m.provider, "model": m.id, "variant": m.variant } } }))
         .collect();
-    let value = json!({ "v": VERSION, "providers": providers, "config": config, "models": models, "agents": agents });
+    let value = json!({ "v": VERSION, "server": server.base.as_str(), "providers": providers, "config": config, "models": models, "agents": agents });
     // An unchanged catalog writes nothing (`storage::set`).
     crate::storage::set_json(GLOBAL, KEY, &value);
 }

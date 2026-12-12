@@ -245,69 +245,110 @@ pub fn defer() { DEFERRED.store(true, Ordering::Relaxed); }
 /// Whether `App::load` leaves the server reads to `on_ready`.
 pub fn deferred() -> bool { DEFERRED.load(Ordering::Relaxed) }
 
-/// What [`First::fetch`] reads; the projects' answer says whether the server is OpenCode's.
-const FIRST_READS: [&str; 7] = [
-    "/api/project",
-    opencode_kit::client::SESSION_INDEX_PATH,
-    "/api/model",
-    "/api/agent",
-    "/api/provider",
-    "/api/session/active",
-    "/api/config",
-];
+/// Tier-0 reads for Home and routed sessions: pure SQLite/memory endpoints with zero
+/// `LocationMiddleware` fan-out. The projects' answer says whether the server is OpenCode's.
+const TIER0_READS: [&str; 3] = ["/api/project", opencode_kit::client::SESSION_INDEX_PATH, "/api/session/active"];
 
-/// The page, as it starts: the browser asks for the first reads while the module starts and
-/// draws its first frame, and `on_ready`'s reads take up the answers.
+/// Telemetry path labels for Tier-1 boot catalogs (matched 1:1 with `PickerList::ALL`).
+#[cfg(not(target_arch = "wasm32"))]
+const TIER1_TELEMETRY_PATHS: [&str; 4] = ["/api/provider", "/api/config", "/api/model", "/api/agent"];
+
+/// True while `boot.js`'s pre-started API map (`window.opencodeStarted`) is still on `window`
+/// before adoption (set only once `/api/info` returned `200 OK`).
 #[cfg(target_arch = "wasm32")]
-pub fn start_first_reads() { initial_server().start_gets(&FIRST_READS); }
+fn has_page_started() -> bool {
+    use wasm_bindgen::{JsCast, JsValue};
+    let Some(window) = web_sys::window() else { return false };
+    js_sys::Reflect::get(&window, &JsValue::from_str("opencodeStarted")).ok().and_then(|v| v.dyn_into::<js_sys::Map>().ok()).is_some()
+}
 
-/// The first reads: projects, sessions, models and agents, providers, and what's running.
+/// The page, as it starts: the browser asks for Tier-0 reads (plus any `?session=` newest page)
+/// while the module starts and draws its first frame, and `on_ready`'s reads take up the answers.
+#[cfg(target_arch = "wasm32")]
+pub fn start_first_reads() {
+    if has_page_started() { REACHED.store(true, Ordering::Relaxed); }
+    let server = initial_server();
+    let session_page = crate::arg("--session").and_then(|raw| crate::switcher::parse_session_id(&raw).map(newest_page));
+    let mut paths: Vec<&str> = Vec::with_capacity(TIER0_READS.len() + usize::from(session_page.is_some()));
+    paths.extend_from_slice(&TIER0_READS);
+    if let Some(page) = session_page.as_deref() { paths.push(page); }
+    server.start_gets(&paths);
+}
+
+/// The first reads: Tier-0 projects, zero-DOM sessions, and running map, plus optional Tier-1
+/// staged catalogs (synchronous for headless snapshots; non-blocking after connect otherwise).
 pub struct First {
     projects: Value,
-    sessions: Option<Value>,
-    models: Option<Value>,
-    agents: Option<Value>,
-    providers: Option<Value>,
+    sessions: Option<Vec<opencode_kit::model::SessionInfo>>,
     active: Option<Value>,
-    /// The config's documents, for the model it names (`configured.ts`).
-    config: Option<Value>,
+    tier1: Option<[Option<Value>; 4]>,
+}
+
+fn optional_index<T>(r: Result<T, opencode_kit::wire_error::WireError>) -> Result<Option<T>, String> {
+    match r { Ok(v) => Ok(Some(v)), Err(e) if e.transient() => Err(e.to_string()), Err(_) => Ok(None) }
 }
 
 impl First {
-    pub fn fetch(server: &Server) -> Result<First, String> {
+    pub fn fetch(server: &Server) -> Result<First, String> { Self::fetch_with_tier1(server, !deferred()) }
+
+    fn fetch_with_tier1(server: &Server, include_tier1: bool) -> Result<First, String> {
         let get = |path: &'static str| {
             let start = Instant::now();
             let r = server.get(path);
             crate::telemetry::launch_read(path, start);
             r
         };
-        // A page started them with itself (`start_first_reads`); a retry starts them here.
-        #[cfg(target_arch = "wasm32")]
-        server.start_gets(&FIRST_READS);
-        let [projects, paths @ ..] = FIRST_READS;
-        let index = |r: Result<Value, opencode_kit::wire_error::WireError>| match r {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.transient() => Err(e.to_string()),
-            Err(_) => Ok(None),
+        let get_sessions = |path: &'static str| {
+            let start = Instant::now();
+            let r = server.fetch_sessions(path);
+            crate::telemetry::launch_read(path, start);
+            r
         };
+        let [projects_path, sessions_path, active_path] = TIER0_READS;
         #[cfg(target_arch = "wasm32")]
-        let (projects, [sessions, models, agents, providers, active, config]) = {
-            let projects = get(projects).map_err(|e| { server.forget_gets(); e.to_string() })?;
-            let [s, m, ag, pr, ac, cf] = paths.map(get);
-            let sessions = index(s).inspect_err(|_| server.forget_gets())?;
-            let active = index(ac).inspect_err(|_| server.forget_gets())?;
-            (projects, [sessions, m.ok(), ag.ok(), pr.ok(), active, cf.ok()])
+        let (projects, sessions, active, tier1) = {
+            let _ = include_tier1;
+            // A page started Tier-0 reads with itself (`start_first_reads`); a retry starts them here.
+            // Never call `server.forget_gets()` on failures so prefetched `?session=` pages survive.
+            server.start_gets(&TIER0_READS);
+            let projects = get(projects_path).map_err(|e| e.to_string())?;
+            let sessions = optional_index(get_sessions(sessions_path))?;
+            let active = optional_index(get(active_path))?;
+            (projects, sessions, active, None)
         };
-        // All seven at once; transient 503/transport failures on `sessions` or `active` fail the
-        // probe so a mid-restart drain retries cleanly instead of committing an empty session list.
+        // Tier-0 reads in parallel (+ zero-DOM Tier-1 catalogs for synchronous headless snapshots).
+        // Transient 503/transport failures on `sessions` or `active` fail the probe so a mid-restart
+        // drain retries cleanly instead of committing an empty session list.
         #[cfg(not(target_arch = "wasm32"))]
-        let (projects, [sessions, models, agents, providers, active, config]) = std::thread::scope(|scope| {
-            let [s, m, ag, pr, ac, cf] = paths.map(|path| scope.spawn(move || get(path)));
-            let join = |t: std::thread::ScopedJoinHandle<'_, _>| t.join().map_err(|_| "first read panicked".to_owned());
-            let projects = get(projects).map_err(|e| e.to_string())?;
-            Ok::<_, String>((projects, [index(join(s)?)?, join(m)?.ok(), join(ag)?.ok(), join(pr)?.ok(), index(join(ac)?)?, join(cf)?.ok()]))
-        })?;
-        Ok(First { projects, sessions, models, agents, providers, active, config })
+        let (projects, sessions, active, tier1) = {
+            fn join<T>(t: std::thread::ScopedJoinHandle<'_, T>) -> Result<T, String> { t.join().map_err(|_| "first read panicked".to_owned()) }
+            std::thread::scope(|scope| {
+                let s = scope.spawn(move || get_sessions(sessions_path));
+                let ac = scope.spawn(move || get(active_path));
+                let t1 = include_tier1.then(|| {
+                    crate::connect::PickerList::ALL.into_iter().zip(TIER1_TELEMETRY_PATHS).map(|(list, path)| {
+                        scope.spawn(move || {
+                            let start = Instant::now();
+                            let r = crate::connect::picker_reads::fetch_boot_staged(server, list);
+                            crate::telemetry::launch_read(path, start);
+                            r
+                        })
+                    }).collect::<Vec<_>>()
+                });
+                let projects = get(projects_path).map_err(|e| e.to_string())?;
+                let (sessions, active) = (optional_index(join(s)?)?, optional_index(join(ac)?)?);
+                let tier1 = match t1 {
+                    Some(handles) => {
+                        let mut out: [Option<Value>; 4] = Default::default();
+                        for (slot, handle) in out.iter_mut().zip(handles) { *slot = join(handle)?; }
+                        Some(out)
+                    }
+                    None => None,
+                };
+                Ok::<_, String>((projects, sessions, active, tier1))
+            })?
+        };
+        Ok(First { projects, sessions, active, tier1 })
     }
 }
 
@@ -328,10 +369,10 @@ pub struct Ready {
 fn newest_page(id: &str) -> String { format!("/api/session/{id}/message?limit={}&order=desc", session_pages::LATEST) }
 
 /// Asks `server` for the restored session's newest page (`page`, its path) without waiting for
-/// it. A page's reader asks for its own (`start_first_reads` asked for the rest as it started).
+/// it. On `wasm32`, starts the GET via `server.start_gets` so `Pages::live` adopts it in 0 ms.
 fn ask_page(server: &Server, page: Option<String>) -> Option<session_pages::Early> {
     #[cfg(target_arch = "wasm32")]
-    { let _ = (server, page); None }
+    { if let Some(path) = page.as_deref() { server.start_gets(&[path]); } None }
     #[cfg(not(target_arch = "wasm32"))]
     page.and_then(|path| session_pages::Early::ask(server, path))
 }
@@ -374,7 +415,7 @@ pub fn head_start() {
         let Some(candidate) = candidate else { return };
         REACHED.store(true, Ordering::Relaxed);
         rune::marks::mark("reads.head.asked");
-        read.send(First::fetch(&candidate)).ok();
+        read.send(First::fetch_with_tier1(&candidate, false)).ok();
         rune::marks::mark("reads.head.in");
     };
     if std::thread::Builder::new().name("opencode-first-head".into()).spawn(work).is_ok() {
@@ -437,6 +478,10 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
     let (out, rx) = std::sync::mpsc::channel();
     let accepted = Accepted::default();
     let Source::Live { server, .. } = &*s.source else { return (rx, accepted) };
+    #[cfg(target_arch = "wasm32")]
+    if !retry && REACHED.load(Ordering::Relaxed) {
+        accepted.set(Instant::now()).ok();
+    }
     let took = accepted.clone();
     // Only the app's own server may stand down for the fixture, or move to the port
     // `service.json` names.
@@ -451,7 +496,7 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
     // next frame, the first one usually, is Home with its sessions: as task work it'd wait for the
     // page's next turn, after that frame.
     #[cfg(target_arch = "wasm32")]
-    let now = server.gets_in(&FIRST_READS);
+    let now = server.gets_in(&TIER0_READS);
     #[cfg(not(target_arch = "wasm32"))]
     let now = false;
     // The session the window restores, when it's the app's own server's: its newest page is
@@ -596,13 +641,15 @@ impl App {
         // lacks: the copy is live, and newer than these reads.
         let joined = crate::windows::peer::joined(self);
         if !joined || self.projects.is_empty() { *self.projects = opencode_kit::model::parse_projects(&f.projects); }
-        if let Some(sessions) = &f.sessions {
+        if let Some(sessions) = f.sessions {
             // The saved list stood in for this one: a session the server no longer lists goes.
             if let Some(saved) = self.launch.saved_list.take() { saved.retire(&mut self.sessions); }
             self.refresh_recent();
-            self.sessions_listed(opencode_kit::model::parse_sessions(sessions));
+            self.sessions_listed(sessions);
         }
-        crate::connect::picker_reads::first(self, [f.providers, f.config, f.models, f.agents]);
+        if let Some(tier1) = f.tier1 {
+            crate::connect::picker_reads::first(self, tier1);
+        }
         if let Some(a) = f.active.as_ref().filter(|_| !joined) {
             let map = a.get("data").unwrap_or(a);
             *self.running = map.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|id| !self.stops.pending(id)).collect();
@@ -659,8 +706,11 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         // A window that started in its opener's copy was woken plainly until now.
         crate::windows::peer::set_waker(s, inbox_wake);
         // Home's provider tip waits for the default location's integrations (`home::tip`), which
-        // are otherwise read only when Connect or Settings opens: with only the free models, read them now.
-        if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider() != "opencode") { s.sync_catalogs(None); }
+        // are otherwise read only when Connect or Settings opens: with only the free models, read
+        // them now on synchronous launches (deferred launches hydrate Tier-1 catalogs below).
+        if !deferred() && !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider() != "opencode") {
+            s.sync_catalogs(None);
+        }
         super::onboarding::first_launch(s, tx);
         #[cfg(not(target_arch = "wasm32"))]
         super::drive::connected(s, tx);
@@ -689,6 +739,11 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
             if let Source::Live { requests: Some(r), .. } = &*s.source { r.send(Request::Lookup(id.clone())).ok(); }
             s.open(&id, tx);
         }
+    }
+    // Deferred launches connect on Tier-0 reads alone; kick off Tier-1 composer catalogs
+    // (`/api/provider`, `/api/config`, `/api/model`, `/api/agent`) non-blocking off-UI now.
+    if deferred() && matches!(*s.source, Source::Live { .. }) {
+        crate::connect::picker_reads::refresh_lists(s, &crate::connect::PickerList::ALL);
     }
     // What the server lists now is kept for the next launch's first frame, after this frame
     // and the next ones have drawn it (`launch::saved_write`).

@@ -323,8 +323,7 @@ impl App {
     }
 
     pub(crate) fn new() -> App {
-        // A harness run that writes keeps a real window's rows, so its tabs and drafts come back.
-        Self::new_window(if harness_writes() { windows::first_saved() } else { windows::Window::unsaved() })
+        Self::new_window(windows::initial_window())
     }
 
     /// Initializes an unsaved built-in fixture world on the live `streaming` scene for the
