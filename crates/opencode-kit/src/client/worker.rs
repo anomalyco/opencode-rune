@@ -261,7 +261,12 @@ fn reconnect_delay_ms(loopback: bool, attempt: u32, error: &WireError, retry_aft
                 RECONNECT_DELAY_MS
             };
             let base = exp.max(retry_floor);
-            return base.saturating_add(jitter_ms(base / 4));
+            let ceiling = if retry_floor > REMOTE_BACKOFF_MAX_MS {
+                max_retry_after_ms
+            } else {
+                REMOTE_BACKOFF_MAX_MS
+            };
+            return base.saturating_add(jitter_ms(base / 4)).min(ceiling);
         }
         return RECONNECT_DELAY_MS;
     }
@@ -548,7 +553,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                                 }
                                 // Promote the draft tab before posting so a long-running `/command`
                                 // never leaves the tab stuck on "Starting..." or stalls the lane.
-                                prompt_id = prompt.id.clone().map(|id| (info.id.clone(), id));
+                                prompt_id = prompt.id.clone().map(|id| (info.id.to_string(), id));
                                 inbox_tx.send(Incoming::Created(info.clone())).ok();
                                 wake();
                                 if prompt.command.is_some() && ticket.is_none() {

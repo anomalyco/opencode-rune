@@ -300,7 +300,7 @@ pub(super) fn get_json(http: &HttpBase, path: &str, timeout: Duration) -> Result
         WireKind::Status { status, .. } => RequestError::Status(status),
         WireKind::Unreachable(_) | WireKind::Dropped(_) | WireKind::Tls(_) | WireKind::Other(_) => RequestError::transport(e.to_string()),
         WireKind::Redirected { .. } => RequestError::intercepted(e.to_string()),
-        WireKind::NotOpenCode { ref what, .. } if what.contains("text/html") => RequestError::intercepted(e.to_string()),
+        WireKind::NotOpenCode { status, ref what } if (200..300).contains(&status) && what.contains("text/html") => RequestError::intercepted(e.to_string()),
         WireKind::NotOpenCode { .. } | WireKind::TooLarge { .. } | WireKind::PartialOutput { .. } | WireKind::Shape(_) => RequestError::body(e.to_string()),
     })
 }

@@ -355,10 +355,26 @@ impl Body {
         BodyConfig { body: self, limit: u64::MAX }
     }
     pub fn into_reader(self) -> impl Read {
-        Cursor::new(self.bytes)
+        BodyReader { cursor: Cursor::new(self.bytes), exceeded: self.exceeded }
     }
     pub fn as_reader(&mut self) -> impl Read + '_ {
-        Cursor::new(std::mem::take(&mut self.bytes))
+        BodyReader { cursor: Cursor::new(std::mem::take(&mut self.bytes)), exceeded: self.exceeded }
+    }
+}
+
+/// Streaming [`Read`] adapter for [`Body`] that surfaces JS-side overflow as an explicit
+/// `io::Error` wrapping [`Error::BodyExceedsLimit`] instead of silently yielding truncated bytes.
+struct BodyReader {
+    cursor: Cursor<Vec<u8>>,
+    exceeded: Option<u64>,
+}
+
+impl Read for BodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.exceeded {
+            return Err(std::io::Error::other(Error::BodyExceedsLimit(limit)));
+        }
+        self.cursor.read(buf)
     }
 }
 

@@ -90,18 +90,31 @@ impl WireError {
         }
     }
 
-    /// Whether the error indicates expired/rejected credentials (`401`/`403`) or an SSO/proxy
-    /// redirect (`3xx`) answering in OpenCode's place.
+    /// Whether a `2xx` HTML response (captive portal / SSO login wall) answered in place of
+    /// OpenCode's JSON/bytes. Restricted to `200..300` so `502`/`503`/`504` gateway HTML error
+    /// pages are never misclassified as auth walls.
+    pub fn is_html_login_wall(&self) -> bool {
+        matches!(
+            &self.kind,
+            WireKind::NotOpenCode { status, what }
+                if (200..300).contains(status) && contains_ignore_ascii_case(what, b"text/html")
+        )
+    }
+
+    /// Whether the error indicates expired/rejected credentials (`401`/`403`), an SSO/proxy
+    /// redirect (`3xx`), or a `2xx` HTML login wall answering in OpenCode's place.
     pub fn is_auth_or_redirect(&self) -> bool {
         matches!(self.kind, WireKind::Status { status: 401 | 403, .. } | WireKind::Redirected { .. })
+            || self.is_html_login_wall()
     }
 
     /// Whether the call certainly never reached OpenCode: no connection was made, a redirect
-    /// intercepted the request under `max_redirects(0)` (e.g. expired Cloudflare Access / SSO
-    /// `302`), or OpenCode refused it (a 4xx or a pre-admission `SkillLoadError`). A timeout, a
-    /// dropped connection or any other 5xx may have arrived.
+    /// or `2xx` HTML login wall intercepted the request under `max_redirects(0)` (e.g. expired
+    /// Cloudflare Access / SSO), or OpenCode refused it (a 4xx or a pre-admission
+    /// `SkillLoadError`). A timeout, a dropped connection or any other 5xx may have arrived.
     pub fn failed_for_sure(&self) -> bool {
         matches!(self.kind, WireKind::Unreachable(_) | WireKind::Redirected { .. })
+            || self.is_html_login_wall()
             || self.status().is_some_and(|s| (400..500).contains(&s))
             || self.is_skill_load_error()
     }

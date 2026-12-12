@@ -584,7 +584,7 @@ async fn fetch_info_once(server: &Server, timeout: Duration) -> InfoAttempt {
         .split(';')
         .next()
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"));
-    if is_html {
+    if resp.ok() && is_html {
         cancel_body(&resp);
         note_intercepted(&server.base);
         return InfoAttempt::Settled(ProbeResult::Unauthorized, None);

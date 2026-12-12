@@ -130,13 +130,15 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
     let draft = host.draft_key();
     let directory = host.composer_directory();
     let stop = Arc::new(AtomicBool::new(false));
+    let tag = format!("upload:{id}");
     let (out, wake) = {
         let a = host.attach_mut();
-        a.runner.runs.insert(attempt, UploadRun { stop: stop.clone(), server: server_key, draft });
+        a.runner.runs.insert(attempt, UploadRun { stop: stop.clone(), tag: tag.clone(), server: server_key, draft });
         (a.runner.uploads_tx.clone(), a.store.waker.clone())
     };
     let path = path.to_owned();
-    rune::task::spawn("attachment-upload", move || {
+    let spawn_name = name.clone();
+    let spawned = rune::task::spawn("attachment-upload", move || {
         let woke = || {
             if let Some(w) = &wake {
                 w();
@@ -155,7 +157,7 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
         };
         let copied = std::fs::File::open(&path)
             .map_err(|e| UploadError::failed(format!("{name}: {e}")))
-            .and_then(|mut file| server.upload(&directory, &name, &mut file, size, &mut sent));
+            .and_then(|mut file| server.upload_tagged(&tag, &directory, &name, &mut file, size, &mut sent));
         let done = match copied {
             Ok(at) => Ok(PathAttachment { name, mime, path: at, mentions: Vec::new() }),
             Err(UploadError::Aborted) => Err(None),
@@ -171,8 +173,19 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
         };
         out.send(Copied::Done(attempt, done)).ok();
         woke();
-    })
-    .ok();
+    });
+    if let Err(err) = spawned {
+        let done = Err(Some(Failed {
+            error: format!("{spawn_name}: {err}"),
+            kind: FailKind::Other,
+        }));
+        let effects = {
+            let a = host.attach_mut();
+            uploads::step(&mut a.runner.seq, a.uploads, uploads::Event::Failed { attempt })
+        };
+        let mut tx = Tx::default();
+        upload_effects(host, effects, Some(done), &mut tx);
+    }
 }
 
 /// Takes in the uploads' progress and answers, and stalls that came due; an upload cancelled
@@ -237,6 +250,7 @@ fn upload_effects(
             uploads::Effect::Abort(attempt) => {
                 if let Some(run) = host.attach_mut().runner.runs.remove(&attempt) {
                     run.stop.store(true, Ordering::Relaxed);
+                    opencode_kit::client::Server::abort_upload(&run.tag);
                 }
             }
             uploads::Effect::Resolve(attempt) => {
@@ -287,6 +301,7 @@ pub fn cancel_upload(host: &mut dyn AttachmentsHost, id: &str) {
             && let Some(run) = host.attach_mut().runner.runs.remove(&attempt)
         {
             run.stop.store(true, Ordering::Relaxed);
+            opencode_kit::client::Server::abort_upload(&run.tag);
         }
     }
 }

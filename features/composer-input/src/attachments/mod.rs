@@ -34,6 +34,7 @@ pub use transfer::{attach_path, cancel_upload, poll_uploads};
 /// a server switch never lands Server A's upload path into Server B's composer.
 pub(crate) struct UploadRun {
     pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) tag: String,
     pub(crate) server: ServerKey,
     pub(crate) draft: Option<String>,
 }
