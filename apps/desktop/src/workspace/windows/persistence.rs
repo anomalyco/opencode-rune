@@ -52,7 +52,7 @@ mod native {
     use std::cell::RefCell;
 
     use super::super::placement::{PLACEMENT_SAVE_WAKE_KEY, PlacementSaveEffect, PlacementSaveEvent};
-    use super::super::{OPEN, close_settings_window, handle, host_window_count, is_torn, life, saved_ids, set_focused, store};
+    use super::super::{OPEN, close_settings_window, close_torn, handle, host_window_count, is_torn, life, saved_ids, set_focused, store};
     use crate::App;
 
     thread_local! {
@@ -259,11 +259,7 @@ mod native {
             // and `on_host_window_closed`, and unconditionally forget its rows so closing before
             // `on_created` never strands `opencode.window.<id>.dat` on disk.
             if is_torn(&id, rune::Tracked::untracked(&self.window).life) {
-                let effect = life(&id, life::LifeEvent::Closing { keep: false });
-                life(&id, life::LifeEvent::Closed);
-                if effect != life::LifeEffect::Forget {
-                    store::forget(&id);
-                }
+                close_torn(&id);
                 self.run_placement_save(PlacementSaveEvent::Close, None);
                 return;
             }
@@ -296,6 +292,17 @@ mod native {
                 return;
             }
             let id = rune::Tracked::untracked(&self.window).id.clone();
+            // Programmatic quit runs `on_quit` without `on_close`: forget any unpromoted torn
+            // preview's rows and cancel placement persistence (while leaving `OPEN` intact so
+            // `quit_saved` still completes the quit flush) so next-launch orphan recovery never
+            // archives a ghost window.
+            if !rune::Tracked::untracked(&self.window).is_settings()
+                && is_torn(&id, rune::Tracked::untracked(&self.window).life)
+            {
+                store::forget(&id);
+                self.run_placement_save(PlacementSaveEvent::Close, None);
+                return;
+            }
             if !rune::Tracked::untracked(&self.window).is_settings() {
                 let mut ids = saved_ids();
                 super::super::reopen::include_pending_for_quit(&mut ids);

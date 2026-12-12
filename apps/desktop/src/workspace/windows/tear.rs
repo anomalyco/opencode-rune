@@ -166,11 +166,13 @@ mod native {
                 }
                 None => {
                     close_gap(out.over);
-                    // Promotes both `OPEN` and the torn window's own `self.window.life` to `Life::Open`.
-                    super::super::life(&out.id, super::super::life::LifeEvent::Kept);
-                    out.handle.show();
-                    out.handle.focus();
-                    self.tab_moved_out(&out.tab.uid(), tx);
+                    // Promote only while the preview window is still alive; if it failed or closed
+                    // before release, keep the source tab intact.
+                    if super::super::keep_torn(&out.id, &out.handle) {
+                        out.handle.show();
+                        out.handle.focus();
+                        self.tab_moved_out(&out.tab.uid(), tx);
+                    }
                 }
             }
         }
@@ -279,22 +281,28 @@ mod native {
             tx: &mut Tx,
         ) {
             let (text, parked, mode) = draft;
-            if let Some(text) = text {
-                self.kernel.slots.get_mut(&crate::restore::RESTORE).set_draft_text(tab.id.clone(), text);
+            let already_shown = self.kernel.slots.get(&crate::restore::RESTORE).shown.as_deref() == Some(tab.id.as_str());
+            if already_shown {
+                // Drop the currently shown composer draft (`shown = None`, clearing stale text,
+                // attachments, and quotes) so `select_tab` -> `show_draft()` hydrates the incoming
+                // draft and mode cleanly even when the target window already displays this tab.
+                self.leave_session_queue_edit(&tab.id);
+                self.drop_shown_draft();
             }
-            if let Some(parked) = parked {
-                self.kernel.slots.get_mut(&crate::restore::RESTORE).parked.insert(tab.id.clone(), parked);
-            }
-            // Restore composer mode (`Mode::Shell`) before `select_tab` swaps the draft in, matching
-            // `App::plant` (`open.rs`), so dropping a shell-mode tab onto another window never turns
-            // a shell command into an AI prompt.
-            if self.kernel.slots.get(&crate::restore::RESTORE).shown.as_deref() == Some(tab.id.as_str()) {
-                if mode == ComposerMode::Shell {
-                    self.composer_mode(ModeEvent::Synced(mode));
+            {
+                let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
+                r.clear_draft_memory(&tab.id);
+                if let Some(text) = text {
+                    r.set_draft_text(tab.id.clone(), text);
                 }
-            } else {
-                self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(tab.id.clone(), mode);
+                if let Some(parked) = parked {
+                    r.parked.insert(tab.id.clone(), parked);
+                }
             }
+            // Restore composer mode (`Mode::Normal` or `Mode::Shell`) before `select_tab` swaps
+            // the draft in, matching `App::plant` (`open.rs`), so dropping a shell-mode tab onto
+            // another window never turns a shell command into an AI prompt (and vice versa).
+            self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(tab.id.clone(), mode);
             let slot = self.gestures.tab_drag.incoming_slot();
             self.gestures.tab_drag.set_incoming(None);
             if !self.tabs.iter().any(|t| t.uid() == tab.uid()) {
@@ -302,6 +310,12 @@ mod native {
                 self.tabs.insert(index, tab.clone());
             }
             self.select_tab(&tab.uid(), tx);
+            if already_shown {
+                let _ = self.show_draft();
+                if self.kernel.slots.get(&crate::add_menu::ADD_MENU).mode != mode {
+                    self.composer_mode(ModeEvent::Synced(mode));
+                }
+            }
             self.save_tabs();
         }
 
