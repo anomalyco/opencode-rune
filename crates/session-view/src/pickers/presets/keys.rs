@@ -76,7 +76,11 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 Key::Down | Key::Up => {
                     let delta = if ev.key == Key::Down { 1 } else { -1 };
                     let last = speeds.len().saturating_sub(1);
-                    s.pickers_mut().preset_menu.speed_menu.step(SpeedEvent::Move { delta, last });
+                    let menu = &mut s.pickers_mut().preset_menu.speed_menu;
+                    menu.step(SpeedEvent::Move { delta, last });
+                    if let SpeedMenu::Open(index) = *menu {
+                        tx.scroll_into_view_in("speed-options", super::tune::option_key(speeds[index].as_deref()));
+                    }
                     return true;
                 }
                 Key::Enter => {

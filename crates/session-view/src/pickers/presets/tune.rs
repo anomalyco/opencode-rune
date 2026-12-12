@@ -17,6 +17,9 @@ use crate::palette::{Elevate as _, Pal};
 use crate::pickers::PickerHost;
 
 const SPEED_MENU_W: f32 = 320.0;
+const COMPACT_W: f32 = 194.0;
+const SPEED_GAP: f32 = 7.0;
+const MARGIN: f32 = 8.0;
 /// A level's side padding, in letters of its name, when the levels share their track by length.
 const LEVEL_PAD_CHARS: f32 = 3.0;
 const HINT_TEXT: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0);
@@ -160,6 +163,33 @@ fn speed_factor(speed: Option<&str>, offered: &[Speed]) -> Option<f64> {
     }
 }
 
+pub(super) fn option_key(speed: Option<&str>) -> String {
+    format!("speed-option-{}", speed.unwrap_or("standard"))
+}
+
+// The official overlay (packages/app/src/providers/models/preset-menu.css) covers the
+// selected row. Keep it beside the whole picker whenever at least the compact list fits.
+// Rune flips Right to Left and tracks the bottom edge as the picker moves.
+fn speed_placement(menu_w: f32, preferred: f32) -> (&'static str, Side, f32) {
+    if let Some([x, _, w, _]) = rune::memo::window_layout("picker-presets-dismiss") {
+        let [_, right, _, left] = crate::style::safe_area();
+        let width = rune::memo::window_layout_with("model-presets", move |[px, _, pw, _]| {
+            let end = x + w - right - px - pw - MARGIN - SPEED_GAP;
+            let start = px - x - left - MARGIN - SPEED_GAP;
+            let room = if end >= SPEED_MENU_W { end } else { start.max(end) };
+            if room >= SPEED_MENU_W {
+                Some(preferred.min(room.floor()))
+            } else {
+                (room >= COMPACT_W).then_some(COMPACT_W)
+            }
+        });
+        if let Some(width) = width.flatten() {
+            return ("model-presets", Side::Right, width);
+        }
+    }
+    ("model-presets-speed", Side::Top, preferred.min(menu_w - 2.0 * MARGIN))
+}
+
 pub(super) fn speed_submenu<S: PickerHost>(
     s: &S,
     p: &Pal,
@@ -170,17 +200,20 @@ pub(super) fn speed_submenu<S: PickerHost>(
 ) -> El {
     let pk = s.pickers();
     // Leave space for “Fastest” beside a dated promotion, within the parent menu.
-    let width = if offered.iter().any(|sp| sp.promotion.is_some()) {
+    let preferred = if offered.iter().any(|sp| sp.promotion.is_some()) {
         SPEED_MENU_W + 32.0
     } else {
         SPEED_MENU_W
     };
+    let (anchor, side, width) = speed_placement(menu_w, preferred);
+    let compact = width < SPEED_MENU_W;
+    let pad = if compact { 7.0 } else { 10.0 };
     let title = opencode_i18n::t!("model.presets.speeds.title", model = &*row_item.model.name);
-    let mut list = col()
+    let surface = col()
         .key("model-presets-speeds")
         .role("menu")
         .label_static(opencode_i18n::t!("model.presets.speeds"))
-        .w(width.min(menu_w - 16.0))
+        .w(width)
         .padding(4.0)
         .radius(8.0)
         .fill(p.layer2)
@@ -189,12 +222,27 @@ pub(super) fn speed_submenu<S: PickerHost>(
         .motion(Spring::NONE)
         .preserve_focus_on_press(true)
         .on_press(|_: &mut S| {})
+        // Observe instead of adding another scrim: the same press can still choose a
+        // different model, change effort or dismiss the picker. The bolt handles its own tap.
+        .on_any_press(|_: &mut S, _, point, tx| {
+            if (0.0..point.w).contains(&point.x) && (0.0..point.h).contains(&point.y) {
+                return;
+            }
+            tx.read_presented("model-presets-speed", move |s: &mut S, rect, _| {
+                if !rect.is_some_and(|([x, y, w, h], _)| {
+                    (x..x + w).contains(&point.window_x) && (y..y + h).contains(&point.window_y)
+                }) {
+                    open_speeds(s, false);
+                }
+            });
+        });
+    let mut list = col().w_full()
         .child(
             row()
                 .key("speed-menu-heading")
                 .w_full()
                 .h(24.0)
-                .px(10.0)
+                .px(pad)
                 .pb(4.0)
                 .items_end()
                 .child(text(title).font(HEADING).color(p.faint).truncate_fade().shrink().min_w(0.0)),
@@ -207,13 +255,13 @@ pub(super) fn speed_submenu<S: PickerHost>(
         let factor = speed_factor(sp.as_deref(), offered);
         let pick_sp = sp.clone();
         let mut opt = row()
-            .key(format!("speed-option-{}", sp.as_deref().unwrap_or("standard")))
+            .key(option_key(sp.as_deref()))
             .role("menuitemradio")
             .checked(checked)
             .w_full()
             .h(30.0)
-            .px(10.0)
-            .gap(8.0)
+            .px(pad)
+            .gap(if compact { 6.0 } else { 8.0 })
             .center_y()
             .radius(5.0)
             .preserve_focus_on_press(true)
@@ -224,17 +272,19 @@ pub(super) fn speed_submenu<S: PickerHost>(
                     .center()
                     .children(sp.as_deref().map(|id| speed_icon(p, bolts_of(id, offered)))),
             )
-            .child(text(speed_name(sp.as_deref())).font(ROW_TEXT).color(p.text))
-            .child(
+            .child(text(speed_name(sp.as_deref())).font(ROW_TEXT).color(p.text).truncate_fade().shrink().min_w(0.0))
+            .child(if compact || (offer.is_some() && width < preferred) {
+                spacer()
+            } else {
                 text(speed_description(sp.as_deref(), offered))
                     .font(ROW_TEXT)
                     .color(p.faint)
                     .truncate_fade()
                     .grow(1.0)
                     .shrink()
-                    .min_w(0.0),
-            )
-            .children(offer.as_ref().map(|o| promo_pill(p, o)))
+                    .min_w(0.0)
+            })
+            .children(offer.as_ref().filter(|_| !compact).map(|o| promo_pill(p, o)))
             .child(
                 row()
                     .min_w(28.0)
@@ -251,6 +301,9 @@ pub(super) fn speed_submenu<S: PickerHost>(
                 tx.instant();
                 set_speed(s, pick_sp.clone(), true);
             });
+        if compact && let Some(offer) = offer {
+            opt = opt.help(super::offer_label(&offer));
+        }
         if !is_active {
             opt = opt.hover(p.hover);
         }
@@ -262,13 +315,20 @@ pub(super) fn speed_submenu<S: PickerHost>(
         .child(
             row()
                 .w_full()
-                .px(10.0)
+                .px(pad)
                 .pt(6.0)
                 .pb(4.0)
-                .child(text(opencode_i18n::t!("model.presets.speeds.footnote")).font(FOOTNOTE).color(p.faint)),
+                .child(text(opencode_i18n::t!("model.presets.speeds.footnote"))
+                    .font(if compact { TextStyle::new(10.0, 440.0).lh(14.0) } else { FOOTNOTE })
+                    .color(p.faint).shrink().wrap()),
         );
 
-    list.anchored_fit("model-presets-speed", Side::Top, Align::End, 4.0).anchored_round()
+    let viewport = col().w_full().min_h(0.0).shrink();
+    surface
+        .child(crate::scroller::scroller("speed-options").hidden(viewport, list))
+        .anchored_fit(anchor, side, Align::End, SPEED_GAP)
+        .anchored_in("picker-presets-dismiss")
+        .anchored_round()
 }
 
 pub(super) fn kbd_chip(p: &Pal, keys: &str) -> El {

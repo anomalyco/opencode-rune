@@ -194,7 +194,14 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .map(|r| pk.speeds_for(&r.model.key))
         .unwrap_or_default();
 
-    let search_bar = search_header::<S>(s, p, view, single, query, row_count, active.as_ref().map(|r| r.id.as_str()));
+    // Keep text input focused while assistive tech follows the selected speed option.
+    let active_desc = match pk.preset_menu.speed_menu {
+        SpeedMenu::Open(index) if active_speeds.len() >= 2 => super::ordered_speeds(&active_speeds)
+            .get(index)
+            .map(|speed| super::tune::option_key(speed.as_deref())),
+        _ => active.as_ref().map(|r| format!("model-presets-row-{}", r.id)),
+    };
+    let search_bar = search_header::<S>(s, p, view, single, query, row_count, active_desc.unwrap_or_default());
     let list_body = sections::list_section::<S>(s, p, view, single, query, &entry_list, active.as_ref(), current.as_ref(), scroll_max_h);
     let tune = active
         .as_ref()
@@ -250,14 +257,13 @@ fn search_header<S: PickerHost>(
     single: bool,
     query: &str,
     row_count: usize,
-    active_id: Option<&str>,
+    active_desc: String,
 ) -> El {
     let placeholder = if view == PresetView::All && !single {
         opencode_i18n::t!("model.presets.searchAll")
     } else {
         opencode_i18n::t!("dialog.model.search.placeholder")
     };
-    let active_desc = active_id.map(|id| format!("model-presets-row-{id}")).unwrap_or_default();
     let field = pop::search_field(p, "model-presets-search", &s.pickers().search, placeholder)
         .label_static(opencode_i18n::t!("dialog.model.search.placeholder"))
         .active_descendant(active_desc)
