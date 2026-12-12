@@ -269,21 +269,22 @@ impl Transcript {
                     clear_streaming_message(m.id());
                     self.append_proofs.step(AppendEvent::InvalidateMessage { msg_id: m.id() });
                 }
-                // After the page's previous message, else anchored before the earliest loaded
-                // subsequent neighbor in this page using chronological order (never raw ID sort).
-                let at = match after {
-                    Some(a) => a + 1,
-                    None => {
-                        let upper = {
-                            let idx = self.index.get_mut();
-                            iter.as_slice()
-                                .iter()
-                                .filter_map(|next| idx.hot_index_of(next.id()))
-                                .min()
-                                .unwrap_or(self.messages.len())
-                        };
-                        order::insert_pos_before(&m, &self.messages, upper)
-                    }
+                // Place chronologically between the page's previous anchor and the earliest
+                // loaded subsequent neighbor in this page (O(1) fast path for tail appends).
+                let lower = after.map_or(0, |a| a + 1);
+                let at = if lower >= self.messages.len() {
+                    self.messages.len()
+                } else {
+                    let upper = {
+                        let idx = self.index.get_mut();
+                        iter.as_slice()
+                            .iter()
+                            .filter_map(|next| idx.hot_index_of(next.id()))
+                            .filter(|&i| i >= lower)
+                            .min()
+                            .unwrap_or(self.messages.len())
+                    };
+                    order::insert_pos_between(&m, &self.messages, lower, upper)
                 };
                 restamp_message(&mut m);
                 self.messages.insert(at, m);
@@ -697,7 +698,7 @@ impl Transcript {
             }
             "session.revert.committed" => {
                 let Some(to) = d["to"].as_str() else { return None };
-                let unpacked = self.has_cold() && !self.contains_hot_id(to) && self.unpack_to_id_for_revert(to) > 0;
+                let unpacked = self.has_cold() && self.unpack_to_id_for_revert(to) > 0;
                 // Message IDs do not sort in transcript order, so cut only at the boundary itself;
                 // an unloaded boundary is replaced on the next head read (`opencode#68219`).
                 let Some(at) = self.hot_index_of(to) else {

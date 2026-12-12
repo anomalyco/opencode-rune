@@ -1,9 +1,9 @@
 //! Chronological transcript ordering and revert-boundary comparison for non-monotonic message IDs.
 //!
 //! Server message IDs do not sort strictly in transcript order (steered prompts, synthetic
-//! automation/shell/compaction IDs, and mixed ID schemes). Ordering compares recorded creation
-//! timestamps first, falling back to decoded ULID timestamps and same-scheme ID order only when
-//! timestamps tie or are unavailable.
+//! automation/shell/compaction IDs, and mixed ID schemes). Ordering compares each message's own
+//! timestamp first (recorded creation time, then decoded ULID timestamp), falling back to a
+//! bounded predecessor scan only for timestamp-less items and same-family ID order on ties.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,9 @@ use std::collections::HashSet;
 use super::super::{
     Assistant, Message, OptTimestamp, Part, ProseText, ReasoningText, user_created,
 };
+
+/// Max preceding messages scanned when resolving an effective timestamp for a timestamp-less item.
+const PREDECESSOR_SCAN_LIMIT: usize = 64;
 
 #[inline]
 fn crockford_val(b: u8) -> Option<u8> {
@@ -60,17 +63,37 @@ pub(in crate::model) fn ulid_timestamp_ms(id: &str) -> Option<i64> {
     (ts > 0).then_some(ts as i64)
 }
 
-fn effective_created_at(messages: &[Message], idx: usize) -> Option<i64> {
-    let m = messages.get(idx)?;
-    message_created(m).or_else(|| (0..idx).rev().find_map(|i| message_created(&messages[i])))
+/// ID scheme family so lexical comparisons never cross incompatible prefixes:
+/// `0` = normal/ULID, `1` = `msg_aut_`, `2` = `msg_shell_`, `3` = `msg_compaction_`.
+#[inline]
+pub(in crate::model) fn synthetic_family(id: &str) -> u8 {
+    if id.starts_with("msg_aut_") {
+        1
+    } else if id.starts_with("msg_shell_") {
+        2
+    } else if id.starts_with("msg_compaction_") {
+        3
+    } else {
+        0
+    }
 }
 
-/// Whether `id` is a client/server synthetic ID whose prefix does not sort alongside ULIDs.
+/// `m`'s own timestamp (ms): recorded creation timestamp first, then decoded ULID timestamp.
 #[inline]
-pub(in crate::model) fn is_non_ulid_synthetic(id: &str) -> bool {
-    id.starts_with("msg_aut_")
-        || id.starts_with("msg_shell_")
-        || id.starts_with("msg_compaction_")
+pub(in crate::model) fn own_created(m: &Message) -> Option<i64> {
+    message_created(m).or_else(|| {
+        let id = m.id();
+        (synthetic_family(id) == 0).then(|| ulid_timestamp_ms(id)).flatten()
+    })
+}
+
+fn effective_created_at(messages: &[Message], idx: usize) -> Option<i64> {
+    let m = messages.get(idx)?;
+    if let Some(ts) = own_created(m) {
+        return Some(ts);
+    }
+    let start = idx.saturating_sub(PREDECESSOR_SCAN_LIMIT);
+    (start..idx).rev().find_map(|i| own_created(&messages[i]))
 }
 
 /// Whether `m` belongs strictly before `messages[idx]` in transcript order.
@@ -78,30 +101,45 @@ pub(in crate::model) fn precedes_at(m: &Message, messages: &[Message], idx: usiz
     let Some(other) = messages.get(idx) else { return false };
     let m_id = m.id();
     let o_id = other.id();
-    let m_synth = is_non_ulid_synthetic(m_id);
-    let o_synth = is_non_ulid_synthetic(o_id);
-    let m_ts = message_created(m).or_else(|| (!m_synth).then(|| ulid_timestamp_ms(m_id)).flatten());
-    let o_ts = effective_created_at(messages, idx)
-        .or_else(|| (!o_synth).then(|| ulid_timestamp_ms(o_id)).flatten());
-    if let (Some(mt), Some(ot)) = (m_ts, o_ts)
+    if let (Some(mt), Some(ot)) = (own_created(m), effective_created_at(messages, idx))
         && mt != ot
     {
         return mt < ot;
     }
-    m_synth == o_synth && m_id < o_id
+    synthetic_family(m_id) == synthetic_family(o_id) && m_id < o_id
 }
 
-/// Insertion index for `m` at or before `upper_bound` (`O(1)` for normal tail appends).
-pub(in crate::model) fn insert_pos_before(
+/// Insertion index for `m` within `lower_bound..=upper_bound` (`O(1)` for normal tail appends).
+pub(in crate::model) fn insert_pos_between(
     m: &Message,
     messages: &[Message],
+    lower_bound: usize,
     upper_bound: usize,
 ) -> usize {
-    let mut at = upper_bound.min(messages.len());
-    while at > 0 && precedes_at(m, messages, at - 1) {
+    let len = messages.len();
+    let low = lower_bound.min(len);
+    let mut at = upper_bound.min(len).max(low);
+    while at > low && precedes_at(m, messages, at - 1) {
         at -= 1;
     }
     at
+}
+
+/// Unloaded revert-boundary predicate: compares timestamps first, breaking same-millisecond
+/// ties (or missing timestamps) lexically only within the same [`synthetic_family`].
+#[inline]
+pub(in crate::model) fn id_on_or_after_boundary(
+    id: &str,
+    id_ts: Option<i64>,
+    boundary: &str,
+    b_ts: Option<i64>,
+) -> bool {
+    if let (Some(mt), Some(bt)) = (id_ts, b_ts)
+        && mt != bt
+    {
+        return mt > bt;
+    }
+    synthetic_family(id) == synthetic_family(boundary) && id >= boundary
 }
 
 /// Whether `messages[idx]` falls at or after an unloaded staged-revert `boundary`.
@@ -111,16 +149,10 @@ pub(in crate::model) fn on_or_after_unloaded_boundary(
     boundary: &str,
 ) -> bool {
     let Some(m) = messages.get(idx) else { return false };
-    let m_id = m.id();
-    let m_synth = is_non_ulid_synthetic(m_id);
-    let b_synth = is_non_ulid_synthetic(boundary);
-    let b_ts = (!b_synth).then(|| ulid_timestamp_ms(boundary)).flatten();
-    let m_ts = effective_created_at(messages, idx)
-        .or_else(|| (!m_synth).then(|| ulid_timestamp_ms(m_id)).flatten());
-    if let (Some(mt), Some(bt)) = (m_ts, b_ts) {
-        return mt >= bt;
-    }
-    m_synth == b_synth && m_id >= boundary
+    let b_ts = (synthetic_family(boundary) == 0)
+        .then(|| ulid_timestamp_ms(boundary))
+        .flatten();
+    id_on_or_after_boundary(m.id(), effective_created_at(messages, idx), boundary, b_ts)
 }
 
 /// Preserves live-streamed text and reasoning on an open assistant step when a page read lags

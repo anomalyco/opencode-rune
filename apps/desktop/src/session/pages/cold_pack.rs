@@ -63,7 +63,7 @@ use rune::time::Instant;
 use rune::{Tracked, WakeKey};
 
 use self::inspect::{has_running_descendant, is_line_draining};
-use super::machines::HistoryEvent;
+use super::machines::{History, HistoryEvent};
 use crate::{App, Route};
 
 /// Hot message window kept uncompressed on idle background tabs (`0.00 ms` instant tab switch).
@@ -213,7 +213,7 @@ impl App {
     pub(crate) fn unpack_cold_for_revert(&mut self, id: &str, boundary: &str) -> bool {
         let needs = Tracked::untracked(&self.transcripts)
             .get(id)
-            .is_some_and(|t| t.has_cold() && !t.contains_hot_id(boundary));
+            .is_some_and(|t| t.has_cold() && t.hot_index_of(boundary).is_none_or(|pos| pos == 0));
         if !needs {
             return false;
         }
@@ -226,45 +226,72 @@ impl App {
             > 0
     }
 
+    fn is_return_history_exhausted(&self, id: &str) -> bool {
+        self.pages.sync.live(id)
+            && matches!(self.pages.histories.get(self.pages.server(), id), Some(History::Exhausted))
+            && !self.pages.bridges.contains_key(id)
+            && !self.pages.is_fetching_newest(id)
+            && !self.pages.gap(id)
+            && !self.pages.pool.as_ref().is_some_and(super::Pages::has_pending_results)
+    }
+
     /// A place coming back whose row is older than what's loaded (`session_view::returning`)
-    /// jumps straight to its cold chunk (or drains cold chunks within a 4 ms slice), then reads
-    /// HTTP history a page at a time — giving up immediately once live history is exhausted.
-    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) {
-        let target = Tracked::untracked(&self.timeline_fx.ends).due_row(id).and_then(|row| {
-            Tracked::untracked(&self.transcripts).get(id).filter(|t| t.has_cold()).and_then(|t| due_row_cold_chunk(t, row))
-        });
-        if let Some(idx) = target {
-            let from = idx.saturating_sub(1);
-            let added = self.transcript_edits
-                .edit(&mut self.transcripts, id, |t| { let n = t.unpack_from(from); ((n > 0).then_some(0), n) })
-                .unwrap_or(0);
-            if added > 0 {
+    /// unpacks local cold chunks one at a time within a 4 ms frame budget (checking `land_place`
+    /// once the indexed target chunk is reached), then reads HTTP history a page at a time —
+    /// giving up immediately only when live history is explicitly `Exhausted`.
+    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
+        let is_due = Tracked::untracked(&self.timeline_fx.ends).due(id);
+        let target_idx = is_due
+            .then(|| {
+                Tracked::untracked(&self.timeline_fx.ends).due_row(id).and_then(|row| {
+                    Tracked::untracked(&self.transcripts).get(id).filter(|t| t.has_cold()).and_then(|t| due_row_cold_chunk(t, row))
+                })
+            })
+            .flatten();
+        let started = Instant::now();
+        let mut unpacked_any = false;
+        while Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
+            let (added, left) = self
+                .transcript_edits
+                .edit(&mut self.transcripts, id, |t| {
+                    let n = t.unpack_latest_cold();
+                    ((n > 0).then_some(0), (n, t.cold_chunks().len()))
+                })
+                .unwrap_or((0, 0));
+            if added == 0 { break; }
+            unpacked_any = true;
+            let reached = target_idx.is_none_or(|idx| left <= idx);
+            if reached {
                 self.pages.note_page_landed(id, tx);
-                if self.land_place(id, tx) { return; }
+                if self.land_place(id, tx) { return true; }
                 self.timeline_fx.ends.progress(id);
             }
-        }
-        let started = Instant::now();
-        while Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
-            if !self.unpack_one_cold(id, tx) { break; }
-            if !Tracked::untracked(&self.timeline_fx.ends).due(id) { return; }
+            if !Tracked::untracked(&self.timeline_fx.ends).due(id) {
+                if !reached { self.pages.note_page_landed(id, tx); }
+                return true;
+            }
             if started.elapsed() >= COLD_UNPACK_RETURN_BUDGET {
-                if Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
+                if !reached {
+                    self.pages.note_page_landed(id, tx);
+                    self.timeline_fx.ends.progress(id);
+                }
+                if left > 0 {
                     tx.wake_after(Duration::ZERO);
-                    return;
+                    return true;
                 }
                 break;
             }
         }
         let has_cold = Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold);
-        if !has_cold && self.pages.sync.live(id) && !self.pages.more_above(id) && !self.pages.is_fetching_newest(id) && !self.pages.gap(id) {
+        if is_due && !has_cold && self.is_return_history_exhausted(id) {
             self.timeline_fx.ends.forget(id);
             tx.wake_after(Duration::ZERO);
-            return;
+            return true;
         }
         if self.pages.pool.is_some() {
-            self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx);
+            return self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx) || unpacked_any;
         }
+        unpacked_any
     }
 
     /// Unpacks one local cold chunk or reads the page before `id`'s oldest loaded message (Find
@@ -298,15 +325,15 @@ impl App {
         if touched {
             rune::Tracked::touch(self.pages.near_top_track.as_ref());
         }
-        let unloaded_revert_blank = self
+        let revert_blank = self
             .session(id)
             .and_then(SessionInfo::revert)
             .is_some_and(|b| {
                 Tracked::untracked(&self.transcripts)
                     .get(id)
-                    .is_some_and(|t| !t.contains_hot_id(b) && t.visible_len(Some(b)) == 0)
+                    .is_some_and(|t| t.visible_len(Some(b)) == 0)
             });
-        if !is_near && !unloaded_revert_blank {
+        if !is_near && !revert_blank {
             return false;
         }
         let id = id.clone();

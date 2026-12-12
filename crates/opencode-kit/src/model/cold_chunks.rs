@@ -109,6 +109,7 @@ struct ColdChunkInner {
     max_id: Box<str>,
     min_created: i64,
     max_created: i64,
+    has_untimestamped: bool,
     /// Single allocation holding every message ID in this chunk prefixed by varint byte length.
     ids_packed: Box<[u8]>,
     /// User message IDs in this chunk (`< 200 B` typical), registered in `LIVE_COLD_USERS` for
@@ -135,6 +136,7 @@ impl ColdChunk {
     #[inline] pub fn max_id(&self) -> &str { &self.0.max_id }
     #[inline] pub fn min_created(&self) -> i64 { self.0.min_created }
     #[inline] pub fn max_created(&self) -> i64 { self.0.max_created }
+    #[inline] pub fn has_untimestamped(&self) -> bool { self.0.has_untimestamped }
     #[inline] pub fn msg_count(&self) -> usize { usize::from(self.0.msg_count) }
     #[inline] pub fn raw_len(&self) -> usize { self.0.raw_len as usize }
     #[inline] pub fn raw_hash(&self) -> u64 { self.0.raw_hash }
@@ -183,6 +185,7 @@ pub struct PreparedColdPack {
     max_id: Box<str>,
     min_created: i64,
     max_created: i64,
+    has_untimestamped: bool,
     ids_packed: Box<[u8]>,
     user_ids: Box<[Box<str>]>,
     msg_count: u16,
@@ -202,13 +205,13 @@ impl PreparedColdPack {
     /// zstd context and registers `user_ids` atomically with `ColdChunkInner` ownership.
     pub fn compress(self) -> ColdChunk {
         let Self {
-            first_id, last_id, min_id, max_id, min_created, max_created,
+            first_id, last_id, min_id, max_id, min_created, max_created, has_untimestamped,
             ids_packed, user_ids, msg_count, raw_len, raw_hash, raw,
         } = self;
         let payload = compress_or_raw(raw);
         register_user_ids(&user_ids);
         ColdChunk(Arc::new(ColdChunkInner {
-            first_id, last_id, min_id, max_id, min_created, max_created,
+            first_id, last_id, min_id, max_id, min_created, max_created, has_untimestamped,
             ids_packed, user_ids, msg_count, raw_len, raw_hash, payload,
         }))
     }
@@ -453,23 +456,25 @@ impl Transcript {
         let mut out = Vec::new();
         let cold_hit = self.cold.chunk_index_of(b);
         let in_cold = cold_hit.is_some();
-        let b_synth = super::transcript::order::is_non_ulid_synthetic(b);
-        let b_ts = (!b_synth).then(|| super::transcript::order::ulid_timestamp_ms(b)).flatten();
+        let b_ts = (super::transcript::order::synthetic_family(b) == 0)
+            .then(|| super::transcript::order::ulid_timestamp_ms(b))
+            .flatten();
         for (ci, c) in self.cold.chunks().iter().enumerate() {
             let hit = cold_hit == Some(ci);
             for id in c.user_ids() {
                 let id_str = id.as_ref();
                 if id_str == b { return out; }
                 if !in_cold {
-                    let id_synth = super::transcript::order::is_non_ulid_synthetic(id_str);
                     let u_ts = super::user_created(id_str)
                         .filter(|&ts| ts > 0)
-                        .or_else(|| (!id_synth).then(|| super::transcript::order::ulid_timestamp_ms(id_str)).flatten());
-                    let at_or_after = match (u_ts, b_ts) {
-                        (Some(ut), Some(bt)) => ut >= bt,
-                        _ => id_synth == b_synth && id_str >= b,
-                    };
-                    if at_or_after { continue; }
+                        .or_else(|| {
+                            (super::transcript::order::synthetic_family(id_str) == 0)
+                                .then(|| super::transcript::order::ulid_timestamp_ms(id_str))
+                                .flatten()
+                        });
+                    if super::transcript::order::id_on_or_after_boundary(id_str, u_ts, b, b_ts) {
+                        continue;
+                    }
                 }
                 out.push(id_str);
             }
@@ -515,16 +520,18 @@ impl Transcript {
         let first_id: Box<str> = slice[0].id().into();
         let last_id: Box<str> = slice[count - 1].id().into();
         let (mut min_s, mut max_s) = (slice[0].id(), slice[0].id());
-        let (mut min_created, mut max_created) = (0i64, 0i64);
+        let (mut min_created, mut max_created, mut has_untimestamped) = (0i64, 0i64, false);
         let mut ids_w = W::with_capacity(count.saturating_mul(32));
         let mut user_ids = Vec::new();
         for m in slice {
             let id = m.id();
             if id < min_s { min_s = id; }
             if id > max_s { max_s = id; }
-            if let Some(ts) = super::transcript::order::message_created(m) {
+            if let Some(ts) = super::transcript::order::own_created(m) {
                 min_created = if min_created == 0 { ts } else { min_created.min(ts) };
                 max_created = max_created.max(ts);
+            } else {
+                has_untimestamped = true;
             }
             ids_w.s(id);
             if let Message::User { id, .. } = m { user_ids.push(id.as_str().into()); }
@@ -536,6 +543,7 @@ impl Transcript {
             max_id: max_s.into(),
             min_created,
             max_created,
+            has_untimestamped,
             ids_packed: ids_w.into_inner().into_boxed_slice(),
             user_ids: user_ids.into_boxed_slice(),
             msg_count: count as u16,
@@ -620,8 +628,11 @@ impl Transcript {
     /// containing `id` (or one chunk earlier when `id` sits at that chunk's start so preceding
     /// turns remain visible immediately) through the newest cold chunk, keeping older chunks cold.
     pub fn unpack_to_id_for_revert(&mut self, id: &str) -> usize {
-        if !self.has_cold() || self.contains_hot_id(id) {
+        if !self.has_cold() {
             return 0;
+        }
+        if let Some(pos) = self.hot_index_of(id) {
+            return if pos == 0 { self.unpack_latest_cold() } else { 0 };
         }
         match self.cold.chunk_index_of(id) {
             Some(idx) => {
@@ -684,13 +695,23 @@ impl Transcript {
         let mut earliest: Option<usize> = None;
         for m in fresh {
             let id = m.id();
+            let m_ts = super::transcript::order::own_created(m);
             if let Some(idx) = self.cold.chunk_index_of(id) {
                 earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
+            } else if let Some(ts) = m_ts
+                && let Some(idx) = chunks.iter().position(|c| c.0.max_created > 0 && ts <= c.0.max_created)
+            {
+                earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
             } else if self.messages.is_empty() || super::transcript::order::precedes_at(m, &self.messages, 0) {
-                let idx = match super::transcript::order::message_created(m) {
-                    Some(m_ts) => chunks
+                let idx = match m_ts {
+                    Some(ts) => chunks
                         .iter()
-                        .position(|c| c.0.max_created == 0 || m_ts <= c.0.max_created)
+                        .position(|c| {
+                            c.0.has_untimestamped
+                                || c.0.max_created == 0
+                                || ts <= c.0.max_created
+                                || (c.0.min_created > 0 && ts < c.0.min_created)
+                        })
                         .unwrap_or(chunks.len() - 1),
                     None => 0,
                 };
