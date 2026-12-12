@@ -8,6 +8,7 @@ use crate::SessionPane;
 use crate::drag::note_zones;
 use crate::host::PanelsHost;
 use crate::keys::closing_side_entry;
+use crate::state::flight::PaneFlight;
 use crate::state::{
     CloseTabGuardEvent, ResolvedRegion, SPLIT_DEFAULT_RATIO, peek_resolved_side_region,
     resolve_side_region, side_mounted, side_open,
@@ -53,9 +54,8 @@ const SIDE_BLEED: f32 = 4.0;
 /// Right-hand column of `Side` tabs, animated on `SIDE_SPRING`.
 ///
 /// The thin outer width frame (`side-region`, `side-region-clip`, `side-column`, `side-panel`)
-/// sits outside `region_with("side-body", ...)` and binds `El::live_width` while dragging so
-/// steady 1 px drags run via `Tx::live_only()` with 0 `view()` calls, commits, or `apply()`
-/// passes while Taffy reflows layout and text smoothly. Hold the body size until release unless
+/// sits outside `region_with("side-body", ...)`. The slot's live width drives both the
+/// open/close spring and divider drags. Hold the body size until release unless
 /// a visible consumer needs stepped dimensions. Native Files observes its own layout breakpoints.
 pub fn side_region<H: PanelsHost + 'static>(
     host: &H,
@@ -67,8 +67,7 @@ pub fn side_region<H: PanelsHost + 'static>(
 ) -> El {
     // A drag's drop zones are read from the last layout every build, region or not.
     note_zones(host);
-    // This commit is now building the pane tree; clear any owed flight before the next frame's poll.
-    crate::state::flight::note_committed(host);
+    let flight = crate::state::flight::note_committed(host);
     // Until the window is first measured, the last width it had.
     if zoomed_w > 0.0 {
         host.side().laid_w.set(zoomed_w);
@@ -89,20 +88,30 @@ pub fn side_region<H: PanelsHost + 'static>(
     let resizing_split = side.split_resize.dragging();
     let resizing_bottom = side.bottom_resize.dragging();
 
-    let mut outer = el()
+    // As in packages/app/src/session/screen.tsx, move the split by layout. One live
+    // width keeps the header, timeline, pills and composer on the same frame.
+    // A drag or a new width from navigation/resize lands directly. A rebuild with
+    // the same target must keep an in-flight spring, even after consuming Owed.
+    let slot = &side.live_size.side_slot_w;
+    let width = if resizing_w || (flight == PaneFlight::Idle && slot.get() != slot_w) {
+        slot.snap(slot_w);
+        slot.into()
+    } else {
+        if flight == PaneFlight::Owed {
+            slot.set(slot_w);
+        }
+        slot.smooth(SIDE_SPRING)
+    };
+    let outer = el()
         .key("side-region")
         .role("complementary")
-        .w(slot_w)
+        .live_width(width)
         .h_full()
         .motion(SIDE_SPRING)
         // Desktop moves the side panel by layout (the chat's width springs, `session/screen.tsx`),
         // and Chromium paints a box layout moves on whole device pixels each frame, so the card's
         // ring and shadow keep their resting profile mid-flight instead of blending.
         .motion_snaps();
-    if col_open && resizing_w {
-        side.live_size.side_slot_w.snap(slot_w);
-        outer = outer.live_width(&side.live_size.side_slot_w);
-    }
     // The slot clips what slides out of it, but lets the card's raised ring and shadow
     // ("--v2-elevation-raised", outside its box) show past its start edge while it is open or
     // still sliding shut, as Desktop's aside does; a slot at rest shut shows none.

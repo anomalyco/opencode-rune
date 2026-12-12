@@ -133,8 +133,7 @@ impl SideState {
 }
 
 /// Per-window `Live<f32>` layout-dimension handles bound via `El::live_width` / `El::live_height`
-/// only while their corresponding resize drag is active, keeping resting `SIDE_SPRING`
-/// open/close animations completely untouched.
+/// during resize drags. The outer side slot also drives open/close on `SIDE_SPRING`.
 #[derive(Clone)]
 pub struct PanelLiveSizes {
     /// Outer `side-region` slot width (`w + 8.0` while open).

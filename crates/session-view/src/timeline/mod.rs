@@ -310,6 +310,8 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
     let fade_floor = (crate::jump::fade(s, lane) - working_foot).max(crate::jump::fade(s, 0.0));
     let scroll_key = format!("scroll-{id}");
     let select_key = scroll_key.clone();
+    // Follow the live split. The start-edge hold in packages/app/src/session/timeline/virtualizer.tsx
+    // makes end-aligned bubbles jump and would offset rows a second time on close.
     let mut stack = col()
         .key("timeline")
         .w_full()
@@ -327,10 +329,6 @@ fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcri
         .selection_group(true)
         .tab_index(-1).no_focus_ring()
         .on_selection_change(move |s: &mut S, change: &rune::SelectionChange, tx: &mut Tx| on_selection_change(s, &select_key, change, tx))
-        // While a panel's spring moves the timeline's edge, rows take the width they land at,
-        // so their text wraps once, and glide from where the first in view was
-        // (`virtualizer.tsx:254-268`, `panel-motion.ts` `holdLandingWidth`).
-        .hold_landing_width()
         // Rows stack on whole points, as Desktop's virtualizer rounds each row's measured
         // height and places it at the running total (`virtualizer.tsx:362,370,1081`).
         .whole_rows()
