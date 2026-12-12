@@ -244,6 +244,20 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         let corner = corner.key("menu").unmirrored().dir(rune::Direction::Ltr).h(20.0).corners([4.0; 4]);
         face = face.child(if open || crate::style::hover_none() { corner.opacity(1.0).opacity_motion(INSTANT) } else { corner.group_opacity(0.0, 1.0) });
     }
+    // Keep the end-aligned layout (packages/session-ui/src/components/message-part.css).
+    // When a flight would cross the pills, enter inside the growing row. Subtract the
+    // column width and add back the actual bubble width to start at the leading edge.
+    if s.working_state().fades.gliding(id) && s.smooth_timeline() && !s.reduced_motion() {
+        let width = rune::memo::layout_with("timeline", |r| r[2]).unwrap_or(fold.viewport);
+        let column = (width - crate::style::sides()).clamp(0.0, crate::style::content_w());
+        let sign = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { -1.0 } else { 1.0 };
+        let mut enter = rune::Transition::offset(-sign * column, 0.0);
+        enter.insertion.offset_fraction.x = sign;
+        // Ease in while the row opens so the glide is still visible above the bottom fade.
+        let glide = rune::Curve::tween(opencode_ui::roll::SLIDE.duration, rune::Easing::cubic(0.38, 0.0, 0.24, 1.0));
+        face = face.transition(rune::Transition::asymmetric(enter, rune::Transition::none()))
+            .transition_motion(glide, rune::Anim::INSTANT);
+    }
     // A right-click anywhere on the bubble opens the chevron's menu, at the pointer.
     let face = crate::images::menu::on_message::<S>(face, session, id);
     let status = s.user_status(p, id);

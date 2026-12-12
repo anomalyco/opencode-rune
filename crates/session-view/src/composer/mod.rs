@@ -57,7 +57,7 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
         tx.unclipped_flights();
         attachments::launch_prompt(s, session, local, from, tx);
     } else {
-        s.working_state().fades.cut();
+        s.working_state().fades.glide(local);
     }
 }
 
@@ -66,7 +66,7 @@ pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, fro
     if s.ends().at_end(session) {
         land(s, session, local, from, tx);
     } else if s.smooth_timeline() && !s.reduced_motion() {
-        s.working_state().fades.cut();
+        s.working_state().fades.glide(local);
         tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
     } else {

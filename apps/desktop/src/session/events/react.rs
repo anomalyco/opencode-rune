@@ -68,19 +68,22 @@ impl App {
             // mounts `ui-{id}`, never a bubble.
             let from = if e.done.queued_delivery
                 && crate::queue::QueueHost::queue_flights(self, id)
-                && self.timeline_fx.ends.can_launch_prompt(id)
                 && let Some(face) = &e.done.queued_face
             {
-                let key = crate::queue::row_key_id(
-                    crate::queue::QueueHost::queue_ops(self).get(id),
-                    &face.id,
-                );
-                tx.motion(opencode_ui::roll::SLIDE);
-                let gate = session_view::TimelineHost::working_state(self)
-                    .fades
-                    .launch(&face.id);
-                tx.launch_gated(key, face.face.clone(), gate);
-                Some(face.row.clone())
+                let fades = &session_view::TimelineHost::working_state(self).fades;
+                if self.timeline_fx.ends.can_launch_prompt(id) {
+                    let key = crate::queue::row_key_id(
+                        crate::queue::QueueHost::queue_ops(self).get(id),
+                        &face.id,
+                    );
+                    tx.motion(opencode_ui::roll::SLIDE);
+                    tx.launch_gated(key, face.face.clone(), fades.launch(&face.id));
+                    Some(face.row.clone())
+                } else {
+                    // The tray still collapses, but the bubble moves inside the timeline's mask.
+                    fades.glide(&face.id);
+                    None
+                }
             } else {
                 None
             };

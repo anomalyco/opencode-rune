@@ -33,18 +33,26 @@ pub struct Fades {
     /// (`timeline::tail::status_row`): held at `0.0` by `Tx::launch_gated` while the prompt
     /// bubble opening that turn flies into the timeline, then released to `1.0` on landing.
     pub pending_gate: Live<f32>,
-    /// The prompt whose bubble `Tx::launch_gated` last flew into the timeline (see [`Self::launch`]).
+    /// How the last prompt entered, and the epoch for matching the status line.
     launched: RefCell<Launched>,
 }
 
-/// The last prompt bubble launched into the timeline, and how many launches there have been.
+/// The latest prompt arrival and its epoch.
 /// The count keys the status line's match (`timeline::tail::status_row`), so a launch never
 /// pairs the last turn's line with the turn it opens and flies it across the rising bubble,
 /// while a steer delivered with nothing in flight still glides it down.
 #[derive(Debug, Default)]
 struct Launched {
     count: u64,
-    prompt: String,
+    arrival: Arrival,
+}
+
+#[derive(Debug, Default)]
+enum Arrival {
+    #[default]
+    Cut,
+    Flight(Box<str>),
+    Glide(Box<str>),
 }
 
 impl Default for Fades {
@@ -104,30 +112,34 @@ impl Fades {
     /// Prompt `prompt`'s bubble launches into the timeline: the gate `Tx::launch_gated` holds
     /// at 0 until it lands, noting the prompt so its own turn's lane waits for it ([`Self::launched`]).
     pub fn launch(&self, prompt: &str) -> Live<f32> {
-        let mut l = self.launched.borrow_mut();
-        l.count += 1;
-        l.prompt.clear();
-        l.prompt.push_str(prompt);
+        self.arrive(Arrival::Flight(prompt.into()));
         self.pending_gate.clone()
     }
     /// Whether `prompt`'s bubble was the last launched: its turn's lane follows the gate, unseen
     /// until it lands.
     pub fn launched(&self, prompt: &str) -> bool {
-        self.launched.borrow().prompt == prompt
+        matches!(&self.launched.borrow().arrival, Arrival::Flight(id) if id.as_ref() == prompt)
     }
     /// Takeoff epoch for `prompt` when it is the active launched prompt, pairing composer and
     /// timeline `El::matched` image thumbnails without colliding across consecutive turns.
     pub fn launched_epoch(&self, prompt: &str) -> Option<u64> {
         let l = self.launched.borrow();
-        (l.prompt == prompt).then(|| l.count.saturating_sub(1))
+        matches!(&l.arrival, Arrival::Flight(id) if id.as_ref() == prompt).then(|| l.count.saturating_sub(1))
     }
-    /// Bumps the status-line match epoch without holding [`Self::pending_gate`]: for a
-    /// scrolled-up submit that cuts the timeline straight to the bottom while the composer
-    /// shrinks smoothly.
+    /// Slide only the new bubble, without giving it a window-level flight or pairing its images.
+    pub fn glide(&self, prompt: &str) {
+        self.arrive(Arrival::Glide(prompt.into()));
+    }
+    pub(crate) fn gliding(&self, prompt: &str) -> bool {
+        matches!(&self.launched.borrow().arrival, Arrival::Glide(id) if id.as_ref() == prompt)
+    }
     pub fn cut(&self) {
+        self.arrive(Arrival::Cut);
+    }
+    fn arrive(&self, arrival: Arrival) {
         let mut l = self.launched.borrow_mut();
         l.count += 1;
-        l.prompt.clear();
+        l.arrival = arrival;
     }
     /// How many bubbles have launched, which keys the status line's match.
     pub fn launches(&self) -> u64 {
