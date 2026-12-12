@@ -145,6 +145,7 @@ impl Backend {
 
     pub(crate) fn first_frame(&self, done: Option<crate::Loaded>) { if let Some(done) = done { done(); } }
     pub(crate) fn close(&self) -> FlushReport { self.flush(FlushReason::Quit, std::time::Duration::ZERO) }
+    pub(crate) fn close_with(&self, reason: FlushReason) -> FlushReport { self.flush(reason, std::time::Duration::ZERO) }
     pub(crate) fn evictable_docs(&self) -> bool { self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_))) }
     pub(crate) fn evictable_state(&self) -> bool { self.web.as_ref().is_some_and(|w| w.borrow().ls.is_some()) }
     pub(crate) fn tracks_dirty_docs(&self) -> bool { self.web.as_ref().is_some_and(|w| !matches!(w.borrow().idb, Idb::Failed)) }

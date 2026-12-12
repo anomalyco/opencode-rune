@@ -519,8 +519,9 @@ fn quit_last() {
         10
     };
     rune::exit_deadline(std::time::Duration::from_secs(deadline));
-    // Landed and closed: the file's lock goes before the update helper takes over.
-    storage::close();
+    // Landed and closed: the file's lock goes before the update helper takes over (skipping a
+    // full WAL truncate checkpoint on update handoff while keeping WAL frames synced and durable).
+    storage::close_with(if updater::handoff_quit() { opencode_storage::FlushReason::UpdateRestart } else { opencode_storage::FlushReason::Quit });
     rune::marks::mark("storage.flushed");
     // A launch handed on while the app quit claims it now, unless an update replaces it.
     if !updater::installs_on_quit() {
@@ -542,7 +543,9 @@ pub fn run_native() {
     // Short-lived Windows self-trampoline for detached server spawning: exits before any runtime init.
     #[cfg(windows)]
     servers::sidecar::trampoline::run_if_asked();
-    // Before anything else starts: an AppImage update's install run ends here with no side effects.
+    // Before anything else starts: a macOS/Linux update helper exits here before AppKit/runtime init.
+    #[cfg(target_os = "macos")]
+    updater::apply::run_if_asked();
     #[cfg(target_os = "linux")]
     launch::exit_after_appimage_install_if_asked();
     // Configure mimalloc on Linux before any `run_native` helper allocates on the main thread so

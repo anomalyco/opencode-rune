@@ -380,9 +380,12 @@ fn install_requested(state: &State, w: Waiter) -> Transition {
             };
             (installing_state(info.meta.clone(), info.version.clone(), plan, vec![w]), Vec::new())
         }
+        // A verified update is already staged and ready: hand off immediately instead of blocking
+        // the user's click on a synchronous HTTP feed round-trip (periodic and manual checks keep
+        // the staged release fresh in the background).
         State::Ready { info, refresh: None } => {
             let (meta, attempt) = issue(state);
-            (installing_state(meta, info.version.clone(), Plan::Checking { attempt, waiters: Vec::new() }, vec![w]), vec![Effect::Check(attempt)])
+            (installing_state(meta, info.version.clone(), Plan::Restarting { attempt }, vec![w]), vec![Effect::Restart(attempt)])
         }
         State::DownloadRequired(d) if !d.meta.external => (state.clone(), vec![Effect::RejectInstalls(vec![w], EXTERNAL_UNAVAILABLE.into())]),
         // A silent check already running becomes the install's last check.

@@ -670,9 +670,14 @@ pub fn flush_confirmed(reason: FlushReason) -> bool {
 /// update's helper, the next launch). Later reads and writes stay in memory.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn close() {
+    close_with(FlushReason::Quit);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn close_with(reason: FlushReason) {
     crate::launch::last_exit::mark_clean();
-    flush(FlushReason::Quit, true);
-    if let Some(storage) = ready_storage() { storage.close(); }
+    flush(reason, true);
+    if let Some(storage) = ready_storage() { storage.close_with(reason); }
 }
 
 /// Non-blocking approximate bytes in the storage read cache and SQLite (`(0, 0)` if unready/contended).

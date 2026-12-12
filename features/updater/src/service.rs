@@ -232,8 +232,9 @@ impl UpdaterService {
         t
     }
 
-    /// Restarts into the ready update (a last check first, which may download a newer one).
+    /// Restarts into the ready update immediately (or adopts a refresh already in flight).
     pub fn install(&mut self) -> Ticket {
+        rune::marks::mark("update.click");
         self.stage_backoff.reset();
         let t = self.ticket();
         self.dispatch(Event::InstallRequested(t));

@@ -1,8 +1,10 @@
 //! The running and staged `.app` bundles: reading their identity, checking the code signature,
-//! unpacking an archive, and swapping a staged bundle in.
+//! unpacking an archive, and swapping a staged bundle in atomically.
 
+use std::ffi::CString;
 use std::fmt;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -16,6 +18,14 @@ pub struct BundleInfo {
     pub id: String,
     pub version: String,
     pub team: Option<String>,
+}
+
+/// Outcome of an atomic bundle swap; `old_bundle` holds the displaced previous `.app` until the
+/// replacement has launched (enabling an instant rollback if relaunch fails, and deferring
+/// `remove_dir_all` until after launch).
+pub(super) struct Swapped {
+    pub(super) old_bundle: PathBuf,
+    pub(super) method: &'static str,
 }
 
 /// A rejection message, outlined so the verify path keeps only a call on each error edge.
@@ -46,7 +56,170 @@ pub fn bundle_root_from_exe(exe: &Path) -> Option<PathBuf> {
     (app.extension().and_then(|e| e.to_str()) == Some("app")).then(|| app.to_path_buf())
 }
 
+/// Reads `(CFBundleIdentifier, CFBundleShortVersionString)` directly from an XML `Info.plist`
+/// without spawning `/usr/libexec/PlistBuddy`. Returns `Err` for binary plists or missing keys so
+/// callers can fall back to `PlistBuddy` / full verification.
+pub(super) fn read_plist_identity(app: &Path) -> Result<(String, String), String> {
+    let plist = app.join("Contents/Info.plist");
+    let bytes = std::fs::read(&plist).map_err(|e| format!("could not read Info.plist: {e}"))?;
+    let text = xml_plist_text(&bytes)?;
+    let id = extract_xml_plist_string(text, "CFBundleIdentifier")
+        .ok_or_else(|| "Info.plist has no CFBundleIdentifier".to_owned())?;
+    let version = extract_xml_plist_string(text, "CFBundleShortVersionString")
+        .ok_or_else(|| "Info.plist has no CFBundleShortVersionString".to_owned())?;
+    Ok((id, version))
+}
+
+fn read_plist_string(plist: &Path, key: &str) -> Result<String, String> {
+    let bytes = std::fs::read(plist).map_err(|e| format!("could not read Info.plist: {e}"))?;
+    let text = xml_plist_text(&bytes)?;
+    extract_xml_plist_string(text, key).ok_or_else(|| format!("Info.plist has no {key}"))
+}
+
+fn xml_plist_text(bytes: &[u8]) -> Result<&str, String> {
+    if bytes.starts_with(b"bplist") {
+        return Err("binary Info.plist requires PlistBuddy".to_owned());
+    }
+    std::str::from_utf8(bytes).map_err(|_| "Info.plist is not valid UTF-8 XML".to_owned())
+}
+
+/// Minimal top-level `<dict>` string reader for Apple XML property lists.
+fn extract_xml_plist_string(xml: &str, wanted_key: &str) -> Option<String> {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    let mut dict_depth = 0usize;
+    let mut container_depth = 0usize;
+    let mut matched_key = false;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = xml[i..].find('<') else { break };
+        i += rel_lt;
+        if xml[i..].starts_with("<!--") {
+            let end = xml[i + 4..].find("-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<?") || xml[i..].starts_with("<!") {
+            let end = xml[i + 2..].find('>')?;
+            i += 2 + end + 1;
+            continue;
+        }
+        let close_gt = xml[i + 1..].find('>')?;
+        let tag_raw = xml[i + 1..i + 1 + close_gt].trim();
+        let after_tag = i + 1 + close_gt + 1;
+        let self_closing = tag_raw.ends_with('/');
+        let closing = tag_raw.starts_with('/');
+        let tag_name = tag_raw
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+
+        if closing {
+            match tag_name {
+                "dict" => {
+                    dict_depth = dict_depth.saturating_sub(1);
+                    container_depth = container_depth.saturating_sub(1);
+                }
+                "array" => container_depth = container_depth.saturating_sub(1),
+                _ => {}
+            }
+            i = after_tag;
+            continue;
+        }
+
+        if !self_closing && (tag_name == "dict" || tag_name == "array") {
+            if container_depth == 1 && matched_key {
+                matched_key = false;
+            }
+            if tag_name == "dict" {
+                dict_depth += 1;
+            }
+            container_depth += 1;
+            i = after_tag;
+            continue;
+        }
+
+        if dict_depth == 1 && container_depth == 1 {
+            if tag_name == "key" && !self_closing {
+                let end_rel = xml[after_tag..].find("</key>")?;
+                let key_text = unescape_xml(xml[after_tag..after_tag + end_rel].trim());
+                matched_key = key_text == wanted_key;
+                i = after_tag + end_rel + "</key>".len();
+                continue;
+            }
+            if matched_key {
+                if tag_name == "string" {
+                    if self_closing {
+                        return Some(String::new());
+                    }
+                    let end_rel = xml[after_tag..].find("</string>")?;
+                    let val = unescape_xml(&xml[after_tag..after_tag + end_rel]);
+                    return Some(val.trim().to_owned());
+                }
+                matched_key = false;
+            }
+        }
+        i = after_tag;
+    }
+    None
+}
+
+fn unescape_xml(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp + 1..];
+        let Some(semi) = tail.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let entity = &tail[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Some(ch) = u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Some(ch) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &tail[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn plist_field(plist: &Path, key: &str) -> Result<String, String> {
+    if let Ok(val) = read_plist_string(plist, key) {
+        return Ok(val);
+    }
     let out = Command::new("/usr/libexec/PlistBuddy").args(["-c", &format!("Print :{key}")]).arg(plist).output().map_err(|e| format!("failed to run PlistBuddy: {e}"))?;
     if !out.status.success() {
         return Err(format!("Info.plist has no {key}"));
@@ -64,9 +237,13 @@ fn team_of(app: &Path) -> Option<String> {
 }
 
 pub fn bundle_info(app: &Path) -> Result<BundleInfo, String> {
-    let plist = app.join("Contents/Info.plist");
-    let id = plist_field(&plist, "CFBundleIdentifier")?;
-    let version = plist_field(&plist, "CFBundleShortVersionString")?;
+    let (id, version) = match read_plist_identity(app) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let plist = app.join("Contents/Info.plist");
+            (plist_field(&plist, "CFBundleIdentifier")?, plist_field(&plist, "CFBundleShortVersionString")?)
+        }
+    };
     Ok(BundleInfo { path: app.to_path_buf(), id, version, team: team_of(app) })
 }
 
@@ -163,33 +340,93 @@ pub fn verify_bundle(app: &Path, expected_id: &str, expected_team: Option<&str>,
     Ok(())
 }
 
-/// Atomically swaps `staged` into `dest`, restoring `dest` if the final move fails.
-/// Uses per-process unique sibling names so a leftover file, dangling symlink, or locked directory
-/// at legacy `.{name}.update` / `.{name}.previous` never permanently blocks updates (`ENOTDIR`),
-/// and never follows or removes symlinks.
-pub(super) fn swap(staged: &Path, dest: &Path) -> Result<(), String> {
+#[allow(unsafe_code)]
+fn renamex_swap(from: &Path, to: &Path) -> io::Result<()> {
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL"))?;
+    // SAFETY: `from_c` and `to_c` are valid NUL-terminated POSIX paths for the duration of this syscall.
+    if unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn is_swap_unsupported(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS))
+}
+
+/// Atomically swaps `staged` into `dest` using a single `renamex_np(RENAME_SWAP)` syscall on APFS
+/// (falling back to a 3-step sibling rename only when the volume returns `ENOTSUP`/`EINVAL`).
+/// Leaves the displaced previous bundle at `Swapped::old_bundle` so callers can roll back on a
+/// failed launch or delete it after the new process has started.
+pub(super) fn swap_atomic(staged: &Path, dest: &Path) -> Result<Swapped, String> {
     let parent = dest.parent().ok_or_else(|| "app has no parent directory".to_owned())?;
     let name = dest.file_name().ok_or_else(|| "app has no file name".to_owned())?.to_string_lossy();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let incoming = parent.join(format!(".{name}.update-{pid}-{seq}"));
-    let outgoing = parent.join(format!(".{name}.previous-{pid}-{seq}"));
-    for path in [&incoming, &outgoing] {
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(format!("unexpected path already exists at {}", path.display()));
-        }
+    let incoming = parent.join(format!(".{name}.incoming-{pid}-{seq}"));
+    if std::fs::symlink_metadata(&incoming).is_ok() {
+        return Err(format!("unexpected path already exists at {}", incoming.display()));
     }
     move_bundle(staged, &incoming).map_err(|e| format!("could not stage update in {}: {e}", parent.display()))?;
-    if let Err(e) = move_bundle(dest, &outgoing) {
-        std::fs::remove_dir_all(&incoming).ok();
-        return Err(format!("could not move current app aside: {e}"));
+    match renamex_swap(&incoming, dest) {
+        Ok(()) => Ok(Swapped { old_bundle: incoming, method: "rename_swap" }),
+        Err(e) if is_swap_unsupported(&e) => {
+            let outgoing = parent.join(format!(".{name}.previous-{pid}-{seq}"));
+            if std::fs::symlink_metadata(&outgoing).is_ok() {
+                move_bundle(&incoming, staged).ok();
+                return Err(format!("unexpected path already exists at {}", outgoing.display()));
+            }
+            if let Err(err) = move_bundle(dest, &outgoing) {
+                move_bundle(&incoming, staged).ok();
+                return Err(format!("could not move current app aside: {err}"));
+            }
+            if let Err(err) = move_bundle(&incoming, dest) {
+                move_bundle(&outgoing, dest).ok();
+                std::fs::remove_dir_all(&incoming).ok();
+                return Err(format!("could not move update into place: {err}"));
+            }
+            Ok(Swapped { old_bundle: outgoing, method: "rename_fallback" })
+        }
+        Err(e) => {
+            move_bundle(&incoming, staged).ok();
+            Err(format!("could not atomically swap update into place: {e}"))
+        }
     }
-    if let Err(e) = move_bundle(&incoming, dest) {
-        move_bundle(&outgoing, dest).ok();
-        std::fs::remove_dir_all(&incoming).ok();
-        return Err(format!("could not move update into place: {e}"));
+}
+
+/// Restores the displaced bundle from `swapped.old_bundle` back to `dest` via a second
+/// `renamex_np(RENAME_SWAP)` (or 3-step rename fallback), then removes the failed replacement.
+pub(super) fn rollback_swap(swapped: &Swapped, dest: &Path) -> Result<(), String> {
+    match renamex_swap(&swapped.old_bundle, dest) {
+        Ok(()) => {
+            std::fs::remove_dir_all(&swapped.old_bundle).ok();
+            Ok(())
+        }
+        Err(e) if is_swap_unsupported(&e) => {
+            let parent = dest.parent().ok_or_else(|| "app has no parent directory".to_owned())?;
+            let name = dest.file_name().ok_or_else(|| "app has no file name".to_owned())?.to_string_lossy();
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let failed = parent.join(format!(".{name}.failed-{}-{seq}", std::process::id()));
+            move_bundle(dest, &failed).map_err(|err| format!("rollback could not move failed bundle aside: {err}"))?;
+            if let Err(err) = move_bundle(&swapped.old_bundle, dest) {
+                move_bundle(&failed, dest).ok();
+                return Err(format!("rollback could not restore previous bundle: {err}"));
+            }
+            std::fs::remove_dir_all(&failed).ok();
+            Ok(())
+        }
+        Err(e) => Err(format!("rollback swap failed: {e}")),
     }
-    std::fs::remove_dir_all(&outgoing).ok();
+}
+
+/// Synchronous atomic swap + immediate cleanup of the previous bundle.
+pub(super) fn swap(staged: &Path, dest: &Path) -> Result<(), String> {
+    let swapped = swap_atomic(staged, dest)?;
+    std::fs::remove_dir_all(&swapped.old_bundle).ok();
     Ok(())
 }
 

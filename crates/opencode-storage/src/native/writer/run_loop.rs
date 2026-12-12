@@ -170,7 +170,26 @@ impl Writer {
                     self.first_frame(done);
                     slow("the work that waited for the first frame", t);
                 }
-                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                Ok(Msg::Stop { reason }) => {
+                    rune_core::marks::mark("writer.stop");
+                    self.reserve_stopped();
+                    self.flush(reason, Instant::now());
+                    if reason == FlushReason::UpdateRestart {
+                        // Skip SQLite's implicit close-time checkpoint so the file lock releases
+                        // immediately; committed WAL frames are already synced and replayed on boot.
+                        self.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).ok();
+                    } else {
+                        self.repage();
+                    }
+                    self.close_machines();
+                    if self.tracer.is_enabled() {
+                        let wal_bytes = self.wal_file.len(&self.conn);
+                        self.tracer.report_final(wal_bytes);
+                    }
+                    rune_core::marks::mark("writer.stopped");
+                    return;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
                     rune_core::marks::mark("writer.stop");
                     self.reserve_stopped();
                     self.flush(FlushReason::Quit, Instant::now());
