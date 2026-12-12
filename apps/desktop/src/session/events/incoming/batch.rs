@@ -412,7 +412,7 @@ fn poll_with_mode(s: &mut App, tx: &mut Tx, background: bool) -> bool {
             || s.inbox
                 .as_ref()
                 .is_some_and(crate::servers::runtime::InboxRx::has_pending)
-            || windows::peer::has_pending_events(rune::Tracked::untracked(&s.store));
+            || windows::peer::has_pending_events(rune::Tracked::untracked(&s.store).as_ref());
         if !matches!(prev, DrainPhase::Idle) {
             s.kernel
                 .slots
