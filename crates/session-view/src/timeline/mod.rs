@@ -32,7 +32,7 @@ mod wrap;
 
 pub use dividers::divider_runs;
 pub use parts::*;
-pub use pose::pose_layer_id;
+pub use pose::{NEAR_TOP_PT, pose_layer_id};
 pub use tail::*;
 pub use projection::{
     Projection, TurnMeta, is_climbing as projection_climbing, poll as projection_poll, rows,
@@ -350,21 +350,26 @@ struct TimelineVirtualEnv {
 }
 
 /// The timeline, running down to the composer under the pills' `lane` (`jump::over`): at its end
-/// its last row stands over the lane, clear of the fade into the composer. Reserves `HEADER_H` at
-/// the top when `header.is_some()` (prefer [`timeline_with_top`] with a stationary sibling overlay
-/// so `scroll-{id}` stays free of `.sticky_top` nodes for `PoseOnly`).
+/// its last row stands over the lane, clear of the fade into the composer. When `header` is
+/// `Some(hdr)`, mounts `hdr` directly inside `scroll-{id}` to preserve the legacy caller contract
+/// (prefer [`timeline_with_top`] with a stationary sibling overlay for `PoseOnly`).
 pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript>, lane: f32, header: Option<El>) -> El {
-    timeline_with_top(s, p, id, t, lane, if header.is_some() { crate::style::HEADER_H } else { 0.0 })
+    let top = if header.is_some() { crate::style::HEADER_H } else { 0.0 };
+    timeline_inner(s, p, id, t, lane, top, header)
 }
 
 /// The timeline with an explicit top header clearance `top` (`HEADER_H` when a stationary
 /// identity header sits above the viewport, else `0.0`).
 pub fn timeline_with_top<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript>, lane: f32, top: f32) -> El {
+    timeline_inner(s, p, id, t, lane, top, None)
+}
+
+fn timeline_inner<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript>, lane: f32, top: f32, header: Option<El>) -> El {
     // A place coming back (`crate::returning`) lands in the commit whose transcript has its row,
     // the one that first draws the rows: until then the timeline keeps its loading look rather
     // than draw its end and then move to the place.
     let t = t.filter(|_| !s.ends().due(id));
-    let sticky = if top > 0.0 { crate::style::HEADER_H } else { 0.0 };
+    let sticky = if top > 0.0 || header.is_some() { crate::style::HEADER_H } else { 0.0 };
     crate::style::set_sticky_top(sticky);
     crate::knobs::sync_tables(s.knobs());
     let suppress_decorative = s.software_decorative_reduced();
@@ -601,8 +606,25 @@ pub fn timeline_with_top<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&T
     }
     let more_above = s.more_above(id);
     let nested = t.is_none() && s.partial_output(id).is_some();
+    let has_inline_header = header.is_some();
     // What this scrollport has, for the opt-in fast-scroll veto probe (one store per build).
-    marks.set_scroll_facts(crate::recall::ScrollFacts::timeline(top > 0.0, t.map(|_| eager), nested, more_above));
+    marks.set_scroll_facts(crate::recall::ScrollFacts::timeline(
+        top > 0.0 || has_inline_header,
+        has_inline_header,
+        t.map(|_| eager),
+        nested,
+        more_above,
+    ));
+    let top_slot = header.or_else(|| {
+        (top > 0.0).then(|| {
+            el().key("header-spacer")
+                .w_full()
+                .h(crate::style::HEADER_H)
+                .shrink_by(0.0)
+                .inert()
+                .a11y_hidden()
+        })
+    });
     let near_id = id.to_owned();
     marks.view(col())
         .key(scroll_key)
@@ -619,16 +641,9 @@ pub fn timeline_with_top<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&T
         .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel"))
         .no_focus_ring()
         .on_key(S::on_timeline_key)
-        // Non-sticky spacer preserving `HEADER_H` scroll coordinates while the live header and
-        // fades sit as stationary sibling overlays outside `scroll-{id}` (`rune#6503`).
-        .children((top > 0.0).then(|| {
-            el().key("header-spacer")
-                .w_full()
-                .h(crate::style::HEADER_H)
-                .shrink_by(0.0)
-                .inert()
-                .a11y_hidden()
-        }))
+        // Either a legacy inline header or the non-sticky `HEADER_H` spacer preserving scroll
+        // coordinates while the stationary overlay header sits outside `scroll-{id}` (`rune#6503`).
+        .children(top_slot)
         // With older messages still to land above, the rows stand at the viewport's end even while
         // they are shorter than it (a restored session's saved last turns in a tall window, a
         // newest page of short messages): where they stay once the rest is above them. Without

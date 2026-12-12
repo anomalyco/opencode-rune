@@ -93,14 +93,20 @@ impl ScrollFacts {
     pub const MORE_ABOVE: u16 = 1 << 8;
     /// Stationary session identity header sits over the timeline's top (wide mode, `top > 0.0`).
     pub const IDENTITY_HEADER: u16 = 1 << 9;
+    /// `STICK_BOTTOM` is certified by `rune#6503` threshold bounds when detached from bottom.
+    pub const CERTIFIED_STICK_BOTTOM: u16 = 1 << 10;
+    /// `ROWS_OBSERVER` (`on_visible_rows`) returns `false` and is certified quiet by `rune#6503`.
+    pub const CERTIFIED_ROWS_OBSERVER: u16 = 1 << 11;
     /// Set on every build, so an unbuilt scrollport is never read as "no blockers".
     pub const BUILT: u16 = 1 << 15;
 
-    /// Structural facts of `timeline::timeline_with_top`'s scrollport (`rune#6503` certified:
-    /// clears `STICK_BOTTOM`, `FADE`, `STICKY_HEADER`, `ROOT_OBSERVER`, and `ROWS_OBSERVER`,
-    /// recording `IDENTITY_HEADER` when `header` is mounted above the viewport).
+    /// Structural facts of `timeline::timeline` / `timeline::timeline_with_top`'s scrollport:
+    /// truthfully records every installed feature (`STICK_BOTTOM`, `ROWS_OBSERVER`,
+    /// `IDENTITY_HEADER` vs legacy `STICKY_HEADER`) alongside `rune#6503` certification bits so
+    /// `timeline_veto` separates installed-and-certified features from remaining blockers.
     pub fn timeline(
         header: bool,
+        sticky_header: bool,
         list: Option<bool>,
         nested: bool,
         more_above: bool,
@@ -108,7 +114,11 @@ impl ScrollFacts {
         let flag = |on: bool, bit: u16| if on { bit } else { 0 };
         Self(
             Self::BUILT
-                | flag(header, Self::IDENTITY_HEADER)
+                | Self::STICK_BOTTOM
+                | Self::CERTIFIED_STICK_BOTTOM
+                | flag(header && !sticky_header, Self::IDENTITY_HEADER)
+                | flag(sticky_header, Self::STICKY_HEADER)
+                | flag(list.is_some(), Self::ROWS_OBSERVER | Self::CERTIFIED_ROWS_OBSERVER)
                 | flag(list == Some(true), Self::EAGER_LIST)
                 | flag(list.is_none(), Self::NO_LIST)
                 | flag(nested, Self::NESTED_SCROLLER)

@@ -36,9 +36,32 @@ struct SharedRowCtx {
     base: Rc<str>,
     found: Rc<FxHashSet<String>>,
     pal: Pal,
+    read_w: f32,
     env_stamp: u64,
     style_stamp: u64,
+    table_layout_stamp: u64,
     paths_rev: Option<u64>,
+}
+
+/// Resolves the actual reading-column width from the scroller's last drawn viewport rect
+/// (quantized to whole points so subpixel jitter never invalidates `TablePlan` caches),
+/// falling back to `768.0` in artifact-sheet `page` mode and `READ_W` in standard panel mode.
+fn effective_read_width(slot: &VirtualSlot, page: bool) -> f32 {
+    let [_, _, vw, _] = slot.recall.view_drawn.get();
+    let max_w = if page { 768.0 } else { super::READ_W };
+    if !(vw > 0.0 && vw.is_finite()) {
+        return max_w;
+    }
+    let avail = if page {
+        if vw <= 600.0 {
+            vw - 48.0
+        } else {
+            vw * 0.75 - opencode_ui::scroller::GUTTER * 0.25
+        }
+    } else {
+        vw - 56.0
+    };
+    avail.clamp(160.0, max_w).round()
 }
 
 fn compute_env_stamp(p: &Pal) -> u64 {
@@ -115,6 +138,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     shown: PropertiesShown,
     paths: Option<&crate::code_paths::CodePaths>,
     slot: &VirtualSlot,
+    page: bool,
 ) -> El {
     let vdoc = Rc::clone(&slot.doc);
     let heights = Rc::clone(&slot.heights);
@@ -122,8 +146,17 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     let tables = Rc::clone(&slot.tables);
     let mount_guard = recall.acquire_mount();
 
+    let read_w = effective_read_width(slot, page);
     let env_stamp = compute_env_stamp(p);
     let style_stamp = compute_style_stamp(p, env_stamp);
+    let paths_rev = paths.map(|c| c.rev);
+    let table_layout_stamp = super::tables::table_layout_stamp(
+        vdoc.keys_rev,
+        vdoc.doc_rev,
+        style_stamp,
+        paths_rev,
+        read_w,
+    );
 
     let base: Rc<str> = Rc::from(opencode_kit::path::parent(path));
     let found = slot.resolve_found(paths);
@@ -133,9 +166,11 @@ pub(super) fn build_body<H: FilesHost + 'static>(
         base,
         found,
         pal: *p,
+        read_w,
         env_stamp,
         style_stamp,
-        paths_rev: paths.map(|c| c.rev),
+        table_layout_stamp,
+        paths_rev,
     });
 
     let count = vdoc.rows.len();
@@ -150,8 +185,8 @@ pub(super) fn build_body<H: FilesHost + 'static>(
             .table_piece()
             .and_then(|(tidx, ord)| {
                 let tbls = est_tables.try_borrow().ok()?;
-                let plan = tbls.get_cached(tidx)?;
-                super::tables::estimate_piece_height(plan, ord, super::READ_W)
+                let plan = tbls.get_for_layout(tidx, table_layout_stamp)?;
+                super::tables::estimate_piece_height(plan, ord, read_w)
                     .map(|h| h + row.top_margin)
             })
             .unwrap_or(row.min_height);
@@ -201,7 +236,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
         .virtual_rows_version((vdoc.keys_rev, vdoc.doc_rev, vdoc.pane_tag, rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()))
         .virtual_overscan(BLOCK_OVERSCAN_VP, BLOCK_EDGE_VP)
         .virtual_row_estimates(estimate_fn)
-        .virtual_row_estimates_version((vdoc.keys_rev, vdoc.doc_rev, env_stamp))
+        .virtual_row_estimates_version((vdoc.keys_rev, vdoc.doc_rev, env_stamp, table_layout_stamp))
         .selection_copy(move |sel| {
             // Yield to Rune's native `CopyJoin` + `copy_html()` for all normal (`<= 10,000`-row)
             // selections; engage source-backed plain-text synthesis only if a massive selection
@@ -269,6 +304,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
         vdoc.keys_rev,
         vdoc.doc_rev,
         ctx.style_stamp,
+        ctx.read_w.to_bits(),
         ctx.paths_rev,
         (row_meta.source_idx, row_meta.diff_idx, row_meta.task_idx),
         applied_hash,
@@ -288,12 +324,12 @@ fn render_virtual_row<H: FilesHost + 'static>(
         if let Some((table_idx, ordinal)) = row_meta.table_piece() {
             return super::tables::render_piece::<H>(
                 &ctx.pal,
+                ctx.read_w,
                 &ctx.sid,
                 &ctx.path,
                 &ctx.base,
                 &ctx.found,
-                ctx.style_stamp,
-                ctx.paths_rev,
+                ctx.table_layout_stamp,
                 vdoc,
                 body,
                 find_view,
@@ -344,6 +380,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
 
         build_markdown_slice::<H>(
             &ctx.pal,
+            ctx.read_w,
             &ctx.sid,
             &ctx.path,
             &ctx.base,

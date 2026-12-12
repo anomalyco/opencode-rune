@@ -558,9 +558,9 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
             .inert()
             .a11y_hidden()
     });
-    // `session-identity-header.tsx:61-64`: 16 pt linear ramp below the header; suppressed while
-    // any disclosure is open so a stuck disclosure header isn't dimmed under the fade.
-    let top_fade = (top > 0.0 && s.expanded().is_empty()).then(|| {
+    // `session-identity-header.tsx:61-64`: 16 pt linear ramp below the header; suppressed only
+    // when this session has an active or default-open sticky disclosure header.
+    let top_fade = (top > 0.0 && !crate::timeline::pose::has_sticky_disclosure(s, id)).then(|| {
         el().key("timeline-top-fade")
             .pin(Some(10.0), Some(top), Some(10.0), None)
             .h(16.0)

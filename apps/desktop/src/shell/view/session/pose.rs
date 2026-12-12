@@ -5,12 +5,14 @@ use session_view::palette::Pal;
 
 use crate::{App, Route};
 
-/// Handles `El::on_near_top_if` crossings for session `session`, suppressing `near_top` while the
-/// timeline sits at its bottom edge (`max == 0` or `offset + 1 >= max`) and returning `true` only
-/// when the flip alters the slow older-page loading indicator.
+/// Handles `El::on_near_top_if` crossings for session `session`, recording raw scrollport
+/// proximity unconditionally so leaving the bottom on short-overflow timelines (`max < 200 pt`)
+/// never loses pagination, and returning `true` only when the active flip alters the slow
+/// older-page loading indicator.
 pub(crate) fn on_near_top(app: &mut App, session: &str, near_top: bool) -> bool {
-    let is_near = near_top && !app.timeline_fx.ends.at_end(session);
-    app.pages.set_near_top(session, is_near)
+    let ends = rune::Tracked::untracked(&app.timeline_fx.ends);
+    let at_end_or_due = ends.at_end(session) || ends.due(session);
+    app.pages.set_near_top(session, near_top, at_end_or_due)
 }
 
 /// Returns the displayed session ID when the session timeline owns this window's single

@@ -334,6 +334,7 @@ pub(super) struct MdSliceOpts<M> {
 pub(super) fn configure_markdown_slice<H: FilesHost + 'static>(
     md: Markdown,
     p: &Pal,
+    read_w: f32,
     sid: &str,
     path: &str,
     base: &Rc<str>,
@@ -346,7 +347,7 @@ pub(super) fn configure_markdown_slice<H: FilesHost + 'static>(
     let mut md = md
         .dialect(DIALECT)
         // Outside the timeline, so not its selection colour (`quote-highlight.css`).
-        .style(markdown_style(p, p.text, READ_W).selection(p.selection))
+        .style(markdown_style(p, p.text, read_w).selection(p.selection))
         .highlights(highlights)
         .block_keys(block_keys)
         .selectable(true)
@@ -376,8 +377,10 @@ pub(super) fn configure_markdown_slice<H: FilesHost + 'static>(
 }
 
 /// Both eager documents and virtual rows use the same links, tooltips, selection and wrapping.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
     p: &Pal,
+    read_w: f32,
     sid: &str,
     path: &str,
     base: &Rc<str>,
@@ -388,6 +391,7 @@ pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
     let md = configure_markdown_slice::<H>(
         Markdown::borrowed(),
         p,
+        read_w,
         sid,
         path,
         base,
@@ -427,7 +431,7 @@ pub fn rendered<H: FilesHost + 'static>(
             if let Some(v) = view {
                 v.bind_slot(slot.slot_id);
             }
-            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot);
+            let body = virtualize::build_body::<H>(p, sid, path, shown, paths, &slot, page);
             (body, Some(slot))
         }
         PreparedDoc::Eager(eager) => {
@@ -477,6 +481,7 @@ pub fn rendered<H: FilesHost + 'static>(
                         .collect();
                     let text = build_markdown_slice::<H>(
                         p,
+                        if page { 768.0 } else { READ_W },
                         sid,
                         path,
                         &base,

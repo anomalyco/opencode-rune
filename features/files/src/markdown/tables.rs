@@ -19,7 +19,7 @@ use rune_kit::markdown::TablePlan;
 use rustc_hash::FxHashSet;
 
 use super::index::{VirtualDoc, decode_dir_flag, uses_ref_defs_flag};
-use super::{READ_W, configure_markdown_slice};
+use super::configure_markdown_slice;
 use crate::FilesHost;
 
 /// Minimum body-row count for splitting a top-level GFM table across virtual rows.
@@ -98,6 +98,7 @@ pub(super) fn split_table_row_ranges(
 }
 
 struct CachedTablePlan {
+    layout_stamp: u64,
     stamp: u64,
     plan: TablePlan,
     approx_bytes: usize,
@@ -122,8 +123,14 @@ impl TablePlanCache {
         self.entries.shrink_to_fit();
     }
 
-    pub(super) fn get_cached(&self, table_idx: u16) -> Option<&TablePlan> {
-        self.entries.get(&table_idx).map(|e| &e.plan)
+    /// Returns a cached [`TablePlan`] only when it matches the active `(keys_rev, doc_rev,
+    /// style_stamp, paths_rev, read_w)` layout stamp so font/DPI/width changes never estimate
+    /// heights from a stale plan.
+    pub(super) fn get_for_layout(&self, table_idx: u16, layout_stamp: u64) -> Option<&TablePlan> {
+        self.entries
+            .get(&table_idx)
+            .filter(|e| e.layout_stamp == layout_stamp)
+            .map(|e| &e.plan)
     }
 
     pub(super) fn get_with_stamp(&self, table_idx: u16, stamp: u64) -> Option<TablePlan> {
@@ -133,10 +140,18 @@ impl TablePlanCache {
             .map(|e| e.plan.clone())
     }
 
-    pub(super) fn insert(&mut self, table_idx: u16, stamp: u64, plan: TablePlan, approx_bytes: usize) {
+    pub(super) fn insert(
+        &mut self,
+        table_idx: u16,
+        layout_stamp: u64,
+        stamp: u64,
+        plan: TablePlan,
+        approx_bytes: usize,
+    ) {
         self.entries.insert(
             table_idx,
             CachedTablePlan {
+                layout_stamp,
                 stamp,
                 plan,
                 approx_bytes,
@@ -190,9 +205,23 @@ fn table_find_stamp(
 
 /// Builds a [`TablePlan`] for `table` using the shared [`configure_markdown_slice`] configuration
 /// (preserving the single `.selectable(true)` site in `features/files/src/markdown.rs`).
+/// Computes the layout-only validation stamp for cached [`TablePlan`] height estimates.
+pub(super) fn table_layout_stamp(
+    keys_rev: u64,
+    doc_rev: u64,
+    style_stamp: u64,
+    paths_rev: Option<u64>,
+    read_w: f32,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    (keys_rev, doc_rev, style_stamp, paths_rev, read_w.to_bits()).hash(&mut h);
+    h.finish()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_table_plan<H: FilesHost + 'static>(
     p: &Pal,
+    read_w: f32,
     sid: &str,
     path: &str,
     base: &Rc<str>,
@@ -201,10 +230,11 @@ fn build_table_plan<H: FilesHost + 'static>(
     highlights: Vec<(Vec<Range<usize>>, rune_kit::Highlight)>,
     inherited_dir: Option<Direction>,
 ) -> Option<TablePlan> {
-    let style = markdown_style(p, p.text, READ_W).selection(p.selection);
+    let style = markdown_style(p, p.text, read_w).selection(p.selection);
     configure_markdown_slice::<H>(
         Markdown::new(render_src),
         p,
+        read_w,
         sid,
         path,
         base,
@@ -221,12 +251,12 @@ fn build_table_plan<H: FilesHost + 'static>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_piece<H: FilesHost + 'static>(
     p: &Pal,
+    read_w: f32,
     sid: &str,
     path: &str,
     base: &Rc<str>,
     found: &Rc<FxHashSet<String>>,
-    style_stamp: u64,
-    paths_rev: Option<u64>,
+    layout_stamp: u64,
     vdoc: &VirtualDoc,
     body: &str,
     find_view: Option<&super::MdView>,
@@ -249,7 +279,7 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
         _ => (0..0, 0),
     };
     let mut sh = DefaultHasher::new();
-    (vdoc.keys_rev, vdoc.doc_rev, style_stamp, paths_rev, f_stamp).hash(&mut sh);
+    (layout_stamp, f_stamp).hash(&mut sh);
     let plan_stamp = sh.finish();
 
     let cached = cache.borrow().get_with_stamp(table_idx, plan_stamp);
@@ -288,6 +318,7 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
                 .saturating_add((table.body_rows as usize).saturating_mul(64));
             let Some(built) = build_table_plan::<H>(
                 p,
+                read_w,
                 sid,
                 path,
                 base,
@@ -300,7 +331,7 @@ pub(super) fn render_piece<H: FilesHost + 'static>(
             };
             cache
                 .borrow_mut()
-                .insert(table_idx, plan_stamp, built.clone(), approx_bytes);
+                .insert(table_idx, layout_stamp, plan_stamp, built.clone(), approx_bytes);
             built
         }
     };
