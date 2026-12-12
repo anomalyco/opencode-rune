@@ -218,11 +218,17 @@ fn has_bare_cr(s: &str) -> bool {
     bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
 }
 
+/// Per-document bounds for [`FenceSyntaxCache`] so scrolling a file with many large fenced
+/// code blocks stays within `MD_VIRTUAL_CACHE`'s 2 MiB active budget.
+const MAX_FENCE_SESSIONS: usize = 16;
+const MAX_FENCE_CACHE_BYTES: usize = 1024 * 1024;
+
 struct FenceSessionEntry {
     session: SyntaxSession,
     target_end: usize,
     pending: bool,
     settled_gen: u64,
+    last_used: u64,
 }
 
 enum BandSpans {
@@ -237,6 +243,7 @@ enum BandSpans {
 #[derive(Default)]
 pub(in crate::markdown) struct FenceSyntaxCache {
     entries: HashMap<u16, FenceSessionEntry>,
+    tick: u64,
 }
 
 impl FenceSyntaxCache {
@@ -307,12 +314,32 @@ impl FenceSyntaxCache {
             if done {
                 entry.pending = false;
                 entry.settled_gen = entry.settled_gen.wrapping_add(1).max(1);
+                let _ = entry.session.freeze_if_ready();
                 settled_any = true;
             } else {
                 still_pending_any = true;
             }
         }
         (settled_any, still_pending_any)
+    }
+
+    fn enforce_cap(&mut self, pin: u16) {
+        while self.entries.len() > MAX_FENCE_SESSIONS
+            || self.estimated_bytes() > MAX_FENCE_CACHE_BYTES
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(&k, _)| k != pin)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&k, _)| k);
+            let Some(k) = victim else { break };
+            self.entries.remove(&k);
+        }
+        let target = self.entries.len().max(4);
+        if self.entries.capacity() > target.saturating_mul(2) {
+            self.entries.shrink_to(target);
+        }
     }
 
     fn band_spans(
@@ -323,13 +350,21 @@ impl FenceSyntaxCache {
         band_code: &str,
         first_line: usize,
         theme: &SyntaxTheme,
-    ) -> (BandSpans, bool) {
-        let entry = self.entries.entry(fence_idx).or_insert_with(|| FenceSessionEntry {
-            session: SyntaxSession::new(Some(lang), full_code),
-            target_end: 0,
-            pending: false,
-            settled_gen: 0,
+    ) -> (BandSpans, bool, bool) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let mut grew = false;
+        let entry = self.entries.entry(fence_idx).or_insert_with(|| {
+            grew = true;
+            FenceSessionEntry {
+                session: SyntaxSession::new(Some(lang), full_code),
+                target_end: 0,
+                pending: false,
+                settled_gen: 0,
+                last_used: tick,
+            }
         });
+        entry.last_used = tick;
         let band_lines = band_code.split('\n').count();
         let end_line = (first_line + band_lines).min(entry.session.line_count());
         let mut is_pending = false;
@@ -337,14 +372,18 @@ impl FenceSyntaxCache {
             && !entry.session.is_viewport_ready(first_line..end_line)
             && !entry.session.is_faulted()
         {
-            let _ = entry
+            let res = entry
                 .session
                 .step(first_line..end_line, StepBudget::new(2_048, 512 * 1024));
+            grew |= res.lines_processed > 0 || res.bytes_processed > 0;
             if !entry.session.is_viewport_ready(first_line..end_line) && !entry.session.is_faulted() {
                 entry.target_end = entry.target_end.max(end_line);
                 entry.pending = true;
                 is_pending = true;
             }
+        }
+        if !is_pending {
+            let _ = entry.session.freeze_if_ready();
         }
         let mut color_out: Vec<ColorSpan> = Vec::new();
         let mut full_out: Option<Vec<Span>> = None;
@@ -387,7 +426,10 @@ impl FenceSyntaxCache {
         } else {
             BandSpans::Color(color_out.into())
         };
-        (spans, is_pending)
+        if grew {
+            self.enforce_cap(fence_idx);
+        }
+        (spans, is_pending, grew)
     }
 }
 
@@ -466,7 +508,7 @@ pub(in crate::markdown) fn render_piece<H: FilesHost + 'static>(
             let code_el = if !is_shell && !is_plain && let Some(full_code) = body.get(meta.body_range()) {
                 let theme = p.syntax.syntax(SyntaxTheme::from_kit(&kit(p)), p.diff_add, p.diff_del);
                 let first_line = (ordinal as usize).saturating_mul(FENCE_BAND_LINES);
-                let (spans, pending) = cache.borrow_mut().band_spans(
+                let (spans, pending, grew) = cache.borrow_mut().band_spans(
                     fence_idx,
                     lang,
                     full_code,
@@ -474,6 +516,9 @@ pub(in crate::markdown) fn render_piece<H: FilesHost + 'static>(
                     first_line,
                     &theme,
                 );
+                if grew {
+                    super::super::cache::enforce_budget_after_growth(sid, path);
+                }
                 if pending && let Some(w) = waker {
                     w();
                 }

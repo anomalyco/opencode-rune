@@ -186,6 +186,27 @@ impl MdVirtualCache {
         self.shrink_slack();
     }
 
+    /// Evicts oldest unmounted entries while total cache size exceeds active budgets without
+    /// evicting any currently mounted virtual Markdown tab.
+    fn trim_unmounted_over_budget(&mut self) {
+        self.recompute_total();
+        while self.map.len() > ACTIVE_MAX_DOCS || self.total_bytes > ACTIVE_MAX_BYTES {
+            let victim = self
+                .map
+                .iter()
+                .filter(|(_, entry)| !entry.is_mounted())
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.map.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.shrink_slack();
+    }
+
     fn has_trimmable(&self) -> bool {
         (self.map.is_empty() && self.map.capacity() > 0)
             || self.map.values().any(|entry| match &entry.slot {
@@ -350,25 +371,36 @@ pub(crate) fn has_pending_fence_syntax() -> bool {
         .unwrap_or(false)
 }
 
+/// Re-enforces active byte/doc caps on `MD_VIRTUAL_CACHE` after lazy `TablePlanCache` or
+/// `FenceSyntaxCache` growth on `(sid, path)`.
+pub(in crate::markdown) fn enforce_budget_after_growth(sid: &str, path: &str) {
+    with_cache_mut(|cache| cache.enforce_active_budget(Some((sid, path))));
+}
+
 /// Advances any pending split-fence syntax sessions by one bounded slice.
 /// Returns `(settled_any, still_pending_any)`.
 pub(crate) fn step_pending_fence_syntax() -> (bool, bool) {
     MD_VIRTUAL_CACHE
         .try_with(|cell| {
-            let Ok(cache) = cell.try_borrow() else {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
                 return (false, false);
             };
             let mut settled_any = false;
             let mut still_pending_any = false;
+            let mut ran_any = false;
             for entry in cache.map.values() {
                 if let PreparedDoc::Virtual(slot) = &entry.slot
                     && let Ok(mut fences) = slot.fences.try_borrow_mut()
                     && fences.has_pending()
                 {
+                    ran_any = true;
                     let (settled, pending) = fences.step_pending();
                     settled_any |= settled;
                     still_pending_any |= pending;
                 }
+            }
+            if ran_any {
+                cache.trim_unmounted_over_budget();
             }
             (settled_any, still_pending_any)
         })
