@@ -146,14 +146,22 @@ fn warn_pack(kind: PackKind, detail: &str) {
     web_sys::console::warn_1(&JsValue::from_str(&msg));
 }
 
-/// Memo prefixes that can render extended provider marks (`provider_icons::named`).
+/// Memo and enclosing `region_with` prefixes that can render extended provider marks
+/// (`provider_icons::named` / `widgets::provider_mark`). Rune's `invalidate_memos_by_prefix`
+/// evicts matching entries and their descendants, not enclosing parent regions, so every cached
+/// parent wrapping a provider-icon surface is listed here.
 const PROVIDER_ICON_MEMO_PREFIXES: &[&str] = &[
+    "settings-page",
+    "settings-content-body",
     "settings-models-provider-",
     "model-presets-row-",
 ];
 
-/// Memo prefixes that can render extended file-type badges (`file_icons` / `tree_icons`).
+/// Memo and enclosing `region_with` prefixes that can render extended file-type badges
+/// (`file_icons` / `tree_icons`), keeping titlebar, sidebar, assistant Markdown (`t-*`),
+/// and diff-line (`df-*`, `nr:d:`, `nr:s:`) memos intact.
 const FILE_ICON_MEMO_PREFIXES: &[&str] = &[
+    "timeline-fade-",
     "palette-row-",
     "files-workspace-tree",
     "nr:h:",
@@ -162,13 +170,25 @@ const FILE_ICON_MEMO_PREFIXES: &[&str] = &[
     "c-",
     "td-",
     "u-",
-    "composer-body",
 ];
 
-/// Shared panel and plugin memo prefixes that can render either icon pack.
+/// Enclosing parent regions and leaf memos shared by surfaces that can render either icon pack
+/// (composer toolbar & attachments, session/conversation/draft wrappers, side/bottom panels, and
+/// plugin surfaces). Evicting `session` / `conversation` re-evaluates their outer wrappers while
+/// preserving sibling named `t-*` assistant prose, `th-*` thought, and `a-*` subagent memos.
 const SHARED_ICON_MEMO_PREFIXES: &[&str] = &[
-    "side-tabbar-",
+    "session",
+    "conversation",
+    "draft",
+    "composer-dock",
+    "composer-body",
+    "composer-toolbar-items",
     "side-body",
+    "bottom-body",
+    "side-tabbar-",
+    "region-window-",
+    "plugin-page-",
+    "plugin-pill-",
     "js:",
     "plugin-aux-body-",
 ];

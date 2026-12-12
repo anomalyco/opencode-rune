@@ -1218,9 +1218,54 @@ if (offlineRetryBtn) {
 }
 
 const OPTIMISTIC_SKIP_KEY = 'opencode-rune.optimistic-skip';
-const optimisticSkipActive = () => { try { return sessionStorage.getItem(OPTIMISTIC_SKIP_KEY) === '1'; } catch { return false; } };
-const markOptimisticSkip = () => { try { sessionStorage.setItem(OPTIMISTIC_SKIP_KEY, '1'); } catch {} };
-const clearOptimisticSkip = () => { try { sessionStorage.removeItem(OPTIMISTIC_SKIP_KEY); } catch {} };
+const OPTIMISTIC_REJECT_KEY = 'opencode-rune.optimistic-reject';
+function canWriteOptimisticSkip() {
+  try {
+    if (sessionStorage.getItem(OPTIMISTIC_SKIP_KEY) === '1') return false;
+    const probeKey = `${OPTIMISTIC_SKIP_KEY}.probe`;
+    sessionStorage.setItem(probeKey, '1');
+    const ok = sessionStorage.getItem(probeKey) === '1';
+    sessionStorage.removeItem(probeKey);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+function markOptimisticSkip(rejection = null) {
+  try {
+    sessionStorage.setItem(OPTIMISTIC_SKIP_KEY, '1');
+    if (rejection) sessionStorage.setItem(OPTIMISTIC_REJECT_KEY, JSON.stringify(rejection));
+    else sessionStorage.removeItem(OPTIMISTIC_REJECT_KEY);
+    return sessionStorage.getItem(OPTIMISTIC_SKIP_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+function clearOptimisticSkip() {
+  try {
+    sessionStorage.removeItem(OPTIMISTIC_SKIP_KEY);
+    sessionStorage.removeItem(OPTIMISTIC_REJECT_KEY);
+  } catch {}
+}
+function takeOptimisticRejection() {
+  try {
+    const raw = sessionStorage.getItem(OPTIMISTIC_REJECT_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(OPTIMISTIC_REJECT_KEY);
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && typeof parsed.at === 'string' && typeof parsed.kind === 'string'
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+function forgetRememberedServer(at) {
+  try {
+    if (localStorage.getItem(SERVER_KEY) === at) localStorage.removeItem(SERVER_KEY);
+  } catch {}
+  if (readCookie(SERVER_COOKIE) === at) writeCookie(SERVER_COOKIE, null);
+}
 const hasCachedProfileState = () => {
   try {
     return localStorage.getItem('opencode.global.dat:rune.settings') !== null
@@ -1231,18 +1276,21 @@ const hasCachedProfileState = () => {
   }
 };
 // Explicit optimistic-boot verification state machine:
-// `{ kind: 'idle' } | { kind: 'pending', at, given } | { kind: 'startedOptimistic', at, given } | { kind: 'verified' } | { kind: 'rejected' }`.
+// `{ kind: 'idle' } | { kind: 'pending', at, given, restoreUrl } | { kind: 'startedOptimistic', at, given, restoreUrl } | { kind: 'verified' } | { kind: 'rejected' }`.
 let bootGate = { kind: 'idle' };
 let bootSeq = 0;
 
 function stepBootGate(state, event) {
   switch (event.type) {
     case 'beginOptimistic':
-      return { state: { kind: 'pending', at: event.at, given: event.given }, action: 'none' };
+      return { state: { kind: 'pending', at: event.at, given: event.given, restoreUrl: event.restoreUrl }, action: 'none' };
     case 'startApp':
       if (state.kind === 'rejected') return { state, action: 'abortBoot' };
       if (state.kind === 'pending') {
-        return { state: { kind: 'startedOptimistic', at: state.at, given: state.given }, action: 'startApp' };
+        return {
+          state: { kind: 'startedOptimistic', at: state.at, given: state.given, restoreUrl: state.restoreUrl },
+          action: 'startOptimisticApp',
+        };
       }
       return { state: { kind: 'verified' }, action: 'startApp' };
     case 'verifyOk':
@@ -1290,7 +1338,9 @@ async function boot() {
     noFrameTimer = setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status?.textContent ?? ''); }, 45000);
     // Keep pre-started Tier-0 reads when `knock()` validated 200 OK or is in flight for an
     // optimistic returning-user boot; discard speculative reads on an unreachable server.
-    if (serverVerified || bootGate.kind === 'pending') {
+    if (bootGate.kind === 'pending') {
+      try { startFirstReads(bootGate.at, bootGate.given); } catch {}
+    } else if (serverVerified) {
       try { startFirstReads(); } catch {}
     } else {
       clearFirstReads();
@@ -1331,9 +1381,19 @@ async function boot() {
       abortPendingBoot();
       return;
     }
-    if (dispatchBootGate({ type: 'startApp' }) === 'abortBoot') {
+    const startAction = dispatchBootGate({ type: 'startApp' });
+    if (startAction === 'abortBoot') {
       abortPendingBoot();
       return;
+    }
+    const optimisticAt = startAction === 'startOptimisticApp' ? bootGate.at : null;
+    const startPassword = startAction === 'startOptimisticApp' ? bootGate.given : password;
+    if (startAction === 'startOptimisticApp') {
+      // Keep URL & `server` untouched until `app.start()` actually launches so pre-start
+      // rejections leave zero optimistic connection state behind.
+      server = bootGate.at;
+      params.set('server', bootGate.at);
+      history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     }
     // Terminate any remaining warming workers before Frame 0 begins so background V8 workers
     // never compete with `app.start()` for CPU or linear memory.
@@ -1342,7 +1402,7 @@ async function boot() {
     // atomically. Then the page offers to stay signed in, once, if this open came with a password;
     // then the preview notice, until its OK is pressed once (suppressed when hosted directly by
     // an OpenCode server).
-    const offer = !isPlayground && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
+    const offer = !isPlayground && startAction !== 'startOptimisticApp' && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
     document.addEventListener('runepresent', () => {
       if (noFrameTimer !== null) {
         clearTimeout(noFrameTimer);
@@ -1364,7 +1424,7 @@ async function boot() {
       const notice = () => {
         const box = document.querySelector('#notice');
         if (!box) return;
-        if (hostedByServer) { box.remove(); return; }
+        if (hostedByServer || (optimisticAt && isSameOrigin(optimisticAt))) { box.remove(); return; }
         try { if (localStorage.getItem(NOTICE_KEY)) { box.remove(); return; } } catch {}
         box.style.display = 'block';
         box.querySelector('button').onclick = () => {
@@ -1391,7 +1451,7 @@ async function boot() {
         notice();
       };
     }, { once: true });
-    app.start(isPlayground ? undefined : (password ?? undefined));
+    app.start(isPlayground ? undefined : (startPassword ?? undefined));
     releaseFirstReads();
     password = null;
   } catch (error) {
@@ -1887,25 +1947,27 @@ function canOptimisticBoot(at, { fromUrl, keptSync }) {
     && at === remembered()
     && hasCachedProfileState()
     && (keptSync !== null || !authHinted(at))
-    && !optimisticSkipActive();
+    && canWriteOptimisticSkip();
+}
+function reloadWithOptimisticFallback(restoreUrl, rejection = null) {
+  if (!markOptimisticSkip(rejection)) return false;
+  if (restoreUrl) history.replaceState(null, '', restoreUrl);
+  location.reload();
+  return true;
 }
 async function open(at, { fromRemembered = false } = {}) {
   const fromUrl = password?.trim() || null;
   const keptSync = fromUrl ? null : readKeptSync(at);
   const optimistic = canOptimisticBoot(at, { fromUrl, keptSync });
+  const optimisticGiven = keptSync;
+  const restoreUrl = `${location.pathname}${location.search}${location.hash}`;
   const knockPromise = knockWithStoredAuth(at, { recoverOnUnreachable: true });
   if (optimistic) {
-    // Returning user with a previously verified server, cached profile state, and synchronous
-    // auth: overlap `boot()` with `/api/info` so warm-cache visits paint Frame 0 without waiting
-    // on a network RTT, while preserving 100% of 401/redirect/wrong-server checks in the background.
-    server = at;
+    // Returning user with a previously verified server, cached profile state, writable
+    // sessionStorage guard, and synchronous auth: overlap `boot()` with `/api/info` while
+    // keeping `hostedByServer`, URL params, and persisted server records isolated until verified.
     serverVerified = false;
-    if (isSameOrigin(at)) hostedByServer = true;
-    password = keptSync;
-    signIn = keptSync ? 'kept' : 'none';
-    params.set('server', at);
-    history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
-    dispatchBootGate({ type: 'beginOptimistic', at, given: keptSync });
+    dispatchBootGate({ type: 'beginOptimistic', at, given: optimisticGiven, restoreUrl });
     boot();
   }
   const { result, given, kept, nextPassword } = await knockPromise;
@@ -1914,21 +1976,26 @@ async function open(at, { fromRemembered = false } = {}) {
     const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
     if (given) report('open', at, given, kept ? 'kept' : 'address');
     if (kept) await forget(at);
+    const why = given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
     if (action === 'reloadForAuth') {
-      markOptimisticSkip();
-      location.reload();
-      return;
+      const rejection = {
+        kind: 'password',
+        at,
+        why,
+        refusedCount: given ? [...given.trim()].length : null,
+      };
+      if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
     }
-    ask(at, given ? () => refused(at, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
+    ask(at, given ? () => refused(at, given) : () => say('rune.web.connect.needsPassword'), why);
     return;
   }
   // An address that isn't an OpenCode server, or that this page may not call, never starts the app.
   if (result.answer === 'notServer' || result.answer === 'insecure') {
     const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
+    forgetRememberedServer(at);
     if (action === 'reloadForAuth') {
-      markOptimisticSkip();
-      location.reload();
-      return;
+      const rejection = { kind: result.answer, at, why: result.answer };
+      if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
     }
     ask(at, () => problem(result.answer), result.answer);
     return;
@@ -1943,19 +2010,23 @@ async function open(at, { fromRemembered = false } = {}) {
         if (probe.result.answer === 'ok') {
           try { localStorage.setItem(SERVER_KEY, origin); } catch {}
           writeCookie(SERVER_COOKIE, origin);
-          params.set('server', origin);
-          history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
-          markOptimisticSkip();
-          location.reload();
-          return;
+          const nextParams = new URLSearchParams(params);
+          nextParams.set('server', origin);
+          const targetUrl = `${location.pathname}?${nextParams}${location.hash}`;
+          if (reloadWithOptimisticFallback(targetUrl)) return;
         }
         if (probe.result.answer === 'password') {
-          params.delete('server');
-          const q = params.toString();
-          history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
-          markOptimisticSkip();
-          location.reload();
-          return;
+          if (probe.given) report('open', origin, probe.given, probe.kept ? 'kept' : 'address');
+          if (probe.kept) await forget(origin);
+          forgetRememberedServer(at);
+          const why = probe.given ? (probe.kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
+          const rejection = {
+            kind: 'password',
+            at: origin,
+            why,
+            refusedCount: probe.given ? [...probe.given.trim()].length : null,
+          };
+          if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
         }
       }
     } else {
@@ -1970,12 +2041,13 @@ async function open(at, { fromRemembered = false } = {}) {
     }
   }
   if (optimistic) {
-    const authChanged = authOf(nextPassword) !== authOf(given);
+    // Compare strictly against the immutable credential captured at `beginOptimistic` (never
+    // `given`, which `knockWithStoredAuth` may mutate after late silent `credentials.get()` IPC).
+    const authChanged = authOf(nextPassword) !== authOf(optimisticGiven);
     if (authChanged && bootGate.kind === 'startedOptimistic') {
       if (kept && !nextPassword) await forget(at);
-      markOptimisticSkip();
-      location.reload();
-      return;
+      if (nextPassword) setAuthHint(at, true);
+      if (reloadWithOptimisticFallback(restoreUrl)) return;
     }
     password = nextPassword;
     signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
@@ -1987,6 +2059,12 @@ async function open(at, { fromRemembered = false } = {}) {
         try { startFirstReads(at, nextPassword); } catch {}
       }
     }
+    if (bootGate.kind === 'pending') {
+      // `knock` verified before `app.start()`: commit verified server state and let `boot()` finish.
+      server = at;
+      params.set('server', at);
+      history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    }
     dispatchBootGate({ type: 'verifyOk' });
     return;
   }
@@ -1994,7 +2072,18 @@ async function open(at, { fromRemembered = false } = {}) {
   signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
   connect(at, result.answer === 'ok');
 }
+function showOptimisticRejection(rejection) {
+  if (rejection.kind === 'password') {
+    const err = typeof rejection.refusedCount === 'number'
+      ? () => say('rune.web.connect.refused', { host: hostOf(rejection.at), count: String(rejection.refusedCount) })
+      : () => say('rune.web.connect.needsPassword');
+    ask(rejection.at, err, rejection.why || 'needs a password');
+    return;
+  }
+  ask(rejection.at, () => problem(rejection.kind), rejection.why || rejection.kind);
+}
 if (!needsSlash) {
+  const optimisticRejection = !isPlayground ? takeOptimisticRejection() : null;
   if (!hasJspi) {
     messagesReady.then(() => {
       const text = say('rune.web.needsJspi');
@@ -2004,6 +2093,8 @@ if (!needsSlash) {
     });
   } else if (isPlayground) {
     boot();
+  } else if (optimisticRejection) {
+    showOptimisticRejection(optimisticRejection);
   } else if (server) {
     open(server, { fromRemembered: serverFromRemembered });
   } else {

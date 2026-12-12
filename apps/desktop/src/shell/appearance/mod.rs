@@ -156,26 +156,32 @@ struct CachedSettings {
 static SETTINGS_CACHE: Mutex<Option<CachedSettings>> = Mutex::new(None);
 
 /// Loads persisted `Settings`, reusing the cached parse across launch callers
-/// (`launch_renderer`, `launch_families`, `launch_color_scheme`, `warm_launch_theme`, and
-/// `App::load_live`) whenever the three backing raw JSON entries in `opencode.global.dat`
-/// (`rune.settings`, `settings.v3`, `language`) and theme generation are unchanged.
+/// (`launch_renderer`, `launch_families`, `launch_color_scheme`, `saved_mac_titlebar`,
+/// `warm_launch_theme`, and `App::load_live`) whenever the three backing raw JSON entries in
+/// `opencode.global.dat` (`rune.settings`, `settings.v3`, `language`) and theme generation
+/// are unchanged.
 ///
 /// Any subsequent settings write mutates at least one backing row in `crate::storage`, so live
 /// edits and later windows automatically bypass and refresh the cache.
 pub(crate) fn load_cached_settings() -> crate::settings::Settings {
     crate::init_features();
-    let before = SettingsSnapshot::capture();
     let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = SettingsSnapshot::capture();
     if let Some(entry) = guard.as_ref()
         && entry.snapshot.same(&before)
     {
         return entry.settings.clone();
     }
     let settings = crate::settings::load();
-    // Re-capture after `settings::load()` so any one-time migration that called
-    // `settings::save()` matches the post-migration rows in storage.
     let after = SettingsSnapshot::capture();
-    *guard = Some(CachedSettings { snapshot: after, settings: settings.clone() });
+    // Only cache when the storage snapshot remained unchanged across `settings::load()`; if a
+    // concurrent writer or one-time migration mutated backing rows mid-parse, drop the cache so
+    // an earlier parse is never stored under a newer snapshot.
+    if before.same(&after) {
+        *guard = Some(CachedSettings { snapshot: after, settings: settings.clone() });
+    } else {
+        *guard = None;
+    }
     settings
 }
 
