@@ -68,10 +68,48 @@ pub(crate) fn track_sticky_header(header_key: &str, inset: f32, header: El) -> (
 /// Drawn rects of a sticky disclosure header and its non-sticky in-flow anchor (at the header's
 /// natural top), plus its `sticky_top` inset.
 struct StickyMark {
+    contact: Option<Rc<GroupContact>>,
     anchor: Live<[f32; 4]>,
     header: Live<[f32; 4]>,
     inset: Cell<f32>,
     touched: u64,
+}
+
+/// Only the sticky trigger rounds the corner. Its list rides the original fold.
+#[derive(Clone, Copy)]
+enum Contact {
+    Rising(f32),
+    Prepending,
+    Held(f32),
+    Free,
+}
+
+struct GroupContact {
+    pose: Cell<Contact>,
+    shift: Live<[f32; 2]>,
+}
+
+impl GroupContact {
+    fn sample(&self, y: f32, top: f32) {
+        use Contact::*;
+        let (next, shift) = match self.pose.get() {
+            Free => return,
+            Prepending => (Held(y), self.shift.get()[1]),
+            Held(at) if (y - at).abs() < 0.5 => return,
+            Held(_) => (Free, 0.0),
+            Rising(prev) => {
+                // We see the previous presentation. Round the hard sticky
+                // corner over two strides either side of contact.
+                let stride = (prev - y).clamp(0.0, 40.0);
+                let distance = (y - top - stride).abs();
+                let radius = 2.0 * stride;
+                let lift = if distance < radius { (radius - distance).powi(2) / (4.0 * radius) } else { 0.0 };
+                (Rising(y), lift)
+            }
+        };
+        self.pose.set(next);
+        let _ = self.shift.set([0.0, shift]);
+    }
 }
 
 /// Each row's drawn rect, and when it was last built or shown (`touched`).
@@ -501,6 +539,7 @@ impl Marks {
         let mut map = self.sticky.borrow_mut();
         let (anchor_live, header_live) = {
             let mark = map.entry(header_key.to_owned()).or_insert_with(|| StickyMark {
+                contact: None,
                 anchor: Live::new([0.0; 4]),
                 header: Live::new([0.0; 4]),
                 inset: Cell::new(inset),
@@ -524,9 +563,50 @@ impl Marks {
         )
     }
 
-    /// Whether sticky header `header_key` was genuinely clamped at its `sticky_top` inset on the
-    /// last drawn frame: its natural top scrolled past `view_y + inset` and Rune shifted the
-    /// presented header below that anchor (`hy - ay > 0.5`, matching `fold_hidden_above`).
+    pub(crate) fn sample_group_trigger(&self, group: &str) {
+        let sticky = self.sticky.borrow();
+        let Some(mark) = sticky.get(&format!("{group}/trigger")) else { return };
+        if let Some(c) = &mark.contact {
+            c.sample(mark.anchor.get()[1], self.view.get()[1] + mark.inset.get());
+        }
+    }
+
+    pub(crate) fn hold_group_trigger(&self, group: &str) {
+        let sticky = self.sticky.borrow();
+        let Some(mark) = sticky.get(&format!("{group}/trigger")) else { return };
+        let Some(c) = &mark.contact else { return };
+        let top = self.view.get()[1] + mark.inset.get();
+        c.pose.set(Contact::Prepending);
+        let _ = c.shift.snap([0.0, (mark.header.get()[1] - top).max(0.0)]);
+    }
+
+    pub(crate) fn group_header<S: crate::TimelineHost>(&self, key: &str, inset: f32, header: El, rising: bool, open: bool) -> (El, El) {
+        let (anchor, header) = self.sticky_header(key, inset, header);
+        let mut sticky = self.sticky.borrow_mut();
+        let Some(mark) = sticky.get_mut(key) else { return (anchor, header) };
+        if !open { mark.contact = None; }
+        if rising && open && mark.contact.is_none() {
+            mark.contact = Some(Rc::new(GroupContact {
+                pose: Cell::new(Contact::Rising(f32::NEG_INFINITY)),
+                shift: Live::new([0.0; 2]),
+            }));
+        }
+        let Some(c) = mark.contact.clone() else { return (anchor, header) };
+        if !rising && matches!(c.pose.get(), Contact::Rising(_) | Contact::Free) {
+            mark.contact = None;
+            return (anchor, header);
+        }
+        let view = self.view.clone();
+        let header = header.live_offset(&c.shift);
+        let anchor = anchor.on_drawn_layout_tx(move |_: &mut S, rect, tx| {
+            if !matches!(c.pose.get(), Contact::Rising(_)) { c.sample(rect[1], view.get()[1] + inset); }
+            tx.live_only();
+        });
+        (anchor, header)
+    }
+
+    /// Only a header pushed down from above its inset is stuck. An easing
+    /// offset below the line alone doesn't warrant a scroll keep.
     pub fn is_header_stuck(&self, header_key: &str) -> bool {
         let [_, vy, _, vh] = self.view.get();
         if vh <= 0.0 {

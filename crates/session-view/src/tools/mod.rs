@@ -409,6 +409,7 @@ pub struct Trigger {
     /// after it.
     pub compact: bool,
     pub subtitle: Option<String>,
+    pub console_command: bool,
     pub args: Vec<String>,
     /// "(3 matches)" after a dot, from a search's count.
     pub matches: Option<String>,
@@ -457,6 +458,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
         // Intentionally align the monospace command onto the sans label's baseline (`basic-tool.css:79`,
         // `shell-submessage.css:5`) rather than copying `timeline-next.css:713-717`'s `vertical-align: top`
         // CSS line-box workaround, which leaves OpenMono sitting 1-2 px above Inter.
+        let sub_el = if t.console_command { console::command_ink(s, sub_el, !d.open()) } else { sub_el };
         words = words.child(if t.code { crate::style::align_baseline(sub_el, UI, font) } else { sub_el });
     }
     for (k, a) in t.args.into_iter().enumerate() {
@@ -484,7 +486,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     if let Press::Toggle(k) = press {
         let a = el().key("arrow").w(if t.compact { 16.0 } else { 24.0 }).h(24.0).center().frame_motion(INSTANT).child(arrow(p, d.open()));
         button = button
-            .child(if d.open() || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) })
+            .child(a.group_opacity(if d.open() || crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0))
             .role("button")
             .label(t.title.into_owned())
             .expanded(d.open())

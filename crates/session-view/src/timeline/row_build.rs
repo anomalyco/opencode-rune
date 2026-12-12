@@ -161,6 +161,11 @@ impl RowSpec {
             crate::media::turn::turn_tool_media(&t.messages[crate::media::turn::turn_range(t, mi)], s.timeline_detail())
         } else { Vec::new() };
         let (md_el, max_w, pl) = super::markdown_view_top(s, p, &t.session, &self.key, shown_body, reveal, streaming, Some(message), prompt, body_scan, &media_skip, stream_key);
+        // Retire the outgoing split wrappers synchronously when this becomes
+        // a table. Matched document rows keep their own reveal tracks.
+        let md_el = if body_scan.is_some_and(|sc| sc.has(super::row_height::FLAG_PIPE)) {
+            md_el.child_exit(rune::Transition::none())
+        } else { md_el };
         let md_el = if facts.trim > 0.0 { md_el.mb(-facts.trim) } else { md_el };
         let landing = s.working_state().settling_owner_for(&t.session, &self.key, message, part)
             .or_else(|| streaming.then(|| crate::working::row_owner(s, &t.session, &self.key, message, part)).flatten());
@@ -562,7 +567,8 @@ impl RowSpec {
                     let ver = (
                         cx.base,
                         ids,
-                        [*interrupted, *sources, keep_copy],
+                        [*interrupted, *sources, keep_copy,
+                            ids.1.is_some_and(|id| s.working_state().sealed_footer(&t.session, id).is_some())],
                         crate::copied::stamp(s),
                         (meta, chip),
                         (favicons, footer_ver, footer_info, turn_media_ver),

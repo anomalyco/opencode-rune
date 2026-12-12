@@ -198,12 +198,9 @@ impl Disclosures {
 
     /// Whether any timed disclosure has reached its deadline at `now` (O(1) when none/cached).
     #[inline]
-    pub fn has_due_timer(&self, now: f64) -> bool { self.next_due().is_some_and(|due| due <= now + 1e-9) }
-
-    /// Whether `session` has a staged tall-group open due to settle at `now`.
-    pub fn tail_settle_due_for(&self, session: &str, now: f64) -> bool {
-        self.has_due_timer(now)
-            && self.0.values().any(|d| matches!(d, Disclosure::OpeningTail { session: s, until, skip } if &**s == session && *skip > 0 && *until <= now + 1e-9))
+    pub fn has_due_timer(&self, now: f64) -> bool {
+        self.next_due().is_some_and(|due| due <= now + 1e-9
+            || self.0.values().any(|d| matches!(d, Disclosure::OpeningTail { .. })))
     }
 
     /// True when no disclosures have been toggled in any state.
@@ -253,11 +250,11 @@ impl Disclosures {
         self.any_shutting_matching(|k| key_matches_parts(k, a, b, c))
     }
 
-    /// Live progress (`0.0` open, `1.0` folded shut) and vertical expand travel offset tracks
+    /// Live progress (`0.0` open, `1.0` folded shut)
     /// for a user prompt's bottom fade mask. Bounded to `FOLD_MASK_CAP` settled entries (active
     /// open/opening/shutting masks are never evicted).
-    pub fn fold_mask(&self, key: &str, shut: bool, travel: f32) -> (rune::Live<f32>, rune::Live<[f32; 2]>) {
-        self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(&self.0, key, shut, travel)
+    pub fn fold_mask(&self, key: &str, shut: bool) -> rune::Live<f32> {
+        self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(&self.0, key, shut)
     }
 
     /// Drives an existing fold-mask track for `key` toward `shut` (`1.0` shut, `0.0` open),
@@ -374,7 +371,6 @@ fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, now: Optio
             Effect::WakeAt(_) => if let Some(tx) = tx.as_deref_mut() { s.expanded().sync_wake(now, tx); },
             Effect::ClearTail { session, group } => s.ends().recall.marks(&session).clear_tail_anchor(&group),
             Effect::SettleTail { session, group, rise } => {
-                s.note_tail_settled(&session);
                 let marks = s.ends().recall.marks(&session);
                 let anchor = marks.take_tail_anchor(&session, &group, rise);
                 let detached = s.active_session_id() == Some(&*session) && !s.ends().at_end(&session);
@@ -382,7 +378,10 @@ fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, now: Optio
                     && marks.group_spans_sticky_top(&group)
                     && let (Some(tx), Some(anchor)) = (tx.as_deref_mut(), anchor)
                 {
-                    tx.keep_on_screen(crate::turns::group_step_path(&group, &anchor));
+                    // The first retained wrapper gains its predecessor's gap. Keep the
+                    // content inside that padding, not the wrapper's former top.
+                    marks.hold_group_trigger(&group);
+                    tx.keep_on_screen(format!("{}/content", crate::turns::group_step_path(&group, &anchor)));
                 }
             }
         }
@@ -779,6 +778,13 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         expanded.3.sync_wake(Some(now), None, tx);
         return false;
     };
+    // drawn_rect_into follows springs every frame. on_drawn_layout only
+    // reports once they rest, which is too late to brake at the sticky line.
+    for (key, d) in &expanded.0 {
+        if let Disclosure::OpeningTail { session, .. } = d {
+            s.ends().recall.marks(session).sample_group_trigger(key);
+        }
+    }
     if now + 1e-9 < due {
         expanded.3.sync_wake(Some(now), Some(due), tx);
         return false;

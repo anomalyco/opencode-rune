@@ -508,7 +508,8 @@ pub(super) fn spec_sig<S: TimelineHost>(
         }
         RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
             let keep_copy = reply.is_some() && ctx.latest_copy == reply.map(|i| i as usize);
-            (TAG_TURN_FOOTER, *reply, *anchor, *interrupted, *sources, keep_copy).hash(&mut h);
+            let sealing = reply.is_some_and(|i| s.working_state().sealed_footer(&t.session, t.messages[i as usize].id()).is_some());
+            (TAG_TURN_FOOTER, *reply, *anchor, *interrupted, *sources, keep_copy, sealing).hash(&mut h);
             footer_dynamic_sig(s, t, *reply, ctx.narrow, &mut h);
         }
         _ => return None,
