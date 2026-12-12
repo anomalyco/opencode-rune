@@ -12,9 +12,8 @@ use super::workers::connected_bases_version;
 use super::{BROWSER_RPC, BrowserRpcState};
 use crate::App;
 
-pub(crate) use poll::is_dormant_poll;
 pub(super) use poll::{
-    carry_forward_cdp_rpc_ver, finish_step4, step4_pre, step4_quiet, tabs_sync_stamp,
+    carry_forward_cdp_rpc_ver, finish_step4, is_dormant_poll, step4_pre, step4_quiet, tabs_sync_stamp,
 };
 
 /// Bit in [`ReconcileStamp::flags`] tracking `app.stops.active_sync.synced()`.
