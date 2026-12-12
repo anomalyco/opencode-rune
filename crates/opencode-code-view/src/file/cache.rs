@@ -196,6 +196,22 @@ impl CodeDocState {
         );
     }
 
+    fn has_fallback_auto_chunks(&self) -> bool {
+        self.chunks
+            .try_borrow()
+            .is_ok_and(|cache| cache.values().any(|ch| ch.is_fallback_auto()))
+    }
+
+    /// Web syntax generation scoped to documents that actually hold temporary `Engine::Auto`
+    /// fallback chunks, so unrelated RW01 Web Worker completions never invalidate settled files.
+    pub(crate) fn web_syntax_version(&self) -> u64 {
+        if self.has_fallback_auto_chunks() {
+            rune_kit::syntax::web_ready_generation()
+        } else {
+            0
+        }
+    }
+
     /// Drops settled `Engine::Auto` fallback chunks and pooled sessions when browser
     /// `highlights.wasm` finishes compiling (`rune_kit::syntax::web_ready_generation` advances).
     pub(super) fn sync_web_syntax_gen(&self) -> bool {
@@ -204,6 +220,9 @@ impl CodeDocState {
             return false;
         }
         self.last_web_gen.set(ready_gen);
+        if !self.has_fallback_auto_chunks() {
+            return false;
+        }
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         let mut cache = self.chunks.borrow_mut();
@@ -217,7 +236,7 @@ impl CodeDocState {
     pub fn has_pending_highlights(&self) -> bool {
         self.has_pending.get()
             || (self.last_web_gen.get() != rune_kit::syntax::web_ready_generation()
-                && self.has_cached_highlights())
+                && self.has_fallback_auto_chunks())
     }
 
     pub(super) fn chunk_of_pooled(&self, line: u32) -> Option<Arc<HighlightChunk>> {
@@ -330,7 +349,10 @@ impl CodeDocState {
                         match cache.entry(c) {
                             Entry::Occupied(mut e) => {
                                 let old = e.get();
-                                if !old.same_hashes(&fresh) || old.is_pending() != next_pending {
+                                if !old.same_hashes(&fresh)
+                                    || old.is_pending() != next_pending
+                                    || old.is_fallback_auto() != fresh.is_fallback_auto()
+                                {
                                     e.insert(fresh);
                                     changed = true;
                                 }

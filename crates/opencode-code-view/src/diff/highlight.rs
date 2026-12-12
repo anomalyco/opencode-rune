@@ -88,12 +88,19 @@ impl DiffSyntaxData {
         Self { doc: DiffDocGuard::new(), content_id: next_content_id(), has_pending: PendingFlag::default(), last_hl_epoch: 0, last_web_gen: rune_kit::syntax::web_ready_generation(), chunks: HashMap::new(), attached: Vec::new(), deferred: Vec::new(), source_fingerprints: Vec::new() }
     }
 
+    fn has_fallback_auto_chunks(&self) -> bool {
+        self.chunks.values().any(|ch| ch.is_fallback_auto())
+    }
+
     fn sync_web_syntax_gen(&mut self) -> bool {
         let ready_gen = rune_kit::syntax::web_ready_generation();
         if self.last_web_gen == ready_gen {
             return false;
         }
         self.last_web_gen = ready_gen;
+        if !self.has_fallback_auto_chunks() {
+            return false;
+        }
         self.has_pending.set(false);
         remove_diff_doc(self.doc.id());
         let had = !self.chunks.is_empty();
@@ -192,7 +199,9 @@ impl DiffSyntax {
     pub(crate) fn attached_bytes(&self) -> usize { self.0.borrow().1.attached_bytes() }
     pub(crate) fn has_pending(&self) -> bool {
         let d = &self.0.borrow().1;
-        d.has_pending.get() || (d.last_web_gen != rune_kit::syntax::web_ready_generation() && !d.chunks.is_empty())
+        d.has_pending.get()
+            || (d.last_web_gen != rune_kit::syntax::web_ready_generation()
+                && d.has_fallback_auto_chunks())
     }
     pub(crate) fn set_attached(&self, a: Vec<(usize, SharedLines)>) -> Vec<(usize, SharedLines)> { std::mem::replace(&mut self.0.borrow_mut().1.attached, a) }
 
@@ -419,7 +428,9 @@ fn replace_chunk(chunks: &mut ChunkMap<(u32, Side, u32)>, key: (u32, Side, u32),
     match chunks.entry(key) {
         Entry::Occupied(mut e) => {
             let o = e.get();
-            let diff = !o.same_hashes(&fresh) || o.is_pending() != fresh.is_pending();
+            let diff = !o.same_hashes(&fresh)
+                || o.is_pending() != fresh.is_pending()
+                || o.is_fallback_auto() != fresh.is_fallback_auto();
             if diff {
                 e.insert(fresh);
             }

@@ -83,14 +83,27 @@ impl SessionScope {
         (self.global_rev, self.session_revs.get(session).copied().unwrap_or(0))
     }
 
-    pub(super) fn has_session(&self, session: &str) -> bool {
-        self.session_revs.contains_key(session) || self.owners.values().any(|s| s == session)
+    #[inline]
+    pub(super) fn owner_of(&self, key: &str) -> Option<&str> {
+        self.owners.get(key).map(String::as_str)
     }
 
-    pub(super) fn forget_session(&mut self, session: &str) {
+    pub(super) fn has_session(&self, session: &str, map: &HashMap<String, Disclosure>) -> bool {
+        self.session_revs.contains_key(session)
+            || self
+                .owners
+                .iter()
+                .any(|(k, s)| s == session && !matches!(map.get(k), Some(Disclosure::Shut)))
+    }
+
+    /// Drops `session`'s revision entry and non-`Shut` ownership tags immediately on tab close,
+    /// retaining `Shut` ownership tags until 5-minute `Maintenance` / `Rest` so
+    /// `Disclosures::prune_maintenance` can reclaim closed disclosures for evicted sessions.
+    pub(super) fn forget_session(&mut self, session: &str, map: &HashMap<String, Disclosure>) {
         let removed_rev = self.session_revs.remove(session).is_some();
         let before_owners = self.owners.len();
-        self.owners.retain(|_, s| s != session);
+        self.owners
+            .retain(|k, s| s != session || matches!(map.get(k), Some(Disclosure::Shut)));
         if removed_rev && self.session_revs.is_empty() {
             self.session_revs.shrink_to_fit();
         }
@@ -100,24 +113,52 @@ impl SessionScope {
     }
 
     pub(super) fn has_prunable(&self, keep: &dyn Fn(&str) -> bool) -> bool {
-        self.session_revs.keys().any(|s| !keep(s)) || self.owners.values().any(|s| !keep(s))
+        let slack = |len: usize, cap: usize| (len == 0 && cap > 0) || cap > len.max(16).saturating_mul(2);
+        self.session_revs.keys().any(|s| !keep(s))
+            || self.owners.values().any(|s| !keep(s))
+            || slack(self.session_revs.len(), self.session_revs.capacity())
+            || slack(self.owners.len(), self.owners.capacity())
     }
 
-    pub(super) fn retain_sessions(&mut self, keep: &dyn Fn(&str) -> bool) {
+    pub(super) fn retain_sessions(&mut self, keep: &dyn Fn(&str) -> bool) -> bool {
         let before_revs = self.session_revs.len();
         self.session_revs.retain(|s, _| keep(s));
         if self.session_revs.is_empty() {
-            self.session_revs.shrink_to_fit();
-        } else if self.session_revs.len() < before_revs && self.session_revs.capacity() > self.session_revs.len().max(4).saturating_mul(2) {
+            if self.session_revs.capacity() > 0 {
+                self.session_revs.shrink_to_fit();
+            }
+        } else if self.session_revs.capacity() > self.session_revs.len().max(16).saturating_mul(2) {
             self.session_revs.shrink_to(self.session_revs.len());
         }
         let before_owners = self.owners.len();
         self.owners.retain(|_, s| keep(s));
         if self.owners.is_empty() {
-            self.owners.shrink_to_fit();
-        } else if self.owners.len() < before_owners && self.owners.capacity() > self.owners.len().max(4).saturating_mul(2) {
+            if self.owners.capacity() > 0 {
+                self.owners.shrink_to_fit();
+            }
+        } else if self.owners.capacity() > self.owners.len().max(16).saturating_mul(2) {
             self.owners.shrink_to(self.owners.len());
         }
+        self.session_revs.len() != before_revs || self.owners.len() != before_owners
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let owners_table = self
+            .owners
+            .capacity()
+            .saturating_mul(size_of::<String>() * 2 + 1);
+        let owners = self.owners.iter().fold(owners_table, |acc, (k, v)| {
+            acc.saturating_add(k.capacity()).saturating_add(v.capacity())
+        });
+        let revs_table = self
+            .session_revs
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<u64>() + 1);
+        let revs = self
+            .session_revs
+            .keys()
+            .fold(revs_table, |acc, k| acc.saturating_add(k.capacity()));
+        owners.saturating_add(revs)
     }
 }
 
