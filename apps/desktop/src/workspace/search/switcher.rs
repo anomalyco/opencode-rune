@@ -2,19 +2,161 @@
 
 pub use opencode_feature_switcher::*;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
+use opencode_kit::client::Server;
 use opencode_kit::model::{Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
-use rune::{El, KeyEvent, Tx, Waker};
+use rune::{El, KeyEvent, Tracked, Tx, Waker};
 use session_view::palette::Pal;
 
 use crate::keymap::Bind;
 use crate::pickers::PickerHost as _;
-use crate::{App, Route, Source};
+use crate::{App, Route};
 
 pub(crate) static SWITCHER: Slot<Switcher> = Slot::new();
+static PALETTE_COMMANDS_CACHE: Slot<PaletteCommandsCache> = Slot::new();
+static REMOTE_SEEDS_CACHE: Slot<RemoteSeedsCache> = Slot::new();
+
+/// Exact O(1) stamp covering every host state input read by [`App::palette_commands`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PaletteCommandStamp {
+    route: u64,
+    sessions: (u64, u64),
+    tabs: u64,
+    source: (u64, u64),
+    settings: u64,
+    layout: u64,
+    running: u64,
+    inboxes: u64,
+    transcripts: u64,
+    background: u64,
+    pickers_catalog: (u64, u64),
+    checkout: u64,
+    slots: [u64; 7],
+    plugins: (u64, u64, u64),
+    keymap: u64,
+    locale: usize,
+    model_hash: u64,
+    flags: u8,
+}
+
+#[derive(Default)]
+struct PaletteCommandsCache {
+    entry: RefCell<Option<(PaletteCommandStamp, Arc<[PaletteCommand]>)>>,
+}
+
+struct CachedRemoteSeed {
+    home_stamp: u64,
+    base: String,
+    known: Arc<[SessionInfo]>,
+    indexed: Arc<HashMap<Arc<str>, (i64, i64)>>,
+    projects: Arc<[Project]>,
+    used_stamp: Option<u64>,
+    used: Arc<[Project]>,
+    other: Arc<[Project]>,
+}
+
+#[derive(Default)]
+struct RemoteSeedsCache {
+    entries: RefCell<HashMap<ServerKey, CachedRemoteSeed>>,
+}
+
+#[inline]
+fn slot_ver<T: 'static>(app: &App, slot: &'static Slot<T>) -> u64 {
+    app.kernel.slots.try_tracked(slot).map_or(0, Tracked::version)
+}
+
+fn palette_command_stamp(app: &App) -> PaletteCommandStamp {
+    let mut mh = DefaultHasher::new();
+    let sel = app.selection();
+    (&*sel.model.provider, &*sel.model.id).hash(&mut mh);
+    let flags = u8::from(Tracked::untracked(&app.window).is_settings())
+        | (u8::from(app.narrow()) << 1);
+    PaletteCommandStamp {
+        route: Tracked::version(&app.route),
+        sessions: app.sessions_version(),
+        tabs: Tracked::version(&app.tabs),
+        source: (Tracked::id(&app.source), Tracked::version(&app.source)),
+        settings: Tracked::version(&app.settings),
+        layout: Tracked::version(&app.layout),
+        running: Tracked::version(&app.running),
+        inboxes: Tracked::version(&app.inboxes),
+        transcripts: Tracked::version(&app.transcripts),
+        background: Tracked::version(&app.appearance_state.background),
+        pickers_catalog: (
+            Tracked::id(&app.composer_ext.pickers.catalog),
+            Tracked::version(&app.composer_ext.pickers.catalog),
+        ),
+        checkout: app.checkout.version(),
+        slots: [
+            slot_ver(app, &crate::add_menu::ADD_MENU),
+            slot_ver(app, &crate::new_worktree::NEW_WORKTREE),
+            slot_ver(app, &crate::panels::SIDE),
+            slot_ver(app, &crate::session_menu::MENUS),
+            slot_ver(app, &crate::settings::SETTINGS_SCREEN),
+            slot_ver(app, &crate::session::meta::flags::FLAGS),
+            slot_ver(app, &crate::egg::EGG),
+        ],
+        plugins: (
+            Tracked::version(&app.plugins),
+            crate::plugin_host::epoch(),
+            crate::plugin_host::contrib::epoch(),
+        ),
+        keymap: crate::keymap::overrides::version(),
+        locale: opencode_i18n::locale().id(),
+        model_hash: mh.finish(),
+        flags,
+    }
+}
+
+fn build_palette_commands(app: &App) -> Arc<[PaletteCommand]> {
+    Arc::from(
+        App::palette_commands(app)
+            .into_iter()
+            .map(|c| PaletteCommand {
+                id: c.id,
+                title: c.title.into(),
+                description: c.description.into(),
+                hint: c.keys,
+                chord: c.keys.is_none().then(|| c.effective_chord()).flatten(),
+                featured: c.featured,
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn parked_live_server(s: &mut App, key: &ServerKey) -> Option<Server> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::servers::runtime::live_server_for_key(s, key)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::servers::runtime::with_server_no_snap(s, key, |s| match &*s.source {
+            crate::Source::Live { server, .. } => Some(server.clone()),
+            crate::Source::Fixture => None,
+        })
+        .flatten()
+    }
+}
+
+fn empty_projects_arc() -> Arc<[Project]> {
+    Arc::from([])
+}
+
+fn read_parked_used_projects(s: &mut App, key: &ServerKey) -> (Arc<[Project]>, Arc<[Project]>) {
+    crate::servers::runtime::with_server_no_snap(s, key, |s| {
+        let used: Arc<[Project]> = Arc::from(s.used_projects().into_iter().cloned().collect::<Vec<_>>());
+        let other: Arc<[Project]> = Arc::from(s.other_projects().into_iter().cloned().collect::<Vec<_>>());
+        (used, other)
+    })
+    .unwrap_or_else(|| (empty_projects_arc(), empty_projects_arc()))
+}
 
 /// Whether any session-search surface in this window is open or active (untracked read for quiet
 /// periodic memory maintenance; mirrors `search_index::is_wanted`).
@@ -24,8 +166,8 @@ pub(crate) fn is_search_open(s: &App) -> bool {
         .slots
         .try_untracked(&SWITCHER)
         .is_some_and(|sw| sw.is_open() && sw.mode != SwitcherMode::Commands);
-    let home = matches!(rune::Tracked::untracked(&s.route), Route::Home) && {
-        let search = rune::Tracked::untracked(&s.search);
+    let home = matches!(Tracked::untracked(&s.route), Route::Home) && {
+        let search = Tracked::untracked(&s.search);
         search.focused || !search.text.is_empty()
     };
     palette || home
@@ -55,14 +197,14 @@ impl SwitcherHost for App {
 
     fn sessions_version(&self) -> (u64, u64) {
         (
-            rune::Tracked::id(&self.sessions),
-            rune::Tracked::version(&self.sessions)
-                .wrapping_add(rune::Tracked::version(&self.recent_page)),
+            Tracked::id(&self.sessions),
+            Tracked::version(&self.sessions)
+                .wrapping_add(Tracked::version(&self.recent_page)),
         )
     }
 
     fn projects_version(&self) -> (u64, u64) {
-        (rune::Tracked::id(&self.projects), rune::Tracked::version(&self.projects))
+        (Tracked::id(&self.projects), Tracked::version(&self.projects))
     }
 
     fn is_session_open(&self, id: &str) -> bool {
@@ -92,32 +234,125 @@ impl SwitcherHost for App {
         opencode_servers::health::is_failed(crate::servers::health::get(key).as_ref())
     }
 
-    fn remote_server_seeds(&mut self, _archived: bool) -> Vec<RemoteSeed> {
+    fn remote_server_seeds(&mut self, archived: bool) -> Vec<RemoteSeed> {
+        self.shared_remote_server_seeds(archived, true)
+            .into_iter()
+            .map(|s| RemoteSeed {
+                server: s.server,
+                tag: s.tag,
+                conn: s.conn,
+                known: s.known.to_vec(),
+                indexed: (*s.indexed).clone(),
+                projects: s.projects.to_vec(),
+                used: s.used.to_vec(),
+                other: s.other.to_vec(),
+            })
+            .collect()
+    }
+
+    fn shared_remote_server_seeds(&mut self, _archived: bool, include_used_projects: bool) -> Vec<SharedRemoteSeed> {
         let visible = crate::servers::registry::visible(self);
         let active = crate::servers::runtime::active(self).clone();
         let usable: Vec<ServerKey> = visible.iter().map(|e| e.key()).collect();
         let count = usable.len();
+        if let Some(cache) = self.kernel.slots.try_untracked(&REMOTE_SEEDS_CACHE) {
+            cache.entries.borrow_mut().retain(|k, _| usable.contains(k));
+        }
+        let checkout_home_stamp = include_used_projects.then(|| self.checkout.home_data_stamp());
         let mut out = Vec::new();
         for key in usable.into_iter().filter(|k| *k != active) {
-            let tag = (count >= 2 && !crate::servers::runtime::is_local_sidecar(&key)).then(|| crate::servers::registry::label_of(self, &key));
-            let read = |s: &mut App| {
-                let conn = match &*s.source {
-                    Source::Live { server, .. } => Some(server.clone()),
-                    Source::Fixture => None,
-                };
-                let known: Vec<SessionInfo> = s.sessions.iter().filter(|i| i.parent.is_none()).cloned().collect();
-                let indexed: std::collections::HashMap<std::sync::Arc<str>, (i64, i64)> = known
-                    .iter()
-                    .map(|i| (i.id.clone_arc(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
-                    .collect();
-                let used: Vec<Project> = s.used_projects().into_iter().cloned().collect();
-                let other: Vec<Project> = s.other_projects().into_iter().cloned().collect();
-                (conn, known, indexed, (*s.projects).clone(), used, other)
-            };
-            let Some((Some(conn), known, indexed, projects, used, other)) = crate::servers::runtime::with_server(self, &key, read) else {
+            let Some(conn) = parked_live_server(self, &key) else {
                 continue;
             };
-            out.push(RemoteSeed { server: key, tag, conn, known, indexed, projects, used, other });
+            let Some(home_stamp) = self.checkout.with_parked_nav(&key, |link, ..| link.home_data_stamp()) else {
+                continue;
+            };
+            let tag = (count >= 2 && !crate::servers::runtime::is_local_sidecar(&key))
+                .then(|| crate::servers::registry::label_of(self, &key));
+            let cached_hit = self
+                .kernel
+                .slots
+                .try_untracked(&REMOTE_SEEDS_CACHE)
+                .and_then(|cache| {
+                    let map = cache.entries.borrow();
+                    let entry = map.get(&key)?;
+                    if entry.home_stamp != home_stamp || entry.base != conn.base {
+                        return None;
+                    }
+                    let used_other = if !include_used_projects {
+                        Some((empty_projects_arc(), empty_projects_arc()))
+                    } else if entry.used_stamp == checkout_home_stamp {
+                        Some((Arc::clone(&entry.used), Arc::clone(&entry.other)))
+                    } else {
+                        None
+                    };
+                    Some((
+                        Arc::clone(&entry.known),
+                        Arc::clone(&entry.indexed),
+                        Arc::clone(&entry.projects),
+                        used_other,
+                    ))
+                });
+            let (known, indexed, projects, used, other) = if let Some((known, indexed, projects, used_other)) = cached_hit {
+                match used_other {
+                    Some((used, other)) => (known, indexed, projects, used, other),
+                    None => {
+                        let (used, other) = read_parked_used_projects(self, &key);
+                        if let Some(cache) = self.kernel.slots.try_untracked(&REMOTE_SEEDS_CACHE)
+                            && let Some(entry) = cache.entries.borrow_mut().get_mut(&key)
+                        {
+                            entry.used_stamp = checkout_home_stamp;
+                            entry.used = Arc::clone(&used);
+                            entry.other = Arc::clone(&other);
+                        }
+                        (known, indexed, projects, used, other)
+                    }
+                }
+            } else {
+                let Some((known, indexed, projects)) = self
+                    .checkout
+                    .with_parked_nav(&key, |link, ..| {
+                        link.with_nav_data(|projects, sessions, recent_page, ..| {
+                            let known: Arc<[SessionInfo]> = Arc::from(
+                                sessions.iter().filter(|i| i.parent.is_none()).cloned().collect::<Vec<_>>(),
+                            );
+                            let indexed: Arc<HashMap<Arc<str>, (i64, i64)>> = Arc::new(
+                                known
+                                    .iter()
+                                    .map(|i| (i.id.clone_arc(), (recent_page.active_ms(i), i.idle.unwrap_or(0))))
+                                    .collect(),
+                            );
+                            let projects: Arc<[Project]> = Arc::from(projects.to_vec());
+                            (known, indexed, projects)
+                        })
+                    })
+                    .flatten()
+                else {
+                    continue;
+                };
+                let (used, other) = if include_used_projects {
+                    read_parked_used_projects(self, &key)
+                } else {
+                    (empty_projects_arc(), empty_projects_arc())
+                };
+                if let Some(cache) = self.kernel.slots.try_untracked(&REMOTE_SEEDS_CACHE) {
+                    cache.entries.borrow_mut().insert(
+                        key.clone(),
+                        CachedRemoteSeed {
+                            home_stamp,
+                            base: conn.base.clone(),
+                            known: Arc::clone(&known),
+                            indexed: Arc::clone(&indexed),
+                            projects: Arc::clone(&projects),
+                            used_stamp: checkout_home_stamp,
+                            used: Arc::clone(&used),
+                            other: Arc::clone(&other),
+                        },
+                    );
+                }
+                (known, indexed, projects, used, other)
+            };
+            out.push(SharedRemoteSeed { server: key, tag, conn, known, indexed, projects, used, other });
         }
         out
     }
@@ -144,17 +379,42 @@ impl SwitcherHost for App {
     }
 
     fn palette_commands(&self) -> Vec<PaletteCommand> {
-        App::palette_commands(self)
-            .into_iter()
-            .map(|c| PaletteCommand {
-                id: c.id,
-                title: c.title.into(),
-                description: c.description.into(),
-                hint: c.keys,
-                chord: c.keys.is_none().then(|| c.effective_chord()).flatten(),
-                featured: c.featured,
-            })
-            .collect()
+        self.palette_commands_arc().to_vec()
+    }
+
+    fn palette_commands_arc(&self) -> Arc<[PaletteCommand]> {
+        let stamp = palette_command_stamp(self);
+        if let Some(cache) = self.kernel.slots.try_untracked(&PALETTE_COMMANDS_CACHE) {
+            if let Some(hit) = cache
+                .entry
+                .borrow()
+                .as_ref()
+                .filter(|(prev, _)| *prev == stamp)
+                .map(|(_, cmds)| Arc::clone(cmds))
+            {
+                return hit;
+            }
+            let built = build_palette_commands(self);
+            *cache.entry.borrow_mut() = Some((stamp, Arc::clone(&built)));
+            return built;
+        }
+        build_palette_commands(self)
+    }
+
+    fn palette_data_rev(&self) -> Option<u64> {
+        let mut h = DefaultHasher::new();
+        (
+            palette_command_stamp(self),
+            self.projects_version(),
+            Tracked::version(&self.project_state.used),
+            Tracked::version(&self.project_state.closed),
+            slot_ver(self, &crate::files::FILES),
+            slot_ver(self, &crate::fulltext::FULLTEXT),
+            slot_ver(self, &crate::settings::SETTINGS_PAGES),
+            Tracked::version(&self.fixture_run.fixture),
+        )
+            .hash(&mut h);
+        Some(h.finish())
     }
 
     fn palette_settings(&self, query: &str) -> Vec<PaletteSetting> {
@@ -267,8 +527,40 @@ impl SwitcherHost for App {
 
     fn avatar_memo_version(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        (rune::Tracked::version(&self.appearance_state.icons), rune::Tracked::version(&self.projects)).hash(&mut h);
+        (Tracked::version(&self.appearance_state.icons), Tracked::version(&self.projects)).hash(&mut h);
         h.finish()
+    }
+
+    fn switcher_palette(
+        &self,
+        system_dark: bool,
+        system_contrast: Option<rune::SystemContrast>,
+        increased_contrast: bool,
+    ) -> Arc<Pal> {
+        let settings = Tracked::untracked(&self.settings);
+        let settings_open = self
+            .kernel
+            .slots
+            .try_untracked(&crate::settings::SETTINGS_SCREEN)
+            .is_some_and(|screen| screen.is_open());
+        let theme_id = if settings_open
+            && let Some(preview) = self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_PAGES)
+                .and_then(|pages| pages.theme_picker.preview_id())
+        {
+            preview
+        } else {
+            settings.theme.as_str()
+        };
+        match system_contrast {
+            Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
+            None => crate::themes::set_active(theme_id),
+        }
+        crate::themes::set_raised_contrast(increased_contrast);
+        let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
+        crate::palette::pal(dark)
     }
 }
 
@@ -465,6 +757,8 @@ impl Feature<App> for SwitcherFeature {
         });
         builder.add_rest("switcher.rest_search", |s, _| s.rest_session_search());
         builder.register_slot(&SWITCHER);
+        builder.register_slot(&PALETTE_COMMANDS_CACHE);
+        builder.register_slot(&REMOTE_SEEDS_CACHE);
         builder.register_slot(&crate::project_switcher::PROJECT_SWITCHER);
         // Precaution: reads listed server projects/worktrees; `projects.home` can open a project dir.
         builder

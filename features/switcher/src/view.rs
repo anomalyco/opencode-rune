@@ -21,7 +21,7 @@ pub use opencode_ui::dialog::highlight_match as highlighted;
 pub use parts::relative_time;
 pub use snippet::{snippet_line, snippet_line_parts};
 
-use crate::entries::{Action, Entry, active, empty, entries};
+use crate::entries::{Action, Entry, active, empty, entries_cached};
 use crate::shown::Empty;
 use crate::{FullTextRow, SwitcherHost, SwitcherMode};
 
@@ -75,7 +75,7 @@ pub fn view<H: SwitcherHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] {
 pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> El {
     let host: &dyn SwitcherHost = s;
     let q = host.switcher().query();
-    let rows = entries(host);
+    let rows = entries_cached(host);
     let lit_key = active(host, &rows);
     let fulltext = host.palette_fulltext_rows();
     // Use the row already ranked for this frame; polling just to rediscover it used to run the
@@ -97,6 +97,71 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
     let search_metrics = dlg::SearchRowMetrics { h: entry_height(false) - 4.0, ..dlg::COMPACT_SEARCH_ROW };
     let search = dlg::compact_search_row("switcher-field", search_metrics, dlg::compact_search_icon(p), input, None);
 
+    let content_h = measure_results_height(host, &rows, q, &fulltext);
+    let header = dlg::COMPACT_HEAD_H + entry_height(false) - dlg::COMPACT_ROW_H;
+    let scroll_h = content_h.min(max_h - header).max(0.0);
+    // Mount the switcher results body inside an isolated `RetainedRegion` (keeping `switcher-input`,
+    // `switcher-scroll`, and `.modal(...)` outside so focus/IME and scroll state stay valid).
+    let results = col()
+        .key("switcher-results-region")
+        .w(w)
+        .h(content_h)
+        .retained(&host.switcher().list_region, move |s: &H, cx: &mut Cx<H>| {
+            let pal = s.switcher_palette(
+                cx.system_dark(),
+                cx.system_contrast(),
+                cx.system_increased_contrast(),
+            );
+            build_results_body(s, &pal, w, max_h)
+        });
+    // `MenuScroll`: the thumb shows while the list scrolls (`search-list.tsx:311`).
+    let scroll = opencode_ui::scroller::scroller("switcher-scroll")
+        .bar(opencode_ui::scroller::Bar::MenuScroll)
+        .build::<H>(p, scroll_box(host, scroll_h), results);
+    let card = dlg::CompactCard { dialog: "switcher", label: placeholder, search: "switcher-search", divider: "switcher-divider" };
+    dlg::compact_dialog_card(p, card, [w, header + scroll_h], search, None, scroll).modal(true, |s: &mut H| crate::close(s, true))
+}
+
+/// Pure layout-height calculation for the results list (matches [`build_results_body`] without
+/// allocating `El` trees) so `switcher-scroll` and the `RetainedRegion` container carry definite bounds.
+fn measure_results_height(host: &dyn SwitcherHost, rows: &[Entry], q: &str, fulltext: &[FullTextRow]) -> f32 {
+    let mut content_h = 0.0_f32;
+    let mode = host.switcher().mode;
+    let mut i = 0;
+    while i < rows.len() {
+        let group = rows[i].group;
+        let end = rows[i..].iter().position(|e| e.group != group).map_or(rows.len(), |n| i + n);
+        let last = end == rows.len();
+        let bare = i == 0 && last && matches!(mode, SwitcherMode::Commands | SwitcherMode::Sessions | SwitcherMode::Archived);
+        let mut top = content_h + if bare { 4.0 } else { dlg::COMPACT_SECTION_H + dlg::COMPACT_ROW_GAP };
+        for e in &rows[i..end] {
+            top += height(host, e, q, fulltext) + dlg::COMPACT_ROW_GAP;
+        }
+        content_h = top - dlg::COMPACT_ROW_GAP + if last { 0.0 } else { SECTION_PB };
+        i = end;
+    }
+    let partial = host.palette_indexing_history();
+    if rows.is_empty() && !partial {
+        match empty(host) {
+            Empty::Blank | Empty::Loading => content_h = dlg::COMPACT_ROW_H + 6.0,
+            Empty::NoResults | Empty::Failed => content_h = dlg::COMPACT_EMPTY_H,
+        }
+    } else {
+        content_h += 6.0;
+    }
+    if partial {
+        content_h += dlg::COMPACT_ROW_H;
+    }
+    content_h
+}
+
+/// Isolated [`rune::RetainedRegion`] builder for the switcher results list (`switcher-results`).
+fn build_results_body<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> El {
+    let host: &dyn SwitcherHost = s;
+    let q = host.switcher().query();
+    let rows = entries_cached(host);
+    let lit_key = active(host, &rows);
+    let fulltext = host.palette_fulltext_rows();
     let mut results = col().key("switcher-results").w_full().px(6.0).pb(6.0);
     let mut content_h = 0.0_f32;
     // Only rows near the scroll view are built (`band`); the highlighted one always is.
@@ -135,15 +200,7 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
         i = end;
     }
     host.switcher().band.built(&window);
-    let (results, content_h) = finish_results(host, p, results, rows.is_empty(), content_h);
-    let header = dlg::COMPACT_HEAD_H + entry_height(false) - dlg::COMPACT_ROW_H;
-    let scroll_h = content_h.min(max_h - header).max(0.0);
-    // `MenuScroll`: the thumb shows while the list scrolls (`search-list.tsx:311`).
-    let scroll = opencode_ui::scroller::scroller("switcher-scroll")
-        .bar(opencode_ui::scroller::Bar::MenuScroll)
-        .build::<H>(p, scroll_box(host, scroll_h), results);
-    let card = dlg::CompactCard { dialog: "switcher", label: placeholder, search: "switcher-search", divider: "switcher-divider" };
-    dlg::compact_dialog_card(p, card, [w, header + scroll_h], search, None, scroll).modal(true, |s: &mut H| crate::close(s, true))
+    finish_results(host, p, results, rows.is_empty(), content_h).0
 }
 
 fn dialog_placeholder(s: &dyn SwitcherHost) -> &'static str {

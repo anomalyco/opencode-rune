@@ -10,7 +10,7 @@ use opencode_search::file_rank::{normalize_path, parse_path_and_line, rank_file_
 use opencode_search::query::{HighlightEvent, upsert_latest};
 use rune::Tx;
 
-use crate::entries::{Listed, MATCHES, active, asks_sessions, files_session, matches_for, searching};
+use crate::entries::{Listed, MATCHES, active, asks_sessions, cached_matches_for, files_session, searching};
 use crate::shown::{Effect, Event, Shown};
 use crate::{Reply, Restore, SwitcherHost, encode, restore_replied, search, servers};
 
@@ -44,7 +44,8 @@ pub fn fetch_live_find(server: &Server, directory: &str, query: &str, limit: usi
 pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bool {
     let now = tx.clock();
     // The list scrolled past the rows built: build the ones it shows now.
-    let mut changed = local_answers | host.switcher().band.moved();
+    let band_moved = host.switcher().band.moved();
+    let mut changed = local_answers;
     // Read-only take via `Latest::take(&self)` so idle polls never bump `Tracked::version(&SWITCHER)`.
     if let Some(reply) = host.switcher().fetch.take() {
         let current = host.switcher().sessions.loading_attempt() == Some(reply.attempt);
@@ -79,7 +80,7 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
         changed |= current;
     }
     if !host.switcher().is_open() {
-        return changed;
+        return changed || band_moved;
     }
     let restoring = match &host.switcher().restore {
         Restore::Restoring { session, due, .. } => Some((session.clone(), *due)),
@@ -112,7 +113,7 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
     if landed {
         tx.instant();
         let q = host.switcher().query().to_owned();
-        let entries = matches_for(host, &q);
+        let entries = cached_matches_for(host, &q);
         has_rows = Some(!entries.is_empty());
         {
             let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
@@ -125,7 +126,15 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
             tx.scroll_into_view_in("switcher-scroll", format!("sw-{key}"));
         }
     }
-    changed | step_shown(host, has_rows, tx)
+    changed |= step_shown(host, has_rows, tx);
+    if !changed && band_moved {
+        if host.switcher().list_region.is_mounted() {
+            tx.invalidate_region(host.switcher().list_region.token());
+            return false;
+        }
+        return true;
+    }
+    changed
 }
 
 /// Gives the sources a query they haven't heard. Typed session searches wait for a pause,
@@ -167,8 +176,12 @@ fn sessions_step(host: &mut dyn SwitcherHost, event: search::Event<()>, tx: &mut
 
 /// The files matching the query, in the session's folder (a typed `:line` left out).
 fn files_step(host: &mut dyn SwitcherHost, event: search::Event<String>, tx: &mut Tx) {
+    let settled = matches!(event, search::Event::Answered { .. } | search::Event::Failed { .. });
     let effects = {
         let sw = host.switcher_mut();
+        if settled {
+            sw.files_settled_rev = sw.files_settled_rev.wrapping_add(1);
+        }
         search::step(&mut sw.seq, &mut sw.files, event)
     };
     for effect in effects {
@@ -199,6 +212,7 @@ fn files_step(host: &mut dyn SwitcherHost, event: search::Event<String>, tx: &mu
                         }
                         _ => {
                             let sw = host.switcher_mut();
+                            sw.files_settled_rev = sw.files_settled_rev.wrapping_add(1);
                             search::step(&mut sw.seq, &mut sw.files, search::Event::Answered { attempt, items });
                         }
                     }
@@ -223,7 +237,7 @@ fn step_shown(host: &mut dyn SwitcherHost, rows: Option<bool>, tx: &mut Tx) -> b
         rows.is_some() || shown.query() != q || matches!(shown, Shown::Waiting { .. })
     };
     if needs_seen {
-        let has_rows = rows.unwrap_or_else(|| !matches_for(host, &q).is_empty());
+        let has_rows = rows.unwrap_or_else(|| !cached_matches_for(host, &q).is_empty());
         let is_searching = searching(host);
         let failed = host.switcher().failed_now();
         effects.push(host.switcher_mut().shown.step(Event::Seen {
