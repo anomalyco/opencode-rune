@@ -6,7 +6,7 @@ use rune::{El, col, el, row};
 
 use super::blocks::{
     file_key, file_run_foot_is_flush, file_run_head_is_card, file_runs_owned, file_step_is_card,
-    has_open_thought, thought_foot, thoughts_in_row,
+    has_open_thought, thoughts_in_row,
 };
 use super::labels::{activity_words, used_words};
 use super::{Loc, Step, call, file_like, file_tool, grouped_read, label, named_skill, source_call_id};
@@ -24,7 +24,7 @@ const GROUP_GAP: f32 = crate::timeline::rhythm::S;
 /// A 28 pt trigger's empty vertical overhang on each side of its 16 pt line
 /// (`timeline-next.css:402` uses `padding-block: 6px; margin-block: -6px`; Rune keeps the 28 pt
 /// box and subtracts each row's overhang from the gap between rows).
-pub(super) const TRIGGER_INSET: f32 = 6.0;
+pub(super) use crate::style::TRIGGER_INSET;
 /// Solid room below an open group's 28 pt trigger to where its first item's visible content (and
 /// any stuck file header) starts: `GROUP_GAP` less the trigger's 6 pt bottom overhang
 /// (`timeline-next.css:487-494`, `16 + 6 + 20 = 42` total below `sticky_top`).
@@ -59,8 +59,7 @@ pub fn group<S: TimelineHost>(
     extra_after: &std::collections::HashSet<&str>,
 ) -> El {
     if steps.iter().all(|st| matches!(st, Step::Thought { .. })) {
-        let foot = thought_foot(s, steps);
-        return thoughts_in_row(s, p, steps, &[], live, false, fade, crate::style::sticky_top(), Some(key)).pb((TRIGGER_INSET - foot).max(0.0));
+        return thoughts_in_row(s, p, steps, &[], live, false, fade, crate::style::sticky_top(), Some(key));
     }
     let work = activity::work_events(steps);
     let work_only = !work.is_empty() && steps.iter().all(is_work);
@@ -221,7 +220,7 @@ pub fn group<S: TimelineHost>(
         let version = (key, &*keys, flat, flatten, media_ver, diagram_ver, script_file_ver);
         let (count, session, p, group_key) = (items.len(), session.to_owned(), *p, key.to_owned());
         let (row_keys, span, step_keys) = (keys.clone(), turn, keys.clone());
-        let list = col().key("rows").w_full().transition(rune::Transition::none()).growth(rune::GrowthSpec { spring: fold, edge });
+        let list = col().key("rows").w_full().transition(rune::Transition::none()).whole_rows().growth(rune::GrowthSpec { spring: fold, edge });
         let list = if settling_tail { list.instant_changes() } else { list };
         let list = list
             .virtual_rows(count, 36.0, move |_: &S, j| row_keys[j].clone().into(), move |s: &S, j| {
@@ -409,9 +408,9 @@ fn step_head(steps: &[Step]) -> f32 {
     }
 }
 
-/// How far inside its box an open group's row visually ends (`TRIGGER_INSET` for a closed 28 pt
-/// trigger; `0.0` for a card, flat/open execute, or open tool body; bottom half-leading for open
-/// thought or commentary prose).
+/// How far inside its box an open group's row visually ends (`TRIGGER_INSET` for a 28 pt
+/// trigger or thought row whose open prose trim lives inside `body_slot`; `0.0` for a card,
+/// flat/open execute, or open tool body; bottom half-leading for commentary prose).
 fn step_foot<S: TimelineHost>(
     s: &S,
     session: &str,
@@ -423,7 +422,7 @@ fn step_foot<S: TimelineHost>(
     let Some(first) = steps.first() else { return TRIGGER_INSET };
     match first {
         st if is_work(st) => TRIGGER_INSET,
-        Step::Thought { .. } => thought_foot(s, steps),
+        Step::Thought { .. } => TRIGGER_INSET,
         Step::Notice(_) => 0.0,
         Step::Text { body } => body.with_str(crate::timeline::rhythm::prose_bottom_trim),
         st if grouped_read(st) || named_skill(st) => TRIGGER_INSET,

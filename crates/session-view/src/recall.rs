@@ -429,6 +429,21 @@ impl Marks {
         (h > 0.0).then_some(h)
     }
 
+    /// Whether row `key`'s drawn top edge was scrolled above the timeline's sticky top line on
+    /// the last frame, so a sticky header child inside that row is actively stuck.
+    pub fn is_row_past_sticky_top(&self, key: &str) -> bool {
+        let [_, vy, _, vh] = self.view.get();
+        if vh <= 0.0 {
+            return false;
+        }
+        let rows = self.rows.borrow();
+        let Some(mark) = rows.get(key) else {
+            return false;
+        };
+        let [_, ry, _, rh] = mark.drawn.get();
+        rh > 0.0 && ry < vy + self.header_h.get() - 0.5
+    }
+
     pub fn row(&self, key: &str, el: El) -> El {
         self.row_shaped(key, el, None)
     }
