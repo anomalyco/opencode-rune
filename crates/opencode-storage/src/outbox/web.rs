@@ -15,9 +15,9 @@ use std::sync::Arc;
 use wasm_bindgen::JsValue;
 use web_sys::{IdbRequest, IdbTransaction, IdbTransactionMode};
 
-use self::lock::{note_claim_finished, note_claim_started};
 pub(super) use self::lock::{acquire_lease, release_lease};
 pub(crate) use self::lock::{attach_web, release_all_leases};
+use self::lock::{note_claim_finished, note_claim_started};
 use super::{OutboxEntry, OutboxOp, OutboxPut, Written};
 use crate::cache::OutboxCache;
 use crate::web::idb::{
@@ -26,11 +26,20 @@ use crate::web::idb::{
 use crate::web::{Web, lock_cache, now_ms};
 use crate::{Done, Loaded, OutboxRow, StorageError};
 
-fn finish_load_outbox(cache: &Arc<std::sync::Mutex<crate::cache::Cache>>, done: Option<Loaded>, all: JsValue) {
+fn finish_load_outbox(
+    cache: &Arc<std::sync::Mutex<crate::cache::Cache>>,
+    done: Option<Loaded>,
+    all: JsValue,
+) {
     let mut rows: BTreeMap<String, Vec<OutboxRow>> = BTreeMap::new();
-    for v in js_sys::Array::from(&all).iter().filter_map(|v| v.as_string()) {
-        if let Some(row) = outbox_from(&v) {
-            rows.entry(row.server.clone()).or_default().push(row);
+    if !all.is_undefined() && !all.is_null() {
+        for v in js_sys::Array::from(&all)
+            .iter()
+            .filter_map(|v| v.as_string())
+        {
+            if let Some(row) = outbox_from(&v) {
+                rows.entry(row.server.clone()).or_default().push(row);
+            }
         }
     }
     rows.values_mut().for_each(|l| l.sort_by_key(|r| r.seq));
@@ -48,22 +57,27 @@ pub(crate) fn load_outbox(web: &Rc<RefCell<Web>>, done: Option<Loaded>) {
     let cache = web.borrow().cache.clone();
     let req = store(web, "outbox", IdbTransactionMode::Readonly).and_then(|s| s.get_all().ok());
     let Some(req) = req else {
-        finish_load_outbox(&cache, done, JsValue::UNDEFINED);
+        if let Some(done) = done {
+            done();
+        }
         return;
     };
     let done = Rc::new(RefCell::new(done));
-    let (ok_cache, err_cache) = (cache.clone(), cache);
     let (ok_done, err_done) = (done.clone(), done);
     wire_req(
         &req,
         move |all| {
             let cb = ok_done.borrow_mut().take();
-            finish_load_outbox(&ok_cache, cb, all);
+            finish_load_outbox(&cache, cb, all);
         },
         move |(msg, _)| {
-            web_sys::console::warn_1(&format!("opencode-storage: outbox load failed: {msg}").into());
+            web_sys::console::warn_1(
+                &format!("opencode-storage: outbox load failed: {msg}").into(),
+            );
             let cb = err_done.borrow_mut().take();
-            finish_load_outbox(&err_cache, cb, JsValue::UNDEFINED);
+            if let Some(cb) = cb {
+                cb();
+            }
         },
     );
 }
@@ -89,11 +103,22 @@ fn outbox_from(text: &str) -> Option<OutboxRow> {
     let opt = |k: &str| v[k].as_str().map(str::to_owned);
     let flag = |k: &str, default: bool| v[k].as_bool().unwrap_or(default);
     Some(OutboxRow {
-        server: server.to_owned(), id: id.to_owned(), seq: v["seq"].as_i64().unwrap_or(0), session: s("session"), state: s("state"),
-        operation_json: s("operation_json"), draft_json: s("draft_json"), prompt_json: opt("prompt_json"),
-        attachments: serde_json::from_value(v["attachments"].clone()).unwrap_or_default(), paths_json: s("paths_json"),
-        inbox: flag("inbox", false), why: s("why"), after_check: opt("after_check"), restored: flag("restored", false),
-        durable: flag("durable", true), legacy_json: opt("legacy_json"),
+        server: server.to_owned(),
+        id: id.to_owned(),
+        seq: v["seq"].as_i64().unwrap_or(0),
+        session: s("session"),
+        state: s("state"),
+        operation_json: s("operation_json"),
+        draft_json: s("draft_json"),
+        prompt_json: opt("prompt_json"),
+        attachments: serde_json::from_value(v["attachments"].clone()).unwrap_or_default(),
+        paths_json: s("paths_json"),
+        inbox: flag("inbox", false),
+        why: s("why"),
+        after_check: opt("after_check"),
+        restored: flag("restored", false),
+        durable: flag("durable", true),
+        legacy_json: opt("legacy_json"),
     })
 }
 
@@ -107,14 +132,26 @@ fn fail_done(done: Option<Done>, msg: impl Into<String>) {
     }
 }
 
-fn fail_write(tx: &IdbTransaction, err: &JsValue, done: Option<Done>) {
+fn detach_watched(reqs: Vec<IdbRequest>) {
+    for req in reqs {
+        req.set_onerror(None);
+    }
+}
+
+fn fail_write(tx: &IdbTransaction, watched: Vec<IdbRequest>, err: &JsValue, done: Option<Done>) {
+    detach_watched(watched);
     let (msg, is_quota) = classify_js_error(err);
     let _ = tx.abort();
     crate::note_write(Some((msg.clone(), is_quota)));
     fail_done(done, msg);
 }
 
-fn watch_req_or_abort(res: Result<IdbRequest, JsValue>, tx: &IdbTransaction, track: &TxErrTrack, fallback: &'static str) -> bool {
+fn watch_req_or_abort(
+    res: Result<IdbRequest, JsValue>,
+    tx: &IdbTransaction,
+    track: &TxErrTrack,
+    fallback: &'static str,
+) -> bool {
     match res {
         Ok(req) => {
             track.watch_req(&req, fallback);
@@ -129,29 +166,53 @@ fn watch_req_or_abort(res: Result<IdbRequest, JsValue>, tx: &IdbTransaction, tra
 }
 
 pub(crate) fn handle_put(web: &Rc<RefCell<Web>>, put: OutboxPut, done: Option<Done>) {
-    let Some(tx) = transaction(web, &["blobs", "outbox", "documents"], IdbTransactionMode::Readwrite) else {
+    let Some(tx) = transaction(
+        web,
+        &["blobs", "outbox", "documents"],
+        IdbTransactionMode::Readwrite,
+    ) else {
         return fail_done(done, "IndexedDB is unavailable");
     };
-    let (Ok(blobs), Ok(rows), Ok(docs)) = (tx.object_store("blobs"), tx.object_store("outbox"), tx.object_store("documents")) else {
+    let (Ok(blobs), Ok(rows), Ok(docs)) = (
+        tx.object_store("blobs"),
+        tx.object_store("outbox"),
+        tx.object_store("documents"),
+    ) else {
         let _ = tx.abort();
         return fail_done(done, "IndexedDB outbox stores unavailable");
     };
     let track = TxErrTrack::new();
+    let mut watched: Vec<IdbRequest> = Vec::new();
     for (k, _) in &put.clear_documents {
         match docs.delete(&JsValue::from_str(k)) {
-            Ok(req) => track.watch_req(&req, "IndexedDB draft clear failed"),
-            Err(e) => return fail_write(&tx, &e, done),
+            Ok(req) => {
+                track.watch_req(&req, "IndexedDB draft clear failed");
+                watched.push(req);
+            }
+            Err(e) => return fail_write(&tx, watched, &e, done),
         }
     }
     let now = now_ms();
     for (id, data) in &put.blobs {
-        match blobs.put_with_key(&js_sys::Uint8Array::from(&**data).into(), &JsValue::from_str(id)) {
-            Ok(req) => track.watch_req(&req, "IndexedDB outbox blob write failed"),
-            Err(e) => return fail_write(&tx, &e, done),
+        match blobs.put_with_key(
+            &js_sys::Uint8Array::from(&**data).into(),
+            &JsValue::from_str(id),
+        ) {
+            Ok(req) => {
+                track.watch_req(&req, "IndexedDB outbox blob write failed");
+                watched.push(req);
+            }
+            Err(e) => return fail_write(&tx, watched, &e, done),
         }
-        match blobs.put_with_key(&JsValue::from_f64(now as f64), &JsValue::from_str(&blob_meta_key(id))) {
-            Ok(req) => track.watch_req(&req, "IndexedDB outbox blob metadata write failed"),
-            Err(e) => return fail_write(&tx, &e, done),
+        match blobs.put_with_key(
+            &JsValue::from_f64(now as f64),
+            &JsValue::from_str(&blob_meta_key(id)),
+        ) {
+            Ok(req) => {
+                track.watch_req(&req, "IndexedDB outbox blob metadata write failed");
+                watched.push(req);
+            }
+            Err(e) => return fail_write(&tx, watched, &e, done),
         }
         web.borrow_mut().touched.insert(id.clone(), now);
     }
@@ -160,6 +221,7 @@ pub(crate) fn handle_put(web: &Rc<RefCell<Web>>, put: OutboxPut, done: Option<Do
     let claim_server = is_claim.then(|| put.row.server.clone());
     if is_claim {
         let Ok(check_req) = rows.get(&row_key) else {
+            detach_watched(watched);
             let _ = tx.abort();
             return fail_done(done, "IndexedDB outbox claim read failed");
         };
@@ -172,9 +234,12 @@ pub(crate) fn handle_put(web: &Rc<RefCell<Web>>, put: OutboxPut, done: Option<Do
                     .as_string()
                     .as_deref()
                     .and_then(outbox_from)
-                    .is_some_and(|r| matches!(r.state.as_str(), "sending" | "unconfirmed" | "accepted"));
+                    .is_some_and(|r| {
+                        matches!(r.state.as_str(), "sending" | "unconfirmed" | "accepted")
+                    });
                 if already_claimed {
-                    err_ok.set_if_empty(("outbox row already claimed by another tab".into(), false));
+                    err_ok
+                        .set_if_empty(("outbox row already claimed by another tab".into(), false));
                     let _ = t.abort();
                     return;
                 }
@@ -189,8 +254,11 @@ pub(crate) fn handle_put(web: &Rc<RefCell<Web>>, put: OutboxPut, done: Option<Do
         );
     } else {
         match rows.put_with_key(&JsValue::from_str(&outbox_json(&put.row)), &row_key) {
-            Ok(req) => track.watch_req(&req, "IndexedDB outbox put failed"),
-            Err(e) => return fail_write(&tx, &e, done),
+            Ok(req) => {
+                track.watch_req(&req, "IndexedDB outbox put failed");
+                watched.push(req);
+            }
+            Err(e) => return fail_write(&tx, watched, &e, done),
         }
     }
     settle(web, &tx, track, Written::Put(put.row), claim_server, done);
@@ -214,13 +282,24 @@ pub(crate) fn handle(web: &Rc<RefCell<Web>>, op: OutboxOp, done: Option<Done>) {
             let track = TxErrTrack::new();
             let is_claim = update.state == "sending";
             let claim_server = is_claim.then(|| server.clone());
-            let (u, k, t, err_ok, err_read) = (update.clone(), key(&server, &id), tx.clone(), track.clone(), track.clone());
+            let (u, k, t, err_ok, err_read) = (
+                update.clone(),
+                key(&server, &id),
+                tx.clone(),
+                track.clone(),
+                track.clone(),
+            );
             wire_req(
                 &req,
                 move |v| match v.as_string().as_deref().and_then(outbox_from) {
                     Some(mut row) => {
-                        if is_claim && matches!(row.state.as_str(), "sending" | "unconfirmed" | "accepted") {
-                            err_ok.set_if_empty(("outbox row already claimed by another tab".into(), false));
+                        if is_claim
+                            && matches!(row.state.as_str(), "sending" | "unconfirmed" | "accepted")
+                        {
+                            err_ok.set_if_empty((
+                                "outbox row already claimed by another tab".into(),
+                                false,
+                            ));
                             let _ = t.abort();
                             return;
                         }
@@ -243,7 +322,14 @@ pub(crate) fn handle(web: &Rc<RefCell<Web>>, op: OutboxOp, done: Option<Done>) {
                 },
                 move |err| err_read.set_if_empty(err),
             );
-            settle(web, &tx, track, Written::Update { server, id, update }, claim_server, done);
+            settle(
+                web,
+                &tx,
+                track,
+                Written::Update { server, id, update },
+                claim_server,
+                done,
+            );
         }
         OutboxOp::Delete { server, id } => {
             let Some(tx) = transaction(web, &["outbox"], IdbTransactionMode::Readwrite) else {
@@ -264,7 +350,11 @@ pub(crate) fn handle(web: &Rc<RefCell<Web>>, op: OutboxOp, done: Option<Done>) {
             }
             settle(web, &tx, track, Written::Delete { server, id }, None, done);
         }
-        OutboxOp::Read { server, adopt, done } => read(web, server, adopt, done),
+        OutboxOp::Read {
+            server,
+            adopt,
+            done,
+        } => read(web, server, adopt, done),
     }
 }
 
@@ -325,19 +415,40 @@ fn read(web: &Rc<RefCell<Web>>, server: String, adopt: Vec<String>, done: super:
     wire_req(
         &req,
         move |all| {
-            let rows: Vec<OutboxRow> = js_sys::Array::from(&all).iter().filter_map(|v| v.as_string()).filter_map(|t| outbox_from(&t)).collect();
-            let mut mine: HashSet<String> = rows.iter().filter(|r| r.server == target).map(|r| r.id.clone()).collect();
+            let rows: Vec<OutboxRow> = js_sys::Array::from(&all)
+                .iter()
+                .filter_map(|v| v.as_string())
+                .filter_map(|t| outbox_from(&t))
+                .collect();
+            let mut mine: HashSet<String> = rows
+                .iter()
+                .filter(|r| r.server == target)
+                .map(|r| r.id.clone())
+                .collect();
             for mut row in rows {
                 if row.server != target && adopt.contains(&row.server) {
                     let old_key = key(&row.server, &row.id);
                     if mine.insert(row.id.clone()) {
                         row.server.clone_from(&target);
-                        let res = store.put_with_key(&JsValue::from_str(&outbox_json(&row)), &key(&target, &row.id));
-                        if !watch_req_or_abort(res, &t, &err_ok, "IndexedDB outbox adopt write failed") {
+                        let res = store.put_with_key(
+                            &JsValue::from_str(&outbox_json(&row)),
+                            &key(&target, &row.id),
+                        );
+                        if !watch_req_or_abort(
+                            res,
+                            &t,
+                            &err_ok,
+                            "IndexedDB outbox adopt write failed",
+                        ) {
                             return;
                         }
                     }
-                    if !watch_req_or_abort(store.delete(&old_key), &t, &err_ok, "IndexedDB outbox adopt delete failed") {
+                    if !watch_req_or_abort(
+                        store.delete(&old_key),
+                        &t,
+                        &err_ok,
+                        "IndexedDB outbox adopt delete failed",
+                    ) {
                         return;
                     }
                 }
@@ -368,8 +479,13 @@ fn build_outbox_entries(rows: Vec<OutboxRow>, loaded: &[(String, Arc<[u8]>)]) ->
             let blobs = loaded
                 .iter()
                 .filter(|(id, _)| {
-                    row.attachments.iter().any(|a| a.blob.as_deref() == Some(id))
-                        || row.prompt_json.as_deref().is_some_and(|p| p.contains(&format!("blob:{id}")))
+                    row.attachments
+                        .iter()
+                        .any(|a| a.blob.as_deref() == Some(id))
+                        || row
+                            .prompt_json
+                            .as_deref()
+                            .is_some_and(|p| p.contains(&format!("blob:{id}")))
                 })
                 .cloned()
                 .collect();
@@ -382,8 +498,18 @@ fn with_blobs(web: &Rc<RefCell<Web>>, rows: Vec<OutboxRow>, done: super::OutboxR
     let mut ids: Vec<String> = Vec::new();
     for row in &rows {
         ids.extend(row.attachments.iter().filter_map(|a| a.blob.clone()));
-        if let Some(p) = row.prompt_json.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()) {
-            ids.extend(p["files"].as_array().into_iter().flatten().filter_map(|f| f["uri"].as_str()?.strip_prefix("blob:").map(str::to_owned)));
+        if let Some(p) = row
+            .prompt_json
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+        {
+            ids.extend(
+                p["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f["uri"].as_str()?.strip_prefix("blob:").map(str::to_owned)),
+            );
         }
     }
     ids.sort_unstable();
@@ -396,7 +522,9 @@ fn with_blobs(web: &Rc<RefCell<Web>>, rows: Vec<OutboxRow>, done: super::OutboxR
     };
     let Ok(store) = tx.object_store("blobs") else {
         let _ = tx.abort();
-        return done(Err(StorageError("IndexedDB blobs store unavailable".into())));
+        return done(Err(StorageError(
+            "IndexedDB blobs store unavailable".into(),
+        )));
     };
     let loaded: Rc<RefCell<Vec<(String, Arc<[u8]>)>>> = Rc::default();
     let track = TxErrTrack::new();
@@ -421,11 +549,16 @@ fn with_blobs(web: &Rc<RefCell<Web>>, rows: Vec<OutboxRow>, done: super::OutboxR
             move |err| err_read.set_if_empty(err),
         );
     }
-    wire_tx(&tx, track, "IndexedDB outbox blob read failed", move |res| {
-        if let Err((msg, _)) = res {
-            return done(Err(StorageError(msg)));
-        }
-        let entries = build_outbox_entries(rows, &loaded.borrow());
-        done(Ok(entries));
-    });
+    wire_tx(
+        &tx,
+        track,
+        "IndexedDB outbox blob read failed",
+        move |res| {
+            if let Err((msg, _)) = res {
+                return done(Err(StorageError(msg)));
+            }
+            let entries = build_outbox_entries(rows, &loaded.borrow());
+            done(Ok(entries));
+        },
+    );
 }

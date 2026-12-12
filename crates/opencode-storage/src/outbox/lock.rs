@@ -11,12 +11,16 @@ use web_sys::IdbTransactionMode;
 
 use super::watch_req_or_abort;
 use crate::outbox::OutboxLease;
-use crate::web::idb::{OUTBOX_LEASE_PREFIX, TxErrTrack, on_success, transaction, wire_req, wire_tx};
+use crate::web::idb::{
+    OUTBOX_LEASE_PREFIX, TxErrTrack, on_success, transaction, wire_req, wire_tx,
+};
 use crate::web::{Web, fnv1a_64, now_ms};
 
 const LEASE_TTL_MS: i64 = 15_000;
 
-#[wasm_bindgen(inline_js = "export function hasWebLocks() {\n  return typeof navigator !== 'undefined' && !!navigator.locks && typeof navigator.locks.request === 'function';\n}\nexport function newAbortController() {\n  return typeof AbortController === 'function' ? new AbortController() : undefined;\n}\nexport function abortController(ac) {\n  if (ac && typeof ac.abort === 'function') {\n    try { ac.abort(); } catch {}\n  }\n}\nexport function requestWebLock(name, ac, onSettled) {\n  let settled = false;\n  const settle = (granted, release, aborted) => {\n    if (settled) return;\n    settled = true;\n    onSettled(granted, release, aborted);\n  };\n  if (!hasWebLocks()) { settle(false, undefined, false); return; }\n  const opts = ac && ac.signal ? { signal: ac.signal } : {};\n  try {\n    navigator.locks.request(name, opts, () => new Promise(resolve => {\n      settle(true, resolve, false);\n    })).catch(err => {\n      const aborted = !!(ac && ac.signal && ac.signal.aborted) || (err && err.name === 'AbortError');\n      settle(false, undefined, aborted);\n    });\n  } catch (err) {\n    const aborted = !!(ac && ac.signal && ac.signal.aborted) || (err && err.name === 'AbortError');\n    settle(false, undefined, aborted);\n  }\n}\n")]
+#[wasm_bindgen(
+    inline_js = "export function hasWebLocks() {\n  try {\n    return typeof navigator !== 'undefined' && !!navigator.locks && typeof navigator.locks.request === 'function';\n  } catch {\n    return false;\n  }\n}\nexport function newAbortController() {\n  try {\n    return typeof AbortController === 'function' ? new AbortController() : undefined;\n  } catch {\n    return undefined;\n  }\n}\nexport function abortController(ac) {\n  try {\n    if (ac && typeof ac.abort === 'function') ac.abort();\n  } catch {}\n}\nexport function requestWebLock(name, ac, onSettled) {\n  let settled = false;\n  const settle = (granted, release, aborted) => {\n    if (settled) return;\n    settled = true;\n    onSettled(granted, release, aborted);\n  };\n  const isAborted = (err) => {\n    try {\n      if (ac && ac.signal && ac.signal.aborted) return true;\n    } catch {}\n    try {\n      return !!(err && err.name === 'AbortError');\n    } catch {\n      return false;\n    }\n  };\n  try {\n    if (!hasWebLocks()) {\n      settle(false, undefined, false);\n      return;\n    }\n    const signal = ac && ac.signal;\n    const opts = signal ? { signal } : {};\n    navigator.locks.request(name, opts, () => new Promise(resolve => {\n      settle(true, resolve, false);\n    })).catch(err => {\n      settle(false, undefined, isAborted(err));\n    });\n  } catch (err) {\n    settle(false, undefined, isAborted(err));\n  }\n}\n"
+)]
 extern "C" {
     #[wasm_bindgen(js_name = hasWebLocks)]
     fn has_web_locks() -> bool;
@@ -51,12 +55,30 @@ enum LeaseState {
 }
 
 enum LeaseEvent {
-    Acquire { wake: Option<Box<dyn FnOnce() + Send>>, now: i64, web_locks: bool },
-    LockController { token: u64, controller: JsValue },
-    LockGranted { token: u64, release: js_sys::Function },
-    LockFailed { token: u64 },
-    IdbClaimed { token: u64, fence: u64, expires_ms: i64 },
-    IdbContended { token: u64 },
+    Acquire {
+        wake: Option<Box<dyn FnOnce() + Send>>,
+        now: i64,
+        web_locks: bool,
+    },
+    LockController {
+        token: u64,
+        controller: JsValue,
+    },
+    LockGranted {
+        token: u64,
+        release: js_sys::Function,
+    },
+    LockFailed {
+        token: u64,
+    },
+    IdbClaimed {
+        token: u64,
+        fence: u64,
+        expires_ms: i64,
+    },
+    IdbContended {
+        token: u64,
+    },
     Release,
 }
 
@@ -76,7 +98,9 @@ struct LeaseSlot {
 
 impl Default for LeaseSlot {
     fn default() -> Self {
-        Self { state: LeaseState::Released }
+        Self {
+            state: LeaseState::Released,
+        }
     }
 }
 
@@ -119,7 +143,10 @@ fn next_token() -> u64 {
 }
 
 fn lock_name(server: &str) -> String {
-    format!("opencode-outbox:{:016x}", fnv1a_64(server.trim_end_matches('/').as_bytes()))
+    format!(
+        "opencode-outbox:{:016x}",
+        fnv1a_64(server.trim_end_matches('/').as_bytes())
+    )
 }
 
 fn idb_lease_key(server: &str) -> JsValue {
@@ -132,16 +159,29 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
             *state = LeaseState::HeldLock { token, release };
             (OutboxLease::Held, LeaseEffect::None)
         }
-        (LeaseState::HeldIdb { fence, expires_ms }, LeaseEvent::Acquire { now, .. }) if now < expires_ms => {
+        (LeaseState::HeldIdb { fence, expires_ms }, LeaseEvent::Acquire { now, .. })
+            if now < expires_ms =>
+        {
             *state = LeaseState::HeldIdb { fence, expires_ms };
             (OutboxLease::Held, LeaseEffect::None)
         }
-        (LeaseState::AcquiringLock { token, abort, mut wakers }, LeaseEvent::Acquire { wake, .. }) => {
+        (
+            LeaseState::AcquiringLock {
+                token,
+                abort,
+                mut wakers,
+            },
+            LeaseEvent::Acquire { wake, .. },
+        ) => {
             if let Some(w) = wake {
                 wakers.clear();
                 wakers.push(w);
             }
-            *state = LeaseState::AcquiringLock { token, abort, wakers };
+            *state = LeaseState::AcquiringLock {
+                token,
+                abort,
+                wakers,
+            };
             (OutboxLease::Contended, LeaseEffect::None)
         }
         (LeaseState::AcquiringIdb { token, mut wakers }, LeaseEvent::Acquire { wake, .. }) => {
@@ -152,25 +192,61 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
             *state = LeaseState::AcquiringIdb { token, wakers };
             (OutboxLease::Contended, LeaseEffect::None)
         }
-        (LeaseState::Released | LeaseState::HeldIdb { .. }, LeaseEvent::Acquire { wake, now, web_locks }) => {
+        (
+            LeaseState::Released | LeaseState::HeldIdb { .. },
+            LeaseEvent::Acquire {
+                wake,
+                now,
+                web_locks,
+            },
+        ) => {
             let token = next_token();
             let mut wakers = Vec::new();
             if let Some(w) = wake {
                 wakers.push(w);
             }
             if web_locks {
-                *state = LeaseState::AcquiringLock { token, abort: None, wakers };
+                *state = LeaseState::AcquiringLock {
+                    token,
+                    abort: None,
+                    wakers,
+                };
                 (OutboxLease::Contended, LeaseEffect::RequestLock { token })
             } else {
                 *state = LeaseState::AcquiringIdb { token, wakers };
-                (OutboxLease::Contended, LeaseEffect::RequestIdbLease { token, owner: tab_owner(), now })
+                (
+                    OutboxLease::Contended,
+                    LeaseEffect::RequestIdbLease {
+                        token,
+                        owner: tab_owner(),
+                        now,
+                    },
+                )
             }
         }
-        (LeaseState::AcquiringLock { token: expected, wakers, .. }, LeaseEvent::LockController { token, controller }) if token == expected => {
-            *state = LeaseState::AcquiringLock { token: expected, abort: Some(controller), wakers };
+        (
+            LeaseState::AcquiringLock {
+                token: expected,
+                wakers,
+                ..
+            },
+            LeaseEvent::LockController { token, controller },
+        ) if token == expected => {
+            *state = LeaseState::AcquiringLock {
+                token: expected,
+                abort: Some(controller),
+                wakers,
+            };
             (OutboxLease::Contended, LeaseEffect::None)
         }
-        (LeaseState::AcquiringLock { token: expected, wakers, .. }, LeaseEvent::LockGranted { token, release }) if token == expected => {
+        (
+            LeaseState::AcquiringLock {
+                token: expected,
+                wakers,
+                ..
+            },
+            LeaseEvent::LockGranted { token, release },
+        ) if token == expected => {
             *state = LeaseState::HeldLock { token, release };
             (OutboxLease::Held, LeaseEffect::Wake(wakers))
         }
@@ -178,19 +254,47 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
             *state = other;
             (OutboxLease::Contended, LeaseEffect::ReleaseLock(release))
         }
-        (LeaseState::AcquiringLock { token: expected, wakers, .. }, LeaseEvent::LockFailed { token }) if token == expected => {
+        (
+            LeaseState::AcquiringLock {
+                token: expected,
+                wakers,
+                ..
+            },
+            LeaseEvent::LockFailed { token },
+        ) if token == expected => {
             *state = LeaseState::Released;
             (OutboxLease::Contended, LeaseEffect::Wake(wakers))
         }
-        (LeaseState::AcquiringIdb { token: expected, wakers }, LeaseEvent::IdbClaimed { token, fence, expires_ms }) if token == expected => {
+        (
+            LeaseState::AcquiringIdb {
+                token: expected,
+                wakers,
+            },
+            LeaseEvent::IdbClaimed {
+                token,
+                fence,
+                expires_ms,
+            },
+        ) if token == expected => {
             *state = LeaseState::HeldIdb { fence, expires_ms };
             (OutboxLease::Held, LeaseEffect::Wake(wakers))
         }
         (other, LeaseEvent::IdbClaimed { fence, .. }) => {
             *state = other;
-            (OutboxLease::Contended, LeaseEffect::ReleaseIdbLease { owner: tab_owner(), fence })
+            (
+                OutboxLease::Contended,
+                LeaseEffect::ReleaseIdbLease {
+                    owner: tab_owner(),
+                    fence,
+                },
+            )
         }
-        (LeaseState::AcquiringIdb { token: expected, .. }, LeaseEvent::IdbContended { token }) if token == expected => {
+        (
+            LeaseState::AcquiringIdb {
+                token: expected, ..
+            },
+            LeaseEvent::IdbContended { token },
+        ) if token == expected => {
             *state = LeaseState::Released;
             (OutboxLease::Contended, LeaseEffect::None)
         }
@@ -200,18 +304,30 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
         }
         (LeaseState::HeldIdb { fence, .. }, LeaseEvent::Release) => {
             *state = LeaseState::Released;
-            (OutboxLease::Contended, LeaseEffect::ReleaseIdbLease { owner: tab_owner(), fence })
+            (
+                OutboxLease::Contended,
+                LeaseEffect::ReleaseIdbLease {
+                    owner: tab_owner(),
+                    fence,
+                },
+            )
         }
         (LeaseState::AcquiringLock { abort, .. }, LeaseEvent::Release) => {
             *state = LeaseState::Released;
-            (OutboxLease::Contended, abort.map_or(LeaseEffect::None, LeaseEffect::AbortLock))
+            (
+                OutboxLease::Contended,
+                abort.map_or(LeaseEffect::None, LeaseEffect::AbortLock),
+            )
         }
         (LeaseState::AcquiringIdb { .. } | LeaseState::Released, LeaseEvent::Release) => {
             *state = LeaseState::Released;
             (OutboxLease::Contended, LeaseEffect::None)
         }
         (other, _) => {
-            let status = if matches!(other, LeaseState::HeldLock { .. } | LeaseState::HeldIdb { .. }) {
+            let status = if matches!(
+                other,
+                LeaseState::HeldLock { .. } | LeaseState::HeldIdb { .. }
+            ) {
                 OutboxLease::Held
             } else {
                 OutboxLease::Contended
@@ -277,7 +393,9 @@ fn claim_idb_lease(server: String, token: u64, owner: String, now: i64) {
             }
             let next_fence = cur_fence.saturating_add(1);
             let expires_ms = now + LEASE_TTL_MS;
-            let payload = serde_json::json!({ "owner": owner, "fence": next_fence, "expires": expires_ms }).to_string();
+            let payload =
+                serde_json::json!({ "owner": owner, "fence": next_fence, "expires": expires_ms })
+                    .to_string();
             if watch_req_or_abort(
                 rows.put_with_key(&JsValue::from_str(&payload), &key_c),
                 &tx_c,
@@ -292,7 +410,11 @@ fn claim_idb_lease(server: String, token: u64, owner: String, now: i64) {
     let srv_done = server.clone();
     wire_tx(&tx, track, "IndexedDB lease claim failed", move |res| {
         let ev = match (res, claimed.get()) {
-            (Ok(()), Some((fence, expires_ms))) => LeaseEvent::IdbClaimed { token, fence, expires_ms },
+            (Ok(()), Some((fence, expires_ms))) => LeaseEvent::IdbClaimed {
+                token,
+                fence,
+                expires_ms,
+            },
             _ => LeaseEvent::IdbContended { token },
         };
         let (_, eff) = LEASES.with(|map| {
@@ -307,7 +429,9 @@ fn claim_idb_lease(server: String, token: u64, owner: String, now: i64) {
 /// Atomically releases an IndexedDB fallback lease only if its stored `(owner, fence)` still matches.
 fn drop_idb_lease(server: &str, owner: String, fence: u64) {
     let Some(web) = active_web() else { return };
-    let Some(tx) = transaction(&web, &["outbox"], IdbTransactionMode::Readwrite) else { return };
+    let Some(tx) = transaction(&web, &["outbox"], IdbTransactionMode::Readwrite) else {
+        return;
+    };
     let Ok(rows) = tx.object_store("outbox") else {
         let _ = tx.abort();
         return;
@@ -318,7 +442,9 @@ fn drop_idb_lease(server: &str, owner: String, fence: u64) {
         return;
     };
     on_success(&req, move |v| {
-        if let Some(j) = v.as_string().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        if let Some(j) = v
+            .as_string()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             && j["owner"].as_str() == Some(owner.as_str())
             && j["fence"].as_u64() == Some(fence)
         {
@@ -357,7 +483,14 @@ pub(crate) fn acquire_lease(server: &str, wake: Option<Box<dyn FnOnce() + Send>>
     let (status, effect) = LEASES.with(|map| {
         let mut g = map.borrow_mut();
         let slot = g.entry(server.to_owned()).or_default();
-        step_lease(&mut slot.state, LeaseEvent::Acquire { wake, now, web_locks })
+        step_lease(
+            &mut slot.state,
+            LeaseEvent::Acquire {
+                wake,
+                now,
+                web_locks,
+            },
+        )
     });
     match effect {
         LeaseEffect::None => {}
@@ -367,30 +500,37 @@ pub(crate) fn acquire_lease(server: &str, wake: Option<Box<dyn FnOnce() + Send>>
                 LEASES.with(|map| {
                     let mut g = map.borrow_mut();
                     if let Some(slot) = g.get_mut(server) {
-                        let _ = step_lease(&mut slot.state, LeaseEvent::LockController { token, controller: controller.clone() });
+                        let _ = step_lease(
+                            &mut slot.state,
+                            LeaseEvent::LockController {
+                                token,
+                                controller: controller.clone(),
+                            },
+                        );
                     }
                 });
             }
             let srv = server.to_owned();
-            let on_settled = Closure::once_into_js(move |granted: bool, release: JsValue, aborted: bool| {
-                let event = if granted {
-                    match release.dyn_into::<js_sys::Function>() {
-                        Ok(release) => LeaseEvent::LockGranted { token, release },
-                        Err(_) => LeaseEvent::LockFailed { token },
-                    }
-                } else {
-                    if !aborted {
-                        WEB_LOCKS_BROKEN.with(|c| c.set(true));
-                    }
-                    LeaseEvent::LockFailed { token }
-                };
-                let (_, eff) = LEASES.with(|map| {
-                    let mut g = map.borrow_mut();
-                    let slot = g.entry(srv.clone()).or_default();
-                    step_lease(&mut slot.state, event)
+            let on_settled =
+                Closure::once_into_js(move |granted: bool, release: JsValue, aborted: bool| {
+                    let event = if granted {
+                        match release.dyn_into::<js_sys::Function>() {
+                            Ok(release) => LeaseEvent::LockGranted { token, release },
+                            Err(_) => LeaseEvent::LockFailed { token },
+                        }
+                    } else {
+                        if !aborted {
+                            WEB_LOCKS_BROKEN.with(|c| c.set(true));
+                        }
+                        LeaseEvent::LockFailed { token }
+                    };
+                    let (_, eff) = LEASES.with(|map| {
+                        let mut g = map.borrow_mut();
+                        let slot = g.entry(srv.clone()).or_default();
+                        step_lease(&mut slot.state, event)
+                    });
+                    run_post_effect(&srv, eff);
                 });
-                run_post_effect(&srv, eff);
-            });
             request_web_lock(&lock_name(server), &controller, on_settled.unchecked_ref());
         }
         LeaseEffect::RequestIdbLease { token, owner, now } => {
@@ -416,7 +556,9 @@ fn release_lease_now(server: &str) {
     DEFERRED_RELEASE.with(|d| d.borrow_mut().remove(server));
     let effect = LEASES.with(|map| {
         let mut g = map.borrow_mut();
-        let Some(slot) = g.get_mut(server) else { return LeaseEffect::None };
+        let Some(slot) = g.get_mut(server) else {
+            return LeaseEffect::None;
+        };
         let (_, eff) = step_lease(&mut slot.state, LeaseEvent::Release);
         eff
     });
