@@ -643,7 +643,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
     let msg_rc: Option<std::rc::Rc<str>> = message.map(std::rc::Rc::from);
     let make_media = || Some(crate::images::markdown::MdMedia { message: msg_rc.clone(), scope: Some(std::rc::Rc::from(row_key)), ..crate::images::md_media(s, session) });
     let hints = scan.map(super::row_height::TextScan::markdown_hints);
-    let animate = s.smooth_timeline() && !s.software_decorative_reduced() && !s.reduced_motion();
+    let animate = crate::style::streaming_motion(s);
     // A reply with a ```ui outline in it draws it as parts (`genui`); any other takes this path.
     let render = |body: &str, section_hits, highlights| -> (El, f32, f32) {
         if scan.is_none_or(|sc| super::row_build::scan_may_have_ui(sc, streaming, body))
@@ -683,9 +683,10 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
         let (width, bool_code_ov) = super::group_hash::markdown_width(s, segment);
         let wrap = crate::style::CodeWrap::of(s, &seg_scope)
             .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
-        crate::style::markdown_styled_wrap::<S, _>(
-            p, segment, fade, streaming, markdown_style(p, p.text, width), highlights,
-            crate::copied::current(s), media.get_or_init(&make_media).clone(), &tips, prompt, links.clone(), wrap,
+        crate::style::markdown_styled_wrap_scanned::<S, _>(
+            p, segment, fade, streaming, animate, markdown_style(p, p.text, width), highlights,
+            crate::copied::current(s), msg_rc.clone(), || media.get_or_init(&make_media).clone(),
+            &tips, prompt, links.clone(), wrap, None, None,
         )
     };
     let video_el = if !streaming && scan.is_none_or(|sc| sc.has(FLAG_VIDEO)) {

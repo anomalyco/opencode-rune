@@ -22,12 +22,18 @@ mod wrap;
 
 pub use opencode_ui::style::*;
 pub use self::wrap::CodeWrap;
-pub(crate) use self::wrap::may_have_mermaid_diagram;
+pub(crate) use self::wrap::{may_have_mermaid_diagram, strip_fence_container as wrap_strip_fence_container};
 
 /// Parse dialect for assistant replies, reasoning thoughts, GenUI Markdown, and tinted Markdown
 /// views: enables clickable HTTP(S) URLs inside inline code spans.
 pub const REPLY_DIALECT: rune_kit::markdown::Dialect =
     rune_kit::markdown::Dialect::new().autolink_code(true);
+
+/// Whether streaming Markdown motion (diagram piece transitions and token word-reveal) is active.
+#[inline]
+pub(crate) fn streaming_motion<S: TimelineHost>(s: &S) -> bool {
+    s.smooth_timeline() && !s.software_decorative_reduced() && !s.reduced_motion()
+}
 
 /// A thought's Markdown: 13/20 at the body weight (`message-part.css:677-682`), stepping up to
 /// 13.5/21.5 in High-readability mode.
@@ -237,7 +243,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     }
     let mut c = col().w_full().children(head_anchor).child(head);
     if open || closing {
-        c = c.child(reasoning_body::<S>(p, key, default_open, fold_row, hold, hint, parts, stream_meta, closing, fade, 0.0));
+        c = c.child(reasoning_body(s, p, key, default_open, fold_row, hold, hint, parts, stream_meta, closing, fade, 0.0));
     }
     c
 }
@@ -251,6 +257,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
 /// never shortens the row while shutting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reasoning_body<S: TimelineHost>(
+    s: &S,
     p: &Pal,
     key: &str,
     default_open: bool,
@@ -263,19 +270,21 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
     fade: f32,
     top_offset: f32,
 ) -> El {
+    let animate = streaming_motion(s);
     let md = |i: usize, part: &ThoughtPart| {
         let style = markdown_style(p, p.muted, content_w() - 48.0).body_font(thought_font()).heading_font(1, THOUGHT).heading_font(2, THOUGHT).heading_font(3, THOUGHT).heading_font(4, THOUGHT);
         // Finished thoughts skip per-paragraph word reveal; only a live streaming part fades
         // in newly arriving tokens, while the whole expanded section fades in at once below.
-        let reveal = if part.streaming { fade } else { 0.0 };
+        let reveal = if animate && part.streaming { fade } else { 0.0 };
         let meta = stream_meta.get(i).copied().unwrap_or_default();
         let body_cow = part.body.as_cow();
+        let part_scope = format!("{fold_row}-{key}-{i}");
         markdown_styled_wrap_scanned::<S, (&[Range<usize>], rune_kit::Highlight)>(
             p,
             body_cow.as_ref(),
             reveal,
             part.streaming,
-            true,
+            animate,
             style,
             Vec::new(),
             Vec::new(),
@@ -284,7 +293,7 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
             &[],
             None,
             None,
-            CodeWrap::default(),
+            CodeWrap::scoped(&part_scope),
             meta.hints,
             meta.stream_key,
         )
@@ -577,17 +586,13 @@ pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost, H: rune_kit::markdow
         let has_fence = hints.map_or_else(|| md_src.contains("```") || md_src.contains("~~~"), |h| h.has_fence)
             && wrap::may_have_mermaid_diagram(md_src);
         // A Markdown root key takes precedence over the transient append proof in Rune's
-        // FenceId. Keep the same row owner at EOF. Transformed bytes have no original
-        // offsets, so never carry a held scene across a rewrite.
+        // FenceId, keeping one stable document owner through EOF and across table or host
+        // rewrites (Rune hashes `(index, offset)` into `FenceId` and checks `extends_lines`).
         let base = if has_fence && !code_wrap.scope.is_empty() {
-            if rewritten.is_some() || enhanced.is_edited() {
-                let mut h = rustc_hash::FxHasher::default();
-                md_src.hash(&mut h);
-                base.key(format!("{}-edited-{:x}", code_wrap.scope, h.finish()))
-            } else {
-                base.key(format!("{}-markdown", code_wrap.scope))
-            }
-        } else { base };
+            base.key(format!("{}-markdown", code_wrap.scope))
+        } else {
+            base
+        };
         let mut md = configure_markdown::<S, _>(
             p,
             base.streaming_motion(animate),

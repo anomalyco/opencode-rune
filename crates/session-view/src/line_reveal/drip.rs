@@ -49,7 +49,6 @@ pub(super) enum DripPhase {
 
 pub(super) struct DripEvent<'a> {
     pub(super) text: &'a str,
-    pub(super) epoch: Option<u64>,
     pub(super) live: bool,
     pub(super) superseded: bool,
     pub(super) instant: bool,
@@ -138,7 +137,7 @@ impl Drip {
 
     /// Advances the drip state machine against `ev.text` at `ev.now`.
     pub(super) fn step(&mut self, ev: DripEvent<'_>) -> DripEffects {
-        let DripEvent { text, epoch, live, superseded, instant, coalesce, now, step_dt } = ev;
+        let DripEvent { text, live, superseded, instant, coalesce, now, step_dt } = ev;
         let len = text.len();
         let was_behind = (matches!(self.phase, DripPhase::Streaming) && self.cursor < self.last_len as f64)
             || (matches!(self.phase, DripPhase::Draining { .. }) && self.shown < self.last_len);
@@ -226,11 +225,6 @@ impl Drip {
         } else {
             snap_stream_slice_with(text, target, quiet_release || draining).max(self.shown.min(len))
         };
-        // A trailing newline commits a Mermaid line, and a bare closing fence
-        // commits the drawing. Don't hold either until the next prose token.
-        let snapped = if target >= len && snapped < len && crate::timeline::diagram_tail(text, epoch) {
-            len
-        } else { snapped };
         if matches!(self.phase, DripPhase::Streaming)
             && target >= len
             && !quiet_release
