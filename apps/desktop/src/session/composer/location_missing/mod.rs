@@ -60,8 +60,6 @@ pub struct LocationMissing {
     known: Vec<sync::Location>,
     /// The open session's folder and where asking about it stands; none off a session's page.
     sync: Option<sync::Check>,
-    /// Whether the server's stream was up when the folder was last looked at (`connected`).
-    connected: bool,
     /// Window-wide fencing sequence so unmounting or switching sessions never reuses an `Attempt`.
     issued: Seq,
     /// The card's steps while it shows, and what it shows for.
@@ -89,8 +87,7 @@ fn folder(s: &App) -> Option<(&str, &str, &str)> {
 fn gone(s: &App) -> Option<(&str, &str)> {
     let (id, server, directory) = folder(s)?;
     let check = s.kernel.slots.get(&LOCATION_MISSING).sync.as_ref()?;
-    let here = check.location.server == server && check.location.directory == directory;
-    (here && check.missing(&check.location) && !s.dock_shown()).then_some((id, directory))
+    (check.missing(server, directory) && !s.dock_shown()).then_some((id, directory))
 }
 
 /// Whether the card stands in the composer's place (`region.tsx`: `missing()`).
@@ -143,7 +140,7 @@ fn retarget(s: &mut App, connected: Option<bool>) -> Effects<sync::Effect> {
     let target = folder(s).map(|(_, server, directory)| (server, directory, connected.unwrap_or_else(|| self::connected(s, server))));
     let same = match (&st.sync, target) {
         (None, None) => true,
-        (Some(y), Some((server, directory, up))) => y.location.server == server && y.location.directory == directory && st.connected == up,
+        (Some(y), Some((server, directory, up))) => y.location.server == server && y.location.directory == directory && y.connected() == up,
         _ => false,
     };
     if same {
@@ -156,9 +153,8 @@ fn retarget(s: &mut App, connected: Option<bool>) -> Effects<sync::Effect> {
         return Effects::none();
     };
     let known_missing = st.known.contains(&location);
-    st.connected = up;
     let check = st.sync.get_or_insert_with(|| sync::Check::new(location.clone(), known_missing));
-    sync::step(check, sync::Event::Target { location, connected: up, known_missing, now })
+    sync::step(check, &mut st.issued, sync::Event::Target { location, connected: up, known_missing, now })
 }
 
 /// Before a launch's first frame: the folders known gone, and the saved page's among them shows
@@ -184,11 +180,11 @@ pub(crate) fn restore(s: &mut App) {
     }
 }
 
-/// Whether the window is checked out on the page's server, the only one that can say whether the
-/// page's folder exists. A turn runs there except while another server's events and replies are
-/// taken (`servers::runtime::with_server`), when `s.source` is that other server.
-fn on_page_server(s: &App) -> bool {
-    folder(s).is_some_and(|(_, server, _)| server == crate::servers::runtime::active(s).as_str())
+/// Desktop's location provider uses the page's server (`packages/app/src/workspaces/location.tsx`).
+/// Here `s.job` uses the current checkout, which can differ during navigation or a background
+/// server's turn. Wait for the page's checkout before consuming a target change or retry.
+fn off_page_server(s: &App) -> bool {
+    matches!(&*s.route, Route::Session { server, .. } if server != s.checkout.active_untracked())
 }
 
 /// The stream came back (`Incoming::Reconnected`): the folder is asked about again, the card
@@ -199,7 +195,7 @@ fn on_page_server(s: &App) -> bool {
 /// server has no such folder of this computer), and its `LocationNotFoundError` would show the
 /// card over a folder that is there and be kept for the next launch.
 pub(crate) fn reconnected(s: &mut App, tx: &mut Tx) {
-    if !on_page_server(s) {
+    if off_page_server(s) || folder(s).is_none() {
         return;
     }
     let _ = retarget(s, Some(false));
@@ -232,13 +228,17 @@ fn run_sync(s: &mut App, effects: Effects<sync::Effect>, tx: &mut Tx) {
                     Err(WireError { kind: WireKind::Status { tag: Some(tag), .. }, .. }) if tag == "LocationNotFoundError" => Answer::Missing,
                     Err(_) => Answer::Failed,
                 };
-                Box::new(move |s: &mut App, tx: &mut Tx| answered(s, attempt, answer, tx)) as Apply
+                Box::new(move |s: &mut App, tx: &mut Tx| answered(s, &location, attempt, answer, tx)) as Apply
             }),
         }
     }
 }
 
-fn answered(s: &mut App, attempt: Attempt, answer: Answer, tx: &mut Tx) {
+fn answered(s: &mut App, location: &sync::Location, attempt: Attempt, answer: Answer, tx: &mut Tx) {
+    // Server jobs can drain after navigation, before poll has retargeted the window's check.
+    if !folder(s).is_some_and(|(_, server, directory)| location.server == server && location.directory == directory) {
+        return;
+    }
     let now = *s.clock;
     let event = match answer {
         Answer::Found => sync::Event::Found { attempt },
@@ -253,7 +253,7 @@ fn step_sync(s: &mut App, event: sync::Event, tx: &mut Tx) -> bool {
     let Some(before) = s.kernel.slots.get(&LOCATION_MISSING).sync.as_ref().map(|y| y.state) else { return false };
     let st = s.kernel.slots.get_mut(&LOCATION_MISSING);
     let Some(check) = st.sync.as_mut() else { return false };
-    let effects = sync::step(check, event);
+    let effects = sync::step(check, &mut st.issued, event);
     let (state, location) = (check.state, check.location.clone());
     if state == before {
         return false;
@@ -349,6 +349,9 @@ fn mount(s: &mut App) -> Option<Mounted> {
 /// Each tick: the page's folder (asked about when it changes or its server's stream comes up),
 /// the timers, and the card coming and going.
 fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
+    if off_page_server(s) {
+        return false;
+    }
     let effects = retarget(s, None);
     let mut changed = !effects.is_empty();
     run_sync(s, effects, tx);
@@ -656,7 +659,6 @@ pub(crate) fn scene(s: &mut App, shown: Shown) {
     let made: Vec<String> = (1..=3).map(|n| format!("{}/.worktrees/feature-{n:02}", root.trim_end_matches('/'))).collect();
     s.worktrees_listed(info.project.as_str().to_owned(), made.clone(), made);
     let st = s.kernel.slots.get_mut(&LOCATION_MISSING);
-    st.connected = false;
     st.running = Vec::new();
     st.card = None;
     st.sync = Some(sync::Check::new(sync::Location { server: server.as_str().to_owned(), directory }, true));
