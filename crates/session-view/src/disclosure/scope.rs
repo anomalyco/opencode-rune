@@ -82,6 +82,43 @@ impl SessionScope {
     pub(super) fn stamp(&self, session: &str) -> (u64, u64) {
         (self.global_rev, self.session_revs.get(session).copied().unwrap_or(0))
     }
+
+    pub(super) fn has_session(&self, session: &str) -> bool {
+        self.session_revs.contains_key(session) || self.owners.values().any(|s| s == session)
+    }
+
+    pub(super) fn forget_session(&mut self, session: &str) {
+        let removed_rev = self.session_revs.remove(session).is_some();
+        let before_owners = self.owners.len();
+        self.owners.retain(|_, s| s != session);
+        if removed_rev && self.session_revs.is_empty() {
+            self.session_revs.shrink_to_fit();
+        }
+        if self.owners.len() != before_owners && self.owners.is_empty() {
+            self.owners.shrink_to_fit();
+        }
+    }
+
+    pub(super) fn has_prunable(&self, keep: &dyn Fn(&str) -> bool) -> bool {
+        self.session_revs.keys().any(|s| !keep(s)) || self.owners.values().any(|s| !keep(s))
+    }
+
+    pub(super) fn retain_sessions(&mut self, keep: &dyn Fn(&str) -> bool) {
+        let before_revs = self.session_revs.len();
+        self.session_revs.retain(|s, _| keep(s));
+        if self.session_revs.is_empty() {
+            self.session_revs.shrink_to_fit();
+        } else if self.session_revs.len() < before_revs && self.session_revs.capacity() > self.session_revs.len().max(4).saturating_mul(2) {
+            self.session_revs.shrink_to(self.session_revs.len());
+        }
+        let before_owners = self.owners.len();
+        self.owners.retain(|_, s| keep(s));
+        if self.owners.is_empty() {
+            self.owners.shrink_to_fit();
+        } else if self.owners.len() < before_owners && self.owners.capacity() > self.owners.len().max(4).saturating_mul(2) {
+            self.owners.shrink_to(self.owners.len());
+        }
+    }
 }
 
 fn clear_replaced(prev: Option<Disclosure>, key: &str) -> Effects<Effect> {

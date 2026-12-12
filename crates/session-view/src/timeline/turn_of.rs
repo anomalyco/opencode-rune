@@ -2,8 +2,8 @@
 //!
 //! Replaces the legacy single-slot `TURN_OF` cache so multi-tab switching across up to
 //! [`MAX_TURN_OF_SESSIONS`] resident sessions never rescans `t.messages` on warm tab return while
-//! keeping total retained prompt indices bounded by [`MAX_TURN_OF_ENTRIES`] and accurately
-//! accounted in `app.session_view.timeline_tls`.
+//! strictly bounding total retained prompt indices to [`MAX_TURN_OF_ENTRIES`] and accurately
+//! accounting memory in `app.session_view.timeline_tls`.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +20,8 @@ const MAX_TURN_OF_SESSIONS: usize = 16;
 #[cfg(target_arch = "wasm32")]
 const MAX_TURN_OF_SESSIONS: usize = 8;
 
-/// Maximum total cached prompt indices across all sessions in `TURN_OF` (`<= 128 KiB` on 64-bit).
+/// Hard ceiling on total cached prompt indices across all sessions in `TURN_OF`.
+/// A single oversized transcript exceeding this budget is served uncached.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_TURN_OF_ENTRIES: usize = 16_384;
 #[cfg(target_arch = "wasm32")]
@@ -28,28 +29,29 @@ const MAX_TURN_OF_ENTRIES: usize = 4_096;
 
 struct TurnOfEntry {
     session: String,
+    structural_rev: u64,
     msg_len: usize,
+    first_id: Option<String>,
     last_id: Option<String>,
     prompts: Vec<usize>,
 }
 
 impl TurnOfEntry {
     #[inline]
-    fn matches(&self, session: &str, msg_len: usize, last_id: Option<&str>) -> bool {
-        self.session == session && self.msg_len == msg_len && self.last_id.as_deref() == last_id
+    fn matches(&self, t: &Transcript, first_id: Option<&str>, last_id: Option<&str>) -> bool {
+        self.session == t.session
+            && self.structural_rev == t.structural_rev()
+            && self.msg_len == t.messages.len()
+            && self.first_id.as_deref() == first_id
+            && self.last_id.as_deref() == last_id
     }
 
-    fn rebuild(&mut self, t: &Transcript, last_id: Option<&str>) {
+    fn set_from(&mut self, t: &Transcript, first_id: Option<&str>, last_id: Option<&str>, prompts: Vec<usize>) {
+        self.structural_rev = t.structural_rev();
         self.msg_len = t.messages.len();
+        sync_opt_str(&mut self.first_id, first_id);
         sync_opt_str(&mut self.last_id, last_id);
-        self.prompts.clear();
-        self.prompts.extend(
-            t.messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| matches!(m, Message::User { .. }))
-                .map(|(i, _)| i),
-        );
+        self.prompts = prompts;
     }
 
     fn shrink_excess(&mut self) {
@@ -62,9 +64,21 @@ impl TurnOfEntry {
     fn heap_bytes(&self) -> usize {
         self.session
             .capacity()
+            .saturating_add(self.first_id.as_ref().map_or(0, String::capacity))
             .saturating_add(self.last_id.as_ref().map_or(0, String::capacity))
             .saturating_add(self.prompts.capacity().saturating_mul(std::mem::size_of::<usize>()))
     }
+}
+
+fn scan_prompts(t: &Transcript, dst: &mut Vec<usize>) {
+    dst.clear();
+    dst.extend(
+        t.messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| matches!(m, Message::User { .. }))
+            .map(|(i, _)| i),
+    );
 }
 
 struct TurnOfLru {
@@ -77,64 +91,77 @@ impl TurnOfLru {
         Self { entries: VecDeque::new(), total_entries: 0 }
     }
 
-    fn evict_over_budget(&mut self) {
-        while self.entries.len() > 1 && self.total_entries > MAX_TURN_OF_ENTRIES {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.total_entries = self.total_entries.saturating_sub(evicted.prompts.len());
+    fn evict_for_budget(&mut self, needed: usize) {
+        while let Some(front) = self.entries.front() {
+            if self.total_entries.saturating_add(needed) <= MAX_TURN_OF_ENTRIES
+                && self.entries.len() < MAX_TURN_OF_SESSIONS
+            {
+                break;
             }
+            let len = front.prompts.len();
+            self.entries.pop_front();
+            self.total_entries = self.total_entries.saturating_sub(len);
         }
     }
 
     fn with_prompts<R>(&mut self, t: &Transcript, f: impl FnOnce(&[usize]) -> R) -> R {
+        let first = t.messages.first().map(Message::id);
         let last = t.messages.last().map(Message::id);
         if let Some(pos) = self.entries.iter().rposition(|e| e.session == t.session) {
-            let last_idx = self.entries.len() - 1;
+            let last_idx = self.entries.len().saturating_sub(1);
             if pos != last_idx
                 && let Some(entry) = self.entries.remove(pos)
             {
                 self.entries.push_back(entry);
             }
-            if let Some(entry) = self.entries.back_mut()
-                && !entry.matches(&t.session, t.messages.len(), last)
+            if let Some(entry) = self.entries.back()
+                && entry.matches(t, first, last)
             {
-                self.total_entries = self.total_entries.saturating_sub(entry.prompts.len());
-                entry.rebuild(t, last);
-                self.total_entries = self.total_entries.saturating_add(entry.prompts.len());
-                self.evict_over_budget();
+                return f(&entry.prompts);
             }
-            return f(&self.entries.back().expect("just touched").prompts);
+            // Existing entry is stale: detach it so budget accounting stays exact before rebuilding.
+            if let Some(mut stale) = self.entries.pop_back() {
+                self.total_entries = self.total_entries.saturating_sub(stale.prompts.len());
+                scan_prompts(t, &mut stale.prompts);
+                if stale.prompts.len() > MAX_TURN_OF_ENTRIES {
+                    return f(&stale.prompts);
+                }
+                let needed = stale.prompts.len();
+                self.evict_for_budget(needed);
+                stale.structural_rev = t.structural_rev();
+                stale.msg_len = t.messages.len();
+                sync_opt_str(&mut stale.first_id, first);
+                sync_opt_str(&mut stale.last_id, last);
+                self.total_entries = self.total_entries.saturating_add(needed);
+                self.entries.push_back(stale);
+                if let Some(entry) = self.entries.back() {
+                    return f(&entry.prompts);
+                }
+            }
         }
 
-        let mut reused = if self.entries.len() >= MAX_TURN_OF_SESSIONS {
-            self.entries.pop_front().map(|e| {
-                self.total_entries = self.total_entries.saturating_sub(e.prompts.len());
-                e
-            })
-        } else {
-            None
+        let mut prompts = Vec::new();
+        scan_prompts(t, &mut prompts);
+        if prompts.len() > MAX_TURN_OF_ENTRIES {
+            return f(&prompts);
+        }
+        let needed = prompts.len();
+        self.evict_for_budget(needed);
+        let mut entry = TurnOfEntry {
+            session: t.session.clone(),
+            structural_rev: 0,
+            msg_len: 0,
+            first_id: None,
+            last_id: None,
+            prompts: Vec::new(),
         };
-        let entry = match reused.take() {
-            Some(mut e) => {
-                e.session.clear();
-                e.session.push_str(&t.session);
-                e.rebuild(t, last);
-                e
-            }
-            None => {
-                let mut e = TurnOfEntry {
-                    session: t.session.clone(),
-                    msg_len: 0,
-                    last_id: None,
-                    prompts: Vec::new(),
-                };
-                e.rebuild(t, last);
-                e
-            }
-        };
-        self.total_entries = self.total_entries.saturating_add(entry.prompts.len());
+        entry.set_from(t, first, last, prompts);
+        self.total_entries = self.total_entries.saturating_add(needed);
         self.entries.push_back(entry);
-        self.evict_over_budget();
-        f(&self.entries.back().expect("just inserted").prompts)
+        match self.entries.back() {
+            Some(e) => f(&e.prompts),
+            None => f(&[]),
+        }
     }
 
     fn rest_trim(&mut self, kept: &[(u64, String)]) {
@@ -180,7 +207,7 @@ thread_local! {
     static TURN_OF: RefCell<TurnOfLru> = const { RefCell::new(TurnOfLru::new()) };
 }
 
-pub(super) fn rest_turn_of(kept: &[(u64, String)]) {
+pub(crate) fn rest_turn_of(kept: &[(u64, String)]) {
     TURN_OF.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             g.rest_trim(kept);
@@ -188,7 +215,7 @@ pub(super) fn rest_turn_of(kept: &[(u64, String)]) {
     });
 }
 
-pub(super) fn forget_turn_of(ids: &[String]) {
+pub(crate) fn forget_turn_of(ids: &[String]) {
     TURN_OF.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             g.forget(ids);
@@ -196,13 +223,13 @@ pub(super) fn forget_turn_of(ids: &[String]) {
     });
 }
 
-pub(super) fn turn_of_cache_bytes() -> usize {
+pub(crate) fn turn_of_cache_bytes() -> usize {
     TURN_OF.with(|c| c.try_borrow().map_or(0, |g| g.cache_bytes()))
 }
 
 /// Prompt `message`'s place among the transcript's prompts, 1-based, and how many there are,
-/// for its turn heading. Counted once per transcript as it stands (its session, length and last
-/// message), not per row build.
+/// for its turn heading. Counted once per transcript as it stands (its session, structural
+/// revision, length, and boundary IDs), not per row build.
 pub fn turn_of(t: &Transcript, message: usize) -> (usize, usize) {
     TURN_OF.with(|c| c.borrow_mut().with_prompts(t, |ps| (ps.partition_point(|&i| i < message) + 1, ps.len())))
 }

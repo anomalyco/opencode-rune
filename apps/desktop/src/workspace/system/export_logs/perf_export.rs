@@ -54,7 +54,7 @@ const ALL_POSE_REJECT_REASONS: [PoseRejectReason; PoseRejectReason::COUNT] = [
 ///
 /// The returned `Value` still runs through [`super::redact::Redactor::redact_json`] off the UI
 /// thread before being written into the archive.
-pub(super) fn build_perf_json(app: &App, iso: &str) -> Value {
+pub(super) fn build_perf_json_with(app: &App, iso: &str, snap: &perf::snapshot::PerfSnapshot) -> Value {
     let usage = procwatch::usage();
     let heap = procwatch::alloc::heap();
     let uptime_secs = finite(launch_origin().elapsed().as_secs_f64());
@@ -75,7 +75,6 @@ pub(super) fn build_perf_json(app: &App, iso: &str) -> Value {
     let plugins = Tracked::untracked(&app.plugins);
     let tab_count = Tracked::untracked(&app.tabs).len();
 
-    let snap = perf::snapshot_for_window(app);
     let pub_version = perf::pub_version(app);
     let panel_open = perf::active_edge(app).is_some();
     let has_window_metrics = snap.window.observed || snap.window.has_frames();

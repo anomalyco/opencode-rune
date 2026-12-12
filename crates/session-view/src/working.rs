@@ -153,6 +153,35 @@ impl Working {
             ^ self.session_transitions.get(session).copied().unwrap_or(0)
     }
 
+    #[inline]
+    pub fn has_session_state(&self, session: &str) -> bool {
+        self.session_transitions.contains_key(session) || self.since.contains_key(session)
+    }
+
+    pub fn forget_session(&mut self, session: &str) {
+        self.session_transitions.remove(session);
+        self.since.remove(session);
+        if self.session_transitions.is_empty() {
+            self.session_transitions.shrink_to_fit();
+        }
+    }
+
+    pub fn has_prunable_sessions(&self, keep: &dyn Fn(&str) -> bool) -> bool {
+        self.session_transitions.keys().any(|s| !keep(s))
+    }
+
+    pub fn retain_sessions(&mut self, keep: &dyn Fn(&str) -> bool) {
+        let before = self.session_transitions.len();
+        self.session_transitions.retain(|s, _| keep(s));
+        if self.session_transitions.is_empty() {
+            self.session_transitions.shrink_to_fit();
+        } else if self.session_transitions.len() < before
+            && self.session_transitions.capacity() > self.session_transitions.len().max(4).saturating_mul(2)
+        {
+            self.session_transitions.shrink_to(self.session_transitions.len());
+        }
+    }
+
     /// Narrow per-session stamp covering every `Working` field visible to `session`'s timeline.
     pub fn session_stamp(&self, session: &str) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};

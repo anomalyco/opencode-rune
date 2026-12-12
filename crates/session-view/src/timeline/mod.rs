@@ -41,7 +41,7 @@ pub use projection::{
 };
 pub use turn_cache::turn_rows;
 pub use turn_of::turn_of;
-pub(super) use turn_of::{forget_turn_of, rest_turn_of, turn_of_cache_bytes};
+pub(crate) use turn_of::{forget_turn_of, rest_turn_of, turn_of_cache_bytes};
 pub(crate) use row_height::{math_version_tracked, note_math_changed};
 pub(crate) use tls::{forget_sessions, rest_trim, retain_sessions};
 pub use tls::tls_cache_bytes;

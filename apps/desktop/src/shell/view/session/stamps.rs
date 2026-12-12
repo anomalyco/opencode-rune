@@ -129,6 +129,7 @@ pub(super) fn subagent_children_stamp(s: &App, shown: &str, lineage: (u64, u64))
         if kids.is_empty() {
             return 0;
         }
+        let agent_rows = s.kernel.slots.untracked(&crate::agent_rows::AGENT_ROWS);
         let mut h = std::hash::DefaultHasher::new();
         kids.len().hash(&mut h);
         for &i in kids {
@@ -143,6 +144,8 @@ pub(super) fn subagent_children_stamp(s: &App, shown: &str, lineage: (u64, u64))
                     info.idle,
                     info.created,
                     info.updated,
+                    agent_rows.child_stamp(&info.id),
+                    agent_rows.is_child_running(&info.id).then(|| agent_rows.polled_ms()),
                 )
                     .hash(&mut h);
             }
@@ -219,7 +222,8 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
         }
     }
     fn hash_ref(s: &App, sid: &str, h: &mut std::hash::DefaultHasher) {
-        sid.hash(h);
+        let agent_rows = s.kernel.slots.untracked(&crate::agent_rows::AGENT_ROWS);
+        (sid, agent_rows.child_stamp(sid), agent_rows.is_child_running(sid).then(|| agent_rows.polled_ms())).hash(h);
         if let Some(i) = s.session_untracked(sid) {
             (
                 true,
@@ -593,13 +597,17 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     } else {
         0
     };
+    let agent_rows_live = live.then(|| {
+        let ar = s.kernel.slots.untracked(&crate::agent_rows::AGENT_ROWS);
+        (ar.polled_ms(), ar.called.len())
+    });
 
     (
         (expanded, copied, working, line_hold, diagram_open),
         (media_id, media_content, at_end, due),
         (stopped, stop_pending, start_label, live, executing, waiting, awaited, pending_stamp),
         (inbox_stamp, turn_diffs, partial_len, code_wrap, find_ver),
-        (tool_open_stamp, rewind_menu, quote_more, agent_hover, bg_hint, unsent, secret_ver),
+        (tool_open_stamp, rewind_menu, quote_more, agent_hover, bg_hint, unsent, secret_ver, agent_rows_live),
     )
         .hash(&mut h);
     h.finish()

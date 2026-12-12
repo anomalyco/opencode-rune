@@ -201,6 +201,12 @@ impl Copied {
         }
     }
 
+    /// Whether copy button `key` currently shows its tick.
+    #[inline]
+    pub fn contains(&self, key: &str) -> bool {
+        self.ticks.contains_key(key)
+    }
+
     /// Order-independent hash stamp of active copy ticks owned by `session` (or unattributed).
     /// Returns `0` in O(1) when no copy tick is active.
     pub fn session_stamp(&self, session: &str) -> u64 {
