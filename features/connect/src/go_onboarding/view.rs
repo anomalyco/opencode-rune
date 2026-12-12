@@ -1,5 +1,5 @@
 //! Go onboarding dialog view (`packages/app/src/onboarding/go-dialog.tsx`,
-//! `anomalyco/opencode#70447`, `#70448`).
+//! `anomalyco/opencode#70447`, `#70448`, `#70467`).
 
 use opencode_i18n::t;
 use opencode_ui::dialog::{self as ui_dialog, DialogSize};
@@ -210,7 +210,7 @@ fn header_group(p: &Pal, title: String, description: Option<String>) -> El {
     head
 }
 
-fn footer_bar(leading: Option<El>, actions: Vec<El>) -> El {
+fn footer_bar(actions: Vec<El>) -> El {
     let mut bar = row()
         .key("go-onboarding-footer")
         .w_full()
@@ -218,15 +218,43 @@ fn footer_bar(leading: Option<El>, actions: Vec<El>) -> El {
         .pt(12.0)
         .pb(16.0)
         .gap(8.0)
-        .center_y();
-    match leading {
-        Some(lead) => bar = bar.child(lead),
-        None => bar = bar.child(spacer()),
-    }
+        .center_y()
+        .child(spacer());
     for act in actions {
         bar = bar.child(act);
     }
     bar
+}
+
+fn intro_footer<H: ConnectHost + 'static>(p: &Pal, status_text: String, start_label: &'static str) -> El {
+    // Long locales push the hint onto its own line above the buttons instead of cutting it off.
+    let hint_w = rune::text::measure(&status_text, &[], BODY, None).0.ceil();
+    let hint = text(status_text)
+        .key("go-onboarding-hint")
+        .font(BODY)
+        .color(p.muted)
+        .wrap_anywhere()
+        .grow(1.0)
+        .flex_basis(hint_w)
+        .min_w(0.0);
+    let actions = row()
+        .key("go-onboarding-intro-actions")
+        .gap(8.0)
+        .child(action_btn::<H>(p, t!("go.onboarding.intro.notNow"), GoAction::Close, false))
+        .child(action_btn::<H>(p, start_label, GoAction::Start, true));
+    row()
+        .key("go-onboarding-footer")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .pt(12.0)
+        .pb(16.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .justify_end()
+        .child(hint)
+        .child(actions)
 }
 
 fn intro_view<H: ConnectHost + 'static>(p: &Pal, signed_in: Option<String>) -> El {
@@ -256,13 +284,6 @@ fn intro_view<H: ConnectHost + 'static>(p: &Pal, signed_in: Option<String>) -> E
             t!("go.onboarding.intro.signIn"),
         ),
     };
-    let leading = text(status_text)
-        .font(BODY)
-        .color(p.muted)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .truncate();
 
     col()
         .key("go-onboarding-intro")
@@ -274,13 +295,7 @@ fn intro_view<H: ConnectHost + 'static>(p: &Pal, signed_in: Option<String>) -> E
             Some(t!("go.onboarding.intro.description").to_owned()),
         ))
         .child(list)
-        .child(footer_bar(
-            Some(leading),
-            vec![
-                action_btn::<H>(p, t!("go.onboarding.intro.notNow"), GoAction::Close, false),
-                action_btn::<H>(p, start_label, GoAction::Start, true),
-            ],
-        ))
+        .child(intro_footer::<H>(p, status_text, start_label))
 }
 
 fn signing_in_view<H: ConnectHost + 'static>(p: &Pal, help: Option<bool>) -> El {
@@ -339,7 +354,7 @@ fn waiting_view(
         .w_full()
         .child(header_group(p, title.to_owned(), None))
         .child(body_row)
-        .child(footer_bar(None, actions))
+        .child(footer_bar(actions))
 }
 
 fn notice_view(p: &Pal, title: String, body: String, actions: Vec<El>) -> El {
@@ -348,7 +363,7 @@ fn notice_view(p: &Pal, title: String, body: String, actions: Vec<El>) -> El {
         .w_full()
         .child(header_group(p, title, None))
         .child(col().w_full().px(16.0).pb(8.0).child(text(body).font(BODY).color(p.muted).wrap()))
-        .child(footer_bar(None, actions))
+        .child(footer_bar(actions))
 }
 
 fn active_view(
@@ -438,5 +453,5 @@ fn active_view(
             Some(t!("go.onboarding.active.body", workspace = workspace)),
         ))
         .child(body)
-        .child(footer_bar(None, actions))
+        .child(footer_bar(actions))
 }
