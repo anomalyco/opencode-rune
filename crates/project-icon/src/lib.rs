@@ -97,7 +97,7 @@ const RECHECK: Duration = Duration::from_secs(120);
 /// Repo icons' pixels per side: 16 pt at 2× is the 32 px mip; the full level covers 32 pt.
 const PX: u32 = 64;
 /// Caps on previously unbounded per-`Icons` render and lookup caches.
-const MAX_MARKS: usize = 256;
+pub(crate) const MAX_MARKS: usize = 256;
 const MAX_ADAPTED: usize = 64;
 const MAX_VECTORS: usize = 128;
 const MAX_FOUND: usize = 256;
@@ -145,8 +145,7 @@ fn trim_found(found: &mut HashMap<String, Found>, incoming: &str) {
     }
 }
 
-/// Seed, dark, colour, pixels, and look.
-type MarkKey = (String, bool, usize, u32, (Style, i32, i32));
+use styles::{MarkKey, MarkSeed, Marks, pack_color};
 
 /// Content-addressed identity for theme-adapted monochrome icons (`Image::id()` BLAKE3 digest for
 /// rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
@@ -165,7 +164,7 @@ pub struct Icons {
     look: Cell<Look>,
     finish: Cell<Finish>,
     inner: RefCell<Option<Inner>>,
-    marks: RefCell<HashMap<MarkKey, Image>>,
+    marks: RefCell<Marks>,
     adapted: RefCell<HashMap<(AdaptedKey, bool), Option<Image>>>,
     vectors: RefCell<HashMap<(u64, u32), Image>>,
     unread: RefCell<unread::Tiles>,
@@ -479,14 +478,89 @@ impl Icons {
         Some(keycap::tile(pal, body, size_pt))
     }
 
+    /// Single-quad pre-baked `Style::Desktop` monogram tile cached in [`Self::marks`].
+    ///
+    /// Collapses the 4-5 live primitives (surface rect + glyph + radial dome + gradient ring +
+    /// light-mode drop shadow) into one device-pixel-aligned `Kind::Image` leaf so shrunk unread
+    /// tabs hit Rune's `InlineCutout` fast path and DX12/Vulkan route through `image_fast`.
+    /// Returns `None` for forced-colors themes, non-ASCII / multi-char initials, invalid sizes,
+    /// or while an off-thread decode is still pending, falling back cleanly to [`keycap::tile`].
+    fn desktop_monogram(&self, pal: &Palette, letter: &str, chosen: Option<usize>, size_pt: f32) -> Option<El> {
+        if pal.forced || !size_pt.is_finite() || size_pt <= 0.0 {
+            return None;
+        }
+        let ch = keycap::desktop_monogram_char(letter)?;
+        let scale = self.scale();
+        let px = (size_pt * scale).round().clamp(1.0, 1024.0) as u32;
+        let pad_px = keycap::desktop_pad_px(pal.dark, size_pt, scale);
+        let scale_q = (scale * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let variant = chosen.unwrap_or(8);
+        let colors = match chosen {
+            Some(v) => [pack_color(pal.avatars[v].0), pack_color(pal.fg)],
+            None => [0, 0],
+        };
+        let key = MarkKey {
+            seed: MarkSeed::Initial(ch),
+            dark: pal.dark,
+            variant,
+            px,
+            scale_q,
+            look: (Style::Desktop, 0, 0),
+            colors,
+        };
+        let img = if let Some(hit) = self.marks.borrow_mut().touch(&key) {
+            hit
+        } else {
+            let canvas = px.checked_add(pad_px.checked_mul(2)?)?;
+            let rgba = keycap::desktop_rgba(pal, ch, chosen, size_pt, px, pad_px)?;
+            let img = self.rgba_image(canvas, canvas, rgba);
+            self.marks.borrow_mut().insert(key, img.clone());
+            img
+        };
+        if !img.is_ready() {
+            return None;
+        }
+        if pad_px == 0 {
+            let radius = size_pt * styles::RADIUS;
+            return Some(el().size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill));
+        }
+        // Light mode bakes the soft `lift` drop shadow into a symmetric `pad_px` apron so the
+        // outer layout box stays strictly `size_pt × size_pt` while emitting one `Kind::Image`
+        // leaf (preserving `InlineCutout` and 1:1 `image_fast` texel alignment).
+        let canvas_pt = px.saturating_add(pad_px.saturating_mul(2)) as f32 / scale;
+        let pad_pt = pad_px as f32 / scale;
+        Some(
+            el().size(size_pt, size_pt).child(
+                el().key("tile")
+                    .absolute(-pad_pt, -pad_pt)
+                    .size(canvas_pt, canvas_pt)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            ),
+        )
+    }
+
     /// A procedural mark's tile before its letter: one image per seed, look, colour and size
     /// (the flat avatar colour until it's ready).
     fn face(&self, pal: &Palette, seed: &str, variant: usize, look: Look, size_pt: f32) -> El {
+        let scale = self.scale();
         let px = self.pixel_size(size_pt);
-        let key = (seed.to_owned(), pal.dark, variant, px, look.key());
-        let img = cached_or(&self.marks, MAX_MARKS, key, || {
-            self.rgba_image(px, px, styles::draw(pal, seed, variant, &look, size_pt, px))
-        });
+        let scale_q = (scale * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let key = MarkKey {
+            seed: MarkSeed::Seed(seed.to_owned()),
+            dark: pal.dark,
+            variant,
+            px,
+            scale_q,
+            look: look.key(),
+            colors: [pack_color(pal.avatars[variant].0), pack_color(pal.avatars[variant].1)],
+        };
+        let img = if let Some(hit) = self.marks.borrow_mut().touch(&key) {
+            hit
+        } else {
+            let img = self.rgba_image(px, px, styles::draw(pal, seed, variant, &look, size_pt, px));
+            self.marks.borrow_mut().insert(key, img.clone());
+            img
+        };
         let radius = size_pt * styles::RADIUS;
         if img.is_ready() {
             return el().size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
@@ -508,7 +582,12 @@ impl Icons {
             if let Some(num) = held {
                 return keycap::shortcut(pal, num, size_pt);
             }
-            return keycap::tile(pal, keycap::Body::Letter(desktop_initial(&project, seed), chosen.filter(|&v| v < 8)), size_pt);
+            let letter = desktop_initial(&project, seed);
+            let chosen_idx = chosen.filter(|&v| v < 8);
+            if let Some(baked) = self.desktop_monogram(pal, &letter, chosen_idx, size_pt) {
+                return baked;
+            }
+            return keycap::tile(pal, keycap::Body::Letter(letter, chosen_idx), size_pt);
         }
         let variant = chosen.unwrap_or((styles::hash(seed) % 8) as usize);
         let tile = self.face(pal, seed, variant, look, size_pt);
