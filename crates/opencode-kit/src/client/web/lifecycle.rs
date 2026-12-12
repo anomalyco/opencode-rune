@@ -12,7 +12,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::machine::{ClockSample, PageEffect, PageEvent, PageState, Visibility, page_step};
-use super::ClearTimeout;
+use super::{ClearTimeout, ProbePolicy};
 use crate::client::Server;
 use crate::client::worker::CONNECT_TIMEOUT;
 
@@ -351,44 +351,74 @@ fn apply_page_event_inner(control: &Rc<RefCell<PageControl>>, event: PageEvent, 
     if let Some(launch) = probe_launch {
         let c = Rc::clone(control);
         wasm_bindgen_futures::spawn_local(async move {
-            run_probe(c, launch).await;
+            run_probe(c, launch, ProbePolicy::Cached).await;
         });
     }
 }
 
-async fn run_probe(control: Rc<RefCell<PageControl>>, launch: ProbeLaunch) {
-    let ok = super::probe_info_ok(&launch.server, PROBE_TIMEOUT, &launch.abort).await;
+async fn run_probe(control: Rc<RefCell<PageControl>>, mut launch: ProbeLaunch, mut policy: ProbePolicy) {
+    loop {
+        let ok = super::probe_info_ok(&launch.server, PROBE_TIMEOUT, policy, &launch.abort).await;
 
-    let (stream_abort, retry_wake) = {
-        let mut ctrl = control.borrow_mut();
-        let active_probe = matches!(
-            ctrl.probe,
-            ProbeState::InFlight { probe_id, .. } if probe_id == launch.probe_id
-        );
-        if !active_probe {
-            return;
-        }
-        ctrl.probe = ProbeState::Idle;
+        let next_step = {
+            let mut ctrl = control.borrow_mut();
+            let active_probe = matches!(
+                ctrl.probe,
+                ProbeState::InFlight { probe_id, .. } if probe_id == launch.probe_id
+            );
+            if !active_probe {
+                return;
+            }
+            ctrl.probe = ProbeState::Idle;
 
-        if !ctrl.active.as_ref().is_some_and(|a| a.token() == launch.stream_token) {
-            return;
+            if !ctrl.active.as_ref().is_some_and(|a| a.token() == launch.stream_token) {
+                return;
+            }
+            let sse_spoke = ctrl.activity_seq != launch.start_activity_seq;
+            let net_changed = ctrl.network_epoch != launch.start_network_epoch;
+            if sse_spoke || (ok && !net_changed) {
+                return;
+            }
+            if ok && net_changed {
+                // A newer network-tier change arrived while this probe was in flight and succeeded:
+                // reprobe freshly against the latest network epoch instead of aborting a healthy stream.
+                let Ok(abort) = web_sys::AbortController::new() else {
+                    return;
+                };
+                ctrl.next_token = ctrl.next_token.wrapping_add(1);
+                let probe_id = ctrl.next_token;
+                ctrl.probe = ProbeState::InFlight { probe_id, stream_token: launch.stream_token, abort: abort.clone() };
+                Ok(ProbeLaunch {
+                    probe_id,
+                    server: ctrl.server.clone(),
+                    stream_token: launch.stream_token,
+                    start_activity_seq: ctrl.activity_seq,
+                    start_network_epoch: ctrl.network_epoch,
+                    abort,
+                })
+            } else {
+                ctrl.revision = ctrl.revision.wrapping_add(1);
+                let stream_abort = ctrl.abort_active(true);
+                let retry_wake = ctrl.retry_wake.take();
+                Err((stream_abort, retry_wake))
+            }
+        };
+        match next_step {
+            Ok(next) => {
+                launch = next;
+                policy = ProbePolicy::Fresh;
+            }
+            Err((stream_abort, retry_wake)) => {
+                wake_reconnects();
+                if let Some(abort) = stream_abort {
+                    abort.abort();
+                }
+                if let Some(wake) = retry_wake {
+                    wake.call0(&JsValue::NULL).ok();
+                }
+                return;
+            }
         }
-        let sse_spoke = ctrl.activity_seq != launch.start_activity_seq;
-        let net_changed = ctrl.network_epoch != launch.start_network_epoch;
-        if sse_spoke || (ok && !net_changed) {
-            return;
-        }
-        ctrl.revision = ctrl.revision.wrapping_add(1);
-        let stream_abort = ctrl.abort_active(true);
-        let retry_wake = ctrl.retry_wake.take();
-        (stream_abort, retry_wake)
-    };
-    wake_reconnects();
-    if let Some(abort) = stream_abort {
-        abort.abort();
-    }
-    if let Some(wake) = retry_wake {
-        wake.call0(&JsValue::NULL).ok();
     }
 }
 

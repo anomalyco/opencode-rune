@@ -25,28 +25,33 @@ impl Entry {
     }
 }
 
+/// Exact canonical `scheme://host[:port][/trimmed-path]` identity for transport deduplication:
+/// lowercases scheme & ASCII host and strips default `:80`/`:443` and trailing `/`, while keeping
+/// distinct base paths and distinct ports/hosts strictly separate.
 #[cfg(target_arch = "wasm32")]
-fn canonical_server_url(url: &str) -> Option<String> {
-    opencode_kit::servers::key::normalize_server_url(url)
-        .or_else(|| {
-            let trimmed = url.trim().trim_end_matches('/');
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        })
-        .map(|u| match u.split_once("://") {
-            Some((scheme, rest)) => match rest.find('/') {
-                Some(slash) => format!("{scheme}://{}{}", rest[..slash].to_ascii_lowercase(), &rest[slash..]),
-                None => format!("{scheme}://{}", rest.to_ascii_lowercase()),
-            },
-            None => u,
-        })
+pub(super) fn canonical_endpoint_url(url: &str) -> Option<String> {
+    let norm = opencode_kit::servers::key::normalize_server_url(url)?;
+    let (scheme, rest) = norm.split_once("://")?;
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority_lc = authority.to_ascii_lowercase();
+    let authority_norm = match (scheme, authority_lc.strip_suffix(":80"), authority_lc.strip_suffix(":443")) {
+        ("http", Some(host), _) if !host.contains(':') || host.ends_with(']') => host,
+        ("https", _, Some(host)) if !host.contains(':') || host.ends_with(']') => host,
+        _ => authority_lc.as_str(),
+    };
+    Some(format!("{scheme}://{authority_norm}{path}"))
 }
 
+/// Whether two resolved [`opencode_kit::client::Server`] transports target the exact same
+/// `(canonical_endpoint_url, auth_header)` endpoint (used on `wasm32` to alias duplicate health
+/// probes and SSE streams without dropping logical `servers.json` entries from Settings/tabs).
 #[cfg(target_arch = "wasm32")]
-fn same_server_url(a: &str, b: &str) -> bool {
-    if let (Some(la), Some(lb)) = (opencode_kit::servers::loopback_origin(a), opencode_kit::servers::loopback_origin(b)) {
-        return la == lb;
-    }
-    canonical_server_url(a).is_some_and(|ca| canonical_server_url(b).as_deref() == Some(ca.as_str()))
+pub(super) fn same_server_endpoint(a: &opencode_kit::client::Server, b: &opencode_kit::client::Server) -> bool {
+    a.auth_header() == b.auth_header()
+        && canonical_endpoint_url(&a.base).is_some_and(|ca| canonical_endpoint_url(&b.base).as_deref() == Some(ca.as_str()))
 }
 
 /// The registry in Desktop's order (`resolveServerList`): the app's own server first, then the
@@ -59,14 +64,8 @@ pub fn list(s: &App) -> Vec<Entry> {
         return vec![Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() }];
     }
     let mut out = Vec::new();
-    #[cfg(target_arch = "wasm32")]
-    let mut own_url: Option<String> = None;
     if !crate::servers::local_server_disabled() {
         let own_base = own.as_ref().map(|o| o.base.clone()).unwrap_or_else(|| s.server_base().to_owned());
-        #[cfg(target_arch = "wasm32")]
-        {
-            own_url = Some(own_base.clone());
-        }
         let mut own_http = HttpBase::new(&own_base);
         if let Some(auth) = own.as_ref().and_then(|o| o.auth_header()) {
             own_http = own_http.with_password(auth);
@@ -75,17 +74,7 @@ pub fn list(s: &App) -> Vec<Entry> {
     }
     for x in crate::servers::list() {
         let name = x.label();
-        let conn = x.into_conn();
-        // On `wasm32`, skip saved `servers.json` entries whose canonical URL already matches the
-        // page's primary `Sidecar` (`--server <url>`), avoiding duplicate health slots and dual
-        // `/api/event` SSE streams to the same server.
-        #[cfg(target_arch = "wasm32")]
-        if let (Some(own_base), Some(http)) = (own_url.as_deref(), conn.http())
-            && same_server_url(own_base, &http.url)
-        {
-            continue;
-        }
-        out.push(Entry { conn, name });
+        out.push(Entry { conn: x.into_conn(), name });
     }
     for c in crate::plugin_host::contributed_servers(s).into_iter().filter(|c| !c.by_address() && c.rec.listed) {
         let status = match c.rec.state {

@@ -220,6 +220,7 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
 /// `synced` (`:200-219`).
 fn synced(state: &mut State, inputs: Vec<Input>) -> Effects<Effect> {
     let mut probes = Effects::none();
+    let mut reset_streams = Vec::new();
     let entries: Vec<(ServerKey, Slot)> = inputs
         .into_iter()
         .map(|input| {
@@ -228,12 +229,13 @@ fn synced(state: &mut State, inputs: Vec<Input>) -> Effects<Effect> {
             if let Slot::Checking { endpoint, attempt } = &next
                 && Some(*attempt) != prev.map(Slot::attempt)
             {
+                reset_streams.push(input.key().clone());
                 probes.push(Effect::Probe { key: input.key().clone(), attempt: *attempt, http: endpoint.http.clone() });
             }
             (input.key().clone(), next)
         })
         .collect();
-    settle(state, entries, probes)
+    settle(state, entries, &reset_streams, probes)
 }
 
 /// `listed` (`:221-242`).
@@ -376,18 +378,18 @@ fn answered(state: &mut State, key: ServerKey, attempt: Attempt, result: ProbeRe
     let endpoint = endpoint.clone();
     let probe = Probe { key: key.clone(), auth: endpoint.auth.clone(), result: result.clone() };
     let entries = state.entries.iter().map(|(k, s)| (k.clone(), if *k == key { Slot::Settled { endpoint: endpoint.clone(), result: result.clone(), attempt } } else { s.clone() })).collect();
-    settle(state, entries, Effects::one(Effect::NotifyProbe(probe)))
+    settle(state, entries, &[], Effects::one(Effect::NotifyProbe(probe)))
 }
 
 /// `settle` (`:313-340`): applies new entries, starts or stops the poll, and resolves the `retry`
 /// callers whose probes all answered.
-fn settle(state: &mut State, entries: Vec<(ServerKey, Slot)>, mut fx: Effects<Effect>) -> Effects<Effect> {
+fn settle(state: &mut State, entries: Vec<(ServerKey, Slot)>, reset_streams: &[ServerKey], mut fx: Effects<Effect>) -> Effects<Effect> {
     if entries == state.entries {
         return fx;
     }
     let was = state.polling();
     state.entries = entries;
-    state.streaming.retain(|k| state.entries.iter().any(|(ek, _)| ek == k));
+    state.streaming.retain(|k| !reset_streams.contains(k) && state.entries.iter().any(|(ek, _)| ek == k));
     let mut done = Vec::new();
     let entries = &state.entries;
     state.waiters.retain_mut(|w| {

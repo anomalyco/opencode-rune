@@ -545,12 +545,23 @@ impl Drop for ClearAbort {
     }
 }
 
+/// Cache policy for [`probe_info_cached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbePolicy {
+    /// Reuse a fresh (< 750 ms) cached answer or coalesce onto an in-flight probe.
+    Cached,
+    /// Bypass any pre-existing cached/in-flight entry (e.g. after a newer network-tier change)
+    /// and verify the current network path directly, refreshing the cache on completion.
+    Fresh,
+}
+
 /// Single-flight + 750 ms cached `GET /api/info` probe shared by `lifecycle.rs` resume probes and
 /// `servers::health` polls (`packages/app/src/runtime/server/health.ts:32-36,161-178`), so
 /// concurrent or millisecond-apart callers coalesce onto a single network request.
 pub async fn probe_info_cached(
     server: &Server,
     timeout: Duration,
+    policy: ProbePolicy,
     caller_abort: Option<&web_sys::AbortController>,
 ) -> (ProbeResult, Option<u32>) {
     if caller_abort.is_some_and(|a| a.signal().aborted()) {
@@ -566,7 +577,9 @@ pub async fn probe_info_cached(
     }
     let lookup = INFO_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if let Some(slot) = map.get(&key) {
+        if policy == ProbePolicy::Cached
+            && let Some(slot) = map.get(&key)
+        {
             match slot {
                 InfoSlot::Cached { result, pid, expires_at } if now < *expires_at => {
                     return Lookup::Hit(result.clone(), *pid);
@@ -620,8 +633,8 @@ pub async fn probe_info_cached(
     }
 }
 
-pub(super) async fn probe_info_ok(server: &Server, timeout: Duration, abort: &web_sys::AbortController) -> bool {
-    matches!(probe_info_cached(server, timeout, Some(abort)).await.0, ProbeResult::Healthy { .. })
+pub(super) async fn probe_info_ok(server: &Server, timeout: Duration, policy: ProbePolicy, abort: &web_sys::AbortController) -> bool {
+    matches!(probe_info_cached(server, timeout, policy, Some(abort)).await.0, ProbeResult::Healthy { .. })
 }
 
 async fn wait_probe_promise(
