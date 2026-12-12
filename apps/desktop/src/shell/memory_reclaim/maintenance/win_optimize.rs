@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use rune::time::Instant;
 
+use crate::shell::perf::process::MaintenanceReclaimKind;
+
 /// Minimum user-input quiescence window (seconds) required before active compaction runs.
 pub(super) const INPUT_QUIET_SECS: f64 = 2.0;
 const INPUT_QUIET: Duration = Duration::from_secs(2);
@@ -630,21 +632,17 @@ enum CompactOutcome {
     },
 }
 
-struct FinishGuard(CompactOutcome);
+struct FinishGuard { kind: MaintenanceReclaimKind, outcome: CompactOutcome }
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         let finished_at = rune::time::now();
-        let (live, os) = match self.0 {
+        let (live, os) = match self.outcome {
             CompactOutcome::Aborted => (None, OsSample::default()),
             CompactOutcome::Sampled { live, os } => (live, os),
         };
-        store_compact_done(CompactDone {
-            finished_at,
-            live,
-            os,
-        });
-        crate::shell::perf::process::note_compact_finished(finished_at);
+        store_compact_done(CompactDone { finished_at, live, os });
+        crate::shell::perf::process::note_compact_finished(finished_at, self.kind);
     }
 }
 
@@ -656,14 +654,14 @@ fn mark_post_boot_done() {
     });
 }
 
-fn spawn_compact_bg(now: Instant) -> bool {
-    crate::shell::perf::process::note_compact_started(now);
+fn spawn_compact_bg(now: Instant, kind: MaintenanceReclaimKind) -> bool {
+    crate::shell::perf::process::note_compact_started(now, kind);
     if !crate::compact_windows_heap_bg(move |compact_now| {
-        let mut guard = FinishGuard(CompactOutcome::Aborted);
+        let mut guard = FinishGuard { kind, outcome: CompactOutcome::Aborted };
         compact_now();
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
-        guard.0 = CompactOutcome::Sampled { live, os };
+        guard.outcome = CompactOutcome::Sampled { live, os };
     }) {
         crate::shell::perf::process::note_compact_cancelled();
         let _ = step_gate(Event::SpawnBusy);
@@ -699,7 +697,9 @@ pub(super) fn poll_post_boot(launch_ready: bool, window_input_quiet: bool) {
     if eff == PostBootEffect::TryCompact {
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
-        if step_gate(Event::PostBoot { now, live, os }) == Effect::Compact && spawn_compact_bg(now) {
+        if step_gate(Event::PostBoot { now, live, os }) == Effect::Compact
+            && spawn_compact_bg(now, MaintenanceReclaimKind::WinPostBootCompact)
+        {
             mark_post_boot_done();
         }
     }
@@ -724,7 +724,11 @@ pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
         Effect::None => {}
         Effect::Optimize => crate::optimize_windows_heaps_bg(),
         Effect::Compact => {
-            if spawn_compact_bg(now) {
+            let reclaim_kind = match kind {
+                SweepKind::Maintenance => MaintenanceReclaimKind::MaintenanceSweep,
+                SweepKind::Active => MaintenanceReclaimKind::WinHeapCompact,
+            };
+            if spawn_compact_bg(now, reclaim_kind) {
                 mark_post_boot_done();
             }
         }
