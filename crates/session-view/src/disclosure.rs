@@ -12,6 +12,7 @@
 //! body in the frame it opens.
 
 mod scope;
+mod timers;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -115,7 +116,7 @@ fn key_matches_parts(k: &str, a: &str, b: &str, c: &str) -> bool {
 
 /// Every disclosure the reader toggled, by key; one not listed follows its default.
 #[derive(Clone, Debug, Default)]
-pub struct Disclosures(HashMap<String, Disclosure>, crate::fold::FoldMaskMap, scope::SessionScope);
+pub struct Disclosures(HashMap<String, Disclosure>, crate::fold::FoldMaskMap, scope::SessionScope, timers::Timers);
 
 impl Disclosures {
     /// Narrow O(1) mutation stamp for `session` isolating unrelated resident tabs.
@@ -130,7 +131,7 @@ impl Disclosures {
     pub fn step(&mut self, key: &str, event: Event<'_>) -> Effects<Effect> { self.step_for(None, key, event) }
     /// Like [`Self::step`], attributing the change to `owner` for per-session memo isolation.
     pub fn step_for(&mut self, owner: Option<&str>, key: &str, event: Event<'_>) -> Effects<Effect> {
-        scope::step_map(&mut self.0, &mut self.2, owner, key, event)
+        scope::step_map(&mut self.0, &mut self.2, &mut self.3, owner, key, event)
     }
 
     pub fn get(&self, key: &str) -> Option<Disclosure> { self.0.get(key).cloned() }
@@ -191,9 +192,14 @@ impl Disclosures {
         matches!(self.0.get(key), Some(Disclosure::SettlingTail { .. }))
     }
 
+    /// Whether any timed disclosure has reached its deadline at `now` (O(1) when none/cached).
+    #[inline]
+    pub fn has_due_timer(&self, now: f64) -> bool { self.next_due().is_some_and(|due| due <= now + 1e-9) }
+
     /// Whether `session` has a staged tall-group open due to settle at `now`.
     pub fn tail_settle_due_for(&self, session: &str, now: f64) -> bool {
-        self.0.values().any(|d| matches!(d, Disclosure::OpeningTail { session: s, until, skip } if &**s == session && *skip > 0 && *until <= now + 1e-9))
+        self.has_due_timer(now)
+            && self.0.values().any(|d| matches!(d, Disclosure::OpeningTail { session: s, until, skip } if &**s == session && *skip > 0 && *until <= now + 1e-9))
     }
 
     /// True when no disclosures have been toggled in any state.
@@ -235,7 +241,7 @@ impl Disclosures {
 
     /// True when any touched disclosure matching `pred` is currently springing shut.
     pub(crate) fn any_shutting_matching(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
-        !self.0.is_empty() && self.0.iter().any(|(k, st)| matches!(st, Disclosure::Shutting { .. }) && pred(k))
+        self.3.has_timed() && self.0.iter().any(|(k, st)| matches!(st, Disclosure::Shutting { .. }) && pred(k))
     }
 
     /// True when any key starting with `a + b + c` is currently springing shut.
@@ -305,8 +311,9 @@ impl Disclosures {
     /// Keeps the toggled disclosures whose key passes `keep`.
     pub fn retain(&mut self, keep: impl FnMut(&String) -> bool) { self.retain_for(None, keep); }
     pub fn retain_for(&mut self, owner: Option<&str>, mut keep: impl FnMut(&String) -> bool) {
-        let mut removed = Vec::new();
-        self.0.retain(|k, _| if keep(k) { true } else { removed.push(k.clone()); false });
+        let (mut removed, mut removed_timed) = (Vec::new(), false);
+        self.0.retain(|k, d| if keep(k) { true } else { removed_timed |= d.due().is_some(); removed.push(k.clone()); false });
+        if removed_timed { self.3.recompute(&self.0); }
         if !removed.is_empty() { self.2.retain_removed(owner, &removed); }
         self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(keep);
     }
@@ -314,12 +321,14 @@ impl Disclosures {
         self.0.clear();
         self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         self.2.clear();
+        self.3.clear();
     }
 
-    /// When the next fold finishes shutting or staged opening.
-    fn next_due(&self) -> Option<f64> {
-        self.0.values().filter_map(Disclosure::due).reduce(f64::min)
-    }
+    /// When the next fold finishes shutting or staged opening (O(1) when zero timed or cached).
+    #[inline]
+    fn next_due(&self) -> Option<f64> { self.3.earliest_due(&self.0) }
+    #[inline]
+    fn sync_wake(&self, tx: &mut Tx) { self.3.sync_wake(self.next_due(), tx); }
 }
 
 impl Extend<String> for Disclosures {
@@ -358,7 +367,7 @@ pub fn open_tail_secs(k: &Knobs) -> f64 {
 fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, effects: Effects<Effect>) {
     for effect in effects {
         match effect {
-            Effect::WakeAt(due) => if let Some(tx) = tx.as_deref_mut() { tx.wake_at(due); },
+            Effect::WakeAt(_) => if let Some(tx) = tx.as_deref_mut() { s.expanded().sync_wake(tx); },
             Effect::ClearTail { session, group } => s.ends().recall.marks(&session).clear_tail_anchor(&group),
             Effect::SettleTail { session, group, rise } => {
                 s.note_tail_settled(&session);
@@ -751,16 +760,19 @@ pub fn collapse_group<S: TimelineHost>(key: String) -> impl Fn(&mut S, &mut Tx) 
 }
 
 /// Drops the bodies of folds that have finished shutting, settles staged tall-group opens once
-/// their trailing page finishes rising, and wakes for the next timer.
+/// their trailing page finishes rising, and reconciles the keyed timer wake in O(1).
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
-    let landed = s.expanded().0.values().any(|d| d.due().is_some_and(|until| until <= now + 1e-9));
-    if !landed {
-        if let Some(due) = s.expanded().next_due() {
-            tx.wake_at(due);
-        }
+    let expanded = s.expanded();
+    let Some(due) = expanded.next_due() else {
+        expanded.3.sync_wake(None, tx);
+        return false;
+    };
+    if now + 1e-9 < due {
+        expanded.3.sync_wake(Some(due), tx);
         return false;
     }
     let effects = s.expanded_mut().step("", Event::Tick { now });
     apply_effects(s, Some(tx), effects);
+    s.expanded().sync_wake(tx);
     true
 }
