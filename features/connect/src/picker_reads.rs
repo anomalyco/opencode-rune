@@ -19,8 +19,8 @@ use rune::machine::{Attempt, Effects, Seq};
 use rune::time::Instant;
 
 pub use sync::{
-    ensure_active, ensure_active_agents, first, on_updated, poll, refresh, refresh_if_stale,
-    refresh_lists, sync_active, sync_active_stamped,
+    ensure_active, ensure_active_agents, first, on_updated, poll, recover_missing_model, refresh,
+    refresh_if_stale, refresh_lists, sync_active, sync_active_stamped,
 };
 pub(crate) use sync::{apply, drop_evicted, invalidate_non_default, seed, seed_preparsed};
 pub use wire::{PickerRead, fetch_boot_staged};
@@ -38,6 +38,8 @@ const SETTLE_SECS: f64 = 0.25;
 const MIN_GAP_SECS: f64 = 1.0;
 /// Maximum number of per-directory slots kept per catalog per server.
 pub(crate) const MAX_LOCATIONS: usize = 32;
+/// Maximum number of per-server missing-model recovery timestamps retained.
+const MAX_MISSING_RECOVERY: usize = 32;
 /// Target cap on total non-default per-directory slots retained per catalog on a parked server
 /// during [`PickerReads::trim_parked`]. The server-default (`""`) fallback, explicitly pinned
 /// `keep_dirs`, and in-flight reads are never evicted, so more than `MAX_PARKED_LOCATIONS`
@@ -170,6 +172,7 @@ enum CatalogEvent<'a> {
     BootReply { reply: Option<(StoredList, Option<&'a str>)>, now: Instant },
     Ensure { dir: &'a str, force_retry: bool },
     Refresh { active_dir: Option<&'a str> },
+    RefreshDir { dir: &'a str },
     RefreshIfStale { dir: &'a str, max_age: Duration, now: Instant },
     Updated { loc: Option<&'a str>, active_dir: Option<&'a str>, server_dir: Option<&'a str>, now: f64 },
     Tick { now: f64 },
@@ -316,6 +319,26 @@ impl LocationCatalog {
         }
     }
 
+    fn is_in_flight(&self, dir: &str) -> bool {
+        self.slots.get(dir).is_some_and(CatalogSlot::is_in_flight)
+    }
+
+    fn is_recently_failed(&self, dir: &str, cooldown: Duration, now: Instant) -> bool {
+        matches!(
+            self.slots.get(dir),
+            Some(CatalogSlot::Failed { failed_at, .. }) if now.saturating_duration_since(*failed_at) < cooldown
+        )
+    }
+
+    /// Whether `dir`'s own slot is `Loaded` and currently projected onto the host's pickers
+    /// (ensuring missing-model recovery never evaluates against another directory's catalog).
+    fn is_exact_loaded_and_projected(&self, dir: &str) -> bool {
+        matches!(
+            self.slots.get(dir),
+            Some(CatalogSlot::Loaded { list, .. }) if self.projected_cid == list.content_id
+        )
+    }
+
     fn needs_project(&self, dir: &str) -> bool {
         if self.kind == PickerList::Integrations { return false; }
         self.effective_list(dir).is_some_and(|s| self.projected_cid != s.content_id)
@@ -342,6 +365,11 @@ fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects
             let target = active_dir.filter(|d| !d.is_empty()).unwrap_or("");
             state.retain_locations(|k| k == target);
             effects.push(state.start_fetch(target, PickerRead::Fresh));
+        }
+        CatalogEvent::RefreshDir { dir } => {
+            if !state.is_in_flight(dir) {
+                effects.push(state.start_fetch(dir, PickerRead::Fresh));
+            }
         }
         CatalogEvent::RefreshIfStale { dir, max_age, now } => {
             if state.needs_stale_refresh(dir, max_age, now) {
@@ -459,11 +487,18 @@ pub struct PickerReads {
     rev: u64,
     /// Last verified [`SyncActiveStamp`] (stored in `Cell` for untracked O(1) fast-path hits).
     last_sync: Cell<Option<SyncActiveStamp>>,
+    /// Per-server bounded throttle of missing-model recovery attempts keyed by `(dir, model_key)`.
+    missing_recovery: HashMap<(String, String), Instant>,
 }
 
 impl Default for PickerReads {
     fn default() -> Self {
-        Self { catalogs: PickerList::POLL_ALL.map(LocationCatalog::new), rev: 0, last_sync: Cell::new(None) }
+        Self {
+            catalogs: PickerList::POLL_ALL.map(LocationCatalog::new),
+            rev: 0,
+            last_sync: Cell::new(None),
+            missing_recovery: HashMap::new(),
+        }
     }
 }
 
@@ -489,12 +524,34 @@ impl PickerReads {
     /// Monotonic revision of this server's catalog cache (advances on every catalog mutation).
     pub fn rev(&self) -> u64 { self.rev }
 
+    fn can_recover_missing(&self, dir: &str, model_key: &str, cooldown: Duration, now: Instant) -> bool {
+        !self
+            .missing_recovery
+            .iter()
+            .any(|((d, k), at)| d == dir && k == model_key && now.saturating_duration_since(*at) < cooldown)
+    }
+
+    fn record_missing_recovery(&mut self, dir: &str, model_key: &str, cooldown: Duration, now: Instant) {
+        self.missing_recovery.retain(|_, at| now.saturating_duration_since(*at) < cooldown);
+        while self.missing_recovery.len() >= MAX_MISSING_RECOVERY {
+            let Some(oldest) = self.missing_recovery.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.missing_recovery.remove(&oldest);
+        }
+        self.missing_recovery.insert((dir.to_owned(), model_key.to_owned()), now);
+    }
+
     /// Trims non-default cached locations on a parked server down to [`MAX_PARKED_LOCATIONS`]
     /// most-recent slots per catalog while preserving the server-default (`""`) fallback, any
     /// directory in `keep_dirs`, and all in-flight (`Loading` / `Debouncing`) reads, then shrinks
     /// over-allocated map capacity. Returns the number of evicted slot entries.
     pub fn trim_parked(&mut self, keep_dirs: &[&str]) -> usize {
         let evicted = self.catalogs.iter_mut().fold(0usize, |acc, cat| acc.saturating_add(cat.trim_parked(keep_dirs)));
+        if !self.missing_recovery.is_empty() {
+            self.missing_recovery.clear();
+            self.missing_recovery.shrink_to_fit();
+        }
         if evicted > 0 {
             self.rev = self.rev.wrapping_add(1);
         }

@@ -107,16 +107,28 @@ impl PickerHost for App {
             Route::Session { id, .. } => self.session(id).map(|s| s.directory.clone()).filter(|d| !d.is_empty()),
             _ => Some(self.draft_dir().to_owned()).filter(|d| !d.is_empty()),
         };
-        if self.live() && self.integrations(dir.as_deref()).is_none() {
-            self.sync_catalogs(dir);
+        // Project cached lists and fetch any unloaded slots without bypassing failed-slot cooldowns.
+        crate::connect::picker_reads::ensure_active(
+            self,
+            &[
+                crate::connect::PickerList::Providers,
+                crate::connect::PickerList::Config,
+                crate::connect::PickerList::Models,
+            ],
+            false,
+            tx,
+        );
+        if !self.live() {
+            return;
         }
         // A valid list can still be incomplete while a provider starts or after upstream catalog
-        // additions in a long-running desktop session. Refresh off-UI while keeping cached items
-        // visible so the picker never flickers empty.
+        // additions in a long-running desktop session. Route all picker-open refreshes (including
+        // missing Integrations) through `picker_reads` so in-flight and failure cooldowns apply
+        // uniformly without duplicate fetches or empty-picker flicker.
         let selected = self.selection().model;
         let missing_selected = !selected.id.is_empty() && !self.composer_ext.pickers.is_model_available(&selected);
-        if self.live() && (self.composer_ext.pickers.catalog.models.is_empty() || missing_selected) {
-            let started = crate::connect::picker_reads::refresh_if_stale(
+        if self.composer_ext.pickers.catalog.models.is_empty() || missing_selected {
+            crate::connect::picker_reads::refresh_if_stale(
                 self,
                 &[
                     crate::connect::PickerList::Providers,
@@ -127,37 +139,23 @@ impl PickerHost for App {
                 ],
                 PICKER_MISSING_RETRY_COOLDOWN,
             );
-            if !started {
-                crate::connect::picker_reads::ensure_active(
-                    self,
-                    &[
-                        crate::connect::PickerList::Providers,
-                        crate::connect::PickerList::Config,
-                        crate::connect::PickerList::Models,
-                    ],
-                    true,
-                    tx,
-                );
-            }
         } else {
-            crate::connect::picker_reads::ensure_active(
+            crate::connect::picker_reads::refresh_if_stale(
                 self,
                 &[
                     crate::connect::PickerList::Providers,
-                    crate::connect::PickerList::Config,
                     crate::connect::PickerList::Models,
                 ],
-                true,
-                tx,
+                CATALOG_STALE_REFRESH,
             );
-            if self.live() {
+            let server = crate::servers::runtime::active(self).clone();
+            let need_integrations = !crate::connect::ConnectHost::catalogs(self)
+                .has_exact_integrations(&server, dir.as_deref());
+            if need_integrations {
                 crate::connect::picker_reads::refresh_if_stale(
                     self,
-                    &[
-                        crate::connect::PickerList::Providers,
-                        crate::connect::PickerList::Models,
-                    ],
-                    CATALOG_STALE_REFRESH,
+                    &[crate::connect::PickerList::Integrations],
+                    PICKER_MISSING_RETRY_COOLDOWN,
                 );
             }
         }
@@ -350,9 +348,9 @@ impl App {
         }
     }
 
-    /// Triggers a throttled background refresh of `/api/provider` and `/api/model` when `model`
-    /// is absent from a loaded catalog (for example a synced thread using a newly available model
-    /// in a long-running desktop session).
+    /// Triggers a per-model throttled background refresh of `/api/provider` and `/api/model`
+    /// when `model` is absent from the active directory's loaded and projected catalog (for example
+    /// a synced thread using a newly available model in a long-running desktop session).
     pub(crate) fn refresh_catalog_if_model_ref_unavailable(&mut self, model: &ModelRef) {
         if !self.live()
             || !self.composer_ext.pickers.models_loaded()
@@ -361,21 +359,17 @@ impl App {
         {
             return;
         }
-        crate::connect::picker_reads::refresh_if_stale(
-            self,
-            &[crate::connect::PickerList::Providers, crate::connect::PickerList::Models],
-            CATALOG_STALE_REFRESH,
-        );
+        crate::connect::picker_reads::recover_missing_model(self, &model.key(), CATALOG_STALE_REFRESH);
     }
 
-    /// Triggers a throttled background catalog refresh when session `sid`'s durable model is
-    /// absent from the currently loaded catalog.
+    /// Triggers a per-model throttled background catalog refresh when session `sid`'s durable
+    /// model is absent from the active directory's loaded and projected catalog.
     pub(crate) fn refresh_catalog_if_model_unavailable(&mut self, sid: &str) {
         if !self.live() || !self.composer_ext.pickers.models_loaded() {
             return;
         }
         let Some(model) = self
-            .session(sid)
+            .session_untracked(sid)
             .and_then(|i| i.model.as_deref())
             .filter(|m| !m.id.is_empty())
             .cloned()
@@ -383,6 +377,17 @@ impl App {
             return;
         };
         self.refresh_catalog_if_model_ref_unavailable(&model);
+    }
+
+    /// Runs missing-model recovery for the active routed session after `sync_active_stamped` has
+    /// projected the destination directory's catalog.
+    pub(crate) fn recover_active_session_missing_model(&mut self) {
+        let active_srv = self.checkout.active_untracked();
+        let sid = match rune::Tracked::untracked(&self.route) {
+            Route::Session { id, server } if server == active_srv => id.clone(),
+            _ => return,
+        };
+        self.refresh_catalog_if_model_unavailable(&sid);
     }
 
     /// Notes the pick prompt `id` goes out with. A queued prompt is left out: it only records a

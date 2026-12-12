@@ -164,6 +164,45 @@ pub fn refresh_if_stale(host: &mut dyn ConnectHost, lists: &[PickerList], max_ag
     started
 }
 
+/// Triggers an immediate off-UI refresh of `Providers` and `Models` for the active directory when
+/// `model_key` is absent from its currently loaded and projected catalog. Throttled strictly by
+/// last recovery attempt per `(dir, model_key)` (never suppressed by a recent initial `loaded_at`)
+/// while respecting in-flight reads and `Failed` slot cooldowns.
+pub fn recover_missing_model(host: &mut dyn ConnectHost, model_key: &str, cooldown: Duration) -> bool {
+    if !host.server_connected() || model_key.is_empty() {
+        return false;
+    }
+    let dir = projection_dir(host).into_owned();
+    let now = Instant::now();
+    let lists = [PickerList::Providers, PickerList::Models];
+    {
+        let reads = host.picker_reads();
+        if !reads.catalog(PickerList::Models).is_exact_loaded_and_projected(&dir)
+            || !reads.can_recover_missing(&dir, model_key, cooldown, now)
+        {
+            return false;
+        }
+        let any_ready = lists.iter().any(|&list| {
+            let cat = reads.catalog(list);
+            !cat.is_in_flight(&dir) && !cat.is_recently_failed(&dir, cooldown, now)
+        });
+        if !any_ready {
+            return false;
+        }
+    }
+    host.picker_reads_mut().record_missing_recovery(&dir, model_key, cooldown, now);
+    let mut started = false;
+    for list in lists {
+        let cat = host.picker_reads().catalog(list);
+        if cat.is_in_flight(&dir) || cat.is_recently_failed(&dir, cooldown, now) {
+            continue;
+        }
+        started = true;
+        step_and_run(host, list, CatalogEvent::RefreshDir { dir: &dir }, None, None);
+    }
+    started
+}
+
 /// Handles an SSE `*.updated` / `credential.*` event: invalidates unaffected cached directories
 /// for `loc` (`None` = locationless global update) and schedules a debounced refetch for the
 /// active or default location when affected (`packages/client/src/solid/data.ts:346-356,1460-1528`).
