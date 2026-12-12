@@ -5,15 +5,94 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+
+/// A spawned detached background service process.
+///
+/// On Unix (and Windows fallback), holds the direct [`Child`]. On Windows via the self-trampoline
+/// (`trampoline.rs`), holds an `OwnedHandle` to the grandchild (`opencode-cli.exe`) acquired
+/// before the trampoline exited, plus the stderr pipe inherited through the trampoline.
+pub(super) struct DetachedChild {
+    pid: u32,
+    pub(super) stderr: Option<ChildStderr>,
+    inner: DetachedInner,
+}
+
+enum DetachedInner {
+    Direct(Child),
+    #[cfg(windows)]
+    Grandchild(std::os::windows::io::OwnedHandle),
+}
+
+impl DetachedChild {
+    pub(super) fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match &mut self.inner {
+            DetachedInner::Direct(child) => child.try_wait(),
+            #[cfg(windows)]
+            DetachedInner::Grandchild(handle) => win::try_wait_handle(handle),
+        }
+    }
+
+    /// Releases the child handle without blocking: on Unix spawns a short-lived reaper thread if
+    /// still running so detached contenders never accumulate as `<defunct>` zombies; on Windows
+    /// closes the process handle immediately.
+    pub(super) fn reap(self) {
+        match self.inner {
+            DetachedInner::Direct(mut child) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                #[cfg(unix)]
+                {
+                    let _ = std::thread::Builder::new()
+                        .name("opencode-svc-reap".into())
+                        .spawn(move || {
+                            let _ = child.wait().ok();
+                        })
+                        .ok();
+                }
+                #[cfg(not(unix))]
+                drop(child);
+            }
+            #[cfg(windows)]
+            DetachedInner::Grandchild(handle) => drop(handle),
+        }
+    }
+}
 
 /// Spawns `program` with `args` and `env` detached from the desktop app's console/session,
 /// stdin/stdout ignored and stderr piped so startup failures can be reported.
+///
+/// On Windows, spawns through a short-lived self-trampoline (`trampoline.rs`) so Task Manager
+/// does not group `opencode-cli.exe` and its MCP children under the `OpenCode (Rune)` app row;
+/// falls back to direct spawning if the trampoline helper itself fails.
 pub(super) fn spawn_detached(
     program: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-) -> io::Result<Child> {
+) -> io::Result<DetachedChild> {
+    #[cfg(windows)]
+    {
+        match win::spawn_via_trampoline(program, args, env) {
+            Ok(child) => return Ok(child),
+            Err(win::TrampolineError::Target(err)) => return Err(err),
+            Err(win::TrampolineError::Helper(reason)) => {
+                eprintln!("opencode-rune: detached trampoline failed ({reason}); falling back to direct spawn");
+            }
+        }
+    }
+    spawn_direct(program, args, env)
+}
+
+fn spawn_direct(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> io::Result<DetachedChild> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -28,16 +107,9 @@ pub(super) fn spawn_detached(
         cmd.current_dir(home);
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`: no console window flashes and Ctrl+C /
-        // desktop exit signals never propagate to the detached background service.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
+    let mut child = super::trampoline::spawn_command_detached(&mut cmd)?;
     #[cfg(unix)]
-    {
+    let mut child = {
         use std::os::unix::process::CommandExt;
         // SAFETY: `setsid` is async-signal-safe and called in the freshly forked child before exec,
         // matching libuv's `UV_PROCESS_DETACHED`.
@@ -48,8 +120,13 @@ pub(super) fn spawn_detached(
                 Ok(())
             });
         }
-    }
-    cmd.spawn()
+        cmd.spawn()?
+    };
+    #[cfg(not(any(windows, unix)))]
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stderr = child.stderr.take();
+    Ok(DetachedChild { pid, stderr, inner: DetachedInner::Direct(child) })
 }
 
 /// Whether OS process `pid` is still alive (matching `!stopped(pid)` via `process.kill(pid, 0)`
@@ -129,22 +206,158 @@ pub(super) fn terminate_force(pid: u32) {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win {
+    use std::collections::BTreeMap;
+    use std::io::{self, BufRead, BufReader, Read};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::{CommandExt, ExitStatusExt};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{
         AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
         GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
     };
     use windows_sys::core::BOOL;
+
+    use super::{DetachedChild, DetachedInner};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const TRAMPOLINE_MAX_LINE_BYTES: u64 = 4096;
+    const TRAMPOLINE_EXIT_TIMEOUT_MS: u32 = 500;
+
+    pub(super) enum TrampolineError {
+        /// The trampoline ran cleanly, but launching the target server command itself failed.
+        Target(io::Error),
+        /// Launching or handshaking with the trampoline helper failed; caller falls back to direct spawn.
+        Helper(String),
+    }
+
+    pub(super) fn spawn_via_trampoline(
+        program: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<DetachedChild, TrampolineError> {
+        let exe = std::env::current_exe().map_err(|e| TrampolineError::Helper(format!("current_exe: {e}")))?;
+        let mut cmd = Command::new(exe);
+        cmd.arg(super::super::trampoline::FLAG)
+            .arg(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(env)
+            .creation_flags(CREATE_NO_WINDOW);
+        // Keep the app's install folder free for Windows updates (`launch::leave_install_folder`).
+        if let Some(home) = rune::dirs::home_from(|k| std::env::var_os(k))
+            && home.is_dir()
+        {
+            cmd.current_dir(home);
+        }
+        let mut trampoline = cmd.spawn().map_err(|e| TrampolineError::Helper(format!("spawn helper: {e}")))?;
+        let stdin = trampoline.stdin.take();
+        let stderr = trampoline.stderr.take();
+        let Some(raw_stdout) = trampoline.stdout.take() else {
+            finish_trampoline(stdin, None, &mut trampoline);
+            return Err(TrampolineError::Helper("missing helper stdout pipe".into()));
+        };
+        let mut stdout = BufReader::new(raw_stdout.take(TRAMPOLINE_MAX_LINE_BYTES));
+        let mut line = String::new();
+        if let Err(err) = stdout.read_line(&mut line) {
+            finish_trampoline(stdin, Some(stdout), &mut trampoline);
+            return Err(TrampolineError::Helper(format!("read helper response: {err}")));
+        }
+
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = trimmed.strip_prefix("OK ") {
+            let Ok(pid) = rest.trim().parse::<u32>() else {
+                finish_trampoline(stdin, Some(stdout), &mut trampoline);
+                return Err(TrampolineError::Helper(format!("invalid pid in response: {trimmed:?}")));
+            };
+            if pid == 0 {
+                finish_trampoline(stdin, Some(stdout), &mut trampoline);
+                return Err(TrampolineError::Helper("helper reported pid 0".into()));
+            }
+            // Acquire a handle to the grandchild while the trampoline still holds its own handle
+            // open, eliminating any PID-reuse or early-exit race before releasing the trampoline.
+            let opened = open_grandchild(pid);
+            finish_trampoline(stdin, Some(stdout), &mut trampoline);
+            let handle = opened.map_err(|e| TrampolineError::Helper(format!("OpenProcess({pid}): {e}")))?;
+            return Ok(DetachedChild { pid, stderr, inner: DetachedInner::Grandchild(handle) });
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("ERR ") {
+            finish_trampoline(stdin, Some(stdout), &mut trampoline);
+            let (code_str, msg) = rest.split_once(' ').unwrap_or((rest, ""));
+            let code = code_str.parse::<i32>().unwrap_or(0);
+            let err = if code != 0 {
+                io::Error::from_raw_os_error(code)
+            } else {
+                let text = if msg.is_empty() { "failed to spawn background service" } else { msg };
+                io::Error::other(text)
+            };
+            return Err(TrampolineError::Target(err));
+        }
+
+        finish_trampoline(stdin, Some(stdout), &mut trampoline);
+        Err(TrampolineError::Helper(format!("unexpected helper response: {trimmed:?}")))
+    }
+
+    fn open_grandchild(pid: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: opens a non-inheritable handle to `pid` with synchronize and limited query
+        // rights; non-null handles are wrapped immediately in `OwnedHandle`.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a fresh, owned Win32 process handle returned by `OpenProcess`.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn finish_trampoline(
+        stdin: Option<ChildStdin>,
+        stdout: Option<BufReader<io::Take<ChildStdout>>>,
+        trampoline: &mut Child,
+    ) {
+        drop(stdin);
+        drop(stdout);
+        // SAFETY: `trampoline.as_raw_handle()` is a valid process handle owned by `trampoline`.
+        let waited = unsafe { WaitForSingleObject(trampoline.as_raw_handle(), TRAMPOLINE_EXIT_TIMEOUT_MS) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = trampoline.kill().ok();
+        }
+        let _ = trampoline.wait().ok();
+    }
+
+    pub(super) fn try_wait_handle(handle: &OwnedHandle) -> io::Result<Option<ExitStatus>> {
+        let raw = handle.as_raw_handle();
+        // SAFETY: `raw` is a live process handle opened with
+        // `PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`.
+        let state = unsafe { WaitForSingleObject(raw, 0) };
+        if state == WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        if state != WAIT_OBJECT_0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut code: u32 = 0;
+        // SAFETY: process already signaled exited (`WAIT_OBJECT_0`), so `GetExitCodeProcess`
+        // returns its true exit code without tripping over `STILL_ACTIVE (259)`.
+        if unsafe { GetExitCodeProcess(raw, &raw mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(ExitStatus::from_raw(code)))
+    }
 
     /// Serializes Win32 console attach/detach so concurrent stop/evict threads cannot race on
     /// process-wide console ownership or `IGNORING_CTRL_BREAK`.

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -145,25 +145,9 @@ const STDERR_LIMIT: usize = 8 * 1024;
 /// to drain already-buffered output, then stop waiting (`stderrDrain`, `opencode#68281`).
 const STDERR_DRAIN: Duration = Duration::from_millis(100);
 
-/// Ensures an exited or released child process is reaped on Unix so detached `opencode-cli`
-/// contenders never accumulate as `<defunct>` zombies of the desktop process.
-fn reap_child(mut child: Child) {
-    if let Ok(Some(_)) = child.try_wait() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::thread::Builder::new()
-            .name("opencode-svc-reap".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
-}
-
 /// A spawned opencode serve --service contender (packages/client/src/service-contender.ts:4-55).
 struct Contender {
-    child: Option<Child>,
+    child: Option<process::DetachedChild>,
     pid: u32,
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_eof: Arc<AtomicBool>,
@@ -260,7 +244,7 @@ impl Contender {
         if self.exited.is_none()
             && let Some(child) = self.child.take()
         {
-            reap_child(child);
+            child.reap();
         }
     }
 }
