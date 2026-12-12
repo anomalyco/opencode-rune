@@ -27,6 +27,8 @@ use crate::{App, Route};
 
 pub(super) type Key = (ServerKey, String);
 
+const SCRATCH_IDLE_TRIM_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Reusable scratch buffers kept inside `BrowserRpcState` so steady multi-tab reconciles avoid
 /// allocating fresh 40-entry `BTreeMap`s and cloning hundreds of `String`s per reconcile.
 #[derive(Default)]
@@ -36,6 +38,7 @@ pub(super) struct ReconcileScratch {
     wanted: FxHashMap<Key, (String, Server)>,
     existing_keys: Vec<Key>,
     probe_key: Option<Key>,
+    last_used: Option<Instant>,
 }
 
 impl ReconcileScratch {
@@ -48,9 +51,19 @@ impl ReconcileScratch {
         self.existing_keys.clear();
         self.existing_keys.shrink_to(8);
         self.probe_key = None;
+        self.last_used = None;
     }
 
-    fn finish_reconcile(&mut self) {
+    pub(super) fn maybe_trim_idle(&mut self, now: Instant) {
+        if let Some(at) = self.last_used
+            && now.saturating_duration_since(at) >= SCRATCH_IDLE_TRIM_AFTER
+        {
+            self.trim_to_rest();
+        }
+    }
+
+    fn finish_reconcile(&mut self, now: Instant) {
+        self.last_used = Some(now);
         self.resolved_servers.clear();
         if self.resolved_servers.capacity() > 16 {
             self.resolved_servers.shrink_to(8);
@@ -375,18 +388,18 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
     );
     {
         let tabs = Tracked::untracked(&app.tabs);
+        let mut tab_idx_by_key: FxHashMap<(&ServerKey, &str), usize> =
+            FxHashMap::with_capacity_and_hasher(tabs.len(), Default::default());
+        for (i, t) in tabs.iter().enumerate() {
+            if !t.is_draft() && !pending_create(&t.server, &t.id) {
+                tab_idx_by_key.insert((&t.server, t.id.as_str()), i);
+            }
+        }
         scratch.open_dirs.retain(|key, dir| {
-            let Some(t) = tabs
-                .iter()
-                .rev()
-                .find(|t| !t.is_draft() && t.server == key.0 && t.id == key.1)
-            else {
+            let Some(&idx) = tab_idx_by_key.get(&(&key.0, key.1.as_str())) else {
                 return false;
             };
-            if pending_create(&t.server, &t.id) {
-                return false;
-            }
-            update_tab_dir(app, active_srv, parked_unchanged, key, t, dir)
+            update_tab_dir(app, active_srv, parked_unchanged, key, &tabs[idx], dir)
         });
         let probe = scratch
             .probe_key
@@ -640,7 +653,7 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
             }
         }
     }
-    scratch.finish_reconcile();
+    scratch.finish_reconcile(now);
     *app.kernel.slots.untracked(&BROWSER_RPC).reconcile_scratch.borrow_mut() = scratch;
     for mut old in disposed {
         old.dispose_cleanup(app);
@@ -712,6 +725,9 @@ pub fn on_server_replaced(app: &mut App, server_key: &ServerKey, old_base: &str)
             }
         }
         st.reconcile_stamp.set(None);
+        if st.sessions.is_empty() {
+            st.reconcile_scratch.borrow_mut().trim_to_rest();
+        }
     }
     for mut old in disposed {
         old.dispose_cleanup(app);

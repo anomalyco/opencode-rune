@@ -38,6 +38,17 @@ use serde_json::Value;
 
 pub use self::comes_back::{on_location_shutdown, person_came};
 use self::effects::apply_batch_effects;
+/// True when `browser.poll` ingested CDP events, dropped events, or advanced the renderer epoch
+/// earlier in this same tick (even if `browser.poll` returned `changed == false`), preventing
+/// `SKIP_BROWSER_RPC_QUIET` from deferring same-tick CDP delivery.
+#[inline]
+pub(crate) fn has_same_tick_browser_events(app: &App) -> bool {
+    let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    host.has_cdp_events()
+        || host.cdp_events_dropped() > st.router.last_logged_cdp_drops
+        || host.renderer_epoch() != st.last_renderer_epoch
+}
 pub use self::exec::wake::{is_tab_or_session_busy, on_tab_closed, on_tab_hibernated};
 use self::reconcile::{reconcile_sessions, resolve_server, same_handle, session_running_on};
 pub(crate) use self::reconcile::has_active_rpc_work;
@@ -472,6 +483,12 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     rpc_mutated |= session::sync_all_renderer_epochs(app);
     // 3b. Periodic idle pruning of offscreen, text-only attachments (15 s sweep, >= 30 s idle, cap 2).
     rpc_mutated |= idle_prune::poll(app, now);
+    app.kernel
+        .slots
+        .untracked(&BROWSER_RPC)
+        .reconcile_scratch
+        .borrow_mut()
+        .maybe_trim_idle(now);
 
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
     let pre = stamp::step4_pre(app);

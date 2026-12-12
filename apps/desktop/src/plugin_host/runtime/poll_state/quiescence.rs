@@ -170,6 +170,7 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
             next_vm_timer_at,
             next_dormant_at,
             next_sleep_check_at,
+            watched_stamp,
             transcript_stamp,
             session_signal_seq,
             active_render_anchor,
@@ -177,7 +178,6 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
             store_gen,
             wake_seq,
             vm_fingerprint,
-            ..
         } => {
             if now < armed_at
                 || now + 1e-6 >= next_sleep_check_at
@@ -185,6 +185,7 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
                 || next_dormant_at.is_some_and(|t| now + 1e-6 >= t)
                 || epoch() != cached_epoch
                 || services::store::generation() != store_gen
+                || !crate::panels::plugin_watched_stamp_matches(app, watched_stamp)
             {
                 return false;
             }

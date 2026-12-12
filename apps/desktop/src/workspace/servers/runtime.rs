@@ -146,6 +146,20 @@ pub fn listed() -> Vec<Listed> { RUNTIME.with_borrow(|r| r.listed.clone()) }
 pub fn version() -> u64 { RUNTIME.with_borrow(|r| r.version) }
 /// Changes whenever the sidecar's endpoint or credentials do, even before `sync` runs.
 pub(crate) fn sidecar_stamp() -> u64 { RUNTIME.with_borrow(|r| r.sidecar_gen) }
+
+/// True when a managed local sidecar published a newer endpoint version that
+/// `servers::runtime::poll` has not yet consumed (lock-free atomic + TLS read).
+pub(crate) fn has_unconsumed_sidecar_publication() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        super::sidecar::managed()
+            && super::sidecar::published_version() != RUNTIME.with_borrow(|r| r.sidecar_published)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
 pub(crate) fn peer(key: &ServerKey) -> Option<Rc<ServerPeer>> {
     RUNTIME.with_borrow(|r| {
         if let Some(p) = r.peers.get(key) { return Some(p.clone()); }

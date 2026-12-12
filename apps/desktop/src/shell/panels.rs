@@ -50,6 +50,39 @@ pub(crate) struct PanelRootCache(std::cell::RefCell<PanelRootCacheInner>);
 
 pub(crate) static PANEL_ROOT_CACHE: Slot<PanelRootCache> = Slot::new();
 
+/// Shrinks or clears `PANEL_ROOT_CACHE` with hysteresis when inactive or on visibility changes.
+pub(crate) fn trim_panel_root_cache(app: &App, clear_entries: bool) {
+    let Some(slot) = app.kernel.slots.try_untracked(&PANEL_ROOT_CACHE) else {
+        return;
+    };
+    let mut cache = slot.0.borrow_mut();
+    if clear_entries {
+        cache.entries.clear();
+        cache.key = None;
+    }
+    let target = cache.entries.len().max(32);
+    if cache.entries.capacity() > target.saturating_mul(2) {
+        cache.entries.shrink_to(target);
+    }
+}
+
+/// Untracked O(1) verification that `App::poll_plugins`'s cached `watched_stamp` still equals
+/// `expected` (covering projects, review state, server links, sessions, permissions, theme, etc.)
+/// without recomputing the full watched hash.
+pub(crate) fn plugin_watched_stamp_matches(app: &App, expected: u64) -> bool {
+    if crate::plugin_host::runtime::lifecycle::running_vm_count(app) == 0 {
+        return expected == 0;
+    }
+    let Some(slot) = app.kernel.slots.try_untracked(&fast_keys::PLUGIN_WATCHED_STAMP) else {
+        return false;
+    };
+    let Some(prev) = slot.0.get() else {
+        return false;
+    };
+    prev.base == expected
+        && fast_keys::capture_watched_fast_key(app, prev.signal_mask) == prev.fast_key
+}
+
 /// Non-resize structural version of `SIDE`: advances on every non-resize `get_mut(&SIDE)`
 /// call and stays constant across pure width/height `step_resize_drag` frames.
 #[inline]
@@ -340,6 +373,7 @@ impl PanelsHost for App {
 
     fn on_side_visibility_changed(&mut self, tx: &mut Tx) {
         self.sync_visible_browser_tabs();
+        trim_panel_root_cache(self, false);
         crate::shell::memory_reclaim::on_panel_visibility_changed(self, tx);
     }
 }
@@ -427,8 +461,8 @@ impl App {
             });
             if !key_matches {
                 cache.entries.clear();
-                if cache.entries.capacity() > MAX_PANEL_ROOT_CACHE_ENTRIES {
-                    cache.entries.shrink_to(MAX_PANEL_ROOT_CACHE_ENTRIES);
+                if cache.entries.capacity() > 64 {
+                    cache.entries.shrink_to(32);
                 }
                 cache.key = Some(PanelRootCacheKey {
                     tabs_id,
@@ -458,6 +492,7 @@ impl App {
             let mut cache = slot.0.borrow_mut();
             if cache.entries.len() >= MAX_PANEL_ROOT_CACHE_ENTRIES {
                 cache.entries.clear();
+                cache.entries.shrink_to(64);
             }
             cache.entries.insert(Box::from(sid), cached);
         }
@@ -563,8 +598,10 @@ impl App {
         let clean = self.kernel.slots.untracked(&fast_keys::PANELS_POLL_CLEAN);
         let mut pre_static_key: Option<u64> = None;
         let mut pre_fk: Option<fast_keys::PanelsPollFastKey> = None;
-        if self.active_session_id().is_some() && side_quiet(self) {
-if let Some((previous, generation)) = clean.current.get()
+        if self.active_session_id().is_none() {
+            trim_panel_root_cache(self, rune::Tracked::untracked(&self.tabs).is_empty());
+        } else if side_quiet(self) {
+            if let Some((previous, generation)) = clean.current.get()
                 && self.kernel.slots.untracked(&SIDE).resolved_gen() == generation
             {
                 let fk = fast_keys::capture_panels_poll_fast_key(self);

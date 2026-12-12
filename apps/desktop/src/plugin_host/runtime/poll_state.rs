@@ -490,8 +490,9 @@ impl PluginPollSlot {
     pub(super) fn retain_vms(&self, keep: impl Fn(u64) -> bool) {
         let mut list = self.last_vm_ver.borrow_mut();
         list.retain(|&(id, _)| keep(id));
-        if list.capacity() > list.len().saturating_mul(2).max(8) {
-            list.shrink_to(list.len().max(8));
+        let target = list.len().max(8);
+        if list.capacity() > target.saturating_mul(2) {
+            list.shrink_to(target);
         }
     }
 }

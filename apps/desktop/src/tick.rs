@@ -109,7 +109,6 @@ pub(crate) fn is_persist_frame_busy() -> bool {
 
 /// True during `PollMode::{Quiet, Drag, SameFrame}` or scroll-inertia runs crossing an `80 ms`
 /// `Full` flush (excludes `TimelineQuiet`'s unbounded running/pending/request/lightbox flags).
-#[cfg(target_arch = "wasm32")]
 #[inline]
 pub(crate) fn is_scroll_or_drag_active() -> bool {
     CURRENT_SCROLL_OR_DRAG.get()
@@ -656,8 +655,23 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let skip_mask = decision.skip_mask;
     let mut active_skip_mask = skip_mask;
     let scheduler = s.kernel.scheduler.clone();
-    fn is_skipped(plan: Option<&SkipPlan>, idx: usize, mask: u64) -> bool {
-        plan.and_then(|sp| sp.flags.get(idx)).is_some_and(|&f| (f & mask) != 0)
+    fn is_skipped(s: &App, plan: Option<&SkipPlan>, idx: usize, mask: u64) -> bool {
+        let Some(&f) = plan.and_then(|sp| sp.flags.get(idx)) else {
+            return false;
+        };
+        let hit = f & mask;
+        if hit == 0 {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = s;
+        #[cfg(not(target_arch = "wasm32"))]
+        if hit == crate::shell::tick_cadence::SKIP_BROWSER_RPC_QUIET
+            && crate::surfaces::browser::rpc::has_same_tick_browser_events(s)
+        {
+            return false;
+        }
+        true
     }
     incoming::begin_frame_slice(s, now);
     let skip_plan = (skip_mask != 0).then(|| take_skip_plan(s, &scheduler));
@@ -665,7 +679,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let span_plan = take_span_plan(s, &scheduler);
         b.finish_section("poll.cadence");
         let app_changed = scheduler.run_all_indexed(s, now, tx, &mut |idx, s, now, tx, run| {
-            if is_skipped(skip_plan.as_ref(), idx, active_skip_mask) {
+            if is_skipped(s, skip_plan.as_ref(), idx, active_skip_mask) {
                 b.note_skipped();
                 return false;
             }
@@ -688,7 +702,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         drop(ensure_tick_frame(s).span_plan.take());
         let app_changed = if skip_plan.is_some() {
             scheduler.run_all_indexed(s, now, tx, &mut |idx, s, now, tx, run| {
-                if is_skipped(skip_plan.as_ref(), idx, active_skip_mask) { return false; }
+                if is_skipped(s, skip_plan.as_ref(), idx, active_skip_mask) { return false; }
                 let changed = run(s, now, tx);
                 if changed {
                     active_skip_mask &= !QUIET_DYNAMIC_CLEAR_MASK;

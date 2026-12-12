@@ -94,7 +94,7 @@ pub(super) struct VmDispatchCtx<'a> {
     pub(super) events: &'a [(String, String, std::sync::Arc<serde_json::Value>)],
     pub(super) video_changes: &'a [(String, u32)],
     pub(super) audio_levels: &'a [opencode_plugin_runtime::audio::CaptureLevel],
-    pub(super) embed_messages: &'a [(String, Option<u64>, String, Data)],
+    pub(super) embed_messages: &'a [(std::rc::Rc<str>, Option<u64>, String, Data)],
 }
 
 /// Drains process, watcher, WebSocket, SSE/catch-up, media, embed, and watched-signal work

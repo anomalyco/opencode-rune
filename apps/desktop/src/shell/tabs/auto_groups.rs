@@ -247,7 +247,7 @@ fn inputs(s: &App) -> u64 {
     let mut h = DefaultHasher::new();
     (
         Tracked::version(&s.tabs),
-        crate::session_cost::sessions_lineage_version(s),
+        crate::session_cost::sessions_structural_version(s),
         Tracked::version(&s.projects),
         Tracked::version(&s.settings),
         s.checkout.version(),

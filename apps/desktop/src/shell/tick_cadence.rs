@@ -278,6 +278,7 @@ impl CadenceCells {
         }
         if matches!(decision.mode, PollMode::SameFrame | PollMode::Quiet | PollMode::Drag)
             && !rune::Tracked::untracked(&s.launch).has_waiting()
+            && !crate::servers::runtime::has_unconsumed_sidecar_publication()
         {
             decision.skip_mask |= SKIP_SERVERS_RUNTIME_QUIET;
         }
