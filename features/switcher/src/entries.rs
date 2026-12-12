@@ -125,7 +125,7 @@ fn matches_stamp(host: &dyn SwitcherHost) -> Option<MatchesStamp> {
     let mut lh = DefaultHasher::new();
     sw.loaded.len().hash(&mut lh);
     for s in &sw.loaded {
-        (s.id.as_str(), s.updated, s.is_archived(), s.title.as_str(), s.project.as_str(), s.directory.as_str()).hash(&mut lh);
+        (s.id.as_str(), s.updated, s.is_archived(), &*s.title, s.project.as_str(), &*s.directory).hash(&mut lh);
     }
     Some(MatchesStamp {
         mode: sw.mode,
